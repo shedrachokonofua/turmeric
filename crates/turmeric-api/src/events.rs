@@ -247,7 +247,7 @@ pub async fn counts(
     }
 
     let sql = format!(
-        "SELECT event, {bucket} AS bucket, count() AS count \
+        "SELECT event, toDateTime64({bucket}, 3, 'UTC') AS bucket, count() AS count \
          FROM turmeric.events \
          WHERE project_id = ? AND ts >= fromUnixTimestamp64Milli(?) AND ts < fromUnixTimestamp64Milli(?) \
          GROUP BY event, bucket ORDER BY event, bucket",
