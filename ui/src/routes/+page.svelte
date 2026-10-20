@@ -1,10 +1,14 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import * as echarts from 'echarts';
+  import * as echarts from 'echarts/core';
+  import { LineChart } from 'echarts/charts';
+  import { GridComponent, TooltipComponent, LegendComponent } from 'echarts/components';
+  import { CanvasRenderer } from 'echarts/renderers';
   import { createApi, type EventPage, type Interval } from '$lib/api';
   import { appendPage, mergeEvents } from '$lib/events';
   import { chartOption } from '$lib/chart';
 
+  echarts.use([LineChart, GridComponent, TooltipComponent, LegendComponent, CanvasRenderer]);
   const storageKey = 'turmeric_api_token';
   let token = $state('');
   let draft = $state('');
