@@ -132,6 +132,34 @@ describe("navigation", () => {
   });
 });
 
+describe("autocapture", () => {
+  test("clicking an element redacts target and ancestor id and class metadata in outgoing delivery", async () => {
+    const { turmeric, sent } = await instance({ autocapture: true });
+    document.body.innerHTML = `
+      <div id="ancestor@example.com" class="ancestor-card team@example.com">
+        <button id="alice@example.com" class="target-btn alice@example.com">Click</button>
+      </div>
+    `;
+    const button = document.querySelector("button")!;
+    button.dispatchEvent(new Event("click", { bubbles: true }));
+    await turmeric.flush();
+
+    expect(sent).toHaveLength(1);
+    const rawBatch = JSON.stringify(sent);
+    expect(rawBatch).not.toContain("alice@example.com");
+    expect(rawBatch).not.toContain("ancestor@example.com");
+    expect(rawBatch).not.toContain("team@example.com");
+
+    const events = eventsOf(sent);
+    expect(events).toHaveLength(1);
+    const elements = events[0]!.properties.$elements as Array<{ id: string | null; classes: string[]; tag: string }>;
+    expect(elements[0]!.id).toBe("[REDACTED:email]");
+    expect(elements[0]!.classes).toEqual(["target-btn", "[REDACTED:email]"]);
+    expect(elements[1]!.id).toBe("[REDACTED:email]");
+    expect(elements[1]!.classes).toEqual(["ancestor-card", "[REDACTED:email]"]);
+  });
+});
+
 describe("page lifecycle", () => {
   test("pagehide sends the queued events by beacon without waiting for the interval", async () => {
     const listeners: Record<string, () => void> = {};

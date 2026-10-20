@@ -147,13 +147,13 @@ export function buildElementChain(target: Element, sensitive: boolean): WireElem
     const { nth_child, nth_of_type } = computeIndices(curr);
     let classes: string[] = [];
     try {
-      classes = Array.from(curr.classList || []);
+      classes = Array.from(curr.classList || []).map((c) => redactText(c));
     } catch {
       classes = [];
     }
     let id: string | null = null;
     try {
-      id = curr.id ? curr.id : null;
+      id = curr.id ? redactText(curr.id) : null;
     } catch {
       id = null;
     }
