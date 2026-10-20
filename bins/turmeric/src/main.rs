@@ -44,6 +44,10 @@ enum Command {
     },
     /// Serve SDK event batches over HTTP and publish them to NATS JetStream.
     Ingest,
+    /// Apply the ClickHouse schema. Safe to run again.
+    Migrate,
+    /// Write batches from NATS JetStream into ClickHouse until shutdown.
+    Worker,
 }
 
 #[derive(Subcommand)]
@@ -88,6 +92,71 @@ fn main() -> Result<()> {
                 .with_context(|| format!("loading {}", cli.config.display()))?;
             run_ingest(&config)
         }
+        Command::Migrate => {
+            let config = Config::load(&cli.config)
+                .with_context(|| format!("loading {}", cli.config.display()))?;
+            run_migrate(&config)
+        }
+        Command::Worker => {
+            let config = Config::load(&cli.config)
+                .with_context(|| format!("loading {}", cli.config.display()))?;
+            run_worker(&config)
+        }
+    }
+}
+
+fn run_migrate(config: &Config) -> Result<()> {
+    tokio::runtime::Runtime::new()
+        .context("starting the async runtime")?
+        .block_on(async {
+            let client = clickhouse_client(config);
+            turmeric_store::migrate(&client)
+                .await
+                .context("applying the schema")
+        })
+}
+
+/// Connects to NATS, makes sure the ingest stream exists with the configured
+/// settings, then runs the ClickHouse writer until SIGINT or SIGTERM.
+fn run_worker(config: &Config) -> Result<()> {
+    tokio::runtime::Runtime::new()
+        .context("starting the async runtime")?
+        .block_on(async {
+            let client = async_nats::connect(&config.nats.url)
+                .await
+                .with_context(|| format!("connecting to NATS at {}", config.nats.url))?;
+            let js = async_nats::jetstream::new(client);
+            turmeric_ingest::stream::ensure_stream(&js, &stream_settings(config))
+                .await
+                .context("ensuring the ingest stream")?;
+            turmeric_store::writer::run(
+                js,
+                clickhouse_client(config),
+                turmeric_store::writer::WriterSettings {
+                    consumer_name: turmeric_protocol::CONSUMER_CH_WRITER.to_owned(),
+                    project_id: config.project.id.clone(),
+                    retention_days: config.project.retention_days,
+                },
+                shutdown_signal(),
+            )
+            .await
+        })
+}
+
+fn clickhouse_client(config: &Config) -> clickhouse::Client {
+    turmeric_store::client(
+        &config.clickhouse.url,
+        &config.clickhouse.user,
+        &config.clickhouse.password,
+    )
+}
+
+fn stream_settings(config: &Config) -> turmeric_ingest::stream::StreamSettings {
+    use std::time::Duration;
+    turmeric_ingest::stream::StreamSettings {
+        replicas: config.nats.stream_replicas,
+        duplicate_window: Duration::from_secs(config.nats.duplicate_window_secs),
+        max_age: Duration::from_secs(config.nats.max_age_secs),
     }
 }
 
@@ -207,6 +276,7 @@ mod tests {
                 allowed_origins: vec![ORIGIN.into()],
                 active_kid: "k1".into(),
                 signing_keys: BTreeMap::from([("k1".into(), key)]),
+                retention_days: 365,
             },
             nats: config::NatsConfig {
                 url: "nats://127.0.0.1:4222".into(),
@@ -221,6 +291,11 @@ mod tests {
                 max_events_per_batch: 500,
                 max_json_depth: 32,
                 body_timeout_ms: 10_000,
+            },
+            clickhouse: config::ClickhouseConfig {
+                url: "http://127.0.0.1:8123".into(),
+                user: "default".into(),
+                password: String::new(),
             },
         }
     }

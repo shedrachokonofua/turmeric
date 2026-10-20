@@ -1,0 +1,131 @@
+//! Applies `schema/*.sql` in version order. Each applied version is recorded
+//! with the checksum of its file, and a recorded version whose file has since
+//! changed is an error: an edited migration would otherwise diverge silently
+//! from the database it claims to describe.
+
+use anyhow::{Context as _, Result, ensure};
+use clickhouse::Client;
+use sha2::{Digest, Sha256};
+
+struct Migration {
+    version: u32,
+    name: &'static str,
+    sql: &'static str,
+}
+
+const MIGRATIONS: &[Migration] = &[Migration {
+    version: 1,
+    name: "001_initial.sql",
+    sql: include_str!("../../../schema/001_initial.sql"),
+}];
+
+const SCHEMA_MIGRATIONS_DDL: &str = "CREATE TABLE IF NOT EXISTS turmeric.schema_migrations (version UInt32, name String, checksum String, applied_at DateTime DEFAULT now()) ENGINE = ReplacingMergeTree ORDER BY version";
+
+#[derive(clickhouse::Row, serde::Deserialize)]
+struct Applied {
+    version: u32,
+    checksum: String,
+}
+
+#[derive(clickhouse::Row, serde::Serialize)]
+struct Record {
+    version: u32,
+    name: String,
+    checksum: String,
+}
+
+/// Applies every migration not yet recorded. Safe to run again, and safe to
+/// run from several callers at once: each statement is `IF NOT EXISTS`, and the
+/// record table is a `ReplacingMergeTree` keyed by version.
+pub async fn migrate(client: &Client) -> Result<()> {
+    client
+        .query("CREATE DATABASE IF NOT EXISTS turmeric")
+        .execute()
+        .await
+        .context("creating database turmeric")?;
+    client
+        .query(SCHEMA_MIGRATIONS_DDL)
+        .execute()
+        .await
+        .context("creating turmeric.schema_migrations")?;
+    let applied: Vec<Applied> = client
+        .query("SELECT version, checksum FROM turmeric.schema_migrations FINAL")
+        .fetch_all()
+        .await
+        .context("reading applied migrations")?;
+    for migration in MIGRATIONS {
+        let checksum = checksum(migration.sql);
+        if let Some(row) = applied.iter().find(|row| row.version == migration.version) {
+            ensure!(
+                row.checksum == checksum,
+                "{} was applied with checksum {} but its file now has {checksum}",
+                migration.name,
+                row.checksum
+            );
+            continue;
+        }
+        for statement in statements(migration.sql) {
+            client
+                .query(statement)
+                .execute()
+                .await
+                .with_context(|| format!("applying {}: {statement}", migration.name))?;
+        }
+        let record = Record {
+            version: migration.version,
+            name: migration.name.to_owned(),
+            checksum,
+        };
+        let mut insert = client
+            .insert_unescaped::<Record>("turmeric.schema_migrations")
+            .await?;
+        insert.write(&record).await?;
+        insert.end().await?;
+    }
+    Ok(())
+}
+
+/// Each statement in a migration file ends with `;` at the end of its line, so
+/// splitting on `;` followed by a newline yields one statement per entry.
+fn statements(sql: &str) -> impl Iterator<Item = &str> {
+    sql.split(";\n")
+        .map(str::trim)
+        .filter(|statement| !statement.is_empty())
+}
+
+fn checksum(sql: &str) -> String {
+    Sha256::digest(sql.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn statements_split_on_semicolons_that_end_a_line() {
+        let parts: Vec<&str> = statements("CREATE A;\n\nCREATE B (x Int);\n").collect();
+        assert_eq!(parts, ["CREATE A", "CREATE B (x Int)"]);
+    }
+
+    #[test]
+    fn a_semicolon_inside_a_line_does_not_split_a_statement() {
+        let parts: Vec<&str> = statements("SELECT 'a;b' AS x;\n").collect();
+        assert_eq!(parts, ["SELECT 'a;b' AS x"]);
+    }
+
+    #[test]
+    fn checksum_matches_the_sha256_of_the_bytes() {
+        assert_eq!(
+            checksum("abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn checksum_changes_when_the_file_changes() {
+        assert_ne!(checksum("CREATE A;"), checksum("CREATE A ;"));
+    }
+}

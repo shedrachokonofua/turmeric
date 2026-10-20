@@ -24,12 +24,23 @@ const DEFAULT_MAX_DECOMPRESSED_BYTES: usize = 4_194_304;
 const DEFAULT_MAX_EVENTS_PER_BATCH: usize = 500;
 const DEFAULT_MAX_JSON_DEPTH: usize = 32;
 const DEFAULT_BODY_TIMEOUT_MS: u64 = 10_000;
+const CLICKHOUSE_URL_ENV: &str = "TURMERIC_CLICKHOUSE_URL";
+const DEFAULT_CLICKHOUSE_URL: &str = "http://127.0.0.1:8123";
+const DEFAULT_CLICKHOUSE_USER: &str = "default";
 
 #[derive(Debug)]
 pub struct Config {
     pub project: ProjectConfig,
     pub nats: NatsConfig,
     pub ingest: IngestConfig,
+    pub clickhouse: ClickhouseConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClickhouseConfig {
+    pub url: String,
+    pub user: String,
+    pub password: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,6 +67,7 @@ pub struct ProjectConfig {
     pub allowed_origins: Vec<String>,
     pub active_kid: String,
     pub signing_keys: BTreeMap<String, Vec<u8>>,
+    pub retention_days: u32,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -83,6 +95,15 @@ struct RawConfig {
     nats: RawNats,
     #[serde(default)]
     ingest: RawIngest,
+    #[serde(default)]
+    clickhouse: RawClickhouse,
+}
+
+#[derive(Deserialize, Default)]
+struct RawClickhouse {
+    url: Option<String>,
+    user: Option<String>,
+    password: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -125,6 +146,9 @@ impl Config {
         if let Ok(url) = std::env::var(NATS_URL_ENV) {
             config.nats.url = NatsConfig::validate_url(url)?;
         }
+        if let Ok(url) = std::env::var(CLICKHOUSE_URL_ENV) {
+            config.clickhouse.url = ClickhouseConfig::validate_url(url)?;
+        }
         Ok(config)
     }
 
@@ -137,6 +161,7 @@ impl Config {
             project: ProjectConfig::validate(raw.project)?,
             nats: NatsConfig::validate(raw.nats)?,
             ingest: IngestConfig::validate(raw.ingest)?,
+            clickhouse: ClickhouseConfig::validate(raw.clickhouse)?,
         })
     }
 }
@@ -172,6 +197,27 @@ impl NatsConfig {
         if !Url::parse(&url).is_ok_and(|u| matches!(u.scheme(), "nats" | "tls")) {
             return Err(invalid(format!(
                 "nats.url {url:?} must be a nats:// or tls:// URL"
+            )));
+        }
+        Ok(url)
+    }
+}
+
+impl ClickhouseConfig {
+    fn validate(raw: RawClickhouse) -> Result<Self, ConfigError> {
+        Ok(Self {
+            url: Self::validate_url(raw.url.unwrap_or_else(|| DEFAULT_CLICKHOUSE_URL.to_owned()))?,
+            user: raw
+                .user
+                .unwrap_or_else(|| DEFAULT_CLICKHOUSE_USER.to_owned()),
+            password: raw.password.unwrap_or_default(),
+        })
+    }
+
+    fn validate_url(url: String) -> Result<String, ConfigError> {
+        if !Url::parse(&url).is_ok_and(|u| matches!(u.scheme(), "http" | "https")) {
+            return Err(invalid(format!(
+                "clickhouse.url {url:?} must be an http:// or https:// URL"
             )));
         }
         Ok(url)
@@ -265,6 +311,7 @@ impl ProjectConfig {
             allowed_origins: raw.allowed_origins,
             active_kid: raw.active_kid,
             signing_keys,
+            retention_days,
         })
     }
 }
@@ -433,6 +480,23 @@ mod tests {
     fn zero_ingest_cap_is_rejected() {
         let msg = invalid_message(&with_tables("[ingest]\nmax_raw_bytes = 0"));
         assert!(msg.contains("ingest.max_raw_bytes"), "{msg}");
+    }
+
+    #[test]
+    fn clickhouse_table_defaults_to_the_local_server_and_default_user() {
+        let config =
+            Config::parse(&project("dev", "\"http://a.test\"", "k1", &key()), "t").expect("loads");
+        assert_eq!(config.clickhouse.url, "http://127.0.0.1:8123");
+        assert_eq!(config.clickhouse.user, "default");
+        assert_eq!(config.clickhouse.password, "");
+    }
+
+    #[test]
+    fn clickhouse_url_that_is_not_http_is_rejected() {
+        let msg = invalid_message(&with_tables(
+            "[clickhouse]\nurl = \"nats://127.0.0.1:8123\"",
+        ));
+        assert!(msg.contains("clickhouse.url"), "{msg}");
     }
 
     #[test]

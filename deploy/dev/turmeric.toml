@@ -12,5 +12,9 @@ k1 = "AUqmfKqmjjmvOBRJ5fhvLMtS5kgBJjHVSbOXXPycSsA"
 url = "nats://127.0.0.1:4222"
 stream_replicas = 1
 
+[clickhouse]
+url = "http://127.0.0.1:8123"
+user = "default"
+
 [ingest]
 listen = "127.0.0.1:8081"
