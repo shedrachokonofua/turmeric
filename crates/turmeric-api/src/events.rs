@@ -63,6 +63,7 @@ impl Cursor {
 
 #[derive(Debug, Row, Deserialize)]
 struct EventRow {
+    #[serde(with = "clickhouse::serde::uuid")]
     uuid: Uuid,
     event: String,
     distinct_id: String,
@@ -332,5 +333,86 @@ impl EventView {
             trace_id: row.trace_id,
             span_id: row.span_id,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::StatusCode;
+
+    fn cursor() -> Cursor {
+        Cursor {
+            ts_millis: 1_792_454_400_123,
+            uuid: Uuid::from_u128(0x0123_4567_89ab_cdef_0123_4567_89ab_cdef),
+        }
+    }
+
+    #[test]
+    fn cursor_round_trips_through_its_encoding() {
+        assert_eq!(Cursor::decode(&cursor().encode()).expect("decodes"), cursor());
+    }
+
+    #[test]
+    fn cursor_encodes_as_url_safe_text_without_padding() {
+        let encoded = cursor().encode();
+        assert!(!encoded.contains(['+', '/', '=']), "{encoded}");
+    }
+
+    #[test]
+    fn a_cursor_that_is_not_base64_is_a_bad_request() {
+        let problem = Cursor::decode("not base64!").expect_err("rejected");
+        assert_eq!(problem.status, StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn a_cursor_of_the_wrong_length_is_a_bad_request() {
+        let short = URL_SAFE_NO_PAD.encode([0u8; 20]);
+        assert!(Cursor::decode(&short).is_err());
+        let long = URL_SAFE_NO_PAD.encode([0u8; 25]);
+        assert!(Cursor::decode(&long).is_err());
+    }
+
+    #[test]
+    fn limit_defaults_to_fifty() {
+        assert_eq!(parse_limit(None).expect("default"), 50);
+    }
+
+    #[test]
+    fn limit_outside_one_to_five_hundred_is_a_bad_request() {
+        assert!(parse_limit(Some(0)).is_err());
+        assert!(parse_limit(Some(501)).is_err());
+        assert_eq!(parse_limit(Some(500)).expect("max"), 500);
+        assert_eq!(parse_limit(Some(1)).expect("min"), 1);
+    }
+
+    #[test]
+    fn interval_defaults_to_hour_and_rejects_unknown_values() {
+        assert_eq!(Interval::parse(None).expect("default"), Interval::Hour);
+        assert_eq!(Interval::parse(Some("minute")).expect("minute"), Interval::Minute);
+        assert_eq!(Interval::parse(Some("day")).expect("day"), Interval::Day);
+        assert!(Interval::parse(Some("week")).is_err());
+    }
+
+    #[test]
+    fn since_must_be_rfc_3339() {
+        assert!(parse_time("2026-10-20T12:00:00Z").is_ok());
+        assert!(parse_time("2026-10-20 12:00:00").is_err());
+    }
+
+    #[test]
+    fn group_series_keeps_each_event_as_one_run() {
+        let at = |h: i64| DateTime::<Utc>::from_timestamp(1_792_454_400 + h * 3600, 0).expect("time");
+        let row = |event: &str, h: i64, count: u64| CountRow {
+            event: event.into(),
+            bucket: at(h),
+            count,
+        };
+        let series = group_series(vec![row("a", 0, 1), row("a", 1, 2), row("b", 0, 3)]);
+        assert_eq!(series.len(), 2);
+        assert_eq!(series[0].event, "a");
+        assert_eq!(series[0].points.len(), 2);
+        assert_eq!(series[1].event, "b");
+        assert_eq!(series[1].points[0].count, 3);
     }
 }

@@ -177,4 +177,87 @@ mod tests {
     fn a_token_that_differs_in_one_byte_is_rejected() {
         assert!(!bytes_eq(b"dev-api-tokeN", b"dev-api-token"));
     }
+
+    use axum::body::{Body, to_bytes};
+    use axum::http::Request as HttpRequest;
+    use tower::ServiceExt as _;
+
+    fn app() -> Router {
+        router(AppState {
+            project_id: "dev".into(),
+            api_token: "dev-api-token".into(),
+            clickhouse: clickhouse::Client::default().with_url("http://127.0.0.1:1"),
+        })
+    }
+
+    async fn send(path: &str, authorization: Option<&str>) -> Response {
+        let mut request = HttpRequest::builder().uri(path);
+        if let Some(value) = authorization {
+            request = request.header(header::AUTHORIZATION, value);
+        }
+        app()
+            .oneshot(request.body(Body::empty()).expect("request"))
+            .await
+            .expect("router responds")
+    }
+
+    async fn body_text(response: Response) -> String {
+        let bytes = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        String::from_utf8(bytes.to_vec()).expect("utf-8 body")
+    }
+
+    #[tokio::test]
+    async fn api_request_without_a_token_is_an_rfc_9457_problem() {
+        let response = send("/api/v1/events", None).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "application/problem+json"
+        );
+        assert!(body_text(response).await.contains("\"status\":401"));
+    }
+
+    #[tokio::test]
+    async fn api_request_with_a_wrong_token_is_rejected() {
+        let response = send("/api/v1/events", Some("Bearer dev-api-tokeN")).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn api_request_with_a_non_bearer_scheme_is_rejected() {
+        let response = send("/api/v1/events", Some("Basic ZGV2OmRldg==")).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn healthz_needs_no_token() {
+        let response = send("/healthz", None).await;
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn root_redirects_to_the_app() {
+        let response = send("/", None).await;
+        assert_eq!(response.status(), StatusCode::PERMANENT_REDIRECT);
+        assert_eq!(response.headers()[header::LOCATION], "/app/");
+    }
+
+    #[tokio::test]
+    async fn app_serves_the_placeholder_when_the_ui_is_not_built() {
+        let response = send("/app/", None).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            body_text(response)
+                .await
+                .contains("Turmeric UI not built: run bun run build in ui/")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_missing_asset_with_an_extension_is_not_found() {
+        let response = send("/app/missing.js", None).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
 }
