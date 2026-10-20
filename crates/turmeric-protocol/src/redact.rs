@@ -6,7 +6,7 @@
 use std::sync::LazyLock;
 
 use regex::{Captures, Regex};
-use url::Url;
+use url::{Url, form_urlencoded};
 
 const OAUTH_PARAMS: &[&str] = &[
     "code",
@@ -28,9 +28,12 @@ static JWT: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static CARD: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\b\d(?:[ -]?\d){12,18}\b").expect("card"));
+    LazyLock::new(|| Regex::new(r"\b\d(?:[ \t-]*\d){12,18}\b").expect("card"));
 
 static DIGITS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\d{9,}").expect("digits"));
+
+static OAUTH_PAIR: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"([?&#])([^=&#?]+)=[^&#]*").expect("oauth pair"));
 
 /// Replaces emails, JWTs, Luhn-valid card numbers and digit runs of nine or
 /// more in `input`. The rules run in that order, so a card number is not
@@ -42,20 +45,43 @@ pub fn redact_text(input: &str) -> String {
     DIGITS.replace_all(&text, "[REDACTED:digits]").into_owned()
 }
 
-/// Applies [`redact_text`] to the URL's string form, then replaces the value of
-/// each OAuth parameter in the query and fragment. An input that does not parse
-/// as a URL falls back to text redaction alone.
+/// Strips userinfo, replaces the value of each OAuth parameter in the query and
+/// fragment, then applies [`redact_text`]. The OAuth pass works on the text, not
+/// the parsed URL, so it holds for inputs `Url::parse` rejects. It runs before the
+/// text pass, which can rewrite the authority into something unparseable.
 pub fn redact_url(input: &str) -> String {
-    let text = redact_text(input);
-    let Ok(mut url) = Url::parse(&text) else {
-        return text;
+    let without_userinfo = strip_userinfo(input);
+    let oauth = redact_oauth_params(&without_userinfo);
+    redact_text(&oauth)
+}
+
+/// Returns the input unchanged unless it carries userinfo, so a URL without
+/// credentials is not re-serialized (`Url` normalizes case and encoding).
+fn strip_userinfo(input: &str) -> String {
+    let Ok(mut url) = Url::parse(input) else {
+        return input.to_owned();
     };
-    let query = url.query().map(redact_pairs);
-    url.set_query(query.as_deref());
-    if let Some(fragment) = url.fragment().map(redact_pairs) {
-        url.set_fragment(Some(&fragment));
+    if url.username().is_empty() && url.password().is_none() {
+        return input.to_owned();
     }
+    // Both setters fail only without a host, and userinfo implies one.
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
     url.to_string()
+}
+
+/// A key may follow `?`, `&` or `#`, so a hash route such as `#/cb?code=…`
+/// is covered, as are query and fragment pairs.
+fn redact_oauth_params(input: &str) -> String {
+    OAUTH_PAIR
+        .replace_all(input, |caps: &Captures| {
+            if is_oauth_param(&caps[2]) {
+                format!("{}{}=[REDACTED:oauth]", &caps[1], &caps[2])
+            } else {
+                caps[0].to_owned()
+            }
+        })
+        .into_owned()
 }
 
 /// A candidate that fails the Luhn check is returned unchanged: only
@@ -90,13 +116,9 @@ fn luhn_valid(digits: &str) -> bool {
     sum.is_multiple_of(10)
 }
 
-fn redact_pairs(pairs: &str) -> String {
-    pairs
-        .split('&')
-        .map(|pair| match pair.split_once('=') {
-            Some((key, _)) if OAUTH_PARAMS.contains(&key) => format!("{key}=[REDACTED:oauth]"),
-            _ => pair.to_owned(),
-        })
-        .collect::<Vec<_>>()
-        .join("&")
+/// Matches the decoded name, so `co%64e` is redacted as `code` is.
+fn is_oauth_param(raw_key: &str) -> bool {
+    form_urlencoded::parse(raw_key.as_bytes())
+        .next()
+        .is_some_and(|(key, _)| OAUTH_PARAMS.contains(&&*key))
 }

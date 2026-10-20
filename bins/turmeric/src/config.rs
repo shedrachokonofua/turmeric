@@ -9,6 +9,7 @@ use std::path::Path;
 
 use serde::Deserialize;
 use turmeric_token::decode_key;
+use url::Url;
 
 const DEFAULT_RETENTION_DAYS: u32 = 365;
 
@@ -138,21 +139,17 @@ fn valid_project_id(id: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
 }
 
-/// `scheme://host[:port]` with no path, query, fragment or userinfo.
+/// `scheme://host[:port]` with no path, query, fragment or userinfo. `Url`
+/// rejects an empty host, a non-numeric port and unbalanced brackets. It accepts
+/// an empty port (`host:`), so that is checked on the raw authority.
 fn valid_origin(origin: &str) -> bool {
-    let Some((scheme, rest)) = origin.split_once("://") else {
+    let Some((_, authority)) = origin.split_once("://") else {
         return false;
     };
-    let scheme_ok = !scheme.is_empty()
-        && scheme
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'-' || b == b'.');
-    let authority_ok = !rest.is_empty()
-        && !rest.contains(['/', '?', '#', '@'])
-        && rest
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b".-:[]".contains(&b));
-    scheme_ok && authority_ok
+    Url::parse(origin).is_ok_and(|url| url.host().is_some())
+        && !authority.is_empty()
+        && !authority.contains(['/', '?', '#', '@'])
+        && !authority.ends_with(':')
 }
 
 #[cfg(test)]
@@ -200,6 +197,29 @@ mod tests {
     fn origin_with_a_path_is_rejected() {
         let msg = invalid_message(&project("dev", "\"http://a.test/app\"", "k1", &key()));
         assert!(msg.contains("scheme://host"), "{msg}");
+    }
+
+    #[test]
+    fn origins_that_are_not_scheme_host_port_are_rejected() {
+        for origin in [
+            "http://:80",
+            "http://host:",
+            "http://host:abc",
+            "http://ho[st",
+            "http://a.test/",
+            "http://u@a.test",
+            "http://a.test?x",
+            "http://a.test#x",
+        ] {
+            let msg = invalid_message(&project("dev", &format!("\"{origin}\""), "k1", &key()));
+            assert!(msg.contains("scheme://host"), "{origin}: {msg}");
+        }
+    }
+
+    #[test]
+    fn origins_in_scheme_host_port_form_load() {
+        let origins = "\"http://127.0.0.1:4173\", \"http://localhost\", \"http://a.test:80\", \"http://[::1]:4173\"";
+        Config::parse(&project("dev", origins, "k1", &key()), "test.toml").expect("loads");
     }
 
     #[test]

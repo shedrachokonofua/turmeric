@@ -13,3 +13,4 @@ toml.workspace = true
 turmeric-token.workspace = true
 thiserror.workspace = true
 anyhow.workspace = true
+url.workspace = true
