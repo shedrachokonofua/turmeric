@@ -6,8 +6,9 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow};
 use async_nats::jetstream::{
-    self, AckKind,
+    self, AckKind, ErrorCode,
     consumer::{AckPolicy, pull},
+    stream::{ConsumerError, ConsumerErrorKind},
 };
 use clickhouse::Client;
 use futures_util::StreamExt as _;
@@ -37,6 +38,17 @@ pub enum Disposition {
     Term,
 }
 
+/// The server's code for a consumer name already in use, which means the
+/// consumer must be updated rather than created.
+const CONSUMER_ALREADY_EXISTS: ErrorCode = ErrorCode(10148);
+
+fn is_consumer_exists(err: &ConsumerError) -> bool {
+    matches!(
+        err.kind(),
+        ConsumerErrorKind::JetStream(err) if err.kind() == CONSUMER_ALREADY_EXISTS
+    )
+}
+
 /// Identifies one stored batch for ClickHouse's insert deduplication. The
 /// creation time of the stream is included so a stream that is deleted and
 /// recreated can never produce a token that matches an old insert.
@@ -58,19 +70,24 @@ pub async fn run(
         .await
         .context("looking up the ingest stream")?;
     let created_nanos = stream.cached_info().created.unix_timestamp_nanos();
-    let consumer = stream
-        .get_or_create_consumer(
-            &settings.consumer_name,
-            pull::Config {
-                durable_name: Some(settings.consumer_name.clone()),
-                filter_subject: ingest_subject(&settings.project_id, SubjectKind::Events),
-                ack_policy: AckPolicy::Explicit,
-                ack_wait: ACK_WAIT,
-                ..Default::default()
-            },
-        )
-        .await
-        .with_context(|| format!("creating consumer {}", settings.consumer_name))?;
+    let config = pull::Config {
+        durable_name: Some(settings.consumer_name.clone()),
+        filter_subject: ingest_subject(&settings.project_id, SubjectKind::Events),
+        ack_policy: AckPolicy::Explicit,
+        ack_wait: ACK_WAIT,
+        ..Default::default()
+    };
+    let consumer = match stream.create_consumer(config.clone()).await {
+        Ok(consumer) => consumer,
+        Err(err) if is_consumer_exists(&err) => stream
+            .update_consumer(config)
+            .await
+            .with_context(|| format!("updating consumer {}", settings.consumer_name))?,
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("creating consumer {}", settings.consumer_name));
+        }
+    };
     let mut messages = consumer
         .messages()
         .await

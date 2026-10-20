@@ -270,6 +270,62 @@ async fn a_redelivered_stream_message_creates_no_duplicates() {
 }
 
 #[tokio::test]
+async fn starting_the_writer_updates_an_existing_consumer_to_its_settings() {
+    let Some(js) = nats_context().await else {
+        return;
+    };
+    let _serial = STREAM.lock().await;
+    ensure_stream(&js).await;
+    let project = unique_project("converge");
+    let consumer_name = format!("converge-{project}");
+    let stream = js.get_stream(STREAM_NAME).await.expect("stream");
+    stream
+        .create_consumer(jetstream::consumer::pull::Config {
+            durable_name: Some(consumer_name.clone()),
+            filter_subject: "turmeric.ingest.stale.events".into(),
+            ack_policy: jetstream::consumer::AckPolicy::Explicit,
+            ack_wait: Duration::from_secs(5),
+            ..Default::default()
+        })
+        .await
+        .expect("creates the stale consumer");
+
+    let client = clickhouse_client().expect("ClickHouse is required here");
+    turmeric_store::migrate(&client).await.expect("migrates");
+    let settings = WriterSettings {
+        consumer_name: consumer_name.clone(),
+        project_id: project.clone(),
+        retention_days: RETENTION_DAYS,
+    };
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let writer = tokio::spawn(writer::run(js.clone(), client, settings, async move {
+        let _ = stopped.await;
+    }));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let expected = ingest_subject(&project, SubjectKind::Events);
+    let filter = loop {
+        let filter = stream
+            .get_consumer::<jetstream::consumer::pull::Config>(&consumer_name)
+            .await
+            .expect("consumer exists")
+            .cached_info()
+            .config
+            .filter_subject
+            .clone();
+        if filter == expected || tokio::time::Instant::now() >= deadline {
+            break filter;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let _ = stop.send(());
+    writer
+        .await
+        .expect("writer task joins")
+        .expect("writer exits cleanly");
+    assert_eq!(filter, expected);
+}
+
+#[tokio::test]
 async fn the_writer_stores_a_published_batch_end_to_end() {
     let Some(client) = clickhouse_client() else {
         return;
