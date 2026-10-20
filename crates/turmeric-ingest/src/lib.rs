@@ -4,3 +4,5 @@
 pub mod normalize;
 pub mod pipeline;
 pub mod stream;
+
+pub mod handler;

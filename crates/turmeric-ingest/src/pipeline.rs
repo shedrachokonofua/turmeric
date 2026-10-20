@@ -37,6 +37,8 @@ pub enum Rejection {
     TokenProjectMismatch,
     /// The body is over the raw or decompressed cap.
     BodyTooLarge,
+    /// The normalized batch is larger than NATS will accept as one message.
+    PayloadTooLarge,
     /// The gzip stream does not decode.
     BadGzip,
     TooDeep,
@@ -49,7 +51,7 @@ impl Rejection {
         match self {
             Self::OriginNotAllowed | Self::TokenProjectMismatch => 403,
             Self::Token(_) => 401,
-            Self::BodyTooLarge | Self::TooDeep | Self::TooManyEvents => 413,
+            Self::BodyTooLarge | Self::PayloadTooLarge | Self::TooDeep | Self::TooManyEvents => 413,
             Self::BadGzip | Self::Malformed => 400,
         }
     }
@@ -67,6 +69,7 @@ impl Rejection {
             Self::Token(TokenError::OriginMismatch) => "origin_mismatch",
             Self::TokenProjectMismatch => "project_mismatch",
             Self::BodyTooLarge => "body_too_large",
+            Self::PayloadTooLarge => "payload_too_large",
             Self::BadGzip => "bad_gzip",
             Self::TooDeep => "json_too_deep",
             Self::Malformed => "malformed_batch",
@@ -74,6 +77,9 @@ impl Rejection {
         }
     }
 }
+
+/// Maps a token `kid` to its signing key. `None` means the kid is unknown.
+pub type KeyLookup = dyn Fn(&str) -> Option<Vec<u8>> + Send + Sync;
 
 /// One request as the handler read it. `body` is the bytes as received,
 /// gzipped when `gzipped`.
@@ -90,7 +96,7 @@ pub struct Request<'a> {
 /// Runs the acceptance rules for one request against the verifying keys.
 pub fn accept(
     limits: &Limits,
-    keys: &dyn Fn(&str) -> Option<Vec<u8>>,
+    keys: &KeyLookup,
     request: Request<'_>,
 ) -> Result<IngestedBatch, Rejection> {
     let Request {
@@ -139,6 +145,18 @@ fn normalize_checked(
     received_at: DateTime<Utc>,
 ) -> Result<IngestedBatch, Rejection> {
     normalize::normalize_batch(batch, claims, facts, received_at).map_err(|_| Rejection::Malformed)
+}
+
+/// Checks the serialized batch against the largest message NATS accepts. A
+/// batch that passes every other cap can still exceed NATS's `max_payload`
+/// (1 MiB by default, below the 4 MiB decompressed cap). Publishing it would
+/// fail every retry, so it is refused here as a 413 the SDK drops, instead of
+/// surfacing as the 503 that tells it to retry.
+pub fn check_publishable(payload_len: usize, max_payload: usize) -> Result<(), Rejection> {
+    if payload_len > max_payload {
+        return Err(Rejection::PayloadTooLarge);
+    }
+    Ok(())
 }
 
 /// Inflates `body` and refuses output past `cap`. The read is bounded, so a
@@ -388,6 +406,17 @@ mod tests {
         let err = run(ORIGIN, &token(ORIGIN, "dev"), &batch_json(3), false, &few);
         assert_eq!(err, Err(Rejection::TooManyEvents));
         assert_eq!(Rejection::TooManyEvents.status(), 413);
+    }
+
+    #[test]
+    fn a_payload_over_the_nats_max_payload_is_413_and_exactly_at_it_is_accepted() {
+        assert_eq!(check_publishable(1_048_576, 1_048_576), Ok(()));
+        assert_eq!(
+            check_publishable(1_048_577, 1_048_576),
+            Err(Rejection::PayloadTooLarge)
+        );
+        assert_eq!(Rejection::PayloadTooLarge.status(), 413);
+        assert_eq!(Rejection::PayloadTooLarge.error_key(), "payload_too_large");
     }
 
     #[test]
