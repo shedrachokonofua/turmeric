@@ -1,0 +1,27 @@
+[workspace]
+resolver = "3"
+# Add "crates/*" with the first library crate: a member glob that matches no
+# directory is a workspace load error.
+members = ["bins/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+publish = false
+
+# Keep target/ small on a space-constrained host: no debug info (macOS keeps
+# unpacked debug info in per-codegen-unit .o files, which dominated target/).
+[profile.dev]
+incremental = false
+debug = false
+
+# Panics must unwind: servers catch them at their isolation boundaries (axum
+# handlers, supervised consumers) and keep serving. `panic = "abort"` would
+# turn each of those into a process exit.
+[profile.release]
+panic = "unwind"
+
+# Every third-party version is pinned here once; crates use `.workspace = true`.
+[workspace.dependencies]
+clap = { version = "4.6.7", features = ["derive", "env"] }

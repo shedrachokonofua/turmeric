@@ -1,0 +1,40 @@
+# Turmeric image (spec §4, §19): one binary serving every role.
+#
+#   docker build -t turmeric:latest .
+#
+# Layout:
+#   planner — `cargo chef prepare` emits the dependency recipe.
+#   cacher  — `cargo chef cook --release` compiles third-party deps once;
+#             this layer is reused until the manifests change.
+#   builder — compiles the workspace binary in release.
+#   runtime — `gcr.io/distroless/cc-debian12:nonroot`: no shell, no package
+#             manager, no toolchain; the binary plus the CA certificates
+#             distroless ships, running as `nonroot` (uid 65532).
+#
+# The stages copy the whole context (trimmed by .dockerignore) rather than
+# per-directory paths, so new top-level crates/ or embedded UI assets need no
+# Dockerfile edit.
+
+FROM docker.io/library/rust:1.99.0-bookworm@sha256:114c7a4425406451c2866b6aafe69fe29b1b298832db1277d411ac73c82d04d6 AS chef
+WORKDIR /src
+RUN cargo install --locked --version 0.1.71 cargo-chef
+
+FROM chef AS planner
+COPY . .
+RUN cargo chef prepare --recipe-path /tmp/recipe.json
+
+FROM chef AS cacher
+ENV CARGO_TERM_COLOR=never
+COPY --from=planner /tmp/recipe.json /tmp/recipe.json
+RUN cargo chef cook --release --recipe-path /tmp/recipe.json
+
+FROM cacher AS builder
+COPY . .
+RUN cargo build --release --locked --bin turmeric \
+    && strip target/release/turmeric \
+    && ls -la target/release/turmeric
+
+FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f AS runtime
+COPY --from=builder /src/target/release/turmeric /turmeric
+USER nonroot
+ENTRYPOINT ["/turmeric"]

@@ -1,0 +1,164 @@
+# Turmeric CI pipeline.
+#
+# Stages:
+#   prepare — the CI base image (deploy/ci), rebuilt when its inputs change.
+#   check   — fmt, clippy -D warnings, build.
+#   test    — cargo test --workspace with NATS and ClickHouse started inside
+#             the job from the CI image (.services).
+#   images  — buildah build of the turmeric image, on main and tags.
+#
+# The runner tags, the .buildah template, registry login, image naming and
+# the in-job NATS start are taken from daimyo's .gitlab-ci.yml, which proves
+# them on this fleet. Every merge request runs a pipeline, including docs-only
+# changes: Colony's merge gate waits for the MR head's pipeline.
+
+stages:
+  - prepare
+  - check
+  - test
+  - images
+
+variables:
+  CARGO_TERM_COLOR: "always"
+  RUST_BACKTRACE: "1"
+  # Nested Buildah on the k8s runners: keep vfs until the substrate changes.
+  STORAGE_DRIVER: "vfs"
+  BUILDAH_FORMAT: "docker"
+
+# Cancel superseded pipelines before they compete for runners.
+workflow:
+  auto_cancel:
+    on_new_commit: interruptible
+  rules:
+    - if: $CI_COMMIT_TAG
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+# Check/test jobs run in the CI image (deploy/ci): Rust, curl, nats-server,
+# clickhouse and bun. A pipeline that edits deploy/ci tests against the image
+# it just built (build:ci below).
+default:
+  image: $CI_REGISTRY_IMAGE/ci:latest
+  interruptible: true
+
+.buildah:
+  image: quay.io/buildah/stable:latest
+  tags:
+    - buildah
+  cache: []
+  before_script:
+    - buildah --version
+    - echo "$CI_REGISTRY_PASSWORD" | buildah login -u "$CI_REGISTRY_USER" --password-stdin "$CI_REGISTRY"
+
+# The CI image publishes :latest from any pipeline that changes its inputs, so
+# a pipeline's check/test jobs run on the image its own change produced.
+build:ci:
+  extends: .buildah
+  stage: prepare
+  variables:
+    IMAGE: $CI_REGISTRY_IMAGE/ci
+  script:
+    - CACHE_IMAGE="$IMAGE/cache"
+    - buildah bud --platform linux/amd64 --layers=true --cache-from "$CACHE_IMAGE" --cache-to "$CACHE_IMAGE" --cache-ttl=24h -f deploy/ci/Dockerfile -t "$IMAGE:latest" .
+    - buildah push "$IMAGE:latest"
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event" || $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes:
+        - deploy/ci/**
+
+# Rust jobs share a cargo cache (registry + target) keyed on Cargo.lock, so a
+# pipeline whose dependencies did not change reuses the previous compile.
+.cargo-job:
+  variables:
+    CARGO_HOME: $CI_PROJECT_DIR/.cargo-home
+    CARGO_TARGET_DIR: $CI_PROJECT_DIR/.cargo-target
+  cache:
+    key:
+      files:
+        - Cargo.lock
+      prefix: cargo
+    fallback_keys:
+      - cargo-main
+    paths:
+      - .cargo-home/
+      - .cargo-target/
+    policy: pull
+  needs:
+    - job: build:ci
+      optional: true
+
+# NATS (JetStream) and ClickHouse inside the job, from the CI image's own
+# binaries, each with a readiness check that fails the job. Tests that need
+# them read TURMERIC_NATS_URL / TURMERIC_CLICKHOUSE_URL; with
+# TURMERIC_REQUIRE_SERVICES=1 a test that would skip for a missing service
+# fails instead.
+.services:
+  variables:
+    TURMERIC_NATS_URL: "nats://127.0.0.1:4222"
+    TURMERIC_CLICKHOUSE_URL: "http://127.0.0.1:8123"
+    TURMERIC_REQUIRE_SERVICES: "1"
+  before_script:
+    - mkdir -p /tmp/nats-js && (nats-server -js -sd /tmp/nats-js -a 127.0.0.1 -p 4222 -m 8222 >/tmp/nats.log 2>&1 &)
+    - mkdir -p /tmp/clickhouse && (cd /tmp/clickhouse && clickhouse server >/tmp/clickhouse.log 2>&1 &)
+    - for i in $(seq 1 30); do curl -fsS -o /dev/null "http://127.0.0.1:8222/healthz?js-enabled-only=true" && break || sleep 1; done
+    - curl -fsS -o /dev/null "http://127.0.0.1:8222/healthz?js-enabled-only=true" || { cat /tmp/nats.log; exit 1; }
+    - for i in $(seq 1 60); do curl -fsS -o /dev/null "http://127.0.0.1:8123/ping" && break || sleep 1; done
+    - curl -fsS -o /dev/null "http://127.0.0.1:8123/ping" || { tail -50 /tmp/clickhouse.log; exit 1; }
+
+fmt:
+  stage: check
+  needs:
+    - job: build:ci
+      optional: true
+  script:
+    - cargo fmt --all --check
+
+clippy:
+  stage: check
+  extends: .cargo-job
+  script:
+    - cargo clippy --workspace --all-targets --locked -- -D warnings
+
+build:
+  stage: check
+  extends: .cargo-job
+  script:
+    - cargo build --workspace --locked
+
+rust-test:
+  stage: test
+  extends: [.cargo-job, .services]
+  # The one cache writer: two writers of one cache key race.
+  cache:
+    policy: pull-push
+  script:
+    - cargo test --workspace --locked
+
+build:turmeric:
+  extends: .buildah
+  stage: images
+  # Images build per commit without waiting for check/test; the quality gate
+  # still fails the pipeline.
+  needs: []
+  # Never auto-cancelled by a newer push: every main commit's image must
+  # publish, or a busy main never yields an image to deploy.
+  interruptible: false
+  variables:
+    IMAGE: $CI_REGISTRY_IMAGE/turmeric
+  script:
+    - CACHE_IMAGE="$IMAGE/cache"
+    - buildah bud --platform linux/amd64 --layers=true --cache-from "$CACHE_IMAGE" --cache-to "$CACHE_IMAGE" --cache-ttl=24h -f Dockerfile -t "$IMAGE:$CI_COMMIT_SHA" .
+    - buildah push "$IMAGE:$CI_COMMIT_SHA"
+    - |
+      if [ "$CI_COMMIT_BRANCH" = "$CI_DEFAULT_BRANCH" ]; then
+        buildah tag "$IMAGE:$CI_COMMIT_SHA" "$IMAGE:main"
+        buildah push "$IMAGE:main"
+      fi
+    - |
+      if [ -n "$CI_COMMIT_TAG" ]; then
+        buildah tag "$IMAGE:$CI_COMMIT_SHA" "$IMAGE:$CI_COMMIT_TAG"
+        buildah push "$IMAGE:$CI_COMMIT_TAG"
+      fi
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_TAG

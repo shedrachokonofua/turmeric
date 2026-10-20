@@ -1,0 +1,11 @@
+/target
+/.env
+**/*.rs.bk
+*.log
+.DS_Store
+
+node_modules/
+dist/
+.svelte-kit/
+test-results/
+playwright-report/

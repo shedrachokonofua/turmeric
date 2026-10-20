@@ -1,0 +1,5 @@
+[toolchain]
+# Exact patch release: it must match the CI image (rust:1.99.0-bookworm), or
+# rustup downloads a newer 1.99.x in every job.
+channel = "1.99.0"
+components = ["rustfmt", "clippy"]

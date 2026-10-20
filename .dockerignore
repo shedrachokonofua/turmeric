@@ -1,0 +1,15 @@
+# Turmeric build context: keep it to what the image build needs. `target/`,
+# `.git` and other toolchains' caches never enter the context, so a stray
+# local build cannot poison the image layers.
+.git/
+target/
+node_modules/
+.svelte-kit/
+test-results/
+playwright-report/
+.idea/
+.vscode/
+*.log
+.DS_Store
+.env
+docs/

@@ -1,0 +1,47 @@
+# Turmeric dev stack: the same NATS and ClickHouse versions CI runs
+# (deploy/ci/Dockerfile). `task dev:up` starts it; tests reach it through
+# TURMERIC_NATS_URL / TURMERIC_CLICKHOUSE_URL (Taskfile.yml).
+services:
+  # NATS 2.11 with JetStream. The `-alpine` variant of the same release is used
+  # because the default (scratch) image ships no shell for the healthcheck.
+  nats:
+    image: docker.io/library/nats:2.11-alpine@sha256:e4bf19f15fd3218814a4e3c9e0064e1334bd8aa20d5984b9f1a0afd084f8cc00
+    container_name: turmeric-nats
+    command: ["-js", "-sd", "/data", "-m", "8222"]
+    ports:
+      - "4222:4222"
+      - "8222:8222"
+    volumes:
+      - nats-data:/data
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "wget -q --spider http://127.0.0.1:8222/healthz?js-enabled-only=true",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+
+  # ClickHouse at production's version (aether monitoring_stack).
+  clickhouse:
+    image: docker.io/clickhouse/clickhouse-server:26.6.1.1193@sha256:1d1f6508eba2dccce2cee9913907c5f7766327debc57a6b1991f2c9e3176c163
+    container_name: turmeric-clickhouse
+    ports:
+      - "8123:8123"
+      - "9000:9000"
+    ulimits:
+      nofile:
+        soft: 262144
+        hard: 262144
+    volumes:
+      - clickhouse-data:/var/lib/clickhouse
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1:8123/ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+
+volumes:
+  nats-data:
+  clickhouse-data:
