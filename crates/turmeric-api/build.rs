@@ -1,6 +1,11 @@
+use std::path::Path;
+
 fn main() {
-    // A missing path counts as changed, so until ui/build exists this script
-    // reruns on every build. That keeps a UI built after the first compile from
-    // being missed; the embedded assets would otherwise stay stale.
-    println!("cargo:rerun-if-changed=../../ui/build");
+    // Cargo treats a missing rerun path as always stale, so this only tracks
+    // the UI build once it exists. Until then, embedding is a no-op and a
+    // later `bun run build` is picked up by the next rebuild after it appears.
+    let ui_build = Path::new("../../ui/build");
+    if ui_build.exists() {
+        println!("cargo:rerun-if-changed=../../ui/build");
+    }
 }
