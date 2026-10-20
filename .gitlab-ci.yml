@@ -134,6 +134,14 @@ rust-test:
   script:
     - cargo test --workspace --locked
 
+sdk:
+  stage: test
+  needs:
+    - job: build:ci
+      optional: true
+  script:
+    - cd sdk/browser && bun install --frozen-lockfile && bunx tsc --noEmit && bun test && bun run build && bun run wire:check
+
 build:turmeric:
   extends: .buildah
   stage: images
