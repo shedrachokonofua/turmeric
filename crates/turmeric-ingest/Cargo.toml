@@ -1,0 +1,28 @@
+[package]
+name = "turmeric-ingest"
+description = "HTTP ingest for SDK batches: verifies, caps, corrects and publishes them to NATS JetStream."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-nats.workspace = true
+axum.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+flate2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "signal", "time"] }
+turmeric-protocol.workspace = true
+turmeric-token.workspace = true
+url.workspace = true
+uuid.workspace = true
+woothee.workspace = true
+
+[dev-dependencies]
+tower = { workspace = true, features = ["util"] }
+uuid = { workspace = true, features = ["v4"] }
