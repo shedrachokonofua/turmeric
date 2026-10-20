@@ -24,6 +24,8 @@ async function instance(overrides: Partial<TurmericOptions> = {}) {
     ingestUrl: INGEST,
     setInterval: () => 0,
     outbox: await openOutbox(new IDBFactory()),
+    autocapture: false,
+    navigation: false,
     fetch: async (_url, init) => {
       sent.push(await decodeGzipBatch(init.body as BodyInit));
       return new Response(null, { status: 200 });
@@ -237,7 +239,8 @@ describe("minimal options", () => {
     });
     turmeric.capture("signup", {});
     await turmeric.flush();
-    expect(eventsOf(sent)).toHaveLength(1);
+    expect(eventsOf(sent)).toHaveLength(2);
+    expect(eventsOf(sent).map((e) => e.event)).toEqual(["$pageview", "signup"]);
   });
 });
 
@@ -271,6 +274,8 @@ describe("project partitioning", () => {
       outbox,
       setInterval: () => 0,
       schedule: () => undefined,
+      autocapture: false,
+      navigation: false,
       fetch: recordingFetch(503, failed),
     });
     first.capture("alpha-event", {});
@@ -284,6 +289,8 @@ describe("project partitioning", () => {
       outbox,
       setInterval: () => 0,
       schedule: () => undefined,
+      autocapture: false,
+      navigation: false,
       fetch: recordingFetch(200, betaSent),
     });
     second.capture("beta-event", {});
@@ -298,6 +305,8 @@ describe("project partitioning", () => {
       outbox,
       setInterval: () => 0,
       schedule: () => undefined,
+      autocapture: false,
+      navigation: false,
       fetch: recordingFetch(200, alphaSent),
     });
     expect(alphaSent.map((d) => [d.token, d.batch.batch_id, d.batch.attempt])).toEqual([

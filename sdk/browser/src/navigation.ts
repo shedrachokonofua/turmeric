@@ -16,6 +16,7 @@ export function initNavigation(options: NavigationOptions = {}): () => void {
   const emit = options.enqueue ?? enqueue;
   const touch = options.touchSession ?? touchSession;
 
+  let currentHref = win.location.href;
   let maxDepthPx = 0;
   let maxScrollPct = 0;
 
@@ -59,7 +60,9 @@ export function initNavigation(options: NavigationOptions = {}): () => void {
   function emitPageleave(): void {
     try {
       updateScroll();
+      touch();
       emit("$pageleave", {
+        $current_url: currentHref,
         $scroll_depth: maxScrollPct,
         $scroll_depth_px: maxDepthPx,
       });
@@ -72,78 +75,52 @@ export function initNavigation(options: NavigationOptions = {}): () => void {
     try {
       touch();
       resetScroll();
-      emit("$pageview", {});
+      emit("$pageview", { $current_url: currentHref });
     } catch {
       // Ignore
     }
   }
 
-  // Track initial scroll
-  updateScroll();
-
-  // 1. Initial $pageview
   emitPageview();
 
-  // 2. Scroll listener
   const scrollListener = () => {
     touch();
     updateScroll();
   };
   win.addEventListener("scroll", scrollListener, { passive: true });
 
-  // 3. Patch history.pushState and replaceState
   const origPushState = win.history?.pushState;
   const origReplaceState = win.history?.replaceState;
 
-  function handleUrlChange(newUrl: string | URL | null | undefined): void {
-    const currentHref = win!.location.href;
-    let targetHref: string;
-    try {
-      targetHref = newUrl !== null && newUrl !== undefined && newUrl !== "" ? new URL(String(newUrl), currentHref).href : currentHref;
-    } catch {
-      targetHref = currentHref;
-    }
-
-    if (targetHref !== currentHref) {
-      emitPageleave();
-    }
+  function handleUrlChange(): void {
+    touch();
+    const nextHref = win!.location.href;
+    if (nextHref === currentHref) return;
+    emitPageleave();
+    currentHref = nextHref;
+    emitPageview();
   }
 
   if (win.history && typeof origPushState === "function") {
     win.history.pushState = function (data: unknown, unused: string, url?: string | URL | null): void {
-      handleUrlChange(url);
       origPushState.call(this, data, unused, url);
-      touch();
-      emitPageview();
+      handleUrlChange();
     };
   }
 
   if (win.history && typeof origReplaceState === "function") {
     win.history.replaceState = function (data: unknown, unused: string, url?: string | URL | null): void {
-      handleUrlChange(url);
       origReplaceState.call(this, data, unused, url);
-      touch();
-      emitPageview();
+      handleUrlChange();
     };
   }
 
-  // 4. popstate and hashchange listeners
-  const popstateListener = () => {
-    emitPageleave();
-    touch();
-    emitPageview();
-  };
-
-  const hashchangeListener = () => {
-    emitPageleave();
-    touch();
-    emitPageview();
-  };
+  const popstateListener = handleUrlChange;
+  const hashchangeListener = handleUrlChange;
 
   win.addEventListener("popstate", popstateListener);
   win.addEventListener("hashchange", hashchangeListener);
 
-  // 5. pagehide listener for $pageleave
   const pagehideListener = () => {
     emitPageleave();
   };

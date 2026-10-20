@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 
 const SDK_COMMAND =
-  "cd sdk/browser && bun install --frozen-lockfile && bunx tsc --noEmit && bun test && bun run build && bun run wire:check";
+  "cd sdk/browser && bun install --frozen-lockfile && bunx tsc --noEmit && bun test && bun run build && bun run wire:check && bun run size";
 
 async function parseRepoYaml(relative: string): Promise<unknown> {
   const text = await readFile(fileURLToPath(new URL(`../../../${relative}`, import.meta.url)), "utf8");

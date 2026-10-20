@@ -59,7 +59,12 @@ export async function init(opts: TurmericOptions): Promise<Turmeric> {
   const schedule = opts.setInterval ?? ((run, ms) => setInterval(run, ms));
   schedule(() => void delivery.flush(), opts.flushIntervalMs ?? DEFAULT_FLUSH_INTERVAL_MS);
   const clock = opts.clock ?? (() => Date.now());
-  const page = opts.page ?? defaultPage;
+  const readPage = opts.page ?? defaultPage;
+  let navigationUrl: string | undefined;
+  const page = () => {
+    const context = readPage();
+    return navigationUrl === undefined ? context : { ...context, url: navigationUrl };
+  };
   const capture = createCapture({
     distinctId: () => anonymousDistinctId(),
     sessionId: () => touchSession(clock()).id,
@@ -86,7 +91,14 @@ export async function init(opts: TurmericOptions): Promise<Turmeric> {
   }
   if (opts.navigation ?? true) {
     initNavigation({
-      enqueue: capture.enqueue,
+      enqueue: (name, properties) => {
+        navigationUrl = String(properties.$current_url);
+        try {
+          capture.enqueue(name, properties);
+        } finally {
+          navigationUrl = undefined;
+        }
+      },
       touchSession: () => void touchSession(clock()),
     });
   }

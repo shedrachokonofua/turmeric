@@ -55,7 +55,7 @@ function isElementSensitive(el: Element): boolean {
     }
 
     const ce = el.getAttribute("contenteditable");
-    if (ce !== null && ce.toLowerCase() !== "false") {
+    if (ce !== null) {
       return true;
     }
 
@@ -172,7 +172,7 @@ export function buildElementChain(target: Element, sensitive: boolean): WireElem
           if (name === "href") {
             attributes[attr.name] = redactUrl(attr.value);
           } else if (ALLOWED_EXACT_ATTRS[name] || CAPTURE_ATTR_PREFIX.test(name)) {
-            attributes[attr.name] = attr.value;
+            attributes[attr.name] = redactText(attr.value);
           }
         }
       }
@@ -212,7 +212,7 @@ export function resolveElementName(target: Element, sensitive: boolean): string 
   try {
     const turmericName = target.getAttribute("data-turmeric-name");
     if (turmericName && turmericName.trim().length > 0) {
-      return turmericName.trim();
+      return redactText(turmericName.trim()).slice(0, 255);
     }
 
     const labelText = findAssociatedLabel(target);
@@ -247,7 +247,7 @@ function findAssociatedLabel(target: Element): string | null {
   try {
     const labels = (target as HTMLInputElement).labels;
     if (labels && labels.length > 0) {
-      const text = (labels[0]!.textContent || "").trim();
+      const text = extractDirectOrAllText(labels[0]!, target);
       if (text.length > 0) {
         return text;
       }
@@ -266,7 +266,7 @@ function findAssociatedLabel(target: Element): string | null {
       const escapedId = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(id) : id.replace(/["\\]/g, "\\$&");
       const label = target.ownerDocument.querySelector(`label[for="${escapedId}"]`);
       if (label) {
-        return (label.textContent || "").trim();
+        return extractDirectOrAllText(label, target);
       }
     }
 
@@ -277,19 +277,16 @@ function findAssociatedLabel(target: Element): string | null {
 }
 
 function extractDirectOrAllText(label: Element, target: Element): string {
+  if (isSensitive(label) || isIgnored(label)) return "";
   let text = "";
   const nodes = label.childNodes;
   for (let i = 0; i < nodes.length; i++) {
     const node = nodes[i];
     if (node && node.nodeType === 3) {
       text += node.nodeValue ?? "";
-    } else if (node && node !== target && node.nodeType === 1) {
-      text += (node as Element).textContent ?? "";
+    } else if (node && node !== target && node.nodeType === 1 && !isSensitive(node as Element)) {
+      text += extractDirectOrAllText(node as Element, target);
     }
   }
-  const trimmed = text.trim();
-  if (trimmed.length > 0) {
-    return trimmed;
-  }
-  return (label.textContent || "").trim();
+  return text.trim();
 }

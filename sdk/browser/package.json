@@ -15,7 +15,8 @@
     "build": "bun run scripts/build.ts",
     "test": "bun test",
     "wire:gen": "bun run scripts/wire-gen.ts",
-    "wire:check": "bun run scripts/wire-check.ts"
+    "wire:check": "bun run scripts/wire-check.ts",
+    "size": "bun run scripts/size.ts"
   },
   "devDependencies": {
     "@happy-dom/global-registrator": "21.0.3",

@@ -26,6 +26,8 @@ describe("enqueue named export", () => {
       ingestUrl: INGEST,
       setInterval: () => 0,
       outbox: await openOutbox(new IDBFactory()),
+      autocapture: false,
+      navigation: false,
       fetch: async (_url, request) => {
         sent.push(await decodeGzipBatch(request.body as BodyInit));
         return new Response(null, { status: 200 });
