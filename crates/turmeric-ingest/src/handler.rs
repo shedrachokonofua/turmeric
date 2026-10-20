@@ -86,13 +86,7 @@ async fn ingest(
         Err(status) => return finish(&state, origin.as_ref(), status),
     };
 
-    let Some(token) = query.t.as_deref() else {
-        return reject(
-            &state,
-            origin.as_ref(),
-            Rejection::Token(turmeric_token::TokenError::Malformed),
-        );
-    };
+    let token = query.t.as_deref().unwrap_or_default();
     let origin_text = origin
         .as_ref()
         .and_then(|value| value.to_str().ok())
@@ -288,6 +282,79 @@ mod tests {
             response.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN),
             Some(&HeaderValue::from_static(ORIGIN)),
         );
+    }
+
+    #[tokio::test]
+    async fn health_is_200() {
+        let Some(state) = state().await else {
+            eprintln!("skipping: TURMERIC_NATS_URL not set");
+            return;
+        };
+        let request = HttpRequest::builder()
+            .method("GET")
+            .uri("/healthz")
+            .body(Body::empty())
+            .expect("request builds");
+        let response = router(state).oneshot(request).await.expect("responds");
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn preflight_from_an_allowed_origin_is_204_with_allow_origin() {
+        let Some(state) = state().await else {
+            eprintln!("skipping: TURMERIC_NATS_URL not set");
+            return;
+        };
+        let request = HttpRequest::builder()
+            .method("OPTIONS")
+            .uri("/_turmeric/e")
+            .header("origin", ORIGIN)
+            .body(Body::empty())
+            .expect("request builds");
+        let response = router(state).oneshot(request).await.expect("responds");
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            response.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN),
+            Some(&HeaderValue::from_static(ORIGIN)),
+        );
+    }
+
+    #[tokio::test]
+    async fn preflight_from_a_disallowed_origin_grants_no_allow_origin() {
+        let Some(state) = state().await else {
+            eprintln!("skipping: TURMERIC_NATS_URL not set");
+            return;
+        };
+        let request = HttpRequest::builder()
+            .method("OPTIONS")
+            .uri("/_turmeric/e")
+            .header("origin", "https://evil.test")
+            .body(Body::empty())
+            .expect("request builds");
+        let response = router(state).oneshot(request).await.expect("responds");
+        assert!(
+            response
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_missing_token_from_a_disallowed_origin_is_403_not_401() {
+        let Some(state) = state().await else {
+            eprintln!("skipping: TURMERIC_NATS_URL not set");
+            return;
+        };
+        let app = router(state);
+        let request = HttpRequest::builder()
+            .method("POST")
+            .uri("/_turmeric/e")
+            .header("origin", "https://evil.test")
+            .body(Body::from("{}"))
+            .expect("request builds");
+        let response = app.oneshot(request).await.expect("responds");
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]
