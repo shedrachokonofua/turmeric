@@ -1,0 +1,23 @@
+{
+  "text": [
+    {"input": "contact ada@example.com today", "output": "contact [REDACTED:email] today"},
+    {"input": "jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln here", "output": "jwt [REDACTED:jwt] here"},
+    {"input": "card 4539 1488 0343 6467 ok", "output": "card [REDACTED:card] ok"},
+    {"input": "card 4539-1488-0343-6467 ok", "output": "card [REDACTED:card] ok"},
+    {"input": "not card 1234 5678 9012 3456", "output": "not card 1234 5678 9012 3456"},
+    {"input": "order 123456789 shipped", "output": "order [REDACTED:digits] shipped"},
+    {"input": "short 12345678 digits", "output": "short 12345678 digits"},
+    {"input": "ada@example.com", "output": "[REDACTED:email]"},
+    {"input": "no sensitive data here", "output": "no sensitive data here"},
+    {"input": "[REDACTED:email]", "output": "[REDACTED:email]"},
+    {"input": "[REDACTED:digits] and [REDACTED:card]", "output": "[REDACTED:digits] and [REDACTED:card]"}
+  ],
+  "url": [
+    {"input": "https://app.example/cb?code=abc&state=xyz&page=2", "output": "https://app.example/cb?code=[REDACTED:oauth]&state=[REDACTED:oauth]&page=2"},
+    {"input": "https://app.example/cb#access_token=t1&x=1", "output": "https://app.example/cb#access_token=[REDACTED:oauth]&x=1"},
+    {"input": "https://app.example/p?email=ada@example.com", "output": "https://app.example/p?email=[REDACTED:email]"},
+    {"input": "https://app.example/p?page=2&sort=asc", "output": "https://app.example/p?page=2&sort=asc"},
+    {"input": "not a url ada@example.com", "output": "not a url [REDACTED:email]"},
+    {"input": "https://app.example/p?code=[REDACTED:oauth]", "output": "https://app.example/p?code=[REDACTED:oauth]"}
+  ]
+}

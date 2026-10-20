@@ -80,10 +80,8 @@ pub fn verify(
     verify_mac(&key, signing_input.as_bytes(), &sig)?;
 
     check_time(&claims, now_unix)?;
-    if let Some(origin) = expected_origin {
-        if origin != claims.origin {
-            return Err(TokenError::OriginMismatch);
-        }
+    if expected_origin.is_some_and(|origin| origin != claims.origin) {
+        return Err(TokenError::OriginMismatch);
     }
     Ok(claims)
 }

@@ -1,0 +1,16 @@
+[package]
+name = "turmeric-protocol"
+description = "Wire and internal contracts shared by the Turmeric SDK edge, ingest and worker."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+chrono.workspace = true
+regex.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+url.workspace = true
+uuid.workspace = true
