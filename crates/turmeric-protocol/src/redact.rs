@@ -32,9 +32,6 @@ static CARD: LazyLock<Regex> =
 
 static DIGITS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\d{9,}").expect("digits"));
 
-static OAUTH_PAIR: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"([?&#])([^=&#?]+)=[^&#]*").expect("oauth pair"));
-
 /// Replaces emails, JWTs, Luhn-valid card numbers and digit runs of nine or
 /// more in `input`. The rules run in that order, so a card number is not
 /// partially consumed by the digit rule.
@@ -73,18 +70,35 @@ fn strip_userinfo(input: &str) -> String {
     }
 }
 
-/// A key may follow `?`, `&` or `#`, so a hash route such as `#/cb?code=…`
-/// is covered, as are query and fragment pairs.
+/// A key may follow `?`, `&` or `#`, so a hash route such as `#/cb?code=…` and
+/// a parameter nested inside another value (`next=/cb?code=…`) are both covered.
+/// An OAuth value runs to the next `&` or `#`, so a `?` inside a secret is part
+/// of the value and is not read as a new key.
 fn redact_oauth_params(input: &str) -> String {
-    OAUTH_PAIR
-        .replace_all(input, |caps: &Captures| {
-            if is_oauth_param(&caps[2]) {
-                format!("{}{}=[REDACTED:oauth]", &caps[1], &caps[2])
-            } else {
-                caps[0].to_owned()
-            }
-        })
-        .into_owned()
+    let mut out = String::with_capacity(input.len());
+    let mut copied = 0;
+    for (i, c) in input.char_indices() {
+        if i < copied || !matches!(c, '?' | '&' | '#') {
+            continue;
+        }
+        let key_start = i + 1;
+        let rest = &input[key_start..];
+        let Some(key_len) = rest.find(['=', '?', '&', '#']) else {
+            continue;
+        };
+        if !rest[key_len..].starts_with('=') || !is_oauth_param(&rest[..key_len]) {
+            continue;
+        }
+        let value_start = key_start + key_len + 1;
+        let value_end = input[value_start..]
+            .find(['&', '#'])
+            .map_or(input.len(), |n| value_start + n);
+        out.push_str(&input[copied..value_start]);
+        out.push_str("[REDACTED:oauth]");
+        copied = value_end;
+    }
+    out.push_str(&input[copied..]);
+    out
 }
 
 /// A candidate that fails the Luhn check is returned unchanged: only

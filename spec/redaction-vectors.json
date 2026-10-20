@@ -27,6 +27,8 @@
     {"input": "//u:p@host.test/cb?code=abc", "output": "//host.test/cb?code=[REDACTED:oauth]"},
     {"input": "/cb?next=//user@evil.test/x", "output": "/cb?next=//[REDACTED:email]/x"},
     {"input": "https://app.example/p/x@y?code=abc", "output": "https://app.example/p/x@y?code=[REDACTED:oauth]"},
+    {"input": "https://app.example/p?next=/cb?code=abc", "output": "https://app.example/p?next=/cb?code=[REDACTED:oauth]"},
+    {"input": "https://app.example/p?redirect_uri=https://x.test/cb?code=abc&state=s", "output": "https://app.example/p?redirect_uri=https://x.test/cb?code=[REDACTED:oauth]&state=[REDACTED:oauth]"},
     {"input": "https://app.example/p?xcode=abc", "output": "https://app.example/p?xcode=abc"},
     {"input": "https://app.example/p?co%64e=abc", "output": "https://app.example/p?co%64e=[REDACTED:oauth]"},
     {"input": "not a url ada@example.com", "output": "not a url [REDACTED:email]"},
