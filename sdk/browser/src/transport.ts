@@ -22,6 +22,8 @@ export interface Transport {
   unload(batch: Batch): void;
 }
 
+type Outcome = "accepted" | "retry" | "dropped";
+
 const BASE_BACKOFF_MS = 1000;
 const MAX_BACKOFF_MS = 60_000;
 
@@ -45,63 +47,58 @@ export function createTransport(opts: TransportOptions): Transport {
   let retryScheduled = false;
   let keepaliveInFlightBytes = 0;
 
-  // Checks the budget at each send, against the bytes already in flight, so
-  // parts of one unload cannot together exceed the quota. A batch that does not
-  // fit is halved; a single event that cannot fit is dropped, because no split
-  // makes it fit and the browser would reject the whole flush.
-  function sendWithinBudget(batch: Batch): void {
-    const target = url(opts);
-    const json = JSON.stringify({ ...batch, sent_at: new Date().toISOString() });
+  // Splits until every piece fits the keepalive budget on its own. A single
+  // event over budget comes back unsplit, because no split makes it fit.
+  function fitToBudget(batch: Batch): Batch[] {
+    if (byteLength(serialize(batch)) <= KEEPALIVE_BUDGET_BYTES || batch.events.length <= 1) {
+      return [batch];
+    }
+    const mid = Math.ceil(batch.events.length / 2);
+    return [
+      ...fitToBudget({ ...batch, events: batch.events.slice(0, mid) }),
+      ...fitToBudget({ ...batch, batch_id: uuidv7(), events: batch.events.slice(mid) }),
+    ];
+  }
+
+  // A beacon is released as soon as the browser queues it, so only a keepalive
+  // fetch holds budget while in flight. A piece that does not fit the remaining
+  // budget stays in the outbox and goes out on the next replay.
+  function handOff(piece: Batch): void {
+    const json = serialize(piece);
     const size = byteLength(json);
     if (size > KEEPALIVE_BUDGET_BYTES - keepaliveInFlightBytes) {
-      if (batch.events.length > 1) {
-        const mid = Math.ceil(batch.events.length / 2);
-        sendWithinBudget({ ...batch, events: batch.events.slice(0, mid) });
-        sendWithinBudget({ ...batch, batch_id: uuidv7(), events: batch.events.slice(mid) });
-      }
+      return;
+    }
+    const target = url(opts, false);
+    if (sendBeacon(target, new Blob([json], { type: "text/plain" }))) {
+      void opts.outbox.remove(piece.batch_id);
       return;
     }
     keepaliveInFlightBytes += size;
-    void opts.outbox
-      .save(batch)
-      .then(() => dispatchUnload(target, json, size));
-  }
-
-  function dispatchUnload(target: string, json: string, size: number): void {
-    if (sendBeacon(target, new Blob([json], { type: "text/plain" }))) {
-      keepaliveInFlightBytes -= size;
-      return;
-    }
-    void fetchFn(target, {
-      method: "POST",
-      credentials: "omit",
-      keepalive: true,
-      headers: { "Content-Type": "text/plain" },
-      body: json,
-    })
-      .catch(() => undefined)
+    void post(target, json, { keepalive: true })
       .finally(() => {
         keepaliveInFlightBytes -= size;
-      });
+      })
+      .then((outcome) => settleOutcome(piece, outcome));
   }
 
-  async function attempt(batch: Batch): Promise<"accepted" | "retry" | "dropped"> {
-    const body = await encode(batch, opts.gzip);
-    let res: Response;
+  async function post(target: string, body: BodyInit, init: RequestInit = {}): Promise<Outcome> {
     try {
-      res = await fetchFn(url(opts), {
+      const res = await fetchFn(target, {
         method: "POST",
         credentials: "omit",
         headers: { "Content-Type": "text/plain" },
         body,
+        ...init,
       });
+      return outcomeOf(res.status);
     } catch {
       return "retry";
     }
-    if (res.status === 200) {
-      return "accepted";
-    }
-    return isRetryable(res.status) ? "retry" : "dropped";
+  }
+
+  async function attempt(batch: Batch): Promise<Outcome> {
+    return post(url(opts, opts.gzip), await encode(batch, opts.gzip));
   }
 
   function scheduleRetry(attemptNumber: number): void {
@@ -117,15 +114,18 @@ export function createTransport(opts: TransportOptions): Transport {
 
   // Returns true when the batch is settled (accepted or dropped) and false when
   // it must wait for a retry, which stops the replay so later batches cannot overtake it.
-  async function settle(batch: Batch): Promise<boolean> {
-    const result = await attempt(batch);
-    if (result !== "retry") {
+  async function settleOutcome(batch: Batch, outcome: Outcome): Promise<boolean> {
+    if (outcome !== "retry") {
       await opts.outbox.remove(batch.batch_id);
       return true;
     }
     await opts.outbox.save({ ...batch, attempt: batch.attempt + 1 });
     scheduleRetry(batch.attempt);
     return false;
+  }
+
+  async function settle(batch: Batch): Promise<boolean> {
+    return settleOutcome(batch, await attempt(batch));
   }
 
   async function replayPending(): Promise<void> {
@@ -143,17 +143,28 @@ export function createTransport(opts: TransportOptions): Transport {
     },
     replay: replayPending,
     unload(batch) {
-      sendWithinBudget(batch);
+      for (const piece of fitToBudget(batch)) {
+        void opts.outbox.save(piece).then(() => handOff(piece));
+      }
     },
   };
 
-  function url(o: TransportOptions): string {
+  // The gzip marker tells ingest the body is compressed, so it must match the
+  // body sent: unload bodies are always plain JSON and never carry it.
+  function url(o: TransportOptions, gzipped: boolean): string {
     const params = new URLSearchParams({ t: o.token });
-    if (o.gzip) {
+    if (gzipped) {
       params.set("c", "gzip");
     }
     return `${o.ingestUrl}/_turmeric/e?${params.toString()}`;
   }
+}
+
+function outcomeOf(status: number): Outcome {
+  if (status === 200) {
+    return "accepted";
+  }
+  return isRetryable(status) ? "retry" : "dropped";
 }
 
 function isRetryable(status: number): boolean {
@@ -164,12 +175,16 @@ function isRetryable(status: number): boolean {
 // under 80% of it leaves room for requests the SDK does not own.
 export const KEEPALIVE_BUDGET_BYTES = 52_428;
 
+function serialize(batch: Batch): string {
+  return JSON.stringify({ ...batch, sent_at: new Date().toISOString() });
+}
+
 function byteLength(text: string): number {
   return new TextEncoder().encode(text).length;
 }
 
 async function encode(batch: Batch, gzip: boolean): Promise<BodyInit> {
-  const json = JSON.stringify({ ...batch, sent_at: new Date().toISOString() });
+  const json = serialize(batch);
   if (!gzip) {
     return json;
   }

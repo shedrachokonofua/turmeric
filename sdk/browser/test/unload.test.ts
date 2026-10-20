@@ -1,10 +1,18 @@
 import { describe, expect, test } from "bun:test";
 import { IDBFactory } from "fake-indexeddb";
-import { openOutbox } from "../src/outbox.ts";
-import { createTransport, KEEPALIVE_BUDGET_BYTES, type FetchLike } from "../src/transport.ts";
+import { openOutbox, type Outbox } from "../src/outbox.ts";
+import {
+  createTransport,
+  KEEPALIVE_BUDGET_BYTES,
+  type FetchLike,
+  type ScheduleRetry,
+  type Transport,
+} from "../src/transport.ts";
 import type { Batch, Event } from "../src/wire.gen.ts";
 
 const INGEST = "https://ingest.example.test";
+const BATCH_ID = "00000000-0000-7000-8000-000000000001";
+const OK_FETCH: FetchLike = async () => new Response(null, { status: 200 });
 
 function event(i: number, padding = 0): Event {
   return {
@@ -19,7 +27,7 @@ function event(i: number, padding = 0): Event {
 
 function batch(events: Event[]): Batch {
   return {
-    batch_id: "00000000-0000-7000-8000-000000000001",
+    batch_id: BATCH_ID,
     sent_at: "2026-10-20T12:00:00.000Z",
     attempt: 1,
     sdk: { name: "@turmeric/browser", version: "0.1.0" },
@@ -27,9 +35,9 @@ function batch(events: Event[]): Batch {
   };
 }
 
-async function waitFor(condition: () => boolean, timeoutMs = 2000): Promise<void> {
+async function waitFor(condition: () => boolean | Promise<boolean>, timeoutMs = 2000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
-  while (!condition()) {
+  while (!(await condition())) {
     if (Date.now() > deadline) {
       throw new Error("condition not met before timeout");
     }
@@ -37,11 +45,11 @@ async function waitFor(condition: () => boolean, timeoutMs = 2000): Promise<void
   }
 }
 
-function bytes(text: string): number {
-  return new TextEncoder().encode(text).length;
-}
-
-async function setup(beacon: (url: string, body: Blob) => boolean, fetch: FetchLike) {
+async function setup(
+  beacon: (url: string, body: Blob) => boolean,
+  fetch: FetchLike,
+  options: { gzip?: boolean; schedule?: ScheduleRetry } = {},
+): Promise<{ outbox: Outbox; transport: Transport }> {
   const outbox = await openOutbox(new IDBFactory());
   const transport = createTransport({
     ingestUrl: INGEST,
@@ -49,9 +57,17 @@ async function setup(beacon: (url: string, body: Blob) => boolean, fetch: FetchL
     outbox,
     fetch,
     sendBeacon: beacon,
-    gzip: false,
+    gzip: options.gzip ?? false,
+    schedule: options.schedule,
   });
   return { outbox, transport };
+}
+
+// Every event id that is either in a delivered body or still in the outbox.
+async function accountedFor(outbox: Outbox, bodies: string[]): Promise<Set<string>> {
+  const delivered = bodies.flatMap((t) => (JSON.parse(t) as Batch).events.map((e) => e.uuid));
+  const kept = (await outbox.pending()).flatMap((b) => b.events.map((e) => e.uuid));
+  return new Set([...delivered, ...kept]);
 }
 
 describe("unload beacon", () => {
@@ -62,7 +78,7 @@ describe("unload beacon", () => {
       void body.text().then((t) => (bodies[bodies.length - 1] = t));
       return true;
     };
-    const { transport } = await setup(beacon, async () => new Response(null, { status: 200 }));
+    const { transport } = await setup(beacon, OK_FETCH);
     transport.unload(batch([event(1), event(2)]));
     await waitFor(() => bodies.length === 1);
     expect(bodies).toHaveLength(1);
@@ -75,7 +91,7 @@ describe("unload beacon", () => {
       sent.push(body.size);
       return true;
     };
-    const { transport } = await setup(beacon, async () => new Response(null, { status: 200 }));
+    const { transport } = await setup(beacon, OK_FETCH);
     transport.unload(batch(Array.from({ length: 12 }, (_, i) => event(i, 9000))));
     await waitFor(() => sent.length > 1);
     expect(sent.length).toBeGreaterThan(1);
@@ -113,7 +129,7 @@ describe("unload beacon", () => {
       ingestUrl: INGEST,
       token: "tmt1.payload.signature",
       outbox,
-      fetch: async () => new Response(null, { status: 200 }),
+      fetch: OK_FETCH,
       sendBeacon: () => {
         savedAtSend = saved;
         return true;
@@ -121,28 +137,111 @@ describe("unload beacon", () => {
       gzip: false,
     });
     transport.unload(batch([event(1)]));
-    await new Promise((r) => setTimeout(r, 20));
+    await waitFor(() => savedAtSend !== undefined);
     expect(savedAtSend).toBe(true);
   });
 
-  test("the batch is persisted to the outbox before its unload send", async () => {
-    const { outbox, transport } = await setup(() => true, async () => new Response(null, { status: 200 }));
+  test("the batch is in the outbox at the moment the browser is handed the beacon", async () => {
+    let pendingAtSend: Promise<Batch[]> | undefined;
+    const { outbox, transport } = await setup(
+      () => {
+        pendingAtSend = outbox.pending();
+        return true;
+      },
+      OK_FETCH,
+    );
     transport.unload(batch([event(1)]));
-    await new Promise((r) => setTimeout(r, 0));
-    expect((await outbox.pending()).map((b) => b.batch_id)).toEqual([
-      "00000000-0000-7000-8000-000000000001",
-    ]);
+    await waitFor(() => pendingAtSend !== undefined);
+    expect((await pendingAtSend!).map((b) => b.batch_id)).toEqual([BATCH_ID]);
   });
 
-  test("a single event larger than the budget is dropped, not sent", async () => {
+  test("a single event larger than the budget is kept in the outbox for the next load, not sent", async () => {
     const sent: number[] = [];
     const beacon = (_url: string, body: Blob) => {
       sent.push(body.size);
       return true;
     };
-    const { transport } = await setup(beacon, async () => new Response(null, { status: 200 }));
+    const { outbox, transport } = await setup(beacon, OK_FETCH);
     transport.unload(batch([event(1, KEEPALIVE_BUDGET_BYTES + 10)]));
-    await new Promise((r) => setTimeout(r, 20));
+    await waitFor(async () => (await outbox.pending()).length === 1);
     expect(sent).toEqual([]);
+    expect((await outbox.pending()).map((b) => b.batch_id)).toEqual([BATCH_ID]);
+  });
+
+  test("an oversized unload loses no event: each one is in a beacon or in the outbox", async () => {
+    const bodies: Blob[] = [];
+    const beacon = (_url: string, body: Blob) => {
+      bodies.push(body);
+      return true;
+    };
+    const { outbox, transport } = await setup(beacon, OK_FETCH);
+    const events = Array.from({ length: 12 }, (_, i) => event(i, 9000));
+    transport.unload(batch(events));
+    const accounted = async () => accountedFor(outbox, await Promise.all(bodies.map((b) => b.text())));
+    const expected = new Set(events.map((e) => e.uuid));
+    await waitFor(async () => (await accounted()).size === expected.size);
+    expect(await accounted()).toEqual(expected);
+  });
+
+  test("with the beacon refused, keepalive fetches stay within the budget and the rest waits in the outbox without loss", async () => {
+    const bodies: string[] = [];
+    const fetch: FetchLike = (_url, init) => {
+      bodies.push(String(init.body));
+      return new Promise(() => {});
+    };
+    const { outbox, transport } = await setup(() => false, fetch);
+    const events = Array.from({ length: 12 }, (_, i) => event(i, 9000));
+    transport.unload(batch(events));
+    const expected = new Set(events.map((e) => e.uuid));
+    await waitFor(async () => (await accountedFor(outbox, bodies)).size === expected.size);
+    expect(await accountedFor(outbox, bodies)).toEqual(expected);
+    const inFlight = bodies.reduce((sum, body) => sum + new TextEncoder().encode(body).length, 0);
+    expect(inFlight).toBeLessThanOrEqual(KEEPALIVE_BUDGET_BYTES);
+  });
+
+  test("the unload URL omits c=gzip because unload bodies are plain JSON", async () => {
+    const beacons: Array<{ url: string; body: Blob }> = [];
+    const beacon = (url: string, body: Blob) => {
+      beacons.push({ url, body });
+      return true;
+    };
+    const { transport } = await setup(beacon, OK_FETCH, { gzip: true });
+    transport.unload(batch([event(1)]));
+    await waitFor(() => beacons.length === 1);
+    expect(new URL(beacons[0]!.url).searchParams.has("c")).toBe(false);
+    expect(JSON.parse(await beacons[0]!.body.text()).events).toHaveLength(1);
+  });
+
+  test("a batch the browser accepted by beacon is not sent again by a later replay", async () => {
+    const posts: string[] = [];
+    const fetch: FetchLike = async (url) => {
+      posts.push(url);
+      return new Response(null, { status: 200 });
+    };
+    let beaconed = false;
+    const { outbox, transport } = await setup(
+      () => {
+        beaconed = true;
+        return true;
+      },
+      fetch,
+    );
+    transport.unload(batch([event(1)]));
+    await waitFor(() => beaconed);
+    await waitFor(async () => (await outbox.pending()).length === 0);
+    await transport.replay();
+    expect(posts).toEqual([]);
+  });
+
+  test("a refused beacon whose keepalive fetch fails is persisted as attempt 2 and retried", async () => {
+    const retries: Array<() => Promise<void>> = [];
+    const { outbox, transport } = await setup(() => false, async () => new Response(null, { status: 503 }), {
+      schedule: (run) => {
+        retries.push(run);
+      },
+    });
+    transport.unload(batch([event(1)]));
+    await waitFor(() => retries.length === 1);
+    expect((await outbox.pending()).map((b) => [b.batch_id, b.attempt])).toEqual([[BATCH_ID, 2]]);
   });
 });
