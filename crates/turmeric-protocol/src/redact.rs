@@ -65,8 +65,10 @@ fn strip_userinfo(input: &str) -> String {
         return input.to_owned();
     };
     let (head, rest) = prefix.split_at(slashes + 2);
-    match rest.rfind('@') {
-        Some(at) => format!("{head}{}{tail}", &rest[at + 1..]),
+    let authority_end = rest.find('/').unwrap_or(rest.len());
+    let (authority, path) = rest.split_at(authority_end);
+    match authority.rfind('@') {
+        Some(at) => format!("{head}{}{path}{tail}", &authority[at + 1..]),
         None => input.to_owned(),
     }
 }
