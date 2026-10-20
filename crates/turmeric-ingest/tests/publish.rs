@@ -1,5 +1,10 @@
-//! Publishes through the real router into a real JetStream stream. Each test
-//! uses its own project id, so runs stay isolated on the shared stream.
+//! Publishes through the real router into a real JetStream stream. Each publish
+//! test uses its own project id, so runs stay isolated on the shared stream.
+//!
+//! The race test deletes `TURMERIC_INGEST` to recreate it under concurrent
+//! callers. Cargo runs test binaries in parallel, so the race lives in this
+//! binary and every stream-touching test takes [`STREAM`], which serializes them
+//! within it. A delete can then never land between a publish and its read-back.
 //!
 //! Without `TURMERIC_NATS_URL` these print a skip notice and return. With
 //! `TURMERIC_REQUIRE_SERVICES=1` they panic instead, so CI cannot pass by
@@ -13,10 +18,13 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use futures_util::TryStreamExt;
 use serde_json::json;
+use tokio::sync::Mutex;
 use tower::ServiceExt;
 use turmeric_ingest::handler::{self, AppState};
 use turmeric_ingest::pipeline::Limits;
 use turmeric_ingest::stream::{self, StreamSettings};
+
+static STREAM: Mutex<()> = Mutex::const_new(());
 
 const ORIGIN: &str = "http://127.0.0.1:4173";
 const KEY: &[u8] = &[7u8; 32];
@@ -133,6 +141,7 @@ fn sent_at_now() -> String {
 
 #[tokio::test]
 async fn a_valid_post_is_200_and_lands_on_the_stream_with_its_subject_and_msg_id() {
+    let _stream = STREAM.lock().await;
     let project = unique_project("ok");
     let Some((app, js)) = harness(&project).await else {
         return;
@@ -164,6 +173,7 @@ async fn a_valid_post_is_200_and_lands_on_the_stream_with_its_subject_and_msg_id
 
 #[tokio::test]
 async fn posting_the_same_batch_twice_is_200_both_times_and_stores_one_message() {
+    let _stream = STREAM.lock().await;
     let project = unique_project("dup");
     let Some((app, js)) = harness(&project).await else {
         return;
@@ -193,4 +203,55 @@ async fn posting_the_same_batch_twice_is_200_both_times_and_stores_one_message()
         }
     }
     assert_eq!(stored, 1, "two posts of one batch_id store one message");
+}
+
+const CALLERS: usize = 8;
+const ROUNDS: usize = 25;
+
+fn race_settings(index: usize) -> StreamSettings {
+    StreamSettings {
+        replicas: 1,
+        duplicate_window: Duration::from_secs(86_400 + index as u64),
+        max_age: Duration::from_secs(259_200),
+    }
+}
+
+#[tokio::test]
+async fn concurrent_callers_on_a_missing_stream_all_succeed_and_leave_one_stream() {
+    let _stream = STREAM.lock().await;
+    let Some(client) = connect().await else {
+        return;
+    };
+    let js = jetstream::new(client);
+    for round in 0..ROUNDS {
+        if js.get_stream(turmeric_protocol::STREAM_NAME).await.is_ok() {
+            js.delete_stream(turmeric_protocol::STREAM_NAME)
+                .await
+                .expect("clearing the stream");
+        }
+
+        let mut callers = Vec::new();
+        for index in 0..CALLERS {
+            let url = std::env::var("TURMERIC_NATS_URL").expect("url");
+            let client = async_nats::connect(url).await.expect("connect");
+            let js = jetstream::new(client);
+            callers.push(async move { stream::ensure_stream(&js, &race_settings(index)).await });
+        }
+        let results = futures_util::future::join_all(callers).await;
+        for (index, result) in results.iter().enumerate() {
+            assert!(
+                result.is_ok(),
+                "round {round} caller {index} failed: {result:?}"
+            );
+        }
+    }
+
+    let info = js
+        .get_stream(turmeric_protocol::STREAM_NAME)
+        .await
+        .expect("stream exists after the race");
+    assert_eq!(
+        info.cached_info().config.name,
+        turmeric_protocol::STREAM_NAME
+    );
 }

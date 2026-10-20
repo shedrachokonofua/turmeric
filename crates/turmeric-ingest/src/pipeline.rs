@@ -461,6 +461,21 @@ mod tests {
     }
 
     #[test]
+    fn a_batch_id_that_is_not_a_header_token_is_400_before_publish() {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "batch_id": "b1\r\nNats-Msg-Id: other",
+            "sent_at": "2026-10-20T12:00:00.000Z",
+            "attempt": 1,
+            "sdk": {"name": "turmeric-js", "version": "0.1.0"},
+            "events": [],
+        }))
+        .unwrap();
+        let err = run(ORIGIN, &token(ORIGIN, "dev"), &body, false, &limits());
+        assert_eq!(err, Err(Rejection::Malformed));
+        assert_eq!(Rejection::Malformed.status(), 400);
+    }
+
+    #[test]
     fn a_malformed_json_body_is_400() {
         let err = run(
             ORIGIN,

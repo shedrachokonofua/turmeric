@@ -233,7 +233,13 @@ mod tests {
     }
 
     async fn state() -> Option<AppState> {
-        let url = std::env::var("TURMERIC_NATS_URL").ok()?;
+        let url = match std::env::var("TURMERIC_NATS_URL") {
+            Ok(url) => url,
+            Err(_) if std::env::var("TURMERIC_REQUIRE_SERVICES").as_deref() == Ok("1") => {
+                panic!("TURMERIC_NATS_URL must be set when TURMERIC_REQUIRE_SERVICES=1")
+            }
+            Err(_) => return None,
+        };
         let client = async_nats::connect(url).await.expect("connects to NATS");
         let max_payload = client.server_info().max_payload;
         Some(AppState {
