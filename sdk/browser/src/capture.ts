@@ -32,7 +32,7 @@ export interface CaptureOptions {
 }
 
 export interface Capture {
-  enqueue(eventName: string, properties: Record<string, unknown>): void;
+  enqueue(eventName: string, properties: Record<string, unknown>, options?: { distinctId?: string }): void;
   droppedByRateLimit(): number;
 }
 
@@ -43,12 +43,12 @@ export function createCapture(opts: CaptureOptions): Capture {
   let dropped = 0;
 
   return {
-    enqueue(eventName, properties) {
+    enqueue(eventName, properties, options = {}) {
       if (!bucket.take()) {
         dropped += 1;
         return;
       }
-      const event = buildEvent(opts, eventName, properties);
+      const event = buildEvent(opts, eventName, properties, options.distinctId);
       const final = opts.beforeSend ? opts.beforeSend(event) : event;
       if (final !== null) {
         opts.push(final);
@@ -58,7 +58,12 @@ export function createCapture(opts: CaptureOptions): Capture {
   };
 }
 
-function buildEvent(opts: CaptureOptions, eventName: string, properties: Record<string, unknown>): Event {
+function buildEvent(
+  opts: CaptureOptions,
+  eventName: string,
+  properties: Record<string, unknown>,
+  distinctId: string | undefined,
+): Event {
   const page = opts.page();
   const url = new URL(page.url);
   const defaults: EventProperties = {
@@ -77,7 +82,7 @@ function buildEvent(opts: CaptureOptions, eventName: string, properties: Record<
     uuid: opts.uuid(),
     event: eventName,
     ts: new Date(opts.clock()).toISOString(),
-    distinct_id: opts.distinctId(),
+    distinct_id: distinctId ?? opts.distinctId(),
     session_id: opts.sessionId(),
     properties: {
       ...defaults,

@@ -77,6 +77,14 @@ describe("URL redaction before egress", () => {
   });
 });
 
+describe("explicit distinct id", () => {
+  test("an identified event is attributed to the identified id, not the anonymous one", () => {
+    const { capture, pushed } = harness();
+    capture.enqueue("$identify", {}, { distinctId: "user-42" });
+    expect(pushed[0]!.distinct_id).toBe("user-42");
+  });
+});
+
 describe("before_send", () => {
   test("returning null drops the event before it is queued", () => {
     const { capture, pushed } = harness({ beforeSend: () => null });
