@@ -1,16 +1,171 @@
 //! `turmeric`: the single binary behind every Turmeric role (spec §4).
 //!
 //! Roles (`ingest`, `worker`, `api`, `migrate`, ...) are subcommands added as
-//! each is built; until then the binary answers `--version` and `--help`.
+//! each is built. Subcommands that need deployment settings read `turmeric.toml`
+//! through `--config`; `--help` and `--version` never read it.
 #![warn(missing_docs)]
 
-use clap::Parser;
+mod config;
+
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result, bail};
+use clap::{Args, Parser, Subcommand};
+use turmeric_token::{Claims, mint};
+
+use crate::config::Config;
+
+const DEFAULT_TTL_SECS: i64 = 86_400;
 
 /// Self-hosted product analytics and session intelligence (docs/spec.md).
 #[derive(Parser)]
 #[command(name = "turmeric", version, about)]
-struct Cli {}
+struct Cli {
+    /// Deployment config file.
+    #[arg(
+        long,
+        global = true,
+        env = "TURMERIC_CONFIG",
+        default_value = "turmeric.toml"
+    )]
+    config: PathBuf,
 
-fn main() {
-    let _cli = Cli::parse();
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Operator tools for ingest tokens.
+    Token {
+        #[command(subcommand)]
+        command: TokenCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum TokenCommand {
+    /// Print a signed ingest token for one browser origin.
+    Mint(MintArgs),
+}
+
+#[derive(Args)]
+struct MintArgs {
+    /// Browser origin the token is valid for; must be in allowed_origins.
+    #[arg(long)]
+    origin: String,
+    /// Session the token is minted in.
+    #[arg(long)]
+    session_id: String,
+    /// Authenticated user to embed in the token.
+    #[arg(long)]
+    user: Option<String>,
+    /// Signing key to use; defaults to project.active_kid.
+    #[arg(long)]
+    kid: Option<String>,
+    /// Token lifetime in seconds.
+    #[arg(long, default_value_t = DEFAULT_TTL_SECS)]
+    ttl_secs: i64,
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    match cli.command {
+        Command::Token {
+            command: TokenCommand::Mint(args),
+        } => {
+            let config = Config::load(&cli.config)
+                .with_context(|| format!("loading {}", cli.config.display()))?;
+            let token = mint_token(&config, &args, now_unix())?;
+            println!("{token}");
+            Ok(())
+        }
+    }
+}
+
+fn now_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+/// Mints a token for `args` against `config`. Pure given `now`, so the CLI
+/// output is testable without reading the clock.
+fn mint_token(config: &Config, args: &MintArgs, now: i64) -> Result<String> {
+    let project = &config.project;
+    if !project.allowed_origins.contains(&args.origin) {
+        bail!("origin {} is not in project.allowed_origins", args.origin);
+    }
+    if args.ttl_secs < 1 {
+        bail!("--ttl-secs must be at least 1");
+    }
+    let kid = args
+        .kid
+        .clone()
+        .unwrap_or_else(|| project.active_kid.clone());
+    let Some(key) = project.signing_keys.get(&kid) else {
+        bail!("kid {kid} is not in project.signing_keys");
+    };
+    let claims = Claims {
+        kid,
+        project: project.id.clone(),
+        origin: args.origin.clone(),
+        session_id: args.session_id.clone(),
+        user: args.user.clone(),
+        iat: now,
+        exp: now + args.ttl_secs,
+    };
+    Ok(mint(&claims, key))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    const NOW: i64 = 1_792_454_400;
+    const ORIGIN: &str = "http://127.0.0.1:4173";
+
+    fn config() -> Config {
+        let key = vec![5u8; 32];
+        Config {
+            project: config::ProjectConfig {
+                id: "dev".into(),
+                allowed_origins: vec![ORIGIN.into()],
+                active_kid: "k1".into(),
+                signing_keys: BTreeMap::from([("k1".into(), key)]),
+            },
+        }
+    }
+
+    fn args(origin: &str) -> MintArgs {
+        MintArgs {
+            origin: origin.into(),
+            session_id: "s1".into(),
+            user: None,
+            kid: None,
+            ttl_secs: DEFAULT_TTL_SECS,
+        }
+    }
+
+    fn lookup(kid: &str) -> Option<Vec<u8>> {
+        (kid == "k1").then(|| vec![5u8; 32])
+    }
+
+    #[test]
+    fn minted_token_verifies_with_the_project_key() {
+        let token = mint_token(&config(), &args(ORIGIN), NOW).expect("mints");
+        let claims = turmeric_token::verify(&token, &lookup, NOW, Some(ORIGIN)).expect("verifies");
+        assert_eq!(claims.project, "dev");
+        assert_eq!(claims.session_id, "s1");
+        assert_eq!(claims.exp - claims.iat, DEFAULT_TTL_SECS);
+    }
+
+    #[test]
+    fn origin_outside_allowed_origins_is_refused() {
+        let err = mint_token(&config(), &args("https://evil.example"), NOW).unwrap_err();
+        assert!(err.to_string().contains("allowed_origins"), "{err}");
+    }
 }
