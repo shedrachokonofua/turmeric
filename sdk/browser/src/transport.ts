@@ -1,3 +1,4 @@
+import { uuidv7 } from "./identity.ts";
 import type { Outbox } from "./outbox.ts";
 import type { Batch } from "./wire.gen.ts";
 
@@ -9,6 +10,7 @@ export interface TransportOptions {
   token: string;
   outbox: Outbox;
   fetch?: FetchLike;
+  sendBeacon?: (url: string, body: Blob) => boolean;
   schedule?: ScheduleRetry;
   random?: () => number;
   gzip: boolean;
@@ -17,6 +19,7 @@ export interface TransportOptions {
 export interface Transport {
   send(batch: Batch): Promise<void>;
   replay(): Promise<void>;
+  unload(batch: Batch): void;
 }
 
 const BASE_BACKOFF_MS = 1000;
@@ -36,9 +39,45 @@ export function backoffDelay(attempt: number, jitter: number): number {
 // is unreliable; the network failure is what decides.
 export function createTransport(opts: TransportOptions): Transport {
   const fetchFn = opts.fetch ?? ((url, init) => fetch(url, init));
+  const sendBeacon = opts.sendBeacon ?? ((url, body) => navigator.sendBeacon(url, body));
   const schedule = opts.schedule ?? ((run, ms) => void setTimeout(() => void run(), ms));
   const random = opts.random ?? Math.random;
   let retryScheduled = false;
+  let keepaliveInFlightBytes = 0;
+
+  // Checks the budget at each send, against the bytes already in flight, so
+  // parts of one unload cannot together exceed the quota. A batch that does not
+  // fit is halved; a single event that cannot fit is dropped, because no split
+  // makes it fit and the browser would reject the whole flush.
+  function sendWithinBudget(batch: Batch): void {
+    const target = url(opts);
+    const json = JSON.stringify({ ...batch, sent_at: new Date().toISOString() });
+    const size = byteLength(json);
+    if (size > KEEPALIVE_BUDGET_BYTES - keepaliveInFlightBytes) {
+      if (batch.events.length > 1) {
+        const mid = Math.ceil(batch.events.length / 2);
+        sendWithinBudget({ ...batch, events: batch.events.slice(0, mid) });
+        sendWithinBudget({ ...batch, batch_id: uuidv7(), events: batch.events.slice(mid) });
+      }
+      return;
+    }
+    void opts.outbox.save(batch);
+    if (sendBeacon(target, new Blob([json], { type: "text/plain" }))) {
+      return;
+    }
+    keepaliveInFlightBytes += size;
+    void fetchFn(target, {
+      method: "POST",
+      credentials: "omit",
+      keepalive: true,
+      headers: { "Content-Type": "text/plain" },
+      body: json,
+    })
+      .catch(() => undefined)
+      .finally(() => {
+        keepaliveInFlightBytes -= size;
+      });
+  }
 
   async function attempt(batch: Batch): Promise<"accepted" | "retry" | "dropped"> {
     const body = await encode(batch, opts.gzip);
@@ -97,6 +136,9 @@ export function createTransport(opts: TransportOptions): Transport {
       await settle(batch);
     },
     replay: replayPending,
+    unload(batch) {
+      sendWithinBudget(batch);
+    },
   };
 
   function url(o: TransportOptions): string {
@@ -110,6 +152,14 @@ export function createTransport(opts: TransportOptions): Transport {
 
 function isRetryable(status: number): boolean {
   return status === 408 || status === 429 || status >= 500;
+}
+
+// The page's keepalive quota is 64 KiB shared with every other request; staying
+// under 80% of it leaves room for requests the SDK does not own.
+export const KEEPALIVE_BUDGET_BYTES = 52_428;
+
+function byteLength(text: string): number {
+  return new TextEncoder().encode(text).length;
 }
 
 async function encode(batch: Batch, gzip: boolean): Promise<BodyInit> {
