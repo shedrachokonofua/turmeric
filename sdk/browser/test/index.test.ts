@@ -111,6 +111,36 @@ describe("page lifecycle", () => {
     expect(beacons).toHaveLength(1);
   });
 
+  test("coming back online replays a batch that failed while offline", async () => {
+    const listeners: Record<string, () => void> = {};
+    let online = false;
+    const outbox = await openOutbox(new IDBFactory());
+    const sent: Batch[] = [];
+    const { turmeric } = await instance({
+      outbox,
+      schedule: () => undefined,
+      lifecycle: {
+        on: (name, run) => {
+          listeners[name] = run;
+        },
+      },
+      fetch: async (_url, init) => {
+        if (!online) {
+          throw new TypeError("offline");
+        }
+        sent.push(await decodeGzipBatch(init.body as BodyInit));
+        return new Response(null, { status: 200 });
+      },
+    });
+    turmeric.capture("click", {});
+    await turmeric.flush();
+    expect(sent).toEqual([]);
+    online = true;
+    listeners.online!();
+    await waitFor(() => sent.length === 1);
+    expect(eventsOf(sent)).toHaveLength(1);
+  });
+
   test("the page becoming hidden flushes queued events by beacon", async () => {
     const listeners: Record<string, () => void> = {};
     const beacons: Blob[] = [];

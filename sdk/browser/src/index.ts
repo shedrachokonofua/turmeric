@@ -3,7 +3,7 @@ import { createDelivery } from "./delivery.ts";
 import { anonymousDistinctId, normalizeIdentifyId, uuidv7, DISTINCT_ID_KEY } from "./identity.ts";
 import { openOutbox, type Outbox } from "./outbox.ts";
 import { currentSessionId, endSession, touchSession } from "./session.ts";
-import { createTransport, type FetchLike } from "./transport.ts";
+import { createTransport, type FetchLike, type ScheduleRetry } from "./transport.ts";
 import type { Event } from "./wire.gen.ts";
 
 export interface TurmericOptions {
@@ -20,11 +20,12 @@ export interface TurmericOptions {
   setInterval?: (run: () => void, ms: number) => unknown;
   lifecycle?: Lifecycle;
   sendBeacon?: (url: string, body: Blob) => boolean;
+  schedule?: ScheduleRetry;
   clock?: () => number;
 }
 
 export interface Lifecycle {
-  on(name: "pagehide" | "pageshow" | "hidden", run: (e?: { persisted: boolean }) => void): void;
+  on(name: "pagehide" | "pageshow" | "hidden" | "online", run: (e?: { persisted: boolean }) => void): void;
 }
 
 export interface Turmeric {
@@ -46,6 +47,7 @@ export async function init(opts: TurmericOptions): Promise<Turmeric> {
     outbox: opts.outbox,
     fetch: opts.fetch,
     sendBeacon: opts.sendBeacon,
+    schedule: opts.schedule,
     gzip: opts.gzip ?? true,
   });
   const delivery = createDelivery(transport);
@@ -70,6 +72,7 @@ export async function init(opts: TurmericOptions): Promise<Turmeric> {
   const lifecycle = opts.lifecycle ?? defaultLifecycle;
   lifecycle.on("pagehide", () => delivery.flushOnUnload());
   lifecycle.on("hidden", () => delivery.flushOnUnload());
+  lifecycle.on("online", () => void transport.replay());
   lifecycle.on("pageshow", (e) => {
     if (e?.persisted) {
       touchSession(clock());
