@@ -56,37 +56,54 @@ pub fn redact_url(input: &str) -> String {
 /// than the parsed URL: `Url` refuses to clear userinfo from a URL with no host,
 /// such as `foo://u:p@/x`, and that would leave the credential in place.
 ///
-/// A `//` opens an authority only at the start of the input or directly after a
-/// scheme. Anywhere else it is path data, as in `/p//x@y`, and is left intact.
+/// A `//` opens an authority at the start of the input, or directly after a
+/// scheme (`scheme:`), so an absolute URL embedded in text is covered. A scheme
+/// that is itself a path segment (`/p://y`) does not count: that `//` is path
+/// data. The authority ends at `/` or whitespace.
 fn strip_userinfo(input: &str) -> String {
-    let prefix_end = input.find(['?', '#']).unwrap_or(input.len());
-    let (prefix, tail) = input.split_at(prefix_end);
-    let Some(slashes) = prefix.find("//") else {
-        return input.to_owned();
-    };
-    let before: String = prefix[..slashes]
-        .trim_start_matches(|c: char| c <= ' ')
-        .chars()
-        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
-        .collect();
-    let opens_authority = before.is_empty() || before.strip_suffix(':').is_some_and(is_scheme);
-    if !opens_authority {
-        return input.to_owned();
+    let limit = input.find(['?', '#']).unwrap_or(input.len());
+    let (prefix, tail) = input.split_at(limit);
+    let mut out = String::with_capacity(input.len());
+    let mut copied = 0;
+    let mut from = 0;
+    while let Some(found) = prefix[from..].find("//") {
+        let slashes = from + found;
+        let after_slashes = slashes + 2;
+        if !opens_authority(prefix, slashes) {
+            from = after_slashes;
+            continue;
+        }
+        let authority_end = prefix[after_slashes..]
+            .find(|c: char| c == '/' || c.is_whitespace())
+            .map_or(prefix.len(), |n| after_slashes + n);
+        let authority = &prefix[after_slashes..authority_end];
+        if let Some(at) = authority.rfind('@') {
+            out.push_str(&prefix[copied..after_slashes]);
+            out.push_str(&authority[at + 1..]);
+            copied = authority_end;
+        }
+        from = authority_end;
     }
-    let (head, rest) = prefix.split_at(slashes + 2);
-    let authority_end = rest.find('/').unwrap_or(rest.len());
-    let (authority, path) = rest.split_at(authority_end);
-    match authority.rfind('@') {
-        Some(at) => format!("{head}{}{path}{tail}", &authority[at + 1..]),
-        None => input.to_owned(),
-    }
+    out.push_str(&prefix[copied..]);
+    out.push_str(tail);
+    out
 }
 
-/// RFC 3986 scheme: a letter, then letters, digits, `+`, `-` or `.`.
-fn is_scheme(s: &str) -> bool {
-    let mut chars = s.chars();
-    chars.next().is_some_and(|c| c.is_ascii_alphabetic())
-        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+fn opens_authority(prefix: &str, slashes: usize) -> bool {
+    if slashes == 0 {
+        return true;
+    }
+    let Some(before_colon) = prefix[..slashes].strip_suffix(':') else {
+        return false;
+    };
+    let before_scheme = before_colon.trim_end_matches(is_scheme_char);
+    let scheme = &before_colon[before_scheme.len()..];
+    !scheme.is_empty() && !before_scheme.ends_with('/')
+}
+
+/// Characters an RFC 3986 scheme may contain after its first letter.
+fn is_scheme_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')
 }
 
 /// A key may follow `?`, `&` or `#`, so a hash route such as `#/cb?code=…` and
