@@ -54,7 +54,7 @@ SELECT
     maxState(ts) AS `end`,
     countState() AS event_count,
     sumState(toUInt64(event = 'page_view')) AS pageview_count,
-    sumState(toUInt64(event IN ('click', 'change', 'submit', 'copy', 'cut', 'paste'))) AS autocapture_count,
+    sumState(toUInt64(JSONExtractString(properties, '$event_type') != '')) AS autocapture_count,
     argMinState(JSONExtractString(properties, '$current_url'), ts) AS entry_url,
     argMaxState(JSONExtractString(properties, '$current_url'), ts) AS exit_url,
     max(expire_at) AS expire_at

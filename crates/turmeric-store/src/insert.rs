@@ -61,7 +61,10 @@ pub async fn insert_batch(
         .insert_unescaped::<EventRow>("turmeric.events")
         .await?
         .with_setting("insert_deduplication_token", dedup_token)
-        .with_setting("deduplicate_blocks_in_dependent_materialized_views", "1");
+        .with_setting("deduplicate_blocks_in_dependent_materialized_views", "1")
+        // Async insert buffers the block and fails the repeat with
+        // WaitForAsyncInsert; the token guarantee needs a synchronous insert.
+        .with_setting("async_insert", "0");
     for row in &rows {
         insert.write(row).await?;
     }
@@ -69,7 +72,11 @@ pub async fn insert_batch(
     Ok(())
 }
 
-fn event_row(batch: &IngestedBatch, event: &IngestedEvent, retention: TimeDelta) -> Result<EventRow> {
+fn event_row(
+    batch: &IngestedBatch,
+    event: &IngestedEvent,
+    retention: TimeDelta,
+) -> Result<EventRow> {
     let expire_at = event
         .ts
         .checked_add_signed(retention)

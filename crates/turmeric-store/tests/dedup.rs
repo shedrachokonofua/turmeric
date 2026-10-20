@@ -32,6 +32,12 @@ fn unique_project(label: &str) -> String {
     format!("{label}-{}", Uuid::new_v4().simple())
 }
 
+/// A dedup token no earlier run has used. ClickHouse keeps tokens in its dedup
+/// window, so a fixed token would silently drop an insert from a later run.
+fn fresh_token() -> String {
+    writer::dedup_token(Uuid::new_v4().as_u128() as i128, 1, 1)
+}
+
 fn clickhouse_client() -> Option<Client> {
     match std::env::var("TURMERIC_CLICKHOUSE_URL") {
         Ok(url) => Some(turmeric_store::client(&url, "default", "")),
@@ -143,8 +149,12 @@ async fn migrate_twice_succeeds_and_records_each_version_once() {
     let Some(client) = clickhouse_client() else {
         return;
     };
-    turmeric_store::migrate(&client).await.expect("first migrate");
-    turmeric_store::migrate(&client).await.expect("second migrate");
+    turmeric_store::migrate(&client)
+        .await
+        .expect("first migrate");
+    turmeric_store::migrate(&client)
+        .await
+        .expect("second migrate");
     let recorded: Count = client
         .query("SELECT count() AS rows FROM turmeric.schema_migrations FINAL WHERE version = 1")
         .fetch_one()
@@ -161,7 +171,7 @@ async fn inserting_the_same_batch_twice_with_one_token_stores_it_once() {
     turmeric_store::migrate(&client).await.expect("migrates");
     let project = unique_project("twice");
     let batch = batch(&project, "b-1", 3);
-    let token = writer::dedup_token(1, 1, 1);
+    let token = fresh_token();
     turmeric_store::insert_batch(&client, &batch, &token, RETENTION_DAYS)
         .await
         .expect("first insert");
@@ -170,6 +180,23 @@ async fn inserting_the_same_batch_twice_with_one_token_stores_it_once() {
         .expect("second insert");
     assert_eq!(event_rows(&client, &project).await, 3);
     assert_eq!(session_events(&client, &project).await, 3);
+}
+
+#[tokio::test]
+async fn a_repeated_token_drops_a_batch_whose_contents_differ() {
+    let Some(client) = clickhouse_client() else {
+        return;
+    };
+    turmeric_store::migrate(&client).await.expect("migrates");
+    let project = unique_project("token-only");
+    let token = fresh_token();
+    turmeric_store::insert_batch(&client, &batch(&project, "t-1", 2), &token, RETENTION_DAYS)
+        .await
+        .expect("first insert");
+    turmeric_store::insert_batch(&client, &batch(&project, "t-2", 5), &token, RETENTION_DAYS)
+        .await
+        .expect("second insert with different contents");
+    assert_eq!(event_rows(&client, &project).await, 2);
 }
 
 #[tokio::test]
@@ -255,11 +282,14 @@ async fn the_writer_stores_a_published_batch_end_to_end() {
     ensure_stream(&js).await;
     let project = unique_project("e2e");
     let payload = serde_json::to_vec(&batch(&project, "e2e-1", 4)).expect("encodes");
-    js.publish(ingest_subject(&project, SubjectKind::Events), payload.into())
-        .await
-        .expect("publishes")
-        .await
-        .expect("acknowledged by the stream");
+    js.publish(
+        ingest_subject(&project, SubjectKind::Events),
+        payload.into(),
+    )
+    .await
+    .expect("publishes")
+    .await
+    .expect("acknowledged by the stream");
 
     let settings = WriterSettings {
         consumer_name: format!("e2e-{project}"),
