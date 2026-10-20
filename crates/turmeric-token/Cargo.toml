@@ -1,0 +1,15 @@
+[package]
+name = "turmeric-token"
+description = "HMAC-SHA256 ingest tokens shared by the Turmeric edge, ingest and CLI."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64.workspace = true
+hmac.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
