@@ -24,6 +24,8 @@ async function instance(overrides: Partial<TurmericOptions> = {}) {
     ingestUrl: INGEST,
     setInterval: () => 0,
     outbox: await openOutbox(new IDBFactory()),
+    autocapture: false,
+    navigation: false,
     fetch: async (_url, init) => {
       sent.push(await decodeGzipBatch(init.body as BodyInit));
       return new Response(null, { status: 200 });
@@ -87,6 +89,106 @@ describe("interval flush", () => {
     ticks[0]!();
     await waitFor(() => sent.length === 1);
     expect(eventsOf(sent)).toHaveLength(1);
+  });
+});
+
+describe("navigation", () => {
+  test("a reentrant pageleave hook captures custom events on the new route", async () => {
+    const originalUrl = window.location.href;
+    const originalState = window.history.state;
+    const originalPush = window.history.pushState;
+    const originalReplace = window.history.replaceState;
+    let nestedCapture: (() => void) | undefined;
+    try {
+      originalReplace.call(window.history, {}, "", "/reentrant-old");
+      const { turmeric, sent } = await instance({
+        navigation: true,
+        before_send: (event) => {
+          if (event.event === "$pageleave") nestedCapture?.();
+          return event;
+        },
+      });
+      await turmeric.flush();
+      sent.length = 0;
+      nestedCapture = () => turmeric.capture("nested-custom");
+      window.history.pushState({}, "", "/reentrant-new");
+      await turmeric.flush();
+      const events = eventsOf(sent);
+      expect(events.find(e => e.event === "$pageleave")!.properties.$pathname).toBe("/reentrant-old");
+      const nested = events.find(e => e.event === "nested-custom")!;
+      expect(nested.properties.$pathname).toBe("/reentrant-new");
+      expect(nested.properties.$current_url).toBe(`${window.location.origin}/reentrant-new`);
+    } finally {
+      nestedCapture = undefined;
+      window.history.pushState = originalPush;
+      window.history.replaceState = originalReplace;
+      originalReplace.call(window.history, originalState, "", originalUrl);
+    }
+  });
+  test("pushState delivers pageleave with the previous redacted URL and path before the new pageview", async () => {
+    const originalUrl = window.location.href;
+    const originalState = window.history.state;
+    const originalPushState = window.history.pushState;
+    const originalReplaceState = window.history.replaceState;
+    try {
+      window.history.replaceState({}, "", "/old/person@example.com?token=old-secret");
+      const origin = window.location.origin;
+      const { turmeric, sent } = await instance({ navigation: true });
+      await turmeric.flush();
+      sent.length = 0;
+
+      window.history.pushState({}, "", "/new/other@example.com?token=new-secret");
+      await turmeric.flush();
+
+      expect(eventsOf(sent).map((event) => ({
+        event: event.event,
+        url: event.properties.$current_url,
+        path: event.properties.$pathname,
+      }))).toEqual([
+        {
+          event: "$pageleave",
+          url: `${origin}/old/[REDACTED:email]?token=[REDACTED:oauth]`,
+          path: "/old/[REDACTED:email]",
+        },
+        {
+          event: "$pageview",
+          url: `${origin}/new/[REDACTED:email]?token=[REDACTED:oauth]`,
+          path: "/new/[REDACTED:email]",
+        },
+      ]);
+    } finally {
+      window.history.pushState = originalPushState;
+      window.history.replaceState = originalReplaceState;
+      originalReplaceState.call(window.history, originalState, "", originalUrl);
+    }
+  });
+});
+
+describe("autocapture", () => {
+  test("clicking an element redacts target and ancestor id and class metadata in outgoing delivery", async () => {
+    const { turmeric, sent } = await instance({ autocapture: true });
+    document.body.innerHTML = `
+      <div id="ancestor@example.com" class="ancestor-card team@example.com">
+        <button id="alice@example.com" class="target-btn alice@example.com">Click</button>
+      </div>
+    `;
+    const button = document.querySelector("button")!;
+    button.dispatchEvent(new Event("click", { bubbles: true }));
+    await turmeric.flush();
+
+    expect(sent).toHaveLength(1);
+    const rawBatch = JSON.stringify(sent);
+    expect(rawBatch).not.toContain("alice@example.com");
+    expect(rawBatch).not.toContain("ancestor@example.com");
+    expect(rawBatch).not.toContain("team@example.com");
+
+    const events = eventsOf(sent);
+    expect(events).toHaveLength(1);
+    const elements = events[0]!.properties.$elements as Array<{ id: string | null; classes: string[]; tag: string }>;
+    expect(elements[0]!.id).toBe("[REDACTED:email]");
+    expect(elements[0]!.classes).toEqual(["target-btn", "[REDACTED:email]"]);
+    expect(elements[1]!.id).toBe("[REDACTED:email]");
+    expect(elements[1]!.classes).toEqual(["ancestor-card", "[REDACTED:email]"]);
   });
 });
 
@@ -237,7 +339,8 @@ describe("minimal options", () => {
     });
     turmeric.capture("signup", {});
     await turmeric.flush();
-    expect(eventsOf(sent)).toHaveLength(1);
+    expect(eventsOf(sent)).toHaveLength(2);
+    expect(eventsOf(sent).map((e) => e.event)).toEqual(["$pageview", "signup"]);
   });
 });
 
@@ -271,6 +374,8 @@ describe("project partitioning", () => {
       outbox,
       setInterval: () => 0,
       schedule: () => undefined,
+      autocapture: false,
+      navigation: false,
       fetch: recordingFetch(503, failed),
     });
     first.capture("alpha-event", {});
@@ -284,6 +389,8 @@ describe("project partitioning", () => {
       outbox,
       setInterval: () => 0,
       schedule: () => undefined,
+      autocapture: false,
+      navigation: false,
       fetch: recordingFetch(200, betaSent),
     });
     second.capture("beta-event", {});
@@ -298,6 +405,8 @@ describe("project partitioning", () => {
       outbox,
       setInterval: () => 0,
       schedule: () => undefined,
+      autocapture: false,
+      navigation: false,
       fetch: recordingFetch(200, alphaSent),
     });
     expect(alphaSent.map((d) => [d.token, d.batch.batch_id, d.batch.attempt])).toEqual([

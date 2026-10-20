@@ -140,7 +140,7 @@ sdk:
     - job: build:ci
       optional: true
   script:
-    - cd sdk/browser && bun install --frozen-lockfile && bunx tsc --noEmit && bun test && bun run build && bun run wire:check
+    - cd sdk/browser && bun install --frozen-lockfile && bunx tsc --noEmit && bun test && bun run build && bun run wire:check && bun run size
 
 build:turmeric:
   extends: .buildah
