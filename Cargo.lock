@@ -2109,12 +2109,16 @@ name = "turmeric"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-nats",
  "clap",
+ "clickhouse",
  "serde",
  "thiserror",
  "tokio",
  "toml",
  "turmeric-ingest",
+ "turmeric-protocol",
+ "turmeric-store",
  "turmeric-token",
  "url",
 ]
