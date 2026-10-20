@@ -1,0 +1,328 @@
+# Turmeric — Design
+
+Status: design, not built. Consolidates decisions made 2026-10-19; rationale and superseded alternatives are in [`decisions.md`](decisions.md). Research backing every capability choice is in [`research/`](research/README.md) and the gap sweep in [`research/gaps/`](research/gaps/README.md). Claims marked `[INFERENCE]` are designs not taken from any surveyed product and not yet prototyped.
+
+## 1. Summary
+
+Turmeric is a self-hosted, multi-tenant product analytics and session intelligence platform for the web. Its thesis is **the deepest instrumentation with the least developer involvement**: a reverse-proxy edge module injects the SDK into any app, including third-party apps whose code you don't control, and identifies users from the auth proxy. It captures every interaction, the full replay, network, console, errors and performance data, unsampled. Everything lands in ClickHouse beside the backend OTel traces, so a frustrated click joins to the backend span that caused it.
+
+## 2. Goals and non-goals
+
+### Goals (v1)
+
+1. Zero-touch capture: no app code change for proxied apps; one snippet for others.
+2. Capture depth beyond every surveyed product: any-element autocapture, full frustration signal set, unsampled replay with network bodies, vitals attribution, LoAF, JS profiling.
+3. Click-to-root-cause through backend OTel traces in the same ClickHouse.
+4. Multi-tenant from day one (org → project), with isolation enforced in ingest, the query compiler, and ClickHouse row policies.
+5. Full IaC: every resource is a declarative API object with an OpenTofu provider.
+6. A full exploration UI in v1 (§12), with one query compiler behind the UI, API, MCP, alerts and agents.
+7. An AI layer: scanners, scouts and signals, with execution delegated to daimyo where available.
+8. A small footprint: one Rust binary (three roles), Postgres, its own NATS, plus the existing ClickHouse and object storage.
+
+### Non-goals
+
+Feature flags, experiments (exposure events are accepted and usable as breakdowns), surveys, in-app guides, data warehouse import and reverse ETL, CDP destinations, revenue and marketing analytics, logs/metrics/LLM observability (Turmeric joins to the OTel stack instead of rebuilding it), messaging, mobile and server SDKs, co-browsing, test generation and automated fixes (consumers of the repro bundle, §13), and live view (deferred).
+
+## 3. Architecture
+
+```mermaid
+flowchart LR
+  subgraph Browser
+    SDK["turmeric SDK (TS)<br/>autocapture · rrweb · network/console/errors<br/>vitals+LoAF · frustration worker · IndexedDB outbox"]
+  end
+  subgraph Edge["Public path"]
+    CF["Cloudflare (*.shdr.ch proxied)"]
+    LINK["public gateway Caddy<br/>CF-only · CrowdSec"]
+  end
+  subgraph Home
+    HC["home gateway Caddy<br/>+ turmeric module (Go)<br/>inject · consent gate · identity · token · traceparent · remote config"]
+    APP["apps (own + third-party)"]
+    subgraph K8s["k8s ns turmeric"]
+      ING["turmeric ingest (Rust)"]
+      NATS[("NATS JetStream<br/>own cluster, R3")]
+      WRK["turmeric worker (Rust)"]
+      API["turmeric api (Rust)<br/>control plane · query API · MCP · UI"]
+      PG[("Postgres (CNPG)")]
+    end
+    CH[("ClickHouse<br/>turmeric.* + otel.*")]
+    S3[("Ceph RGW")]
+    OTEL["OTel collector"]
+    DM["daimyo (optional)"]
+  end
+  S7["external apps / CF Workers"] --> CF
+  SDK --> CF --> LINK --> HC
+  HC --> APP
+  HC -- "/_turmeric/*" --> ING
+  APP -- spans --> OTEL --> CH
+  ING -- replay chunks --> S3
+  ING -- "PubAck R3" --> NATS
+  NATS --> WRK
+  WRK --> CH
+  WRK --> S3
+  API --> CH
+  API --> PG
+  API --> S3
+  WRK <-- "webhook / MCP / task tokens" --> DM
+```
+
+## 4. Components and languages
+
+| Component | Language | Notes |
+|---|---|---|
+| Browser SDK `@turmeric/browser` | TypeScript | Core plus a lazy-loaded recorder chunk plus a web worker |
+| UI | TypeScript, SvelteKit (`adapter-static`), Tailwind, ECharts, `rrweb-player` | Embedded in the binary and served at `/app` |
+| `turmeric` binary: roles `ingest`, `worker`, `api`, `migrate`, `check`, `bootstrap` | Rust (axum, sqlx, `clickhouse` crate, `rmcp`) | One image |
+| Caddy module `edge/caddy` | Go (required by Caddy) | Thin: no business logic |
+| Cloudflare helper `edge/cloudflare` | TypeScript | Token minting and the `/_turmeric/*` proxy for apps hosted on Workers |
+| OpenTofu provider `terraform-provider-turmeric` | Go (official plugin framework) | Client generated from `spec/openapi.json` |
+
+## 5. Capture (SDK)
+
+| Area | Design | Reference |
+|---|---|---|
+| Autocapture | One capture-phase document listener for click, change, submit, copy, cut and paste on **any element**. Element chain with nth-child and attributes, direct text only, fail-closed sensitive filter, `data-*-capture-attribute` bags | posthog-js (pattern); Heap/FullStory (scope) |
+| Naming | `data-turmeric-name` > label > aria-label > placeholder > inner text | Datadog |
+| Navigation | SPA route changes, pageview, pageleave with **scroll depth** | PostHog |
+| Frustration (worker) | Rage (with stepper, nav and text-selection suppression), dead, slow (3 s), error click, mouse thrash, excessive scroll, hover thrash, field thrash, zero-click page, inactivity >10 s, back-and-forth loop, API error within 2 s of a click; per pageview, page-group and session score | PostHog, OpenReplay, Sentry, Contentsquare |
+| Replay | rrweb: checkouts plus mutations, shadow DOM, cross-origin iframes (postMessage), canvas off by default with region masks (null means skip the frame), inlined stylesheets, lazy recorder, worker gzip, ad-block flag | rrweb, posthog-js, OpenReplay |
+| Network | fetch/XHR patch, SDK's own traffic excluded, bodies on for same-origin (cap ~150 KB), per-request redact callback, resource timing | LogRocket, Sentry, posthog-js |
+| Console / errors | Patch console once, call through, cap args; `onerror` / `unhandledrejection`; parse client-side, symbolicate server-side | Faro, Sentry, OpenReplay |
+| Performance | web-vitals attribution build (LCP/INP/CLS/TTFB/FCP sub-parts), LoAF with script attribution, RAF jank fallback, JS self-profiling (Chromium, header from the edge) | web-vitals, Faro, OpenReplay, Datadog/Sentry |
+| Trace link | W3C `traceparent` on same-origin requests (allowlist for others), paused when the session is unsampled. One trace-ID encoding across all writers. | Faro, Datadog |
+| Sessions | 30 min idle, 24 h max, bfcache rule, identity cookie set by the edge (ITP), cookieless mode until consent | posthog-js, OpenReplay, Snowplow |
+| Clock | Every batch carries `sent_at`; ingest corrects skew | PostHog |
+| Delivery | HTTP batches (~3 s), gzip, beacon / keepalive within 80% of the 64 KiB budget, bounded IndexedDB outbox, backoff, `before_send`, client rate cap. **No websockets.** | posthog-js, Faro |
+| Defaults | **Unsampled.** Sampling is a per-project opt-in via remote config (session-hash, ring-buffer conditional recording). | Decision D10 |
+
+## 6. Edge
+
+### 6.1 Caddy module (`turmeric { … }` directive)
+
+| Function | Detail |
+|---|---|
+| Inject SDK | 2xx `GET` `text/html` only. Streaming insert after `<head>`. Handles upstream compression and Content-Length. Reuses the CSP nonce or adds a hash. Idempotent marker; skips `HEAD`, `206` and upgrades. |
+| Consent gate | Consent categories (analytics / replay / network) decide what is injected and enabled; cookieless until analytics consent |
+| Identity | Reads the configured auth headers (e.g. `X-Auth-Request-User`/`Email` from `forward_auth`) into the injected config; ingest takes identity from the token, never the payload |
+| Token | Short-lived HMAC: `project`, `origin`, `session_id`, `user?`, `iat`/`exp`, `kid`. Renewal at `/_turmeric/renew` (behind `forward_auth` on gated apps). Test vectors in `spec/token-vectors.json`. |
+| Release stamp | Injected release/version per configured source |
+| Trace | `<meta name="traceparent">` for the document request |
+| Remote config | A signed per-project SDK config document, cached |
+| Headers | `Document-Policy: js-profiling` when profiling is enabled |
+| Server-side pageviews | Access-log records forwarded as events (AI agents and scrapers that never run JS) |
+| Credentials | An edge credential scoped to projects; signing keys fetched and cached, so key rotation needs no reload |
+
+### 6.2 Ingest endpoints
+
+- Same-origin `/_turmeric/*` on every proxied host (no CORS, fewer ad-block hits).
+- Public `t.shdr.ch` for external apps, inheriting the `*.shdr.ch` Cloudflare-only route (`public_gateway_stack/caddy/Caddyfile.j2:115-128`), CrowdSec IP reputation, and an **AppSec body-inspection exemption** (replay HTML would trip CRS). Neutral path names.
+
+## 7. Ingest and transport
+
+1. Verify the token (kid → project key), Origin, and caps (raw size, decompressed size, batch count, JSON depth, timeouts).
+2. Correct clock skew, normalize, enrich (UA, geo from `CF-IPCountry`, bot taxonomy inputs), apply the per-channel PII redaction floor, apply ingestion filters (dry-run support).
+3. Replay chunks go to RGW (per-session encryption key, content-addressed assets); the index record goes to NATS.
+4. Publish to NATS JetStream `TURMERIC_INGEST` with `Nats-Msg-Id` = SDK batch ID. **Acknowledge the browser after the R3 `PubAck`.**
+5. Over quota: return 429, and degrade in the order replay → network bodies → console → events, each recorded as an ingestion warning.
+
+### NATS JetStream (Turmeric's own cluster)
+
+- Subchart of the Turmeric Helm chart; 3 replicas; file store on a PVC sized for the retention window.
+- Stream `TURMERIC_INGEST`: subjects `turmeric.ingest.<project_id>.{events,network,errors,vitals,replay_index}`, limits retention (~72 h, by age and bytes), dedupe window ≥ the SDK retry horizon.
+- Derived subjects `turmeric.derived.<project_id>.*` (`session_closed`, `release_deployed`, …).
+- Consumers:
+  - `ch-writer`: durable pull; ClickHouse insert with `insert_deduplication_token` = the batch's stream sequence range; `non_replicated_deduplication_window` set on the tables.
+  - triggers: session close, scanner eligibility, release guard.
+  - live tail: event debugger.
+- One NATS account for Turmeric services only; credentials from OpenBao; a CiliumNetworkPolicy restricts 4222 to Turmeric pods.
+- Optional later: a leafnode to daimyo for its v2 product event bridge.
+
+## 8. Storage
+
+### 8.1 ClickHouse (`turmeric` database)
+
+| Table | Engine / key | Notes |
+|---|---|---|
+| `events` | MergeTree `ORDER BY (project_id, toDate(ts), distinct_id, ts)` | Raw, custom and derived events. Event UUID from the SDK. `$groups` and snapshotted profile properties stored on the event. Release, session ID, trace IDs. `expire_at` per row. |
+| `person_distinct_id` + dictionary | ReplacingMergeTree(version) | Read-time identity; mega-merge guards. Anonymous-event mode skips person processing. |
+| `sessions` | AggregatingMergeTree via a materialized view | Unsampled thin row for every session: health, vitals, counts, frustration, notability, entry/exit, replay pointer, live flag |
+| `network` | MergeTree | Endpoint pattern ID, timings, redacted headers and bodies, trace ID; short TTL |
+| `errors` | MergeTree | Raw and symbolicated stacks, fingerprint, release |
+| `vitals` | MergeTree | Attribution fields, LoAF scripts, profiling references |
+| `replay_index` | MergeTree `ORDER BY (project_id, session_id, seq)` | RGW keys, time range, bytes, key reference |
+| `virtual_events`, `property_rules`, `lookup_tables`, `endpoint_patterns` | Small ReplacingMergeTree | Retroactive definitions, compiled into queries |
+
+Codecs: ZSTD and `LowCardinality`. Retention: per-row `TTL expire_at`, with an optional cold volume via `TTL … TO VOLUME` if one is available.
+
+### 8.2 Object storage (Ceph RGW)
+
+- `replay/{project_id}/…`: chunks, encrypted per session (crypto-shredding).
+- `assets/{project_id}/{hash}`: content-addressed stylesheets, fonts and images.
+- `sourcemaps/{project_id}/{release}/…`.
+- Lifecycle per the retention-by-interest policy. Tenants never hold bucket credentials; the API issues presigned URLs after checking authorization.
+
+### 8.3 Postgres (CNPG, sqlx)
+
+Control plane: orgs, projects, members, roles, API tokens (hashed), signing keys, edge credentials, quotas, retention policies, definitions, scanners and scouts, insights and dashboards, cohorts, LLM policy, audit log (OCSF-exportable), usage. Async query jobs and leases use daimyo's advisory-lock plus `NOTIFY` pattern.
+
+## 9. Identity
+
+- An anonymous ID is minted per device. `identify` (or identity from the edge) records the mapping; resolution happens at read time through the dictionary.
+- Guards: reject placeholder IDs (`null`, `undefined`, `""`, `0`, `guest`); cap merges per person; refuse to alias an ID that is already a person.
+- Groups: `$groups` on each event, one per type, up to a fixed number of group types; group properties are snapshotted.
+- Erasure API: delete a person's events (off-peak lightweight deletes) and replays (destroy the keys), with status tracking.
+
+## 10. Tenancy and access
+
+- Org → members (OIDC; owner / admin / member / viewer), scoped API tokens and service accounts, SCIM.
+- Project = app × environment (flat; see the open questions). Each project has ingest config, retention, quotas, definitions, scanners and an LLM policy.
+- Isolation layers:
+  - Ingest: project comes from the token only.
+  - Query compiler: always adds the project guard.
+  - ClickHouse: a per-project read-only user with a row policy, settings profile, quota, SELECT on `turmeric.*` only, and no source grants.
+  - Object storage: per-project prefixes behind presigned URLs.
+  - Workers: fair scheduling across projects.
+- Within a tenant: property-level access (hidden columns return NULL in SQL and MCP) and data views.
+- Platform: usage metering, spike detection, hard caps per tenant.
+
+## 11. Query compiler and API
+
+- **Insight spec** (`spec/insight.schema.json`, versioned): the contract for every chart type. The UI edits specs, OpenTofu stores them, MCP agents fill them in, alerts and scouts evaluate them.
+- **`turmeric-query`** compiles a spec to ClickHouse SQL. It adds the project guard, resolves identity via `dictGet`, expands virtual events, property rules and lookup tables, applies the bot taxonomy, buckets in the project's timezone, uses `windowFunnel` / `retention` / `sequenceMatch`, applies top-N with "other", substitutes materialized columns, and applies opt-in sampling with extrapolation (labelled in the UI).
+- **Execution**: async jobs that can be cancelled (`KILL QUERY`); results cached by spec hash, project and data watermark (ClickHouse query cache plus in-process); per-tenant concurrency and scan limits.
+- **API rules for IaC**: every UI action is an API resource; stable IDs plus slugs; idempotent `PUT`; `If-Match` ETags; import by ID; write-only secrets; `managed_by` (resources owned by IaC are read-only in the UI); OpenAPI generated with `utoipa` into `spec/openapi.json`; RFC 9457 errors.
+- **Raw SQL** (editor, Grafana datasource): runs as the tenant's ClickHouse user.
+
+## 12. Exploration UI (v1)
+
+| Area | Must-haves |
+|---|---|
+| Trends | Formulas, breakdowns (including cohorts and groups), compare to previous period, cumulative, number/bar/line |
+| Funnels | Ordered and unordered, conversion window, exclusion steps, hold a property constant, breakdowns, time to convert, drop-off → sessions → replay |
+| Retention | Start and return events, custom brackets, by person or group |
+| Paths | Forward and reverse, path cleaning, endpoint/URL patterns |
+| Stickiness and lifecycle | Lifecycle: exactly one state per user per interval (new, returning, resurrecting, dormant) |
+| Correlation | Event and property drivers of funnel conversion |
+| Cohorts and groups | Behavioral cohorts; account analytics; cohorts created from scanner results |
+| People and sessions | Profile timeline across devices; session list with frustration, notability, verdicts, **in-progress (live) flag** |
+| Replay player | Inline network, console, errors and backend traces; multi-tab; comments; share to GitLab; repro bundle export |
+| Heatmaps | Click, rage and scroll maps drawn over the stored rrweb DOM |
+| Web analytics | Channels, UTM, referrer, entry/exit, bounce, vitals, AI-agent traffic |
+| Errors | Fingerprint issues, release-aware reopen, spikes with a cold-start baseline, linked to replay and trace |
+| Data management | Visual element picker over replays for virtual events and property rules; event and property definitions; tracking-plan inference (what went missing) with block/omit/quarantine; live event debugger; ingestion warnings; health checks |
+| SQL editor | Tenant ClickHouse user |
+| Dashboards | Grid, global filters, sharing within the org, **auto-annotations** (deploys, alerts, IaC changes) |
+| Alerts | Thresholds and detectors on insights, with simulation on history |
+| AI | Scanner results, "what to watch" feed, investigator chat with cited answers |
+
+## 13. Derived analyses (core)
+
+| Feature | Mechanism |
+|---|---|
+| Click-to-root-cause | Frustrated or slow click → its request → `otel.otel_traces` via trace ID → slowest span |
+| Release guard (detection) | `release_deployed` → before/after comparison of frustration, errors, vitals and verdicts → a regression report (acting on it is a consumer's job) |
+| Unused UI detector `[INFERENCE]` | Element exposure in DOM snapshots versus interactions |
+| Third-party script tax | Per-route INP and LoAF share by script source |
+| Accessibility audit `[INFERENCE]` | axe-core run offline over stored DOM snapshots, ranked by sessions affected; where AI agents stall |
+| AI-agent traffic analytics | Edge access logs plus operator/purpose classification and query-time bot taxonomy |
+| Visual drift `[INFERENCE]` | DOM and layout comparison of the same route across releases from real sessions |
+| Auto-annotations | Release events, Turmeric audit, and alert data on charts |
+| Form analytics | Field-level drop-off, time per field, corrections, validation errors |
+| Hydration diffs | SSR mismatch → DOM/HTML diff from the replay tape |
+| Release health | Crash-free sessions and adoption from the unsampled session row |
+| **Repro bundle** | A documented export: actions (rrweb), HAR from the captured network, environment, error, trace. Consumed by Colony, daimyo, local coding agents or people. |
+
+## 14. AI layer
+
+- **Scanners** (monitor, classifier, scorer, summarizer) over a session **dossier**: a compact text timeline with citeable timestamps, optionally plus keyframes rendered in an isolated job.
+  - Output: `$scanner_result` events with verdict/tags/score/summary, confidence, key moment, citations and notability; idempotency key `(scanner, version, session)`.
+  - Safety: PII gate on answers (one rewrite, then refuse); eligibility rules; run after 35 min of quiet; budget reservation; backfill frozen with a cost ceiling.
+  - Calibration: ratings distilled into weighted encourage/avoid rules.
+- **Scouts**: scheduled agents with memory, dry-run, and write grants off by default. **Signals → reports → inbox**, so one root cause produces one report. A versioned skills store served over MCP.
+- **Executor backends**:
+  - `direct`: an OpenAI-compatible endpoint (e.g. LiteLLM).
+  - `daimyo`: declarative harness agents, `model` grants with budgets, schedules and `map` workflows for batches, webhook triggers, MCP grant with task tokens (`aud=turmeric`), Kata isolation for frame rendering.
+- **Built-in scanners**: breakage, frustration, summary, and funnel-step usability (system failure / slow / confused).
+
+## 15. MCP (`/mcp`, served by `turmeric api`, `rmcp`)
+
+1. **Generated**: every OpenAPI operation, behind `discover_tools` / `get_more_tools` (progressive disclosure).
+2. **Curated agent tools**: `query_insight`, `describe_schema`, `find_sessions`, `session_dossier`, `root_cause`, `error_issue`, `patterns` (Drain3 over console and network), `compare_windows`, `recent_changes`, `repro_bundle`, skills.
+3. **Safety**: read-only by default; write grants per object type per token; propose-then-confirm for definitions and metrics; row policies and property-level access apply; dry-run on writes.
+4. **Auth**: OIDC user tokens, API tokens, or daimyo task tokens.
+5. **Audit and measurement**: MCP-originated actions are flagged in the audit log; `$mcp_tool_call` events go into Turmeric's own project.
+
+## 16. IaC (OpenTofu provider `turmeric`)
+
+| Resources | Data sources |
+|---|---|
+| `turmeric_project`, `turmeric_member`, `turmeric_api_token`, `turmeric_signing_key`, `turmeric_edge_credential`, `turmeric_allowed_origin`, `turmeric_retention_policy`, `turmeric_quota`, `turmeric_sdk_config` (remote config), `turmeric_consent_policy`, `turmeric_redaction_rule`, `turmeric_virtual_event`, `turmeric_property_rule`, `turmeric_lookup_table`, `turmeric_endpoint_pattern`, `turmeric_ingestion_filter`, `turmeric_cohort`, `turmeric_insight`, `turmeric_dashboard`, `turmeric_alert`, `turmeric_scanner`, `turmeric_scout`, `turmeric_llm_policy`, `turmeric_sql_credential` | `turmeric_project`, `turmeric_event_schema` |
+
+Ownership rule: the provider manages only resources tagged as its own, never deletes resources created in the UI without an explicit prune, and resources it owns are read-only in the UI. The first org and admin are created with `turmeric bootstrap`; after that, tofu uses an org admin token from OpenBao.
+
+## 17. Privacy and compliance
+
+- Per-channel PII redaction before egress (URL, DOM, error message, API URL, body): emails, JWTs, OAuth params, Luhn-valid cards and long digit runs become stable tokens.
+- A header denylist floor that can't be overridden; keyword body redaction; replacing it with a custom mask function is a documented full override.
+- Input masking by default; text masking is an open decision (§21).
+- Consent categories enforced at the edge; cookieless mode; data stays in the tenant's region (self-hosted).
+- Per-session replay keys (deleting the key is an immediate delete); optional client-side encryption to a tenant-held public key for marked elements.
+- Erasure API; OCSF audit export; property-level access.
+
+## 18. Turmeric's own telemetry
+
+The `turmeric-telemetry` crate follows daimyo's `daimyo-telemetry` (`tracing` + `tracing-opentelemetry` + OTLP) and reports to aether's collector. Metrics include ingest acceptance and rejection by reason, NATS consumer lag, ClickHouse insert latency and errors, query job latency, scanner spend, and MCP tool calls.
+
+## 19. Deployment on aether (argos/daimyo pattern)
+
+| Turmeric repo provides | Aether owns |
+|---|---|
+| Image (by digest), Helm chart (Turmeric + CNPG + NATS subchart), `schema/001_initial.sql`, Caddy module (module path or a source tarball pinned by SHA), Cloudflare helper, Grafana dashboards for Turmeric operations | `tofu/home/kubernetes/turmeric.tf` (namespace contract, `helm_release`, CiliumNetworkPolicies, HTTPRoute), the schema copy as `monitoring_stack/clickhouse/21-turmeric-schema.sql` with its checksum, ClickHouse writer/worker roles, the `--with` line in the home Caddy build, the `t.shdr.ch` site block and AppSec exemption, OpenBao secrets (HMAC keys, ClickHouse, RGW, NATS), the Keycloak client, the Turmeric provider configuration |
+
+## 20. Repository layout
+
+```
+turmeric/
+├── Cargo.toml · rust-toolchain.toml · flake.nix · Taskfile.yml · .gitlab-ci.yml · Dockerfile
+├── spec/            # openapi.json · insight.schema.json · wire.schema.json · token.md · token-vectors.json · repro-bundle.schema.json
+├── schema/001_initial.sql
+├── crates/          # turmeric-{protocol,token,ingest,store,identity,derive,symbolicate,scanners,query,api,control,authz,chaccess,mcp,telemetry}
+├── bins/turmeric/
+├── sdk/browser/
+├── ui/
+├── edge/{caddy,cloudflare}/
+├── terraform-provider-turmeric/
+├── deploy/{helm/turmeric,grafana,dev}/
+├── e2e/
+└── docs/{spec.md,decisions.md,research/}
+```
+
+Contracts shared across languages, each with a CI drift check: the wire schema (Rust → TS), token vectors (Rust, Go, TS), OpenAPI (Rust → Go provider), insight spec (Rust → TS), and e2e payload fixtures. Versions are lockstep, with `edge/caddy/vX.Y.Z` tags for the Go module.
+
+## 21. Open questions
+
+1. **Default text masking in replays**: mask all text (Sentry) or inputs only (PostHog, Amplitude).
+2. **Network bodies default**: planned on for same-origin with the redaction floor. Confirm.
+3. **Environments**: flat project = app × env (current), or environments nested inside a project.
+4. **Retention-by-interest defaults**: how many days full replays stay hot; which flags extend it.
+5. **Cold tier**: whether `monitoring-stack` and Ceph offer a cheaper volume or pool.
+
+## 22. Unverified items
+
+- LiteLLM model availability (especially vision models) at `litellm.home.shdr.ch`.
+- Whether ClickHouse row policies, settings profiles, quotas and source grants cover every cross-tenant read path (system tables, table functions, dictionaries). Must be a test.
+- That daimyo's `map` workflows suit batch scanning, and the tool-permission defaults (`ask`) for unattended scans.
+- Ceph RGW capacity and buckets; NATS PVC storage class.
+- Whether Cloudflare WAF/Bot Fight Mode or CrowdSec scenarios interfere with beacons.
+- Savings from content-addressed assets, and storage per 1,000 sessions (both to be measured).
+
+## 23. Budgets and benchmark
+
+| Budget | Target, verified in e2e |
+|---|---|
+| Idle memory per role | ingest / api / worker each under ~100 MiB RSS |
+| Ingest | events/s per core at a p99 latency target, with R3 `PubAck` |
+| SDK | Gzipped core size cap in CI (recorder lazy-loaded) |
+| Storage | Bytes per 1,000 sessions at defaults (events, network, replay, before and after asset dedupe) |
+| Query | p95 per insight type on a reference dataset |
+
+Benchmark against PostHog Cloud on the same app with seeded bugs (dead button, slow query, third-party long task, hydration mismatch). Measure setup steps and app code lines, signal coverage per session, time to root cause, funnel/retention/lifecycle agreement (including offline and multi-device sessions), footprint, and query p95.
