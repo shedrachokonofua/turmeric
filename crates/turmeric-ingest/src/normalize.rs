@@ -67,6 +67,10 @@ pub struct RequestFacts<'a> {
 pub enum NormalizeError {
     #[error("batch_id must not be empty")]
     EmptyBatchId,
+    /// Sent as the `Nats-Msg-Id` header, so it must be a header-safe token:
+    /// async-nats panics on a line break in a header value.
+    #[error("batch_id must be visible ASCII")]
+    UnsafeBatchId,
     #[error("sent_at is not RFC 3339")]
     SentAt,
 }
@@ -81,6 +85,9 @@ pub fn normalize_batch(
 ) -> Result<IngestedBatch, NormalizeError> {
     if batch.batch_id.is_empty() {
         return Err(NormalizeError::EmptyBatchId);
+    }
+    if !batch.batch_id.bytes().all(|byte| byte.is_ascii_graphic()) {
+        return Err(NormalizeError::UnsafeBatchId);
     }
     let sent_at = parse_time(&batch.sent_at).ok_or(NormalizeError::SentAt)?;
     let skew_ms = batch_skew_ms(received_at, sent_at);
@@ -527,5 +534,20 @@ mod tests {
         bad.batch_id = String::new();
         let err = normalize_batch(bad, &claims(None), RequestFacts::default(), received());
         assert_eq!(err, Err(NormalizeError::EmptyBatchId));
+    }
+
+    #[test]
+    fn batch_id_with_a_line_break_rejects_the_batch() {
+        let mut bad = batch(json!([]));
+        bad.batch_id = "batch-1\nX-Injected: 1".into();
+        let err = normalize_batch(bad, &claims(None), RequestFacts::default(), received());
+        assert_eq!(err, Err(NormalizeError::UnsafeBatchId));
+    }
+
+    #[test]
+    fn an_sdk_uuid_batch_id_is_a_header_safe_token() {
+        let mut ok = batch(json!([]));
+        ok.batch_id = "6f1c3a9e-2b7d-4c1a-8e5f-0d9a7b3c2e14".into();
+        assert!(normalize_batch(ok, &claims(None), RequestFacts::default(), received()).is_ok());
     }
 }
