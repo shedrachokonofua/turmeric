@@ -92,6 +92,46 @@ describe("interval flush", () => {
   });
 });
 
+describe("navigation", () => {
+  test("pushState delivers pageleave with the previous redacted URL and path before the new pageview", async () => {
+    const originalUrl = window.location.href;
+    const originalState = window.history.state;
+    const originalPushState = window.history.pushState;
+    const originalReplaceState = window.history.replaceState;
+    try {
+      window.history.replaceState({}, "", "/old/person@example.com?token=old-secret");
+      const origin = window.location.origin;
+      const { turmeric, sent } = await instance({ navigation: true });
+      await turmeric.flush();
+      sent.length = 0;
+
+      window.history.pushState({}, "", "/new/other@example.com?token=new-secret");
+      await turmeric.flush();
+
+      expect(eventsOf(sent).map((event) => ({
+        event: event.event,
+        url: event.properties.$current_url,
+        path: event.properties.$pathname,
+      }))).toEqual([
+        {
+          event: "$pageleave",
+          url: `${origin}/old/[REDACTED:email]?token=[REDACTED:oauth]`,
+          path: "/old/[REDACTED:email]",
+        },
+        {
+          event: "$pageview",
+          url: `${origin}/new/[REDACTED:email]?token=[REDACTED:oauth]`,
+          path: "/new/[REDACTED:email]",
+        },
+      ]);
+    } finally {
+      window.history.pushState = originalPushState;
+      window.history.replaceState = originalReplaceState;
+      originalReplaceState.call(window.history, originalState, "", originalUrl);
+    }
+  });
+});
+
 describe("page lifecycle", () => {
   test("pagehide sends the queued events by beacon without waiting for the interval", async () => {
     const listeners: Record<string, () => void> = {};
