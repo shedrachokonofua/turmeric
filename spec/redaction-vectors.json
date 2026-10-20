@@ -42,6 +42,7 @@
     {"input": "/a//b@c/d", "output": "/a//b@c/d"},
     {"input": "/assets//img@2x?token=SECRET", "output": "/assets//img@2x?token=[REDACTED:oauth]"},
     {"input": "/assets//img@2x.png?token=SECRET", "output": "/assets//[REDACTED:email]?token=[REDACTED:oauth]"},
+    {"input": "https://app.example/assets/img@2x.png", "output": "https://app.example/assets/[REDACTED:email]"},
     {"input": "custom+scheme://u:p@host.test/cb?code=abc", "output": "custom+scheme://host.test/cb?code=[REDACTED:oauth]"},
     {"input": " https://u:p@host.test/cb?code=abc", "output": " https://host.test/cb?code=[REDACTED:oauth]"},
     {"input": "see http://u:p@host.test/cb?code=abc", "output": "see http://host.test/cb?code=[REDACTED:oauth]"},
