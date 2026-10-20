@@ -43,6 +43,51 @@ test("successful history changes leave the old URL then view the new URL", () =>
   ]);
 });
 
+for (const hook of ["initial pageview", "$pageleave", "$pageview"]) {
+  test(`navigation inside ${hook} reconciles the final URL without recursive emissions`, () => {
+    const win = new Window({ url: "https://example.test/old" });
+    const events: [string, unknown][] = [];
+    let redirected = false;
+    let insideHook = false;
+    let recursiveEmission = false;
+    cleanup = initNavigation({
+      win: win as unknown as globalThis.Window,
+      touchSession: () => {},
+      enqueue: (name, properties) => {
+        if (insideHook) recursiveEmission = true;
+        events.push([name, properties.$current_url]);
+        if (!redirected && (hook === "initial pageview" ||
+          (name === hook && properties.$current_url === `https://example.test/${hook === "$pageleave" ? "old" : "new"}`))) {
+          redirected = true;
+          insideHook = true;
+          win.history.replaceState({}, "", "/third");
+          insideHook = false;
+        }
+      },
+    });
+    if (hook !== "initial pageview") win.history.pushState({}, "", "/new");
+    win.dispatchEvent(new win.Event("pagehide"));
+    expect(win.location.href).toBe("https://example.test/third");
+    const expected: [string, unknown][] = [
+      ["$pageview", "https://example.test/old"],
+      ["$pageleave", "https://example.test/old"],
+      ...(hook === "$pageview" ? [
+        ["$pageview", "https://example.test/new"] as [string, unknown],
+        ["$pageleave", "https://example.test/new"] as [string, unknown],
+      ] : []),
+      ["$pageview", "https://example.test/third"],
+      ["$pageleave", "https://example.test/third"],
+    ];
+    expect(events).toEqual(expected);
+    expect(recursiveEmission).toBe(false);
+    win.history.pushState({}, "", "/after");
+    expect(events.slice(-2)).toEqual([
+      ["$pageleave", "https://example.test/third"],
+      ["$pageview", "https://example.test/after"],
+    ]);
+  });
+}
+
 test("failed history changes emit nothing", () => {
   const { win, events } = harness();
   expect(() => win.history.pushState({}, "", "https://other.test/")).toThrow();
