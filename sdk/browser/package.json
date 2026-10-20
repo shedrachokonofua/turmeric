@@ -1,0 +1,30 @@
+{
+  "name": "@turmeric/browser",
+  "version": "0.1.0",
+  "description": "Turmeric browser SDK: capture, identity, sessions, redaction and batched delivery.",
+  "type": "module",
+  "private": true,
+  "main": "dist/turmeric.js",
+  "module": "dist/turmeric.js",
+  "types": "src/index.ts",
+  "files": [
+    "dist",
+    "src"
+  ],
+  "scripts": {
+    "build": "bun run scripts/build.ts",
+    "test": "bun test",
+    "wire:gen": "bun run scripts/wire-gen.ts",
+    "wire:check": "bun run scripts/wire-check.ts"
+  },
+  "devDependencies": {
+    "@happy-dom/global-registrator": "21.0.3",
+    "@types/bun": "1.3.14",
+    "ajv": "8.20.0",
+    "ajv-formats": "3.0.1",
+    "fake-indexeddb": "6.2.6",
+    "happy-dom": "21.0.3",
+    "json-schema-to-typescript": "16.0.0",
+    "typescript": "5.9.3"
+  }
+}
