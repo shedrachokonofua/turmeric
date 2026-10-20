@@ -1,6 +1,8 @@
+import { initAutocapture } from "./autocapture.ts";
 import { createCapture, registerCapture, type BeforeSend, type PageContext, type RateLimit } from "./capture.ts";
 import { createDelivery } from "./delivery.ts";
 import { anonymousDistinctId, normalizeIdentifyId, uuidv7, DISTINCT_ID_KEY } from "./identity.ts";
+import { initNavigation } from "./navigation.ts";
 import { openOutbox, type Outbox } from "./outbox.ts";
 import { currentSessionId, endSession, touchSession } from "./session.ts";
 import { createTransport, type FetchLike, type ScheduleRetry } from "./transport.ts";
@@ -22,6 +24,8 @@ export interface TurmericOptions {
   sendBeacon?: (url: string, body: Blob) => boolean;
   schedule?: ScheduleRetry;
   clock?: () => number;
+  autocapture?: boolean;
+  navigation?: boolean;
 }
 
 export interface Lifecycle {
@@ -73,6 +77,19 @@ export async function init(opts: TurmericOptions): Promise<Turmeric> {
 
   registerCapture(capture);
   await transport.replay();
+
+  if (opts.autocapture ?? true) {
+    initAutocapture({
+      enqueue: capture.enqueue,
+      touchSession: () => void touchSession(clock()),
+    });
+  }
+  if (opts.navigation ?? true) {
+    initNavigation({
+      enqueue: capture.enqueue,
+      touchSession: () => void touchSession(clock()),
+    });
+  }
 
   const lifecycle = opts.lifecycle ?? defaultLifecycle;
   lifecycle.on("pagehide", () => delivery.flushOnUnload());
