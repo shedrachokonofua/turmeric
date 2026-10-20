@@ -45,10 +45,22 @@ for (const tag of ["div", "span", "button"]) {
 }
 
 test("chain is target-first, lowercase, indexed, and excludes html", () => {
-  const { events } = capture('<div id="parent"><span></span><button></button><button id="target" class="primary large" role="button" data-x-capture-attribute="bag" data-other="no" value="secret">Buy</button></div>');
+  const { events } = capture(
+    '<div id="parent"><span></span><button></button><button id="target" class="primary large" role="button" data-x-capture-attribute="bag" data-user-capture-attribute-private="PRIVATE_METADATA" constructor="opaque-private-value" data-other="no" value="secret">Buy</button></div>',
+  );
   const chain = events[0]!.$elements as WireElement[];
   expect(chain.map((el) => el.tag)).toEqual(["button", "div", "body"]);
-  expect(chain[0]).toMatchObject({ nth_child: 3, nth_of_type: 2, id: "target", classes: ["primary", "large"], attributes: { role: "button", "data-x-capture-attribute": "bag" } });
+  expect(chain[0]).toMatchObject({
+    nth_child: 3,
+    nth_of_type: 2,
+    id: "target",
+    classes: ["primary", "large"],
+    attributes: { role: "button", "data-x-capture-attribute": "bag" },
+  });
+  expect(chain[0]!.attributes["data-user-capture-attribute-private"]).toBeUndefined();
+  expect(chain[0]!.attributes["constructor"]).toBeUndefined();
+  expect(chain[0]!.attributes["data-other"]).toBeUndefined();
+  expect(chain[0]!.attributes["value"]).toBeUndefined();
 });
 
 test("direct text is trimmed, redacted, truncated and excludes descendants", () => {

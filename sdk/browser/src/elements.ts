@@ -15,7 +15,7 @@ const ALLOWED_EXACT_ATTRS: Record<string, true> = {
   "aria-label": true,
   "data-turmeric-name": true,
 };
-const CAPTURE_ATTR_PREFIX = /^data-.*-capture-attribute/i;
+const CAPTURE_ATTR_PATTERN = /^data-.*-capture-attribute$/i;
 
 export function isIgnored(target: Element): boolean {
   try {
@@ -158,7 +158,7 @@ export function buildElementChain(target: Element, sensitive: boolean): WireElem
       id = null;
     }
 
-    const attributes: Record<string, string> = {};
+    const attributes: Record<string, string> = Object.create(null);
     try {
       const attrs = curr.attributes;
       if (attrs) {
@@ -171,7 +171,7 @@ export function buildElementChain(target: Element, sensitive: boolean): WireElem
           }
           if (name === "href") {
             attributes[attr.name] = redactUrl(attr.value);
-          } else if (ALLOWED_EXACT_ATTRS[name] || CAPTURE_ATTR_PREFIX.test(name)) {
+          } else if (Object.hasOwn(ALLOWED_EXACT_ATTRS, name) || CAPTURE_ATTR_PATTERN.test(name)) {
             attributes[attr.name] = redactText(attr.value);
           }
         }

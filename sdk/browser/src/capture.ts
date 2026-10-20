@@ -32,7 +32,11 @@ export interface CaptureOptions {
 }
 
 export interface Capture {
-  enqueue(eventName: string, properties: Record<string, unknown>, options?: { distinctId?: string }): void;
+  enqueue(
+    eventName: string,
+    properties: Record<string, unknown>,
+    options?: { distinctId?: string; pageUrl?: string },
+  ): void;
   droppedByRateLimit(): number;
 }
 
@@ -48,7 +52,7 @@ export function createCapture(opts: CaptureOptions): Capture {
         dropped += 1;
         return;
       }
-      const event = buildEvent(opts, eventName, properties, options.distinctId);
+      const event = buildEvent(opts, eventName, properties, options.distinctId, options.pageUrl);
       const final = opts.beforeSend ? opts.beforeSend(event) : event;
       if (final !== null) {
         opts.push(final);
@@ -67,11 +71,15 @@ export function registerCapture(capture: Capture): void {
 
 // The integration entry point for code that runs after init. Calling it before
 // init is a programming error, so it throws instead of dropping the event.
-export function enqueue(eventName: string, properties: Record<string, unknown>): void {
+export function enqueue(
+  eventName: string,
+  properties: Record<string, unknown>,
+  options?: { distinctId?: string; pageUrl?: string },
+): void {
   if (registered === null) {
     throw new Error("enqueue called before init");
   }
-  registered.enqueue(eventName, properties);
+  registered.enqueue(eventName, properties, options);
 }
 
 function buildEvent(
@@ -79,9 +87,11 @@ function buildEvent(
   eventName: string,
   properties: Record<string, unknown>,
   distinctId: string | undefined,
+  pageUrlOverride?: string,
 ): Event {
   const page = opts.page();
-  const url = new URL(page.url);
+  const pageUrl = pageUrlOverride ?? page.url;
+  const url = new URL(pageUrl);
   const defaults: EventProperties = {
     $lib: SDK_INFO.name,
     $lib_version: SDK_INFO.version,
@@ -102,7 +112,7 @@ function buildEvent(
     properties: {
       ...defaults,
       ...properties,
-      $current_url: redactUrl(page.url),
+      $current_url: redactUrl(pageUrl),
       $referrer: redactUrl(page.referrer),
       $pathname: redactUrl(url.pathname),
     },

@@ -50,6 +50,109 @@ test("failed history changes emit nothing", () => {
   expect(events).toHaveLength(1);
 });
 
+test("touchSession throwing does not propagate to router code and updates currentHref", () => {
+  const win = new Window({ url: "https://example.test/initial" });
+  const events: { name: string; properties: Record<string, unknown> }[] = [];
+  let shouldThrow = true;
+  cleanup = initNavigation({
+    win: win as unknown as globalThis.Window,
+    enqueue: (name, properties) => events.push({ name, properties }),
+    touchSession: () => {
+      if (shouldThrow) {
+        throw new Error("storage quota exceeded or denied");
+      }
+    },
+  });
+
+  // Initial pageview succeeded despite touch throwing
+  expect(events.map(e => [e.name, e.properties.$current_url])).toEqual([
+    ["$pageview", "https://example.test/initial"],
+  ]);
+
+  // pushState with throwing touch should not throw to application code
+  expect(() => {
+    win.history.pushState({}, "", "/pushed");
+  }).not.toThrow();
+
+  expect(win.location.href).toBe("https://example.test/pushed");
+  expect(events.map(e => [e.name, e.properties.$current_url])).toEqual([
+    ["$pageview", "https://example.test/initial"],
+    ["$pageleave", "https://example.test/initial"],
+    ["$pageview", "https://example.test/pushed"],
+  ]);
+
+  // replaceState with throwing touch should not throw to application code
+  expect(() => {
+    win.history.replaceState({}, "", "/replaced");
+  }).not.toThrow();
+
+  expect(win.location.href).toBe("https://example.test/replaced");
+  expect(events.map(e => [e.name, e.properties.$current_url])).toEqual([
+    ["$pageview", "https://example.test/initial"],
+    ["$pageleave", "https://example.test/initial"],
+    ["$pageview", "https://example.test/pushed"],
+    ["$pageleave", "https://example.test/pushed"],
+    ["$pageview", "https://example.test/replaced"],
+  ]);
+
+  // Subsequent navigation with normal touch
+  shouldThrow = false;
+  win.history.pushState({}, "", "/normal");
+  expect(events.map(e => [e.name, e.properties.$current_url])).toEqual([
+    ["$pageview", "https://example.test/initial"],
+    ["$pageleave", "https://example.test/initial"],
+    ["$pageview", "https://example.test/pushed"],
+    ["$pageleave", "https://example.test/pushed"],
+    ["$pageview", "https://example.test/replaced"],
+    ["$pageleave", "https://example.test/replaced"],
+    ["$pageview", "https://example.test/normal"],
+  ]);
+});
+
+test("overlapping navigation helpers cleanup in out-of-order safely", () => {
+  const win = new Window({ url: "https://example.test/start" });
+  const origPush = win.history.pushState;
+  const origReplace = win.history.replaceState;
+
+  const eventsA: string[] = [];
+  const eventsB: string[] = [];
+
+  const cleanupA = initNavigation({
+    win: win as unknown as globalThis.Window,
+    enqueue: (name) => eventsA.push(name),
+    touchSession: () => {},
+  });
+
+  const cleanupB = initNavigation({
+    win: win as unknown as globalThis.Window,
+    enqueue: (name) => eventsB.push(name),
+    touchSession: () => {},
+  });
+
+  expect(eventsA).toEqual(["$pageview"]);
+  expect(eventsB).toEqual(["$pageview"]);
+
+  // Clean up A first
+  cleanupA();
+
+  // B should still be active and receive events
+  win.history.pushState({}, "", "/b-route");
+  expect(eventsA).toEqual(["$pageview"]); // No new events for A
+  expect(eventsB).toEqual(["$pageview", "$pageleave", "$pageview"]);
+
+  // Clean up B
+  cleanupB();
+
+  // History methods should be restored to original
+  expect(win.history.pushState).toBe(origPush);
+  expect(win.history.replaceState).toBe(origReplace);
+
+  // Further navigation should not emit to A or B
+  win.history.pushState({}, "", "/after-cleanup");
+  expect(eventsA).toEqual(["$pageview"]);
+  expect(eventsB).toEqual(["$pageview", "$pageleave", "$pageview"]);
+});
+
 test("popstate and hashchange deduplicate and attribute the old URL", () => {
   const { win, events, touches } = harness();
   win.location.hash = "next";

@@ -7,6 +7,16 @@ export interface NavigationOptions {
   win?: Window;
 }
 
+interface HistoryPatchState {
+  origPushState: History["pushState"];
+  origReplaceState: History["replaceState"];
+  wrappedPushState: History["pushState"];
+  wrappedReplaceState: History["replaceState"];
+  handlers: Set<() => void>;
+}
+
+const historyPatches = new WeakMap<History, HistoryPatchState>();
+
 export function initNavigation(options: NavigationOptions = {}): () => void {
   const win = options.win ?? (typeof window !== "undefined" ? window : null);
   if (!win) {
@@ -15,6 +25,14 @@ export function initNavigation(options: NavigationOptions = {}): () => void {
 
   const emit = options.enqueue ?? enqueue;
   const touch = options.touchSession ?? touchSession;
+
+  const safeTouch = () => {
+    try {
+      touch();
+    } catch {
+      // Isolate SDK touch callback failures (e.g. storage denied or quota exceeded)
+    }
+  };
 
   let currentHref = win.location.href;
   let maxDepthPx = 0;
@@ -58,9 +76,9 @@ export function initNavigation(options: NavigationOptions = {}): () => void {
   }
 
   function emitPageleave(): void {
+    updateScroll();
+    safeTouch();
     try {
-      updateScroll();
-      touch();
       emit("$pageleave", {
         $current_url: currentHref,
         $scroll_depth: maxScrollPct,
@@ -72,9 +90,9 @@ export function initNavigation(options: NavigationOptions = {}): () => void {
   }
 
   function emitPageview(): void {
+    safeTouch();
+    resetScroll();
     try {
-      touch();
-      resetScroll();
       emit("$pageview", { $current_url: currentHref });
     } catch {
       // Ignore
@@ -84,35 +102,68 @@ export function initNavigation(options: NavigationOptions = {}): () => void {
   emitPageview();
 
   const scrollListener = () => {
-    touch();
+    safeTouch();
     updateScroll();
   };
   win.addEventListener("scroll", scrollListener, { passive: true });
 
-  const origPushState = win.history?.pushState;
-  const origReplaceState = win.history?.replaceState;
-
   function handleUrlChange(): void {
-    touch();
-    const nextHref = win!.location.href;
+    safeTouch();
+    let nextHref: string;
+    try {
+      nextHref = win!.location.href;
+    } catch {
+      return;
+    }
     if (nextHref === currentHref) return;
     emitPageleave();
     currentHref = nextHref;
     emitPageview();
   }
 
-  if (win.history && typeof origPushState === "function") {
-    win.history.pushState = function (data: unknown, unused: string, url?: string | URL | null): void {
-      origPushState.call(this, data, unused, url);
-      handleUrlChange();
-    };
-  }
+  const history = win.history;
+  if (history && typeof history.pushState === "function" && typeof history.replaceState === "function") {
+    let state = historyPatches.get(history);
+    if (!state) {
+      const origPush = history.pushState;
+      const origReplace = history.replaceState;
+      const handlers = new Set<() => void>();
 
-  if (win.history && typeof origReplaceState === "function") {
-    win.history.replaceState = function (data: unknown, unused: string, url?: string | URL | null): void {
-      origReplaceState.call(this, data, unused, url);
-      handleUrlChange();
-    };
+      const wrappedPushState = function (this: History, data: unknown, unused: string, url?: string | URL | null): void {
+        origPush.call(this, data, unused, url);
+        for (const handler of Array.from(handlers)) {
+          try {
+            handler();
+          } catch {
+            // Isolate SDK callback failures without swallowing native history errors
+          }
+        }
+      };
+
+      const wrappedReplaceState = function (this: History, data: unknown, unused: string, url?: string | URL | null): void {
+        origReplace.call(this, data, unused, url);
+        for (const handler of Array.from(handlers)) {
+          try {
+            handler();
+          } catch {
+            // Isolate SDK callback failures without swallowing native history errors
+          }
+        }
+      };
+
+      history.pushState = wrappedPushState;
+      history.replaceState = wrappedReplaceState;
+
+      state = {
+        origPushState: origPush,
+        origReplaceState: origReplace,
+        wrappedPushState,
+        wrappedReplaceState,
+        handlers,
+      };
+      historyPatches.set(history, state);
+    }
+    state.handlers.add(handleUrlChange);
   }
 
   const popstateListener = handleUrlChange;
@@ -131,11 +182,21 @@ export function initNavigation(options: NavigationOptions = {}): () => void {
     win.removeEventListener("popstate", popstateListener);
     win.removeEventListener("hashchange", hashchangeListener);
     win.removeEventListener("pagehide", pagehideListener);
-    if (win.history && origPushState) {
-      win.history.pushState = origPushState;
-    }
-    if (win.history && origReplaceState) {
-      win.history.replaceState = origReplaceState;
+
+    if (history) {
+      const state = historyPatches.get(history);
+      if (state) {
+        state.handlers.delete(handleUrlChange);
+        if (state.handlers.size === 0) {
+          if (history.pushState === state.wrappedPushState) {
+            history.pushState = state.origPushState;
+          }
+          if (history.replaceState === state.wrappedReplaceState) {
+            history.replaceState = state.origReplaceState;
+          }
+          historyPatches.delete(history);
+        }
+      }
     }
   };
 }
