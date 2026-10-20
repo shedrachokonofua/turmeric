@@ -2,7 +2,7 @@ import { createCapture, type BeforeSend, type PageContext, type RateLimit } from
 import { createDelivery } from "./delivery.ts";
 import { anonymousDistinctId, normalizeIdentifyId, uuidv7, DISTINCT_ID_KEY } from "./identity.ts";
 import { openOutbox, type Outbox } from "./outbox.ts";
-import { endSession, touchSession } from "./session.ts";
+import { currentSessionId, endSession, touchSession } from "./session.ts";
 import { createTransport, type FetchLike } from "./transport.ts";
 import type { Event } from "./wire.gen.ts";
 
@@ -24,7 +24,7 @@ export interface TurmericOptions {
 }
 
 export interface Lifecycle {
-  on(name: "pagehide" | "pageshow" | "visibilitychange", run: (e?: { persisted: boolean }) => void): void;
+  on(name: "pagehide" | "pageshow" | "hidden", run: (e?: { persisted: boolean }) => void): void;
 }
 
 export interface Turmeric {
@@ -69,11 +69,7 @@ export async function init(opts: TurmericOptions): Promise<Turmeric> {
 
   const lifecycle = opts.lifecycle ?? defaultLifecycle;
   lifecycle.on("pagehide", () => delivery.flushOnUnload());
-  lifecycle.on("visibilitychange", () => {
-    if (document.visibilityState === "hidden") {
-      delivery.flushOnUnload();
-    }
-  });
+  lifecycle.on("hidden", () => delivery.flushOnUnload());
   lifecycle.on("pageshow", (e) => {
     if (e?.persisted) {
       touchSession(clock());
@@ -100,15 +96,19 @@ export async function init(opts: TurmericOptions): Promise<Turmeric> {
       endSession();
     },
     flush: delivery.flush,
-    getSessionId: () => touchSession().id,
+    getSessionId: () => currentSessionId(clock()),
     getDistinctId: () => anonymousDistinctId(),
   };
 }
 
 const defaultLifecycle: Lifecycle = {
   on(name, run) {
-    if (name === "visibilitychange") {
-      document.addEventListener(name, () => run());
+    if (name === "hidden") {
+      document.addEventListener("visibilitychange", () => {
+        if (document.visibilityState === "hidden") {
+          run();
+        }
+      });
       return;
     }
     addEventListener(name, (e) => run(e as unknown as { persisted: boolean }));

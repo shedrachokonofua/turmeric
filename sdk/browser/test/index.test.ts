@@ -1,8 +1,12 @@
-import { describe, expect, test } from "bun:test";
+import { beforeEach, describe, expect, test } from "bun:test";
 import { IDBFactory } from "fake-indexeddb";
 import { init, type TurmericOptions } from "../src/index.ts";
 import { openOutbox } from "../src/outbox.ts";
 import type { Batch } from "../src/wire.gen.ts";
+
+beforeEach(() => {
+  localStorage.clear();
+});
 
 const INGEST = "https://ingest.example.test";
 const TOKEN = "tmt1.payload.signature";
@@ -107,6 +111,26 @@ describe("page lifecycle", () => {
     expect(beacons).toHaveLength(1);
   });
 
+  test("the page becoming hidden flushes queued events by beacon", async () => {
+    const listeners: Record<string, () => void> = {};
+    const beacons: Blob[] = [];
+    const { turmeric } = await instance({
+      lifecycle: {
+        on: (name, run) => {
+          listeners[name] = run;
+        },
+      },
+      sendBeacon: (_url, body) => {
+        beacons.push(body);
+        return true;
+      },
+    });
+    turmeric.capture("signup", {});
+    listeners.hidden!();
+    await waitFor(() => beacons.length === 1);
+    expect(beacons).toHaveLength(1);
+  });
+
   test("a bfcache restore after 30 idle minutes starts a new session", async () => {
     const listeners: Record<string, (e?: { persisted: boolean }) => void> = {};
     let now = Date.UTC(2026, 9, 20, 12, 0, 0);
@@ -122,6 +146,18 @@ describe("page lifecycle", () => {
     now += 31 * 60 * 1000;
     listeners.pageshow!({ persisted: true });
     expect(turmeric.getSessionId()).not.toBe(before);
+  });
+});
+
+describe("session reads", () => {
+  test("reading the session id does not count as activity, so an idle session still rolls over", async () => {
+    let now = Date.UTC(2026, 9, 20, 12, 0, 0);
+    const { turmeric } = await instance({ clock: () => now });
+    const first = turmeric.getSessionId();
+    now += 20 * 60 * 1000;
+    turmeric.getSessionId();
+    now += 20 * 60 * 1000;
+    expect(turmeric.getSessionId()).not.toBe(first);
   });
 });
 
