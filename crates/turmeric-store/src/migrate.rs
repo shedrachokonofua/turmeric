@@ -76,7 +76,9 @@ pub async fn migrate(client: &Client) -> Result<()> {
             name: migration.name.to_owned(),
             checksum,
         };
-        let mut insert = client.insert::<Record>("turmeric.schema_migrations").await?;
+        let mut insert = client
+            .insert_unescaped::<Record>("turmeric.schema_migrations")
+            .await?;
         insert.write(&record).await?;
         insert.end().await?;
     }

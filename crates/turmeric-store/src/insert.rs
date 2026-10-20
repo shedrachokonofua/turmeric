@@ -58,7 +58,7 @@ pub async fn insert_batch(
         return Ok(());
     }
     let mut insert = client
-        .insert::<EventRow>("turmeric.events")
+        .insert_unescaped::<EventRow>("turmeric.events")
         .await?
         .with_setting("insert_deduplication_token", dedup_token)
         .with_setting("deduplicate_blocks_in_dependent_materialized_views", "1");

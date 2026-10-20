@@ -1,0 +1,290 @@
+//! Exactly-once storage against real ClickHouse and JetStream. Each test uses
+//! its own project id so runs stay isolated on the shared stream and tables.
+//!
+//! Without `TURMERIC_CLICKHOUSE_URL` (and `TURMERIC_NATS_URL` for the stream
+//! tests) these print a skip notice and return. With `TURMERIC_REQUIRE_SERVICES=1`
+//! they panic instead, so CI cannot pass by skipping.
+
+use std::time::Duration;
+
+use async_nats::jetstream;
+use chrono::{DateTime, Utc};
+use clickhouse::Client;
+use futures_util::StreamExt as _;
+use serde::Deserialize;
+use serde_json::json;
+use tokio::sync::Mutex;
+use turmeric_ingest::stream::{self, StreamSettings};
+use turmeric_protocol::{
+    STREAM_NAME, SubjectKind, ingest_subject,
+    ingested::{IngestedBatch, IngestedEvent},
+};
+use turmeric_store::writer::{self, WriterSettings};
+use uuid::Uuid;
+
+/// The stream is shared by every test in this binary, so the stream tests take
+/// this lock. ClickHouse-only tests do not touch the stream.
+static STREAM: Mutex<()> = Mutex::const_new(());
+
+const RETENTION_DAYS: u32 = 365;
+
+fn unique_project(label: &str) -> String {
+    format!("{label}-{}", Uuid::new_v4().simple())
+}
+
+fn clickhouse_client() -> Option<Client> {
+    match std::env::var("TURMERIC_CLICKHOUSE_URL") {
+        Ok(url) => Some(turmeric_store::client(&url, "default", "")),
+        Err(_) if std::env::var("TURMERIC_REQUIRE_SERVICES").as_deref() == Ok("1") => {
+            panic!("TURMERIC_CLICKHOUSE_URL must be set when TURMERIC_REQUIRE_SERVICES=1")
+        }
+        Err(_) => {
+            eprintln!("skipping: TURMERIC_CLICKHOUSE_URL not set");
+            None
+        }
+    }
+}
+
+async fn nats_context() -> Option<jetstream::Context> {
+    match std::env::var("TURMERIC_NATS_URL") {
+        Ok(url) => {
+            let client = async_nats::connect(url).await.expect("connects to NATS");
+            Some(jetstream::new(client))
+        }
+        Err(_) if std::env::var("TURMERIC_REQUIRE_SERVICES").as_deref() == Ok("1") => {
+            panic!("TURMERIC_NATS_URL must be set when TURMERIC_REQUIRE_SERVICES=1")
+        }
+        Err(_) => {
+            eprintln!("skipping: TURMERIC_NATS_URL not set");
+            None
+        }
+    }
+}
+
+async fn ensure_stream(js: &jetstream::Context) {
+    stream::ensure_stream(
+        js,
+        &StreamSettings {
+            replicas: 1,
+            duplicate_window: Duration::from_secs(86_400),
+            max_age: Duration::from_secs(259_200),
+        },
+    )
+    .await
+    .expect("ensure_stream");
+}
+
+fn batch(project: &str, batch_id: &str, event_count: usize) -> IngestedBatch {
+    let ts: DateTime<Utc> = "2026-10-20T12:00:00.000Z".parse().expect("timestamp");
+    IngestedBatch {
+        batch_id: batch_id.into(),
+        project_id: project.into(),
+        received_at: ts,
+        sent_at: ts,
+        skew_ms: 0,
+        attempt: 1,
+        token_session_id: "session-1".into(),
+        token_user: None,
+        events: (0..event_count)
+            .map(|i| IngestedEvent {
+                uuid: Uuid::new_v4(),
+                event: "page_view".into(),
+                distinct_id: "anon-1".into(),
+                session_id: format!("sdk-{project}"),
+                client_ts: ts,
+                ts,
+                properties: json!({"$current_url": format!("https://app.test/{i}")})
+                    .as_object()
+                    .expect("object")
+                    .clone(),
+                groups: Default::default(),
+                release: "1.0.0".into(),
+                trace_id: String::new(),
+                span_id: String::new(),
+            })
+            .collect(),
+    }
+}
+
+#[derive(clickhouse::Row, Deserialize)]
+struct Count {
+    rows: u64,
+}
+
+#[derive(clickhouse::Row, Deserialize)]
+struct SessionCount {
+    events: u64,
+}
+
+async fn event_rows(client: &Client, project: &str) -> u64 {
+    client
+        .query("SELECT count() AS rows FROM turmeric.events WHERE project_id = ?")
+        .bind(project)
+        .fetch_one::<Count>()
+        .await
+        .expect("counts events")
+        .rows
+}
+
+async fn session_events(client: &Client, project: &str) -> u64 {
+    client
+        .query(
+            "SELECT countMerge(event_count) AS events FROM turmeric.sessions WHERE project_id = ? GROUP BY project_id",
+        )
+        .bind(project)
+        .fetch_one::<SessionCount>()
+        .await
+        .expect("counts session events")
+        .events
+}
+
+#[tokio::test]
+async fn migrate_twice_succeeds_and_records_each_version_once() {
+    let Some(client) = clickhouse_client() else {
+        return;
+    };
+    turmeric_store::migrate(&client).await.expect("first migrate");
+    turmeric_store::migrate(&client).await.expect("second migrate");
+    let recorded: Count = client
+        .query("SELECT count() AS rows FROM turmeric.schema_migrations FINAL WHERE version = 1")
+        .fetch_one()
+        .await
+        .expect("counts recorded versions");
+    assert_eq!(recorded.rows, 1);
+}
+
+#[tokio::test]
+async fn inserting_the_same_batch_twice_with_one_token_stores_it_once() {
+    let Some(client) = clickhouse_client() else {
+        return;
+    };
+    turmeric_store::migrate(&client).await.expect("migrates");
+    let project = unique_project("twice");
+    let batch = batch(&project, "b-1", 3);
+    let token = writer::dedup_token(1, 1, 1);
+    turmeric_store::insert_batch(&client, &batch, &token, RETENTION_DAYS)
+        .await
+        .expect("first insert");
+    turmeric_store::insert_batch(&client, &batch, &token, RETENTION_DAYS)
+        .await
+        .expect("second insert");
+    assert_eq!(event_rows(&client, &project).await, 3);
+    assert_eq!(session_events(&client, &project).await, 3);
+}
+
+#[tokio::test]
+async fn a_redelivered_stream_message_creates_no_duplicates() {
+    let Some(client) = clickhouse_client() else {
+        return;
+    };
+    let Some(js) = nats_context().await else {
+        return;
+    };
+    let _serial = STREAM.lock().await;
+    turmeric_store::migrate(&client).await.expect("migrates");
+    ensure_stream(&js).await;
+    let project = unique_project("redeliver");
+    let created_nanos = js
+        .get_stream(STREAM_NAME)
+        .await
+        .expect("stream")
+        .cached_info()
+        .created
+        .unix_timestamp_nanos();
+
+    let subject = ingest_subject(&project, SubjectKind::Events);
+    let payload = serde_json::to_vec(&batch(&project, "redeliver-1", 2)).expect("encodes");
+    js.publish(subject.clone(), payload.into())
+        .await
+        .expect("publishes")
+        .await
+        .expect("acknowledged by the stream");
+
+    let consumer = js
+        .get_stream(STREAM_NAME)
+        .await
+        .expect("stream")
+        .create_consumer(jetstream::consumer::pull::Config {
+            durable_name: Some(format!("redeliver-{project}")),
+            filter_subject: subject,
+            ack_policy: jetstream::consumer::AckPolicy::Explicit,
+            ack_wait: Duration::from_secs(1),
+            ..Default::default()
+        })
+        .await
+        .expect("creates a consumer with a short ack wait");
+    let settings = WriterSettings {
+        consumer_name: format!("redeliver-{project}"),
+        project_id: project.clone(),
+        retention_days: RETENTION_DAYS,
+    };
+
+    let mut messages = consumer.messages().await.expect("messages");
+    let first = messages.next().await.expect("a delivery").expect("ok");
+    let first_disposition = writer::store(&client, &settings, created_nanos, &first)
+        .await
+        .expect("first delivery stores");
+    assert_eq!(first_disposition, writer::Disposition::Ack);
+    drop(first);
+
+    let second = messages.next().await.expect("a redelivery").expect("ok");
+    assert_eq!(
+        second.info().expect("info").delivered,
+        2,
+        "the message must come back as a redelivery"
+    );
+    let second_disposition = writer::store(&client, &settings, created_nanos, &second)
+        .await
+        .expect("redelivery stores");
+    assert_eq!(second_disposition, writer::Disposition::Ack);
+
+    assert_eq!(event_rows(&client, &project).await, 2);
+    assert_eq!(session_events(&client, &project).await, 2);
+}
+
+#[tokio::test]
+async fn the_writer_stores_a_published_batch_end_to_end() {
+    let Some(client) = clickhouse_client() else {
+        return;
+    };
+    let Some(js) = nats_context().await else {
+        return;
+    };
+    let _serial = STREAM.lock().await;
+    turmeric_store::migrate(&client).await.expect("migrates");
+    ensure_stream(&js).await;
+    let project = unique_project("e2e");
+    let payload = serde_json::to_vec(&batch(&project, "e2e-1", 4)).expect("encodes");
+    js.publish(ingest_subject(&project, SubjectKind::Events), payload.into())
+        .await
+        .expect("publishes")
+        .await
+        .expect("acknowledged by the stream");
+
+    let settings = WriterSettings {
+        consumer_name: format!("e2e-{project}"),
+        project_id: project.clone(),
+        retention_days: RETENTION_DAYS,
+    };
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let writer = tokio::spawn(writer::run(
+        js.clone(),
+        client.clone(),
+        settings,
+        async move {
+            let _ = stopped.await;
+        },
+    ));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while event_rows(&client, &project).await < 4 {
+        assert!(tokio::time::Instant::now() < deadline, "rows never arrived");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let _ = stop.send(());
+    writer
+        .await
+        .expect("writer task joins")
+        .expect("writer exits cleanly on shutdown");
+    assert_eq!(event_rows(&client, &project).await, 4);
+    assert_eq!(session_events(&client, &project).await, 4);
+}

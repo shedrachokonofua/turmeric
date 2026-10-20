@@ -11,9 +11,7 @@ use async_nats::jetstream::{
 };
 use clickhouse::Client;
 use futures_util::StreamExt as _;
-use turmeric_protocol::{
-    STREAM_NAME, SubjectKind, ingest_subject, ingested::IngestedBatch,
-};
+use turmeric_protocol::{STREAM_NAME, SubjectKind, ingest_subject, ingested::IngestedBatch};
 
 use crate::insert::insert_batch;
 
@@ -26,6 +24,17 @@ pub struct WriterSettings {
     pub consumer_name: String,
     pub project_id: String,
     pub retention_days: u32,
+}
+
+/// How a delivered message must be settled once its batch has been handled.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Disposition {
+    /// The batch is stored.
+    Ack,
+    /// The insert failed; JetStream redelivers the message after this delay.
+    Nak(Duration),
+    /// The payload can never be stored, so redelivering it would never help.
+    Term,
 }
 
 /// Identifies one stored batch for ClickHouse's insert deduplication. The
@@ -76,50 +85,57 @@ pub async fn run(
         let message = next
             .ok_or_else(|| anyhow!("consumer {} stopped delivering", settings.consumer_name))?
             .context("receiving from the consumer")?;
-        write(&client, &settings, created_nanos, message).await?;
+        deliver(&client, &settings, created_nanos, &message).await?;
     }
 }
 
-async fn write(
+/// Stores the batch in `message` and settles the delivery accordingly.
+pub async fn deliver(
     client: &Client,
     settings: &WriterSettings,
     created_nanos: i128,
-    message: jetstream::Message,
+    message: &jetstream::Message,
 ) -> Result<()> {
-    let (sequence, delivered) = {
-        let info = message
-            .info()
-            .map_err(|err| anyhow!("reading the message metadata: {err}"))?;
-        (info.stream_sequence, info.delivered)
+    let disposition = store(client, settings, created_nanos, message).await?;
+    let kind = match disposition {
+        Disposition::Ack => AckKind::Ack,
+        Disposition::Nak(delay) => AckKind::Nak(Some(delay)),
+        Disposition::Term => AckKind::Term,
     };
+    message
+        .ack_with(kind)
+        .await
+        .map_err(|err| anyhow!("settling a delivered batch: {err}"))
+}
+
+/// Inserts the batch in `message` and reports how the delivery should be
+/// settled, without settling it. The caller owns the settlement; use
+/// [`deliver`] unless the settlement itself is under test.
+pub async fn store(
+    client: &Client,
+    settings: &WriterSettings,
+    created_nanos: i128,
+    message: &jetstream::Message,
+) -> Result<Disposition> {
+    let info = message
+        .info()
+        .map_err(|err| anyhow!("reading the message metadata: {err}"))?;
+    let sequence = info.stream_sequence;
     let batch: IngestedBatch = match serde_json::from_slice(&message.payload) {
         Ok(batch) => batch,
         Err(err) => {
-            // Permanent: ingest only publishes valid batches, so this payload
-            // can never be written and retrying it would never succeed.
             eprintln!("ch-writer: terminating undecodable batch at sequence {sequence}: {err}");
-            message
-                .ack_with(AckKind::Term)
-                .await
-                .map_err(|err| anyhow!("terminating an undecodable batch: {err}"))?;
-            return Ok(());
+            return Ok(Disposition::Term);
         }
     };
     let token = dedup_token(created_nanos, sequence, sequence);
     match insert_batch(client, &batch, &token, settings.retention_days).await {
-        Ok(()) => message
-            .ack()
-            .await
-            .map_err(|err| anyhow!("acking a written batch: {err}"))?,
+        Ok(()) => Ok(Disposition::Ack),
         Err(err) => {
             eprintln!("ch-writer: batch {token} not written, retrying: {err:#}");
-            message
-                .ack_with(AckKind::Nak(Some(nak_delay(delivered))))
-                .await
-                .map_err(|err| anyhow!("naking a batch that was not written: {err}"))?;
+            Ok(Disposition::Nak(nak_delay(info.delivered)))
         }
     }
-    Ok(())
 }
 
 /// Backoff for the nth delivery: 1 s, then doubling, capped at 60 s.
