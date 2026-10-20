@@ -28,6 +28,7 @@ axum = "0.8.9"
 base64 = "0.23.1"
 bytes = "1.12.1"
 chrono = { version = "0.4.45", features = ["serde"] }
+clickhouse = { version = "0.15.3", features = ["chrono", "uuid"] }
 clap = { version = "4.6.7", features = ["derive", "env"] }
 flate2 = "1.1.10"
 futures-util = "0.3.34"
@@ -45,6 +46,7 @@ toml = "1.1.8"
 tower = "0.5.3"
 turmeric-ingest = { path = "crates/turmeric-ingest" }
 turmeric-protocol = { path = "crates/turmeric-protocol" }
+turmeric-store = { path = "crates/turmeric-store" }
 turmeric-token = { path = "crates/turmeric-token" }
 url = "2.5.8"
 uuid = { version = "1.28.0", features = ["serde"] }
