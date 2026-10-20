@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import * as echarts from 'echarts/core';
   import { LineChart } from 'echarts/charts';
   import { GridComponent, TooltipComponent, LegendComponent } from 'echarts/components';
@@ -77,7 +77,7 @@
         if (!controller.signal.aborted) eventError = String(error);
       } finally { loading = false; }
     };
-    void poll();
+    untrack(() => { void poll(); });
     const timer = setInterval(poll, 2000);
     return () => { controller.abort(); clearInterval(timer); };
   });
