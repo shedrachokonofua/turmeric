@@ -38,6 +38,13 @@
     {"input": "https://1234567890.example.com/p?code=abc", "output": "https://[REDACTED:digits].example.com/p?code=[REDACTED:oauth]"},
     {"input": "/callback?code=abc", "output": "/callback?code=[REDACTED:oauth]"},
     {"input": "/cb#access_token=t1&x=1", "output": "/cb#access_token=[REDACTED:oauth]&x=1"},
+    {"input": "/p//x@y?code=abc", "output": "/p//x@y?code=[REDACTED:oauth]"},
+    {"input": "/a//b@c/d", "output": "/a//b@c/d"},
+    {"input": "/assets//img@2x?token=SECRET", "output": "/assets//img@2x?token=[REDACTED:oauth]"},
+    {"input": "/assets//img@2x.png?token=SECRET", "output": "/assets//[REDACTED:email]?token=[REDACTED:oauth]"},
+    {"input": "custom+scheme://u:p@host.test/cb?code=abc", "output": "custom+scheme://host.test/cb?code=[REDACTED:oauth]"},
+    {"input": " https://u:p@host.test/cb?code=abc", "output": " https://host.test/cb?code=[REDACTED:oauth]"},
+    {"input": "ht\ttps://u:p@host.test/cb?code=abc", "output": "ht\ttps://host.test/cb?code=[REDACTED:oauth]"},
     {"input": "https://app.example/#/cb?code=abc&state=xyz", "output": "https://app.example/#/cb?code=[REDACTED:oauth]&state=[REDACTED:oauth]"}
   ]
 }

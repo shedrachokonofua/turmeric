@@ -139,17 +139,15 @@ fn valid_project_id(id: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
 }
 
-/// `scheme://host[:port]` with no path, query, fragment or userinfo. `Url`
-/// rejects an empty host, a non-numeric port and unbalanced brackets. It accepts
-/// an empty port (`host:`), so that is checked on the raw authority.
+/// Accepts only an http(s) origin that the URL parser serializes back to the
+/// same string. A browser sends its serialized origin in the `Origin` header,
+/// and token verification is an exact match, so an entry that serializes
+/// differently (trailing space, backslash, default or zero-padded port,
+/// uppercase) could never match and would mint a token that is unusable.
 fn valid_origin(origin: &str) -> bool {
-    let Some((_, authority)) = origin.split_once("://") else {
-        return false;
-    };
-    Url::parse(origin).is_ok_and(|url| url.host().is_some())
-        && !authority.is_empty()
-        && !authority.contains(['/', '?', '#', '@'])
-        && !authority.ends_with(':')
+    Url::parse(origin).is_ok_and(|url| {
+        matches!(url.scheme(), "http" | "https") && url.origin().ascii_serialization() == origin
+    })
 }
 
 #[cfg(test)]
@@ -210,15 +208,25 @@ mod tests {
             "http://u@a.test",
             "http://a.test?x",
             "http://a.test#x",
+            "http://a.test ",
+            "http://a.te\tst",
+            "http://a.test\\evil.test",
+            "http://a.test:080",
+            "http://a.test:80",
+            "https://a.test:443",
+            "HTTP://a.test",
+            "http://A.test",
+            "javascript://a.test",
+            "ftp://a.test",
         ] {
-            let msg = invalid_message(&project("dev", &format!("\"{origin}\""), "k1", &key()));
+            let msg = invalid_message(&project("dev", &format!("'{origin}'"), "k1", &key()));
             assert!(msg.contains("scheme://host"), "{origin}: {msg}");
         }
     }
 
     #[test]
     fn origins_in_scheme_host_port_form_load() {
-        let origins = "\"http://127.0.0.1:4173\", \"http://localhost\", \"http://a.test:80\", \"http://[::1]:4173\"";
+        let origins = "\"http://127.0.0.1:4173\", \"http://localhost\", \"http://a.test:8080\", \"http://[::1]:4173\"";
         Config::parse(&project("dev", origins, "k1", &key()), "test.toml").expect("loads");
     }
 

@@ -101,6 +101,9 @@ fn mint_token(config: &Config, args: &MintArgs, now: i64) -> Result<String> {
     if args.ttl_secs < 1 {
         bail!("--ttl-secs must be at least 1");
     }
+    let Some(exp) = now.checked_add(args.ttl_secs) else {
+        bail!("--ttl-secs {} overflows the token expiry", args.ttl_secs);
+    };
     let kid = args
         .kid
         .clone()
@@ -115,7 +118,7 @@ fn mint_token(config: &Config, args: &MintArgs, now: i64) -> Result<String> {
         session_id: args.session_id.clone(),
         user: args.user.clone(),
         iat: now,
-        exp: now + args.ttl_secs,
+        exp,
     };
     Ok(mint(&claims, key))
 }
@@ -161,6 +164,16 @@ mod tests {
         assert_eq!(claims.project, "dev");
         assert_eq!(claims.session_id, "s1");
         assert_eq!(claims.exp - claims.iat, DEFAULT_TTL_SECS);
+    }
+
+    #[test]
+    fn ttl_that_overflows_the_expiry_is_refused() {
+        let oversized = MintArgs {
+            ttl_secs: i64::MAX,
+            ..args(ORIGIN)
+        };
+        let err = mint_token(&config(), &oversized, NOW).unwrap_err();
+        assert!(err.to_string().contains("--ttl-secs"), "{err}");
     }
 
     #[test]

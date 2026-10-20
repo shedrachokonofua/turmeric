@@ -119,10 +119,10 @@ fn verify_mac(key: &[u8], message: &[u8], sig: &[u8]) -> Result<(), TokenError> 
 }
 
 fn check_time(claims: &Claims, now_unix: i64) -> Result<(), TokenError> {
-    if claims.exp + LEEWAY_SECS < now_unix {
+    if claims.exp.saturating_add(LEEWAY_SECS) < now_unix {
         return Err(TokenError::Expired);
     }
-    if claims.iat - LEEWAY_SECS > now_unix {
+    if claims.iat.saturating_sub(LEEWAY_SECS) > now_unix {
         return Err(TokenError::NotYetValid);
     }
     Ok(())

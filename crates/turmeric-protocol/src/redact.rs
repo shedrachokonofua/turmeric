@@ -55,12 +55,24 @@ pub fn redact_url(input: &str) -> String {
 /// Removes `user[:password]@` from the authority. This works on the text rather
 /// than the parsed URL: `Url` refuses to clear userinfo from a URL with no host,
 /// such as `foo://u:p@/x`, and that would leave the credential in place.
+///
+/// A `//` opens an authority only at the start of the input or directly after a
+/// scheme. Anywhere else it is path data, as in `/p//x@y`, and is left intact.
 fn strip_userinfo(input: &str) -> String {
     let prefix_end = input.find(['?', '#']).unwrap_or(input.len());
     let (prefix, tail) = input.split_at(prefix_end);
     let Some(slashes) = prefix.find("//") else {
         return input.to_owned();
     };
+    let before: String = prefix[..slashes]
+        .trim_start_matches(|c: char| c <= ' ')
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+        .collect();
+    let opens_authority = before.is_empty() || before.strip_suffix(':').is_some_and(is_scheme);
+    if !opens_authority {
+        return input.to_owned();
+    }
     let (head, rest) = prefix.split_at(slashes + 2);
     let authority_end = rest.find('/').unwrap_or(rest.len());
     let (authority, path) = rest.split_at(authority_end);
@@ -68,6 +80,13 @@ fn strip_userinfo(input: &str) -> String {
         Some(at) => format!("{head}{}{path}{tail}", &authority[at + 1..]),
         None => input.to_owned(),
     }
+}
+
+/// RFC 3986 scheme: a letter, then letters, digits, `+`, `-` or `.`.
+fn is_scheme(s: &str) -> bool {
+    let mut chars = s.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
 }
 
 /// A key may follow `?`, `&` or `#`, so a hash route such as `#/cb?code=…` and

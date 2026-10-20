@@ -53,6 +53,14 @@ fn mac_is_checked_over_the_received_payload_bytes() {
 }
 
 #[test]
+fn expiry_at_the_integer_limit_verifies_without_overflow() {
+    let mut far = claims();
+    far.exp = i64::MAX;
+    let token = mint(&far, KEY);
+    assert_eq!(verify(&token, &keys, NOW, None), Ok(far));
+}
+
+#[test]
 fn token_signed_with_a_different_key_is_rejected() {
     let token = mint(&claims(), &[9u8; 32]);
     assert_eq!(
