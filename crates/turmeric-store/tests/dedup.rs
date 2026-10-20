@@ -270,6 +270,57 @@ async fn a_redelivered_stream_message_creates_no_duplicates() {
 }
 
 #[tokio::test]
+async fn an_undecodable_payload_is_terminated_not_redelivered() {
+    let Some(client) = clickhouse_client() else {
+        return;
+    };
+    let Some(js) = nats_context().await else {
+        return;
+    };
+    let _serial = STREAM.lock().await;
+    turmeric_store::migrate(&client).await.expect("migrates");
+    ensure_stream(&js).await;
+    let project = unique_project("garbage");
+    let subject = ingest_subject(&project, SubjectKind::Events);
+    js.publish(subject.clone(), b"not a batch".to_vec().into())
+        .await
+        .expect("publishes")
+        .await
+        .expect("acknowledged by the stream");
+    let consumer = js
+        .get_stream(STREAM_NAME)
+        .await
+        .expect("stream")
+        .create_consumer(jetstream::consumer::pull::Config {
+            durable_name: Some(format!("garbage-{project}")),
+            filter_subject: subject,
+            ack_policy: jetstream::consumer::AckPolicy::Explicit,
+            ack_wait: Duration::from_secs(1),
+            ..Default::default()
+        })
+        .await
+        .expect("creates a consumer");
+    let created_nanos = js
+        .get_stream(STREAM_NAME)
+        .await
+        .expect("stream")
+        .cached_info()
+        .created
+        .unix_timestamp_nanos();
+    let settings = WriterSettings {
+        consumer_name: format!("garbage-{project}"),
+        project_id: project.clone(),
+        retention_days: RETENTION_DAYS,
+    };
+    let mut messages = consumer.messages().await.expect("messages");
+    let message = messages.next().await.expect("a delivery").expect("ok");
+    let disposition = writer::store(&client, &settings, created_nanos, &message)
+        .await
+        .expect("classifies the payload");
+    assert_eq!(disposition, writer::Disposition::Term);
+}
+
+#[tokio::test]
 async fn starting_the_writer_updates_an_existing_consumer_to_its_settings() {
     let Some(js) = nats_context().await else {
         return;
