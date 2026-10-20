@@ -68,6 +68,22 @@ describe("URL redaction before egress", () => {
     expect(pushed[0]!.properties.$current_url).toBe("https://app.example.test/checkout?order=1");
   });
 
+  test("a $pathname carrying an email is redacted before it is queued", () => {
+    const { capture, pushed } = harness({
+      page: () => ({ ...PAGE, url: "https://app.example.test/users/ada@example.com/profile" }),
+    });
+    capture.enqueue("$pageview", {});
+    expect(pushed[0]!.properties.$pathname).toBe("/users/[REDACTED:email]/profile");
+  });
+
+  test("a caller cannot pass a raw $pathname that bypasses redaction", () => {
+    const { capture, pushed } = harness({
+      page: () => ({ ...PAGE, url: "https://app.example.test/users/ada@example.com" }),
+    });
+    capture.enqueue("$pageview", { $pathname: "/users/ada@example.com" });
+    expect(pushed[0]!.properties.$pathname).toBe("/users/[REDACTED:email]");
+  });
+
   test("the page URL is redacted when it carries an OAuth code", () => {
     const { capture, pushed } = harness({
       page: () => ({ ...PAGE, url: "https://app.example.test/cb?code=abc123&state=xyz" }),

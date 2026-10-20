@@ -61,11 +61,17 @@ export function createTransport(opts: TransportOptions): Transport {
       }
       return;
     }
-    void opts.outbox.save(batch);
+    keepaliveInFlightBytes += size;
+    void opts.outbox
+      .save(batch)
+      .then(() => dispatchUnload(target, json, size));
+  }
+
+  function dispatchUnload(target: string, json: string, size: number): void {
     if (sendBeacon(target, new Blob([json], { type: "text/plain" }))) {
+      keepaliveInFlightBytes -= size;
       return;
     }
-    keepaliveInFlightBytes += size;
     void fetchFn(target, {
       method: "POST",
       credentials: "omit",

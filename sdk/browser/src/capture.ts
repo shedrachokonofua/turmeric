@@ -71,7 +71,6 @@ function buildEvent(
     $lib_version: SDK_INFO.version,
     $release: opts.release,
     $host: url.host,
-    $pathname: url.pathname,
     $title: redactText(page.title),
     $viewport_width: page.viewportWidth,
     $viewport_height: page.viewportHeight,
@@ -89,6 +88,7 @@ function buildEvent(
       ...properties,
       $current_url: redactUrl(page.url),
       $referrer: redactUrl(page.referrer),
+      $pathname: redactUrl(url.pathname),
     },
   };
 }

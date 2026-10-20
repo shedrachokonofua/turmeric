@@ -27,6 +27,16 @@ function batch(events: Event[]): Batch {
   };
 }
 
+async function waitFor(condition: () => boolean, timeoutMs = 2000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!condition()) {
+    if (Date.now() > deadline) {
+      throw new Error("condition not met before timeout");
+    }
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}
+
 function bytes(text: string): number {
   return new TextEncoder().encode(text).length;
 }
@@ -54,8 +64,7 @@ describe("unload beacon", () => {
     };
     const { transport } = await setup(beacon, async () => new Response(null, { status: 200 }));
     transport.unload(batch([event(1), event(2)]));
-    await Promise.resolve();
-    await new Promise((r) => setTimeout(r, 0));
+    await waitFor(() => bodies.length === 1);
     expect(bodies).toHaveLength(1);
     expect(JSON.parse(bodies[0]!).events).toHaveLength(2);
   });
@@ -68,6 +77,7 @@ describe("unload beacon", () => {
     };
     const { transport } = await setup(beacon, async () => new Response(null, { status: 200 }));
     transport.unload(batch(Array.from({ length: 12 }, (_, i) => event(i, 9000))));
+    await waitFor(() => sent.length > 1);
     expect(sent.length).toBeGreaterThan(1);
     for (const size of sent) {
       expect(size).toBeLessThanOrEqual(KEEPALIVE_BUDGET_BYTES);
@@ -82,9 +92,37 @@ describe("unload beacon", () => {
     };
     const { transport } = await setup(() => false, fetch);
     transport.unload(batch([event(1)]));
+    await waitFor(() => keepalive.length === 1);
     expect(keepalive).toHaveLength(1);
     expect(keepalive[0]!.keepalive).toBe(true);
     expect(JSON.parse(keepalive[0]!.body).events).toHaveLength(1);
+  });
+
+  test("the outbox save has committed before the beacon is handed to the browser", async () => {
+    const real = await openOutbox(new IDBFactory());
+    let saved = false;
+    let savedAtSend: boolean | undefined;
+    const outbox = {
+      ...real,
+      save: async (b: Batch, now?: number) => {
+        await real.save(b, now);
+        saved = true;
+      },
+    };
+    const transport = createTransport({
+      ingestUrl: INGEST,
+      token: "tmt1.payload.signature",
+      outbox,
+      fetch: async () => new Response(null, { status: 200 }),
+      sendBeacon: () => {
+        savedAtSend = saved;
+        return true;
+      },
+      gzip: false,
+    });
+    transport.unload(batch([event(1)]));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(savedAtSend).toBe(true);
   });
 
   test("the batch is persisted to the outbox before its unload send", async () => {
@@ -104,6 +142,7 @@ describe("unload beacon", () => {
     };
     const { transport } = await setup(beacon, async () => new Response(null, { status: 200 }));
     transport.unload(batch([event(1, KEEPALIVE_BUDGET_BYTES + 10)]));
+    await new Promise((r) => setTimeout(r, 20));
     expect(sent).toEqual([]);
   });
 });

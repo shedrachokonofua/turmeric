@@ -103,6 +103,7 @@ describe("page lifecycle", () => {
     });
     turmeric.capture("signup", {});
     listeners.pagehide!();
+    await waitFor(() => beacons.length === 1);
     expect(beacons).toHaveLength(1);
   });
 
