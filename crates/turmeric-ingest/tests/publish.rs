@@ -1,0 +1,196 @@
+//! Publishes through the real router into a real JetStream stream. Each test
+//! uses its own project id, so runs stay isolated on the shared stream.
+//!
+//! Without `TURMERIC_NATS_URL` these print a skip notice and return. With
+//! `TURMERIC_REQUIRE_SERVICES=1` they panic instead, so CI cannot pass by
+//! skipping.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_nats::jetstream;
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
+use futures_util::TryStreamExt;
+use serde_json::json;
+use tower::ServiceExt;
+use turmeric_ingest::handler::{self, AppState};
+use turmeric_ingest::pipeline::Limits;
+use turmeric_ingest::stream::{self, StreamSettings};
+
+const ORIGIN: &str = "http://127.0.0.1:4173";
+const KEY: &[u8] = &[7u8; 32];
+
+fn key_lookup(kid: &str) -> Option<Vec<u8>> {
+    (kid == "k1").then(|| KEY.to_vec())
+}
+
+fn token(project: &str, now: i64) -> String {
+    turmeric_token::mint(
+        &turmeric_token::Claims {
+            kid: "k1".into(),
+            project: project.into(),
+            origin: ORIGIN.into(),
+            session_id: "session-1".into(),
+            user: None,
+            iat: now - 10,
+            exp: now + 3600,
+        },
+        KEY,
+    )
+}
+
+fn batch(batch_id: &str, sent_at: &str) -> String {
+    json!({
+        "batch_id": batch_id,
+        "sent_at": sent_at,
+        "attempt": 1,
+        "sdk": {"name": "turmeric-js", "version": "0.1.0"},
+        "events": [{
+            "uuid": "0f0d4a7e-6b1a-4e0e-9a55-2a5c8b1d9e11",
+            "event": "page_view",
+            "ts": sent_at,
+            "distinct_id": "anon-1",
+            "session_id": "sdk-1",
+            "properties": {"$current_url": "https://app.test/home"}
+        }]
+    })
+    .to_string()
+}
+
+async fn connect() -> Option<async_nats::Client> {
+    match std::env::var("TURMERIC_NATS_URL") {
+        Ok(url) => Some(async_nats::connect(url).await.expect("connects to NATS")),
+        Err(_) if std::env::var("TURMERIC_REQUIRE_SERVICES").as_deref() == Ok("1") => {
+            panic!("TURMERIC_NATS_URL must be set when TURMERIC_REQUIRE_SERVICES=1")
+        }
+        Err(_) => {
+            eprintln!("skipping: TURMERIC_NATS_URL not set");
+            None
+        }
+    }
+}
+
+/// Builds the stream with the spec settings and the router for `project`.
+async fn harness(project: &str) -> Option<(axum::Router, jetstream::Context)> {
+    let client = connect().await?;
+    let js = jetstream::new(client.clone());
+    stream::ensure_stream(
+        &js,
+        &StreamSettings {
+            replicas: 1,
+            duplicate_window: Duration::from_secs(86_400),
+            max_age: Duration::from_secs(259_200),
+        },
+    )
+    .await
+    .expect("ensure_stream");
+    let state = AppState {
+        limits: Arc::new(Limits {
+            project_id: project.into(),
+            allowed_origins: vec![ORIGIN.into()],
+            max_raw_bytes: 524_288,
+            max_decompressed_bytes: 4_194_304,
+            max_events_per_batch: 500,
+            max_json_depth: 32,
+        }),
+        keys: Arc::new(key_lookup),
+        jetstream: js.clone(),
+        body_timeout: Duration::from_secs(10),
+        max_raw_bytes: 524_288,
+        max_payload: client.server_info().max_payload,
+    };
+    Some((handler::router(state), js))
+}
+
+async fn post(app: axum::Router, token: &str, body: String) -> axum::response::Response {
+    app.oneshot(
+        Request::builder()
+            .method("POST")
+            .uri(format!("/_turmeric/e?t={token}"))
+            .header(header::ORIGIN, ORIGIN)
+            .header(header::CONTENT_TYPE, "text/plain")
+            .body(Body::from(body))
+            .expect("request builds"),
+    )
+    .await
+    .expect("responds")
+}
+
+fn unique_project(tag: &str) -> String {
+    format!("it-{tag}-{}", uuid::Uuid::new_v4().simple())
+}
+
+fn now() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+
+fn sent_at_now() -> String {
+    chrono::Utc::now()
+        .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+        .to_string()
+}
+
+#[tokio::test]
+async fn a_valid_post_is_200_and_lands_on_the_stream_with_its_subject_and_msg_id() {
+    let project = unique_project("ok");
+    let Some((app, js)) = harness(&project).await else {
+        return;
+    };
+    let batch_id = format!("batch-{}", uuid::Uuid::new_v4());
+    let response = post(
+        app,
+        &token(&project, now()),
+        batch(&batch_id, &sent_at_now()),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let subject = format!("turmeric.ingest.{project}.events");
+    let stream = js
+        .get_stream(turmeric_protocol::STREAM_NAME)
+        .await
+        .expect("stream exists");
+    let stored = stream
+        .get_last_raw_message_by_subject(&subject)
+        .await
+        .expect("message is stored");
+    assert_eq!(stored.subject.as_str(), subject);
+    assert_eq!(
+        stored.headers.get("Nats-Msg-Id").map(|v| v.as_str()),
+        Some(batch_id.as_str()),
+    );
+}
+
+#[tokio::test]
+async fn posting_the_same_batch_twice_is_200_both_times_and_stores_one_message() {
+    let project = unique_project("dup");
+    let Some((app, js)) = harness(&project).await else {
+        return;
+    };
+    let batch_id = format!("batch-{}", uuid::Uuid::new_v4());
+    let body = batch(&batch_id, &sent_at_now());
+    let token_text = token(&project, now());
+
+    let first = post(app.clone(), &token_text, body.clone()).await;
+    let second = post(app, &token_text, body).await;
+    assert_eq!(first.status(), StatusCode::OK);
+    assert_eq!(second.status(), StatusCode::OK);
+
+    let subject = format!("turmeric.ingest.{project}.events");
+    let stream = js
+        .get_stream(turmeric_protocol::STREAM_NAME)
+        .await
+        .expect("stream exists");
+    let mut per_subject = stream
+        .info_with_subjects(&subject)
+        .await
+        .expect("subject info");
+    let mut stored = 0;
+    while let Some((name, count)) = per_subject.try_next().await.expect("subject entry") {
+        if name == subject {
+            stored += count;
+        }
+    }
+    assert_eq!(stored, 1, "two posts of one batch_id store one message");
+}

@@ -25,5 +25,6 @@ uuid.workspace = true
 woothee.workspace = true
 
 [dev-dependencies]
+futures-util.workspace = true
 tower = { workspace = true, features = ["util"] }
 uuid = { workspace = true, features = ["v4"] }
