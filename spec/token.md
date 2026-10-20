@@ -34,6 +34,19 @@ Event `session_id` stays SDK-managed (30 min idle, 24 h max), so a token minted
 once cannot follow session rotation. Enforcing that the event session matches
 the token is deferred to M2, when token renewal at `/_turmeric/renew` lands.
 
+## Transport
+
+The token travels in the `t` query parameter of the ingest request:
+`POST /_turmeric/e?t=<token>`. The request body carries the batch and is never
+the token's carrier. A query parameter keeps the token out of the body that
+the SDK compresses and sends with `sendBeacon`, which cannot set custom
+headers.
+
+The request `Origin` is checked against `project.allowed_origins` before the
+token is parsed. A disallowed origin is `403 origin_not_allowed` even when the
+token is missing or malformed, so a probe from an unlisted origin learns
+nothing about token validity. The steps below then run on the token.
+
 ## Verification order
 
 Each step runs only after the previous one passes:
