@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { IDBFactory } from "fake-indexeddb";
-import { createTurmeric, type TurmericOptions } from "../src/index.ts";
+import { init, type TurmericOptions } from "../src/index.ts";
 import { openOutbox } from "../src/outbox.ts";
 import type { Batch } from "../src/wire.gen.ts";
 
@@ -15,7 +15,7 @@ async function decodeGzipBatch(body: BodyInit): Promise<Batch> {
 
 async function instance(overrides: Partial<TurmericOptions> = {}) {
   const sent: Batch[] = [];
-  const turmeric = await createTurmeric({
+  const turmeric = await init({
     token: TOKEN,
     ingestUrl: INGEST,
     setInterval: () => 0,

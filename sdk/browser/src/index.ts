@@ -39,7 +39,7 @@ export interface Turmeric {
 const DEFAULT_RATE_LIMIT: RateLimit = { perSecond: 10, burst: 100 };
 const DEFAULT_FLUSH_INTERVAL_MS = 3000;
 
-export async function createTurmeric(opts: TurmericOptions): Promise<Turmeric> {
+export async function init(opts: TurmericOptions): Promise<Turmeric> {
   const transport = createTransport({
     ingestUrl: opts.ingestUrl,
     token: opts.token,
