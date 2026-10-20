@@ -1,0 +1,336 @@
+//! `GET /api/v1/events` and `GET /api/v1/events/counts`: the minimal read API
+//! over `turmeric.events`. Every query is bound to the configured project id.
+
+use axum::{
+    Json,
+    extract::{Query, State},
+};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use chrono::{DateTime, TimeDelta, Utc};
+use clickhouse::Row;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use uuid::Uuid;
+
+use crate::{AppState, Problem};
+
+const DEFAULT_LIMIT: u32 = 50;
+const MAX_LIMIT: u32 = 500;
+const DEFAULT_COUNTS_WINDOW: TimeDelta = TimeDelta::hours(24);
+
+#[derive(Debug, Deserialize)]
+pub struct ListParams {
+    limit: Option<u32>,
+    cursor: Option<String>,
+    event: Option<String>,
+    session_id: Option<String>,
+    since: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CountsParams {
+    interval: Option<String>,
+    from: Option<String>,
+    to: Option<String>,
+}
+
+/// The position a page ends at. Events sort by `(ts, uuid)` descending, so the
+/// next page starts strictly below this pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Cursor {
+    ts_millis: i64,
+    uuid: Uuid,
+}
+
+impl Cursor {
+    fn encode(self) -> String {
+        let mut bytes = Vec::with_capacity(24);
+        bytes.extend_from_slice(&self.ts_millis.to_be_bytes());
+        bytes.extend_from_slice(self.uuid.as_bytes());
+        URL_SAFE_NO_PAD.encode(bytes)
+    }
+
+    fn decode(raw: &str) -> Result<Self, Problem> {
+        let invalid = || Problem::bad_request("cursor is not a valid cursor");
+        let bytes = URL_SAFE_NO_PAD.decode(raw).map_err(|_| invalid())?;
+        let (ts, uuid) = bytes.split_at_checked(8).ok_or_else(invalid)?;
+        Ok(Self {
+            ts_millis: i64::from_be_bytes(ts.try_into().map_err(|_| invalid())?),
+            uuid: Uuid::from_slice(uuid).map_err(|_| invalid())?,
+        })
+    }
+}
+
+#[derive(Debug, Row, Deserialize)]
+struct EventRow {
+    uuid: Uuid,
+    event: String,
+    distinct_id: String,
+    session_id: String,
+    #[serde(with = "clickhouse::serde::chrono::datetime64::millis")]
+    ts: DateTime<Utc>,
+    #[serde(with = "clickhouse::serde::chrono::datetime64::millis")]
+    client_ts: DateTime<Utc>,
+    #[serde(with = "clickhouse::serde::chrono::datetime64::millis")]
+    received_at: DateTime<Utc>,
+    properties: String,
+    groups: std::collections::BTreeMap<String, String>,
+    release: String,
+    trace_id: String,
+    span_id: String,
+}
+
+#[derive(Debug, Serialize)]
+struct EventView {
+    uuid: Uuid,
+    event: String,
+    distinct_id: String,
+    session_id: String,
+    ts: DateTime<Utc>,
+    client_ts: DateTime<Utc>,
+    received_at: DateTime<Utc>,
+    properties: Value,
+    groups: std::collections::BTreeMap<String, String>,
+    release: String,
+    trace_id: String,
+    span_id: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct EventsPage {
+    events: Vec<EventView>,
+    next_cursor: Option<String>,
+}
+
+pub async fn list(
+    State(state): State<AppState>,
+    Query(params): Query<ListParams>,
+) -> Result<Json<EventsPage>, Problem> {
+    let limit = parse_limit(params.limit)?;
+    let cursor = params.cursor.as_deref().map(Cursor::decode).transpose()?;
+    let since = params.since.as_deref().map(parse_time).transpose()?;
+
+    let mut filters = vec!["project_id = ?"];
+    if params.event.is_some() {
+        filters.push("event = ?");
+    }
+    if params.session_id.is_some() {
+        filters.push("session_id = ?");
+    }
+    if since.is_some() {
+        filters.push("ts >= fromUnixTimestamp64Milli(?)");
+    }
+    if cursor.is_some() {
+        filters.push("(toUnixTimestamp64Milli(ts), uuid) < (?, ?)");
+    }
+
+    let sql = format!(
+        "SELECT uuid, event, distinct_id, session_id, ts, client_ts, received_at, \
+         properties, groups, release, trace_id, span_id \
+         FROM turmeric.events WHERE {} ORDER BY ts DESC, uuid DESC LIMIT {}",
+        filters.join(" AND "),
+        limit + 1,
+    );
+    let mut query = state.clickhouse.query(&sql).bind(state.project_id.as_ref());
+    if let Some(event) = &params.event {
+        query = query.bind(event.as_str());
+    }
+    if let Some(session_id) = &params.session_id {
+        query = query.bind(session_id.as_str());
+    }
+    if let Some(since) = since {
+        query = query.bind(since.timestamp_millis());
+    }
+    if let Some(cursor) = cursor {
+        query = query.bind(cursor.ts_millis).bind(cursor.uuid);
+    }
+    let mut rows: Vec<EventRow> = query.fetch_all().await.map_err(|err| {
+        eprintln!("api: events query failed: {err}");
+        Problem::internal()
+    })?;
+
+    let next_cursor = if rows.len() > limit as usize {
+        rows.truncate(limit as usize);
+        rows.last().map(|row| {
+            Cursor {
+                ts_millis: row.ts.timestamp_millis(),
+                uuid: row.uuid,
+            }
+            .encode()
+        })
+    } else {
+        None
+    };
+    let events = rows
+        .into_iter()
+        .map(EventView::from_row)
+        .collect::<Result<_, _>>()?;
+    Ok(Json(EventsPage {
+        events,
+        next_cursor,
+    }))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Interval {
+    Minute,
+    Hour,
+    Day,
+}
+
+impl Interval {
+    fn parse(raw: Option<&str>) -> Result<Self, Problem> {
+        match raw {
+            None | Some("hour") => Ok(Self::Hour),
+            Some("minute") => Ok(Self::Minute),
+            Some("day") => Ok(Self::Day),
+            Some(other) => Err(Problem::bad_request(format!(
+                "interval must be minute, hour or day, not {other:?}"
+            ))),
+        }
+    }
+
+    /// Truncates to the bucket start in ClickHouse. `ts` is stored in UTC, so
+    /// these truncations are UTC buckets.
+    fn bucket_sql(self) -> &'static str {
+        match self {
+            Self::Minute => "toStartOfMinute(ts)",
+            Self::Hour => "toStartOfHour(ts)",
+            Self::Day => "toStartOfDay(ts)",
+        }
+    }
+}
+
+#[derive(Debug, Row, Deserialize)]
+struct CountRow {
+    event: String,
+    #[serde(with = "clickhouse::serde::chrono::datetime64::millis")]
+    bucket: DateTime<Utc>,
+    count: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CountsResponse {
+    interval: Interval,
+    series: Vec<CountSeries>,
+}
+
+#[derive(Debug, Serialize)]
+struct CountSeries {
+    event: String,
+    points: Vec<CountPoint>,
+}
+
+#[derive(Debug, Serialize)]
+struct CountPoint {
+    t: DateTime<Utc>,
+    count: u64,
+}
+
+pub async fn counts(
+    State(state): State<AppState>,
+    Query(params): Query<CountsParams>,
+) -> Result<Json<CountsResponse>, Problem> {
+    let interval = Interval::parse(params.interval.as_deref())?;
+    let to = match params.to.as_deref() {
+        Some(raw) => parse_time(raw)?,
+        None => Utc::now(),
+    };
+    let from = match params.from.as_deref() {
+        Some(raw) => parse_time(raw)?,
+        None => to - DEFAULT_COUNTS_WINDOW,
+    };
+    if from >= to {
+        return Err(Problem::bad_request("from must be before to"));
+    }
+
+    let sql = format!(
+        "SELECT event, {bucket} AS bucket, count() AS count \
+         FROM turmeric.events \
+         WHERE project_id = ? AND ts >= fromUnixTimestamp64Milli(?) AND ts < fromUnixTimestamp64Milli(?) \
+         GROUP BY event, bucket ORDER BY event, bucket",
+        bucket = interval.bucket_sql(),
+    );
+    let rows: Vec<CountRow> = state
+        .clickhouse
+        .query(&sql)
+        .bind(state.project_id.as_ref())
+        .bind(from.timestamp_millis())
+        .bind(to.timestamp_millis())
+        .fetch_all()
+        .await
+        .map_err(|err| {
+            eprintln!("api: counts query failed: {err}");
+            Problem::internal()
+        })?;
+
+    Ok(Json(CountsResponse {
+        interval,
+        series: group_series(rows),
+    }))
+}
+
+/// Rows arrive ordered by event then bucket, so each event's points are one
+/// contiguous run.
+fn group_series(rows: Vec<CountRow>) -> Vec<CountSeries> {
+    let mut series: Vec<CountSeries> = Vec::new();
+    for row in rows {
+        let point = CountPoint {
+            t: row.bucket,
+            count: row.count,
+        };
+        match series.last_mut() {
+            Some(current) if current.event == row.event => current.points.push(point),
+            _ => series.push(CountSeries {
+                event: row.event,
+                points: vec![point],
+            }),
+        }
+    }
+    series
+}
+
+fn parse_limit(raw: Option<u32>) -> Result<u32, Problem> {
+    let limit = raw.unwrap_or(DEFAULT_LIMIT);
+    if (1..=MAX_LIMIT).contains(&limit) {
+        Ok(limit)
+    } else {
+        Err(Problem::bad_request(format!(
+            "limit must be between 1 and {MAX_LIMIT}"
+        )))
+    }
+}
+
+fn parse_time(raw: &str) -> Result<DateTime<Utc>, Problem> {
+    DateTime::parse_from_rfc3339(raw)
+        .map(|time| time.with_timezone(&Utc))
+        .map_err(|_| Problem::bad_request(format!("{raw:?} is not an RFC 3339 timestamp")))
+}
+
+impl EventView {
+    fn from_row(row: EventRow) -> Result<Self, Problem> {
+        let properties: Map<String, Value> =
+            serde_json::from_str(&row.properties).map_err(|err| {
+                eprintln!(
+                    "api: stored properties for {} are not a JSON object: {err}",
+                    row.uuid
+                );
+                Problem::internal()
+            })?;
+        Ok(Self {
+            uuid: row.uuid,
+            event: row.event,
+            distinct_id: row.distinct_id,
+            session_id: row.session_id,
+            ts: row.ts,
+            client_ts: row.client_ts,
+            received_at: row.received_at,
+            properties: Value::Object(properties),
+            groups: row.groups,
+            release: row.release,
+            trace_id: row.trace_id,
+            span_id: row.span_id,
+        })
+    }
+}

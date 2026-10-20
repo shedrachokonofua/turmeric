@@ -44,6 +44,8 @@ enum Command {
     },
     /// Serve SDK event batches over HTTP and publish them to NATS JetStream.
     Ingest,
+    /// Serve the read API and the embedded UI over ClickHouse.
+    Api,
     /// Apply the ClickHouse schema. Safe to run again.
     Migrate,
     /// Write batches from NATS JetStream into ClickHouse until shutdown.
@@ -92,6 +94,11 @@ fn main() -> Result<()> {
                 .with_context(|| format!("loading {}", cli.config.display()))?;
             run_ingest(&config)
         }
+        Command::Api => {
+            let config = Config::load(&cli.config)
+                .with_context(|| format!("loading {}", cli.config.display()))?;
+            run_api(&config)
+        }
         Command::Migrate => {
             let config = Config::load(&cli.config)
                 .with_context(|| format!("loading {}", cli.config.display()))?;
@@ -103,6 +110,19 @@ fn main() -> Result<()> {
             run_worker(&config)
         }
     }
+}
+
+/// Serves the read API until SIGINT or SIGTERM.
+fn run_api(config: &Config) -> Result<()> {
+    let settings = turmeric_api::ServeSettings {
+        listen: config.api.listen,
+        project_id: config.project.id.clone(),
+        api_token: config.project.api_token.clone(),
+        clickhouse: clickhouse_client(config),
+    };
+    tokio::runtime::Runtime::new()
+        .context("starting the async runtime")?
+        .block_on(turmeric_api::serve(settings, shutdown_signal()))
 }
 
 fn run_migrate(config: &Config) -> Result<()> {

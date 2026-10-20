@@ -19,6 +19,7 @@ const DEFAULT_STREAM_REPLICAS: usize = 3;
 const DEFAULT_DUPLICATE_WINDOW_SECS: u64 = 86_400;
 const DEFAULT_MAX_AGE_SECS: u64 = 259_200;
 const DEFAULT_LISTEN: &str = "127.0.0.1:8081";
+const DEFAULT_API_LISTEN: &str = "127.0.0.1:8082";
 const DEFAULT_MAX_RAW_BYTES: usize = 524_288;
 const DEFAULT_MAX_DECOMPRESSED_BYTES: usize = 4_194_304;
 const DEFAULT_MAX_EVENTS_PER_BATCH: usize = 500;
@@ -34,6 +35,12 @@ pub struct Config {
     pub nats: NatsConfig,
     pub ingest: IngestConfig,
     pub clickhouse: ClickhouseConfig,
+    pub api: ApiConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApiConfig {
+    pub listen: SocketAddr,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,6 +71,7 @@ pub struct IngestConfig {
 #[derive(Debug)]
 pub struct ProjectConfig {
     pub id: String,
+    pub api_token: String,
     pub allowed_origins: Vec<String>,
     pub active_kid: String,
     pub signing_keys: BTreeMap<String, Vec<u8>>,
@@ -97,6 +105,13 @@ struct RawConfig {
     ingest: RawIngest,
     #[serde(default)]
     clickhouse: RawClickhouse,
+    #[serde(default)]
+    api: RawApi,
+}
+
+#[derive(Deserialize, Default)]
+struct RawApi {
+    listen: Option<SocketAddr>,
 }
 
 #[derive(Deserialize, Default)]
@@ -162,6 +177,7 @@ impl Config {
             nats: NatsConfig::validate(raw.nats)?,
             ingest: IngestConfig::validate(raw.ingest)?,
             clickhouse: ClickhouseConfig::validate(raw.clickhouse)?,
+            api: ApiConfig::validate(raw.api),
         })
     }
 }
@@ -200,6 +216,18 @@ impl NatsConfig {
             )));
         }
         Ok(url)
+    }
+}
+
+impl ApiConfig {
+    fn validate(raw: RawApi) -> Self {
+        Self {
+            listen: raw.listen.unwrap_or_else(|| {
+                DEFAULT_API_LISTEN
+                    .parse()
+                    .expect("DEFAULT_API_LISTEN is a socket address")
+            }),
+        }
     }
 }
 
@@ -308,6 +336,7 @@ impl ProjectConfig {
         }
         Ok(Self {
             id: raw.id,
+            api_token: raw.api_token,
             allowed_origins: raw.allowed_origins,
             active_kid: raw.active_kid,
             signing_keys,

@@ -1,0 +1,29 @@
+[package]
+name = "turmeric-api"
+description = "The read API over stored events and counts, and the embedded UI served at /app."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+base64.workspace = true
+chrono.workspace = true
+clickhouse.workspace = true
+rust-embed.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+subtle.workspace = true
+tokio = { workspace = true, features = ["net"] }
+uuid.workspace = true
+
+[dev-dependencies]
+chrono.workspace = true
+http-body-util.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tower = { workspace = true, features = ["util"] }
+turmeric-protocol.workspace = true
+turmeric-store.workspace = true
+uuid = { workspace = true, features = ["v4"] }
