@@ -5,6 +5,7 @@
 //! roles.
 
 use std::collections::BTreeMap;
+use std::net::SocketAddr;
 use std::path::Path;
 
 use serde::Deserialize;
@@ -12,10 +13,41 @@ use turmeric_token::decode_key;
 use url::Url;
 
 const DEFAULT_RETENTION_DAYS: u32 = 365;
+const NATS_URL_ENV: &str = "TURMERIC_NATS_URL";
+const DEFAULT_NATS_URL: &str = "nats://127.0.0.1:4222";
+const DEFAULT_STREAM_REPLICAS: usize = 3;
+const DEFAULT_DUPLICATE_WINDOW_SECS: u64 = 86_400;
+const DEFAULT_MAX_AGE_SECS: u64 = 259_200;
+const DEFAULT_LISTEN: &str = "127.0.0.1:8081";
+const DEFAULT_MAX_RAW_BYTES: usize = 524_288;
+const DEFAULT_MAX_DECOMPRESSED_BYTES: usize = 4_194_304;
+const DEFAULT_MAX_EVENTS_PER_BATCH: usize = 500;
+const DEFAULT_MAX_JSON_DEPTH: usize = 32;
+const DEFAULT_BODY_TIMEOUT_MS: u64 = 10_000;
 
 #[derive(Debug)]
 pub struct Config {
     pub project: ProjectConfig,
+    pub nats: NatsConfig,
+    pub ingest: IngestConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NatsConfig {
+    pub url: String,
+    pub stream_replicas: usize,
+    pub duplicate_window_secs: u64,
+    pub max_age_secs: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IngestConfig {
+    pub listen: SocketAddr,
+    pub max_raw_bytes: usize,
+    pub max_decompressed_bytes: usize,
+    pub max_events_per_batch: usize,
+    pub max_json_depth: usize,
+    pub body_timeout_ms: u64,
 }
 
 #[derive(Debug)]
@@ -47,6 +79,28 @@ pub enum ConfigError {
 #[derive(Deserialize)]
 struct RawConfig {
     project: RawProject,
+    #[serde(default)]
+    nats: RawNats,
+    #[serde(default)]
+    ingest: RawIngest,
+}
+
+#[derive(Deserialize, Default)]
+struct RawNats {
+    url: Option<String>,
+    stream_replicas: Option<usize>,
+    duplicate_window_secs: Option<u64>,
+    max_age_secs: Option<u64>,
+}
+
+#[derive(Deserialize, Default)]
+struct RawIngest {
+    listen: Option<SocketAddr>,
+    max_raw_bytes: Option<usize>,
+    max_decompressed_bytes: Option<usize>,
+    max_events_per_batch: Option<usize>,
+    max_json_depth: Option<usize>,
+    body_timeout_ms: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -60,12 +114,18 @@ struct RawProject {
 }
 
 impl Config {
+    /// `TURMERIC_NATS_URL` overrides `nats.url` from the file, so one deployment
+    /// file serves hosts that reach NATS at different addresses.
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
         let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
             path: path.display().to_string(),
             source,
         })?;
-        Self::parse(&text, &path.display().to_string())
+        let mut config = Self::parse(&text, &path.display().to_string())?;
+        if let Ok(url) = std::env::var(NATS_URL_ENV) {
+            config.nats.url = NatsConfig::validate_url(url)?;
+        }
+        Ok(config)
     }
 
     fn parse(text: &str, path: &str) -> Result<Self, ConfigError> {
@@ -75,7 +135,88 @@ impl Config {
         })?;
         Ok(Self {
             project: ProjectConfig::validate(raw.project)?,
+            nats: NatsConfig::validate(raw.nats)?,
+            ingest: IngestConfig::validate(raw.ingest)?,
         })
+    }
+}
+
+impl NatsConfig {
+    fn validate(raw: RawNats) -> Result<Self, ConfigError> {
+        let url = Self::validate_url(raw.url.unwrap_or_else(|| DEFAULT_NATS_URL.to_owned()))?;
+        let stream_replicas = raw.stream_replicas.unwrap_or(DEFAULT_STREAM_REPLICAS);
+        if stream_replicas < 1 {
+            return Err(invalid("nats.stream_replicas must be at least 1".into()));
+        }
+        let duplicate_window_secs = raw
+            .duplicate_window_secs
+            .unwrap_or(DEFAULT_DUPLICATE_WINDOW_SECS);
+        if duplicate_window_secs < 1 {
+            return Err(invalid(
+                "nats.duplicate_window_secs must be at least 1".into(),
+            ));
+        }
+        let max_age_secs = raw.max_age_secs.unwrap_or(DEFAULT_MAX_AGE_SECS);
+        if max_age_secs < 1 {
+            return Err(invalid("nats.max_age_secs must be at least 1".into()));
+        }
+        Ok(Self {
+            url,
+            stream_replicas,
+            duplicate_window_secs,
+            max_age_secs,
+        })
+    }
+
+    fn validate_url(url: String) -> Result<String, ConfigError> {
+        if !Url::parse(&url).is_ok_and(|u| matches!(u.scheme(), "nats" | "tls")) {
+            return Err(invalid(format!(
+                "nats.url {url:?} must be a nats:// or tls:// URL"
+            )));
+        }
+        Ok(url)
+    }
+}
+
+impl IngestConfig {
+    fn validate(raw: RawIngest) -> Result<Self, ConfigError> {
+        let listen = match raw.listen {
+            Some(addr) => addr,
+            None => DEFAULT_LISTEN
+                .parse()
+                .expect("DEFAULT_LISTEN is a socket address"),
+        };
+        let config = Self {
+            listen,
+            max_raw_bytes: raw.max_raw_bytes.unwrap_or(DEFAULT_MAX_RAW_BYTES),
+            max_decompressed_bytes: raw
+                .max_decompressed_bytes
+                .unwrap_or(DEFAULT_MAX_DECOMPRESSED_BYTES),
+            max_events_per_batch: raw
+                .max_events_per_batch
+                .unwrap_or(DEFAULT_MAX_EVENTS_PER_BATCH),
+            max_json_depth: raw.max_json_depth.unwrap_or(DEFAULT_MAX_JSON_DEPTH),
+            body_timeout_ms: raw.body_timeout_ms.unwrap_or(DEFAULT_BODY_TIMEOUT_MS),
+        };
+        let positive = [
+            ("ingest.max_raw_bytes", config.max_raw_bytes as u64),
+            (
+                "ingest.max_decompressed_bytes",
+                config.max_decompressed_bytes as u64,
+            ),
+            (
+                "ingest.max_events_per_batch",
+                config.max_events_per_batch as u64,
+            ),
+            ("ingest.max_json_depth", config.max_json_depth as u64),
+            ("ingest.body_timeout_ms", config.body_timeout_ms),
+        ];
+        for (name, value) in positive {
+            if value < 1 {
+                return Err(invalid(format!("{name} must be at least 1")));
+            }
+        }
+        Ok(config)
     }
 }
 
@@ -257,5 +398,46 @@ mod tests {
             .replace("active_kid", "retention_days = 0\nactive_kid");
         let msg = invalid_message(&text);
         assert!(msg.contains("retention_days"), "{msg}");
+    }
+
+    fn with_tables(tables: &str) -> String {
+        format!(
+            "{}\n{tables}",
+            project("dev", "\"http://a.test\"", "k1", &key())
+        )
+    }
+
+    #[test]
+    fn nats_and_ingest_tables_default_to_the_spec_values() {
+        let config =
+            Config::parse(&project("dev", "\"http://a.test\"", "k1", &key()), "t").expect("loads");
+        assert_eq!(config.nats.url, "nats://127.0.0.1:4222");
+        assert_eq!(config.nats.stream_replicas, 3);
+        assert_eq!(config.nats.duplicate_window_secs, 86_400);
+        assert_eq!(config.nats.max_age_secs, 259_200);
+        assert_eq!(config.ingest.listen.to_string(), "127.0.0.1:8081");
+        assert_eq!(config.ingest.max_raw_bytes, 524_288);
+        assert_eq!(config.ingest.max_decompressed_bytes, 4_194_304);
+        assert_eq!(config.ingest.max_events_per_batch, 500);
+        assert_eq!(config.ingest.max_json_depth, 32);
+        assert_eq!(config.ingest.body_timeout_ms, 10_000);
+    }
+
+    #[test]
+    fn nats_url_that_is_not_a_nats_url_is_rejected() {
+        let msg = invalid_message(&with_tables("[nats]\nurl = \"http://127.0.0.1:4222\""));
+        assert!(msg.contains("nats.url"), "{msg}");
+    }
+
+    #[test]
+    fn zero_ingest_cap_is_rejected() {
+        let msg = invalid_message(&with_tables("[ingest]\nmax_raw_bytes = 0"));
+        assert!(msg.contains("ingest.max_raw_bytes"), "{msg}");
+    }
+
+    #[test]
+    fn zero_stream_replicas_is_rejected() {
+        let msg = invalid_message(&with_tables("[nats]\nstream_replicas = 0"));
+        assert!(msg.contains("nats.stream_replicas"), "{msg}");
     }
 }
