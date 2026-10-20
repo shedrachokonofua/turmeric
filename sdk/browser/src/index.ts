@@ -18,6 +18,13 @@ export interface TurmericOptions {
   page?: () => PageContext;
   gzip?: boolean;
   setInterval?: (run: () => void, ms: number) => unknown;
+  lifecycle?: Lifecycle;
+  sendBeacon?: (url: string, body: Blob) => boolean;
+  clock?: () => number;
+}
+
+export interface Lifecycle {
+  on(name: "pagehide" | "pageshow" | "visibilitychange", run: (e?: { persisted: boolean }) => void): void;
 }
 
 export interface Turmeric {
@@ -38,25 +45,40 @@ export async function createTurmeric(opts: TurmericOptions): Promise<Turmeric> {
     token: opts.token,
     outbox: opts.outbox,
     fetch: opts.fetch,
+    sendBeacon: opts.sendBeacon,
     gzip: opts.gzip ?? true,
   });
   const delivery = createDelivery(transport);
   const schedule = opts.setInterval ?? ((run, ms) => setInterval(run, ms));
   schedule(() => void delivery.flush(), opts.flushIntervalMs ?? DEFAULT_FLUSH_INTERVAL_MS);
+  const clock = opts.clock ?? (() => Date.now());
   const page = opts.page ?? defaultPage;
   const capture = createCapture({
     distinctId: () => anonymousDistinctId(),
-    sessionId: () => touchSession().id,
+    sessionId: () => touchSession(clock()).id,
     release: opts.release,
     beforeSend: opts.before_send,
     rateLimit: opts.rateLimit ?? DEFAULT_RATE_LIMIT,
     push: (event: Event) => delivery.push(event),
-    clock: () => Date.now(),
+    clock,
     uuid: () => uuidv7(),
     page,
   });
 
   await transport.replay();
+
+  const lifecycle = opts.lifecycle ?? defaultLifecycle;
+  lifecycle.on("pagehide", () => delivery.flushOnUnload());
+  lifecycle.on("visibilitychange", () => {
+    if (document.visibilityState === "hidden") {
+      delivery.flushOnUnload();
+    }
+  });
+  lifecycle.on("pageshow", (e) => {
+    if (e?.persisted) {
+      touchSession(clock());
+    }
+  });
 
   return {
     capture(event, properties = {}) {
@@ -82,6 +104,16 @@ export async function createTurmeric(opts: TurmericOptions): Promise<Turmeric> {
     getDistinctId: () => anonymousDistinctId(),
   };
 }
+
+const defaultLifecycle: Lifecycle = {
+  on(name, run) {
+    if (name === "visibilitychange") {
+      document.addEventListener(name, () => run());
+      return;
+    }
+    addEventListener(name, (e) => run(e as unknown as { persisted: boolean }));
+  },
+};
 
 function defaultPage(): PageContext {
   return {

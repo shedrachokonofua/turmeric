@@ -86,6 +86,44 @@ describe("interval flush", () => {
   });
 });
 
+describe("page lifecycle", () => {
+  test("pagehide sends the queued events by beacon without waiting for the interval", async () => {
+    const listeners: Record<string, () => void> = {};
+    const beacons: Blob[] = [];
+    const { turmeric } = await instance({
+      lifecycle: {
+        on: (name, run) => {
+          listeners[name] = run;
+        },
+      },
+      sendBeacon: (_url, body) => {
+        beacons.push(body);
+        return true;
+      },
+    });
+    turmeric.capture("signup", {});
+    listeners.pagehide!();
+    expect(beacons).toHaveLength(1);
+  });
+
+  test("a bfcache restore after 30 idle minutes starts a new session", async () => {
+    const listeners: Record<string, (e?: { persisted: boolean }) => void> = {};
+    let now = Date.UTC(2026, 9, 20, 12, 0, 0);
+    const { turmeric } = await instance({
+      clock: () => now,
+      lifecycle: {
+        on: (name, run) => {
+          listeners[name] = run as (e?: { persisted: boolean }) => void;
+        },
+      },
+    });
+    const before = turmeric.getSessionId();
+    now += 31 * 60 * 1000;
+    listeners.pageshow!({ persisted: true });
+    expect(turmeric.getSessionId()).not.toBe(before);
+  });
+});
+
 describe("identify", () => {
   test("identify emits a $identify event carrying the anonymous id it replaces", async () => {
     const { turmeric, sent } = await instance();
