@@ -124,7 +124,7 @@ export function initNavigation(options: NavigationOptions = {}): () => void {
   const history = win.history;
   if (history && typeof history.pushState === "function" && typeof history.replaceState === "function") {
     let state = historyPatches.get(history);
-    if (!state) {
+    if (!state || history.pushState !== state.wrappedPushState || history.replaceState !== state.wrappedReplaceState) {
       const origPush = history.pushState;
       const origReplace = history.replaceState;
       const handlers = new Set<() => void>();

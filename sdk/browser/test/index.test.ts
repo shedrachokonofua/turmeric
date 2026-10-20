@@ -93,6 +93,38 @@ describe("interval flush", () => {
 });
 
 describe("navigation", () => {
+  test("a reentrant pageleave hook captures custom events on the new route", async () => {
+    const originalUrl = window.location.href;
+    const originalState = window.history.state;
+    const originalPush = window.history.pushState;
+    const originalReplace = window.history.replaceState;
+    let nestedCapture: (() => void) | undefined;
+    try {
+      originalReplace.call(window.history, {}, "", "/reentrant-old");
+      const { turmeric, sent } = await instance({
+        navigation: true,
+        before_send: (event) => {
+          if (event.event === "$pageleave") nestedCapture?.();
+          return event;
+        },
+      });
+      await turmeric.flush();
+      sent.length = 0;
+      nestedCapture = () => turmeric.capture("nested-custom");
+      window.history.pushState({}, "", "/reentrant-new");
+      await turmeric.flush();
+      const events = eventsOf(sent);
+      expect(events.find(e => e.event === "$pageleave")!.properties.$pathname).toBe("/reentrant-old");
+      const nested = events.find(e => e.event === "nested-custom")!;
+      expect(nested.properties.$pathname).toBe("/reentrant-new");
+      expect(nested.properties.$current_url).toBe(`${window.location.origin}/reentrant-new`);
+    } finally {
+      nestedCapture = undefined;
+      window.history.pushState = originalPush;
+      window.history.replaceState = originalReplace;
+      originalReplace.call(window.history, originalState, "", originalUrl);
+    }
+  });
   test("pushState delivers pageleave with the previous redacted URL and path before the new pageview", async () => {
     const originalUrl = window.location.href;
     const originalState = window.history.state;
