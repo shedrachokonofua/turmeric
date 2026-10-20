@@ -58,6 +58,22 @@ export function createCapture(opts: CaptureOptions): Capture {
   };
 }
 
+let registered: Capture | null = null;
+
+// Called by init so the module-level enqueue delivers through the configured pipeline.
+export function registerCapture(capture: Capture): void {
+  registered = capture;
+}
+
+// The integration entry point for code that runs after init. Calling it before
+// init is a programming error, so it throws instead of dropping the event.
+export function enqueue(eventName: string, properties: Record<string, unknown>): void {
+  if (registered === null) {
+    throw new Error("enqueue called before init");
+  }
+  registered.enqueue(eventName, properties);
+}
+
 function buildEvent(
   opts: CaptureOptions,
   eventName: string,

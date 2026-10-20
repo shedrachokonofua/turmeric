@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, test } from "bun:test";
 import { IDBFactory } from "fake-indexeddb";
 import { init, type TurmericOptions } from "../src/index.ts";
 import { openOutbox } from "../src/outbox.ts";
-import type { Batch } from "../src/wire.gen.ts";
+import type { Batch, Event } from "../src/wire.gen.ts";
 
 beforeEach(() => {
   localStorage.clear();
@@ -220,5 +220,126 @@ describe("reset", () => {
     turmeric.reset();
     expect(turmeric.getDistinctId()).not.toBe(before.d);
     expect(turmeric.getSessionId()).not.toBe(before.s);
+  });
+});
+
+describe("minimal options", () => {
+  test("init with only token and ingestUrl captures and delivers without an injected outbox", async () => {
+    const sent: Batch[] = [];
+    const turmeric = await init({
+      token: TOKEN,
+      ingestUrl: INGEST,
+      setInterval: () => 0,
+      fetch: async (_url, request) => {
+        sent.push(await decodeGzipBatch(request.body as BodyInit));
+        return new Response(null, { status: 200 });
+      },
+    });
+    turmeric.capture("signup", {});
+    await turmeric.flush();
+    expect(eventsOf(sent)).toHaveLength(1);
+  });
+});
+
+function tokenFor(project: string): string {
+  const claims = { kid: "k1", project, origin: INGEST, session_id: "s1", iat: 1, exp: 2 };
+  return `tmt1.${Buffer.from(JSON.stringify(claims)).toString("base64url")}.signature`;
+}
+
+type Delivery = { token: string; batch: Batch };
+
+function recordingFetch(status: number, into: Delivery[]) {
+  return async (url: string, request: RequestInit): Promise<Response> => {
+    into.push({
+      token: new URL(url).searchParams.get("t") ?? "",
+      batch: await decodeGzipBatch(request.body as BodyInit),
+    });
+    return new Response(null, { status });
+  };
+}
+
+describe("project partitioning", () => {
+  test("a batch pending for one project is not replayed under another project's token", async () => {
+    const outbox = await openOutbox(new IDBFactory());
+    const alpha = tokenFor("alpha");
+    const beta = tokenFor("beta");
+    const failed: Delivery[] = [];
+
+    const first = await init({
+      token: alpha,
+      ingestUrl: INGEST,
+      outbox,
+      setInterval: () => 0,
+      schedule: () => undefined,
+      fetch: recordingFetch(503, failed),
+    });
+    first.capture("alpha-event", {});
+    await first.flush();
+    expect(failed).toHaveLength(1);
+
+    const betaSent: Delivery[] = [];
+    const second = await init({
+      token: beta,
+      ingestUrl: INGEST,
+      outbox,
+      setInterval: () => 0,
+      schedule: () => undefined,
+      fetch: recordingFetch(200, betaSent),
+    });
+    second.capture("beta-event", {});
+    await second.flush();
+    expect(betaSent.map((d) => d.token)).toEqual([beta]);
+    expect(betaSent.flatMap((d) => d.batch.events.map((e) => e.event))).toEqual(["beta-event"]);
+
+    const alphaSent: Delivery[] = [];
+    await init({
+      token: alpha,
+      ingestUrl: INGEST,
+      outbox,
+      setInterval: () => 0,
+      schedule: () => undefined,
+      fetch: recordingFetch(200, alphaSent),
+    });
+    expect(alphaSent.map((d) => [d.token, d.batch.batch_id, d.batch.attempt])).toEqual([
+      [alpha, failed[0]!.batch.batch_id, 2],
+    ]);
+  });
+});
+
+describe("partial rate limit", () => {
+  test("a rateLimit that sets only perSecond keeps the default burst of 100", async () => {
+    const accepted: Event[] = [];
+    const { turmeric } = await instance({
+      rateLimit: { perSecond: 5 },
+      before_send: (e) => {
+        accepted.push(e);
+        return e;
+      },
+    });
+    for (let i = 0; i < 101; i++) {
+      turmeric.capture("click", {});
+    }
+    expect(accepted).toHaveLength(100);
+  });
+
+  test("a rateLimit that sets only burst keeps the default refill of 10 per second", async () => {
+    let now = Date.UTC(2026, 9, 20, 12, 0, 0);
+    const accepted: Event[] = [];
+    const { turmeric } = await instance({
+      rateLimit: { burst: 20 },
+      clock: () => now,
+      before_send: (e) => {
+        accepted.push(e);
+        return e;
+      },
+    });
+    for (let i = 0; i < 21; i++) {
+      turmeric.capture("click", {});
+    }
+    now += 1000;
+    for (let i = 0; i < 12; i++) {
+      turmeric.capture("click", {});
+    }
+    expect(accepted).toHaveLength(30);
   });
 });

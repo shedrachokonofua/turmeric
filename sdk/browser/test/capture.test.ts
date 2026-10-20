@@ -84,6 +84,15 @@ describe("URL redaction before egress", () => {
     expect(pushed[0]!.properties.$pathname).toBe("/users/[REDACTED:email]");
   });
 
+  test("a percent-encoded email in the page path is redacted in $current_url and $pathname", () => {
+    const { capture, pushed } = harness({
+      page: () => ({ ...PAGE, url: "https://app.example.test/users/ada%40example.com" }),
+    });
+    capture.enqueue("$pageview", {});
+    expect(pushed[0]!.properties.$current_url).toBe("https://app.example.test/users/[REDACTED:email]");
+    expect(pushed[0]!.properties.$pathname).toBe("/users/[REDACTED:email]");
+  });
+
   test("the page URL is redacted when it carries an OAuth code", () => {
     const { capture, pushed } = harness({
       page: () => ({ ...PAGE, url: "https://app.example.test/cb?code=abc123&state=xyz" }),

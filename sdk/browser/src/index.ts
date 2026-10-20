@@ -1,4 +1,4 @@
-import { createCapture, type BeforeSend, type PageContext, type RateLimit } from "./capture.ts";
+import { createCapture, registerCapture, type BeforeSend, type PageContext, type RateLimit } from "./capture.ts";
 import { createDelivery } from "./delivery.ts";
 import { anonymousDistinctId, normalizeIdentifyId, uuidv7, DISTINCT_ID_KEY } from "./identity.ts";
 import { openOutbox, type Outbox } from "./outbox.ts";
@@ -12,8 +12,8 @@ export interface TurmericOptions {
   release?: string;
   before_send?: BeforeSend;
   flushIntervalMs?: number;
-  rateLimit?: RateLimit;
-  outbox: Outbox;
+  rateLimit?: Partial<RateLimit>;
+  outbox?: Outbox;
   fetch?: FetchLike;
   page?: () => PageContext;
   gzip?: boolean;
@@ -41,10 +41,11 @@ const DEFAULT_RATE_LIMIT: RateLimit = { perSecond: 10, burst: 100 };
 const DEFAULT_FLUSH_INTERVAL_MS = 3000;
 
 export async function init(opts: TurmericOptions): Promise<Turmeric> {
+  const outbox = (opts.outbox ?? (await openOutbox())).scoped(destinationOf(opts.ingestUrl, opts.token));
   const transport = createTransport({
     ingestUrl: opts.ingestUrl,
     token: opts.token,
-    outbox: opts.outbox,
+    outbox,
     fetch: opts.fetch,
     sendBeacon: opts.sendBeacon,
     schedule: opts.schedule,
@@ -60,13 +61,17 @@ export async function init(opts: TurmericOptions): Promise<Turmeric> {
     sessionId: () => touchSession(clock()).id,
     release: opts.release,
     beforeSend: opts.before_send,
-    rateLimit: opts.rateLimit ?? DEFAULT_RATE_LIMIT,
+    rateLimit: {
+      perSecond: opts.rateLimit?.perSecond ?? DEFAULT_RATE_LIMIT.perSecond,
+      burst: opts.rateLimit?.burst ?? DEFAULT_RATE_LIMIT.burst,
+    },
     push: (event: Event) => delivery.push(event),
     clock,
     uuid: () => uuidv7(),
     page,
   });
 
+  registerCapture(capture);
   await transport.replay();
 
   const lifecycle = opts.lifecycle ?? defaultLifecycle;
@@ -117,6 +122,30 @@ const defaultLifecycle: Lifecycle = {
     addEventListener(name, (e) => run(e as unknown as { persisted: boolean }));
   },
 };
+
+// The partition is the ingest endpoint plus the project claim. The token itself is
+// never the key: it is a credential and it rotates. The claim is read without
+// checking the signature, which is safe because it only selects a local partition;
+// ingest still verifies every request.
+function destinationOf(ingestUrl: string, token: string): string {
+  return JSON.stringify([ingestUrl, projectClaim(token)]);
+}
+
+function projectClaim(token: string): string | null {
+  const payload = token.split(".")[1];
+  if (payload === undefined) {
+    return null;
+  }
+  try {
+    const claims: unknown = JSON.parse(atob(payload.replace(/-/g, "+").replace(/_/g, "/")));
+    if (typeof claims !== "object" || claims === null || !("project" in claims)) {
+      return null;
+    }
+    return typeof claims.project === "string" ? claims.project : null;
+  } catch {
+    return null;
+  }
+}
 
 function defaultPage(): PageContext {
   return {

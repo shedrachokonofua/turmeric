@@ -32,7 +32,29 @@ export function redactText(input: string): string {
 }
 
 export function redactUrl(input: string): string {
-  return redactText(redactOAuthParams(stripUserinfo(input)));
+  return redactText(redactEncodedEmails(redactOAuthParams(stripUserinfo(input))));
+}
+
+// `%40` is an encoded `@`, which EMAIL cannot match. The local part takes only
+// escapes that decode to an address character, so an encoded delimiter such as
+// `%2F` stays as written and the URL's structure is unchanged.
+const ENCODED_EMAIL = /(?:[A-Za-z0-9._+-]|%[0-9A-Fa-f]{2})+%40[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
+
+function redactEncodedEmails(input: string): string {
+  return input.replace(ENCODED_EMAIL, (candidate) => {
+    const local = candidate.slice(0, candidate.lastIndexOf("%40"));
+    const tokens = local.match(/%[0-9A-Fa-f]{2}|[\s\S]/g) ?? [];
+    let localStart = tokens.length;
+    while (localStart > 0 && isAddressToken(tokens[localStart - 1]!)) {
+      localStart--;
+    }
+    return tokens.slice(0, localStart).join("") + "[REDACTED:email]";
+  });
+}
+
+function isAddressToken(token: string): boolean {
+  const decoded = token.length === 3 ? String.fromCharCode(parseInt(token.slice(1), 16)) : token;
+  return /^[A-Za-z0-9._+-]$/.test(decoded);
 }
 
 // Works on text rather than a parsed URL: `new URL` refuses to clear userinfo

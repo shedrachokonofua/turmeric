@@ -29,3 +29,20 @@ describe("redactUrl", () => {
     });
   }
 });
+
+describe("redactUrl percent-encoded emails", () => {
+  const cases: Array<[string, string]> = [
+    ["https://app.example.test/users/ada%40example.com/profile", "https://app.example.test/users/[REDACTED:email]/profile"],
+    ["https://app.example.test/search?user=ada%40example.com&page=2", "https://app.example.test/search?user=[REDACTED:email]&page=2"],
+    ["https://app.example.test/files/a%2Fada%40example.com", "https://app.example.test/files/a%2F[REDACTED:email]"],
+    ["https://app.example.test/a%2Fb?next=%2Fusers%2Fada%40example.com", "https://app.example.test/a%2Fb?next=%2Fusers%2F[REDACTED:email]"],
+  ];
+  for (const [input, output] of cases) {
+    test(`${input} -> ${output}`, () => {
+      expect(redactUrl(input)).toBe(output);
+    });
+    test(`is idempotent on ${output}`, () => {
+      expect(redactUrl(output)).toBe(output);
+    });
+  }
+});

@@ -10,13 +10,17 @@ const DB_VERSION = 1;
 interface Entry {
   batch: Batch;
   createdAt: number;
+  partition: string;
 }
 
 export interface Outbox {
   save(batch: Batch, now?: number): Promise<void>;
   remove(batchId: string): Promise<void>;
   pending(now?: number): Promise<Batch[]>;
+  scoped(partition: string): Outbox;
 }
+
+const UNSCOPED = "";
 
 // Persists each batch before its first send so a page that closes mid-flight
 // still delivers it on the next load. The factory is a parameter so tests can
@@ -24,11 +28,17 @@ export interface Outbox {
 // expiry counts from first capture, not from the latest attempt.
 export async function openOutbox(factory: IDBFactory = indexedDB): Promise<Outbox> {
   const db = await open(factory);
+  return bind(db, UNSCOPED);
+}
 
+// A scoped view saves into and replays only its own partition. The partition
+// bounds replay, so a batch is only ever sent under the destination it was
+// captured for. The 200-batch bound is shared across partitions.
+function bind(db: IDBDatabase, partition: string): Outbox {
   return {
     async save(batch, now = Date.now()) {
       const existing = await readEntry(db, batch.batch_id);
-      await write(db, { batch, createdAt: existing?.createdAt ?? now });
+      await write(db, { batch, createdAt: existing?.createdAt ?? now, partition });
       await evictOverflow(db);
     },
     async remove(batchId) {
@@ -37,10 +47,11 @@ export async function openOutbox(factory: IDBFactory = indexedDB): Promise<Outbo
     async pending(now = Date.now()) {
       const entries = await readAll(db);
       return entries
-        .filter((e) => now - e.createdAt <= MAX_AGE_MS)
+        .filter((e) => e.partition === partition && now - e.createdAt <= MAX_AGE_MS)
         .sort((a, b) => a.createdAt - b.createdAt)
         .map((e) => e.batch);
     },
+    scoped: (next) => bind(db, next),
   };
 }
 

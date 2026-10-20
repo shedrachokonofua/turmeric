@@ -44,6 +44,9 @@ export function createTransport(opts: TransportOptions): Transport {
   const sendBeacon = opts.sendBeacon ?? ((url, body) => navigator.sendBeacon(url, body));
   const schedule = opts.schedule ?? ((run, ms) => void setTimeout(() => void run(), ms));
   const random = opts.random ?? Math.random;
+  // One decision for both the body and the c=gzip marker: without CompressionStream
+  // the body goes out plain and the marker is dropped with it.
+  const gzip = opts.gzip && typeof CompressionStream === "function";
   let retryScheduled = false;
   let keepaliveInFlightBytes = 0;
 
@@ -70,6 +73,8 @@ export function createTransport(opts: TransportOptions): Transport {
       return;
     }
     const target = url(opts, false);
+    // sendBeacon has no referrerPolicy option and follows the document's policy,
+    // so under a lax policy the query string can reach Referer. The fetch path sets no-referrer.
     if (sendBeacon(target, new Blob([json], { type: "text/plain" }))) {
       void opts.outbox.remove(piece.batch_id);
       return;
@@ -87,6 +92,7 @@ export function createTransport(opts: TransportOptions): Transport {
       const res = await fetchFn(target, {
         method: "POST",
         credentials: "omit",
+        referrerPolicy: "no-referrer",
         headers: { "Content-Type": "text/plain" },
         body,
         ...init,
@@ -98,7 +104,7 @@ export function createTransport(opts: TransportOptions): Transport {
   }
 
   async function attempt(batch: Batch): Promise<Outcome> {
-    return post(url(opts, opts.gzip), await encode(batch, opts.gzip));
+    return post(url(opts, gzip), await encode(batch, gzip));
   }
 
   function scheduleRetry(attemptNumber: number): void {

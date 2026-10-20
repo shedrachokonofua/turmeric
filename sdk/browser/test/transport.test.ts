@@ -100,6 +100,28 @@ describe("delivery request", () => {
     expect((await decodedBody(calls[0]!)).batch_id).toBe("b1");
   });
 
+  test("fetch is sent with referrerPolicy no-referrer so the page query is not leaked as Referer", async () => {
+    const { transport, calls } = await setup([200], false);
+    await transport.send(makeBatch("b1"));
+    expect(calls[0]!.init.referrerPolicy).toBe("no-referrer");
+  });
+
+  test("without CompressionStream a gzip-requested batch is sent plain and leaves the outbox", async () => {
+    const native = Object.getOwnPropertyDescriptor(globalThis, "CompressionStream");
+    Reflect.deleteProperty(globalThis, "CompressionStream");
+    try {
+      const { transport, calls, outbox } = await setup([200], true);
+      await transport.send(makeBatch("b1"));
+      expect(new URL(calls[0]!.url).searchParams.has("c")).toBe(false);
+      expect((await decodedBody(calls[0]!)).batch_id).toBe("b1");
+      expect(await outbox.pending()).toEqual([]);
+    } finally {
+      if (native) {
+        Object.defineProperty(globalThis, "CompressionStream", native);
+      }
+    }
+  });
+
   test("stamps sent_at with the send time as RFC 3339 milliseconds", async () => {
     const { transport, calls } = await setup([200], false);
     const before = Date.now();

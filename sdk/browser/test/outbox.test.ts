@@ -51,6 +51,16 @@ describe("outbox persistence", () => {
   });
 });
 
+describe("scoped outbox", () => {
+  test("a scoped outbox sees only the batches saved under its own key", async () => {
+    const root = await openOutbox(new IDBFactory());
+    await root.scoped("alpha").save(batch("a1"), T0);
+    await root.scoped("beta").save(batch("b1"), T0);
+    expect((await root.scoped("alpha").pending(T0)).map((b) => b.batch_id)).toEqual(["a1"]);
+    expect((await root.scoped("beta").pending(T0)).map((b) => b.batch_id)).toEqual(["b1"]);
+  });
+});
+
 describe("outbox expiry", () => {
   test("a batch exactly 24 hours old is kept and one older is dropped", async () => {
     const outbox = await openOutbox(new IDBFactory());
