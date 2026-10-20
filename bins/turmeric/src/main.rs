@@ -91,19 +91,37 @@ fn main() -> Result<()> {
     }
 }
 
-/// Runs the ingest role until Ctrl-C. The runtime is built here, not in
-/// `main`, so the synchronous subcommands never start one.
+/// Runs the ingest role until SIGINT or SIGTERM. The runtime is built here,
+/// not in `main`, so the synchronous subcommands never start one.
 fn run_ingest(config: &Config) -> Result<()> {
     let settings = ingest_settings(config);
     tokio::runtime::Runtime::new()
         .context("starting the async runtime")?
-        .block_on(turmeric_ingest::serve::serve(settings, async {
-            // A failed signal handler leaves the server running with no
-            // shutdown path, so it is a startup error, not something to ignore.
-            tokio::signal::ctrl_c()
-                .await
-                .expect("installing the Ctrl-C handler");
-        }))
+        .block_on(turmeric_ingest::serve::serve(settings, shutdown_signal()))
+}
+
+/// Resolves on Ctrl-C or, on Unix, SIGTERM: the signal a supervisor sends
+/// before it kills the process. A failed handler leaves the server running
+/// with no shutdown path, so installing one is a startup error, not ignored.
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        tokio::signal::ctrl_c()
+            .await
+            .expect("installing the Ctrl-C handler");
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("installing the SIGTERM handler")
+            .recv()
+            .await;
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        () = ctrl_c => {}
+        () = terminate => {}
+    }
 }
 
 fn ingest_settings(config: &Config) -> turmeric_ingest::serve::ServeSettings {

@@ -42,6 +42,10 @@ the token's carrier. A query parameter keeps the token out of the body that
 the SDK compresses and sends with `sendBeacon`, which cannot set custom
 headers.
 
+Because the token rides in the URL, ingest never logs the request URI or the
+raw query string, so the `t` value stays out of access and trace logs. Any
+logging of the path must omit the query.
+
 The request `Origin` is checked against `project.allowed_origins` before the
 token is parsed. A disallowed origin is `403 origin_not_allowed` even when the
 token is missing or malformed, so a probe from an unlisted origin learns
