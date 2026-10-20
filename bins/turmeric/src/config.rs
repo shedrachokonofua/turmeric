@@ -93,7 +93,7 @@ impl ProjectConfig {
         for origin in &raw.allowed_origins {
             if !valid_origin(origin) {
                 return Err(invalid(format!(
-                    "project.allowed_origins entry {origin:?} must be scheme://host[:port]"
+                    "project.allowed_origins entry {origin:?} must be scheme://host[:port] as a browser sends it: http or https, lowercase, no trailing slash, default port omitted"
                 )));
             }
         }
