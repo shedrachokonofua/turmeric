@@ -7,3 +7,10 @@ active_kid = "k1"
 
 [project.signing_keys]
 k1 = "AUqmfKqmjjmvOBRJ5fhvLMtS5kgBJjHVSbOXXPycSsA"
+
+[nats]
+url = "nats://127.0.0.1:4222"
+stream_replicas = 1
+
+[ingest]
+listen = "127.0.0.1:8081"

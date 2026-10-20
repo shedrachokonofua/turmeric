@@ -140,6 +140,20 @@ mod tests {
                 active_kid: "k1".into(),
                 signing_keys: BTreeMap::from([("k1".into(), key)]),
             },
+            nats: config::NatsConfig {
+                url: "nats://127.0.0.1:4222".into(),
+                stream_replicas: 1,
+                duplicate_window_secs: 86_400,
+                max_age_secs: 259_200,
+            },
+            ingest: config::IngestConfig {
+                listen: "127.0.0.1:8081".parse().expect("socket address"),
+                max_raw_bytes: 524_288,
+                max_decompressed_bytes: 4_194_304,
+                max_events_per_batch: 500,
+                max_json_depth: 32,
+                body_timeout_ms: 10_000,
+            },
         }
     }
 
