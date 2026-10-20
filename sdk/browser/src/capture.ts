@@ -1,0 +1,109 @@
+import { redactText, redactUrl } from "./redact.ts";
+import { SDK_INFO } from "./sdk.ts";
+import type { Event, EventProperties } from "./wire.gen.ts";
+
+export interface PageContext {
+  url: string;
+  referrer: string;
+  title: string;
+  viewportWidth: number;
+  viewportHeight: number;
+  screenWidth: number;
+  screenHeight: number;
+}
+
+export interface RateLimit {
+  perSecond: number;
+  burst: number;
+}
+
+export type BeforeSend = (event: Event) => Event | null;
+
+export interface CaptureOptions {
+  distinctId: () => string;
+  sessionId: () => string;
+  release: string | undefined;
+  beforeSend: BeforeSend | undefined;
+  rateLimit: RateLimit;
+  push: (event: Event) => void;
+  clock: () => number;
+  uuid: () => string;
+  page: () => PageContext;
+}
+
+export interface Capture {
+  enqueue(eventName: string, properties: Record<string, unknown>): void;
+  droppedByRateLimit(): number;
+}
+
+// Order matters: the rate cap runs first so a flood is cheap to discard, and
+// before_send runs before queueing so it can drop or rewrite what is delivered.
+export function createCapture(opts: CaptureOptions): Capture {
+  const bucket = createTokenBucket(opts.rateLimit, opts.clock);
+  let dropped = 0;
+
+  return {
+    enqueue(eventName, properties) {
+      if (!bucket.take()) {
+        dropped += 1;
+        return;
+      }
+      const event = buildEvent(opts, eventName, properties);
+      const final = opts.beforeSend ? opts.beforeSend(event) : event;
+      if (final !== null) {
+        opts.push(final);
+      }
+    },
+    droppedByRateLimit: () => dropped,
+  };
+}
+
+function buildEvent(opts: CaptureOptions, eventName: string, properties: Record<string, unknown>): Event {
+  const page = opts.page();
+  const url = new URL(page.url);
+  const defaults: EventProperties = {
+    $lib: SDK_INFO.name,
+    $lib_version: SDK_INFO.version,
+    $release: opts.release,
+    $host: url.host,
+    $pathname: url.pathname,
+    $title: redactText(page.title),
+    $viewport_width: page.viewportWidth,
+    $viewport_height: page.viewportHeight,
+    $screen_width: page.screenWidth,
+    $screen_height: page.screenHeight,
+  };
+  return {
+    uuid: opts.uuid(),
+    event: eventName,
+    ts: new Date(opts.clock()).toISOString(),
+    distinct_id: opts.distinctId(),
+    session_id: opts.sessionId(),
+    properties: {
+      ...defaults,
+      ...properties,
+      $current_url: redactUrl(page.url),
+      $referrer: redactUrl(page.referrer),
+    },
+  };
+}
+
+// A bucket holding `burst` tokens and refilling at `perSecond`. Dropping rather
+// than queueing an excess event keeps a runaway loop from growing memory or
+// the outbox.
+function createTokenBucket(limit: RateLimit, clock: () => number) {
+  let tokens = limit.burst;
+  let last = clock();
+  return {
+    take(): boolean {
+      const now = clock();
+      tokens = Math.min(limit.burst, tokens + ((now - last) / 1000) * limit.perSecond);
+      last = now;
+      if (tokens < 1) {
+        return false;
+      }
+      tokens -= 1;
+      return true;
+    },
+  };
+}
