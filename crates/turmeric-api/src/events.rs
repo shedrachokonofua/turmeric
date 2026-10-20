@@ -350,7 +350,10 @@ mod tests {
 
     #[test]
     fn cursor_round_trips_through_its_encoding() {
-        assert_eq!(Cursor::decode(&cursor().encode()).expect("decodes"), cursor());
+        assert_eq!(
+            Cursor::decode(&cursor().encode()).expect("decodes"),
+            cursor()
+        );
     }
 
     #[test]
@@ -389,7 +392,10 @@ mod tests {
     #[test]
     fn interval_defaults_to_hour_and_rejects_unknown_values() {
         assert_eq!(Interval::parse(None).expect("default"), Interval::Hour);
-        assert_eq!(Interval::parse(Some("minute")).expect("minute"), Interval::Minute);
+        assert_eq!(
+            Interval::parse(Some("minute")).expect("minute"),
+            Interval::Minute
+        );
         assert_eq!(Interval::parse(Some("day")).expect("day"), Interval::Day);
         assert!(Interval::parse(Some("week")).is_err());
     }
@@ -402,7 +408,8 @@ mod tests {
 
     #[test]
     fn group_series_keeps_each_event_as_one_run() {
-        let at = |h: i64| DateTime::<Utc>::from_timestamp(1_792_454_400 + h * 3600, 0).expect("time");
+        let at =
+            |h: i64| DateTime::<Utc>::from_timestamp(1_792_454_400 + h * 3600, 0).expect("time");
         let row = |event: &str, h: i64, count: u64| CountRow {
             event: event.into(),
             bucket: at(h),
