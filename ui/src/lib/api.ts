@@ -40,7 +40,7 @@ export function createApi(
       credentials: 'same-origin',
       signal,
     });
-    if (response.status === 401) onUnauthorized();
+    if (response.status === 401 && !signal?.aborted) onUnauthorized();
     if (!response.ok) {
       const body = await response.text();
       let detail = body;

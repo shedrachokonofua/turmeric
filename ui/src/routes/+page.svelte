@@ -5,7 +5,7 @@
   import { GridComponent, TooltipComponent, LegendComponent } from 'echarts/components';
   import { CanvasRenderer } from 'echarts/renderers';
   import { createApi, type EventPage, type Interval } from '$lib/api';
-  import { appendPage, mergeEvents } from '$lib/events';
+  import { appendPage, mergeEvents, pollEvents } from '$lib/events';
   import { chartOption } from '$lib/chart';
 
   echarts.use([LineChart, GridComponent, TooltipComponent, LegendComponent, CanvasRenderer]);
@@ -53,15 +53,14 @@
     const controller = new AbortController();
     const api = createApi(currentToken, forgetToken);
     let polling = false;
-    let initialized = false;
     async function poll() {
       if (polling) return;
       polling = true;
       try {
-        const incoming = await api.events({ limit: 100 }, controller.signal);
+        const snapshot = page;
+        const incoming = await pollEvents(snapshot, (cursor) => api.events({ limit: 100, cursor }, controller.signal));
         if (controller.signal.aborted) return;
-        page = { events: mergeEvents(page.events, incoming.events), next_cursor: initialized ? page.next_cursor : incoming.next_cursor };
-        initialized = true;
+        page = { events: mergeEvents(page.events, incoming.events), next_cursor: page === snapshot ? incoming.next_cursor : page.next_cursor };
         eventError = '';
         updated = `Updated ${new Date().toLocaleTimeString()}`;
       } catch (error) {

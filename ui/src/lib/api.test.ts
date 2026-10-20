@@ -48,6 +48,14 @@ describe('API client', () => {
     expect(unauthorized).toHaveBeenCalledTimes(1);
   });
 
+  test('an aborted request cannot invalidate replacement credentials', async () => {
+    const { api, unauthorized } = fixture(Response.json({ title: 'Unauthorized' }, { status: 401 }));
+    const controller = new AbortController();
+    controller.abort();
+    await expect(api.events({}, controller.signal)).rejects.toThrow('401');
+    expect(unauthorized).not.toHaveBeenCalled();
+  });
+
   test('reports non-JSON failures without invalidating credentials', async () => {
     const { api, unauthorized } = fixture(new Response('upstream unavailable', { status: 502 }));
     await expect(api.events()).rejects.toThrow('502): upstream unavailable');

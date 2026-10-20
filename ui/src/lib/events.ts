@@ -10,6 +10,21 @@ export function mergeEvents(existing: EventRecord[], incoming: EventRecord[]): E
   });
 }
 
+export async function pollEvents(existing: EventPage, fetchPage: (cursor?: string) => Promise<EventPage>): Promise<EventPage> {
+  const head = await fetchPage();
+  const existingIds = new Set(existing.events.map((event) => event.uuid));
+  const incoming = [...head.events];
+  let page = head;
+  while (existingIds.size && page.next_cursor && !page.events.some((event) => existingIds.has(event.uuid))) {
+    page = await fetchPage(page.next_cursor);
+    incoming.push(...page.events);
+  }
+  return {
+    events: mergeEvents(existing.events, incoming),
+    next_cursor: existing.events.length ? existing.next_cursor : head.next_cursor,
+  };
+}
+
 export function appendPage(existing: EventPage, incoming: EventPage): EventPage {
   return {
     events: mergeEvents(existing.events, incoming.events),
