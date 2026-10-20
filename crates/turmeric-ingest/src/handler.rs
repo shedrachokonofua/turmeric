@@ -1,0 +1,416 @@
+//! The HTTP surface: `POST /_turmeric/e`, its CORS preflight, and the health
+//! check. A handler does I/O and maps outcomes to responses; every acceptance
+//! rule lives in [`crate::pipeline`].
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_nats::header::{HeaderMap, NATS_MESSAGE_ID};
+use axum::{
+    Router,
+    body::Body,
+    extract::{Query, Request, State},
+    http::{HeaderValue, StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use bytes::Bytes;
+use http_body_util::LengthLimitError;
+use serde::Deserialize;
+use serde_json::json;
+use turmeric_protocol::{SubjectKind, ingest_subject};
+
+use crate::normalize::RequestFacts;
+use crate::pipeline::{self, KeyLookup, Limits, Rejection};
+
+/// Shared by every request: the verified-keys lookup, the caps, and the
+/// connection that publishes accepted batches.
+#[derive(Clone)]
+pub struct AppState {
+    pub limits: Arc<Limits>,
+    pub keys: Arc<KeyLookup>,
+    pub jetstream: async_nats::jetstream::Context,
+    pub body_timeout: Duration,
+    pub max_raw_bytes: usize,
+    /// The server's `max_payload`, read once after connecting. Reading it per
+    /// request would couple every request to the live client.
+    pub max_payload: usize,
+}
+
+#[derive(Deserialize)]
+struct IngestQuery {
+    t: Option<String>,
+    c: Option<String>,
+}
+
+pub fn router(state: AppState) -> Router {
+    Router::new()
+        .route("/_turmeric/e", post(ingest).options(preflight))
+        .route("/healthz", get(healthz))
+        .with_state(state)
+}
+
+async fn healthz() -> StatusCode {
+    StatusCode::OK
+}
+
+async fn preflight(State(state): State<AppState>, request: Request) -> Response {
+    let origin = request.headers().get(header::ORIGIN).cloned();
+    let mut response = StatusCode::NO_CONTENT.into_response();
+    allow_origin(&state, origin.as_ref(), &mut response);
+    let headers = response.headers_mut();
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_METHODS,
+        HeaderValue::from_static("POST, OPTIONS"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_HEADERS,
+        HeaderValue::from_static("content-type, content-encoding"),
+    );
+    response
+}
+
+async fn ingest(
+    State(state): State<AppState>,
+    Query(query): Query<IngestQuery>,
+    request: Request,
+) -> Response {
+    let origin = request.headers().get(header::ORIGIN).cloned();
+    let user_agent = header_text(&request, header::USER_AGENT);
+    let country = header_text_named(&request, "cf-ipcountry");
+    let received_at = chrono::Utc::now();
+    let gzipped = query.c.as_deref() == Some("gzip");
+
+    let body = match read_body(request.into_body(), &state).await {
+        Ok(bytes) => bytes,
+        Err(status) => return finish(&state, origin.as_ref(), status),
+    };
+
+    let token = query.t.as_deref().unwrap_or_default();
+    let origin_text = origin
+        .as_ref()
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    let facts = RequestFacts {
+        user_agent: user_agent.as_deref(),
+        country: country.as_deref(),
+    };
+    let batch = match pipeline::accept(
+        &state.limits,
+        &*state.keys,
+        pipeline::Request {
+            token,
+            origin: origin_text,
+            body: &body,
+            gzipped,
+            facts,
+            received_at,
+        },
+    ) {
+        Ok(batch) => batch,
+        Err(rejection) => return reject(&state, origin.as_ref(), rejection),
+    };
+
+    let payload = match serde_json::to_vec(&batch) {
+        Ok(payload) => payload,
+        Err(_) => return finish(&state, origin.as_ref(), StatusCode::INTERNAL_SERVER_ERROR),
+    };
+    if let Err(rejection) = pipeline::check_publishable(payload.len(), state.max_payload) {
+        return reject(&state, origin.as_ref(), rejection);
+    }
+
+    let subject = ingest_subject(&batch.project_id, SubjectKind::Events);
+    let mut headers = HeaderMap::new();
+    headers.insert(NATS_MESSAGE_ID, batch.batch_id.as_str());
+    let published = match state
+        .jetstream
+        .publish_with_headers(subject, headers, Bytes::from(payload))
+        .await
+    {
+        Ok(pending) => pending.await,
+        Err(_) => return finish(&state, origin.as_ref(), StatusCode::SERVICE_UNAVAILABLE),
+    };
+    match published {
+        Ok(_) => finish(&state, origin.as_ref(), StatusCode::OK),
+        Err(_) => finish(&state, origin.as_ref(), StatusCode::SERVICE_UNAVAILABLE),
+    }
+}
+
+/// Reads the body under the raw cap and the body timeout. A body that exceeds
+/// the cap is 413; one that stalls is 408; any other read failure is 400.
+async fn read_body(body: Body, state: &AppState) -> Result<Bytes, StatusCode> {
+    let read = axum::body::to_bytes(body, state.max_raw_bytes);
+    match tokio::time::timeout(state.body_timeout, read).await {
+        Err(_) => Err(StatusCode::REQUEST_TIMEOUT),
+        Ok(Ok(bytes)) => Ok(bytes),
+        Ok(Err(err)) if is_length_limit(&err) => Err(StatusCode::PAYLOAD_TOO_LARGE),
+        Ok(Err(_)) => Err(StatusCode::BAD_REQUEST),
+    }
+}
+
+fn is_length_limit(err: &axum::Error) -> bool {
+    let mut source: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(err);
+    while let Some(current) = source {
+        if current.is::<LengthLimitError>() {
+            return true;
+        }
+        source = current.source();
+    }
+    false
+}
+
+fn reject(state: &AppState, origin: Option<&HeaderValue>, rejection: Rejection) -> Response {
+    let status = StatusCode::from_u16(rejection.status()).unwrap_or(StatusCode::BAD_REQUEST);
+    let mut response = (
+        status,
+        axum::Json(json!({ "error": rejection.error_key() })),
+    )
+        .into_response();
+    allow_origin(state, origin, &mut response);
+    response
+}
+
+fn finish(state: &AppState, origin: Option<&HeaderValue>, status: StatusCode) -> Response {
+    let body = match status {
+        StatusCode::OK => json!({ "ok": true }),
+        StatusCode::REQUEST_TIMEOUT => json!({ "error": "body_timeout" }),
+        StatusCode::PAYLOAD_TOO_LARGE => json!({ "error": "body_too_large" }),
+        StatusCode::BAD_REQUEST => json!({ "error": "unreadable_body" }),
+        StatusCode::SERVICE_UNAVAILABLE => json!({ "error": "unavailable" }),
+        _ => json!({ "error": "internal" }),
+    };
+    let mut response = (status, axum::Json(body)).into_response();
+    allow_origin(state, origin, &mut response);
+    response
+}
+
+/// Every response to an allowed origin carries `Access-Control-Allow-Origin`,
+/// 4xx and 5xx included. Without it a cross-origin `fetch` sees a network
+/// error instead of the status, and the SDK retries a rejected batch forever.
+fn allow_origin(state: &AppState, origin: Option<&HeaderValue>, response: &mut Response) {
+    let Some(origin) = origin else { return };
+    let Ok(text) = origin.to_str() else { return };
+    if state
+        .limits
+        .allowed_origins
+        .iter()
+        .any(|allowed| allowed == text)
+    {
+        response
+            .headers_mut()
+            .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin.clone());
+    }
+}
+
+fn header_text(request: &Request, name: header::HeaderName) -> Option<String> {
+    request
+        .headers()
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned)
+}
+
+fn header_text_named(request: &Request, name: &str) -> Option<String> {
+    request
+        .headers()
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request as HttpRequest;
+    use tower::ServiceExt;
+
+    const ORIGIN: &str = "http://127.0.0.1:4173";
+    const KEY: &[u8] = &[7u8; 32];
+
+    fn keys(kid: &str) -> Option<Vec<u8>> {
+        (kid == "k1").then(|| KEY.to_vec())
+    }
+
+    async fn state() -> Option<AppState> {
+        let url = match std::env::var("TURMERIC_NATS_URL") {
+            Ok(url) => url,
+            Err(_) if std::env::var("TURMERIC_REQUIRE_SERVICES").as_deref() == Ok("1") => {
+                panic!("TURMERIC_NATS_URL must be set when TURMERIC_REQUIRE_SERVICES=1")
+            }
+            Err(_) => return None,
+        };
+        let client = async_nats::connect(url).await.expect("connects to NATS");
+        let max_payload = client.server_info().max_payload;
+        Some(AppState {
+            limits: Arc::new(Limits {
+                project_id: "dev".into(),
+                allowed_origins: vec![ORIGIN.into()],
+                max_raw_bytes: 524_288,
+                max_decompressed_bytes: 4_194_304,
+                max_events_per_batch: 500,
+                max_json_depth: 32,
+            }),
+            keys: Arc::new(keys),
+            jetstream: async_nats::jetstream::new(client),
+            body_timeout: Duration::from_secs(10),
+            max_raw_bytes: 524_288,
+            max_payload,
+        })
+    }
+
+    fn post_with(origin: Option<&str>, body: &str, token: &str) -> HttpRequest<Body> {
+        let mut builder = HttpRequest::builder()
+            .method("POST")
+            .uri(format!("/_turmeric/e?t={token}"))
+            .header("content-type", "text/plain");
+        if let Some(origin) = origin {
+            builder = builder.header("origin", origin);
+        }
+        builder
+            .body(Body::from(body.to_owned()))
+            .expect("request builds")
+    }
+
+    #[tokio::test]
+    async fn a_401_carries_the_origin_so_the_sdk_sees_the_status() {
+        let Some(state) = state().await else {
+            eprintln!("skipping: TURMERIC_NATS_URL not set");
+            return;
+        };
+        let app = router(state);
+        let response = app
+            .oneshot(post_with(Some(ORIGIN), "{}", "not-a-token"))
+            .await
+            .expect("responds");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            response.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN),
+            Some(&HeaderValue::from_static(ORIGIN)),
+        );
+    }
+
+    #[tokio::test]
+    async fn the_read_stops_at_the_raw_cap_before_the_pipeline_runs() {
+        let Some(state) = state().await else {
+            eprintln!("skipping: TURMERIC_NATS_URL not set");
+            return;
+        };
+        let oversized = Body::from("x".repeat(state.max_raw_bytes + 1));
+        let outcome = read_body(oversized, &state).await;
+        assert_eq!(outcome, Err(StatusCode::PAYLOAD_TOO_LARGE));
+    }
+
+    #[tokio::test]
+    async fn a_body_over_the_raw_cap_is_413_with_allow_origin() {
+        let Some(state) = state().await else {
+            eprintln!("skipping: TURMERIC_NATS_URL not set");
+            return;
+        };
+        let cap = state.max_raw_bytes;
+        let app = router(state);
+        let oversized = "x".repeat(cap + 1);
+        let response = app
+            .oneshot(post_with(Some(ORIGIN), &oversized, "not-a-token"))
+            .await
+            .expect("responds");
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(
+            response.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN),
+            Some(&HeaderValue::from_static(ORIGIN)),
+        );
+    }
+
+    #[tokio::test]
+    async fn health_is_200() {
+        let Some(state) = state().await else {
+            eprintln!("skipping: TURMERIC_NATS_URL not set");
+            return;
+        };
+        let request = HttpRequest::builder()
+            .method("GET")
+            .uri("/healthz")
+            .body(Body::empty())
+            .expect("request builds");
+        let response = router(state).oneshot(request).await.expect("responds");
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn preflight_from_an_allowed_origin_is_204_with_allow_origin() {
+        let Some(state) = state().await else {
+            eprintln!("skipping: TURMERIC_NATS_URL not set");
+            return;
+        };
+        let request = HttpRequest::builder()
+            .method("OPTIONS")
+            .uri("/_turmeric/e")
+            .header("origin", ORIGIN)
+            .body(Body::empty())
+            .expect("request builds");
+        let response = router(state).oneshot(request).await.expect("responds");
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            response.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN),
+            Some(&HeaderValue::from_static(ORIGIN)),
+        );
+    }
+
+    #[tokio::test]
+    async fn preflight_from_a_disallowed_origin_grants_no_allow_origin() {
+        let Some(state) = state().await else {
+            eprintln!("skipping: TURMERIC_NATS_URL not set");
+            return;
+        };
+        let request = HttpRequest::builder()
+            .method("OPTIONS")
+            .uri("/_turmeric/e")
+            .header("origin", "https://evil.test")
+            .body(Body::empty())
+            .expect("request builds");
+        let response = router(state).oneshot(request).await.expect("responds");
+        assert!(
+            response
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_missing_token_from_a_disallowed_origin_is_403_not_401() {
+        let Some(state) = state().await else {
+            eprintln!("skipping: TURMERIC_NATS_URL not set");
+            return;
+        };
+        let app = router(state);
+        let request = HttpRequest::builder()
+            .method("POST")
+            .uri("/_turmeric/e")
+            .header("origin", "https://evil.test")
+            .body(Body::from("{}"))
+            .expect("request builds");
+        let response = app.oneshot(request).await.expect("responds");
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn a_403_for_a_disallowed_origin_carries_no_allow_origin() {
+        let Some(state) = state().await else {
+            eprintln!("skipping: TURMERIC_NATS_URL not set");
+            return;
+        };
+        let app = router(state);
+        let response = app
+            .oneshot(post_with(Some("https://evil.test"), "{}", "x"))
+            .await
+            .expect("responds");
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert!(
+            response
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .is_none()
+        );
+    }
+}

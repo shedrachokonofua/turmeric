@@ -42,6 +42,8 @@ enum Command {
         #[command(subcommand)]
         command: TokenCommand,
     },
+    /// Serve SDK event batches over HTTP and publish them to NATS JetStream.
+    Ingest,
 }
 
 #[derive(Subcommand)]
@@ -81,6 +83,72 @@ fn main() -> Result<()> {
             println!("{token}");
             Ok(())
         }
+        Command::Ingest => {
+            let config = Config::load(&cli.config)
+                .with_context(|| format!("loading {}", cli.config.display()))?;
+            run_ingest(&config)
+        }
+    }
+}
+
+/// Runs the ingest role until SIGINT or SIGTERM. The runtime is built here,
+/// not in `main`, so the synchronous subcommands never start one.
+fn run_ingest(config: &Config) -> Result<()> {
+    let settings = ingest_settings(config);
+    tokio::runtime::Runtime::new()
+        .context("starting the async runtime")?
+        .block_on(turmeric_ingest::serve::serve(settings, shutdown_signal()))
+}
+
+/// Resolves on Ctrl-C or, on Unix, SIGTERM: the signal a supervisor sends
+/// before it kills the process. A failed handler leaves the server running
+/// with no shutdown path, so installing one is a startup error, not ignored.
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        tokio::signal::ctrl_c()
+            .await
+            .expect("installing the Ctrl-C handler");
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("installing the SIGTERM handler")
+            .recv()
+            .await;
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        () = ctrl_c => {}
+        () = terminate => {}
+    }
+}
+
+fn ingest_settings(config: &Config) -> turmeric_ingest::serve::ServeSettings {
+    use std::time::Duration;
+    use turmeric_ingest::pipeline::Limits;
+    use turmeric_ingest::serve::ServeSettings;
+    use turmeric_ingest::stream::StreamSettings;
+
+    let ingest = &config.ingest;
+    ServeSettings {
+        nats_url: config.nats.url.clone(),
+        listen: ingest.listen,
+        stream: StreamSettings {
+            replicas: config.nats.stream_replicas,
+            duplicate_window: Duration::from_secs(config.nats.duplicate_window_secs),
+            max_age: Duration::from_secs(config.nats.max_age_secs),
+        },
+        limits: Limits {
+            project_id: config.project.id.clone(),
+            allowed_origins: config.project.allowed_origins.clone(),
+            max_raw_bytes: ingest.max_raw_bytes,
+            max_decompressed_bytes: ingest.max_decompressed_bytes,
+            max_events_per_batch: ingest.max_events_per_batch,
+            max_json_depth: ingest.max_json_depth,
+        },
+        body_timeout: Duration::from_millis(ingest.body_timeout_ms),
+        keys: config.project.signing_keys.clone(),
     }
 }
 
@@ -139,6 +207,20 @@ mod tests {
                 allowed_origins: vec![ORIGIN.into()],
                 active_kid: "k1".into(),
                 signing_keys: BTreeMap::from([("k1".into(), key)]),
+            },
+            nats: config::NatsConfig {
+                url: "nats://127.0.0.1:4222".into(),
+                stream_replicas: 1,
+                duplicate_window_secs: 86_400,
+                max_age_secs: 259_200,
+            },
+            ingest: config::IngestConfig {
+                listen: "127.0.0.1:8081".parse().expect("socket address"),
+                max_raw_bytes: 524_288,
+                max_decompressed_bytes: 4_194_304,
+                max_events_per_batch: 500,
+                max_json_depth: 32,
+                body_timeout_ms: 10_000,
             },
         }
     }
