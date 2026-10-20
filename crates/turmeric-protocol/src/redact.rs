@@ -6,7 +6,7 @@
 use std::sync::LazyLock;
 
 use regex::{Captures, Regex};
-use url::{Url, form_urlencoded};
+use url::form_urlencoded;
 
 const OAUTH_PARAMS: &[&str] = &[
     "code",
@@ -55,19 +55,20 @@ pub fn redact_url(input: &str) -> String {
     redact_text(&oauth)
 }
 
-/// Returns the input unchanged unless it carries userinfo, so a URL without
-/// credentials is not re-serialized (`Url` normalizes case and encoding).
+/// Removes `user[:password]@` from the authority. This works on the text rather
+/// than the parsed URL: `Url` refuses to clear userinfo from a URL with no host,
+/// such as `foo://u:p@/x`, and that would leave the credential in place.
 fn strip_userinfo(input: &str) -> String {
-    let Ok(mut url) = Url::parse(input) else {
+    let prefix_end = input.find(['?', '#']).unwrap_or(input.len());
+    let (prefix, tail) = input.split_at(prefix_end);
+    let Some(slashes) = prefix.find("//") else {
         return input.to_owned();
     };
-    if url.username().is_empty() && url.password().is_none() {
-        return input.to_owned();
+    let (head, rest) = prefix.split_at(slashes + 2);
+    match rest.rfind('@') {
+        Some(at) => format!("{head}{}{tail}", &rest[at + 1..]),
+        None => input.to_owned(),
     }
-    // Both setters fail only without a host, and userinfo implies one.
-    let _ = url.set_username("");
-    let _ = url.set_password(None);
-    url.to_string()
 }
 
 /// A key may follow `?`, `&` or `#`, so a hash route such as `#/cb?code=…`
