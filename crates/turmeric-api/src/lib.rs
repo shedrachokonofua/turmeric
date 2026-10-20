@@ -256,6 +256,13 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bare_app_serves_the_placeholder_without_redirecting() {
+        let response = send("/app", None).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(body_text(response).await.contains("Turmeric UI not built"));
+    }
+
+    #[tokio::test]
     async fn a_missing_asset_with_an_extension_is_not_found() {
         let response = send("/app/missing.js", None).await;
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
