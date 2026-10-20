@@ -293,6 +293,7 @@ mod tests {
         Config {
             project: config::ProjectConfig {
                 id: "dev".into(),
+                api_token: "dev-api-token".into(),
                 allowed_origins: vec![ORIGIN.into()],
                 active_kid: "k1".into(),
                 signing_keys: BTreeMap::from([("k1".into(), key)]),
@@ -316,6 +317,9 @@ mod tests {
                 url: "http://127.0.0.1:8123".into(),
                 user: "default".into(),
                 password: String::new(),
+            },
+            api: config::ApiConfig {
+                listen: "127.0.0.1:8082".parse().expect("socket address"),
             },
         }
     }
