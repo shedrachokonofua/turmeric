@@ -1,6 +1,7 @@
 //! Drives the durable `ch-writer` consumer. Each JetStream message is one SDK
 //! batch: it is inserted under a dedup token derived from its stream sequence,
-//! acked once the insert lands, and naked with backoff when it does not.
+//! acked once the insert lands, naked with backoff when it fails, and
+//! terminated when its payload can never decode.
 
 use std::time::Duration;
 
@@ -126,8 +127,7 @@ pub async fn deliver(
 }
 
 /// Inserts the batch in `message` and reports how the delivery should be
-/// settled, without settling it. The caller owns the settlement; use
-/// [`deliver`] unless the settlement itself is under test.
+/// settled. It does not settle the message: [`deliver`] does that.
 pub async fn store(
     client: &Client,
     settings: &WriterSettings,

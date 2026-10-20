@@ -46,7 +46,7 @@ enum Command {
     Ingest,
     /// Apply the ClickHouse schema. Safe to run again.
     Migrate,
-    /// Write batches from NATS JetStream into ClickHouse until SIGTERM.
+    /// Write batches from NATS JetStream into ClickHouse until shutdown.
     Worker,
 }
 
