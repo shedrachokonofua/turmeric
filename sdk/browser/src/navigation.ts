@@ -99,7 +99,7 @@ export function initNavigation(options: NavigationOptions = {}): () => void {
     }
   }
 
-  emitPageview();
+  let handlingUrlChange = true;
 
   const scrollListener = () => {
     safeTouch();
@@ -108,17 +108,21 @@ export function initNavigation(options: NavigationOptions = {}): () => void {
   win.addEventListener("scroll", scrollListener, { passive: true });
 
   function handleUrlChange(): void {
-    safeTouch();
-    let nextHref: string;
+    if (handlingUrlChange) return;
+    handlingUrlChange = true;
     try {
-      nextHref = win!.location.href;
+      safeTouch();
+      while (win!.location.href !== currentHref) {
+        emitPageleave();
+        // Hooks may navigate again; attribute the view to the reconciled URL.
+        currentHref = win!.location.href;
+        emitPageview();
+      }
     } catch {
-      return;
+      // Ignore location access errors
+    } finally {
+      handlingUrlChange = false;
     }
-    if (nextHref === currentHref) return;
-    emitPageleave();
-    currentHref = nextHref;
-    emitPageview();
   }
 
   const history = win.history;
@@ -176,6 +180,11 @@ export function initNavigation(options: NavigationOptions = {}): () => void {
     emitPageleave();
   };
   win.addEventListener("pagehide", pagehideListener);
+
+  // Observe history before hooks run, but defer their transitions until emission ends.
+  emitPageview();
+  handlingUrlChange = false;
+  handleUrlChange();
 
   return () => {
     win.removeEventListener("scroll", scrollListener);
