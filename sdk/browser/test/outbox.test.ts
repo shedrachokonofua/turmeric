@@ -63,15 +63,15 @@ describe("outbox expiry", () => {
 });
 
 describe("outbox bound", () => {
-  test("keeps at most 200 batches and evicts the oldest", async () => {
+  test("keeps exactly 200 batches and evicts the oldest first", async () => {
     const outbox = await openOutbox(new IDBFactory());
-    for (let i = 0; i <= MAX_BATCHES; i++) {
+    for (let i = 0; i < 201; i++) {
       await outbox.save(batch(`b${i}`), T0 + i);
     }
 
-    const ids = (await outbox.pending(T0 + MAX_BATCHES + 1)).map((b) => b.batch_id);
-    expect(ids).toHaveLength(MAX_BATCHES);
+    const ids = (await outbox.pending(T0 + 201)).map((b) => b.batch_id);
+    expect(ids).toHaveLength(200);
     expect(ids).not.toContain("b0");
-    expect(ids).toContain(`b${MAX_BATCHES}`);
+    expect(ids).toContain("b200");
   });
 });
