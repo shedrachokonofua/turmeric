@@ -42,6 +42,8 @@ enum Command {
         #[command(subcommand)]
         command: TokenCommand,
     },
+    /// Serve SDK event batches over HTTP and publish them to NATS JetStream.
+    Ingest,
 }
 
 #[derive(Subcommand)]
@@ -81,6 +83,54 @@ fn main() -> Result<()> {
             println!("{token}");
             Ok(())
         }
+        Command::Ingest => {
+            let config = Config::load(&cli.config)
+                .with_context(|| format!("loading {}", cli.config.display()))?;
+            run_ingest(&config)
+        }
+    }
+}
+
+/// Runs the ingest role until Ctrl-C. The runtime is built here, not in
+/// `main`, so the synchronous subcommands never start one.
+fn run_ingest(config: &Config) -> Result<()> {
+    let settings = ingest_settings(config);
+    tokio::runtime::Runtime::new()
+        .context("starting the async runtime")?
+        .block_on(turmeric_ingest::serve::serve(settings, async {
+            // A failed signal handler leaves the server running with no
+            // shutdown path, so it is a startup error, not something to ignore.
+            tokio::signal::ctrl_c()
+                .await
+                .expect("installing the Ctrl-C handler");
+        }))
+}
+
+fn ingest_settings(config: &Config) -> turmeric_ingest::serve::ServeSettings {
+    use std::time::Duration;
+    use turmeric_ingest::pipeline::Limits;
+    use turmeric_ingest::serve::ServeSettings;
+    use turmeric_ingest::stream::StreamSettings;
+
+    let ingest = &config.ingest;
+    ServeSettings {
+        nats_url: config.nats.url.clone(),
+        listen: ingest.listen,
+        stream: StreamSettings {
+            replicas: config.nats.stream_replicas,
+            duplicate_window: Duration::from_secs(config.nats.duplicate_window_secs),
+            max_age: Duration::from_secs(config.nats.max_age_secs),
+        },
+        limits: Limits {
+            project_id: config.project.id.clone(),
+            allowed_origins: config.project.allowed_origins.clone(),
+            max_raw_bytes: ingest.max_raw_bytes,
+            max_decompressed_bytes: ingest.max_decompressed_bytes,
+            max_events_per_batch: ingest.max_events_per_batch,
+            max_json_depth: ingest.max_json_depth,
+        },
+        body_timeout: Duration::from_millis(ingest.body_timeout_ms),
+        keys: config.project.signing_keys.clone(),
     }
 }
 

@@ -336,6 +336,47 @@ mod tests {
     }
 
     #[test]
+    fn an_expired_token_is_401_expired() {
+        let expired = turmeric_token::mint(
+            &Claims {
+                kid: "k1".into(),
+                project: "dev".into(),
+                origin: ORIGIN.into(),
+                session_id: "s1".into(),
+                user: None,
+                iat: NOW - 7200,
+                exp: NOW - 3600,
+            },
+            KEY,
+        );
+        let err = run(ORIGIN, &expired, &batch_json(1), false, &limits());
+        assert_eq!(err, Err(Rejection::Token(TokenError::Expired)));
+        assert_eq!(Rejection::Token(TokenError::Expired).error_key(), "expired");
+    }
+
+    #[test]
+    fn a_token_signed_with_an_unknown_kid_is_401_unknown_kid() {
+        let unknown = turmeric_token::mint(
+            &Claims {
+                kid: "k9".into(),
+                project: "dev".into(),
+                origin: ORIGIN.into(),
+                session_id: "s1".into(),
+                user: None,
+                iat: NOW - 10,
+                exp: NOW + 3600,
+            },
+            KEY,
+        );
+        let err = run(ORIGIN, &unknown, &batch_json(1), false, &limits());
+        assert_eq!(err, Err(Rejection::Token(TokenError::UnknownKid)));
+        assert_eq!(
+            Rejection::Token(TokenError::UnknownKid).error_key(),
+            "unknown_kid"
+        );
+    }
+
+    #[test]
     fn a_raw_body_over_the_cap_is_413_before_any_parse() {
         let mut small = limits();
         small.max_raw_bytes = 10;

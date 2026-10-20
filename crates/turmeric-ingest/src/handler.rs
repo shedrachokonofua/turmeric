@@ -285,6 +285,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_read_stops_at_the_raw_cap_before_the_pipeline_runs() {
+        let Some(state) = state().await else {
+            eprintln!("skipping: TURMERIC_NATS_URL not set");
+            return;
+        };
+        let oversized = Body::from("x".repeat(state.max_raw_bytes + 1));
+        let outcome = read_body(oversized, &state).await;
+        assert_eq!(outcome, Err(StatusCode::PAYLOAD_TOO_LARGE));
+    }
+
+    #[tokio::test]
+    async fn a_body_over_the_raw_cap_is_413_with_allow_origin() {
+        let Some(state) = state().await else {
+            eprintln!("skipping: TURMERIC_NATS_URL not set");
+            return;
+        };
+        let cap = state.max_raw_bytes;
+        let app = router(state);
+        let oversized = "x".repeat(cap + 1);
+        let response = app
+            .oneshot(post_with(Some(ORIGIN), &oversized, "not-a-token"))
+            .await
+            .expect("responds");
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(
+            response.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN),
+            Some(&HeaderValue::from_static(ORIGIN)),
+        );
+    }
+
+    #[tokio::test]
     async fn health_is_200() {
         let Some(state) = state().await else {
             eprintln!("skipping: TURMERIC_NATS_URL not set");

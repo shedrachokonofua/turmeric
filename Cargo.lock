@@ -1908,7 +1908,9 @@ dependencies = [
  "clap",
  "serde",
  "thiserror",
+ "tokio",
  "toml",
+ "turmeric-ingest",
  "turmeric-token",
  "url",
 ]
