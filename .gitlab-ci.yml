@@ -142,6 +142,14 @@ sdk:
   script:
     - cd sdk/browser && bun install --frozen-lockfile && bunx tsc --noEmit && bun test && bun run build && bun run wire:check && bun run size
 
+ui:
+  stage: test
+  needs:
+    - job: build:ci
+      optional: true
+  script:
+    - cd ui && bun install --frozen-lockfile && bun run check && bunx tsc --noEmit && bun test src && bun run build
+
 build:turmeric:
   extends: .buildah
   stage: images

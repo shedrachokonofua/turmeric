@@ -3,17 +3,27 @@
 #   docker build -t turmeric:latest .
 #
 # Layout:
+#   ui      — installs the frozen Bun dependencies and builds UI assets.
 #   planner — `cargo chef prepare` emits the dependency recipe.
 #   cacher  — `cargo chef cook --release` compiles third-party deps once;
 #             this layer is reused until the manifests change.
-#   builder — compiles the workspace binary in release.
+#   builder — embeds the UI assets and compiles the workspace binary in release.
 #   runtime — `gcr.io/distroless/cc-debian12:nonroot`: no shell, no package
 #             manager, no toolchain; the binary plus the CA certificates
 #             distroless ships, running as `nonroot` (uid 65532).
 #
 # The stages copy the whole context (trimmed by .dockerignore) rather than
-# per-directory paths, so new top-level crates/ or embedded UI assets need no
-# Dockerfile edit.
+# per-directory paths for Rust, while UI assets come from the dedicated stage.
+
+FROM docker.io/library/rust:1.99.0-bookworm@sha256:114c7a4425406451c2866b6aafe69fe29b1b298832db1277d411ac73c82d04d6 AS ui
+WORKDIR /src
+ARG BUN_VERSION=1.3.14
+RUN curl -fsSL https://bun.sh/install | BUN_INSTALL=/usr/local/bun bash -s -- "bun-v${BUN_VERSION}" \
+    && ln -sf /usr/local/bun/bin/bun /usr/local/bin/bun \
+    && ln -sf /usr/local/bun/bin/bunx /usr/local/bin/bunx \
+    && bun --version
+COPY ui ui
+RUN cd ui && bun install --frozen-lockfile && bun run build
 
 FROM docker.io/library/rust:1.99.0-bookworm@sha256:114c7a4425406451c2866b6aafe69fe29b1b298832db1277d411ac73c82d04d6 AS chef
 WORKDIR /src
@@ -30,6 +40,7 @@ RUN cargo chef cook --release --recipe-path /tmp/recipe.json
 
 FROM cacher AS builder
 COPY . .
+COPY --from=ui /src/ui/build /src/ui/build
 RUN cargo build --release --locked --bin turmeric \
     && strip target/release/turmeric \
     && ls -la target/release/turmeric

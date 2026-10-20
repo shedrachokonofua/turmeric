@@ -1,0 +1,53 @@
+@import 'tailwindcss';
+
+:root { font-family: 'Trebuchet MS', sans-serif; color: #263b32; background: #f4f2e9; --ink: #263b32; --muted: #68776d; --line: #d8dfd4; --accent: #c66924; }
+* { box-sizing: border-box; }
+body { margin: 0; background: radial-gradient(ellipse at 80% 0, #dfe7d4 0, transparent 50%); }
+main { max-width: 1440px; margin: auto; padding: 0 4vw 24px; }
+header, .section-head, .status { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+header { min-height: 88px; border-bottom: 1px solid var(--line); }
+.brand { color: var(--ink); text-decoration: none; font-size: 26px; font-weight: bold; letter-spacing: -1px; }
+.brand span { font-size: 14px; font-weight: normal; letter-spacing: 0; color: var(--muted); }
+.status, .eyebrow, .footnote { font-family: monospace; font-size: 11px; letter-spacing: 1.5px; }
+.dot { width: 7px; height: 7px; border-radius: 50%; background: #9a9e96; }
+.dot.connected { background: #57935a; box-shadow: 0 0 0 4px #57935a19; }
+.intro { padding: 44px 0 32px; animation: arrive .5s ease-out; }
+.eyebrow { color: var(--accent); margin: 0 0 10px; }
+h1, h2 { font-family: 'Palatino Linotype', 'Book Antiqua', Palatino, serif; font-weight: normal; }
+h1 { font-size: clamp(40px, 5vw, 66px); line-height: 1.02; letter-spacing: -2px; margin: 0; }
+h1 em { color: #728363; }
+.subtitle { color: var(--muted); font-size: 15px; margin: 20px 0 0; }
+.panel { background: #fffef8; border: 1px solid var(--line); border-radius: 4px; margin-bottom: 24px; animation: arrive .6s ease-out; }
+.section-head { padding: 24px; border-bottom: 1px solid var(--line); }
+h2 { font-size: 28px; margin: 0; }
+label, small { color: var(--muted); font-size: 12px; }
+select, input, button { font: inherit; border: 1px solid var(--line); border-radius: 3px; padding: 10px 14px; }
+select { background: #f5f5ed; color: var(--ink); margin-left: 10px; }
+button { background: var(--ink); color: #fffef8; cursor: pointer; font-size: 13px; }
+button:hover { background: #3c5746; }
+button:disabled { opacity: .5; cursor: wait; }
+button.quiet { background: transparent; color: var(--muted); border: 0; padding: 5px; font-size: 11px; }
+.chart { height: 310px; padding: 12px; }
+.count { font: 12px monospace; padding: 4px 8px; background: #e9eddf; border-radius: 20px; vertical-align: middle; }
+.table-scroll { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; text-align: left; font-size: 12px; }
+th { padding: 13px 18px; font-weight: normal; text-transform: uppercase; font-size: 10px; letter-spacing: 1px; color: var(--muted); background: #f8f8f0; }
+td { padding: 17px 18px; border-top: 1px solid #e8ebdf; vertical-align: top; max-width: 260px; overflow-wrap: anywhere; }
+.time { white-space: nowrap; font-family: monospace; color: var(--muted); }
+.event-name { font-weight: bold; color: #a7551b; }
+.url { color: var(--muted); margin-top: 5px; }
+summary { cursor: pointer; white-space: nowrap; }
+pre { font-size: 11px; max-width: 360px; max-height: 320px; overflow: auto; margin-top: 12px; padding: 12px; background: #f2f3eb; }
+.empty { padding: 50px 24px; text-align: center; color: var(--muted); }
+footer { padding: 18px 24px; border-top: 1px solid var(--line); }
+.footnote { color: var(--muted); font-size: 10px; text-align: center; }
+.error { color: #a23723; padding: 10px 24px; overflow-wrap: anywhere; }
+.scrim { position: fixed; inset: 0; background: #1d302ae0; backdrop-filter: blur(7px); display: grid; place-items: center; padding: 24px; z-index: 10; }
+.token-panel { background: #fffef8; padding: 40px; width: min(100%, 440px); border-top: 5px solid var(--accent); box-shadow: 0 20px 80px #0003; }
+.token-panel h2 { font-size: 34px; }
+.token-panel p:not(.eyebrow) { color: var(--muted); font-size: 14px; line-height: 1.6; }
+form { display: grid; gap: 12px; margin-top: 24px; }
+input { min-width: 0; width: 100%; background: #f8f8f0; }
+@keyframes arrive { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
+@media (max-width: 640px) { header { flex-wrap: wrap; padding: 18px 0; } .brand span { display: none; } .section-head { padding: 18px; flex-wrap: wrap; } .chart { height: 260px; } .token-panel { padding: 28px; } .footnote { line-height: 1.8; } }
+@media (prefers-reduced-motion: reduce) { .intro, .panel { animation: none; } }
