@@ -1,0 +1,316 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Batch",
+  "type": "object",
+  "properties": {
+    "attempt": {
+      "description": "Delivery attempt of this batch, starting at 1.",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 1
+    },
+    "batch_id": {
+      "description": "SDK-generated UUID, reused on every retry of the same batch.",
+      "type": "string"
+    },
+    "events": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Event"
+      }
+    },
+    "sdk": {
+      "$ref": "#/$defs/SdkInfo"
+    },
+    "sent_at": {
+      "description": "RFC 3339 UTC with milliseconds, from the client clock at send time.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "batch_id",
+    "sent_at",
+    "attempt",
+    "sdk",
+    "events"
+  ],
+  "$defs": {
+    "Element": {
+      "description": "One DOM element in an autocapture path. `elements[0]` is the target; later\nentries are its ancestors up to `body`.",
+      "type": "object",
+      "properties": {
+        "attributes": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "classes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "nth_child": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "nth_of_type": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "tag": {
+          "type": "string"
+        },
+        "text": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "tag",
+        "nth_child",
+        "nth_of_type",
+        "classes",
+        "attributes"
+      ]
+    },
+    "Event": {
+      "type": "object",
+      "properties": {
+        "distinct_id": {
+          "type": "string"
+        },
+        "event": {
+          "type": "string"
+        },
+        "properties": {
+          "$ref": "#/$defs/EventProperties"
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "ts": {
+          "description": "RFC 3339 UTC with milliseconds, from the client clock at capture time.",
+          "type": "string"
+        },
+        "uuid": {
+          "description": "UUID of the event, unique within the project.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "uuid",
+        "event",
+        "ts",
+        "distinct_id",
+        "session_id",
+        "properties"
+      ]
+    },
+    "EventProperties": {
+      "description": "Known property keys are named here so the schema documents them. Anything\nelse travels in `extra`.",
+      "type": "object",
+      "properties": {
+        "$anon_distinct_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "$current_url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "$el_name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "$el_text": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "$elements": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/Element"
+          }
+        },
+        "$event_type": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EventType"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "$groups": {
+          "description": "Group type to group key.",
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "$host": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "$lib": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "$lib_version": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "$pathname": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "$referrer": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "$release": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "$screen_height": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "$screen_width": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "$scroll_depth": {
+          "description": "Maximum scroll depth as a percentage, 0 to 100.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint8",
+          "maximum": 100,
+          "minimum": 0
+        },
+        "$scroll_depth_px": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "$span_id": {
+          "description": "W3C span ID: 16 lowercase hex characters.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9a-f]{16}$"
+        },
+        "$title": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "$trace_id": {
+          "description": "W3C trace ID: 32 lowercase hex characters.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9a-f]{32}$"
+        },
+        "$viewport_height": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "$viewport_width": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": true
+    },
+    "EventType": {
+      "type": "string",
+      "enum": [
+        "click",
+        "change",
+        "submit",
+        "copy",
+        "cut",
+        "paste"
+      ]
+    },
+    "SdkInfo": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "version"
+      ]
+    }
+  }
+}

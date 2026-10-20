@@ -1,0 +1,177 @@
+//! Redaction floor applied to text and URLs before they are stored. Each rule
+//! replaces its match with a stable `[REDACTED:<kind>]` token. Every rule's
+//! output is one of those tokens, which no rule matches, so both functions are
+//! idempotent: `f(f(x)) == f(x)`.
+
+use std::sync::LazyLock;
+
+use regex::{Captures, Regex};
+use url::form_urlencoded;
+
+const OAUTH_PARAMS: &[&str] = &[
+    "code",
+    "state",
+    "access_token",
+    "id_token",
+    "refresh_token",
+    "token",
+    "client_secret",
+    "password",
+    "session_state",
+];
+
+static EMAIL: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}").expect("email"));
+
+static JWT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+").expect("jwt")
+});
+
+static CARD: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\b\d(?:[ \t-]*\d){12,18}\b").expect("card"));
+
+static DIGITS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\d{9,}").expect("digits"));
+
+/// Replaces emails, JWTs, Luhn-valid card numbers and digit runs of nine or
+/// more in `input`. The rules run in that order, so a card number is not
+/// partially consumed by the digit rule.
+pub fn redact_text(input: &str) -> String {
+    let text = EMAIL.replace_all(input, "[REDACTED:email]");
+    let text = JWT.replace_all(&text, "[REDACTED:jwt]");
+    let text = CARD.replace_all(&text, |caps: &Captures| redact_if_card(&caps[0]));
+    DIGITS.replace_all(&text, "[REDACTED:digits]").into_owned()
+}
+
+/// Strips userinfo, replaces the value of each OAuth parameter in the query and
+/// fragment, then applies [`redact_text`]. The OAuth pass works on the text, not
+/// the parsed URL, so it holds for inputs `Url::parse` rejects. It runs before the
+/// text pass, which can rewrite the authority into something unparseable.
+pub fn redact_url(input: &str) -> String {
+    let without_userinfo = strip_userinfo(input);
+    let oauth = redact_oauth_params(&without_userinfo);
+    redact_text(&oauth)
+}
+
+/// Removes `user[:password]@` from the authority. This works on the text rather
+/// than the parsed URL: `Url` refuses to clear userinfo from a URL with no host,
+/// such as `foo://u:p@/x`, and that would leave the credential in place.
+///
+/// A `//` opens an authority at the start of the input, or directly after a
+/// scheme (`scheme:`), so an absolute URL embedded in text is covered. A scheme
+/// that is itself a path segment (`/p://y`) does not count: that `//` is path
+/// data. The authority ends at `/` or whitespace.
+fn strip_userinfo(input: &str) -> String {
+    let limit = input.find(['?', '#']).unwrap_or(input.len());
+    let (prefix, tail) = input.split_at(limit);
+    let mut out = String::with_capacity(input.len());
+    let mut copied = 0;
+    let mut from = 0;
+    while let Some(found) = prefix[from..].find("//") {
+        let slashes = from + found;
+        let after_slashes = slashes + 2;
+        if !opens_authority(prefix, slashes) {
+            from = after_slashes;
+            continue;
+        }
+        let authority_end = prefix[after_slashes..]
+            .find(|c: char| c == '/' || c.is_whitespace())
+            .map_or(prefix.len(), |n| after_slashes + n);
+        let authority = &prefix[after_slashes..authority_end];
+        if let Some(at) = authority.rfind('@') {
+            out.push_str(&prefix[copied..after_slashes]);
+            out.push_str(&authority[at + 1..]);
+            copied = authority_end;
+        }
+        from = authority_end;
+    }
+    out.push_str(&prefix[copied..]);
+    out.push_str(tail);
+    out
+}
+
+fn opens_authority(prefix: &str, slashes: usize) -> bool {
+    if slashes == 0 {
+        return true;
+    }
+    let Some(before_colon) = prefix[..slashes].strip_suffix(':') else {
+        return false;
+    };
+    let before_scheme = before_colon.trim_end_matches(is_scheme_char);
+    let scheme = &before_colon[before_scheme.len()..];
+    !scheme.is_empty() && !before_scheme.ends_with('/')
+}
+
+/// Characters an RFC 3986 scheme may contain after its first letter.
+fn is_scheme_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')
+}
+
+/// A key may follow `?`, `&` or `#`, so a hash route such as `#/cb?code=…` and
+/// a parameter nested inside another value (`next=/cb?code=…`) are both covered.
+/// An OAuth value runs to the next `&` or `#`, so a `?` inside a secret is part
+/// of the value and is not read as a new key.
+fn redact_oauth_params(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut copied = 0;
+    for (i, c) in input.char_indices() {
+        if i < copied || !matches!(c, '?' | '&' | '#') {
+            continue;
+        }
+        let key_start = i + 1;
+        let rest = &input[key_start..];
+        let Some(key_len) = rest.find(['=', '?', '&', '#']) else {
+            continue;
+        };
+        if !rest[key_len..].starts_with('=') || !is_oauth_param(&rest[..key_len]) {
+            continue;
+        }
+        let value_start = key_start + key_len + 1;
+        let value_end = input[value_start..]
+            .find(['&', '#'])
+            .map_or(input.len(), |n| value_start + n);
+        out.push_str(&input[copied..value_start]);
+        out.push_str("[REDACTED:oauth]");
+        copied = value_end;
+    }
+    out.push_str(&input[copied..]);
+    out
+}
+
+/// A candidate that fails the Luhn check is returned unchanged: only
+/// consecutive digit runs are redacted, and the digit rule decides those.
+fn redact_if_card(candidate: &str) -> String {
+    let digits: String = candidate.chars().filter(char::is_ascii_digit).collect();
+    if luhn_valid(&digits) {
+        "[REDACTED:card]".to_owned()
+    } else {
+        candidate.to_owned()
+    }
+}
+
+fn luhn_valid(digits: &str) -> bool {
+    if !(13..=19).contains(&digits.len()) {
+        return false;
+    }
+    let sum: u32 = digits
+        .bytes()
+        .rev()
+        .enumerate()
+        .map(|(i, b)| {
+            let d = u32::from(b - b'0');
+            if i % 2 == 1 {
+                let doubled = d * 2;
+                if doubled > 9 { doubled - 9 } else { doubled }
+            } else {
+                d
+            }
+        })
+        .sum();
+    sum.is_multiple_of(10)
+}
+
+/// Matches the decoded name, so `co%64e` is redacted as `code` is.
+fn is_oauth_param(raw_key: &str) -> bool {
+    form_urlencoded::parse(raw_key.as_bytes())
+        .next()
+        .is_some_and(|(key, _)| OAUTH_PARAMS.contains(&&*key))
+}

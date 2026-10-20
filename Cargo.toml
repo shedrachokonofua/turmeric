@@ -1,8 +1,6 @@
 [workspace]
 resolver = "3"
-# Add "crates/*" with the first library crate: a member glob that matches no
-# directory is a workspace load error.
-members = ["bins/*"]
+members = ["bins/*", "crates/*"]
 
 [workspace.package]
 version = "0.1.0"
@@ -24,4 +22,19 @@ panic = "unwind"
 
 # Every third-party version is pinned here once; crates use `.workspace = true`.
 [workspace.dependencies]
+anyhow = "1.0.104"
+base64 = "0.23.1"
+chrono = { version = "0.4.45", features = ["serde"] }
 clap = { version = "4.6.7", features = ["derive", "env"] }
+hmac = "0.13.0"
+regex = "1.13.1"
+schemars = "1.2.3"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.11.1"
+subtle = "2.6.1"
+thiserror = "2.0.21"
+toml = "1.1.8"
+turmeric-token = { path = "crates/turmeric-token" }
+url = "2.5.8"
+uuid = { version = "1.28.0", features = ["serde"] }

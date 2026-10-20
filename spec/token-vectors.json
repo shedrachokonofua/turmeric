@@ -1,0 +1,106 @@
+{
+  "now": 1792454400,
+  "keys": {
+    "k1": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+    "k2": "ZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXp7fH1-f4CBgoM"
+  },
+  "cases": [
+    {
+      "name": "ok_basic",
+      "token": "tmt1.eyJraWQiOiJrMSIsInByb2plY3QiOiJkZXYiLCJvcmlnaW4iOiJodHRwOi8vMTI3LjAuMC4xOjQxNzMiLCJzZXNzaW9uX2lkIjoiczEiLCJpYXQiOjE3OTI0NTQzOTAsImV4cCI6MTc5MjQ1ODAwMH0.RwlJMHwY2NR91aZ9KesweA9DBhEYIIm64FZ6MnOMG3g",
+      "origin": "http://127.0.0.1:4173",
+      "expect": "ok",
+      "claims": {
+        "kid": "k1",
+        "project": "dev",
+        "origin": "http://127.0.0.1:4173",
+        "session_id": "s1",
+        "iat": 1792454390,
+        "exp": 1792458000
+      }
+    },
+    {
+      "name": "ok_with_user",
+      "token": "tmt1.eyJraWQiOiJrMSIsInByb2plY3QiOiJkZXYiLCJvcmlnaW4iOiJodHRwOi8vMTI3LjAuMC4xOjQxNzMiLCJzZXNzaW9uX2lkIjoiczIiLCJ1c2VyIjoiYWRhQGV4YW1wbGUuY29tIiwiaWF0IjoxNzkyNDU0MzkwLCJleHAiOjE3OTI0NTgwMDB9.dq-Yj6UybIDIOx6Qxqd19hNfKFIJXGgYxuNQy-bEkuU",
+      "origin": "http://127.0.0.1:4173",
+      "expect": "ok",
+      "claims": {
+        "kid": "k1",
+        "project": "dev",
+        "origin": "http://127.0.0.1:4173",
+        "session_id": "s2",
+        "user": "ada@example.com",
+        "iat": 1792454390,
+        "exp": 1792458000
+      }
+    },
+    {
+      "name": "ok_within_exp_leeway",
+      "token": "tmt1.eyJraWQiOiJrMSIsInByb2plY3QiOiJkZXYiLCJvcmlnaW4iOiJodHRwOi8vMTI3LjAuMC4xOjQxNzMiLCJzZXNzaW9uX2lkIjoiczEiLCJpYXQiOjE3OTI0NTA4MDAsImV4cCI6MTc5MjQ1NDM3MH0.zukk-VP4o9FK3vybr69GZj30qBzUsWzXtWWzGEWipik",
+      "origin": "http://127.0.0.1:4173",
+      "expect": "ok",
+      "claims": {
+        "kid": "k1",
+        "project": "dev",
+        "origin": "http://127.0.0.1:4173",
+        "session_id": "s1",
+        "iat": 1792450800,
+        "exp": 1792454370
+      }
+    },
+    {
+      "name": "malformed_two_segments",
+      "token": "tmt1.onlyonesegment",
+      "origin": "http://127.0.0.1:4173",
+      "expect": "malformed"
+    },
+    {
+      "name": "malformed_wrong_prefix",
+      "token": "tmt2.eyJraWQiOiJrMSIsInByb2plY3QiOiJkZXYiLCJvcmlnaW4iOiJodHRwOi8vMTI3LjAuMC4xOjQxNzMiLCJzZXNzaW9uX2lkIjoiczEiLCJpYXQiOjE3OTI0NTQzOTAsImV4cCI6MTc5MjQ1ODAwMH0.RwlJMHwY2NR91aZ9KesweA9DBhEYIIm64FZ6MnOMG3g",
+      "origin": "http://127.0.0.1:4173",
+      "expect": "malformed"
+    },
+    {
+      "name": "unknown_kid",
+      "token": "tmt1.eyJraWQiOiJrOSIsInByb2plY3QiOiJkZXYiLCJvcmlnaW4iOiJodHRwOi8vMTI3LjAuMC4xOjQxNzMiLCJzZXNzaW9uX2lkIjoiczEiLCJpYXQiOjE3OTI0NTQzOTAsImV4cCI6MTc5MjQ1ODAwMH0.uq5xCDapVZQvI1maTfDDb-Owe2anWpYZJAMOfG51vik",
+      "origin": "http://127.0.0.1:4173",
+      "expect": "unknown_kid"
+    },
+    {
+      "name": "bad_signature_key_mismatch",
+      "token": "tmt1.eyJraWQiOiJrMSIsInByb2plY3QiOiJkZXYiLCJvcmlnaW4iOiJodHRwOi8vMTI3LjAuMC4xOjQxNzMiLCJzZXNzaW9uX2lkIjoiczEiLCJpYXQiOjE3OTI0NTQzOTAsImV4cCI6MTc5MjQ1ODAwMH0.zXVQN96811cFNZH-a3WEH-5WP5Lae_ztzyM-uV00JMA",
+      "origin": "http://127.0.0.1:4173",
+      "expect": "bad_signature"
+    },
+    {
+      "name": "bad_signature_tampered_payload",
+      "token": "tmt1.eyJraWQiOiJrMSIsInByb2plY3QiOiJkZXYiLCJvcmlnaW4iOiJodHRwOi8vMTI3LjAuMC4xOjQxNzMiLCJzZXNzaW9uX2lkIjoidGFtcGVyZWQiLCJpYXQiOjE3OTI0NTQzOTAsImV4cCI6MTc5MjQ1ODAwMH0.RwlJMHwY2NR91aZ9KesweA9DBhEYIIm64FZ6MnOMG3g",
+      "origin": "http://127.0.0.1:4173",
+      "expect": "bad_signature"
+    },
+    {
+      "name": "bad_signature_forged_mac",
+      "token": "tmt1.eyJraWQiOiJrMSIsInByb2plY3QiOiJkZXYiLCJvcmlnaW4iOiJodHRwOi8vMTI3LjAuMC4xOjQxNzMiLCJzZXNzaW9uX2lkIjoiczEiLCJpYXQiOjE3OTI0NTQzOTAsImV4cCI6MTc5MjQ1ODAwMH0.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "origin": "http://127.0.0.1:4173",
+      "expect": "bad_signature"
+    },
+    {
+      "name": "expired",
+      "token": "tmt1.eyJraWQiOiJrMSIsInByb2plY3QiOiJkZXYiLCJvcmlnaW4iOiJodHRwOi8vMTI3LjAuMC4xOjQxNzMiLCJzZXNzaW9uX2lkIjoiczEiLCJpYXQiOjE3OTI0NTA4MDAsImV4cCI6MTc5MjQ1NDI4MH0.BCO3fXRL-0wDD9InqB22yAQXHmEM8I6cHrllAxmS9ak",
+      "origin": "http://127.0.0.1:4173",
+      "expect": "expired"
+    },
+    {
+      "name": "not_yet_valid",
+      "token": "tmt1.eyJraWQiOiJrMSIsInByb2plY3QiOiJkZXYiLCJvcmlnaW4iOiJodHRwOi8vMTI3LjAuMC4xOjQxNzMiLCJzZXNzaW9uX2lkIjoiczEiLCJpYXQiOjE3OTI0NTQ1MjAsImV4cCI6MTc5MjQ1ODAwMH0.ePcILZpgTA9AgYYb26FV10rpUro0r1heFAWE3ZKul8A",
+      "origin": "http://127.0.0.1:4173",
+      "expect": "not_yet_valid"
+    },
+    {
+      "name": "origin_mismatch",
+      "token": "tmt1.eyJraWQiOiJrMSIsInByb2plY3QiOiJkZXYiLCJvcmlnaW4iOiJodHRwOi8vMTI3LjAuMC4xOjQxNzMiLCJzZXNzaW9uX2lkIjoiczEiLCJpYXQiOjE3OTI0NTQzOTAsImV4cCI6MTc5MjQ1ODAwMH0.RwlJMHwY2NR91aZ9KesweA9DBhEYIIm64FZ6MnOMG3g",
+      "origin": "https://evil.example",
+      "expect": "origin_mismatch"
+    }
+  ]
+}
