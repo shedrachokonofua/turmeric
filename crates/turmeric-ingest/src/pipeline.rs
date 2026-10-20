@@ -1,0 +1,405 @@
+//! The ordered acceptance rules for one SDK batch, with no HTTP or NATS in
+//! them. The handler reads the request, calls [`accept`], publishes the
+//! result and maps a [`Rejection`] to a status. Keeping the order here means
+//! each rule is tested without a server.
+//!
+//! Order: origin allowlist (403), token verify with the origin bound (401),
+//! gunzip under the decompressed cap (413), JSON depth (413), typed parse
+//! (400), event count (413), then normalization.
+
+use std::io::Read;
+
+use chrono::{DateTime, Utc};
+use flate2::read::GzDecoder;
+use turmeric_protocol::ingested::IngestedBatch;
+use turmeric_protocol::wire::Batch;
+use turmeric_token::{Claims, TokenError};
+
+use crate::normalize::{self, RequestFacts};
+
+/// The caps and the project identity a batch is checked against. Built once
+/// from `Config` at startup, so `accept` never reads deployment state.
+#[derive(Debug, Clone)]
+pub struct Limits {
+    pub project_id: String,
+    pub allowed_origins: Vec<String>,
+    pub max_raw_bytes: usize,
+    pub max_decompressed_bytes: usize,
+    pub max_events_per_batch: usize,
+    pub max_json_depth: usize,
+}
+
+/// Why a batch was refused. The variant decides the HTTP status and the body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Rejection {
+    OriginNotAllowed,
+    Token(TokenError),
+    TokenProjectMismatch,
+    /// The body is over the raw or decompressed cap.
+    BodyTooLarge,
+    /// The gzip stream does not decode.
+    BadGzip,
+    TooDeep,
+    Malformed,
+    TooManyEvents,
+}
+
+impl Rejection {
+    pub fn status(&self) -> u16 {
+        match self {
+            Self::OriginNotAllowed | Self::TokenProjectMismatch => 403,
+            Self::Token(_) => 401,
+            Self::BodyTooLarge | Self::TooDeep | Self::TooManyEvents => 413,
+            Self::BadGzip | Self::Malformed => 400,
+        }
+    }
+
+    /// The snake_case error key the SDK and logs see. A 4xx that is not in this
+    /// list is dropped by the SDK, so keys must stay stable.
+    pub fn error_key(&self) -> &'static str {
+        match self {
+            Self::OriginNotAllowed => "origin_not_allowed",
+            Self::Token(TokenError::Malformed) => "malformed",
+            Self::Token(TokenError::UnknownKid) => "unknown_kid",
+            Self::Token(TokenError::BadSignature) => "bad_signature",
+            Self::Token(TokenError::Expired) => "expired",
+            Self::Token(TokenError::NotYetValid) => "not_yet_valid",
+            Self::Token(TokenError::OriginMismatch) => "origin_mismatch",
+            Self::TokenProjectMismatch => "project_mismatch",
+            Self::BodyTooLarge => "body_too_large",
+            Self::BadGzip => "bad_gzip",
+            Self::TooDeep => "json_too_deep",
+            Self::Malformed => "malformed_batch",
+            Self::TooManyEvents => "too_many_events",
+        }
+    }
+}
+
+/// One request as the handler read it. `body` is the bytes as received,
+/// gzipped when `gzipped`.
+#[derive(Debug, Clone, Copy)]
+pub struct Request<'a> {
+    pub token: &'a str,
+    pub origin: &'a str,
+    pub body: &'a [u8],
+    pub gzipped: bool,
+    pub facts: RequestFacts<'a>,
+    pub received_at: DateTime<Utc>,
+}
+
+/// Runs the acceptance rules for one request against the verifying keys.
+pub fn accept(
+    limits: &Limits,
+    keys: &dyn Fn(&str) -> Option<Vec<u8>>,
+    request: Request<'_>,
+) -> Result<IngestedBatch, Rejection> {
+    let Request {
+        token,
+        origin,
+        body,
+        gzipped,
+        facts,
+        received_at,
+    } = request;
+    let now_unix = received_at.timestamp();
+    if body.len() > limits.max_raw_bytes {
+        return Err(Rejection::BodyTooLarge);
+    }
+    if !limits
+        .allowed_origins
+        .iter()
+        .any(|allowed| allowed == origin)
+    {
+        return Err(Rejection::OriginNotAllowed);
+    }
+    let claims =
+        turmeric_token::verify(token, keys, now_unix, Some(origin)).map_err(Rejection::Token)?;
+    if claims.project != limits.project_id {
+        return Err(Rejection::TokenProjectMismatch);
+    }
+    let json = if gzipped {
+        gunzip_capped(body, limits.max_decompressed_bytes)?
+    } else {
+        body.to_vec()
+    };
+    if json_depth_exceeds(&json, limits.max_json_depth) {
+        return Err(Rejection::TooDeep);
+    }
+    let batch: Batch = serde_json::from_slice(&json).map_err(|_| Rejection::Malformed)?;
+    if batch.events.len() > limits.max_events_per_batch {
+        return Err(Rejection::TooManyEvents);
+    }
+    normalize_checked(batch, &claims, facts, received_at)
+}
+
+fn normalize_checked(
+    batch: Batch,
+    claims: &Claims,
+    facts: RequestFacts<'_>,
+    received_at: DateTime<Utc>,
+) -> Result<IngestedBatch, Rejection> {
+    normalize::normalize_batch(batch, claims, facts, received_at).map_err(|_| Rejection::Malformed)
+}
+
+/// Inflates `body` and refuses output past `cap`. The read is bounded, so a
+/// gzip bomb is never fully materialized.
+fn gunzip_capped(body: &[u8], cap: usize) -> Result<Vec<u8>, Rejection> {
+    let mut out = Vec::new();
+    let limit = u64::try_from(cap).unwrap_or(u64::MAX).saturating_add(1);
+    GzDecoder::new(body)
+        .take(limit)
+        .read_to_end(&mut out)
+        .map_err(|_| Rejection::BadGzip)?;
+    if out.len() > cap {
+        return Err(Rejection::BodyTooLarge);
+    }
+    Ok(out)
+}
+
+/// Reports whether the JSON nests deeper than `max`. It scans bytes, tracking
+/// string literals and escapes, so brackets inside a string do not count.
+/// Running before the typed parse keeps a deeply nested payload from driving
+/// serde's recursion.
+pub fn json_depth_exceeds(json: &[u8], max: usize) -> bool {
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for &byte in json {
+        if in_string {
+            match (escaped, byte) {
+                (true, _) => escaped = false,
+                (false, b'\\') => escaped = true,
+                (false, b'"') => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'[' | b'{' => {
+                depth += 1;
+                if depth > max {
+                    return true;
+                }
+            }
+            b']' | b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+    use std::io::Write;
+
+    const ORIGIN: &str = "http://127.0.0.1:4173";
+    const KEY: &[u8] = &[7u8; 32];
+    const NOW: i64 = 1_792_454_400;
+
+    fn limits() -> Limits {
+        Limits {
+            project_id: "dev".into(),
+            allowed_origins: vec![ORIGIN.into()],
+            max_raw_bytes: 524_288,
+            max_decompressed_bytes: 4_194_304,
+            max_events_per_batch: 500,
+            max_json_depth: 32,
+        }
+    }
+
+    fn keys(kid: &str) -> Option<Vec<u8>> {
+        (kid == "k1").then(|| KEY.to_vec())
+    }
+
+    fn token(origin: &str, project: &str) -> String {
+        turmeric_token::mint(
+            &Claims {
+                kid: "k1".into(),
+                project: project.into(),
+                origin: origin.into(),
+                session_id: "s1".into(),
+                user: None,
+                iat: NOW - 10,
+                exp: NOW + 3600,
+            },
+            KEY,
+        )
+    }
+
+    fn received() -> DateTime<Utc> {
+        Utc.timestamp_opt(NOW, 0).unwrap()
+    }
+
+    fn batch_json(events: usize) -> Vec<u8> {
+        let event = serde_json::json!({
+            "uuid": "0f0d4a7e-6b1a-4e0e-9a55-2a5c8b1d9e11",
+            "event": "click",
+            "ts": "2026-10-20T11:59:59.000Z",
+            "distinct_id": "anon",
+            "session_id": "sdk",
+            "properties": {},
+        });
+        serde_json::to_vec(&serde_json::json!({
+            "batch_id": "b1",
+            "sent_at": "2026-10-20T12:00:00.000Z",
+            "attempt": 1,
+            "sdk": {"name": "turmeric-js", "version": "0.1.0"},
+            "events": vec![event; events],
+        }))
+        .unwrap()
+    }
+
+    fn gzip(bytes: &[u8]) -> Vec<u8> {
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(bytes).unwrap();
+        enc.finish().unwrap()
+    }
+
+    fn run(
+        origin: &str,
+        token_text: &str,
+        body: &[u8],
+        gzipped: bool,
+        limits: &Limits,
+    ) -> Result<IngestedBatch, Rejection> {
+        accept(
+            limits,
+            &keys,
+            Request {
+                token: token_text,
+                origin,
+                body,
+                gzipped,
+                facts: RequestFacts::default(),
+                received_at: received(),
+            },
+        )
+    }
+
+    #[test]
+    fn a_valid_batch_is_accepted() {
+        let body = batch_json(1);
+        let out = run(ORIGIN, &token(ORIGIN, "dev"), &body, false, &limits());
+        assert_eq!(out.map(|b| b.events.len()), Ok(1));
+    }
+
+    #[test]
+    fn an_origin_outside_the_allowlist_is_403_before_the_token_is_read() {
+        let body = batch_json(1);
+        let err = run("https://evil.test", "not-a-token", &body, false, &limits());
+        assert_eq!(err, Err(Rejection::OriginNotAllowed));
+        assert_eq!(Rejection::OriginNotAllowed.status(), 403);
+    }
+
+    #[test]
+    fn a_token_minted_for_another_origin_is_401_origin_mismatch() {
+        let body = batch_json(1);
+        let other = "http://localhost:4173";
+        let mut allowed = limits();
+        allowed.allowed_origins.push(other.into());
+        let err = run(other, &token(ORIGIN, "dev"), &body, false, &allowed);
+        assert_eq!(err, Err(Rejection::Token(TokenError::OriginMismatch)));
+        assert_eq!(Rejection::Token(TokenError::OriginMismatch).status(), 401);
+        assert_eq!(
+            Rejection::Token(TokenError::OriginMismatch).error_key(),
+            "origin_mismatch"
+        );
+    }
+
+    #[test]
+    fn a_token_for_another_project_is_403() {
+        let body = batch_json(1);
+        let err = run(ORIGIN, &token(ORIGIN, "other"), &body, false, &limits());
+        assert_eq!(err, Err(Rejection::TokenProjectMismatch));
+        assert_eq!(Rejection::TokenProjectMismatch.status(), 403);
+    }
+
+    #[test]
+    fn a_raw_body_over_the_cap_is_413_before_any_parse() {
+        let mut small = limits();
+        small.max_raw_bytes = 10;
+        let err = run(ORIGIN, &token(ORIGIN, "dev"), &batch_json(1), false, &small);
+        assert_eq!(err, Err(Rejection::BodyTooLarge));
+        assert_eq!(Rejection::BodyTooLarge.status(), 413);
+    }
+
+    #[test]
+    fn a_gzip_bomb_is_capped_at_the_decompressed_limit() {
+        let mut tight = limits();
+        tight.max_decompressed_bytes = 1_000;
+        let big = batch_json(50);
+        let err = run(ORIGIN, &token(ORIGIN, "dev"), &gzip(&big), true, &tight);
+        assert_eq!(err, Err(Rejection::BodyTooLarge));
+    }
+
+    #[test]
+    fn a_body_that_is_not_gzip_is_400_bad_gzip() {
+        let err = run(
+            ORIGIN,
+            &token(ORIGIN, "dev"),
+            b"plain text",
+            true,
+            &limits(),
+        );
+        assert_eq!(err, Err(Rejection::BadGzip));
+        assert_eq!(Rejection::BadGzip.status(), 400);
+    }
+
+    #[test]
+    fn json_nested_past_the_cap_is_413_before_the_typed_parse() {
+        let deep = format!("{}1{}", "[".repeat(40), "]".repeat(40));
+        let err = run(
+            ORIGIN,
+            &token(ORIGIN, "dev"),
+            deep.as_bytes(),
+            false,
+            &limits(),
+        );
+        assert_eq!(err, Err(Rejection::TooDeep));
+    }
+
+    #[test]
+    fn brackets_inside_a_string_do_not_count_toward_depth() {
+        let text = format!(r#"{{"s": "{}"}}"#, "[".repeat(100));
+        assert!(!json_depth_exceeds(text.as_bytes(), 4));
+    }
+
+    #[test]
+    fn an_escaped_quote_does_not_end_a_string_early() {
+        let text = r#"{"s": "a\"[[[[[[[[[[[[\"x"}"#;
+        assert!(!json_depth_exceeds(text.as_bytes(), 2));
+    }
+
+    #[test]
+    fn depth_exactly_at_the_cap_is_allowed() {
+        let text = format!("{}1{}", "[".repeat(32), "]".repeat(32));
+        assert!(!json_depth_exceeds(text.as_bytes(), 32));
+        let over = format!("{}1{}", "[".repeat(33), "]".repeat(33));
+        assert!(json_depth_exceeds(over.as_bytes(), 32));
+    }
+
+    #[test]
+    fn a_batch_over_the_event_count_is_413() {
+        let mut few = limits();
+        few.max_events_per_batch = 2;
+        let err = run(ORIGIN, &token(ORIGIN, "dev"), &batch_json(3), false, &few);
+        assert_eq!(err, Err(Rejection::TooManyEvents));
+        assert_eq!(Rejection::TooManyEvents.status(), 413);
+    }
+
+    #[test]
+    fn a_malformed_json_body_is_400() {
+        let err = run(
+            ORIGIN,
+            &token(ORIGIN, "dev"),
+            b"{not json",
+            false,
+            &limits(),
+        );
+        assert_eq!(err, Err(Rejection::Malformed));
+        assert_eq!(Rejection::Malformed.status(), 400);
+    }
+}
