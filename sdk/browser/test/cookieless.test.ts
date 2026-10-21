@@ -60,7 +60,6 @@ test("cookieless init touches no localStorage, no cookie and no IndexedDB", asyn
   const getItem = spyOn(Storage.prototype, "getItem");
   const open = spyOn(IDBFactory.prototype, "open");
   const cookieWrites: string[] = [];
-  const cookieDescriptor = Object.getOwnPropertyDescriptor(Document.prototype, "cookie")!;
   Object.defineProperty(document, "cookie", {
     configurable: true,
     get: () => "",
@@ -82,7 +81,7 @@ test("cookieless init touches no localStorage, no cookie and no IndexedDB", asyn
     setItem.mockRestore();
     getItem.mockRestore();
     open.mockRestore();
-    Object.defineProperty(document, "cookie", cookieDescriptor);
+    Reflect.deleteProperty(document, "cookie");
   }
 });
 
