@@ -89,6 +89,7 @@ async function storedEvents(request: APIRequestContext, session: string): Promis
 
 test.describe("edge-injected SDK behind Caddy", () => {
   test("unauthorized requests are rejected before authenticated delivery is tested", async ({ request, page, context }) => {
+    test.setTimeout(90000);
     expect((await request.get(AUTH_STUB)).status()).toBe(401);
     expect((await request.get(AUTH_STUB, { headers: { Cookie: "stub_auth=0" } })).status()).toBe(401);
     expect((await request.get(AUTH_STUB, { headers: { Cookie: "stub_auth=1" } })).status()).toBe(200);

@@ -180,10 +180,13 @@ ui:
 e2e:
   stage: test
   extends: [.cargo-job, .services]
+  variables:
+    TURMERIC_CADDY_BIN: $CI_PROJECT_DIR/.caddy/caddy
   script:
     - (cd sdk/browser && bun install --frozen-lockfile && bun run build)
     - (cd ui && bun install --frozen-lockfile && bun run build)
     - cargo build --locked -p turmeric
+    - mkdir -p $CI_PROJECT_DIR/.caddy && xcaddy build "$(cd edge/caddy && go list -m -f '{{.Version}}' github.com/caddyserver/caddy/v2)" --with gitlab.home.shdr.ch/so/turmeric/edge/caddy=$CI_PROJECT_DIR/edge/caddy --output $CI_PROJECT_DIR/.caddy/caddy
     - cd e2e && bun install --frozen-lockfile && bun test tests/ci-config.test.ts && bunx playwright test
   after_script:
     - mkdir -p e2e/logs
