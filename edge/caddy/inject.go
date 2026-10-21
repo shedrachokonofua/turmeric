@@ -364,12 +364,19 @@ func (h *Handler) buildInjectionPlan(r *http.Request, config *EdgeConfig, header
 // resolveReleaseForResponse checks for a release header in the response, falling
 // back to the standard Handler.resolveRelease resolution.
 func (h *Handler) resolveReleaseForResponse(r *http.Request, respHeader http.Header) string {
+	repl, _ := r.Context().Value(caddy.ReplacerCtxKey).(*caddy.Replacer)
+	if repl == nil {
+		repl = caddy.NewReplacer()
+	}
+	if release := repl.ReplaceAll(h.Release, ""); release != "" {
+		return release
+	}
 	if h.ReleaseHeader != "" {
 		if rel := respHeader.Get(h.ReleaseHeader); rel != "" {
 			return rel
 		}
 	}
-	return h.resolveRelease(r)
+	return ""
 }
 
 // cookieID returns a cookie value only when it is a valid lowercase UUID.
@@ -544,6 +551,7 @@ type injectWriter struct {
 	drop     int
 	pumpErr  error
 	pipeOnce sync.Once
+	outputMu sync.Mutex // serializes pump writes with explicit flushes
 }
 
 func newInjectWriter(w http.ResponseWriter, req *http.Request, h *Handler, config *EdgeConfig, trace traceState) *injectWriter {
@@ -584,17 +592,21 @@ func (iw *injectWriter) Write(p []byte) (int, error) {
 	}
 	switch iw.mode {
 	case modePending:
-		iw.raw = append(iw.raw, p...)
-		if len(iw.raw) > headScanMax {
-			if err := iw.startPass(); err != nil {
-				return len(p), err
-			}
-			return len(p), nil
-		}
+		n := min(len(p), headScanMax-len(iw.raw))
+		iw.raw = append(iw.raw, p[:n]...)
 		if err := iw.scan(false); err != nil {
-			return len(p), err
+			return n, err
 		}
-		return len(p), nil
+		if iw.mode == modePending && len(iw.raw) == headScanMax {
+			if err := iw.startPass(); err != nil {
+				return n, err
+			}
+		}
+		if n < len(p) {
+			written, err := iw.Write(p[n:])
+			return n + written, err
+		}
+		return n, nil
 	case modeStreaming:
 		if iw.pipeWr != nil {
 			// The pump owns the underlying writer once streaming compressed
@@ -615,14 +627,18 @@ func (iw *injectWriter) Write(p []byte) (int, error) {
 func (iw *injectWriter) FlushError() error {
 	switch iw.mode {
 	case modePending:
-		_ = iw.scan(false)
-		if iw.mode == modePending {
-			_ = iw.startPass()
+		if err := iw.scan(false); err != nil {
+			return err
 		}
-		return flushUnderlying(iw.underlying)
-	default:
-		return flushUnderlying(iw.underlying)
+		if iw.mode == modePending {
+			if err := iw.startPass(); err != nil {
+				return err
+			}
+		}
 	}
+	iw.outputMu.Lock()
+	defer iw.outputMu.Unlock()
+	return flushUnderlying(iw.underlying)
 }
 
 // Flush satisfies http.Flusher.
@@ -716,6 +732,9 @@ func (iw *injectWriter) scan(final bool) error {
 		return iw.startPass()
 	}
 	if final {
+		if iw.plan.kind != decodeIdentity && !ended {
+			return iw.startPass()
+		}
 		ended = true
 	}
 	headIdx := findHeadStart(plain)
@@ -746,7 +765,7 @@ func (iw *injectWriter) scan(final bool) error {
 		}
 		return nil
 	}
-	return iw.commit(plain, tagEnd, ended)
+	return iw.commit(plain, tagEnd)
 }
 
 // holdExceeded reports whether buffering must stop waiting and replay.
@@ -757,7 +776,7 @@ func (iw *injectWriter) holdExceeded(plain []byte) bool {
 	return iw.plan.kind != decodeIdentity && len(plain) >= plainCapMax
 }
 
-func (iw *injectWriter) commit(plain []byte, tagEnd int, ended bool) error {
+func (iw *injectWriter) commit(plain []byte, tagEnd int) error {
 	iw.mode = modeStreaming
 	applyInjectionHeaders(iw.header, iw.plan)
 	iw.copyHeadersToUnderlying()
@@ -839,6 +858,7 @@ func (iw *injectWriter) startPump(plainCommitted int) {
 
 func (iw *injectWriter) pump(raw []byte) {
 	defer close(iw.drained)
+	defer iw.pipeRd.Close()
 	source := io.MultiReader(bytes.NewReader(raw), iw.pipeRd)
 	isZlib := iw.plan.kind == decodeDeflate && isZlibHeader(raw)
 	dec, err := newStreamDecoder(source, iw.plan.kind, isZlib)
@@ -863,12 +883,17 @@ func (iw *injectWriter) pump(raw []byte) {
 				}
 			}
 			if len(chunk) > 0 {
-				if _, werr := iw.underlying.Write(chunk); werr != nil {
+				iw.outputMu.Lock()
+				_, werr := iw.underlying.Write(chunk)
+				if werr == nil {
+					werr = flushUnderlying(iw.underlying)
+				}
+				iw.outputMu.Unlock()
+				if werr != nil {
 					iw.pumpErr = werr
 					_ = iw.pipeRd.CloseWithError(werr)
 					return
 				}
-				_ = flushUnderlying(iw.underlying)
 			}
 		}
 		if readErr == io.EOF {
@@ -900,17 +925,18 @@ func (iw *injectWriter) discard() {
 // finish settles a still-pending decision and drains the pump. Its error
 // tells the caller the response ended truncated, mirroring upstream failure.
 func (iw *injectWriter) finish() error {
+	var err error
 	if iw.mode == modePending {
-		_ = iw.scan(true)
-		if iw.mode == modePending {
-			_ = iw.startPass()
+		err = iw.scan(true)
+		if err == nil && iw.mode == modePending {
+			err = iw.startPass()
 		}
 	}
 	iw.closePipe()
 	if iw.drained != nil {
 		<-iw.drained
 	}
-	return iw.pumpErr
+	return errors.Join(err, iw.pumpErr)
 }
 
 // decodeWindow decompresses up to limit bytes from the head of raw. ended
@@ -931,6 +957,9 @@ func decodeWindow(raw []byte, kind decodeKind, limit int) (plain []byte, ended b
 		}
 		dec, err = gzip.NewReader(bytes.NewReader(raw))
 	case decodeDeflate:
+		if len(raw) < 2 {
+			return nil, false, nil
+		}
 		if isZlibHeader(raw) {
 			dec, err = zlib.NewReader(bytes.NewReader(raw))
 		} else {

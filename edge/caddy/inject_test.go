@@ -720,6 +720,49 @@ func TestInjectCSPHandling(t *testing.T) {
 	})
 }
 
+func TestInjectTokenClaimsAndJSONEscaping(t *testing.T) {
+	oldTimeNow := timeNow
+	timeNow = func() time.Time { return time.Unix(1792454400, 0) }
+	defer func() { timeNow = oldTimeNow }()
+
+	cfg := testInjectionEdgeConfig(t)
+	h := newTestInjectionHandler(t, cfg)
+	h.IdentityHeaders = []string{"X-Empty", "X-User"}
+	h.Release = `release<&>` + "\u2028\u2029"
+	var minted Claims
+	h.mintForTest = func(c Claims, k []byte) (string, error) {
+		minted = c
+		return Mint(c, k)
+	}
+	req := httptest.NewRequest(http.MethodGet, "http://example.com/claims", nil)
+	req.AddCookie(&http.Cookie{Name: "turmeric_consent", Value: "analytics"})
+	req.Header.Set("X-User", "alice<&>")
+	rec := httptest.NewRecorder()
+	next := caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
+		w.Header().Set("Content-Type", "text/html")
+		_, err := w.Write([]byte("<!doctype html><html><head><title>Claims</title></head><body>App</body></html>"))
+		return err
+	})
+	if err := h.ServeHTTP(rec, req, next); err != nil {
+		t.Fatal(err)
+	}
+	if minted.Kid != "k1" || minted.Project != "dev" || minted.Origin != "http://example.com" || minted.User != "alice<&>" {
+		t.Errorf("wrong minted identity/origin: %+v", minted)
+	}
+	if minted.Iat != 1792454400 || minted.Exp != 1792454460 {
+		t.Errorf("iat/exp = %d/%d, want 1792454400/1792454460", minted.Iat, minted.Exp)
+	}
+	body := rec.Body.String()
+	for _, escaped := range []string{`alice\u003c\u0026\u003e`, `release\u003c\u0026\u003e\u2028\u2029`} {
+		if !strings.Contains(body, escaped) {
+			t.Errorf("JSON missing escaped value %q", escaped)
+		}
+	}
+	if strings.Contains(body, "alice<&>") || strings.Contains(body, "release<&>") {
+		t.Errorf("unescaped HTML characters in JSON")
+	}
+}
+
 func TestInjectConsentModes(t *testing.T) {
 	h := newTestInjectionHandler(t, testInjectionEdgeConfig(t))
 	htmlDoc := "<!doctype html><html><head><title>Consent</title></head><body>App</body></html>"

@@ -25,7 +25,7 @@ Every error or recovered panic before the transformed bytes are committed — un
 
 ### Consent and bootstrap
 
-Consent follows the opt-in contract: absent `consent_cookie` is undecided and injects cookieless (fresh UUIDv7 per page, `distinct_id: null`, no identity cookie writes, all consent flags false); `none` or a cookie without `analytics` is declined and the page stays untouched; `analytics` grants full mode, reusing valid `turmeric_sid`/`turmeric_did` UUIDs or minting fresh ones and setting `turmeric_did` (`Path=/; SameSite=Lax; Max-Age=34560000`, `Secure` on TLS). The injected JSON conforms to `sdk-config.schema.json` with fields in the authoritative order (`v`, `token`, `session_id`, `distinct_id`, `user`, `ingest_url: ""`, `renew_url: "/_turmeric/renew"`, `release`, `cookieless`, `consent`, `remote_config` flattened with `version`), escaped as Unicode so `<`, `>`, `&`, U+2028 and U+2029 are safe inside `<script>`. `release` resolves from a response header named by `release_header`, then the request header, then the configured `release`; `null` when unset. The trace context is mirrored into a `<meta name="traceparent">` before the config script. An `application/json` script is data, not inline executable JavaScript; the async SDK script carries `integrity`, `crossorigin="anonymous"`, `data-turmeric="v1"`, and the CSP nonce when one applies.
+Consent follows the opt-in contract: absent `consent_cookie` is undecided and injects cookieless (fresh UUIDv7 per page, `distinct_id: null`, no identity cookie writes, all consent flags false); `none` or a cookie without `analytics` is declined and the page stays untouched; `analytics` grants full mode, reusing valid `turmeric_sid`/`turmeric_did` UUIDs or minting fresh ones and setting `turmeric_did` (`Path=/; SameSite=Lax; Max-Age=34560000`, `Secure` on TLS). The injected JSON conforms to `sdk-config.schema.json` with fields in the authoritative order (`v`, `token`, `session_id`, `distinct_id`, `user`, `ingest_url: ""`, `renew_url: "/_turmeric/renew"`, `release`, `cookieless`, `consent`, `remote_config` flattened with `version`), escaped as Unicode so `<`, `>`, `&`, U+2028 and U+2029 are safe inside `<script>`. `release` resolves from the per-request configured `release`, then a response header named by `release_header`; `null` when unset. The trace context is mirrored into a `<meta name="traceparent">` before the config script. An `application/json` script is data, not inline executable JavaScript; the async SDK script carries `integrity`, `crossorigin="anonymous"`, `data-turmeric="v1"`, and the CSP nonce when one applies.
 
 ### CSP interaction
 
@@ -76,7 +76,7 @@ turmeric {
 - `ingest` (required): URL of Turmeric Ingest service (e.g. `http://127.0.0.1:8081`). Must be `http` or `https` with a host.
 - `identity_headers` (optional): Headers populated by upstream authentication gateways that identify the user (defaults to `X-Auth-Request-User` and `X-Auth-Request-Email`).
 - `release` (optional): Release/version identifier, supporting request placeholders such as `{http.request.uri.path}`. Environment placeholders resolve during provisioning; request placeholders remain for per-request resolution. Emitted as `release` in injected bootstrap JSON (`null` when unset).
-- `release_header` (optional): Header containing the per-request release version. The upstream response header is checked first, then the request header; a non-empty value takes precedence over `release`.
+- `release_header` (optional): Header containing the per-request release version. The upstream response header supplies the release when the resolved configured `release` is empty.
 - `consent_cookie` (optional): Name of the consent cookie (defaults to `turmeric_consent`).
 - `timeout` (optional): Timeout for edge operations (defaults to `2s`).
 
@@ -96,7 +96,7 @@ and before:
 - `route`
 - `reverse_proxy`
 
-In the default directive order, authentication runs before `turmeric`, and `encode` wraps downstream output: `turmeric` sees already-decoded request encodings and its output is compressed by `encode` after injection, because the injector strips `Content-Encoding` on committed responses and `encode` skips responses that already carry one. Explicit `route` blocks retain their literal handler order.
+In the default directive order, authentication runs before `turmeric`, and `encode` wraps downstream output: `turmeric` decodes supported upstream response encodings and its output is compressed by `encode` after injection, because the injector strips `Content-Encoding` on committed responses and `encode` skips responses that already carry one. Explicit `route` blocks retain their literal handler order.
 
 ## Gateway Auth Requirements
 
