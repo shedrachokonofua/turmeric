@@ -37,6 +37,8 @@ test("fixture events survive offline replay and reach the embedded UI API", asyn
   await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
   await page.waitForFunction(() => window.scrollY + window.innerHeight >= document.documentElement.scrollHeight - 1);
   const session = await page.evaluate(() => window.__turmeric.getSessionId());
+  // Chromium automation closes tabs without pagehide; navigate away to run the real unload beacon.
+  await page.goto("about:blank");
   await page.close({ runBeforeUnload: true });
 
   const headers = { Authorization: "Bearer e2e-api-token" };
