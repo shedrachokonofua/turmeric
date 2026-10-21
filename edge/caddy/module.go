@@ -38,6 +38,12 @@ type Handler struct {
 
 	// panicInRouteForTest makes serveTurmeric panic so tests can cover panic recovery.
 	panicInRouteForTest bool
+
+	// panicInInjectionForTest makes buildInjectionPlan panic so tests can cover panic recovery.
+	panicInInjectionForTest bool
+
+	// mintForTest overrides Mint in injection tests.
+	mintForTest func(Claims, []byte) (string, error)
 }
 
 // CaddyModule returns the Caddy module information.
@@ -127,14 +133,14 @@ func (h *Handler) resolveRelease(r *http.Request) string {
 	return repl.ReplaceAll(h.Release, "")
 }
 
-// ServeHTTP answers every /_turmeric/ request itself and passes all other
-// requests to next unchanged.
+// ServeHTTP answers every /_turmeric/ request itself and injects the SDK
+// into eligible pages, passing all other requests to next unchanged.
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp.Handler) error {
 	if strings.HasPrefix(r.URL.Path, turmericPathPrefix) {
 		h.serveTurmeric(w, r)
 		return nil
 	}
-	return next.ServeHTTP(w, r)
+	return h.servePage(w, r, next)
 }
 
 var (

@@ -59,11 +59,7 @@ func (h *Handler) serveRenew(w http.ResponseWriter, r *http.Request) {
 
 	// The origin is the request's own scheme and host as this server sees them.
 	// A forwarded proto header is not trusted, so it is never used here.
-	scheme := "http"
-	if r.TLS != nil {
-		scheme = "https"
-	}
-	origin := scheme + "://" + r.Host
+	origin := requestOrigin(r)
 	if r.Header.Get("Origin") != origin {
 		writeError(w, http.StatusForbidden, "origin_not_allowed")
 		return
