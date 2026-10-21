@@ -10,12 +10,15 @@ publish.workspace = true
 anyhow.workspace = true
 async-nats.workspace = true
 axum.workspace = true
+base64.workspace = true
 bytes.workspace = true
 chrono.workspace = true
 flate2.workspace = true
 http-body-util.workspace = true
+rust-embed.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "signal", "time"] }
 turmeric-protocol.workspace = true

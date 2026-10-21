@@ -4,5 +4,6 @@
 pub mod handler;
 pub mod normalize;
 pub mod pipeline;
+pub mod sdk_asset;
 pub mod serve;
 pub mod stream;
