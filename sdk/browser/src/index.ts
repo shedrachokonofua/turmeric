@@ -60,13 +60,13 @@ export async function init(opts: TurmericOptions): Promise<Turmeric> {
       localStorage.setItem(SESSION_KEY, JSON.stringify({ id: initialSessionId, startedAt: now, lastActivityAt: now }));
     }
   }
-  const tokens = opts.renewUrl ? createTokens({
+  const tokens = createTokens({
     initial: opts.token,
     renewUrl: opts.renewUrl,
     fetch: opts.fetch,
     clock,
     schedule: opts.schedule,
-  }) : undefined;
+  });
   const transport = createTransport({
     ingestUrl: opts.ingestUrl,
     token: opts.token,
@@ -84,10 +84,12 @@ export async function init(opts: TurmericOptions): Promise<Turmeric> {
   schedule(() => void delivery.flush(), opts.flushIntervalMs ?? DEFAULT_FLUSH_INTERVAL_MS);
   const page = opts.page ?? defaultPage;
   let sessionId = pinnedSessionId ?? currentSessionId(clock());
+  tokens.setSession(sessionId);
   function observeSession(id: string): string {
     if (id !== sessionId) {
       void delivery.flush();
       sessionId = id;
+      tokens.setSession(id);
     }
     return id;
   }

@@ -266,7 +266,7 @@ describe("session token delivery", () => {
       const transport = createTransport({
         ingestUrl: INGEST, token: TOKEN, renewUrl: "/renew", outbox, gzip: false,
         tokens: {
-          current: () => "current", cachedFor: () => TOKEN,
+          setSession: () => {}, current: () => "current", cachedFor: () => TOKEN,
           forSession: async (id) => { sessions.push(id); return invalidated ? "renewed" : "original"; },
           invalidate: (id) => { expect(id).toBe("queued"); invalidated = true; },
         },
@@ -290,7 +290,7 @@ describe("session token delivery", () => {
     let invalidated = false;
     const transport = createTransport({
       ingestUrl: INGEST, token: TOKEN, renewUrl: "/renew", outbox, gzip: false, schedule: retry.schedule,
-      tokens: { current: () => "s", cachedFor: () => TOKEN, invalidate: () => { invalidated = true; },
+      tokens: { setSession: () => {}, current: () => "s", cachedFor: () => TOKEN, invalidate: () => { invalidated = true; },
         forSession: async () => invalidated ? null : TOKEN },
       fetch: async () => Response.json({ error: "expired" }, { status: 401 }),
     });
@@ -326,7 +326,7 @@ describe("renewal error policy", () => {
       const outbox = await openOutbox(new IDBFactory());
       let invalidations = 0;
       const transport = createTransport({ ingestUrl: INGEST, token: TOKEN, renewUrl, outbox, gzip: false,
-        tokens: { current: () => "s", cachedFor: () => TOKEN, forSession: async () => TOKEN,
+        tokens: { setSession: () => {}, current: () => "s", cachedFor: () => TOKEN, forSession: async () => TOKEN,
           invalidate: () => { invalidations++; } },
         fetch: async () => error === "not json" ? new Response(error, { status }) : Response.json({ error }, { status }),
       });
@@ -343,7 +343,7 @@ test("a repeated renewal error retries only once", async () => {
   let requests = 0;
   let invalidations = 0;
   const transport = createTransport({ ingestUrl: INGEST, renewUrl: "/renew", outbox, gzip: false,
-    tokens: { current: () => "s", cachedFor: () => TOKEN, forSession: async () => TOKEN,
+    tokens: { setSession: () => {}, current: () => "s", cachedFor: () => TOKEN, forSession: async () => TOKEN,
       invalidate: () => { invalidations++; } },
     fetch: async () => { requests++; return Response.json({ error: "expired" }, { status: 401 }); },
   });

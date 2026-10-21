@@ -391,7 +391,7 @@ describe("minimal options", () => {
 });
 
 function tokenFor(project: string): string {
-  const claims = { kid: "k1", project, origin: INGEST, session_id: "s1", iat: 1, exp: 2 };
+  const claims = { kid: "k1", project, origin: INGEST, session_id: "s1", iat: 1, exp: 4_000_000_000 };
   return `tmt1.${Buffer.from(JSON.stringify(claims)).toString("base64url")}.signature`;
 }
 
@@ -497,4 +497,22 @@ describe("partial rate limit", () => {
     }
     expect(accepted).toHaveLength(30);
   });
+});
+
+test("expired static tokens persist unload batches without sending credentials", async () => {
+  const token = `tmt1.${btoa(JSON.stringify({ kid: "k", project: "p", origin: INGEST, session_id: "static", iat: 0, exp: 1 }))}.signature`;
+  const outbox = await openOutbox(new IDBFactory());
+  const handlers = new Map<string, () => void>();
+  let sends = 0;
+  const { turmeric } = await instance({
+    token, outbox, clock: () => 2000,
+    lifecycle: { on: (name, run) => { handlers.set(name, run); } },
+    sendBeacon: () => { sends++; return true; },
+    fetch: async () => { sends++; return new Response(null, { status: 200 }); },
+  });
+  turmeric.capture("expired");
+  handlers.get("pagehide")!();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  expect(await outbox.scoped(JSON.stringify([INGEST, "p"])).pending()).toHaveLength(1);
+  expect(sends).toBe(0);
 });

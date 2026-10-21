@@ -256,7 +256,7 @@ describe("unload session credentials", () => {
     let requests = 0;
     const transport = createTransport({
       ingestUrl: INGEST, outbox, gzip: false,
-      tokens: { current: () => "other", cachedFor: (id) => { expect(id).toBe("sess-1"); return null; },
+      tokens: { setSession: () => {}, current: () => "other", cachedFor: (id) => { expect(id).toBe("sess-1"); return null; },
         forSession: async () => { throw new Error("unload must not renew"); }, invalidate: () => {} },
       sendBeacon: () => { requests++; return true; }, fetch: async () => { requests++; return new Response(); },
     });
@@ -270,7 +270,7 @@ describe("unload session credentials", () => {
       const outbox = await openOutbox(new IDBFactory());
       const calls: RequestInit[] = [];
       const transport = createTransport({ ingestUrl, token: "legacy", origin: "https://app.test", outbox, gzip: false,
-        tokens: { current: () => "other", cachedFor: (id) => { expect(id).toBe("sess-1"); return "cached"; },
+        tokens: { setSession: () => {}, current: () => "other", cachedFor: (id) => { expect(id).toBe("sess-1"); return "cached"; },
           forSession: async () => { throw new Error("unload must not renew"); }, invalidate: () => {} },
         sendBeacon: (url) => { expect(url).toContain("t=cached"); return false; },
         fetch: async (_url, init) => { calls.push(init); return new Response(null, { status: 200 }); } });

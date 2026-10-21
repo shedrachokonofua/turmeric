@@ -92,6 +92,7 @@ export function createTransport(opts: TransportOptions): Transport {
         keepaliveInFlightBytes -= size;
       })
       .then(async (outcome) => {
+        if (outcome === "renew") opts.tokens?.invalidate(piece.events[0]?.session_id ?? "");
         await saved;
         return settleOutcome(piece, outcome === "renew" ? "retry" : outcome);
       });

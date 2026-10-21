@@ -29,8 +29,9 @@ export function decodeClaims(token: string): TokenClaims | null {
 }
 
 export interface Tokens {
-  /** Session ID of the initial token or latest requested session, not the token itself. */
+  /** Explicitly selected session, or the latest requested session in standalone use. */
   current(): string | null;
+  setSession(sessionId: string): void;
   cachedFor(sessionId: string): string | null;
   forSession(sessionId: string): Promise<string | null>;
   invalidate(sessionId: string): void;
@@ -52,6 +53,7 @@ export function createTokens(opts: TokenOptions): Tokens {
   const pending = new Map<string, Promise<string | null>>();
   const initial = decodeClaims(opts.initial);
   let current = initial?.session_id ?? null;
+  let explicitSession = false;
   let generation = 0;
   let failures = 0;
 
@@ -124,9 +126,13 @@ export function createTokens(opts: TokenOptions): Tokens {
   if (current) activate(current);
   return {
     current: () => current,
+    setSession(id) {
+      explicitSession = true;
+      if (current !== id) activate(id);
+    },
     cachedFor,
     forSession(id) {
-      if (current !== id) activate(id);
+      if (!explicitSession && current !== id) activate(id);
       const token = cachedFor(id);
       return token === null ? renew(id) : Promise.resolve(token);
     },

@@ -74,3 +74,15 @@ test("unreadable no-renew token remains compatible for any session", async () =>
   expect(tokens.cachedFor("any")).toBe("opaque");
   expect(await tokens.forSession("any")).toBe("opaque");
 });
+
+test("old-session replay leaves the explicitly selected session timer active", async () => {
+  const f = fixture();
+  f.tokens.setSession("b");
+  await f.tokens.forSession("b");
+  await f.tokens.forSession("a");
+  expect(f.tokens.current()).toBe("b");
+  f.time(80_000);
+  const jobs = f.jobs.splice(0);
+  for (const job of jobs) await job.run();
+  expect(f.requests).toEqual(["b", "b"]);
+});
