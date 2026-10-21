@@ -34,8 +34,8 @@ export function backoffDelay(attempt: number, jitter: number): number {
   return Math.round(exponential * (0.5 + 0.5 * jitter));
 }
 
-// Delivery contract (docs/spec): a batch is written to the outbox before its
-// first request, so an unload mid-send cannot lose it. `attempt` counts send
+// Normal delivery writes to the outbox before its first request, so an unload
+// mid-send cannot lose it. Unload queues browser work synchronously. `attempt` counts send
 // tries and is persisted as attempt+1 after each retryable failure, before the
 // retry. Requests go out even when navigator.onLine is false, because that flag
 // is unreliable; the network failure is what decides.
@@ -66,7 +66,7 @@ export function createTransport(opts: TransportOptions): Transport {
   // A beacon is released as soon as the browser queues it, so only a keepalive
   // fetch holds budget while in flight. A piece that does not fit the remaining
   // budget stays in the outbox and goes out on the next replay.
-  function handOff(piece: Batch): void {
+  function handOff(piece: Batch, saved: Promise<void>): void {
     const json = serialize(piece);
     const size = byteLength(json);
     if (size > KEEPALIVE_BUDGET_BYTES - keepaliveInFlightBytes) {
@@ -76,7 +76,7 @@ export function createTransport(opts: TransportOptions): Transport {
     // sendBeacon has no referrerPolicy option and follows the document's policy,
     // so under a lax policy the query string can reach Referer. The fetch path sets no-referrer.
     if (sendBeacon(target, new Blob([json], { type: "text/plain" }))) {
-      void opts.outbox.remove(piece.batch_id);
+      void saved.then(() => opts.outbox.remove(piece.batch_id));
       return;
     }
     keepaliveInFlightBytes += size;
@@ -84,7 +84,10 @@ export function createTransport(opts: TransportOptions): Transport {
       .finally(() => {
         keepaliveInFlightBytes -= size;
       })
-      .then((outcome) => settleOutcome(piece, outcome));
+      .then(async (outcome) => {
+        await saved;
+        return settleOutcome(piece, outcome);
+      });
   }
 
   async function post(target: string, body: BodyInit, init: RequestInit = {}): Promise<Outcome> {
@@ -150,7 +153,9 @@ export function createTransport(opts: TransportOptions): Transport {
     replay: replayPending,
     unload(batch) {
       for (const piece of fitToBudget(batch)) {
-        void opts.outbox.save(piece).then(() => handOff(piece));
+        // pagehide cannot wait for IndexedDB callbacks before queuing keepalive work.
+        const saved = opts.outbox.save(piece);
+        handOff(piece, saved);
       }
     },
   };

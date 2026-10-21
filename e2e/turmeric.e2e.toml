@@ -1,0 +1,23 @@
+[project]
+id = "e2e"
+allowed_origins = ["http://127.0.0.1:4173"]
+api_token = "e2e-api-token"
+retention_days = 365
+active_kid = "k1"
+
+[project.signing_keys]
+k1 = "AUqmfKqmjjmvOBRJ5fhvLMtS5kgBJjHVSbOXXPycSsA"
+
+[nats]
+url = "nats://127.0.0.1:4222"
+stream_replicas = 1
+
+[clickhouse]
+url = "http://127.0.0.1:8123"
+user = "default"
+
+[ingest]
+listen = "127.0.0.1:8081"
+
+[api]
+listen = "127.0.0.1:8082"

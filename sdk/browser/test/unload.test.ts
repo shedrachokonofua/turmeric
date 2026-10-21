@@ -114,7 +114,7 @@ describe("unload beacon", () => {
     expect(JSON.parse(keepalive[0]!.body).events).toHaveLength(1);
   });
 
-  test("the outbox save has committed before the beacon is handed to the browser", async () => {
+  test("unload hands the beacon to the browser before asynchronous storage can finish", async () => {
     const real = await openOutbox(new IDBFactory());
     let saved = false;
     let savedAtSend: boolean | undefined;
@@ -137,22 +137,18 @@ describe("unload beacon", () => {
       gzip: false,
     });
     transport.unload(batch([event(1)]));
-    await waitFor(() => savedAtSend !== undefined);
-    expect(savedAtSend).toBe(true);
+    expect(savedAtSend).toBe(false);
+    await waitFor(() => saved);
   });
 
-  test("the batch is in the outbox at the moment the browser is handed the beacon", async () => {
-    let pendingAtSend: Promise<Batch[]> | undefined;
+  test("a refused beacon leaves its batch durable when keepalive cannot finish", async () => {
     const { outbox, transport } = await setup(
-      () => {
-        pendingAtSend = outbox.pending();
-        return true;
-      },
-      OK_FETCH,
+      () => false,
+      () => Promise.withResolvers<Response>().promise,
     );
     transport.unload(batch([event(1)]));
-    await waitFor(() => pendingAtSend !== undefined);
-    expect((await pendingAtSend!).map((b) => b.batch_id)).toEqual([BATCH_ID]);
+    await waitFor(async () => (await outbox.pending()).length === 1);
+    expect((await outbox.pending()).map((b) => b.batch_id)).toEqual([BATCH_ID]);
   });
 
   test("a single event larger than the budget is kept in the outbox for the next load, not sent", async () => {
@@ -218,17 +214,24 @@ describe("unload beacon", () => {
       posts.push(url);
       return new Response(null, { status: 200 });
     };
-    let beaconed = false;
-    const { outbox, transport } = await setup(
-      () => {
-        beaconed = true;
-        return true;
+    const outbox = await openOutbox(new IDBFactory());
+    const removed = Promise.withResolvers<void>();
+    const transport = createTransport({
+      ingestUrl: INGEST,
+      token: "tmt1.payload.signature",
+      outbox: {
+        ...outbox,
+        async remove(id) {
+          await outbox.remove(id);
+          removed.resolve();
+        },
       },
+      sendBeacon: () => true,
       fetch,
-    );
+      gzip: false,
+    });
     transport.unload(batch([event(1)]));
-    await waitFor(() => beaconed);
-    await waitFor(async () => (await outbox.pending()).length === 0);
+    await removed.promise;
     await transport.replay();
     expect(posts).toEqual([]);
   });
