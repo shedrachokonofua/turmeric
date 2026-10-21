@@ -20,7 +20,7 @@ mode = {{ .Values.config.project.consent.mode | toJson }}
 
 [project.remote_config]
 version = {{ .Values.config.project.remoteConfig.version }}
-sample_rate = {{ .Values.config.project.remoteConfig.sampleRate }}
+sample_rate = {{ printf "%.6f" (float64 .Values.config.project.remoteConfig.sampleRate) }}
 flush_interval_ms = {{ .Values.config.project.remoteConfig.flushIntervalMs }}
 autocapture = {{ .Values.config.project.remoteConfig.autocapture }}
 navigation = {{ .Values.config.project.remoteConfig.navigation }}

@@ -43,14 +43,16 @@ function secret_env(container, name, key,    lines,n,i,j,entry,found) {
         for (j = i + 1; j <= n && trim(lines[j]) !~ /^- name:/; j++) entry = entry lines[j] "\n"
         if (trim(substr(lines[i], index(lines[i], ":") + 1)) != name) continue
         found++
-        expect(block(entry, "secretKeyRef"), "name", "turmeric-secrets")
-        expect(block(entry, "secretKeyRef"), "key", key)
+        expect(block(block(entry, "valueFrom"), "secretKeyRef"), "name", "turmeric-secrets")
+        expect(block(block(entry, "valueFrom"), "secretKeyRef"), "key", key)
+        check(block(entry, "value") == "", "no literal secret value")
     }
     check(found == 1, "exactly one " name " secret environment reference")
 }
 function workload(doc, role,    pod,container,resources,security,volumes,mounts) {
     pod = block(block(doc, "template"), "spec")
     container = block(pod, "containers")
+    check(gsub(/\n        - name:/, "&", container) == 1, "exactly one role container")
     expect(container, "image", "example.test/turmeric@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
     check(value(container, "args") == "[\"--config\", \"/etc/turmeric/turmeric.toml\", \"" role "\"]", "exact arguments for " role)
     secret_env(container, "TURMERIC_API_TOKEN", "api-token")
@@ -71,6 +73,7 @@ function workload(doc, role,    pod,container,resources,security,volumes,mounts)
     expect(security, "allowPrivilegeEscalation", "false")
     check(block(block(security, "capabilities"), "drop") ~ /ALL/, "drop ALL capabilities")
     mounts = block(container, "volumeMounts")
+    expect(mounts, "readOnly", "true")
     check(mounts ~ /mountPath: [\047"]?\/etc\/turmeric([\047"]?\n|\/turmeric.toml)/, "configuration mounted under /etc/turmeric")
     volumes = block(pod, "volumes")
     expect(block(volumes, "configMap"), "name", "test-turmeric-" (role == "migrate" ? "migrate-config" : "config"))
@@ -78,6 +81,10 @@ function workload(doc, role,    pod,container,resources,security,volumes,mounts)
     if (role == "ingest" || role == "api") {
         check(block(container, "livenessProbe") ~ /httpGet:/, "HTTP liveness probe")
         check(block(container, "readinessProbe") ~ /httpGet:/, "HTTP readiness probe")
+        expect(block(container, "livenessProbe"), "path", "/healthz")
+        expect(block(container, "readinessProbe"), "path", "/healthz")
+        expect(block(container, "livenessProbe"), "port", "http")
+        expect(block(container, "readinessProbe"), "port", "http")
     }
     if (role == "migrate") {
         hook(block(doc, "metadata"), "0")
@@ -86,7 +93,7 @@ function workload(doc, role,    pod,container,resources,security,volumes,mounts)
         expect(pod, "restartPolicy", "Never")
     }
 }
-function document(doc,    kind,name,role,config,spec) {
+function document(doc,    kind,name,role,config,spec,security) {
     if (doc !~ /[^ \n]/) return
     kind = value(doc, "kind"); name = value(block(doc, "metadata"), "name")
     context = kind "/" name
@@ -103,12 +110,24 @@ function document(doc,    kind,name,role,config,spec) {
         check(config !~ /(api_token|signing_keys|password)/, "secrets omitted from TOML")
         check(config ~ /stream_replicas[ ]*=[ ]*3/, "stream_replicas is 3")
         configs[name] = config
-        if (name == "test-turmeric-migrate-config") hook(block(doc, "metadata"), "-5")
+        if (name == "test-turmeric-migrate-config") {
+            expect(block(doc, "metadata"), "\"?helm.sh/hook\"?", "pre-install,pre-upgrade")
+            expect(block(doc, "metadata"), "\"?helm.sh/hook-weight\"?", "-5")
+            expect(block(doc, "metadata"), "\"?helm.sh/hook-delete-policy\"?", "before-hook-creation")
+        }
     }
     if (kind == "StatefulSet" && name == "test-nats") {
         spec = block(doc, "spec")
         expect(spec, "replicas", "3")
         expect(block(spec, "containers"), "image", "nats:2.11-alpine")
+        security = block(block(spec, "containers"), "securityContext")
+        expect(security, "runAsNonRoot", "true")
+        expect(security, "runAsUser", "65532")
+        expect(security, "allowPrivilegeEscalation", "false")
+        expect(block(security, "seccompProfile"), "type", "RuntimeDefault")
+        check(block(block(security, "capabilities"), "drop") ~ /ALL/, "NATS drops ALL capabilities")
+        check(block(block(spec, "containers"), "volumeMounts") ~ /mountPath: \/data\n/, "JetStream file volume mounted")
+        check(block(spec, "template") ~ /\n      securityContext:\n        fsGroup: 65532\n/, "NATS pod filesystem group")
         expect(block(spec, "volumeClaimTemplates"), "storageClassName", "fast")
         expect(block(spec, "volumeClaimTemplates"), "storage", "20Gi")
     }
@@ -116,6 +135,10 @@ function document(doc,    kind,name,role,config,spec) {
         role = name; sub(/^test-turmeric-/, "", role)
         expect(block(block(doc, "spec"), "selector"), "app.kubernetes.io/component", role)
         check(block(doc, "ports") ~ /targetPort:/, "service target port")
+    }
+    if (kind == "ConfigMap" && name == "test-nats-config") {
+        check(doc ~ /"jetstream"[ ]*:/, "JetStream configuration enabled")
+        check(doc ~ /"store_dir"[ ]*:[ ]*"\/data"/, "JetStream persistent store directory")
     }
     if (kind == "Ingress") {
         ingressDocs = ingressDocs doc
