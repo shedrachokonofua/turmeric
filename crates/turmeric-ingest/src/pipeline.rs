@@ -5,7 +5,7 @@
 //!
 //! Order: origin allowlist (403), token verify with the origin bound (401),
 //! gunzip under the decompressed cap (413), JSON depth (413), typed parse
-//! (400), event count (413), then normalization.
+//! (400), event count (413), session binding (403), then normalization.
 
 use std::io::Read;
 
@@ -44,12 +44,14 @@ pub enum Rejection {
     TooDeep,
     Malformed,
     TooManyEvents,
+    /// An event's `session_id` differs from the token's session claim.
+    SessionMismatch,
 }
 
 impl Rejection {
     pub fn status(&self) -> u16 {
         match self {
-            Self::OriginNotAllowed | Self::TokenProjectMismatch => 403,
+            Self::OriginNotAllowed | Self::TokenProjectMismatch | Self::SessionMismatch => 403,
             Self::Token(_) => 401,
             Self::BodyTooLarge | Self::PayloadTooLarge | Self::TooDeep | Self::TooManyEvents => 413,
             Self::BadGzip | Self::Malformed => 400,
@@ -74,6 +76,7 @@ impl Rejection {
             Self::TooDeep => "json_too_deep",
             Self::Malformed => "malformed_batch",
             Self::TooManyEvents => "too_many_events",
+            Self::SessionMismatch => "session_mismatch",
         }
     }
 }
@@ -134,6 +137,13 @@ pub fn accept(
     let batch: Batch = serde_json::from_slice(&json).map_err(|_| Rejection::Malformed)?;
     if batch.events.len() > limits.max_events_per_batch {
         return Err(Rejection::TooManyEvents);
+    }
+    if batch
+        .events
+        .iter()
+        .any(|event| event.session_id != claims.session_id)
+    {
+        return Err(Rejection::SessionMismatch);
     }
     normalize_checked(batch, &claims, facts, received_at)
 }
@@ -252,20 +262,30 @@ mod tests {
     }
 
     fn batch_json(events: usize) -> Vec<u8> {
-        let event = serde_json::json!({
-            "uuid": "0f0d4a7e-6b1a-4e0e-9a55-2a5c8b1d9e11",
-            "event": "click",
-            "ts": "2026-10-20T11:59:59.000Z",
-            "distinct_id": "anon",
-            "session_id": "sdk",
-            "properties": {},
-        });
+        batch_with_sessions(&vec!["s1"; events])
+    }
+
+    /// One event per entry, each carrying that entry as its `session_id`.
+    fn batch_with_sessions(sessions: &[&str]) -> Vec<u8> {
+        let events: Vec<_> = sessions
+            .iter()
+            .map(|session| {
+                serde_json::json!({
+                    "uuid": "0f0d4a7e-6b1a-4e0e-9a55-2a5c8b1d9e11",
+                    "event": "click",
+                    "ts": "2026-10-20T11:59:59.000Z",
+                    "distinct_id": "anon",
+                    "session_id": session,
+                    "properties": {},
+                })
+            })
+            .collect();
         serde_json::to_vec(&serde_json::json!({
             "batch_id": "b1",
             "sent_at": "2026-10-20T12:00:00.000Z",
             "attempt": 1,
             "sdk": {"name": "turmeric-js", "version": "0.1.0"},
-            "events": vec![event; events],
+            "events": events,
         }))
         .unwrap()
     }
@@ -438,6 +458,44 @@ mod tests {
         assert!(!json_depth_exceeds(text.as_bytes(), 32));
         let over = format!("{}1{}", "[".repeat(33), "]".repeat(33));
         assert!(json_depth_exceeds(over.as_bytes(), 32));
+    }
+
+    #[test]
+    fn a_session_bound_batch_whose_events_all_match_the_token_is_accepted() {
+        let body = batch_with_sessions(&["s1", "s1"]);
+        let out = run(ORIGIN, &token(ORIGIN, "dev"), &body, false, &limits());
+        assert_eq!(out.map(|b| b.events.len()), Ok(2));
+    }
+
+    #[test]
+    fn one_event_on_another_session_rejects_the_whole_batch_as_session_mismatch() {
+        let body = batch_with_sessions(&["s1", "s1", "s2"]);
+        let err = run(ORIGIN, &token(ORIGIN, "dev"), &body, false, &limits());
+        assert_eq!(err, Err(Rejection::SessionMismatch));
+        assert_eq!(Rejection::SessionMismatch.status(), 403);
+        assert_eq!(Rejection::SessionMismatch.error_key(), "session_mismatch");
+    }
+
+    #[test]
+    fn an_origin_or_token_failure_wins_over_a_session_mismatch() {
+        let body = batch_with_sessions(&["s2"]);
+        let origin_err = run("https://evil.test", "x", &body, false, &limits());
+        assert_eq!(origin_err, Err(Rejection::OriginNotAllowed));
+
+        let expired = turmeric_token::mint(
+            &Claims {
+                kid: "k1".into(),
+                project: "dev".into(),
+                origin: ORIGIN.into(),
+                session_id: "s1".into(),
+                user: None,
+                iat: NOW - 7200,
+                exp: NOW - 3600,
+            },
+            KEY,
+        );
+        let token_err = run(ORIGIN, &expired, &body, false, &limits());
+        assert_eq!(token_err, Err(Rejection::Token(TokenError::Expired)));
     }
 
     #[test]

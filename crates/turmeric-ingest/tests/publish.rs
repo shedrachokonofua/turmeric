@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use async_nats::jetstream;
 use axum::body::Body;
-use axum::http::{Request, StatusCode, header};
+use axum::http::{HeaderValue, Request, StatusCode, header};
 use futures_util::TryStreamExt;
 use serde_json::json;
 use tokio::sync::Mutex;
@@ -49,6 +49,10 @@ fn token(project: &str, now: i64) -> String {
 }
 
 fn batch(batch_id: &str, sent_at: &str) -> String {
+    batch_for_session(batch_id, sent_at, "session-1")
+}
+
+fn batch_for_session(batch_id: &str, sent_at: &str, session_id: &str) -> String {
     json!({
         "batch_id": batch_id,
         "sent_at": sent_at,
@@ -59,7 +63,7 @@ fn batch(batch_id: &str, sent_at: &str) -> String {
             "event": "page_view",
             "ts": sent_at,
             "distinct_id": "anon-1",
-            "session_id": "sdk-1",
+            "session_id": session_id,
             "properties": {"$current_url": "https://app.test/home"}
         }]
     })
@@ -169,6 +173,32 @@ async fn a_valid_post_is_200_and_lands_on_the_stream_with_its_subject_and_msg_id
         stored.headers.get("Nats-Msg-Id").map(|v| v.as_str()),
         Some(batch_id.as_str()),
     );
+}
+
+#[tokio::test]
+async fn an_event_on_another_session_is_403_session_mismatch_with_allow_origin() {
+    let _stream = STREAM.lock().await;
+    let project = unique_project("mismatch");
+    let Some((app, _js)) = harness(&project).await else {
+        return;
+    };
+    let batch_id = format!("batch-{}", uuid::Uuid::new_v4());
+    let response = post(
+        app,
+        &token(&project, now()),
+        batch_for_session(&batch_id, &sent_at_now(), "session-other"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        response.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN),
+        Some(&HeaderValue::from_static(ORIGIN)),
+    );
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("reads body");
+    let parsed: serde_json::Value = serde_json::from_slice(&body).expect("json body");
+    assert_eq!(parsed, json!({"error": "session_mismatch"}));
 }
 
 #[tokio::test]
