@@ -199,6 +199,7 @@ struct RawProject {
     api_token: Option<String>,
     retention_days: Option<u32>,
     active_kid: Option<String>,
+    #[serde(default)]
     signing_keys: BTreeMap<String, String>,
     edge_credentials: Option<Vec<String>>,
     token_ttl_secs: Option<u32>,
@@ -620,7 +621,7 @@ mod tests {
     /// A file with no project secrets at all: what a chart's ConfigMap holds
     /// when the operator puts everything else in the environment.
     fn secretless() -> String {
-        "[project]\nid = \"dev\"\nallowed_origins = [\"http://a.test\"]\n\n[project.signing_keys]\nk1 = \"ignored\"\n".to_owned()
+        "[project]\nid = \"dev\"\nallowed_origins = [\"http://a.test\"]\n".to_owned()
     }
 
     /// A key that decodes to exactly 32 bytes: `key()` is the canonical
