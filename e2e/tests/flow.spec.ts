@@ -30,8 +30,10 @@ test("fixture events survive offline replay and reach the embedded UI API", asyn
   await page.getByRole("button", { name: "Offline Button" }).click();
   // More than two real flush intervals lets the failed batch enter IndexedDB.
   await page.waitForTimeout(2500);
+  const replayAccepted = page.waitForResponse(response => response.url().startsWith("http://127.0.0.1:8081/_turmeric/e?") && response.status() === 200);
   const backOnlineAt = Date.now();
   await context.setOffline(false);
+  await replayAccepted;
   await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
   await page.waitForFunction(() => window.scrollY + window.innerHeight >= document.documentElement.scrollHeight - 1);
   const session = await page.evaluate(() => window.__turmeric.getSessionId());
