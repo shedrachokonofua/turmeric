@@ -16,16 +16,49 @@ export function uuidv7(now: number = Date.now()): string {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
+function readStored(): string | null {
+  try {
+    const stored = localStorage.getItem(DISTINCT_ID_KEY);
+    return stored !== null && stored !== "" ? stored : null;
+  } catch {
+    return null;
+  }
+}
+
+function persist(id: string): void {
+  try {
+    localStorage.setItem(DISTINCT_ID_KEY, id);
+  } catch {
+    // Identity still resolves in memory when the store is unavailable.
+  }
+}
+
 // Returns the stored anonymous id, minting one on first use. Storage is read on
 // every call so a value cleared by another tab is not resurrected from memory.
 export function anonymousDistinctId(now: number = Date.now()): string {
-  const stored = localStorage.getItem(DISTINCT_ID_KEY);
-  if (stored !== null && stored !== "") {
+  const stored = readStored();
+  if (stored !== null) {
     return stored;
   }
   const id = uuidv7(now);
-  localStorage.setItem(DISTINCT_ID_KEY, id);
+  persist(id);
   return id;
+}
+
+// Adopts an externally supplied id only when nothing is persisted yet, so an
+// existing visitor keeps the identity they already have.
+export function adoptInjectedDistinctId(id: string): void {
+  if (readStored() === null) {
+    persist(id);
+  }
+}
+
+export function clearStoredDistinctId(): void {
+  try {
+    localStorage.removeItem(DISTINCT_ID_KEY);
+  } catch {
+    // Nothing to clear when the store is unavailable.
+  }
 }
 
 // Placeholder ids are rejected rather than sent: they would merge unrelated

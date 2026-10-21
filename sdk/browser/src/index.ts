@@ -1,10 +1,25 @@
 import { initAutocapture } from "./autocapture.ts";
 import { createCapture, registerCapture, type BeforeSend, type PageContext, type RateLimit } from "./capture.ts";
 import { createDelivery } from "./delivery.ts";
-import { anonymousDistinctId, normalizeIdentifyId, uuidv7, DISTINCT_ID_KEY } from "./identity.ts";
+import {
+  adoptInjectedDistinctId,
+  anonymousDistinctId,
+  clearStoredDistinctId,
+  normalizeIdentifyId,
+  uuidv7,
+} from "./identity.ts";
 import { initNavigation } from "./navigation.ts";
-import { openOutbox, type Outbox } from "./outbox.ts";
-import { currentSessionId, endSession, touchSession, SESSION_KEY } from "./session.ts";
+import { createMemoryOutbox, openOutbox, type Outbox } from "./outbox.ts";
+import {
+  activeStoredSession,
+  advanceSession,
+  currentSessionId,
+  endSession,
+  SESSION_KEY,
+  touchSession,
+  writeSidCookie,
+  type Session,
+} from "./session.ts";
 import { createTokens, decodeClaims } from "./token.ts";
 import { createTransport, type FetchLike, type ScheduleRetry } from "./transport.ts";
 import type { Event } from "./wire.gen.ts";
@@ -14,6 +29,9 @@ export interface TurmericOptions {
   ingestUrl: string;
   renewUrl?: string;
   sessionId?: string;
+  distinctId?: string;
+  cookieless?: boolean;
+  sampleRate?: number;
   origin?: string;
   release?: string;
   before_send?: BeforeSend;
@@ -49,17 +67,10 @@ const DEFAULT_RATE_LIMIT: RateLimit = { perSecond: 10, burst: 100 };
 const DEFAULT_FLUSH_INTERVAL_MS = 3000;
 
 export async function init(opts: TurmericOptions): Promise<Turmeric> {
-  const outbox = (opts.outbox ?? (await openOutbox())).scoped(destinationOf(opts.ingestUrl, opts.token));
   const clock = opts.clock ?? (() => Date.now());
   const claims = decodeClaims(opts.token);
-  const pinnedSessionId = opts.renewUrl ? null : claims?.session_id ?? null;
-  if (opts.renewUrl) {
-    const initialSessionId = opts.sessionId ?? (localStorage.getItem(SESSION_KEY) === null ? claims?.session_id : undefined);
-    if (initialSessionId !== undefined) {
-      const now = clock();
-      localStorage.setItem(SESSION_KEY, JSON.stringify({ id: initialSessionId, startedAt: now, lastActivityAt: now }));
-    }
-  }
+  const outbox = (opts.outbox ?? (opts.cookieless ? createMemoryOutbox() : await openOutbox()))
+    .scoped(destinationOf(opts.ingestUrl, opts.token));
   const tokens = createTokens({
     initial: opts.token,
     renewUrl: opts.renewUrl,
@@ -83,8 +94,31 @@ export async function init(opts: TurmericOptions): Promise<Turmeric> {
   const schedule = opts.setInterval ?? ((run, ms) => setInterval(run, ms));
   schedule(() => void delivery.flush(), opts.flushIntervalMs ?? DEFAULT_FLUSH_INTERVAL_MS);
   const page = opts.page ?? defaultPage;
-  let sessionId = pinnedSessionId ?? currentSessionId(clock());
-  tokens.setSession(sessionId);
+
+  // Cookieless keeps identity/session/outbox in memory only: no localStorage,
+  // IndexedDB, or cookie writes. Full mode adopts the injected session only when
+  // no active stored one exists, and records it in the sid cookie on touch.
+  const pinnedSessionId = opts.renewUrl ? null : claims?.session_id ?? null;
+  let memory: Session | null = null;
+  if (opts.cookieless) {
+    const now = clock();
+    memory = { id: opts.sessionId ?? claims?.session_id ?? uuidv7(now), startedAt: now, lastActivityAt: now };
+  } else {
+    if (opts.distinctId !== undefined) {
+      adoptInjectedDistinctId(opts.distinctId);
+    }
+    if (opts.renewUrl) {
+      const adoption = opts.sessionId !== undefined ? null : activeStoredSession(clock());
+      const seeded = opts.sessionId ?? adoption?.id ?? claims?.session_id;
+      if (seeded !== undefined && seeded !== adoption?.id) {
+        const now = clock();
+        localStorage.setItem(SESSION_KEY, JSON.stringify({ id: seeded, startedAt: now, lastActivityAt: now }));
+        writeSidCookie(seeded);
+      }
+    }
+  }
+
+  let sessionId = pinnedSessionId ?? (memory !== null ? memory.id : currentSessionId(clock()));
   function observeSession(id: string): string {
     if (id !== sessionId) {
       void delivery.flush();
@@ -93,9 +127,17 @@ export async function init(opts: TurmericOptions): Promise<Turmeric> {
     }
     return id;
   }
-  const recordActivity = () => observeSession(pinnedSessionId ?? touchSession(clock()).id);
+  function activeMemorySession(): string {
+    memory = advanceSession(memory, clock());
+    return memory!.id;
+  }
+  const recordActivity = () => observeSession(
+    memory !== null
+      ? activeMemorySession()
+      : pinnedSessionId ?? touchSession(clock()).id,
+  );
   const capture = createCapture({
-    distinctId: () => anonymousDistinctId(),
+    distinctId: () => (memory !== null ? memory!.id : anonymousDistinctId()),
     sessionId: recordActivity,
     release: opts.release,
     beforeSend: opts.before_send,
@@ -107,6 +149,8 @@ export async function init(opts: TurmericOptions): Promise<Turmeric> {
     clock,
     uuid: () => uuidv7(),
     page,
+    sampleRate: opts.sampleRate,
+    peekSessionId: memory !== null ? () => memory!.id : undefined,
   });
 
   registerCapture(capture);
@@ -150,20 +194,25 @@ export async function init(opts: TurmericOptions): Promise<Turmeric> {
       }
       capture.enqueue(
         "$identify",
-        { ...properties, $anon_distinct_id: anonymousDistinctId() },
+        { ...properties, $anon_distinct_id: memory !== null ? memory!.id : anonymousDistinctId() },
         { distinctId: id },
       );
     },
     reset() {
-      localStorage.removeItem(DISTINCT_ID_KEY);
-      if (pinnedSessionId === null) {
+      if (memory !== null) {
         void delivery.flush();
-        endSession();
+        observeSession(activeMemorySession());
+      } else {
+        clearStoredDistinctId();
+        if (pinnedSessionId === null) {
+          void delivery.flush();
+          endSession();
+        }
       }
     },
     flush: delivery.flush,
-    getSessionId: () => observeSession(pinnedSessionId ?? currentSessionId(clock())),
-    getDistinctId: () => anonymousDistinctId(),
+    getSessionId: () => observeSession(memory !== null ? activeMemorySession() : pinnedSessionId ?? currentSessionId(clock())),
+    getDistinctId: () => (memory !== null ? memory!.id : anonymousDistinctId()),
   };
 }
 

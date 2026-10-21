@@ -6,6 +6,7 @@ import type { Batch, Event } from "../src/wire.gen.ts";
 
 beforeEach(() => {
   localStorage.clear();
+  document.cookie = "turmeric_sid=; Path=/; Max-Age=0";
 });
 
 const INGEST = "https://ingest.example.test";

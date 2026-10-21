@@ -1,4 +1,5 @@
 import { redactText, redactUrl } from "./redact.ts";
+import { isSessionSampled } from "./sampling.ts";
 import { SDK_INFO } from "./sdk.ts";
 import type { Event, EventProperties } from "./wire.gen.ts";
 
@@ -29,6 +30,10 @@ export interface CaptureOptions {
   clock: () => number;
   uuid: () => string;
   page: () => PageContext;
+  sampleRate?: number;
+  // Read-only view of the current session for the sampling gate, so deciding
+  // whether to drop never advances or mints a session. Defaults to sessionId.
+  peekSessionId?: () => string;
 }
 
 export interface Capture {
@@ -40,8 +45,9 @@ export interface Capture {
   droppedByRateLimit(): number;
 }
 
-// Order matters: the rate cap runs first so a flood is cheap to discard, and
-// before_send runs before queueing so it can drop or rewrite what is delivered.
+// Order matters: the rate cap runs first so a flood is cheap to discard,
+// sampling drops before the session is touched so unsampled sessions mint no
+// activity, and before_send runs before queueing so it can drop or rewrite.
 export function createCapture(opts: CaptureOptions): Capture {
   const bucket = createTokenBucket(opts.rateLimit, opts.clock);
   let dropped = 0;
@@ -52,7 +58,14 @@ export function createCapture(opts: CaptureOptions): Capture {
         dropped += 1;
         return;
       }
-      const event = buildEvent(opts, eventName, properties, options.distinctId, options.pageUrl);
+      if (opts.sampleRate !== undefined) {
+        const id = opts.peekSessionId ? opts.peekSessionId() : opts.sessionId();
+        if (!isSessionSampled(id, opts.sampleRate)) {
+          return;
+        }
+      }
+      const sessionId = opts.sessionId();
+      const event = buildEvent(opts, sessionId, eventName, properties, options.distinctId, options.pageUrl);
       const final = opts.beforeSend ? opts.beforeSend(event) : event;
       if (final !== null) {
         opts.push(final);
@@ -84,6 +97,7 @@ export function enqueue(
 
 function buildEvent(
   opts: CaptureOptions,
+  sessionId: string,
   eventName: string,
   properties: Record<string, unknown>,
   distinctId: string | undefined,
@@ -108,7 +122,7 @@ function buildEvent(
     event: eventName,
     ts: new Date(opts.clock()).toISOString(),
     distinct_id: distinctId ?? opts.distinctId(),
-    session_id: opts.sessionId(),
+    session_id: sessionId,
     properties: {
       ...defaults,
       ...properties,
