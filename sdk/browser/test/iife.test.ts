@@ -7,11 +7,13 @@ const browser = window as unknown as { turmeric: GlobalInit };
 
 beforeEach(() => {
   Reflect.deleteProperty(globalThis, Symbol.for("turmeric.init"));
+  Reflect.deleteProperty(window, "turmeric");
 });
 
 afterEach(() => {
   document.getElementById("turmeric-config")?.remove();
   Reflect.deleteProperty(globalThis, Symbol.for("turmeric.init"));
+  Reflect.deleteProperty(window, "turmeric");
 });
 
 function config() {

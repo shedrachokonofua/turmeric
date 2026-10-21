@@ -61,7 +61,8 @@ test("malformed JSON and invalid fields leave the page without an injected confi
 });
 
 test("the window wrapper publishes no instance until its async init resolves", async () => {
-  await import("../src/iife.ts?instance-timing");
+  const entry = "../src/iife.ts?instance-timing";
+  await import(entry);
   const browser = window as unknown as { turmeric: BrowserWrapper };
   let release!: () => void;
   const gate = new Promise<void>((resolve) => { release = resolve; });
@@ -113,11 +114,13 @@ test("evaluating the IIFE script again keeps the first wrapper and its instance"
   injectConfig({ ...fixture, remote_config: { ...fixture.remote_config, navigation: false, autocapture: false } });
   const interval = spyOn(globalThis, "setInterval").mockImplementation(() => 0 as never);
   try {
-    await import("../src/iife.ts?evaluation-one");
+    const entry1 = "../src/iife.ts?evaluation-one";
+    await import(entry1);
     const browser = window as unknown as { turmeric: BrowserWrapper };
     const first = browser.turmeric;
     const firstInstance = await first.ready!;
-    await import("../src/iife.ts?evaluation-two");
+    const entry2 = "../src/iife.ts?evaluation-two";
+    await import(entry2);
     expect(browser.turmeric).toBe(first);
     expect(browser.turmeric.instance).toBe(firstInstance);
     expect(interval).toHaveBeenCalledTimes(1);
@@ -130,7 +133,8 @@ test("malformed config leaves SDK idle and automatic bootstrap does not expose a
   injectConfig("{ invalid json ");
   const interval = spyOn(globalThis, "setInterval").mockImplementation(() => 0 as never);
   try {
-    await import("../src/iife.ts?malformed-idle");
+    const entry = "../src/iife.ts?malformed-idle";
+    await import(entry);
     const browser = window as unknown as { turmeric: BrowserWrapper };
     expect(typeof browser.turmeric).toBe("function");
     expect(browser.turmeric.instance).toBeUndefined();
@@ -150,7 +154,8 @@ test("the window wrapper adopts a previously recorded explicit-init promise when
     navigation: false,
     autocapture: false,
   });
-  await import("../src/iife.ts?adopt-explicit");
+  const entry = "../src/iife.ts?adopt-explicit";
+  await import(entry);
   const browser = window as unknown as { turmeric: BrowserWrapper };
   const adopted = browser.turmeric();
   expect(adopted).toBe(explicit);
@@ -159,7 +164,8 @@ test("the window wrapper adopts a previously recorded explicit-init promise when
 });
 
 test("a failed init must not expose instance on the window wrapper", async () => {
-  await import("../src/iife.ts?failed-init");
+  const entry = "../src/iife.ts?failed-init";
+  await import(entry);
   const browser = window as unknown as { turmeric: BrowserWrapper };
   const failing = browser.turmeric({
     token: "invalid-token",
