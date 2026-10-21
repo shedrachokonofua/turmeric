@@ -1,29 +1,105 @@
-import { createServer } from "node:http";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { readFile } from "node:fs/promises";
 
-export async function startFixtureServer() {
-  const server = createServer(async (req, res) => {
-    const path = new URL(req.url ?? "/", "http://127.0.0.1:4173").pathname;
-    const asset = path === "/sdk/turmeric.iife.js"
-      ? new URL("../sdk/browser/dist/turmeric.iife.js", import.meta.url)
-      : path === "/fixture/app.js"
-        ? new URL("fixture/app.js", import.meta.url)
-        : new URL("fixture/index.html", import.meta.url);
-    try {
-      const body = await readFile(asset);
-      res.writeHead(200, { "Content-Type": asset.pathname.endsWith(".js") ? "text/javascript" : "text/html" });
-      res.end(body);
-    } catch (error) {
-      console.error(error);
-      res.writeHead(500).end("Fixture asset unavailable");
-    }
+export const AUTH_STUB_COOKIE = "stub_auth=1";
+export const AUTH_STUB_USER = "ada@example.com";
+export const PLAIN_APP_PORT = 4180;
+export const AUTH_STUB_PORT = 4181;
+
+// Playwright runs tests in worker processes, so the plain app's request log is
+// read over HTTP at PATHS_ROUTE rather than through a shared in-process value.
+export const PLAIN_APP_PATHS_ROUTE = "/__paths";
+
+export async function startHarnessServers(): Promise<() => Promise<void>> {
+  const fixture = createServer(fixtureHandler);
+  const plain = createServer(plainAppHandler);
+  const auth = createServer(authStubHandler);
+  const servers = [fixture, plain, auth];
+  try {
+    await listen(fixture, 4173);
+    await Promise.all([listen(plain, PLAIN_APP_PORT), listen(auth, AUTH_STUB_PORT)]);
+  } catch (error) {
+    await Promise.all(servers.map(close));
+    throw error;
+  }
+  return () => Promise.all(servers.map(close)).then(() => undefined);
+}
+
+function listen(server: Server, port: number): Promise<void> {
+  const { promise, resolve, reject } = Promise.withResolvers<void>();
+  server.once("error", reject);
+  server.listen(port, "127.0.0.1", () => {
+    server.off("error", reject);
+    resolve();
   });
-  await new Promise<void>((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(4173, "127.0.0.1", resolve);
-  });
-  return async () => {
-    server.closeAllConnections();
-    await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
-  };
+  return promise;
+}
+
+// close() must be called before closeAllConnections(): Bun rejects close() with
+// ERR_SERVER_NOT_RUNNING when the connections are dropped first.
+function close(server: Server): Promise<void> {
+  if (!server.listening) return Promise.resolve();
+  const { promise, resolve, reject } = Promise.withResolvers<void>();
+  server.close(error => error ? reject(error) : resolve());
+  server.closeAllConnections();
+  return promise;
+}
+
+async function fixtureHandler(req: IncomingMessage, res: ServerResponse) {
+  const path = new URL(req.url ?? "/", "http://127.0.0.1:4173").pathname;
+  const asset = path === "/sdk/turmeric.iife.js"
+    ? new URL("../sdk/browser/dist/turmeric.iife.js", import.meta.url)
+    : path === "/fixture/app.js"
+      ? new URL("fixture/app.js", import.meta.url)
+      : new URL("fixture/index.html", import.meta.url);
+  try {
+    const body = await readFile(asset);
+    res.writeHead(200, { "Content-Type": asset.pathname.endsWith(".js") ? "text/javascript" : "text/html" });
+    res.end(body);
+  } catch (error) {
+    console.error(error);
+    res.writeHead(500).end("Fixture asset unavailable");
+  }
+}
+
+// The plain app is the upstream behind Caddy and carries no turmeric code. Any
+// /_turmeric/* request that reaches it is a routing bug, so it answers 404 and
+// the request is recorded for the test to assert on.
+const plainPaths: string[] = [];
+
+async function plainAppHandler(req: IncomingMessage, res: ServerResponse) {
+  const path = new URL(req.url ?? "/", `http://127.0.0.1:${PLAIN_APP_PORT}`).pathname;
+  if (path === PLAIN_APP_PATHS_ROUTE) {
+    res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify(plainPaths));
+    return;
+  }
+  plainPaths.push(path);
+  if (path !== "/" && path !== "/rotate") {
+    res.writeHead(404).end("not found");
+    return;
+  }
+  const body = await readFile(new URL("fixture/plain/index.html", import.meta.url));
+  res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" }).end(body);
+}
+
+// Caddy's forward_auth forwards the browser's cookies here. Only the exact stub
+// cookie passes, so a request that drops cookies is rejected at the gate.
+function authStubHandler(req: IncomingMessage, res: ServerResponse) {
+  const path = new URL(req.url ?? "/", `http://127.0.0.1:${AUTH_STUB_PORT}`).pathname;
+  if (path !== "/__auth" || req.method !== "GET") {
+    res.writeHead(404).end("not found");
+    return;
+  }
+  if (!hasCookie(req.headers.cookie, AUTH_STUB_COOKIE)) {
+    res.writeHead(401).end("unauthorized");
+    return;
+  }
+  res.writeHead(200, {
+    "X-Auth-Request-User": AUTH_STUB_USER,
+    "X-Auth-Request-Email": AUTH_STUB_USER,
+  }).end("ok");
+}
+
+function hasCookie(header: string | undefined, pair: string): boolean {
+  return (header ?? "").split(";").some(part => part.trim() === pair);
 }
