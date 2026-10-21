@@ -112,3 +112,19 @@ func TestRemoteConfigVerificationOrder(t *testing.T) {
 		t.Fatalf("lookup before MAC: %v", err)
 	}
 }
+
+func TestRemoteConfigEmptyRequiredClaims(t *testing.T) {
+	key := []byte("key")
+	for _, claims := range []RemoteConfigClaims{
+		{Project: "dev", Config: json.RawMessage(`null`)},
+		{Kid: "k1", Config: json.RawMessage(`null`)},
+	} {
+		doc, err := SignRemoteConfig(claims, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := VerifyRemoteConfig(doc, func(string) ([]byte, error) { return key, nil }, claims.Project); !errors.Is(err, ErrMalformed) {
+			t.Fatalf("empty required claim accepted: %v", err)
+		}
+	}
+}

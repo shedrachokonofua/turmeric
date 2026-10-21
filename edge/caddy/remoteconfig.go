@@ -72,6 +72,9 @@ func VerifyRemoteConfig(doc string, keyFor KeyLookup, project string) (*RemoteCo
 			return nil, ErrMalformed
 		}
 	}
+	if claims.Kid == "" || claims.Project == "" {
+		return nil, ErrMalformed
+	}
 	config, exists := fields["config"]
 	if !exists {
 		return nil, ErrMalformed
