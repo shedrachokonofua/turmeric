@@ -3,7 +3,9 @@ package turmeric
 import (
 	"fmt"
 	"net/http"
+	"net/http/httputil"
 	"net/url"
+	"strings"
 	"time"
 
 	"github.com/caddyserver/caddy/v2"
@@ -13,6 +15,7 @@ import (
 const (
 	defaultConsentCookie = "turmeric_consent"
 	defaultTimeout       = 2 * time.Second
+	turmericPathPrefix   = "/_turmeric/"
 )
 
 var defaultIdentityHeaders = []string{"X-Auth-Request-User", "X-Auth-Request-Email"}
@@ -27,6 +30,14 @@ type Handler struct {
 	ReleaseHeader   string         `json:"release_header,omitempty"`
 	ConsentCookie   string         `json:"consent_cookie,omitempty"`
 	Timeout         caddy.Duration `json:"timeout,omitempty"`
+
+	// edgeConfig is created at provisioning but dials the API only on the first
+	// renew, so proxied requests never wait on it.
+	edgeConfig *EdgeConfigCache
+	proxy      *httputil.ReverseProxy
+
+	// panicInRouteForTest makes serveTurmeric panic so tests can cover panic recovery.
+	panicInRouteForTest bool
 }
 
 // CaddyModule returns the Caddy module information.
@@ -63,6 +74,18 @@ func (h *Handler) Provision(ctx caddy.Context) error {
 	if time.Duration(h.Timeout) == 0 {
 		h.Timeout = caddy.Duration(defaultTimeout)
 	}
+
+	cache, err := NewEdgeConfigCache(h.API, h.Credential, time.Duration(h.Timeout), nil, nil)
+	if err != nil {
+		return fmt.Errorf("edge configuration: %w", err)
+	}
+	h.edgeConfig = cache
+
+	proxy, err := newIngestProxy(h.Ingest, h.IdentityHeaders)
+	if err != nil {
+		return err
+	}
+	h.proxy = proxy
 
 	return nil
 }
@@ -104,8 +127,13 @@ func (h *Handler) resolveRelease(r *http.Request) string {
 	return repl.ReplaceAll(h.Release, "")
 }
 
-// ServeHTTP passes the request and response through unchanged.
+// ServeHTTP answers every /_turmeric/ request itself and passes all other
+// requests to next unchanged.
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp.Handler) error {
+	if strings.HasPrefix(r.URL.Path, turmericPathPrefix) {
+		h.serveTurmeric(w, r)
+		return nil
+	}
 	return next.ServeHTTP(w, r)
 }
 
