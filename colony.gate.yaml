@@ -3,4 +3,5 @@ commands:
   - cargo clippy --workspace --all-targets -- -D warnings
   - cargo test --workspace
   - cd sdk/browser && bun install --frozen-lockfile && bunx tsc --noEmit && bun test && bun run build && bun run wire:check && bun run size
+  - cd ui && bun install --frozen-lockfile && bun run check && bunx tsc --noEmit && bun test src && bun run build
 timeout_seconds: 3600

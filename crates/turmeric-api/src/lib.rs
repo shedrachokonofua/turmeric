@@ -245,21 +245,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn app_serves_the_placeholder_when_the_ui_is_not_built() {
+    async fn app_serves_the_built_shell_or_build_instructions() {
         let response = send("/app/", None).await;
         assert_eq!(response.status(), StatusCode::OK);
+        let body = body_text(response).await;
+        assert!(body.contains("<!doctype html>"));
         assert!(
-            body_text(response)
-                .await
-                .contains("Turmeric UI not built: run bun run build in ui/")
+            body.contains("/app/_app/")
+                || body.contains("Turmeric UI not built: run bun run build in ui/")
         );
     }
 
     #[tokio::test]
-    async fn bare_app_serves_the_placeholder_without_redirecting() {
+    async fn bare_app_serves_the_same_shell_without_redirecting() {
         let response = send("/app", None).await;
         assert_eq!(response.status(), StatusCode::OK);
-        assert!(body_text(response).await.contains("Turmeric UI not built"));
+        assert_eq!(
+            body_text(response).await,
+            body_text(send("/app/", None).await).await
+        );
     }
 
     #[tokio::test]
