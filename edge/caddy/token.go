@@ -1,6 +1,7 @@
 package turmeric
 
 import (
+	"bytes"
 	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -44,7 +45,10 @@ type KeyLookup func(kid string) ([]byte, error)
 
 // DecodeKey decodes a base64url signing key and rejects keys shorter than 32 bytes.
 func DecodeKey(b64url string) ([]byte, error) {
-	key, err := base64.RawURLEncoding.DecodeString(b64url)
+	if strings.ContainsAny(b64url, "\r\n") {
+		return nil, ErrMalformed
+	}
+	key, err := base64.RawURLEncoding.Strict().DecodeString(b64url)
 	if err != nil {
 		return nil, ErrMalformed
 	}
@@ -56,11 +60,32 @@ func DecodeKey(b64url string) ([]byte, error) {
 
 // Mint serializes claims and computes the HMAC-SHA256 signature over "tmt1.<payload>".
 func Mint(claims Claims, key []byte) (string, error) {
-	data, err := json.Marshal(claims)
-	if err != nil {
+	var data bytes.Buffer
+	encoder := json.NewEncoder(&data)
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(claims); err != nil {
 		return "", err
 	}
-	payload := base64.RawURLEncoding.EncodeToString(data)
+	// encoding/json escapes JavaScript separators even with HTML escaping disabled;
+	// serde_json emits their UTF-8 bytes. Match the reference token bytes.
+	serialized := bytes.TrimSuffix(data.Bytes(), []byte("\n"))
+	normalized := make([]byte, 0, len(serialized))
+	for i := 0; i < len(serialized); i++ {
+		if serialized[i] != '\\' || i+1 == len(serialized) {
+			normalized = append(normalized, serialized[i])
+			continue
+		}
+		if i+5 < len(serialized) && serialized[i+1] == 'u' &&
+			string(serialized[i+2:i+5]) == "202" && (serialized[i+5] == '8' || serialized[i+5] == '9') {
+			normalized = append(normalized, 0xe2, 0x80, 0xa8+serialized[i+5]-'8')
+			i += 5
+			continue
+		}
+		normalized = append(normalized, serialized[i], serialized[i+1])
+		i++
+	}
+	serialized = normalized
+	payload := base64.RawURLEncoding.EncodeToString(serialized)
 	signingInput := Prefix + "." + payload
 	h := hmac.New(sha256.New, key)
 	h.Write([]byte(signingInput))
@@ -93,27 +118,41 @@ func Verify(token string, keyLookup KeyLookup, nowUnix int64, expectedOrigin str
 		return nil, ErrMalformed
 	}
 
-	payload, err := base64.RawURLEncoding.DecodeString(payloadB64)
+	if strings.ContainsAny(payloadB64+sigB64, "\r\n") {
+		return nil, ErrMalformed
+	}
+	payload, err := base64.RawURLEncoding.Strict().DecodeString(payloadB64)
 	if err != nil {
 		return nil, ErrMalformed
 	}
 
-	sig, err := base64.RawURLEncoding.DecodeString(sigB64)
+	sig, err := base64.RawURLEncoding.Strict().DecodeString(sigB64)
 	if err != nil {
 		return nil, ErrMalformed
 	}
 
 	var claims Claims
-	dec := json.NewDecoder(strings.NewReader(string(payload)))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&claims); err != nil {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(payload, &fields); err != nil {
 		return nil, ErrMalformed
 	}
-	if dec.More() {
-		return nil, ErrMalformed
+	for name, target := range map[string]any{
+		"kid": &claims.Kid, "project": &claims.Project,
+		"origin": &claims.Origin, "session_id": &claims.SessionID,
+		"iat": &claims.Iat, "exp": &claims.Exp,
+	} {
+		value, exists := fields[name]
+		if !exists || bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
+			return nil, ErrMalformed
+		}
+		if err := json.Unmarshal(value, target); err != nil {
+			return nil, ErrMalformed
+		}
 	}
-	if claims.Kid == "" || claims.Project == "" || claims.Origin == "" || claims.SessionID == "" {
-		return nil, ErrMalformed
+	if user, exists := fields["user"]; exists {
+		if err := json.Unmarshal(user, &claims.User); err != nil {
+			return nil, ErrMalformed
+		}
 	}
 
 	key, err := keyLookup(claims.Kid)

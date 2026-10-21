@@ -2,6 +2,7 @@ package turmeric
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -44,11 +45,13 @@ func TestHandlerProvisionEnvReplacements(t *testing.T) {
 	t.Setenv("TEST_API", "http://api.local:8082")
 	t.Setenv("TEST_CRED", "cred-from-env")
 	t.Setenv("TEST_INGEST", "https://ingest.local:8081")
+	t.Setenv("TEST_RELEASE", "build")
 
 	h := &Handler{
 		API:        "{env.TEST_API}",
 		Credential: "{env.TEST_CRED}",
 		Ingest:     "{env.TEST_INGEST}",
+		Release:    "{env.TEST_RELEASE}-{http.request.uri.path}",
 	}
 
 	ctx, cancel := caddy.NewContext(caddy.Context{Context: context.Background()})
@@ -58,6 +61,9 @@ func TestHandlerProvisionEnvReplacements(t *testing.T) {
 		t.Fatalf("Provision failed: %v", err)
 	}
 
+	if h.Release != "build-{http.request.uri.path}" {
+		t.Errorf("expected environment replacement with request placeholder preserved, got %q", h.Release)
+	}
 	if h.API != "http://api.local:8082" {
 		t.Errorf("expected API replacement, got %q", h.API)
 	}
@@ -90,6 +96,73 @@ func TestHandlerValidateErrors(t *testing.T) {
 				t.Errorf("expected error, got nil")
 			}
 		})
+	}
+}
+
+func TestHandlerResolveRelease(t *testing.T) {
+	h := &Handler{Release: "build-{http.request.uri.path}", ReleaseHeader: "X-Release"}
+	for _, path := range []string{"/first", "/second"} {
+		req := httptest.NewRequest(http.MethodGet, "http://example.com"+path, nil)
+		repl := caddy.NewReplacer()
+		repl.Set("http.request.uri.path", path)
+		req = req.WithContext(context.WithValue(req.Context(), caddy.ReplacerCtxKey, repl))
+		if got := h.resolveRelease(req); got != "build-"+path {
+			t.Errorf("release = %q, want %q", got, "build-"+path)
+		}
+		req.Header.Set("X-Release", "header-release")
+		if got := h.resolveRelease(req); got != "header-release" {
+			t.Errorf("header release = %q", got)
+		}
+		req.Header.Set("X-Release", "")
+		if got := h.resolveRelease(req); got != "build-"+path {
+			t.Errorf("empty header fallback = %q", got)
+		}
+	}
+	if h.Release != "build-{http.request.uri.path}" {
+		t.Fatalf("handler release mutated: %q", h.Release)
+	}
+	req := httptest.NewRequest(http.MethodGet, "http://example.com", nil)
+	if got := h.resolveRelease(req); got != "build-" {
+		t.Errorf("missing replacer fallback = %q", got)
+	}
+	h.Release = "static"
+	if got := h.resolveRelease(req); got != "static" {
+		t.Errorf("static fallback = %q", got)
+	}
+}
+
+func TestHandlerOfflineProvisionAndPassThrough(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("handler contacted an offline service")
+	}))
+	server.Close()
+	h := &Handler{API: server.URL, Ingest: server.URL, Credential: "credential"}
+	ctx, cancel := caddy.NewContext(caddy.Context{Context: context.Background()})
+	defer cancel()
+	if err := h.Provision(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "http://example.com/_turmeric/e?t=token", nil)
+	req.Header.Set("X-Release", "request-release")
+	w := httptest.NewRecorder()
+	wantErr := errors.New("downstream error")
+	next := caddyhttp.HandlerFunc(func(gotW http.ResponseWriter, gotR *http.Request) error {
+		if gotW != w || gotR != req {
+			t.Error("request or response writer replaced")
+		}
+		gotW.Header().Set("X-Release", "response-release")
+		gotW.WriteHeader(http.StatusAccepted)
+		_, _ = gotW.Write([]byte("unchanged"))
+		return wantErr
+	})
+	if err := h.ServeHTTP(w, req, next); err != wantErr {
+		t.Errorf("downstream error = %v, want %v", err, wantErr)
+	}
+	if w.Code != http.StatusAccepted || w.Body.String() != "unchanged" || w.Header().Get("X-Release") != "response-release" {
+		t.Errorf("response changed: %v", w.Result())
 	}
 }
 

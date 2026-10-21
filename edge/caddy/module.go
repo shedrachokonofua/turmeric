@@ -10,8 +10,6 @@ import (
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
 )
 
-// Removed package init to let caddyfile.go register the module alongside directives
-
 const (
 	defaultConsentCookie = "turmeric_consent"
 	defaultTimeout       = 2 * time.Second
@@ -95,14 +93,22 @@ func (h *Handler) Validate() error {
 	return nil
 }
 
-// ServeHTTP passes through to next handler, resolving release per request if configured.
+func (h *Handler) resolveRelease(r *http.Request) string {
+	if release := r.Header.Get(h.ReleaseHeader); release != "" {
+		return release
+	}
+	repl, ok := r.Context().Value(caddy.ReplacerCtxKey).(*caddy.Replacer)
+	if !ok || repl == nil {
+		repl = caddy.NewReplacer()
+	}
+	return repl.ReplaceAll(h.Release, "")
+}
+
+// ServeHTTP passes the request and response through unchanged.
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp.Handler) error {
-	// Release per request: from ReleaseHeader if set and present in request, otherwise configured Release.
-	// In this first slice, ServeHTTP passes to next, preserving fallback when adding behavior later.
 	return next.ServeHTTP(w, r)
 }
 
-// Interface guards
 var (
 	_ caddy.Module                = (*Handler)(nil)
 	_ caddy.Provisioner           = (*Handler)(nil)
