@@ -459,7 +459,9 @@ impl ProjectConfig {
             return Err(invalid("project.api_token must not be empty".into()));
         };
         if raw.signing_keys.is_empty() {
-            return Err(invalid("project.signing_keys must have at least one key".into()));
+            return Err(invalid(
+                "project.signing_keys must have at least one key".into(),
+            ));
         }
         let retention_days = raw.retention_days.unwrap_or(DEFAULT_RETENTION_DAYS);
         if retention_days < 1 {
@@ -513,8 +515,7 @@ impl ProjectConfig {
             Some(mode) => mode,
             None => ConsentMode::OptIn,
         };
-        let remote_config =
-            RemoteConfigSettings::validate(raw.remote_config.unwrap_or_default())?;
+        let remote_config = RemoteConfigSettings::validate(raw.remote_config.unwrap_or_default())?;
         Ok(Self {
             id: raw.id,
             api_token: Some(api_token),
@@ -607,9 +608,7 @@ mod tests {
         }
     }
 
-    fn load_with(
-        pairs: Vec<(&'static str, String)>,
-    ) -> impl Fn(&str) -> Option<String> {
+    fn load_with(pairs: Vec<(&'static str, String)>) -> impl Fn(&str) -> Option<String> {
         move |name: &str| {
             pairs
                 .iter()
@@ -623,8 +622,6 @@ mod tests {
     fn secretless() -> String {
         "[project]\nid = \"dev\"\nallowed_origins = [\"http://a.test\"]\n\n[project.signing_keys]\nk1 = \"ignored\"\n".to_owned()
     }
-
-    const NEW_KEY: &str = "q83hJh_xN3WlCt9Fr0pIzVv6A9yFh1MrrGJNJEetSmA";
 
     /// A key that decodes to exactly 32 bytes: `key()` is the canonical
     /// base64url of `[0u8; 32]`.
@@ -667,12 +664,11 @@ mod tests {
     #[test]
     fn empty_clickhouse_password_from_env_is_set_but_empty() {
         let text = with_tables("[clickhouse]\npassword = \"file-password\"\n");
-        let config =
-            Config::load_with_env(
-                &text,
-                &load_with(vec![(CLICKHOUSE_PASSWORD_ENV, "".to_owned())]),
-            )
-            .expect("loads");
+        let config = Config::load_with_env(
+            &text,
+            &load_with(vec![(CLICKHOUSE_PASSWORD_ENV, "".to_owned())]),
+        )
+        .expect("loads");
         assert_eq!(config.clickhouse.password, "");
     }
 
@@ -697,18 +693,42 @@ mod tests {
                 .replace("active_kid", &format!("{injection}\nactive_kid"))
         };
         let appended = |table: &str| {
-            format!("{}\n{table}", project("dev", "\"http://a.test\"", "k1", &key()))
+            format!(
+                "{}\n{table}",
+                project("dev", "\"http://a.test\"", "k1", &key())
+            )
         };
         let cases = [
             (into_project("token_ttl_secs = 9"), "token_ttl_secs"),
             (into_project("token_ttl_secs = 86401"), "token_ttl_secs"),
-            (into_project("edge_config_max_age_secs = 0"), "edge_config_max_age_secs"),
-            (into_project("edge_config_max_age_secs = 3601"), "edge_config_max_age_secs"),
-            (into_project("edge_credentials = [\"short\"]"), "edge_credentials"),
-            (appended("[project.remote_config]\nsample_rate = 1.5"), "sample_rate"),
-            (appended("[project.remote_config]\nsample_rate = -0.5"), "sample_rate"),
-            (appended("[project.remote_config]\nflush_interval_ms = 99"), "flush_interval_ms"),
-            (appended("[project.consent]\nmode = \"opt_out\""), "consent.mode"),
+            (
+                into_project("edge_config_max_age_secs = 0"),
+                "edge_config_max_age_secs",
+            ),
+            (
+                into_project("edge_config_max_age_secs = 3601"),
+                "edge_config_max_age_secs",
+            ),
+            (
+                into_project("edge_credentials = [\"short\"]"),
+                "edge_credentials",
+            ),
+            (
+                appended("[project.remote_config]\nsample_rate = 1.5"),
+                "sample_rate",
+            ),
+            (
+                appended("[project.remote_config]\nsample_rate = -0.5"),
+                "sample_rate",
+            ),
+            (
+                appended("[project.remote_config]\nflush_interval_ms = 99"),
+                "flush_interval_ms",
+            ),
+            (
+                appended("[project.consent]\nmode = \"opt_out\""),
+                "consent.mode",
+            ),
         ];
         for (text, needle) in cases {
             let msg = match parse(&text, "test.toml") {
@@ -816,8 +836,7 @@ mod tests {
 
     #[test]
     fn nats_and_ingest_tables_default_to_the_spec_values() {
-        let config =
-            parse(&project("dev", "\"http://a.test\"", "k1", &key()), "t").expect("loads");
+        let config = parse(&project("dev", "\"http://a.test\"", "k1", &key()), "t").expect("loads");
         assert_eq!(config.nats.url, "nats://127.0.0.1:4222");
         assert_eq!(config.nats.stream_replicas, 3);
         assert_eq!(config.nats.duplicate_window_secs, 86_400);
@@ -844,8 +863,7 @@ mod tests {
 
     #[test]
     fn clickhouse_table_defaults_to_the_local_server_and_default_user() {
-        let config =
-            parse(&project("dev", "\"http://a.test\"", "k1", &key()), "t").expect("loads");
+        let config = parse(&project("dev", "\"http://a.test\"", "k1", &key()), "t").expect("loads");
         assert_eq!(config.clickhouse.url, "http://127.0.0.1:8123");
         assert_eq!(config.clickhouse.user, "default");
         assert_eq!(config.clickhouse.password, "");

@@ -195,7 +195,7 @@ mod tests {
             project_id: "dev".into(),
             api_token: "dev-api-token".into(),
             clickhouse: clickhouse::Client::default().with_url("http://127.0.0.1:1"),
-            edge: EdgeSettings::default(),
+            edge: EdgeSettings::default().into(),
         })
     }
 

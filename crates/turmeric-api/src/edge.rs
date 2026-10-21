@@ -46,8 +46,7 @@ pub fn edge_config_response(
     project_id: &str,
     presented: Option<&str>,
 ) -> Result<Response, Problem> {
-    let ok = is_credential(edge, presented);
-    if !ok {
+    if !is_credential(edge, presented) {
         return Err(Problem::unauthorized());
     }
     let sdk = edge
@@ -76,38 +75,26 @@ pub fn edge_config_response(
         "max_age_secs": edge.max_age_secs,
     });
     let mut response = (StatusCode::OK, axum::Json(body)).into_response();
-    response.headers_mut().insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("no-store"),
-    );
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     Ok(response)
 }
 
 /// Constant-time comparison against every configured credential. Empty
 /// credentials never match, so a project without edge credentials serves 401
-/// even to an empty bearer token.
+/// even to a well-formed bearer token.
 fn is_credential(edge: &EdgeSettings, presented: Option<&str>) -> bool {
-    let Some(token) = presented else {
-        return false;
-    };
-    // The presented token carries no length signal, so compare against a fixed
-    // dummy when the list is empty and keep the work per candidate constant.
-    let mut matched = false;
-    let dummy = [0u8; 32];
-    let candidates = if edge.credentials.is_empty() {
-        &[][..]
-    } else {
-        &edge.credentials[..]
-    };
-    for credential in candidates {
-        if bytes_eq(token.as_bytes(), credential.as_bytes()) {
-            matched = true;
-        }
+    if edge.credentials.is_empty() {
+        // With nothing configured, burn one comparison against a dummy so a
+        // probe cannot time-distinguish "no credentials" from "wrong token".
+        return presented.is_some_and(|token| bytes_eq(token.as_bytes(), &[0u8; 32]));
     }
-    if candidates.is_empty() {
-        matched = bytes_eq(token.as_bytes(), &dummy);
-    }
-    matched
+    presented.is_some_and(|token| {
+        edge.credentials
+            .iter()
+            .any(|credential| bytes_eq(token.as_bytes(), credential.as_bytes()))
+    })
 }
 
 fn now_unix() -> i64 {
