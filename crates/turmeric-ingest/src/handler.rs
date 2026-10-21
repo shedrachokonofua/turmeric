@@ -24,7 +24,7 @@ use crate::normalize::RequestFacts;
 use crate::pipeline::{self, KeyLookup, Limits, Rejection};
 use crate::sdk_asset;
 
-pub use crate::sdk_asset::{asset_response, SdkAsset};
+pub use crate::sdk_asset::{SdkAsset, asset_response};
 
 /// Shared by every request: the verified-keys lookup, the caps, and the
 /// connection that publishes accepted batches.

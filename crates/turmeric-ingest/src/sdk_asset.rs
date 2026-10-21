@@ -149,7 +149,9 @@ mod tests {
             "nosniff"
         );
         assert_eq!(
-            resp.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).unwrap(),
+            resp.headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .unwrap(),
             "*"
         );
         assert!(resp.headers().get(header::SET_COOKIE).is_none());
@@ -177,7 +179,9 @@ mod tests {
             "nosniff"
         );
         assert_eq!(
-            resp.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).unwrap(),
+            resp.headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .unwrap(),
             "*"
         );
 
