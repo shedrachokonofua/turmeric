@@ -58,6 +58,7 @@ async function cookieless(overrides: Partial<TurmericOptions> = {}) {
 test("cookieless init touches no localStorage, no cookie and no IndexedDB", async () => {
   const setItem = spyOn(Storage.prototype, "setItem");
   const getItem = spyOn(Storage.prototype, "getItem");
+  const removeItem = spyOn(Storage.prototype, "removeItem");
   const open = spyOn(IDBFactory.prototype, "open");
   const cookieWrites: string[] = [];
   Object.defineProperty(document, "cookie", {
@@ -74,12 +75,14 @@ test("cookieless init touches no localStorage, no cookie and no IndexedDB", asyn
     await turmeric.flush();
     expect(setItem).not.toHaveBeenCalled();
     expect(getItem).not.toHaveBeenCalled();
+    expect(removeItem).not.toHaveBeenCalled();
     expect(open).not.toHaveBeenCalled();
     expect(cookieWrites).toEqual([]);
     expect(eventsOf(sent).length).toBeGreaterThan(0);
   } finally {
     setItem.mockRestore();
     getItem.mockRestore();
+    removeItem.mockRestore();
     open.mockRestore();
     Reflect.deleteProperty(document, "cookie");
   }

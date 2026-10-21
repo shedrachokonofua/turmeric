@@ -28,6 +28,13 @@ function injectConfig(body: unknown, attr?: string): void {
   document.head.append(script);
 }
 
+// Each query string forces a fresh evaluation of the IIFE. A static import cannot
+// do that: the module runs once, before the test has set up the page.
+function loadIife(tag: string): Promise<unknown> {
+  const entry = `../src/iife.ts?${tag}`;
+  return import(entry);
+}
+
 test("a valid injected config maps to the same options the edge fixture implies", () => {
   injectConfig(fixture, "v1");
   const injected = readInjectedConfig();
@@ -61,8 +68,7 @@ test("malformed JSON and invalid fields leave the page without an injected confi
 });
 
 test("the window wrapper publishes no instance until its async init resolves", async () => {
-  const entry = "../src/iife.ts?instance-timing";
-  await import(entry);
+  await loadIife("instance-timing");
   const browser = window as unknown as { turmeric: BrowserWrapper };
   let release!: () => void;
   const gate = new Promise<void>((resolve) => { release = resolve; });
@@ -97,8 +103,7 @@ test("the window wrapper returns one promise for every call, so no second instan
   injectConfig({ ...fixture, remote_config: { ...fixture.remote_config, navigation: false, autocapture: false } });
   const interval = spyOn(globalThis, "setInterval").mockImplementation(() => 0 as never);
   try {
-    const entry = "../src/iife.ts?wrapper-reuse";
-    await import(entry);
+    await loadIife("wrapper-reuse");
     const browser = window as unknown as { turmeric: BrowserWrapper };
     const first = browser.turmeric({ token: fixture.token, ingestUrl: "" });
     const second = browser.turmeric({ token: fixture.token, ingestUrl: "" });
@@ -114,13 +119,11 @@ test("evaluating the IIFE script again keeps the first wrapper and its instance"
   injectConfig({ ...fixture, remote_config: { ...fixture.remote_config, navigation: false, autocapture: false } });
   const interval = spyOn(globalThis, "setInterval").mockImplementation(() => 0 as never);
   try {
-    const entry1 = "../src/iife.ts?evaluation-one";
-    await import(entry1);
+    await loadIife("evaluation-one");
     const browser = window as unknown as { turmeric: BrowserWrapper };
     const first = browser.turmeric;
     const firstInstance = await first.ready!;
-    const entry2 = "../src/iife.ts?evaluation-two";
-    await import(entry2);
+    await loadIife("evaluation-two");
     expect(browser.turmeric).toBe(first);
     expect(browser.turmeric.instance).toBe(firstInstance);
     expect(interval).toHaveBeenCalledTimes(1);
@@ -133,8 +136,7 @@ test("malformed config leaves SDK idle and automatic bootstrap does not expose a
   injectConfig("{ invalid json ");
   const interval = spyOn(globalThis, "setInterval").mockImplementation(() => 0 as never);
   try {
-    const entry = "../src/iife.ts?malformed-idle";
-    await import(entry);
+    await loadIife("malformed-idle");
     const browser = window as unknown as { turmeric: BrowserWrapper };
     expect(typeof browser.turmeric).toBe("function");
     expect(browser.turmeric.instance).toBeUndefined();
@@ -154,8 +156,7 @@ test("the window wrapper adopts a previously recorded explicit-init promise when
     navigation: false,
     autocapture: false,
   });
-  const entry = "../src/iife.ts?adopt-explicit";
-  await import(entry);
+  await loadIife("adopt-explicit");
   const browser = window as unknown as { turmeric: BrowserWrapper };
   const adopted = browser.turmeric();
   expect(adopted).toBe(explicit);
@@ -164,8 +165,7 @@ test("the window wrapper adopts a previously recorded explicit-init promise when
 });
 
 test("a failed init must not expose instance on the window wrapper", async () => {
-  const entry = "../src/iife.ts?failed-init";
-  await import(entry);
+  await loadIife("failed-init");
   const browser = window as unknown as { turmeric: BrowserWrapper };
   const failing = browser.turmeric({
     token: "invalid-token",
@@ -187,6 +187,25 @@ test("a failed init must not expose instance on the window wrapper", async () =>
   expect(browser.turmeric.instance).toBeUndefined();
 });
 
+test("full mode keeps an active stored session over the injected one on automatic bootstrap", async () => {
+  const STORED = "0199f24c-0000-7000-8000-00000000000b";
+  const INJECTED = fixture.session_id;
+  const now = Date.now();
+  localStorage.setItem("turmeric_session", JSON.stringify({ id: STORED, startedAt: now, lastActivityAt: now }));
+  injectConfig({ ...fixture, cookieless: false, remote_config: { ...fixture.remote_config, navigation: false, autocapture: false } });
+  const interval = spyOn(globalThis, "setInterval").mockImplementation(() => 0 as never);
+  try {
+    await loadIife("stored-over-injected");
+    const browser = window as unknown as { turmeric: BrowserWrapper };
+    const instance = await browser.turmeric.ready!;
+    expect(instance.getSessionId()).toBe(STORED);
+    expect(instance.getSessionId()).not.toBe(INJECTED);
+  } finally {
+    interval.mockRestore();
+    localStorage.clear();
+  }
+});
+
 test("the IIFE bootstrap is suppressed when an explicit init already started", async () => {
   injectConfig({ ...fixture, cookieless: false });
   const interval = spyOn(globalThis, "setInterval").mockImplementation(() => 0 as never);
@@ -200,10 +219,7 @@ test("the IIFE bootstrap is suppressed when an explicit init already started", a
       autocapture: false,
     });
     const before = interval.mock.calls.length;
-    // Re-evaluating the IIFE under a fresh query is the behavior under test, so the
-    // module must load at runtime rather than through a static import.
-    const entry = "../src/iife.ts?suppressed";
-    await import(entry);
+    await loadIife("suppressed");
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(interval.mock.calls.length).toBe(before);
   } finally {

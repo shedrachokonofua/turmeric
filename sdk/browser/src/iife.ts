@@ -1,5 +1,6 @@
 import { init, recordedInit, type Turmeric, type TurmericOptions } from "./index.ts";
-import { optionsFromInjected, readInjectedConfig } from "./bootstrap.ts";
+import { optionsFromInjected, readInjectedConfig, type InjectedConfig } from "./bootstrap.ts";
+import { activeStoredSession } from "./session.ts";
 
 type BrowserTurmeric = ((options?: TurmericOptions) => Promise<Turmeric>) & {
   ready?: Promise<Turmeric>;
@@ -28,7 +29,15 @@ function resolveStart(options: TurmericOptions | undefined): Promise<Turmeric> |
   const existing = recordedInit();
   if (existing !== undefined) return existing;
   const injected = readInjectedConfig();
-  return injected === null ? null : init(optionsFromInjected(injected));
+  return injected === null ? null : init(fromInjected(injected));
+}
+
+// In full mode an active stored session outranks the injected one, so a reload
+// keeps the visitor's session. Cookieless always takes the injected session.
+function fromInjected(injected: InjectedConfig): TurmericOptions {
+  const { sessionId, ...options } = optionsFromInjected(injected);
+  if (injected.cookieless || activeStoredSession() === null) return { ...options, sessionId };
+  return options;
 }
 
 (window as unknown as { turmeric: BrowserTurmeric }).turmeric = turmeric;
@@ -37,7 +46,7 @@ function bootstrap() {
   if (recordedInit() !== undefined) return;
   const injected = readInjectedConfig();
   if (injected === null) return;
-  void turmeric(optionsFromInjected(injected)).catch(() => {});
+  void turmeric(fromInjected(injected)).catch(() => {});
 }
 
 if (document.readyState === "loading") {
