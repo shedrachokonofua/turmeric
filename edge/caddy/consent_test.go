@@ -2,7 +2,7 @@ package turmeric
 
 import "testing"
 
-func TestEvaluate(t *testing.T) {
+func TestConsentEvaluate(t *testing.T) {
 	tests := []struct {
 		name    string
 		cookie  string
@@ -17,6 +17,7 @@ func TestEvaluate(t *testing.T) {
 		{name: "analytics", cookie: "analytics", present: true, mode: "opt_in", want: ConsentState{Mode: Full, Categories: ConsentCategories{Analytics: true}}},
 		{name: "all categories", cookie: "analytics,replay,network", present: true, mode: "opt_in", want: ConsentState{Mode: Full, Categories: ConsentCategories{Analytics: true, Replay: true, Network: true}}},
 		{name: "whitespace and duplicates", cookie: " network, analytics ,replay,analytics,", present: true, mode: "opt_in", want: ConsentState{Mode: Full, Categories: ConsentCategories{Analytics: true, Replay: true, Network: true}}},
+		{name: "replay only", cookie: "replay", present: true, mode: "opt_in", want: ConsentState{Mode: Declined}},
 		{name: "without analytics", cookie: "replay,network", present: true, mode: "opt_in", want: ConsentState{Mode: Declined}},
 		{name: "unknown only", cookie: "all", present: true, mode: "opt_in", want: ConsentState{Mode: Declined}},
 		{name: "unknown ignored", cookie: "analytics,unknown", present: true, mode: "opt_in", want: ConsentState{Mode: Full, Categories: ConsentCategories{Analytics: true}}},
