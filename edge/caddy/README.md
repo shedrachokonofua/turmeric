@@ -1,6 +1,35 @@
 # Turmeric Caddy Module
 
-The Turmeric Caddy module (`http.handlers.turmeric`) answers every `/_turmeric/*` request itself and passes all other requests to the next handler unchanged. It does not inject the browser SDK yet. Provisioning and validation do not contact the API or ingest service, so an outage does not prevent startup.
+The Turmeric Caddy module (`http.handlers.turmeric`) answers every `/_turmeric/*` request itself and injects the browser SDK bootstrap into eligible pages. Provisioning and validation do not contact the API or ingest service, so an outage does not prevent startup.
+
+## Page Injection
+
+Ordinary `GET` requests are wrapped by an injecting response writer; `/_turmeric/*` routes never are. A page is a candidate only when all of the following hold, and every miss streams the response through untouched:
+
+- request gates: method `GET`, no protocol upgrade (`Upgrade`/`Connection: Upgrade`), no `Cache-Control: no-transform` on the request, an edge config snapshot is available, `sdk` is non-null, the request origin is allowed, and consent is not declined;
+- response gates: status `200`–`299` except `206`, response not an upgrade, `Content-Type` media type `text/html`, `Content-Encoding` is identity/empty, `gzip`, or `deflate`, no `Turmeric-Injected` marker, no response `no-transform`.
+
+### Request cloning
+
+Candidate requests are cloned for the upstream hop with `Accept-Encoding` restricted to what the injector can decode end to end (`gzip`, `deflate`, plus `identity` fallback). A `br`/`zstd`-capable browser therefore never negotiates an encoding the edge cannot read; the original request object is never mutated, so the outer `encode` middleware still negotiates the client-facing coding with the browser's original header. A W3C `traceparent` is validated on the incoming request: a valid trace ID is reused with a fresh 8-byte span, otherwise a context is generated (16-byte trace, 8-byte span) and propagated upstream on the clone. Unsupported upstream codings (`br`, `zstd`) pass through byte-identically.
+
+### Buffered decision and streaming
+
+The writer stages response headers privately and holds at most 64 KiB of coded body while it looks for the `<head>` start tag (case-insensitive, `<header>` excluded, quoted attributes honored). The decoded scan window is capped at 256 KiB. Injection happens immediately after the `<head ...>` closing `>`, but only after the writer has seen the next 1 KiB (or the end of the body) without finding the `data-turmeric=` idempotence marker; pages already injected — by an upstream tier or a replayed response — are never double-injected.
+
+Committed responses get `Content-Length` and `Content-Encoding` removed, a strong `ETag` weakened to `W/"..."`, `Cache-Control: private, no-store`, `Vary: Cookie` (when absent), the `Turmeric-Injected: v1` marker, rewritten CSP headers, and the `turmeric_did` cookie only in full mode when a fresh distinct ID was minted. Compressed bodies are decoded by a pump goroutine that re-decodes the whole stream from byte zero (flate cannot resume mid-stream), skips the already-emitted prefix, and streams the remainder with incremental flushing; a decode failure after commit aborts the response like upstream truncation — bytes already sent cannot be undone.
+
+### Fail-open
+
+Every error or recovered panic before the transformed bytes are committed — unavailable config, token mint failure, CSP refusal, undecodable body, overflow of the scan buffers, or an explicit `Flush` while the decision is still open — replays the original status, headers, and buffered body bytes exactly, then streams the rest unchanged. Header staging means nothing reaches the wire before the decision.
+
+### Consent and bootstrap
+
+Consent follows the opt-in contract: absent `consent_cookie` is undecided and injects cookieless (fresh UUIDv7 per page, `distinct_id: null`, no identity cookie writes, all consent flags false); `none` or a cookie without `analytics` is declined and the page stays untouched; `analytics` grants full mode, reusing valid `turmeric_sid`/`turmeric_did` UUIDs or minting fresh ones and setting `turmeric_did` (`Path=/; SameSite=Lax; Max-Age=34560000`, `Secure` on TLS). The injected JSON conforms to `sdk-config.schema.json` with fields in the authoritative order (`v`, `token`, `session_id`, `distinct_id`, `user`, `ingest_url: ""`, `renew_url: "/_turmeric/renew"`, `release`, `cookieless`, `consent`, `remote_config` flattened with `version`), escaped as Unicode so `<`, `>`, `&`, U+2028 and U+2029 are safe inside `<script>`. `release` resolves from a response header named by `release_header`, then the request header, then the configured `release`; `null` when unset. The trace context is mirrored into a `<meta name="traceparent">` before the config script. An `application/json` script is data, not inline executable JavaScript; the async SDK script carries `integrity`, `crossorigin="anonymous"`, `data-turmeric="v1"`, and the CSP nonce when one applies.
+
+### CSP interaction
+
+`edge/caddy/csp.go` evaluates enforced and report-only policies, `script-src-elem` falling back to `script-src` then `default-src`. An applicable nonce is reused on the SDK script. A policy already permitting the same-origin SDK through `self`, the matching host or scheme is left untouched. Otherwise the SRI hash is appended only to a restrictive applicable directive where that is safe; `script-src 'none'` and policies relying on `unsafe-inline` without a nonce or hash are never amended (CSP3 would disable the app's inline code), so injection is skipped instead. Meta CSP is not rewritten; that limitation is documented.
 
 ## Same-Origin Routes
 
@@ -46,8 +75,8 @@ turmeric {
 - `credential` (required): Edge credential token used to authenticate with Turmeric API.
 - `ingest` (required): URL of Turmeric Ingest service (e.g. `http://127.0.0.1:8081`). Must be `http` or `https` with a host.
 - `identity_headers` (optional): Headers populated by upstream authentication gateways that identify the user (defaults to `X-Auth-Request-User` and `X-Auth-Request-Email`).
-- `release` (optional): Release/version identifier, supporting request placeholders such as `{http.request.uri.path}`. Environment placeholders resolve during provisioning; request placeholders remain for per-request resolution. This value is not yet emitted on events.
-- `release_header` (optional): Request header containing the per-request release version. A non-empty value takes precedence over `release`; missing or empty values fall back to `release`. Response headers are not inspected.
+- `release` (optional): Release/version identifier, supporting request placeholders such as `{http.request.uri.path}`. Environment placeholders resolve during provisioning; request placeholders remain for per-request resolution. Emitted as `release` in injected bootstrap JSON (`null` when unset).
+- `release_header` (optional): Header containing the per-request release version. The upstream response header is checked first, then the request header; a non-empty value takes precedence over `release`.
 - `consent_cookie` (optional): Name of the consent cookie (defaults to `turmeric_consent`).
 - `timeout` (optional): Timeout for edge operations (defaults to `2s`).
 
@@ -67,7 +96,7 @@ and before:
 - `route`
 - `reverse_proxy`
 
-In the default directive order, authentication runs before `turmeric`, and `encode` wraps downstream output. This slice does not modify HTML. Explicit `route` blocks retain their literal handler order.
+In the default directive order, authentication runs before `turmeric`, and `encode` wraps downstream output: `turmeric` sees already-decoded request encodings and its output is compressed by `encode` after injection, because the injector strips `Content-Encoding` on committed responses and `encode` skips responses that already carry one. Explicit `route` blocks retain their literal handler order.
 
 ## Gateway Auth Requirements
 
