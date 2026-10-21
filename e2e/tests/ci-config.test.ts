@@ -26,6 +26,33 @@ test("failure artifacts include role and service logs inside the project", () =>
   expect(read("../global-setup.ts")).toContain('resolve(dir, "logs", `turmeric-${role}.log`)');
 });
 
+test("CI image installs pinned Go, xcaddy and Helm toolchain", () => {
+  expect(docker).toMatch(/COPY --from=docker.io\/library\/golang:1\.26\.10-bookworm@sha256:fe3da92a5cb2881e4aa75e625cb0b7c50571632fb4cf340cbe53e6ccdcffdd51\s+\/usr\/local\/go \/usr\/local\/go/);
+  expect(docker).toContain("ENV PATH=/usr/local/go/bin:$PATH");
+  expect(docker).toContain("GOBIN=/usr/local/bin");
+  expect(docker).toContain("go install github.com/caddyserver/xcaddy/cmd/xcaddy@v0.4.7");
+  expect(docker).toMatch(/COPY --from=docker.io\/alpine\/helm:4\.3\.0@sha256:a6cf54599ccb99d90cf0712b30f03fdb3cab062e6b94e0418cc4db7e8a1464b2\s+\/usr\/bin\/helm \/usr\/local\/bin\/helm/);
+  expect(docker).toContain("&& go version");
+  expect(docker).toContain("&& xcaddy version");
+  expect(docker).toContain("&& helm version");
+});
+
+test("Go and caddy-build check jobs use the just-rebuilt CI image", () => {
+  expect(ci.go.stage).toBe("check");
+  expect(ci.go.needs).toEqual([{ job: "build:ci", optional: true }]);
+  expect(ci.go.script).toEqual(['cd edge/caddy && test -z "$(gofmt -l .)" && go vet ./... && go test ./...']);
+  expect(ci.go.script.join("\n")).not.toContain("bun");
+
+  const build = ci["caddy-build"];
+  expect(build.stage).toBe("check");
+  expect(build.needs).toEqual([{ job: "build:ci", optional: true }]);
+  expect(build.script).toEqual([
+    'xcaddy build "$(cd edge/caddy && go list -m -f \'{{.Version}}\' github.com/caddyserver/caddy/v2)" --with gitlab.home.shdr.ch/so/turmeric/edge/caddy=$CI_PROJECT_DIR/edge/caddy --output /tmp/caddy',
+    '/tmp/caddy list-modules | awk \'$0 == "http.handlers.turmeric" { found=1 } END { exit !found }\'',
+    '/tmp/caddy adapt --config edge/caddy/testdata/Caddyfile.e2e --adapter caddyfile',
+  ]);
+});
+
 test("CI image installs pinned node and matching Chromium after Bun", () => {
   expect(docker).toMatch(/COPY --from=docker.io\/library\/node:24-bookworm-slim@sha256:a5f4366e834695d5f363b920c104953a535d3a9864d1bdf74566a0ebe01daee5\s+\/usr\/local\/bin\/node \/usr\/local\/bin\/node/);
   expect(docker).toContain("ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright");

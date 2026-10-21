@@ -8,6 +8,9 @@
 #   bun 1.3.14             — browser SDK and UI install/test/build
 #   node:24-bookworm-slim  — Playwright test runner runtime
 #   playwright chromium    — Chromium browser and system dependencies for e2e
+#   golang 1.26.10         — Go compiler and tools for edge/caddy
+#   xcaddy 0.4.7           — custom Caddy builder for edge/caddy
+#   helm 4.3.0             — Helm chart packaging and linting
 #
 # NATS and ClickHouse run inside the test job from this image, not as GitLab
 # service containers: daimyo's NATS service container intermittently never
@@ -31,6 +34,14 @@ COPY --from=docker.io/clickhouse/clickhouse-server:26.6.1.1193@sha256:1d1f6508eb
     /usr/bin/clickhouse /usr/local/bin/clickhouse
 COPY --from=docker.io/library/node:24-bookworm-slim@sha256:a5f4366e834695d5f363b920c104953a535d3a9864d1bdf74566a0ebe01daee5 \
     /usr/local/bin/node /usr/local/bin/node
+COPY --from=docker.io/library/golang:1.26.10-bookworm@sha256:fe3da92a5cb2881e4aa75e625cb0b7c50571632fb4cf340cbe53e6ccdcffdd51 \
+    /usr/local/go /usr/local/go
+COPY --from=docker.io/alpine/helm:4.3.0@sha256:a6cf54599ccb99d90cf0712b30f03fdb3cab062e6b94e0418cc4db7e8a1464b2 \
+    /usr/bin/helm /usr/local/bin/helm
+
+ENV PATH=/usr/local/go/bin:$PATH \
+    GOBIN=/usr/local/bin
+RUN go install github.com/caddyserver/xcaddy/cmd/xcaddy@v0.4.7
 
 ARG BUN_VERSION=1.3.14
 RUN curl -fsSL https://bun.sh/install | BUN_INSTALL=/usr/local/bun bash -s -- "bun-v${BUN_VERSION}" \
@@ -38,7 +49,10 @@ RUN curl -fsSL https://bun.sh/install | BUN_INSTALL=/usr/local/bun bash -s -- "b
     && ln -sf /usr/local/bun/bin/bunx /usr/local/bin/bunx \
     && bun --version \
     && nats-server --version \
-    && clickhouse --version
+    && clickhouse --version \
+    && go version \
+    && xcaddy version \
+    && helm version
 
 ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
 RUN bunx playwright@1.50.1 install --with-deps chromium
