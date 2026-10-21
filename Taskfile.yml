@@ -59,6 +59,12 @@ tasks:
     cmds:
       - cd edge/caddy && test -z "$(gofmt -l .)" && go vet ./... && go test ./...
 
+  chart:test:
+    desc: Lint the Helm chart and test rendered manifests
+    cmds:
+      - helm lint deploy/helm/turmeric -f deploy/helm/turmeric/values-example.yaml
+      - sh deploy/helm/render-test.sh
+
   image:
     desc: Build the turmeric image locally
     cmds:

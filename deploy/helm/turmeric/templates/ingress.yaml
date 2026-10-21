@@ -1,0 +1,27 @@
+{{- if .Values.ingress.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ .Release.Name }}-turmeric
+spec:
+  {{- with .Values.ingress.className }}
+  ingressClassName: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.ingress.tls }}
+  tls:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  rules:
+    {{- range $role := list "ingest" "api" }}
+    - host: {{ required (printf "ingress.%sHost is required" $role) (index $.Values.ingress (printf "%sHost" $role)) | quote }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ $.Release.Name }}-turmeric-{{ $role }}
+                port:
+                  number: {{ ternary 8081 8082 (eq $role "ingest") }}
+    {{- end }}
+{{- end }}

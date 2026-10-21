@@ -1,0 +1,16 @@
+{{- range $role := list "ingest" "api" }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $.Release.Name }}-turmeric-{{ $role }}
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/instance: {{ $.Release.Name }}
+    app.kubernetes.io/component: {{ $role }}
+  ports:
+    - name: http
+      port: {{ ternary 8081 8082 (eq $role "ingest") }}
+      targetPort: http
+{{- end }}

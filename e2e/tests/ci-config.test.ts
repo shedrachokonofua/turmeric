@@ -53,6 +53,18 @@ test("Go and caddy-build check jobs use the just-rebuilt CI image", () => {
   ]);
 });
 
+test("Helm checks use the just-rebuilt CI image and match the local task", () => {
+  const helm = ci["helm-test"];
+  expect(helm.stage).toBe("check");
+  expect(helm.needs).toEqual([{ job: "build:ci", optional: true }]);
+  expect(helm.script).toEqual([
+    "helm lint deploy/helm/turmeric -f deploy/helm/turmeric/values-example.yaml",
+    "sh deploy/helm/render-test.sh",
+  ]);
+  const taskfile = YAML.parse(read("../../Taskfile.yml")) as Record<string, any>;
+  expect(taskfile.tasks["chart:test"].cmds).toEqual(helm.script);
+});
+
 test("CI image installs pinned node and matching Chromium after Bun", () => {
   expect(docker).toMatch(/COPY --from=docker.io\/library\/node:24-bookworm-slim@sha256:a5f4366e834695d5f363b920c104953a535d3a9864d1bdf74566a0ebe01daee5\s+\/usr\/local\/bin\/node \/usr\/local\/bin\/node/);
   expect(docker).toContain("ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright");

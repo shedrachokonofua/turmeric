@@ -1,0 +1,42 @@
+image:
+  repository: example.test/turmeric
+  digest: sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+secrets:
+  name: turmeric-secrets
+config:
+  project:
+    id: example
+    allowedOrigins: [https://example.test]
+  clickhouse:
+    url: http://clickhouse:8123
+    user: turmeric
+nats:
+  config:
+    jetstream:
+      fileStore:
+        pvc:
+          storageClassName: fast
+          size: 20Gi
+turmeric:
+  ingest:
+    resources: &resources
+      requests:
+        cpu: 100m
+        memory: 128Mi
+      limits:
+        cpu: 500m
+        memory: 256Mi
+  worker:
+    resources: *resources
+  api:
+    resources: *resources
+  migrate:
+    resources: *resources
+ingress:
+  enabled: true
+  className: nginx
+  ingestHost: t.example.test
+  apiHost: turmeric.example.test
+  tls:
+    - secretName: turmeric-tls
+      hosts: [t.example.test, turmeric.example.test]
