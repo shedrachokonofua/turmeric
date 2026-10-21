@@ -7,6 +7,7 @@ import {
   clearStoredDistinctId,
   normalizeIdentifyId,
   uuidv7,
+  uuidv7Timestamp,
 } from "./identity.ts";
 import { initNavigation } from "./navigation.ts";
 import { createMemoryOutbox, openOutbox, type Outbox } from "./outbox.ts";
@@ -134,7 +135,7 @@ async function startInit(opts: TurmericOptions): Promise<Turmeric> {
       const seeded = opts.sessionId ?? adopted?.id ?? claims?.session_id;
       if (seeded !== undefined && seeded !== adopted?.id) {
         const now = clock();
-        localStorage.setItem(SESSION_KEY, JSON.stringify({ id: seeded, startedAt: now, lastActivityAt: now }));
+        localStorage.setItem(SESSION_KEY, JSON.stringify({ id: seeded, startedAt: uuidv7Timestamp(seeded) ?? now, lastActivityAt: now }));
         writeSidCookie(seeded);
       }
     }

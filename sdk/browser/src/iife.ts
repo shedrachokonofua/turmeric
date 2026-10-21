@@ -43,10 +43,14 @@ function fromInjected(injected: InjectedConfig): TurmericOptions {
 (window as unknown as { turmeric: BrowserTurmeric }).turmeric = turmeric;
 
 function bootstrap() {
-  if (recordedInit() !== undefined) return;
-  const injected = readInjectedConfig();
-  if (injected === null) return;
-  void turmeric(fromInjected(injected)).catch(() => {});
+  try {
+    if (recordedInit() !== undefined) return;
+    const injected = readInjectedConfig();
+    if (injected === null) return;
+    void turmeric(fromInjected(injected)).catch(() => {});
+  } catch {
+    // The host page's load must not see an exception from the SDK.
+  }
 }
 
 if (document.readyState === "loading") {

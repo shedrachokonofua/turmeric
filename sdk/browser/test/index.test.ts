@@ -3,6 +3,7 @@ import { IDBFactory } from "fake-indexeddb";
 import { init, type TurmericOptions } from "../src/index.ts";
 import { openOutbox } from "../src/outbox.ts";
 import { SESSION_KEY } from "../src/session.ts";
+import { uuidv7 } from "../src/identity.ts";
 import type { Batch, Event } from "../src/wire.gen.ts";
 
 beforeEach(() => {
@@ -503,9 +504,9 @@ describe("partial rate limit", () => {
 
 describe("full mode session continuity", () => {
   const NOW = Date.UTC(2026, 9, 20, 12, 0, 0);
-  const INJECTED = "0199f24c-0000-7000-8000-00000000000a";
-  const STORED = "0199f24c-0000-7000-8000-00000000000b";
-  const WIPED = "0199f24c-0000-7000-8000-00000000000c";
+  const INJECTED = uuidv7(NOW);
+  const STORED = uuidv7(NOW - 60_000);
+  const WIPED = uuidv7(NOW - 60_000);
   const RENEW = { renewUrl: "/renew", schedule: () => undefined };
 
   function sidCookie(): string | undefined {
@@ -545,6 +546,21 @@ describe("full mode session continuity", () => {
     document.cookie = `turmeric_sid=${WIPED}; Path=/; SameSite=Lax; Max-Age=1800`;
     const { turmeric } = await instance({ ...RENEW, clock: () => NOW });
     expect(turmeric.getSessionId()).toBe(WIPED);
+  });
+
+  test("a live sid cookie cannot re-base a stored session that is past 24 hours", async () => {
+    const AGED = uuidv7(NOW - 25 * 60 * 60 * 1000);
+    localStorage.setItem(SESSION_KEY, JSON.stringify({ id: AGED, startedAt: NOW - 25 * 60 * 60 * 1000, lastActivityAt: NOW - 60_000 }));
+    document.cookie = `turmeric_sid=${AGED}; Path=/; SameSite=Lax; Max-Age=1800`;
+    const { turmeric } = await instance({ ...RENEW, clock: () => NOW });
+    expect(turmeric.getSessionId()).not.toBe(AGED);
+  });
+
+  test("a sid cookie carrying a session older than 24 hours rotates to a fresh session", async () => {
+    const EXPIRED_COOKIE_SESSION = uuidv7(NOW - 25 * 60 * 60 * 1000);
+    document.cookie = `turmeric_sid=${EXPIRED_COOKIE_SESSION}; Path=/; SameSite=Lax; Max-Age=1800`;
+    const { turmeric } = await instance({ ...RENEW, clock: () => NOW });
+    expect(turmeric.getSessionId()).not.toBe(EXPIRED_COOKIE_SESSION);
   });
 
   test("touching a session writes the sid cookie with the full-mode attributes", async () => {

@@ -1,4 +1,4 @@
-import { uuidv7 } from "./identity.ts";
+import { uuidv7, uuidv7Timestamp } from "./identity.ts";
 
 export const SESSION_KEY = "turmeric_session";
 export const SID_COOKIE = "turmeric_sid";
@@ -11,7 +11,6 @@ export interface Session {
 
 const IDLE_LIMIT_MS = 30 * 60 * 1000;
 const MAX_AGE_MS = 24 * 60 * 60 * 1000;
-export { MAX_AGE_MS as SESSION_MAX_AGE_MS };
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -33,9 +32,11 @@ export function advanceSession(current: Session | null, now: number): Session {
 // page whose localStorage was wiped (or that runs in another tab's view) keeps
 // the active session. Max-Age=1800 mirrors the 30-minute idle window.
 export function readSidCookie(): string | null {
-  if (typeof document === "undefined" || !document.cookie) return null;
+  if (typeof document === "undefined") return null;
   try {
-    for (const part of document.cookie.split(";")) {
+    const raw = document.cookie;
+    if (!raw) return null;
+    for (const part of raw.split(";")) {
       const [name, value] = part.trim().split("=");
       if (name === SID_COOKIE && value !== undefined && UUID_REGEX.test(value)) {
         return value.toLowerCase();
@@ -69,7 +70,9 @@ function clearSidCookie(): void {
 
 // Returns the active session without recording activity. A valid stored record
 // wins; otherwise a still-fresh sid cookie re-seeds the store so the same
-// session continues. Reading must never extend a session's life.
+// session continues. Re-seeding keeps the session's birth time, taken from the
+// stored record or the UUIDv7 timestamp; an id with no known birth time is not
+// continued, because adopting it would restart its 24-hour clock.
 export function activeStoredSession(now: number = Date.now()): Session | null {
   const current = readStored();
   if (current !== null && sessionActive(current, now)) {
@@ -79,7 +82,14 @@ export function activeStoredSession(now: number = Date.now()): Session | null {
   if (sid === null) {
     return null;
   }
-  const session: Session = { id: sid, startedAt: now, lastActivityAt: now };
+  const startedAt = current !== null && current.id === sid ? current.startedAt : uuidv7Timestamp(sid);
+  if (startedAt === null) {
+    return null;
+  }
+  const session: Session = { id: sid, startedAt, lastActivityAt: now };
+  if (!sessionActive(session, now)) {
+    return null;
+  }
   try {
     localStorage.setItem(SESSION_KEY, JSON.stringify(session));
   } catch {

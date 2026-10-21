@@ -16,20 +16,34 @@ export function uuidv7(now: number = Date.now()): string {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
+// Holds an anonymous id only while storage refuses writes. A persisted id is never
+// mirrored here, so a value another tab clears from storage is not resurrected.
+let memoryDistinctId: string | null = null;
+
+const UUID_V7_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+// The creation time a UUIDv7 encodes, or null for any other id.
+export function uuidv7Timestamp(id: string): number | null {
+  if (!UUID_V7_REGEX.test(id)) return null;
+  return parseInt(id.slice(0, 8) + id.slice(9, 13), 16);
+}
+
 function readStored(): string | null {
   try {
     const stored = localStorage.getItem(DISTINCT_ID_KEY);
-    return stored !== null && stored !== "" ? stored : null;
+    return stored !== null && stored !== "" ? stored : memoryDistinctId;
   } catch {
-    return null;
+    return memoryDistinctId;
   }
 }
 
 function persist(id: string): void {
   try {
     localStorage.setItem(DISTINCT_ID_KEY, id);
+    memoryDistinctId = null;
   } catch {
     // Identity still resolves in memory when the store is unavailable.
+    memoryDistinctId = id;
   }
 }
 
@@ -54,6 +68,7 @@ export function adoptInjectedDistinctId(id: string): void {
 }
 
 export function clearStoredDistinctId(): void {
+  memoryDistinctId = null;
   try {
     localStorage.removeItem(DISTINCT_ID_KEY);
   } catch {

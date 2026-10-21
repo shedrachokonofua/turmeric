@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, test } from "bun:test";
-import { anonymousDistinctId, DISTINCT_ID_KEY, normalizeIdentifyId, uuidv7 } from "../src/identity.ts";
+import { anonymousDistinctId, clearStoredDistinctId, DISTINCT_ID_KEY, normalizeIdentifyId, uuidv7 } from "../src/identity.ts";
 import { endSession, SESSION_KEY, touchSession } from "../src/session.ts";
 
 const UUID_V7 = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -76,6 +76,23 @@ describe("identify and anonymous distinct id", () => {
     expect(id).toMatch(UUID_V7);
     expect(anonymousDistinctId(T0 + 5 * MINUTE)).toBe(id);
     expect(localStorage.getItem(DISTINCT_ID_KEY)).toBe(id);
+  });
+
+  test("the anonymous id stays stable across calls when localStorage throws", () => {
+    const original = Object.getOwnPropertyDescriptor(globalThis, "localStorage")!;
+    Object.defineProperty(globalThis, "localStorage", {
+      configurable: true,
+      get: () => { throw new DOMException("blocked", "SecurityError"); },
+    });
+    try {
+      const id = anonymousDistinctId(T0);
+      expect(id).toMatch(UUID_V7);
+      expect(anonymousDistinctId(T0)).toBe(id);
+      expect(anonymousDistinctId(T0 + 5 * MINUTE)).toBe(id);
+    } finally {
+      Object.defineProperty(globalThis, "localStorage", original);
+      clearStoredDistinctId();
+    }
   });
 
   test("placeholder ids are rejected", () => {

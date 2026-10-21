@@ -4,6 +4,7 @@ import fixture from "../../../spec/examples/sdk-config.json";
 import { optionsFromInjected, readInjectedConfig, validateInjectedConfig } from "../src/bootstrap.ts";
 import { init, type Turmeric, type TurmericOptions } from "../src/index.ts";
 import { openOutbox, type Outbox } from "../src/outbox.ts";
+import { uuidv7 } from "../src/identity.ts";
 
 type BrowserWrapper = ((options?: TurmericOptions) => Promise<Turmeric>) & {
   ready?: Promise<Turmeric>;
@@ -201,6 +202,28 @@ test("full mode keeps an active stored session over the injected one on automati
     expect(instance.getSessionId()).toBe(STORED);
     expect(instance.getSessionId()).not.toBe(INJECTED);
   } finally {
+    interval.mockRestore();
+    localStorage.clear();
+  }
+});
+
+test("a throwing cookie store does not escape automatic bootstrap and the injected session starts", async () => {
+  localStorage.clear();
+  const injectedSession = uuidv7(Date.now());
+  injectConfig({ ...fixture, session_id: injectedSession, cookieless: false, remote_config: { ...fixture.remote_config, navigation: false, autocapture: false } });
+  const interval = spyOn(globalThis, "setInterval").mockImplementation(() => 0 as never);
+  Object.defineProperty(document, "cookie", {
+    configurable: true,
+    get: () => { throw new DOMException("blocked", "SecurityError"); },
+    set: () => { throw new DOMException("blocked", "SecurityError"); },
+  });
+  try {
+    await loadIife("throwing-cookie");
+    const browser = window as unknown as { turmeric: BrowserWrapper };
+    const instance = await browser.turmeric.ready!;
+    expect(instance.getSessionId()).toBe(injectedSession);
+  } finally {
+    Reflect.deleteProperty(document, "cookie");
     interval.mockRestore();
     localStorage.clear();
   }
