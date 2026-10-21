@@ -1,0 +1,127 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SDK bootstrap v1",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "v": {
+      "const": 1,
+      "type": "integer"
+    },
+    "token": {
+      "type": "string",
+      "pattern": "^tmt1\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]{43}$"
+    },
+    "session_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    "distinct_id": {
+      "anyOf": [
+        {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "user": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "ingest_url": {
+      "type": "string"
+    },
+    "renew_url": {
+      "const": "/_turmeric/renew",
+      "type": "string"
+    },
+    "release": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "cookieless": {
+      "type": "boolean"
+    },
+    "consent": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "analytics": {
+          "type": "boolean"
+        },
+        "replay": {
+          "type": "boolean"
+        },
+        "network": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "analytics",
+        "replay",
+        "network"
+      ]
+    },
+    "remote_config": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "autocapture": {
+          "type": "boolean"
+        },
+        "flush_interval_ms": {
+          "type": "integer",
+          "minimum": 100
+        },
+        "navigation": {
+          "type": "boolean"
+        },
+        "sample_rate": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "version": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        }
+      },
+      "required": [
+        "autocapture",
+        "flush_interval_ms",
+        "navigation",
+        "sample_rate",
+        "version"
+      ]
+    }
+  },
+  "required": [
+    "v",
+    "token",
+    "session_id",
+    "distinct_id",
+    "user",
+    "ingest_url",
+    "renew_url",
+    "release",
+    "cookieless",
+    "consent",
+    "remote_config"
+  ]
+}

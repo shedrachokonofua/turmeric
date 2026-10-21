@@ -1,0 +1,21 @@
+{
+  "v": 1,
+  "project": "dev",
+  "signing_key": {
+    "kid": "k1",
+    "key": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
+  },
+  "allowed_origins": [
+    "http://127.0.0.1:4173"
+  ],
+  "token_ttl_secs": 1800,
+  "consent": {
+    "mode": "opt_in"
+  },
+  "sdk": {
+    "path": "/_turmeric/s/0f7fe89f6d7c9e14.js",
+    "integrity": "sha384-QBjxjMjb1Irpj0dfA7HDT2kCdrFktnPcW9CZNEFcVeDDkRClB3vQStxksi1COycr"
+  },
+  "remote_config": "tmc1.eyJraWQiOiJrMSIsInByb2plY3QiOiJkZXYiLCJ2ZXJzaW9uIjoxLCJpYXQiOjE3OTI0NTQ0MDAsImNvbmZpZyI6eyJhdXRvY2FwdHVyZSI6dHJ1ZSwiZmx1c2hfaW50ZXJ2YWxfbXMiOjUwMDAsIm5hdmlnYXRpb24iOnRydWUsInNhbXBsZV9yYXRlIjoxfX0.on1vYXrzpRTY0dKFUrJBTUCRAVUs-Qb6aFzr_PkeSR4",
+  "max_age_secs": 60
+}

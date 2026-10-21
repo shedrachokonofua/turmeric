@@ -1,0 +1,105 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Edge configuration v1",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "v": {
+      "const": 1,
+      "type": "integer"
+    },
+    "project": {
+      "type": "string",
+      "minLength": 1
+    },
+    "signing_key": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "kid": {
+          "type": "string",
+          "minLength": 1
+        },
+        "key": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "minLength": 43,
+          "description": "Canonical unpadded base64url; semantic validation must decode and require at least 32 bytes."
+        }
+      },
+      "required": [
+        "kid",
+        "key"
+      ]
+    },
+    "allowed_origins": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^https?://[^/?#@]+$"
+      },
+      "uniqueItems": true
+    },
+    "token_ttl_secs": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "consent": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "mode": {
+          "const": "opt_in",
+          "type": "string"
+        }
+      },
+      "required": [
+        "mode"
+      ]
+    },
+    "sdk": {
+      "anyOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "path": {
+              "type": "string",
+              "pattern": "^/_turmeric/s/[0-9a-f]{16}\\.js$"
+            },
+            "integrity": {
+              "type": "string",
+              "pattern": "^sha384-[A-Za-z0-9+/]{64}$"
+            }
+          },
+          "required": [
+            "path",
+            "integrity"
+          ]
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "remote_config": {
+      "type": "string",
+      "pattern": "^tmc1\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]{43}$"
+    },
+    "max_age_secs": {
+      "type": "integer",
+      "minimum": 0
+    }
+  },
+  "required": [
+    "v",
+    "project",
+    "signing_key",
+    "allowed_origins",
+    "token_ttl_secs",
+    "consent",
+    "sdk",
+    "remote_config",
+    "max_age_secs"
+  ]
+}

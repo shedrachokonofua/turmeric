@@ -1,0 +1,23 @@
+{
+  "v": 1,
+  "token": "tmt1.eyJraWQiOiJrMSIsInByb2plY3QiOiJkZXYiLCJvcmlnaW4iOiJodHRwOi8vMTI3LjAuMC4xOjQxNzMiLCJzZXNzaW9uX2lkIjoiMDE5OWYyNGMtMDAwMC03MDAwLTgwMDAtMDAwMDAwMDAwMDAxIiwiaWF0IjoxNzkyNDU0NDAwLCJleHAiOjE3OTI0NTYyMDB9.2Pp6ZTuIckbg7KhlMttLq58rjQMgG-9bkBWsUDvFA8Q",
+  "session_id": "0199f24c-0000-7000-8000-000000000001",
+  "distinct_id": null,
+  "user": null,
+  "ingest_url": "",
+  "renew_url": "/_turmeric/renew",
+  "release": null,
+  "cookieless": true,
+  "consent": {
+    "analytics": false,
+    "replay": false,
+    "network": false
+  },
+  "remote_config": {
+    "autocapture": true,
+    "flush_interval_ms": 5000,
+    "navigation": true,
+    "sample_rate": 1,
+    "version": 1
+  }
+}
