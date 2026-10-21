@@ -30,9 +30,10 @@ describe("UI build integration", () => {
     expect(gate.timeout_seconds).toBe(3600);
   });
 
-  test("Docker builds UI assets before embedding them in the Rust binary", async () => {
+  test("Docker builds UI and SDK assets before embedding them in the Rust binary", async () => {
     const dockerfile = await readRepoFile("Dockerfile");
     expect(dockerfile).toContain(`FROM ${RUST_IMAGE} AS ui\nWORKDIR /src`);
+    expect(dockerfile).toContain(`FROM ${RUST_IMAGE} AS sdk\nWORKDIR /src`);
     expect(dockerfile).toContain("ARG BUN_VERSION=1.3.14");
     expect(dockerfile).toContain(
       'RUN curl -fsSL https://bun.sh/install | BUN_INSTALL=/usr/local/bun bash -s -- "bun-v${BUN_VERSION}"',
@@ -41,7 +42,10 @@ describe("UI build integration", () => {
       "COPY ui ui\nRUN cd ui && bun install --frozen-lockfile && bun run build",
     );
     expect(dockerfile).toContain(
-      "FROM cacher AS builder\nCOPY . .\nCOPY --from=ui /src/ui/build /src/ui/build\nRUN cargo build",
+      "COPY sdk/browser sdk/browser\nRUN cd sdk/browser && bun install --frozen-lockfile && bun run build",
+    );
+    expect(dockerfile).toContain(
+      "FROM cacher AS builder\nCOPY . .\nCOPY --from=ui /src/ui/build /src/ui/build\nCOPY --from=sdk /src/sdk/browser/dist /src/sdk/browser/dist\nRUN cargo build",
     );
   });
 });

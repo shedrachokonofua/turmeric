@@ -9,7 +9,7 @@ use async_nats::header::{HeaderMap, NATS_MESSAGE_ID};
 use axum::{
     Router,
     body::Body,
-    extract::{Query, Request, State},
+    extract::{Path, Query, Request, State},
     http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -22,6 +22,9 @@ use turmeric_protocol::{SubjectKind, ingest_subject};
 
 use crate::normalize::RequestFacts;
 use crate::pipeline::{self, KeyLookup, Limits, Rejection};
+use crate::sdk_asset;
+
+pub use crate::sdk_asset::{SdkAsset, asset_response};
 
 /// Shared by every request: the verified-keys lookup, the caps, and the
 /// connection that publishes accepted batches.
@@ -46,8 +49,17 @@ struct IngestQuery {
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/_turmeric/e", post(ingest).options(preflight))
+        .route("/_turmeric/s/{file}", get(asset_get).head(asset_head))
         .route("/healthz", get(healthz))
         .with_state(state)
+}
+
+async fn asset_get(Path(file): Path<String>) -> Response {
+    asset_response(sdk_asset::sdk_asset(), &file, false)
+}
+
+async fn asset_head(Path(file): Path<String>) -> Response {
+    asset_response(sdk_asset::sdk_asset(), &file, true)
 }
 
 async fn healthz() -> StatusCode {
