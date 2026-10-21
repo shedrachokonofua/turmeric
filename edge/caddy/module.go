@@ -131,7 +131,8 @@ func (h *Handler) resolveRelease(r *http.Request) string {
 // requests to next unchanged.
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp.Handler) error {
 	if strings.HasPrefix(r.URL.Path, turmericPathPrefix) {
-		return h.serveTurmeric(w, r)
+		h.serveTurmeric(w, r)
+		return nil
 	}
 	return next.ServeHTTP(w, r)
 }

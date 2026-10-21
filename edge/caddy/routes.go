@@ -23,22 +23,28 @@ var sessionIDPattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-
 
 // serveTurmeric answers /_turmeric/renew itself and proxies every other
 // /_turmeric/* request to ingest. Panics become 502 so a bug here cannot crash Caddy.
-func (h *Handler) serveTurmeric(w http.ResponseWriter, r *http.Request) error {
+func (h *Handler) serveTurmeric(w http.ResponseWriter, r *http.Request) {
 	defer func() {
-		if rec := recover(); rec != nil {
-			caddy.Log().Error("turmeric route panicked", zap.String("path", r.URL.Path), zap.Any("panic", rec))
-			writeError(w, http.StatusBadGateway, "unavailable")
+		rec := recover()
+		if rec == nil {
+			return
 		}
+		// ReverseProxy panics with ErrAbortHandler after a response has started;
+		// a 502 cannot be written then, so net/http must see the sentinel to abort the connection.
+		if rec == http.ErrAbortHandler {
+			panic(rec)
+		}
+		caddy.Log().Error("turmeric route panicked", zap.String("path", r.URL.Path), zap.Any("panic", rec))
+		writeError(w, http.StatusBadGateway, "unavailable")
 	}()
 	if h.panicInRouteForTest {
 		panic("forced panic in turmeric route")
 	}
 	if r.URL.Path == renewPath {
 		h.serveRenew(w, r)
-		return nil
+		return
 	}
 	h.proxy.ServeHTTP(w, r)
-	return nil
 }
 
 // serveRenew mints a short-lived token for the session in the body. The request
@@ -78,8 +84,11 @@ func (h *Handler) serveRenew(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	cookie, err := r.Cookie(h.ConsentCookie)
-	if Evaluate(cookieValue(cookie, err), err == nil, config.Consent.Mode).Mode == Declined {
+	consentValue, consentPresent := "", false
+	if cookie, err := r.Cookie(h.ConsentCookie); err == nil {
+		consentValue, consentPresent = cookie.Value, true
+	}
+	if Evaluate(consentValue, consentPresent, config.Consent.Mode).Mode == Declined {
 		writeError(w, http.StatusForbidden, "consent_declined")
 		return
 	}
@@ -140,13 +149,6 @@ func allowedOrigin(config *EdgeConfig, origin string) bool {
 	return false
 }
 
-func cookieValue(cookie *http.Cookie, err error) string {
-	if err != nil {
-		return ""
-	}
-	return cookie.Value
-}
-
 type renewResponse struct {
 	Token     string `json:"token"`
 	SessionID string `json:"session_id"`
@@ -179,7 +181,6 @@ func newIngestProxy(ingest string, identityHeaders []string) (*httputil.ReverseP
 	return &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(upstream)
-			pr.Out.Host = upstream.Host
 			for _, name := range stripped {
 				pr.Out.Header.Del(name)
 			}
