@@ -54,6 +54,11 @@ tasks:
     cmds:
       - cargo test --workspace
 
+  edge:test:
+    desc: Run Go checks for the Caddy module
+    cmds:
+      - cd edge/caddy && test -z "$(gofmt -l .)" && go vet ./... && go test ./...
+
   image:
     desc: Build the turmeric image locally
     cmds:

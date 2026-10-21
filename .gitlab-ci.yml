@@ -2,7 +2,7 @@
 #
 # Stages:
 #   prepare — the CI base image (deploy/ci), rebuilt when its inputs change.
-#   check   — fmt, clippy -D warnings, build.
+#   check   — Rust fmt/clippy/build, Go fmt/vet/test, and xcaddy build/adapt.
 #   test    — cargo test --workspace with NATS and ClickHouse started inside
 #             the job from the CI image (.services).
 #   images  — buildah build of the turmeric image, on main and tags.
@@ -35,8 +35,8 @@ workflow:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
 
 # Check/test jobs run in the CI image (deploy/ci): Rust, curl, nats-server,
-# clickhouse and bun. A pipeline that edits deploy/ci tests against the image
-# it just built (build:ci below).
+# clickhouse, bun, Go, xcaddy and Helm. A pipeline that edits deploy/ci tests
+# against the image it just built (build:ci below).
 default:
   image: $CI_REGISTRY_IMAGE/ci:latest
   interruptible: true
@@ -124,6 +124,24 @@ build:
   extends: .cargo-job
   script:
     - cargo build --workspace --locked
+
+go:
+  stage: check
+  needs:
+    - job: build:ci
+      optional: true
+  script:
+    - cd edge/caddy && test -z "$(gofmt -l .)" && go vet ./... && go test ./...
+
+caddy-build:
+  stage: check
+  needs:
+    - job: build:ci
+      optional: true
+  script:
+    - xcaddy build "$(cd edge/caddy && go list -m -f '{{.Version}}' github.com/caddyserver/caddy/v2)" --with gitlab.home.shdr.ch/so/turmeric/edge/caddy=$CI_PROJECT_DIR/edge/caddy --output /tmp/caddy
+    - /tmp/caddy list-modules | awk '$0 == "http.handlers.turmeric" { found=1 } END { exit !found }'
+    - /tmp/caddy adapt --config edge/caddy/testdata/Caddyfile.e2e --adapter caddyfile
 
 rust-test:
   stage: test
