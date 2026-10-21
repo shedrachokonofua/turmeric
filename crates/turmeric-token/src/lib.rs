@@ -13,13 +13,15 @@ use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use thiserror::Error;
 
+pub mod remote_config;
+
 const PREFIX: &str = "tmt1";
 const LEEWAY_SECS: i64 = 60;
 const MIN_KEY_LEN: usize = 32;
 
-/// Claims carried in a token. `session_id` is covered by the MAC but is not
-/// enforced at ingest in M1: the SDK owns session rotation, so a token minted
-/// once cannot follow it until renewal arrives with M2.
+/// Claims carried in a token. `session_id` is covered by the MAC; M2 ingest
+/// enforces equality with every event session in a batch. See `spec/edge.md`
+/// for renewal and session rotation, including cookieless sessions.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Claims {
     pub kid: String,

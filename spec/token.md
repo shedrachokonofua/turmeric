@@ -26,13 +26,18 @@ token signed with a per-project key. Rust is the reference implementation in
 
 Claims serialize in the order above, with `user` omitted when absent.
 
-### Session binding in M1
+### Session binding enforcement M2
 
 `session_id` is covered by the MAC, so a token cannot be altered to name a
 different session. Ingest carries it as `token_session_id` on the NATS message.
-Event `session_id` stays SDK-managed (30 min idle, 24 h max), so a token minted
-once cannot follow session rotation. Enforcing that the event session matches
-the token is deferred to M2, when token renewal at `/_turmeric/renew` lands.
+Every event's `session_id` must equal the token claim; any mismatch rejects
+the whole batch with `403 session_mismatch`. The SDK batches one session at a
+time and renews for that batch's session before retrying a mismatch or an
+expired/not-yet-valid token. Session rotation (30 min idle, 24 h max) requires
+renewal before sending, including cookieless sessions. Static bootstraps
+without renewal pin the readable token session and mint per page instead.
+See [the M2 edge contract](edge.md#renewal-and-session-lifecycle) for renewal,
+proactive refresh, and retry requirements.
 
 ## Transport
 

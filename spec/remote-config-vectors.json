@@ -1,0 +1,82 @@
+{
+  "cases": [
+    {
+      "claims": {
+        "config": {
+          "autocapture": true,
+          "flush_interval_ms": 1000,
+          "navigation": true,
+          "sample_rate": 0.5
+        },
+        "iat": 1700000000,
+        "kid": "k1",
+        "project": "dev",
+        "version": 1
+      },
+      "doc": "tmc1.eyJraWQiOiJrMSIsInByb2plY3QiOiJkZXYiLCJ2ZXJzaW9uIjoxLCJpYXQiOjE3MDAwMDAwMDAsImNvbmZpZyI6eyJhdXRvY2FwdHVyZSI6dHJ1ZSwiZmx1c2hfaW50ZXJ2YWxfbXMiOjEwMDAsIm5hdmlnYXRpb24iOnRydWUsInNhbXBsZV9yYXRlIjowLjV9fQ.8BXL8DfirjzuY0ESZrBjqKDyXB8f3p-82OIRhWhVxiE",
+      "expect": "ok",
+      "name": "active_key"
+    },
+    {
+      "doc": "tmc1.eyJraWQiOiJtaXNzaW5nIiwicHJvamVjdCI6ImRldiIsInZlcnNpb24iOjEsImlhdCI6MTcwMDAwMDAwMCwiY29uZmlnIjp7ImF1dG9jYXB0dXJlIjp0cnVlLCJmbHVzaF9pbnRlcnZhbF9tcyI6MTAwMCwibmF2aWdhdGlvbiI6dHJ1ZSwic2FtcGxlX3JhdGUiOjAuNX19.9c7QB5uSYD7EZrmkWcYwE2AP13OkS_3SZiFaHp70YaE",
+      "expect": "unknown_kid",
+      "name": "unknown_key"
+    },
+    {
+      "doc": "tmc1.eyJraWQiOiJrMSIsInByb2plY3QiOiJvdGhlciIsInZlcnNpb24iOjEsImlhdCI6MTcwMDAwMDAwMCwiY29uZmlnIjp7ImF1dG9jYXB0dXJlIjp0cnVlLCJmbHVzaF9pbnRlcnZhbF9tcyI6MTAwMCwibmF2aWdhdGlvbiI6dHJ1ZSwic2FtcGxlX3JhdGUiOjAuNX19.6glnUvvj3GK3CGd5oga9kEvTiASrhyZAIDIpWtWHFR8",
+      "expect": "project_mismatch",
+      "name": "wrong_project"
+    },
+    {
+      "doc": "tmc1.eyJraWQiOiJrMSIsInByb2plY3QiOiJkZXYiLCJ2ZXJzaW9uIjoxLCJpYXQiOjE3MDAwMDAwMDAsImNvbmZpZyI6eyJhdXRvY2FwdHVyZSI6dHJ1ZSwiZmx1c2hfaW50ZXJ2YWxfbXMiOjEwMDAsIm5hdmlnYXRpb24iOnRydWUsInNhbXBsZV9yYXRlIjowLjV9fQ.LzV0pkxu-JLc-jA_kZijjPEYYQb1BGxbRJXRldVZh6M",
+      "expect": "bad_signature",
+      "name": "wrong_mac"
+    },
+    {
+      "doc": "tmt1.e30.AA",
+      "expect": "malformed",
+      "name": "wrong_prefix"
+    },
+    {
+      "doc": "tmc1.!.AA",
+      "expect": "malformed",
+      "name": "invalid_base64"
+    },
+    {
+      "doc": "tmc1.e30.",
+      "expect": "malformed",
+      "name": "missing_signature"
+    },
+    {
+      "doc": "tmc1.e30.AA",
+      "expect": "malformed",
+      "name": "missing_claims"
+    },
+    {
+      "doc": "tmc1.e30.extra.AA",
+      "expect": "malformed",
+      "name": "extra_dot"
+    },
+    {
+      "claims": {
+        "config": {
+          "autocapture": true,
+          "flush_interval_ms": 1000,
+          "navigation": true,
+          "sample_rate": 0.5
+        },
+        "iat": 1700000000,
+        "kid": "k1",
+        "project": "dev",
+        "version": 1
+      },
+      "doc": "tmc1.IHsiY29uZmlnIjp7ImF1dG9jYXB0dXJlIjp0cnVlLCJmbHVzaF9pbnRlcnZhbF9tcyI6MTAwMCwibmF2aWdhdGlvbiI6dHJ1ZSwic2FtcGxlX3JhdGUiOjAuNX0sImlhdCI6MTcwMDAwMDAwMCwidmVyc2lvbiI6MSwicHJvamVjdCI6ImRldiIsImtpZCI6ImsxIiwiZnV0dXJlIjp0cnVlfSA.WFprd3XzfdVjwNjaEvurbiRu9Z4QdXnbDY4GCWGogTI",
+      "expect": "ok",
+      "name": "received_bytes_additive_claim"
+    }
+  ],
+  "keys": {
+    "k1": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
+  },
+  "project": "dev"
+}
