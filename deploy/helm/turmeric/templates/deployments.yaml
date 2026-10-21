@@ -1,0 +1,28 @@
+{{- range $role := list "ingest" "worker" "api" }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $.Release.Name }}-turmeric-{{ $role }}
+spec:
+  replicas: {{ index $.Values.turmeric $role "replicas" }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ $.Release.Name }}
+      app.kubernetes.io/component: {{ $role }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/instance: {{ $.Release.Name }}
+        app.kubernetes.io/component: {{ $role }}
+      annotations:
+        checksum/config: {{ include "turmeric.config" $ | sha256sum }}
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        {{- include "turmeric.container" (dict "root" $ "role" $role) | nindent 8 }}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ $.Release.Name }}-turmeric-config
+{{- end }}

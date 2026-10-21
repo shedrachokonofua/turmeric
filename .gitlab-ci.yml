@@ -143,6 +143,15 @@ caddy-build:
     - /tmp/caddy list-modules | awk '$0 == "http.handlers.turmeric" { found=1 } END { exit !found }'
     - /tmp/caddy adapt --config edge/caddy/testdata/Caddyfile.e2e --adapter caddyfile
 
+helm-test:
+  stage: check
+  needs:
+    - job: build:ci
+      optional: true
+  script:
+    - helm lint deploy/helm/turmeric -f deploy/helm/turmeric/values-example.yaml
+    - sh deploy/helm/render-test.sh
+
 rust-test:
   stage: test
   extends: [.cargo-job, .services]

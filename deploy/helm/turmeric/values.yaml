@@ -1,0 +1,86 @@
+image:
+  repository: ""
+  digest: ""
+secrets:
+  name: ""
+  keys:
+    apiToken: api-token
+    signingKeys: signing-keys
+    activeKid: active-kid
+    edgeCredentials: edge-credentials
+    clickhousePassword: clickhouse-password
+config:
+  project:
+    id: turmeric
+    allowedOrigins: []
+    retentionDays: 365
+    tokenTtlSecs: 3600
+    edgeConfigMaxAgeSecs: 60
+    consent:
+      mode: opt_in
+    remoteConfig:
+      version: 1
+      sampleRate: 1.0
+      flushIntervalMs: 3000
+      autocapture: true
+      navigation: true
+  clickhouse:
+    url: ""
+    user: default
+turmeric:
+  nats:
+    url: ""
+    streamReplicas: 3
+  ingest:
+    replicas: 2
+    resources: {}
+  worker:
+    replicas: 2
+    resources: {}
+  api:
+    replicas: 2
+    resources: {}
+  migrate:
+    resources: {}
+    ttlSecondsAfterFinished: 300
+ingress:
+  enabled: false
+  className: ""
+  tls: []
+  ingestHost: ""
+  apiHost: ""
+nats:
+  enabled: true
+  config:
+    cluster:
+      enabled: true
+      replicas: 3
+    jetstream:
+      enabled: true
+      fileStore:
+        enabled: true
+        pvc:
+          enabled: true
+          storageClassName: ""
+          size: 20Gi
+  container:
+    image:
+      tag: 2.11-alpine
+    merge:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop: [ALL]
+        seccompProfile:
+          type: RuntimeDefault
+  podTemplate:
+    merge:
+      spec:
+        securityContext:
+          fsGroup: 65532
+  reloader:
+    enabled: false
+  natsBox:
+    enabled: false

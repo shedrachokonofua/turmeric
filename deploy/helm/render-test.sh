@@ -1,0 +1,150 @@
+#!/bin/sh
+# Run from the repository root; no cluster or YAML parser is required.
+failures=0
+if ! rendered=$(helm template test deploy/helm/turmeric -f deploy/helm/turmeric/values-example.yaml); then
+    printf '%s\n' 'FAIL: example values do not render' >&2
+    exit 1
+fi
+if ! printf '%s\n' "$rendered" | awk '
+function fail(message) { print "FAIL: " message; failures++ }
+function check(ok, message) { if (!ok) fail(context ": " message) }
+function trim(value) { sub(/^[ \t]+/, "", value); sub(/[ \t]+$/, "", value); gsub(/^[\047"]|[\047"]$/, "", value); return value }
+function indent(line, copy) { copy = line; sub(/[^ ].*$/, "", copy); return length(copy) }
+# Select one YAML subtree, so assertions cannot be satisfied by another resource.
+function block(text, key,    lines,n,i,start,depth,result,line) {
+    n = split(text, lines, "\n")
+    for (i = 1; i <= n; i++) {
+        line = lines[i]
+        if (!start && trim(line) ~ ("^" key ":[ ]*")) {
+            start = 1; depth = indent(line); result = line "\n"; continue
+        }
+        if (start) {
+            if (line !~ /^[ ]*$/ && (indent(line) < depth || (indent(line) == depth && line !~ /^[ ]*- /))) break
+            result = result line "\n"
+        }
+    }
+    return result
+}
+function value(text, key,    lines,n,i,line) {
+    n = split(block(text, key), lines, "\n")
+    line = lines[1]; sub(/^[ ]*[^:]+:[ ]*/, "", line); return trim(line)
+}
+function expect(text, key, wanted) { check(value(text, key) == wanted, key " must be " wanted) }
+function hook(text, weight) {
+    expect(text, "\"?helm.sh/hook\"?", "pre-install,pre-upgrade")
+    expect(text, "\"?helm.sh/hook-weight\"?", weight)
+    expect(text, "\"?helm.sh/hook-delete-policy\"?", "before-hook-creation,hook-succeeded")
+}
+function secret_env(container, name, key,    lines,n,i,j,entry,found) {
+    n = split(block(container, "env"), lines, "\n"); found = 0
+    for (i = 1; i <= n; i++) {
+        if (trim(lines[i]) !~ /^- name:/) continue
+        entry = lines[i] "\n"
+        for (j = i + 1; j <= n && trim(lines[j]) !~ /^- name:/; j++) entry = entry lines[j] "\n"
+        if (trim(substr(lines[i], index(lines[i], ":") + 1)) != name) continue
+        found++
+        expect(block(entry, "secretKeyRef"), "name", "turmeric-secrets")
+        expect(block(entry, "secretKeyRef"), "key", key)
+    }
+    check(found == 1, "exactly one " name " secret environment reference")
+}
+function workload(doc, role,    pod,container,resources,security,volumes,mounts) {
+    pod = block(block(doc, "template"), "spec")
+    container = block(pod, "containers")
+    expect(container, "image", "example.test/turmeric@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    check(value(container, "args") == "[\"--config\", \"/etc/turmeric/turmeric.toml\", \"" role "\"]", "exact arguments for " role)
+    secret_env(container, "TURMERIC_API_TOKEN", "api-token")
+    secret_env(container, "TURMERIC_SIGNING_KEYS", "signing-keys")
+    secret_env(container, "TURMERIC_ACTIVE_KID", "active-kid")
+    secret_env(container, "TURMERIC_EDGE_CREDENTIALS", "edge-credentials")
+    secret_env(container, "TURMERIC_CLICKHOUSE_PASSWORD", "clickhouse-password")
+    resources = block(container, "resources")
+    expect(block(resources, "requests"), "cpu", "100m")
+    expect(block(resources, "requests"), "memory", "128Mi")
+    expect(block(resources, "limits"), "cpu", "500m")
+    expect(block(resources, "limits"), "memory", "256Mi")
+    security = block(container, "securityContext")
+    expect(security, "runAsNonRoot", "true")
+    expect(security, "runAsUser", "65532")
+    expect(block(security, "seccompProfile"), "type", "RuntimeDefault")
+    security = block(container, "securityContext")
+    expect(security, "allowPrivilegeEscalation", "false")
+    check(block(block(security, "capabilities"), "drop") ~ /ALL/, "drop ALL capabilities")
+    mounts = block(container, "volumeMounts")
+    check(mounts ~ /mountPath: [\047"]?\/etc\/turmeric([\047"]?\n|\/turmeric.toml)/, "configuration mounted under /etc/turmeric")
+    volumes = block(pod, "volumes")
+    expect(block(volumes, "configMap"), "name", "test-turmeric-" (role == "migrate" ? "migrate-config" : "config"))
+    check(value(mounts, "- name") == value(volumes, "- name"), "configuration volume and mount names match")
+    if (role == "ingest" || role == "api") {
+        check(block(container, "livenessProbe") ~ /httpGet:/, "HTTP liveness probe")
+        check(block(container, "readinessProbe") ~ /httpGet:/, "HTTP readiness probe")
+    }
+    if (role == "migrate") {
+        hook(block(doc, "metadata"), "0")
+        expect(block(doc, "spec"), "backoffLimit", "0")
+        check(value(block(doc, "spec"), "ttlSecondsAfterFinished") ~ /^[0-9]+$/, "job TTL")
+        expect(pod, "restartPolicy", "Never")
+    }
+}
+function document(doc,    kind,name,role,config,spec) {
+    if (doc !~ /[^ \n]/) return
+    kind = value(doc, "kind"); name = value(block(doc, "metadata"), "name")
+    context = kind "/" name
+    seen[kind "/" name]++
+    check(kind != "Secret" && kind != "Cluster" && kind !~ /[Pp]ostgres/, "no managed secret or PostgreSQL resource")
+    if ((kind == "Deployment" || kind == "Job") && name ~ /^test-turmeric-/) {
+        role = name; sub(/^test-turmeric-/, "", role)
+        check(role ~ /^(ingest|worker|api|migrate)$/, "known role")
+        workload(doc, role)
+    }
+    if (kind == "ConfigMap" && name ~ /^test-turmeric-(config|migrate-config)$/) {
+        config = block(block(doc, "data"), "turmeric.toml")
+        check(config != "", "TOML configuration exists")
+        check(config !~ /(api_token|signing_keys|password)/, "secrets omitted from TOML")
+        check(config ~ /stream_replicas[ ]*=[ ]*3/, "stream_replicas is 3")
+        configs[name] = config
+        if (name == "test-turmeric-migrate-config") hook(block(doc, "metadata"), "-5")
+    }
+    if (kind == "StatefulSet" && name == "test-nats") {
+        spec = block(doc, "spec")
+        expect(spec, "replicas", "3")
+        expect(block(spec, "containers"), "image", "nats:2.11-alpine")
+        expect(block(spec, "volumeClaimTemplates"), "storageClassName", "fast")
+        expect(block(spec, "volumeClaimTemplates"), "storage", "20Gi")
+    }
+    if (kind == "Service" && name ~ /^test-turmeric-(ingest|api)$/) {
+        role = name; sub(/^test-turmeric-/, "", role)
+        expect(block(block(doc, "spec"), "selector"), "app.kubernetes.io/component", role)
+        check(block(doc, "ports") ~ /targetPort:/, "service target port")
+    }
+    if (kind == "Ingress") {
+        ingressDocs = ingressDocs doc
+        ingress++
+    }
+}
+/^---[ ]*$/ { document(doc); doc = ""; next }
+{ doc = doc $0 "\n" }
+END {
+    document(doc)
+    count = split("Deployment/test-turmeric-ingest Deployment/test-turmeric-worker Deployment/test-turmeric-api Job/test-turmeric-migrate ConfigMap/test-turmeric-config ConfigMap/test-turmeric-migrate-config StatefulSet/test-nats Service/test-turmeric-ingest Service/test-turmeric-api", required, " ")
+    context = "render"
+    for (i = 1; i <= count; i++) check(seen[required[i]] == 1, "exactly one " required[i])
+    check(ingress > 0, "ingress exists")
+    check(ingressDocs ~ /host: [\047"]?t[.]example[.]test[\047"]?\n/, "ingest ingress host")
+    check(ingressDocs ~ /host: [\047"]?turmeric[.]example[.]test[\047"]?\n/, "API ingress host")
+    check(ingressDocs ~ /name: test-turmeric-ingest/, "ingest ingress backend")
+    check(ingressDocs ~ /name: test-turmeric-api/, "API ingress backend")
+    check(configs["test-turmeric-config"] == configs["test-turmeric-migrate-config"], "application and migration TOML are identical")
+    if (failures) exit 1
+    print "PASS: rendered resource assertions"
+}'; then
+    failures=$((failures + 1))
+fi
+if helm template test deploy/helm/turmeric -f deploy/helm/turmeric/values-example.yaml --set image.digest= >/dev/null 2>&1; then
+    printf '%s\n' 'FAIL: rendering without an image digest must fail' >&2
+    failures=$((failures + 1))
+fi
+if [ "$failures" -ne 0 ]; then
+    exit 1
+fi
+printf '%s\n' 'PASS: missing image digest is rejected'
