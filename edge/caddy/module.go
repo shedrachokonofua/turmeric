@@ -77,7 +77,7 @@ func (h *Handler) Provision(ctx caddy.Context) error {
 
 	cache, err := NewEdgeConfigCache(h.API, h.Credential, time.Duration(h.Timeout), nil, nil)
 	if err != nil {
-		return fmt.Errorf("invalid edge configuration client: %w", err)
+		return fmt.Errorf("edge configuration: %w", err)
 	}
 	h.edgeConfig = cache
 
