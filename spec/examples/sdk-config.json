@@ -14,12 +14,10 @@
     "network": false
   },
   "remote_config": {
-    "config": {
-      "autocapture": true,
-      "flush_interval_ms": 5000,
-      "navigation": true,
-      "sample_rate": 1
-    },
+    "autocapture": true,
+    "flush_interval_ms": 5000,
+    "navigation": true,
+    "sample_rate": 1,
     "version": 1
   }
 }

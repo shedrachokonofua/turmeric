@@ -41,16 +41,8 @@
       "type": "string"
     },
     "renew_url": {
-      "anyOf": [
-        {
-          "const": "/_turmeric/renew",
-          "type": "string"
-        },
-        {
-          "type": "null"
-        }
-      ],
-      "description": "Null for a static bootstrap with no renewal endpoint."
+      "const": "/_turmeric/renew",
+      "type": "string"
     },
     "release": {
       "anyOf": [
@@ -89,32 +81,20 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "config": {
-          "type": "object",
-          "additionalProperties": false,
-          "properties": {
-            "autocapture": {
-              "type": "boolean"
-            },
-            "flush_interval_ms": {
-              "type": "integer",
-              "minimum": 100
-            },
-            "navigation": {
-              "type": "boolean"
-            },
-            "sample_rate": {
-              "type": "number",
-              "minimum": 0,
-              "maximum": 1
-            }
-          },
-          "required": [
-            "autocapture",
-            "flush_interval_ms",
-            "navigation",
-            "sample_rate"
-          ]
+        "autocapture": {
+          "type": "boolean"
+        },
+        "flush_interval_ms": {
+          "type": "integer",
+          "minimum": 100
+        },
+        "navigation": {
+          "type": "boolean"
+        },
+        "sample_rate": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
         },
         "version": {
           "type": "integer",
@@ -123,7 +103,10 @@
         }
       },
       "required": [
-        "config",
+        "autocapture",
+        "flush_interval_ms",
+        "navigation",
+        "sample_rate",
         "version"
       ]
     }

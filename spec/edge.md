@@ -4,7 +4,7 @@ This is the shared Rust ingest, Go edge, and TypeScript SDK contract. `edge-conf
 
 ## Edge configuration
 
-The edge fetches `GET /api/v1/edge/config` from ingest with `Authorization: Bearer <credential>` using its project-scoped edge credential. Never expose this credential or the signing key to the browser. A successful response is `200`, JSON, with `Cache-Control: no-store`. Producers emit fields in this order:
+The edge fetches `GET /api/v1/edge/config` from the turmeric API with `Authorization: Bearer <credential>` using its project-scoped edge credential. Never expose this credential or the signing key to the browser. A successful response is `200 application/json`, with `Cache-Control: no-store`. Missing or incorrect credentials return `401 application/problem+json` using RFC 9457. Producers emit fields in this order:
 
 1. `v`: integer `1`.
 2. `project`: nonempty project ID.
@@ -16,11 +16,11 @@ The edge fetches `GET /api/v1/edge/config` from ingest with `Authorization: Bear
 8. `remote_config`: signed `tmc1` string described below.
 9. `max_age_secs`: nonnegative integer freshness lifetime.
 
-Freshness starts when a valid response is received. Refetch stale configuration with single-flight coordination (one request per project, concurrent callers share it). On refresh failure, cached configuration may serve for at most 600 seconds beyond its freshness deadline; thereafter return application pages unmodified. A cold failure negatively caches absence for 5 seconds to avoid request storms. Invalid responses are failures, not replacements for good cached configuration. Key/config rotation becomes visible within `max_age_secs`, without restarting or reloading the edge. `sdk: null` disables injection.
+Freshness starts when a valid response is received. Refetch stale configuration with single-flight coordination (one request per project, concurrent callers share it). On refresh failure, cached configuration may serve for at most 600 seconds beyond its freshness deadline; thereafter return application pages unmodified. A cold failure negatively caches absence for 5 seconds to avoid request storms. Invalid responses are failures, not replacements for good cached configuration. Key/config rotation becomes visible within `max_age_secs`, without restarting or reloading the edge. `sdk: null` means a binary built without the SDK and disables injection.
 
 ## Immutable SDK asset
 
-Ingest serves `GET` and `HEAD` on the SDK path with `Content-Type: application/javascript; charset=utf-8`, `Cache-Control: public, max-age=31536000, immutable`, `X-Content-Type-Options: nosniff`, and `Access-Control-Allow-Origin: *`. HEAD has GET's headers and no body. The asset is a built IIFE embedded in the turmeric binary, not in Caddy. The filename is the first 16 lowercase hex characters of SHA-256 over the exact served bytes; SRI is SHA-384 over those same bytes. Serve through the same-origin proxy or the public ingest asset path; do not configure an arbitrary external SDK URL.
+Ingest serves `GET` and `HEAD` on the SDK path with `Content-Type: text/javascript; charset=utf-8`, `Cache-Control: public, max-age=31536000, immutable`, `X-Content-Type-Options: nosniff`, and `Access-Control-Allow-Origin: *`. HEAD has GET's headers and no body. The asset is a built IIFE embedded in the turmeric binary, not in Caddy. The filename is the first 16 lowercase hex characters of SHA-256 over the exact served bytes; SRI is SHA-384 over those same bytes. Serve through the same-origin proxy or the public ingest asset path; do not configure an arbitrary external SDK URL.
 
 ## Signed remote configuration (`tmc1`)
 
@@ -31,15 +31,15 @@ Format: `tmc1.<payload>.<sig>`. Payload is unpadded base64url of compact UTF-8 J
 - `iat` is integer Unix seconds.
 - `config` keys are sorted lexicographically: `autocapture` (boolean), `flush_interval_ms` (integer >= 100), `navigation` (boolean), `sample_rate` (finite number from 0 through 1 inclusive).
 
-Signature is unpadded base64url of HMAC-SHA256(key, received `tmc1.<payload>` bytes). Verification proceeds in order: split at the last dot, require the `tmc1` prefix and nonempty canonical base64url segments, decode and validate claims; look up `kid` and decode its key; compare MAC in constant time; then require the expected project. Never reserialize the payload for MAC verification. Errors are respectively `malformed`, `unknown_kid`, `bad_signature`, `project_mismatch`. Malformed keys (including fewer than 32 decoded bytes) are `malformed`.
+Signature is unpadded base64url of HMAC-SHA256(key, received `tmc1.<payload>` bytes). Verification proceeds in order: split at the last dot, require the `tmc1` prefix and nonempty canonical base64url segments, decode and validate claims; look up `kid` and decode its key; compare MAC in constant time; then require the expected project. Never reserialize the payload for MAC verification. Errors are respectively `malformed`, `unknown_kid`, `bad_signature`, `project_mismatch`. The key lookup supplies decoded key bytes. Producers enforce the config types and bounds above; the Rust cryptographic reference represents `config` as `serde_json::Value`, so callers validate its policy separately.
 
 Sampling is deterministic: FNV-1a 32-bit over UTF-8 session ID bytes, unsigned arithmetic modulo 2^32, initial value 2166136261 and multiplier 16777619. Include the session iff `hash / 4294967296 < sample_rate` (0 excludes all, 1 includes all).
 
 ## HTML injection and CSP
 
-At the start of `<head>`, inject in order a `meta` named `traceparent`, an `application/json` script with `id="turmeric-config"` and `data-turmeric="v1"`, then an async external SDK script with the configured path, `integrity`, `crossorigin="anonymous"`, and `data-turmeric="v1"`. The JSON conforms to `sdk-config.schema.json`; escape `<`, `>`, and `&` as Unicode escapes and escape U+2028/U+2029, rather than HTML entity-encoding JSON. The meta content is the request traceparent. Set response header `Turmeric-Injected: v1` only when injection occurs.
+At the start of `<head>`, inject in order a `meta` named `traceparent`, an `application/json` script with `id="turmeric-config"` and `data-turmeric="v1"`, then an async external SDK script with the configured path, `integrity`, `crossorigin="anonymous"`, and `data-turmeric="v1"`. The JSON conforms to `sdk-config.schema.json`; escape `<`, `>`, and `&` as Unicode escapes and escape U+2028/U+2029, rather than HTML entity-encoding JSON. The meta content has the form `00-<32 lowercase hex trace ID>-<16 lowercase hex span ID>-01`. Set response header `Turmeric-Injected: v1` only when injection occurs.
 
-Respect the application's CSP. Apply the applicable request nonce to injected scripts when available. Do not add `unsafe-inline`, weaken directives, or otherwise relax application CSP; if injection cannot comply, leave the page unmodified. The bootstrap is data, not inline executable JavaScript.
+Respect the application's CSP. Apply the applicable request nonce to injected scripts when available. Do not add `unsafe-inline`, weaken directives, or otherwise relax application CSP; if injection cannot comply, leave the page unmodified. Honor existing source, nonce and hash allowances and CSP `unsafe-inline` semantics (including its interaction with nonces/hashes). The bootstrap is data, not inline executable JavaScript.
 
 ## Browser bootstrap
 
@@ -47,14 +47,14 @@ SDK JSON emits fields in order `v`, `token`, `session_id`, `distinct_id`, `user`
 
 - `v` is `1`; `token` is a `tmt1` token bound to `session_id`, a lowercase UUID.
 - `distinct_id` is a UUID or null; `user` is a string or null, selected from the first nonempty configured identity header, in configured order.
-- `ingest_url` is an ingest endpoint; empty means the same-origin default `/_turmeric/e`. `renew_url` is `/_turmeric/renew` for edge injection and null for a static bootstrap without renewal.
+- `ingest_url` is an ingest endpoint; empty means the same-origin default `/_turmeric/e`. `renew_url` is the string `/_turmeric/renew` for injected bootstrap JSON; it is never null.
 - `release` is a string or null; `cookieless` is boolean.
 - `consent` contains booleans `analytics`, `replay`, `network` in that order.
-- `remote_config` contains verified `config` and `version`, not a browser-visible signing key. Config values have the types and bounds defined above.
+- `remote_config` is the verified config object plus `version`, flattened as `{autocapture, flush_interval_ms, navigation, sample_rate, version}` in that order, not `{config, version}`. Config values have the types and bounds defined above; no signing key is browser-visible.
 
-In opt-in mode, parse only the `turmeric_consent` cookie as a comma-separated list of `analytics`, `replay`, and `network`. Absence is undecided: inject cookieless with all three flags false. `none`, or a present cookie without `analytics`, is declined: do not inject; renewal returns `403 consent_declined`. With `analytics`, use full mode; carry replay/network flags for M3 without enabling those features in M2.
+In opt-in mode, parse only the `turmeric_consent` cookie as a comma-separated list of `analytics`, `replay`, and `network`. Absence is undecided: inject cookieless with all three flags false. `none`, or a present cookie without `analytics`, is declined: do not inject; renewal returns `403 consent_declined`. There is no opt-out extension or no-cookie full mode, even in dev/e2e. With `analytics`, use full mode; carry replay/network flags for M3 without enabling those features in M2.
 
-In full mode use a valid existing `turmeric_sid` UUID for the token session; otherwise mint UUIDv7. Set/touch `turmeric_sid` with `Path=/; SameSite=Lax; Max-Age=1800`. When absent mint UUIDv7 `turmeric_did`, with `Path=/; SameSite=Lax; Max-Age=34560000`; it supplies `distinct_id`. Cookies use `Secure` on HTTPS. Cookieless mode reads and writes no identity/session cookies, creates a fresh UUIDv7 per page and uses `distinct_id: null`. Identity, session, and outbox remain memory-only: no localStorage, sessionStorage, IndexedDB, or other persistent storage.
+In full mode use a valid existing `turmeric_sid` UUID for the token session; otherwise mint UUIDv7. The SDK sets/touches `turmeric_sid` on session touch with `Path=/; SameSite=Lax; Max-Age=1800`. When absent the edge sets UUIDv7 `turmeric_did`, with `Path=/; SameSite=Lax; Max-Age=34560000`; it supplies `distinct_id`. Cookies use `Secure` on HTTPS. Cookieless mode reads and writes no identity/session cookies, creates a fresh UUIDv7 per page and uses `distinct_id: null`. Identity, session, and outbox remain memory-only: no localStorage, sessionStorage, IndexedDB, or other persistent storage.
 
 ## Renewal and session lifecycle
 
@@ -62,11 +62,11 @@ In full mode use a valid existing `turmeric_sid` UUID for the token session; oth
 
 Require `Origin` equal to the request's origin and present in `allowed_origins`; missing or disallowed Origin returns `403 origin_not_allowed`. Invalid session returns `400 bad_session_id`; declined consent returns `403 consent_declined`; unavailable configuration returns `503 unavailable`. Success is `200` JSON `{"token":"tmt1...","session_id":"...","exp":1792458000}` with `Cache-Control: no-store`. Mint using the current active key, authenticated user, request origin, and requested session.
 
-Ingest requests use credentials `same-origin` for same-origin URLs and `omit` cross-origin. The ingest proxy strips cookies and Authorization before forwarding; the query token authenticates ingest, not application credentials.
+Ingest requests use credentials `same-origin` for same-origin URLs and `omit` cross-origin. Same-origin batch posts include gateway cookies so gated `/_turmeric/e` works. Cross-origin snippet posts omit credentials; ingest keeps its ACAO-without-credentials behavior. The edge ingest proxy strips cookies and Authorization before forwarding; the ingest token, not application credentials, authenticates ingest.
 
-Every event session must equal the token session; reject the whole batch with `403` and error `session_mismatch` if any event differs. SDK batches contain one session only. On `403 session_mismatch` or `401 expired` / `401 not_yet_valid`, renew for that batch's session and retry with the returned token (never change queued event sessions). Proactively renew at `iat + 0.8 * (exp - iat)`.
+Every event session must equal the token session; reject the whole batch with `403 {"error":"session_mismatch"}` if any event differs. SDK batches contain one session only. On `403 session_mismatch` or `401 expired` / `401 not_yet_valid`, renew for that batch's session and retry with the returned token (never change queued event sessions). Proactively renew at `iat + 0.8 * (exp - iat)`.
 
-Sessions rotate after 30 minutes idle or 24 hours maximum age, including cookieless mode without exception. Mint UUIDv7 and renew for the new session before sending its events. A static bootstrap without a renewal URL pins its session to the readable token claim, never rotates, and must mint a token per page; it cannot invent a session the token does not authorize.
+Sessions rotate after 30 minutes idle or 24 hours maximum age, including cookieless mode without exception. Mint UUIDv7 and renew for the new session before sending its events. A static snippet using the SDK API without `renewUrl` pins its session to the readable token claim, never rotates, and must mint a token per page; it cannot invent a session the token does not authorize. This SDK API mode is separate from injected bootstrap JSON, which always requires `renew_url: "/_turmeric/renew"`.
 
 ## Examples
 

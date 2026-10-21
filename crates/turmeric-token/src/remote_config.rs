@@ -50,8 +50,12 @@ pub fn verify(
     if payload.is_empty() || signature.is_empty() {
         return Err(Malformed);
     }
-    let payload = BASE64_URL_SAFE_NO_PAD.decode(payload).map_err(|_| Malformed)?;
-    let signature = BASE64_URL_SAFE_NO_PAD.decode(signature).map_err(|_| Malformed)?;
+    let payload = BASE64_URL_SAFE_NO_PAD
+        .decode(payload)
+        .map_err(|_| Malformed)?;
+    let signature = BASE64_URL_SAFE_NO_PAD
+        .decode(signature)
+        .map_err(|_| Malformed)?;
     let claims: RemoteConfigClaims = serde_json::from_slice(&payload).map_err(|_| Malformed)?;
     let key = keys(&claims.kid).ok_or(UnknownKid)?;
     verify_mac(&key, input.as_bytes(), &signature).map_err(|_| BadSignature)?;
