@@ -1,0 +1,138 @@
+import type { FetchLike, ScheduleRetry } from "./transport.ts";
+
+export interface TokenClaims {
+  kid: string;
+  project: string;
+  origin: string;
+  session_id: string;
+  user?: string;
+  iat: number;
+  exp: number;
+}
+
+/** Decodes untrusted claims; signature verification belongs to ingest. */
+export function decodeClaims(token: string): TokenClaims | null {
+  try {
+    const parts = token.split(".");
+    if (parts.length !== 3 || parts[0] !== "tmt1" || !/^[A-Za-z0-9_-]+$/.test(parts[1]!)) return null;
+    const segment = parts[1]!.replace(/-/g, "+").replace(/_/g, "/");
+    const bytes = Uint8Array.from(atob(segment + "=".repeat((4 - segment.length % 4) % 4)), c => c.charCodeAt(0));
+    const c = JSON.parse(new TextDecoder().decode(bytes));
+    if (!c || typeof c.kid !== "string" || typeof c.project !== "string" ||
+      typeof c.origin !== "string" || typeof c.session_id !== "string" ||
+      (c.user !== undefined && typeof c.user !== "string") ||
+      !Number.isSafeInteger(c.iat) || !Number.isSafeInteger(c.exp)) return null;
+    return c;
+  } catch {
+    return null;
+  }
+}
+
+export interface Tokens {
+  /** Session ID of the initial token or latest requested session, not the token itself. */
+  current(): string | null;
+  cachedFor(sessionId: string): string | null;
+  forSession(sessionId: string): Promise<string | null>;
+  invalidate(sessionId: string): void;
+}
+
+export interface TokenOptions {
+  initial: string;
+  renewUrl?: string;
+  fetch?: FetchLike;
+  clock?: () => number;
+  schedule?: ScheduleRetry;
+}
+
+export function createTokens(opts: TokenOptions): Tokens {
+  const clock = opts.clock ?? Date.now;
+  const schedule = opts.schedule ?? ((run, ms) => { setTimeout(() => void run(), ms); });
+  const fetchFn = opts.fetch ?? ((url, init) => fetch(url, init));
+  const cache = new Map<string, { token: string; claims: TokenClaims }>();
+  const pending = new Map<string, Promise<string | null>>();
+  const initial = decodeClaims(opts.initial);
+  let current = initial?.session_id ?? null;
+  let generation = 0;
+  let failures = 0;
+
+  function cachedFor(id: string): string | null {
+    if (!opts.renewUrl && !initial) return opts.initial;
+    const entry = cache.get(id);
+    if (!entry) return null;
+    if (entry.claims.exp * 1000 <= clock()) {
+      cache.delete(id);
+      return null;
+    }
+    return entry.token;
+  }
+
+  function arm(id: string, delay: number): void {
+    const ticket = ++generation;
+    schedule(async () => {
+      if (ticket !== generation || current !== id) return;
+      const renewed = await renew(id);
+      if (!renewed && ticket === generation && current === id) {
+        arm(id, Math.min(60_000, 1000 * 2 ** Math.min(failures++, 6)));
+      }
+    }, Math.max(0, delay));
+  }
+
+  function activate(id: string): void {
+    current = id;
+    failures = 0;
+    const entry = cache.get(id);
+    if (opts.renewUrl && entry) {
+      arm(id, (entry.claims.iat + 0.8 * (entry.claims.exp - entry.claims.iat)) * 1000 - clock());
+    } else {
+      generation++;
+    }
+  }
+
+  async function request(id: string): Promise<string | null> {
+    try {
+      const response = await fetchFn(opts.renewUrl!, {
+        method: "POST", credentials: "same-origin",
+        headers: { "Content-Type": "application/json" }, body: JSON.stringify({ session_id: id }),
+      });
+      if (!response.ok) return null;
+      const body = await response.json();
+      const claims = typeof body.token === "string" ? decodeClaims(body.token) : null;
+      if (!claims || claims.session_id !== id || body.session_id !== id || body.exp !== claims.exp || claims.exp * 1000 <= clock()) return null;
+      cache.delete(id);
+      cache.set(id, { token: body.token, claims });
+      for (const [session, entry] of cache) {
+        if (entry.claims.exp * 1000 <= clock()) cache.delete(session);
+      }
+      while (cache.size > 4) cache.delete(cache.keys().next().value!);
+      if (current === id) activate(id);
+      return body.token;
+    } catch {
+      return null;
+    }
+  }
+
+  function renew(id: string): Promise<string | null> {
+    if (!opts.renewUrl) return Promise.resolve(null);
+    const existing = pending.get(id);
+    if (existing) return existing;
+    const promise = request(id).finally(() => { pending.delete(id); });
+    pending.set(id, promise);
+    return promise;
+  }
+
+  if (initial && initial.exp * 1000 > clock()) cache.set(initial.session_id, { token: opts.initial, claims: initial });
+  if (current) activate(current);
+  return {
+    current: () => current,
+    cachedFor,
+    forSession(id) {
+      if (current !== id) activate(id);
+      const token = cachedFor(id);
+      return token === null ? renew(id) : Promise.resolve(token);
+    },
+    invalidate(id) {
+      cache.delete(id);
+      if (current === id) generation++;
+    },
+  };
+}

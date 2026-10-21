@@ -281,6 +281,52 @@ describe("page lifecycle", () => {
   });
 });
 
+describe("session boundaries", () => {
+  test("renewal seeds the token session, continues stored sessions, and honors explicit sessions", async () => {
+    const options = {
+      token: tokenFor("renew"),
+      renewUrl: "/renew",
+      clock: () => 1000,
+      schedule: () => undefined,
+    };
+    const first = await instance(options);
+    expect(first.turmeric.getSessionId()).toBe("s1");
+    const explicit = await instance({ ...options, sessionId: "explicit" });
+    expect(explicit.turmeric.getSessionId()).toBe("explicit");
+    const continued = await instance(options);
+    expect(continued.turmeric.getSessionId()).toBe("explicit");
+  });
+
+  test("idle rollover cuts the pending batch before the next session event", async () => {
+    let now = Date.UTC(2026, 9, 20, 12);
+    const { turmeric, sent } = await instance({ clock: () => now });
+    turmeric.capture("before");
+    const first = turmeric.getSessionId();
+    now += 31 * 60 * 1000;
+    turmeric.capture("after");
+    await turmeric.flush();
+    await waitFor(() => sent.length === 2);
+    expect(sent.every(batch => new Set(batch.events.map(event => event.session_id)).size === 1)).toBe(true);
+    expect(eventsOf(sent).find(event => event.event === "before")!.session_id).toBe(first);
+    expect(eventsOf(sent).find(event => event.event === "after")!.session_id).not.toBe(first);
+  });
+
+  test("a readable token without renewal pins sessions across idle and reset", async () => {
+    let now = 1000;
+    const { turmeric, sent } = await instance({ token: tokenFor("pinned"), clock: () => now });
+    const distinct = turmeric.getDistinctId();
+    turmeric.capture("before");
+    now += 31 * 60 * 1000;
+    expect(turmeric.getSessionId()).toBe("s1");
+    turmeric.reset();
+    expect(turmeric.getSessionId()).toBe("s1");
+    expect(turmeric.getDistinctId()).not.toBe(distinct);
+    turmeric.capture("after");
+    await turmeric.flush();
+    expect(eventsOf(sent).map(event => event.session_id)).toEqual(["s1", "s1"]);
+  });
+});
+
 describe("session reads", () => {
   test("reading the session id does not count as activity, so an idle session still rolls over", async () => {
     let now = Date.UTC(2026, 9, 20, 12, 0, 0);

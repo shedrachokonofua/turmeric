@@ -4,13 +4,17 @@ import { createDelivery } from "./delivery.ts";
 import { anonymousDistinctId, normalizeIdentifyId, uuidv7, DISTINCT_ID_KEY } from "./identity.ts";
 import { initNavigation } from "./navigation.ts";
 import { openOutbox, type Outbox } from "./outbox.ts";
-import { currentSessionId, endSession, touchSession } from "./session.ts";
+import { currentSessionId, endSession, touchSession, SESSION_KEY } from "./session.ts";
+import { createTokens, decodeClaims } from "./token.ts";
 import { createTransport, type FetchLike, type ScheduleRetry } from "./transport.ts";
 import type { Event } from "./wire.gen.ts";
 
 export interface TurmericOptions {
   token: string;
   ingestUrl: string;
+  renewUrl?: string;
+  sessionId?: string;
+  origin?: string;
   release?: string;
   before_send?: BeforeSend;
   flushIntervalMs?: number;
@@ -46,9 +50,29 @@ const DEFAULT_FLUSH_INTERVAL_MS = 3000;
 
 export async function init(opts: TurmericOptions): Promise<Turmeric> {
   const outbox = (opts.outbox ?? (await openOutbox())).scoped(destinationOf(opts.ingestUrl, opts.token));
+  const clock = opts.clock ?? (() => Date.now());
+  const claims = decodeClaims(opts.token);
+  const pinnedSessionId = opts.renewUrl ? null : claims?.session_id ?? null;
+  if (opts.renewUrl) {
+    const initialSessionId = opts.sessionId ?? (localStorage.getItem(SESSION_KEY) === null ? claims?.session_id : undefined);
+    if (initialSessionId !== undefined) {
+      const now = clock();
+      localStorage.setItem(SESSION_KEY, JSON.stringify({ id: initialSessionId, startedAt: now, lastActivityAt: now }));
+    }
+  }
+  const tokens = opts.renewUrl ? createTokens({
+    initial: opts.token,
+    renewUrl: opts.renewUrl,
+    fetch: opts.fetch,
+    clock,
+    schedule: opts.schedule,
+  }) : undefined;
   const transport = createTransport({
     ingestUrl: opts.ingestUrl,
     token: opts.token,
+    tokens,
+    renewUrl: opts.renewUrl,
+    origin: opts.origin,
     outbox,
     fetch: opts.fetch,
     sendBeacon: opts.sendBeacon,
@@ -58,11 +82,19 @@ export async function init(opts: TurmericOptions): Promise<Turmeric> {
   const delivery = createDelivery(transport);
   const schedule = opts.setInterval ?? ((run, ms) => setInterval(run, ms));
   schedule(() => void delivery.flush(), opts.flushIntervalMs ?? DEFAULT_FLUSH_INTERVAL_MS);
-  const clock = opts.clock ?? (() => Date.now());
   const page = opts.page ?? defaultPage;
+  let sessionId = pinnedSessionId ?? currentSessionId(clock());
+  function observeSession(id: string): string {
+    if (id !== sessionId) {
+      void delivery.flush();
+      sessionId = id;
+    }
+    return id;
+  }
+  const recordActivity = () => observeSession(pinnedSessionId ?? touchSession(clock()).id);
   const capture = createCapture({
     distinctId: () => anonymousDistinctId(),
-    sessionId: () => touchSession(clock()).id,
+    sessionId: recordActivity,
     release: opts.release,
     beforeSend: opts.before_send,
     rateLimit: {
@@ -81,7 +113,7 @@ export async function init(opts: TurmericOptions): Promise<Turmeric> {
   if (opts.autocapture ?? true) {
     initAutocapture({
       enqueue: capture.enqueue,
-      touchSession: () => void touchSession(clock()),
+      touchSession: () => void recordActivity(),
     });
   }
   if (opts.navigation ?? true) {
@@ -91,7 +123,7 @@ export async function init(opts: TurmericOptions): Promise<Turmeric> {
           pageUrl: properties.$current_url ? String(properties.$current_url) : undefined,
         });
       },
-      touchSession: () => void touchSession(clock()),
+      touchSession: () => void recordActivity(),
     });
   }
 
@@ -101,7 +133,7 @@ export async function init(opts: TurmericOptions): Promise<Turmeric> {
   lifecycle.on("online", () => void transport.replay());
   lifecycle.on("pageshow", (e) => {
     if (e?.persisted) {
-      touchSession(clock());
+      recordActivity();
     }
   });
 
@@ -122,10 +154,13 @@ export async function init(opts: TurmericOptions): Promise<Turmeric> {
     },
     reset() {
       localStorage.removeItem(DISTINCT_ID_KEY);
-      endSession();
+      if (pinnedSessionId === null) {
+        void delivery.flush();
+        endSession();
+      }
     },
     flush: delivery.flush,
-    getSessionId: () => currentSessionId(clock()),
+    getSessionId: () => observeSession(pinnedSessionId ?? currentSessionId(clock())),
     getDistinctId: () => anonymousDistinctId(),
   };
 }

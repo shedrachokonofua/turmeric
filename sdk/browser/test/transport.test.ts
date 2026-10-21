@@ -250,3 +250,105 @@ describe("backoff", () => {
     expect(backoffDelay(5000, 1)).toBe(60000);
   });
 });
+
+
+describe("session token delivery", () => {
+  for (const [status, error, name] of [
+    [403, "session_mismatch", "a 403 session_mismatch renews for the batch session then retries"],
+    [401, "expired", "a 401 expired renews then retries"],
+    [401, "not_yet_valid", "a 401 not_yet_valid renews then retries"],
+  ] as const) {
+    test(name, async () => {
+      const outbox = await openOutbox(new IDBFactory());
+      const sessions: string[] = [];
+      const calls: Call[] = [];
+      let invalidated = false;
+      const transport = createTransport({
+        ingestUrl: INGEST, token: TOKEN, renewUrl: "/renew", outbox, gzip: false,
+        tokens: {
+          current: () => "current", cachedFor: () => TOKEN,
+          forSession: async (id) => { sessions.push(id); return invalidated ? "renewed" : "original"; },
+          invalidate: (id) => { expect(id).toBe("queued"); invalidated = true; },
+        },
+        fetch: async (url, init) => {
+          calls.push({ url, init });
+          return calls.length === 1 ? Response.json({ error }, { status }) : new Response(null, { status: 200 });
+        },
+      });
+      const batch = makeBatch("bound");
+      batch.events = [{ session_id: "queued" } as Batch["events"][number]];
+      await transport.send(batch);
+      expect(sessions).toEqual(["queued", "queued"]);
+      expect(calls.map(c => new URL(c.url).searchParams.get("t"))).toEqual(["original", "renewed"]);
+      expect(await outbox.pending()).toEqual([]);
+    });
+  }
+
+  test("renew failure keeps the batch with backoff", async () => {
+    const outbox = await openOutbox(new IDBFactory());
+    const retry = capturedRetries();
+    let invalidated = false;
+    const transport = createTransport({
+      ingestUrl: INGEST, token: TOKEN, renewUrl: "/renew", outbox, gzip: false, schedule: retry.schedule,
+      tokens: { current: () => "s", cachedFor: () => TOKEN, invalidate: () => { invalidated = true; },
+        forSession: async () => invalidated ? null : TOKEN },
+      fetch: async () => Response.json({ error: "expired" }, { status: 401 }),
+    });
+    const batch = makeBatch("failed");
+    batch.events = [{ session_id: "s" } as Batch["events"][number]];
+    await transport.send(batch);
+    expect((await outbox.pending()).map(b => b.attempt)).toEqual([2]);
+    expect(retry.retries).toHaveLength(1);
+  });
+
+  for (const ingestUrl of ["", "/proxy", "https://app.test", INGEST]) {
+    test(`credentials resolve destination ${ingestUrl}`, async () => {
+      const outbox = await openOutbox(new IDBFactory());
+      const calls: RequestInit[] = [];
+      const transport = createTransport({ ingestUrl, token: TOKEN, origin: "https://app.test", outbox, gzip: false,
+        fetch: async (_url, init) => { calls.push(init); return new Response(null, { status: 200 }); } });
+      await transport.send(makeBatch("credentials"));
+      expect(calls[0]!.credentials).toBe(ingestUrl === INGEST ? "omit" : "same-origin");
+    });
+  }
+});
+
+
+describe("renewal error policy", () => {
+  for (const [status, error, renewUrl, name] of [
+    [403, "session_mismatch", undefined, "without renewUrl a 403 session_mismatch is dropped"],
+    [401, "unknown_kid", "/renew", "unknown token key remains terminal"],
+    [403, "expired", "/renew", "403 expired remains terminal"],
+    [401, "session_mismatch", "/renew", "401 session_mismatch remains terminal"],
+    [403, "not json", "/renew", "non-JSON errors remain terminal"],
+  ] as const) {
+    test(name, async () => {
+      const outbox = await openOutbox(new IDBFactory());
+      let invalidations = 0;
+      const transport = createTransport({ ingestUrl: INGEST, token: TOKEN, renewUrl, outbox, gzip: false,
+        tokens: { current: () => "s", cachedFor: () => TOKEN, forSession: async () => TOKEN,
+          invalidate: () => { invalidations++; } },
+        fetch: async () => error === "not json" ? new Response(error, { status }) : Response.json({ error }, { status }),
+      });
+      await transport.send(makeBatch("terminal"));
+      expect(invalidations).toBe(0);
+      expect(await outbox.pending()).toEqual([]);
+    });
+  }
+});
+
+
+test("a repeated renewal error retries only once", async () => {
+  const outbox = await openOutbox(new IDBFactory());
+  let requests = 0;
+  let invalidations = 0;
+  const transport = createTransport({ ingestUrl: INGEST, renewUrl: "/renew", outbox, gzip: false,
+    tokens: { current: () => "s", cachedFor: () => TOKEN, forSession: async () => TOKEN,
+      invalidate: () => { invalidations++; } },
+    fetch: async () => { requests++; return Response.json({ error: "expired" }, { status: 401 }); },
+  });
+  await transport.send(makeBatch("once"));
+  expect(requests).toBe(2);
+  expect(invalidations).toBe(1);
+  expect(await outbox.pending()).toEqual([]);
+});

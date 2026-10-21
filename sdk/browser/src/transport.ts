@@ -1,3 +1,4 @@
+import type { Tokens } from "./token.ts";
 import { uuidv7 } from "./identity.ts";
 import type { Outbox } from "./outbox.ts";
 import type { Batch } from "./wire.gen.ts";
@@ -7,7 +8,10 @@ export type ScheduleRetry = (run: () => Promise<void>, ms: number) => void;
 
 export interface TransportOptions {
   ingestUrl: string;
-  token: string;
+  token?: string;
+  tokens?: Tokens;
+  renewUrl?: string;
+  origin?: string;
   outbox: Outbox;
   fetch?: FetchLike;
   sendBeacon?: (url: string, body: Blob) => boolean;
@@ -23,6 +27,7 @@ export interface Transport {
 }
 
 type Outcome = "accepted" | "retry" | "dropped";
+type PostOutcome = Outcome | "renew";
 
 const BASE_BACKOFF_MS = 1000;
 const MAX_BACKOFF_MS = 60_000;
@@ -72,7 +77,9 @@ export function createTransport(opts: TransportOptions): Transport {
     if (size > KEEPALIVE_BUDGET_BYTES - keepaliveInFlightBytes) {
       return;
     }
-    const target = url(opts, false);
+    const token = opts.tokens ? opts.tokens.cachedFor(piece.events[0]?.session_id ?? "") : opts.token;
+    if (!token) return;
+    const target = url(token, false);
     // sendBeacon has no referrerPolicy option and follows the document's policy,
     // so under a lax policy the query string can reach Referer. The fetch path sets no-referrer.
     if (sendBeacon(target, new Blob([json], { type: "text/plain" }))) {
@@ -86,20 +93,27 @@ export function createTransport(opts: TransportOptions): Transport {
       })
       .then(async (outcome) => {
         await saved;
-        return settleOutcome(piece, outcome);
+        return settleOutcome(piece, outcome === "renew" ? "retry" : outcome);
       });
   }
 
-  async function post(target: string, body: BodyInit, init: RequestInit = {}): Promise<Outcome> {
+  async function post(target: string, body: BodyInit, init: RequestInit = {}): Promise<PostOutcome> {
     try {
       const res = await fetchFn(target, {
         method: "POST",
-        credentials: "omit",
+        credentials: credentials(target),
         referrerPolicy: "no-referrer",
         headers: { "Content-Type": "text/plain" },
         body,
         ...init,
       });
+      if (opts.renewUrl && (res.status === 401 || res.status === 403)) {
+        const error = await res.json().then((body) => body?.error).catch(() => null);
+        if ((res.status === 403 && error === "session_mismatch") ||
+            (res.status === 401 && (error === "expired" || error === "not_yet_valid"))) {
+          return "renew";
+        }
+      }
       return outcomeOf(res.status);
     } catch {
       return "retry";
@@ -107,7 +121,18 @@ export function createTransport(opts: TransportOptions): Transport {
   }
 
   async function attempt(batch: Batch): Promise<Outcome> {
-    return post(url(opts, gzip), await encode(batch, gzip));
+    const session = batch.events[0]?.session_id ?? "";
+    const token = opts.tokens ? await opts.tokens.forSession(session) : opts.token;
+    if (!token) return "retry";
+    const body = await encode(batch, gzip);
+    const outcome = await post(url(token, gzip), body);
+    if (outcome !== "renew") return outcome;
+    if (!opts.tokens) return "dropped";
+    opts.tokens.invalidate(session);
+    const renewed = await opts.tokens.forSession(session);
+    if (!renewed) return "retry";
+    const retried = await post(url(renewed, gzip), body);
+    return retried === "renew" ? "dropped" : retried;
   }
 
   function scheduleRetry(attemptNumber: number): void {
@@ -160,14 +185,20 @@ export function createTransport(opts: TransportOptions): Transport {
     },
   };
 
+  function credentials(target: string): RequestCredentials {
+    const origin = opts.origin ?? (typeof location !== "undefined" ? location.origin : undefined);
+    if (!origin) return "omit";
+    return new URL(target, origin).origin === new URL(origin).origin ? "same-origin" : "omit";
+  }
+
   // The gzip marker tells ingest the body is compressed, so it must match the
   // body sent: unload bodies are always plain JSON and never carry it.
-  function url(o: TransportOptions, gzipped: boolean): string {
-    const params = new URLSearchParams({ t: o.token });
+  function url(token: string, gzipped: boolean): string {
+    const params = new URLSearchParams({ t: token });
     if (gzipped) {
       params.set("c", "gzip");
     }
-    return `${o.ingestUrl}/_turmeric/e?${params.toString()}`;
+    return `${opts.ingestUrl}/_turmeric/e?${params.toString()}`;
   }
 }
 
