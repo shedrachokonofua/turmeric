@@ -1,8 +1,8 @@
 //! `turmeric.toml`: the per-deployment configuration every role reads.
 //!
-//! [`Config::load`] parses and validates the whole file, so a `Config` value is
-//! always valid. Role-specific tables are added by the tasks that build those
-//! roles.
+//! [`Config::load`] parses, merges the `TURMERIC_*` overrides and validates the
+//! whole file, so a `Config` value is always valid. Role-specific tables are
+//! added by the tasks that build those roles.
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
