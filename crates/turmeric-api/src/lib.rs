@@ -3,7 +3,10 @@
 //! every query is bound to the configured project id.
 
 pub mod assets;
+pub mod edge;
 pub mod events;
+
+pub use edge::EdgeSettings;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -20,21 +23,24 @@ use serde_json::json;
 use subtle::ConstantTimeEq as _;
 
 /// Shared by every request. `api_token` is the project's bearer token; the
-/// routes compare it in constant time.
+/// `/api` routes compare it in constant time. `edge` backs
+/// `/api/v1/edge/config`, which keeps its own credential separate.
 #[derive(Clone)]
 pub struct AppState {
     pub project_id: Arc<str>,
     pub api_token: Arc<str>,
     pub clickhouse: clickhouse::Client,
+    pub edge: Arc<EdgeSettings>,
 }
 
 /// Everything the API role needs to start. `api_token` is compared against the
-/// bearer token on every `/api` request.
+/// bearer token on every `/api` request; `edge` guards the edge config route.
 pub struct ServeSettings {
     pub listen: SocketAddr,
     pub project_id: String,
     pub api_token: String,
     pub clickhouse: clickhouse::Client,
+    pub edge: EdgeSettings,
 }
 
 /// Binds `listen` and serves until `shutdown` resolves. The bind is the first
@@ -49,6 +55,7 @@ pub async fn serve(
         project_id: settings.project_id.into(),
         api_token: settings.api_token.into(),
         clickhouse: settings.clickhouse,
+        edge: settings.edge.into(),
     };
     let listener = tokio::net::TcpListener::bind(listen)
         .await
@@ -69,6 +76,7 @@ pub fn router(state: AppState) -> Router {
         ));
     Router::new()
         .merge(api)
+        .route("/api/v1/edge/config", get(edge::config_route))
         .route("/healthz", get(healthz))
         .route("/", get(|| async { Redirect::permanent("/app/") }))
         .merge(assets::router())
@@ -187,6 +195,7 @@ mod tests {
             project_id: "dev".into(),
             api_token: "dev-api-token".into(),
             clickhouse: clickhouse::Client::default().with_url("http://127.0.0.1:1"),
+            edge: EdgeSettings::default().into(),
         })
     }
 

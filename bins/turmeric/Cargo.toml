@@ -11,6 +11,7 @@ async-nats.workspace = true
 clap.workspace = true
 clickhouse.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 toml.workspace = true
 turmeric-api.workspace = true
 turmeric-ingest.workspace = true

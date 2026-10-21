@@ -46,6 +46,7 @@ async fn app_for(url: &str, project: &str) -> axum::Router {
         project_id: project.into(),
         api_token: TOKEN.into(),
         clickhouse: client,
+        edge: turmeric_api::EdgeSettings::default().into(),
     })
 }
 

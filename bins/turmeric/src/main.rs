@@ -117,12 +117,45 @@ fn run_api(config: &Config) -> Result<()> {
     let settings = turmeric_api::ServeSettings {
         listen: config.api.listen,
         project_id: config.project.id.clone(),
-        api_token: config.project.api_token.clone(),
+        api_token: config.project.api_token.clone().unwrap_or_default(),
         clickhouse: clickhouse_client(config),
+        edge: edge_settings(config),
     };
     tokio::runtime::Runtime::new()
         .context("starting the async runtime")?
         .block_on(turmeric_api::serve(settings, shutdown_signal()))
+}
+
+/// The edge-credential state the API's `/api/v1/edge/config` route checks:
+/// credentials from the config, the one active signing key, and the token and
+/// remote-config policy. Empty credentials disable the endpoint entirely.
+fn edge_settings(config: &Config) -> turmeric_api::EdgeSettings {
+    use turmeric_ingest::sdk_asset::sdk_asset;
+
+    let project = &config.project;
+    let active_key = project
+        .active_kid
+        .as_ref()
+        .and_then(|kid| project.signing_keys.get(kid))
+        .cloned()
+        .unwrap_or_default();
+    turmeric_api::EdgeSettings {
+        credentials: project.edge_credentials.clone(),
+        active_kid: project.active_kid.clone().unwrap_or_default(),
+        active_key,
+        allowed_origins: project.allowed_origins.clone(),
+        token_ttl_secs: project.token_ttl_secs,
+        max_age_secs: project.edge_config_max_age_secs,
+        consent_mode: project.consent_mode.as_str().to_owned(),
+        sdk: sdk_asset().map(|asset| (asset.path.clone(), asset.integrity.clone())),
+        remote_config_version: project.remote_config.version,
+        remote_config: serde_json::json!({
+            "autocapture": project.remote_config.autocapture,
+            "flush_interval_ms": project.remote_config.flush_interval_ms,
+            "navigation": project.remote_config.navigation,
+            "sample_rate": project.remote_config.sample_rate,
+        }),
+    }
 }
 
 fn run_migrate(config: &Config) -> Result<()> {
@@ -264,7 +297,7 @@ fn mint_token(config: &Config, args: &MintArgs, now: i64) -> Result<String> {
     let kid = args
         .kid
         .clone()
-        .unwrap_or_else(|| project.active_kid.clone());
+        .unwrap_or_else(|| project.active_kid.clone().unwrap_or_default());
     let Some(key) = project.signing_keys.get(&kid) else {
         bail!("kid {kid} is not in project.signing_keys");
     };
@@ -293,11 +326,22 @@ mod tests {
         Config {
             project: config::ProjectConfig {
                 id: "dev".into(),
-                api_token: "dev-api-token".into(),
+                api_token: Some("dev-api-token".into()),
                 allowed_origins: vec![ORIGIN.into()],
-                active_kid: "k1".into(),
+                active_kid: Some("k1".into()),
                 signing_keys: BTreeMap::from([("k1".into(), key)]),
                 retention_days: 365,
+                edge_credentials: vec!["dev-edge-credential-0001".into()],
+                token_ttl_secs: 3600,
+                edge_config_max_age_secs: 60,
+                consent_mode: config::ConsentMode::OptIn,
+                remote_config: config::RemoteConfigSettings {
+                    version: 1,
+                    sample_rate: 1.0,
+                    flush_interval_ms: 3000,
+                    autocapture: true,
+                    navigation: true,
+                },
             },
             nats: config::NatsConfig {
                 url: "nats://127.0.0.1:4222".into(),
