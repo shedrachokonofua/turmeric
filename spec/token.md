@@ -26,11 +26,11 @@ token signed with a per-project key. Rust is the reference implementation in
 
 Claims serialize in the order above, with `user` omitted when absent.
 
-### Session binding enforcement M2
+### Session binding
 
 `session_id` is covered by the MAC, so a token cannot be altered to name a
 different session. Ingest carries it as `token_session_id` on the NATS message.
-Every event's `session_id` must equal the token claim; any mismatch rejects
+In M2, every event's `session_id` must equal the token claim; any mismatch rejects
 the whole batch with `403 session_mismatch`. The SDK batches one session at a
 time and renews for that batch's session before retrying a mismatch or an
 expired/not-yet-valid token. Session rotation (30 min idle, 24 h max) requires
