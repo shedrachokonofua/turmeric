@@ -41,6 +41,9 @@ export function createDelivery(transport: Transport, now: () => number = Date.no
 
   return {
     push(event) {
+      if (pending.length > 0 && pending[0]!.session_id !== event.session_id) {
+        void flush();
+      }
       pending.push(event);
       if (pending.length >= MAX_EVENTS_PER_BATCH) {
         void flush();

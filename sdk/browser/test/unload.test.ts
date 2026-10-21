@@ -248,3 +248,36 @@ describe("unload beacon", () => {
     expect((await outbox.pending()).map((b) => [b.batch_id, b.attempt])).toEqual([[BATCH_ID, 2]]);
   });
 });
+
+
+describe("unload session credentials", () => {
+  test("absent cached token skips beacon and leaves the batch for replay", async () => {
+    const outbox = await openOutbox(new IDBFactory());
+    let requests = 0;
+    const transport = createTransport({
+      ingestUrl: INGEST, outbox, gzip: false,
+      tokens: { setSession: () => {}, current: () => "other", cachedFor: (id) => { expect(id).toBe("sess-1"); return null; },
+        forSession: async () => { throw new Error("unload must not renew"); }, invalidate: () => {} },
+      sendBeacon: () => { requests++; return true; }, fetch: async () => { requests++; return new Response(); },
+    });
+    transport.unload(batch([event(1)]));
+    await waitFor(async () => (await outbox.pending()).length === 1);
+    expect(requests).toBe(0);
+  });
+
+  for (const ingestUrl of ["", "/proxy", "https://app.test", INGEST]) {
+    test(`keepalive credentials resolve destination ${ingestUrl}`, async () => {
+      const outbox = await openOutbox(new IDBFactory());
+      const calls: RequestInit[] = [];
+      const transport = createTransport({ ingestUrl, token: "legacy", origin: "https://app.test", outbox, gzip: false,
+        tokens: { setSession: () => {}, current: () => "other", cachedFor: (id) => { expect(id).toBe("sess-1"); return "cached"; },
+          forSession: async () => { throw new Error("unload must not renew"); }, invalidate: () => {} },
+        sendBeacon: (url) => { expect(url).toContain("t=cached"); return false; },
+        fetch: async (_url, init) => { calls.push(init); return new Response(null, { status: 200 }); } });
+      transport.unload(batch([event(1)]));
+      await waitFor(() => calls.length === 1);
+      expect(calls[0]!.keepalive).toBe(true);
+      expect(calls[0]!.credentials).toBe(ingestUrl === INGEST ? "omit" : "same-origin");
+    });
+  }
+});

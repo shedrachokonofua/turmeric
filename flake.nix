@@ -20,6 +20,8 @@
             pkg-config
             go-task
             kubernetes-helm
+            go
+            xcaddy
             kubectl
             bun
             nodejs_24
