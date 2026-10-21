@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Turmeric E2E Fixture</title>
+  <style>
+    body {
+      margin: 0;
+      padding: 20px;
+      font-family: sans-serif;
+    }
+    .container {
+      padding: 16px;
+    }
+    .card {
+      margin: 12px 0;
+      padding: 12px;
+      border: 1px solid #ccc;
+    }
+    .actions {
+      padding: 8px 0;
+    }
+    .tall-page {
+      height: 3500px;
+      background: linear-gradient(to bottom, #f0f0f0, #c0c0c0);
+      margin-top: 24px;
+      padding: 16px;
+    }
+  </style>
+</head>
+<body>
+  <div id="root">
+    <nav>
+      <a id="spa-link" href="/spa-nav">SPA Route Navigation</a>
+    </nav>
+    <div class="container">
+      <div class="card">
+        <div class="actions">
+          <button id="buy-button" data-turmeric-name="Buy">Buy</button>
+        </div>
+      </div>
+      <div class="card">
+        <button id="offline-button">Offline Button</button>
+      </div>
+    </div>
+    <div class="tall-page">
+      <p id="bottom-marker">Bottom of the page</p>
+    </div>
+  </div>
+  <script src="/sdk/turmeric.iife.js"></script>
+  <script src="/fixture/app.js"></script>
+</body>
+</html>

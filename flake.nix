@@ -22,6 +22,7 @@
             kubernetes-helm
             kubectl
             bun
+            nodejs_24
             git
           ];
         };

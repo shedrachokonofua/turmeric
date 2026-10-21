@@ -150,6 +150,24 @@ ui:
   script:
     - cd ui && bun install --frozen-lockfile && bun run check && bunx tsc --noEmit && bun test src && bun run build
 
+e2e:
+  stage: test
+  extends: [.cargo-job, .services]
+  script:
+    - (cd sdk/browser && bun install --frozen-lockfile && bun run build)
+    - (cd ui && bun install --frozen-lockfile && bun run build)
+    - cargo build --locked -p turmeric
+    - cd e2e && bun install --frozen-lockfile && bun test tests/ci-config.test.ts && bunx playwright test
+  after_script:
+    - mkdir -p e2e/logs
+    - cp /tmp/nats.log /tmp/clickhouse.log e2e/logs/ 2>/dev/null || true
+  artifacts:
+    when: on_failure
+    paths:
+      - e2e/playwright-report
+      - e2e/test-results
+      - e2e/logs
+
 build:turmeric:
   extends: .buildah
   stage: images
