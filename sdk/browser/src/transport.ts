@@ -34,8 +34,8 @@ export function backoffDelay(attempt: number, jitter: number): number {
   return Math.round(exponential * (0.5 + 0.5 * jitter));
 }
 
-// Delivery contract (docs/spec): a batch is written to the outbox before its
-// first request, so an unload mid-send cannot lose it. `attempt` counts send
+// Normal delivery writes to the outbox before its first request, so an unload
+// mid-send cannot lose it. Unload queues browser work synchronously. `attempt` counts send
 // tries and is persisted as attempt+1 after each retryable failure, before the
 // retry. Requests go out even when navigator.onLine is false, because that flag
 // is unreliable; the network failure is what decides.
