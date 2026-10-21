@@ -16,16 +16,64 @@ export function uuidv7(now: number = Date.now()): string {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
+// Holds an anonymous id only while storage refuses writes. A persisted id is never
+// mirrored here, so a value another tab clears from storage is not resurrected.
+let memoryDistinctId: string | null = null;
+
+const UUID_V7_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+// The creation time a UUIDv7 encodes, or null for any other id.
+export function uuidv7Timestamp(id: string): number | null {
+  if (!UUID_V7_REGEX.test(id)) return null;
+  return parseInt(id.slice(0, 8) + id.slice(9, 13), 16);
+}
+
+function readStored(): string | null {
+  try {
+    const stored = localStorage.getItem(DISTINCT_ID_KEY);
+    return stored !== null && stored !== "" ? stored : memoryDistinctId;
+  } catch {
+    return memoryDistinctId;
+  }
+}
+
+function persist(id: string): void {
+  try {
+    localStorage.setItem(DISTINCT_ID_KEY, id);
+    memoryDistinctId = null;
+  } catch {
+    // Identity still resolves in memory when the store is unavailable.
+    memoryDistinctId = id;
+  }
+}
+
 // Returns the stored anonymous id, minting one on first use. Storage is read on
 // every call so a value cleared by another tab is not resurrected from memory.
 export function anonymousDistinctId(now: number = Date.now()): string {
-  const stored = localStorage.getItem(DISTINCT_ID_KEY);
-  if (stored !== null && stored !== "") {
+  const stored = readStored();
+  if (stored !== null) {
     return stored;
   }
   const id = uuidv7(now);
-  localStorage.setItem(DISTINCT_ID_KEY, id);
+  persist(id);
   return id;
+}
+
+// Adopts an externally supplied id only when nothing is persisted yet, so an
+// existing visitor keeps the identity they already have.
+export function adoptInjectedDistinctId(id: string): void {
+  if (readStored() === null) {
+    persist(id);
+  }
+}
+
+export function clearStoredDistinctId(): void {
+  memoryDistinctId = null;
+  try {
+    localStorage.removeItem(DISTINCT_ID_KEY);
+  } catch {
+    // Nothing to clear when the store is unavailable.
+  }
 }
 
 // Placeholder ids are rejected rather than sent: they would merge unrelated

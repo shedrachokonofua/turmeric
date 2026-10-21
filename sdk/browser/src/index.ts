@@ -1,10 +1,27 @@
 import { initAutocapture } from "./autocapture.ts";
 import { createCapture, registerCapture, type BeforeSend, type PageContext, type RateLimit } from "./capture.ts";
 import { createDelivery } from "./delivery.ts";
-import { anonymousDistinctId, normalizeIdentifyId, uuidv7, DISTINCT_ID_KEY } from "./identity.ts";
+import {
+  adoptInjectedDistinctId,
+  anonymousDistinctId,
+  clearStoredDistinctId,
+  normalizeIdentifyId,
+  uuidv7,
+  uuidv7Timestamp,
+} from "./identity.ts";
 import { initNavigation } from "./navigation.ts";
-import { openOutbox, type Outbox } from "./outbox.ts";
-import { currentSessionId, endSession, touchSession, SESSION_KEY } from "./session.ts";
+import { createMemoryOutbox, openOutbox, type Outbox } from "./outbox.ts";
+import {
+  activeStoredSession,
+  advanceSession,
+  currentSessionId,
+  endSession,
+  sessionActive,
+  SESSION_KEY,
+  touchSession,
+  writeSidCookie,
+  type Session,
+} from "./session.ts";
 import { createTokens, decodeClaims } from "./token.ts";
 import { createTransport, type FetchLike, type ScheduleRetry } from "./transport.ts";
 import type { Event } from "./wire.gen.ts";
@@ -14,6 +31,9 @@ export interface TurmericOptions {
   ingestUrl: string;
   renewUrl?: string;
   sessionId?: string;
+  distinctId?: string;
+  cookieless?: boolean;
+  sampleRate?: number;
   origin?: string;
   release?: string;
   before_send?: BeforeSend;
@@ -48,18 +68,32 @@ export interface Turmeric {
 const DEFAULT_RATE_LIMIT: RateLimit = { perSecond: 10, burst: 100 };
 const DEFAULT_FLUSH_INTERVAL_MS = 3000;
 
-export async function init(opts: TurmericOptions): Promise<Turmeric> {
-  const outbox = (opts.outbox ?? (await openOutbox())).scoped(destinationOf(opts.ingestUrl, opts.token));
+export function init(opts: TurmericOptions): Promise<Turmeric> {
+  const created = startInit(opts);
+  Reflect.set(globalThis, INIT_KEY, created);
+  created.catch(() => {
+    if (recordedInit() === created) {
+      Reflect.deleteProperty(globalThis, INIT_KEY);
+    }
+  });
+  return created;
+}
+
+// The record lets the IIFE auto-bootstrap see that this page already started an
+// instance, whichever entry point started it. It sits on globalThis under a
+// shared symbol so a bundled copy of the SDK and the IIFE agree on it.
+const INIT_KEY = Symbol.for("turmeric.init");
+
+export function recordedInit(): Promise<Turmeric> | undefined {
+  return Reflect.get(globalThis, INIT_KEY);
+}
+
+async function startInit(opts: TurmericOptions): Promise<Turmeric> {
   const clock = opts.clock ?? (() => Date.now());
   const claims = decodeClaims(opts.token);
-  const pinnedSessionId = opts.renewUrl ? null : claims?.session_id ?? null;
-  if (opts.renewUrl) {
-    const initialSessionId = opts.sessionId ?? (localStorage.getItem(SESSION_KEY) === null ? claims?.session_id : undefined);
-    if (initialSessionId !== undefined) {
-      const now = clock();
-      localStorage.setItem(SESSION_KEY, JSON.stringify({ id: initialSessionId, startedAt: now, lastActivityAt: now }));
-    }
-  }
+  const cookieless = opts.cookieless === true;
+  const outbox = (opts.outbox ?? (cookieless ? createMemoryOutbox() : await openOutbox()))
+    .scoped(destinationOf(opts.ingestUrl, opts.token));
   const tokens = createTokens({
     initial: opts.token,
     renewUrl: opts.renewUrl,
@@ -83,20 +117,56 @@ export async function init(opts: TurmericOptions): Promise<Turmeric> {
   const schedule = opts.setInterval ?? ((run, ms) => setInterval(run, ms));
   schedule(() => void delivery.flush(), opts.flushIntervalMs ?? DEFAULT_FLUSH_INTERVAL_MS);
   const page = opts.page ?? defaultPage;
-  let sessionId = pinnedSessionId ?? currentSessionId(clock());
-  tokens.setSession(sessionId);
+
+  // A readable token without renewal pins its session in full mode. Cookieless
+  // never pins: its session rotates on idle and lives only in memory.
+  const pinnedSessionId = !cookieless && !opts.renewUrl ? claims?.session_id ?? null : null;
+  let memory: Session | null = null;
+  if (cookieless) {
+    const now = clock();
+    memory = { id: opts.sessionId ?? claims?.session_id ?? uuidv7(now), startedAt: now, lastActivityAt: now };
+  }
+  if (!cookieless) {
+    if (opts.distinctId !== undefined) {
+      adoptInjectedDistinctId(opts.distinctId);
+    }
+    if (opts.renewUrl) {
+      const adopted = opts.sessionId === undefined ? activeStoredSession(clock()) : null;
+      const seeded = opts.sessionId ?? adopted?.id ?? claims?.session_id;
+      if (seeded !== undefined && seeded !== adopted?.id) {
+        const now = clock();
+        localStorage.setItem(SESSION_KEY, JSON.stringify({ id: seeded, startedAt: uuidv7Timestamp(seeded) ?? now, lastActivityAt: now }));
+        writeSidCookie(seeded);
+      }
+    }
+  }
+
+  // Reading a session never counts as activity, so an idle session still rolls
+  // over after being read. Only recording activity advances the session.
+  function sessionId(record: boolean): string {
+    if (pinnedSessionId !== null) return pinnedSessionId;
+    const now = clock();
+    if (memory === null) return record ? touchSession(now).id : currentSessionId(now);
+    if (record || !sessionActive(memory, now)) memory = advanceSession(memory, now);
+    return memory.id;
+  }
+  const distinctId = () => (cookieless ? sessionId(false) : anonymousDistinctId());
+
+  let activeId = sessionId(false);
+  tokens.setSession(activeId);
   function observeSession(id: string): string {
-    if (id !== sessionId) {
-      void delivery.flush();
-      sessionId = id;
+    if (id !== activeId) {
+      activeId = id;
       tokens.setSession(id);
     }
     return id;
   }
-  const recordActivity = () => observeSession(pinnedSessionId ?? touchSession(clock()).id);
+  const recordActivity = () => observeSession(sessionId(true));
   const capture = createCapture({
-    distinctId: () => anonymousDistinctId(),
+    distinctId,
     sessionId: recordActivity,
+    peekSessionId: () => sessionId(false),
+    sampleRate: opts.sampleRate,
     release: opts.release,
     beforeSend: opts.before_send,
     rateLimit: {
@@ -143,27 +213,34 @@ export async function init(opts: TurmericOptions): Promise<Turmeric> {
     capture(event, properties = {}) {
       capture.enqueue(event, properties);
     },
-    identify(distinctId, properties = {}) {
-      const id = normalizeIdentifyId(distinctId);
-      if (id === null) {
+    identify(id, properties = {}) {
+      const normalized = normalizeIdentifyId(id);
+      if (normalized === null) {
         return;
       }
       capture.enqueue(
         "$identify",
-        { ...properties, $anon_distinct_id: anonymousDistinctId() },
-        { distinctId: id },
+        { ...properties, $anon_distinct_id: distinctId() },
+        { distinctId: normalized },
       );
     },
     reset() {
-      localStorage.removeItem(DISTINCT_ID_KEY);
+      if (cookieless) {
+        if (pinnedSessionId === null) {
+          memory = advanceSession(null, clock());
+          observeSession(memory.id);
+        }
+        return;
+      }
+      clearStoredDistinctId();
       if (pinnedSessionId === null) {
         void delivery.flush();
         endSession();
       }
     },
     flush: delivery.flush,
-    getSessionId: () => observeSession(pinnedSessionId ?? currentSessionId(clock())),
-    getDistinctId: () => anonymousDistinctId(),
+    getSessionId: () => observeSession(sessionId(false)),
+    getDistinctId: distinctId,
   };
 }
 
@@ -216,4 +293,3 @@ function defaultPage(): PageContext {
     screenHeight: screen.height,
   };
 }
-

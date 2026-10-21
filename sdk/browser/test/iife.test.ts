@@ -1,12 +1,19 @@
-import { afterEach, expect, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import type { Turmeric, TurmericOptions } from "../src/index.ts";
 import fixture from "../../../spec/examples/sdk-config.json";
 
 type GlobalInit = ((options: TurmericOptions) => Promise<Turmeric>) & { instance?: Turmeric };
 const browser = window as unknown as { turmeric: GlobalInit };
 
+beforeEach(() => {
+  Reflect.deleteProperty(globalThis, Symbol.for("turmeric.init"));
+  Reflect.deleteProperty(window, "turmeric");
+});
+
 afterEach(() => {
   document.getElementById("turmeric-config")?.remove();
+  Reflect.deleteProperty(globalThis, Symbol.for("turmeric.init"));
+  Reflect.deleteProperty(window, "turmeric");
 });
 
 function config() {

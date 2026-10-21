@@ -31,6 +31,43 @@ export async function openOutbox(factory: IDBFactory = indexedDB): Promise<Outbo
   return bind(db, UNSCOPED);
 }
 
+// In-memory outbox implementation for cookieless mode or environments without
+// persistent storage. No IndexedDB or localStorage access.
+export function createMemoryOutbox(): Outbox {
+  const store = new Map<string, Entry>();
+
+  function bindMemory(partition: string): Outbox {
+    return {
+      async save(batch, now = Date.now()) {
+        const existing = store.get(batch.batch_id);
+        store.set(batch.batch_id, {
+          batch,
+          createdAt: existing?.createdAt ?? now,
+          partition,
+        });
+        if (store.size > MAX_BATCHES) {
+          const oldest = [...store.values()].sort((a, b) => a.createdAt - b.createdAt);
+          for (const e of oldest.slice(0, store.size - MAX_BATCHES)) {
+            store.delete(e.batch.batch_id);
+          }
+        }
+      },
+      async remove(batchId) {
+        store.delete(batchId);
+      },
+      async pending(now = Date.now()) {
+        return [...store.values()]
+          .filter((e) => e.partition === partition && now - e.createdAt <= MAX_AGE_MS)
+          .sort((a, b) => a.createdAt - b.createdAt)
+          .map((e) => e.batch);
+      },
+      scoped: (next) => bindMemory(next),
+    };
+  }
+
+  return bindMemory(UNSCOPED);
+}
+
 // A scoped view saves into and replays only its own partition. The partition
 // bounds replay, so a batch is only ever sent under the destination it was
 // captured for. The 200-batch bound is shared across partitions.

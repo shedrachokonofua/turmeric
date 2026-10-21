@@ -2,10 +2,13 @@ import { beforeEach, describe, expect, test } from "bun:test";
 import { IDBFactory } from "fake-indexeddb";
 import { init, type TurmericOptions } from "../src/index.ts";
 import { openOutbox } from "../src/outbox.ts";
+import { SESSION_KEY } from "../src/session.ts";
+import { uuidv7 } from "../src/identity.ts";
 import type { Batch, Event } from "../src/wire.gen.ts";
 
 beforeEach(() => {
   localStorage.clear();
+  document.cookie = "turmeric_sid=; Path=/; Max-Age=0";
 });
 
 const INGEST = "https://ingest.example.test";
@@ -496,6 +499,96 @@ describe("partial rate limit", () => {
       turmeric.capture("click", {});
     }
     expect(accepted).toHaveLength(30);
+  });
+});
+
+describe("full mode session continuity", () => {
+  const NOW = Date.UTC(2026, 9, 20, 12, 0, 0);
+  const INJECTED = uuidv7(NOW);
+  const STORED = uuidv7(NOW - 60_000);
+  const WIPED = uuidv7(NOW - 60_000);
+  const RENEW = { renewUrl: "/renew", schedule: () => undefined };
+
+  function sidCookie(): string | undefined {
+    return document.cookie
+      .split(";")
+      .map((part) => part.trim())
+      .find((part) => part.startsWith("turmeric_sid="))
+      ?.slice("turmeric_sid=".length);
+  }
+
+  test("with nothing stored, the injected session is adopted and mirrored into the sid cookie", async () => {
+    const { turmeric } = await instance({ ...RENEW, sessionId: INJECTED, clock: () => NOW });
+    expect(turmeric.getSessionId()).toBe(INJECTED);
+    expect(JSON.parse(localStorage.getItem(SESSION_KEY) ?? "null")).toMatchObject({ id: INJECTED });
+    expect(sidCookie()).toBe(INJECTED);
+  });
+
+  test("an active stored session is kept and renewed for, not replaced by the injected one", async () => {
+    localStorage.setItem(SESSION_KEY, JSON.stringify({ id: STORED, startedAt: NOW - 60_000, lastActivityAt: NOW - 60_000 }));
+    const renewed: string[] = [];
+    const { turmeric } = await instance({
+      ...RENEW,
+      clock: () => NOW,
+      fetch: async (url, request) => {
+        if (!String(url).endsWith("/renew")) return new Response(null, { status: 200 });
+        renewed.push(JSON.parse(request.body as string).session_id);
+        return new Response(null, { status: 500 });
+      },
+    });
+    expect(turmeric.getSessionId()).toBe(STORED);
+    turmeric.capture("stored");
+    await turmeric.flush();
+    expect(renewed).toEqual([STORED]);
+  });
+
+  test("a sid cookie re-seeds a wiped localStorage so the same session continues", async () => {
+    document.cookie = `turmeric_sid=${WIPED}; Path=/; SameSite=Lax; Max-Age=1800`;
+    const { turmeric } = await instance({ ...RENEW, clock: () => NOW });
+    expect(turmeric.getSessionId()).toBe(WIPED);
+  });
+
+  test("a live sid cookie cannot re-base a stored session that is past 24 hours", async () => {
+    const AGED = uuidv7(NOW - 25 * 60 * 60 * 1000);
+    localStorage.setItem(SESSION_KEY, JSON.stringify({ id: AGED, startedAt: NOW - 25 * 60 * 60 * 1000, lastActivityAt: NOW - 60_000 }));
+    document.cookie = `turmeric_sid=${AGED}; Path=/; SameSite=Lax; Max-Age=1800`;
+    const { turmeric } = await instance({ ...RENEW, clock: () => NOW });
+    expect(turmeric.getSessionId()).not.toBe(AGED);
+  });
+
+  test("a sid cookie carrying a session older than 24 hours rotates to a fresh session", async () => {
+    const EXPIRED_COOKIE_SESSION = uuidv7(NOW - 25 * 60 * 60 * 1000);
+    document.cookie = `turmeric_sid=${EXPIRED_COOKIE_SESSION}; Path=/; SameSite=Lax; Max-Age=1800`;
+    const { turmeric } = await instance({ ...RENEW, clock: () => NOW });
+    expect(turmeric.getSessionId()).not.toBe(EXPIRED_COOKIE_SESSION);
+  });
+
+  test("touching a session writes the sid cookie with the full-mode attributes", async () => {
+    const writes: string[] = [];
+    Object.defineProperty(document, "cookie", {
+      configurable: true,
+      get: () => "",
+      set: (value: string) => { writes.push(value); },
+    });
+    try {
+      const { turmeric } = await instance({ ...RENEW, clock: () => NOW });
+      turmeric.capture("tick");
+      expect(writes).toContain(`turmeric_sid=${turmeric.getSessionId()}; Path=/; SameSite=Lax; Max-Age=1800`);
+    } finally {
+      Reflect.deleteProperty(document, "cookie");
+    }
+  });
+});
+
+describe("plain init", () => {
+  test("each init call returns its own instance, even after an earlier init in the same page", async () => {
+    const first = await instance();
+    const second = await instance();
+    expect(second.turmeric).not.toBe(first.turmeric);
+    second.turmeric.capture("second-only");
+    await second.turmeric.flush();
+    expect(eventsOf(first.sent).map((e) => e.event)).not.toContain("second-only");
+    expect(eventsOf(second.sent).map((e) => e.event)).toContain("second-only");
   });
 });
 
