@@ -145,7 +145,7 @@ func TestHandlerOfflineProvisionAndPassThrough(t *testing.T) {
 	if err := h.Validate(); err != nil {
 		t.Fatal(err)
 	}
-	req := httptest.NewRequest(http.MethodPost, "http://example.com/_turmeric/e?t=token", nil)
+	req := httptest.NewRequest(http.MethodPost, "http://example.com/api/e?t=token", nil)
 	req.Header.Set("X-Release", "request-release")
 	w := httptest.NewRecorder()
 	wantErr := errors.New("downstream error")
