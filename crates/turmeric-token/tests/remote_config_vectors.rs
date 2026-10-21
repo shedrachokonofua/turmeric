@@ -61,6 +61,30 @@ fn every_vector_matches() {
 }
 
 #[test]
+fn published_examples_are_consistent() {
+    let edge: Value =
+        serde_json::from_str(include_str!("../../../spec/examples/edge-config.json")).unwrap();
+    let sdk: Value =
+        serde_json::from_str(include_str!("../../../spec/examples/sdk-config.json")).unwrap();
+    let key = decode_key(edge["signing_key"]["key"].as_str().unwrap()).unwrap();
+    let lookup =
+        |kid: &str| (kid == edge["signing_key"]["kid"].as_str().unwrap()).then(|| key.clone());
+    let remote = verify(
+        edge["remote_config"].as_str().unwrap(),
+        &lookup,
+        edge["project"].as_str().unwrap(),
+    )
+    .unwrap();
+    let mut config = remote.config;
+    config["version"] = json!(remote.version);
+    assert_eq!(config, sdk["remote_config"]);
+    let token =
+        turmeric_token::verify(sdk["token"].as_str().unwrap(), &lookup, remote.iat, None).unwrap();
+    assert_eq!(token.project, remote.project);
+    assert_eq!(token.session_id, sdk["session_id"]);
+}
+
+#[test]
 #[ignore = "explicit fixture regeneration with the Rust reference"]
 fn generate_vectors() {
     let key: Vec<u8> = (0..32).collect();
