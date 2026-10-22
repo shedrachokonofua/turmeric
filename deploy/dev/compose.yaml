@@ -43,10 +43,13 @@ services:
       retries: 24
 
   # MinIO for replay chunks, assets and sourcemaps. ClickHouse owns the native
-  # 9000 port on the host, so the S3 API is published on 9002.
+  # 9000 port on the host, so the S3 API is published on 9002. The image is the
+  # CI image (deploy/ci/Dockerfile): it installs the same pinned minio and mc
+  # binaries, and quay.io/minio cannot be pulled from these runners.
   minio:
-    image: quay.io/minio/minio@sha256:14cea493d9a34af32f524e538b8346cf79f3321eff8e708c1e2960462bd8936e
+    image: registry.gitlab.home.shdr.ch/so/turmeric/ci:latest
     container_name: turmeric-minio
+    entrypoint: ["minio"]
     command: ["server", "/data", "--console-address", ":9001"]
     environment:
       MINIO_ROOT_USER: minio
@@ -57,7 +60,6 @@ services:
     volumes:
       - minio-data:/data
     healthcheck:
-      # The image has no shell (ubi-micro) but ships curl; exec form avoids one.
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9000/minio/health/live"]
       interval: 5s
       timeout: 5s
@@ -65,14 +67,15 @@ services:
 
   # Creates the bucket the tests and the dev config expect, then exits.
   minio-init:
-    image: quay.io/minio/minio@sha256:14cea493d9a34af32f524e538b8346cf79f3321eff8e708c1e2960462bd8936e
+    image: registry.gitlab.home.shdr.ch/so/turmeric/ci:latest
     container_name: turmeric-minio-init
-    entrypoint: ["/usr/bin/mc", "mb", "--ignore-existing", "local/turmeric-dev"]
-    environment:
-      MC_HOST_local: http://minio:minio-secret@minio:9000
     depends_on:
       minio:
         condition: service_healthy
+    entrypoint: ["mc"]
+    command: ["mb", "--ignore-existing", "local/turmeric-dev"]
+    environment:
+      MC_HOST_local: http://minio:minio-secret@minio:9000
 
 volumes:
   nats-data:

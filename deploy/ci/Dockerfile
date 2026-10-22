@@ -6,11 +6,12 @@
 #   clickhouse 26.6.1.1193 — production's ClickHouse version (aether
 #                            monitoring_stack), for storage/worker tests
 #   minio RELEASE.2025-09-07T16-13-09Z — S3-compatible object storage for
-#                            replay/asset/sourcemap tests (plus `mc`).
-#                            Pinned by digest only: buildah splits
-#                            `COPY --from` on the first colon, so a tag of
-#                            `RELEASE…Z@sha256:…` is read as a stage name and
-#                            the pull never happens.
+#                            replay/asset/sourcemap tests, plus mc
+#                            RELEASE.2025-08-13T08-35-41Z. Installed from the
+#                            GitHub release binaries: the runner cannot pull
+#                            quay.io/minio (buildah reports "no stage or image
+#                            found" before any blob copy) and docker.io's token
+#                            endpoint does not answer from here either.
 #   node:24-bookworm-slim  — Playwright test runner runtime
 #
 #   golang 1.26.10         — Go compiler and tools for edge/caddy
@@ -37,12 +38,18 @@ COPY --from=docker.io/library/nats:2.11-alpine@sha256:e4bf19f15fd3218814a4e3c9e0
     /usr/local/bin/nats-server /usr/local/bin/nats-server
 COPY --from=docker.io/clickhouse/clickhouse-server:26.6.1.1193@sha256:1d1f6508eba2dccce2cee9913907c5f7766327debc57a6b1991f2c9e3176c163 \
     /usr/bin/clickhouse /usr/local/bin/clickhouse
-COPY --from=quay.io/minio/minio@sha256:14cea493d9a34af32f524e538b8346cf79f3321eff8e708c1e2960462bd8936e \
-    /usr/bin/minio /usr/local/bin/minio
-COPY --from=docker.io/library/node:24-bookworm-slim@sha256:a5f4366e834695d5f363b920c104953a535d3a9864d1bdf74566a0ebe01daee5 \
-    /usr/local/bin/node /usr/local/bin/node
-COPY --from=quay.io/minio/minio@sha256:14cea493d9a34af32f524e538b8346cf79f3321eff8e708c1e2960462bd8936e \
-    /usr/bin/mc /usr/local/bin/mc
+# Checksums are the published sha256sums of those two releases.
+ARG MINIO_VERSION=RELEASE.2025-09-07T16-13-09Z
+ARG MINIO_SHA256=7c5bd8512c6e966455b1d198209358b2d191c77a83ab377c4073281065fb855f
+ARG MC_VERSION=RELEASE.2025-08-13T08-35-41Z
+ARG MC_SHA256=01f866e9c5f9b87c2b09116fa5d7c06695b106242d829a8bb32990c00312e891
+RUN curl -fsSL -o /usr/local/bin/minio \
+        "https://github.com/minio/minio/releases/download/${MINIO_VERSION}/minio.linux-amd64.${MINIO_VERSION}" \
+    && echo "${MINIO_SHA256}  /usr/local/bin/minio" | sha256sum -c - \
+    && curl -fsSL -o /usr/local/bin/mc \
+        "https://github.com/minio/mc/releases/download/${MC_VERSION}/mc.linux-amd64.${MC_VERSION}" \
+    && echo "${MC_SHA256}  /usr/local/bin/mc" | sha256sum -c - \
+    && chmod 755 /usr/local/bin/minio /usr/local/bin/mc
 COPY --from=docker.io/library/golang:1.26.10-bookworm@sha256:fe3da92a5cb2881e4aa75e625cb0b7c50571632fb4cf340cbe53e6ccdcffdd51 \
     /usr/local/go /usr/local/go
 COPY --from=docker.io/alpine/helm:4.3.0@sha256:a6cf54599ccb99d90cf0712b30f03fdb3cab062e6b94e0418cc4db7e8a1464b2 \

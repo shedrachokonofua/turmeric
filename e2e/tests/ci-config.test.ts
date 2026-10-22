@@ -39,8 +39,21 @@ test("CI image installs pinned Go, xcaddy and Helm toolchain", () => {
   expect(docker).toContain("&& go version");
   expect(docker).toContain("&& xcaddy version");
   expect(docker).toContain("&& helm version");
-  expect(docker).toMatch(/COPY --from=quay.io\/minio\/minio@sha256:14cea493d9a34af32f524e538b8346cf79f3321eff8e708c1e2960462bd8936e\s+\/usr\/bin\/minio \/usr\/local\/bin\/minio/);
-  expect(docker).toMatch(/COPY --from=quay.io\/minio\/minio@sha256:14cea493d9a34af32f524e538b8346cf79f3321eff8e708c1e2960462bd8936e\s+\/usr\/bin\/mc \/usr\/local\/bin\/mc/);
+  expect(docker).toContain("ARG MINIO_VERSION=RELEASE.2025-09-07T16-13-09Z");
+  expect(docker).toContain(
+    "ARG MINIO_SHA256=7c5bd8512c6e966455b1d198209358b2d191c77a83ab377c4073281065fb855f",
+  );
+  expect(docker).toContain(
+    "https://github.com/minio/minio/releases/download/${MINIO_VERSION}/minio.linux-amd64.${MINIO_VERSION}",
+  );
+  expect(docker).toContain("ARG MC_VERSION=RELEASE.2025-08-13T08-35-41Z");
+  expect(docker).toContain(
+    "ARG MC_SHA256=01f866e9c5f9b87c2b09116fa5d7c06695b106242d829a8bb32990c00312e891",
+  );
+  expect(docker).toContain(
+    "https://github.com/minio/mc/releases/download/${MC_VERSION}/mc.linux-amd64.${MC_VERSION}",
+  );
+  expect(docker).toContain("sha256sum -c -");
   expect(docker).toContain("&& minio --version");
   expect(docker).toContain("&& mc --version");
 });
