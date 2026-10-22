@@ -46,7 +46,7 @@ pub async fn serve(
     let state = AppState {
         limits: Arc::new(settings.limits),
         keys: Arc::new(move |kid: &str| settings.keys.get(kid).cloned()),
-        jetstream: js,
+        jetstream: Some(js),
         body_timeout: settings.body_timeout,
         max_raw_bytes,
         max_payload,

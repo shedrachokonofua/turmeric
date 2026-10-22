@@ -33,7 +33,11 @@ pub use crate::sdk_asset::{SdkAsset, asset_response};
 pub struct AppState {
     pub limits: Arc<Limits>,
     pub keys: Arc<KeyLookup>,
-    pub jetstream: async_nats::jetstream::Context,
+    /// `None` when the role has not connected yet. Acceptance rules run
+    /// without it; a batch that passes them is refused as unavailable rather
+    /// than published, which is how the rejection-metric test drives the
+    /// router with no NATS server.
+    pub jetstream: Option<async_nats::jetstream::Context>,
     pub body_timeout: Duration,
     pub max_raw_bytes: usize,
     /// The server's `max_payload`, read once after connecting. Reading it per
@@ -150,8 +154,11 @@ async fn ingest_inner(state: &AppState, query: &IngestQuery, request: Request) -
     let mut headers = HeaderMap::new();
     headers.insert(NATS_MESSAGE_ID, batch.batch_id.as_str());
     let submit_started = Instant::now();
-    let pending = match state
-        .jetstream
+    let Some(jetstream) = &state.jetstream else {
+        tracing::warn!("ingest: no NATS connection");
+        return finish(state, origin.as_ref(), StatusCode::SERVICE_UNAVAILABLE);
+    };
+    let pending = match jetstream
         .publish_with_headers(subject, headers, Bytes::from(payload))
         .await
     {
@@ -305,7 +312,7 @@ mod tests {
                 max_json_depth: 32,
             }),
             keys: Arc::new(keys),
-            jetstream: async_nats::jetstream::new(client),
+            jetstream: Some(async_nats::jetstream::new(client)),
             body_timeout: Duration::from_secs(10),
             max_raw_bytes: 524_288,
             max_payload,
@@ -450,13 +457,25 @@ mod tests {
 
     #[tokio::test]
     async fn a_rejected_request_records_the_rejection_reason_and_latency() {
-        let Some(mut state) = state().await else {
-            return;
-        };
-        // Rejection happens before any NATS publish; the fresh handle only
-        // observes this request's recordings.
+        // Rejection is decided before any publish, so this runs with no
+        // NATS server. A connected context would only matter past accept.
         let metrics = Metrics::in_memory();
-        state.metrics = metrics.clone();
+        let state = AppState {
+            limits: Arc::new(Limits {
+                project_id: "dev".into(),
+                allowed_origins: vec![ORIGIN.into()],
+                max_raw_bytes: 524_288,
+                max_decompressed_bytes: 4_194_304,
+                max_events_per_batch: 500,
+                max_json_depth: 32,
+            }),
+            keys: Arc::new(keys),
+            jetstream: None,
+            body_timeout: Duration::from_secs(10),
+            max_raw_bytes: 524_288,
+            max_payload: 1024 * 1024,
+            metrics: metrics.clone(),
+        };
         let app = router(state);
         let response = app
             .oneshot(post_with(Some(ORIGIN), "{}", "not-a-token"))
