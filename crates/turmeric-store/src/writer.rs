@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, Result, anyhow};
 use async_nats::jetstream::{
     self, AckKind, ErrorCode,
-    consumer::{AckPolicy, pull},
+    consumer::{AckPolicy, PullConsumer, pull},
     stream::{ConsumerError, ConsumerErrorKind},
 };
 use clickhouse::Client;
@@ -124,7 +124,7 @@ pub async fn run(
     }
 }
 
-async fn record_lag(consumer: &mut pull::Consumer<pull::Config>, settings: &WriterSettings) {
+async fn record_lag(consumer: &mut PullConsumer, settings: &WriterSettings) {
     match consumer.info().await {
         Ok(info) => settings
             .metrics
