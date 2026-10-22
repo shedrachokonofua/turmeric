@@ -54,7 +54,11 @@ async fn put_get_head_list_and_delete_round_trip() {
     let sourcemap = sourcemap_key(&project, "1.2.3", "js/app.js.map").unwrap();
 
     storage
-        .put(&replay, Bytes::from_static(b"replay chunk"), Some("application/octet-stream"))
+        .put(
+            &replay,
+            Bytes::from_static(b"replay chunk"),
+            Some("application/octet-stream"),
+        )
         .await
         .unwrap();
     storage
@@ -62,7 +66,11 @@ async fn put_get_head_list_and_delete_round_trip() {
         .await
         .unwrap();
     storage
-        .put(&sourcemap, Bytes::from_static(b"{}"), Some("application/json"))
+        .put(
+            &sourcemap,
+            Bytes::from_static(b"{}"),
+            Some("application/json"),
+        )
         .await
         .unwrap();
 
@@ -123,7 +131,10 @@ async fn conditional_put_of_an_existing_key_is_a_no_op_success() {
             .unwrap(),
         PutOutcome::AlreadyExists
     );
-    assert_eq!(storage.get(&key).await.unwrap(), Bytes::from_static(b"first"));
+    assert_eq!(
+        storage.get(&key).await.unwrap(),
+        Bytes::from_static(b"first")
+    );
 
     storage.delete(&key).await.unwrap();
 }

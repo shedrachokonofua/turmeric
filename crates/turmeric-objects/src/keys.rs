@@ -27,10 +27,7 @@ pub enum KeyError {
     #[error(
         "{field} {value:?} must be one path segment matching ^[A-Za-z0-9._-]{{1,128}}$ and not be . or .."
     )]
-    Segment {
-        field: &'static str,
-        value: String,
-    },
+    Segment { field: &'static str, value: String },
     #[error("content hash {0:?} must match ^[A-Za-z0-9_-]{{16,128}}$")]
     Hash(String),
     #[error("object key {0:?} exceeds {MAX_KEY_LEN} bytes")]
@@ -220,7 +217,10 @@ mod tests {
         }
         for path in ["", "/", "../x", "a//b", "a/./b", "a/../b", "a//", "a/"] {
             assert!(
-                matches!(sourcemap_key("dev", "r", path), Err(KeyError::Segment { .. })),
+                matches!(
+                    sourcemap_key("dev", "r", path),
+                    Err(KeyError::Segment { .. })
+                ),
                 "{path:?}"
             );
         }

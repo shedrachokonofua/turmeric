@@ -1042,7 +1042,8 @@ mod tests {
 
     #[test]
     fn object_storage_defaults_to_path_style_and_takes_credentials_from_env() {
-        let config = Config::load_with_env(&storage_table(""), &storage_env(vec![])).expect("loads");
+        let config =
+            Config::load_with_env(&storage_table(""), &storage_env(vec![])).expect("loads");
         let storage = config.object_storage.expect("configured");
         assert_eq!(storage.endpoint, "http://127.0.0.1:9000");
         assert_eq!(storage.bucket, "turmeric-dev");
@@ -1054,14 +1055,13 @@ mod tests {
 
     #[test]
     fn file_can_turn_off_path_style_but_cannot_carry_credentials() {
-        let config = Config::load_with_env(
-            &storage_table("path_style = false\n"),
-            &storage_env(vec![]),
-        )
-        .expect("loads");
+        let config =
+            Config::load_with_env(&storage_table("path_style = false\n"), &storage_env(vec![]))
+                .expect("loads");
         assert!(!config.object_storage.expect("configured").path_style);
 
-        let text = storage_table("access_key_id = \"file-key\"\nsecret_access_key = \"file-secret\"\n");
+        let text =
+            storage_table("access_key_id = \"file-key\"\nsecret_access_key = \"file-secret\"\n");
         let msg = match Config::load_with_env(&text, &load_with(vec![])) {
             Err(ConfigError::Invalid(msg)) => msg,
             other => panic!("expected Invalid, got {other:?}"),

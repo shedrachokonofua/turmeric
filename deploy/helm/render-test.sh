@@ -124,10 +124,10 @@ function document(doc,    kind,name,role,config,spec,security) {
         config = block(block(doc, "data"), "turmeric.toml")
         check(config != "", "TOML configuration exists")
         check(config !~ /(api_token|signing_keys|password|access_key_id|secret_access_key)/, "secrets omitted from TOML")
-        expect(block(config, "object_storage"), "endpoint", "http://rgw.example.test:7480")
-        expect(block(config, "object_storage"), "bucket", "turmeric")
-        expect(block(config, "object_storage"), "region", "us-east-1")
-        expect(block(config, "object_storage"), "path_style", "true")
+        check(config ~ /\n    endpoint = "http:\/\/rgw\.example\.test:7480"\n/, "object storage endpoint")
+        check(config ~ /\n    bucket = "turmeric"\n/, "object storage bucket")
+        check(config ~ /\n    region = "us-east-1"\n/, "object storage region")
+        check(config ~ /\n    path_style = true\n/, "object storage path style")
         check(config ~ /stream_replicas[ ]*=[ ]*3/, "stream_replicas is 3")
         configs[name] = config
         if (name == "test-turmeric-migrate-config") {
