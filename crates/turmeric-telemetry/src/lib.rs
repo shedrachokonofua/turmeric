@@ -469,6 +469,30 @@ pub struct Metrics {
     recorder: Arc<Recorder>,
 }
 
+impl std::fmt::Debug for Metrics {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let recorder = match self.recorder.as_ref() {
+            Recorder::Noop => "noop",
+            Recorder::InMemory(_) => "in-memory",
+            Recorder::Otlp(_) => "otlp",
+        };
+        f.debug_struct("Metrics")
+            .field("recorder", &recorder)
+            .finish()
+    }
+}
+
+/// Two handles are equal when they record into the same instruments (clones
+/// of one handle, or the one process-wide handle), never by contents: a
+/// snapshot is a point-in-time view, not the handle's identity.
+impl PartialEq for Metrics {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.recorder, &other.recorder)
+    }
+}
+
+impl Eq for Metrics {}
+
 impl Metrics {
     /// A handle whose recordings aggregate in memory only. Two calls give
     /// independent handles; recordings never cross between them.
@@ -661,7 +685,7 @@ impl Metrics {
     }
 }
 
-fn otel_attrs(label_pairs: &Labels) -> Vec<KeyValue> {
+fn otel_attrs(label_pairs: &[(String, String)]) -> Vec<KeyValue> {
     label_pairs
         .iter()
         .map(|(key, value)| KeyValue::new(key.clone(), value.clone()))
