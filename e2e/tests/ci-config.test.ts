@@ -44,7 +44,7 @@ test("CI image installs pinned Go, xcaddy and Helm toolchain", () => {
 test("Go and caddy-build check jobs use the just-rebuilt CI image", () => {
   expect(ci.go.stage).toBe("check");
   expect(ci.go.needs).toEqual([{ job: "build:ci", optional: true }]);
-  expect(ci.go.script).toEqual(['cd edge/caddy && test -z "$(gofmt -l .)" && (for i in 1 2 3; do go mod download -x && exit 0 || sleep 5; done; exit 1) && go vet ./... && go test ./...']);
+  expect(ci.go.script).toEqual(['cd edge/caddy && fmt=$(gofmt -l .) && if [ -n "$fmt" ]; then printf \'%s\\n\' "$fmt"; exit 1; fi && (for i in 1 2 3; do go mod download -x && exit 0 || sleep 5; done; exit 1) && go vet ./... && go test ./...']);
   expect(ci.go.variables.GOMODCACHE).toBe("$CI_PROJECT_DIR/.gocache/mod");
   expect(ci.go.cache.key).toEqual({ files: ["edge/caddy/go.sum"], prefix: "gomod" });
   expect(ci.go.cache.paths).toEqual([".gocache/"]);

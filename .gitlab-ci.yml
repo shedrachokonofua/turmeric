@@ -147,7 +147,7 @@ go:
       - .gocache/
     policy: pull-push
   script:
-    - cd edge/caddy && test -z "$(gofmt -l .)" && (for i in 1 2 3; do go mod download -x && exit 0 || sleep 5; done; exit 1) && go vet ./... && go test ./...
+    - cd edge/caddy && fmt=$(gofmt -l .) && if [ -n "$fmt" ]; then printf '%s\n' "$fmt"; exit 1; fi && (for i in 1 2 3; do go mod download -x && exit 0 || sleep 5; done; exit 1) && go vet ./... && go test ./...
 
 caddy-build:
   stage: check
