@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/caddyserver/caddy/v2"
-	"go.uber.org/zap"
 )
 
 // EdgeConfig is a validated snapshot; callers must treat returned snapshots as immutable.
@@ -101,21 +100,11 @@ func (c *EdgeConfigCache) Get(ctx context.Context) (*EdgeConfig, bool) {
 		c.mu.Lock()
 		now = c.now()
 		if err == nil {
-			sdkPath := ""
-			if config.SDK != nil {
-				sdkPath = config.SDK.Path
-			}
-			c.mu.Unlock()
-			caddy.Log().Info("DIAG edge config fetched", zap.String("project", config.Project), zap.String("sdk", sdkPath), zap.Int64("ttl", config.TokenTTLSecs), zap.String("consent", config.Consent.Mode), zap.Strings("origins", config.AllowedOrigins))
-			c.mu.Lock()
 			c.config = config
 			c.freshUntil = now.Add(time.Duration(config.MaxAgeSecs) * time.Second)
 			c.staleUntil = c.freshUntil.Add(600 * time.Second)
 			c.retryAt = time.Time{}
 		} else {
-			c.mu.Unlock()
-			caddy.Log().Info("DIAG edge config fetch failed", zap.String("endpoint", c.endpoint), zap.Error(err))
-			c.mu.Lock()
 			c.retryAt = now.Add(5 * time.Second)
 		}
 		close(c.inflight)

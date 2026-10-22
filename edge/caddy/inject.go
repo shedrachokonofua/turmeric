@@ -62,23 +62,18 @@ var traceparentPattern = regexp.MustCompile(`^([0-9a-f]{2})-([0-9a-f]{32})-([0-9
 // gates run inside the writer once downstream headers are known, with
 // fail-open replay to the exact original bytes on any miss.
 func (h *Handler) servePage(w http.ResponseWriter, r *http.Request, next caddyhttp.Handler) error {
-	caddy.Log().Info("DIAG turmeric servePage", zap.String("method", r.Method), zap.String("path", r.URL.Path), zap.String("host", r.Host))
 	if r.Method != http.MethodGet || isUpgradeRequest(r) || hasNoTransform(r.Header) {
-		caddy.Log().Info("DIAG turmeric skip request gate", zap.String("method", r.Method), zap.Bool("upgrade", isUpgradeRequest(r)), zap.Bool("no_transform", hasNoTransform(r.Header)), zap.String("cache_control", r.Header.Get("Cache-Control")), zap.String("connection", r.Header.Get("Connection")), zap.String("upgrade_hdr", r.Header.Get("Upgrade")))
 		return next.ServeHTTP(w, r)
 	}
 	if h.edgeConfig == nil {
-		caddy.Log().Info("DIAG turmeric skip nil edge config")
 		return next.ServeHTTP(w, r)
 	}
 	config, ok := h.edgeConfig.Get(r.Context())
 	if !ok || config.SDK == nil || !allowedOrigin(config, requestOrigin(r)) {
-		caddy.Log().Info("DIAG turmeric skip config gate", zap.Bool("ok", ok), zap.Bool("sdk_nil", config == nil || config.SDK == nil), zap.String("origin", requestOrigin(r)), zap.String("host", r.Host))
 		return next.ServeHTTP(w, r)
 	}
 	consentValue, consentPresent := consentCookie(r, h.ConsentCookie)
 	if Evaluate(consentValue, consentPresent, config.Consent.Mode).Mode == Declined {
-		caddy.Log().Info("DIAG turmeric skip consent declined", zap.String("value", consentValue), zap.Bool("present", consentPresent), zap.String("mode", config.Consent.Mode), zap.String("cookie_hdr", r.Header.Get("Cookie")))
 		return next.ServeHTTP(w, r)
 	}
 
@@ -539,8 +534,12 @@ const (
 // the underlying writer exactly once, so nothing reaches the wire before the
 // decision; the fail-open path therefore replays the original response
 // intact, including its original Content-Length and Content-Encoding.
+//
+// The writer deliberately does not embed caddyhttp.ResponseWriterWrapper.
+// That wrapper promotes io.ReaderFrom, and io.Copy — how caddy's reverse_proxy
+// moves an upstream body — selects the promoted method over an outer one, so
+// the copy would reach the client without ever entering Write or ReadFrom.
 type injectWriter struct {
-	*caddyhttp.ResponseWriterWrapper
 	underlying http.ResponseWriter
 	header     http.Header // staged header map, copied to underlying at the decision
 	request    *http.Request
@@ -564,15 +563,13 @@ type injectWriter struct {
 }
 
 func newInjectWriter(w http.ResponseWriter, req *http.Request, h *Handler, config *EdgeConfig, trace traceState) *injectWriter {
-	rww := &caddyhttp.ResponseWriterWrapper{ResponseWriter: w}
 	return &injectWriter{
-		ResponseWriterWrapper: rww,
-		underlying:            w,
-		header:                w.Header().Clone(),
-		request:               req,
-		handler:               h,
-		config:                config,
-		trace:                 trace,
+		underlying: w,
+		header:     w.Header().Clone(),
+		request:    req,
+		handler:    h,
+		config:     config,
+		trace:      trace,
 	}
 }
 
@@ -654,8 +651,10 @@ func (iw *injectWriter) FlushError() error {
 func (iw *injectWriter) Flush() { _ = iw.FlushError() }
 
 // ReadFrom routes through Write so the buffering, decoding and injection
-// apply to copied response bodies too; delegating to the underlying
-// io.ReaderFrom would bypass all of it.
+// apply to copied response bodies too. io.Copy prefers io.ReaderFrom, and
+// caddy's reverse_proxy copies the upstream body that way, so this is the
+// path a real proxied page takes. It must not delegate to the underlying
+// io.ReaderFrom: that copy would bypass the decision entirely.
 func (iw *injectWriter) ReadFrom(src io.Reader) (int64, error) {
 	return io.Copy(struct{ io.Writer }{iw}, src)
 }
@@ -682,26 +681,22 @@ func (iw *injectWriter) decide() {
 		hasNoTransform(h),
 		h.Get("Upgrade") != "",
 		responseConnectionUpgrades(h):
-		caddy.Log().Info("DIAG turmeric skip response gate", zap.Int("status", iw.status), zap.String("injected", h.Get(injectedHeaderName)), zap.Bool("no_transform", hasNoTransform(h)), zap.String("upgrade", h.Get("Upgrade")), zap.String("connection", h.Get("Connection")))
 		iw.startPass()
 		return
 	}
 	contentType := h.Get("Content-Type")
 	mediaType, _, err := mime.ParseMediaType(contentType)
 	if err != nil || mediaType != "text/html" {
-		caddy.Log().Info("DIAG turmeric skip content type", zap.String("content_type", contentType), zap.Error(err))
 		iw.startPass()
 		return
 	}
 	kind, ok := decodeKindFor(h)
 	if !ok {
-		caddy.Log().Info("DIAG turmeric skip encoding", zap.String("content_encoding", h.Get("Content-Encoding")))
 		iw.startPass()
 		return
 	}
 	iw.plan = iw.handler.buildInjectionPlan(iw.request, iw.config, h, iw.trace, kind)
 	if iw.plan == nil {
-		caddy.Log().Info("DIAG turmeric skip nil plan")
 		iw.startPass()
 	}
 }
@@ -753,7 +748,6 @@ func (iw *injectWriter) scan(final bool) error {
 	headIdx := findHeadStart(plain)
 	if headIdx < 0 {
 		if ended || iw.holdExceeded(plain) {
-			caddy.Log().Info("DIAG turmeric skip no head", zap.Bool("ended", ended), zap.Int("plain_len", len(plain)))
 			return iw.startPass()
 		}
 		return nil
@@ -761,24 +755,20 @@ func (iw *injectWriter) scan(final bool) error {
 	tagEnd := endOfHeadTag(plain, headIdx)
 	if tagEnd < 0 {
 		if ended || iw.holdExceeded(plain) {
-			caddy.Log().Info("DIAG turmeric skip unterminated head", zap.Bool("ended", ended))
 			return iw.startPass()
 		}
 		return nil
 	}
 	if indexFold(plain[:headIdx], headMarker) >= 0 {
-		caddy.Log().Info("DIAG turmeric skip marker before head")
 		return iw.startPass()
 	}
 	checkEnd := min(tagEnd+headWindow, len(plain))
 	if indexFold(plain[tagEnd:checkEnd], headMarker) >= 0 {
 		// Already injected upstream (idempotence marker): replay untouched.
-		caddy.Log().Info("DIAG turmeric skip marker in window", zap.Int("window", checkEnd-tagEnd))
 		return iw.startPass()
 	}
 	if !ended && len(plain) < tagEnd+headWindow {
 		if iw.holdExceeded(plain) {
-			caddy.Log().Info("DIAG turmeric skip hold exceeded", zap.Int("plain_len", len(plain)), zap.Int("raw_len", len(iw.raw)))
 			return iw.startPass()
 		}
 		return nil
@@ -1101,4 +1091,3 @@ func asciiFoldEq(b []byte, s string) bool {
 	return true
 }
 
-// DIAG lines are temporary; removed once the injection skip is identified.

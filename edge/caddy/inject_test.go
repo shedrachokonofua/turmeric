@@ -1241,3 +1241,62 @@ func TestInjectResponseWriterUnwrapAndFlush(t *testing.T) {
 		t.Errorf("missing injected script in ReadFrom body: %s", rec.Body.String())
 	}
 }
+
+// embeddingReaderFromWriter reproduces the old injectWriter: it embeds caddy's
+// ResponseWriterWrapper, so the wrapper's ReadFrom is promoted, and declares
+// its own ReadFrom. io.Copy selects the promoted method and skips the outer
+// one — the bypass that served fixture/plain uninjected behind reverse_proxy.
+type embeddingReaderFromWriter struct {
+	*caddyhttp.ResponseWriterWrapper
+	ownReadFrom bool
+}
+
+func (w *embeddingReaderFromWriter) ReadFrom(src io.Reader) (int64, error) {
+	w.ownReadFrom = true
+	return io.Copy(struct{ io.Writer }{w}, src)
+}
+
+func TestPromotedReadFromBypassesOuterMethod(t *testing.T) {
+	rec := httptest.NewRecorder()
+	w := &embeddingReaderFromWriter{ResponseWriterWrapper: &caddyhttp.ResponseWriterWrapper{ResponseWriter: rec}}
+	if _, err := io.Copy(w, strings.NewReader("body")); err != nil {
+		t.Fatal(err)
+	}
+	if w.ownReadFrom {
+		t.Fatal("io.Copy reached the outer ReadFrom; the promoted method no longer wins")
+	}
+	if rec.Body.String() != "body" {
+		t.Fatalf("promoted ReadFrom wrote %q", rec.Body.String())
+	}
+}
+
+func TestInjectCopyThroughPromotedReaderFrom(t *testing.T) {
+	h := newTestInjectionHandler(t, testInjectionEdgeConfig(t))
+	req := httptest.NewRequest(http.MethodGet, "http://example.com/proxied", nil)
+	rec := httptest.NewRecorder()
+	originalBody := "<!doctype html><html><head><title>Plain</title></head><body><button data-turmeric-name=\"Buy\">Buy</button></body></html>"
+
+	next := caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Content-Length", strconv.Itoa(len(originalBody)))
+		// Write headers and body separately, as reverse_proxy's
+		// finalizeResponse does before copyResponse's io.Copy.
+		w.WriteHeader(http.StatusOK)
+		_, err := io.Copy(w, strings.NewReader(originalBody))
+		return err
+	})
+
+	if err := h.ServeHTTP(rec, req, next); err != nil {
+		t.Fatal(err)
+	}
+	if rec.Header().Get("Turmeric-Injected") != "v1" {
+		t.Fatalf("io.Copy through the promoted ReadFrom skipped injection; body: %s", rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "turmeric-config") {
+		t.Fatalf("missing injected config: %s", rec.Body.String())
+	}
+	if rec.Header().Get("Content-Length") != "" {
+		t.Errorf("injected response kept Content-Length %q", rec.Header().Get("Content-Length"))
+	}
+}
+
