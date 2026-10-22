@@ -50,6 +50,8 @@ RUN curl -fsSL -o /usr/local/bin/minio \
         "https://github.com/minio/mc/releases/download/${MC_VERSION}/mc.linux-amd64.${MC_VERSION}" \
     && echo "${MC_SHA256}  /usr/local/bin/mc" | sha256sum -c - \
     && chmod 755 /usr/local/bin/minio /usr/local/bin/mc
+COPY --from=docker.io/library/node:24-bookworm-slim@sha256:a5f4366e834695d5f363b920c104953a535d3a9864d1bdf74566a0ebe01daee5 \
+    /usr/local/bin/node /usr/local/bin/node
 COPY --from=docker.io/library/golang:1.26.10-bookworm@sha256:fe3da92a5cb2881e4aa75e625cb0b7c50571632fb4cf340cbe53e6ccdcffdd51 \
     /usr/local/go /usr/local/go
 COPY --from=docker.io/alpine/helm:4.3.0@sha256:a6cf54599ccb99d90cf0712b30f03fdb3cab062e6b94e0418cc4db7e8a1464b2 \

@@ -399,6 +399,7 @@ mod tests {
             api: config::ApiConfig {
                 listen: "127.0.0.1:8082".parse().expect("socket address"),
             },
+            object_storage: None,
         }
     }
 

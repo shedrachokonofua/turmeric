@@ -1034,12 +1034,12 @@ mod tests {
         ))
     }
 
-    fn storage_env(pairs: Vec<(&'static str, String)>) -> impl Fn(&str) -> Option<String> {
+    fn storage_env(extra: Vec<(&'static str, String)>) -> impl Fn(&str) -> Option<String> {
         let mut pairs = vec![
             (S3_ACCESS_KEY_ID_ENV, "minio".to_owned()),
             (S3_SECRET_ACCESS_KEY_ENV, "minio-secret".to_owned()),
         ];
-        pairs.extend(pairs);
+        pairs.extend(extra);
         load_with(pairs)
     }
 

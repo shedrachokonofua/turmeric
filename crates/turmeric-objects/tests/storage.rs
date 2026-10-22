@@ -90,7 +90,7 @@ async fn put_get_head_list_and_delete_round_trip() {
         .into_iter()
         .map(|entry| entry.key)
         .collect();
-    assert_eq!(keys, [replay]);
+    assert_eq!(keys, [replay.clone()]);
 
     let assets_prefix = KeyKind::Assets.prefix(&project).unwrap();
     let assets = storage.list(&assets_prefix).await.unwrap();

@@ -1,8 +1,8 @@
 //! Key builders for the three object-storage prefixes of spec §8.2:
 //!
-//! - [`replay_key`]: `replay/{project_id}/{session_id}/{chunk}`
-//! - [`asset_key`]: `assets/{project_id}/{hash}`
-//! - [`sourcemap_key`]: `sourcemaps/{project_id}/{release}/{path}`
+//! - [`replay_key`][]: `replay/{project_id}/{session_id}/{chunk}`
+//! - [`asset_key`][]: `assets/{project_id}/{hash}`
+//! - [`sourcemap_key`][]: `sourcemaps/{project_id}/{release}/{path}`
 //!
 //! Every segment is validated before it is joined, so a caller-supplied ID or
 //! path can never add a segment, climb out of the prefix with `..`, or turn an
