@@ -5,9 +5,16 @@
 use chrono::{DateTime, Duration, Utc};
 use serde_json::{Map, Value, json};
 use thiserror::Error;
-use turmeric_protocol::ingested::{IngestedBatch, IngestedEvent};
-use turmeric_protocol::redact::{redact_text, redact_url};
-use turmeric_protocol::wire::{Batch, Event, EventProperties};
+use turmeric_protocol::ingested::{
+    IngestedAttribution, IngestedBatch, IngestedBody, IngestedErrorRecord, IngestedErrors,
+    IngestedEvent, IngestedLoafScript, IngestedNetwork, IngestedNetworkRecord, IngestedStackFrame,
+    IngestedTiming, IngestedVitalRecord, IngestedVitals,
+};
+use turmeric_protocol::redact::{redact_headers, redact_text, redact_url};
+use turmeric_protocol::wire::{
+    Batch, CapturedBody, ErrorRecord, Event, EventProperties, LoafScript, NetworkRecord,
+    ResourceTiming, VitalAttribution, VitalRecord,
+};
 use turmeric_token::Claims;
 use uuid::Uuid;
 use woothee::parser::Parser;
@@ -75,14 +82,38 @@ pub enum NormalizeError {
     SentAt,
 }
 
-/// Builds the batch the worker consumes. `claims` is the verified token: its
-/// user, session and project override anything the payload says.
+/// The four channels of one accepted batch. An empty channel is not published.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Channels {
+    pub events: IngestedBatch,
+    pub network: IngestedNetwork,
+    pub errors: IngestedErrors,
+    pub vitals: IngestedVitals,
+}
+
+impl std::ops::Deref for Channels {
+    type Target = IngestedBatch;
+
+    fn deref(&self) -> &IngestedBatch {
+        &self.events
+    }
+}
+
+impl std::ops::DerefMut for Channels {
+    fn deref_mut(&mut self) -> &mut IngestedBatch {
+        &mut self.events
+    }
+}
+
+/// Builds the channel messages the worker consumes. `claims` is the verified
+/// token: its user, session and project override anything the payload says.
+/// A record that cannot be stored is dropped, the same way an event is.
 pub fn normalize_batch(
     batch: Batch,
     claims: &Claims,
     facts: RequestFacts<'_>,
     received_at: DateTime<Utc>,
-) -> Result<IngestedBatch, NormalizeError> {
+) -> Result<Channels, NormalizeError> {
     if batch.batch_id.is_empty() {
         return Err(NormalizeError::EmptyBatchId);
     }
@@ -104,7 +135,22 @@ pub fn normalize_batch(
         .into_iter()
         .filter_map(|event| normalize_event(event, &ctx))
         .collect();
-    Ok(IngestedBatch {
+    let network = batch
+        .network
+        .into_iter()
+        .filter_map(|record| normalize_network(record, &ctx))
+        .collect();
+    let errors = batch
+        .errors
+        .into_iter()
+        .filter_map(|record| normalize_error(record, &ctx))
+        .collect();
+    let vitals = batch
+        .vitals
+        .into_iter()
+        .filter_map(|record| normalize_vital(record, &ctx))
+        .collect();
+    let envelope = Envelope {
         batch_id: batch.batch_id,
         project_id: claims.project.clone(),
         received_at,
@@ -113,8 +159,64 @@ pub fn normalize_batch(
         attempt: batch.attempt,
         token_session_id: claims.session_id.clone(),
         token_user: claims.user.clone(),
-        events,
+    };
+    Ok(Channels {
+        events: IngestedBatch {
+            batch_id: envelope.batch_id.clone(),
+            project_id: envelope.project_id.clone(),
+            received_at: envelope.received_at,
+            sent_at: envelope.sent_at,
+            skew_ms: envelope.skew_ms,
+            attempt: envelope.attempt,
+            token_session_id: envelope.token_session_id.clone(),
+            token_user: envelope.token_user.clone(),
+            events,
+        },
+        network: IngestedNetwork {
+            batch_id: envelope.batch_id.clone(),
+            project_id: envelope.project_id.clone(),
+            received_at: envelope.received_at,
+            sent_at: envelope.sent_at,
+            skew_ms: envelope.skew_ms,
+            attempt: envelope.attempt,
+            token_session_id: envelope.token_session_id.clone(),
+            token_user: envelope.token_user.clone(),
+            records: network,
+        },
+        errors: IngestedErrors {
+            batch_id: envelope.batch_id.clone(),
+            project_id: envelope.project_id.clone(),
+            received_at: envelope.received_at,
+            sent_at: envelope.sent_at,
+            skew_ms: envelope.skew_ms,
+            attempt: envelope.attempt,
+            token_session_id: envelope.token_session_id.clone(),
+            token_user: envelope.token_user.clone(),
+            records: errors,
+        },
+        vitals: IngestedVitals {
+            batch_id: envelope.batch_id,
+            project_id: envelope.project_id,
+            received_at: envelope.received_at,
+            sent_at: envelope.sent_at,
+            skew_ms: envelope.skew_ms,
+            attempt: envelope.attempt,
+            token_session_id: envelope.token_session_id,
+            token_user: envelope.token_user,
+            records: vitals,
+        },
     })
+}
+
+struct Envelope {
+    batch_id: String,
+    project_id: String,
+    received_at: DateTime<Utc>,
+    sent_at: DateTime<Utc>,
+    skew_ms: i64,
+    attempt: u32,
+    token_session_id: String,
+    token_user: Option<String>,
 }
 
 struct EventContext<'a> {
@@ -162,6 +264,153 @@ fn normalize_event(event: Event, ctx: &EventContext<'_>) -> Option<IngestedEvent
         trace_id,
         span_id,
     })
+}
+
+fn record_ts(raw: &str, ctx: &EventContext<'_>) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
+    let client_ts = parse_time(raw)?;
+    let ts = corrected_ts(
+        client_ts,
+        ctx.skew_ms,
+        ctx.received_at,
+        Duration::seconds(TS_HORIZON_SECS),
+    )?;
+    Some((client_ts, ts))
+}
+
+fn enum_name<T: serde::Serialize>(value: T) -> String {
+    serde_json::to_value(value)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+/// Returns `None` for a record that cannot be stored: a bad UUID or a time
+/// older than the horizon. URLs, bodies and headers take the redaction floor.
+fn normalize_network(record: NetworkRecord, ctx: &EventContext<'_>) -> Option<IngestedNetworkRecord> {
+    let uuid = Uuid::parse_str(&record.uuid).ok()?;
+    let (client_ts, ts) = record_ts(&record.ts, ctx)?;
+    Some(IngestedNetworkRecord {
+        uuid,
+        distinct_id: ctx.claims.user.clone().unwrap_or(record.distinct_id),
+        session_id: record.session_id,
+        client_ts,
+        ts,
+        method: record.method,
+        url: redact_url(&record.url),
+        status: record.status,
+        initiator: enum_name(record.initiator),
+        start: record.start,
+        duration: record.duration,
+        timing: timing_of(record.timing),
+        request_headers: redact_headers(&record.request_headers),
+        response_headers: redact_headers(&record.response_headers),
+        request_body: record.request_body.map(body_of),
+        response_body: record.response_body.map(body_of),
+        trace_id: normalize_hex_id(&record.trace_id.unwrap_or_default(), 32),
+        span_id: normalize_hex_id(&record.span_id.unwrap_or_default(), 16),
+        error: record.error.as_deref().map(redact_text),
+    })
+}
+
+fn timing_of(timing: ResourceTiming) -> IngestedTiming {
+    IngestedTiming {
+        dns: timing.dns,
+        connect: timing.connect,
+        tls: timing.tls,
+        request: timing.request,
+        response: timing.response,
+    }
+}
+
+fn body_of(body: CapturedBody) -> IngestedBody {
+    IngestedBody {
+        body: body.body.as_deref().map(redact_text),
+        truncated: body.truncated,
+        original_size: body.original_size,
+    }
+}
+
+fn normalize_error(record: ErrorRecord, ctx: &EventContext<'_>) -> Option<IngestedErrorRecord> {
+    let uuid = Uuid::parse_str(&record.uuid).ok()?;
+    let (client_ts, ts) = record_ts(&record.ts, ctx)?;
+    Some(IngestedErrorRecord {
+        uuid,
+        distinct_id: ctx.claims.user.clone().unwrap_or(record.distinct_id),
+        session_id: record.session_id,
+        client_ts,
+        ts,
+        kind: enum_name(record.kind),
+        level: record.level.map(enum_name),
+        message: redact_text(&record.message),
+        type_name: record.type_name,
+        stack: record
+            .stack
+            .into_iter()
+            .map(|frame| IngestedStackFrame {
+                url: redact_url(&frame.url),
+                function: frame.function,
+                line: frame.line,
+                column: frame.column,
+            })
+            .collect(),
+        args: record.args.iter().map(|arg| redact_text(arg)).collect(),
+        url: redact_url(&record.url),
+        release: record.release,
+    })
+}
+
+fn normalize_vital(record: VitalRecord, ctx: &EventContext<'_>) -> Option<IngestedVitalRecord> {
+    let uuid = Uuid::parse_str(&record.uuid).ok()?;
+    let (client_ts, ts) = record_ts(&record.ts, ctx)?;
+    Some(IngestedVitalRecord {
+        uuid,
+        distinct_id: ctx.claims.user.clone().unwrap_or(record.distinct_id),
+        session_id: record.session_id,
+        client_ts,
+        ts,
+        name: enum_name(record.name),
+        value: record.value,
+        rating: record.rating.map(enum_name),
+        navigation_type: record.navigation_type,
+        attribution: attribution_of(record.attribution),
+        loaf_scripts: record.loaf_scripts.into_iter().map(script_of).collect(),
+        profile: record.profile.as_deref().map(redact_url),
+    })
+}
+
+fn attribution_of(attribution: VitalAttribution) -> IngestedAttribution {
+    IngestedAttribution {
+        input_delay: attribution.input_delay,
+        processing_duration: attribution.processing_duration,
+        presentation_delay: attribution.presentation_delay,
+        interaction_target: attribution.interaction_target.as_deref().map(redact_text),
+        time_to_first_byte: attribution.time_to_first_byte,
+        resource_load_delay: attribution.resource_load_delay,
+        resource_load_duration: attribution.resource_load_duration,
+        element_render_delay: attribution.element_render_delay,
+        element: attribution.element.as_deref().map(redact_text),
+        resource_url: attribution.resource_url.as_deref().map(redact_url),
+        largest_shift_target: attribution.largest_shift_target.as_deref().map(redact_text),
+        largest_shift_value: attribution.largest_shift_value,
+        load_state: attribution.load_state,
+        dns_duration: attribution.dns_duration,
+        connection_duration: attribution.connection_duration,
+        request_duration: attribution.request_duration,
+        waiting_duration: attribution.waiting_duration,
+        cache_duration: attribution.cache_duration,
+    }
+}
+
+fn script_of(script: LoafScript) -> IngestedLoafScript {
+    IngestedLoafScript {
+        source_url: redact_url(&script.source_url),
+        function: script.function,
+        invoker: script.invoker,
+        invoker_type: script.invoker_type,
+        start: script.start,
+        duration: script.duration,
+        forced_style_and_layout_duration: script.forced_style_and_layout_duration,
+    }
 }
 
 /// Redacts the properties the spec names. Every other property passes through
@@ -549,5 +798,220 @@ mod tests {
         let mut ok = batch(json!([]));
         ok.batch_id = "6f1c3a9e-2b7d-4c1a-8e5f-0d9a7b3c2e14".into();
         assert!(normalize_batch(ok, &claims(None), RequestFacts::default(), received()).is_ok());
+    }
+
+    fn channel_batch(extra: Value) -> Batch {
+        let mut value = json!({
+            "batch_id": "batch-1",
+            "sent_at": SENT,
+            "attempt": 3,
+            "sdk": {"name": "turmeric-js", "version": "0.1.0"},
+            "events": [],
+        });
+        for (key, item) in extra.as_object().unwrap() {
+            value[key] = item.clone();
+        }
+        serde_json::from_value(value).expect("valid wire batch")
+    }
+
+    #[test]
+    fn a_network_record_is_redacted_and_a_bad_one_is_dropped() {
+        let out = normalize_batch(
+            channel_batch(json!({
+                "network": [
+                    {
+                        "uuid": UUID,
+                        "ts": "2026-10-20T11:59:59.000Z",
+                        "session_id": "sdk-session",
+                        "distinct_id": "anon-1",
+                        "method": "POST",
+                        "url": "https://api.example/v1?token=abc",
+                        "status": 201,
+                        "initiator": "fetch",
+                        "start": 12.0,
+                        "duration": 40.0,
+                        "timing": {"dns": 1.0, "connect": null, "tls": null, "request": null, "response": null},
+                        "request_headers": {"Authorization": "Bearer secret", "Content-Type": "application/json"},
+                        "response_headers": {"X-Request-Id": "abc"},
+                        "request_body": {"body": "{\"email\":\"ada@example.com\"}", "truncated": false, "original_size": 28},
+                        "response_body": null,
+                        "trace_id": "0AF7651916CD43DD8448EB211C80319C",
+                        "span_id": "not-hex",
+                        "error": null
+                    },
+                    {
+                        "uuid": "not-a-uuid",
+                        "ts": "2026-10-20T11:59:59.000Z",
+                        "session_id": "sdk-session",
+                        "distinct_id": "anon-1",
+                        "method": "GET",
+                        "url": "https://api.example/v2",
+                        "status": null,
+                        "initiator": "xhr",
+                        "start": 0.0,
+                        "duration": 0.0,
+                        "timing": {"dns": null, "connect": null, "tls": null, "request": null, "response": null},
+                        "request_headers": {},
+                        "response_headers": {},
+                        "request_body": null,
+                        "response_body": null,
+                        "trace_id": null,
+                        "span_id": null,
+                        "error": null
+                    }
+                ]
+            })),
+            &claims(Some("user-7")),
+            RequestFacts::default(),
+            received(),
+        )
+        .expect("batch normalizes");
+        assert_eq!(out.network.records.len(), 1);
+        let record = &out.network.records[0];
+        assert_eq!(record.distinct_id, "user-7");
+        assert_eq!(record.url, "https://api.example/v1?token=[REDACTED:oauth]");
+        assert_eq!(record.request_headers["Authorization"], "[REDACTED:header]");
+        assert_eq!(record.request_headers["Content-Type"], "application/json");
+        assert_eq!(record.response_headers["X-Request-Id"], "abc");
+        assert_eq!(
+            record.request_body.as_ref().unwrap().body.as_deref(),
+            Some(r#"{"email":"[REDACTED:email]"}"#)
+        );
+        assert_eq!(record.trace_id, "0af7651916cd43dd8448eb211c80319c");
+        assert_eq!(record.span_id, "");
+        assert_eq!(record.initiator, "fetch");
+        assert!(out.events.events.is_empty());
+    }
+
+    #[test]
+    fn an_error_record_redacts_message_args_and_urls() {
+        let out = normalize_batch(
+            channel_batch(json!({
+                "errors": [{
+                    "uuid": UUID,
+                    "ts": "2026-10-20T11:59:59.000Z",
+                    "session_id": "sdk-session",
+                    "distinct_id": "anon-1",
+                    "kind": "console",
+                    "level": "error",
+                    "message": "failed for ada@example.com",
+                    "type": "TypeError",
+                    "stack": [{"url": "https://app.example/app.js?token=abc", "function": "render", "line": 10, "column": 4}],
+                    "args": ["token=abc"],
+                    "url": "https://app.example/page?code=xyz",
+                    "release": "2026.10.20"
+                }]
+            })),
+            &claims(None),
+            RequestFacts::default(),
+            received(),
+        )
+        .expect("batch normalizes");
+        let record = &out.errors.records[0];
+        assert_eq!(record.kind, "console");
+        assert_eq!(record.level.as_deref(), Some("error"));
+        assert_eq!(record.type_name, "TypeError");
+        assert_eq!(record.message, "failed for [REDACTED:email]");
+        assert_eq!(record.stack[0].url, "https://app.example/app.js?token=[REDACTED:oauth]");
+        assert_eq!(record.stack[0].function, "render");
+        assert_eq!(record.args, vec!["token=[REDACTED:oauth]".to_owned()]);
+        assert_eq!(record.url, "https://app.example/page?code=[REDACTED:oauth]");
+        assert_eq!(record.release, "2026.10.20");
+    }
+
+    #[test]
+    fn an_old_error_is_dropped() {
+        let out = normalize_batch(
+            channel_batch(json!({
+                "errors": [{
+                    "uuid": UUID,
+                    "ts": "2026-10-18T12:00:00.000Z",
+                    "session_id": "sdk-session",
+                    "distinct_id": "anon-1",
+                    "kind": "exception",
+                    "level": null,
+                    "message": "old",
+                    "type": "",
+                    "stack": [],
+                    "args": [],
+                    "url": "",
+                    "release": ""
+                }]
+            })),
+            &claims(None),
+            RequestFacts::default(),
+            received(),
+        )
+        .expect("batch normalizes");
+        assert!(out.errors.records.is_empty());
+    }
+
+    #[test]
+    fn a_vital_redacts_attribution_and_the_profile() {
+        let out = normalize_batch(
+            channel_batch(json!({
+                "vitals": [{
+                    "uuid": UUID,
+                    "ts": "2026-10-20T11:59:59.000Z",
+                    "session_id": "sdk-session",
+                    "distinct_id": "anon-1",
+                    "name": "inp",
+                    "value": 180.0,
+                    "rating": "needs-improvement",
+                    "navigation_type": "navigate",
+                    "attribution": {
+                        "input_delay": 20.0,
+                        "processing_duration": null,
+                        "presentation_delay": null,
+                        "interaction_target": "button ada@example.com",
+                        "time_to_first_byte": null,
+                        "resource_load_delay": null,
+                        "resource_load_duration": null,
+                        "element_render_delay": null,
+                        "element": null,
+                        "resource_url": "https://cdn.example/a.js?token=abc",
+                        "largest_shift_target": null,
+                        "largest_shift_value": null,
+                        "load_state": null,
+                        "dns_duration": null,
+                        "connection_duration": null,
+                        "request_duration": null,
+                        "waiting_duration": null,
+                        "cache_duration": null
+                    },
+                    "loaf_scripts": [{
+                        "source_url": "https://cdn.example/a.js?code=abc",
+                        "function": "onClick",
+                        "invoker": "BUTTON.onclick",
+                        "invoker_type": "event-listener",
+                        "start": 1.0,
+                        "duration": 2.0,
+                        "forced_style_and_layout_duration": 0.5
+                    }],
+                    "profile": "profiles/user@example.com"
+                }]
+            })),
+            &claims(None),
+            RequestFacts::default(),
+            received(),
+        )
+        .expect("batch normalizes");
+        let record = &out.vitals.records[0];
+        assert_eq!(record.name, "inp");
+        assert_eq!(record.rating.as_deref(), Some("needs-improvement"));
+        assert_eq!(record.attribution.interaction_target.as_deref(), Some("button [REDACTED:email]"));
+        assert_eq!(record.attribution.resource_url.as_deref(), Some("https://cdn.example/a.js?token=[REDACTED:oauth]"));
+        assert_eq!(record.loaf_scripts[0].source_url, "https://cdn.example/a.js?code=[REDACTED:oauth]");
+        assert_eq!(record.loaf_scripts[0].function, "onClick");
+        assert_eq!(record.profile.as_deref(), Some("profiles/[REDACTED:email]"));
+    }
+
+    #[test]
+    fn an_old_sdk_batch_without_channels_stays_empty() {
+        let out = normalize_batch(batch(json!([])), &claims(None), RequestFacts::default(), received())
+            .expect("batch normalizes");
+        assert!(out.network.records.is_empty());
+        assert!(out.errors.records.is_empty());
+        assert!(out.vitals.records.is_empty());
     }
 }

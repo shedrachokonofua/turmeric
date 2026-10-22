@@ -3,6 +3,7 @@
 //! output is one of those tokens, which no rule matches, so both functions are
 //! idempotent: `f(f(x)) == f(x)`.
 
+use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
 use regex::{Captures, Regex};
@@ -174,4 +175,43 @@ fn is_oauth_param(raw_key: &str) -> bool {
     form_urlencoded::parse(raw_key.as_bytes())
         .next()
         .is_some_and(|(key, _)| OAUTH_PARAMS.contains(&&*key))
+}
+
+/// Header names whose values are always replaced. The floor is not a
+/// configuration: a project setting cannot put one of these back.
+const DENIED_HEADERS: &[&str] = &[
+    "authorization",
+    "cookie",
+    "set-cookie",
+    "proxy-authorization",
+    "x-api-key",
+];
+
+static HEADER_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)token|secret|session").expect("header denylist pattern")
+});
+
+/// Whether `name` is on the header denylist floor: an exact denied name, or
+/// any name containing `token`, `secret` or `session`. Matching is
+/// case-insensitive.
+pub fn header_denied(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    DENIED_HEADERS.contains(&lower.as_str()) || HEADER_PATTERN.is_match(&lower)
+}
+
+/// Replaces the value of every denied header with `[REDACTED:header]`. A
+/// header that is not denied is left as sent. The name is kept, so a reader
+/// can see that the header was present.
+pub fn redact_headers(headers: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    headers
+        .iter()
+        .map(|(name, value)| {
+            let value = if header_denied(name) {
+                "[REDACTED:header]".to_owned()
+            } else {
+                value.clone()
+            };
+            (name.clone(), value)
+        })
+        .collect()
 }

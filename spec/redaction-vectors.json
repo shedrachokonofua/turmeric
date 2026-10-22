@@ -54,4 +54,20 @@
     {"input": "ht\ttps://u:p@host.test/cb?code=abc", "output": "ht\ttps://host.test/cb?code=[REDACTED:oauth]"},
     {"input": "https://app.example/#/cb?code=abc&state=xyz", "output": "https://app.example/#/cb?code=[REDACTED:oauth]&state=[REDACTED:oauth]"}
   ]
+  "headers": [
+    {"input": {"Authorization": "Bearer secret", "Content-Type": "application/json"}, "output": {"Authorization": "[REDACTED:header]", "Content-Type": "application/json"}},
+    {"input": {"authorization": "Bearer secret"}, "output": {"authorization": "[REDACTED:header]"}},
+    {"input": {"Cookie": "sid=abc", "Set-Cookie": "sid=abc", "Proxy-Authorization": "Basic abc", "X-Api-Key": "k"}, "output": {"Cookie": "[REDACTED:header]", "Proxy-Authorization": "[REDACTED:header]", "Set-Cookie": "[REDACTED:header]", "X-Api-Key": "[REDACTED:header]"}},
+    {"input": {"X-Access-Token": "t", "X-Client-Secret": "s", "X-Session-Id": "1"}, "output": {"X-Access-Token": "[REDACTED:header]", "X-Client-Secret": "[REDACTED:header]", "X-Session-Id": "[REDACTED:header]"}},
+    {"input": {"x-request-id": "abc", "Accept": "text/html"}, "output": {"Accept": "text/html", "x-request-id": "abc"}},
+    {"input": {"X-Token": "[REDACTED:header]"}, "output": {"X-Token": "[REDACTED:header]"}}
+  ],
+  "body": [
+    {"input": "{\"email\":\"ada@example.com\",\"page\":2}", "output": "{\"email\":\"[REDACTED:email]\",\"page\":2}"},
+    {"input": "Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln", "output": "Bearer [REDACTED:jwt]"},
+    {"input": "card 4539 1488 0343 6467", "output": "card [REDACTED:card]"},
+    {"input": "order 123456789", "output": "order [REDACTED:digits]"},
+    {"input": "{\"ok\":true}", "output": "{\"ok\":true}"},
+    {"input": null, "output": null}
+  ]
 }
