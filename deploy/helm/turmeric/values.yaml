@@ -1,6 +1,10 @@
 image:
   repository: ""
   digest: ""
+telemetry:
+  # OTLP/HTTP endpoint of aether's collector; empty keeps export off and
+  # roles log JSON to stderr only (spec §18).
+  otlpEndpoint: ""
 secrets:
   name: ""
   keys:

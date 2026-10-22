@@ -3,7 +3,7 @@
 //! rule lives in [`crate::pipeline`].
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_nats::header::{HeaderMap, NATS_MESSAGE_ID};
 use axum::{
@@ -19,6 +19,7 @@ use http_body_util::LengthLimitError;
 use serde::Deserialize;
 use serde_json::json;
 use turmeric_protocol::{SubjectKind, ingest_subject};
+use turmeric_telemetry::Metrics;
 
 use crate::normalize::RequestFacts;
 use crate::pipeline::{self, KeyLookup, Limits, Rejection};
@@ -38,6 +39,9 @@ pub struct AppState {
     /// The server's `max_payload`, read once after connecting. Reading it per
     /// request would couple every request to the live client.
     pub max_payload: usize,
+    /// Ingest/NATS metrics (spec §18). Injected so tests record into a
+    /// fresh in-memory handle instead of the process-global one.
+    pub metrics: Metrics,
 }
 
 #[derive(Deserialize)]
@@ -87,15 +91,22 @@ async fn ingest(
     Query(query): Query<IngestQuery>,
     request: Request,
 ) -> Response {
+    let started = Instant::now();
+    let response = ingest_inner(&state, &query, request).await;
+    state.metrics.record_ingest_request(started.elapsed());
+    response
+}
+
+async fn ingest_inner(state: &AppState, query: &IngestQuery, request: Request) -> Response {
     let origin = request.headers().get(header::ORIGIN).cloned();
     let user_agent = header_text(&request, header::USER_AGENT);
     let country = header_text_named(&request, "cf-ipcountry");
     let received_at = chrono::Utc::now();
     let gzipped = query.c.as_deref() == Some("gzip");
 
-    let body = match read_body(request.into_body(), &state).await {
+    let body = match read_body(request.into_body(), state).await {
         Ok(bytes) => bytes,
-        Err(status) => return finish(&state, origin.as_ref(), status),
+        Err(status) => return finish(state, origin.as_ref(), status),
     };
 
     let token = query.t.as_deref().unwrap_or_default();
@@ -120,31 +131,55 @@ async fn ingest(
         },
     ) {
         Ok(batch) => batch,
-        Err(rejection) => return reject(&state, origin.as_ref(), rejection),
+        Err(rejection) => return reject(state, origin.as_ref(), rejection),
     };
 
     let payload = match serde_json::to_vec(&batch) {
         Ok(payload) => payload,
-        Err(_) => return finish(&state, origin.as_ref(), StatusCode::INTERNAL_SERVER_ERROR),
+        Err(_) => {
+            tracing::error!("ingest: serializing an accepted batch failed");
+            return finish(state, origin.as_ref(), StatusCode::INTERNAL_SERVER_ERROR);
+        }
     };
     if let Err(rejection) = pipeline::check_publishable(payload.len(), state.max_payload) {
-        return reject(&state, origin.as_ref(), rejection);
+        return reject(state, origin.as_ref(), rejection);
     }
 
+    let events = u64::try_from(batch.events.len()).unwrap_or(u64::MAX);
     let subject = ingest_subject(&batch.project_id, SubjectKind::Events);
     let mut headers = HeaderMap::new();
     headers.insert(NATS_MESSAGE_ID, batch.batch_id.as_str());
-    let published = match state
+    let submit_started = Instant::now();
+    let pending = match state
         .jetstream
         .publish_with_headers(subject, headers, Bytes::from(payload))
         .await
     {
-        Ok(pending) => pending.await,
-        Err(_) => return finish(&state, origin.as_ref(), StatusCode::SERVICE_UNAVAILABLE),
+        Ok(pending) => {
+            state
+                .metrics
+                .record_nats_publish("submit", submit_started.elapsed());
+            pending
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "ingest: NATS publish failed");
+            return finish(state, origin.as_ref(), StatusCode::SERVICE_UNAVAILABLE);
+        }
     };
-    match published {
-        Ok(_) => finish(&state, origin.as_ref(), StatusCode::OK),
-        Err(_) => finish(&state, origin.as_ref(), StatusCode::SERVICE_UNAVAILABLE),
+    let puback_started = Instant::now();
+    match pending.await {
+        Ok(_) => {
+            state
+                .metrics
+                .record_nats_publish("puback", puback_started.elapsed());
+            state.metrics.record_batch_accepted(events);
+            tracing::debug!(events, "ingest: batch accepted");
+            finish(state, origin.as_ref(), StatusCode::OK)
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "ingest: NATS PubAck failed");
+            finish(state, origin.as_ref(), StatusCode::SERVICE_UNAVAILABLE)
+        }
     }
 }
 
@@ -172,6 +207,8 @@ fn is_length_limit(err: &axum::Error) -> bool {
 }
 
 fn reject(state: &AppState, origin: Option<&HeaderValue>, rejection: Rejection) -> Response {
+    state.metrics.record_batch_rejected(rejection.error_key());
+    tracing::debug!(reason = rejection.error_key(), status = rejection.status(), "ingest: batch rejected");
     let status = StatusCode::from_u16(rejection.status()).unwrap_or(StatusCode::BAD_REQUEST);
     let mut response = (
         status,
@@ -268,6 +305,7 @@ mod tests {
             body_timeout: Duration::from_secs(10),
             max_raw_bytes: 524_288,
             max_payload,
+            metrics: Metrics::in_memory(),
         })
     }
 
@@ -404,6 +442,33 @@ mod tests {
             .expect("request builds");
         let response = app.oneshot(request).await.expect("responds");
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn a_rejected_request_records_the_rejection_reason_and_latency() {
+        let Some(mut state) = state().await else {
+            return;
+        };
+        // Rejection happens before any NATS publish; the fresh handle only
+        // observes this request's recordings.
+        let metrics = Metrics::in_memory();
+        state.metrics = metrics.clone();
+        let app = router(state);
+        let response = app
+            .oneshot(post_with(Some(ORIGIN), "{}", "not-a-token"))
+            .await
+            .expect("responds");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let snapshot = metrics.snapshot();
+        assert_eq!(
+            snapshot.counter("turmeric.ingest.batches_rejected", &[("reason", "malformed")]),
+            1
+        );
+        assert_eq!(snapshot.counter("turmeric.ingest.batches_accepted", &[]), 0);
+        assert_eq!(
+            snapshot.histogram("turmeric.ingest.request_duration", &[]).0,
+            1
+        );
     }
 
     #[tokio::test]

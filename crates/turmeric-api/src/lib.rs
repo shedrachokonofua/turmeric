@@ -10,6 +10,7 @@ pub use edge::EdgeSettings;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Instant;
 
 use axum::{
     Router,
@@ -21,6 +22,7 @@ use axum::{
 };
 use serde_json::json;
 use subtle::ConstantTimeEq as _;
+use turmeric_telemetry::Metrics;
 
 /// Shared by every request. `api_token` is the project's bearer token; the
 /// `/api` routes compare it in constant time. `edge` backs
@@ -31,6 +33,9 @@ pub struct AppState {
     pub api_token: Arc<str>,
     pub clickhouse: clickhouse::Client,
     pub edge: Arc<EdgeSettings>,
+    /// HTTP metrics (spec §18); injected so tests assert recordings from a
+    /// fresh in-memory handle instead of the process-global one.
+    pub metrics: Metrics,
 }
 
 /// Everything the API role needs to start. `api_token` is compared against the
@@ -56,6 +61,7 @@ pub async fn serve(
         api_token: settings.api_token.into(),
         clickhouse: settings.clickhouse,
         edge: settings.edge.into(),
+        metrics: turmeric_telemetry::metrics(),
     };
     let listener = tokio::net::TcpListener::bind(listen)
         .await
@@ -80,7 +86,28 @@ pub fn router(state: AppState) -> Router {
         .route("/healthz", get(healthz))
         .route("/", get(|| async { Redirect::permanent("/app/") }))
         .merge(assets::router())
+        .layer(middleware::from_fn_with_state(state.clone(), record_http))
         .with_state(state)
+}
+
+/// Records `turmeric.http.request_duration` per matched route template.
+/// Unmatched paths record as `unmatched` so a scanner cannot mint labels.
+async fn record_http(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let route = request
+        .extensions()
+        .get::<axum::extract::MatchedPath>()
+        .map_or("unmatched", |matched| matched.as_str())
+        .to_owned();
+    let started = Instant::now();
+    let response = next.run(request).await;
+    state
+        .metrics
+        .record_http_request(&route, response.status().as_u16(), started.elapsed());
+    response
 }
 
 async fn healthz() -> StatusCode {
@@ -196,6 +223,7 @@ mod tests {
             api_token: "dev-api-token".into(),
             clickhouse: clickhouse::Client::default().with_url("http://127.0.0.1:1"),
             edge: EdgeSettings::default().into(),
+            metrics: Metrics::in_memory(),
         })
     }
 
@@ -279,5 +307,58 @@ mod tests {
     async fn a_missing_asset_with_an_extension_is_not_found() {
         let response = send("/app/missing.js", None).await;
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn http_requests_record_latency_by_route_and_status() {
+        let metrics = Metrics::in_memory();
+        let app = router(AppState {
+            project_id: "dev".into(),
+            api_token: "dev-api-token".into(),
+            clickhouse: clickhouse::Client::default().with_url("http://127.0.0.1:1"),
+            edge: EdgeSettings::default().into(),
+            metrics: metrics.clone(),
+        });
+        for path in ["/healthz", "/api/v1/events", "/no-such-route"] {
+            let response = app
+                .clone()
+                .oneshot(
+                    HttpRequest::builder()
+                        .uri(path)
+                        .body(Body::empty())
+                        .expect("request"),
+                )
+                .await
+                .expect("router responds");
+            let _ = response.status();
+        }
+        let snapshot = metrics.snapshot();
+        assert_eq!(
+            snapshot
+                .histogram(
+                    "turmeric.http.request_duration",
+                    &[("route", "/healthz"), ("status", "200")]
+                )
+                .0,
+            1
+        );
+        assert_eq!(
+            snapshot
+                .histogram(
+                    "turmeric.http.request_duration",
+                    &[("route", "/api/v1/events"), ("status", "401")]
+                )
+                .0,
+            1
+        );
+        assert_eq!(
+            snapshot
+                .histogram(
+                    "turmeric.http.request_duration",
+                    &[("route", "unmatched"), ("status", "404")]
+                )
+                .0,
+            1
+        );
     }
 }

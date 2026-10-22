@@ -50,6 +50,7 @@ pub async fn serve(
         body_timeout: settings.body_timeout,
         max_raw_bytes,
         max_payload,
+        metrics: turmeric_telemetry::metrics(),
     };
     let listener = tokio::net::TcpListener::bind(settings.listen)
         .await

@@ -3,7 +3,7 @@
 //! acked once the insert lands, naked with backoff when it fails, and
 //! terminated when its payload can never decode.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow};
 use async_nats::jetstream::{
@@ -14,6 +14,7 @@ use async_nats::jetstream::{
 use clickhouse::Client;
 use futures_util::StreamExt as _;
 use turmeric_protocol::{STREAM_NAME, SubjectKind, ingest_subject, ingested::IngestedBatch};
+use turmeric_telemetry::Metrics;
 
 use crate::insert::insert_batch;
 
@@ -26,6 +27,9 @@ pub struct WriterSettings {
     pub consumer_name: String,
     pub project_id: String,
     pub retention_days: u32,
+    /// ClickHouse/lag metrics (spec §18); injected so tests can assert
+    /// recordings from a fresh in-memory handle.
+    pub metrics: Metrics,
 }
 
 /// How a delivered message must be settled once its batch has been handled.
@@ -89,6 +93,10 @@ pub async fn run(
                 .with_context(|| format!("creating consumer {}", settings.consumer_name));
         }
     };
+    // Poll pending from consumer info so `ch-writer` lag is visible even
+    // when no batch is flowing; polling on delivery (plus once at startup)
+    // bounds the rate without a timer task.
+    record_lag(&consumer, &settings).await;
     let mut messages = consumer
         .messages()
         .await
@@ -103,7 +111,18 @@ pub async fn run(
         let message = next
             .ok_or_else(|| anyhow!("consumer {} stopped delivering", settings.consumer_name))?
             .context("receiving from the consumer")?;
+        record_lag(&consumer, &settings).await;
         deliver(&client, &settings, created_nanos, &message).await?;
+        record_lag(&consumer, &settings).await;
+    }
+}
+
+async fn record_lag(consumer: &pull::Consumer<pull::Config>, settings: &WriterSettings) {
+    match consumer.info().await {
+        Ok(info) => settings
+            .metrics
+            .record_consumer_lag(&settings.consumer_name, info.num_pending),
+        Err(err) => tracing::debug!(error = %err, "ch-writer: consumer info for lag failed"),
     }
 }
 
@@ -141,15 +160,20 @@ pub async fn store(
     let batch: IngestedBatch = match serde_json::from_slice(&message.payload) {
         Ok(batch) => batch,
         Err(err) => {
-            eprintln!("ch-writer: terminating undecodable batch at sequence {sequence}: {err}");
+            tracing::warn!(sequence, error = %err, "ch-writer: terminating undecodable batch");
             return Ok(Disposition::Term);
         }
     };
     let token = dedup_token(created_nanos, sequence, sequence);
-    match insert_batch(client, &batch, &token, settings.retention_days).await {
+    let insert_started = Instant::now();
+    let result = insert_batch(client, &batch, &token, settings.retention_days).await;
+    settings
+        .metrics
+        .record_clickhouse_insert(insert_started.elapsed(), result.is_err());
+    match result {
         Ok(()) => Ok(Disposition::Ack),
         Err(err) => {
-            eprintln!("ch-writer: batch {token} not written, retrying: {err:#}");
+            tracing::warn!(token = %token, error = %format!("{err:#}"), "ch-writer: batch not written, retrying");
             Ok(Disposition::Nak(nak_delay(info.delivered)))
         }
     }

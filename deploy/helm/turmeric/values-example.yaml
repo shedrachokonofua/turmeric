@@ -1,6 +1,8 @@
 image:
   repository: example.test/turmeric
   digest: sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+telemetry:
+  otlpEndpoint: http://collector.example.test:4318
 secrets:
   name: turmeric-secrets
 config:

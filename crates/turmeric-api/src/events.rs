@@ -146,7 +146,7 @@ pub async fn list(
         query = query.bind(cursor.ts_millis).bind(cursor.uuid);
     }
     let mut rows: Vec<EventRow> = query.fetch_all().await.map_err(|err| {
-        eprintln!("api: events query failed: {err}");
+        tracing::error!(error = %err, "api: events query failed");
         Problem::internal()
     })?;
 
@@ -262,7 +262,7 @@ pub async fn counts(
         .fetch_all()
         .await
         .map_err(|err| {
-            eprintln!("api: counts query failed: {err}");
+            tracing::error!(error = %err, "api: counts query failed");
             Problem::internal()
         })?;
 
@@ -313,10 +313,7 @@ impl EventView {
     fn from_row(row: EventRow) -> Result<Self, Problem> {
         let properties: Map<String, Value> =
             serde_json::from_str(&row.properties).map_err(|err| {
-                eprintln!(
-                    "api: stored properties for {} are not a JSON object: {err}",
-                    row.uuid
-                );
+                tracing::error!(uuid = %row.uuid, error = %err, "api: stored properties are not a JSON object");
                 Problem::internal()
             })?;
         Ok(Self {
