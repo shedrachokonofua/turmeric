@@ -129,7 +129,7 @@ export function computeIndices(el: Element): { nth_child: number; nth_of_type: n
   }
 }
 
-export function buildElementChain(target: Element, sensitive: boolean): WireElement[] {
+export function buildElementChain(target: Element, sensitive: boolean, maskAllText = false): WireElement[] {
   const chain: WireElement[] = [];
   let curr: Element | null = target;
 
@@ -181,7 +181,7 @@ export function buildElementChain(target: Element, sensitive: boolean): WireElem
     }
 
     let text: string | null = null;
-    if (!sensitive) {
+    if (!sensitive && !maskAllText) {
       const direct = extractDirectText(curr);
       if (direct.length > 0) {
         text = redactText(direct).slice(0, 255);
@@ -208,7 +208,7 @@ export function buildElementChain(target: Element, sensitive: boolean): WireElem
   return chain;
 }
 
-export function resolveElementName(target: Element, sensitive: boolean): string | null {
+export function resolveElementName(target: Element, sensitive: boolean, maskAllText = false): string | null {
   try {
     const turmericName = target.getAttribute("data-turmeric-name");
     if (turmericName && turmericName.trim().length > 0) {
@@ -230,7 +230,7 @@ export function resolveElementName(target: Element, sensitive: boolean): string 
       return redactText(placeholder.trim()).slice(0, 255);
     }
 
-    if (!sensitive) {
+    if (!sensitive && !maskAllText) {
       const direct = extractDirectText(target);
       if (direct.length > 0) {
         return redactText(direct).slice(0, 255);

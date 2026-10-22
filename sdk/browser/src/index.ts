@@ -189,6 +189,7 @@ async function startInit(opts: TurmericOptions): Promise<Turmeric> {
     initAutocapture({
       enqueue: capture.enqueue,
       touchSession: () => void recordActivity(),
+      maskAllText: opts.maskAllText === true,
     });
   }
   if (features.navigation) {

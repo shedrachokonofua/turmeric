@@ -178,3 +178,27 @@ test("emitted autocapture batches validate against the wire schema", async () =>
   expect(validate(sent[0])).toBe(true);
   expect(validate.errors ?? []).toEqual([]);
 });
+
+test("mask_all_text drops direct text but keeps explicit names", () => {
+  document.body.innerHTML = '<div>Account balance<button id="target" data-turmeric-name="Buy" aria-label="Purchase">Confidential</button></div>';
+  const events: Record<string, unknown>[] = [];
+  cleanups.push(initAutocapture({
+    enqueue: (_name, properties) => events.push(properties),
+    touchSession: () => {},
+    maskAllText: true,
+  }));
+  document.querySelector("#target")!.dispatchEvent(new Event("click", { bubbles: true }));
+  expect(events).toHaveLength(1);
+  expect(events[0]!.$el_text).toBeNull();
+  expect(events[0]!.$el_name).toBe("Buy");
+  const chain = events[0]!.$elements as WireElement[];
+  expect(chain.every((el) => el.text === null)).toBe(true);
+  expect(JSON.stringify(events)).not.toContain("Confidential");
+  expect(JSON.stringify(events)).not.toContain("Account balance");
+});
+
+test("without mask_all_text direct text is still captured", () => {
+  const { events } = capture('<button id="target">Buy</button>');
+  expect(events[0]!.$el_text).toBe("Buy");
+  expect(events[0]!.$el_name).toBe("Buy");
+});
