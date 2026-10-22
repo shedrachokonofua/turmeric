@@ -286,7 +286,10 @@ fn enum_name<T: serde::Serialize>(value: T) -> String {
 
 /// Returns `None` for a record that cannot be stored: a bad UUID or a time
 /// older than the horizon. URLs, bodies and headers take the redaction floor.
-fn normalize_network(record: NetworkRecord, ctx: &EventContext<'_>) -> Option<IngestedNetworkRecord> {
+fn normalize_network(
+    record: NetworkRecord,
+    ctx: &EventContext<'_>,
+) -> Option<IngestedNetworkRecord> {
     let uuid = Uuid::parse_str(&record.uuid).ok()?;
     let (client_ts, ts) = record_ts(&record.ts, ctx)?;
     Some(IngestedNetworkRecord {
@@ -912,7 +915,10 @@ mod tests {
         assert_eq!(record.level.as_deref(), Some("error"));
         assert_eq!(record.type_name, "TypeError");
         assert_eq!(record.message, "failed for [REDACTED:email]");
-        assert_eq!(record.stack[0].url, "https://app.example/app.js?token=[REDACTED:oauth]");
+        assert_eq!(
+            record.stack[0].url,
+            "https://app.example/app.js?token=[REDACTED:oauth]"
+        );
         assert_eq!(record.stack[0].function, "render");
         assert_eq!(record.args, vec!["token=[REDACTED:oauth]".to_owned()]);
         assert_eq!(record.url, "https://app.example/page?code=[REDACTED:oauth]");
@@ -999,17 +1005,31 @@ mod tests {
         let record = &out.vitals.records[0];
         assert_eq!(record.name, "inp");
         assert_eq!(record.rating.as_deref(), Some("needs-improvement"));
-        assert_eq!(record.attribution.interaction_target.as_deref(), Some("button [REDACTED:email]"));
-        assert_eq!(record.attribution.resource_url.as_deref(), Some("https://cdn.example/a.js?token=[REDACTED:oauth]"));
-        assert_eq!(record.loaf_scripts[0].source_url, "https://cdn.example/a.js?code=[REDACTED:oauth]");
+        assert_eq!(
+            record.attribution.interaction_target.as_deref(),
+            Some("button [REDACTED:email]")
+        );
+        assert_eq!(
+            record.attribution.resource_url.as_deref(),
+            Some("https://cdn.example/a.js?token=[REDACTED:oauth]")
+        );
+        assert_eq!(
+            record.loaf_scripts[0].source_url,
+            "https://cdn.example/a.js?code=[REDACTED:oauth]"
+        );
         assert_eq!(record.loaf_scripts[0].function, "onClick");
         assert_eq!(record.profile.as_deref(), Some("profiles/[REDACTED:email]"));
     }
 
     #[test]
     fn an_old_sdk_batch_without_channels_stays_empty() {
-        let out = normalize_batch(batch(json!([])), &claims(None), RequestFacts::default(), received())
-            .expect("batch normalizes");
+        let out = normalize_batch(
+            batch(json!([])),
+            &claims(None),
+            RequestFacts::default(),
+            received(),
+        )
+        .expect("batch normalizes");
         assert!(out.network.records.is_empty());
         assert!(out.errors.records.is_empty());
         assert!(out.vitals.records.is_empty());

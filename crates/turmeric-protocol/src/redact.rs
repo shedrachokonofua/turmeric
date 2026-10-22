@@ -187,9 +187,8 @@ const DENIED_HEADERS: &[&str] = &[
     "x-api-key",
 ];
 
-static HEADER_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)token|secret|session").expect("header denylist pattern")
-});
+static HEADER_PATTERN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)token|secret|session").expect("header denylist pattern"));
 
 /// Whether `name` is on the header denylist floor: an exact denied name, or
 /// any name containing `token`, `secret` or `session`. Matching is

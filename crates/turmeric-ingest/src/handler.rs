@@ -18,7 +18,7 @@ use bytes::Bytes;
 use http_body_util::LengthLimitError;
 use serde::Deserialize;
 use serde_json::json;
-use turmeric_protocol::{SubjectKind, ingest_subject};
+use turmeric_protocol::ingest_subject;
 use turmeric_telemetry::Metrics;
 
 use crate::normalize::RequestFacts;
@@ -152,13 +152,14 @@ async fn ingest_inner(state: &AppState, query: &IngestQuery, request: Request) -
     // on, and one failure refuses the request. A retry republishes the same
     // `<batch_id>:<channel>` ids, so the channels that already landed dedupe.
     let submit_started = Instant::now();
-    let mut pending = Vec::with_capacity(messages.len());
-    for message in &messages {
+    let channel_count = messages.len();
+    let mut pending = Vec::with_capacity(channel_count);
+    for message in messages {
         let mut headers = HeaderMap::new();
         headers.insert(NATS_MESSAGE_ID, message.msg_id.as_str());
         let subject = ingest_subject(&batch.project_id, message.kind);
         match jetstream
-            .publish_with_headers(subject, headers, Bytes::from(message.payload.clone()))
+            .publish_with_headers(subject, headers, Bytes::from(message.payload))
             .await
         {
             Ok(ack) => pending.push(ack),
@@ -188,8 +189,11 @@ async fn ingest_inner(state: &AppState, query: &IngestQuery, request: Request) -
     state
         .metrics
         .record_nats_publish("puback", puback_started.elapsed());
-    state.metrics.record_batch_accepted(events);
-    tracing::debug!(events, channels = messages.len(), "ingest: batch accepted");
+    tracing::debug!(
+        events,
+        channels = channel_count,
+        "ingest: batch accepted"
+    );
     finish(state, origin.as_ref(), StatusCode::OK)
 }
 

@@ -53,7 +53,7 @@
     {"input": "/p://y@z?code=abc", "output": "/p://y@z?code=[REDACTED:oauth]"},
     {"input": "ht\ttps://u:p@host.test/cb?code=abc", "output": "ht\ttps://host.test/cb?code=[REDACTED:oauth]"},
     {"input": "https://app.example/#/cb?code=abc&state=xyz", "output": "https://app.example/#/cb?code=[REDACTED:oauth]&state=[REDACTED:oauth]"}
-  ]
+  ],
   "headers": [
     {"input": {"Authorization": "Bearer secret", "Content-Type": "application/json"}, "output": {"Authorization": "[REDACTED:header]", "Content-Type": "application/json"}},
     {"input": {"authorization": "Bearer secret"}, "output": {"authorization": "[REDACTED:header]"}},

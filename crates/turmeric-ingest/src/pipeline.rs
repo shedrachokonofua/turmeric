@@ -11,7 +11,6 @@ use std::io::Read;
 
 use chrono::{DateTime, Utc};
 use flate2::read::GzDecoder;
-use turmeric_protocol::ingested::IngestedBatch;
 use turmeric_protocol::SubjectKind;
 use turmeric_protocol::wire::Batch;
 use turmeric_token::{Claims, TokenError};
@@ -151,10 +150,22 @@ pub fn accept(
 }
 
 fn channel_session_mismatch(batch: &Batch, session_id: &str) -> bool {
-    batch.events.iter().any(|event| event.session_id != session_id)
-        || batch.network.iter().any(|record| record.session_id != session_id)
-        || batch.errors.iter().any(|record| record.session_id != session_id)
-        || batch.vitals.iter().any(|record| record.session_id != session_id)
+    batch
+        .events
+        .iter()
+        .any(|event| event.session_id != session_id)
+        || batch
+            .network
+            .iter()
+            .any(|record| record.session_id != session_id)
+        || batch
+            .errors
+            .iter()
+            .any(|record| record.session_id != session_id)
+        || batch
+            .vitals
+            .iter()
+            .any(|record| record.session_id != session_id)
 }
 
 /// One channel ready to publish. `msg_id` is `<batch_id>:<channel>`, so a
@@ -169,17 +180,50 @@ pub struct Outbound {
 /// Serializes each non-empty channel. An empty channel is not published. A
 /// channel whose JSON exceeds `max_payload` refuses the whole batch, so the
 /// browser retries all of them together.
-pub fn outbound(channels: &normalize::Channels, max_payload: usize) -> Result<Vec<Outbound>, Rejection> {
+pub fn outbound(
+    channels: &normalize::Channels,
+    max_payload: usize,
+) -> Result<Vec<Outbound>, Rejection> {
+    let batch_id = channels.events.batch_id.as_str();
     let mut messages = Vec::new();
-    push(&mut messages, SubjectKind::Events, &channels.events, channels.events.events.len(), max_payload)?;
-    push(&mut messages, SubjectKind::Network, &channels.network, channels.network.records.len(), max_payload)?;
-    push(&mut messages, SubjectKind::Errors, &channels.errors, channels.errors.records.len(), max_payload)?;
-    push(&mut messages, SubjectKind::Vitals, &channels.vitals, channels.vitals.records.len(), max_payload)?;
+    push(
+        &mut messages,
+        batch_id,
+        SubjectKind::Events,
+        &channels.events,
+        channels.events.events.len(),
+        max_payload,
+    )?;
+    push(
+        &mut messages,
+        batch_id,
+        SubjectKind::Network,
+        &channels.network,
+        channels.network.records.len(),
+        max_payload,
+    )?;
+    push(
+        &mut messages,
+        batch_id,
+        SubjectKind::Errors,
+        &channels.errors,
+        channels.errors.records.len(),
+        max_payload,
+    )?;
+    push(
+        &mut messages,
+        batch_id,
+        SubjectKind::Vitals,
+        &channels.vitals,
+        channels.vitals.records.len(),
+        max_payload,
+    )?;
     Ok(messages)
 }
 
 fn push<T: serde::Serialize>(
     messages: &mut Vec<Outbound>,
+    batch_id: &str,
     kind: SubjectKind,
     value: &T,
     records: usize,
@@ -190,18 +234,12 @@ fn push<T: serde::Serialize>(
     }
     let payload = serde_json::to_vec(value).map_err(|_| Rejection::Malformed)?;
     check_publishable(payload.len(), max_payload)?;
-    let batch_id = batch_id_of(value).ok_or(Rejection::Malformed)?;
     messages.push(Outbound {
         kind,
         msg_id: format!("{batch_id}:{}", kind.as_str()),
         payload,
     });
     Ok(())
-}
-
-fn batch_id_of<T: serde::Serialize>(value: &T) -> Option<String> {
-    let value = serde_json::to_value(value).ok()?;
-    value.get("batch_id")?.as_str().map(str::to_owned)
 }
 
 fn normalize_checked(
@@ -684,22 +722,44 @@ mod tests {
         let bytes = serde_json::to_vec(&body).unwrap();
         let channels = run(ORIGIN, &token(ORIGIN, "dev"), &bytes, false, &limits()).unwrap();
         let messages = outbound(&channels, 1_048_576).unwrap();
-        let ids: Vec<_> = messages.iter().map(|message| message.msg_id.as_str()).collect();
+        let ids: Vec<_> = messages
+            .iter()
+            .map(|message| message.msg_id.as_str())
+            .collect();
         assert_eq!(
             ids,
-            ["batch-1:events", "batch-1:network", "batch-1:errors", "batch-1:vitals"]
+            [
+                "batch-1:events",
+                "batch-1:network",
+                "batch-1:errors",
+                "batch-1:vitals"
+            ]
         );
     }
 
     #[test]
     fn an_empty_channel_is_not_published() {
-        let channels = run(ORIGIN, &token(ORIGIN, "dev"), &batch_json(0), false, &limits()).unwrap();
+        let channels = run(
+            ORIGIN,
+            &token(ORIGIN, "dev"),
+            &batch_json(0),
+            false,
+            &limits(),
+        )
+        .unwrap();
         assert!(outbound(&channels, 1_048_576).unwrap().is_empty());
     }
 
     #[test]
     fn an_oversized_channel_is_413_payload_too_large() {
-        let channels = run(ORIGIN, &token(ORIGIN, "dev"), &batch_json(1), false, &limits()).unwrap();
+        let channels = run(
+            ORIGIN,
+            &token(ORIGIN, "dev"),
+            &batch_json(1),
+            false,
+            &limits(),
+        )
+        .unwrap();
         let err = outbound(&channels, 8);
         assert_eq!(err, Err(Rejection::PayloadTooLarge));
     }
@@ -716,7 +776,13 @@ mod tests {
             "events": [],
             "network": [record("network"), record("network")],
         });
-        let err = run(ORIGIN, &token(ORIGIN, "dev"), &serde_json::to_vec(&body).unwrap(), false, &few);
+        let err = run(
+            ORIGIN,
+            &token(ORIGIN, "dev"),
+            &serde_json::to_vec(&body).unwrap(),
+            false,
+            &few,
+        );
         assert_eq!(err, Err(Rejection::TooManyEvents));
     }
 
@@ -732,7 +798,13 @@ mod tests {
             "events": [],
             "network": [record],
         });
-        let err = run(ORIGIN, &token(ORIGIN, "dev"), &serde_json::to_vec(&body).unwrap(), false, &limits());
+        let err = run(
+            ORIGIN,
+            &token(ORIGIN, "dev"),
+            &serde_json::to_vec(&body).unwrap(),
+            false,
+            &limits(),
+        );
         assert_eq!(err, Err(Rejection::SessionMismatch));
     }
 }

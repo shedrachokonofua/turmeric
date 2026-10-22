@@ -351,7 +351,7 @@ fn mixed_batch(batch_id: &str, sent_at: &str) -> String {
     .to_string()
 }
 
-async fn stored_on(js: &jetstream::Context, subject: &str) -> u64 {
+async fn stored_on(js: &jetstream::Context, subject: &str) -> usize {
     let stream = js
         .get_stream(turmeric_protocol::STREAM_NAME)
         .await

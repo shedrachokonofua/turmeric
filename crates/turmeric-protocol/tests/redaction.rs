@@ -40,7 +40,11 @@ fn header_vectors_replace_denied_values_and_keep_the_rest() {
         let input = map_of(&case["input"]);
         let output = map_of(&case["output"]);
         assert_eq!(redact_headers(&input), output, "{input:?}");
-        assert_eq!(redact_headers(&output), output, "not idempotent: {output:?}");
+        assert_eq!(
+            redact_headers(&output),
+            output,
+            "not idempotent: {output:?}"
+        );
     }
 }
 
@@ -84,6 +88,11 @@ fn map_of(value: &Value) -> BTreeMap<String, String> {
         .as_object()
         .expect("header map")
         .iter()
-        .map(|(key, value)| (key.clone(), value.as_str().expect("header value").to_owned()))
+        .map(|(key, value)| {
+            (
+                key.clone(),
+                value.as_str().expect("header value").to_owned(),
+            )
+        })
         .collect()
 }
