@@ -64,6 +64,19 @@ function tokenOf(url: string): string | null {
   return new URL(url).searchParams.get("t");
 }
 
+function sessionOf(url: string): string | null {
+  try {
+    const token = tokenOf(url);
+    if (token === null) return null;
+    const encoded = token.split(".")[1];
+    if (encoded === undefined) return null;
+    const payload: unknown = JSON.parse(Buffer.from(encoded, "base64url").toString());
+    return isRecord(payload) && typeof payload.session_id === "string" ? payload.session_id : null;
+  } catch {
+    return null;
+  }
+}
+
 // Cookies are set per context before navigation: the stub cookie passes forward_auth,
 // and turmeric_consent selects the consent mode the edge evaluates.
 async function authenticate(context: BrowserContext, consent?: string) {
@@ -161,13 +174,16 @@ test.describe("edge-injected SDK behind Caddy", () => {
 
     const renewRequest = page.waitForRequest(req => req.url() === `${GATED}/_turmeric/renew` && req.method() === "POST");
     const renewResponse = page.waitForResponse(res => res.url() === `${GATED}/_turmeric/renew`);
-    const ingestRequest = page.waitForRequest(req => req.url().startsWith(`${GATED}/_turmeric/e?`) && req.method() === "POST");
-    const ingestResponse = page.waitForResponse(res => res.url().startsWith(`${GATED}/_turmeric/e?`));
+    // Registered before the reset, these waits also match the initial
+    // pageview ingest under the injected session; only later requests
+    // are post-reset.
     await page.evaluate(() => window.turmeric.instance!.reset());
+    const after = await page.evaluate(() => window.turmeric.instance!.getSessionId());
+    const ingestRequest = page.waitForRequest(req => req.url().startsWith(`${GATED}/_turmeric/e?`) && req.method() === "POST" && sessionOf(req.url()) === after);
+    const ingestResponse = page.waitForResponse(res => res.url().startsWith(`${GATED}/_turmeric/e?`) && sessionOf(res.url()) === after);
     await page.getByRole("button", { name: "Buy", exact: true }).click();
     await page.evaluate(() => window.turmeric.instance!.flush());
 
-    const after = await page.evaluate(() => window.turmeric.instance!.getSessionId());
     expect(after).not.toBe(before);
     expect(renewedSessionOf(await renewRequest)).toBe(after);
     const renewed = parseRenewed(await (await renewResponse).json());
