@@ -557,7 +557,11 @@ mod tests {
             received(),
         )
         .expect("batch normalizes");
-        out.events.events.into_iter().next().expect("the event survives")
+        out.events
+            .events
+            .into_iter()
+            .next()
+            .expect("the event survives")
     }
 
     #[test]
