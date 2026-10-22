@@ -131,13 +131,7 @@ fn redact_oauth_params(input: &str, text: bool) -> String {
 /// Replaces one `key=value` starting at `key_start` when the key names an
 /// OAuth parameter. `copied` advances past the replaced value, so the caller's
 /// scan skips it.
-fn redact_key_at(
-    input: &str,
-    key_start: usize,
-    text: bool,
-    out: &mut String,
-    copied: &mut usize,
-) {
+fn redact_key_at(input: &str, key_start: usize, text: bool, out: &mut String, copied: &mut usize) {
     if key_start < *copied || key_start >= input.len() {
         return;
     }
