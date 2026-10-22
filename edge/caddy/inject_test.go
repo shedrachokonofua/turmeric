@@ -18,19 +18,25 @@ import (
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
 )
 
+const testRemoteConfig = `{"autocapture":true,"canvas":false,"console":true,"errors":true,"flush_interval_ms":5000,"frustration":true,"mask_all_text":false,"navigation":true,"network":true,"network_bodies":true,"profiling":false,"replay":true,"sample_rate":1.0,"vitals":true}`
+
 func testInjectionEdgeConfig(t *testing.T, origins ...string) *EdgeConfig {
+	t.Helper()
+	return testInjectionEdgeConfigWithRemote(t, testRemoteConfig, origins...)
+}
+
+func testInjectionEdgeConfigWithRemote(t *testing.T, rawConfig string, origins ...string) *EdgeConfig {
 	t.Helper()
 	if len(origins) == 0 {
 		origins = []string{"http://example.com", "https://example.com"}
 	}
 	key := []byte(strings.Repeat("k", 32))
-	rawConfig := json.RawMessage(`{"autocapture":true,"flush_interval_ms":5000,"navigation":true,"sample_rate":1.0}`)
 	signed, err := SignRemoteConfig(RemoteConfigClaims{
 		Kid:     "k1",
 		Project: "dev",
 		Version: 1,
 		Iat:     1792454400,
-		Config:  rawConfig,
+		Config:  json.RawMessage(rawConfig),
 	}, key)
 	if err != nil {
 		t.Fatal(err)
@@ -897,6 +903,96 @@ func TestInjectConsentModes(t *testing.T) {
 			t.Errorf("expected consent flags in config JSON")
 		}
 	})
+}
+
+func TestInjectDocumentPolicy(t *testing.T) {
+	htmlDoc := "<!doctype html><html><head><title>Policy</title></head><body>App</body></html>"
+	for _, tc := range []struct {
+		name      string
+		cookie    string
+		profiling bool
+		want      string
+	}{
+		{"profiling switch off", "analytics", false, ""},
+		{"profiling with analytics", "analytics", true, "js-profiling"},
+		{"profiling with replay grant", "analytics,replay", true, "js-profiling"},
+		{"profiling cookieless", "", true, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			remote := testRemoteConfig
+			if tc.profiling {
+				remote = strings.Replace(remote, `"profiling":false`, `"profiling":true`, 1)
+			}
+			h := newTestInjectionHandler(t, testInjectionEdgeConfigWithRemote(t, remote))
+			req := httptest.NewRequest(http.MethodGet, "http://example.com/", nil)
+			if tc.cookie != "" {
+				req.AddCookie(&http.Cookie{Name: "turmeric_consent", Value: tc.cookie})
+			}
+			rec := httptest.NewRecorder()
+			next := caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
+				w.Header().Set("Content-Type", "text/html")
+				_, err := w.Write([]byte(htmlDoc))
+				return err
+			})
+			if err := h.ServeHTTP(rec, req, next); err != nil {
+				t.Fatal(err)
+			}
+			if got := rec.Header().Get("Document-Policy"); got != tc.want {
+				t.Errorf("Document-Policy = %q, want %q", got, tc.want)
+			}
+			if tc.want != "" && rec.Header().Get("Turmeric-Injected") != "v1" {
+				t.Errorf("expected an injected page")
+			}
+		})
+	}
+}
+
+func TestAddDocumentPolicyPreservesUpstreamPolicies(t *testing.T) {
+	h := http.Header{}
+	h.Set("Document-Policy", "sync-xhr")
+	addDocumentPolicy(h, "js-profiling")
+	addDocumentPolicy(h, "js-profiling")
+	if got := h.Get("Document-Policy"); got != "sync-xhr, js-profiling" {
+		t.Errorf("Document-Policy = %q", got)
+	}
+}
+
+func TestInjectBootstrapRemoteConfigIsFlattened(t *testing.T) {
+	h := newTestInjectionHandler(t, testInjectionEdgeConfig(t))
+	req := httptest.NewRequest(http.MethodGet, "http://example.com/", nil)
+	req.AddCookie(&http.Cookie{Name: "turmeric_consent", Value: "analytics"})
+	rec := httptest.NewRecorder()
+	next := caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
+		w.Header().Set("Content-Type", "text/html")
+		_, err := w.Write([]byte("<!doctype html><html><head></head><body>App</body></html>"))
+		return err
+	})
+	if err := h.ServeHTTP(rec, req, next); err != nil {
+		t.Fatal(err)
+	}
+	want := `"remote_config":{"autocapture":true,"canvas":false,"console":true,"errors":true,"flush_interval_ms":5000,"frustration":true,"mask_all_text":false,"navigation":true,"network":true,"network_bodies":true,"profiling":false,"replay":true,"sample_rate":1,"vitals":true,"version":1}`
+	if !strings.Contains(rec.Body.String(), want) {
+		t.Errorf("injected remote_config does not match the flattened contract")
+	}
+}
+
+func TestInjectRejectsIncompleteRemoteConfig(t *testing.T) {
+	incomplete := strings.Replace(testRemoteConfig, `"network_bodies":true,`, "", 1)
+	h := newTestInjectionHandler(t, testInjectionEdgeConfigWithRemote(t, incomplete))
+	req := httptest.NewRequest(http.MethodGet, "http://example.com/", nil)
+	req.AddCookie(&http.Cookie{Name: "turmeric_consent", Value: "analytics"})
+	rec := httptest.NewRecorder()
+	next := caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
+		w.Header().Set("Content-Type", "text/html")
+		_, err := w.Write([]byte("<!doctype html><html><head></head><body>App</body></html>"))
+		return err
+	})
+	if err := h.ServeHTTP(rec, req, next); err != nil {
+		t.Fatal(err)
+	}
+	if rec.Header().Get("Turmeric-Injected") != "" {
+		t.Errorf("expected no injection with an incomplete remote config")
+	}
 }
 
 func TestInjectTraceparentPropagation(t *testing.T) {

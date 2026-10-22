@@ -1,16 +1,9 @@
 import type { TurmericOptions } from "./index.ts";
+import { effectiveFeatures, type CaptureSwitches, type ConsentGrants } from "./features.ts";
 
-export interface InjectedConsent {
-  analytics: boolean;
-  replay: boolean;
-  network: boolean;
-}
+export type InjectedConsent = ConsentGrants;
 
-export interface InjectedRemoteConfig {
-  autocapture: boolean;
-  flush_interval_ms: number;
-  navigation: boolean;
-  sample_rate: number;
+export interface InjectedRemoteConfig extends CaptureSwitches {
   version: number;
 }
 
@@ -51,13 +44,8 @@ export function validateInjectedConfig(raw: unknown): InjectedConfig | null {
   if (typeof consent.replay !== "boolean") return null;
   if (typeof consent.network !== "boolean") return null;
 
-  if (typeof c.remote_config !== "object" || c.remote_config === null || Array.isArray(c.remote_config)) return null;
-  const rc = c.remote_config as Record<string, unknown>;
-  if (typeof rc.autocapture !== "boolean") return null;
-  if (typeof rc.flush_interval_ms !== "number" || !Number.isSafeInteger(rc.flush_interval_ms) || rc.flush_interval_ms < 100) return null;
-  if (typeof rc.navigation !== "boolean") return null;
-  if (typeof rc.sample_rate !== "number" || !Number.isFinite(rc.sample_rate) || rc.sample_rate < 0 || rc.sample_rate > 1) return null;
-  if (typeof rc.version !== "number" || !Number.isSafeInteger(rc.version) || rc.version < 0 || rc.version > 4294967295) return null;
+  const remoteConfig = validateRemoteConfig(c.remote_config);
+  if (remoteConfig === null) return null;
 
   return {
     v: 1,
@@ -74,13 +62,7 @@ export function validateInjectedConfig(raw: unknown): InjectedConfig | null {
       replay: consent.replay,
       network: consent.network,
     },
-    remote_config: {
-      autocapture: rc.autocapture,
-      flush_interval_ms: rc.flush_interval_ms,
-      navigation: rc.navigation,
-      sample_rate: rc.sample_rate,
-      version: rc.version,
-    },
+    remote_config: remoteConfig,
   };
 }
 
@@ -99,6 +81,43 @@ export function readInjectedConfig(doc?: Document): InjectedConfig | null {
   }
 }
 
+export function validateRemoteConfig(raw: unknown): InjectedRemoteConfig | null {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
+  const rc = raw as Record<string, unknown>;
+  if (typeof rc.autocapture !== "boolean") return null;
+  if (typeof rc.canvas !== "boolean") return null;
+  if (typeof rc.console !== "boolean") return null;
+  if (typeof rc.errors !== "boolean") return null;
+  if (typeof rc.flush_interval_ms !== "number" || !Number.isSafeInteger(rc.flush_interval_ms) || rc.flush_interval_ms < 100) return null;
+  if (typeof rc.frustration !== "boolean") return null;
+  if (typeof rc.mask_all_text !== "boolean") return null;
+  if (typeof rc.navigation !== "boolean") return null;
+  if (typeof rc.network !== "boolean") return null;
+  if (typeof rc.network_bodies !== "boolean") return null;
+  if (typeof rc.profiling !== "boolean") return null;
+  if (typeof rc.replay !== "boolean") return null;
+  if (typeof rc.sample_rate !== "number" || !Number.isFinite(rc.sample_rate) || rc.sample_rate < 0 || rc.sample_rate > 1) return null;
+  if (typeof rc.vitals !== "boolean") return null;
+  if (typeof rc.version !== "number" || !Number.isSafeInteger(rc.version) || rc.version < 0 || rc.version > 4294967295) return null;
+  return {
+    autocapture: rc.autocapture,
+    canvas: rc.canvas,
+    console: rc.console,
+    errors: rc.errors,
+    flush_interval_ms: rc.flush_interval_ms,
+    frustration: rc.frustration,
+    mask_all_text: rc.mask_all_text,
+    navigation: rc.navigation,
+    network: rc.network,
+    network_bodies: rc.network_bodies,
+    profiling: rc.profiling,
+    replay: rc.replay,
+    sample_rate: rc.sample_rate,
+    vitals: rc.vitals,
+    version: rc.version,
+  };
+}
+
 export function optionsFromInjected(injected: InjectedConfig): TurmericOptions {
   return {
     token: injected.token,
@@ -107,8 +126,8 @@ export function optionsFromInjected(injected: InjectedConfig): TurmericOptions {
     ingestUrl: injected.ingest_url,
     release: injected.release ?? undefined,
     flushIntervalMs: injected.remote_config.flush_interval_ms,
-    autocapture: injected.remote_config.autocapture,
-    navigation: injected.remote_config.navigation,
+    features: effectiveFeatures(injected.remote_config, injected.consent, injected.cookieless),
+    maskAllText: injected.remote_config.mask_all_text,
     cookieless: injected.cookieless,
     sampleRate: injected.remote_config.sample_rate,
     distinctId: injected.distinct_id ?? undefined,

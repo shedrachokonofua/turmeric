@@ -84,17 +84,47 @@
         "autocapture": {
           "type": "boolean"
         },
+        "canvas": {
+          "type": "boolean"
+        },
+        "console": {
+          "type": "boolean"
+        },
+        "errors": {
+          "type": "boolean"
+        },
         "flush_interval_ms": {
           "type": "integer",
           "minimum": 100
         },
+        "frustration": {
+          "type": "boolean"
+        },
+        "mask_all_text": {
+          "type": "boolean"
+        },
         "navigation": {
+          "type": "boolean"
+        },
+        "network": {
+          "type": "boolean"
+        },
+        "network_bodies": {
+          "type": "boolean"
+        },
+        "profiling": {
+          "type": "boolean"
+        },
+        "replay": {
           "type": "boolean"
         },
         "sample_rate": {
           "type": "number",
           "minimum": 0,
           "maximum": 1
+        },
+        "vitals": {
+          "type": "boolean"
         },
         "version": {
           "type": "integer",
@@ -104,9 +134,19 @@
       },
       "required": [
         "autocapture",
+        "canvas",
+        "console",
+        "errors",
         "flush_interval_ms",
+        "frustration",
+        "mask_all_text",
         "navigation",
+        "network",
+        "network_bodies",
+        "profiling",
+        "replay",
         "sample_rate",
+        "vitals",
         "version"
       ]
     }

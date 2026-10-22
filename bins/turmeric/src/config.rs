@@ -151,7 +151,17 @@ pub struct RemoteConfigSettings {
     pub sample_rate: f64,
     pub flush_interval_ms: u64,
     pub autocapture: bool,
+    pub canvas: bool,
+    pub console: bool,
+    pub errors: bool,
+    pub frustration: bool,
+    pub mask_all_text: bool,
     pub navigation: bool,
+    pub network: bool,
+    pub network_bodies: bool,
+    pub profiling: bool,
+    pub replay: bool,
+    pub vitals: bool,
 }
 
 #[derive(Debug)]
@@ -273,7 +283,17 @@ struct RawRemoteConfig {
     sample_rate: Option<f64>,
     flush_interval_ms: Option<u64>,
     autocapture: Option<bool>,
+    canvas: Option<bool>,
+    console: Option<bool>,
+    errors: Option<bool>,
+    frustration: Option<bool>,
+    mask_all_text: Option<bool>,
     navigation: Option<bool>,
+    network: Option<bool>,
+    network_bodies: Option<bool>,
+    profiling: Option<bool>,
+    replay: Option<bool>,
+    vitals: Option<bool>,
 }
 
 impl Config {
@@ -696,7 +716,17 @@ impl RemoteConfigSettings {
             sample_rate,
             flush_interval_ms,
             autocapture: raw.autocapture.unwrap_or(true),
+            canvas: raw.canvas.unwrap_or(false),
+            console: raw.console.unwrap_or(true),
+            errors: raw.errors.unwrap_or(true),
+            frustration: raw.frustration.unwrap_or(true),
+            mask_all_text: raw.mask_all_text.unwrap_or(false),
             navigation: raw.navigation.unwrap_or(true),
+            network: raw.network.unwrap_or(true),
+            network_bodies: raw.network_bodies.unwrap_or(true),
+            profiling: raw.profiling.unwrap_or(false),
+            replay: raw.replay.unwrap_or(true),
+            vitals: raw.vitals.unwrap_or(true),
         })
     }
 }
@@ -828,7 +858,44 @@ mod tests {
         assert_eq!(config.project.remote_config.sample_rate, 1.0);
         assert_eq!(config.project.remote_config.flush_interval_ms, 3000);
         assert!(config.project.remote_config.autocapture);
+        assert!(!config.project.remote_config.canvas);
+        assert!(config.project.remote_config.console);
+        assert!(config.project.remote_config.errors);
+        assert!(config.project.remote_config.frustration);
+        assert!(!config.project.remote_config.mask_all_text);
         assert!(config.project.remote_config.navigation);
+        assert!(config.project.remote_config.network);
+        assert!(config.project.remote_config.network_bodies);
+        assert!(!config.project.remote_config.profiling);
+        assert!(config.project.remote_config.replay);
+        assert!(config.project.remote_config.vitals);
+    }
+
+    #[test]
+    fn remote_config_parses_every_capture_switch() {
+        let text = format!(
+            "{}\n[project.remote_config]\nversion = 9\nsample_rate = 0.25\nflush_interval_ms = 2500\nautocapture = false\ncanvas = true\nconsole = false\nerrors = false\nfrustration = false\nmask_all_text = true\nnavigation = false\nnetwork = false\nnetwork_bodies = false\nprofiling = true\nreplay = false\nvitals = false\n",
+            project("dev", "\"http://a.test\"", "k1", &key())
+        );
+        let remote = parse(&text, "test.toml")
+            .expect("loads")
+            .project
+            .remote_config;
+        assert_eq!(remote.version, 9);
+        assert_eq!(remote.sample_rate, 0.25);
+        assert_eq!(remote.flush_interval_ms, 2500);
+        assert!(!remote.autocapture);
+        assert!(remote.canvas);
+        assert!(!remote.console);
+        assert!(!remote.errors);
+        assert!(!remote.frustration);
+        assert!(remote.mask_all_text);
+        assert!(!remote.navigation);
+        assert!(!remote.network);
+        assert!(!remote.network_bodies);
+        assert!(remote.profiling);
+        assert!(!remote.replay);
+        assert!(!remote.vitals);
     }
 
     #[test]

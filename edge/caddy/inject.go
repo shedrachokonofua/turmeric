@@ -277,6 +277,8 @@ type injectionPlan struct {
 	insert []byte // markup placed immediately after the head start tag
 	kind   decodeKind
 	csp    map[string][]string // rewritten CSP headers to apply at commit
+	// profiling enables the Document-Policy header on the injected document.
+	profiling bool
 	// didCookie set-Cookies a freshly minted distinct ID; it is staged here
 	// and only applied when injection actually commits.
 	didCookie string
@@ -361,6 +363,7 @@ func (h *Handler) buildInjectionPlan(r *http.Request, config *EdgeConfig, header
 		insert:    bootstrapMarkup(trace, token, sessionID, distinctID, user, release, consent, remote, config.SDK.Path, config.SDK.Integrity, csp.Nonce),
 		kind:      kind,
 		csp:       csp.ModifiedHeaders,
+		profiling: consent.Categories.Analytics && remote.Profiling,
 		didCookie: didCookie,
 	}
 }
@@ -415,21 +418,45 @@ func flatRemoteConfig(claims *RemoteConfigClaims) (bootstrapRemoteConfig, error)
 	}
 	var wire struct {
 		Autocapture     *bool    `json:"autocapture"`
+		Canvas          *bool    `json:"canvas"`
+		Console         *bool    `json:"console"`
+		Errors          *bool    `json:"errors"`
 		FlushIntervalMs *int64   `json:"flush_interval_ms"`
+		Frustration     *bool    `json:"frustration"`
+		MaskAllText     *bool    `json:"mask_all_text"`
 		Navigation      *bool    `json:"navigation"`
+		Network         *bool    `json:"network"`
+		NetworkBodies   *bool    `json:"network_bodies"`
+		Profiling       *bool    `json:"profiling"`
+		Replay          *bool    `json:"replay"`
 		SampleRate      *float64 `json:"sample_rate"`
+		Vitals          *bool    `json:"vitals"`
 	}
 	if err := json.Unmarshal(claims.Config, &wire); err != nil {
 		return bootstrapRemoteConfig{}, err
 	}
-	if wire.Autocapture == nil || wire.Navigation == nil || wire.FlushIntervalMs == nil || wire.SampleRate == nil {
+	if wire.Autocapture == nil || wire.Canvas == nil || wire.Console == nil ||
+		wire.Errors == nil || wire.FlushIntervalMs == nil || wire.Frustration == nil ||
+		wire.MaskAllText == nil || wire.Navigation == nil || wire.Network == nil ||
+		wire.NetworkBodies == nil || wire.Profiling == nil || wire.Replay == nil ||
+		wire.SampleRate == nil || wire.Vitals == nil {
 		return bootstrapRemoteConfig{}, errors.New("remote config policy incomplete")
 	}
 	remote := bootstrapRemoteConfig{
 		Autocapture:     *wire.Autocapture,
+		Canvas:          *wire.Canvas,
+		Console:         *wire.Console,
+		Errors:          *wire.Errors,
 		FlushIntervalMs: *wire.FlushIntervalMs,
+		Frustration:     *wire.Frustration,
+		MaskAllText:     *wire.MaskAllText,
 		Navigation:      *wire.Navigation,
+		Network:         *wire.Network,
+		NetworkBodies:   *wire.NetworkBodies,
+		Profiling:       *wire.Profiling,
+		Replay:          *wire.Replay,
 		SampleRate:      *wire.SampleRate,
+		Vitals:          *wire.Vitals,
 		Version:         claims.Version,
 	}
 	if remote.FlushIntervalMs < 100 || !(remote.SampleRate >= 0 && remote.SampleRate <= 1) {
@@ -460,9 +487,19 @@ type bootstrapConsent struct {
 
 type bootstrapRemoteConfig struct {
 	Autocapture     bool    `json:"autocapture"`
+	Canvas          bool    `json:"canvas"`
+	Console         bool    `json:"console"`
+	Errors          bool    `json:"errors"`
 	FlushIntervalMs int64   `json:"flush_interval_ms"`
+	Frustration     bool    `json:"frustration"`
+	MaskAllText     bool    `json:"mask_all_text"`
 	Navigation      bool    `json:"navigation"`
+	Network         bool    `json:"network"`
+	NetworkBodies   bool    `json:"network_bodies"`
+	Profiling       bool    `json:"profiling"`
+	Replay          bool    `json:"replay"`
 	SampleRate      float64 `json:"sample_rate"`
+	Vitals          bool    `json:"vitals"`
 	Version         uint32  `json:"version"`
 }
 
@@ -816,12 +853,34 @@ func applyInjectionHeaders(h http.Header, plan *injectionPlan) {
 		h.Add("Vary", "Cookie")
 	}
 	h.Set(injectedHeaderName, injectedHeaderValue)
+	if plan.profiling {
+		addDocumentPolicy(h, "js-profiling")
+	}
 	for name, values := range plan.csp {
 		h[name] = values
 	}
 	if plan.didCookie != "" {
 		h["Set-Cookie"] = append(h.Values("Set-Cookie"), plan.didCookie)
 	}
+}
+
+// addDocumentPolicy adds one policy to Document-Policy, preserving policies the
+// application already set. Multiple policies are comma-separated structured
+// field members.
+func addDocumentPolicy(h http.Header, policy string) {
+	for _, value := range h.Values("Document-Policy") {
+		for _, token := range strings.Split(value, ",") {
+			if strings.EqualFold(strings.TrimSpace(token), policy) {
+				return
+			}
+		}
+	}
+	values := h.Values("Document-Policy")
+	if len(values) == 0 {
+		h.Set("Document-Policy", policy)
+		return
+	}
+	h.Set("Document-Policy", strings.Join(values, ", ")+", "+policy)
 }
 
 func varyContainsCookie(h http.Header) bool {

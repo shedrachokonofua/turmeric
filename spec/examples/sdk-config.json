@@ -15,9 +15,19 @@
   },
   "remote_config": {
     "autocapture": true,
+    "canvas": false,
+    "console": true,
+    "errors": true,
     "flush_interval_ms": 5000,
+    "frustration": true,
+    "mask_all_text": false,
     "navigation": true,
+    "network": true,
+    "network_bodies": true,
+    "profiling": false,
+    "replay": true,
     "sample_rate": 1,
+    "vitals": true,
     "version": 1
   }
 }

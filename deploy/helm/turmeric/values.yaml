@@ -38,7 +38,17 @@ config:
       sampleRate: 1.0
       flushIntervalMs: 3000
       autocapture: true
+      canvas: false
+      console: true
+      errors: true
+      frustration: true
+      maskAllText: false
       navigation: true
+      network: true
+      networkBodies: true
+      profiling: false
+      replay: true
+      vitals: true
   clickhouse:
     url: ""
     user: default

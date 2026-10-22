@@ -16,7 +16,17 @@ version = 1
 sample_rate = 1.0
 flush_interval_ms = 3000
 autocapture = true
+canvas = false
+console = true
+errors = true
+frustration = true
+mask_all_text = false
 navigation = true
+network = true
+network_bodies = true
+profiling = false
+replay = true
+vitals = true
 
 [project.signing_keys]
 k1 = "AUqmfKqmjjmvOBRJ5fhvLMtS5kgBJjHVSbOXXPycSsA"
