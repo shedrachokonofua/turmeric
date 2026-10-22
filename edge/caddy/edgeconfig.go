@@ -12,8 +12,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/caddyserver/caddy/v2"
 )
 
 // EdgeConfig is a validated snapshot; callers must treat returned snapshots as immutable.
