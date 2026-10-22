@@ -79,7 +79,7 @@ async fn put_get_head_list_and_delete_round_trip() {
         Bytes::from_static(b"replay chunk")
     );
     let meta = storage.head(&replay).await.unwrap();
-    assert_eq!(meta.size, 13);
+    assert_eq!(meta.size, b"replay chunk".len() as u64);
     assert!(meta.etag.is_some(), "{meta:?}");
 
     let replay_prefix = KeyKind::Replay.prefix(&project).unwrap();
@@ -90,7 +90,7 @@ async fn put_get_head_list_and_delete_round_trip() {
         .into_iter()
         .map(|entry| entry.key)
         .collect();
-    assert_eq!(keys, [replay.clone()]);
+    assert_eq!(keys, std::slice::from_ref(&replay));
 
     let assets_prefix = KeyKind::Assets.prefix(&project).unwrap();
     let assets = storage.list(&assets_prefix).await.unwrap();
