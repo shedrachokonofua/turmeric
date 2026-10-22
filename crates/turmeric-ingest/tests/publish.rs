@@ -86,7 +86,11 @@ async fn connect() -> Option<async_nats::Client> {
 /// Builds the stream with the spec settings and the router for `project`.
 async fn harness(
     project: &str,
-) -> Option<(axum::Router, jetstream::Context, turmeric_telemetry::Metrics)> {
+) -> Option<(
+    axum::Router,
+    jetstream::Context,
+    turmeric_telemetry::Metrics,
+)> {
     let client = connect().await?;
     let js = jetstream::new(client.clone());
     stream::ensure_stream(
@@ -181,15 +185,21 @@ async fn a_valid_post_is_200_and_lands_on_the_stream_with_its_subject_and_msg_id
     assert_eq!(snapshot.counter("turmeric.ingest.batches_accepted", &[]), 1);
     assert_eq!(snapshot.counter("turmeric.ingest.events_accepted", &[]), 1);
     assert_eq!(
-        snapshot.histogram("turmeric.nats.publish_duration", &[("stage", "submit")]).0,
+        snapshot
+            .histogram("turmeric.nats.publish_duration", &[("stage", "submit")])
+            .0,
         1
     );
     assert_eq!(
-        snapshot.histogram("turmeric.nats.publish_duration", &[("stage", "puback")]).0,
+        snapshot
+            .histogram("turmeric.nats.publish_duration", &[("stage", "puback")])
+            .0,
         1
     );
     assert_eq!(
-        snapshot.histogram("turmeric.ingest.request_duration", &[]).0,
+        snapshot
+            .histogram("turmeric.ingest.request_duration", &[])
+            .0,
         1
     );
 }
@@ -228,7 +238,9 @@ async fn an_event_on_another_session_is_403_session_mismatch_with_allow_origin()
     );
     assert_eq!(snapshot.counter("turmeric.ingest.batches_accepted", &[]), 0);
     assert_eq!(
-        snapshot.histogram("turmeric.ingest.request_duration", &[]).0,
+        snapshot
+            .histogram("turmeric.ingest.request_duration", &[])
+            .0,
         1
     );
 }

@@ -208,7 +208,11 @@ fn is_length_limit(err: &axum::Error) -> bool {
 
 fn reject(state: &AppState, origin: Option<&HeaderValue>, rejection: Rejection) -> Response {
     state.metrics.record_batch_rejected(rejection.error_key());
-    tracing::debug!(reason = rejection.error_key(), status = rejection.status(), "ingest: batch rejected");
+    tracing::debug!(
+        reason = rejection.error_key(),
+        status = rejection.status(),
+        "ingest: batch rejected"
+    );
     let status = StatusCode::from_u16(rejection.status()).unwrap_or(StatusCode::BAD_REQUEST);
     let mut response = (
         status,
@@ -461,12 +465,17 @@ mod tests {
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
         let snapshot = metrics.snapshot();
         assert_eq!(
-            snapshot.counter("turmeric.ingest.batches_rejected", &[("reason", "malformed")]),
+            snapshot.counter(
+                "turmeric.ingest.batches_rejected",
+                &[("reason", "malformed")]
+            ),
             1
         );
         assert_eq!(snapshot.counter("turmeric.ingest.batches_accepted", &[]), 0);
         assert_eq!(
-            snapshot.histogram("turmeric.ingest.request_duration", &[]).0,
+            snapshot
+                .histogram("turmeric.ingest.request_duration", &[])
+                .0,
             1
         );
     }

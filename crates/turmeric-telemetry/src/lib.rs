@@ -211,7 +211,9 @@ pub fn init(config: &Config) -> Guard {
     // installed subscriber; the first subscriber wins.
     match recorder.as_ref() {
         Recorder::Otlp(providers) => {
-            let tracer = providers.tracer_provider.tracer(config.service_name.clone());
+            let tracer = providers
+                .tracer_provider
+                .tracer(config.service_name.clone());
             let _ = tracing_subscriber::registry()
                 .with(filter)
                 .with(fmt_layer)
@@ -347,10 +349,7 @@ impl Instruments {
             .with_callback(move |observer| {
                 if let Ok(values) = callback_lag.lock() {
                     for (consumer, pending) in values.iter() {
-                        observer.observe(
-                            *pending,
-                            &[KeyValue::new("consumer", consumer.clone())],
-                        );
+                        observer.observe(*pending, &[KeyValue::new("consumer", consumer.clone())]);
                     }
                 }
             })
@@ -501,14 +500,23 @@ impl Metrics {
         }
     }
 
-    fn counter(&self, name: &'static str, instrument: &Counter<u64>, value: u64, label_pairs: Labels) {
+    fn counter(
+        &self,
+        name: &'static str,
+        instrument: &Counter<u64>,
+        value: u64,
+        label_pairs: Labels,
+    ) {
         instrument.add(value, &otel_attrs(&label_pairs));
         if let Some(instruments) = self.recorder.instruments() {
             let mut data = instruments
                 .snapshot
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            *data.counters.entry((name.to_owned(), label_pairs)).or_insert(0) += value;
+            *data
+                .counters
+                .entry((name.to_owned(), label_pairs))
+                .or_insert(0) += value;
         }
     }
 

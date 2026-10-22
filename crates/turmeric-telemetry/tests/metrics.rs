@@ -30,7 +30,10 @@ fn counters_accumulate_per_label_set() {
         1
     );
     assert_eq!(
-        snapshot.counter("turmeric.ingest.batches_rejected", &[("reason", "bad_gzip")]),
+        snapshot.counter(
+            "turmeric.ingest.batches_rejected",
+            &[("reason", "bad_gzip")]
+        ),
         0
     );
 }
@@ -41,7 +44,9 @@ fn an_in_memory_handle_records_nothing_into_another() {
     let second = Metrics::in_memory();
     first.record_batch_accepted(4);
     assert_eq!(
-        first.snapshot().counter("turmeric.ingest.events_accepted", &[]),
+        first
+            .snapshot()
+            .counter("turmeric.ingest.events_accepted", &[]),
         4
     );
     assert_eq!(
@@ -83,10 +88,15 @@ fn clickhouse_insert_records_duration_and_only_counts_failures_as_errors() {
 
     let snapshot = metrics.snapshot();
     assert_eq!(
-        snapshot.histogram("turmeric.clickhouse.insert_duration", &[]).0,
+        snapshot
+            .histogram("turmeric.clickhouse.insert_duration", &[])
+            .0,
         3
     );
-    assert_eq!(snapshot.counter("turmeric.clickhouse.insert_errors", &[]), 2);
+    assert_eq!(
+        snapshot.counter("turmeric.clickhouse.insert_errors", &[]),
+        2
+    );
 }
 
 #[test]
@@ -98,11 +108,17 @@ fn consumer_lag_gauge_keeps_the_latest_pending_per_consumer() {
 
     let snapshot = metrics.snapshot();
     assert_eq!(
-        snapshot.gauge("turmeric.ch_writer.consumer_lag", &[("consumer", "ch-writer")]),
+        snapshot.gauge(
+            "turmeric.ch_writer.consumer_lag",
+            &[("consumer", "ch-writer")]
+        ),
         3
     );
     assert_eq!(
-        snapshot.gauge("turmeric.ch_writer.consumer_lag", &[("consumer", "triggers")]),
+        snapshot.gauge(
+            "turmeric.ch_writer.consumer_lag",
+            &[("consumer", "triggers")]
+        ),
         9
     );
 }
@@ -123,11 +139,12 @@ fn http_requests_are_separated_by_route_and_status_not_raw_path() {
         (2, 0.04)
     );
     assert_eq!(
-        snapshot.histogram(
-            "turmeric.http.request_duration",
-            &[("route", "/api/v1/events"), ("status", "401")]
-        )
-        .0,
+        snapshot
+            .histogram(
+                "turmeric.http.request_duration",
+                &[("route", "/api/v1/events"), ("status", "401")]
+            )
+            .0,
         1
     );
 }

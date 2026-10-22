@@ -434,10 +434,15 @@ async fn the_writer_stores_a_published_batch_end_to_end() {
     assert_eq!(session_events(&client, &project).await, 4);
     let snapshot = metrics.snapshot();
     assert_eq!(
-        snapshot.histogram("turmeric.clickhouse.insert_duration", &[]).0,
+        snapshot
+            .histogram("turmeric.clickhouse.insert_duration", &[])
+            .0,
         1
     );
-    assert_eq!(snapshot.counter("turmeric.clickhouse.insert_errors", &[]), 0);
+    assert_eq!(
+        snapshot.counter("turmeric.clickhouse.insert_errors", &[]),
+        0
+    );
     // Lag was polled at startup/delivery; after the insert it is 0 pending.
     assert_eq!(
         snapshot.gauge(
