@@ -1,0 +1,515 @@
+//! S3-compatible object storage for replay chunks, content-addressed assets
+//! and sourcemaps (spec §8.2). Ceph RGW in production, MinIO in CI and dev.
+//!
+//! The client is [`rusty-s3`] (Sans-IO request signing and XML parsing) on
+//! [`reqwest`]: the smallest maintained combination that covers path-style
+//! endpoints, conditional writes and presigned reads. `rusty-s3` itself has
+//! three runtime dependencies (`jiff`, `url`, `percent-encoding`) plus the
+//! RustCrypto MAC crates, where `aws-sdk-s3` pulls in the Smithy stack and
+//! `object_store` pulls in Hyper/`quick-xml`/`md-5` and `aws-lc-rs` on top of
+//! the same HTTP client.
+//!
+//! Requests are sent as presigned URLs: the signature lives in the query
+//! string, so headers such as `If-None-Match` are signed through the action's
+//! header map without a separate signing path. Every request is signed
+//! immediately before it is sent, with [`REQUEST_EXPIRY`] to spare.
+//!
+//! `reqwest` is built with `rustls-no-provider`, so Rustls needs a process
+//! crypto provider. [`ensure_crypto_provider`] installs the one already in the
+//! dependency tree through `async-nats` (ring); every constructor calls it and
+//! role binaries call it before telemetry, so an HTTPS OTLP endpoint is not the
+//! first TLS user.
+
+use std::fmt;
+use std::time::Duration;
+
+use bytes::Bytes;
+use rusty_s3::actions::{
+    DeleteObject, GetObject, HeadBucket, HeadObject, ListObjectsV2, PutObject, S3Action,
+};
+use rusty_s3::{Bucket, Credentials, UrlStyle};
+use url::Url;
+
+pub mod keys;
+
+pub use keys::{KeyError, KeyKind, asset_key, replay_key, sourcemap_key};
+
+/// Presigned lifetime of the client's own requests. Long enough for a replay
+/// chunk upload over a slow link, short enough that a leaked URL is useless.
+const REQUEST_EXPIRY: Duration = Duration::from_secs(300);
+/// Connect timeout, so a wrong endpoint fails startup instead of hanging it.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Whole-request timeout. Replay chunks are small; a stuck body read should
+/// fail the batch and let the SDK retry.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+/// S3's maximum presigned-URL lifetime (seven days).
+const MAX_PRESIGN_SECS: u64 = 604_800;
+
+/// Connection settings for an S3-compatible endpoint.
+///
+/// Credentials come from the environment (`TURMERIC_S3_ACCESS_KEY_ID`,
+/// `TURMERIC_S3_SECRET_ACCESS_KEY` in `turmeric.toml` deployments) and are
+/// redacted from [`Debug`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct StorageConfig {
+    /// Endpoint base URL, such as `http://127.0.0.1:9000` or
+    /// `https://rgw.example.test:7480`.
+    pub endpoint: String,
+    /// Bucket that holds every Turmeric object.
+    pub bucket: String,
+    /// SigV4 region; RGW and MinIO ignore it beyond validating the scope.
+    pub region: String,
+    /// Path-style URLs (`endpoint/bucket/key`) instead of virtual-hosted
+    /// style. RGW deployments behind an endpoint almost always want this.
+    pub path_style: bool,
+    pub access_key_id: String,
+    pub secret_access_key: String,
+}
+
+impl fmt::Debug for StorageConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StorageConfig")
+            .field("endpoint", &self.endpoint)
+            .field("bucket", &self.bucket)
+            .field("region", &self.region)
+            .field("path_style", &self.path_style)
+            .field("access_key_id", &"<redacted>")
+            .field("secret_access_key", &"<redacted>")
+            .finish()
+    }
+}
+
+/// An S3 client for one bucket.
+#[derive(Debug, Clone)]
+pub struct Storage {
+    bucket: Bucket,
+    credentials: Credentials,
+    client: reqwest::Client,
+}
+
+/// A listed object.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjectEntry {
+    pub key: String,
+    pub size: u64,
+}
+
+/// A `HEAD` result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjectMeta {
+    pub size: u64,
+    pub etag: Option<String>,
+}
+
+/// Whether a conditional put created the object or found it already there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PutOutcome {
+    Created,
+    AlreadyExists,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("invalid object storage endpoint {endpoint:?}: {source}")]
+    Endpoint {
+        endpoint: String,
+        #[source]
+        source: url::ParseError,
+    },
+    #[error("invalid object storage bucket {bucket:?}: {source}")]
+    Bucket {
+        bucket: String,
+        #[source]
+        source: rusty_s3::BucketError,
+    },
+    #[error("cannot build the object storage HTTP client: {0}")]
+    Client(#[source] reqwest::Error),
+    #[error("object storage request for {target:?} failed: {source}")]
+    Transport {
+        target: String,
+        #[source]
+        source: reqwest::Error,
+    },
+    #[error("object storage returned {status} for {target:?}: {message}")]
+    Status {
+        status: u16,
+        target: String,
+        message: String,
+    },
+    #[error("object storage has no {target:?}")]
+    NotFound { target: String },
+    #[error("presigned URL expiry must be between 1 and {MAX_PRESIGN_SECS} seconds")]
+    Expiry,
+    #[error("cannot parse the list of {prefix:?}: {message}")]
+    List { prefix: String, message: String },
+}
+
+impl Error {
+    /// Whether the endpoint reported the target as absent.
+    #[must_use]
+    pub fn is_not_found(&self) -> bool {
+        matches!(
+            self,
+            Self::NotFound { .. } | Self::Status { status: 404, .. }
+        )
+    }
+}
+
+/// Installs ring as the process-wide Rustls crypto provider, if no component
+/// has installed one yet.
+///
+/// `reqwest` is built with `rustls-no-provider` (the alternative is compiling
+/// aws-lc-rs); Rustls panics when a TLS client is built without a provider.
+/// Installing an existing provider is not an error: whichever component runs
+/// first wins, and ring is already compiled for `async-nats`.
+pub fn ensure_crypto_provider() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
+impl Storage {
+    /// Connects to `config.endpoint`; no request is sent until the first
+    /// operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Endpoint`] or [`Error::Bucket`] when the endpoint URL
+    /// or bucket cannot form S3 URLs, and [`Error::Client`] when the HTTP
+    /// client cannot be built.
+    pub fn new(config: &StorageConfig) -> Result<Self, Error> {
+        ensure_crypto_provider();
+        let endpoint = Url::parse(&config.endpoint).map_err(|source| Error::Endpoint {
+            endpoint: config.endpoint.clone(),
+            source,
+        })?;
+        let style = if config.path_style {
+            UrlStyle::Path
+        } else {
+            UrlStyle::VirtualHost
+        };
+        let bucket = Bucket::new(
+            endpoint,
+            style,
+            config.bucket.clone(),
+            config.region.clone(),
+        )
+        .map_err(|source| Error::Bucket {
+            bucket: config.bucket.clone(),
+            source,
+        })?;
+        let client = reqwest::Client::builder()
+            .user_agent(concat!("turmeric-objects/", env!("CARGO_PKG_VERSION")))
+            .connect_timeout(CONNECT_TIMEOUT)
+            .timeout(REQUEST_TIMEOUT)
+            .build()
+            .map_err(Error::Client)?;
+        Ok(Self {
+            bucket,
+            credentials: Credentials::new(
+                config.access_key_id.clone(),
+                config.secret_access_key.clone(),
+            ),
+            client,
+        })
+    }
+
+    /// The bucket this client writes to.
+    #[must_use]
+    pub fn bucket(&self) -> &str {
+        self.bucket.name()
+    }
+
+    /// Writes `body` at `key`, replacing any existing object.
+    ///
+    /// # Errors
+    ///
+    /// Any transport or non-2xx response.
+    pub async fn put(
+        &self,
+        key: &str,
+        body: Bytes,
+        content_type: Option<&str>,
+    ) -> Result<(), Error> {
+        let mut action = PutObject::new(&self.bucket, Some(&self.credentials), key);
+        if let Some(content_type) = content_type {
+            action.headers_mut().insert("content-type", content_type);
+        }
+        let response = self
+            .send(self.client.put(action.sign(REQUEST_EXPIRY)).body(body), key)
+            .await?;
+        self.check(response, key).await?;
+        Ok(())
+    }
+
+    /// Writes `body` at `key` only when the key does not exist yet, which is
+    /// the content-addressed write: the same bytes for the same hash are a
+    /// no-op success rather than a replacement.
+    ///
+    /// # Errors
+    ///
+    /// Any transport or unexpected status. A failed `If-None-Match` is
+    /// [`PutOutcome::AlreadyExists`], not an error.
+    pub async fn put_if_absent(
+        &self,
+        key: &str,
+        body: Bytes,
+        content_type: Option<&str>,
+    ) -> Result<PutOutcome, Error> {
+        let mut action = PutObject::new(&self.bucket, Some(&self.credentials), key);
+        action.headers_mut().insert("if-none-match", "*");
+        if let Some(content_type) = content_type {
+            action.headers_mut().insert("content-type", content_type);
+        }
+        let response = self
+            .send(self.client.put(action.sign(REQUEST_EXPIRY)).body(body), key)
+            .await?;
+        if response.status().as_u16() == 412 {
+            tracing::debug!(key, "content-addressed object already exists");
+            return Ok(PutOutcome::AlreadyExists);
+        }
+        self.check(response, key).await?;
+        Ok(PutOutcome::Created)
+    }
+
+    /// Reads an object.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotFound`] for a missing key, otherwise any transport or
+    /// non-2xx response.
+    pub async fn get(&self, key: &str) -> Result<Bytes, Error> {
+        let action = GetObject::new(&self.bucket, Some(&self.credentials), key);
+        let response = self
+            .send(self.client.get(action.sign(REQUEST_EXPIRY)), key)
+            .await?;
+        let response = self.check(response, key).await?;
+        response.bytes().await.map_err(|source| Error::Transport {
+            target: key.to_owned(),
+            source,
+        })
+    }
+
+    /// Reads an object's metadata without its body.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotFound`] for a missing key, otherwise any transport or
+    /// non-2xx response.
+    pub async fn head(&self, key: &str) -> Result<ObjectMeta, Error> {
+        let action = HeadObject::new(&self.bucket, Some(&self.credentials), key);
+        let response = self
+            .send(self.client.head(action.sign(REQUEST_EXPIRY)), key)
+            .await?;
+        let response = self.check(response, key).await?;
+        let headers = response.headers();
+        let size = headers
+            .get(reqwest::header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0);
+        let etag = headers
+            .get(reqwest::header::ETAG)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        Ok(ObjectMeta { size, etag })
+    }
+
+    /// Deletes an object. Deleting a key that is already gone succeeds, which
+    /// makes retention cleanup safe to repeat.
+    ///
+    /// # Errors
+    ///
+    /// Any transport or unexpected non-2xx response.
+    pub async fn delete(&self, key: &str) -> Result<(), Error> {
+        let action = DeleteObject::new(&self.bucket, Some(&self.credentials), key);
+        let response = self
+            .send(self.client.delete(action.sign(REQUEST_EXPIRY)), key)
+            .await?;
+        if response.status().as_u16() == 404 {
+            return Ok(());
+        }
+        self.check(response, key).await?;
+        Ok(())
+    }
+
+    /// Lists every object whose key starts with `prefix`, following
+    /// continuation tokens.
+    ///
+    /// # Errors
+    ///
+    /// Any transport or non-2xx response, or a response that is not a
+    /// `ListBucketResult`.
+    pub async fn list(&self, prefix: &str) -> Result<Vec<ObjectEntry>, Error> {
+        let mut entries = Vec::new();
+        let mut continuation = None::<String>;
+        loop {
+            let mut action = ListObjectsV2::new(&self.bucket, Some(&self.credentials));
+            action.with_prefix(prefix);
+            if let Some(token) = continuation.as_deref() {
+                action.with_continuation_token(token);
+            }
+            let target = format!("list {prefix:?}");
+            let response = self
+                .send(self.client.get(action.sign(REQUEST_EXPIRY)), &target)
+                .await?;
+            let response = self.check(response, &target).await?;
+            let body = response.text().await.map_err(|source| Error::Transport {
+                target: target.clone(),
+                source,
+            })?;
+            let page = ListObjectsV2::parse_response(&body).map_err(|error| Error::List {
+                prefix: prefix.to_owned(),
+                message: error.to_string(),
+            })?;
+            entries.extend(page.contents.into_iter().map(|object| ObjectEntry {
+                key: object.key,
+                size: object.size,
+            }));
+            match page.next_continuation_token {
+                Some(token) => continuation = Some(token),
+                None => break,
+            }
+        }
+        Ok(entries)
+    }
+
+    /// A browser-fetchable `GET` URL for `key` that stops working after
+    /// `expiry`. The maximum is seven days, S3's presigned-URL limit.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Expiry`] when `expiry` is zero or longer than seven days.
+    pub fn presigned_get(&self, key: &str, expiry: Duration) -> Result<Url, Error> {
+        let secs = expiry.as_secs();
+        if !(1..=MAX_PRESIGN_SECS).contains(&secs) {
+            return Err(Error::Expiry);
+        }
+        let action = GetObject::new(&self.bucket, Some(&self.credentials), key);
+        Ok(action.sign(Duration::from_secs(secs)))
+    }
+
+    /// `HEAD` on the bucket itself, so a role can fail fast on a wrong
+    /// endpoint, credential or bucket name.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotFound`] when the bucket does not exist, otherwise any
+    /// transport or non-2xx response.
+    pub async fn verify_bucket(&self) -> Result<(), Error> {
+        let target = format!("bucket {:?}", self.bucket.name());
+        let action = HeadBucket::new(&self.bucket, Some(&self.credentials));
+        let response = self
+            .send(self.client.head(action.sign(REQUEST_EXPIRY)), &target)
+            .await?;
+        self.check(response, &target).await?;
+        Ok(())
+    }
+
+    async fn send(
+        &self,
+        request: reqwest::RequestBuilder,
+        target: &str,
+    ) -> Result<reqwest::Response, Error> {
+        request.send().await.map_err(|source| Error::Transport {
+            target: target.to_owned(),
+            source,
+        })
+    }
+
+    /// Maps a non-2xx response to [`Error::NotFound`] or [`Error::Status`],
+    /// carrying the endpoint's XML message when it sent one.
+    async fn check(
+        &self,
+        response: reqwest::Response,
+        target: &str,
+    ) -> Result<reqwest::Response, Error> {
+        let status = response.status();
+        if status.is_success() {
+            tracing::debug!(target, %status, "object storage request");
+            return Ok(response);
+        }
+        if status.as_u16() == 404 {
+            return Err(Error::NotFound {
+                target: target.to_owned(),
+            });
+        }
+        let message = response.text().await.unwrap_or_default();
+        Err(Error::Status {
+            status: status.as_u16(),
+            target: target.to_owned(),
+            message: message.trim().to_owned(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config() -> StorageConfig {
+        StorageConfig {
+            endpoint: "http://127.0.0.1:9000".to_owned(),
+            bucket: "turmeric".to_owned(),
+            region: "us-east-1".to_owned(),
+            path_style: true,
+            access_key_id: "access-key".to_owned(),
+            secret_access_key: "secret-key".to_owned(),
+        }
+    }
+
+    #[test]
+    fn debug_redacts_credentials() {
+        let printed = format!("{:?}", config());
+        assert!(printed.contains("http://127.0.0.1:9000"), "{printed}");
+        assert!(!printed.contains("access-key"), "{printed}");
+        assert!(!printed.contains("secret-key"), "{printed}");
+    }
+
+    #[test]
+    fn rejects_an_endpoint_that_cannot_carry_s3_urls() {
+        let error = Storage::new(&StorageConfig {
+            endpoint: "not a url".to_owned(),
+            ..config()
+        })
+        .unwrap_err();
+        assert!(matches!(error, Error::Endpoint { .. }), "{error:?}");
+
+        let error = Storage::new(&StorageConfig {
+            endpoint: "ftp://rgw.example.test".to_owned(),
+            ..config()
+        })
+        .unwrap_err();
+        assert!(matches!(error, Error::Bucket { .. }), "{error:?}");
+    }
+
+    #[test]
+    fn presigned_urls_carry_the_requested_expiry_and_bucket_path() {
+        let storage = Storage::new(&config()).unwrap();
+        assert_eq!(storage.bucket(), "turmeric");
+        let url = storage
+            .presigned_get("assets/dev/0123456789abcdef", Duration::from_secs(60))
+            .unwrap();
+        let text = url.as_str();
+        assert!(
+            text.starts_with("http://127.0.0.1:9000/turmeric/assets/dev/0123456789abcdef?"),
+            "{text}"
+        );
+        assert!(text.contains("X-Amz-Expires=60"), "{text}");
+        assert!(text.contains("X-Amz-Signature="), "{text}");
+    }
+
+    #[test]
+    fn rejects_presigned_expiry_outside_s3s_limit() {
+        let storage = Storage::new(&config()).unwrap();
+        for expiry in [Duration::ZERO, Duration::from_secs(MAX_PRESIGN_SECS + 1)] {
+            assert!(matches!(
+                storage.presigned_get("assets/dev/hash", expiry),
+                Err(Error::Expiry)
+            ));
+        }
+        assert!(
+            storage
+                .presigned_get("assets/dev/hash", Duration::from_secs(MAX_PRESIGN_SECS))
+                .is_ok()
+        );
+    }
+}
