@@ -1085,4 +1085,3 @@ func asciiFoldEq(b []byte, s string) bool {
 	}
 	return true
 }
-

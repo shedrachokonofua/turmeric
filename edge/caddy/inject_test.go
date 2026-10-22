@@ -1334,4 +1334,3 @@ func TestInjectCopyThroughPromotedReaderFrom(t *testing.T) {
 		t.Errorf("injected response kept Content-Length %q", rec.Header().Get("Content-Length"))
 	}
 }
-
