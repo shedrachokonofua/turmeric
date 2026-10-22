@@ -6,7 +6,11 @@
 #   clickhouse 26.6.1.1193 — production's ClickHouse version (aether
 #                            monitoring_stack), for storage/worker tests
 #   minio RELEASE.2025-09-07T16-13-09Z — S3-compatible object storage for
-#                            replay/asset/sourcemap tests (plus `mc`)
+#                            replay/asset/sourcemap tests (plus `mc`).
+#                            Pinned by digest only: buildah splits
+#                            `COPY --from` on the first colon, so a tag of
+#                            `RELEASE…Z@sha256:…` is read as a stage name and
+#                            the pull never happens.
 #   node:24-bookworm-slim  — Playwright test runner runtime
 #
 #   golang 1.26.10         — Go compiler and tools for edge/caddy
@@ -33,11 +37,11 @@ COPY --from=docker.io/library/nats:2.11-alpine@sha256:e4bf19f15fd3218814a4e3c9e0
     /usr/local/bin/nats-server /usr/local/bin/nats-server
 COPY --from=docker.io/clickhouse/clickhouse-server:26.6.1.1193@sha256:1d1f6508eba2dccce2cee9913907c5f7766327debc57a6b1991f2c9e3176c163 \
     /usr/bin/clickhouse /usr/local/bin/clickhouse
-COPY --from=quay.io/minio/minio:RELEASE.2025-09-07T16-13-09Z@sha256:14cea493d9a34af32f524e538b8346cf79f3321eff8e708c1e2960462bd8936e \
+COPY --from=quay.io/minio/minio@sha256:14cea493d9a34af32f524e538b8346cf79f3321eff8e708c1e2960462bd8936e \
     /usr/bin/minio /usr/local/bin/minio
 COPY --from=docker.io/library/node:24-bookworm-slim@sha256:a5f4366e834695d5f363b920c104953a535d3a9864d1bdf74566a0ebe01daee5 \
     /usr/local/bin/node /usr/local/bin/node
-COPY --from=quay.io/minio/minio:RELEASE.2025-09-07T16-13-09Z@sha256:14cea493d9a34af32f524e538b8346cf79f3321eff8e708c1e2960462bd8936e \
+COPY --from=quay.io/minio/minio@sha256:14cea493d9a34af32f524e538b8346cf79f3321eff8e708c1e2960462bd8936e \
     /usr/bin/mc /usr/local/bin/mc
 COPY --from=docker.io/library/golang:1.26.10-bookworm@sha256:fe3da92a5cb2881e4aa75e625cb0b7c50571632fb4cf340cbe53e6ccdcffdd51 \
     /usr/local/go /usr/local/go

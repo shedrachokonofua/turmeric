@@ -45,7 +45,7 @@ services:
   # MinIO for replay chunks, assets and sourcemaps. ClickHouse owns the native
   # 9000 port on the host, so the S3 API is published on 9002.
   minio:
-    image: quay.io/minio/minio:RELEASE.2025-09-07T16-13-09Z@sha256:14cea493d9a34af32f524e538b8346cf79f3321eff8e708c1e2960462bd8936e
+    image: quay.io/minio/minio@sha256:14cea493d9a34af32f524e538b8346cf79f3321eff8e708c1e2960462bd8936e
     container_name: turmeric-minio
     command: ["server", "/data", "--console-address", ":9001"]
     environment:
@@ -65,7 +65,7 @@ services:
 
   # Creates the bucket the tests and the dev config expect, then exits.
   minio-init:
-    image: quay.io/minio/minio:RELEASE.2025-09-07T16-13-09Z@sha256:14cea493d9a34af32f524e538b8346cf79f3321eff8e708c1e2960462bd8936e
+    image: quay.io/minio/minio@sha256:14cea493d9a34af32f524e538b8346cf79f3321eff8e708c1e2960462bd8936e
     container_name: turmeric-minio-init
     entrypoint: ["/usr/bin/mc", "mb", "--ignore-existing", "local/turmeric-dev"]
     environment:

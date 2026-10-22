@@ -39,8 +39,8 @@ test("CI image installs pinned Go, xcaddy and Helm toolchain", () => {
   expect(docker).toContain("&& go version");
   expect(docker).toContain("&& xcaddy version");
   expect(docker).toContain("&& helm version");
-  expect(docker).toMatch(/COPY --from=quay.io\/minio\/minio:RELEASE\.2025-09-07T16-13-09Z@sha256:14cea493d9a34af32f524e538b8346cf79f3321eff8e708c1e2960462bd8936e\s+\/usr\/bin\/minio \/usr\/local\/bin\/minio/);
-  expect(docker).toMatch(/COPY --from=quay.io\/minio\/minio:RELEASE\.2025-09-07T16-13-09Z@sha256:14cea493d9a34af32f524e538b8346cf79f3321eff8e708c1e2960462bd8936e\s+\/usr\/bin\/mc \/usr\/local\/bin\/mc/);
+  expect(docker).toMatch(/COPY --from=quay.io\/minio\/minio@sha256:14cea493d9a34af32f524e538b8346cf79f3321eff8e708c1e2960462bd8936e\s+\/usr\/bin\/minio \/usr\/local\/bin\/minio/);
+  expect(docker).toMatch(/COPY --from=quay.io\/minio\/minio@sha256:14cea493d9a34af32f524e538b8346cf79f3321eff8e708c1e2960462bd8936e\s+\/usr\/bin\/mc \/usr\/local\/bin\/mc/);
   expect(docker).toContain("&& minio --version");
   expect(docker).toContain("&& mc --version");
 });
