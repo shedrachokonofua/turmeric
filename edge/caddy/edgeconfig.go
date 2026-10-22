@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -11,6 +12,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/caddyserver/caddy/v2"
+	"go.uber.org/zap"
 )
 
 // EdgeConfig is a validated snapshot; callers must treat returned snapshots as immutable.
@@ -97,11 +101,21 @@ func (c *EdgeConfigCache) Get(ctx context.Context) (*EdgeConfig, bool) {
 		c.mu.Lock()
 		now = c.now()
 		if err == nil {
+			sdkPath := ""
+			if config.SDK != nil {
+				sdkPath = config.SDK.Path
+			}
+			c.mu.Unlock()
+			caddy.Log().Info("DIAG edge config fetched", zap.String("project", config.Project), zap.String("sdk", sdkPath), zap.Int64("ttl", config.TokenTTLSecs), zap.String("consent", config.Consent.Mode), zap.Strings("origins", config.AllowedOrigins))
+			c.mu.Lock()
 			c.config = config
 			c.freshUntil = now.Add(time.Duration(config.MaxAgeSecs) * time.Second)
 			c.staleUntil = c.freshUntil.Add(600 * time.Second)
 			c.retryAt = time.Time{}
 		} else {
+			c.mu.Unlock()
+			caddy.Log().Info("DIAG edge config fetch failed", zap.String("endpoint", c.endpoint), zap.Error(err))
+			c.mu.Lock()
 			c.retryAt = now.Add(5 * time.Second)
 		}
 		close(c.inflight)
@@ -136,7 +150,7 @@ func (c *EdgeConfigCache) fetch(ctx context.Context) (*EdgeConfig, error) {
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
-		return nil, errors.New("edge configuration unavailable")
+		return nil, fmt.Errorf("edge configuration unavailable: status %d", response.StatusCode)
 	}
 	const maxBody = 1 << 20
 	data, err := io.ReadAll(io.LimitReader(response.Body, maxBody+1))
