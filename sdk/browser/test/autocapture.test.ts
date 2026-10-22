@@ -159,7 +159,9 @@ test("emitted autocapture batches validate against the wire schema", async () =>
   const ajv = new Ajv2020({ strict: true, allErrors: true });
   addFormats(ajv);
   ajv.addFormat("uint8", { type: "number", validate: (n: number) => Number.isInteger(n) && n >= 0 && n <= 255 });
+  ajv.addFormat("uint16", { type: "number", validate: (n: number) => Number.isInteger(n) && n >= 0 && n <= 0xffff });
   ajv.addFormat("uint32", { type: "number", validate: (n: number) => Number.isInteger(n) && n >= 0 && n <= 0xffffffff });
+  ajv.addFormat("uint64", { type: "number", validate: (n: number) => Number.isSafeInteger(n) && n >= 0 });
   const validate = ajv.compile(schema);
   const sent: Batch[] = [];
   const sdk = await init({

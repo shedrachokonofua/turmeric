@@ -397,6 +397,16 @@ mod tests {
         gzipped: bool,
         limits: &Limits,
     ) -> Result<IngestedBatch, Rejection> {
+        run_channels(origin, token_text, body, gzipped, limits).map(|channels| channels.events)
+    }
+
+    fn run_channels(
+        origin: &str,
+        token_text: &str,
+        body: &[u8],
+        gzipped: bool,
+        limits: &Limits,
+    ) -> Result<normalize::Channels, Rejection> {
         accept(
             limits,
             &keys,
@@ -720,7 +730,8 @@ mod tests {
             body[channel] = serde_json::json!([record(channel)]);
         }
         let bytes = serde_json::to_vec(&body).unwrap();
-        let channels = run(ORIGIN, &token(ORIGIN, "dev"), &bytes, false, &limits()).unwrap();
+        let channels =
+            run_channels(ORIGIN, &token(ORIGIN, "dev"), &bytes, false, &limits()).unwrap();
         let messages = outbound(&channels, 1_048_576).unwrap();
         let ids: Vec<_> = messages
             .iter()
@@ -739,7 +750,7 @@ mod tests {
 
     #[test]
     fn an_empty_channel_is_not_published() {
-        let channels = run(
+        let channels = run_channels(
             ORIGIN,
             &token(ORIGIN, "dev"),
             &batch_json(0),
@@ -752,7 +763,7 @@ mod tests {
 
     #[test]
     fn an_oversized_channel_is_413_payload_too_large() {
-        let channels = run(
+        let channels = run_channels(
             ORIGIN,
             &token(ORIGIN, "dev"),
             &batch_json(1),

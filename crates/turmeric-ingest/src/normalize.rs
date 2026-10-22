@@ -812,7 +812,7 @@ mod tests {
             "events": [],
         });
         for (key, item) in extra.as_object().unwrap() {
-            value[key] = item.clone();
+            value[key.as_str()] = item.clone();
         }
         serde_json::from_value(value).expect("valid wire batch")
     }
