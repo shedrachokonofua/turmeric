@@ -6,10 +6,13 @@ vars:
     sh: echo "${TURMERIC_NATS_URL:-nats://localhost:4222}"
   TEST_CLICKHOUSE_URL:
     sh: echo "${TURMERIC_CLICKHOUSE_URL:-http://localhost:8123}"
+  TEST_CADDY_BIN:
+    sh: echo "${TURMERIC_CADDY_BIN:-$PWD/.caddy/caddy}"
 
 env:
   TURMERIC_NATS_URL: "{{.TEST_NATS_URL}}"
   TURMERIC_CLICKHOUSE_URL: "{{.TEST_CLICKHOUSE_URL}}"
+  TURMERIC_CADDY_BIN: "{{.TEST_CADDY_BIN}}"
 
 tasks:
   default:
@@ -76,4 +79,5 @@ tasks:
       - (cd sdk/browser && bun install --frozen-lockfile && bun run build)
       - (cd ui && bun install --frozen-lockfile && bun run build)
       - cargo build -p turmeric
+      - 'if command -v xcaddy >/dev/null 2>&1; then mkdir -p .caddy && xcaddy build "$(cd edge/caddy && go list -m -f ''{{.Version}}'' github.com/caddyserver/caddy/v2)" --with gitlab.home.shdr.ch/so/turmeric/edge/caddy=$PWD/edge/caddy --output .caddy/caddy; fi'
       - cd e2e && bun install --frozen-lockfile && bunx playwright install chromium && bunx playwright test

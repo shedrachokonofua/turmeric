@@ -130,8 +130,24 @@ go:
   needs:
     - job: build:ci
       optional: true
+  # The module download is the whole job: vet and test finish in a fraction of
+  # a second once the graph is local, and a cold fetch of it is what the
+  # runner kills. Keyed on go.sum so a changed dependency refetches.
+  variables:
+    GOMODCACHE: $CI_PROJECT_DIR/.gocache/mod
+    GOCACHE: $CI_PROJECT_DIR/.gocache/build
+  cache:
+    key:
+      files:
+        - edge/caddy/go.sum
+      prefix: gomod
+    fallback_keys:
+      - gomod-main
+    paths:
+      - .gocache/
+    policy: pull-push
   script:
-    - cd edge/caddy && test -z "$(gofmt -l .)" && go vet ./... && go test ./...
+    - cd edge/caddy && fmt=$(gofmt -l .) && if [ -n "$fmt" ]; then printf '%s\n' "$fmt"; exit 1; fi && (for i in 1 2 3; do go mod download -x && exit 0 || sleep 5; done; exit 1) && go vet ./... && go test ./...
 
 caddy-build:
   stage: check
@@ -180,10 +196,13 @@ ui:
 e2e:
   stage: test
   extends: [.cargo-job, .services]
+  variables:
+    TURMERIC_CADDY_BIN: $CI_PROJECT_DIR/.caddy/caddy
   script:
     - (cd sdk/browser && bun install --frozen-lockfile && bun run build)
     - (cd ui && bun install --frozen-lockfile && bun run build)
     - cargo build --locked -p turmeric
+    - mkdir -p $CI_PROJECT_DIR/.caddy && xcaddy build "$(cd edge/caddy && go list -m -f '{{.Version}}' github.com/caddyserver/caddy/v2)" --with gitlab.home.shdr.ch/so/turmeric/edge/caddy=$CI_PROJECT_DIR/edge/caddy --output $CI_PROJECT_DIR/.caddy/caddy
     - cd e2e && bun install --frozen-lockfile && bun test tests/ci-config.test.ts && bunx playwright test
   after_script:
     - mkdir -p e2e/logs

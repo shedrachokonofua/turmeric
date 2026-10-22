@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -136,7 +137,7 @@ func (c *EdgeConfigCache) fetch(ctx context.Context) (*EdgeConfig, error) {
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
-		return nil, errors.New("edge configuration unavailable")
+		return nil, fmt.Errorf("edge configuration unavailable: status %d", response.StatusCode)
 	}
 	const maxBody = 1 << 20
 	data, err := io.ReadAll(io.LimitReader(response.Body, maxBody+1))

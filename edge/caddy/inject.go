@@ -48,7 +48,11 @@ const (
 	distinctCookieMaxAge = 34560000
 )
 
-const headMarker = "data-turmeric="
+// headMarker is the injected attribute, quoted. A prefix such as
+// "data-turmeric=" also matches application attributes the SDK reads
+// (data-turmeric-name, data-turmeric-ignore), which would skip injection
+// on a page that was never injected.
+const headMarker = `data-turmeric="`
 
 var traceparentPattern = regexp.MustCompile(`^([0-9a-f]{2})-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})$`)
 
@@ -530,8 +534,12 @@ const (
 // the underlying writer exactly once, so nothing reaches the wire before the
 // decision; the fail-open path therefore replays the original response
 // intact, including its original Content-Length and Content-Encoding.
+//
+// The writer deliberately does not embed caddyhttp.ResponseWriterWrapper.
+// That wrapper promotes io.ReaderFrom, and io.Copy — how caddy's reverse_proxy
+// moves an upstream body — selects the promoted method over an outer one, so
+// the copy would reach the client without ever entering Write or ReadFrom.
 type injectWriter struct {
-	*caddyhttp.ResponseWriterWrapper
 	underlying http.ResponseWriter
 	header     http.Header // staged header map, copied to underlying at the decision
 	request    *http.Request
@@ -555,15 +563,13 @@ type injectWriter struct {
 }
 
 func newInjectWriter(w http.ResponseWriter, req *http.Request, h *Handler, config *EdgeConfig, trace traceState) *injectWriter {
-	rww := &caddyhttp.ResponseWriterWrapper{ResponseWriter: w}
 	return &injectWriter{
-		ResponseWriterWrapper: rww,
-		underlying:            w,
-		header:                w.Header().Clone(),
-		request:               req,
-		handler:               h,
-		config:                config,
-		trace:                 trace,
+		underlying: w,
+		header:     w.Header().Clone(),
+		request:    req,
+		handler:    h,
+		config:     config,
+		trace:      trace,
 	}
 }
 
@@ -622,19 +628,14 @@ func (iw *injectWriter) Write(p []byte) (int, error) {
 	}
 }
 
-// FlushError flushes only after the decision; flushing earlier would write
-// headers and break the fail-open staging.
+// FlushError flushes only after the decision. reverse_proxy flushes
+// immediately when the upstream omits Content-Length, which happens before
+// the idempotence window is buffered; flushing then would pass the page
+// through untouched. A pending decision stays buffered and is settled by the
+// response end instead.
 func (iw *injectWriter) FlushError() error {
-	switch iw.mode {
-	case modePending:
-		if err := iw.scan(false); err != nil {
-			return err
-		}
-		if iw.mode == modePending {
-			if err := iw.startPass(); err != nil {
-				return err
-			}
-		}
+	if iw.mode == modePending {
+		return nil
 	}
 	iw.outputMu.Lock()
 	defer iw.outputMu.Unlock()
@@ -645,8 +646,10 @@ func (iw *injectWriter) FlushError() error {
 func (iw *injectWriter) Flush() { _ = iw.FlushError() }
 
 // ReadFrom routes through Write so the buffering, decoding and injection
-// apply to copied response bodies too; delegating to the underlying
-// io.ReaderFrom would bypass all of it.
+// apply to copied response bodies too. io.Copy prefers io.ReaderFrom, and
+// caddy's reverse_proxy copies the upstream body that way, so this is the
+// path a real proxied page takes. It must not delegate to the underlying
+// io.ReaderFrom: that copy would bypass the decision entirely.
 func (iw *injectWriter) ReadFrom(src io.Reader) (int64, error) {
 	return io.Copy(struct{ io.Writer }{iw}, src)
 }
