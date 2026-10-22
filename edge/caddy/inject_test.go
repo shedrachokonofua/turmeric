@@ -1242,6 +1242,41 @@ func TestInjectResponseWriterUnwrapAndFlush(t *testing.T) {
 	}
 }
 
+// TestInjectFlushBeforeHeadWindow proves a flush that arrives before the
+// idempotence window is buffered does not abandon injection. reverse_proxy
+// flushes immediately whenever the upstream omits Content-Length, which the
+// fixture server does, and that flush used to pass the page through untouched.
+func TestInjectFlushBeforeHeadWindow(t *testing.T) {
+	h := newTestInjectionHandler(t, testInjectionEdgeConfig(t))
+	req := httptest.NewRequest(http.MethodGet, "http://example.com/", nil)
+	req.AddCookie(&http.Cookie{Name: "turmeric_consent", Value: "analytics"})
+	rec := httptest.NewRecorder()
+
+	// Short on purpose: the 1 KiB idempotence window is not filled, so the
+	// decision can only be settled at response end.
+	body := "<!doctype html><html><head><title>Short</title></head><body><p>Hi</p></body></html>"
+	next := caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		if _, err := w.Write([]byte(body)); err != nil {
+			return err
+		}
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+		return nil
+	})
+
+	if err := h.ServeHTTP(rec, req, next); err != nil {
+		t.Fatal(err)
+	}
+	if rec.Header().Get("Turmeric-Injected") != "v1" {
+		t.Fatalf("flush before the head window passed the page through, body: %s", rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "turmeric-config") {
+		t.Errorf("missing injected script: %s", rec.Body.String())
+	}
+}
+
 // embeddingReaderFromWriter reproduces the old injectWriter: it embeds caddy's
 // ResponseWriterWrapper, so the wrapper's ReadFrom is promoted, and declares
 // its own ReadFrom. io.Copy selects the promoted method and skips the outer

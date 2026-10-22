@@ -628,19 +628,14 @@ func (iw *injectWriter) Write(p []byte) (int, error) {
 	}
 }
 
-// FlushError flushes only after the decision; flushing earlier would write
-// headers and break the fail-open staging.
+// FlushError flushes only after the decision. reverse_proxy flushes
+// immediately when the upstream omits Content-Length, which happens before
+// the idempotence window is buffered; flushing then would pass the page
+// through untouched. A pending decision stays buffered and is settled by the
+// response end instead.
 func (iw *injectWriter) FlushError() error {
-	switch iw.mode {
-	case modePending:
-		if err := iw.scan(false); err != nil {
-			return err
-		}
-		if iw.mode == modePending {
-			if err := iw.startPass(); err != nil {
-				return err
-			}
-		}
+	if iw.mode == modePending {
+		return nil
 	}
 	iw.outputMu.Lock()
 	defer iw.outputMu.Unlock()
