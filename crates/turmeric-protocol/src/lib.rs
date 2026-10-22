@@ -42,3 +42,31 @@ impl SubjectKind {
 pub fn ingest_subject(project_id: &str, kind: SubjectKind) -> String {
     format!("turmeric.ingest.{project_id}.{}", kind.as_str())
 }
+
+/// Whether `id` is a project ID that a `turmeric.toml`, a NATS subject and an
+/// object key can all carry unquoted: `^[a-z0-9_-]{1,64}$`.
+///
+/// Config validation, subject builders and object-key builders share this
+/// rule. A `/` or `..` in an ID would escape an object-key prefix, and a `.`
+/// would split a NATS subject.
+pub fn valid_project_id(id: &str) -> bool {
+    (1..=64).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn project_id_accepts_config_ids_and_rejects_path_and_subject_escapes() {
+        for valid in ["a", "dev", "project-1_2", &"a".repeat(64)] {
+            assert!(valid_project_id(valid), "{valid:?}");
+        }
+        for invalid in ["", "..", "../x", "a/b", "A", "a.b", "a*", &"a".repeat(65)] {
+            assert!(!valid_project_id(invalid), "{invalid:?}");
+        }
+    }
+}

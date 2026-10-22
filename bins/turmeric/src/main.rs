@@ -187,6 +187,12 @@ fn run_worker(config: &Config) -> Result<()> {
             let client = async_nats::connect(&config.nats.url)
                 .await
                 .with_context(|| format!("connecting to NATS at {}", config.nats.url))?;
+            if let Some(storage) = object_storage(config)? {
+                storage
+                    .verify_bucket()
+                    .await
+                    .context("verifying the object storage bucket")?;
+            }
             let js = async_nats::jetstream::new(client);
             turmeric_ingest::stream::ensure_stream(&js, &stream_settings(config))
                 .await
@@ -212,6 +218,24 @@ fn clickhouse_client(config: &Config) -> clickhouse::Client {
         &config.clickhouse.user,
         &config.clickhouse.password,
     )
+}
+/// Builds the object-storage client for roles that store replay chunks,
+/// assets or sourcemaps. `None` when the deployment configures no
+/// `[object_storage]` table.
+fn object_storage(config: &Config) -> Result<Option<turmeric_objects::Storage>> {
+    let Some(storage) = &config.object_storage else {
+        return Ok(None);
+    };
+    let storage = turmeric_objects::Storage::new(&turmeric_objects::StorageConfig {
+        endpoint: storage.endpoint.clone(),
+        bucket: storage.bucket.clone(),
+        region: storage.region.clone(),
+        path_style: storage.path_style,
+        access_key_id: storage.access_key_id.clone(),
+        secret_access_key: storage.secret_access_key.clone(),
+    })
+    .context("configuring object storage")?;
+    Ok(Some(storage))
 }
 
 fn stream_settings(config: &Config) -> turmeric_ingest::stream::StreamSettings {
@@ -375,6 +399,7 @@ mod tests {
             api: config::ApiConfig {
                 listen: "127.0.0.1:8082".parse().expect("socket address"),
             },
+            object_storage: None,
         }
     }
 

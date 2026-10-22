@@ -5,6 +5,17 @@ telemetry:
   # OTLP/HTTP endpoint of aether's collector; empty keeps export off and
   # roles log JSON to stderr only (spec §18).
   otlpEndpoint: ""
+
+# S3-compatible object storage (Ceph RGW in production) for replay chunks,
+# content-addressed assets and sourcemaps (spec §8.2). Credentials live in an
+# aether-owned secret, never in this chart: `existingSecret` holds the keys
+# `access-key-id` and `secret-access-key`.
+objectStorage:
+  endpoint: ""
+  bucket: ""
+  region: us-east-1
+  pathStyle: true
+  existingSecret: ""
 secrets:
   name: ""
   keys:

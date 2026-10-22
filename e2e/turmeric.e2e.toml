@@ -22,6 +22,12 @@ stream_replicas = 1
 url = "http://127.0.0.1:8123"
 user = "default"
 
+[object_storage]
+endpoint = "http://127.0.0.1:9002"
+bucket = "turmeric-dev"
+region = "us-east-1"
+path_style = true
+
 [ingest]
 listen = "127.0.0.1:8081"
 

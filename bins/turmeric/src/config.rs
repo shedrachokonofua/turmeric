@@ -5,6 +5,7 @@
 //! added by the tasks that build those roles.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::net::SocketAddr;
 use std::path::Path;
 
@@ -40,6 +41,12 @@ const ACTIVE_KID_ENV: &str = "TURMERIC_ACTIVE_KID";
 const EDGE_CREDENTIALS_ENV: &str = "TURMERIC_EDGE_CREDENTIALS";
 const CLICKHOUSE_USER_ENV: &str = "TURMERIC_CLICKHOUSE_USER";
 const CLICKHOUSE_PASSWORD_ENV: &str = "TURMERIC_CLICKHOUSE_PASSWORD";
+const S3_ENDPOINT_ENV: &str = "TURMERIC_S3_ENDPOINT";
+const S3_BUCKET_ENV: &str = "TURMERIC_S3_BUCKET";
+const S3_REGION_ENV: &str = "TURMERIC_S3_REGION";
+
+const S3_ACCESS_KEY_ID_ENV: &str = "TURMERIC_S3_ACCESS_KEY_ID";
+const S3_SECRET_ACCESS_KEY_ENV: &str = "TURMERIC_S3_SECRET_ACCESS_KEY";
 const MIN_CREDENTIAL_LEN: usize = 16;
 
 /// How the edge starts sessions before the browser consents.
@@ -73,6 +80,38 @@ pub struct Config {
     pub ingest: IngestConfig,
     pub clickhouse: ClickhouseConfig,
     pub api: ApiConfig,
+    /// None when the deployment stores no objects; every role that reads or
+    /// writes replay chunks, assets or sourcemaps requires it at startup.
+    pub object_storage: Option<ObjectStorageConfig>,
+}
+
+/// `[object_storage]`: an S3-compatible endpoint (Ceph RGW in production,
+/// MinIO in CI and dev).
+///
+/// The table carries connection settings only. Credentials come from
+/// `TURMERIC_S3_ACCESS_KEY_ID` and `TURMERIC_S3_SECRET_ACCESS_KEY`, so a
+/// `turmeric.toml` in a ConfigMap never holds a secret (spec §19).
+#[derive(Clone, PartialEq, Eq)]
+pub struct ObjectStorageConfig {
+    pub endpoint: String,
+    pub bucket: String,
+    pub region: String,
+    pub access_key_id: String,
+    pub secret_access_key: String,
+    pub path_style: bool,
+}
+
+impl fmt::Debug for ObjectStorageConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ObjectStorageConfig")
+            .field("endpoint", &self.endpoint)
+            .field("bucket", &self.bucket)
+            .field("region", &self.region)
+            .field("path_style", &self.path_style)
+            .field("access_key_id", &"<redacted>")
+            .field("secret_access_key", &"<redacted>")
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -160,6 +199,21 @@ struct RawConfig {
     clickhouse: RawClickhouse,
     #[serde(default)]
     api: RawApi,
+    object_storage: Option<RawObjectStorage>,
+}
+
+#[derive(Deserialize, Default)]
+struct RawObjectStorage {
+    endpoint: Option<String>,
+    bucket: Option<String>,
+    region: Option<String>,
+    path_style: Option<bool>,
+    /// Skipped by serde: a `[object_storage]` table in a file cannot carry
+    /// credentials, and `apply_env` is the only writer.
+    #[serde(skip)]
+    access_key_id: Option<String>,
+    #[serde(skip)]
+    secret_access_key: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -259,6 +313,10 @@ impl Config {
             ingest: IngestConfig::validate(raw.ingest)?,
             clickhouse: ClickhouseConfig::validate(raw.clickhouse)?,
             api: ApiConfig::validate(raw.api),
+            object_storage: raw
+                .object_storage
+                .map(ObjectStorageConfig::validate)
+                .transpose()?,
         })
     }
 }
@@ -310,6 +368,92 @@ fn apply_env(config: &mut RawConfig, env: &dyn Fn(&str) -> Option<String>) {
                 })
                 .collect(),
         );
+    }
+    // Object-storage settings are overridden only when the table exists: a
+    // deployment that stores no objects must not gain one from stray CI
+    // variables.
+    if let Some(storage) = config.object_storage.as_mut() {
+        for (name, field) in [
+            (S3_ENDPOINT_ENV, &mut storage.endpoint),
+            (S3_BUCKET_ENV, &mut storage.bucket),
+            (S3_REGION_ENV, &mut storage.region),
+        ] {
+            if let Some(value) = env(name) {
+                *field = Some(value);
+            }
+        }
+        storage.access_key_id = env(S3_ACCESS_KEY_ID_ENV);
+        storage.secret_access_key = env(S3_SECRET_ACCESS_KEY_ENV);
+    }
+}
+
+impl ObjectStorageConfig {
+    fn validate(raw: RawObjectStorage) -> Result<Self, ConfigError> {
+        let endpoint = raw
+            .endpoint
+            .ok_or_else(|| invalid("object_storage.endpoint is required".into()))?;
+        if !Url::parse(&endpoint).is_ok_and(|url| matches!(url.scheme(), "http" | "https")) {
+            return Err(invalid(format!(
+                "object_storage.endpoint {endpoint:?} must be an http:// or https:// URL"
+            )));
+        }
+        let bucket = raw
+            .bucket
+            .ok_or_else(|| invalid("object_storage.bucket is required".into()))?;
+        let bucket_ok = (3..=63).contains(&bucket.len())
+            && bucket
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-'))
+            && bucket
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphanumeric)
+            && bucket
+                .as_bytes()
+                .last()
+                .is_some_and(u8::is_ascii_alphanumeric)
+            && !bucket.contains("..");
+        if !bucket_ok {
+            return Err(invalid(format!(
+                "object_storage.bucket {bucket:?} must be 3 to 63 characters of lowercase letters, digits, '.' or '-', starting and ending with a letter or digit"
+            )));
+        }
+        let region = raw
+            .region
+            .ok_or_else(|| invalid("object_storage.region is required".into()))?;
+        if !(1..=64).contains(&region.len())
+            || !region
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return Err(invalid(format!(
+                "object_storage.region {region:?} must be 1 to 64 lowercase letters, digits or '-'"
+            )));
+        }
+        let access_key_id = raw
+            .access_key_id
+            .filter(|key| !key.is_empty())
+            .ok_or_else(|| {
+                invalid(format!(
+                    "{S3_ACCESS_KEY_ID_ENV} must be set in the environment"
+                ))
+            })?;
+        let secret_access_key = raw
+            .secret_access_key
+            .filter(|key| !key.is_empty())
+            .ok_or_else(|| {
+                invalid(format!(
+                    "{S3_SECRET_ACCESS_KEY_ENV} must be set in the environment"
+                ))
+            })?;
+        Ok(Self {
+            endpoint,
+            bucket,
+            region,
+            access_key_id,
+            secret_access_key,
+            path_style: raw.path_style.unwrap_or(true),
+        })
     }
 }
 
@@ -882,5 +1026,132 @@ mod tests {
     fn zero_stream_replicas_is_rejected() {
         let msg = invalid_message(&with_tables("[nats]\nstream_replicas = 0"));
         assert!(msg.contains("nats.stream_replicas"), "{msg}");
+    }
+
+    fn storage_table(extra: &str) -> String {
+        with_tables(&format!(
+            "[object_storage]\nendpoint = \"http://127.0.0.1:9000\"\nbucket = \"turmeric-dev\"\nregion = \"us-east-1\"\n{extra}"
+        ))
+    }
+
+    fn storage_env(extra: Vec<(&'static str, String)>) -> impl Fn(&str) -> Option<String> {
+        let mut pairs = vec![
+            (S3_ACCESS_KEY_ID_ENV, "minio".to_owned()),
+            (S3_SECRET_ACCESS_KEY_ENV, "minio-secret".to_owned()),
+        ];
+        pairs.extend(extra);
+        load_with(pairs)
+    }
+
+    #[test]
+    fn object_storage_defaults_to_path_style_and_takes_credentials_from_env() {
+        let config =
+            Config::load_with_env(&storage_table(""), &storage_env(vec![])).expect("loads");
+        let storage = config.object_storage.expect("configured");
+        assert_eq!(storage.endpoint, "http://127.0.0.1:9000");
+        assert_eq!(storage.bucket, "turmeric-dev");
+        assert_eq!(storage.region, "us-east-1");
+        assert_eq!(storage.access_key_id, "minio");
+        assert_eq!(storage.secret_access_key, "minio-secret");
+        assert!(storage.path_style);
+    }
+
+    #[test]
+    fn file_can_turn_off_path_style_but_cannot_carry_credentials() {
+        let config =
+            Config::load_with_env(&storage_table("path_style = false\n"), &storage_env(vec![]))
+                .expect("loads");
+        assert!(!config.object_storage.expect("configured").path_style);
+
+        let text =
+            storage_table("access_key_id = \"file-key\"\nsecret_access_key = \"file-secret\"\n");
+        let msg = match Config::load_with_env(&text, &load_with(vec![])) {
+            Err(ConfigError::Invalid(msg)) => msg,
+            other => panic!("expected Invalid, got {other:?}"),
+        };
+        assert!(msg.contains(S3_ACCESS_KEY_ID_ENV), "{msg}");
+    }
+
+    #[test]
+    fn missing_object_storage_table_needs_no_credentials() {
+        let config = Config::load_with_env(
+            &project("dev", "\"http://a.test\"", "k1", &key()),
+            &load_with(vec![]),
+        )
+        .expect("loads");
+        assert!(config.object_storage.is_none());
+    }
+
+    #[test]
+    fn empty_or_missing_storage_credentials_are_rejected() {
+        for pairs in [
+            vec![(S3_SECRET_ACCESS_KEY_ENV, "secret".to_owned())],
+            vec![
+                (S3_ACCESS_KEY_ID_ENV, "".to_owned()),
+                (S3_SECRET_ACCESS_KEY_ENV, "secret".to_owned()),
+            ],
+            vec![
+                (S3_ACCESS_KEY_ID_ENV, "key".to_owned()),
+                (S3_SECRET_ACCESS_KEY_ENV, "".to_owned()),
+            ],
+        ] {
+            let msg = match Config::load_with_env(&storage_table(""), &load_with(pairs)) {
+                Err(ConfigError::Invalid(msg)) => msg,
+                other => panic!("expected Invalid, got {other:?}"),
+            };
+            assert!(
+                msg.contains(S3_ACCESS_KEY_ID_ENV) || msg.contains(S3_SECRET_ACCESS_KEY_ENV),
+                "{msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_object_storage_values_are_rejected() {
+        for (table, needle) in [
+            (
+                storage_table("").replace("http://127.0.0.1:9000", "nats://127.0.0.1:9000"),
+                "object_storage.endpoint",
+            ),
+            (
+                storage_table("").replace("turmeric-dev", "Turmeric_Dev"),
+                "object_storage.bucket",
+            ),
+            (
+                storage_table("").replace("turmeric-dev", ".."),
+                "object_storage.bucket",
+            ),
+            (
+                storage_table("").replace("us-east-1", "US-East-1"),
+                "object_storage.region",
+            ),
+            (
+                storage_table("").replace("bucket = \"turmeric-dev\"\n", ""),
+                "object_storage.bucket",
+            ),
+        ] {
+            let msg = match Config::load_with_env(&table, &storage_env(vec![])) {
+                Err(ConfigError::Invalid(msg)) => msg,
+                other => panic!("{needle}: expected Invalid, got {other:?}"),
+            };
+            assert!(msg.contains(needle), "{needle}: {msg}");
+        }
+    }
+
+    #[test]
+    fn env_overrides_storage_endpoint_bucket_and_region() {
+        let config = Config::load_with_env(
+            &storage_table(""),
+            &storage_env(vec![
+                (S3_ENDPOINT_ENV, "http://rgw.test:7480".to_owned()),
+                (S3_BUCKET_ENV, "prod-bucket".to_owned()),
+                (S3_REGION_ENV, "eu-west-1".to_owned()),
+            ]),
+        )
+        .expect("loads");
+        let storage = config.object_storage.expect("configured");
+        assert_eq!(storage.endpoint, "http://rgw.test:7480");
+        assert_eq!(storage.bucket, "prod-bucket");
+        assert_eq!(storage.region, "eu-west-1");
     }
 }

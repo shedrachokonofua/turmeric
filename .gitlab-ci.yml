@@ -87,15 +87,20 @@ build:ci:
     - job: build:ci
       optional: true
 
-# NATS (JetStream) and ClickHouse inside the job, from the CI image's own
-# binaries, each with a readiness check that fails the job. Tests that need
-# them read TURMERIC_NATS_URL / TURMERIC_CLICKHOUSE_URL; with
-# TURMERIC_REQUIRE_SERVICES=1 a test that would skip for a missing service
-# fails instead.
+# NATS (JetStream), ClickHouse and MinIO inside the job, from the CI image's
+# own binaries, each with a readiness check that fails the job. Tests that need
+# them read TURMERIC_NATS_URL / TURMERIC_CLICKHOUSE_URL / TURMERIC_S3_ENDPOINT;
+# with TURMERIC_REQUIRE_SERVICES=1 a test that would skip for a missing
+# service fails instead. MinIO listens on 9002: ClickHouse owns 9000.
 .services:
   variables:
     TURMERIC_NATS_URL: "nats://127.0.0.1:4222"
     TURMERIC_CLICKHOUSE_URL: "http://127.0.0.1:8123"
+    TURMERIC_S3_ENDPOINT: "http://127.0.0.1:9002"
+    TURMERIC_S3_BUCKET: "turmeric-ci"
+    TURMERIC_S3_REGION: "us-east-1"
+    TURMERIC_S3_ACCESS_KEY_ID: "minio"
+    TURMERIC_S3_SECRET_ACCESS_KEY: "minio-secret"
     TURMERIC_REQUIRE_SERVICES: "1"
   before_script:
     - mkdir -p /tmp/nats-js && (nats-server -js -sd /tmp/nats-js -a 127.0.0.1 -p 4222 -m 8222 >/tmp/nats.log 2>&1 &)
@@ -104,6 +109,11 @@ build:ci:
     - curl -fsS -o /dev/null "http://127.0.0.1:8222/healthz?js-enabled-only=true" || { cat /tmp/nats.log; exit 1; }
     - for i in $(seq 1 60); do curl -fsS -o /dev/null "http://127.0.0.1:8123/ping" && break || sleep 1; done
     - curl -fsS -o /dev/null "http://127.0.0.1:8123/ping" || { tail -50 /tmp/clickhouse.log; exit 1; }
+    - mkdir -p /tmp/minio && (MINIO_ROOT_USER=minio MINIO_ROOT_PASSWORD=minio-secret minio server /tmp/minio --address 127.0.0.1:9002 --console-address 127.0.0.1:9001 >/tmp/minio.log 2>&1 &)
+    - for i in $(seq 1 30); do curl -fsS -o /dev/null "http://127.0.0.1:9002/minio/health/live" && break || sleep 1; done
+    - curl -fsS -o /dev/null "http://127.0.0.1:9002/minio/health/live" || { tail -50 /tmp/minio.log; exit 1; }
+    - mc alias set ci "http://127.0.0.1:9002" minio minio-secret >/dev/null
+    - mc mb --ignore-existing ci/turmeric-ci
 
 fmt:
   stage: check
@@ -206,7 +216,7 @@ e2e:
     - cd e2e && bun install --frozen-lockfile && bun test tests/ci-config.test.ts && bunx playwright test
   after_script:
     - mkdir -p e2e/logs
-    - cp /tmp/nats.log /tmp/clickhouse.log e2e/logs/ 2>/dev/null || true
+    - cp /tmp/nats.log /tmp/clickhouse.log /tmp/minio.log e2e/logs/ 2>/dev/null || true
   artifacts:
     when: on_failure
     paths:

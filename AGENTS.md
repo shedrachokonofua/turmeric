@@ -14,9 +14,11 @@ the session. Push first.
 - Gate: the commands in `colony.gate.yaml` (cargo fmt/clippy/test, the SDK
   and UI bun checks).
 - Go module: `cd edge/caddy && test -z "$(gofmt -l .)" && go vet ./... && go test ./...`.
-- Services: start NATS and ClickHouse inside the sandbox the way the
+- Services: start NATS, ClickHouse and MinIO inside the sandbox the way the
   `.services` template in `.gitlab-ci.yml` does, then export
-  `TURMERIC_NATS_URL`, `TURMERIC_CLICKHOUSE_URL` and
+  `TURMERIC_NATS_URL`, `TURMERIC_CLICKHOUSE_URL`,
+  `TURMERIC_S3_ENDPOINT`, `TURMERIC_S3_BUCKET`, `TURMERIC_S3_REGION`,
+  `TURMERIC_S3_ACCESS_KEY_ID`, `TURMERIC_S3_SECRET_ACCESS_KEY` and
   `TURMERIC_REQUIRE_SERVICES=1` for service tests and the e2e.
 - Caddy for the e2e: the xcaddy line in the `e2e` job of `.gitlab-ci.yml`,
   then `TURMERIC_CADDY_BIN=<path>`.
