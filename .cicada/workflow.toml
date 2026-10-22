@@ -30,6 +30,8 @@ budget_usd = 20
 name = "turmeric-review"
 model = "moira/strong"
 
+# Long builds run through ci_exec, whose declared timeout counts as busy, so
+# silence means a stuck writer.
 [liveness]
-stall_silence = "45m"
+stall_silence = "20m"
 stall_progress = "3h"
