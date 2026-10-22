@@ -316,6 +316,7 @@ mod tests {
     use super::*;
     use chrono::TimeZone;
     use std::io::Write;
+    use turmeric_protocol::ingested::IngestedBatch;
 
     const ORIGIN: &str = "http://127.0.0.1:4173";
     const KEY: &[u8] = &[7u8; 32];
