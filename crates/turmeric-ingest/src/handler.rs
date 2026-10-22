@@ -237,14 +237,25 @@ fn reject(state: &AppState, origin: Option<&HeaderValue>, rejection: Rejection) 
 }
 
 fn finish(state: &AppState, origin: Option<&HeaderValue>, status: StatusCode) -> Response {
-    let body = match status {
-        StatusCode::OK => json!({ "ok": true }),
-        StatusCode::REQUEST_TIMEOUT => json!({ "error": "body_timeout" }),
-        StatusCode::PAYLOAD_TOO_LARGE => json!({ "error": "body_too_large" }),
-        StatusCode::BAD_REQUEST => json!({ "error": "unreadable_body" }),
-        StatusCode::SERVICE_UNAVAILABLE => json!({ "error": "unavailable" }),
-        _ => json!({ "error": "internal" }),
+    // Body-read failures never reach `reject`, but they are rejections: the
+    // SDK sees the same `error` key, so the reason counter has to see it too.
+    // Post-accept failures (unavailable, internal) are not rejections.
+    let (body, reason) = match status {
+        StatusCode::OK => (json!({ "ok": true }), None),
+        StatusCode::REQUEST_TIMEOUT => (json!({ "error": "body_timeout" }), Some("body_timeout")),
+        StatusCode::PAYLOAD_TOO_LARGE => {
+            (json!({ "error": "body_too_large" }), Some("body_too_large"))
+        }
+        StatusCode::BAD_REQUEST => (
+            json!({ "error": "unreadable_body" }),
+            Some("unreadable_body"),
+        ),
+        StatusCode::SERVICE_UNAVAILABLE => (json!({ "error": "unavailable" }), None),
+        _ => (json!({ "error": "internal" }), None),
     };
+    if let Some(reason) = reason {
+        state.metrics.record_batch_rejected(reason);
+    }
     let mut response = (status, axum::Json(body)).into_response();
     allow_origin(state, origin, &mut response);
     response
@@ -501,6 +512,82 @@ mod tests {
             snapshot
                 .histogram("turmeric.ingest.request_duration", &[])
                 .0,
+            1
+        );
+    }
+
+    fn metrics_state(max_raw_bytes: usize, body_timeout: Duration) -> (AppState, Metrics) {
+        let metrics = Metrics::in_memory();
+        let state = AppState {
+            limits: Arc::new(Limits {
+                project_id: "dev".into(),
+                allowed_origins: vec![ORIGIN.into()],
+                max_raw_bytes,
+                max_decompressed_bytes: 4_194_304,
+                max_events_per_batch: 500,
+                max_json_depth: 32,
+            }),
+            keys: Arc::new(keys),
+            jetstream: None,
+            body_timeout,
+            max_raw_bytes,
+            max_payload: 1024 * 1024,
+            metrics: metrics.clone(),
+        };
+        (state, metrics)
+    }
+
+    #[tokio::test]
+    async fn a_body_the_reader_refuses_records_the_rejection_reason() {
+        let (state, metrics) = metrics_state(1, Duration::from_secs(10));
+        let response = router(state)
+            .oneshot(post_with(Some(ORIGIN), "xx", "not-a-token"))
+            .await
+            .expect("responds");
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(
+            metrics.snapshot().counter(
+                "turmeric.ingest.batches_rejected",
+                &[("reason", "body_too_large")]
+            ),
+            1
+        );
+
+        let (state, metrics) = metrics_state(524_288, Duration::from_secs(10));
+        let broken = futures_util::stream::once(async {
+            Err::<&str, std::io::Error>(std::io::Error::other("closed"))
+        });
+        let request = HttpRequest::builder()
+            .method("POST")
+            .uri("/_turmeric/e?t=not-a-token")
+            .header("origin", ORIGIN)
+            .body(Body::from_stream(broken))
+            .expect("request builds");
+        let response = router(state).oneshot(request).await.expect("responds");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            metrics.snapshot().counter(
+                "turmeric.ingest.batches_rejected",
+                &[("reason", "unreadable_body")]
+            ),
+            1
+        );
+
+        let (state, metrics) = metrics_state(524_288, Duration::from_millis(20));
+        let stalled = futures_util::stream::pending::<Result<&str, std::io::Error>>();
+        let request = HttpRequest::builder()
+            .method("POST")
+            .uri("/_turmeric/e?t=not-a-token")
+            .header("origin", ORIGIN)
+            .body(Body::from_stream(stalled))
+            .expect("request builds");
+        let response = router(state).oneshot(request).await.expect("responds");
+        assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
+        assert_eq!(
+            metrics.snapshot().counter(
+                "turmeric.ingest.batches_rejected",
+                &[("reason", "body_timeout")]
+            ),
             1
         );
     }
