@@ -1100,3 +1100,5 @@ func asciiFoldEq(b []byte, s string) bool {
 	}
 	return true
 }
+
+// DIAG lines are temporary; removed once the injection skip is identified.
