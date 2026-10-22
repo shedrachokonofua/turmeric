@@ -17,14 +17,14 @@
 //! `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT`) is set, spans and metrics are also
 //! exported with the standard OTLP/HTTP batch exporters; when it is unset,
 //! export is off and only the stderr logs remain. The resource is
-//! `service.name = turmeric-<role>` and `service.version` from the binary;
+//! `service.name = turmeric-<role>` and `service.version` from this crate;
 //! `OTEL_RESOURCE_ATTRIBUTES` adds attributes but cannot rename the service.
 //! `OTEL_TRACES_SAMPLER` is honoured by the SDK.
 //!
-//! The OTLP exporters are deliberately small (§23: idle RSS under ~100 MiB
-//! per role): `BatchSpanProcessor` / `PeriodicReader` with bounded queues
-//! and short timeouts, running on the SDK's own batch threads — never one
-//! exporter task per span or metric.
+//! The OTLP exporters stay small (§23: idle RSS under ~100 MiB per role):
+//! `BatchSpanProcessor` (queue 2048, batch 512) and `PeriodicReader` (60s,
+//! the SDK default, overridable with `OTEL_METRIC_EXPORT_INTERVAL`) on the
+//! SDK's own threads — never one task per span or metric.
 //!
 //! # Metrics
 //!
@@ -55,7 +55,7 @@
 //! counts and label sets after driving the real code path.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use opentelemetry::KeyValue;
@@ -79,7 +79,10 @@ const ENDPOINT_ENV: &str = "OTEL_EXPORTER_OTLP_ENDPOINT";
 /// instead of growing the role's RSS.
 const MAX_SPAN_QUEUE: usize = 2048;
 const MAX_SPAN_BATCH: usize = 512;
-const EXPORT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Batch processor export deadline. The HTTP client timeout is left to
+/// `OTEL_EXPORTER_OTLP_TIMEOUT` (SDK default 10s); setting it in code would
+/// ignore that variable.
+const EXPORT_TIMEOUT: Duration = Duration::from_secs(10);
 
 // ---------------------------------------------------------------------------
 // Configuration
@@ -127,9 +130,10 @@ impl Config {
     }
 
     fn resource(&self) -> Resource {
-        Resource::builder()
+        Resource::builder_empty()
             .with_service_name(self.service_name.clone())
             .with_attribute(KeyValue::new("service.version", self.version.clone()))
+            .with_detector(Box::new(opentelemetry_sdk::resource::EnvResourceDetector::new()))
             .build()
     }
 }
@@ -143,6 +147,7 @@ impl Config {
 pub struct Guard {
     tracer_provider: Option<SdkTracerProvider>,
     meter_provider: Option<SdkMeterProvider>,
+    metrics: Metrics,
 }
 
 impl Guard {
@@ -153,6 +158,12 @@ impl Guard {
         if let Some(provider) = &self.meter_provider {
             let _ = provider.force_flush();
         }
+    }
+
+    /// The metrics this init installed. [`metrics`] returns the same handle
+    /// until a later init replaces the process-wide one.
+    pub fn metrics(&self) -> Metrics {
+        self.metrics.clone()
     }
 }
 
@@ -168,28 +179,31 @@ impl Drop for Guard {
     }
 }
 
-static GLOBAL: OnceLock<Metrics> = OnceLock::new();
+static GLOBAL: std::sync::RwLock<Option<Metrics>> = std::sync::RwLock::new(None);
 
-/// The process-wide metrics handle, valid after [`init`]. Before `init`
-/// (or if `init` was never called) it is a no-op handle, so library crates
-/// can record unconditionally.
+/// The process-wide metrics handle. After [`init`] it is the handle that
+/// init installed (the latest one, if init ran again). Before `init` it is
+/// a no-op, so library crates can record unconditionally.
 pub fn metrics() -> Metrics {
-    GLOBAL.get().cloned().unwrap_or_else(|| Metrics {
-        recorder: Arc::new(Recorder::Noop),
-    })
+    GLOBAL
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+        .unwrap_or_else(|| Metrics {
+            recorder: Arc::new(Recorder::Noop),
+        })
 }
 
-/// Installs the JSON stderr logger, the global tracer/meter providers and
-/// the process-wide [`Metrics`], and returns the flush [`Guard`].
+/// Installs the JSON stderr logger and, when exporting, the global
+/// tracer/meter providers. Returns the flush [`Guard`]; its [`Guard::metrics`]
+/// is the handle this call installed.
 ///
-/// When [`Config::export`] is set the returned guard's providers
-/// batch-export spans and metrics. Otherwise nothing leaves the process:
-/// spans are sampled but not exported, metrics aggregate in memory for the
-/// [`Metrics`] handle, and only the stderr logs are emitted. A second call
-/// in one process only records the new recorder in the global metrics
-/// handle when it is still unset — the tracing subscriber and providers
-/// from the first call stay installed, because neither can be replaced
-/// process-wide.
+/// When [`Config::export`] is set the guard's providers batch-export spans
+/// and metrics. Otherwise nothing leaves the process: spans are sampled but
+/// not exported, metrics aggregate in memory, and only the stderr logs are
+/// emitted. A second call replaces the process-wide metrics handle (so a
+/// restarted role records into the new one) but cannot replace the tracing
+/// subscriber or the global providers — those stay from the first call.
 pub fn init(config: &Config) -> Guard {
     let recorder: Arc<Recorder> = if config.export {
         Arc::new(build_otlp(config))
@@ -201,7 +215,9 @@ pub fn init(config: &Config) -> Guard {
     let metrics_handle = Metrics {
         recorder: recorder.clone(),
     };
-    let _ = GLOBAL.set(metrics_handle);
+    *GLOBAL
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(metrics_handle.clone());
 
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     let fmt_layer = tracing_subscriber::fmt::layer()
@@ -224,6 +240,7 @@ pub fn init(config: &Config) -> Guard {
             Guard {
                 tracer_provider: Some(providers.tracer_provider.clone()),
                 meter_provider: Some(providers.meter_provider.clone()),
+                metrics: metrics_handle,
             }
         }
         _ => {
@@ -234,6 +251,7 @@ pub fn init(config: &Config) -> Guard {
             Guard {
                 tracer_provider: None,
                 meter_provider: None,
+                metrics: metrics_handle,
             }
         }
     }
@@ -249,7 +267,6 @@ fn build_otlp(config: &Config) -> Recorder {
     let resource = config.resource();
     let span_exporter = SpanExporter::builder()
         .with_http()
-        .with_timeout(EXPORT_TIMEOUT)
         .build()
         .expect("OTLP span exporter builds from the OTEL environment");
     let tracer_provider = SdkTracerProvider::builder()
@@ -268,7 +285,6 @@ fn build_otlp(config: &Config) -> Recorder {
         .build();
     let metric_exporter = MetricExporter::builder()
         .with_http()
-        .with_timeout(EXPORT_TIMEOUT)
         .build()
         .expect("OTLP metric exporter builds from the OTEL environment");
     let reader = PeriodicReader::builder(metric_exporter).build();
@@ -296,19 +312,17 @@ enum MeterProviderHandle {
 
 enum Recorder {
     /// Before `init`: recordings are dropped.
-    Noop,
-    /// SDK instruments when exporting, plus an owned in-memory aggregation
-    /// so tests assert exact values without an exporter round-trip.
+    /// SDK instruments plus an owned in-memory aggregation, so tests assert
+    /// exact values without an exporter round-trip. No OTLP export.
     InMemory(Arc<Instruments>),
     Otlp(Box<OtlpProviders>),
 }
-
 impl Recorder {
     fn instruments(&self) -> Option<&Instruments> {
         match self {
             Recorder::Noop => None,
-            Recorder::InMemory(instruments) => instruments,
-            Recorder::Otlp(providers) => &providers.instruments,
+            Recorder::InMemory(instruments) => Some(instruments),
+            Recorder::Otlp(providers) => Some(&providers.instruments),
         }
     }
 }
@@ -325,7 +339,7 @@ struct Instruments {
     clickhouse_insert_duration: Histogram<f64>,
     clickhouse_insert_errors: Counter<u64>,
     http_request_duration: Histogram<f64>,
-    /// Keeps the observable gauge's registration (and its callback) alive.
+    /// The gauge handle; the meter provider owns the callback registration.
     _consumer_lag: ObservableGauge<u64>,
     lag: Arc<Mutex<BTreeMap<String, u64>>>,
     snapshot: Arc<Mutex<SnapshotData>>,

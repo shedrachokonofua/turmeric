@@ -20,6 +20,10 @@ use crate::insert::insert_batch;
 
 /// Long enough that a slow insert is not redelivered while it is still running.
 const ACK_WAIT: Duration = Duration::from_secs(30);
+/// Lag is a gauge for the exporter, not a per-batch signal: polling
+/// `consumer.info()` once per delivery would add two JetStream round trips to
+/// every insert and grow with ingest rate.
+const LAG_POLL: Duration = Duration::from_secs(5);
 const MAX_NAK_DELAY: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,10 +97,11 @@ pub async fn run(
                 .with_context(|| format!("creating consumer {}", settings.consumer_name));
         }
     };
-    // Poll pending from consumer info so `ch-writer` lag is visible even
-    // when no batch is flowing; polling on delivery (plus once at startup)
-    // bounds the rate without a timer task.
-    record_lag(&consumer, &settings).await;
+    // One API call per poll, not per batch. `interval`'s first tick is
+    // immediate, so lag is recorded as soon as the consumer exists; Delay
+    // keeps a slow insert from bunching missed ticks into a burst.
+    let mut lag_poll = tokio::time::interval(LAG_POLL);
+    lag_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut messages = consumer
         .messages()
         .await
@@ -106,14 +111,16 @@ pub async fn run(
         let next = tokio::select! {
             biased;
             () = &mut shutdown => return Ok(()),
+            _ = lag_poll.tick() => {
+                record_lag(&consumer, &settings).await;
+                continue;
+            }
             next = messages.next() => next,
         };
         let message = next
             .ok_or_else(|| anyhow!("consumer {} stopped delivering", settings.consumer_name))?
             .context("receiving from the consumer")?;
-        record_lag(&consumer, &settings).await;
         deliver(&client, &settings, created_nanos, &message).await?;
-        record_lag(&consumer, &settings).await;
     }
 }
 
@@ -207,6 +214,7 @@ mod tests {
         let delays: Vec<u64> = (1..=8).map(|n| nak_delay(n).as_secs()).collect();
         assert_eq!(delays, [1, 2, 4, 8, 16, 32, 60, 60]);
     }
+
 
     #[test]
     fn nak_delay_treats_an_out_of_range_delivery_count_as_the_nearest_bound() {

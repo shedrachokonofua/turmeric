@@ -169,6 +169,9 @@ async fn ingest_inner(state: &AppState, query: &IngestQuery, request: Request) -
             pending
         }
         Err(err) => {
+            state
+                .metrics
+                .record_nats_publish("submit", submit_started.elapsed());
             tracing::warn!(error = %err, "ingest: NATS publish failed");
             return finish(state, origin.as_ref(), StatusCode::SERVICE_UNAVAILABLE);
         }
@@ -184,6 +187,9 @@ async fn ingest_inner(state: &AppState, query: &IngestQuery, request: Request) -
             finish(state, origin.as_ref(), StatusCode::OK)
         }
         Err(err) => {
+            state
+                .metrics
+                .record_nats_publish("puback", puback_started.elapsed());
             tracing::warn!(error = %err, "ingest: NATS PubAck failed");
             finish(state, origin.as_ref(), StatusCode::SERVICE_UNAVAILABLE)
         }

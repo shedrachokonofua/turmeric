@@ -151,8 +151,9 @@ fn http_requests_are_separated_by_route_and_status_not_raw_path() {
 
 #[test]
 fn init_without_an_endpoint_installs_in_memory_metrics_and_flushes() {
-    let _guard = turmeric_telemetry::init(&Config::in_memory("ingest"));
+    let first = turmeric_telemetry::init(&Config::in_memory("ingest"));
     let metrics = turmeric_telemetry::metrics();
+    assert_eq!(metrics, first.metrics());
     metrics.record_batch_rejected("origin_not_allowed");
     assert_eq!(
         metrics.snapshot().counter(
@@ -161,11 +162,28 @@ fn init_without_an_endpoint_installs_in_memory_metrics_and_flushes() {
         ),
         1
     );
-    // A second init in the same process must not panic (subscriber already
-    // installed); the first handle keeps recording independently.
-    let _second = turmeric_telemetry::init(&Config::in_memory("api"));
+    // A second init must not panic (the subscriber is already installed)
+    // and replaces the process-wide handle. The first handle keeps its own
+    // recordings.
+    let second = turmeric_telemetry::init(&Config::in_memory("api"));
+    assert_eq!(turmeric_telemetry::metrics(), second.metrics());
+    assert_ne!(turmeric_telemetry::metrics(), first.metrics());
+    turmeric_telemetry::metrics().record_batch_rejected("origin_not_allowed");
+    assert_eq!(
+        first.metrics().snapshot().counter(
+            "turmeric.ingest.batches_rejected",
+            &[("reason", "origin_not_allowed")]
+        ),
+        1
+    );
+    assert_eq!(
+        second.metrics().snapshot().counter(
+            "turmeric.ingest.batches_rejected",
+            &[("reason", "origin_not_allowed")]
+        ),
+        1
+    );
 }
-
 #[test]
 fn config_from_env_is_stderr_only_without_an_otlp_endpoint() {
     // The test process has no OTEL_* endpoint set by the workspace; if a

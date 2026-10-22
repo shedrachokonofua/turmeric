@@ -240,15 +240,34 @@ async fn a_redelivered_stream_message_creates_no_duplicates() {
         })
         .await
         .expect("creates a consumer with a short ack wait");
+    let metrics = turmeric_telemetry::Metrics::in_memory();
     let settings = WriterSettings {
         consumer_name: format!("redeliver-{project}"),
         project_id: project.clone(),
         retention_days: RETENTION_DAYS,
-        metrics: turmeric_telemetry::Metrics::in_memory(),
+        metrics: metrics.clone(),
     };
 
     let mut messages = consumer.messages().await.expect("messages");
     let first = messages.next().await.expect("a delivery").expect("ok");
+    // The server rejects an out-of-range retention before any row is written,
+    // so the failure path is observable without a broken ClickHouse.
+    let failing = WriterSettings {
+        retention_days: u32::MAX,
+        metrics: metrics.clone(),
+        ..settings.clone()
+    };
+    let failed = writer::store(&client, &failing, created_nanos, &first)
+        .await
+        .expect("a rejected insert is settled, not fatal");
+    assert!(matches!(failed, writer::Disposition::Nak(_)));
+    assert_eq!(
+        metrics
+            .snapshot()
+            .counter("turmeric.clickhouse.insert_errors", &[]),
+        1
+    );
+
     let first_disposition = writer::store(&client, &settings, created_nanos, &first)
         .await
         .expect("first delivery stores");
@@ -425,6 +444,23 @@ async fn the_writer_stores_a_published_batch_end_to_end() {
         assert!(tokio::time::Instant::now() < deadline, "rows never arrived");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    // The writer polls lag on a timer; wait for the tick after the insert so
+    // this observes the pending count of a drained consumer, not startup's.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while metrics
+        .snapshot()
+        .gauge(
+            "turmeric.ch_writer.consumer_lag",
+            &[("consumer", consumer_name.as_str())],
+        )
+        != 0
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "lag never returned to zero"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     let _ = stop.send(());
     writer
         .await
@@ -443,7 +479,7 @@ async fn the_writer_stores_a_published_batch_end_to_end() {
         snapshot.counter("turmeric.clickhouse.insert_errors", &[]),
         0
     );
-    // Lag was polled at startup/delivery; after the insert it is 0 pending.
+    // The last timer poll saw the consumer drained.
     assert_eq!(
         snapshot.gauge(
             "turmeric.ch_writer.consumer_lag",
