@@ -430,19 +430,22 @@ impl ObjectStorageConfig {
                 "object_storage.region {region:?} must be 1 to 64 lowercase letters, digits or '-'"
             )));
         }
-        let access_key_id = raw.access_key_id.filter(|key| !key.is_empty()).ok_or_else(|| {
-            invalid(format!(
-                "{S3_ACCESS_KEY_ID_ENV} must be set in the environment"
-            ))
-        })?;
-        let secret_access_key =
-            raw.secret_access_key
-                .filter(|key| !key.is_empty())
-                .ok_or_else(|| {
-                    invalid(format!(
-                        "{S3_SECRET_ACCESS_KEY_ENV} must be set in the environment"
-                    ))
-                })?;
+        let access_key_id = raw
+            .access_key_id
+            .filter(|key| !key.is_empty())
+            .ok_or_else(|| {
+                invalid(format!(
+                    "{S3_ACCESS_KEY_ID_ENV} must be set in the environment"
+                ))
+            })?;
+        let secret_access_key = raw
+            .secret_access_key
+            .filter(|key| !key.is_empty())
+            .ok_or_else(|| {
+                invalid(format!(
+                    "{S3_SECRET_ACCESS_KEY_ENV} must be set in the environment"
+                ))
+            })?;
         Ok(Self {
             endpoint,
             bucket,
