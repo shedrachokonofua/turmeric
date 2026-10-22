@@ -12,11 +12,11 @@
 //! constructed with [`Metrics::in_memory`] in tests.
 //!
 //! Logs always go to stderr as one JSON object per line, filtered by
-//! `RUST_LOG` (default `info`). When `OTEL_EXPORTER_OTLP_ENDPOINT` (or a
-//! per-signal `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` /
-//! `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT`) is set, spans and metrics are also
-//! exported with the standard OTLP/HTTP batch exporters; when it is unset,
-//! export is off and only the stderr logs remain. The resource is
+//! `RUST_LOG` (default `info`). Each signal exports with the standard
+//! OTLP/HTTP batch exporters when `OTEL_EXPORTER_OTLP_ENDPOINT` or its own
+//! `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` / `..._METRICS_ENDPOINT` is set;
+//! otherwise nothing leaves the process and only the stderr logs remain.
+//! The resource is
 //! `service.name = turmeric-<role>` and `service.version` from this crate;
 //! `OTEL_RESOURCE_ATTRIBUTES` adds attributes but cannot rename the service.
 //! `OTEL_TRACES_SAMPLER` is honoured by the SDK.
@@ -60,7 +60,9 @@ use std::time::Duration;
 
 use opentelemetry::KeyValue;
 use opentelemetry::global;
-use opentelemetry::metrics::{Counter, Histogram, Meter, MeterProvider as _, ObservableGauge};
+use opentelemetry::metrics::{
+    AsyncInstrument as _, Counter, Histogram, Meter, MeterProvider as _, ObservableGauge,
+};
 use opentelemetry::trace::TracerProvider as _;
 use opentelemetry_otlp::{MetricExporter, SpanExporter};
 use opentelemetry_sdk::Resource;
@@ -89,14 +91,18 @@ pub struct Config {
     pub service_name: String,
     /// Crate/binary version, recorded as `service.version`.
     pub version: String,
-    /// Whether any standard OTLP endpoint variable is set. The exporters
-    /// resolve their own endpoints from the environment.
-    pub export: bool,
+    /// Export spans. On when `OTEL_EXPORTER_OTLP_ENDPOINT` or
+    /// `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` is set; the exporter reads the
+    /// endpoint and protocol from the environment itself.
+    pub export_traces: bool,
+    /// Export metrics. On when `OTEL_EXPORTER_OTLP_ENDPOINT` or
+    /// `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` is set.
+    pub export_metrics: bool,
 }
 
 impl Config {
-    /// Builds the config for `role`. Export is on when
-    /// `OTEL_EXPORTER_OTLP_ENDPOINT` or a per-signal
+    /// Builds the config for `role`. Each signal exports when the generic
+    /// `OTEL_EXPORTER_OTLP_ENDPOINT` or its own
     /// `OTEL_EXPORTER_OTLP_{TRACES,METRICS}_ENDPOINT` is set.
     pub fn from_env(role: &str) -> Self {
         let set = |name: &str| {
@@ -104,12 +110,12 @@ impl Config {
                 .ok()
                 .is_some_and(|value| !value.is_empty())
         };
+        let endpoint = set(ENDPOINT_ENV);
         Self {
             service_name: format!("turmeric-{role}"),
             version: env!("CARGO_PKG_VERSION").to_owned(),
-            export: set(ENDPOINT_ENV)
-                || set("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")
-                || set("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT"),
+            export_traces: endpoint || set("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"),
+            export_metrics: endpoint || set("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT"),
         }
     }
 
@@ -119,7 +125,8 @@ impl Config {
         Self {
             service_name: format!("turmeric-{role}"),
             version: env!("CARGO_PKG_VERSION").to_owned(),
-            export: false,
+            export_traces: false,
+            export_metrics: false,
         }
     }
 
@@ -190,23 +197,31 @@ pub fn metrics() -> Metrics {
         })
 }
 
-/// Installs the JSON stderr logger and, when exporting, the global
-/// tracer/meter providers. Returns the flush [`Guard`]; its [`Guard::metrics`]
-/// is the handle this call installed.
+/// Installs the JSON stderr logger and, for each signal whose export flag is
+/// set, the matching OTLP batch exporter and global provider. Returns the
+/// flush [`Guard`]; its [`Guard::metrics`] is the handle this call installed.
 ///
-/// When [`Config::export`] is set the guard's providers batch-export spans
-/// and metrics. Otherwise nothing leaves the process: spans are sampled but
-/// not exported, metrics aggregate in memory, and only the stderr logs are
-/// emitted. A second call replaces the process-wide metrics handle (so a
-/// restarted role records into the new one) but cannot replace the tracing
-/// subscriber or the global providers — those stay from the first call.
+/// With neither flag set nothing leaves the process: there is no tracer, so
+/// spans stay on stderr only, and metrics aggregate in memory. A second call
+/// replaces the process-wide metrics handle (so a restarted role records into
+/// the new one) but cannot replace the tracing subscriber or the global
+/// providers — those stay from the first call.
 pub fn init(config: &Config) -> Guard {
-    let recorder: Arc<Recorder> = if config.export {
-        Arc::new(build_otlp(config))
+    let resource = config.resource();
+    let tracer_provider = config
+        .export_traces
+        .then(|| build_tracer_provider(&resource));
+    let meter_provider = config
+        .export_metrics
+        .then(|| build_meter_provider(&resource));
+    let instruments = Arc::new(Instruments::new(match &meter_provider {
+        Some(provider) => MeterProviderHandle::Otlp(provider.clone()),
+        None => MeterProviderHandle::InMemory,
+    }));
+    let recorder: Arc<Recorder> = if tracer_provider.is_some() {
+        Arc::new(Recorder::Otlp(instruments))
     } else {
-        Arc::new(Recorder::InMemory(Arc::new(Instruments::new(
-            MeterProviderHandle::InMemory,
-        ))))
+        Arc::new(Recorder::InMemory(instruments))
     };
     let metrics_handle = Metrics {
         recorder: recorder.clone(),
@@ -221,54 +236,42 @@ pub fn init(config: &Config) -> Guard {
         .with_writer(std::io::stderr);
     // A repeated init (tests, embedded use) must not panic on the already
     // installed subscriber; the first subscriber wins.
-    match recorder.as_ref() {
-        Recorder::Otlp(providers) => {
-            let tracer = providers
-                .tracer_provider
-                .tracer(config.service_name.clone());
+    match &tracer_provider {
+        Some(provider) => {
+            let tracer = provider.tracer(config.service_name.clone());
             let _ = tracing_subscriber::registry()
                 .with(filter)
                 .with(fmt_layer)
                 .with(tracing_opentelemetry::layer().with_tracer(tracer))
                 .try_init();
-            global::set_tracer_provider(providers.tracer_provider.clone());
-            global::set_meter_provider(providers.meter_provider.clone());
-            Guard {
-                tracer_provider: Some(providers.tracer_provider.clone()),
-                meter_provider: Some(providers.meter_provider.clone()),
-                metrics: metrics_handle,
-            }
+            global::set_tracer_provider(provider.clone());
         }
-        _ => {
+        None => {
             let _ = tracing_subscriber::registry()
                 .with(filter)
                 .with(fmt_layer)
                 .try_init();
-            Guard {
-                tracer_provider: None,
-                meter_provider: None,
-                metrics: metrics_handle,
-            }
         }
+    }
+    if let Some(provider) = &meter_provider {
+        global::set_meter_provider(provider.clone());
+    }
+    Guard {
+        tracer_provider,
+        meter_provider,
+        metrics: metrics_handle,
     }
 }
 
-struct OtlpProviders {
-    tracer_provider: SdkTracerProvider,
-    meter_provider: SdkMeterProvider,
-    instruments: Arc<Instruments>,
-}
-
-fn build_otlp(config: &Config) -> Recorder {
-    let resource = config.resource();
-    let span_exporter = SpanExporter::builder()
+fn build_tracer_provider(resource: &Resource) -> SdkTracerProvider {
+    let exporter = SpanExporter::builder()
         .with_http()
         .build()
         .expect("OTLP span exporter builds from the OTEL environment");
-    let tracer_provider = SdkTracerProvider::builder()
+    SdkTracerProvider::builder()
         .with_resource(resource.clone())
         .with_span_processor(
-            BatchSpanProcessor::builder(span_exporter)
+            BatchSpanProcessor::builder(exporter)
                 .with_batch_config(
                     BatchConfigBuilder::default()
                         .with_max_queue_size(MAX_SPAN_QUEUE)
@@ -277,24 +280,19 @@ fn build_otlp(config: &Config) -> Recorder {
                 )
                 .build(),
         )
-        .build();
-    let metric_exporter = MetricExporter::builder()
+        .build()
+}
+
+fn build_meter_provider(resource: &Resource) -> SdkMeterProvider {
+    let exporter = MetricExporter::builder()
         .with_http()
         .build()
         .expect("OTLP metric exporter builds from the OTEL environment");
-    let reader = PeriodicReader::builder(metric_exporter).build();
-    let meter_provider = SdkMeterProvider::builder()
-        .with_resource(resource)
+    let reader = PeriodicReader::builder(exporter).build();
+    SdkMeterProvider::builder()
+        .with_resource(resource.clone())
         .with_reader(reader)
-        .build();
-    let instruments = Arc::new(Instruments::new(MeterProviderHandle::Otlp(
-        meter_provider.clone(),
-    )));
-    Recorder::Otlp(Box::new(OtlpProviders {
-        tracer_provider,
-        meter_provider,
-        instruments,
-    }))
+        .build()
 }
 
 // ---------------------------------------------------------------------------
@@ -311,14 +309,14 @@ enum Recorder {
     /// SDK instruments plus an owned in-memory aggregation, so tests assert
     /// exact values without an exporter round-trip. No OTLP export.
     InMemory(Arc<Instruments>),
-    Otlp(Box<OtlpProviders>),
+    /// Instruments attached to at least one OTLP provider.
+    Otlp(Arc<Instruments>),
 }
 impl Recorder {
     fn instruments(&self) -> Option<&Instruments> {
         match self {
             Recorder::Noop => None,
-            Recorder::InMemory(instruments) => Some(instruments),
-            Recorder::Otlp(providers) => Some(&providers.instruments),
+            Recorder::InMemory(instruments) | Recorder::Otlp(instruments) => Some(instruments),
         }
     }
 }

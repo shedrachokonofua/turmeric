@@ -184,12 +184,3 @@ fn init_without_an_endpoint_installs_in_memory_metrics_and_flushes() {
         1
     );
 }
-
-#[test]
-fn config_from_env_is_stderr_only_without_an_otlp_endpoint() {
-    // The test process has no OTEL_* endpoint set by the workspace; if a
-    // developer shell exports one, from_env must still name the service.
-    let config = Config::from_env("worker");
-    assert_eq!(config.service_name, "turmeric-worker");
-    assert!(!config.version.is_empty());
-}

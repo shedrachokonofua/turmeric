@@ -181,8 +181,10 @@ if helm template test deploy/helm/turmeric -f deploy/helm/turmeric/values-exampl
     printf '%s\n' 'FAIL: rendering without an image digest must fail' >&2
     failures=$((failures + 1))
 fi
-if helm template test deploy/helm/turmeric -f deploy/helm/turmeric/values-example.yaml --set telemetry.otlpEndpoint= \
-    | grep -q 'OTEL_EXPORTER_OTLP_ENDPOINT'; then
+if ! empty=$(helm template test deploy/helm/turmeric -f deploy/helm/turmeric/values-example.yaml --set telemetry.otlpEndpoint=); then
+    printf '%s\n' 'FAIL: an empty telemetry endpoint must still render' >&2
+    failures=$((failures + 1))
+elif printf '%s\n' "$empty" | grep -q 'OTEL_EXPORTER_OTLP_ENDPOINT'; then
     printf '%s\n' 'FAIL: an empty telemetry endpoint must render no OTLP env' >&2
     failures=$((failures + 1))
 fi
