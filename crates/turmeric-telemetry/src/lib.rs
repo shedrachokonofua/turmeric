@@ -16,10 +16,10 @@
 //! per-signal `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` /
 //! `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT`) is set, spans and metrics are also
 //! exported with the standard OTLP/HTTP batch exporters; when it is unset,
-//! export is off and only the stderr logs remain. `OTEL_SERVICE_NAME`,
-//! `OTEL_RESOURCE_ATTRIBUTES` and `OTEL_TRACES_SAMPLER` are honoured by the
-//! SDK. The resource carries `service.name = turmeric-<role>` (unless
-//! `OTEL_SERVICE_NAME` overrides it) and `service.version` from the binary.
+//! export is off and only the stderr logs remain. The resource is
+//! `service.name = turmeric-<role>` and `service.version` from the binary;
+//! `OTEL_RESOURCE_ATTRIBUTES` adds attributes but cannot rename the service.
+//! `OTEL_TRACES_SAMPLER` is honoured by the SDK.
 //!
 //! The OTLP exporters are deliberately small (§23: idle RSS under ~100 MiB
 //! per role): `BatchSpanProcessor` / `PeriodicReader` with bounded queues
@@ -60,12 +60,14 @@ use std::time::Duration;
 
 use opentelemetry::KeyValue;
 use opentelemetry::global;
-use opentelemetry::metrics::{Counter, Histogram, Meter, MeterProvider as _, ObservableGauge};
+use opentelemetry::metrics::{
+    AsyncInstrument as _, Counter, Histogram, Meter, MeterProvider as _, ObservableGauge,
+};
 use opentelemetry::trace::TracerProvider as _;
 use opentelemetry_otlp::{MetricExporter, SpanExporter, WithExportConfig as _};
 use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::metrics::{PeriodicReader, SdkMeterProvider};
-use opentelemetry_sdk::trace::{BatchSpanProcessor, SdkTracerProvider};
+use opentelemetry_sdk::trace::{BatchConfigBuilder, BatchSpanProcessor, SdkTracerProvider};
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::layer::SubscriberExt as _;
 use tracing_subscriber::util::SubscriberInitExt as _;
@@ -77,7 +79,6 @@ const ENDPOINT_ENV: &str = "OTEL_EXPORTER_OTLP_ENDPOINT";
 /// instead of growing the role's RSS.
 const MAX_SPAN_QUEUE: usize = 2048;
 const MAX_SPAN_BATCH: usize = 512;
-const METRIC_EXPORT_INTERVAL: Duration = Duration::from_secs(30);
 const EXPORT_TIMEOUT: Duration = Duration::from_secs(5);
 
 // ---------------------------------------------------------------------------
@@ -91,27 +92,27 @@ pub struct Config {
     pub service_name: String,
     /// Crate/binary version, recorded as `service.version`.
     pub version: String,
-    /// OTLP endpoint, or `None` for stderr-only. `OTEL_SERVICE_NAME` still
-    /// overrides the resource `service.name` at export time (SDK behaviour).
-    pub otlp_endpoint: Option<String>,
+    /// Whether any standard OTLP endpoint variable is set. The exporters
+    /// resolve their own endpoints from the environment.
+    pub export: bool,
 }
 
 impl Config {
-    /// Builds the config for `role` from `OTEL_EXPORTER_OTLP_ENDPOINT` and
-    /// the per-signal endpoint vars. Export is on when any of them is set.
+    /// Builds the config for `role`. Export is on when
+    /// `OTEL_EXPORTER_OTLP_ENDPOINT` or a per-signal
+    /// `OTEL_EXPORTER_OTLP_{TRACES,METRICS}_ENDPOINT` is set.
     pub fn from_env(role: &str) -> Self {
-        let endpoint = std::env::var(ENDPOINT_ENV)
-            .ok()
-            .filter(|value| !value.is_empty())
-            .or_else(|| {
-                ["OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT"]
-                    .iter()
-                    .find_map(|name| std::env::var(name).ok().filter(|value| !value.is_empty()))
-            });
+        let set = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .is_some_and(|value| !value.is_empty())
+        };
         Self {
             service_name: format!("turmeric-{role}"),
             version: env!("CARGO_PKG_VERSION").to_owned(),
-            otlp_endpoint: endpoint,
+            export: set(ENDPOINT_ENV)
+                || set("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")
+                || set("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT"),
         }
     }
 
@@ -121,7 +122,7 @@ impl Config {
         Self {
             service_name: format!("turmeric-{role}"),
             version: env!("CARGO_PKG_VERSION").to_owned(),
-            otlp_endpoint: None,
+            export: false,
         }
     }
 
@@ -181,18 +182,21 @@ pub fn metrics() -> Metrics {
 /// Installs the JSON stderr logger, the global tracer/meter providers and
 /// the process-wide [`Metrics`], and returns the flush [`Guard`].
 ///
-/// With an OTLP endpoint the returned guard's providers use batch export;
-/// without one, spans are sampled but not exported and metrics aggregate
-/// in the SDK's in-memory provider (nothing leaves the process). A second
-/// call in one process only re-points the global metrics handle — the
-/// tracing subscriber and providers from the first call stay installed,
-/// because neither can be replaced process-wide.
+/// When [`Config::export`] is set the returned guard's providers
+/// batch-export spans and metrics. Otherwise nothing leaves the process:
+/// spans are sampled but not exported, metrics aggregate in memory for the
+/// [`Metrics`] handle, and only the stderr logs are emitted. A second call
+/// in one process only records the new recorder in the global metrics
+/// handle when it is still unset — the tracing subscriber and providers
+/// from the first call stay installed, because neither can be replaced
+/// process-wide.
 pub fn init(config: &Config) -> Guard {
-    let recorder: Arc<Recorder> = match &config.otlp_endpoint {
-        Some(endpoint) => Arc::new(build_otlp(config, endpoint)),
-        None => Arc::new(Recorder::InMemory(Arc::new(Instruments::new(
+    let recorder: Arc<Recorder> = if config.export {
+        Arc::new(build_otlp(config))
+    } else {
+        Arc::new(Recorder::InMemory(Arc::new(Instruments::new(
             MeterProviderHandle::InMemory,
-        )))),
+        ))))
     };
     let metrics_handle = Metrics {
         recorder: recorder.clone(),
@@ -239,34 +243,33 @@ struct OtlpProviders {
     instruments: Arc<Instruments>,
 }
 
-fn build_otlp(config: &Config, endpoint: &str) -> Recorder {
+fn build_otlp(config: &Config) -> Recorder {
     let resource = config.resource();
     let span_exporter = SpanExporter::builder()
         .with_http()
-        .with_endpoint(format!("{}/v1/traces", endpoint.trim_end_matches('/')))
         .with_timeout(EXPORT_TIMEOUT)
         .build()
-        .expect("OTLP span exporter builds from a valid endpoint");
+        .expect("OTLP span exporter builds from the OTEL environment");
     let tracer_provider = SdkTracerProvider::builder()
         .with_resource(resource.clone())
         .with_span_processor(
             BatchSpanProcessor::builder(span_exporter)
-                .with_max_queue_size(MAX_SPAN_QUEUE)
-                .with_max_export_batch_size(MAX_SPAN_BATCH)
-                .with_export_timeout(EXPORT_TIMEOUT)
+                .with_batch_config(
+                    BatchConfigBuilder::default()
+                        .with_max_queue_size(MAX_SPAN_QUEUE)
+                        .with_max_export_batch_size(MAX_SPAN_BATCH)
+                        .with_max_export_timeout(EXPORT_TIMEOUT)
+                        .build(),
+                )
                 .build(),
         )
         .build();
     let metric_exporter = MetricExporter::builder()
         .with_http()
-        .with_endpoint(format!("{}/v1/metrics", endpoint.trim_end_matches('/')))
         .with_timeout(EXPORT_TIMEOUT)
         .build()
-        .expect("OTLP metric exporter builds from a valid endpoint");
-    let reader = PeriodicReader::builder(metric_exporter)
-        .with_interval(METRIC_EXPORT_INTERVAL)
-        .with_timeout(EXPORT_TIMEOUT)
-        .build();
+        .expect("OTLP metric exporter builds from the OTEL environment");
+    let reader = PeriodicReader::builder(metric_exporter).build();
     let meter_provider = SdkMeterProvider::builder()
         .with_resource(resource)
         .with_reader(reader)

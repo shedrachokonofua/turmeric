@@ -29,5 +29,4 @@ tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 tower = { workspace = true, features = ["util"] }
 turmeric-protocol.workspace = true
 turmeric-store.workspace = true
-turmeric-telemetry.workspace = true
 uuid = { workspace = true, features = ["v4"] }
