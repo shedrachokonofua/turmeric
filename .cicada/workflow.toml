@@ -1,0 +1,27 @@
+# Cicada's policy for this repository (so/cicada spec §12). Read from the
+# default branch on every reconciler pass.
+
+[repo]
+default_branch = "main"
+max_writers = 1
+
+# ci_exec runs commands in sandbox-turmeric (so/cicada
+# deploy/sandboxes/turmeric): this repository's deploy/ci image.
+[ci]
+sandbox_class = "turmeric"
+
+[roles.writer]
+harness = "omp"
+model = "moira/strong"
+effort = "high"
+budget_usd = 20
+
+# Lens names are daimyo agents in the shared `cicada` project, so they carry
+# the repository's name.
+[[lenses]]
+name = "turmeric-review"
+model = "moira/strong"
+
+[liveness]
+stall_silence = "45m"
+stall_progress = "3h"
