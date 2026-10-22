@@ -134,7 +134,9 @@ impl Config {
         // Env first, identity last: `with_*` merges in call order and a later
         // value wins, so `OTEL_RESOURCE_ATTRIBUTES` cannot rename the service.
         Resource::builder_empty()
-            .with_detector(Box::new(opentelemetry_sdk::resource::EnvResourceDetector::new()))
+            .with_detector(Box::new(
+                opentelemetry_sdk::resource::EnvResourceDetector::new(),
+            ))
             .with_attribute(KeyValue::new("service.version", self.version.clone()))
             .with_service_name(self.service_name.clone())
             .build()
