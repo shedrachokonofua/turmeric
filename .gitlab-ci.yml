@@ -130,8 +130,24 @@ go:
   needs:
     - job: build:ci
       optional: true
+  # The module download is the whole job: vet and test finish in a fraction of
+  # a second once the graph is local, and a cold fetch of it is what the
+  # runner kills. Keyed on go.sum so a changed dependency refetches.
+  variables:
+    GOMODCACHE: $CI_PROJECT_DIR/.gocache/mod
+    GOCACHE: $CI_PROJECT_DIR/.gocache/build
+  cache:
+    key:
+      files:
+        - edge/caddy/go.sum
+      prefix: gomod
+    fallback_keys:
+      - gomod-main
+    paths:
+      - .gocache/
+    policy: pull-push
   script:
-    - cd edge/caddy && test -z "$(gofmt -l .)" && go vet ./... && go test ./...
+    - cd edge/caddy && test -z "$(gofmt -l .)" && (for i in 1 2 3; do go mod download -x && exit 0 || sleep 5; done; exit 1) && go vet ./... && go test ./...
 
 caddy-build:
   stage: check
