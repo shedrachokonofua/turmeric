@@ -1,0 +1,15 @@
+[package]
+name = "turmeric-telemetry"
+description = "Turmeric's own telemetry: tracing to stderr as JSON, with OTLP trace and metric export when configured (spec §18)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+opentelemetry.workspace = true
+opentelemetry-otlp.workspace = true
+opentelemetry_sdk.workspace = true
+tracing.workspace = true
+tracing-opentelemetry.workspace = true
+tracing-subscriber.workspace = true
