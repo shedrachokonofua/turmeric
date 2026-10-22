@@ -33,7 +33,7 @@ pub struct EdgeSettings {
     /// `(path, integrity)` of the embedded SDK asset, or none without one.
     pub sdk: Option<(String, String)>,
     pub remote_config_version: u32,
-    /// `{autocapture, flush_interval_ms, navigation, sample_rate}`.
+    /// `{autocapture, canvas, console, errors, flush_interval_ms, frustration, mask_all_text, navigation, network, network_bodies, profiling, replay, sample_rate, vitals}`.
     pub remote_config: serde_json::Value,
 }
 

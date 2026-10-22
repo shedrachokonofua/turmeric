@@ -23,6 +23,8 @@ export interface AutocaptureOptions {
   enqueue?: (eventName: string, properties: Record<string, unknown>) => void;
   touchSession?: () => void;
   doc?: Document;
+  /** Remote-config `mask_all_text`: drop direct text, keep names and structure. */
+  maskAllText?: boolean;
 }
 
 export function initAutocapture(options: AutocaptureOptions = {}): () => void {
@@ -33,6 +35,7 @@ export function initAutocapture(options: AutocaptureOptions = {}): () => void {
 
   const emit = options.enqueue ?? enqueue;
   const touch = options.touchSession ?? touchSession;
+  const maskAllText = options.maskAllText === true;
 
   function listener(event: Event): void {
     try {
@@ -53,17 +56,17 @@ export function initAutocapture(options: AutocaptureOptions = {}): () => void {
       touch();
 
       const sensitive = isSensitive(target);
-      const elements = buildElementChain(target, sensitive);
+      const elements = buildElementChain(target, sensitive, maskAllText);
 
       let el_text: string | null = null;
-      if (!sensitive) {
+      if (!sensitive && !maskAllText) {
         const direct = extractDirectText(target);
         if (direct.length > 0) {
           el_text = redactText(direct).slice(0, 255);
         }
       }
 
-      const el_name = resolveElementName(target, sensitive);
+      const el_name = resolveElementName(target, sensitive, maskAllText);
 
       emit("$autocapture", {
         $event_type: event.type as EventType,

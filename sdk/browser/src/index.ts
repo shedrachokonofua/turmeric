@@ -9,6 +9,7 @@ import {
   uuidv7,
   uuidv7Timestamp,
 } from "./identity.ts";
+import { resolveFeatures, type EffectiveFeatures } from "./features.ts";
 import { initNavigation } from "./navigation.ts";
 import { createMemoryOutbox, openOutbox, type Outbox } from "./outbox.ts";
 import {
@@ -50,6 +51,8 @@ export interface TurmericOptions {
   clock?: () => number;
   autocapture?: boolean;
   navigation?: boolean;
+  features?: Partial<EffectiveFeatures>;
+  maskAllText?: boolean;
 }
 
 export interface Lifecycle {
@@ -87,8 +90,8 @@ const INIT_KEY = Symbol.for("turmeric.init");
 export function recordedInit(): Promise<Turmeric> | undefined {
   return Reflect.get(globalThis, INIT_KEY);
 }
-
 async function startInit(opts: TurmericOptions): Promise<Turmeric> {
+  const features = resolveFeatures(opts.features, opts.autocapture, opts.navigation);
   const clock = opts.clock ?? (() => Date.now());
   const claims = decodeClaims(opts.token);
   const cookieless = opts.cookieless === true;
@@ -182,13 +185,14 @@ async function startInit(opts: TurmericOptions): Promise<Turmeric> {
   registerCapture(capture);
   await transport.replay();
 
-  if (opts.autocapture ?? true) {
+  if (features.autocapture) {
     initAutocapture({
       enqueue: capture.enqueue,
       touchSession: () => void recordActivity(),
+      maskAllText: opts.maskAllText === true,
     });
   }
-  if (opts.navigation ?? true) {
+  if (features.navigation) {
     initNavigation({
       enqueue: (name, properties) => {
         capture.enqueue(name, properties, {

@@ -15,8 +15,9 @@ const (
 	Declined ConsentMode = "declined"
 )
 
-// ConsentCategories contains explicit grants only. Replay and Network are carried
-// in bootstrap data but do not enable those features in M2.
+// ConsentCategories contains explicit grants only. A capture feature is
+// effective only when its remote-config switch is on and its category is
+// granted; see spec/edge.md for the mapping.
 type ConsentCategories struct {
 	Analytics bool `json:"analytics"`
 	Replay    bool `json:"replay"`

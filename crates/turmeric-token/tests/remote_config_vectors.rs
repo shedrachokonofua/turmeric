@@ -93,7 +93,7 @@ fn generate_vectors() {
         project: "dev".into(),
         version: 1,
         iat: 1_700_000_000,
-        config: json!({"autocapture":true,"flush_interval_ms":1000,"navigation":true,"sample_rate":0.5}),
+        config: json!({"autocapture":true,"canvas":false,"console":true,"errors":true,"flush_interval_ms":1000,"frustration":true,"mask_all_text":false,"navigation":true,"network":true,"network_bodies":true,"profiling":false,"replay":true,"sample_rate":0.5,"vitals":true}),
     };
     let mut cases =
         vec![json!({"name":"active_key","doc":sign(&claims,&key),"expect":"ok","claims":claims})];

@@ -36,9 +36,19 @@ fn edge() -> EdgeSettings {
         remote_config_version: 1,
         remote_config: serde_json::json!({
             "autocapture": true,
+            "canvas": false,
+            "console": true,
+            "errors": true,
             "flush_interval_ms": 3000,
+            "frustration": true,
+            "mask_all_text": false,
             "navigation": true,
+            "network": true,
+            "network_bodies": true,
+            "profiling": false,
+            "replay": true,
             "sample_rate": 1.0,
+            "vitals": true,
         }),
     }
 }
@@ -154,9 +164,19 @@ async fn remote_config_verifies_against_the_returned_key() {
         claims.config,
         serde_json::json!({
             "autocapture": true,
+            "canvas": false,
+            "console": true,
+            "errors": true,
             "flush_interval_ms": 3000,
+            "frustration": true,
+            "mask_all_text": false,
             "navigation": true,
+            "network": true,
+            "network_bodies": true,
+            "profiling": false,
+            "replay": true,
             "sample_rate": 1.0,
+            "vitals": true,
         })
     );
 }

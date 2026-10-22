@@ -23,7 +23,17 @@ version = {{ .Values.config.project.remoteConfig.version }}
 sample_rate = {{ printf "%.6f" (float64 .Values.config.project.remoteConfig.sampleRate) }}
 flush_interval_ms = {{ .Values.config.project.remoteConfig.flushIntervalMs }}
 autocapture = {{ .Values.config.project.remoteConfig.autocapture }}
+canvas = {{ .Values.config.project.remoteConfig.canvas }}
+console = {{ .Values.config.project.remoteConfig.console }}
+errors = {{ .Values.config.project.remoteConfig.errors }}
+frustration = {{ .Values.config.project.remoteConfig.frustration }}
+mask_all_text = {{ .Values.config.project.remoteConfig.maskAllText }}
 navigation = {{ .Values.config.project.remoteConfig.navigation }}
+network = {{ .Values.config.project.remoteConfig.network }}
+network_bodies = {{ .Values.config.project.remoteConfig.networkBodies }}
+profiling = {{ .Values.config.project.remoteConfig.profiling }}
+replay = {{ .Values.config.project.remoteConfig.replay }}
+vitals = {{ .Values.config.project.remoteConfig.vitals }}
 
 [nats]
 url = {{ default (printf "nats://%s-nats:4222" .Release.Name) .Values.turmeric.nats.url | toJson }}
