@@ -189,11 +189,7 @@ async fn ingest_inner(state: &AppState, query: &IngestQuery, request: Request) -
     state
         .metrics
         .record_nats_publish("puback", puback_started.elapsed());
-    tracing::debug!(
-        events,
-        channels = channel_count,
-        "ingest: batch accepted"
-    );
+    tracing::debug!(events, channels = channel_count, "ingest: batch accepted");
     finish(state, origin.as_ref(), StatusCode::OK)
 }
 
