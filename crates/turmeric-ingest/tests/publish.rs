@@ -84,7 +84,13 @@ async fn connect() -> Option<async_nats::Client> {
 }
 
 /// Builds the stream with the spec settings and the router for `project`.
-async fn harness(project: &str) -> Option<(axum::Router, jetstream::Context)> {
+async fn harness(
+    project: &str,
+) -> Option<(
+    axum::Router,
+    jetstream::Context,
+    turmeric_telemetry::Metrics,
+)> {
     let client = connect().await?;
     let js = jetstream::new(client.clone());
     stream::ensure_stream(
@@ -97,6 +103,7 @@ async fn harness(project: &str) -> Option<(axum::Router, jetstream::Context)> {
     )
     .await
     .expect("ensure_stream");
+    let metrics = turmeric_telemetry::Metrics::in_memory();
     let state = AppState {
         limits: Arc::new(Limits {
             project_id: project.into(),
@@ -107,12 +114,13 @@ async fn harness(project: &str) -> Option<(axum::Router, jetstream::Context)> {
             max_json_depth: 32,
         }),
         keys: Arc::new(key_lookup),
-        jetstream: js.clone(),
+        jetstream: Some(js.clone()),
         body_timeout: Duration::from_secs(10),
         max_raw_bytes: 524_288,
         max_payload: client.server_info().max_payload,
+        metrics: metrics.clone(),
     };
-    Some((handler::router(state), js))
+    Some((handler::router(state), js, metrics))
 }
 
 async fn post(app: axum::Router, token: &str, body: String) -> axum::response::Response {
@@ -147,7 +155,7 @@ fn sent_at_now() -> String {
 async fn a_valid_post_is_200_and_lands_on_the_stream_with_its_subject_and_msg_id() {
     let _stream = STREAM.lock().await;
     let project = unique_project("ok");
-    let Some((app, js)) = harness(&project).await else {
+    let Some((app, js, metrics)) = harness(&project).await else {
         return;
     };
     let batch_id = format!("batch-{}", uuid::Uuid::new_v4());
@@ -173,13 +181,34 @@ async fn a_valid_post_is_200_and_lands_on_the_stream_with_its_subject_and_msg_id
         stored.headers.get("Nats-Msg-Id").map(|v| v.as_str()),
         Some(batch_id.as_str()),
     );
+    let snapshot = metrics.snapshot();
+    assert_eq!(snapshot.counter("turmeric.ingest.batches_accepted", &[]), 1);
+    assert_eq!(snapshot.counter("turmeric.ingest.events_accepted", &[]), 1);
+    assert_eq!(
+        snapshot
+            .histogram("turmeric.nats.publish_duration", &[("stage", "submit")])
+            .0,
+        1
+    );
+    assert_eq!(
+        snapshot
+            .histogram("turmeric.nats.publish_duration", &[("stage", "puback")])
+            .0,
+        1
+    );
+    assert_eq!(
+        snapshot
+            .histogram("turmeric.ingest.request_duration", &[])
+            .0,
+        1
+    );
 }
 
 #[tokio::test]
 async fn an_event_on_another_session_is_403_session_mismatch_with_allow_origin() {
     let _stream = STREAM.lock().await;
     let project = unique_project("mismatch");
-    let Some((app, _js)) = harness(&project).await else {
+    let Some((app, _js, metrics)) = harness(&project).await else {
         return;
     };
     let batch_id = format!("batch-{}", uuid::Uuid::new_v4());
@@ -199,13 +228,28 @@ async fn an_event_on_another_session_is_403_session_mismatch_with_allow_origin()
         .expect("reads body");
     let parsed: serde_json::Value = serde_json::from_slice(&body).expect("json body");
     assert_eq!(parsed, json!({"error": "session_mismatch"}));
+    let snapshot = metrics.snapshot();
+    assert_eq!(
+        snapshot.counter(
+            "turmeric.ingest.batches_rejected",
+            &[("reason", "session_mismatch")]
+        ),
+        1
+    );
+    assert_eq!(snapshot.counter("turmeric.ingest.batches_accepted", &[]), 0);
+    assert_eq!(
+        snapshot
+            .histogram("turmeric.ingest.request_duration", &[])
+            .0,
+        1
+    );
 }
 
 #[tokio::test]
 async fn posting_the_same_batch_twice_is_200_both_times_and_stores_one_message() {
     let _stream = STREAM.lock().await;
     let project = unique_project("dup");
-    let Some((app, js)) = harness(&project).await else {
+    let Some((app, js, _metrics)) = harness(&project).await else {
         return;
     };
     let batch_id = format!("batch-{}", uuid::Uuid::new_v4());

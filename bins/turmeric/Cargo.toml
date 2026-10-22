@@ -17,6 +17,7 @@ turmeric-api.workspace = true
 turmeric-ingest.workspace = true
 turmeric-protocol.workspace = true
 turmeric-store.workspace = true
+turmeric-telemetry.workspace = true
 turmeric-token.workspace = true
 tokio.workspace = true
 thiserror.workspace = true

@@ -53,6 +53,10 @@ listen = "0.0.0.0:8082"
           name: {{ required "secrets.name is required" $.root.Values.secrets.name | quote }}
           key: {{ $key | quote }}
   {{- end }}
+  {{- with .root.Values.telemetry.otlpEndpoint }}
+    - name: OTEL_EXPORTER_OTLP_ENDPOINT
+      value: {{ . | quote }}
+  {{- end }}
   securityContext:
     runAsNonRoot: true
     runAsUser: 65532

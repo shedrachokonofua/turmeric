@@ -34,6 +34,9 @@ flate2 = "1.1.10"
 futures-util = "0.3.34"
 hmac = "0.13.0"
 http-body-util = "0.1.5"
+opentelemetry = "0.32.0"
+opentelemetry-otlp = { version = "0.32.0", default-features = false, features = ["http-proto", "reqwest-blocking-client"] }
+opentelemetry_sdk = "0.32.0"
 regex = "1.13.1"
 rust-embed = { version = "8.13.0", features = ["debug-embed"] }
 schemars = "1.2.3"
@@ -45,10 +48,14 @@ thiserror = "2.0.21"
 tokio = "1.54.0"
 toml = "1.1.8"
 tower = "0.5.3"
+tracing = "0.1.44"
+tracing-opentelemetry = "0.33.0"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
 turmeric-api = { path = "crates/turmeric-api" }
 turmeric-ingest = { path = "crates/turmeric-ingest" }
 turmeric-protocol = { path = "crates/turmeric-protocol" }
 turmeric-store = { path = "crates/turmeric-store" }
+turmeric-telemetry = { path = "crates/turmeric-telemetry" }
 turmeric-token = { path = "crates/turmeric-token" }
 url = "2.5.8"
 uuid = { version = "1.28.0", features = ["serde"] }

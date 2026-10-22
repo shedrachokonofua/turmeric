@@ -3,22 +3,27 @@
 //! acked once the insert lands, naked with backoff when it fails, and
 //! terminated when its payload can never decode.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow};
 use async_nats::jetstream::{
     self, AckKind, ErrorCode,
-    consumer::{AckPolicy, pull},
+    consumer::{AckPolicy, PullConsumer, pull},
     stream::{ConsumerError, ConsumerErrorKind},
 };
 use clickhouse::Client;
 use futures_util::StreamExt as _;
 use turmeric_protocol::{STREAM_NAME, SubjectKind, ingest_subject, ingested::IngestedBatch};
+use turmeric_telemetry::Metrics;
 
 use crate::insert::insert_batch;
 
 /// Long enough that a slow insert is not redelivered while it is still running.
 const ACK_WAIT: Duration = Duration::from_secs(30);
+/// Lag is a gauge for the exporter, not a per-batch signal: polling
+/// `consumer.info()` once per delivery would add two JetStream round trips to
+/// every insert and grow with ingest rate.
+const LAG_POLL: Duration = Duration::from_secs(5);
 const MAX_NAK_DELAY: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,6 +31,9 @@ pub struct WriterSettings {
     pub consumer_name: String,
     pub project_id: String,
     pub retention_days: u32,
+    /// ClickHouse/lag metrics (spec §18); injected so tests can assert
+    /// recordings from a fresh in-memory handle.
+    pub metrics: Metrics,
 }
 
 /// How a delivered message must be settled once its batch has been handled.
@@ -78,7 +86,7 @@ pub async fn run(
         ack_wait: ACK_WAIT,
         ..Default::default()
     };
-    let consumer = match stream.create_consumer(config.clone()).await {
+    let mut consumer = match stream.create_consumer(config.clone()).await {
         Ok(consumer) => consumer,
         Err(err) if is_consumer_exists(&err) => stream
             .update_consumer(config)
@@ -89,6 +97,11 @@ pub async fn run(
                 .with_context(|| format!("creating consumer {}", settings.consumer_name));
         }
     };
+    // One API call per poll, not per batch. `interval`'s first tick is
+    // immediate, so lag is recorded as soon as the consumer exists; Delay
+    // keeps a slow insert from bunching missed ticks into a burst.
+    let mut lag_poll = tokio::time::interval(LAG_POLL);
+    lag_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut messages = consumer
         .messages()
         .await
@@ -98,12 +111,25 @@ pub async fn run(
         let next = tokio::select! {
             biased;
             () = &mut shutdown => return Ok(()),
+            _ = lag_poll.tick() => {
+                record_lag(&mut consumer, &settings).await;
+                continue;
+            }
             next = messages.next() => next,
         };
         let message = next
             .ok_or_else(|| anyhow!("consumer {} stopped delivering", settings.consumer_name))?
             .context("receiving from the consumer")?;
         deliver(&client, &settings, created_nanos, &message).await?;
+    }
+}
+
+async fn record_lag(consumer: &mut PullConsumer, settings: &WriterSettings) {
+    match consumer.info().await {
+        Ok(info) => settings
+            .metrics
+            .record_consumer_lag(&settings.consumer_name, info.num_pending),
+        Err(err) => tracing::debug!(error = %err, "ch-writer: consumer info for lag failed"),
     }
 }
 
@@ -141,15 +167,20 @@ pub async fn store(
     let batch: IngestedBatch = match serde_json::from_slice(&message.payload) {
         Ok(batch) => batch,
         Err(err) => {
-            eprintln!("ch-writer: terminating undecodable batch at sequence {sequence}: {err}");
+            tracing::warn!(sequence, error = %err, "ch-writer: terminating undecodable batch");
             return Ok(Disposition::Term);
         }
     };
     let token = dedup_token(created_nanos, sequence, sequence);
-    match insert_batch(client, &batch, &token, settings.retention_days).await {
+    let insert_started = Instant::now();
+    let result = insert_batch(client, &batch, &token, settings.retention_days).await;
+    settings
+        .metrics
+        .record_clickhouse_insert(insert_started.elapsed(), result.is_err());
+    match result {
         Ok(()) => Ok(Disposition::Ack),
         Err(err) => {
-            eprintln!("ch-writer: batch {token} not written, retrying: {err:#}");
+            tracing::warn!(token = %token, error = %format!("{err:#}"), "ch-writer: batch not written, retrying");
             Ok(Disposition::Nak(nak_delay(info.delivered)))
         }
     }

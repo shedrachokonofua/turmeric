@@ -240,14 +240,34 @@ async fn a_redelivered_stream_message_creates_no_duplicates() {
         })
         .await
         .expect("creates a consumer with a short ack wait");
+    let metrics = turmeric_telemetry::Metrics::in_memory();
     let settings = WriterSettings {
         consumer_name: format!("redeliver-{project}"),
         project_id: project.clone(),
         retention_days: RETENTION_DAYS,
+        metrics: metrics.clone(),
     };
 
     let mut messages = consumer.messages().await.expect("messages");
     let first = messages.next().await.expect("a delivery").expect("ok");
+    // The retention window overflows the event timestamp before any row is
+    // written, so the failure path is observable without a broken ClickHouse.
+    let failing = WriterSettings {
+        retention_days: u32::MAX,
+        metrics: metrics.clone(),
+        ..settings.clone()
+    };
+    let failed = writer::store(&client, &failing, created_nanos, &first)
+        .await
+        .expect("a rejected insert is settled, not fatal");
+    assert!(matches!(failed, writer::Disposition::Nak(_)));
+    assert_eq!(
+        metrics
+            .snapshot()
+            .counter("turmeric.clickhouse.insert_errors", &[]),
+        1
+    );
+
     let first_disposition = writer::store(&client, &settings, created_nanos, &first)
         .await
         .expect("first delivery stores");
@@ -311,6 +331,7 @@ async fn an_undecodable_payload_is_terminated_not_redelivered() {
         consumer_name: format!("garbage-{project}"),
         project_id: project.clone(),
         retention_days: RETENTION_DAYS,
+        metrics: turmeric_telemetry::Metrics::in_memory(),
     };
     let mut messages = consumer.messages().await.expect("messages");
     let message = messages.next().await.expect("a delivery").expect("ok");
@@ -349,6 +370,7 @@ async fn starting_the_writer_updates_an_existing_consumer_to_its_settings() {
         consumer_name: consumer_name.clone(),
         project_id: project.clone(),
         retention_days: RETENTION_DAYS,
+        metrics: turmeric_telemetry::Metrics::in_memory(),
     };
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let writer = tokio::spawn(writer::run(js.clone(), client, settings, async move {
@@ -400,10 +422,13 @@ async fn the_writer_stores_a_published_batch_end_to_end() {
     .await
     .expect("acknowledged by the stream");
 
+    let metrics = turmeric_telemetry::Metrics::in_memory();
+    let consumer_name = format!("e2e-{project}");
     let settings = WriterSettings {
-        consumer_name: format!("e2e-{project}"),
+        consumer_name: consumer_name.clone(),
         project_id: project.clone(),
         retention_days: RETENTION_DAYS,
+        metrics: metrics.clone(),
     };
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let writer = tokio::spawn(writer::run(
@@ -426,4 +451,15 @@ async fn the_writer_stores_a_published_batch_end_to_end() {
         .expect("writer exits cleanly on shutdown");
     assert_eq!(event_rows(&client, &project).await, 4);
     assert_eq!(session_events(&client, &project).await, 4);
+    let snapshot = metrics.snapshot();
+    assert_eq!(
+        snapshot
+            .histogram("turmeric.clickhouse.insert_duration", &[])
+            .0,
+        1
+    );
+    assert_eq!(
+        snapshot.counter("turmeric.clickhouse.insert_errors", &[]),
+        0
+    );
 }

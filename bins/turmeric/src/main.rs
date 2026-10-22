@@ -92,27 +92,36 @@ fn main() -> Result<()> {
         Command::Ingest => {
             let config = Config::load(&cli.config)
                 .with_context(|| format!("loading {}", cli.config.display()))?;
+            let _telemetry = init_telemetry("ingest");
             run_ingest(&config)
         }
         Command::Api => {
             let config = Config::load(&cli.config)
                 .with_context(|| format!("loading {}", cli.config.display()))?;
+            let _telemetry = init_telemetry("api");
             run_api(&config)
         }
         Command::Migrate => {
             let config = Config::load(&cli.config)
                 .with_context(|| format!("loading {}", cli.config.display()))?;
+            let _telemetry = init_telemetry("migrate");
             run_migrate(&config)
         }
         Command::Worker => {
             let config = Config::load(&cli.config)
                 .with_context(|| format!("loading {}", cli.config.display()))?;
+            let _telemetry = init_telemetry("worker");
             run_worker(&config)
         }
     }
 }
 
-/// Serves the read API until SIGINT or SIGTERM.
+/// Installs JSON stderr logs and, when `OTEL_*` names an endpoint, the OTLP
+/// exporters (spec §18). The returned guard flushes them when the role exits.
+fn init_telemetry(role: &str) -> turmeric_telemetry::Guard {
+    turmeric_telemetry::init(&turmeric_telemetry::Config::from_env(role))
+}
+
 fn run_api(config: &Config) -> Result<()> {
     let settings = turmeric_api::ServeSettings {
         listen: config.api.listen,
@@ -189,6 +198,7 @@ fn run_worker(config: &Config) -> Result<()> {
                     consumer_name: turmeric_protocol::CONSUMER_CH_WRITER.to_owned(),
                     project_id: config.project.id.clone(),
                     retention_days: config.project.retention_days,
+                    metrics: turmeric_telemetry::metrics(),
                 },
                 shutdown_signal(),
             )

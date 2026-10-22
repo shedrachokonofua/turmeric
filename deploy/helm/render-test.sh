@@ -49,6 +49,19 @@ function secret_env(container, name, key,    lines,n,i,j,entry,found) {
     }
     check(found == 1, "exactly one " name " secret environment reference")
 }
+function plain_env(container, name, wanted,    lines,n,i,j,entry,found) {
+    n = split(block(container, "env"), lines, "\n"); found = 0
+    for (i = 1; i <= n; i++) {
+        if (trim(lines[i]) !~ /^- name:/) continue
+        entry = lines[i] "\n"
+        for (j = i + 1; j <= n && trim(lines[j]) !~ /^- name:/; j++) entry = entry lines[j] "\n"
+        if (trim(substr(lines[i], index(lines[i], ":") + 1)) != name) continue
+        found++
+        expect(entry, "value", wanted)
+        check(block(entry, "valueFrom") == "", "no secret reference for " name)
+    }
+    check(found == 1, "exactly one " name " environment value")
+}
 function workload(doc, role,    pod,container,resources,security,volumes,mounts) {
     pod = block(block(doc, "template"), "spec")
     container = block(pod, "containers")
@@ -60,6 +73,7 @@ function workload(doc, role,    pod,container,resources,security,volumes,mounts)
     secret_env(container, "TURMERIC_ACTIVE_KID", "active-kid")
     secret_env(container, "TURMERIC_EDGE_CREDENTIALS", "edge-credentials")
     secret_env(container, "TURMERIC_CLICKHOUSE_PASSWORD", "clickhouse-password")
+    plain_env(container, "OTEL_EXPORTER_OTLP_ENDPOINT", "http://collector.example.test:4318")
     resources = block(container, "resources")
     expect(block(resources, "requests"), "cpu", "100m")
     expect(block(resources, "requests"), "memory", "128Mi")
@@ -165,6 +179,13 @@ END {
 fi
 if helm template test deploy/helm/turmeric -f deploy/helm/turmeric/values-example.yaml --set image.digest= >/dev/null 2>&1; then
     printf '%s\n' 'FAIL: rendering without an image digest must fail' >&2
+    failures=$((failures + 1))
+fi
+if ! empty=$(helm template test deploy/helm/turmeric -f deploy/helm/turmeric/values-example.yaml --set telemetry.otlpEndpoint=); then
+    printf '%s\n' 'FAIL: an empty telemetry endpoint must still render' >&2
+    failures=$((failures + 1))
+elif printf '%s\n' "$empty" | grep -q 'OTEL_EXPORTER_OTLP_ENDPOINT'; then
+    printf '%s\n' 'FAIL: an empty telemetry endpoint must render no OTLP env' >&2
     failures=$((failures + 1))
 fi
 if [ "$failures" -ne 0 ]; then
