@@ -10,6 +10,14 @@ max_writers = 1
 [ci]
 sandbox_class = "turmeric"
 
+# Decomposes each goal into items and re-plans as they land (so/cicada spec
+# §6).
+[roles.planner]
+harness = "omp"
+model = "moira/frontier"
+effort = "high"
+budget_usd = 10
+
 [roles.writer]
 harness = "omp"
 model = "moira/strong"
