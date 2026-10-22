@@ -42,3 +42,5 @@ mkdir -p .caddy && xcaddy build "$(cd edge/caddy && go list -m -f '{{.Version}}'
 - **Missing Caddy**: If `TURMERIC_CADDY_BIN` is unset or does not point to an existing executable, global-setup sets `TURMERIC_E2E_EDGE_SKIP=1` and `tests/edge.spec.ts` is skipped while `tests/flow.spec.ts` can still run. If `TURMERIC_REQUIRE_SERVICES=1`, global-setup throws immediately.
 - `tests/edge.spec.ts` skips when either `TURMERIC_E2E_SKIP=1` or `TURMERIC_E2E_EDGE_SKIP=1` is set.
 
+`e2e/tsconfig.json` includes `fixture/**/*.js`, so `bunx tsc --noEmit -p .` typechecks every harness script under `fixture/`. `fixture/plain/` is HTML only and must contain no turmeric code; a helper JS file added there is covered by that include and must stay free of turmeric as well.
+

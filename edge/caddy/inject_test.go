@@ -246,6 +246,30 @@ func TestInjectIdempotence(t *testing.T) {
 			t.Fatalf("expected unchanged body, got: %s", rec.Body.String())
 		}
 	})
+	t.Run("AppAttributeIsNotAMarker", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "http://example.com/", nil)
+		rec := httptest.NewRecorder()
+		// data-turmeric-name is an application attribute the SDK reads for
+		// autocapture. It shares a prefix with the injected marker and must
+		// not suppress injection.
+		originalBody := "<!doctype html><html><head><title>Plain</title></head><body><button data-turmeric-name=\"Buy\">Buy</button></body></html>"
+
+		next := caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
+			w.Header().Set("Content-Type", "text/html")
+			_, err := w.Write([]byte(originalBody))
+			return err
+		})
+
+		if err := h.ServeHTTP(rec, req, next); err != nil {
+			t.Fatal(err)
+		}
+		if rec.Header().Get("Turmeric-Injected") != "v1" {
+			t.Fatalf("expected injection despite data-turmeric-name, body: %s", rec.Body.String())
+		}
+		if !strings.Contains(rec.Body.String(), "turmeric-config") {
+			t.Fatalf("expected injected config, body: %s", rec.Body.String())
+		}
+	})
 }
 
 func TestInjectGzipDeflateRemovedLength(t *testing.T) {

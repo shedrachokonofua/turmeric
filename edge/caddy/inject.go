@@ -48,7 +48,11 @@ const (
 	distinctCookieMaxAge = 34560000
 )
 
-const headMarker = "data-turmeric="
+// headMarker is the injected attribute, quoted. A prefix such as
+// "data-turmeric=" also matches application attributes the SDK reads
+// (data-turmeric-name, data-turmeric-ignore), which would skip injection
+// on a page that was never injected.
+const headMarker = `data-turmeric="`
 
 var traceparentPattern = regexp.MustCompile(`^([0-9a-f]{2})-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})$`)
 
