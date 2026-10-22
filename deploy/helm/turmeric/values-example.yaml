@@ -5,6 +5,12 @@ telemetry:
   otlpEndpoint: http://collector.example.test:4318
 secrets:
   name: turmeric-secrets
+objectStorage:
+  endpoint: http://rgw.example.test:7480
+  bucket: turmeric
+  region: us-east-1
+  pathStyle: true
+  existingSecret: turmeric-object-storage
 config:
   project:
     id: example

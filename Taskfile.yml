@@ -6,6 +6,16 @@ vars:
     sh: echo "${TURMERIC_NATS_URL:-nats://localhost:4222}"
   TEST_CLICKHOUSE_URL:
     sh: echo "${TURMERIC_CLICKHOUSE_URL:-http://localhost:8123}"
+  TEST_S3_ENDPOINT:
+    sh: echo "${TURMERIC_S3_ENDPOINT:-http://localhost:9002}"
+  TEST_S3_BUCKET:
+    sh: echo "${TURMERIC_S3_BUCKET:-turmeric-dev}"
+  TEST_S3_REGION:
+    sh: echo "${TURMERIC_S3_REGION:-us-east-1}"
+  TEST_S3_ACCESS_KEY_ID:
+    sh: echo "${TURMERIC_S3_ACCESS_KEY_ID:-minio}"
+  TEST_S3_SECRET_ACCESS_KEY:
+    sh: echo "${TURMERIC_S3_SECRET_ACCESS_KEY:-minio-secret}"
   TEST_CADDY_BIN:
     sh: echo "${TURMERIC_CADDY_BIN:-$PWD/.caddy/caddy}"
 
@@ -13,6 +23,11 @@ env:
   TURMERIC_NATS_URL: "{{.TEST_NATS_URL}}"
   TURMERIC_CLICKHOUSE_URL: "{{.TEST_CLICKHOUSE_URL}}"
   TURMERIC_CADDY_BIN: "{{.TEST_CADDY_BIN}}"
+  TURMERIC_S3_ENDPOINT: "{{.TEST_S3_ENDPOINT}}"
+  TURMERIC_S3_BUCKET: "{{.TEST_S3_BUCKET}}"
+  TURMERIC_S3_REGION: "{{.TEST_S3_REGION}}"
+  TURMERIC_S3_ACCESS_KEY_ID: "{{.TEST_S3_ACCESS_KEY_ID}}"
+  TURMERIC_S3_SECRET_ACCESS_KEY: "{{.TEST_S3_SECRET_ACCESS_KEY}}"
 
 tasks:
   default:

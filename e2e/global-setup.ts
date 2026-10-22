@@ -7,8 +7,12 @@ import { setTimeout as delay } from "node:timers/promises";
 import { startHarnessServers } from "./server";
 
 export default async function globalSetup() {
-  if (!process.env.TURMERIC_NATS_URL || !process.env.TURMERIC_CLICKHOUSE_URL) {
-    const message = "TURMERIC_NATS_URL/TURMERIC_CLICKHOUSE_URL not set";
+  if (
+    !process.env.TURMERIC_NATS_URL ||
+    !process.env.TURMERIC_CLICKHOUSE_URL ||
+    !process.env.TURMERIC_S3_ENDPOINT
+  ) {
+    const message = "TURMERIC_NATS_URL/TURMERIC_CLICKHOUSE_URL/TURMERIC_S3_ENDPOINT not set";
     if (process.env.TURMERIC_REQUIRE_SERVICES === "1") throw new Error(message);
     console.log(`skipping e2e: ${message}`);
     process.env.TURMERIC_E2E_SKIP = "1";

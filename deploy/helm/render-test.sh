@@ -35,7 +35,7 @@ function hook(text, weight) {
     expect(text, "\"?helm.sh/hook-weight\"?", weight)
     expect(text, "\"?helm.sh/hook-delete-policy\"?", "before-hook-creation,hook-succeeded")
 }
-function secret_env(container, name, key,    lines,n,i,j,entry,found) {
+function secret_env(container, name, key, secret,    lines,n,i,j,entry,found) {
     n = split(block(container, "env"), lines, "\n"); found = 0
     for (i = 1; i <= n; i++) {
         if (trim(lines[i]) !~ /^- name:/) continue
@@ -43,7 +43,7 @@ function secret_env(container, name, key,    lines,n,i,j,entry,found) {
         for (j = i + 1; j <= n && trim(lines[j]) !~ /^- name:/; j++) entry = entry lines[j] "\n"
         if (trim(substr(lines[i], index(lines[i], ":") + 1)) != name) continue
         found++
-        expect(block(block(entry, "valueFrom"), "secretKeyRef"), "name", "turmeric-secrets")
+        expect(block(block(entry, "valueFrom"), "secretKeyRef"), "name", secret)
         expect(block(block(entry, "valueFrom"), "secretKeyRef"), "key", key)
         check(block(entry, "value") == "", "no literal secret value")
     }
@@ -68,11 +68,13 @@ function workload(doc, role,    pod,container,resources,security,volumes,mounts)
     check(gsub(/\n        - name:/, "&", container) == 1, "exactly one role container")
     expect(container, "image", "example.test/turmeric@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
     check(value(container, "args") == "[\"--config\", \"/etc/turmeric/turmeric.toml\", \"" role "\"]", "exact arguments for " role)
-    secret_env(container, "TURMERIC_API_TOKEN", "api-token")
-    secret_env(container, "TURMERIC_SIGNING_KEYS", "signing-keys")
-    secret_env(container, "TURMERIC_ACTIVE_KID", "active-kid")
-    secret_env(container, "TURMERIC_EDGE_CREDENTIALS", "edge-credentials")
-    secret_env(container, "TURMERIC_CLICKHOUSE_PASSWORD", "clickhouse-password")
+    secret_env(container, "TURMERIC_API_TOKEN", "api-token", "turmeric-secrets")
+    secret_env(container, "TURMERIC_SIGNING_KEYS", "signing-keys", "turmeric-secrets")
+    secret_env(container, "TURMERIC_ACTIVE_KID", "active-kid", "turmeric-secrets")
+    secret_env(container, "TURMERIC_EDGE_CREDENTIALS", "edge-credentials", "turmeric-secrets")
+    secret_env(container, "TURMERIC_CLICKHOUSE_PASSWORD", "clickhouse-password", "turmeric-secrets")
+    secret_env(container, "TURMERIC_S3_ACCESS_KEY_ID", "access-key-id", "turmeric-object-storage")
+    secret_env(container, "TURMERIC_S3_SECRET_ACCESS_KEY", "secret-access-key", "turmeric-object-storage")
     plain_env(container, "OTEL_EXPORTER_OTLP_ENDPOINT", "http://collector.example.test:4318")
     resources = block(container, "resources")
     expect(block(resources, "requests"), "cpu", "100m")
@@ -121,7 +123,11 @@ function document(doc,    kind,name,role,config,spec,security) {
     if (kind == "ConfigMap" && name ~ /^test-turmeric-(config|migrate-config)$/) {
         config = block(block(doc, "data"), "turmeric.toml")
         check(config != "", "TOML configuration exists")
-        check(config !~ /(api_token|signing_keys|password)/, "secrets omitted from TOML")
+        check(config !~ /(api_token|signing_keys|password|access_key_id|secret_access_key)/, "secrets omitted from TOML")
+        expect(block(config, "object_storage"), "endpoint", "http://rgw.example.test:7480")
+        expect(block(config, "object_storage"), "bucket", "turmeric")
+        expect(block(config, "object_storage"), "region", "us-east-1")
+        expect(block(config, "object_storage"), "path_style", "true")
         check(config ~ /stream_replicas[ ]*=[ ]*3/, "stream_replicas is 3")
         configs[name] = config
         if (name == "test-turmeric-migrate-config") {
@@ -188,7 +194,13 @@ elif printf '%s\n' "$empty" | grep -q 'OTEL_EXPORTER_OTLP_ENDPOINT'; then
     printf '%s\n' 'FAIL: an empty telemetry endpoint must render no OTLP env' >&2
     failures=$((failures + 1))
 fi
+for override in objectStorage.endpoint= objectStorage.bucket= objectStorage.existingSecret=; do
+    if helm template test deploy/helm/turmeric -f deploy/helm/turmeric/values-example.yaml --set "$override" >/dev/null 2>&1; then
+        printf '%s\n' "FAIL: rendering with $override must fail" >&2
+        failures=$((failures + 1))
+    fi
+done
 if [ "$failures" -ne 0 ]; then
     exit 1
 fi
-printf '%s\n' 'PASS: missing image digest is rejected'
+printf '%s\n' 'PASS: invalid renders are rejected'

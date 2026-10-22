@@ -25,7 +25,7 @@ test("e2e uses services and builds embedded artifacts before Rust", () => {
 test("failure artifacts include role and service logs inside the project", () => {
   expect(ci.e2e.artifacts).toEqual({ when: "on_failure", paths: ["e2e/playwright-report", "e2e/test-results", "e2e/logs"] });
   expect(ci.e2e.after_script).toContain("mkdir -p e2e/logs");
-  expect(ci.e2e.after_script.join("\n")).toContain("cp /tmp/nats.log /tmp/clickhouse.log e2e/logs/");
+  expect(ci.e2e.after_script.join("\n")).toContain("cp /tmp/nats.log /tmp/clickhouse.log /tmp/minio.log e2e/logs/");
   expect(read("../global-setup.ts")).toContain('resolve(dir, "logs", `turmeric-${role}.log`)');
   expect(read("../global-setup.ts")).toContain('resolve(dir, "logs", "caddy.log")');
 });
@@ -39,6 +39,10 @@ test("CI image installs pinned Go, xcaddy and Helm toolchain", () => {
   expect(docker).toContain("&& go version");
   expect(docker).toContain("&& xcaddy version");
   expect(docker).toContain("&& helm version");
+  expect(docker).toMatch(/COPY --from=quay.io\/minio\/minio:RELEASE\.2025-09-07T16-13-09Z@sha256:14cea493d9a34af32f524e538b8346cf79f3321eff8e708c1e2960462bd8936e\s+\/usr\/bin\/minio \/usr\/local\/bin\/minio/);
+  expect(docker).toMatch(/COPY --from=quay.io\/minio\/minio:RELEASE\.2025-09-07T16-13-09Z@sha256:14cea493d9a34af32f524e538b8346cf79f3321eff8e708c1e2960462bd8936e\s+\/usr\/bin\/mc \/usr\/local\/bin\/mc/);
+  expect(docker).toContain("&& minio --version");
+  expect(docker).toContain("&& mc --version");
 });
 
 test("Go and caddy-build check jobs use the just-rebuilt CI image", () => {
@@ -104,6 +108,12 @@ test("e2e config specifies 20s token TTL, edge credential, and opt_in consent", 
   expect(config.project.edge_credentials).toEqual(["e2e-edge-credential-0001"]);
   expect(config.project.consent.mode).toBe("opt_in");
   expect(config.project.allowed_origins).toContain("http://127.0.0.1:4174");
+  expect(config.object_storage).toEqual({
+    endpoint: "http://127.0.0.1:9002",
+    bucket: "turmeric-dev",
+    region: "us-east-1",
+    path_style: true,
+  });
 });
 
 test("edge spec enforces explicit 90s timeout", () => {
@@ -117,6 +127,11 @@ test("CI e2e job configures Caddy binary and inherits service environment variab
   expect(ci.e2e.variables.TURMERIC_CADDY_BIN).toBe("$CI_PROJECT_DIR/.caddy/caddy");
   expect(ci[".services"].variables.TURMERIC_NATS_URL).toBe("nats://127.0.0.1:4222");
   expect(ci[".services"].variables.TURMERIC_CLICKHOUSE_URL).toBe("http://127.0.0.1:8123");
+  expect(ci[".services"].variables.TURMERIC_S3_ENDPOINT).toBe("http://127.0.0.1:9002");
+  expect(ci[".services"].variables.TURMERIC_S3_BUCKET).toBe("turmeric-ci");
+  expect(ci[".services"].variables.TURMERIC_S3_REGION).toBe("us-east-1");
+  expect(ci[".services"].variables.TURMERIC_S3_ACCESS_KEY_ID).toBe("minio");
+  expect(ci[".services"].variables.TURMERIC_S3_SECRET_ACCESS_KEY).toBe("minio-secret");
   expect(ci[".services"].variables.TURMERIC_REQUIRE_SERVICES).toBe("1");
   expect(ci.e2e.needs).toBeUndefined();
   expect(ci[".cargo-job"].needs).toEqual([{ job: "build:ci", optional: true }]);

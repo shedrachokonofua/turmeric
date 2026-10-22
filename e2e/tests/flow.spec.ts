@@ -1,6 +1,6 @@
 import { test, expect } from "@playwright/test";
 
-test.skip(process.env.TURMERIC_E2E_SKIP === "1", "TURMERIC_NATS_URL/TURMERIC_CLICKHOUSE_URL not set");
+test.skip(process.env.TURMERIC_E2E_SKIP === "1", "TURMERIC_NATS_URL/TURMERIC_CLICKHOUSE_URL/TURMERIC_S3_ENDPOINT not set");
 
 declare global {
   interface Window {

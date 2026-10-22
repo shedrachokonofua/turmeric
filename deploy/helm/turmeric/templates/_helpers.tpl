@@ -33,6 +33,12 @@ stream_replicas = {{ .Values.turmeric.nats.streamReplicas }}
 url = {{ required "config.clickhouse.url is required" .Values.config.clickhouse.url | toJson }}
 user = {{ .Values.config.clickhouse.user | toJson }}
 
+[object_storage]
+endpoint = {{ required "objectStorage.endpoint is required" .Values.objectStorage.endpoint | toJson }}
+bucket = {{ required "objectStorage.bucket is required" .Values.objectStorage.bucket | toJson }}
+region = {{ .Values.objectStorage.region | toJson }}
+path_style = {{ .Values.objectStorage.pathStyle }}
+
 [ingest]
 listen = "0.0.0.0:8081"
 
@@ -52,6 +58,18 @@ listen = "0.0.0.0:8082"
         secretKeyRef:
           name: {{ required "secrets.name is required" $.root.Values.secrets.name | quote }}
           key: {{ $key | quote }}
+  {{- end }}
+  {{- with required "objectStorage.existingSecret is required" .root.Values.objectStorage.existingSecret }}
+    - name: TURMERIC_S3_ACCESS_KEY_ID
+      valueFrom:
+        secretKeyRef:
+          name: {{ . | quote }}
+          key: "access-key-id"
+    - name: TURMERIC_S3_SECRET_ACCESS_KEY
+      valueFrom:
+        secretKeyRef:
+          name: {{ . | quote }}
+          key: "secret-access-key"
   {{- end }}
   {{- with .root.Values.telemetry.otlpEndpoint }}
     - name: OTEL_EXPORTER_OTLP_ENDPOINT

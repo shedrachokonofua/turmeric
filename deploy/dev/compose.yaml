@@ -1,6 +1,6 @@
-# Turmeric dev stack: the same NATS and ClickHouse versions CI runs
+# Turmeric dev stack: the same NATS, ClickHouse and MinIO versions CI runs
 # (deploy/ci/Dockerfile). `task dev:up` starts it; tests reach it through
-# TURMERIC_NATS_URL / TURMERIC_CLICKHOUSE_URL (Taskfile.yml).
+# TURMERIC_NATS_URL / TURMERIC_CLICKHOUSE_URL / TURMERIC_S3_* (Taskfile.yml).
 services:
   # NATS 2.11 with JetStream. The `-alpine` variant of the same release is used
   # because the default (scratch) image ships no shell for the healthcheck.
@@ -42,6 +42,39 @@ services:
       timeout: 5s
       retries: 24
 
+  # MinIO for replay chunks, assets and sourcemaps. ClickHouse owns the native
+  # 9000 port on the host, so the S3 API is published on 9002.
+  minio:
+    image: quay.io/minio/minio:RELEASE.2025-09-07T16-13-09Z@sha256:14cea493d9a34af32f524e538b8346cf79f3321eff8e708c1e2960462bd8936e
+    container_name: turmeric-minio
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: minio
+      MINIO_ROOT_PASSWORD: minio-secret
+    ports:
+      - "9002:9000"
+      - "9001:9001"
+    volumes:
+      - minio-data:/data
+    healthcheck:
+      # The image has no shell (ubi-micro) but ships curl; exec form avoids one.
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9000/minio/health/live"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+
+  # Creates the bucket the tests and the dev config expect, then exits.
+  minio-init:
+    image: quay.io/minio/minio:RELEASE.2025-09-07T16-13-09Z@sha256:14cea493d9a34af32f524e538b8346cf79f3321eff8e708c1e2960462bd8936e
+    container_name: turmeric-minio-init
+    entrypoint: ["/usr/bin/mc", "mb", "--ignore-existing", "local/turmeric-dev"]
+    environment:
+      MC_HOST_local: http://minio:minio-secret@minio:9000
+    depends_on:
+      minio:
+        condition: service_healthy
+
 volumes:
   nats-data:
   clickhouse-data:
+  minio-data:

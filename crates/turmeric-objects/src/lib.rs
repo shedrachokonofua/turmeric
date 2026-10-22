@@ -80,11 +80,19 @@ impl fmt::Debug for StorageConfig {
 }
 
 /// An S3 client for one bucket.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Storage {
     bucket: Bucket,
     credentials: Credentials,
     client: reqwest::Client,
+}
+
+impl fmt::Debug for Storage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Storage")
+            .field("bucket", &self.bucket.name())
+            .finish_non_exhaustive()
+    }
 }
 
 /// A listed object.
@@ -233,9 +241,11 @@ impl Storage {
         if let Some(content_type) = content_type {
             action.headers_mut().insert("content-type", content_type);
         }
-        let response = self
-            .send(self.client.put(action.sign(REQUEST_EXPIRY)).body(body), key)
-            .await?;
+        let mut request = self.client.put(action.sign(REQUEST_EXPIRY));
+        if let Some(content_type) = content_type {
+            request = request.header(reqwest::header::CONTENT_TYPE, content_type);
+        }
+        let response = self.send(request.body(body), key).await?;
         self.check(response, key).await?;
         Ok(())
     }
@@ -259,9 +269,14 @@ impl Storage {
         if let Some(content_type) = content_type {
             action.headers_mut().insert("content-type", content_type);
         }
-        let response = self
-            .send(self.client.put(action.sign(REQUEST_EXPIRY)).body(body), key)
-            .await?;
+        let mut request = self
+            .client
+            .put(action.sign(REQUEST_EXPIRY))
+            .header("if-none-match", "*");
+        if let Some(content_type) = content_type {
+            request = request.header(reqwest::header::CONTENT_TYPE, content_type);
+        }
+        let response = self.send(request.body(body), key).await?;
         if response.status().as_u16() == 412 {
             tracing::debug!(key, "content-addressed object already exists");
             return Ok(PutOutcome::AlreadyExists);
