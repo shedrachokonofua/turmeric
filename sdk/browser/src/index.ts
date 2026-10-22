@@ -11,6 +11,7 @@ import {
 } from "./identity.ts";
 import { resolveFeatures, type EffectiveFeatures } from "./features.ts";
 import { initNavigation } from "./navigation.ts";
+import { createMemoryOutbox, openOutbox, type Outbox } from "./outbox.ts";
 import {
   activeStoredSession,
   advanceSession,
