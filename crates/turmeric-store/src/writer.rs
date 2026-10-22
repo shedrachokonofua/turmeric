@@ -86,7 +86,7 @@ pub async fn run(
         ack_wait: ACK_WAIT,
         ..Default::default()
     };
-    let consumer = match stream.create_consumer(config.clone()).await {
+    let mut consumer = match stream.create_consumer(config.clone()).await {
         Ok(consumer) => consumer,
         Err(err) if is_consumer_exists(&err) => stream
             .update_consumer(config)
@@ -112,7 +112,7 @@ pub async fn run(
             biased;
             () = &mut shutdown => return Ok(()),
             _ = lag_poll.tick() => {
-                record_lag(&consumer, &settings).await;
+                record_lag(&mut consumer, &settings).await;
                 continue;
             }
             next = messages.next() => next,
@@ -124,7 +124,7 @@ pub async fn run(
     }
 }
 
-async fn record_lag(consumer: &pull::Consumer<pull::Config>, settings: &WriterSettings) {
+async fn record_lag(consumer: &mut pull::Consumer<pull::Config>, settings: &WriterSettings) {
     match consumer.info().await {
         Ok(info) => settings
             .metrics
@@ -214,7 +214,6 @@ mod tests {
         let delays: Vec<u64> = (1..=8).map(|n| nak_delay(n).as_secs()).collect();
         assert_eq!(delays, [1, 2, 4, 8, 16, 32, 60, 60]);
     }
-
 
     #[test]
     fn nak_delay_treats_an_out_of_range_delivery_count_as_the_nearest_bound() {

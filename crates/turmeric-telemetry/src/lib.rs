@@ -28,10 +28,10 @@
 //!
 //! # Metrics
 //!
-//! Instruments are `turmeric.*` (dots become `_` in OTel export, e.g.
-//! `turmeric_ingest_batches_accepted_total`). Recording methods on
-//! [`Metrics`] are cheap no-ops until a recorder is installed, so call
-//! sites never branch on whether telemetry is enabled.
+//! Instruments are `turmeric.*` (OTLP carries the dotted names; a backend
+//! may normalize them, e.g. to `turmeric_ingest_batches_accepted_total`).
+//! Recording methods on [`Metrics`] are cheap no-ops until a recorder is
+//! installed, so call sites never branch on whether telemetry is enabled.
 //!
 //! Later milestones add query-job latency, scanner spend and MCP tool
 //! calls through this same [`Metrics`] handle; no new exporter setup is
@@ -60,11 +60,9 @@ use std::time::Duration;
 
 use opentelemetry::KeyValue;
 use opentelemetry::global;
-use opentelemetry::metrics::{
-    AsyncInstrument as _, Counter, Histogram, Meter, MeterProvider as _, ObservableGauge,
-};
+use opentelemetry::metrics::{Counter, Histogram, Meter, MeterProvider as _, ObservableGauge};
 use opentelemetry::trace::TracerProvider as _;
-use opentelemetry_otlp::{MetricExporter, SpanExporter, WithExportConfig as _};
+use opentelemetry_otlp::{MetricExporter, SpanExporter};
 use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::metrics::{PeriodicReader, SdkMeterProvider};
 use opentelemetry_sdk::trace::{BatchConfigBuilder, BatchSpanProcessor, SdkTracerProvider};
@@ -79,10 +77,6 @@ const ENDPOINT_ENV: &str = "OTEL_EXPORTER_OTLP_ENDPOINT";
 /// instead of growing the role's RSS.
 const MAX_SPAN_QUEUE: usize = 2048;
 const MAX_SPAN_BATCH: usize = 512;
-/// Batch processor export deadline. The HTTP client timeout is left to
-/// `OTEL_EXPORTER_OTLP_TIMEOUT` (SDK default 10s); setting it in code would
-/// ignore that variable.
-const EXPORT_TIMEOUT: Duration = Duration::from_secs(10);
 
 // ---------------------------------------------------------------------------
 // Configuration
@@ -130,10 +124,12 @@ impl Config {
     }
 
     fn resource(&self) -> Resource {
+        // Env first, identity last: `with_*` merges in call order and a later
+        // value wins, so `OTEL_RESOURCE_ATTRIBUTES` cannot rename the service.
         Resource::builder_empty()
-            .with_service_name(self.service_name.clone())
-            .with_attribute(KeyValue::new("service.version", self.version.clone()))
             .with_detector(Box::new(opentelemetry_sdk::resource::EnvResourceDetector::new()))
+            .with_attribute(KeyValue::new("service.version", self.version.clone()))
+            .with_service_name(self.service_name.clone())
             .build()
     }
 }
@@ -277,7 +273,6 @@ fn build_otlp(config: &Config) -> Recorder {
                     BatchConfigBuilder::default()
                         .with_max_queue_size(MAX_SPAN_QUEUE)
                         .with_max_export_batch_size(MAX_SPAN_BATCH)
-                        .with_max_export_timeout(EXPORT_TIMEOUT)
                         .build(),
                 )
                 .build(),
@@ -312,6 +307,7 @@ enum MeterProviderHandle {
 
 enum Recorder {
     /// Before `init`: recordings are dropped.
+    Noop,
     /// SDK instruments plus an owned in-memory aggregation, so tests assert
     /// exact values without an exporter round-trip. No OTLP export.
     InMemory(Arc<Instruments>),
@@ -363,7 +359,10 @@ impl Instruments {
             .with_callback(move |observer| {
                 if let Ok(values) = callback_lag.lock() {
                     for (consumer, pending) in values.iter() {
-                        observer.observe(*pending, &[KeyValue::new("consumer", consumer.clone())]);
+                        observer.observe(
+                            *pending,
+                            &[KeyValue::new("consumer", consumer.as_str().to_owned())],
+                        );
                     }
                 }
             })
@@ -694,7 +693,7 @@ impl Metrics {
             "turmeric.http.request_duration",
             &instruments.http_request_duration,
             duration,
-            labels(&[("route", route), ("status", &status)]),
+            labels(&[("route", route), ("status", status.as_str())]),
         );
     }
 }

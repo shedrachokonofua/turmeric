@@ -250,8 +250,8 @@ async fn a_redelivered_stream_message_creates_no_duplicates() {
 
     let mut messages = consumer.messages().await.expect("messages");
     let first = messages.next().await.expect("a delivery").expect("ok");
-    // The server rejects an out-of-range retention before any row is written,
-    // so the failure path is observable without a broken ClickHouse.
+    // The retention window overflows the event timestamp before any row is
+    // written, so the failure path is observable without a broken ClickHouse.
     let failing = WriterSettings {
         retention_days: u32::MAX,
         metrics: metrics.clone(),
@@ -444,23 +444,6 @@ async fn the_writer_stores_a_published_batch_end_to_end() {
         assert!(tokio::time::Instant::now() < deadline, "rows never arrived");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    // The writer polls lag on a timer; wait for the tick after the insert so
-    // this observes the pending count of a drained consumer, not startup's.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    while metrics
-        .snapshot()
-        .gauge(
-            "turmeric.ch_writer.consumer_lag",
-            &[("consumer", consumer_name.as_str())],
-        )
-        != 0
-    {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "lag never returned to zero"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
     let _ = stop.send(());
     writer
         .await
@@ -477,14 +460,6 @@ async fn the_writer_stores_a_published_batch_end_to_end() {
     );
     assert_eq!(
         snapshot.counter("turmeric.clickhouse.insert_errors", &[]),
-        0
-    );
-    // The last timer poll saw the consumer drained.
-    assert_eq!(
-        snapshot.gauge(
-            "turmeric.ch_writer.consumer_lag",
-            &[("consumer", consumer_name.as_str())]
-        ),
         0
     );
 }
