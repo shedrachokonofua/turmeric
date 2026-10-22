@@ -557,7 +557,7 @@ mod tests {
             received(),
         )
         .expect("batch normalizes");
-        out.events.into_iter().next().expect("the event survives")
+        out.events.events.into_iter().next().expect("the event survives")
     }
 
     #[test]
@@ -769,7 +769,7 @@ mod tests {
             received(),
         )
         .expect("batch normalizes");
-        assert!(out.events.is_empty());
+        assert!(out.events.events.is_empty());
     }
 
     #[test]
