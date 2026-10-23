@@ -28,6 +28,7 @@ export function initNetwork(options: NetworkOptions | null): void {
   const state: PatchState = { options };
   Reflect.set(globalThis, PATCH_KEY, state);
   const recent: NetworkRecord[] = [];
+  const merged = new WeakSet<NetworkRecord>();
 
   function begin(raw: string, method: string, initiator: NetworkRecord["initiator"]): NetworkRecord | null {
     const opts = state.options;
@@ -46,7 +47,10 @@ export function initNetwork(options: NetworkOptions | null): void {
 
   function finish(record: NetworkRecord, opts: NetworkOptions): void {
     if (state.options !== opts) return;
-    try { opts.enqueue(redactNetworkRecord(record)); } catch { /* Capture cannot break the app. */ }
+    try {
+      Object.assign(record, redactNetworkRecord(record));
+      opts.enqueue(record);
+    } catch { /* Capture cannot break the app. */ }
   }
 
   function propagate(record: NetworkRecord, headers: Headers, mode?: RequestMode): boolean {
@@ -76,8 +80,11 @@ export function initNetwork(options: NetworkOptions | null): void {
           if (propagate(record, headers, init?.mode ?? request?.mode)) args = [input, { ...init, headers }];
           record.request_headers = Object.fromEntries(headers);
           if (opts!.bodies && new URL(record.url).origin === location.origin) {
-            if (init?.body != null) requestBody = captureBody(init.body, headers.get("content-type"));
-            else if (request?.body && TEXT_TYPE.test(headers.get("content-type") ?? "")) requestBody = readBody(request.clone().body);
+            if (init?.body != null) requestBody = Promise.resolve().then(() => captureBody(init.body, headers.get("content-type")));
+            else if (request?.body && TEXT_TYPE.test(headers.get("content-type") ?? "")) {
+              const clone = request.clone();
+              requestBody = Promise.resolve().then(() => readBody(clone.body));
+            }
           }
         }
       } catch { record = null; }
@@ -171,18 +178,19 @@ export function initNetwork(options: NetworkOptions | null): void {
           const opts = state.options;
           if (!opts || ownTraffic(new URL(resource.name, location.href), opts)) continue;
           const initiator = resource.initiatorType === "xmlhttprequest" ? "xhr" : resource.initiatorType;
-          const matched = recent.find(r => r.url === resource.name && r.initiator === initiator && Math.abs(r.start - resource.startTime) < 100);
+          const matched = recent.find(r => !merged.has(r) && r.url === resource.name && r.initiator === initiator && Math.abs(r.start - resource.startTime) < 100);
+          if (matched) merged.add(matched);
           const record = matched ?? begin(resource.name, "GET", "resource");
           if (!record) continue;
           record.start = resource.startTime;
           record.duration = resource.duration;
-          record.timing = {
+          Object.assign(record.timing, {
             dns: phase(resource.domainLookupStart, resource.domainLookupEnd),
             connect: phase(resource.connectStart, resource.connectEnd),
             tls: phase(resource.secureConnectionStart, resource.connectEnd),
             request: phase(resource.requestStart, resource.responseStart),
             response: phase(resource.responseStart, resource.responseEnd),
-          };
+          });
           if (!matched && opts) finish(record, opts);
         } catch { /* Resource entries are optional. */ }
       }
