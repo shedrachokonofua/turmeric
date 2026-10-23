@@ -262,7 +262,7 @@ Ownership rule: the provider manages only resources tagged as its own, never del
 ## 17. Privacy and compliance
 
 - Per-channel PII redaction before egress (URL, DOM, error message, API URL, body): emails, JWTs, OAuth params, Luhn-valid cards and long digit runs become stable tokens.
-- A header denylist floor that can't be overridden: Authorization, Cookie, Set-Cookie, Proxy-Authorization, X-Api-Key, and any name containing token, secret or session (case-insensitive). Values become `[REDACTED:header]`; names are retained. Network bodies use the text redaction floor; null bodies remain null. The language-neutral cases live in `spec/redaction-vectors.json`. Keyword body redaction; replacing it with a custom mask function is a documented full override.
+- A header denylist floor that can't be overridden: Authorization, Cookie, Set-Cookie, Proxy-Authorization, X-Api-Key, and any name containing token, secret or session (case-insensitive). Values become `[REDACTED:header]`; names are retained. Network bodies use the text redaction floor, including OAuth credentials in form parameters and JSON string fields (also nested or escaped field names); null bodies remain null. The language-neutral cases live in `spec/redaction-vectors.json`. Keyword body redaction; replacing it with a custom mask function is a documented full override.
 - Input masking by default; text masking is an open decision (§21).
 - Consent categories enforced at the edge; cookieless mode; data stays in the tenant's region (self-hosted).
 - Per-session replay keys (deleting the key is an immediate delete); optional client-side encryption to a tenant-held public key for marked elements.

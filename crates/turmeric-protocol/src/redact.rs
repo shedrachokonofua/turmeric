@@ -33,12 +33,31 @@ static CARD: LazyLock<Regex> =
 
 static DIGITS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\d{9,}").expect("digits"));
 
+// Match complete JSON string fields without parsing or reserializing the body.
+// Decoding the key also covers escaped names such as access_\u0074oken.
+static JSON_FIELD: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"("(?:[^"\\]|\\.)*")(\s*:\s*)"(?:[^"\\]|\\.)*""#).expect("JSON field")
+});
+
+fn redact_json_oauth(input: &str) -> std::borrow::Cow<'_, str> {
+    JSON_FIELD.replace_all(input, |caps: &Captures| {
+        let denied = serde_json::from_str::<String>(&caps[1])
+            .is_ok_and(|key| OAUTH_PARAMS.contains(&key.as_str()));
+        if denied {
+            format!("{}{}\"[REDACTED:oauth]\"", &caps[1], &caps[2])
+        } else {
+            caps[0].to_owned()
+        }
+    })
+}
+
 /// Replaces emails, JWTs, OAuth parameter values, Luhn-valid card numbers and
 /// digit runs of nine or more in `input`. OAuth runs first so a secret is
 /// replaced before the token rules see its parts. The rules after it run in
 /// that order, so a card number is not partially consumed by the digit rule.
 pub fn redact_text(input: &str) -> String {
-    let text = redact_oauth_params(input, true);
+    let json = redact_json_oauth(input);
+    let text = redact_oauth_params(&json, true);
     let text = EMAIL.replace_all(&text, "[REDACTED:email]");
     let text = JWT.replace_all(&text, "[REDACTED:jwt]");
     let text = CARD.replace_all(&text, |caps: &Captures| redact_if_card(&caps[0]));
@@ -136,7 +155,7 @@ fn redact_key_at(input: &str, key_start: usize, text: bool, out: &mut String, co
         return;
     }
     let rest = &input[key_start..];
-    let Some(key_len) = rest.find(['=', '?', '&', '#']) else {
+    let Some(key_len) = rest.find(|c: char| matches!(c, '=' | '?' | '&' | '#') || c.is_whitespace()) else {
         return;
     };
     if !rest[key_len..].starts_with('=') || !is_oauth_param(&rest[..key_len]) {

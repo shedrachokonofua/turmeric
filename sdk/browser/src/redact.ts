@@ -20,11 +20,24 @@ const EMAIL = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
 const JWT = /eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g;
 const CARD = /\b\d(?:[ \t-]*\d){12,18}\b/g;
 const DIGITS = /\d{9,}/g;
+const JSON_FIELD = /("(?:[^"\\]|\\.)*")(\s*:\s*)"(?:[^"\\]|\\.)*"/g;
+
+function redactJsonOAuth(input: string): string {
+  return input.replace(JSON_FIELD, (field: string, key: string, separator: string) => {
+    try {
+      return Object.hasOwn(OAUTH_PARAMS, JSON.parse(key))
+        ? `${key}${separator}"[REDACTED:oauth]"`
+        : field;
+    } catch {
+      return field;
+    }
+  });
+}
 
 const SCHEME_CHAR = /[A-Za-z0-9+.-]/;
 
 export function redactText(input: string): string {
-  return redactOAuthParams(input, true)
+  return redactOAuthParams(redactJsonOAuth(input), true)
     .replace(EMAIL, "[REDACTED:email]")
     .replace(JWT, "[REDACTED:jwt]")
     .replace(CARD, redactIfCard)
@@ -123,7 +136,7 @@ function redactOAuthParams(input: string, text: boolean): string {
       return;
     }
     let keyEnd = keyStart;
-    while (keyEnd < input.length && !"=?&#".includes(input[keyEnd] ?? "")) {
+    while (keyEnd < input.length && !"=?&#".includes(input[keyEnd] ?? "") && !WHITESPACE.test(input[keyEnd] ?? "")) {
       keyEnd++;
     }
     if (input[keyEnd] !== "=" || !isOAuthParam(input.slice(keyStart, keyEnd))) {
