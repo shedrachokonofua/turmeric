@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { redactText, redactUrl } from "../src/redact.ts";
 
 type Vector = { input: string; output: string };
-type Vectors = { text: Vector[]; url: Vector[] };
+type Vectors = { text: Vector[]; url: Vector[]; body: Array<{ input: string | null; output: string | null }> };
 
 const vectors = (await Bun.file(
   new URL("../../../spec/redaction-vectors.json", import.meta.url),
@@ -14,6 +14,16 @@ describe("redactText", () => {
       expect(redactText(input)).toBe(output);
     });
     test(`is idempotent on ${JSON.stringify(output)}`, () => {
+      expect(redactText(output)).toBe(output);
+    });
+  }
+});
+
+describe("body floor", () => {
+  for (const { input, output } of vectors.body) {
+    if (input === null || output === null) continue;
+    test(JSON.stringify(input), () => {
+      expect(redactText(input)).toBe(output);
       expect(redactText(output)).toBe(output);
     });
   }

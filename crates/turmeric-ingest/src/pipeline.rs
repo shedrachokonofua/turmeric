@@ -11,7 +11,7 @@ use std::io::Read;
 
 use chrono::{DateTime, Utc};
 use flate2::read::GzDecoder;
-use turmeric_protocol::ingested::IngestedBatch;
+use turmeric_protocol::SubjectKind;
 use turmeric_protocol::wire::Batch;
 use turmeric_token::{Claims, TokenError};
 
@@ -97,11 +97,12 @@ pub struct Request<'a> {
 }
 
 /// Runs the acceptance rules for one request against the verifying keys.
+/// Every channel is capped and session-bound the same way events are.
 pub fn accept(
     limits: &Limits,
     keys: &KeyLookup,
     request: Request<'_>,
-) -> Result<IngestedBatch, Rejection> {
+) -> Result<normalize::Channels, Rejection> {
     let Request {
         token,
         origin,
@@ -135,17 +136,110 @@ pub fn accept(
         return Err(Rejection::TooDeep);
     }
     let batch: Batch = serde_json::from_slice(&json).map_err(|_| Rejection::Malformed)?;
-    if batch.events.len() > limits.max_events_per_batch {
+    if batch.events.len() > limits.max_events_per_batch
+        || batch.network.len() > limits.max_events_per_batch
+        || batch.errors.len() > limits.max_events_per_batch
+        || batch.vitals.len() > limits.max_events_per_batch
+    {
         return Err(Rejection::TooManyEvents);
     }
-    if batch
-        .events
-        .iter()
-        .any(|event| event.session_id != claims.session_id)
-    {
+    if channel_session_mismatch(&batch, &claims.session_id) {
         return Err(Rejection::SessionMismatch);
     }
     normalize_checked(batch, &claims, facts, received_at)
+}
+
+fn channel_session_mismatch(batch: &Batch, session_id: &str) -> bool {
+    batch
+        .events
+        .iter()
+        .any(|event| event.session_id != session_id)
+        || batch
+            .network
+            .iter()
+            .any(|record| record.session_id != session_id)
+        || batch
+            .errors
+            .iter()
+            .any(|record| record.session_id != session_id)
+        || batch
+            .vitals
+            .iter()
+            .any(|record| record.session_id != session_id)
+}
+
+/// One channel ready to publish. `msg_id` is `<batch_id>:<channel>`, so a
+/// retry of the same batch dedupes per channel instead of per batch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Outbound {
+    pub kind: SubjectKind,
+    pub msg_id: String,
+    pub payload: Vec<u8>,
+}
+
+/// Serializes each non-empty channel. An empty channel is not published. A
+/// channel whose JSON exceeds `max_payload` refuses the whole batch, so the
+/// browser retries all of them together.
+pub fn outbound(
+    channels: &normalize::Channels,
+    max_payload: usize,
+) -> Result<Vec<Outbound>, Rejection> {
+    let batch_id = channels.events.batch_id.as_str();
+    let mut messages = Vec::new();
+    push(
+        &mut messages,
+        batch_id,
+        SubjectKind::Events,
+        &channels.events,
+        channels.events.events.len(),
+        max_payload,
+    )?;
+    push(
+        &mut messages,
+        batch_id,
+        SubjectKind::Network,
+        &channels.network,
+        channels.network.records.len(),
+        max_payload,
+    )?;
+    push(
+        &mut messages,
+        batch_id,
+        SubjectKind::Errors,
+        &channels.errors,
+        channels.errors.records.len(),
+        max_payload,
+    )?;
+    push(
+        &mut messages,
+        batch_id,
+        SubjectKind::Vitals,
+        &channels.vitals,
+        channels.vitals.records.len(),
+        max_payload,
+    )?;
+    Ok(messages)
+}
+
+fn push<T: serde::Serialize>(
+    messages: &mut Vec<Outbound>,
+    batch_id: &str,
+    kind: SubjectKind,
+    value: &T,
+    records: usize,
+    max_payload: usize,
+) -> Result<(), Rejection> {
+    if records == 0 {
+        return Ok(());
+    }
+    let payload = serde_json::to_vec(value).map_err(|_| Rejection::Malformed)?;
+    check_publishable(payload.len(), max_payload)?;
+    messages.push(Outbound {
+        kind,
+        msg_id: format!("{batch_id}:{}", kind.as_str()),
+        payload,
+    });
+    Ok(())
 }
 
 fn normalize_checked(
@@ -153,7 +247,7 @@ fn normalize_checked(
     claims: &Claims,
     facts: RequestFacts<'_>,
     received_at: DateTime<Utc>,
-) -> Result<IngestedBatch, Rejection> {
+) -> Result<normalize::Channels, Rejection> {
     normalize::normalize_batch(batch, claims, facts, received_at).map_err(|_| Rejection::Malformed)
 }
 
@@ -222,6 +316,7 @@ mod tests {
     use super::*;
     use chrono::TimeZone;
     use std::io::Write;
+    use turmeric_protocol::ingested::IngestedBatch;
 
     const ORIGIN: &str = "http://127.0.0.1:4173";
     const KEY: &[u8] = &[7u8; 32];
@@ -303,6 +398,16 @@ mod tests {
         gzipped: bool,
         limits: &Limits,
     ) -> Result<IngestedBatch, Rejection> {
+        run_channels(origin, token_text, body, gzipped, limits).map(|channels| channels.events)
+    }
+
+    fn run_channels(
+        origin: &str,
+        token_text: &str,
+        body: &[u8],
+        gzipped: bool,
+        limits: &Limits,
+    ) -> Result<normalize::Channels, Rejection> {
         accept(
             limits,
             &keys,
@@ -544,5 +649,174 @@ mod tests {
         );
         assert_eq!(err, Err(Rejection::Malformed));
         assert_eq!(Rejection::Malformed.status(), 400);
+    }
+
+    fn record(channel: &str) -> serde_json::Value {
+        match channel {
+            "network" => serde_json::json!({
+                "uuid": "0f0d4a7e-6b1a-4e0e-9a55-2a5c8b1d9e11",
+                "ts": "2026-10-20T12:00:00.000Z",
+                "session_id": "s1",
+                "distinct_id": "anon",
+                "method": "GET",
+                "url": "https://api.example/v1",
+                "status": 200,
+                "initiator": "fetch",
+                "start": 1.0,
+                "duration": 2.0,
+                "timing": {"dns": null, "connect": null, "tls": null, "request": null, "response": null},
+                "request_headers": {},
+                "response_headers": {},
+                "request_body": null,
+                "response_body": null,
+                "trace_id": null,
+                "span_id": null,
+                "error": null
+            }),
+            "errors" => serde_json::json!({
+                "uuid": "0f0d4a7e-6b1a-4e0e-9a55-2a5c8b1d9e22",
+                "ts": "2026-10-20T12:00:00.000Z",
+                "session_id": "s1",
+                "distinct_id": "anon",
+                "kind": "exception",
+                "level": null,
+                "message": "boom",
+                "type": "TypeError",
+                "stack": [],
+                "args": [],
+                "url": "https://app.example/",
+                "release": ""
+            }),
+            "vitals" => serde_json::json!({
+                "uuid": "0f0d4a7e-6b1a-4e0e-9a55-2a5c8b1d9e33",
+                "ts": "2026-10-20T12:00:00.000Z",
+                "session_id": "s1",
+                "distinct_id": "anon",
+                "name": "lcp",
+                "value": 100.0,
+                "rating": "good",
+                "navigation_type": "navigate",
+                "attribution": {
+                    "input_delay": null, "processing_duration": null, "presentation_delay": null,
+                    "interaction_target": null, "time_to_first_byte": null, "resource_load_delay": null,
+                    "resource_load_duration": null, "element_render_delay": null, "element": null,
+                    "resource_url": null, "largest_shift_target": null, "largest_shift_value": null,
+                    "load_state": null, "dns_duration": null, "connection_duration": null,
+                    "request_duration": null, "waiting_duration": null, "cache_duration": null
+                },
+                "loaf_scripts": [],
+                "profile": null
+            }),
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn each_non_empty_channel_is_published_with_its_own_message_id() {
+        let mut body = serde_json::json!({
+            "batch_id": "batch-1",
+            "sent_at": "2026-10-20T12:00:00.000Z",
+            "attempt": 1,
+            "sdk": {"name": "turmeric-js", "version": "0.1.0"},
+            "events": [{
+                "uuid": "0f0d4a7e-6b1a-4e0e-9a55-2a5c8b1d9e11",
+                "event": "pageview",
+                "ts": "2026-10-20T12:00:00.000Z",
+                "distinct_id": "anon",
+                "session_id": "s1",
+                "properties": {}
+            }],
+        });
+        for channel in ["network", "errors", "vitals"] {
+            body[channel] = serde_json::json!([record(channel)]);
+        }
+        let bytes = serde_json::to_vec(&body).unwrap();
+        let channels =
+            run_channels(ORIGIN, &token(ORIGIN, "dev"), &bytes, false, &limits()).unwrap();
+        let messages = outbound(&channels, 1_048_576).unwrap();
+        let ids: Vec<_> = messages
+            .iter()
+            .map(|message| message.msg_id.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                "batch-1:events",
+                "batch-1:network",
+                "batch-1:errors",
+                "batch-1:vitals"
+            ]
+        );
+    }
+
+    #[test]
+    fn an_empty_channel_is_not_published() {
+        let channels = run_channels(
+            ORIGIN,
+            &token(ORIGIN, "dev"),
+            &batch_json(0),
+            false,
+            &limits(),
+        )
+        .unwrap();
+        assert!(outbound(&channels, 1_048_576).unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_oversized_channel_is_413_payload_too_large() {
+        let channels = run_channels(
+            ORIGIN,
+            &token(ORIGIN, "dev"),
+            &batch_json(1),
+            false,
+            &limits(),
+        )
+        .unwrap();
+        let err = outbound(&channels, 8);
+        assert_eq!(err, Err(Rejection::PayloadTooLarge));
+    }
+
+    #[test]
+    fn too_many_network_records_is_413() {
+        let mut few = limits();
+        few.max_events_per_batch = 1;
+        let body = serde_json::json!({
+            "batch_id": "batch-1",
+            "sent_at": "2026-10-20T12:00:00.000Z",
+            "attempt": 1,
+            "sdk": {"name": "turmeric-js", "version": "0.1.0"},
+            "events": [],
+            "network": [record("network"), record("network")],
+        });
+        let err = run(
+            ORIGIN,
+            &token(ORIGIN, "dev"),
+            &serde_json::to_vec(&body).unwrap(),
+            false,
+            &few,
+        );
+        assert_eq!(err, Err(Rejection::TooManyEvents));
+    }
+
+    #[test]
+    fn a_network_record_on_another_session_rejects_the_batch() {
+        let mut record = record("network");
+        record["session_id"] = serde_json::json!("other");
+        let body = serde_json::json!({
+            "batch_id": "batch-1",
+            "sent_at": "2026-10-20T12:00:00.000Z",
+            "attempt": 1,
+            "sdk": {"name": "turmeric-js", "version": "0.1.0"},
+            "events": [],
+            "network": [record],
+        });
+        let err = run(
+            ORIGIN,
+            &token(ORIGIN, "dev"),
+            &serde_json::to_vec(&body).unwrap(),
+            false,
+            &limits(),
+        );
+        assert_eq!(err, Err(Rejection::SessionMismatch));
     }
 }

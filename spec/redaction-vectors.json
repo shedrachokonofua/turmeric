@@ -1,5 +1,8 @@
 {
   "text": [
+    {"input": "{\"access_token\":\"opaque-secret\",\"refresh_token\":\"refresh-secret\"}", "output": "{\"access_token\":\"[REDACTED:oauth]\",\"refresh_token\":\"[REDACTED:oauth]\"}"},
+    {"input": "token=abc", "output": "token=[REDACTED:oauth]"},
+    {"input": "failed access_token=abc please retry", "output": "failed access_token=[REDACTED:oauth] please retry"},
     {"input": "contact ada@example.com today", "output": "contact [REDACTED:email] today"},
     {"input": "jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln here", "output": "jwt [REDACTED:jwt] here"},
     {"input": "card 4539 1488 0343 6467 ok", "output": "card [REDACTED:card] ok"},
@@ -53,5 +56,26 @@
     {"input": "/p://y@z?code=abc", "output": "/p://y@z?code=[REDACTED:oauth]"},
     {"input": "ht\ttps://u:p@host.test/cb?code=abc", "output": "ht\ttps://host.test/cb?code=[REDACTED:oauth]"},
     {"input": "https://app.example/#/cb?code=abc&state=xyz", "output": "https://app.example/#/cb?code=[REDACTED:oauth]&state=[REDACTED:oauth]"}
+  ],
+  "headers": [
+    {"input": {"Authorization": "Bearer secret", "Content-Type": "application/json"}, "output": {"Authorization": "[REDACTED:header]", "Content-Type": "application/json"}},
+    {"input": {"authorization": "Bearer secret"}, "output": {"authorization": "[REDACTED:header]"}},
+    {"input": {"Cookie": "sid=abc", "Set-Cookie": "sid=abc", "Proxy-Authorization": "Basic abc", "X-Api-Key": "k"}, "output": {"Cookie": "[REDACTED:header]", "Proxy-Authorization": "[REDACTED:header]", "Set-Cookie": "[REDACTED:header]", "X-Api-Key": "[REDACTED:header]"}},
+    {"input": {"X-Access-Token": "t", "X-Client-Secret": "s", "X-Session-Id": "1"}, "output": {"X-Access-Token": "[REDACTED:header]", "X-Client-Secret": "[REDACTED:header]", "X-Session-Id": "[REDACTED:header]"}},
+    {"input": {"x-request-id": "abc", "Accept": "text/html"}, "output": {"Accept": "text/html", "x-request-id": "abc"}},
+    {"input": {"X-Token": "[REDACTED:header]"}, "output": {"X-Token": "[REDACTED:header]"}}
+  ],
+  "body": [
+    {"input": "{\"access_token\":\"opaque-secret\",\"refresh_token\":\"refresh-secret\"}", "output": "{\"access_token\":\"[REDACTED:oauth]\",\"refresh_token\":\"[REDACTED:oauth]\"}"},
+    {"input": "{\"nested\":{\"access_\\u0074oken\" : \"secret\\\"tail\"},\"expires_in\":3600}", "output": "{\"nested\":{\"access_\\u0074oken\" : \"[REDACTED:oauth]\"},\"expires_in\":3600}"},
+    {"input": "{\"description\":\"access_token\",\"ok\":\"safe\"}", "output": "{\"description\":\"access_token\",\"ok\":\"safe\"}"},
+    {"input": "access_token=abc&refresh_token=xyz&page=2", "output": "access_token=[REDACTED:oauth]&refresh_token=[REDACTED:oauth]&page=2"},
+    {"input": "next=/cb?code=abc&ok=1", "output": "next=/cb?code=[REDACTED:oauth]&ok=1"},
+    {"input": "{\"email\":\"ada@example.com\",\"page\":2}", "output": "{\"email\":\"[REDACTED:email]\",\"page\":2}"},
+    {"input": "Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln", "output": "Bearer [REDACTED:jwt]"},
+    {"input": "card 4539 1488 0343 6467", "output": "card [REDACTED:card]"},
+    {"input": "order 123456789", "output": "order [REDACTED:digits]"},
+    {"input": "{\"ok\":true}", "output": "{\"ok\":true}"},
+    {"input": null, "output": null}
   ]
 }

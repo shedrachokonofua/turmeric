@@ -20,11 +20,24 @@ const EMAIL = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
 const JWT = /eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g;
 const CARD = /\b\d(?:[ \t-]*\d){12,18}\b/g;
 const DIGITS = /\d{9,}/g;
+const JSON_FIELD = /("(?:[^"\\]|\\.)*")(\s*:\s*)"(?:[^"\\]|\\.)*"/g;
+
+function redactJsonOAuth(input: string): string {
+  return input.replace(JSON_FIELD, (field: string, key: string, separator: string) => {
+    try {
+      return Object.hasOwn(OAUTH_PARAMS, JSON.parse(key))
+        ? `${key}${separator}"[REDACTED:oauth]"`
+        : field;
+    } catch {
+      return field;
+    }
+  });
+}
 
 const SCHEME_CHAR = /[A-Za-z0-9+.-]/;
 
 export function redactText(input: string): string {
-  return input
+  return redactOAuthParams(redactJsonOAuth(input), true)
     .replace(EMAIL, "[REDACTED:email]")
     .replace(JWT, "[REDACTED:jwt]")
     .replace(CARD, redactIfCard)
@@ -32,7 +45,7 @@ export function redactText(input: string): string {
 }
 
 export function redactUrl(input: string): string {
-  return redactText(redactEncodedEmails(redactOAuthParams(stripUserinfo(input))));
+  return redactText(redactEncodedEmails(redactOAuthParams(stripUserinfo(input), false)));
 }
 
 // `%40` is an encoded `@`, which EMAIL cannot match. The local part takes only
@@ -111,35 +124,48 @@ function findAuthorityEnd(prefix: string, start: number): number {
 }
 
 // Replaces the value of each OAuth parameter in the query and fragment. A key
-// may follow `?`, `&` or `#`, so `#/cb?code=…` and `next=/cb?code=…` are both
-// covered. A value runs to the next `&` or `#`, so a `?` inside a secret is
-// part of the value.
-function redactOAuthParams(input: string): string {
+// may start the input, follow `?`, `&` or `#`, or in text mode follow
+// whitespace, so `#/cb?code=…`, `next=/cb?code=…` and a form-encoded body are
+// all covered. A value runs to the next `&` or `#`; in text mode it also ends
+// at whitespace, so the rest of a message survives.
+function redactOAuthParams(input: string, text: boolean): string {
   let out = "";
   let copied = 0;
-  for (let i = 0; i < input.length; i++) {
-    const c = input[i];
-    if (i < copied || (c !== "?" && c !== "&" && c !== "#")) {
-      continue;
+  const redactAt = (keyStart: number): void => {
+    if (keyStart < copied || keyStart >= input.length) {
+      return;
     }
-    const keyStart = i + 1;
     let keyEnd = keyStart;
-    while (keyEnd < input.length && !"=?&#".includes(input[keyEnd] ?? "")) {
+    while (keyEnd < input.length && !"=?&#".includes(input[keyEnd] ?? "") && !WHITESPACE.test(input[keyEnd] ?? "")) {
       keyEnd++;
     }
     if (input[keyEnd] !== "=" || !isOAuthParam(input.slice(keyStart, keyEnd))) {
-      continue;
+      return;
     }
     const valueStart = keyEnd + 1;
     let valueEnd = valueStart;
-    while (valueEnd < input.length && input[valueEnd] !== "&" && input[valueEnd] !== "#") {
+    while (
+      valueEnd < input.length &&
+      input[valueEnd] !== "&" &&
+      input[valueEnd] !== "#" &&
+      !(text && WHITESPACE.test(input[valueEnd] ?? ""))
+    ) {
       valueEnd++;
     }
     out += input.slice(copied, valueStart) + "[REDACTED:oauth]";
     copied = valueEnd;
+  };
+  redactAt(0);
+  for (let i = 0; i < input.length; i++) {
+    const c = input[i] ?? "";
+    if (i < copied || !(c === "?" || c === "&" || c === "#" || (text && WHITESPACE.test(c)))) {
+      continue;
+    }
+    redactAt(i + 1);
   }
   return out + input.slice(copied);
 }
+const WHITESPACE = /\s/;
 
 // Matches the decoded name, so `co%64e` is redacted as `code` is. A name that
 // is not valid percent-encoding cannot decode to an OAuth name, so it stays as

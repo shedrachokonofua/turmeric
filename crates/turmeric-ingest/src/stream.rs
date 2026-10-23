@@ -77,6 +77,8 @@ fn is_name_exists(kind: &CreateStreamErrorKind) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use turmeric_protocol::{SubjectKind, ingest_subject};
+
     use super::*;
 
     fn settings() -> StreamSettings {
@@ -100,18 +102,25 @@ mod tests {
 
     #[test]
     fn stream_subject_matches_each_published_subject_segment_for_segment() {
-        let published =
-            turmeric_protocol::ingest_subject("dev", turmeric_protocol::SubjectKind::Events);
         let pattern = &stream_config(&settings()).subjects[0];
-        let (pattern_parts, published_parts): (Vec<_>, Vec<_>) =
-            (pattern.split('.').collect(), published.split('.').collect());
-        assert_eq!(pattern_parts.len(), published_parts.len());
-        assert!(
-            pattern_parts
-                .iter()
-                .zip(&published_parts)
-                .all(|(p, s)| *p == "*" || p == s),
-            "{published} must match {pattern}"
-        );
+        let pattern_parts: Vec<_> = pattern.split('.').collect();
+        for kind in [
+            SubjectKind::Events,
+            SubjectKind::Network,
+            SubjectKind::Errors,
+            SubjectKind::Vitals,
+            SubjectKind::ReplayIndex,
+        ] {
+            let published = ingest_subject("dev", kind);
+            let published_parts: Vec<_> = published.split('.').collect();
+            assert_eq!(pattern_parts.len(), published_parts.len());
+            assert!(
+                pattern_parts
+                    .iter()
+                    .zip(&published_parts)
+                    .all(|(p, s)| *p == "*" || p == s),
+                "{published} must match {pattern}"
+            );
+        }
     }
 }

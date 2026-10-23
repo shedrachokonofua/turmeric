@@ -18,7 +18,7 @@ use bytes::Bytes;
 use http_body_util::LengthLimitError;
 use serde::Deserialize;
 use serde_json::json;
-use turmeric_protocol::{SubjectKind, ingest_subject};
+use turmeric_protocol::ingest_subject;
 use turmeric_telemetry::Metrics;
 
 use crate::normalize::RequestFacts;
@@ -138,62 +138,60 @@ async fn ingest_inner(state: &AppState, query: &IngestQuery, request: Request) -
         Err(rejection) => return reject(state, origin.as_ref(), rejection),
     };
 
-    let payload = match serde_json::to_vec(&batch) {
-        Ok(payload) => payload,
-        Err(_) => {
-            tracing::error!("ingest: serializing an accepted batch failed");
-            return finish(state, origin.as_ref(), StatusCode::INTERNAL_SERVER_ERROR);
-        }
+    let messages = match pipeline::outbound(&batch, state.max_payload) {
+        Ok(messages) => messages,
+        Err(rejection) => return reject(state, origin.as_ref(), rejection),
     };
-    if let Err(rejection) = pipeline::check_publishable(payload.len(), state.max_payload) {
-        return reject(state, origin.as_ref(), rejection);
-    }
-
-    let events = u64::try_from(batch.events.len()).unwrap_or(u64::MAX);
-    let subject = ingest_subject(&batch.project_id, SubjectKind::Events);
-    let mut headers = HeaderMap::new();
-    headers.insert(NATS_MESSAGE_ID, batch.batch_id.as_str());
-    let submit_started = Instant::now();
+    let events = u64::try_from(batch.events.events.len()).unwrap_or(u64::MAX);
     let Some(jetstream) = &state.jetstream else {
         tracing::warn!("ingest: no NATS connection");
         return finish(state, origin.as_ref(), StatusCode::SERVICE_UNAVAILABLE);
     };
-    let pending = match jetstream
-        .publish_with_headers(subject, headers, Bytes::from(payload))
-        .await
-    {
-        Ok(pending) => {
-            state
-                .metrics
-                .record_nats_publish("submit", submit_started.elapsed());
-            pending
+
+    // All-or-nothing: every channel is submitted before any PubAck is waited
+    // on, and one failure refuses the request. A retry republishes the same
+    // `<batch_id>:<channel>` ids, so the channels that already landed dedupe.
+    let submit_started = Instant::now();
+    let channel_count = messages.len();
+    let mut pending = Vec::with_capacity(channel_count);
+    for message in messages {
+        let mut headers = HeaderMap::new();
+        headers.insert(NATS_MESSAGE_ID, message.msg_id.as_str());
+        let subject = ingest_subject(&batch.project_id, message.kind);
+        match jetstream
+            .publish_with_headers(subject, headers, Bytes::from(message.payload))
+            .await
+        {
+            Ok(ack) => pending.push(ack),
+            Err(err) => {
+                state
+                    .metrics
+                    .record_nats_publish("submit", submit_started.elapsed());
+                tracing::warn!(error = %err, "ingest: NATS publish failed");
+                return finish(state, origin.as_ref(), StatusCode::SERVICE_UNAVAILABLE);
+            }
         }
-        Err(err) => {
-            state
-                .metrics
-                .record_nats_publish("submit", submit_started.elapsed());
-            tracing::warn!(error = %err, "ingest: NATS publish failed");
-            return finish(state, origin.as_ref(), StatusCode::SERVICE_UNAVAILABLE);
-        }
-    };
+    }
+    state
+        .metrics
+        .record_nats_publish("submit", submit_started.elapsed());
+
     let puback_started = Instant::now();
-    match pending.await {
-        Ok(_) => {
-            state
-                .metrics
-                .record_nats_publish("puback", puback_started.elapsed());
-            state.metrics.record_batch_accepted(events);
-            tracing::debug!(events, "ingest: batch accepted");
-            finish(state, origin.as_ref(), StatusCode::OK)
-        }
-        Err(err) => {
+    for ack in pending {
+        if let Err(err) = ack.await {
             state
                 .metrics
                 .record_nats_publish("puback", puback_started.elapsed());
             tracing::warn!(error = %err, "ingest: NATS PubAck failed");
-            finish(state, origin.as_ref(), StatusCode::SERVICE_UNAVAILABLE)
+            return finish(state, origin.as_ref(), StatusCode::SERVICE_UNAVAILABLE);
         }
     }
+    state
+        .metrics
+        .record_nats_publish("puback", puback_started.elapsed());
+    state.metrics.record_batch_accepted(events);
+    tracing::debug!(events, channels = channel_count, "ingest: batch accepted");
+    finish(state, origin.as_ref(), StatusCode::OK)
 }
 
 /// Reads the body under the raw cap and the body timeout. A body that exceeds

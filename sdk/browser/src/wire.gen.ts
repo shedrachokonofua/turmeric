@@ -1,6 +1,11 @@
 /* Generated from spec/wire.schema.json by scripts/wire-gen.ts. Do not edit. */
 
+export type ErrorKind = "exception" | "unhandledrejection" | "console";
+export type ConsoleLevel = "log" | "info" | "warn" | "error" | "debug";
 export type EventType = "click" | "change" | "submit" | "copy" | "cut" | "paste";
+export type Initiator = "fetch" | "xhr" | "resource";
+export type VitalName = "lcp" | "inp" | "cls" | "ttfb" | "fcp" | "loaf" | "jank";
+export type VitalRating = "good" | "needs-improvement" | "poor";
 
 export interface Batch {
   /**
@@ -11,12 +16,67 @@ export interface Batch {
    * SDK-generated UUID, reused on every retry of the same batch.
    */
   batch_id: string;
+  /**
+   * Absent on an old SDK batch, which is the same as an empty channel.
+   */
+  errors?: ErrorRecord[];
   events: Event[];
+  /**
+   * Absent on an old SDK batch, which is the same as an empty channel.
+   */
+  network?: NetworkRecord[];
   sdk: SdkInfo;
   /**
    * RFC 3339 UTC with milliseconds, from the client clock at send time.
    */
   sent_at: string;
+  /**
+   * Absent on an old SDK batch, which is the same as an empty channel.
+   */
+  vitals?: VitalRecord[];
+  [k: string]: unknown;
+}
+/**
+ * One exception, rejection or console call.
+ */
+export interface ErrorRecord {
+  /**
+   * Console arguments, each already capped by the SDK.
+   */
+  args: string[];
+  distinct_id: string;
+  kind: ErrorKind;
+  /**
+   * Console level. Null for an exception or a rejection.
+   */
+  level?: ConsoleLevel | null;
+  message: string;
+  release: string;
+  session_id: string;
+  /**
+   * Frames parsed in the browser. Symbolication happens server-side.
+   */
+  stack: StackFrame[];
+  /**
+   * RFC 3339 UTC with milliseconds, from the client clock at capture time.
+   */
+  ts: string;
+  /**
+   * Error constructor name, or empty for a console call.
+   */
+  type: string;
+  url: string;
+  /**
+   * UUID of the record, unique within the project.
+   */
+  uuid: string;
+  [k: string]: unknown;
+}
+export interface StackFrame {
+  column?: number | null;
+  function: string;
+  line?: number | null;
+  url: string;
   [k: string]: unknown;
 }
 export interface Event {
@@ -93,8 +153,149 @@ export interface Element {
   text?: string | null;
   [k: string]: unknown;
 }
+/**
+ * One captured request. Resource timing carries no headers or bodies; a
+ * fetch or XHR does.
+ */
+export interface NetworkRecord {
+  distinct_id: string;
+  /**
+   * `PerformanceResourceTiming.duration`, milliseconds.
+   */
+  duration: number;
+  /**
+   * Why the request failed, or null when it completed.
+   */
+  error?: string | null;
+  initiator: Initiator;
+  method: string;
+  request_body?: CapturedBody | null;
+  request_headers: {
+    [k: string]: string;
+  };
+  response_body?: CapturedBody | null;
+  response_headers: {
+    [k: string]: string;
+  };
+  session_id: string;
+  /**
+   * W3C span ID: 16 lowercase hex characters.
+   */
+  span_id?: string | null;
+  /**
+   * `PerformanceResourceTiming.startTime`, milliseconds.
+   */
+  start: number;
+  /**
+   * HTTP status, or null when the request failed before a response.
+   */
+  status?: number | null;
+  timing: ResourceTiming;
+  /**
+   * W3C trace ID: 32 lowercase hex characters.
+   */
+  trace_id?: string | null;
+  /**
+   * RFC 3339 UTC with milliseconds, from the client clock at capture time.
+   */
+  ts: string;
+  url: string;
+  /**
+   * UUID of the record, unique within the project.
+   */
+  uuid: string;
+  [k: string]: unknown;
+}
+/**
+ * A captured body, sliced at the SDK's cap. `original_size` is the size
+ * before that slice.
+ */
+export interface CapturedBody {
+  body?: string | null;
+  original_size: number;
+  truncated: boolean;
+  [k: string]: unknown;
+}
+/**
+ * Resource-timing phases, in milliseconds. A phase the browser did not
+ * report is null.
+ */
+export interface ResourceTiming {
+  connect?: number | null;
+  dns?: number | null;
+  request?: number | null;
+  response?: number | null;
+  tls?: number | null;
+  [k: string]: unknown;
+}
 export interface SdkInfo {
   name: string;
   version: string;
+  [k: string]: unknown;
+}
+/**
+ * One web vital, long animation frame or RAF jank sample.
+ */
+export interface VitalRecord {
+  attribution: VitalAttribution;
+  distinct_id: string;
+  /**
+   * Scripts attributed to a long animation frame.
+   */
+  loaf_scripts: LoafScript[];
+  name: VitalName;
+  navigation_type?: string | null;
+  /**
+   * Reference to a JS self-profile, or null when none was taken.
+   */
+  profile?: string | null;
+  rating?: VitalRating | null;
+  session_id: string;
+  /**
+   * RFC 3339 UTC with milliseconds, from the client clock at capture time.
+   */
+  ts: string;
+  /**
+   * UUID of the record, unique within the project.
+   */
+  uuid: string;
+  value: number;
+  [k: string]: unknown;
+}
+/**
+ * Attribution-build fields, including the metric's sub-parts.
+ */
+export interface VitalAttribution {
+  cache_duration?: number | null;
+  connection_duration?: number | null;
+  dns_duration?: number | null;
+  element?: string | null;
+  element_render_delay?: number | null;
+  input_delay?: number | null;
+  interaction_target?: string | null;
+  largest_shift_target?: string | null;
+  largest_shift_value?: number | null;
+  load_state?: string | null;
+  presentation_delay?: number | null;
+  processing_duration?: number | null;
+  request_duration?: number | null;
+  resource_load_delay?: number | null;
+  resource_load_duration?: number | null;
+  resource_url?: string | null;
+  time_to_first_byte?: number | null;
+  waiting_duration?: number | null;
+  [k: string]: unknown;
+}
+/**
+ * One script invoker on a long animation frame.
+ */
+export interface LoafScript {
+  duration: number;
+  forced_style_and_layout_duration: number;
+  function: string;
+  invoker: string;
+  invoker_type: string;
+  source_url: string;
+  start: number;
   [k: string]: unknown;
 }

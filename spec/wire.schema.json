@@ -13,10 +13,24 @@
       "description": "SDK-generated UUID, reused on every retry of the same batch.",
       "type": "string"
     },
+    "errors": {
+      "description": "Absent on an old SDK batch, which is the same as an empty channel.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/ErrorRecord"
+      }
+    },
     "events": {
       "type": "array",
       "items": {
         "$ref": "#/$defs/Event"
+      }
+    },
+    "network": {
+      "description": "Absent on an old SDK batch, which is the same as an empty channel.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/NetworkRecord"
       }
     },
     "sdk": {
@@ -25,6 +39,13 @@
     "sent_at": {
       "description": "RFC 3339 UTC with milliseconds, from the client clock at send time.",
       "type": "string"
+    },
+    "vitals": {
+      "description": "Absent on an old SDK batch, which is the same as an empty channel.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/VitalRecord"
+      }
     }
   },
   "required": [
@@ -35,6 +56,40 @@
     "events"
   ],
   "$defs": {
+    "CapturedBody": {
+      "description": "A captured body, sliced at the SDK's cap. `original_size` is the size\nbefore that slice.",
+      "type": "object",
+      "properties": {
+        "body": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "original_size": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "truncated",
+        "original_size"
+      ]
+    },
+    "ConsoleLevel": {
+      "type": "string",
+      "enum": [
+        "log",
+        "info",
+        "warn",
+        "error",
+        "debug"
+      ]
+    },
     "Element": {
       "description": "One DOM element in an autocapture path. `elements[0]` is the target; later\nentries are its ancestors up to `body`.",
       "type": "object",
@@ -83,6 +138,88 @@
         "nth_of_type",
         "classes",
         "attributes"
+      ]
+    },
+    "ErrorKind": {
+      "type": "string",
+      "enum": [
+        "exception",
+        "unhandledrejection",
+        "console"
+      ]
+    },
+    "ErrorRecord": {
+      "description": "One exception, rejection or console call.",
+      "type": "object",
+      "properties": {
+        "args": {
+          "description": "Console arguments, each already capped by the SDK.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "distinct_id": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/ErrorKind"
+        },
+        "level": {
+          "description": "Console level. Null for an exception or a rejection.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ConsoleLevel"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "message": {
+          "type": "string"
+        },
+        "release": {
+          "type": "string"
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "stack": {
+          "description": "Frames parsed in the browser. Symbolication happens server-side.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/StackFrame"
+          }
+        },
+        "ts": {
+          "description": "RFC 3339 UTC with milliseconds, from the client clock at capture time.",
+          "type": "string"
+        },
+        "type": {
+          "description": "Error constructor name, or empty for a console call.",
+          "type": "string"
+        },
+        "url": {
+          "type": "string"
+        },
+        "uuid": {
+          "description": "UUID of the record, unique within the project.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "uuid",
+        "ts",
+        "session_id",
+        "distinct_id",
+        "kind",
+        "message",
+        "type",
+        "stack",
+        "args",
+        "url",
+        "release"
       ]
     },
     "Event": {
@@ -297,6 +434,215 @@
         "paste"
       ]
     },
+    "Initiator": {
+      "type": "string",
+      "enum": [
+        "fetch",
+        "xhr",
+        "resource"
+      ]
+    },
+    "LoafScript": {
+      "description": "One script invoker on a long animation frame.",
+      "type": "object",
+      "properties": {
+        "duration": {
+          "type": "number",
+          "format": "double"
+        },
+        "forced_style_and_layout_duration": {
+          "type": "number",
+          "format": "double"
+        },
+        "function": {
+          "type": "string"
+        },
+        "invoker": {
+          "type": "string"
+        },
+        "invoker_type": {
+          "type": "string"
+        },
+        "source_url": {
+          "type": "string"
+        },
+        "start": {
+          "type": "number",
+          "format": "double"
+        }
+      },
+      "required": [
+        "source_url",
+        "function",
+        "invoker",
+        "invoker_type",
+        "start",
+        "duration",
+        "forced_style_and_layout_duration"
+      ]
+    },
+    "NetworkRecord": {
+      "description": "One captured request. Resource timing carries no headers or bodies; a\nfetch or XHR does.",
+      "type": "object",
+      "properties": {
+        "distinct_id": {
+          "type": "string"
+        },
+        "duration": {
+          "description": "`PerformanceResourceTiming.duration`, milliseconds.",
+          "type": "number",
+          "format": "double"
+        },
+        "error": {
+          "description": "Why the request failed, or null when it completed.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "initiator": {
+          "$ref": "#/$defs/Initiator"
+        },
+        "method": {
+          "type": "string"
+        },
+        "request_body": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CapturedBody"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "request_headers": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "response_body": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CapturedBody"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "response_headers": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "span_id": {
+          "description": "W3C span ID: 16 lowercase hex characters.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9a-f]{16}$"
+        },
+        "start": {
+          "description": "`PerformanceResourceTiming.startTime`, milliseconds.",
+          "type": "number",
+          "format": "double"
+        },
+        "status": {
+          "description": "HTTP status, or null when the request failed before a response.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        },
+        "timing": {
+          "$ref": "#/$defs/ResourceTiming"
+        },
+        "trace_id": {
+          "description": "W3C trace ID: 32 lowercase hex characters.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9a-f]{32}$"
+        },
+        "ts": {
+          "description": "RFC 3339 UTC with milliseconds, from the client clock at capture time.",
+          "type": "string"
+        },
+        "url": {
+          "type": "string"
+        },
+        "uuid": {
+          "description": "UUID of the record, unique within the project.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "uuid",
+        "ts",
+        "session_id",
+        "distinct_id",
+        "method",
+        "url",
+        "initiator",
+        "start",
+        "duration",
+        "timing",
+        "request_headers",
+        "response_headers"
+      ]
+    },
+    "ResourceTiming": {
+      "description": "Resource-timing phases, in milliseconds. A phase the browser did not\nreport is null.",
+      "type": "object",
+      "properties": {
+        "connect": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "dns": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "request": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "response": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "tls": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        }
+      }
+    },
     "SdkInfo": {
       "type": "object",
       "properties": {
@@ -310,6 +656,255 @@
       "required": [
         "name",
         "version"
+      ]
+    },
+    "StackFrame": {
+      "type": "object",
+      "properties": {
+        "column": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "function": {
+          "type": "string"
+        },
+        "line": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "url": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "url",
+        "function"
+      ]
+    },
+    "VitalAttribution": {
+      "description": "web-vitals attribution fields. A field that does not apply to the metric\nis null.",
+      "type": "object",
+      "properties": {
+        "cache_duration": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "connection_duration": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "dns_duration": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "element": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "element_render_delay": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "input_delay": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "interaction_target": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "largest_shift_target": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "largest_shift_value": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "load_state": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "presentation_delay": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "processing_duration": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "request_duration": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "resource_load_delay": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "resource_load_duration": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "resource_url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "time_to_first_byte": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "waiting_duration": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        }
+      }
+    },
+    "VitalName": {
+      "type": "string",
+      "enum": [
+        "lcp",
+        "inp",
+        "cls",
+        "ttfb",
+        "fcp",
+        "loaf",
+        "jank"
+      ]
+    },
+    "VitalRating": {
+      "type": "string",
+      "enum": [
+        "good",
+        "needs-improvement",
+        "poor"
+      ]
+    },
+    "VitalRecord": {
+      "description": "One web vital, long animation frame or RAF jank sample.",
+      "type": "object",
+      "properties": {
+        "attribution": {
+          "description": "Attribution-build fields, including the metric's sub-parts.",
+          "$ref": "#/$defs/VitalAttribution"
+        },
+        "distinct_id": {
+          "type": "string"
+        },
+        "loaf_scripts": {
+          "description": "Scripts attributed to a long animation frame.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/LoafScript"
+          }
+        },
+        "name": {
+          "$ref": "#/$defs/VitalName"
+        },
+        "navigation_type": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "profile": {
+          "description": "Reference to a JS self-profile, or null when none was taken.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "rating": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/VitalRating"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "ts": {
+          "description": "RFC 3339 UTC with milliseconds, from the client clock at capture time.",
+          "type": "string"
+        },
+        "uuid": {
+          "description": "UUID of the record, unique within the project.",
+          "type": "string"
+        },
+        "value": {
+          "type": "number",
+          "format": "double"
+        }
+      },
+      "required": [
+        "uuid",
+        "ts",
+        "session_id",
+        "distinct_id",
+        "name",
+        "value",
+        "attribution",
+        "loaf_scripts"
       ]
     }
   }

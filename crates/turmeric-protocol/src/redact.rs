@@ -3,6 +3,7 @@
 //! output is one of those tokens, which no rule matches, so both functions are
 //! idempotent: `f(f(x)) == f(x)`.
 
+use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
 use regex::{Captures, Regex};
@@ -32,11 +33,32 @@ static CARD: LazyLock<Regex> =
 
 static DIGITS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\d{9,}").expect("digits"));
 
-/// Replaces emails, JWTs, Luhn-valid card numbers and digit runs of nine or
-/// more in `input`. The rules run in that order, so a card number is not
-/// partially consumed by the digit rule.
+// Match complete JSON string fields without parsing or reserializing the body.
+// Decoding the key also covers escaped names such as access_\u0074oken.
+static JSON_FIELD: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"("(?:[^"\\]|\\.)*")(\s*:\s*)"(?:[^"\\]|\\.)*""#).expect("JSON field")
+});
+
+fn redact_json_oauth(input: &str) -> std::borrow::Cow<'_, str> {
+    JSON_FIELD.replace_all(input, |caps: &Captures| {
+        let denied = serde_json::from_str::<String>(&caps[1])
+            .is_ok_and(|key| OAUTH_PARAMS.contains(&key.as_str()));
+        if denied {
+            format!("{}{}\"[REDACTED:oauth]\"", &caps[1], &caps[2])
+        } else {
+            caps[0].to_owned()
+        }
+    })
+}
+
+/// Replaces emails, JWTs, OAuth parameter values, Luhn-valid card numbers and
+/// digit runs of nine or more in `input`. OAuth runs first so a secret is
+/// replaced before the token rules see its parts. The rules after it run in
+/// that order, so a card number is not partially consumed by the digit rule.
 pub fn redact_text(input: &str) -> String {
-    let text = EMAIL.replace_all(input, "[REDACTED:email]");
+    let json = redact_json_oauth(input);
+    let text = redact_oauth_params(&json, true);
+    let text = EMAIL.replace_all(&text, "[REDACTED:email]");
     let text = JWT.replace_all(&text, "[REDACTED:jwt]");
     let text = CARD.replace_all(&text, |caps: &Captures| redact_if_card(&caps[0]));
     DIGITS.replace_all(&text, "[REDACTED:digits]").into_owned()
@@ -48,7 +70,7 @@ pub fn redact_text(input: &str) -> String {
 /// text pass, which can rewrite the authority into something unparseable.
 pub fn redact_url(input: &str) -> String {
     let without_userinfo = strip_userinfo(input);
-    let oauth = redact_oauth_params(&without_userinfo);
+    let oauth = redact_oauth_params(&without_userinfo, false);
     redact_text(&oauth)
 }
 
@@ -106,35 +128,48 @@ fn is_scheme_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')
 }
 
-/// A key may follow `?`, `&` or `#`, so a hash route such as `#/cb?code=…` and
-/// a parameter nested inside another value (`next=/cb?code=…`) are both covered.
-/// An OAuth value runs to the next `&` or `#`, so a `?` inside a secret is part
-/// of the value and is not read as a new key.
-fn redact_oauth_params(input: &str) -> String {
+/// A key may start the input, follow `?`, `&` or `#`, or in `text` mode
+/// follow whitespace, so a hash route such as `#/cb?code=…`, a parameter
+/// nested inside another value (`next=/cb?code=…`) and a form-encoded body
+/// are all covered. An OAuth value runs to the next `&` or `#`; in `text`
+/// mode it also ends at whitespace, so the rest of a message survives.
+fn redact_oauth_params(input: &str, text: bool) -> String {
     let mut out = String::with_capacity(input.len());
     let mut copied = 0;
+    redact_key_at(input, 0, text, &mut out, &mut copied);
     for (i, c) in input.char_indices() {
-        if i < copied || !matches!(c, '?' | '&' | '#') {
+        if i < copied || !(matches!(c, '?' | '&' | '#') || (text && c.is_whitespace())) {
             continue;
         }
-        let key_start = i + 1;
-        let rest = &input[key_start..];
-        let Some(key_len) = rest.find(['=', '?', '&', '#']) else {
-            continue;
-        };
-        if !rest[key_len..].starts_with('=') || !is_oauth_param(&rest[..key_len]) {
-            continue;
-        }
-        let value_start = key_start + key_len + 1;
-        let value_end = input[value_start..]
-            .find(['&', '#'])
-            .map_or(input.len(), |n| value_start + n);
-        out.push_str(&input[copied..value_start]);
-        out.push_str("[REDACTED:oauth]");
-        copied = value_end;
+        redact_key_at(input, i + c.len_utf8(), text, &mut out, &mut copied);
     }
     out.push_str(&input[copied..]);
     out
+}
+
+/// Replaces one `key=value` starting at `key_start` when the key names an
+/// OAuth parameter. `copied` advances past the replaced value, so the caller's
+/// scan skips it.
+fn redact_key_at(input: &str, key_start: usize, text: bool, out: &mut String, copied: &mut usize) {
+    if key_start < *copied || key_start >= input.len() {
+        return;
+    }
+    let rest = &input[key_start..];
+    let Some(key_len) =
+        rest.find(|c: char| matches!(c, '=' | '?' | '&' | '#') || c.is_whitespace())
+    else {
+        return;
+    };
+    if !rest[key_len..].starts_with('=') || !is_oauth_param(&rest[..key_len]) {
+        return;
+    }
+    let value_start = key_start + key_len + 1;
+    let value_end = input[value_start..]
+        .find(|c: char| c == '&' || c == '#' || (text && c.is_whitespace()))
+        .map_or(input.len(), |n| value_start + n);
+    out.push_str(&input[*copied..value_start]);
+    out.push_str("[REDACTED:oauth]");
+    *copied = value_end;
 }
 
 /// A candidate that fails the Luhn check is returned unchanged: only
@@ -174,4 +209,42 @@ fn is_oauth_param(raw_key: &str) -> bool {
     form_urlencoded::parse(raw_key.as_bytes())
         .next()
         .is_some_and(|(key, _)| OAUTH_PARAMS.contains(&&*key))
+}
+
+/// Header names whose values are always replaced. The floor is not a
+/// configuration: a project setting cannot put one of these back.
+const DENIED_HEADERS: &[&str] = &[
+    "authorization",
+    "cookie",
+    "set-cookie",
+    "proxy-authorization",
+    "x-api-key",
+];
+
+static HEADER_PATTERN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)token|secret|session").expect("header denylist pattern"));
+
+/// Whether `name` is on the header denylist floor: an exact denied name, or
+/// any name containing `token`, `secret` or `session`. Matching is
+/// case-insensitive.
+pub fn header_denied(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    DENIED_HEADERS.contains(&lower.as_str()) || HEADER_PATTERN.is_match(&lower)
+}
+
+/// Replaces the value of every denied header with `[REDACTED:header]`. A
+/// header that is not denied is left as sent. The name is kept, so a reader
+/// can see that the header was present.
+pub fn redact_headers(headers: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    headers
+        .iter()
+        .map(|(name, value)| {
+            let value = if header_denied(name) {
+                "[REDACTED:header]".to_owned()
+            } else {
+                value.clone()
+            };
+            (name.clone(), value)
+        })
+        .collect()
 }

@@ -121,7 +121,7 @@ flowchart LR
 1. Verify the token (kid → project key), Origin, and caps (raw size, decompressed size, batch count, JSON depth, timeouts).
 2. Correct clock skew, normalize, enrich (UA, geo from `CF-IPCountry`, bot taxonomy inputs), apply the per-channel PII redaction floor, apply ingestion filters (dry-run support).
 3. Replay chunks go to RGW (per-session encryption key, content-addressed assets); the index record goes to NATS.
-4. Publish to NATS JetStream `TURMERIC_INGEST` with `Nats-Msg-Id` = SDK batch ID. **Acknowledge the browser after the R3 `PubAck`.**
+4. Split each accepted batch into non-empty channels and publish to NATS JetStream `TURMERIC_INGEST` with `Nats-Msg-Id` = `<batch_id>:<channel>`. **Acknowledge the browser only after every channel's R3 `PubAck`.** A failed publish returns 503; retries deduplicate channels that already landed. Each serialized channel must fit NATS's message cap or the whole request is refused with 413 before publishing.
 5. Over quota: return 429, and degrade in the order replay → network bodies → console → events, each recorded as an ingestion warning.
 
 ### NATS JetStream (Turmeric's own cluster)
@@ -262,7 +262,7 @@ Ownership rule: the provider manages only resources tagged as its own, never del
 ## 17. Privacy and compliance
 
 - Per-channel PII redaction before egress (URL, DOM, error message, API URL, body): emails, JWTs, OAuth params, Luhn-valid cards and long digit runs become stable tokens.
-- A header denylist floor that can't be overridden; keyword body redaction; replacing it with a custom mask function is a documented full override.
+- A header denylist floor that can't be overridden: Authorization, Cookie, Set-Cookie, Proxy-Authorization, X-Api-Key, and any name containing token, secret or session (case-insensitive). Values become `[REDACTED:header]`; names are retained. Network bodies use the text redaction floor, including OAuth credentials in form parameters and JSON string fields (also nested or escaped field names); null bodies remain null. The language-neutral cases live in `spec/redaction-vectors.json`. Keyword body redaction; replacing it with a custom mask function is a documented full override.
 - Input masking by default; text masking is an open decision (§21).
 - Consent categories enforced at the edge; cookieless mode; data stays in the tenant's region (self-hosted).
 - Per-session replay keys (deleting the key is an immediate delete); optional client-side encryption to a tenant-held public key for marked elements.
