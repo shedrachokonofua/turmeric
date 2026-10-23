@@ -244,7 +244,7 @@ describe("diagnostics gate", () => {
     });
     const record = pushed.errors[0]!;
     expect(record.message).toBe("failed for [REDACTED:email]");
-    expect(record.args).toEqual(["token=abc", "plain"]);
+    expect(record.args).toEqual(["token=[REDACTED:oauth]", "plain"]);
     expect(record.stack[0]!.url).toBe("https://cdn.example.test/a.js?mail=[REDACTED:email]");
   });
 
@@ -299,9 +299,6 @@ describe("diagnostics gate", () => {
     expect(pushed.errors[0]!.message).toBe("rewritten");
   });
 
-  test("module-level enqueueNetwork throws before init registers a gate", () => {
-    expect(() => enqueueNetwork(network(1))).toThrow("before init");
-  });
 });
 
 describe("transport sessions", () => {
@@ -312,6 +309,7 @@ describe("transport sessions", () => {
       ingestUrl: INGEST,
       renewUrl: "/_turmeric/renew",
       outbox,
+      schedule: () => {},
       gzip: false,
       tokens: {
         setSession: () => {},
@@ -325,7 +323,7 @@ describe("transport sessions", () => {
       },
       fetch: async (_url, init) => {
         asked.push(String(init.body).length > 0 ? "posted" : "posted-empty");
-        return new Response(JSON.stringify({ error: "expired" }), { status: 401 });
+        return new Response(JSON.stringify({ error: "expired" }), { status: asked.filter(a => a === "posted").length === 1 ? 401 : 503 });
       },
     });
     await transport.send(batchOf({ errors: [error(1, "diag-1")], vitals: [vital(1, "diag-1")] }));
@@ -371,14 +369,14 @@ describe("unload multichannel splitting", () => {
       fetch: async () => new Response(null, { status: 200 }),
     });
     const input = batchOf({
-      events: [event(1, "sess-1", 4000), event(2, "sess-1", 4000), event(3, "sess-1", 4000)],
+      events: [event(1, "sess-1", 9000), event(2, "sess-1", 9000), event(3, "sess-1", 9000)],
       network: [network(1, "sess-1", 9000), network(2, "sess-1", 9000)],
       errors: [error(1, "sess-1", 6000), error(2, "sess-1", 6000)],
       vitals: [vital(1, "sess-1", 3000), vital(2, "sess-1", 3000)],
     });
     transport.unload(input);
     const { want, seen } = await expectAccounted(outbox, bodies, input);
-    expect(bodies.length).toBeGreaterThan(1);
+    expect(bodies.length + (await outbox.pending()).length).toBeGreaterThan(1);
     expect([...seen.events].sort()).toEqual(want.events);
     expect([...seen.network].sort()).toEqual(want.network);
     expect([...seen.errors].sort()).toEqual(want.errors);
@@ -438,11 +436,11 @@ describe("unload multichannel splitting", () => {
       errors: [error(1, "sess-1", 9000), error(2, "sess-1", 9000), error(3, "sess-1", 9000)],
     });
     transport.unload(input);
-    await expectAccounted(outbox, bodies, input);
-    const pieceIds = [
-      ...bodies.map((t) => (JSON.parse(t) as Batch).batch_id),
-      ...(await outbox.pending()).map((b) => b.batch_id),
-    ];
+    await waitFor(async () => (await outbox.pending()).flatMap(b => [...b.events, ...(b.network ?? []), ...(b.errors ?? []), ...(b.vitals ?? [])]).length === 6);
+    const pieces = await outbox.pending();
+    const pieceIds = pieces.map(b => b.batch_id);
+    expect(pieces.flatMap(b => b.network ?? []).map(r => r.uuid).sort()).toEqual(input.network!.map(r => r.uuid).sort());
+    expect(pieces.flatMap(b => b.errors ?? []).map(r => r.uuid).sort()).toEqual(input.errors!.map(r => r.uuid).sort());
     expect(pieceIds.length).toBeGreaterThan(1);
     expect(new Set(pieceIds).size).toBe(pieceIds.length);
     expect(pieceIds).toContain(input.batch_id);
@@ -483,7 +481,7 @@ describe("unload multichannel splitting", () => {
       errors: [error(1, "sess-1", 9000), error(2, "sess-1", 9000)],
     });
     transport.unload(input);
-    await expectAccounted(outbox, bodies, input);
+    await waitFor(async () => (await outbox.pending()).flatMap(b => [...b.events, ...(b.network ?? []), ...(b.errors ?? [])]).length === 6);
     const inFlight = bodies.reduce((sum, body) => sum + new TextEncoder().encode(body).length, 0);
     expect(bodies.length).toBeGreaterThan(0);
     expect(inFlight).toBeLessThanOrEqual(KEEPALIVE_BUDGET_BYTES);

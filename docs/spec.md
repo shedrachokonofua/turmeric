@@ -94,6 +94,27 @@ flowchart LR
 | Delivery | HTTP batches (~3 s), gzip, beacon / keepalive within 80% of the 64 KiB budget, bounded IndexedDB outbox, backoff, `before_send`, client rate cap. **No websockets.** | posthog-js, Faro |
 | Defaults | **Unsampled.** Sampling is a per-project opt-in via remote config (session-hash, ring-buffer conditional recording). | Decision D10 |
 
+### SDK multichannel delivery
+
+Internal capture producers import `enqueueNetwork(NetworkRecord)`,
+`enqueueError(ErrorRecord)` or `enqueueVital(VitalRecord)` from
+`sdk/browser/src/diagnostics.ts` after `init`. Producers supply the capture-time
+session, identity, UUID and timestamp; these entry points apply the client rate
+cap, session sampling and channel-specific redaction before queueing. They do
+not start capture or override consent: producers must honor their feature gate.
+`before_send` remains Event-only. `before_send_network`, `before_send_errors`
+and `before_send_vitals` receive their typed, redacted records and return a
+replacement or `null` to drop; callbacks must not reintroduce sensitive data.
+
+Delivery cuts at 50 total records or a session change, including diagnostic-only
+sessions. All channel arrays survive destination-scoped IndexedDB retries with
+the same batch ID. Unload partitions every channel without duplicating rows;
+the first piece retains the original ID and subsequent pieces get distinct IDs.
+Each piece is at most 52,428 UTF-8 JSON bytes. Keepalive requests share that
+in-flight budget; deferred pieces and indivisible oversized records remain in
+the bounded outbox for ordinary delivery. Recorder transport is separate.
+
+
 ## 6. Edge
 
 ### 6.1 Caddy module (`turmeric { … }` directive)
