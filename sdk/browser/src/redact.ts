@@ -18,7 +18,9 @@ const OAUTH_PARAMS: Record<string, true> = {
   session_state: true,
 };
 
-const EMAIL = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
+// Network bodies can contain 150 KB unbroken tokens. Do not retry the same
+// address candidate at every character when it has no @ delimiter.
+const EMAIL = /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
 const JWT = /eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g;
 const CARD = /\b\d(?:[ \t-]*\d){12,18}\b/g;
 const DIGITS = /\d{9,}/g;
