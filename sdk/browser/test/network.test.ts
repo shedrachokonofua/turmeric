@@ -163,7 +163,7 @@ test("capture failure and native rejection preserve application error identity",
   await failedCapture.promise;
   initNetwork(null);
   Reflect.deleteProperty(globalThis, Symbol.for("turmeric.network"));
-  globalThis.fetch = (() => Promise.reject(failure)) as typeof fetch;
+  globalThis.fetch = (() => Promise.reject(failure)) as unknown as typeof fetch;
   initNetwork({ bodies: true, sampled: () => true, identity: () => ({ session_id: "s", distinct_id: "d" }), enqueue: r => { rows.push(r); received.resolve(); }, ownUrls: [], clock: Date.now });
   try { await fetch("/api/items"); throw new Error("expected failure"); } catch (error) { expect(error).toBe(failure); }
   await settled();

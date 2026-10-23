@@ -63,7 +63,7 @@ export function initNetwork(options: NetworkOptions | null): void {
 
   if (typeof globalThis.fetch === "function") {
     const original = globalThis.fetch;
-    globalThis.fetch = function(input, init) {
+    globalThis.fetch = function(this: typeof globalThis, input: RequestInfo | URL, init?: RequestInit) {
       let record: NetworkRecord | null = null;
       let requestBody: Promise<CapturedBody | null> = Promise.resolve(null);
       let args: [RequestInfo | URL, RequestInit?] = [input, init];
@@ -116,11 +116,11 @@ export function initNetwork(options: NetworkOptions | null): void {
     const send = proto.send;
     const setHeader = proto.setRequestHeader;
     const requests = new WeakMap<XMLHttpRequest, { url: string; method: string; headers: Headers }>();
-    proto.open = function(...args: Parameters<typeof open>) {
+    proto.open = function(this: XMLHttpRequest, ...args: Parameters<typeof open>) {
       const result = Reflect.apply(open, this, args);
       try { requests.set(this, { method: args[0], url: String(args[1]), headers: new Headers() }); } catch { /* Ignore. */ }
       return result;
-    } as typeof open;
+    };
     proto.setRequestHeader = function(name, value) {
       const result = setHeader.call(this, name, value);
       try { requests.get(this)?.headers.append(name, value); } catch { /* Ignore. */ }
