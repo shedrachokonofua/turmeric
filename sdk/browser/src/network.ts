@@ -63,7 +63,7 @@ export function initNetwork(options: NetworkOptions | null): void {
 
   if (typeof globalThis.fetch === "function") {
     const original = globalThis.fetch;
-    globalThis.fetch = function(this: typeof globalThis, input: RequestInfo | URL, init?: RequestInit) {
+    const patched = function(this: typeof globalThis, input: RequestInfo | URL, init?: RequestInit) {
       let record: NetworkRecord | null = null;
       let requestBody: Promise<CapturedBody | null> = Promise.resolve(null);
       let args: [RequestInfo | URL, RequestInit?] = [input, init];
@@ -107,7 +107,9 @@ export function initNetwork(options: NetworkOptions | null): void {
         }).catch(() => {});
       }
       return result;
-    };
+    } as typeof fetch;
+    if (typeof original.preconnect === "function") patched.preconnect = original.preconnect.bind(original);
+    globalThis.fetch = patched;
   }
 
   if (typeof XMLHttpRequest !== "undefined") {
@@ -116,17 +118,17 @@ export function initNetwork(options: NetworkOptions | null): void {
     const send = proto.send;
     const setHeader = proto.setRequestHeader;
     const requests = new WeakMap<XMLHttpRequest, { url: string; method: string; headers: Headers }>();
-    proto.open = function(this: XMLHttpRequest, ...args: Parameters<typeof open>) {
-      const result = Reflect.apply(open, this, args);
-      try { requests.set(this, { method: args[0], url: String(args[1]), headers: new Headers() }); } catch { /* Ignore. */ }
+    proto.open = function(this: XMLHttpRequest, method: string, url: string | URL, async?: boolean, username?: string | null, password?: string | null) {
+      const result = open.call(this, method, url, async ?? true, username, password);
+      try { requests.set(this, { method, url: String(url), headers: new Headers() }); } catch { /* Ignore. */ }
       return result;
     };
-    proto.setRequestHeader = function(name, value) {
+    proto.setRequestHeader = function(this: XMLHttpRequest, name: string, value: string) {
       const result = setHeader.call(this, name, value);
       try { requests.get(this)?.headers.append(name, value); } catch { /* Ignore. */ }
       return result;
     };
-    proto.send = function(body) {
+    proto.send = function(this: XMLHttpRequest, body?: Document | XMLHttpRequestBodyInit | null) {
       try {
         const request = requests.get(this);
         const opts = state.options;
@@ -190,7 +192,7 @@ export function initNetwork(options: NetworkOptions | null): void {
 }
 
 function ownTraffic(url: URL, opts: NetworkOptions): boolean {
-  // The SDK namespace includes ingest, renew, recorder chunks and asset URLs.
+  // The SDK namespace includes ingest, renewal, recorder chunks and asset URLs.
   if (url.pathname.includes("/_turmeric/")) return true;
   return opts.ownUrls.some(raw => {
     const own = new URL(raw, location.href);
