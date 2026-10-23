@@ -48,13 +48,41 @@ fn expiry(ts: DateTime<Utc>, days: u32) -> Result<DateTime<Utc>> {
     ts.checked_add_signed(TimeDelta::try_days(i64::from(days)).context("retention out of range")?)
         .context("expire_at out of range")
 }
+/// Host and path for endpoint grouping. Ingest accepts any redacted URL string,
+/// and `redact_url` can produce relative references or redacted authorities that
+/// WHATWG parsing rejects. Those rows keep the URL with an empty host; a
+/// relative reference keeps its textual path. An unparseable URL must never
+/// withhold its batch, or the writer would retry it forever.
+fn network_components(url: &str) -> (String, String) {
+    let parsed = url::Url::parse(url).ok().or_else(|| {
+        // A scheme-relative reference (`//host/path`) needs a base only to be
+        // parsed; the synthetic scheme is not stored.
+        url.starts_with("//")
+            .then(|| url::Url::parse(&format!("http:{url}")).ok())
+            .flatten()
+    });
+    match parsed {
+        Some(parsed) => (
+            parsed.host_str().unwrap_or_default().to_owned(),
+            parsed.path().to_owned(),
+        ),
+        None => {
+            let path = if url.starts_with('/') {
+                url.find(['?', '#']).map_or(url, |end| &url[..end])
+            } else {
+                ""
+            };
+            (String::new(), path.to_owned())
+        }
+    }
+}
 
 fn network_row<'a>(
     batch: &'a IngestedNetwork,
     r: &'a IngestedNetworkRecord,
     days: u32,
 ) -> Result<NetworkRow<'a>> {
-    let url = url::Url::parse(&r.url).context("network URL")?;
+    let (host, path) = network_components(&r.url);
     Ok(NetworkRow {
         project_id: &batch.project_id,
         uuid: r.uuid,
@@ -66,8 +94,8 @@ fn network_row<'a>(
         expire_at: expiry(r.ts, days)?,
         method: &r.method,
         url: &r.url,
-        host: url.host_str().unwrap_or_default().into(),
-        path: url.path().into(),
+        host,
+        path,
         status: r.status,
         initiator: &r.initiator,
         start: r.start,
@@ -290,6 +318,24 @@ mod tests {
             4096
         );
         assert_eq!(row.request_headers["authorization"], "[REDACTED]");
+    }
+
+    #[test]
+    fn network_components_survive_redacted_references_that_url_parse_rejects() {
+        let batch: IngestedNetwork = serde_json::from_value(fixture("network")).unwrap();
+        let mut record = batch.records[0].clone();
+        record.url = "/callback?code=[REDACTED:oauth]".into();
+        let row = network_row(&batch, &record, 30).expect("relative URL maps");
+        assert_eq!((row.host.as_str(), row.path.as_str()), ("", "/callback"));
+        assert_eq!(row.url, "/callback?code=[REDACTED:oauth]");
+
+        record.url = "https://[REDACTED:digits].example.com/p?code=[REDACTED:oauth]".into();
+        let row = network_row(&batch, &record, 30).expect("redacted host maps");
+        assert_eq!((row.host.as_str(), row.path.as_str()), ("", ""));
+
+        record.url = "//host.test/cb?code=[REDACTED:oauth]".into();
+        let row = network_row(&batch, &record, 30).expect("scheme-relative URL maps");
+        assert_eq!((row.host.as_str(), row.path.as_str()), ("host.test", "/cb"));
     }
 
     #[test]

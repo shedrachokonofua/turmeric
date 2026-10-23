@@ -603,6 +603,132 @@ async fn capture_channels_redeliver_once_and_aggregate_one_session() {
         .unwrap();
 }
 
+/// `redact_url` can leave a relative callback path or a redacted authority,
+/// which `Url::parse` rejects. The writer must still store that row and its
+/// siblings and ack the batch instead of retrying it forever.
+#[tokio::test]
+async fn an_unparseable_network_url_does_not_block_or_retry_its_batch() {
+    let Some(client) = clickhouse_client() else {
+        return;
+    };
+    let Some(js) = nats_context().await else {
+        return;
+    };
+    let _serial = STREAM.lock().await;
+    turmeric_store::migrate(&client).await.unwrap();
+    ensure_stream(&js).await;
+    let project = unique_project("network-url");
+    let fixtures: serde_json::Value =
+        serde_json::from_str(include_str!("capture-fixtures.json")).unwrap();
+    let stream = js.get_stream(STREAM_NAME).await.unwrap();
+    let created = stream.cached_info().created.unix_timestamp_nanos();
+    let settings = WriterSettings {
+        consumer_name: format!("network-url-{project}"),
+        network_days: 30,
+        retention_days: RETENTION_DAYS,
+        metrics: turmeric_telemetry::Metrics::in_memory(),
+    };
+    let consumer = stream
+        .create_consumer(jetstream::consumer::pull::Config {
+            durable_name: Some(settings.consumer_name.clone()),
+            filter_subject: format!("turmeric.ingest.{project}.network"),
+            ack_policy: jetstream::consumer::AckPolicy::Explicit,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let mut messages = consumer.messages().await.unwrap();
+    let mut payload = fixtures["network"].clone();
+    payload["project_id"] = json!(project);
+    payload["batch_id"] = json!("network-url-batch");
+    payload["received_at"] = json!(Utc::now());
+    payload["sent_at"] = payload["received_at"].clone();
+    payload["skew_ms"] = json!(0);
+    payload["attempt"] = json!(1);
+    payload["token_session_id"] = json!("sdk-session");
+    let records = payload["records"].as_array_mut().unwrap();
+    let mut valid = records[0].clone();
+    valid["uuid"] = json!(Uuid::new_v4());
+    valid["session_id"] = json!("sdk-session");
+    valid["distinct_id"] = json!("anon");
+    valid["ts"] = json!(Utc::now());
+    valid["client_ts"] = valid["ts"].clone();
+    let mut relative = valid.clone();
+    relative["uuid"] = json!(Uuid::new_v4());
+    relative["url"] = json!("/callback?code=[REDACTED:oauth]");
+    records.clear();
+    records.push(valid);
+    records.push(relative);
+    js.publish(
+        format!("turmeric.ingest.{project}.network"),
+        serde_json::to_vec(&payload).unwrap().into(),
+    )
+    .await
+    .unwrap()
+    .await
+    .unwrap();
+    let message = tokio::time::timeout(Duration::from_secs(10), messages.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        writer::store(&client, &settings, created, &message)
+            .await
+            .unwrap(),
+        writer::Disposition::Ack
+    );
+    message.ack().await.unwrap();
+
+    #[derive(clickhouse::Row, Deserialize, Debug, PartialEq)]
+    struct StoredNetwork {
+        url: String,
+        host: String,
+        path: String,
+    }
+    let stored: Vec<StoredNetwork> = client
+        .query(
+            "SELECT url, host, path FROM turmeric.network WHERE project_id = ? ORDER BY url",
+        )
+        .bind(&project)
+        .fetch_all()
+        .await
+        .unwrap();
+    assert_eq!(
+        stored,
+        [
+            StoredNetwork {
+                url: "/callback?code=[REDACTED:oauth]".into(),
+                host: String::new(),
+                path: "/callback".into(),
+            },
+            StoredNetwork {
+                url: "https://app.test/api/items?secret=redacted".into(),
+                host: "app.test".into(),
+                path: "/api/items".into(),
+            },
+        ]
+    );
+
+    #[derive(clickhouse::Row, Deserialize)]
+    struct Health {
+        network: u64,
+        failed: u64,
+    }
+    let health: Health = client
+        .query("SELECT sumMerge(network_count) AS network, sumMerge(network_error_count) AS failed FROM turmeric.sessions WHERE project_id = ? AND session_id = 'sdk-session' GROUP BY project_id, session_id")
+        .bind(&project)
+        .fetch_one()
+        .await
+        .unwrap();
+    assert_eq!((health.network, health.failed), (2, 1));
+
+    stream
+        .delete_consumer(&settings.consumer_name)
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn capture_migration_upgrades_an_existing_001_database_idempotently() {
     let Some(client) = clickhouse_client() else {
