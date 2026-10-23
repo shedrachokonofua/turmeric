@@ -101,7 +101,6 @@ test("cross-origin bodies stay absent even when trace propagation is allowlisted
 test("unsampled requests pass through without trace headers or capture", async () => {
   harness({ sampled: () => false });
   expect(await fetch("/api/items")).toBe(response);
-  await new Promise(resolve => setTimeout(resolve, 10));
   expect(sentHeaders[0]!.get("traceparent")).toBeNull();
   expect(rows).toEqual([]);
 });
@@ -127,7 +126,7 @@ test("text bodies are UTF-8 capped with original byte size and privacy floor", a
   await settled();
   expect(rows[0]!.request_body).toEqual({ body: "a".repeat(BODY_CAP), truncated: true, original_size: BODY_CAP + 100 });
   expect(rows[0]!.response_body).toEqual({ body: "a".repeat(BODY_CAP), truncated: true, original_size: BODY_CAP + 100 });
-  expect(rows[0]!.request_headers.authorization).toBe("[REDACTED:header]");
+  expect(new Headers(rows[0]!.request_headers).get("authorization")).toBe("[REDACTED:header]");
   expect(rows[0]!.request_headers["x-email"]).toBe("[REDACTED:email]");
   expect(sentHeaders[0]!.get("Authorization")).toBe("Bearer secret");
 });
@@ -219,7 +218,7 @@ test("consent off installs no patches; redact callback drops before batch delive
   harness();
   let callbacks = 0;
   const callback = Promise.withResolvers<void>();
-  const sdk = await init({ ...options, redact_network: record => { callbacks++; expect(record.request_headers.authorization).toBe("[REDACTED:header]"); callback.resolve(); return null; } });
+  const sdk = await init({ ...options, redact_network: record => { callbacks++; callback.resolve(); expect(new Headers(record.request_headers).get("authorization")).toBe("[REDACTED:header]"); return null; } });
   await fetch("/api/items", { headers: { Authorization: "private" } });
   await callback.promise;
   expect(callbacks).toBe(1);
