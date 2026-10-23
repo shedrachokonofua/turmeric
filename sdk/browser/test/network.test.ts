@@ -26,6 +26,7 @@ afterEach(() => {
   globalThis.XMLHttpRequest = nativeXHR;
   Object.assign(nativeXHR.prototype, xhrMethods);
   document.querySelector('meta[name="traceparent"]')?.remove();
+  document.querySelector('base[data-network-test]')?.remove();
 });
 
 function harness(overrides: Partial<NetworkOptions> = {}) {
@@ -96,6 +97,52 @@ test("cross-origin bodies stay absent even when trace propagation is allowlisted
   await fetch("https://api.example.test.evil/items");
   await settled(2);
   expect(sentHeaders[1]!.get("traceparent")).toBeNull();
+});
+
+test("relative fetch policy uses the effective document base", async () => {
+  const base = document.createElement("base");
+  base.dataset.networkTest = "";
+  base.href = "https://external.example/";
+  document.head.prepend(base);
+  harness();
+  await fetch("api", { method: "POST", body: "private", headers: { "content-type": "text/plain" } });
+  await settled();
+  expect(rows[0]!.url).toBe("https://external.example/api");
+  expect(rows[0]!.request_body).toBeNull();
+  expect(rows[0]!.response_body).toBeNull();
+  expect(sentHeaders[0]!.get("traceparent")).toBeNull();
+});
+
+test("XHR retains the effective URL from open even when the document base changes", async () => {
+  const base = document.createElement("base");
+  base.dataset.networkTest = "";
+  base.href = "https://external.example/";
+  document.head.prepend(base);
+  let actualURL = "";
+  const headers = new Headers();
+  class BrowserXHR extends EventTarget {
+    status = 200;
+    responseType = "";
+    responseText = "private response";
+    open(_method: string, url: string) { actualURL = new URL(url, document.baseURI).href; }
+    setRequestHeader(name: string, value: string) { headers.append(name, value); }
+    getAllResponseHeaders() { return "content-type: text/plain"; }
+    send() { this.dispatchEvent(new Event("loadend")); }
+  }
+  // Model browser resolution explicitly: happy-dom does not honor <base> in XHR.
+  globalThis.XMLHttpRequest = BrowserXHR as unknown as typeof XMLHttpRequest;
+  harness();
+  const xhr = new XMLHttpRequest();
+  xhr.open("POST", "api");
+  base.href = location.origin + "/";
+  xhr.setRequestHeader("content-type", "text/plain");
+  xhr.send("private request");
+  await settled();
+  expect(actualURL).toBe("https://external.example/api");
+  expect(rows[0]!.url).toBe(actualURL);
+  expect(rows[0]!.request_body).toBeNull();
+  expect(rows[0]!.response_body).toBeNull();
+  expect(headers.get("traceparent")).toBeNull();
 });
 
 test("unsampled requests pass through without trace headers or capture", async () => {

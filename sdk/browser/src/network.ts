@@ -33,7 +33,7 @@ export function initNetwork(options: NetworkOptions | null): void {
   function begin(raw: string, method: string, initiator: NetworkRecord["initiator"]): NetworkRecord | null {
     const opts = state.options;
     if (!opts || !opts.sampled()) return null;
-    const url = new URL(raw, location.href);
+    const url = new URL(raw, document.baseURI);
     if (!/^https?:$/.test(url.protocol) || ownTraffic(url, opts)) return null;
     const record: NetworkRecord = {
       ...opts.identity(), uuid: uuidv7(), ts: new Date(opts.clock()).toISOString(),
@@ -127,7 +127,7 @@ export function initNetwork(options: NetworkOptions | null): void {
     const requests = new WeakMap<XMLHttpRequest, { url: string; method: string; headers: Headers }>();
     proto.open = function(this: XMLHttpRequest, method: string, url: string | URL, async?: boolean, username?: string | null, password?: string | null) {
       const result = open.call(this, method, url, async ?? true, username, password);
-      try { requests.set(this, { method, url: String(url), headers: new Headers() }); } catch { /* Ignore. */ }
+      try { requests.set(this, { method, url: new URL(String(url), document.baseURI).href, headers: new Headers() }); } catch { /* Ignore. */ }
       return result;
     };
     proto.setRequestHeader = function(this: XMLHttpRequest, name: string, value: string) {
@@ -203,7 +203,7 @@ function ownTraffic(url: URL, opts: NetworkOptions): boolean {
   // The SDK namespace includes ingest, renewal, recorder chunks and asset URLs.
   if (url.pathname.includes("/_turmeric/")) return true;
   return opts.ownUrls.some(raw => {
-    const own = new URL(raw, location.href);
+    const own = new URL(raw, document.baseURI);
     return own.origin === url.origin && own.pathname === url.pathname;
   });
 }
