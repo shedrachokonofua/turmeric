@@ -87,9 +87,9 @@ FROM turmeric.errors GROUP BY project_id, session_id;
 CREATE MATERIALIZED VIEW IF NOT EXISTS turmeric.sessions_vitals_mv TO turmeric.sessions AS
 SELECT project_id, session_id, argMaxState(distinct_id, ts) AS distinct_id,
     minState(ts) AS `start`, maxState(ts) AS `end`,
-    maxState(if(name = 'LCP', value, toFloat64(0))) AS worst_lcp,
-    maxState(if(name = 'INP', value, toFloat64(0))) AS worst_inp,
-    maxState(if(name = 'CLS', value, toFloat64(0))) AS worst_cls,
+    maxState(if(name = 'lcp', value, toFloat64(0))) AS worst_lcp,
+    maxState(if(name = 'inp', value, toFloat64(0))) AS worst_inp,
+    maxState(if(name = 'cls', value, toFloat64(0))) AS worst_cls,
     max(expire_at) AS expire_at
 FROM turmeric.vitals GROUP BY project_id, session_id;
 

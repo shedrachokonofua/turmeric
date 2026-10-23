@@ -159,6 +159,7 @@ retention defaults to 30 days; deployments override it with
 `[retention] network_days = 30` in `turmeric.toml`. Other capture rows use
 `project.retention_days`. Session health merges counters and worst LCP/INP/CLS
 states across channels; replay chunks contribute bytes and `last_replay_ts`.
+Vital aggregate predicates use the producer's lowercase names (`lcp`, `inp`, `cls`).
 The live flag is computed at query time from last activity (`end` within five
 minutes), never persisted. Replay index messages are published only after the
 object writer has durably stored the chunk, using the internal

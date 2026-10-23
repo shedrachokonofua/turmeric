@@ -554,7 +554,14 @@ async fn capture_channels_redeliver_once_and_aggregate_one_session() {
             .fetch_one()
             .await
             .unwrap();
-        assert_eq!(count.rows, if channel == "errors" { 2 } else { 1 });
+        assert_eq!(
+            count.rows,
+            match channel {
+                "errors" => 2,
+                "vitals" => 3,
+                _ => 1,
+            }
+        );
     }
     let mut events = batch(&project, "events", 1);
     events.events[0].session_id = "sdk-session".into();
@@ -569,10 +576,12 @@ async fn capture_channels_redeliver_once_and_aggregate_one_session() {
         network: u64,
         failed: u64,
         lcp: f64,
+        inp: f64,
+        cls: f64,
         chunks: u64,
         bytes: u64,
     }
-    let health: Health = client.query("SELECT countMerge(event_count) AS events, sumMerge(error_count) AS errors, sumMerge(console_error_count) AS console, sumMerge(network_count) AS network, sumMerge(network_error_count) AS failed, maxMerge(worst_lcp) AS lcp, sumMerge(replay_chunks) AS chunks, sumMerge(replay_bytes) AS bytes FROM turmeric.sessions WHERE project_id = ? AND session_id = 'sdk-session'").bind(&project).fetch_one().await.unwrap();
+    let health: Health = client.query("SELECT countMerge(event_count) AS events, sumMerge(error_count) AS errors, sumMerge(console_error_count) AS console, sumMerge(network_count) AS network, sumMerge(network_error_count) AS failed, maxMerge(worst_lcp) AS lcp, maxMerge(worst_inp) AS inp, maxMerge(worst_cls) AS cls, sumMerge(replay_chunks) AS chunks, sumMerge(replay_bytes) AS bytes FROM turmeric.sessions WHERE project_id = ? AND session_id = 'sdk-session'").bind(&project).fetch_one().await.unwrap();
     assert_eq!(
         health,
         Health {
@@ -582,6 +591,8 @@ async fn capture_channels_redeliver_once_and_aggregate_one_session() {
             network: 1,
             failed: 1,
             lcp: 2500.0,
+            inp: 350.0,
+            cls: 0.25,
             chunks: 1,
             bytes: 100
         }
