@@ -58,6 +58,25 @@ test("CI image installs pinned Go, xcaddy and Helm toolchain", () => {
   expect(docker).toContain("&& mc --version");
 });
 
+test("CI image provisions the toolchain rust-toolchain.toml selects, offline", () => {
+  const toolchain = TOML.parse(read("../../rust-toolchain.toml")) as {
+    toolchain: { channel: string; components: string[] };
+  };
+  expect(docker).toContain(
+    `rustup component add --toolchain "$RUST_VERSION" ${toolchain.toolchain.components.join(" ")}`,
+  );
+  expect(docker).toContain("COPY rust-toolchain.toml /tmp/toolchain-check/rust-toolchain.toml");
+  // The build-time smoke check must not be able to fetch a missing toolchain.
+  expect(docker).toContain("RUSTUP_DIST_SERVER=http://127.0.0.1:9");
+  expect(docker).toContain('grep -F "rustc $channel ("');
+  expect(docker).toContain("&& cargo fmt --version");
+  expect(docker).toContain("&& cargo clippy --version");
+  // Every pipeline rebuilds and publishes the image for its own commit, so a
+  // pin change cannot leave a sandbox on a stale toolchain.
+  expect(ci["build:ci"].rules).toBeUndefined();
+  expect(ci["build:ci"].script.join("\n")).toContain('"$IMAGE:$CI_COMMIT_SHA"');
+});
+
 test("Go and caddy-build check jobs use the just-rebuilt CI image", () => {
   expect(ci.go.stage).toBe("check");
   expect(ci.go.needs).toEqual([{ job: "build:ci", optional: true }]);

@@ -33,6 +33,8 @@ and the sandbox persists for the session. Push first.
   components only together in `rust-toolchain.toml` and `deploy/ci/Dockerfile`.
   The image runs as uid 10001 with only `/workspace` writable; the `[ci] env`
   in `.cicada/workflow.toml` redirects HOME/CARGO_HOME/GOPATH/GOBIN/GOFLAGS
-  under `/workspace/home`.
+  under `/workspace/home`. Verify the selection offline in any sandbox, from
+  the checkout root:
+  `env RUSTUP_DIST_SERVER=http://127.0.0.1:9 RUSTUP_UPDATE_ROOT=http://127.0.0.1:9 sh -c 'rustc --version && cargo fmt --version && cargo clippy --version'`
 
 The GitLab pipeline is the merge gate.
