@@ -1,7 +1,7 @@
 import type { Tokens } from "./token.ts";
 import { uuidv7 } from "./identity.ts";
 import type { Outbox } from "./outbox.ts";
-import type { Batch } from "./wire.gen.ts";
+import type { Batch, ErrorRecord, Event, NetworkRecord, VitalRecord } from "./wire.gen.ts";
 
 export type FetchLike = (url: string, init: RequestInit) => Promise<Response>;
 export type ScheduleRetry = (run: () => Promise<void>, ms: number) => void;
@@ -55,16 +55,40 @@ export function createTransport(opts: TransportOptions): Transport {
   let retryScheduled = false;
   let keepaliveInFlightBytes = 0;
 
-  // Splits until every piece fits the keepalive budget on its own. A single
-  // event over budget comes back unsplit, because no split makes it fit.
+  // A batch's session is whichever channel holds its records: an
+  // events-only batch answers from events, a diagnostics-only batch from its
+  // diagnostic arrays. Delivery guarantees every record in a batch shares one
+  // session, so the first record found decides.
+  function batchSession(batch: Batch): string {
+    return batch.events[0]?.session_id
+      ?? batch.network?.[0]?.session_id
+      ?? batch.errors?.[0]?.session_id
+      ?? batch.vitals?.[0]?.session_id
+      ?? "";
+  }
+
+  // Splits until every piece fits the keepalive budget on its own. The split
+  // runs over the records of every channel flattened together, so a piece
+  // never duplicates a diagnostic into another piece's events half: each
+  // record lands in exactly one piece, in its own channel. The first piece
+  // keeps the original batch_id, so its retries reuse the id the outbox
+  // already knows; every later piece is minted a fresh id, distinct from every
+  // other persisted piece. A single record over budget comes back unsplit,
+  // because no split makes it fit.
   function fitToBudget(batch: Batch): Batch[] {
-    if (byteLength(serialize(batch)) <= KEEPALIVE_BUDGET_BYTES || batch.events.length <= 1) {
+    const records = [
+      ...batch.events.map((record) => ({ channel: "events" as const, record })),
+      ...(batch.network ?? []).map((record) => ({ channel: "network" as const, record })),
+      ...(batch.errors ?? []).map((record) => ({ channel: "errors" as const, record })),
+      ...(batch.vitals ?? []).map((record) => ({ channel: "vitals" as const, record })),
+    ];
+    if (records.length <= 1 || byteLength(serialize(batch)) <= KEEPALIVE_BUDGET_BYTES) {
       return [batch];
     }
-    const mid = Math.ceil(batch.events.length / 2);
+    const mid = Math.ceil(records.length / 2);
     return [
-      ...fitToBudget({ ...batch, events: batch.events.slice(0, mid) }),
-      ...fitToBudget({ ...batch, batch_id: uuidv7(), events: batch.events.slice(mid) }),
+      ...fitToBudget(assemble(batch, records.slice(0, mid), batch.batch_id)),
+      ...fitToBudget(assemble(batch, records.slice(mid), uuidv7())),
     ];
   }
 
@@ -77,7 +101,7 @@ export function createTransport(opts: TransportOptions): Transport {
     if (size > KEEPALIVE_BUDGET_BYTES - keepaliveInFlightBytes) {
       return;
     }
-    const token = opts.tokens ? opts.tokens.cachedFor(piece.events[0]?.session_id ?? "") : opts.token;
+    const token = opts.tokens ? opts.tokens.cachedFor(batchSession(piece)) : opts.token;
     if (!token) return;
     const target = url(token, false);
     // sendBeacon has no referrerPolicy option and follows the document's policy,
@@ -92,7 +116,7 @@ export function createTransport(opts: TransportOptions): Transport {
         keepaliveInFlightBytes -= size;
       })
       .then(async (outcome) => {
-        if (outcome === "renew") opts.tokens?.invalidate(piece.events[0]?.session_id ?? "");
+        if (outcome === "renew") opts.tokens?.invalidate(batchSession(piece));
         await saved;
         return settleOutcome(piece, outcome === "renew" ? "retry" : outcome);
       });
@@ -122,7 +146,7 @@ export function createTransport(opts: TransportOptions): Transport {
   }
 
   async function attempt(batch: Batch): Promise<Outcome> {
-    const session = batch.events[0]?.session_id ?? "";
+    const session = batchSession(batch);
     const token = opts.tokens ? await opts.tokens.forSession(session) : opts.token;
     if (!token) return "retry";
     const body = await encode(batch, gzip);
@@ -233,4 +257,43 @@ async function encode(batch: Batch, gzip: boolean): Promise<BodyInit> {
   }
   const stream = new Blob([json]).stream().pipeThrough(new CompressionStream("gzip"));
   return new Response(stream).arrayBuffer();
+}
+
+// One record of any channel, tagged so a split piece can rebuild its channel
+// arrays without guessing a record's type from its fields.
+type Slotted =
+  | { channel: "events"; record: Event }
+  | { channel: "network"; record: NetworkRecord }
+  | { channel: "errors"; record: ErrorRecord }
+  | { channel: "vitals"; record: VitalRecord };
+
+// Rebuilds a batch from a slice of the flattened records, keeping the base's
+// sdk info and attempt count and stamping the piece's own batch id. Absent
+// channels stay absent; `events` is required by the wire schema and is empty
+// when the piece holds only diagnostics, which ingest reads as an empty
+// channel.
+function assemble(base: Batch, records: Slotted[], batchId: string): Batch {
+  const events: Event[] = [];
+  const network: NetworkRecord[] = [];
+  const errors: ErrorRecord[] = [];
+  const vitals: VitalRecord[] = [];
+  for (const { channel, record } of records) {
+    if (channel === "events") {
+      events.push(record);
+    } else if (channel === "network") {
+      network.push(record);
+    } else if (channel === "errors") {
+      errors.push(record);
+    } else {
+      vitals.push(record);
+    }
+  }
+  const piece: Batch = { ...base, batch_id: batchId, events };
+  delete piece.network;
+  delete piece.errors;
+  delete piece.vitals;
+  if (network.length > 0) piece.network = network;
+  if (errors.length > 0) piece.errors = errors;
+  if (vitals.length > 0) piece.vitals = vitals;
+  return piece;
 }

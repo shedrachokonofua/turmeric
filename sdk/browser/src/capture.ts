@@ -133,10 +133,15 @@ function buildEvent(
   };
 }
 
-// A bucket holding `burst` tokens and refilling at `perSecond`. Dropping rather
-// than queueing an excess event keeps a runaway loop from growing memory or
-// the outbox.
-function createTokenBucket(limit: RateLimit, clock: () => number) {
+export interface TokenBucket {
+  take(): boolean;
+}
+
+// A bucket holding `burst` tokens and refilling at `perSecond`, shared by the
+// event gate and the diagnostics gates (one bucket per channel, so a flood in
+// one channel cannot eat another's budget). Dropping rather than queueing an
+// excess record keeps a runaway loop from growing memory or the outbox.
+export function createTokenBucket(limit: RateLimit, clock: () => number): TokenBucket {
   let tokens = limit.burst;
   let last = clock();
   return {

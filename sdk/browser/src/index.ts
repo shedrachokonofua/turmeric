@@ -1,6 +1,7 @@
 import { initAutocapture } from "./autocapture.ts";
 import { createCapture, registerCapture, type BeforeSend, type PageContext, type RateLimit } from "./capture.ts";
 import { createDelivery } from "./delivery.ts";
+import { createDiagnostics, registerDiagnostics, type BeforeSendError, type BeforeSendNetwork, type BeforeSendVital } from "./diagnostics.ts";
 import {
   adoptInjectedDistinctId,
   anonymousDistinctId,
@@ -38,6 +39,13 @@ export interface TurmericOptions {
   origin?: string;
   release?: string;
   before_send?: BeforeSend;
+  // Typed per-channel hooks for diagnostic records. They never see Events and
+  // before_send never sees diagnostics: each callback receives its own record
+  // type after the client redaction floor, and returns null to drop it or a
+  // record to replace it. Contract documented on the types in diagnostics.ts.
+  before_send_network?: BeforeSendNetwork;
+  before_send_errors?: BeforeSendError;
+  before_send_vitals?: BeforeSendVital;
   flushIntervalMs?: number;
   rateLimit?: Partial<RateLimit>;
   outbox?: Outbox;
@@ -182,7 +190,26 @@ async function startInit(opts: TurmericOptions): Promise<Turmeric> {
     page,
   });
 
+  // The diagnostics gate runs the same order as the event gate and shares the
+  // rate-limit configuration, one bucket per channel.
+  const diagnostics = createDiagnostics({
+    sampleRate: opts.sampleRate,
+    peekSessionId: () => sessionId(false),
+    rateLimit: {
+      perSecond: opts.rateLimit?.perSecond ?? DEFAULT_RATE_LIMIT.perSecond,
+      burst: opts.rateLimit?.burst ?? DEFAULT_RATE_LIMIT.burst,
+    },
+    clock,
+    beforeSendNetwork: opts.before_send_network,
+    beforeSendErrors: opts.before_send_errors,
+    beforeSendVitals: opts.before_send_vitals,
+    pushNetwork: delivery.pushNetwork,
+    pushError: delivery.pushError,
+    pushVital: delivery.pushVital,
+  });
+
   registerCapture(capture);
+  registerDiagnostics(diagnostics);
   await transport.replay();
 
   if (features.autocapture) {
