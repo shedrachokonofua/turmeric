@@ -142,8 +142,8 @@ hex characters and span IDs use 16, matching event properties. The initial
 pageview reuses valid edge `<meta name="traceparent">` IDs; SPA views do not
 reuse the document span.
 
-Network capture increases the measured ESM gzip baseline from 9,985 to 12,275
-bytes (+2,290 bytes); the size cap retains 10% headroom.
+Network capture increases the measured ESM gzip baseline from 9,985 to 12,299
+bytes (+2,314 bytes); the size cap retains 10% headroom.
 
 
 
