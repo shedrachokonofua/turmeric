@@ -5,10 +5,17 @@
 default_branch = "main"
 max_writers = 1
 
-# ci_exec runs commands in sandbox-turmeric (so/cicada
-# deploy/sandboxes/turmeric): this repository's deploy/ci image.
+# ci_exec runs commands in the image this repository's own pipeline built
+# for the commit under test: deploy/ci published as
+# registry.gitlab.home.shdr.ch/so/turmeric/ci:<commit sha> (its digest is
+# resolved through the registry). `sandbox_class` names the daimyo
+# SandboxClass (resources + allowed repository); `env` replaces the ENV
+# lines Cicada's old wrapper image set — the sandbox runs as uid 10001
+# with /workspace as the only writable path.
 [ci]
 sandbox_class = "turmeric"
+sandbox_image = "registry.gitlab.home.shdr.ch/so/turmeric/ci"
+env = { HOME = "/workspace/home", CARGO_HOME = "/workspace/home/.cargo", GOPATH = "/workspace/home/go", GOBIN = "/workspace/home/go/bin", GOFLAGS = "-modcacherw" }
 
 # Decomposes each goal into items and re-plans as they land (so/cicada spec
 # §6).
