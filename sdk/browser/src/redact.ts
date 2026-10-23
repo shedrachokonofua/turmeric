@@ -230,7 +230,7 @@ export function redactHeaders(headers: Record<string, string>): Record<string, s
     const lower = name.toLowerCase();
     out[name] = DENIED_HEADERS[lower] === true || /token|secret|session/.test(lower)
       ? "[REDACTED:header]"
-      : value;
+      : redactText(value);
   }
   return out;
 }

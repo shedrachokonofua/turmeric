@@ -63,7 +63,7 @@ export function createDiagnostics(opts: DiagnosticsOptions): Diagnostics {
       if (!admitted(networkBucket) || !sampled()) return;
       const redacted = redactNetworkRecord(record);
       const final = opts.beforeSendNetwork ? opts.beforeSendNetwork(redacted) : redacted;
-      if (final !== null) opts.pushNetwork(final);
+      if (final !== null) opts.pushNetwork(redactNetworkRecord(final));
     },
     enqueueError(record) {
       if (!admitted(errorBucket) || !sampled()) return;
