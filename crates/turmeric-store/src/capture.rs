@@ -81,7 +81,7 @@ fn error_row<'a>(batch: &'a IngestedErrors, r: &'a IngestedErrorRecord, days: u3
         received_at: batch.received_at, expire_at: expiry(r.ts, days)?,
         kind: &r.kind, level: r.level.as_deref().unwrap_or_default(), r#type: &r.type_name,
         message: &r.message, raw_stack: serde_json::to_string(&r.stack)?,
-        fingerprint: format!("{:x}", hash.finalize()), args: serde_json::to_string(&r.args)?,
+        fingerprint: hash.finalize().iter().map(|byte| format!("{byte:02x}")).collect(), args: serde_json::to_string(&r.args)?,
         release: &r.release, url: &r.url,
     })
 }
@@ -140,3 +140,70 @@ channel_insert!(insert_network, IngestedNetwork, NetworkRow, network_row, "turme
 channel_insert!(insert_errors, IngestedErrors, ErrorRow, error_row, "turmeric.errors");
 channel_insert!(insert_vitals, IngestedVitals, VitalRow, vital_row, "turmeric.vitals");
 channel_insert!(insert_replay, IngestedReplayIndex, ReplayRow, replay_row, "turmeric.replay_index");
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn fixture(channel: &str) -> Value {
+        let fixtures: Value = serde_json::from_str(include_str!("../tests/capture-fixtures.json")).unwrap();
+        let mut batch = fixtures[channel].clone();
+        batch["project_id"] = json!("project");
+        batch["batch_id"] = json!("batch");
+        batch["received_at"] = json!("2026-10-23T12:00:02Z");
+        batch["sent_at"] = json!("2026-10-23T12:00:01Z");
+        batch["skew_ms"] = json!(0);
+        batch["attempt"] = json!(1);
+        batch["token_session_id"] = json!("sdk-session");
+        for r in batch["records"].as_array_mut().unwrap() {
+            r["uuid"] = json!(Uuid::nil());
+            r["distinct_id"] = json!("anon");
+            r["session_id"] = json!("sdk-session");
+            r["ts"] = json!("2026-10-23T12:00:00Z");
+            r["client_ts"] = r["ts"].clone();
+        }
+        batch
+    }
+
+    #[test]
+    fn network_preserves_redacted_bodies_and_derives_endpoint_components() {
+        let batch: IngestedNetwork = serde_json::from_value(fixture("network")).unwrap();
+        let row = network_row(&batch, &batch.records[0], 30).unwrap();
+        assert_eq!((row.host.as_str(), row.path.as_str()), ("app.test", "/api/items"));
+        assert_eq!(row.status, Some(503));
+        assert_eq!(row.expire_at, row.ts + TimeDelta::days(30));
+        assert_eq!(serde_json::from_str::<Value>(&row.response_body).unwrap()["original_size"], 4096);
+        assert_eq!(row.request_headers["authorization"], "[REDACTED]");
+    }
+
+    #[test]
+    fn error_fingerprint_ignores_message_and_external_frames_but_tracks_app_frames() {
+        let mut batch: IngestedErrors = serde_json::from_value(fixture("errors")).unwrap();
+        let first = error_row(&batch, &batch.records[0], 365).unwrap().fingerprint;
+        batch.records[0].message = "different user data".into();
+        batch.records[0].stack.push(IngestedStackFrame { url: "https://cdn.test/vendor.js".into(), function: "vendor".into(), line: Some(1), column: None });
+        assert_eq!(first, error_row(&batch, &batch.records[0], 365).unwrap().fingerprint);
+        batch.records[0].stack[0].line = Some(43);
+        assert_ne!(first, error_row(&batch, &batch.records[0], 365).unwrap().fingerprint);
+    }
+
+    #[test]
+    fn vital_retains_attribution_and_profile() {
+        let batch: IngestedVitals = serde_json::from_value(fixture("vitals")).unwrap();
+        let row = vital_row(&batch, &batch.records[0], 365).unwrap();
+        assert_eq!(row.value, 2500.0);
+        assert_eq!(row.profile_ref, "profiles/session/1");
+        assert_eq!(serde_json::from_str::<Value>(&row.attribution).unwrap()["element"], "#hero");
+    }
+
+    #[test]
+    fn replay_expiry_uses_chunk_end_and_preserves_pointer() {
+        let batch: IngestedReplayIndex = serde_json::from_value(fixture("replay_index")).unwrap();
+        let row = replay_row(&batch, &batch.records[0], 365).unwrap();
+        assert_eq!(row.expire_at, row.last_ts + TimeDelta::days(365));
+        assert_eq!((row.seq, row.bytes, row.raw_bytes), (7, 100, 500));
+        assert_eq!(row.asset_refs, ["assets/hash"]);
+        assert_eq!(row.key_ref, "keys/session");
+    }
+}

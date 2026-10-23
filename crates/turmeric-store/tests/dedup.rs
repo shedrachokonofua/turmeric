@@ -463,3 +463,63 @@ async fn the_writer_stores_a_published_batch_end_to_end() {
         0
     );
 }
+
+#[tokio::test]
+async fn capture_channels_redeliver_once_and_aggregate_one_session() {
+    let Some(client) = clickhouse_client() else { return; };
+    let Some(js) = nats_context().await else { return; };
+    let _serial = STREAM.lock().await;
+    turmeric_store::migrate(&client).await.unwrap();
+    ensure_stream(&js).await;
+    let project = unique_project("capture");
+    let fixtures: serde_json::Value = serde_json::from_str(include_str!("capture-fixtures.json")).unwrap();
+    let stream = js.get_stream(STREAM_NAME).await.unwrap();
+    let created = stream.cached_info().created.unix_timestamp_nanos();
+    let settings = WriterSettings { consumer_name: format!("capture-{project}"), network_days: 30, retention_days: 365, metrics: turmeric_telemetry::Metrics::in_memory() };
+    let consumer = stream.create_consumer(jetstream::consumer::pull::Config {
+        durable_name: Some(settings.consumer_name.clone()),
+        filter_subject: format!("turmeric.ingest.{project}.*"),
+        ack_policy: jetstream::consumer::AckPolicy::Explicit,
+        ..Default::default()
+    }).await.unwrap();
+    let mut messages = consumer.messages().await.unwrap();
+    for channel in ["network", "errors", "vitals", "replay_index"] {
+        let mut payload = fixtures[channel].clone();
+        payload["project_id"] = json!(project);
+        payload["batch_id"] = json!("capture-batch");
+        payload["received_at"] = json!(Utc::now());
+        payload["sent_at"] = payload["received_at"].clone();
+        payload["skew_ms"] = json!(0);
+        payload["attempt"] = json!(1);
+        payload["token_session_id"] = json!("sdk-session");
+        for r in payload["records"].as_array_mut().unwrap() {
+            r["uuid"] = json!(Uuid::new_v4());
+            r["session_id"] = json!("sdk-session");
+            r["distinct_id"] = json!("anon");
+            r["ts"] = json!(Utc::now());
+            r["client_ts"] = r["ts"].clone();
+            if channel == "replay_index" {
+                r["first_ts"] = r["ts"].clone();
+                r["last_ts"] = r["ts"].clone();
+                r["received_at"] = r["ts"].clone();
+            }
+        }
+        js.publish(format!("turmeric.ingest.{project}.{channel}"), serde_json::to_vec(&payload).unwrap().into()).await.unwrap().await.unwrap();
+        let message = tokio::time::timeout(Duration::from_secs(10), messages.next()).await.unwrap().unwrap().unwrap();
+        assert_eq!(writer::store(&client, &settings, created, &message).await.unwrap(), writer::Disposition::Ack);
+        message.ack_with(jetstream::AckKind::Nak(None)).await.unwrap();
+        let again = tokio::time::timeout(Duration::from_secs(10), messages.next()).await.unwrap().unwrap().unwrap();
+        assert_eq!(again.info().unwrap().stream_sequence, message.info().unwrap().stream_sequence);
+        writer::deliver(&client, &settings, created, &again).await.unwrap();
+        let count: Count = client.query(&format!("SELECT count() AS rows FROM turmeric.{channel} WHERE project_id = ?")).bind(&project).fetch_one().await.unwrap();
+        assert_eq!(count.rows, if channel == "errors" { 2 } else { 1 });
+    }
+    let mut events = batch(&project, "events", 1);
+    events.events[0].session_id = "sdk-session".into();
+    turmeric_store::insert_batch(&client, &events, &fresh_token(), 365).await.unwrap();
+    #[derive(clickhouse::Row, Deserialize, Debug, PartialEq)]
+    struct Health { events: u64, errors: u64, console: u64, network: u64, failed: u64, lcp: f64, chunks: u64, bytes: u64 }
+    let health: Health = client.query("SELECT countMerge(event_count) AS events, sumMerge(error_count) AS errors, sumMerge(console_error_count) AS console, sumMerge(network_count) AS network, sumMerge(network_error_count) AS failed, maxMerge(worst_lcp) AS lcp, sumMerge(replay_chunks) AS chunks, sumMerge(replay_bytes) AS bytes FROM turmeric.sessions WHERE project_id = ? AND session_id = 'sdk-session'").bind(&project).fetch_one().await.unwrap();
+    assert_eq!(health, Health { events: 1, errors: 1, console: 1, network: 1, failed: 1, lcp: 2500.0, chunks: 1, bytes: 100 });
+    stream.delete_consumer(&settings.consumer_name).await.unwrap();
+}
