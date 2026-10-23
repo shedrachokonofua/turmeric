@@ -13,7 +13,9 @@ use async_nats::jetstream::{
 };
 use clickhouse::Client;
 use futures_util::{FutureExt as _, StreamExt as _};
-use turmeric_protocol::{STREAM_NAME, SubjectKind, ingest_subject, ingested::*, replay_index::IngestedReplayIndex};
+use turmeric_protocol::{
+    STREAM_NAME, SubjectKind, ingest_subject, ingested::*, replay_index::IngestedReplayIndex,
+};
 use turmeric_telemetry::Metrics;
 
 use crate::insert::insert_batch;
@@ -73,16 +75,30 @@ pub async fn run(
     shutdown: impl Future<Output = ()>,
 ) -> Result<()> {
     let shutdown = shutdown.shared();
-    futures_util::future::try_join_all([
-        SubjectKind::Events, SubjectKind::Network, SubjectKind::Errors,
-        SubjectKind::Vitals, SubjectKind::ReplayIndex,
-    ].into_iter().map(|channel| {
-        let mut settings = settings.clone();
-        if channel != SubjectKind::Events {
-            settings.consumer_name = format!("{}-{}", settings.consumer_name, channel.as_str());
-        }
-        run_channel(js.clone(), client.clone(), settings, channel, shutdown.clone())
-    })).await?;
+    futures_util::future::try_join_all(
+        [
+            SubjectKind::Events,
+            SubjectKind::Network,
+            SubjectKind::Errors,
+            SubjectKind::Vitals,
+            SubjectKind::ReplayIndex,
+        ]
+        .into_iter()
+        .map(|channel| {
+            let mut settings = settings.clone();
+            if channel != SubjectKind::Events {
+                settings.consumer_name = format!("{}-{}", settings.consumer_name, channel.as_str());
+            }
+            run_channel(
+                js.clone(),
+                client.clone(),
+                settings,
+                channel,
+                shutdown.clone(),
+            )
+        }),
+    )
+    .await?;
     Ok(())
 }
 
@@ -197,11 +213,51 @@ pub async fn store(
     let token = dedup_token(created_nanos, sequence, sequence);
     let insert_started = Instant::now();
     let result = match message.subject.rsplit('.').next() {
-        Some("events") => insert_batch(client, &decode!(IngestedBatch), &token, settings.retention_days).await,
-        Some("network") => crate::capture::insert_network(client, &decode!(IngestedNetwork), &token, settings.network_days).await,
-        Some("errors") => crate::capture::insert_errors(client, &decode!(IngestedErrors), &token, settings.retention_days).await,
-        Some("vitals") => crate::capture::insert_vitals(client, &decode!(IngestedVitals), &token, settings.retention_days).await,
-        Some("replay_index") => crate::capture::insert_replay(client, &decode!(IngestedReplayIndex), &token, settings.retention_days).await,
+        Some("events") => {
+            insert_batch(
+                client,
+                &decode!(IngestedBatch),
+                &token,
+                settings.retention_days,
+            )
+            .await
+        }
+        Some("network") => {
+            crate::capture::insert_network(
+                client,
+                &decode!(IngestedNetwork),
+                &token,
+                settings.network_days,
+            )
+            .await
+        }
+        Some("errors") => {
+            crate::capture::insert_errors(
+                client,
+                &decode!(IngestedErrors),
+                &token,
+                settings.retention_days,
+            )
+            .await
+        }
+        Some("vitals") => {
+            crate::capture::insert_vitals(
+                client,
+                &decode!(IngestedVitals),
+                &token,
+                settings.retention_days,
+            )
+            .await
+        }
+        Some("replay_index") => {
+            crate::capture::insert_replay(
+                client,
+                &decode!(IngestedReplayIndex),
+                &token,
+                settings.retention_days,
+            )
+            .await
+        }
         _ => return Ok(Disposition::Term),
     };
     settings

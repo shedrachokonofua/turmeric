@@ -92,10 +92,16 @@ pub struct RetentionConfig {
     pub network_days: u32,
 }
 
-fn default_network_days() -> u32 { 30 }
+fn default_network_days() -> u32 {
+    30
+}
 
 impl Default for RetentionConfig {
-    fn default() -> Self { Self { network_days: default_network_days() } }
+    fn default() -> Self {
+        Self {
+            network_days: default_network_days(),
+        }
+    }
 }
 
 /// `[object_storage]`: an S3-compatible endpoint (Ceph RGW in production,

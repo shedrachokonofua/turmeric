@@ -2809,6 +2809,7 @@ dependencies = [
  "turmeric-ingest",
  "turmeric-protocol",
  "turmeric-telemetry",
+ "url",
  "uuid",
 ]
 
