@@ -308,7 +308,7 @@ fn mixed_batch(batch_id: &str, sent_at: &str) -> String {
             "request_headers": {"Authorization": "Bearer secret"},
             "response_headers": {},
             "request_body": {"body": "ada@example.com", "truncated": false, "original_size": 15},
-            "response_body": null,
+            "response_body": {"body": "{\"access_token\":\"opaque-secret\",\"refresh_token\":\"refresh-secret\"}", "truncated": false, "original_size": 65},
             "trace_id": null,
             "span_id": null,
             "error": null
@@ -415,6 +415,10 @@ async fn a_mixed_batch_lands_one_message_on_each_channel_and_a_retry_dedupes() {
     assert_eq!(
         payload["records"][0]["request_body"]["body"],
         "[REDACTED:email]"
+    );
+    assert_eq!(
+        payload["records"][0]["response_body"]["body"],
+        "{\"access_token\":\"[REDACTED:oauth]\",\"refresh_token\":\"[REDACTED:oauth]\"}"
     );
 }
 

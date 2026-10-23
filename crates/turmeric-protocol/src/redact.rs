@@ -155,7 +155,9 @@ fn redact_key_at(input: &str, key_start: usize, text: bool, out: &mut String, co
         return;
     }
     let rest = &input[key_start..];
-    let Some(key_len) = rest.find(|c: char| matches!(c, '=' | '?' | '&' | '#') || c.is_whitespace()) else {
+    let Some(key_len) =
+        rest.find(|c: char| matches!(c, '=' | '?' | '&' | '#') || c.is_whitespace())
+    else {
         return;
     };
     if !rest[key_len..].starts_with('=') || !is_oauth_param(&rest[..key_len]) {
