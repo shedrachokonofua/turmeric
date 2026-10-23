@@ -6,10 +6,11 @@ authoritative.
 ## Building and testing
 
 Your own container has no Rust, Go or Caddy toolchain. Run builds and tests
-with Cicada's `ci_exec` tool: it runs your last pushed commit in this
-repository's CI image (`deploy/ci`: Rust 1.99.0, Go, xcaddy, Helm, bun, node,
-Playwright Chromium, nats-server, clickhouse), and the sandbox persists for
-the session. Push first.
+with Cicada's `ci_exec` tool: it runs your last pushed commit in the image
+this repository's own pipeline built for that commit (`deploy/ci`, published
+as `registry.gitlab.home.shdr.ch/so/turmeric/ci:<commit sha>`; Rust 1.99.0,
+Go, xcaddy, Helm, bun, node, Playwright Chromium, nats-server, clickhouse),
+and the sandbox persists for the session. Push first.
 
 - Gate: the commands in `colony.gate.yaml` (cargo fmt/clippy/test, the SDK
   and UI bun checks).
@@ -23,5 +24,15 @@ the session. Push first.
 - Caddy for the e2e: the xcaddy line in the `e2e` job of `.gitlab-ci.yml`,
   then `TURMERIC_CADDY_BIN=<path>`.
 - Long runs: pass a larger `timeout` to `ci_exec` (up to 4 h).
+
+- Toolchain invariant: the CI image provisions exactly what
+  `rust-toolchain.toml` selects (channel 1.99.0, rustfmt, clippy) at image
+  build time and smoke-checks the selection with rustup's dist server pointed
+  at a closed port. The sandbox cannot reach static.rust-lang.org, so plain
+  `cargo` from a checkout must resolve offline. Change the pin or the
+  components only together in `rust-toolchain.toml` and `deploy/ci/Dockerfile`.
+  The image runs as uid 10001 with only `/workspace` writable; the `[ci] env`
+  in `.cicada/workflow.toml` redirects HOME/CARGO_HOME/GOPATH/GOBIN/GOFLAGS
+  under `/workspace/home`.
 
 The GitLab pipeline is the merge gate.

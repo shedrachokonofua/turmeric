@@ -23,8 +23,13 @@
 # never started on these runners ("Connection refused"), so all start in
 # before_script with readiness checks that fail the job (see .gitlab-ci.yml).
 #
-# Rebuilt by the `build:ci` job when this directory changes; check/test jobs
-# run on the image that change produced (via `needs`, optional when skipped).
+# Rebuilt by the `build:ci` job on every pipeline; check/test jobs run on the
+# image that change produced (via `needs`, optional when skipped).
+#
+# This image also runs as the Cicada ci_exec/acceptance sandbox (daimyo runs
+# it as uid 10001 with /workspace as the only writable path): every tool must
+# stay world-readable/executable and every writable home/cache is redirected
+# to /workspace/home by the [ci] env in .cicada/workflow.toml.
 
 FROM docker.io/library/rust:1.99.0-bookworm@sha256:114c7a4425406451c2866b6aafe69fe29b1b298832db1277d411ac73c82d04d6
 
@@ -76,3 +81,30 @@ RUN curl -fsSL https://bun.sh/install | BUN_INSTALL=/usr/local/bun bash -s -- "b
 
 ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
 RUN bunx playwright@1.50.1 install --with-deps chromium
+
+# The toolchain rust-toolchain.toml selects must be provisioned at image build
+# time. The base image installs the minimal profile (rustc, cargo, rust-std):
+# rustfmt and clippy are missing, so plain `cargo` in a checkout makes rustup
+# fetch channel-rust-<v>.toml from static.rust-lang.org. The runners allow
+# that fetch; the acceptance sandbox cannot reach static.rust-lang.org, and
+# every cargo command hangs there. Keep the components in sync with
+# rust-toolchain.toml.
+RUN rustup component add --toolchain "$RUST_VERSION" rustfmt clippy
+
+# Smoke-check the selection offline, from a directory carrying the repo's own
+# rust-toolchain.toml, with rustup's dist server aimed at a closed port: a
+# missing toolchain or component fails the build (connection refused) instead
+# of silently downloading, and a channel drift between the file and the base
+# image's compiler fails the grep.
+COPY rust-toolchain.toml /tmp/toolchain-check/rust-toolchain.toml
+RUN cd /tmp/toolchain-check \
+    && channel="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)" \
+    && export RUSTUP_DIST_SERVER=http://127.0.0.1:9 RUSTUP_UPDATE_ROOT=http://127.0.0.1:9 \
+    && rustc --version | grep -F "rustc $channel (" \
+    && cargo fmt --version \
+    && cargo clippy --version \
+    && rm -rf /tmp/toolchain-check
+
+# daimyo runs this image as uid 10001 with only /workspace writable: tools
+# must be readable/executable by any uid.
+RUN chmod -R a+rX /usr/local/rustup /usr/local/cargo /usr/local/go /usr/local/bun /ms-playwright

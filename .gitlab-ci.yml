@@ -50,8 +50,9 @@ default:
     - buildah --version
     - echo "$CI_REGISTRY_PASSWORD" | buildah login -u "$CI_REGISTRY_USER" --password-stdin "$CI_REGISTRY"
 
-# The CI image publishes :latest from any pipeline that changes its inputs, so
-# a pipeline's check/test jobs run on the image its own change produced.
+# The CI image publishes on every pipeline: ci:<full commit sha> always (the
+# digest of that tag is what Cicada picks for the writer/acceptance sandbox),
+# and :latest only on the default branch (never from an MR pipeline).
 build:ci:
   extends: .buildah
   stage: prepare
@@ -59,12 +60,12 @@ build:ci:
     IMAGE: $CI_REGISTRY_IMAGE/ci
   script:
     - CACHE_IMAGE="$IMAGE/cache"
-    - buildah bud --platform linux/amd64 --layers=true --cache-from "$CACHE_IMAGE" --cache-to "$CACHE_IMAGE" --cache-ttl=24h -f deploy/ci/Dockerfile -t "$IMAGE:latest" .
-    - buildah push "$IMAGE:latest"
-  rules:
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event" || $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
-      changes:
-        - deploy/ci/**
+    - buildah bud --platform linux/amd64 --layers=true --cache-from "$CACHE_IMAGE" --cache-to "$CACHE_IMAGE" --cache-ttl=24h -f deploy/ci/Dockerfile -t "$IMAGE:$CI_COMMIT_SHA" -t "$IMAGE:latest" .
+    - buildah push "$IMAGE:$CI_COMMIT_SHA"
+    - |
+      if [ "$CI_COMMIT_BRANCH" = "$CI_DEFAULT_BRANCH" ]; then
+        buildah push "$IMAGE:latest"
+      fi
 
 # Rust jobs share a cargo cache (registry + target) keyed on Cargo.lock, so a
 # pipeline whose dependencies did not change reuses the previous compile.
