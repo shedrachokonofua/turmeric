@@ -153,6 +153,32 @@ flowchart LR
 
 Codecs: ZSTD and `LowCardinality`. Retention: per-row `TTL expire_at`, with an optional cold volume via `TTL … TO VOLUME` if one is available.
 
+Capture storage uses migration `002_capture.sql`. The ClickHouse writer has a
+durable wildcard consumer per channel (`turmeric.ingest.*.<channel>`). Network
+retention defaults to 30 days; deployments override it with
+`[retention] network_days = 30` in `turmeric.toml`. Other capture rows use
+`project.retention_days`. Session health merges counters and worst LCP/INP/CLS
+states across channels; replay chunks contribute bytes and `last_replay_ts`.
+Vital aggregate predicates use the producer's lowercase names (`lcp`, `inp`, `cls`).
+Network URLs are stored exactly as accepted after redaction. `host` and `path`
+are derived when WHATWG parsing succeeds (a scheme-relative reference parses
+against a synthetic scheme; the scheme is not stored). A redacted URL that
+cannot be parsed — a redacted authority, or a relative callback path — keeps the
+URL with an empty host, while a relative reference keeps its textual path before
+any query or fragment. Such a row never fails or retries its batch.
+The live flag is computed at query time from last activity (`end` within five
+minutes), never persisted. Replay index messages are published only after the
+object writer has durably stored the chunk, using the internal
+`turmeric_protocol::replay_index::IngestedReplayIndex` contract.
+
+Until symbolication supplies in-app frame flags, provisional error fingerprints
+hash the type and first five same-origin frames (frame origin versus page URL).
+Message text is excluded. Symbolicated stacks and endpoint pattern IDs remain
+empty until their definitions/workers exist. The current ingest contract carries
+no error trace ID or vital page URL/release; these columns remain empty rather
+than inferred from unrelated records.
+
+
 ### 8.2 Object storage (Ceph RGW)
 
 - `replay/{project_id}/…`: chunks, encrypted per session (crypto-shredding).

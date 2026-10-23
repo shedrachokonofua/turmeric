@@ -1,0 +1,390 @@
+//! Capture-channel row mapping. JSON strings retain structured redacted payloads.
+use anyhow::{Context as _, Result};
+use chrono::{DateTime, TimeDelta, Utc};
+use clickhouse::Client;
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use turmeric_protocol::{ingested::*, replay_index::*};
+use uuid::Uuid;
+
+macro_rules! capture_row {
+    ($name:ident { $($field:ident: $ty:ty),* $(,)? }) => {
+        #[derive(clickhouse::Row, Serialize)]
+        struct $name<'a> {
+            project_id: &'a str,
+            #[serde(with = "clickhouse::serde::uuid")]
+            uuid: Uuid,
+            session_id: &'a str,
+            distinct_id: &'a str,
+            #[serde(with = "clickhouse::serde::chrono::datetime64::millis")]
+            ts: DateTime<Utc>,
+            #[serde(with = "clickhouse::serde::chrono::datetime64::millis")]
+            client_ts: DateTime<Utc>,
+            #[serde(with = "clickhouse::serde::chrono::datetime64::millis")]
+            received_at: DateTime<Utc>,
+            #[serde(with = "clickhouse::serde::chrono::datetime")]
+            expire_at: DateTime<Utc>,
+            $($field: $ty),*
+        }
+    };
+}
+capture_row!(NetworkRow {
+    method: &'a str, url: &'a str, host: String, path: String,
+    status: Option<u16>, initiator: &'a str, start: f64, duration: f64,
+    timing: String, request_headers: &'a std::collections::BTreeMap<String, String>,
+    response_headers: &'a std::collections::BTreeMap<String, String>,
+    request_body: String, response_body: String, trace_id: &'a str, span_id: &'a str, error: &'a str,
+});
+capture_row!(ErrorRow {
+    kind: &'a str, level: &'a str, r#type: &'a str, message: &'a str,
+    raw_stack: String, fingerprint: String, args: String, release: &'a str, url: &'a str,
+});
+capture_row!(VitalRow {
+    name: &'a str, value: f64, rating: &'a str, navigation_type: &'a str,
+    attribution: String, loaf_scripts: String, profile_ref: &'a str,
+});
+
+fn expiry(ts: DateTime<Utc>, days: u32) -> Result<DateTime<Utc>> {
+    ts.checked_add_signed(TimeDelta::try_days(i64::from(days)).context("retention out of range")?)
+        .context("expire_at out of range")
+}
+/// Host and path for endpoint grouping. Ingest accepts any redacted URL string,
+/// and `redact_url` can produce relative references or redacted authorities that
+/// WHATWG parsing rejects. Those rows keep the URL with an empty host; a
+/// relative reference keeps its textual path. An unparseable URL must never
+/// withhold its batch, or the writer would retry it forever.
+fn network_components(url: &str) -> (String, String) {
+    let parsed = url::Url::parse(url).ok().or_else(|| {
+        // A scheme-relative reference (`//host/path`) needs a base only to be
+        // parsed; the synthetic scheme is not stored.
+        url.starts_with("//")
+            .then(|| url::Url::parse(&format!("http:{url}")).ok())
+            .flatten()
+    });
+    match parsed {
+        Some(parsed) => (
+            parsed.host_str().unwrap_or_default().to_owned(),
+            parsed.path().to_owned(),
+        ),
+        None => {
+            let path = if url.starts_with('/') {
+                url.find(['?', '#']).map_or(url, |end| &url[..end])
+            } else {
+                ""
+            };
+            (String::new(), path.to_owned())
+        }
+    }
+}
+
+fn network_row<'a>(
+    batch: &'a IngestedNetwork,
+    r: &'a IngestedNetworkRecord,
+    days: u32,
+) -> Result<NetworkRow<'a>> {
+    let (host, path) = network_components(&r.url);
+    Ok(NetworkRow {
+        project_id: &batch.project_id,
+        uuid: r.uuid,
+        session_id: &r.session_id,
+        distinct_id: &r.distinct_id,
+        ts: r.ts,
+        client_ts: r.client_ts,
+        received_at: batch.received_at,
+        expire_at: expiry(r.ts, days)?,
+        method: &r.method,
+        url: &r.url,
+        host,
+        path,
+        status: r.status,
+        initiator: &r.initiator,
+        start: r.start,
+        duration: r.duration,
+        timing: serde_json::to_string(&r.timing)?,
+        request_headers: &r.request_headers,
+        response_headers: &r.response_headers,
+        request_body: serde_json::to_string(&r.request_body)?,
+        response_body: serde_json::to_string(&r.response_body)?,
+        trace_id: &r.trace_id,
+        span_id: &r.span_id,
+        error: r.error.as_deref().unwrap_or_default(),
+    })
+}
+
+fn error_row<'a>(
+    batch: &'a IngestedErrors,
+    r: &'a IngestedErrorRecord,
+    days: u32,
+) -> Result<ErrorRow<'a>> {
+    // Until symbolication supplies in_app flags, same-origin frames are the
+    // provisional application frames. Exclude message text (often contains PII).
+    let origin = url::Url::parse(&r.url).ok().map(|u| u.origin());
+    let mut hash = Sha256::new();
+    hash.update(serde_json::to_vec(&r.type_name)?);
+    for frame in r
+        .stack
+        .iter()
+        .filter(|f| {
+            origin
+                .as_ref()
+                .is_some_and(|origin| url::Url::parse(&f.url).is_ok_and(|u| &u.origin() == origin))
+        })
+        .take(5)
+    {
+        hash.update(serde_json::to_vec(frame)?);
+    }
+    Ok(ErrorRow {
+        project_id: &batch.project_id,
+        uuid: r.uuid,
+        session_id: &r.session_id,
+        distinct_id: &r.distinct_id,
+        ts: r.ts,
+        client_ts: r.client_ts,
+        received_at: batch.received_at,
+        expire_at: expiry(r.ts, days)?,
+        kind: &r.kind,
+        level: r.level.as_deref().unwrap_or_default(),
+        r#type: &r.type_name,
+        message: &r.message,
+        raw_stack: serde_json::to_string(&r.stack)?,
+        fingerprint: hash
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect(),
+        args: serde_json::to_string(&r.args)?,
+        release: &r.release,
+        url: &r.url,
+    })
+}
+
+fn vital_row<'a>(
+    batch: &'a IngestedVitals,
+    r: &'a IngestedVitalRecord,
+    days: u32,
+) -> Result<VitalRow<'a>> {
+    Ok(VitalRow {
+        project_id: &batch.project_id,
+        uuid: r.uuid,
+        session_id: &r.session_id,
+        distinct_id: &r.distinct_id,
+        ts: r.ts,
+        client_ts: r.client_ts,
+        received_at: batch.received_at,
+        expire_at: expiry(r.ts, days)?,
+        name: &r.name,
+        value: r.value,
+        rating: r.rating.as_deref().unwrap_or_default(),
+        navigation_type: r.navigation_type.as_deref().unwrap_or_default(),
+        attribution: serde_json::to_string(&r.attribution)?,
+        loaf_scripts: serde_json::to_string(&r.loaf_scripts)?,
+        profile_ref: r.profile.as_deref().unwrap_or_default(),
+    })
+}
+
+#[derive(clickhouse::Row, Serialize)]
+struct ReplayRow<'a> {
+    project_id: &'a str,
+    session_id: &'a str,
+    seq: u64,
+    object_key: &'a str,
+    #[serde(with = "clickhouse::serde::chrono::datetime64::millis")]
+    first_ts: DateTime<Utc>,
+    #[serde(with = "clickhouse::serde::chrono::datetime64::millis")]
+    last_ts: DateTime<Utc>,
+    bytes: u64,
+    raw_bytes: u64,
+    asset_refs: &'a [String],
+    key_ref: &'a str,
+    #[serde(with = "clickhouse::serde::chrono::datetime64::millis")]
+    received_at: DateTime<Utc>,
+    #[serde(with = "clickhouse::serde::chrono::datetime")]
+    expire_at: DateTime<Utc>,
+}
+fn replay_row<'a>(
+    batch: &'a IngestedReplayIndex,
+    r: &'a ReplayChunk,
+    days: u32,
+) -> Result<ReplayRow<'a>> {
+    Ok(ReplayRow {
+        project_id: &batch.project_id,
+        session_id: &r.session_id,
+        seq: r.seq,
+        object_key: &r.object_key,
+        first_ts: r.first_ts,
+        last_ts: r.last_ts,
+        bytes: r.bytes,
+        raw_bytes: r.raw_bytes,
+        asset_refs: &r.asset_refs,
+        key_ref: &r.key_ref,
+        received_at: r.received_at,
+        expire_at: expiry(r.last_ts, days)?,
+    })
+}
+
+macro_rules! channel_insert {
+    ($fn:ident, $batch:ty, $row:ident, $map:ident, $table:literal) => {
+        pub async fn $fn(client: &Client, batch: &$batch, token: &str, days: u32) -> Result<()> {
+            // Map before opening the insert so invalid retention cannot partially store a batch.
+            let rows = batch
+                .records
+                .iter()
+                .map(|r| $map(batch, r, days))
+                .collect::<Result<Vec<_>>>()?;
+            if rows.is_empty() {
+                return Ok(());
+            }
+            let mut insert = client
+                .insert_unescaped::<$row<'_>>($table)
+                .await?
+                .with_setting("insert_deduplication_token", token)
+                .with_setting("deduplicate_blocks_in_dependent_materialized_views", "1")
+                .with_setting("async_insert", "0");
+            for row in &rows {
+                insert.write(row).await?;
+            }
+            insert.end().await?;
+            Ok(())
+        }
+    };
+}
+channel_insert!(
+    insert_network,
+    IngestedNetwork,
+    NetworkRow,
+    network_row,
+    "turmeric.network"
+);
+channel_insert!(
+    insert_errors,
+    IngestedErrors,
+    ErrorRow,
+    error_row,
+    "turmeric.errors"
+);
+channel_insert!(
+    insert_vitals,
+    IngestedVitals,
+    VitalRow,
+    vital_row,
+    "turmeric.vitals"
+);
+channel_insert!(
+    insert_replay,
+    IngestedReplayIndex,
+    ReplayRow,
+    replay_row,
+    "turmeric.replay_index"
+);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn fixture(channel: &str) -> Value {
+        let fixtures: Value =
+            serde_json::from_str(include_str!("../tests/capture-fixtures.json")).unwrap();
+        let mut batch = fixtures[channel].clone();
+        batch["project_id"] = json!("project");
+        batch["batch_id"] = json!("batch");
+        batch["received_at"] = json!("2026-10-23T12:00:02Z");
+        batch["sent_at"] = json!("2026-10-23T12:00:01Z");
+        batch["skew_ms"] = json!(0);
+        batch["attempt"] = json!(1);
+        batch["token_session_id"] = json!("sdk-session");
+        for r in batch["records"].as_array_mut().unwrap() {
+            r["uuid"] = json!(Uuid::nil());
+            r["distinct_id"] = json!("anon");
+            r["session_id"] = json!("sdk-session");
+            r["ts"] = json!("2026-10-23T12:00:00Z");
+            r["client_ts"] = r["ts"].clone();
+        }
+        batch
+    }
+
+    #[test]
+    fn network_preserves_redacted_bodies_and_derives_endpoint_components() {
+        let batch: IngestedNetwork = serde_json::from_value(fixture("network")).unwrap();
+        let row = network_row(&batch, &batch.records[0], 30).unwrap();
+        assert_eq!(
+            (row.host.as_str(), row.path.as_str()),
+            ("app.test", "/api/items")
+        );
+        assert_eq!(row.status, Some(503));
+        assert_eq!(row.expire_at, row.ts + TimeDelta::days(30));
+        assert_eq!(
+            serde_json::from_str::<Value>(&row.response_body).unwrap()["original_size"],
+            4096
+        );
+        assert_eq!(row.request_headers["authorization"], "[REDACTED]");
+    }
+
+    #[test]
+    fn network_components_survive_redacted_references_that_url_parse_rejects() {
+        let batch: IngestedNetwork = serde_json::from_value(fixture("network")).unwrap();
+        let mut record = batch.records[0].clone();
+        record.url = "/callback?code=[REDACTED:oauth]".into();
+        let row = network_row(&batch, &record, 30).expect("relative URL maps");
+        assert_eq!((row.host.as_str(), row.path.as_str()), ("", "/callback"));
+        assert_eq!(row.url, "/callback?code=[REDACTED:oauth]");
+
+        record.url = "https://[REDACTED:digits].example.com/p?code=[REDACTED:oauth]".into();
+        let row = network_row(&batch, &record, 30).expect("redacted host maps");
+        assert_eq!((row.host.as_str(), row.path.as_str()), ("", ""));
+
+        record.url = "//host.test/cb?code=[REDACTED:oauth]".into();
+        let row = network_row(&batch, &record, 30).expect("scheme-relative URL maps");
+        assert_eq!((row.host.as_str(), row.path.as_str()), ("host.test", "/cb"));
+    }
+
+    #[test]
+    fn error_fingerprint_ignores_message_and_external_frames_but_tracks_app_frames() {
+        let mut batch: IngestedErrors = serde_json::from_value(fixture("errors")).unwrap();
+        let first = error_row(&batch, &batch.records[0], 365)
+            .unwrap()
+            .fingerprint;
+        batch.records[0].message = "different user data".into();
+        batch.records[0].stack.push(IngestedStackFrame {
+            url: "https://cdn.test/vendor.js".into(),
+            function: "vendor".into(),
+            line: Some(1),
+            column: None,
+        });
+        assert_eq!(
+            first,
+            error_row(&batch, &batch.records[0], 365)
+                .unwrap()
+                .fingerprint
+        );
+        batch.records[0].stack[0].line = Some(43);
+        assert_ne!(
+            first,
+            error_row(&batch, &batch.records[0], 365)
+                .unwrap()
+                .fingerprint
+        );
+    }
+
+    #[test]
+    fn vital_retains_attribution_and_profile() {
+        let batch: IngestedVitals = serde_json::from_value(fixture("vitals")).unwrap();
+        let row = vital_row(&batch, &batch.records[0], 365).unwrap();
+        assert_eq!(row.value, 2500.0);
+        assert_eq!(row.profile_ref, "profiles/session/1");
+        assert_eq!(
+            serde_json::from_str::<Value>(&row.attribution).unwrap()["element"],
+            "#hero"
+        );
+    }
+
+    #[test]
+    fn replay_expiry_uses_chunk_end_and_preserves_pointer() {
+        let batch: IngestedReplayIndex = serde_json::from_value(fixture("replay_index")).unwrap();
+        let row = replay_row(&batch, &batch.records[0], 365).unwrap();
+        assert_eq!(row.expire_at, row.last_ts + TimeDelta::days(365));
+        assert_eq!((row.seq, row.bytes, row.raw_bytes), (7, 100, 500));
+        assert_eq!(row.asset_refs, ["assets/hash"]);
+        assert_eq!(row.key_ref, "keys/session");
+    }
+}

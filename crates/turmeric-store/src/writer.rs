@@ -12,8 +12,10 @@ use async_nats::jetstream::{
     stream::{ConsumerError, ConsumerErrorKind},
 };
 use clickhouse::Client;
-use futures_util::StreamExt as _;
-use turmeric_protocol::{STREAM_NAME, SubjectKind, ingest_subject, ingested::IngestedBatch};
+use futures_util::{FutureExt as _, StreamExt as _};
+use turmeric_protocol::{
+    STREAM_NAME, SubjectKind, ingest_subject, ingested::*, replay_index::IngestedReplayIndex,
+};
 use turmeric_telemetry::Metrics;
 
 use crate::insert::insert_batch;
@@ -29,7 +31,7 @@ const MAX_NAK_DELAY: Duration = Duration::from_secs(60);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WriterSettings {
     pub consumer_name: String,
-    pub project_id: String,
+    pub network_days: u32,
     pub retention_days: u32,
     /// ClickHouse/lag metrics (spec §18); injected so tests can assert
     /// recordings from a fresh in-memory handle.
@@ -65,13 +67,46 @@ pub fn dedup_token(stream_created_unix_nanos: i128, first_seq: u64, last_seq: u6
     format!("{STREAM_NAME}@{stream_created_unix_nanos}:{first_seq}-{last_seq}")
 }
 
-/// Consumes batches for `settings.project_id` until `shutdown` resolves. The
-/// stream must already exist; the caller creates it with
-/// `turmeric_ingest::stream::ensure_stream`.
+/// Consumes all projects on one durable pull consumer per channel.
 pub async fn run(
     js: jetstream::Context,
     client: Client,
     settings: WriterSettings,
+    shutdown: impl Future<Output = ()>,
+) -> Result<()> {
+    let shutdown = shutdown.shared();
+    futures_util::future::try_join_all(
+        [
+            SubjectKind::Events,
+            SubjectKind::Network,
+            SubjectKind::Errors,
+            SubjectKind::Vitals,
+            SubjectKind::ReplayIndex,
+        ]
+        .into_iter()
+        .map(|channel| {
+            let mut settings = settings.clone();
+            if channel != SubjectKind::Events {
+                settings.consumer_name = format!("{}-{}", settings.consumer_name, channel.as_str());
+            }
+            run_channel(
+                js.clone(),
+                client.clone(),
+                settings,
+                channel,
+                shutdown.clone(),
+            )
+        }),
+    )
+    .await?;
+    Ok(())
+}
+
+async fn run_channel(
+    js: jetstream::Context,
+    client: Client,
+    settings: WriterSettings,
+    channel: SubjectKind,
     shutdown: impl Future<Output = ()>,
 ) -> Result<()> {
     let stream = js
@@ -81,7 +116,7 @@ pub async fn run(
     let created_nanos = stream.cached_info().created.unix_timestamp_nanos();
     let config = pull::Config {
         durable_name: Some(settings.consumer_name.clone()),
-        filter_subject: ingest_subject(&settings.project_id, SubjectKind::Events),
+        filter_subject: ingest_subject("*", channel),
         ack_policy: AckPolicy::Explicit,
         ack_wait: ACK_WAIT,
         ..Default::default()
@@ -164,16 +199,67 @@ pub async fn store(
         .info()
         .map_err(|err| anyhow!("reading the message metadata: {err}"))?;
     let sequence = info.stream_sequence;
-    let batch: IngestedBatch = match serde_json::from_slice(&message.payload) {
-        Ok(batch) => batch,
-        Err(err) => {
-            tracing::warn!(sequence, error = %err, "ch-writer: terminating undecodable batch");
-            return Ok(Disposition::Term);
-        }
-    };
+    macro_rules! decode {
+        ($ty:ty) => {
+            match serde_json::from_slice::<$ty>(&message.payload) {
+                Ok(batch) => batch,
+                Err(err) => {
+                    tracing::warn!(sequence, error = %err, "ch-writer: terminating undecodable batch");
+                    return Ok(Disposition::Term);
+                }
+            }
+        };
+    }
     let token = dedup_token(created_nanos, sequence, sequence);
     let insert_started = Instant::now();
-    let result = insert_batch(client, &batch, &token, settings.retention_days).await;
+    let result = match message.subject.rsplit('.').next() {
+        Some("events") => {
+            insert_batch(
+                client,
+                &decode!(IngestedBatch),
+                &token,
+                settings.retention_days,
+            )
+            .await
+        }
+        Some("network") => {
+            crate::capture::insert_network(
+                client,
+                &decode!(IngestedNetwork),
+                &token,
+                settings.network_days,
+            )
+            .await
+        }
+        Some("errors") => {
+            crate::capture::insert_errors(
+                client,
+                &decode!(IngestedErrors),
+                &token,
+                settings.retention_days,
+            )
+            .await
+        }
+        Some("vitals") => {
+            crate::capture::insert_vitals(
+                client,
+                &decode!(IngestedVitals),
+                &token,
+                settings.retention_days,
+            )
+            .await
+        }
+        Some("replay_index") => {
+            crate::capture::insert_replay(
+                client,
+                &decode!(IngestedReplayIndex),
+                &token,
+                settings.retention_days,
+            )
+            .await
+        }
+        _ => return Ok(Disposition::Term),
+    };
     settings
         .metrics
         .record_clickhouse_insert(insert_started.elapsed(), result.is_err());

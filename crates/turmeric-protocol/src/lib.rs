@@ -8,6 +8,7 @@
 
 pub mod ingested;
 pub mod redact;
+pub mod replay_index;
 pub mod wire;
 
 /// JetStream stream that carries accepted batches from ingest to the workers.
