@@ -1,3 +1,5 @@
+import type { CapturedBody, ErrorRecord, NetworkRecord, VitalRecord } from "./wire.gen.ts";
+
 // Port of crates/turmeric-protocol/src/redact.rs. spec/redaction-vectors.json is
 // the shared corpus. Rules run in the same order as the Rust reference, and
 // every rule emits a `[REDACTED:<kind>]` token that no rule matches, so both
@@ -204,4 +206,79 @@ function luhnValid(digits: string): boolean {
     sum += digit;
   }
   return sum % 10 === 0;
+}
+
+// The per-channel client redaction floor for diagnostic records (spec §17):
+// applied where records enter delivery, so a producer cannot queue unredacted
+// data even by accident. Free text and URLs run the shared text/URL rules;
+// network headers additionally run the denylist, which cannot be overridden.
+
+const DENIED_HEADERS: Record<string, true> = {
+  authorization: true,
+  cookie: true,
+  "set-cookie": true,
+  "proxy-authorization": true,
+  "x-api-key": true,
+};
+
+// Replaces the value of every denied header with `[REDACTED:header]`, keeping
+// the name so a reader can see the header was present. The denylist is the
+// exact set above plus any name containing token, secret or session.
+export function redactHeaders(headers: Record<string, string>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [name, value] of Object.entries(headers)) {
+    const lower = name.toLowerCase();
+    out[name] = DENIED_HEADERS[lower] === true || /token|secret|session/.test(lower)
+      ? "[REDACTED:header]"
+      : value;
+  }
+  return out;
+}
+
+function redactBody(body: CapturedBody | null | undefined): CapturedBody | null | undefined {
+  if (body === null || body === undefined || body.body === null || body.body === undefined) {
+    return body;
+  }
+  return { ...body, body: redactText(body.body) };
+}
+
+export function redactNetworkRecord(record: NetworkRecord): NetworkRecord {
+  return {
+    ...record,
+    url: redactUrl(record.url),
+    request_headers: redactHeaders(record.request_headers),
+    response_headers: redactHeaders(record.response_headers),
+    request_body: redactBody(record.request_body),
+    response_body: redactBody(record.response_body),
+  };
+}
+
+export function redactErrorRecord(record: ErrorRecord): ErrorRecord {
+  return {
+    ...record,
+    message: redactText(record.message),
+    args: record.args.map(redactText),
+    url: redactUrl(record.url),
+    stack: record.stack.map((frame) => ({ ...frame, url: redactUrl(frame.url) })),
+  };
+}
+
+export function redactVitalRecord(record: VitalRecord): VitalRecord {
+  return {
+    ...record,
+    attribution: {
+      ...record.attribution,
+      ...(record.attribution.resource_url !== null && record.attribution.resource_url !== undefined
+        ? { resource_url: redactUrl(record.attribution.resource_url) }
+        : {}),
+      element: redactOptionalText(record.attribution.element),
+      interaction_target: redactOptionalText(record.attribution.interaction_target),
+      largest_shift_target: redactOptionalText(record.attribution.largest_shift_target),
+    },
+    loaf_scripts: record.loaf_scripts.map((script) => ({ ...script, source_url: redactUrl(script.source_url) })),
+  };
+}
+
+function redactOptionalText(text: string | null | undefined): string | null | undefined {
+  return text === null || text === undefined ? text : redactText(text);
 }
