@@ -687,9 +687,7 @@ async fn an_unparseable_network_url_does_not_block_or_retry_its_batch() {
         path: String,
     }
     let stored: Vec<StoredNetwork> = client
-        .query(
-            "SELECT url, host, path FROM turmeric.network WHERE project_id = ? ORDER BY url",
-        )
+        .query("SELECT url, host, path FROM turmeric.network WHERE project_id = ? ORDER BY url")
         .bind(&project)
         .fetch_all()
         .await
@@ -721,7 +719,8 @@ async fn an_unparseable_network_url_does_not_block_or_retry_its_batch() {
         .fetch_one()
         .await
         .unwrap();
-    assert_eq!((health.network, health.failed), (2, 1));
+    // Both rows kept the fixture's 503 status.
+    assert_eq!((health.network, health.failed), (2, 2));
 
     stream
         .delete_consumer(&settings.consumer_name)
