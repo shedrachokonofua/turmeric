@@ -243,7 +243,7 @@ async fn a_redelivered_stream_message_creates_no_duplicates() {
     let metrics = turmeric_telemetry::Metrics::in_memory();
     let settings = WriterSettings {
         consumer_name: format!("redeliver-{project}"),
-        project_id: project.clone(),
+        network_days: 30,
         retention_days: RETENTION_DAYS,
         metrics: metrics.clone(),
     };
@@ -329,7 +329,7 @@ async fn an_undecodable_payload_is_terminated_not_redelivered() {
         .unix_timestamp_nanos();
     let settings = WriterSettings {
         consumer_name: format!("garbage-{project}"),
-        project_id: project.clone(),
+        network_days: 30,
         retention_days: RETENTION_DAYS,
         metrics: turmeric_telemetry::Metrics::in_memory(),
     };
@@ -368,7 +368,7 @@ async fn starting_the_writer_updates_an_existing_consumer_to_its_settings() {
     turmeric_store::migrate(&client).await.expect("migrates");
     let settings = WriterSettings {
         consumer_name: consumer_name.clone(),
-        project_id: project.clone(),
+        network_days: 30,
         retention_days: RETENTION_DAYS,
         metrics: turmeric_telemetry::Metrics::in_memory(),
     };
@@ -426,7 +426,7 @@ async fn the_writer_stores_a_published_batch_end_to_end() {
     let consumer_name = format!("e2e-{project}");
     let settings = WriterSettings {
         consumer_name: consumer_name.clone(),
-        project_id: project.clone(),
+        network_days: 30,
         retention_days: RETENTION_DAYS,
         metrics: metrics.clone(),
     };

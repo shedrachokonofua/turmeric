@@ -212,7 +212,7 @@ fn run_worker(config: &Config) -> Result<()> {
                 clickhouse_client(config),
                 turmeric_store::writer::WriterSettings {
                     consumer_name: turmeric_protocol::CONSUMER_CH_WRITER.to_owned(),
-                    project_id: config.project.id.clone(),
+                    network_days: config.retention.network_days,
                     retention_days: config.project.retention_days,
                     metrics: turmeric_telemetry::metrics(),
                 },
@@ -368,6 +368,7 @@ mod tests {
     fn config() -> Config {
         let key = vec![5u8; 32];
         Config {
+            retention: config::RetentionConfig::default(),
             project: config::ProjectConfig {
                 id: "dev".into(),
                 api_token: Some("dev-api-token".into()),

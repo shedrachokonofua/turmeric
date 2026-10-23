@@ -76,6 +76,7 @@ impl ConsentMode {
 #[derive(Debug)]
 pub struct Config {
     pub project: ProjectConfig,
+    pub retention: RetentionConfig,
     pub nats: NatsConfig,
     pub ingest: IngestConfig,
     pub clickhouse: ClickhouseConfig,
@@ -83,6 +84,18 @@ pub struct Config {
     /// None when the deployment stores no objects; every role that reads or
     /// writes replay chunks, assets or sourcemaps requires it at startup.
     pub object_storage: Option<ObjectStorageConfig>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RetentionConfig {
+    #[serde(default = "default_network_days")]
+    pub network_days: u32,
+}
+
+fn default_network_days() -> u32 { 30 }
+
+impl Default for RetentionConfig {
+    fn default() -> Self { Self { network_days: default_network_days() } }
 }
 
 /// `[object_storage]`: an S3-compatible endpoint (Ceph RGW in production,
@@ -201,6 +214,8 @@ pub enum ConfigError {
 #[derive(Deserialize)]
 struct RawConfig {
     project: RawProject,
+    #[serde(default)]
+    retention: RetentionConfig,
     #[serde(default)]
     nats: RawNats,
     #[serde(default)]
@@ -327,7 +342,11 @@ impl Config {
     }
 
     fn from_raw(raw: RawConfig) -> Result<Self, ConfigError> {
+        if raw.retention.network_days == 0 {
+            return Err(invalid("retention.network_days must be at least 1".into()));
+        }
         Ok(Self {
+            retention: raw.retention,
             project: ProjectConfig::validate(raw.project)?,
             nats: NatsConfig::validate(raw.nats)?,
             ingest: IngestConfig::validate(raw.ingest)?,
