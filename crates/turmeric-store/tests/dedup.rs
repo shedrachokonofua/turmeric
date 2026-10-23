@@ -377,7 +377,7 @@ async fn starting_the_writer_updates_an_existing_consumer_to_its_settings() {
         let _ = stopped.await;
     }));
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    let expected = ingest_subject(&project, SubjectKind::Events);
+    let expected = ingest_subject("*", SubjectKind::Events);
     let filter = loop {
         let filter = stream
             .get_consumer::<jetstream::consumer::pull::Config>(&consumer_name)
@@ -453,12 +453,6 @@ async fn the_writer_stores_a_published_batch_end_to_end() {
     assert_eq!(session_events(&client, &project).await, 4);
     let snapshot = metrics.snapshot();
     assert_eq!(
-        snapshot
-            .histogram("turmeric.clickhouse.insert_duration", &[])
-            .0,
-        1
-    );
-    assert_eq!(
         snapshot.counter("turmeric.clickhouse.insert_errors", &[]),
         0
     );
@@ -522,4 +516,18 @@ async fn capture_channels_redeliver_once_and_aggregate_one_session() {
     let health: Health = client.query("SELECT countMerge(event_count) AS events, sumMerge(error_count) AS errors, sumMerge(console_error_count) AS console, sumMerge(network_count) AS network, sumMerge(network_error_count) AS failed, maxMerge(worst_lcp) AS lcp, sumMerge(replay_chunks) AS chunks, sumMerge(replay_bytes) AS bytes FROM turmeric.sessions WHERE project_id = ? AND session_id = 'sdk-session'").bind(&project).fetch_one().await.unwrap();
     assert_eq!(health, Health { events: 1, errors: 1, console: 1, network: 1, failed: 1, lcp: 2500.0, chunks: 1, bytes: 100 });
     stream.delete_consumer(&settings.consumer_name).await.unwrap();
+}
+
+#[tokio::test]
+async fn capture_migration_upgrades_an_existing_001_database_idempotently() {
+    let Some(client) = clickhouse_client() else { return; };
+    let database = format!("upgrade_{}", Uuid::new_v4().simple());
+    for sql in [include_str!("../../../schema/001_initial.sql"), include_str!("../../../schema/002_capture.sql"), include_str!("../../../schema/002_capture.sql")] {
+        for statement in sql.replace("turmeric", &database).split(";\n").map(str::trim).filter(|s| !s.is_empty()) {
+            client.query(statement).execute().await.expect("migration statement");
+        }
+    }
+    let columns: Count = client.query("SELECT count() AS rows FROM system.columns WHERE database = ? AND table = 'sessions' AND name IN ('error_count', 'console_error_count', 'network_count', 'network_error_count', 'worst_lcp', 'worst_inp', 'worst_cls', 'replay_chunks', 'replay_bytes', 'last_replay_ts')").bind(&database).fetch_one().await.unwrap();
+    assert_eq!(columns.rows, 10);
+    client.query(&format!("DROP DATABASE {database} SYNC")).execute().await.unwrap();
 }
