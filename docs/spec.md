@@ -122,6 +122,9 @@ Cookieless mode installs no network instrumentation. The patch is shared across
 ESM and IIFE bundles via a global symbol; subsequent initialization updates its
 policy instead of wrapping again. SDK `/_turmeric/` traffic and the configured
 renewal URL are excluded before capture or trace propagation.
+Relative request URLs use the effective document base (`document.baseURI`),
+including cross-origin `<base href>` values. XHR retains that resolved URL at
+`open()` so subsequent base changes cannot alter body or trace policy.
 
 Bodies retain at most 153,600 UTF-8 bytes, with `original_size` counting the
 complete stream and `truncated` marking the retained prefix. Fetch responses

@@ -127,6 +127,7 @@ test("XHR retains the effective URL from open even when the document base change
     open(_method: string, url: string) { actualURL = new URL(url, document.baseURI).href; }
     setRequestHeader(name: string, value: string) { headers.append(name, value); }
     getAllResponseHeaders() { return "content-type: text/plain"; }
+    getResponseHeader() { return "text/plain"; }
     send() { this.dispatchEvent(new Event("loadend")); }
   }
   // Model browser resolution explicitly: happy-dom does not honor <base> in XHR.
