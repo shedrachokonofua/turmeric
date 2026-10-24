@@ -311,7 +311,7 @@ impl Storage {
         })
     }
     /// Reads at most `limit` bytes. An object larger than `limit` is
-    /// [`Error::Oversized`]; only the first `limit + 1` bytes are buffered.
+    /// [`Error::Oversized`], even when the server ignores the Range header.
     ///
     /// # Errors
     ///
@@ -328,7 +328,7 @@ impl Storage {
         if response.status().as_u16() == 416 {
             return Ok(Bytes::new());
         }
-        let response = self.check(response, key).await?;
+        let mut response = self.check(response, key).await?;
         let known = response
             .headers()
             .get(reqwest::header::CONTENT_RANGE)
@@ -341,17 +341,20 @@ impl Storage {
                 limit,
             });
         }
-        let bytes = response.bytes().await.map_err(|source| Error::Transport {
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|source| Error::Transport {
             target: key.to_owned(),
             source,
-        })?;
-        if bytes.len() > limit {
-            return Err(Error::Oversized {
-                target: key.to_owned(),
-                limit,
-            });
+        })? {
+            if chunk.len() > limit.saturating_sub(bytes.len()) {
+                return Err(Error::Oversized {
+                    target: key.to_owned(),
+                    limit,
+                });
+            }
+            bytes.extend_from_slice(&chunk);
         }
-        Ok(bytes)
+        Ok(Bytes::from(bytes))
     }
 
     /// Reads an object's metadata without its body.

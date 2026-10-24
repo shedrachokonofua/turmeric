@@ -252,11 +252,15 @@ async fn uploaded_map_symbolicates_the_inserted_error_row() {
         .find(|row| row.symbolicated_stack.contains("checkout"))
         .expect("symbolicated frame");
     let frames: serde_json::Value = serde_json::from_str(&symbolicated.symbolicated_stack).unwrap();
+    assert_eq!(frames[0]["original"]["source"], "app.js");
     assert_eq!(frames[0]["original"]["function"], "checkout");
     assert_eq!(frames[0]["original"]["line"], 1);
     assert_eq!(frames[0]["original"]["column"], 17);
     assert!(frames[0]["in_app"].as_bool().unwrap());
-    assert!(symbolicated.fingerprint.starts_with("v1:"));
+    assert_eq!(
+        symbolicated.fingerprint,
+        "v1:3dbbdb614f0e28d733f58a60c03d8ecfb575afcc8fa1cd7e208f9cfba6fd2841"
+    );
     let missing = rows
         .iter()
         .find(|row| row.symbolicated_stack.contains("invalid_map"))
@@ -279,4 +283,5 @@ async fn uploaded_map_symbolicates_the_inserted_error_row() {
     assert_eq!(summed, 6, "three coalesced records of count 2");
     let snapshot = metrics.snapshot();
     assert!(snapshot.counter("turmeric.symbolicate.cache", &[("result", "miss")]) >= 1);
+    assert!(snapshot.counter("turmeric.symbolicate.cache", &[("result", "hit")]) >= 1);
 }

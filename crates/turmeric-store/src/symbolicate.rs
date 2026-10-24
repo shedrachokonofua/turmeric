@@ -7,8 +7,8 @@ use bytes::Bytes;
 use turmeric_objects::Storage;
 use turmeric_symbolicate::{Artifacts, MAX_MAP_BYTES, Reason};
 
-/// Snapshot of maps loaded for one error. A storage failure is remembered so
-/// the symbolicator reports `Unavailable` instead of treating the key as absent.
+/// Holds only the most recently loaded raw map. Parsed maps are retained by
+/// the symbolicator's byte-bounded cache, not duplicated across a batch here.
 pub struct StoredMaps {
     storage: Option<Storage>,
     loaded: HashMap<String, Result<Bytes, Reason>>,
@@ -28,6 +28,7 @@ impl Artifacts for StoredMaps {
         if self.loaded.contains_key(key) {
             return Ok(());
         }
+        self.loaded.clear();
         let Some(storage) = &self.storage else {
             self.loaded.insert(key.to_owned(), Err(Reason::MissingMap));
             return Ok(());
