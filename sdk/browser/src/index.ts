@@ -171,10 +171,12 @@ async function startInit(opts: TurmericOptions): Promise<Turmeric> {
 
   let activeId = sessionId(false);
   tokens.setSession(activeId);
+  const vitalIdentities = [{ at: -Infinity, session_id: activeId, distinct_id: distinctId() }];
   function observeSession(id: string): string {
     if (id !== activeId) {
       activeId = id;
       tokens.setSession(id);
+      vitalIdentities.push({ at: clock(), session_id: id, distinct_id: distinctId() });
     }
     return id;
   }
@@ -240,6 +242,14 @@ async function startInit(opts: TurmericOptions): Promise<Turmeric> {
       profiling: features.profiling,
       // Reads only: a background vital or profile must not count as activity.
       identity: () => ({ session_id: sessionId(false), distinct_id: distinctId() }),
+      identityAt: (timestamp) => {
+        observeSession(sessionId(false));
+        for (let i = vitalIdentities.length - 1; i >= 0; i--) {
+          const identity = vitalIdentities[i]!;
+          if (identity.at <= timestamp) return identity;
+        }
+        return vitalIdentities[0]!;
+      },
       enqueue: enqueueVital,
       clock,
       uuid: () => uuidv7(clock()),

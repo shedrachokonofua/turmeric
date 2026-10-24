@@ -11,12 +11,27 @@ import {
   stopVitals,
   emptyAttribution,
   profileSettled,
+  recordMetric,
   type VitalsHost,
   type VitalsOptions,
 } from "../src/vitals.ts";
 import type { VitalRecord } from "../src/wire.gen.ts";
 
 const IDENTITY = { session_id: "sess-1", distinct_id: "user-1" };
+
+test("INP uses interaction identity across rollover rather than installation or report identity", () => {
+  const { options } = recordsOf();
+  const rollover = performance.timeOrigin + 100;
+  const a = { session_id: "A", distinct_id: "user-A" };
+  const b = { session_id: "B", distinct_id: "user-B" };
+  const policy = { ...options, identity: () => b, identityAt: (time: number) => time < rollover ? a : b };
+  const before = recordMetric(policy, { name: "INP", value: 80, attribution: { interactionTime: 50 } });
+  const after = recordMetric(policy, { name: "INP", value: 90, attribution: { interactionTime: 150 } });
+  expect(before?.session_id).toBe("A");
+  expect(before?.distinct_id).toBe("user-A");
+  expect(after?.session_id).toBe("B");
+  expect(after?.distinct_id).toBe("user-B");
+});
 
 function recordsOf(): { records: VitalRecord[]; options: VitalsOptions; host: FakeHost } {
   const records: VitalRecord[] = [];

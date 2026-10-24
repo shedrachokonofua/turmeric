@@ -83,6 +83,8 @@ export interface VitalsOptions {
   profiling: boolean;
   /** Reads the session that already exists. Must not mint or refresh one. */
   identity: () => VitalsIdentity;
+  /** Resolves an epoch-millisecond measurement against document session history. */
+  identityAt?: (timestamp: number) => VitalsIdentity;
   enqueue: (record: VitalRecord) => void;
   clock: () => number;
   uuid: () => string;
@@ -541,9 +543,6 @@ type ReportFn = (onReport: (metric: MetricWithAttribution) => void, opts?: objec
  * finalise when the page becomes hidden, which is the pagehide flush.
  */
 export async function startWebVitals(currentOptions: () => VitalsOptions | null): Promise<void> {
-  const initial = currentOptions();
-  if (initial === null) return;
-  const identity = { ...initial.identity() };
   // Dynamic: this module is itself the lazy chunk, and tests call the mapper
   // without loading observers. The specifier is fixed; the import is deferred
   // so a unit test of mapping does not require the observers to construct.
@@ -551,7 +550,7 @@ export async function startWebVitals(currentOptions: () => VitalsOptions | null)
   const report = (metric: MetricWithAttribution) => {
     const options = currentOptions();
     if (options === null) return;
-    const record = buildRecord({ ...options, identity: () => identity }, mapMetric(metric, options.maskAllText === true));
+    const record = recordMetric(options, metric);
     if (record === null) return;
     try {
       options.enqueue(record);
@@ -567,6 +566,16 @@ export async function startWebVitals(currentOptions: () => VitalsOptions | null)
       // One unsupported metric does not cancel the others.
     }
   }
+}
+
+export function recordMetric(options: VitalsOptions, metric: MetricLike): VitalRecord | null {
+  const attribution = recordOf(metric.attribution);
+  const entryTime = metric.name === "CLS"
+    ? finite(recordOf(attribution.largestShiftEntry).startTime)
+    : metric.name === "INP" ? finite(attribution.interactionTime) : null;
+  const startTime = entryTime ?? metric.entries?.[0]?.startTime ?? 0;
+  const identity = options.identityAt?.(performance.timeOrigin + startTime) ?? options.identity();
+  return buildRecord({ ...options, identity: () => identity }, mapMetric(metric, options.maskAllText === true));
 }
 
 let subscribed = false;

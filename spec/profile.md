@@ -18,6 +18,8 @@ performance observer notifications. Buffers rotate in 200 ms windows (timers
 may be delayed by a long task). Only windows selected by an interaction, long
 task, or long animation frame notification are sent. Each trace is inline in a
 separate `loaf` record, not a reference to unavailable data. Its identity is
-snapshotted at the start of its sampling window; document web-vitals retain the
-identity present when their reporters are installed. Neither refreshes session
-activity. Profiling stops when capture policy is disabled or replaced.
+snapshotted at the start of its sampling window. Document web-vitals resolve
+identity from the document's session-transition history at the measured entry's
+timestamp (INP interaction time, CLS largest shift, or the metric entry).
+Neither refreshes session activity. Profiling stops when capture policy is
+disabled or replaced.
