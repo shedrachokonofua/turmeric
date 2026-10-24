@@ -249,6 +249,13 @@ to 14,646 bytes (+2,347 bytes); the size cap retains 10% headroom.
 
 Codecs: ZSTD and `LowCardinality`. Retention: per-row `TTL expire_at`, with an optional cold volume via `TTL … TO VOLUME` if one is available.
 
+Frustration migration `004_frustration.sql` adds per-signal session counters
+and merged weight totals. `session_frustration` exposes scores capped at 100.
+Notability `[INFERENCE]` is frustration weights + 20 per exception occurrence
++ 5 per console-error occurrence + 10 per failed network record + 10 per poor
+vital record, capped only after merging. See `spec/frustration.md` for all
+thresholds, weights, pageview and page-group semantics.
+
 Capture storage uses migration `002_capture.sql`. The ClickHouse writer has a
 durable wildcard consumer per channel (`turmeric.ingest.*.<channel>`). Network
 retention defaults to 30 days; deployments override it with

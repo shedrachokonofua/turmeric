@@ -545,7 +545,9 @@ test("init delivers diagnostics through IndexedDB retries and rotates channel se
   const instance = await init({
     token: TOKEN, ingestUrl: INGEST, gzip: false,
     setInterval: () => 0, lifecycle: { on: () => {} },
-    autocapture: false, navigation: false,
+    features: { autocapture: false, navigation: false, frustration: false,
+      network: false, errors: false, console: false, vitals: false },
+    // Exercise explicit diagnostic enqueueing, not asynchronous DOM producers.
     outbox: await openOutbox(new IDBFactory()),
     schedule: run => void retries.push(run),
     fetch: async (_url, request) => {

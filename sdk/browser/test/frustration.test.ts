@@ -1,8 +1,12 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { installFrustration, STOP_KEY } from "../src/frustration.ts";
+import type { FrustrationEnqueueOptions } from "../src/frustration.ts";
+import type { Event } from "../src/wire.gen.ts";
 import { createDetector, THRESHOLDS } from "../src/frustration-logic.ts";
 import type { ClickFact, Fact, Signal } from "../src/frustration-logic.ts";
 import { init } from "../src/index.ts";
+import { Window } from "happy-dom";
+import { initNavigationFacts } from "../src/navigation.ts";
 import { createMemoryOutbox } from "../src/outbox.ts";
 
 function harness() {
@@ -81,9 +85,10 @@ describe("frustration fake monotonic clock", () => {
       { kind: "end", at: 6000, uuid: "bad", failed: true, trace_id: "trace" },
     ];
     for (const fact of facts) h.send(fact);
-    expect(h.signals.map(s => s.properties)).toEqual([
-      { $el_name: "Pay", $frustration_type: "api_error_click", $click_id: 1, $click_ts: 100, $network_uuid: "bad", $trace_id: "trace" },
-    ]);
+    expect(h.signals[0]!.properties).toMatchObject({
+      $el_name: "Pay", $frustration_type: "api_error_click", $click_id: 1, $click_ts: 100,
+      $network_uuid: "bad", $trace_id: "trace", $frustration_weight: 25,
+    });
   });
 });
 
@@ -155,16 +160,12 @@ test("navigation facts suppress dead and rage clicks when navigation events are 
       }
     }
   };
-  // The production adapter reads the real clock; this test replaces it below
-  // after init installed the navigation fact producer.
+  const win = new Window({ url: "https://example.test/" });
+  const stopFacts = initNavigationFacts({ win: win as unknown as globalThis.Window });
   let stop: (() => void) | undefined;
   try {
     document.body.innerHTML = '<button>Pay</button>';
-    await init({ token: "tmt1.payload.signature", ingestUrl: "https://ingest.example.test",
-      features: { frustration: true, navigation: false, vitals: false, network: false, errors: false,
-        console: false, autocapture: false },
-      outbox: createMemoryOutbox(), setInterval: () => 0,
-      fetch: async () => new Response(null, { status: 200 }) });
+    // An isolated history producer avoids observers installed by other init tests.
     stop = installFrustration({
       maskAllText: false,
       now: () => at,
@@ -180,19 +181,228 @@ test("navigation facts suppress dead and rage clicks when navigation events are 
       document.querySelector("button")!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
       advance(100);
     }
-    history.pushState({}, "", "/next");
+    win.history.pushState({}, "", "/next");
     advance(700);
-    expect(emitted.map(s => s.name)).toEqual([]);
+    expect(emitted.map(s => s.name)).toEqual(["$frustration_score"]);
     advance(1500);
-    expect(emitted.map(s => s.name)).toEqual([]);
+    expect(emitted.map(s => s.name)).toEqual(["$frustration_score"]);
   } finally {
     stop?.();
-    await init({ token: "tmt1.payload.signature", ingestUrl: "https://ingest.example.test",
-      features: { frustration: false, navigation: false, vitals: false, network: false, errors: false,
-        console: false, autocapture: false },
-      outbox: createMemoryOutbox(), setInterval: () => 0,
-      fetch: async () => new Response(null, { status: 200 }) });
+    stopFacts();
+    await win.happyDOM.close();
     globalThis.Worker = original;
     document.body.innerHTML = "";
   }
 });
+
+type Captured = { signal: Signal; options?: FrustrationEnqueueOptions };
+
+function synchronousWorker(): typeof Worker {
+  return class {
+    onmessage: ((event: MessageEvent) => void) | null = null;
+    onerror: ((event: ErrorEvent) => void) | null = null;
+    onmessageerror: (() => void) | null = null;
+    private detect: (fact: Fact) => void;
+    constructor() {
+      this.detect = createDetector(signal => this.onmessage?.({ data: signal } as MessageEvent), THRESHOLDS);
+    }
+    postMessage(fact: Fact): void { this.detect(fact); }
+    terminate(): void {}
+  } as unknown as typeof Worker;
+}
+
+function clockHarness() {
+  let at = 0;
+  let nextHandle = 0;
+  const timers = new Map<number, { due: number; run: () => void }>();
+  return {
+    now: () => at,
+    setTimeout: (run: () => void, ms: number) => {
+      const handle = ++nextHandle;
+      timers.set(handle, { due: at + ms, run });
+      return handle;
+    },
+    clearTimeout: (handle: unknown) => { timers.delete(handle as number); },
+    advance(ms: number) {
+      at += ms;
+      for (const [handle, timer] of [...timers].sort((a, b) => a[1].due - b[1].due)) {
+        if (timer.due <= at) {
+          timers.delete(handle);
+          timer.run();
+        }
+      }
+    },
+  };
+}
+
+test("pagehide keeps page attribution and clicked evidence after journal expiry", () => {
+  const originalWorker = globalThis.Worker;
+  const captured: Captured[] = [];
+  const clock = clockHarness();
+  const listeners = spyOn(window, "addEventListener");
+  let stop: (() => void) | undefined;
+  try {
+    history.pushState({}, "", "/orders/123");
+    globalThis.Worker = synchronousWorker();
+    document.body.innerHTML = '<button data-turmeric-name="Pay">Pay</button>';
+    stop = installFrustration({
+      maskAllText: false,
+      now: clock.now,
+      setTimeout: clock.setTimeout,
+      clearTimeout: clock.clearTimeout,
+      enqueue: (name, properties, options) => captured.push({ signal: { id: "", name, properties }, options }),
+    });
+    document.querySelector("button")!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    for (let elapsed = 1000; elapsed <= 31000; elapsed += 1000) {
+      clock.advance(1000);
+      document.dispatchEvent(new MouseEvent("pointermove", { bubbles: true, clientX: elapsed }));
+    }
+    const leave = listeners.mock.calls.find(([type]) => type === "pagehide")![1] as EventListener;
+    leave(new Event("pagehide"));
+    expect(captured.map(entry => entry.signal.name)).toEqual(["$dead_click", "$frustration_score"]);
+    expect(captured[1]!.signal.properties).toMatchObject({
+      $page_group: "/orders/:id",
+      $current_url: "/orders/123",
+      $frustration_counts: { dead_click: 1 },
+      $frustration_score: 10,
+    });
+    expect(captured[1]!.options?.pageUrl).toBe(`${location.origin}/orders/123`);
+  } finally {
+    stop?.();
+    listeners.mockRestore();
+    (Reflect.get(globalThis, STOP_KEY) as (() => void) | undefined)?.();
+    globalThis.Worker = originalWorker;
+    document.body.innerHTML = "";
+    history.replaceState({}, "", "/");
+  }
+});
+
+test("route-change score is built for the departing URL", async () => {
+  const originalWorker = globalThis.Worker;
+  const events: Event[] = [];
+  try {
+    history.pushState({}, "", "/orders/123");
+    globalThis.Worker = synchronousWorker();
+    await init({
+      token: "tmt1.payload.signature", ingestUrl: "https://ingest.example.test",
+      features: { frustration: true, navigation: false, vitals: false, network: false, errors: false,
+        console: false, autocapture: false },
+      outbox: createMemoryOutbox(), setInterval: () => 0,
+      before_send: event => { events.push(event); return event; },
+      fetch: async () => new Response(null, { status: 200 }),
+    });
+    history.pushState({}, "", "/next");
+    const score = events.find(event => event.event === "$frustration_score");
+    expect(score?.properties.$current_url).toBe(`${location.origin}/orders/123`);
+    expect(score?.properties.$pathname).toBe("/orders/123");
+  } finally {
+    await init({
+      token: "tmt1.payload.signature", ingestUrl: "https://ingest.example.test",
+      features: { frustration: false, navigation: false, vitals: false, network: false, errors: false,
+        console: false, autocapture: false },
+      outbox: createMemoryOutbox(), setInterval: () => 0,
+      fetch: async () => new Response(null, { status: 200 }),
+    });
+    globalThis.Worker = originalWorker;
+    history.replaceState({}, "", "/");
+  }
+});
+
+test("idle signals ask capture not to refresh session activity", () => {
+  const originalWorker = globalThis.Worker;
+  const captured: Captured[] = [];
+  const clock = clockHarness();
+  let stop: (() => void) | undefined;
+  try {
+    globalThis.Worker = synchronousWorker();
+    stop = installFrustration({
+      maskAllText: false,
+      now: clock.now,
+      setTimeout: clock.setTimeout,
+      clearTimeout: clock.clearTimeout,
+      enqueue: (name, properties, options) => captured.push({ signal: { id: "", name, properties }, options }),
+    });
+    clock.advance(THRESHOLDS.idleMs + 1);
+    const idle = captured.find(entry => entry.signal.name === "$inactivity");
+    expect(idle?.signal.properties.$duration_ms).toBe(THRESHOLDS.idleMs + 1);
+    expect(idle?.options?.touchSession).toBe(false);
+  } finally {
+    stop?.();
+    (Reflect.get(globalThis, STOP_KEY) as (() => void) | undefined)?.();
+    globalThis.Worker = originalWorker;
+  }
+});
+
+test("pagehide judges a click whose deadline has not fired", () => {
+  const originalWorker = globalThis.Worker;
+  const captured: Captured[] = [];
+  const clock = clockHarness();
+  const listeners = spyOn(window, "addEventListener");
+  let stop: (() => void) | undefined;
+  try {
+    globalThis.Worker = synchronousWorker();
+    document.body.innerHTML = '<button data-turmeric-name="Pay">Pay</button>';
+    stop = installFrustration({
+      maskAllText: false,
+      now: clock.now,
+      setTimeout: clock.setTimeout,
+      clearTimeout: clock.clearTimeout,
+      enqueue: (name, properties, options) => captured.push({ signal: { id: "", name, properties }, options }),
+    });
+    clock.advance(2400);
+    document.querySelector("button")!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    clock.advance(200);
+    const leave = listeners.mock.calls.find(([type]) => type === "pagehide")![1] as EventListener;
+    leave(new Event("pagehide"));
+    expect(captured.map(entry => entry.signal.name)).toEqual(["$dead_click", "$frustration_score"]);
+    expect(captured[1]!.signal.properties).toMatchObject({
+      $frustration_score: 10, $frustration_counts: { dead_click: 1 },
+    });
+  } finally {
+    stop?.();
+    listeners.mockRestore();
+    (Reflect.get(globalThis, STOP_KEY) as (() => void) | undefined)?.();
+    globalThis.Worker = originalWorker;
+    document.body.innerHTML = "";
+  }
+});
+
+for (const suffix of ["", "?utm=x", "#details", "?utm=x#details"]) {
+  for (const worker of [false, true]) {
+    test(`idle stretch counts once on leave: ${suffix || "pathname"}, worker=${worker}`, () => {
+      const originalWorker = globalThis.Worker;
+      const originalHref = location.href;
+      const captured: Captured[] = [];
+      const clock = clockHarness();
+      const listeners = spyOn(window, "addEventListener");
+      let stop: (() => void) | undefined;
+      try {
+        history.replaceState({}, "", `/orders/123${suffix}`);
+        globalThis.Worker = worker ? synchronousWorker()
+          : class { constructor() { throw new Error("CSP"); } } as unknown as typeof Worker;
+        stop = installFrustration({
+          maskAllText: false,
+          now: clock.now,
+          setTimeout: clock.setTimeout,
+          clearTimeout: clock.clearTimeout,
+          enqueue: (name, properties, options) => captured.push({ signal: { id: "", name, properties }, options }),
+        });
+        clock.advance(10001);
+        const leave = listeners.mock.calls.find(([type]) => type === "pagehide")![1] as EventListener;
+        leave(new Event("pagehide"));
+        expect(captured.map(entry => entry.signal.name)).toEqual([
+          "$inactivity", "$zero_click_page", "$frustration_score",
+        ]);
+        expect(captured[0]!.signal.properties.$duration_ms).toBe(10001);
+        expect(captured[2]!.signal.properties).toMatchObject({
+          $frustration_score: 10, $frustration_counts: { inactivity: 1, zero_click_page: 1 },
+        });
+      } finally {
+        stop?.();
+        listeners.mockRestore();
+        globalThis.Worker = originalWorker;
+        history.replaceState({}, "", originalHref);
+      }
+    });
+  }
+}

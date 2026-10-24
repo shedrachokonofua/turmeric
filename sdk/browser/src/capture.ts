@@ -40,7 +40,7 @@ export interface Capture {
   enqueue(
     eventName: string,
     properties: Record<string, unknown>,
-    options?: { distinctId?: string; pageUrl?: string },
+    options?: { distinctId?: string; pageUrl?: string; touchSession?: boolean },
   ): void;
   droppedByRateLimit(): number;
 }
@@ -64,7 +64,11 @@ export function createCapture(opts: CaptureOptions): Capture {
           return;
         }
       }
-      const sessionId = opts.sessionId();
+      // Timer-derived signals must not keep a session alive. Reading the id
+      // may still start one when none exists, because every event carries one.
+      const sessionId = options.touchSession === false && opts.peekSessionId
+        ? opts.peekSessionId()
+        : opts.sessionId();
       const event = buildEvent(opts, sessionId, eventName, properties, options.distinctId, options.pageUrl);
       const final = opts.beforeSend ? opts.beforeSend(event) : event;
       if (final !== null) {
@@ -87,7 +91,7 @@ export function registerCapture(capture: Capture): void {
 export function enqueue(
   eventName: string,
   properties: Record<string, unknown>,
-  options?: { distinctId?: string; pageUrl?: string },
+  options?: { distinctId?: string; pageUrl?: string; touchSession?: boolean },
 ): void {
   if (registered === null) {
     throw new Error("enqueue called before init");

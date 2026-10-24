@@ -150,3 +150,18 @@ describe("client rate cap", () => {
     expect(capture.droppedByRateLimit()).toBe(3);
   });
 });
+
+test("touchSession false reads the active session without recording activity", () => {
+  let peeks = 0;
+  let touches = 0;
+  const { capture, pushed } = harness({
+    peekSessionId: () => { peeks += 1; return "sess-idle"; },
+    sessionId: () => { touches += 1; return "sess-idle"; },
+  });
+  capture.enqueue("$inactivity", {}, { touchSession: false });
+  expect(peeks).toBe(1);
+  expect(touches).toBe(0);
+  expect(pushed[0]!.session_id).toBe("sess-idle");
+  capture.enqueue("click", {});
+  expect(touches).toBe(1);
+});
