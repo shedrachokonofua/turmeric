@@ -204,7 +204,8 @@ fn run_worker(config: &Config) -> Result<()> {
             let client = async_nats::connect(&config.nats.url)
                 .await
                 .with_context(|| format!("connecting to NATS at {}", config.nats.url))?;
-            if let Some(storage) = object_storage(config)? {
+            let storage = object_storage(config)?;
+            if let Some(storage) = &storage {
                 storage
                     .verify_bucket()
                     .await
@@ -214,6 +215,12 @@ fn run_worker(config: &Config) -> Result<()> {
             turmeric_ingest::stream::ensure_stream(&js, &stream_settings(config))
                 .await
                 .context("ensuring the ingest stream")?;
+            let symbolicator = std::sync::Arc::new(tokio::sync::Mutex::new(
+                turmeric_symbolicate::Symbolicator::new(
+                    turmeric_symbolicate::DEFAULT_CACHE_BYTES,
+                    turmeric_telemetry::metrics(),
+                ),
+            ));
             turmeric_store::writer::run(
                 js,
                 clickhouse_client(config),
@@ -222,6 +229,8 @@ fn run_worker(config: &Config) -> Result<()> {
                     network_days: config.retention.network_days,
                     retention_days: config.project.retention_days,
                     metrics: turmeric_telemetry::metrics(),
+                    object_storage: storage,
+                    symbolicator,
                 },
                 shutdown_signal(),
             )

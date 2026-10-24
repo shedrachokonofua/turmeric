@@ -21,6 +21,7 @@ sha2.workspace = true
 tokio = { workspace = true, features = ["macros", "time"] }
 tracing.workspace = true
 turmeric-protocol.workspace = true
+turmeric-symbolicate.workspace = true
 turmeric-telemetry.workspace = true
 uuid.workspace = true
 url.workspace = true

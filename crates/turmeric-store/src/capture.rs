@@ -3,8 +3,9 @@ use anyhow::{Context as _, Result};
 use chrono::{DateTime, TimeDelta, Utc};
 use clickhouse::Client;
 use serde::Serialize;
-use sha2::{Digest, Sha256};
+
 use turmeric_protocol::{ingested::*, replay_index::*};
+use turmeric_symbolicate::{ErrorInput, SymbolicatedError};
 use uuid::Uuid;
 
 macro_rules! capture_row {
@@ -37,7 +38,7 @@ capture_row!(NetworkRow {
 });
 capture_row!(ErrorRow {
     kind: &'a str, level: &'a str, r#type: &'a str, count: u32, message: &'a str,
-    raw_stack: String, fingerprint: String, args: String, release: &'a str, url: &'a str,
+    raw_stack: String, fingerprint: String, symbolicated_stack: String, args: String, release: &'a str, url: &'a str,
 });
 capture_row!(VitalRow {
     name: &'a str, value: f64, rating: &'a str, navigation_type: &'a str,
@@ -114,25 +115,9 @@ fn network_row<'a>(
 fn error_row<'a>(
     batch: &'a IngestedErrors,
     r: &'a IngestedErrorRecord,
+    symbolicated: &SymbolicatedError,
     days: u32,
 ) -> Result<ErrorRow<'a>> {
-    // Until symbolication supplies in_app flags, same-origin frames are the
-    // provisional application frames. Exclude message text (often contains PII).
-    let origin = url::Url::parse(&r.url).ok().map(|u| u.origin());
-    let mut hash = Sha256::new();
-    hash.update(serde_json::to_vec(&r.type_name)?);
-    for frame in r
-        .stack
-        .iter()
-        .filter(|f| {
-            origin
-                .as_ref()
-                .is_some_and(|origin| url::Url::parse(&f.url).is_ok_and(|u| &u.origin() == origin))
-        })
-        .take(5)
-    {
-        hash.update(serde_json::to_vec(frame)?);
-    }
     Ok(ErrorRow {
         project_id: &batch.project_id,
         uuid: r.uuid,
@@ -148,11 +133,8 @@ fn error_row<'a>(
         count: r.count,
         message: &r.message,
         raw_stack: serde_json::to_string(&r.stack)?,
-        fingerprint: hash
-            .finalize()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect(),
+        fingerprint: symbolicated.fingerprint.clone(),
+        symbolicated_stack: serde_json::to_string(&symbolicated.frames)?,
         args: serde_json::to_string(&r.args)?,
         release: &r.release,
         url: &r.url,
@@ -256,13 +238,46 @@ channel_insert!(
     network_row,
     "turmeric.network"
 );
-channel_insert!(
-    insert_errors,
-    IngestedErrors,
-    ErrorRow,
-    error_row,
-    "turmeric.errors"
-);
+pub async fn insert_errors(
+    client: &Client,
+    batch: &IngestedErrors,
+    token: &str,
+    days: u32,
+    symbolicator: &mut turmeric_symbolicate::Symbolicator,
+    artifacts: &mut crate::symbolicate::StoredMaps,
+) -> Result<()> {
+    let mut rows = Vec::with_capacity(batch.records.len());
+    for record in &batch.records {
+        let symbolicated = symbolicator
+            .symbolicate(
+                artifacts,
+                ErrorInput {
+                    project: &batch.project_id,
+                    release: &record.release,
+                    page: &record.url,
+                    exception_type: &record.type_name,
+                    message: &record.message,
+                    stack: &record.stack,
+                },
+            )
+            .await;
+        rows.push(error_row(batch, record, &symbolicated, days)?);
+    }
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let mut insert = client
+        .insert_unescaped::<ErrorRow<'_>>("turmeric.errors")
+        .await?
+        .with_setting("insert_deduplication_token", token)
+        .with_setting("deduplicate_blocks_in_dependent_materialized_views", "1")
+        .with_setting("async_insert", "0");
+    for row in &rows {
+        insert.write(row).await?;
+    }
+    insert.end().await?;
+    Ok(())
+}
 channel_insert!(
     insert_vitals,
     IngestedVitals,

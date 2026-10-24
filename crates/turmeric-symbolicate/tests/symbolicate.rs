@@ -46,9 +46,9 @@ fn frame(js: &str, needle: &str) -> IngestedStackFrame {
         column: Some((js.find(needle).unwrap() + 1) as u32),
     }
 }
-fn run(
+async fn run(
     s: &mut Symbolicator,
-    store: &Store<'_>,
+    store: &mut Store<'_>,
     release: &str,
     message: &str,
     stack: &[IngestedStackFrame],
@@ -64,32 +64,34 @@ fn run(
             stack,
         },
     )
+    .await
 }
 
-#[test]
-fn original_coordinates_release_stability_and_distinct_sites() {
+#[tokio::test]
+async fn original_coordinates_release_stability_and_distinct_sites() {
     let metrics = Metrics::in_memory();
     let mut s = Symbolicator::new(8192, metrics.clone());
-    let store = store();
-    let first = run(&mut s, &store, "a", "user 123", &[frame(JS_A, "checkout")]);
+    let mut store = store();
+    let first = run(&mut s, &mut store, "a", "user 123", &[frame(JS_A, "checkout")]).await;
     let o = first.frames[0].original.as_ref().unwrap();
     assert_eq!(
         (&*o.source, o.function.as_deref(), o.line, o.column),
         ("app.js", Some("checkout"), 1, 17)
     );
-    let second = run(&mut s, &store, "b", "different", &[frame(JS_B, "checkout")]);
+    let second = run(&mut s, &mut store, "b", "different", &[frame(JS_B, "checkout")]).await;
     assert_eq!(first.fingerprint, second.fingerprint);
-    let other = run(&mut s, &store, "a", "user 123", &[frame(JS_A, "receipt")]);
+    let other = run(&mut s, &mut store, "a", "user 123", &[frame(JS_A, "receipt")]).await;
     assert_ne!(first.fingerprint, other.fingerprint);
     let mut external = frame(JS_A, "receipt");
     external.url = "https://vendor.test/assets/app.js".into();
     let with_vendor = run(
         &mut s,
-        &store,
+        &mut store,
         "a",
         "ignored",
         &[frame(JS_A, "checkout"), external],
-    );
+    )
+    .await;
     assert!(!with_vendor.frames[1].in_app);
     assert_eq!(first.fingerprint, with_vendor.fingerprint);
     let snapshot = metrics.snapshot();
@@ -103,48 +105,65 @@ fn original_coordinates_release_stability_and_distinct_sites() {
     );
 }
 
-#[test]
-fn failures_preserve_raw_and_template_fallback() {
+#[tokio::test]
+async fn failures_preserve_raw_and_template_fallback() {
     let mut s = Symbolicator::new(1024, Metrics::in_memory());
     let mut store = Store::default();
     let raw = frame(JS_A, "checkout");
     let missing = run(
         &mut s,
-        &store,
+        &mut store,
         "a",
         "order 123 id a12b",
         std::slice::from_ref(&raw),
-    );
+    )
+    .await;
     assert_eq!(missing.frames[0].raw, raw);
     assert_eq!(missing.frames[0].reason, Some(Reason::MissingMap));
     assert_eq!(
         missing.fingerprint,
-        run(&mut s, &store, "b", "order 456 id f99e", &[]).fingerprint
+        run(&mut s, &mut store, "b", "order 456 id f99e", &[])
+            .await
+            .fingerprint
     );
     assert_ne!(
         missing.fingerprint,
-        run(&mut s, &store, "b", "payment failed", &[]).fingerprint
+        run(&mut s, &mut store, "b", "payment failed", &[])
+            .await
+            .fingerprint
     );
     store
         .maps
         .insert("sourcemaps/p/a/assets/app.js.map".into(), b"not json");
     assert_eq!(
-        run(&mut s, &store, "a", "", std::slice::from_ref(&raw)).frames[0].reason,
+        run(&mut s, &mut store, "a", "", std::slice::from_ref(&raw))
+            .await
+            .frames[0]
+            .reason,
         Some(Reason::InvalidMap)
     );
     store.unavailable = true;
     assert_eq!(
-        run(&mut s, &store, "a", "", std::slice::from_ref(&raw)).frames[0].reason,
+        run(&mut s, &mut store, "a", "", std::slice::from_ref(&raw))
+            .await
+            .frames[0]
+            .reason,
         Some(Reason::Unavailable)
     );
     assert_eq!(
-        run(&mut s, &store, "", "", std::slice::from_ref(&raw)).frames[0].reason,
+        run(&mut s, &mut store, "", "", std::slice::from_ref(&raw))
+            .await
+            .frames[0]
+            .reason,
         Some(Reason::MissingRelease)
     );
     let mut zero = raw.clone();
     zero.column = Some(0);
     assert_eq!(
-        run(&mut s, &store, "a", "", &[zero]).frames[0].reason,
+        run(&mut s, &mut store, "a", "", &[zero])
+            .await
+            .frames[0]
+            .reason,
         Some(Reason::InvalidCoordinates)
     );
     store.unavailable = false;
@@ -153,13 +172,16 @@ fn failures_preserve_raw_and_template_fallback() {
         .maps
         .insert("sourcemaps/p/a/assets/app.js.map".into(), &oversized);
     assert_eq!(
-        run(&mut s, &store, "a", "", &[raw]).frames[0].reason,
+        run(&mut s, &mut store, "a", "", &[raw])
+            .await
+            .frames[0]
+            .reason,
         Some(Reason::OversizedMap)
     );
 }
 
-#[test]
-fn stored_directive_is_local_key_only_and_scoped() {
+#[tokio::test]
+async fn stored_directive_is_local_key_only_and_scoped() {
     let mut s = Symbolicator::new(8192, Metrics::in_memory());
     let mut store = Store {
         directive: Some("https://untrusted.test/private/custom.map?x=1"),
@@ -169,32 +191,40 @@ fn stored_directive_is_local_key_only_and_scoped() {
         .maps
         .insert("sourcemaps/p/a/private/custom.map".into(), A);
     assert!(
-        run(&mut s, &store, "a", "", &[frame(JS_A, "checkout")]).frames[0]
+        run(&mut s, &mut store, "a", "", &[frame(JS_A, "checkout")])
+            .await
+            .frames[0]
             .original
             .is_some()
     );
     assert_eq!(
-        run(&mut s, &store, "b", "", &[frame(JS_A, "checkout")]).frames[0].reason,
+        run(&mut s, &mut store, "b", "", &[frame(JS_A, "checkout")])
+            .await
+            .frames[0]
+            .reason,
         Some(Reason::MissingMap)
     );
     store.directive = Some("data:application/json,{}");
     assert_eq!(
-        run(&mut s, &store, "a", "", &[frame(JS_A, "checkout")]).frames[0].reason,
+        run(&mut s, &mut store, "a", "", &[frame(JS_A, "checkout")])
+            .await
+            .frames[0]
+            .reason,
         Some(Reason::InvalidUrl)
     );
 }
 
-#[test]
-fn cache_bytes_eviction_and_oversized_bypass() {
-    let store = store();
+#[tokio::test]
+async fn cache_bytes_eviction_and_oversized_bypass() {
+    let mut store = store();
     let mut s = Symbolicator::new(usize::MAX, Metrics::in_memory());
     let f = frame(JS_A, "checkout");
-    run(&mut s, &store, "a", "", std::slice::from_ref(&f));
+    run(&mut s, &mut store, "a", "", std::slice::from_ref(&f)).await;
     let one = s.cache_bytes();
     assert!(one > A.len());
     let mut s = Symbolicator::new(one, Metrics::in_memory());
     for release in ["a", "b", "a"] {
-        let result = run(&mut s, &store, release, "", std::slice::from_ref(&f));
+        let result = run(&mut s, &mut store, release, "", std::slice::from_ref(&f)).await;
         assert!(result.frames[0].original.is_some());
         assert!(s.cache_bytes() <= one);
     }
@@ -202,7 +232,9 @@ fn cache_bytes_eviction_and_oversized_bypass() {
     let mut s = Symbolicator::new(one - 1, Metrics::in_memory());
     for _ in 0..2 {
         assert!(
-            run(&mut s, &store, "a", "", std::slice::from_ref(&f)).frames[0]
+            run(&mut s, &mut store, "a", "", std::slice::from_ref(&f))
+                .await
+                .frames[0]
                 .original
                 .is_some()
         );

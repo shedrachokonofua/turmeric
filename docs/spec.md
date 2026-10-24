@@ -283,12 +283,16 @@ written by that request; `bytes_deduped` counts extracted bytes already present.
 A retry adds none of the three. A shredded session is `410 session_shredded`
 and cannot mint another DEK.
 
-Until symbolication supplies in-app frame flags, provisional error fingerprints
-hash the type and first five same-origin frames (frame origin versus page URL).
-Message text is excluded. Symbolicated stacks and endpoint pattern IDs remain
-empty until their definitions/workers exist. The current ingest contract carries
-no error trace ID or vital page URL/release; these columns remain empty rather
-than inferred from unrelated records.
+The errors worker symbolicates each record before INSERT. `fingerprint` is
+`turmeric-symbolicate` v1 and `symbolicated_stack` is the JSON frame array
+(raw frame, `in_app`, original location, and `reason` when unresolved). There
+is no later UPDATE. A missing map, invalid map, oversized map or storage
+failure keeps the raw frame with that reason and the fallback fingerprint;
+the batch is still inserted and acked. One bounded symbolicator (8 MiB parsed
+cache) is shared by the worker and reads `[object_storage]`; with no object
+storage every frame is `missing_map`. `ErrorRecord.count` stays one row.
+The ingest contract carries no error trace ID or vital page URL/release; those
+columns stay empty rather than inferred.
 
 
 ### 8.2 Object storage (Ceph RGW)
@@ -337,14 +341,16 @@ frames, not failed event ingestion. SDK frame lines and columns are one-based;
 source-map lookup columns are zero-based (subtract one on lookup, add one on
 output); source-map lines remain one-based.
 
-`turmeric-symbolicate` exposes row-ready raw/original frames, explicit failure
-reasons and versioned fingerprints without worker wiring. Its crate docs define
-the exact v1 hash and coordinate conventions. The parsed-token LRU defaults to
-8 MiB of accounted retained allocations; oversized entries are used once, not
-cached. Stored build artifacts may supply a `sourceMappingURL`; only its local
-project/release map key is read, never its remote URL. Invalidate the cache on
-artifact replacement. Metrics: `turmeric.symbolicate.cache` (`result=hit|miss`)
-and `turmeric.symbolicate.duration` (seconds); no tenant or URL labels.
+`turmeric-symbolicate` is the algorithm; the errors worker in `turmeric-store`
+owns storage. On a cache miss it calls `Artifacts::load_map` (bounded by the
+16 MiB cap via `Storage::get_limited`) and then `Artifacts::map`. Cache hits
+do not read storage. Crate docs define the v1 hash and one-based coordinates.
+The parsed-token LRU defaults to 8 MiB of accounted retained allocations;
+oversized entries are used once, not cached. A stored build artifact may supply
+`sourceMappingURL`; only its local project/release key is read. Call `clear`
+after an artifact PUT or DELETE. Metrics: `turmeric.symbolicate.cache`
+(`result=hit|miss`) and `turmeric.symbolicate.duration` (seconds); no tenant
+or URL labels.
 
 The small symbolication fixtures were generated once from `tests/fixtures/app.js`
 inside `crates/turmeric-symbolicate` using terser 5.44.0 with `--module --compress`,

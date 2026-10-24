@@ -16,5 +16,13 @@ turmeric-protocol.workspace = true
 turmeric-telemetry.workspace = true
 url.workspace = true
 
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt"] }
+
+[[example]]
+name = "fixture"
+
+[dependencies.tokio]
+workspace = true
+features = ["rt"]

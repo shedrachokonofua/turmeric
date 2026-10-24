@@ -31,6 +31,14 @@ const RETENTION_DAYS: u32 = 365;
 fn unique_project(label: &str) -> String {
     format!("{label}-{}", Uuid::new_v4().simple())
 }
+fn test_symbolicator() -> std::sync::Arc<tokio::sync::Mutex<turmeric_symbolicate::Symbolicator>> {
+    std::sync::Arc::new(tokio::sync::Mutex::new(
+        turmeric_symbolicate::Symbolicator::new(
+            turmeric_symbolicate::DEFAULT_CACHE_BYTES,
+            turmeric_telemetry::Metrics::in_memory(),
+        ),
+    ))
+}
 
 /// A dedup token no earlier run has used. ClickHouse keeps tokens in its dedup
 /// window, so a fixed token would silently drop an insert from a later run.
@@ -246,6 +254,8 @@ async fn a_redelivered_stream_message_creates_no_duplicates() {
         network_days: 30,
         retention_days: RETENTION_DAYS,
         metrics: metrics.clone(),
+        object_storage: None,
+        symbolicator: test_symbolicator(),
     };
 
     let mut messages = consumer.messages().await.expect("messages");
@@ -332,6 +342,8 @@ async fn an_undecodable_payload_is_terminated_not_redelivered() {
         network_days: 30,
         retention_days: RETENTION_DAYS,
         metrics: turmeric_telemetry::Metrics::in_memory(),
+        object_storage: None,
+        symbolicator: test_symbolicator(),
     };
     let mut messages = consumer.messages().await.expect("messages");
     let message = messages.next().await.expect("a delivery").expect("ok");
@@ -371,6 +383,8 @@ async fn starting_the_writer_updates_an_existing_consumer_to_its_settings() {
         network_days: 30,
         retention_days: RETENTION_DAYS,
         metrics: turmeric_telemetry::Metrics::in_memory(),
+        object_storage: None,
+        symbolicator: test_symbolicator(),
     };
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let writer = tokio::spawn(writer::run(js.clone(), client, settings, async move {
@@ -429,6 +443,8 @@ async fn the_writer_stores_a_published_batch_end_to_end() {
         network_days: 30,
         retention_days: RETENTION_DAYS,
         metrics: metrics.clone(),
+        object_storage: None,
+        symbolicator: test_symbolicator(),
     };
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let writer = tokio::spawn(writer::run(
@@ -479,6 +495,8 @@ async fn capture_channels_redeliver_once_and_aggregate_one_session() {
         network_days: 30,
         retention_days: 365,
         metrics: turmeric_telemetry::Metrics::in_memory(),
+        object_storage: None,
+        symbolicator: test_symbolicator(),
     };
     let consumer = stream
         .create_consumer(jetstream::consumer::pull::Config {
@@ -632,6 +650,8 @@ async fn an_unparseable_network_url_does_not_block_or_retry_its_batch() {
         network_days: 30,
         retention_days: RETENTION_DAYS,
         metrics: turmeric_telemetry::Metrics::in_memory(),
+        object_storage: None,
+        symbolicator: test_symbolicator(),
     };
     let consumer = stream
         .create_consumer(jetstream::consumer::pull::Config {

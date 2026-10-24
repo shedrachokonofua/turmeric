@@ -26,15 +26,16 @@
 //! DELETE happen in the API and never reach this cache: call `clear` after either
 //! (or use a fresh symbolicator), otherwise entries live until eviction.
 //!
-//! Workers can preload bounded artifact bytes asynchronously, implement
-//! [`Artifacts`] over that snapshot, and serialize [`SymbolicatedError`] directly
-//! into their error-row payload. Storage failures must be returned as `Unavailable`,
-//! absence as `MissingMap`. This crate intentionally does not wire a worker.
+//! The worker preloads bounded artifact bytes asynchronously through
+//! [`Artifacts::load_map`], implements [`Artifacts::map`] over that snapshot,
+//! and serializes [`SymbolicatedError`] into the error row before INSERT.
+//! Storage failures must be returned as `Unavailable`, absence as `MissingMap`.
+//! Cache hits never call `load_map`.
 
 use regex::Regex;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::{collections::LinkedList, mem::size_of, sync::LazyLock, time::Instant};
+use std::{collections::LinkedList, future::Future, mem::size_of, sync::LazyLock, time::Instant};
 use turmeric_objects::sourcemap_key;
 use turmeric_protocol::ingested::IngestedStackFrame;
 use turmeric_telemetry::Metrics;
@@ -47,9 +48,22 @@ pub const DEFAULT_CACHE_BYTES: usize = 8 * 1024 * 1024;
 
 /// Only stored bytes may be returned. Implementations must enforce `limit`
 /// during reads, not after allocating an arbitrarily large object.
-pub trait Artifacts {
-    /// Bytes stored for `key`. Return `MissingMap` when absent, `OversizedMap`
-    /// when the object exceeds `limit`, and `Unavailable` on storage failure.
+pub trait Artifacts: Send {
+    /// Loads `key` without retaining more than `limit` bytes. Return
+    /// `MissingMap` when absent, `OversizedMap` when the object exceeds
+    /// `limit`, and `Unavailable` on storage failure. Called only on a cache
+    /// miss; the result is then borrowed through [`Self::map`].
+    fn load_map(
+        &mut self,
+        key: &str,
+        limit: usize,
+    ) -> impl Future<Output = Result<(), Reason>> + Send {
+        let _ = (key, limit);
+        async { Err(Reason::MissingMap) }
+    }
+    /// Bytes stored for `key`, after [`Self::load_map`] for a miss. Return
+    /// `MissingMap` when absent, `OversizedMap` when the object exceeds
+    /// `limit`, and `Unavailable` on storage failure.
     fn map(&self, key: &str, limit: usize) -> Result<&[u8], Reason>;
     /// Optional directive extracted from an already stored build artifact.
     /// Never obtain it by fetching the client URL. `None` uses upload naming.
@@ -173,9 +187,10 @@ impl Symbolicator {
 
     /// Symbolicates one error record. Never fails: an unresolved frame keeps
     /// its raw fields plus a `reason`, so the row can always be inserted.
-    pub fn symbolicate(
+    /// Uncached maps are loaded through [`Artifacts::load_map`] before lookup.
+    pub async fn symbolicate(
         &mut self,
-        artifacts: &impl Artifacts,
+        artifacts: &mut impl Artifacts,
         input: ErrorInput<'_>,
     ) -> SymbolicatedError {
         let ErrorInput {
@@ -188,27 +203,27 @@ impl Symbolicator {
         } = input;
         let started = Instant::now();
         let page = http_url(page).ok();
-        let frames: Vec<_> = stack
-            .iter()
-            .map(|raw| {
-                let file = http_url(&raw.url).ok();
-                let in_app = file
-                    .as_ref()
-                    .zip(page.as_ref())
-                    .is_some_and(|(frame, page)| frame.origin() == page.origin());
-                let result = self.resolve(artifacts, project, release, raw, file.as_ref());
-                let (original, reason) = match result {
-                    Ok(original) => (Some(original), None),
-                    Err(reason) => (None, Some(reason)),
-                };
-                Frame {
-                    raw: raw.clone(),
-                    in_app,
-                    original,
-                    reason,
-                }
-            })
-            .collect();
+        let mut frames = Vec::with_capacity(stack.len());
+        for raw in stack {
+            let file = http_url(&raw.url).ok();
+            let in_app = file
+                .as_ref()
+                .zip(page.as_ref())
+                .is_some_and(|(frame, page)| frame.origin() == page.origin());
+            let result = self
+                .resolve(artifacts, project, release, raw, file.as_ref())
+                .await;
+            let (original, reason) = match result {
+                Ok(original) => (Some(original), None),
+                Err(reason) => (None, Some(reason)),
+            };
+            frames.push(Frame {
+                raw: raw.clone(),
+                in_app,
+                original,
+                reason,
+            });
+        }
         let fingerprint = fingerprint(exception_type, message, &frames);
         self.metrics.record_symbolication(started.elapsed());
         SymbolicatedError {
@@ -217,9 +232,9 @@ impl Symbolicator {
         }
     }
 
-    fn resolve(
+    async fn resolve(
         &mut self,
-        artifacts: &impl Artifacts,
+        artifacts: &mut impl Artifacts,
         project: &str,
         release: &str,
         frame: &IngestedStackFrame,
@@ -255,6 +270,7 @@ impl Symbolicator {
             entry
         } else {
             self.metrics.record_symbolication_cache(false);
+            artifacts.load_map(&key, MAX_MAP_BYTES).await?;
             let bytes = artifacts.map(&key, MAX_MAP_BYTES)?;
             if bytes.len() > MAX_MAP_BYTES {
                 return Err(Reason::OversizedMap);
