@@ -1,100 +1,159 @@
 import { buildElementChain, isIgnored, isSensitive, resolveElementName } from "./elements.ts";
 import { onError } from "./errors.ts";
-import { createDetector, type Fact, type Signal } from "./frustration-logic.ts";
+import { createDetector, THRESHOLDS, type Fact, type Signal } from "./frustration-logic.ts";
+import { onNavigate } from "./navigation.ts";
 import { onNetwork } from "./network.ts";
 
 export const STOP_KEY = Symbol.for("turmeric.frustration.stop");
-export function installFrustration(options: {
+
+export interface FrustrationOptions {
   enqueue: (name: string, properties: Record<string, unknown>) => void;
   maskAllText: boolean;
-}): () => void {
+  /** Test seams; production uses the page's own clock and timers. */
+  now?: () => number;
+  setTimeout?: (run: () => void, ms: number) => unknown;
+  clearTimeout?: (handle: unknown) => void;
+}
+
+/**
+ * Lazy main-thread adapter: DOM and diagnostic facts go to the pure detector
+ * in a blob worker, or to the same detector on this thread when CSP blocks
+ * workers. Timers only exist while a click is still awaiting its rage/dead
+ * deadline; this module schedules no interval.
+ */
+export function installFrustration(options: FrustrationOptions): () => void {
   (Reflect.get(globalThis, STOP_KEY) as (() => void) | undefined)?.();
   if (typeof document === "undefined") return () => {};
-  let stopped = false, sequence = 0;
+
+  let stopped = false;
+  let sequence = 0;
   const targets = new WeakMap<Element, number>();
-  const seen = new Set<string>();
+  const timers = new Set<unknown>();
   const journal: Fact[] = [];
+  const now = options.now ?? (() => performance.now());
+  const later = options.setTimeout ?? ((run, ms) => setTimeout(run, ms));
+  const cancel = options.clearTimeout ?? ((handle) => clearTimeout(handle as number));
   let worker: Worker | undefined;
   let blobUrl: string | undefined;
+
   const emit = (signal: Signal) => {
     if (stopped || seen.has(signal.id)) return;
     seen.add(signal.id);
     if (seen.size > 1000) seen.delete(seen.values().next().value!);
     options.enqueue(signal.name, signal.properties);
   };
-  let detect = createDetector(emit);
+  let detect = createDetector(emit, THRESHOLDS);
   const fallback = () => {
-    worker?.terminate(); worker = undefined;
-    if (blobUrl) { URL.revokeObjectURL(blobUrl); blobUrl = undefined; }
-    detect = createDetector(emit);
+    worker?.terminate();
+    worker = undefined;
+    if (blobUrl) {
+      URL.revokeObjectURL(blobUrl);
+      blobUrl = undefined;
+    }
+    detect = createDetector(emit, THRESHOLDS);
     for (const fact of journal) detect(fact);
   };
   try {
     blobUrl = URL.createObjectURL(new Blob([
-      `const detect = (${createDetector.toString()})(s => postMessage(s)); onmessage = e => detect(e.data);`,
+      `const limits = ${JSON.stringify(THRESHOLDS)}; const detect = (${createDetector.toString()})(s => postMessage(s), limits); onmessage = e => detect(e.data);`,
     ], { type: "text/javascript" }));
     worker = new Worker(blobUrl);
     worker.onmessage = e => emit(e.data as Signal);
-    worker.onerror = e => { e.preventDefault(); fallback(); };
+    worker.onerror = e => {
+      e.preventDefault();
+      fallback();
+    };
     worker.onmessageerror = fallback;
-  } catch { fallback(); }
-  const send = (fact: Fact) => {
+  } catch {
+    fallback();
+  }
+
+  function send(fact: Fact): void {
     if (stopped) return;
     journal.push(fact);
     while (journal.length > 2000 || (journal[0] && fact.at - journal[0].at > 30000)) journal.shift();
     if (worker) {
-      try { worker.postMessage(fact); } catch { fallback(); }
-    } else detect(fact);
-  };
-  const now = () => performance.now();
+      try {
+        worker.postMessage(fact);
+        return;
+      } catch {
+        fallback();
+      }
+    }
+    detect(fact);
+  }
+
+  function scheduleTick(at: number): void {
+    const handle = later(() => {
+      timers.delete(handle);
+      send({ kind: "tick", at: now() });
+    }, Math.max(0, at - now()));
+    timers.add(handle);
+  }
+
   const listeners: (() => void)[] = [];
   function listen(target: EventTarget, type: string, fn: EventListener) {
     target.addEventListener(type, fn, { capture: true, passive: true });
     listeners.push(() => target.removeEventListener(type, fn, true));
   }
+
   listen(document, "click", event => {
     try {
       const e = event as MouseEvent;
       const el = e.target instanceof Element ? e.target : (e.target as Node | null)?.parentElement;
       if (!el || isIgnored(el)) return;
       let target = targets.get(el);
-      if (target === undefined) { target = ++sequence; targets.set(el, target); }
+      if (target === undefined) {
+        target = ++sequence;
+        targets.set(el, target);
+      }
+      const at = now();
       const sensitive = isSensitive(el);
-      send({ kind: "click", at: now(), id: ++sequence, target, x: e.clientX, y: e.clientY,
+      send({
+        kind: "click", at, id: ++sequence, target, x: e.clientX, y: e.clientY,
         rageExcluded: !!el.closest('input[type="number"], [role="spinbutton"], [data-turmeric-increment], [data-turmeric-stepper]'),
         deadExcluded: !!el.closest("input, select, textarea, label, [contenteditable]"),
-        properties: { $elements: buildElementChain(el, sensitive, options.maskAllText),
-          $el_name: resolveElementName(el, sensitive, options.maskAllText) } });
-    } catch { /* DOM capture fails closed. */ }
+        properties: {
+          $elements: buildElementChain(el, sensitive, options.maskAllText),
+          $el_name: resolveElementName(el, sensitive, options.maskAllText),
+        },
+      });
+      // The worker has no clock: its deadlines are ticks from this thread.
+      scheduleTick(at + THRESHOLDS.rageWindowMs);
+      scheduleTick(at + THRESHOLDS.deadMs);
+    } catch {
+      // DOM capture fails closed.
+    }
   });
   listen(document, "selectionchange", () => {
     if (!document.getSelection()?.isCollapsed) send({ kind: "selection", at: now() });
   });
-  for (const type of ["focusin", "scroll"]) listen(document, type, () => send({ kind: "activity", at: now() }));
-  for (const type of ["popstate", "hashchange", "pagehide", "turmeric:navigation"]) {
-    listen(window, type, () => send({ kind: "navigation", at: now() }));
-  }
+  const offNetwork = onNetwork(send);
+
   const observer = new MutationObserver(records => {
     if (records.length) send({ kind: "mutation", at: now() });
   });
   observer.observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
-  const offNetwork = onNetwork(send);
+
+  const offNetwork = onNetwork(fact => {
+    const { at, uuid, ...rest } = fact;
+    send({ ...rest, at, uuid });
+  });
   const offError = onError(record => {
     if (record.kind === "exception" || record.kind === "unhandledrejection") {
       send({ kind: "error", at: Date.parse(record.ts) - performance.timeOrigin, uuid: record.uuid });
     }
   });
-  let href = location.href;
-  const timer = setInterval(() => {
-    if (location.href !== href) {
-      href = location.href;
-      send({ kind: "navigation", at: now() });
-    }
-    send({ kind: "tick", at: now() });
-  }, 100);
+  const offNavigate = onNavigate(() => send({ kind: "navigation", at: now() }));
+
   const stop = () => {
     stopped = true;
-    clearInterval(timer); observer.disconnect(); offNetwork(); offError();
+    for (const handle of timers) cancel(handle);
+    timers.clear();
+    observer.disconnect();
+    offNetwork();
+    offError();
+    offNavigate();
     for (const remove of listeners) remove();
     worker?.terminate();
     if (blobUrl) URL.revokeObjectURL(blobUrl);

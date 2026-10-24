@@ -15,6 +15,27 @@ interface HistoryPatchState {
   handlers: Set<() => void>;
 }
 
+const NAVIGATION_KEY = Symbol.for("turmeric.navigation.facts");
+
+/**
+ * Internal subscription for other capture modules (frustration suppression).
+ * It fires after a same-document URL change is reconciled, whether or not the
+ * navigation events themselves are enabled. Returns the unsubscribe function.
+ */
+export function onNavigate(listener: () => void): () => void {
+  let listeners = Reflect.get(globalThis, NAVIGATION_KEY) as Set<() => void> | undefined;
+  if (!listeners) Reflect.set(globalThis, NAVIGATION_KEY, listeners = new Set());
+  listeners.add(listener);
+  return () => { listeners.delete(listener); };
+}
+
+function notifyNavigate(): void {
+  const listeners = Reflect.get(globalThis, NAVIGATION_KEY) as Set<() => void> | undefined;
+  for (const listener of listeners ?? []) {
+    try { listener(); } catch { /* Consumers cannot break navigation. */ }
+  }
+}
+
 const historyPatches = new WeakMap<History, HistoryPatchState>();
 
 export function initNavigation(options: NavigationOptions = {}): () => void {
@@ -116,6 +137,7 @@ export function initNavigation(options: NavigationOptions = {}): () => void {
         emitPageleave();
         // Hooks may navigate again; attribute the view to the reconciled URL.
         currentHref = win!.location.href;
+        notifyNavigate();
         emitPageview();
       }
     } catch {

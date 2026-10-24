@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { Window } from "happy-dom";
-import { initNavigation } from "../src/navigation.ts";
+import { initNavigation, onNavigate } from "../src/navigation.ts";
 
 let cleanup = () => {};
 afterEach(() => cleanup());
@@ -28,6 +28,20 @@ test("initial view and unchanged history URLs emit no extra events", () => {
   }
   expect(events).toHaveLength(1);
   expect(touches()).toBeGreaterThan(1);
+});
+
+test("internal navigation subscription fires per URL change and unsubscribes", () => {
+  const { win } = harness();
+  let navigations = 0;
+  const off = onNavigate(() => { navigations++; });
+  win.history.pushState({}, "", "/old");
+  expect(navigations).toBe(0);
+  win.history.pushState({}, "", "/route");
+  expect(navigations).toBe(1);
+  off();
+  win.history.pushState({}, "", "/later");
+  expect(navigations).toBe(1);
+  cleanup();
 });
 
 test("successful history changes leave the old URL then view the new URL", () => {

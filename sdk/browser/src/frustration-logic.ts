@@ -9,14 +9,60 @@ export type Fact = ClickFact
   | { kind: "end"; at: number; uuid: string; failed: boolean; trace_id?: string };
 export interface Signal { id: string; name: string; properties: Record<string, unknown> }
 
-/** Self-contained so its exact implementation can also run in a CSP-permitted blob worker. */
-export function createDetector(emit: (signal: Signal) => void) {
-  // Milliseconds and CSS pixels. Keep these named thresholds in sync with spec/frustration.md.
-  const RAGE_COUNT = 3, RAGE_WINDOW_MS = 1000, RAGE_RADIUS_PX = 30;
-  const DEAD_MS = 2500, SLOW_MS = 3000, ERROR_MS = 1000, API_MS = 2000;
-  const RETAIN_MS = 30000, MAX_CLICKS = 100, MAX_REQUESTS = 200;
-  type Pending = { click: ClickFact; response: boolean; activity: boolean; suppressed: boolean; dead: boolean; rage: boolean };
+/**
+ * Frustration thresholds in milliseconds and CSS pixels, documented in
+ * `spec/frustration.md`. Windows are inclusive unless stated otherwise; slow
+ * click is the only strict boundary. A copy is passed to the worker, so the
+ * detector source never references module scope.
+ */
+export interface Thresholds {
+  rageCount: number;
+  rageWindowMs: number;
+  rageRadiusPx: number;
+  deadMs: number;
+  slowMs: number;
+  errorMs: number;
+  apiMs: number;
+}
+
+export const THRESHOLDS: Thresholds = {
+  rageCount: 3,
+  rageWindowMs: 1000,
+  rageRadiusPx: 30,
+  deadMs: 2500,
+  slowMs: 3000,
+  errorMs: 1000,
+  apiMs: 2000,
+};
+
+interface Pending {
+  click: ClickFact;
+  responded: boolean;
+  activity: boolean;
+  selected: boolean;
+  rageSelected: boolean;
+  navigated: boolean;
+  dead: boolean;
+  rage: boolean;
+}
+
+/**
+ * Pure, bounded frustration detector. It runs unchanged inside the worker
+ * blob, so the body must stay self-contained: only parameters, locals and
+ * the passed thresholds. The adapter drives it with monotonic
+ * `performance.now()` timestamps.
+ */
+export function createDetector(
+  emit: (signal: Signal) => void,
+  limits: Thresholds,
+): (fact: Fact) => void {
+  const { rageCount, rageWindowMs, rageRadiusPx, deadMs, slowMs, errorMs, apiMs } = limits;
+  const retainMs = 30000;
+  const maxClicks = 100;
+  const maxRequests = 200;
   let clicks: Pending[] = [];
+  const requests = new Map<string, Pending>();
+
   function latest(at: number, window: number): Pending | undefined {
     for (let i = clicks.length - 1; i >= 0; i--) {
       const p = clicks[i]!;
@@ -24,59 +70,83 @@ export function createDetector(emit: (signal: Signal) => void) {
     }
     return undefined;
   }
-  const requests = new Map<string, Pending>();
-  function signal(p: Pending, type: string, refs: Record<string, unknown> = {}) {
-    emit({ id: `${p.click.id}:${type}:${String(refs.$error_uuid ?? refs.$network_uuid ?? "")}`,
-      name: `$${type}`, properties: { ...p.click.properties, $frustration_type: type,
-        $click_id: p.click.id, $click_ts: p.click.at, ...refs } });
+
+  function signal(p: Pending, type: string, refs: Record<string, unknown> = {}): void {
+    const reference = String(refs.$error_uuid ?? refs.$network_uuid ?? "");
+    emit({
+      id: `${p.click.id}:${type}:${reference}`,
+      name: `$${type}`,
+      properties: {
+        ...p.click.properties,
+        $frustration_type: type,
+        $click_id: p.click.id,
+        $click_ts: p.click.at,
+        ...refs,
+      },
+    });
   }
+
   return (fact: Fact) => {
-    clicks = clicks.filter(p => fact.at - p.click.at <= RETAIN_MS);
-    for (const [id, p] of requests) if (fact.at - p.click.at > RETAIN_MS) requests.delete(id);
+    clicks = clicks.filter(p => fact.at - p.click.at <= retainMs);
+    for (const [id, p] of requests) if (fact.at - p.click.at > retainMs) requests.delete(id);
+
     if (fact.kind === "click") {
-      clicks.push({ click: fact, response: false, activity: false, suppressed: false, dead: false, rage: false });
-      if (clicks.length > MAX_CLICKS) clicks.shift();
+      clicks.push({ click: fact, responded: false, activity: false, selected: false,
+        rageSelected: false, navigated: false, dead: false, rage: false });
+      if (clicks.length > maxClicks) clicks.shift();
     } else if (fact.kind === "start") {
-      const p = latest(fact.at, API_MS);
-      for (const q of clicks) if (fact.at >= q.click.at && fact.at - q.click.at <= DEAD_MS) q.activity = true;
+      // A request start is visible activity for a click within the dead
+      // window, and its failure links to the latest click in the API window.
+      for (const p of clicks) {
+        if (fact.at >= p.click.at && fact.at - p.click.at <= deadMs) p.activity = true;
+      }
+      const p = latest(fact.at, apiMs);
       if (p) requests.set(fact.uuid, p);
-      if (requests.size > MAX_REQUESTS) requests.delete(requests.keys().next().value!);
+      if (requests.size > maxRequests) requests.delete(requests.keys().next().value!);
     } else if (fact.kind === "end") {
       const p = requests.get(fact.uuid);
-      if (p && fact.failed) signal(p, "api_error_click", { $network_uuid: fact.uuid, $trace_id: fact.trace_id ?? null });
+      if (p && fact.failed) {
+        signal(p, "api_error_click", { $network_uuid: fact.uuid, $trace_id: fact.trace_id ?? null });
+      }
       requests.delete(fact.uuid);
     } else if (fact.kind === "error") {
-      const p = latest(fact.at, ERROR_MS);
+      const p = latest(fact.at, errorMs);
       if (p) signal(p, "error_click", { $error_uuid: fact.uuid });
     } else {
       for (const p of clicks) {
         const age = fact.at - p.click.at;
         if (age < 0) continue;
-        if (fact.kind === "selection" && age <= RAGE_WINDOW_MS) p.suppressed = true;
-        if (fact.kind === "navigation") p.suppressed = true;
-        if (fact.kind === "activity" && age <= DEAD_MS) p.activity = true;
+        if (fact.kind === "selection") {
+          if (age <= rageWindowMs) p.rageSelected = true;
+          if (age <= deadMs) p.selected = true;
+        }
+        if (fact.kind === "navigation") p.navigated = true;
+        if (fact.kind === "activity" && age <= deadMs) p.activity = true;
         if (fact.kind === "mutation" || fact.kind === "navigation") {
-          if (!p.response && age > SLOW_MS) signal(p, "slow_click");
-          p.response = true;
+          if (!p.responded && age > slowMs) signal(p, "slow_click");
+          p.responded = true;
         }
       }
     }
+
     if (fact.kind !== "tick") return;
     for (const p of clicks) {
       const age = fact.at - p.click.at;
-      if (age >= RAGE_WINDOW_MS && !p.rage) {
+      if (age >= rageWindowMs && !p.rage) {
         p.rage = true;
-        const group = clicks.filter(q => q.click.at >= p.click.at && q.click.at - p.click.at <= RAGE_WINDOW_MS
-          && q.click.target === p.click.target && !q.suppressed && !q.click.rageExcluded
-          && Math.hypot(q.click.x - p.click.x, q.click.y - p.click.y) <= RAGE_RADIUS_PX);
-        if (group.length >= RAGE_COUNT && !p.suppressed && !p.click.rageExcluded) {
+        const group = clicks.filter(q => q.click.at >= p.click.at && q.click.at - p.click.at <= rageWindowMs
+          && q.click.target === p.click.target && !q.rageSelected && !q.click.rageExcluded
+          && Math.hypot(q.click.x - p.click.x, q.click.y - p.click.y) <= rageRadiusPx);
+        if (group.length >= rageCount && !p.rageSelected && !p.navigated && !p.click.rageExcluded) {
           signal(p, "rageclick");
           for (const q of group) q.rage = true;
         }
       }
-      if (age >= DEAD_MS && !p.dead) {
+      if (age >= deadMs && !p.dead) {
         p.dead = true;
-        if (!p.response && !p.activity && !p.suppressed && !p.click.deadExcluded) signal(p, "dead_click");
+        if (!p.responded && !p.activity && !p.selected && !p.navigated && !p.click.deadExcluded) {
+          signal(p, "dead_click");
+        }
       }
     }
   };

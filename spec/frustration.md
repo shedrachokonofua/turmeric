@@ -35,13 +35,25 @@ Every event has `$frustration_type`, `$click_id` (page-local), `$click_ts`
 (monotonic milliseconds), `$elements` and `$el_name`. Event names are
 `$rageclick`, `$dead_click`, `$slow_click`, `$error_click`, `$api_error_click`.
 
-The lazy adapter creates a blob worker without changing CSP. If `worker-src`
-blocks it, construction or asynchronous startup failure replays the bounded
-fact journal into the exact same detector on the main thread. Signal IDs
-prevent duplicate delivery during fallback. No unsafe-eval or CSP relaxation
-is required. The journal retains at most 2000 facts / 30 seconds; the detector
-retains at most 100 clicks and 200 request associations for 30 seconds. Slow
-responses beyond that horizon are intentionally not attributed. Timers check
-dead/rage deadlines every 100 ms; DOM facts keep their original timestamps.
-Reinitialization stops observers, timers, subscriptions and workers, including
-when the feature is switched off.
+The lazy adapter creates a blob worker without changing CSP. The detector
+source is self-contained apart from a serialized thresholds object, so no
+module identifiers are needed inside the worker and minification cannot
+change the contract. If `worker-src` blocks the worker, construction or
+asynchronous startup failure replays the bounded fact journal into the exact
+same detector on the main thread. Signal IDs prevent duplicate delivery
+during fallback. No unsafe-eval or CSP relaxation is required. The journal
+retains at most 2000 facts / 30 seconds; the detector retains at most 100
+clicks and 200 request associations for 30 seconds. Slow responses beyond
+that horizon are intentionally not attributed. Each click schedules exactly
+two one-shot deadline checks, at `RAGE_WINDOW_MS` and `DEAD_MS`; the adapter
+never runs an interval, and DOM facts keep their original timestamps.
+Same-document navigation arrives from the navigation module's internal
+subscription. Reinitialization stops observers, timers, subscriptions and
+workers, including when the feature is switched off.
+
+Selected text excludes a click from dead-click detection for the full
+`DEAD_MS`, and excludes it from a rage group only within `RAGE_WINDOW_MS`.
+Navigation excludes a click from both. A click that was dead at 2500 ms can
+still produce `$slow_click` when its first mutation or navigation arrives
+after 3000 ms; a response at exactly 3000 ms is neither dead nor slow when it
+lands at 2500 ms or earlier.

@@ -1,20 +1,23 @@
-import { describe, expect, test, spyOn } from "bun:test";
+import { describe, expect, test } from "bun:test";
+import { installFrustration, STOP_KEY } from "../src/frustration.ts";
+import { createDetector, THRESHOLDS } from "../src/frustration-logic.ts";
+import type { ClickFact, Fact, Signal } from "../src/frustration-logic.ts";
 import { init } from "../src/index.ts";
 import { createMemoryOutbox } from "../src/outbox.ts";
-import { installFrustration, STOP_KEY } from "../src/frustration.ts";
-import { createDetector } from "../src/frustration-logic.ts";
-import type { ClickFact, Fact, Signal } from "../src/frustration-logic.ts";
 
 function harness() {
-  const signals: Signal[] = [];
-  const send = createDetector(signal => signals.push(signal));
+  const send = createDetector(signal => signals.push(signal), THRESHOLDS);
   let id = 0;
-  return { signals, send,
+  return {
+    signals,
+    send,
     click(at: number, overrides: Partial<ClickFact> = {}) {
       send({ kind: "click", at, id: ++id, target: 1, x: 0, y: 0,
         properties: { $el_name: "Pay" }, rageExcluded: false, deadExcluded: false, ...overrides });
     },
-    tick(at: number) { send({ kind: "tick", at }); },
+    tick(at: number) {
+      send({ kind: "tick", at });
+    },
   };
 }
 
@@ -86,21 +89,35 @@ describe("frustration fake monotonic clock", () => {
 test("blocked-worker fallback emits and feature-off reinit stops capture", async () => {
   const emitted: Signal[] = [];
   const original = globalThis.Worker;
-  let at = 0;
-  let tick = () => {};
-  const clock = spyOn(performance, "now").mockImplementation(() => at);
-  const timer = spyOn(globalThis, "setInterval").mockImplementation(((run: () => void) => {
-    tick = run;
-    return 0;
-  }) as typeof setInterval);
   globalThis.Worker = class { constructor() { throw new Error("CSP"); } } as unknown as typeof Worker;
+  let at = 0;
+  let nextHandle = 0;
+  const timers = new Map<number, { due: number; run: () => void }>();
+  const advance = (ms: number) => {
+    at += ms;
+    for (const [handle, timer] of [...timers].sort((a, b) => a[1].due - b[1].due)) {
+      if (timer.due <= at) {
+        timers.delete(handle);
+        timer.run();
+      }
+    }
+  };
   let stop: (() => void) | undefined;
   try {
     document.body.innerHTML = '<button data-turmeric-name="Pay">Pay</button>';
-    stop = installFrustration({ maskAllText: false,
-      enqueue: (name, properties) => emitted.push({ id: "", name, properties }) });
+    stop = installFrustration({
+      maskAllText: false,
+      now: () => at,
+      setTimeout: (run, ms) => {
+        const handle = ++nextHandle;
+        timers.set(handle, { due: at + ms, run });
+        return handle;
+      },
+      clearTimeout: handle => { timers.delete(handle as number); },
+      enqueue: (name, properties) => emitted.push({ id: "", name, properties }),
+    });
     for (let i = 0; i < 3; i++) document.querySelector("button")!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
-    at = 1000; tick();
+    advance(1000);
     expect(emitted.map(s => s.name)).toEqual(["$rageclick"]);
     expect(emitted[0]!.properties.$el_name).toBe("Pay");
     await init({ token: "tmt1.payload.signature", ingestUrl: "https://ingest.example.test",
@@ -108,15 +125,15 @@ test("blocked-worker fallback emits and feature-off reinit stops capture", async
         autocapture: false, navigation: false },
       outbox: createMemoryOutbox(), setInterval: () => 0,
       fetch: async () => new Response(null, { status: 200 }) });
+    expect(timers.size).toBe(0);
     emitted.length = 0;
     for (let i = 0; i < 3; i++) document.querySelector("button")!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
-    at = 4000; tick();
+    advance(3000);
     expect(emitted).toEqual([]);
   } finally {
     stop?.();
     (Reflect.get(globalThis, STOP_KEY) as (() => void) | undefined)?.();
     globalThis.Worker = original;
-    clock.mockRestore(); timer.mockRestore();
     document.body.innerHTML = "";
   }
 });
