@@ -33,6 +33,7 @@ use turmeric_store::replay::{self, ReplayError};
 
 use crate::{AppState, Problem};
 
+const GAPS_HEADER: &str = "x-replay-gaps";
 const PAGE_SIZE: usize = 64;
 const NDJSON: &str = "application/x-ndjson";
 
@@ -232,6 +233,7 @@ async fn load_index(
         sql.push_str(" AND (seq > ? OR (seq = ? AND object_key > ?))");
     }
     sql.push_str(" ORDER BY seq, object_key LIMIT ?");
+    let mut query = state.clickhouse.query(&sql).bind(project).bind(session_id);
     if let Some((seq, key)) = after {
         query = query.bind(seq).bind(seq).bind(key);
     }
