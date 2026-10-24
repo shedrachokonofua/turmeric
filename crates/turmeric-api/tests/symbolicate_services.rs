@@ -99,6 +99,7 @@ async fn uploaded_map_symbolicates_the_inserted_error_row() {
         )
         .await
         .unwrap();
+    assert_eq!(uploaded.status(), StatusCode::NO_CONTENT);
     let broken = format!(
         "/api/v1/projects/{project}/releases/{}/sourcemaps/assets/broken.js.map",
         release.replace('/', "%2F")
