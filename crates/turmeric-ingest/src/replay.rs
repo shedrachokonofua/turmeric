@@ -351,9 +351,12 @@ mod tests {
 
     #[test]
     fn redaction_and_dedupe_happen_before_the_plaintext_is_sealed() {
+        let mut wide = replay_limits();
+        wide.max_raw_bytes = 1024;
+        wide.max_decompressed_bytes = 1024;
         let css = format!(".a{{color:red}} {}", "user@example.com ".repeat(8));
         let json = body("s1", serde_json::json!([{"type": 2, "data": {"_cssText": css}}]));
-        let accepted = run(&json, false, &replay_limits()).unwrap();
+        let accepted = run(&json, false, &wide).unwrap();
         let events: Value = serde_json::from_slice(&accepted.plaintext).unwrap();
         let text = events.to_string();
         assert!(!text.contains("user@example.com"));
