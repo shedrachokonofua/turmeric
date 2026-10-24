@@ -124,17 +124,21 @@ async fn conditional_put_of_an_existing_key_is_a_no_op_success() {
             .unwrap(),
         PutOutcome::Created
     );
-    assert_eq!(
-        storage
-            .put_if_absent(&key, Bytes::from_static(b"second"), Some("text/css"))
-            .await
-            .unwrap(),
-        PutOutcome::AlreadyExists
-    );
-    assert_eq!(
-        storage.get(&key).await.unwrap(),
-        Bytes::from_static(b"first")
-    );
+    // Exercise immediate reads after early PUT rejection: a server may close
+    // without draining the upload, so that connection must not be reused.
+    for _ in 0..32 {
+        assert_eq!(
+            storage
+                .put_if_absent(&key, Bytes::from_static(b"second"), Some("text/css"))
+                .await
+                .unwrap(),
+            PutOutcome::AlreadyExists
+        );
+        assert_eq!(
+            storage.get(&key).await.unwrap(),
+            Bytes::from_static(b"first")
+        );
+    }
 
     storage.delete(&key).await.unwrap();
 }

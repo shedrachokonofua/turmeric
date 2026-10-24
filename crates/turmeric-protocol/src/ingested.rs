@@ -125,12 +125,19 @@ pub struct IngestedErrorRecord {
     pub ts: DateTime<Utc>,
     pub kind: String,
     pub level: Option<String>,
+    /// Occurrences the SDK coalesced into this record, at least 1.
+    #[serde(default = "count_default")]
+    pub count: u32,
     pub message: String,
     pub type_name: String,
     pub stack: Vec<IngestedStackFrame>,
     pub args: Vec<String>,
     pub url: String,
     pub release: String,
+}
+
+fn count_default() -> u32 {
+    1
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

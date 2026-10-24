@@ -149,6 +149,46 @@ Network capture increases the measured ESM gzip baseline from 9,985 to 12,299
 bytes (+2,314 bytes); the size cap retains 10% headroom.
 
 
+### SDK console and error capture
+
+`features.console` captures `console.{log,info,warn,error,debug}`;
+`features.errors` captures `error` events and `unhandledrejection`. Cookieless
+mode installs neither. Each method calls through with the original arguments
+and returns its original value; the patch is installed once per console across
+ESM and IIFE bundles and is driven by a replaceable policy, so a later
+initialization neither wraps nor duplicates listeners. Capture failures are
+swallowed and cannot throw into application logging or error handling.
+
+Arguments are capped at 8 entries (an overflow marker names the remainder),
+1,000 characters each and four levels of nesting; serialization handles cycles,
+`Error` values, DOM nodes, dates, sets and maps. Records carry the level and
+the page URL. `error` events record the parsed stack and constructor name, with
+`filename`/line/column as the fallback when no stack parses; thrown non-Errors
+and rejection reasons that are not `Error` are serialized safely. Stacks parse
+client-side from V8, SpiderMonkey and JSC text into frames; symbolication stays
+server-side. Resource load failures are skipped, not recorded as exceptions:
+they do not bubble to the window and belong to network capture. `release` comes
+from bootstrap.
+
+The shared redaction floor applies to messages and arguments before egress, so
+`before_send_errors` sees already-redacted records. Nested string values retain
+JSON quoting so structured OAuth credentials pass through the same redaction
+rules as JSON text. Serialized arguments are redacted before length truncation,
+so the cap cannot remove a credential's closing quote before it is matched.
+Programmatic cookieless initialization also disables both producers, regardless
+of diagnostic feature defaults.
+Identical records within 1 s coalesce into one pending record whose `count`
+grows, with the winner keeping its UUID; that count crosses the wire in the
+`errors[].count` field. At most 200 records are queued per page; later records
+are dropped. Pending coalesced records drain on the periodic flush, `flush()`,
+session reset and page exit, so a lone record waits at most one flush interval.
+`onError(listener)` is the internal hook for error-click detection: it observes
+every captured occurrence with the delivered UUID and its own capture time,
+including coalesced and page-capped ones.
+
+Console and error capture increase the measured ESM gzip baseline from 12,299
+to 14,646 bytes (+2,347 bytes); the size cap retains 10% headroom.
+
 
 ## 6. Edge
 

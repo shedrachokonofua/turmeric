@@ -344,6 +344,7 @@ fn normalize_error(record: ErrorRecord, ctx: &EventContext<'_>) -> Option<Ingest
         ts,
         kind: enum_name(record.kind),
         level: record.level.map(enum_name),
+        count: record.count,
         message: redact_text(&record.message),
         type_name: record.type_name,
         stack: record
@@ -901,6 +902,7 @@ mod tests {
                     "distinct_id": "anon-1",
                     "kind": "console",
                     "level": "error",
+                    "count": 3,
                     "message": "failed for ada@example.com",
                     "type": "TypeError",
                     "stack": [{"url": "https://app.example/app.js?token=abc", "function": "render", "line": 10, "column": 4}],
@@ -917,6 +919,7 @@ mod tests {
         let record = &out.errors.records[0];
         assert_eq!(record.kind, "console");
         assert_eq!(record.level.as_deref(), Some("error"));
+        assert_eq!(record.count, 3);
         assert_eq!(record.type_name, "TypeError");
         assert_eq!(record.message, "failed for [REDACTED:email]");
         assert_eq!(

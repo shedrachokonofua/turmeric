@@ -1,7 +1,8 @@
 import { initAutocapture } from "./autocapture.ts";
 import { createCapture, registerCapture, type BeforeSend, type PageContext, type RateLimit } from "./capture.ts";
 import { createDelivery } from "./delivery.ts";
-import { createDiagnostics, registerDiagnostics, type BeforeSendError, type BeforeSendNetwork, type BeforeSendVital } from "./diagnostics.ts";
+import { createDiagnostics, enqueueError, registerDiagnostics, type BeforeSendError, type BeforeSendNetwork, type BeforeSendVital } from "./diagnostics.ts";
+import { flushErrorCapture, initErrorCapture } from "./errors.ts";
 import {
   adoptInjectedDistinctId,
   anonymousDistinctId,
@@ -131,7 +132,7 @@ async function startInit(opts: TurmericOptions): Promise<Turmeric> {
   });
   const delivery = createDelivery(transport);
   const schedule = opts.setInterval ?? ((run, ms) => setInterval(run, ms));
-  schedule(() => void delivery.flush(), opts.flushIntervalMs ?? DEFAULT_FLUSH_INTERVAL_MS);
+  schedule(() => { flushErrorCapture(); void delivery.flush(); }, opts.flushIntervalMs ?? DEFAULT_FLUSH_INTERVAL_MS);
   const page = opts.page ?? defaultPage;
 
   // A readable token without renewal pins its session in full mode. Cookieless
@@ -219,6 +220,17 @@ async function startInit(opts: TurmericOptions): Promise<Turmeric> {
   registerCapture(capture);
   registerDiagnostics(diagnostics);
   await transport.replay();
+  initErrorCapture(!cookieless && (features.console || features.errors) ? {
+    console: features.console,
+    errors: features.errors,
+    // Reads only: a background console call or rejection must not count as
+    // user activity and roll the session.
+    identity: () => ({ session_id: sessionId(false), distinct_id: distinctId() }),
+    release: opts.release ?? "",
+    enqueue: enqueueError,
+    clock,
+    uuid: () => uuidv7(clock()),
+  } : null);
 
   initNetwork(features.network && !cookieless ? {
     bodies: features.networkBodies,
@@ -254,8 +266,8 @@ async function startInit(opts: TurmericOptions): Promise<Turmeric> {
   }
 
   const lifecycle = opts.lifecycle ?? defaultLifecycle;
-  lifecycle.on("pagehide", () => delivery.flushOnUnload());
-  lifecycle.on("hidden", () => delivery.flushOnUnload());
+  lifecycle.on("pagehide", () => { flushErrorCapture(); delivery.flushOnUnload(); });
+  lifecycle.on("hidden", () => { flushErrorCapture(); delivery.flushOnUnload(); });
   lifecycle.on("online", () => void transport.replay());
   lifecycle.on("pageshow", (e) => {
     if (e?.persisted) {
@@ -286,13 +298,14 @@ async function startInit(opts: TurmericOptions): Promise<Turmeric> {
         }
         return;
       }
+      flushErrorCapture();
       clearStoredDistinctId();
       if (pinnedSessionId === null) {
         void delivery.flush();
         endSession();
       }
     },
-    flush: delivery.flush,
+    flush: () => { flushErrorCapture(); return delivery.flush(); },
     getSessionId: () => observeSession(sessionId(false)),
     getDistinctId: distinctId,
   };
