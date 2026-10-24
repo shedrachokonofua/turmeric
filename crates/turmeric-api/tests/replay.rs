@@ -340,7 +340,10 @@ async fn replay_restores_chunks_authorizes_assets_and_fails_closed() {
     // Required assets must never be returned as unresolved internal references.
     let broken_path = format!("/api/v1/projects/{project}/sessions/{broken}/replay");
     let (first_asset, first_bytes) = &required_assets[0];
-    storage.delete(first_asset).await.expect("deletes first asset");
+    storage
+        .delete(first_asset)
+        .await
+        .expect("deletes first asset");
     let response = request(&app, "GET", &broken_path, TOKEN).await;
     assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     assert_eq!(
