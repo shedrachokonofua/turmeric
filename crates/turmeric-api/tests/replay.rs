@@ -257,7 +257,7 @@ async fn replay_restores_chunks_authorizes_assets_and_fails_closed() {
         to_bytes(response.into_body(), usize::MAX)
             .await
             .expect("asset"),
-        asset_bytes
+        asset_bytes.bytes
     );
     let unused = "f".repeat(64);
     storage
