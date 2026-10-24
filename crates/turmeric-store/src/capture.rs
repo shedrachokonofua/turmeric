@@ -354,7 +354,10 @@ mod tests {
         assert_eq!((row.host.as_str(), row.path.as_str()), ("host.test", "/cb"));
     }
 
-    fn symbolicated(fingerprint: &str, frames: Vec<turmeric_symbolicate::Frame>) -> SymbolicatedError {
+    fn symbolicated(
+        fingerprint: &str,
+        frames: Vec<turmeric_symbolicate::Frame>,
+    ) -> SymbolicatedError {
         SymbolicatedError {
             frames,
             fingerprint: fingerprint.into(),
@@ -372,8 +375,13 @@ mod tests {
             original: None,
             reason: Some(turmeric_symbolicate::Reason::MissingMap),
         };
-        let row = error_row(&batch, &batch.records[0], &symbolicated("v1:abc", vec![frame]), 365)
-            .unwrap();
+        let row = error_row(
+            &batch,
+            &batch.records[0],
+            &symbolicated("v1:abc", vec![frame]),
+            365,
+        )
+        .unwrap();
         assert_eq!(row.fingerprint, "v1:abc");
         assert_eq!(row.count, 3);
         let frames: Value = serde_json::from_str(&row.symbolicated_stack).unwrap();

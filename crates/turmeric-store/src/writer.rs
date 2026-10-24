@@ -234,7 +234,8 @@ pub async fn store(
         Some("errors") => {
             let batch = decode!(IngestedErrors);
             let mut symbolicator = settings.symbolicator.lock().await;
-            let mut artifacts = crate::symbolicate::StoredMaps::new(settings.object_storage.clone());
+            let mut artifacts =
+                crate::symbolicate::StoredMaps::new(settings.object_storage.clone());
             crate::capture::insert_errors(
                 client,
                 &batch,

@@ -5,9 +5,8 @@ pub mod capture;
 pub mod insert;
 pub mod migrate;
 pub mod replay;
-pub mod writer;
 pub mod symbolicate;
-
+pub mod writer;
 
 pub use insert::insert_batch;
 pub use migrate::migrate;

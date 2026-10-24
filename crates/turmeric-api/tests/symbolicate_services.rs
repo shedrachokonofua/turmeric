@@ -11,7 +11,6 @@ use axum::http::{Request, StatusCode, header};
 use chrono::Utc;
 use futures_util::StreamExt as _;
 use serde::Deserialize;
-use serde_json::json;
 use tower::ServiceExt as _;
 use turmeric_api::{AppState, EdgeSettings, router};
 use turmeric_objects::{Storage, StorageConfig};
@@ -124,7 +123,6 @@ async fn uploaded_map_symbolicates_the_inserted_error_row() {
     .await
     .unwrap();
     assert_eq!(invalid.status(), StatusCode::NO_CONTENT);
-
 
     let column = (JS.find("checkout").unwrap() + 1) as u32;
     let now = Utc::now();
@@ -270,5 +268,4 @@ async fn uploaded_map_symbolicates_the_inserted_error_row() {
     assert_eq!(summed, 4, "two coalesced records of count 2");
     let snapshot = metrics.snapshot();
     assert!(snapshot.counter("turmeric.symbolicate.cache", &[("result", "miss")]) >= 1);
-    let _ = json!({});
 }

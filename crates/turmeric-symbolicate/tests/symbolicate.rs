@@ -72,15 +72,36 @@ async fn original_coordinates_release_stability_and_distinct_sites() {
     let metrics = Metrics::in_memory();
     let mut s = Symbolicator::new(8192, metrics.clone());
     let mut store = store();
-    let first = run(&mut s, &mut store, "a", "user 123", &[frame(JS_A, "checkout")]).await;
+    let first = run(
+        &mut s,
+        &mut store,
+        "a",
+        "user 123",
+        &[frame(JS_A, "checkout")],
+    )
+    .await;
     let o = first.frames[0].original.as_ref().unwrap();
     assert_eq!(
         (&*o.source, o.function.as_deref(), o.line, o.column),
         ("app.js", Some("checkout"), 1, 17)
     );
-    let second = run(&mut s, &mut store, "b", "different", &[frame(JS_B, "checkout")]).await;
+    let second = run(
+        &mut s,
+        &mut store,
+        "b",
+        "different",
+        &[frame(JS_B, "checkout")],
+    )
+    .await;
     assert_eq!(first.fingerprint, second.fingerprint);
-    let other = run(&mut s, &mut store, "a", "user 123", &[frame(JS_A, "receipt")]).await;
+    let other = run(
+        &mut s,
+        &mut store,
+        "a",
+        "user 123",
+        &[frame(JS_A, "receipt")],
+    )
+    .await;
     assert_ne!(first.fingerprint, other.fingerprint);
     let mut external = frame(JS_A, "receipt");
     external.url = "https://vendor.test/assets/app.js".into();
@@ -160,10 +181,7 @@ async fn failures_preserve_raw_and_template_fallback() {
     let mut zero = raw.clone();
     zero.column = Some(0);
     assert_eq!(
-        run(&mut s, &mut store, "a", "", &[zero])
-            .await
-            .frames[0]
-            .reason,
+        run(&mut s, &mut store, "a", "", &[zero]).await.frames[0].reason,
         Some(Reason::InvalidCoordinates)
     );
     store.unavailable = false;
@@ -172,10 +190,7 @@ async fn failures_preserve_raw_and_template_fallback() {
         .maps
         .insert("sourcemaps/p/a/assets/app.js.map".into(), &oversized);
     assert_eq!(
-        run(&mut s, &mut store, "a", "", &[raw])
-            .await
-            .frames[0]
-            .reason,
+        run(&mut s, &mut store, "a", "", &[raw]).await.frames[0].reason,
         Some(Reason::OversizedMap)
     );
 }
