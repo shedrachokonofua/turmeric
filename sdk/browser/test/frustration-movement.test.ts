@@ -79,11 +79,11 @@ for (const end of [10000, 10001]) test(`route loop boundary ${end}`, () => {
 
 test("scores cap without losing counts and reset at page boundaries", () => {
   const h = clock();
-  for (let i = 0; i < 12; i++) {
+  for (let i = 0; i < 24; i++) {
     for (let j = 0; j < 6; j++) h.send({ kind: "hover", at: i * 10 + j, target: 1, entered: j % 2 === 0 });
   }
   h.send({ kind: "leave", at: 1000 });
-  expect(h.signals.at(-1)!.properties).toMatchObject({ $frustration_score: 60, $frustration_counts: { hover_thrash: 12 }, $page_group: "/orders/:id" });
+  expect(h.signals.at(-1)!.properties).toMatchObject({ $frustration_score: 100, $frustration_counts: { hover_thrash: 24 }, $page_group: "/orders/:id" });
   h.send({ kind: "page", at: 1001, path: "/next", group: "/:route" });
   h.send({ kind: "leave", at: 1002 });
   expect(h.signals.at(-1)!.properties).toMatchObject({ $frustration_score: 0, $frustration_counts: {}, $page_group: "/:route" });

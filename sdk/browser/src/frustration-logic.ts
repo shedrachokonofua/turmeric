@@ -172,7 +172,7 @@ export function createDetector(
       group = fact.group ?? fact.path.replace(/\/(?:\d+|[0-9a-f]{8}-[0-9a-f-]{27,}|[0-9a-f]{16,})(?=\/|$)/gi, "/:id");
       counts = {}; score = 0; pageClicks = 0; visibleMs = 0; visibleStart = fact.at;
       lastInput = fact.at; idleEmitted = false;
-      clicks = []; requests.clear(); windows.clear(); fields.clear(); pointer = undefined; scroll = undefined;
+      clicks = []; requests.clear(); windows.clear(); fields.clear(); hovers.clear(); pointer = undefined; scroll = undefined;
       routes = routes.filter(r => fact.at - r.at <= limits.routeWindowMs).slice(-2);
       if (routes.length === 2 && routes[0]!.path === page && routes[1]!.path !== page) publish("back_and_forth");
       routes.push({ path: page, at: fact.at });
