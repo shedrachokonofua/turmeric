@@ -88,7 +88,8 @@ export function installFrustration(options: FrustrationOptions): () => void {
   function scheduleTick(at: number): void {
     const handle = later(() => {
       timers.delete(handle);
-      send({ kind: "tick", at: now() });
+      if (now() < at) scheduleTick(at);
+      else send({ kind: "tick", at: now() });
     }, Math.max(0, at - now()));
     timers.add(handle);
   }
