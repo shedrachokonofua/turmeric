@@ -9,7 +9,7 @@ export type Fact = (ClickFact
   | { kind: "field"; at: number; target: number; empty: boolean }
   | { kind: "input"; at: number }
   | { kind: "visibility"; at: number; visible: boolean }
-  | { kind: "page"; at: number; path: string; group?: string }
+  | { kind: "page"; at: number; path: string; group?: string; silent?: boolean }
   | { kind: "leave"; at: number }
   | { kind: "mutation" | "navigation" | "selection" | "activity" | "tick"; at: number }
   | { kind: "error"; at: number; uuid: string }
@@ -166,7 +166,7 @@ export function createDetector(
   return (fact: Fact) => {
     if (fact.sequence !== undefined) serial = fact.sequence * 1000;
     if (fact.kind === "page") {
-      if (page) leave(fact.at);
+      if (page && !fact.silent) leave(fact.at);
       left = false;
       page = fact.path;
       group = fact.group ?? fact.path.replace(/\/(?:\d+|[0-9a-f]{8}-[0-9a-f-]{27,}|[0-9a-f]{16,})(?=\/|$)/gi, "/:id");

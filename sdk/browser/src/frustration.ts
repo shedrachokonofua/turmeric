@@ -6,8 +6,21 @@ import { onNetwork } from "./network.ts";
 
 export const STOP_KEY = Symbol.for("turmeric.frustration.stop");
 
+// The detector hardcodes the same regex inside its worker body; this copy only
+// supplies the route template it is given in each page fact.
+const ID_SEGMENT = /\/(?:\d+|[0-9a-f]{8}-[0-9a-f-]{27,}|[0-9a-f]{16,})(?=\/|$)/gi;
+
+function collapsePath(path: string): string {
+  return path.replace(ID_SEGMENT, "/:id");
+}
+
+export interface FrustrationEnqueueOptions {
+  pageUrl?: string;
+  touchSession?: boolean;
+}
+
 export interface FrustrationOptions {
-  enqueue: (name: string, properties: Record<string, unknown>) => void;
+  enqueue: (name: string, properties: Record<string, unknown>, options?: FrustrationEnqueueOptions) => void;
   maskAllText: boolean;
   /** Test seams; production uses the page's own clock and timers. */
   now?: () => number;
@@ -37,25 +50,75 @@ export function installFrustration(options: FrustrationOptions): () => void {
   let worker: Worker | undefined;
   let blobUrl: string | undefined;
   let factSequence = 0;
-  let pageScore = 0;
-  let pageCounts: Record<string, number> = {};
 
-  const emit = (signal: Signal) => {
+  // Pageview totals are keyed by absolute URL so a worker signal delivered
+  // after a route change still lands on the page it originated from.
+  const pageTotals = new Map<string, { score: number; counts: Record<string, number> }>();
+  let pagePath = location.pathname;
+  let pageHref = location.href;
+  let pageGroup = collapsePath(pagePath);
+  let pageClicks = 0;
+  let visible = document.visibilityState !== "hidden";
+  let visibleStart = now();
+  let visibleMs = 0;
+  let lastInput = visibleStart;
+  let idleEmitted = false;
+  let left = false;
+  let adapterSerial = 0;
+  let anchor: Fact | undefined;
+
+  function absoluteUrl(value: unknown): string | undefined {
+    if (typeof value !== "string" || value === "") return undefined;
+    try {
+      return new URL(value, pageHref || location.href).href;
+    } catch {
+      return undefined;
+    }
+  }
+
+  function totalsFor(key: string): { score: number; counts: Record<string, number> } {
+    let totals = pageTotals.get(key);
+    if (totals === undefined) {
+      totals = { score: 0, counts: {} };
+      pageTotals.set(key, totals);
+      if (pageTotals.size > 50) pageTotals.delete(pageTotals.keys().next().value!);
+    }
+    return totals;
+  }
+
+  const deliver = (signal: Signal) => {
     if (stopped || seen.has(signal.id)) return;
     seen.add(signal.id);
     if (seen.size > 1000) seen.delete(seen.values().next().value!);
+    const key = absoluteUrl(signal.properties.$current_url) ?? pageHref;
+    if (signal.name === "$inactivity") {
+      // One idle stretch per page. A delayed signal from the previous page
+      // must not mark the new page's stretch as already reported.
+      if (key === pageHref && idleEmitted) return;
+      if (key === pageHref) idleEmitted = true;
+    }
+    // After a worker failure the journal may have lost clicks older than 30 s.
+    // The adapter's exact counter still knows the page was clicked.
+    if (signal.name === "$zero_click_page" && pageClicks > 0) return;
     if (signal.name === "$frustration_score") {
-      signal.properties.$frustration_score = pageScore;
-      signal.properties.$frustration_counts = { ...pageCounts };
-      pageScore = 0; pageCounts = {};
+      const totals = pageTotals.get(key) ?? { score: 0, counts: {} };
+      signal.properties.$frustration_score = totals.score;
+      signal.properties.$frustration_counts = { ...totals.counts };
+      pageTotals.delete(key);
     } else {
       const type = String(signal.properties.$frustration_type);
-      pageCounts[type] = (pageCounts[type] ?? 0) + 1;
-      pageScore = Math.min(100, pageScore + Number(signal.properties.$frustration_weight ?? 0));
+      const totals = totalsFor(key);
+      totals.counts[type] = (totals.counts[type] ?? 0) + 1;
+      totals.score = Math.min(100, totals.score + Number(signal.properties.$frustration_weight ?? 0));
     }
-    options.enqueue(signal.name, signal.properties);
+    options.enqueue(signal.name, signal.properties, {
+      pageUrl: absoluteUrl(signal.properties.$current_url),
+      // Idle, pageleave and score are derived, not new user activity.
+      touchSession: signal.name === "$inactivity" || signal.name === "$zero_click_page"
+        || signal.name === "$frustration_score" ? false : undefined,
+    });
   };
-  let detect = createDetector(emit, THRESHOLDS);
+  let detect = createDetector(deliver, THRESHOLDS);
   const fallback = () => {
     worker?.terminate();
     worker = undefined;
@@ -63,15 +126,23 @@ export function installFrustration(options: FrustrationOptions): () => void {
       URL.revokeObjectURL(blobUrl);
       blobUrl = undefined;
     }
-    detect = createDetector(emit, THRESHOLDS);
-    for (const fact of journal) detect(fact);
+    detect = createDetector(deliver, THRESHOLDS);
+    if (anchor) {
+      // Restore only the current pageview. Replaying an older page's facts
+      // would attribute its clicks and responses to the new page.
+      detect(anchor);
+      const from = anchor.sequence ?? 0;
+      for (const fact of journal) if (fact.kind !== "page" && (fact.sequence ?? 0) > from) detect(fact);
+    } else {
+      for (const fact of journal) if (fact.kind !== "page") detect(fact);
+    }
   };
   try {
     blobUrl = URL.createObjectURL(new Blob([
       `const limits = ${JSON.stringify(THRESHOLDS)}; const detect = (${createDetector.toString()})(s => postMessage(s), limits); onmessage = e => detect(e.data);`,
     ], { type: "text/javascript" }));
     worker = new Worker(blobUrl);
-    worker.onmessage = e => emit(e.data as Signal);
+    worker.onmessage = e => deliver(e.data as Signal);
     worker.onerror = e => {
       e.preventDefault();
       fallback();
@@ -118,6 +189,12 @@ export function installFrustration(options: FrustrationOptions): () => void {
     if (id === undefined) { id = ++sequence; targets.set(el, id); }
     return id;
   }
+
+  function touch(at: number): void {
+    lastInput = at;
+    idleEmitted = false;
+  }
+
   let idleTimer: unknown;
   function armIdle(): void {
     if (idleTimer !== undefined) { cancel(idleTimer); timers.delete(idleTimer); }
@@ -128,16 +205,27 @@ export function installFrustration(options: FrustrationOptions): () => void {
     }, THRESHOLDS.idleMs + 1);
     timers.add(idleTimer);
   }
-  function input(): void { send({ kind: "input", at: now() }); armIdle(); }
+  function input(): void {
+    const at = now();
+    touch(at);
+    send({ kind: "input", at });
+    armIdle();
+  }
   listen(document, "pointermove", event => {
     const e = event as PointerEvent;
-    send({ kind: "pointer", at: now(), x: e.clientX, y: e.clientY }); armIdle();
+    const at = now();
+    touch(at);
+    send({ kind: "pointer", at, x: e.clientX, y: e.clientY });
+    armIdle();
   });
   for (const type of ["pointerover", "pointerout"]) listen(document, type, event => {
     const el = event.target;
     if (!(el instanceof Element) || isIgnored(el)) return;
     if (el.contains((event as MouseEvent).relatedTarget as Node | null)) return;
-    send({ kind: "hover", at: now(), target: targetId(el), entered: type === "pointerover" }); armIdle();
+    const at = now();
+    touch(at);
+    send({ kind: "hover", at, target: targetId(el), entered: type === "pointerover" });
+    armIdle();
   });
   listen(document, "input", event => {
     input();
@@ -147,15 +235,77 @@ export function installFrustration(options: FrustrationOptions): () => void {
   });
   listen(document, "keydown", input);
   listen(document, "visibilitychange", () => {
-    send({ kind: "visibility", at: now(), visible: document.visibilityState !== "hidden" }); armIdle();
+    const at = now();
+    const next = document.visibilityState !== "hidden";
+    if (next !== visible) {
+      if (visible) visibleMs += at - visibleStart;
+      visible = next;
+      visibleStart = at;
+      touch(at);
+    }
+    send({ kind: "visibility", at, visible: next });
+    armIdle();
   });
   function page(): void {
-    send({ kind: "page", at: now(), path: location.pathname }); armIdle();
+    const at = now();
+    pagePath = location.pathname;
+    pageHref = location.href;
+    pageGroup = collapsePath(pagePath);
+    const fact: Fact = { kind: "page", at, path: pagePath, group: pageGroup };
+    anchor = fact;
+    touch(at);
+    send(fact);
+    // Reset only after send: a synchronous fallback leave still needs the
+    // departing page's click count for zero-click suppression.
+    pageClicks = 0;
+    visibleMs = 0;
+    visibleStart = at;
+    left = false;
+    idleEmitted = false;
+    armIdle();
   }
-  listen(window, "pagehide", () => {
-    // Unload cannot wait for a worker message. Replay before transport flush.
+  function leavePage(): void {
+    if (stopped || left) return;
+    left = true;
+    const at = now();
+    for (const handle of timers) cancel(handle);
+    timers.clear();
+    // Unload cannot wait for a worker response. Replay now so pending
+    // deadlines that the journal still holds reach this score synchronously.
     if (worker) fallback();
-    send({ kind: "leave", at: now() });
+    if (visible && !idleEmitted && at - lastInput > THRESHOLDS.idleMs) {
+      idleEmitted = true;
+      deliver({
+        id: `adapter:${++adapterSerial}:inactivity`, name: "$inactivity",
+        properties: {
+          $duration_ms: at - lastInput, $frustration_type: "inactivity", $frustration_weight: 5,
+          $page_group: pageGroup, $current_url: pagePath,
+        },
+      });
+    }
+    const totalVisible = visibleMs + (visible ? at - visibleStart : 0);
+    if (pageClicks === 0 && totalVisible >= THRESHOLDS.zeroClickMs) {
+      deliver({
+        id: `adapter:${++adapterSerial}:zero_click_page`, name: "$zero_click_page",
+        properties: {
+          $frustration_type: "zero_click_page", $frustration_weight: 5,
+          $page_group: pageGroup, $current_url: pagePath,
+        },
+      });
+    }
+    deliver({
+      id: `adapter:${++adapterSerial}:score`, name: "$frustration_score",
+      properties: {
+        $frustration_score: 0, $frustration_counts: {}, $page_group: pageGroup, $current_url: pagePath,
+      },
+    });
+    // Reset the detector without emitting a second leave. The adapter has
+    // already reported this pageview; pageshow after bfcache starts fresh.
+    send({ kind: "page", at, path: pagePath, group: pageGroup, silent: true });
+  }
+  listen(window, "pagehide", leavePage);
+  listen(window, "pageshow", event => {
+    if ((event as PageTransitionEvent).persisted && !stopped) page();
   });
   page();
   send({ kind: "visibility", at: now(), visible: document.visibilityState !== "hidden" });
@@ -192,7 +342,12 @@ export function installFrustration(options: FrustrationOptions): () => void {
     if (!document.getSelection()?.isCollapsed) send({ kind: "selection", at: now() });
   });
   listen(document, "focusin", () => { input(); send({ kind: "activity", at: now() }); });
-  listen(document, "scroll", () => { send({ kind: "scroll", at: now(), y: window.scrollY }); armIdle(); });
+  listen(document, "scroll", () => {
+    const at = now();
+    touch(at);
+    send({ kind: "scroll", at, y: window.scrollY });
+    armIdle();
+  });
   const offNetwork = onNetwork(send);
 
   const observer = new MutationObserver(records => {
