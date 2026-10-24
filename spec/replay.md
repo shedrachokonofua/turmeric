@@ -225,7 +225,9 @@ The unwrapped DEK is dropped at the end of the chunk and is not cached.
 
 A missing sequence, from `0` through the highest stored `seq`, is listed in
 `X-Replay-Gaps` as comma-separated inclusive runs (`1`, `0-1,3-4`). The stream
-continues. A header is absent when the stored sequences have no hole.
+continues. A header is absent when the stored sequences have no hole. At most
+64 runs are listed; `X-Replay-Gaps-Truncated: true` says further runs exist.
+Both the query and the header stay bounded regardless of session length.
 
 `404` with an RFC 9457 body means the index is empty, the session key is
 missing, or the session is shredded. A storage or decode failure is `500`.

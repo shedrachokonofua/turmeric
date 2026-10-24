@@ -188,6 +188,32 @@ async fn replay_restores_chunks_authorizes_assets_and_fails_closed() {
             .await,
         );
     }
+    // More gap runs than the header cap: preparation must stay bounded.
+    let many = "many";
+    let SessionKey::Open {
+        dek: many_dek,
+        key_ref: many_ref,
+    } = replay::open_session(&storage, &project, many, &kek, &lookup)
+        .await
+        .expect("opens the many-gap session")
+    else {
+        panic!("a new session is open");
+    };
+    for seq in (0u64..=258).step_by(2) {
+        let events = json!([{"type": 2, "data": {"seq": seq}}]);
+        records.push(
+            put_chunk(
+                &storage,
+                &project,
+                many,
+                seq,
+                &many_dek,
+                &many_ref,
+                &events,
+            )
+            .await,
+        );
+    }
     turmeric_store::capture::insert_replay(
         &client,
         &IngestedReplayIndex {
@@ -232,10 +258,30 @@ async fn replay_restores_chunks_authorizes_assets_and_fails_closed() {
     let response = request(&app, "GET", &sparse_path, TOKEN).await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.headers()["x-replay-gaps"], "0-2,4-999999999999");
+    assert!(!response.headers().contains_key("x-replay-gaps-truncated"));
     let body = to_bytes(response.into_body(), usize::MAX)
         .await
         .expect("body");
     assert_eq!(body.iter().filter(|byte| **byte == b'\n').count(), 2);
+
+    // A hole after every chunk cannot grow the header past its cap.
+    let many_path = format!("/api/v1/projects/{project}/sessions/{many}/replay");
+    let response = request(&app, "GET", &many_path, TOKEN).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let capped_gaps = (1u64..=127)
+        .step_by(2)
+        .map(|seq| seq.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    assert_eq!(
+        response.headers()["x-replay-gaps"],
+        capped_gaps.as_str()
+    );
+    assert_eq!(response.headers()["x-replay-gaps-truncated"], "true");
+    let body = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    assert_eq!(body.iter().filter(|byte| **byte == b'\n').count(), 130);
 
     // A token for another project, and a path for another project, are refused.
     assert_eq!(

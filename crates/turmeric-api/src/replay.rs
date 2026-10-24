@@ -3,11 +3,12 @@
 //! `GET …/replay` pages `replay_index` for the session, decrypts each chunk
 //! with [`turmeric_store::replay::load_chunk`], and re-inlines the assets that
 //! chunk references before writing one NDJSON event. Assets are restored in
-//! the API process: a tenant never receives a bucket credential or a presigned
-//!
-//! URL. Missing runs are listed in `X-Replay-Gaps`. A shredded session, a
-//! missing key, or an empty index is 404; a later chunk failure becomes a body
-//! error so the client cannot mistake a short stream for a complete replay.
+//! the API process: a tenant never receives a bucket credential or a
+//! presigned URL. Missing runs are listed in `X-Replay-Gaps`, capped at 64
+//! runs; `X-Replay-Gaps-Truncated: true` says more exist. A shredded session,
+//! a missing key, or an empty index is 404; a later chunk failure becomes a
+//! body error so the client cannot mistake a short stream for a complete
+//! replay.
 //!
 //! `GET …/replay/assets/{hash}` serves one content-addressed object only when
 //! this session's index references it. `DELETE …/replay` calls
@@ -34,6 +35,10 @@ use turmeric_store::replay::{self, ReplayError};
 use crate::{AppState, Problem};
 
 const GAPS_HEADER: &str = "x-replay-gaps";
+const GAPS_TRUNCATED_HEADER: &str = "x-replay-gaps-truncated";
+/// Header runs are capped so a session with a hole after every chunk cannot
+/// grow response preparation with the session. The next run signals the cut.
+const GAP_RUN_LIMIT: usize = 64;
 const PAGE_SIZE: usize = 64;
 const NDJSON: &str = "application/x-ndjson";
 
@@ -75,7 +80,7 @@ pub async fn stream(
         },
         StreamCursor::next,
     );
-    Ok(ndjson(body, &gaps))
+    Ok(ndjson(body, gaps))
 }
 
 /// `GET /api/v1/projects/{project}/sessions/{session_id}/replay/assets/{hash}`.
@@ -267,13 +272,20 @@ struct GapRow {
     last: u64,
 }
 
+struct Gaps {
+    runs: Vec<(u64, u64)>,
+    truncated: bool,
+}
+
 /// Missing runs, computed from adjacent sorted sequences so a sparse or
 /// adversarial `seq` costs one row, not one iteration per absent number.
+/// At most [`GAP_RUN_LIMIT`] runs are materialised; the query asks for one
+/// extra row to distinguish an exact list from a truncated one.
 async fn load_gaps(
     state: &AppState,
     project: &str,
     session_id: &str,
-) -> Result<Vec<(u64, u64)>, Problem> {
+) -> Result<Gaps, Problem> {
     let rows = state
         .clickhouse
         .query(concat!(
@@ -282,17 +294,27 @@ async fn load_gaps(
             "SELECT seq, lagInFrame(seq, 1, 0) OVER (ORDER BY seq) AS prev, ",
             "row_number() OVER (ORDER BY seq) AS rn ",
             "FROM turmeric.replay_index WHERE project_id = ? AND session_id = ?",
-            ") WHERE (rn = 1 AND seq > 0) OR (rn > 1 AND seq - prev > 1) ORDER BY first",
+            ") WHERE (rn = 1 AND seq > 0) OR (rn > 1 AND seq - prev > 1) ",
+            "ORDER BY first LIMIT ?",
         ))
         .bind(project)
         .bind(session_id)
+        .bind((GAP_RUN_LIMIT + 1) as u64)
         .fetch_all::<GapRow>()
         .await
         .map_err(|error| {
             tracing::error!(error = %error, "api: replay gap query failed");
             Problem::internal()
         })?;
-    Ok(rows.into_iter().map(|row| (row.first, row.last)).collect())
+    let truncated = rows.len() > GAP_RUN_LIMIT;
+    Ok(Gaps {
+        runs: rows
+            .into_iter()
+            .take(GAP_RUN_LIMIT)
+            .map(|row| (row.first, row.last))
+            .collect(),
+        truncated,
+    })
 }
 
 async fn decrypt(
@@ -385,17 +407,23 @@ fn map_crypto(error: &CryptoError) -> Problem {
     }
 }
 
-fn ndjson<S>(stream: S, gaps: &[(u64, u64)]) -> Response
+fn ndjson<S>(stream: S, gaps: Gaps) -> Response
 where
     S: Stream<Item = Result<Bytes, io::Error>> + Send + 'static,
 {
     let mut response = Body::from_stream(stream).into_response();
     let headers = response.headers_mut();
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(NDJSON));
-    if !gaps.is_empty()
-        && let Ok(value) = HeaderValue::from_str(&gap_header(gaps))
+    if !gaps.runs.is_empty()
+        && let Ok(value) = HeaderValue::from_str(&gap_header(&gaps.runs))
     {
         headers.insert(GAPS_HEADER, value);
+    }
+    if gaps.truncated {
+        headers.insert(
+            GAPS_TRUNCATED_HEADER,
+            HeaderValue::from_static("true"),
+        );
     }
     response
 }
