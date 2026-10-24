@@ -25,6 +25,8 @@ separate `loaf` record, not a reference to unavailable data. Its identity is
 snapshotted at the start of its sampling window. Document web-vitals resolve
 identity from the document's session-transition history at the measured entry's
 timestamp (INP interaction time, CLS largest shift, or the metric entry).
+Standalone LoAF records use `performance.timeOrigin + entry.startTime` against
+the same history, including frames delivered by buffered observers.
 An idle/max-age rollover boundary is the previous session's expiry, not the
 later capture listener time, so the rollover-triggering interaction belongs to
 the new session even when its performance entry predates listener execution.

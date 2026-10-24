@@ -337,7 +337,7 @@ function emitLoaf(current: State, entry: LoafEntryLike): void {
     attribution: emptyAttribution(),
     loaf_scripts: mapScripts(entry.scripts ?? []),
     navigation_type: null,
-  });
+  }, performance.timeOrigin + entry.startTime);
 }
 
 export interface MappedVital {
@@ -502,10 +502,11 @@ interface EmitInput {
   profile?: string | null;
 }
 
-function emit(current: State, input: EmitInput): void {
+function emit(current: State, input: EmitInput, timestamp?: number): void {
   const options = current.options;
   if (options === null || current.stopped) return;
-  const record = buildRecord(options, input);
+  const identity = timestamp === undefined ? undefined : options.identityAt?.(timestamp);
+  const record = buildRecord(identity === undefined ? options : { ...options, identity: () => identity }, input);
   if (record === null) return;
   try {
     options.enqueue(record);

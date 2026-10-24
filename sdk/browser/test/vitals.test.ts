@@ -257,6 +257,25 @@ describe("LoAF script attribution", () => {
     expect(scripts[0]).toMatchObject({ start: 0, forced_style_and_layout_duration: 0 });
   });
 
+  test("buffered LoAF uses frame identity rather than observer delivery identity", () => {
+    FakeObserver.instances = [];
+    FakeObserver.supported = ["long-animation-frame"];
+    const { records, options } = recordsOf();
+    const rollover = performance.timeOrigin + 100;
+    initVitals({
+      ...options,
+      identity: () => ({ session_id: "B", distinct_id: "user-B" }),
+      identityAt: (time) => time < rollover
+        ? { session_id: "A", distinct_id: "user-A" }
+        : { session_id: "B", distinct_id: "user-B" },
+    });
+    FakeObserver.instances[0]?.emit([{ startTime: 10, duration: 80 }, { startTime: 150, duration: 90 }]);
+    expect(records.map(({ session_id, distinct_id }) => [session_id, distinct_id])).toEqual([
+      ["A", "user-A"], ["B", "user-B"],
+    ]);
+    stopVitals();
+  });
+
   test("emits a loaf record from a long animation frame and not a jank record", () => {
     FakeObserver.instances = [];
     FakeObserver.supported = ["long-animation-frame"];
