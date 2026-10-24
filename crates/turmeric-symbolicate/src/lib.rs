@@ -234,5 +234,9 @@ fn fingerprint(exception_type: &str, message: &str, frames: &[Frame]) -> String 
             field(&mut hash, &o.line.to_string()); field(&mut hash, &o.column.to_string());
         }
     }
-    format!("v1:{:x}", hash.finalize())
+    use std::fmt::Write as _;
+    let mut output = String::with_capacity(67);
+    output.push_str("v1:");
+    for byte in hash.finalize() { write!(&mut output, "{byte:02x}").expect("string write"); }
+    output
 }

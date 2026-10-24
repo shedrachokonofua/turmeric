@@ -337,6 +337,20 @@ frames, not failed event ingestion. SDK frame lines and columns are one-based;
 source-map lookup columns are zero-based (subtract one on lookup, add one on
 output); source-map lines remain one-based.
 
+`turmeric-symbolicate` exposes row-ready raw/original frames, explicit failure
+reasons and versioned fingerprints without worker wiring. Its crate docs define
+the exact v1 hash and coordinate conventions. The parsed-token LRU defaults to
+8 MiB of accounted retained allocations; oversized entries are used once, not
+cached. Stored build artifacts may supply a `sourceMappingURL`; only its local
+project/release map key is read, never its remote URL. Invalidate the cache on
+artifact replacement. Metrics: `turmeric.symbolicate.cache` (`result=hit|miss`)
+and `turmeric.symbolicate.duration` (seconds); no tenant or URL labels.
+
+The small symbolication fixtures were generated once from `tests/fixtures/app.js`
+inside `crates/turmeric-symbolicate` using terser 5.44.0 with `--module --compress`,
+`--mangle` for release a only, and external source maps with `includeSources`.
+Smoke: `cargo run -p turmeric-symbolicate --example fixture`.
+
 ### 8.3 Postgres (CNPG, sqlx)
 
 Control plane: orgs, projects, members, roles, API tokens (hashed), signing keys, edge credentials, quotas, retention policies, definitions, scanners and scouts, insights and dashboards, cohorts, LLM policy, audit log (OCSF-exportable), usage. Async query jobs and leases use daimyo's advisory-lock plus `NOTIFY` pattern.
