@@ -298,6 +298,7 @@ async function startInit(opts: TurmericOptions): Promise<Turmeric> {
         }
         return;
       }
+      flushErrorCapture();
       clearStoredDistinctId();
       if (pinnedSessionId === null) {
         void delivery.flush();
