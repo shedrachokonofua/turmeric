@@ -52,6 +52,11 @@ path_style = {{ .Values.objectStorage.pathStyle }}
 [ingest]
 listen = "0.0.0.0:8081"
 
+[replay]
+max_raw_bytes = {{ .Values.config.replay.maxRawBytes | int }}
+max_decompressed_bytes = {{ .Values.config.replay.maxDecompressedBytes | int }}
+asset_min_bytes = {{ .Values.config.replay.assetMinBytes | int }}
+
 [api]
 listen = "0.0.0.0:8082"
 {{- end -}}
@@ -62,7 +67,7 @@ listen = "0.0.0.0:8082"
   args: ["--config", "/etc/turmeric/turmeric.toml", {{ .role | quote }}]
   env:
   {{- $keys := .root.Values.secrets.keys }}
-  {{- range $env, $key := dict "TURMERIC_API_TOKEN" $keys.apiToken "TURMERIC_SIGNING_KEYS" $keys.signingKeys "TURMERIC_ACTIVE_KID" $keys.activeKid "TURMERIC_EDGE_CREDENTIALS" $keys.edgeCredentials "TURMERIC_CLICKHOUSE_PASSWORD" $keys.clickhousePassword }}
+  {{- range $env, $key := dict "TURMERIC_API_TOKEN" $keys.apiToken "TURMERIC_SIGNING_KEYS" $keys.signingKeys "TURMERIC_ACTIVE_KID" $keys.activeKid "TURMERIC_EDGE_CREDENTIALS" $keys.edgeCredentials "TURMERIC_CLICKHOUSE_PASSWORD" $keys.clickhousePassword "TURMERIC_REPLAY_KEKS" $keys.replayKeks "TURMERIC_REPLAY_ACTIVE_KID" $keys.replayActiveKid }}
     - name: {{ $env }}
       valueFrom:
         secretKeyRef:

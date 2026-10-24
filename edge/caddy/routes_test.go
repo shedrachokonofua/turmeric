@@ -238,6 +238,21 @@ func TestProxyIngestPreservesPathQueryAndStripsHeaders(t *testing.T) {
 	}
 }
 
+func TestProxyReplayPathPreservesPathAndQuery(t *testing.T) {
+	var gotPath, gotRawQuery string
+	ingest := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		gotRawQuery = r.URL.RawQuery
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(ingest.Close)
+	h := provisionRouteHandler(t, "http://127.0.0.1:1", ingest.URL)
+	w := routeRequest(t, h, http.MethodPost, "https://example.com/_turmeric/r?t=tok&c=gzip", nil, "chunk")
+	if w.Code != http.StatusOK || gotPath != "/_turmeric/r" || gotRawQuery != "t=tok&c=gzip" {
+		t.Fatalf("status=%d path=%q query=%q", w.Code, gotPath, gotRawQuery)
+	}
+}
+
 func TestProxyIngestDownReturns502(t *testing.T) {
 	// Start a server and immediately close it to get an unreachable address
 	down := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))

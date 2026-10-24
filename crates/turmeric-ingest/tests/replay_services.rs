@@ -1,0 +1,373 @@
+//! Real NATS, MinIO and ClickHouse checks for replay chunk ingest.
+//!
+//! A duplicate post stores one chunk and one index row. A second session with
+//! the same stylesheet stores no extra asset. Shredding leaves the first chunk
+//! undecryptable and rejects a late retry. Tests skip without service
+//! environment variables and panic when `TURMERIC_REQUIRE_SERVICES=1`.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_nats::jetstream::{self, AckKind};
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
+use bytes::Bytes;
+use clickhouse::Client;
+use futures_util::StreamExt as _;
+use serde::Deserialize;
+use serde_json::json;
+use tokio::sync::Mutex;
+use tower::ServiceExt;
+use turmeric_ingest::handler::{self, AppState, ReplayState};
+use turmeric_ingest::pipeline::Limits;
+use turmeric_ingest::replay::ReplayLimits;
+use turmeric_ingest::stream::{self, StreamSettings};
+use turmeric_objects::{Storage, StorageConfig};
+use turmeric_protocol::replay_crypto::{DEK_LEN, Kek};
+use turmeric_protocol::{STREAM_NAME, SubjectKind, ingest_subject};
+use turmeric_store::replay::{self, SessionKey};
+use turmeric_store::writer::{self, WriterSettings};
+use uuid::Uuid;
+
+static STREAM: Mutex<()> = Mutex::const_new(());
+const ORIGIN: &str = "http://127.0.0.1:4173";
+const SIGNING_KEY: &[u8] = &[7u8; 32];
+const KEK_KEY: [u8; DEK_LEN] = [9u8; DEK_LEN];
+
+fn required(name: &str) -> Option<String> {
+    match std::env::var(name) {
+        Ok(value) => Some(value),
+        Err(_) if std::env::var("TURMERIC_REQUIRE_SERVICES").as_deref() == Ok("1") => {
+            panic!("{name} must be set when TURMERIC_REQUIRE_SERVICES=1")
+        }
+        Err(_) => None,
+    }
+}
+
+fn token(project: &str, session: &str) -> String {
+    let now = chrono::Utc::now().timestamp();
+    turmeric_token::mint(
+        &turmeric_token::Claims {
+            kid: "k1".into(),
+            project: project.into(),
+            origin: ORIGIN.into(),
+            session_id: session.into(),
+            user: None,
+            iat: now - 10,
+            exp: now + 3600,
+        },
+        SIGNING_KEY,
+    )
+}
+
+fn chunk(session: &str, id: Uuid, stylesheet: &str) -> String {
+    let sent = chrono::Utc::now()
+        .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+        .to_string();
+    json!({
+        "session_id": session, "seq": 0, "chunk_id": id, "first_ts": sent,
+        "last_ts": sent, "sent_at": sent,
+        "events": [{"type": 2, "data": {"_cssText": stylesheet}}]
+    })
+    .to_string()
+}
+
+fn storage_from_env(endpoint: String) -> Storage {
+    Storage::new(&StorageConfig {
+        endpoint,
+        bucket: std::env::var("TURMERIC_S3_BUCKET").unwrap_or_else(|_| "turmeric-ci".into()),
+        region: std::env::var("TURMERIC_S3_REGION").unwrap_or_else(|_| "us-east-1".into()),
+        path_style: true,
+        access_key_id: std::env::var("TURMERIC_S3_ACCESS_KEY_ID")
+            .unwrap_or_else(|_| "minio".into()),
+        secret_access_key: std::env::var("TURMERIC_S3_SECRET_ACCESS_KEY")
+            .unwrap_or_else(|_| "minio-secret".into()),
+    })
+    .expect("object storage client")
+}
+
+async fn services() -> Option<(Storage, jetstream::Context, Client)> {
+    let (Some(endpoint), Some(nats), Some(clickhouse)) = (
+        required("TURMERIC_S3_ENDPOINT"),
+        required("TURMERIC_NATS_URL"),
+        required("TURMERIC_CLICKHOUSE_URL"),
+    ) else {
+        eprintln!("skipping: replay services are not configured");
+        return None;
+    };
+    let storage = storage_from_env(endpoint);
+    storage.verify_bucket().await.expect("bucket is reachable");
+    let client = async_nats::connect(nats).await.expect("NATS connects");
+    let js = jetstream::new(client);
+    stream::ensure_stream(
+        &js,
+        &StreamSettings {
+            replicas: 1,
+            duplicate_window: Duration::from_secs(86_400),
+            max_age: Duration::from_secs(259_200),
+        },
+    )
+    .await
+    .expect("stream exists");
+    let clickhouse = turmeric_store::client(&clickhouse, "default", "");
+    turmeric_store::migrate(&clickhouse)
+        .await
+        .expect("schema migrates");
+    Some((storage, js, clickhouse))
+}
+
+fn router(
+    project: &str,
+    storage: Storage,
+    js: jetstream::Context,
+    metrics: turmeric_telemetry::Metrics,
+) -> axum::Router {
+    handler::router(AppState {
+        limits: Arc::new(Limits {
+            project_id: project.into(),
+            allowed_origins: vec![ORIGIN.into()],
+            max_raw_bytes: 512,
+            max_decompressed_bytes: 4096,
+            max_events_per_batch: 500,
+            max_json_depth: 32,
+        }),
+        keys: Arc::new(|kid: &str| (kid == "k1").then(|| SIGNING_KEY.to_vec())),
+        jetstream: Some(js),
+        body_timeout: Duration::from_secs(10),
+        max_raw_bytes: 512,
+        max_payload: 1024 * 1024,
+        metrics,
+        objects: Some(storage),
+        replay: Some(ReplayState {
+            limits: ReplayLimits {
+                max_raw_bytes: 1024,
+                max_decompressed_bytes: 4096,
+                asset_min_bytes: 256,
+            },
+            active: Kek {
+                kid: "rk1".into(),
+                key: KEK_KEY,
+            },
+            lookup: Arc::new(|kid: &str| (kid == "rk1").then_some(KEK_KEY)),
+        }),
+    })
+}
+
+async fn post(app: &axum::Router, token: &str, body: String) -> axum::response::Response {
+    app.clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/_turmeric/r?t={token}"))
+                .header(header::ORIGIN, ORIGIN)
+                .body(Body::from(body))
+                .expect("request"),
+        )
+        .await
+        .expect("response")
+}
+
+#[derive(clickhouse::Row, Deserialize)]
+struct Count {
+    rows: u64,
+}
+
+async fn index_rows(client: &Client, project: &str) -> u64 {
+    client
+        .query("SELECT count() AS rows FROM turmeric.replay_index WHERE project_id = ?")
+        .bind(project)
+        .fetch_one::<Count>()
+        .await
+        .expect("counts index rows")
+        .rows
+}
+
+async fn consume_index(js: &jetstream::Context, clickhouse: &Client, project: &str) {
+    let stream = js.get_stream(STREAM_NAME).await.expect("stream");
+    let created = stream.cached_info().created.unix_timestamp_nanos();
+    let consumer = stream
+        .create_consumer(jetstream::consumer::pull::Config {
+            filter_subject: ingest_subject(project, SubjectKind::ReplayIndex),
+            ack_policy: jetstream::consumer::AckPolicy::Explicit,
+            ..Default::default()
+        })
+        .await
+        .expect("consumer");
+    let mut messages = consumer.messages().await.expect("messages");
+    let message = tokio::time::timeout(Duration::from_secs(5), messages.next())
+        .await
+        .expect("index arrives")
+        .expect("stream open")
+        .expect("message");
+    let disposition = writer::store(
+        clickhouse,
+        &WriterSettings {
+            consumer_name: "replay-it".into(),
+            network_days: 30,
+            retention_days: 365,
+            metrics: turmeric_telemetry::Metrics::in_memory(),
+        },
+        created,
+        &message,
+    )
+    .await
+    .expect("stores index");
+    assert_eq!(disposition, writer::Disposition::Ack);
+    message.ack_with(AckKind::Ack).await.expect("acks index");
+}
+
+fn lookup() -> turmeric_store::replay::KekLookup {
+    Arc::new(|kid: &str| (kid == "rk1").then_some(KEK_KEY))
+}
+
+#[tokio::test]
+async fn duplicate_retry_shared_asset_and_shred_are_durable() {
+    let _stream = STREAM.lock().await;
+    let Some((storage, js, clickhouse)) = services().await else {
+        return;
+    };
+    let project = format!("replay-{}", Uuid::new_v4().simple());
+    let first = format!("s-{}", &Uuid::new_v4().simple().to_string()[..16]);
+    let second = format!("s-{}", &Uuid::new_v4().simple().to_string()[..16]);
+    let stylesheet = "a".repeat(300);
+    let metrics = turmeric_telemetry::Metrics::in_memory();
+    let app = router(&project, storage.clone(), js.clone(), metrics.clone());
+    let id = Uuid::new_v4();
+    let body = chunk(&first, id, &stylesheet);
+    assert_eq!(
+        post(&app, &token(&project, &first), body.clone())
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    let stored_before = metrics
+        .snapshot()
+        .counter("turmeric.replay.bytes_stored", &[]);
+    let raw_before = metrics.snapshot().counter("turmeric.replay.bytes_raw", &[]);
+    let deduped_before = metrics
+        .snapshot()
+        .counter("turmeric.replay.bytes_deduped", &[]);
+    assert!(stored_before > 0 && raw_before > 0);
+    assert_eq!(
+        post(&app, &token(&project, &first), body).await.status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        metrics
+            .snapshot()
+            .counter("turmeric.replay.bytes_stored", &[]),
+        stored_before,
+        "a retry must not inflate stored bytes"
+    );
+    assert_eq!(
+        metrics.snapshot().counter("turmeric.replay.bytes_raw", &[]),
+        raw_before
+    );
+    let name = replay::chunk_name(0, &id.to_string());
+    let key = replay::chunk_key(&project, &first, 0, &id.to_string()).expect("key");
+    let session_objects = storage
+        .list(&format!("replay/{project}/{first}/"))
+        .await
+        .expect("session objects");
+    assert_eq!(
+        session_objects
+            .iter()
+            .filter(|entry| entry.key == key)
+            .count(),
+        1
+    );
+    consume_index(&js, &clickhouse, &project).await;
+    assert_eq!(index_rows(&clickhouse, &project).await, 1);
+    let assets = storage
+        .list(&format!("assets/{project}/"))
+        .await
+        .expect("assets");
+    assert_eq!(assets.len(), 1);
+    assert_eq!(
+        storage.get(&assets[0].key).await.expect("asset bytes"),
+        Bytes::from(stylesheet.clone())
+    );
+    assert_eq!(
+        post(
+            &app,
+            &token(&project, &second),
+            chunk(&second, Uuid::new_v4(), &stylesheet)
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    let second_stored = metrics
+        .snapshot()
+        .counter("turmeric.replay.bytes_stored", &[]);
+    let second_deduped = metrics
+        .snapshot()
+        .counter("turmeric.replay.bytes_deduped", &[]);
+    let second_raw = metrics.snapshot().counter("turmeric.replay.bytes_raw", &[]);
+    assert!(second_stored > stored_before);
+    assert!(second_stored - stored_before < stylesheet.len() as u64);
+    assert_eq!(second_deduped - deduped_before, stylesheet.len() as u64);
+    assert!(second_raw > raw_before);
+    assert_eq!(
+        storage
+            .list(&format!("assets/{project}/"))
+            .await
+            .expect("assets")
+            .len(),
+        1
+    );
+    let opened = replay::load_chunk(&storage, &project, &first, &name, &lookup())
+        .await
+        .expect("load")
+        .expect("chunk");
+    let plaintext: serde_json::Value = serde_json::from_slice(&opened).expect("plaintext");
+    assert_eq!(
+        plaintext[0]["data"]["_cssRef"].as_str(),
+        Some(assets[0].key.as_str()),
+        "the chunk stores a reference, not the stylesheet"
+    );
+    replay::shred_session(&storage, &project, &first)
+        .await
+        .expect("shred");
+    assert!(
+        replay::load_chunk(&storage, &project, &first, &name, &lookup())
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        post(
+            &app,
+            &token(&project, &first),
+            chunk(&first, Uuid::new_v4(), &stylesheet)
+        )
+        .await
+        .status(),
+        StatusCode::GONE
+    );
+    assert!(matches!(
+        replay::open_session(
+            &storage,
+            &project,
+            &first,
+            &Kek {
+                kid: "rk1".into(),
+                key: KEK_KEY
+            },
+            &lookup()
+        )
+        .await
+        .expect("open"),
+        SessionKey::Shredded
+    ));
+    assert_eq!(
+        post(&app, &token(&project, &second), "x".repeat(1100))
+            .await
+            .status(),
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+    let snapshot = metrics.snapshot();
+    let stored = snapshot.counter("turmeric.replay.bytes_stored", &[]);
+    let deduped = snapshot.counter("turmeric.replay.bytes_deduped", &[]);
+    assert!(stored > stored_before);
+    assert!(deduped >= stylesheet.len() as u64);
+}

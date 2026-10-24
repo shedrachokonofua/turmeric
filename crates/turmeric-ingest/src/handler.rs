@@ -46,6 +46,20 @@ pub struct AppState {
     /// Ingest/NATS metrics (spec §18). Injected so tests record into a
     /// fresh in-memory handle instead of the process-global one.
     pub metrics: Metrics,
+    /// Object storage for chunks, assets and wrapped DEKs. `None` in tests
+    /// that only exercise the batch endpoint; the chunk route then answers 503.
+    pub objects: Option<turmeric_objects::Storage>,
+    /// Project KEKs and the replay caps. `None` when no KEK is configured.
+    pub replay: Option<ReplayState>,
+}
+
+/// What the chunk route needs beyond the batch route: the caps, the active KEK
+/// and a lookup for every KEK that may have wrapped an existing session DEK.
+#[derive(Clone)]
+pub struct ReplayState {
+    pub limits: crate::replay::ReplayLimits,
+    pub active: turmeric_protocol::replay_crypto::Kek,
+    pub lookup: turmeric_store::replay::KekLookup,
 }
 
 #[derive(Deserialize)]
@@ -57,6 +71,7 @@ struct IngestQuery {
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/_turmeric/e", post(ingest).options(preflight))
+        .route("/_turmeric/r", post(replay_chunk).options(preflight))
         .route("/_turmeric/s/{file}", get(asset_get).head(asset_head))
         .route("/healthz", get(healthz))
         .with_state(state)
@@ -194,11 +209,256 @@ async fn ingest_inner(state: &AppState, query: &IngestQuery, request: Request) -
     finish(state, origin.as_ref(), StatusCode::OK)
 }
 
+async fn replay_chunk(
+    State(state): State<AppState>,
+    Query(query): Query<IngestQuery>,
+    request: Request,
+) -> Response {
+    let started = Instant::now();
+    let response = replay_inner(&state, &query, request).await;
+    state.metrics.record_ingest_request(started.elapsed());
+    response
+}
+
+async fn replay_inner(state: &AppState, query: &IngestQuery, request: Request) -> Response {
+    let origin = request.headers().get(header::ORIGIN).cloned();
+    let received_at = chrono::Utc::now();
+    let gzipped = query.c.as_deref() == Some("gzip");
+    let cap = state
+        .replay
+        .as_ref()
+        .map_or(state.max_raw_bytes, |r| r.limits.max_raw_bytes);
+    let body = match read_body_capped(request.into_body(), cap, state.body_timeout).await {
+        Ok(bytes) => bytes,
+        Err(status) => return finish(state, origin.as_ref(), status),
+    };
+    let (Some(objects), Some(replay)) = (&state.objects, &state.replay) else {
+        tracing::warn!("ingest: replay is not configured");
+        return finish(state, origin.as_ref(), StatusCode::SERVICE_UNAVAILABLE);
+    };
+    let token = query.t.as_deref().unwrap_or_default();
+    let origin_text = origin
+        .as_ref()
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    let chunk = match crate::replay::accept(
+        &state.limits,
+        &replay.limits,
+        &*state.keys,
+        crate::replay::ChunkRequest {
+            token,
+            origin: origin_text,
+            body: &body,
+            gzipped,
+            received_at,
+        },
+    ) {
+        Ok(chunk) => chunk,
+        Err(rejection) => return reject_chunk(state, origin.as_ref(), rejection),
+    };
+    let session = match turmeric_store::replay::open_session(
+        objects,
+        &chunk.project_id,
+        &chunk.session_id,
+        &replay.active,
+        &replay.lookup,
+    )
+    .await
+    {
+        Ok(session) => session,
+        Err(error) => {
+            tracing::warn!(error = %error, "ingest: replay session key failed");
+            return finish(state, origin.as_ref(), StatusCode::SERVICE_UNAVAILABLE);
+        }
+    };
+    let session = match crate::replay::session_open(session) {
+        Ok(session) => session,
+        Err(rejection) => return reject_chunk(state, origin.as_ref(), rejection),
+    };
+    let turmeric_store::replay::SessionKey::Open { dek, key_ref } = session else {
+        return finish(state, origin.as_ref(), StatusCode::INTERNAL_SERVER_ERROR);
+    };
+    let object_key = match turmeric_objects::keys::replay_key(
+        &chunk.project_id,
+        &chunk.session_id,
+        &crate::replay::chunk_name(&chunk),
+    ) {
+        Ok(key) => key,
+        Err(error) => {
+            tracing::warn!(error = %error, "ingest: replay object key rejected");
+            return reject_chunk(
+                state,
+                origin.as_ref(),
+                crate::replay::ChunkRejection::Malformed,
+            );
+        }
+    };
+    let stored = match store_chunk(objects, &chunk, &object_key, &dek).await {
+        Ok(stored) => stored,
+        Err(error) => {
+            tracing::warn!(error = %error, "ingest: replay store failed");
+            return finish(state, origin.as_ref(), StatusCode::SERVICE_UNAVAILABLE);
+        }
+    };
+    // Count durable storage even when index publication subsequently fails.
+    state.metrics.record_replay_chunk(
+        if stored.chunk_written {
+            chunk.raw_bytes
+        } else {
+            0
+        },
+        stored.written,
+        stored.deduped,
+    );
+    let message = crate::replay::index_message(&chunk, &object_key, &key_ref, stored.bytes);
+    let payload = match serde_json::to_vec(&message) {
+        Ok(payload) => payload,
+        Err(error) => {
+            tracing::warn!(error = %error, "ingest: replay index failed to serialize");
+            return finish(state, origin.as_ref(), StatusCode::INTERNAL_SERVER_ERROR);
+        }
+    };
+    if payload.len() > state.max_payload {
+        return reject_chunk(
+            state,
+            origin.as_ref(),
+            crate::replay::ChunkRejection::Batch(Rejection::PayloadTooLarge),
+        );
+    }
+    let Some(jetstream) = &state.jetstream else {
+        tracing::warn!("ingest: no NATS connection");
+        return finish(state, origin.as_ref(), StatusCode::SERVICE_UNAVAILABLE);
+    };
+    let mut headers = async_nats::header::HeaderMap::new();
+    headers.insert(NATS_MESSAGE_ID, chunk.chunk_id.to_string().as_str());
+    let subject = ingest_subject(
+        &chunk.project_id,
+        turmeric_protocol::SubjectKind::ReplayIndex,
+    );
+    let submit_started = Instant::now();
+    let pending = match jetstream
+        .publish_with_headers(subject, headers, Bytes::from(payload))
+        .await
+    {
+        Ok(pending) => pending,
+        Err(error) => {
+            state
+                .metrics
+                .record_nats_publish("submit", submit_started.elapsed());
+            tracing::warn!(error = %error, "ingest: replay index publish failed");
+            return finish(state, origin.as_ref(), StatusCode::SERVICE_UNAVAILABLE);
+        }
+    };
+    state
+        .metrics
+        .record_nats_publish("submit", submit_started.elapsed());
+    let puback_started = Instant::now();
+    if let Err(error) = pending.await {
+        state
+            .metrics
+            .record_nats_publish("puback", puback_started.elapsed());
+        tracing::warn!(error = %error, "ingest: replay index PubAck failed");
+        return finish(state, origin.as_ref(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+    state
+        .metrics
+        .record_nats_publish("puback", puback_started.elapsed());
+    tracing::debug!(seq = chunk.seq, "ingest: replay chunk accepted");
+    finish(state, origin.as_ref(), StatusCode::OK)
+}
+
+struct StoredChunk {
+    /// Ciphertext size, whether this request wrote it or a retry found it.
+    bytes: u64,
+    /// Ciphertext and asset bytes this request wrote.
+    written: u64,
+    /// Extracted asset bytes already present, including on a new chunk.
+    deduped: u64,
+    /// Whether this request wrote the chunk object.
+    chunk_written: bool,
+}
+
+/// Writes each extracted asset once, then the sealed chunk once. A retry finds
+/// both already there and writes nothing.
+async fn store_chunk(
+    objects: &turmeric_objects::Storage,
+    chunk: &crate::replay::AcceptedChunk,
+    object_key: &str,
+    dek: &[u8; turmeric_protocol::replay_crypto::DEK_LEN],
+) -> anyhow::Result<StoredChunk> {
+    let mut deduped = 0u64;
+    let mut asset_written = 0u64;
+    for asset in chunk.dedupe.assets.values() {
+        match objects
+            .put_if_absent(
+                &asset.key,
+                Bytes::from(asset.bytes.clone()),
+                Some("application/octet-stream"),
+            )
+            .await?
+        {
+            turmeric_objects::PutOutcome::Created => {
+                asset_written = asset_written.saturating_add(asset.bytes.len() as u64);
+            }
+            turmeric_objects::PutOutcome::AlreadyExists => {
+                deduped = deduped.saturating_add(asset.bytes.len() as u64);
+            }
+        }
+    }
+    let sealed = turmeric_store::replay::seal_chunk(dek, object_key, &chunk.plaintext)?;
+    let mut bytes = sealed.len() as u64;
+    let chunk_written = match objects
+        .put_if_absent(
+            object_key,
+            Bytes::from(sealed),
+            Some("application/octet-stream"),
+        )
+        .await?
+    {
+        turmeric_objects::PutOutcome::Created => bytes,
+        turmeric_objects::PutOutcome::AlreadyExists => {
+            bytes = objects.head(object_key).await?.size;
+            0
+        }
+    };
+    Ok(StoredChunk {
+        bytes,
+        written: chunk_written.saturating_add(asset_written),
+        deduped: if chunk_written == 0 { 0 } else { deduped },
+        chunk_written: chunk_written != 0,
+    })
+}
+
+fn reject_chunk(
+    state: &AppState,
+    origin: Option<&HeaderValue>,
+    rejection: crate::replay::ChunkRejection,
+) -> Response {
+    state.metrics.record_batch_rejected(rejection.error_key());
+    tracing::debug!(
+        reason = rejection.error_key(),
+        status = rejection.status(),
+        "ingest: replay chunk rejected"
+    );
+    let status = StatusCode::from_u16(rejection.status()).unwrap_or(StatusCode::BAD_REQUEST);
+    let mut response = (
+        status,
+        axum::Json(json!({ "error": rejection.error_key() })),
+    )
+        .into_response();
+    allow_origin(state, origin, &mut response);
+    response
+}
+
 /// Reads the body under the raw cap and the body timeout. A body that exceeds
 /// the cap is 413; one that stalls is 408; any other read failure is 400.
 async fn read_body(body: Body, state: &AppState) -> Result<Bytes, StatusCode> {
-    let read = axum::body::to_bytes(body, state.max_raw_bytes);
-    match tokio::time::timeout(state.body_timeout, read).await {
+    read_body_capped(body, state.max_raw_bytes, state.body_timeout).await
+}
+
+async fn read_body_capped(body: Body, cap: usize, timeout: Duration) -> Result<Bytes, StatusCode> {
+    let read = axum::body::to_bytes(body, cap);
+    match tokio::time::timeout(timeout, read).await {
         Err(_) => Err(StatusCode::REQUEST_TIMEOUT),
         Ok(Ok(bytes)) => Ok(bytes),
         Ok(Err(err)) if is_length_limit(&err) => Err(StatusCode::PAYLOAD_TOO_LARGE),
@@ -332,6 +592,8 @@ mod tests {
             max_raw_bytes: 524_288,
             max_payload,
             metrics: Metrics::in_memory(),
+            objects: None,
+            replay: None,
         })
     }
 
@@ -490,6 +752,8 @@ mod tests {
             max_raw_bytes: 524_288,
             max_payload: 1024 * 1024,
             metrics: metrics.clone(),
+            objects: None,
+            replay: None,
         };
         let app = router(state);
         let response = app
@@ -531,6 +795,8 @@ mod tests {
             max_raw_bytes,
             max_payload: 1024 * 1024,
             metrics: metrics.clone(),
+            objects: None,
+            replay: None,
         };
         (state, metrics)
     }

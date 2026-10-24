@@ -23,6 +23,10 @@ pub struct ServeSettings {
     pub body_timeout: Duration,
     /// Verified-key lookup by token `kid`. `None` means the kid is unknown.
     pub keys: BTreeMap<String, Vec<u8>>,
+    /// Object storage and the replay KEKs. `None` keeps the chunk route
+    /// answering 503, which is how a deployment without replay runs.
+    pub objects: Option<turmeric_objects::Storage>,
+    pub replay: Option<handler::ReplayState>,
 }
 
 /// Connects, ensures the stream, and serves until `shutdown` resolves.
@@ -51,6 +55,8 @@ pub async fn serve(
         max_raw_bytes,
         max_payload,
         metrics: turmeric_telemetry::metrics(),
+        objects: settings.objects,
+        replay: settings.replay,
     };
     let listener = tokio::net::TcpListener::bind(settings.listen)
         .await

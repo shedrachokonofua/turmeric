@@ -24,7 +24,13 @@ secrets:
     activeKid: active-kid
     edgeCredentials: edge-credentials
     clickhousePassword: clickhouse-password
+    replayKeks: replay-keks
+    replayActiveKid: replay-active-kid
 config:
+  replay:
+    maxRawBytes: 524288
+    maxDecompressedBytes: 8388608
+    assetMinBytes: 256
   project:
     id: turmeric
     allowedOrigins: []

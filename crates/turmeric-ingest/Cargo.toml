@@ -25,12 +25,15 @@ tracing.workspace = true
 turmeric-protocol.workspace = true
 turmeric-telemetry.workspace = true
 turmeric-token.workspace = true
+turmeric-store.workspace = true
+turmeric-objects.workspace = true
 url.workspace = true
 uuid.workspace = true
 woothee.workspace = true
 
 [dev-dependencies]
 futures-util.workspace = true
+clickhouse.workspace = true
 tokio = { workspace = true, features = ["sync"] }
 tower = { workspace = true, features = ["util"] }
 uuid = { workspace = true, features = ["v4"] }

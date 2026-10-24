@@ -1,8 +1,9 @@
 # Replay chunk upload
 
-Status: the asset and envelope-encryption libraries are implemented. Transport,
-configuration, index publication and telemetry below describe the ingest
-integration contract; this foundation does not register an upload endpoint.
+Status: ingest accepts `POST /_turmeric/r`, stores encrypted chunks and assets,
+acknowledges uploads after index `PubAck`, and shreds sessions. Helm renders `[replay]`
+caps and references `TURMERIC_REPLAY_KEKS` / `TURMERIC_REPLAY_ACTIVE_KID` from an
+aether-owned secret. The chart does not create that secret.
 
 The SDK posts one session's rrweb events as a chunk. Ingest stores the chunk
 in object storage under a per-session key and publishes only the index to
@@ -65,10 +66,15 @@ stores one object and one index row.
 
 | Cap | Default | Rejection |
 | --- | --- | --- |
-| Raw body | `[ingest] max_raw_bytes` (512 KiB) | `413 body_too_large` |
+| Raw body | `[replay] max_raw_bytes`, defaulting to `[ingest] max_raw_bytes` (512 KiB) | `413 body_too_large` |
 | Decompressed JSON | `[replay] max_decompressed_bytes` (8 MiB) | `413 body_too_large` |
 | JSON depth | `[ingest] max_json_depth` (32) | `413 json_too_deep` |
 | Body read | `[ingest] body_timeout_ms` (10 s) | `408` |
+
+`[replay]` in `turmeric.toml` sets `max_raw_bytes` (default `[ingest]
+max_raw_bytes`, 512 KiB), `max_decompressed_bytes` (default 8 MiB) and
+`asset_min_bytes` (default 256). The Helm values are `config.replay.maxRawBytes`,
+`config.replay.maxDecompressedBytes` and `config.replay.assetMinBytes`.
 
 A gzip stream that does not decode is `400 bad_gzip`. A body that is not the
 object above is `400 malformed_chunk`.
@@ -195,10 +201,11 @@ Each accepted chunk records (spec §23):
 
 | Instrument | Meaning |
 | --- | --- |
-| `turmeric.replay.bytes_raw` | Decompressed JSON bytes before redaction and dedupe. |
-| `turmeric.replay.bytes_stored` | Ciphertext bytes written for the chunk. A retry that stores nothing adds nothing. |
-| `turmeric.replay.bytes_deduped` | Bytes of extracted assets that already existed and were not written again. |
+| `turmeric.replay.bytes_raw` | Decompressed JSON bytes before redaction and dedupe. A retry that stores nothing adds nothing. |
+| `turmeric.replay.bytes_stored` | Ciphertext and asset bytes newly written by this request. A retry that stores nothing adds nothing. |
+| `turmeric.replay.bytes_deduped` | Bytes of extracted assets that already existed and were not written again. A retry adds nothing. |
 
 Bytes per 1,000 sessions, before and after dedupe, are derived from these
-counters. `bytes_raw` is the before number; `bytes_stored` plus the asset
-bytes actually written is the after number.
+counters. `bytes_raw` is the before number; `bytes_stored` is the after number,
+including newly written asset bytes. Dedupe savings are `bytes_deduped` and do
+not inflate `bytes_stored`.
