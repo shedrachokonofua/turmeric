@@ -171,7 +171,7 @@ they do not bubble to the window and belong to network capture. `release` comes
 from bootstrap.
 
 The shared redaction floor applies to messages and arguments before egress, so
-`redact_errors` and `before_send_errors` see already-redacted records.
+`before_send_errors` sees already-redacted records.
 Identical records within 1 s coalesce into one pending record whose `count`
 grows, with the winner keeping its UUID; that count crosses the wire in the
 `errors[].count` field. At most 200 records are queued per page; later records

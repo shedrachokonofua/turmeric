@@ -195,8 +195,6 @@ function hasEventTarget(value: unknown): value is EventTarget {
     && typeof (value as EventTarget).addEventListener === "function";
 }
 
-
-
 function handleError(current: State, target: EventTarget, event: Event): void {
   const options = current.options;
   if (options === null || !options.errors || current.capturing) {
