@@ -79,6 +79,7 @@ export function installFrustration(options: FrustrationOptions): () => void {
         return;
       } catch {
         fallback();
+        return;
       }
     }
     detect(fact);
@@ -129,6 +130,8 @@ export function installFrustration(options: FrustrationOptions): () => void {
   listen(document, "selectionchange", () => {
     if (!document.getSelection()?.isCollapsed) send({ kind: "selection", at: now() });
   });
+  listen(document, "focusin", () => send({ kind: "activity", at: now() }));
+  listen(document, "scroll", () => send({ kind: "activity", at: now() }));
   const offNetwork = onNetwork(send);
 
   const observer = new MutationObserver(records => {

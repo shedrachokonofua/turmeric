@@ -55,5 +55,5 @@ Selected text excludes a click from dead-click detection for the full
 `DEAD_MS`, and excludes it from a rage group only within `RAGE_WINDOW_MS`.
 Navigation excludes a click from both. A click that was dead at 2500 ms can
 still produce `$slow_click` when its first mutation or navigation arrives
-after 3000 ms; a response at exactly 3000 ms is neither dead nor slow when it
-lands at 2500 ms or earlier.
+after 3000 ms. A first response at exactly 3000 ms is not slow, but does not
+undo a dead-click event already emitted at 2500 ms.
