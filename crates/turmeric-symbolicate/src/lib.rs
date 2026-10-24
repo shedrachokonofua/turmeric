@@ -22,9 +22,9 @@
 //! Oversized entries are used once but never cached; zero disables caching.
 //! Raw input is capped at 16 MiB before parsing. Transient parser allocations
 //! are not part of the retained-cache budget. Only regular v3 maps are supported;
-//! indexed and Hermes maps are `InvalidMap` and stay raw. Call `clear` after replacing
-//! uploaded artifacts (or create a new symbolicator); cached entries otherwise live
-//! until eviction.
+//! indexed and Hermes maps are `InvalidMap` and stay raw. PUT replacement and
+//! DELETE happen in the API and never reach this cache: call `clear` after either
+//! (or use a fresh symbolicator), otherwise entries live until eviction.
 //!
 //! Workers can preload bounded artifact bytes asynchronously, implement
 //! [`Artifacts`] over that snapshot, and serialize [`SymbolicatedError`] directly
@@ -40,12 +40,16 @@ use turmeric_protocol::ingested::IngestedStackFrame;
 use turmeric_telemetry::Metrics;
 use url::Url;
 
+/// Hard cap for one map's raw bytes; larger maps stay raw (`OversizedMap`).
 pub const MAX_MAP_BYTES: usize = 16 * 1024 * 1024;
+/// Default parsed-cache budget, sized to leave room in the worker's RSS target.
 pub const DEFAULT_CACHE_BYTES: usize = 8 * 1024 * 1024;
 
 /// Only stored bytes may be returned. Implementations must enforce `limit`
 /// during reads, not after allocating an arbitrarily large object.
 pub trait Artifacts {
+    /// Bytes stored for `key`. Return `MissingMap` when absent, `OversizedMap`
+    /// when the object exceeds `limit`, and `Unavailable` on storage failure.
     fn map(&self, key: &str, limit: usize) -> Result<&[u8], Reason>;
     /// Optional directive extracted from an already stored build artifact.
     /// Never obtain it by fetching the client URL. `None` uses upload naming.
@@ -54,40 +58,62 @@ pub trait Artifacts {
     }
 }
 
+/// Why a frame's `original` is absent; serialized in snake_case.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Reason {
+    /// No stored map at the project/release/path key.
     MissingMap,
+    /// Not a regular v3 map; indexed and Hermes maps land here too.
     InvalidMap,
+    /// Storage failed. The caller may retry the same record later.
     Unavailable,
+    /// Raw map exceeds `MAX_MAP_BYTES`; it was never parsed or cached.
     OversizedMap,
+    /// Frame URL or stored `sourceMappingURL` is not an absolute HTTP(S) URL.
     InvalidUrl,
+    /// Project, release or path is not a safe object key.
     InvalidKey,
+    /// The error carries no release, so no map key can be named.
     MissingRelease,
+    /// Frame line or column is absent or zero; both are one-based.
     InvalidCoordinates,
+    /// The map has no token covering that generated position.
     NoMapping,
 }
 
 /// One-based original position and the map's optional symbol name.
 #[derive(Debug, Serialize)]
 pub struct Original {
+    /// Source path as spelled by the map, query/fragment untouched.
     pub source: String,
+    /// Original symbol name, when the map has one for this token.
     pub function: Option<String>,
+    /// One-based line in the original source.
     pub line: u32,
+    /// One-based column in the original source.
     pub column: u32,
 }
 
+/// One client frame with its symbolication outcome.
 #[derive(Debug, Serialize)]
 pub struct Frame {
+    /// Client frame unchanged; always present, even when symbolication fails.
     pub raw: IngestedStackFrame,
+    /// Frame and error page share an HTTP(S) origin (spec §8.1).
     pub in_app: bool,
+    /// Present exactly when a stored map resolved the position.
     pub original: Option<Original>,
+    /// Present exactly when `original` is absent.
     pub reason: Option<Reason>,
 }
 
+/// Row-ready symbolication result for one error record.
 #[derive(Debug, Serialize)]
 pub struct SymbolicatedError {
+    /// One entry per input frame, in input order.
     pub frames: Vec<Frame>,
+    /// Versioned fingerprint, `v1:` plus lowercase hex (see crate docs).
     pub fingerprint: String,
 }
 
@@ -108,9 +134,13 @@ struct Entry {
 pub struct ErrorInput<'a> {
     pub project: &'a str,
     pub release: &'a str,
+    /// Page URL of the error; selects in-app frames by origin.
     pub page: &'a str,
+    /// Exception class; the fingerprint's first component.
     pub exception_type: &'a str,
+    /// Raw message; only its number-stripped template feeds the fallback hash.
     pub message: &'a str,
+    /// Client frames in input order, one-based line and column.
     pub stack: &'a [IngestedStackFrame],
 }
 
@@ -122,6 +152,7 @@ pub struct Symbolicator {
 }
 
 impl Symbolicator {
+    /// Creates a symbolicator whose accounted cache bytes stay within `budget`.
     pub fn new(budget: usize, metrics: Metrics) -> Self {
         Self {
             entries: LinkedList::new(),
@@ -130,14 +161,18 @@ impl Symbolicator {
             metrics,
         }
     }
+    /// Accounted retained bytes, never above `budget`.
     pub fn cache_bytes(&self) -> usize {
         self.used
     }
+    /// Drops every cached entry; call after an artifact PUT or DELETE.
     pub fn clear(&mut self) {
         self.entries.clear();
         self.used = 0;
     }
 
+    /// Symbolicates one error record. Never fails: an unresolved frame keeps
+    /// its raw fields plus a `reason`, so the row can always be inserted.
     pub fn symbolicate(
         &mut self,
         artifacts: &impl Artifacts,
