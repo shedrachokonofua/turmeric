@@ -15,7 +15,6 @@ use serde_json::Value;
 use turmeric_protocol::replay_assets::{self, DedupeOutcome};
 use turmeric_protocol::replay_index::{IngestedReplayIndex, ReplayChunk};
 use turmeric_store::replay::{self, SessionKey};
-use turmeric_token::TokenError;
 use uuid::Uuid;
 
 use crate::pipeline::{self, KeyLookup, Limits, Rejection};
