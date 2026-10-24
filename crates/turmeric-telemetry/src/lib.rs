@@ -416,7 +416,10 @@ impl Instruments {
                 .with_unit("s")
                 .build(),
             symbolication_cache: meter.u64_counter("turmeric.symbolicate.cache").build(),
-            symbolication_duration: meter.f64_histogram("turmeric.symbolicate.duration").with_unit("s").build(),
+            symbolication_duration: meter
+                .f64_histogram("turmeric.symbolicate.duration")
+                .with_unit("s")
+                .build(),
             _consumer_lag: consumer_lag,
             lag,
             snapshot: Arc::new(Mutex::new(SnapshotData::default())),
@@ -645,15 +648,28 @@ impl Metrics {
 
     /// One parsed-map lookup. Labels are bounded: hit or miss, never tenant/URL.
     pub fn record_symbolication_cache(&self, hit: bool) {
-        let Some(i) = self.recorder.instruments() else { return; };
-        self.counter("turmeric.symbolicate.cache", &i.symbolication_cache, 1,
-            labels(&[("result", if hit { "hit" } else { "miss" })]));
+        let Some(i) = self.recorder.instruments() else {
+            return;
+        };
+        self.counter(
+            "turmeric.symbolicate.cache",
+            &i.symbolication_cache,
+            1,
+            labels(&[("result", if hit { "hit" } else { "miss" })]),
+        );
     }
 
     /// End-to-end error symbolication, including raw-frame fallbacks.
     pub fn record_symbolication(&self, duration: Duration) {
-        let Some(i) = self.recorder.instruments() else { return; };
-        self.histogram("turmeric.symbolicate.duration", &i.symbolication_duration, duration, Vec::new());
+        let Some(i) = self.recorder.instruments() else {
+            return;
+        };
+        self.histogram(
+            "turmeric.symbolicate.duration",
+            &i.symbolication_duration,
+            duration,
+            Vec::new(),
+        );
     }
 
     /// One batch was refused; `reason` is `Rejection::error_key()`.
