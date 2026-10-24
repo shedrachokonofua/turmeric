@@ -8,6 +8,8 @@
 
 pub mod ingested;
 pub mod redact;
+pub mod replay_assets;
+pub mod replay_crypto;
 pub mod replay_index;
 pub mod wire;
 
