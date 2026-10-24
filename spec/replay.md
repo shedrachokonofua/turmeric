@@ -125,6 +125,10 @@ hashing, even below the extraction threshold. Font/image URLs inside CSS are
 extracted before the enclosing stylesheet. Re-inlining resolves that dependency
 in the same pass. Missing objects retain visible references.
 
+Source text surrounding CSS data URIs is redacted separately from decoded
+payloads, before assembling the result. Generated asset references and retained
+URI encodings are not passed through text redaction.
+
 Assets are not session-encrypted. All UTF-8 decoded payloads, including SVG and
 mislabeled textual data, pass through `redact_text` before sharing. Binary data
 is opaque; this text floor does not perform OCR or remove binary metadata.

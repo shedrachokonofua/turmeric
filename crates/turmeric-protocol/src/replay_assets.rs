@@ -97,10 +97,20 @@ fn text(project: &str, value: &str, min: usize, out: &mut DedupeOutcome) -> Stri
     {
         return uri;
     }
-    let replaced = CSS_URI.replace_all(value, |caps: &regex::Captures<'_>| {
-        uri(project, &caps[0], min, out).unwrap_or_else(|| caps[0].to_owned())
-    });
-    redact_text(&replaced)
+    let mut result = String::with_capacity(value.len());
+    let mut end = 0;
+    // Generated hashes and URI metadata are not source text: redacting them
+    // would corrupt references and otherwise unchanged binary data URIs.
+    for matched in CSS_URI.find_iter(value) {
+        result.push_str(&redact_text(&value[end..matched.start()]));
+        match uri(project, matched.as_str(), min, out) {
+            Some(reference) => result.push_str(&reference),
+            None => result.push_str(&redact_text(matched.as_str())),
+        }
+        end = matched.end();
+    }
+    result.push_str(&redact_text(&value[end..]));
+    result
 }
 
 fn uri(project: &str, value: &str, min: usize, out: &mut DedupeOutcome) -> Option<String> {
