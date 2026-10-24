@@ -141,7 +141,11 @@ pub fn accept(
     if chunk.last_ts < chunk.first_ts {
         return Err(ChunkRejection::Malformed);
     }
-    if !chunk.events.as_array().is_some_and(|events| !events.is_empty()) {
+    if !chunk
+        .events
+        .as_array()
+        .is_some_and(|events| !events.is_empty())
+    {
         return Err(ChunkRejection::Malformed);
     }
     let _ = chunk.sent_at;
@@ -180,7 +184,12 @@ fn gunzip(body: &[u8], cap: usize) -> Result<Vec<u8>, ChunkRejection> {
 
 /// The index message for one stored chunk. `stored_bytes` is the ciphertext
 /// size; a retry that wrote nothing passes the size of the object already there.
-pub fn index_message(chunk: &AcceptedChunk, object_key: &str, key_ref: &str, stored_bytes: u64) -> IngestedReplayIndex {
+pub fn index_message(
+    chunk: &AcceptedChunk,
+    object_key: &str,
+    key_ref: &str,
+    stored_bytes: u64,
+) -> IngestedReplayIndex {
     IngestedReplayIndex {
         project_id: chunk.project_id.clone(),
         records: vec![ReplayChunk {
@@ -278,7 +287,11 @@ mod tests {
         .unwrap()
     }
 
-    fn run(body: &[u8], gzipped: bool, replay: &ReplayLimits) -> Result<AcceptedChunk, ChunkRejection> {
+    fn run(
+        body: &[u8],
+        gzipped: bool,
+        replay: &ReplayLimits,
+    ) -> Result<AcceptedChunk, ChunkRejection> {
         accept(
             &limits(),
             replay,
@@ -315,15 +328,25 @@ mod tests {
 
     #[test]
     fn decompressed_cap_rejects_an_inflated_gzip_body() {
-        let json = body("s1", serde_json::json!([{"type": 2, "text": "x".repeat(400)}]));
+        let json = body(
+            "s1",
+            serde_json::json!([{"type": 2, "text": "x".repeat(400)}]),
+        );
         let packed = gzip(&json);
         assert!(packed.len() <= replay_limits().max_raw_bytes);
         assert!(json.len() > replay_limits().max_decompressed_bytes);
         assert_eq!(
-            run(&packed, true, &replay_limits()).unwrap_err().error_key(),
+            run(&packed, true, &replay_limits())
+                .unwrap_err()
+                .error_key(),
             "body_too_large"
         );
-        assert_eq!(run(b"not-gzip", true, &replay_limits()).unwrap_err().error_key(), "bad_gzip");
+        assert_eq!(
+            run(b"not-gzip", true, &replay_limits())
+                .unwrap_err()
+                .error_key(),
+            "bad_gzip"
+        );
     }
 
     #[test]
@@ -344,9 +367,20 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.error_key(), "origin_not_allowed");
         let other = body("other", serde_json::json!([{"type": 3}]));
-        assert_eq!(run(&other, false, &replay_limits()).unwrap_err().error_key(), "session_mismatch");
-        assert_eq!(run(b"{}", false, &replay_limits()).unwrap_err(), ChunkRejection::Malformed);
-        assert_eq!(session_open(SessionKey::Shredded).unwrap_err(), ChunkRejection::Shredded);
+        assert_eq!(
+            run(&other, false, &replay_limits())
+                .unwrap_err()
+                .error_key(),
+            "session_mismatch"
+        );
+        assert_eq!(
+            run(b"{}", false, &replay_limits()).unwrap_err(),
+            ChunkRejection::Malformed
+        );
+        assert_eq!(
+            session_open(SessionKey::Shredded).unwrap_err(),
+            ChunkRejection::Shredded
+        );
     }
 
     #[test]
@@ -355,7 +389,10 @@ mod tests {
         wide.max_raw_bytes = 1024;
         wide.max_decompressed_bytes = 1024;
         let css = format!(".a{{color:red}} {}", "user@example.com ".repeat(8));
-        let json = body("s1", serde_json::json!([{"type": 2, "data": {"_cssText": css}}]));
+        let json = body(
+            "s1",
+            serde_json::json!([{"type": 2, "data": {"_cssText": css}}]),
+        );
         let accepted = run(&json, false, &wide).unwrap();
         let events: Value = serde_json::from_slice(&accepted.plaintext).unwrap();
         let text = events.to_string();
@@ -366,20 +403,36 @@ mod tests {
         assert_eq!(accepted.dedupe.assets.len(), 1);
         assert_eq!(accepted.dedupe.assets.keys().next().unwrap(), reference);
         let asset = accepted.dedupe.assets.values().next().unwrap();
-        assert!(!asset.bytes.windows(b"user@example.com".len()).any(|w| w == b"user@example.com"));
+        assert!(
+            !asset
+                .bytes
+                .windows(b"user@example.com".len())
+                .any(|w| w == b"user@example.com")
+        );
         let mut restored = events.clone();
         reinline(&mut restored, &|key| {
-            accepted.dedupe.assets.get(key).map(|asset| asset.bytes.clone())
+            accepted
+                .dedupe
+                .assets
+                .get(key)
+                .map(|asset| asset.bytes.clone())
         });
         assert!(!restored.to_string().contains("user@example.com"));
-        let index = index_message(&accepted, "replay/dev/s1/00000003-id", "replay/dev/s1/key", 40);
+        let index = index_message(
+            &accepted,
+            "replay/dev/s1/00000003-id",
+            "replay/dev/s1/key",
+            40,
+        );
         let record = &index.records[0];
         assert_eq!(record.asset_refs, vec![reference.to_owned()]);
         assert!(!record.asset_refs[0].contains('#'));
         assert_eq!(record.bytes, 40);
         assert_eq!(record.raw_bytes, json.len() as u64);
         assert_eq!(record.key_ref, "replay/dev/s1/key");
-        assert_eq!(chunk_name(&accepted), format!("00000003-{}", accepted.chunk_id));
+        assert_eq!(
+            chunk_name(&accepted),
+            format!("00000003-{}", accepted.chunk_id)
+        );
     }
 }
-

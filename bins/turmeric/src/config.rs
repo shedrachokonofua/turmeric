@@ -282,7 +282,6 @@ struct RawReplay {
     active_kid: Option<String>,
 }
 
-
 #[derive(Deserialize, Default)]
 struct RawObjectStorage {
     endpoint: Option<String>,
@@ -688,14 +687,15 @@ impl ReplayConfig {
         }
         let mut keks = BTreeMap::new();
         for (kid, b64) in &raw.keks {
-            let key = decode_key(b64).map_err(|e| {
-                invalid(format!("replay kek {kid:?} is not a valid key: {e}"))
-            })?;
+            let key = decode_key(b64)
+                .map_err(|e| invalid(format!("replay kek {kid:?} is not a valid key: {e}")))?;
             keks.insert(kid.clone(), key);
         }
-        let Some(active_kid) = raw.active_kid.clone().filter(|kid| {
-            !kid.trim().is_empty() && keks.contains_key(kid.trim())
-        }) else {
+        let Some(active_kid) = raw
+            .active_kid
+            .clone()
+            .filter(|kid| !kid.trim().is_empty() && keks.contains_key(kid.trim()))
+        else {
             return Err(invalid(format!(
                 "replay active kid {:?} is not in TURMERIC_REPLAY_KEKS",
                 raw.active_kid.as_deref().unwrap_or("")
@@ -706,24 +706,26 @@ impl ReplayConfig {
             max_decompressed_bytes: raw
                 .max_decompressed_bytes
                 .unwrap_or(DEFAULT_REPLAY_MAX_DECOMPRESSED_BYTES),
-            asset_min_bytes: raw.asset_min_bytes.unwrap_or(DEFAULT_REPLAY_ASSET_MIN_BYTES),
+            asset_min_bytes: raw
+                .asset_min_bytes
+                .unwrap_or(DEFAULT_REPLAY_ASSET_MIN_BYTES),
             keks,
             active_kid: active_kid.trim().to_owned(),
         };
         if config.max_raw_bytes == 0 || config.max_decompressed_bytes == 0 {
-            return Err(invalid(
-                "replay caps must be at least 1 byte".into(),
-            ));
+            return Err(invalid("replay caps must be at least 1 byte".into()));
         }
         Ok(Some(config))
     }
 
     /// The KEK new sessions are wrapped with.
     pub fn active(&self) -> Result<turmeric_protocol::replay_crypto::Kek, ConfigError> {
-        let key = self
-            .keks
-            .get(&self.active_kid)
-            .ok_or_else(|| invalid(format!("replay active kid {:?} is not configured", self.active_kid)))?;
+        let key = self.keks.get(&self.active_kid).ok_or_else(|| {
+            invalid(format!(
+                "replay active kid {:?} is not configured",
+                self.active_kid
+            ))
+        })?;
         let key: [u8; 32] = key
             .as_slice()
             .try_into()
@@ -734,7 +736,6 @@ impl ReplayConfig {
         })
     }
 }
-
 
 impl ConsentMode {
     fn parse(mode: Option<String>) -> Result<Option<Self>, ConfigError> {

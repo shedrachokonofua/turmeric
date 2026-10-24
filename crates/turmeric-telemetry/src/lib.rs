@@ -639,7 +639,6 @@ impl Metrics {
         );
     }
 
-
     /// One batch was refused; `reason` is `Rejection::error_key()`.
     pub fn record_batch_rejected(&self, reason: &str) {
         let Some(instruments) = self.recorder.instruments() else {

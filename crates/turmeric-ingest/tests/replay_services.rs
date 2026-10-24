@@ -9,9 +9,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_nats::jetstream::{self, AckKind};
-use bytes::Bytes;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
+use bytes::Bytes;
 use clickhouse::Client;
 use futures_util::StreamExt as _;
 use serde::Deserialize;
@@ -78,7 +78,8 @@ fn storage_from_env(endpoint: String) -> Storage {
         bucket: std::env::var("TURMERIC_S3_BUCKET").unwrap_or_else(|_| "turmeric-ci".into()),
         region: std::env::var("TURMERIC_S3_REGION").unwrap_or_else(|_| "us-east-1".into()),
         path_style: true,
-        access_key_id: std::env::var("TURMERIC_S3_ACCESS_KEY_ID").unwrap_or_else(|_| "minio".into()),
+        access_key_id: std::env::var("TURMERIC_S3_ACCESS_KEY_ID")
+            .unwrap_or_else(|_| "minio".into()),
         secret_access_key: std::env::var("TURMERIC_S3_SECRET_ACCESS_KEY")
             .unwrap_or_else(|_| "minio-secret".into()),
     })
@@ -266,7 +267,10 @@ async fn duplicate_retry_shared_asset_and_shred_are_durable() {
         .await
         .expect("session objects");
     assert_eq!(
-        session_objects.iter().filter(|entry| entry.key == key).count(),
+        session_objects
+            .iter()
+            .filter(|entry| entry.key == key)
+            .count(),
         1
     );
     consume_index(&js, &clickhouse, &project).await;

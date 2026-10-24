@@ -224,7 +224,10 @@ async fn replay_inner(state: &AppState, query: &IngestQuery, request: Request) -
     let origin = request.headers().get(header::ORIGIN).cloned();
     let received_at = chrono::Utc::now();
     let gzipped = query.c.as_deref() == Some("gzip");
-    let cap = state.replay.as_ref().map_or(state.max_raw_bytes, |r| r.limits.max_raw_bytes);
+    let cap = state
+        .replay
+        .as_ref()
+        .map_or(state.max_raw_bytes, |r| r.limits.max_raw_bytes);
     let body = match read_body_capped(request.into_body(), cap, state.body_timeout).await {
         Ok(bytes) => bytes,
         Err(status) => return finish(state, origin.as_ref(), status),
@@ -382,7 +385,11 @@ async fn store_chunk(
     let mut asset_written = 0u64;
     for asset in chunk.dedupe.assets.values() {
         match objects
-            .put_if_absent(&asset.key, Bytes::from(asset.bytes.clone()), Some("application/octet-stream"))
+            .put_if_absent(
+                &asset.key,
+                Bytes::from(asset.bytes.clone()),
+                Some("application/octet-stream"),
+            )
             .await?
         {
             turmeric_objects::PutOutcome::Created => {
@@ -396,7 +403,11 @@ async fn store_chunk(
     let sealed = turmeric_store::replay::seal_chunk(dek, object_key, &chunk.plaintext)?;
     let mut bytes = sealed.len() as u64;
     let written = match objects
-        .put_if_absent(object_key, Bytes::from(sealed), Some("application/octet-stream"))
+        .put_if_absent(
+            object_key,
+            Bytes::from(sealed),
+            Some("application/octet-stream"),
+        )
         .await?
     {
         turmeric_objects::PutOutcome::Created => bytes,
@@ -413,15 +424,12 @@ async fn store_chunk(
     })
 }
 
-
 fn reject_chunk(
     state: &AppState,
     origin: Option<&HeaderValue>,
     rejection: crate::replay::ChunkRejection,
 ) -> Response {
-    state
-        .metrics
-        .record_batch_rejected(rejection.error_key());
+    state.metrics.record_batch_rejected(rejection.error_key());
     tracing::debug!(
         reason = rejection.error_key(),
         status = rejection.status(),
@@ -436,7 +444,6 @@ fn reject_chunk(
     allow_origin(state, origin, &mut response);
     response
 }
-
 
 /// Reads the body under the raw cap and the body timeout. A body that exceeds
 /// the cap is 413; one that stalls is 408; any other read failure is 400.
