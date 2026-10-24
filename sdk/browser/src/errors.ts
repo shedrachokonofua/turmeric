@@ -60,6 +60,8 @@ export interface ErrorCaptureOptions {
 interface DedupeEntry {
   record: ErrorRecord;
   at: number;
+  options: ErrorCaptureOptions;
+  timer: number;
 }
 
 interface State {
@@ -109,6 +111,16 @@ export function onError(listener: ErrorListener): () => void {
   };
 }
 
+/** Drains coalesced records before explicit flush or page exit. */
+export function flushErrorCapture(): void {
+  const current = state();
+  for (const [key, entry] of current.dedupe) {
+    clearTimeout(entry.timer);
+    current.dedupe.delete(key);
+    entry.options.enqueue(entry.record);
+  }
+}
+
 /**
  * Installs capture for the already resolved effective feature flags.
  *
@@ -122,7 +134,7 @@ export function onError(listener: ErrorListener): () => void {
 export function initErrorCapture(options: ErrorCaptureOptions | null): void {
   const current = state();
   current.options = options;
-  current.dedupe.clear();
+  flushErrorCapture();
   current.records = 0;
   current.capturing = false;
   if (options === null) {
@@ -536,39 +548,26 @@ function isErrorLike(value: unknown): value is { name?: unknown; message?: unkno
     && "stack" in value && typeof candidate.stack === "string";
 }
 
-/**
- * Coalesces identical records, enforces the per-page cap and delivers the
- * record. The coalesced record is the object handed to delivery on its first
- * occurrence, so a later occurrence inside the window only increments its
- * `count`; once a flush serializes the batch, a further increment has no
- * undelivered record to write to and the duplicate still notifies listeners.
- */
+/** Keep records mutable only before the diagnostics redaction/callback gate. */
 function emit(current: State, options: ErrorCaptureOptions, record: ErrorRecord, now: number): void {
   const key = signature(record);
   const existing = current.dedupe.get(key);
   if (existing !== undefined && now - existing.at <= DEDUPE_WINDOW_MS) {
-    existing.record.count = (typeof existing.record.count === "number" ? existing.record.count : 1) + 1;
-    existing.at = now;
-    notify(current, existing.record);
+    existing.record.count = (existing.record.count ?? 1) + 1;
+    notify(current, { ...record, uuid: existing.record.uuid, count: existing.record.count });
     return;
   }
-  if (current.records >= MAX_RECORDS_PER_PAGE) {
-    notify(current, record);
-    return;
-  }
+  notify(current, record);
+  if (current.records >= MAX_RECORDS_PER_PAGE) return;
+  if (existing !== undefined || current.dedupe.size >= MAX_DEDUPE_ENTRIES) flushErrorCapture();
   current.records += 1;
-  current.dedupe.set(key, { record, at: now });
-  if (current.dedupe.size > MAX_DEDUPE_ENTRIES) {
-    const oldest = current.dedupe.keys().next().value;
-    if (oldest !== undefined) {
-      current.dedupe.delete(oldest);
-    }
-  }
-  try {
-    options.enqueue(record);
-  } finally {
-    notify(current, record);
-  }
+  const timer = window.setTimeout(() => {
+    const entry = current.dedupe.get(key);
+    if (entry === undefined) return;
+    current.dedupe.delete(key);
+    entry.options.enqueue(entry.record);
+  }, DEDUPE_WINDOW_MS);
+  current.dedupe.set(key, { record, at: now, options, timer });
 }
 
 function signature(record: ErrorRecord): string {

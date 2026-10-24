@@ -159,6 +159,12 @@
             "type": "string"
           }
         },
+        "count": {
+          "description": "Number of identical occurrences the SDK coalesced into this record,\nat least 1. An older SDK omits the field, which means one occurrence.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 1
+        },
         "distinct_id": {
           "type": "string"
         },

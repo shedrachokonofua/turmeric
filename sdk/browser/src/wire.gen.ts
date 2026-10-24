@@ -44,6 +44,11 @@ export interface ErrorRecord {
    * Console arguments, each already capped by the SDK.
    */
   args: string[];
+  /**
+   * Number of identical occurrences the SDK coalesced into this record,
+   * at least 1. An older SDK omits the field, which means one occurrence.
+   */
+  count?: number;
   distinct_id: string;
   kind: ErrorKind;
   /**
