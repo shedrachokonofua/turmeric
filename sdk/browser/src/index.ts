@@ -1,7 +1,7 @@
 import { initAutocapture } from "./autocapture.ts";
 import { createCapture, registerCapture, type BeforeSend, type PageContext, type RateLimit } from "./capture.ts";
 import { createDelivery } from "./delivery.ts";
-import { createDiagnostics, enqueueError, registerDiagnostics, type BeforeSendError, type BeforeSendNetwork, type BeforeSendVital } from "./diagnostics.ts";
+import { createDiagnostics, enqueueError, enqueueVital, registerDiagnostics, type BeforeSendError, type BeforeSendNetwork, type BeforeSendVital } from "./diagnostics.ts";
 import { flushErrorCapture, initErrorCapture } from "./errors.ts";
 import {
   adoptInjectedDistinctId,
@@ -23,6 +23,7 @@ import {
   currentSessionId,
   endSession,
   sessionActive,
+  sessionExpiresAt,
   SESSION_KEY,
   touchSession,
   writeSidCookie,
@@ -171,11 +172,18 @@ async function startInit(opts: TurmericOptions): Promise<Turmeric> {
 
   let activeId = sessionId(false);
   tokens.setSession(activeId);
+  let observedSession = activeStoredSession(clock());
+  const vitalIdentities = [{ at: -Infinity, session_id: activeId, distinct_id: distinctId() }];
   function observeSession(id: string): string {
     if (id !== activeId) {
       activeId = id;
       tokens.setSession(id);
+      const now = clock();
+      const at = observedSession !== null && !sessionActive(observedSession, now)
+        ? sessionExpiresAt(observedSession) : now;
+      vitalIdentities.push({ at, session_id: id, distinct_id: distinctId() });
     }
+    observedSession = activeStoredSession(clock());
     return id;
   }
   const recordActivity = () => observeSession(sessionId(true));
@@ -231,6 +239,31 @@ async function startInit(opts: TurmericOptions): Promise<Turmeric> {
     clock,
     uuid: () => uuidv7(clock()),
   } : null);
+
+  // Dynamic: web-vitals and the profiler are a separate chunk. A static import
+  // would put them in dist/turmeric.js, which bun run size measures.
+  if (features.vitals && !cookieless) {
+    const { installVitals } = await import("./vitals/entry.ts");
+    installVitals({
+      profiling: features.profiling,
+      // Reads only: a background vital or profile must not count as activity.
+      identity: () => ({ session_id: sessionId(false), distinct_id: distinctId() }),
+      identityAt: (timestamp) => {
+        observeSession(sessionId(false));
+        for (let i = vitalIdentities.length - 1; i >= 0; i--) {
+          const identity = vitalIdentities[i]!;
+          if (identity.at <= timestamp) return identity;
+        }
+        return vitalIdentities[0]!;
+      },
+      enqueue: enqueueVital,
+      clock,
+      uuid: () => uuidv7(clock()),
+      maskAllText: opts.maskAllText === true,
+    });
+  } else {
+    Reflect.set(globalThis, Symbol.for("turmeric.vitals.stop"), true);
+  }
 
   initNetwork(features.network && !cookieless ? {
     bodies: features.networkBodies,
