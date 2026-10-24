@@ -231,10 +231,12 @@ Both the query and the header stay bounded regardless of session length.
 
 `404` with an RFC 9457 body means the index is empty, the session key is
 missing, or the session is shredded. A storage or decode failure is `500`.
-The first chunk is decrypted before any byte is written, so a shredded session
-is a problem document rather than a truncated stream. A later chunk that fails
-ends the stream after the bytes already sent; the client treats a short body
-as incomplete.
+Every asset in a chunk's `asset_refs` is required: a missing object or failed
+asset read fails the chunk rather than returning unresolved internal references.
+The first chunk is decrypted and its assets loaded before any byte is written,
+so a failure is a problem document rather than a truncated stream. A later
+chunk that fails ends the body with an error after the bytes already sent;
+the client must treat that replay as incomplete.
 
 `GET .../replay/assets/{hash}` returns the object at
 `assets/{project}/{hash}` only when some index row of this session lists that

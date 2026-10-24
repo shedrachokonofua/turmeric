@@ -334,7 +334,7 @@ async fn decrypt(
         tracing::error!(error = %error, seq = chunk.seq, "api: replay chunk is not JSON");
         Problem::internal()
     })?;
-    let loaded = preload(objects, &events, &chunk.asset_refs).await;
+    let loaded = preload(objects, &events, &chunk.asset_refs).await?;
     restore(&mut events, &loaded);
     match events {
         Value::Array(items) => Ok(items),
@@ -484,23 +484,22 @@ fn push_key(out: &mut Vec<String>, allowed: &BTreeSet<String>, key: &str) {
 }
 
 /// Fetches the assets one chunk is allowed to restore, before the synchronous
-/// [`reinline`] pass. A missing object is left as a reference.
+/// [`reinline`] pass. Every indexed asset is required for a complete replay.
 async fn preload(
     objects: &turmeric_objects::Storage,
     events: &Value,
     allowed: &[String],
-) -> Vec<(String, Vec<u8>)> {
+) -> Result<Vec<(String, Vec<u8>)>, Problem> {
     let allowed: BTreeSet<String> = allowed.iter().cloned().collect();
     let mut loaded = Vec::new();
     for key in allowed_keys(events, &allowed) {
-        match objects.get(&key).await {
-            Ok(bytes) => loaded.push((key, bytes.to_vec())),
-            Err(error) => {
-                tracing::warn!(error = %error, key, "api: replay asset missing during reinline");
-            }
-        }
+        let bytes = objects.get(&key).await.map_err(|error| {
+            tracing::error!(error = %error, key, "api: required replay asset read failed");
+            Problem::internal()
+        })?;
+        loaded.push((key, bytes.to_vec()));
     }
-    loaded
+    Ok(loaded)
 }
 
 /// Restores `events` from bytes already fetched for this chunk.

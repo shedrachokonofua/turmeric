@@ -203,6 +203,36 @@ async fn replay_restores_chunks_authorizes_assets_and_fails_closed() {
         let events = json!([{"type": 2, "data": {"seq": seq}}]);
         records.push(put_chunk(&storage, &project, many, seq, &many_dek, &many_ref, &events).await);
     }
+    let broken = "broken-assets";
+    let SessionKey::Open {
+        dek: broken_dek,
+        key_ref: broken_ref,
+    } = replay::open_session(&storage, &project, broken, &kek, &lookup)
+        .await
+        .expect("opens the asset failure session")
+    else {
+        panic!("a new session is open");
+    };
+    let mut required_assets = Vec::new();
+    for color in ["red", "blue"] {
+        let events = json!([{"type": 2, "data": {
+            "_cssText": format!("body {{ color: {color}; }}")
+        }}]);
+        let extracted = replay_assets::dedupe(&project, &events, 1);
+        required_assets.push(extracted.assets.into_iter().next().expect("stylesheet"));
+        records.push(
+            put_chunk(
+                &storage,
+                &project,
+                broken,
+                (required_assets.len() - 1) as u64,
+                &broken_dek,
+                &broken_ref,
+                &events,
+            )
+            .await,
+        );
+    }
     turmeric_store::capture::insert_replay(
         &client,
         &IngestedReplayIndex {
@@ -306,6 +336,28 @@ async fn replay_restores_chunks_authorizes_assets_and_fails_closed() {
             .status(),
         StatusCode::NOT_FOUND
     );
+
+    // Required assets must never be returned as unresolved internal references.
+    let broken_path = format!("/api/v1/projects/{project}/sessions/{broken}/replay");
+    let (first_asset, first_bytes) = &required_assets[0];
+    storage.delete(first_asset).await.expect("deletes first asset");
+    let response = request(&app, "GET", &broken_path, TOKEN).await;
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        response.headers()[header::CONTENT_TYPE],
+        "application/problem+json"
+    );
+    storage
+        .put(first_asset, Bytes::from(first_bytes.bytes.clone()), None)
+        .await
+        .expect("restores first asset");
+    storage
+        .delete(&required_assets[1].0)
+        .await
+        .expect("deletes later asset");
+    let response = request(&app, "GET", &broken_path, TOKEN).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(to_bytes(response.into_body(), usize::MAX).await.is_err());
 
     // A later indexed object disappearing must be a body error, not normal EOF.
     storage
