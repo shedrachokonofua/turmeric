@@ -316,6 +316,25 @@ mod tests {
     }
 
     #[test]
+    fn css_references_with_digit_runs_round_trip_without_bypassing_redaction() {
+        let css = "@font-face{src:url(data:font/woff;base64,Zm9udC1maXh0dXJlLTEy)}";
+        let events = json!([{
+            "_cssText": css,
+            "style": format!("{css}/* ada@example.com 123456789 */")
+        }]);
+        let out = dedupe("dev", &events, 1);
+        let mut restored = out.events.clone();
+        reinline(&mut restored, &|key| {
+            out.assets.get(key).map(|a| a.bytes.clone())
+        });
+        assert_eq!(restored[0]["_cssText"], css);
+        assert_eq!(
+            restored[0]["style"],
+            format!("{css}/* [REDACTED:email] [REDACTED:digits] */")
+        );
+    }
+
+    #[test]
     fn decoded_text_is_redacted_above_and_below_threshold() {
         for threshold in [1, 4096] {
             let svg = "<svg>ada@example.com</svg>";
