@@ -768,12 +768,17 @@ async fn capture_migration_upgrades_an_existing_001_database_idempotently() {
 
 #[tokio::test]
 async fn frustration_scores_merge_across_blocks_and_rank_sessions() {
-    let Some(client) = clickhouse_client() else { return };
+    let Some(client) = clickhouse_client() else {
+        return;
+    };
     turmeric_store::migrate(&client).await.unwrap();
     let project = unique_project("frustration");
     for (session, names) in [
         ("calm", vec!["$pageview"]),
-        ("frustrated", vec!["$rageclick", "$dead_click", "$mouse_thrash"]),
+        (
+            "frustrated",
+            vec!["$rageclick", "$dead_click", "$mouse_thrash"],
+        ),
         ("capped", vec!["$api_error_click"; 5]),
     ] {
         for name in names {
@@ -800,14 +805,37 @@ async fn frustration_scores_merge_across_blocks_and_rank_sessions() {
     }
     let scores = client.query("SELECT session_id, frustration_score, notability FROM turmeric.session_frustration WHERE project_id = ? ORDER BY notability DESC")
         .bind(&project).fetch_all::<Score>().await.unwrap();
-    assert_eq!(scores, vec![
-        Score { session_id: "capped".into(), frustration_score: 100, notability: 100 },
-        Score { session_id: "broken".into(), frustration_score: 0, notability: 80 },
-        Score { session_id: "frustrated".into(), frustration_score: 40, notability: 40 },
-        Score { session_id: "calm".into(), frustration_score: 0, notability: 0 },
-    ]);
+    assert_eq!(
+        scores,
+        vec![
+            Score {
+                session_id: "capped".into(),
+                frustration_score: 100,
+                notability: 100
+            },
+            Score {
+                session_id: "broken".into(),
+                frustration_score: 0,
+                notability: 80
+            },
+            Score {
+                session_id: "frustrated".into(),
+                frustration_score: 40,
+                notability: 40
+            },
+            Score {
+                session_id: "calm".into(),
+                frustration_score: 0,
+                notability: 0
+            },
+        ]
+    );
     #[derive(clickhouse::Row, Deserialize)]
-    struct Counts { rage: u64, dead: u64, mouse: u64 }
+    struct Counts {
+        rage: u64,
+        dead: u64,
+        mouse: u64,
+    }
     let counts = client.query("SELECT sumMerge(rageclick_count) AS rage, sumMerge(dead_click_count) AS dead, sumMerge(mouse_thrash_count) AS mouse FROM turmeric.sessions WHERE project_id = ? AND session_id = 'frustrated'")
         .bind(&project).fetch_one::<Counts>().await.unwrap();
     assert_eq!((counts.rage, counts.dead, counts.mouse), (1, 1, 1));

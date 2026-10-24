@@ -2,7 +2,7 @@ export interface ClickFact {
   kind: "click"; at: number; id: number; target: number; x: number; y: number;
   properties: Record<string, unknown>; rageExcluded: boolean; deadExcluded: boolean;
 }
-export type Fact = ClickFact
+export type Fact = (ClickFact
   | { kind: "pointer"; at: number; x: number; y: number }
   | { kind: "scroll"; at: number; y: number }
   | { kind: "hover"; at: number; target: number; entered: boolean }
@@ -14,7 +14,7 @@ export type Fact = ClickFact
   | { kind: "mutation" | "navigation" | "selection" | "activity" | "tick"; at: number }
   | { kind: "error"; at: number; uuid: string }
   | { kind: "start"; at: number; uuid: string }
-  | { kind: "end"; at: number; uuid: string; failed: boolean; trace_id?: string };
+  | { kind: "end"; at: number; uuid: string; failed: boolean; trace_id?: string }) & { sequence?: number };
 export interface Signal { id: string; name: string; properties: Record<string, unknown> }
 
 /**
@@ -164,6 +164,7 @@ export function createDetector(
   }
 
   return (fact: Fact) => {
+    if (fact.sequence !== undefined) serial = fact.sequence * 1000;
     if (fact.kind === "page") {
       if (page) leave(fact.at);
       left = false;

@@ -36,11 +36,23 @@ export function installFrustration(options: FrustrationOptions): () => void {
   const cancel = options.clearTimeout ?? ((handle) => clearTimeout(handle as number));
   let worker: Worker | undefined;
   let blobUrl: string | undefined;
+  let factSequence = 0;
+  let pageScore = 0;
+  let pageCounts: Record<string, number> = {};
 
   const emit = (signal: Signal) => {
     if (stopped || seen.has(signal.id)) return;
     seen.add(signal.id);
     if (seen.size > 1000) seen.delete(seen.values().next().value!);
+    if (signal.name === "$frustration_score") {
+      signal.properties.$frustration_score = pageScore;
+      signal.properties.$frustration_counts = { ...pageCounts };
+      pageScore = 0; pageCounts = {};
+    } else {
+      const type = String(signal.properties.$frustration_type);
+      pageCounts[type] = (pageCounts[type] ?? 0) + 1;
+      pageScore = Math.min(100, pageScore + Number(signal.properties.$frustration_weight ?? 0));
+    }
     options.enqueue(signal.name, signal.properties);
   };
   let detect = createDetector(emit, THRESHOLDS);
@@ -71,6 +83,7 @@ export function installFrustration(options: FrustrationOptions): () => void {
 
   function send(fact: Fact): void {
     if (stopped) return;
+    fact.sequence = ++factSequence;
     journal.push(fact);
     while (journal.length > 2000 || (journal[0] && fact.at - journal[0].at > 30000)) journal.shift();
     if (worker) {
