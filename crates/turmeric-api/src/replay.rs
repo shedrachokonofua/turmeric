@@ -295,13 +295,10 @@ async fn decrypt(
 async fn ensure_readable(state: &AppState, project: &str, session_id: &str) -> Result<(), Problem> {
     let objects = state.objects.as_ref().ok_or_else(replay_unconfigured)?;
     let lookup = state.kek_lookup.clone().ok_or_else(replay_unconfigured)?;
-    let key_ref = keys::replay_key(project, session_id, replay::KEY_SEGMENT).map_err(|_| {
-        Problem::bad_request("session_id is not a valid replay session id")
-    })?;
-    let tombstone =
-        keys::replay_key(project, session_id, replay::SHREDDED_SEGMENT).map_err(|_| {
-            Problem::bad_request("session_id is not a valid replay session id")
-        })?;
+    let key_ref = keys::replay_key(project, session_id, replay::KEY_SEGMENT)
+        .map_err(|_| Problem::bad_request("session_id is not a valid replay session id"))?;
+    let tombstone = keys::replay_key(project, session_id, replay::SHREDDED_SEGMENT)
+        .map_err(|_| Problem::bad_request("session_id is not a valid replay session id"))?;
     match objects.head(&tombstone).await {
         Ok(_) => return Err(missing()),
         Err(error) if error.is_not_found() => {}
@@ -467,8 +464,7 @@ pub type KekLookup = replay::KekLookup;
 /// are ignored; config validation already rejected those at startup.
 pub fn kek_lookup(keks: std::sync::Arc<std::collections::BTreeMap<String, Vec<u8>>>) -> KekLookup {
     std::sync::Arc::new(move |kid: &str| {
-        keks.get(kid)
-            .and_then(|key| key.as_slice().try_into().ok())
+        keks.get(kid).and_then(|key| key.as_slice().try_into().ok())
     })
 }
 
@@ -539,5 +535,4 @@ mod tests {
         let allowed = BTreeSet::from([key.clone(), inner.clone()]);
         assert_eq!(allowed_keys(&events, &allowed), vec![key, inner]);
     }
-
 }
