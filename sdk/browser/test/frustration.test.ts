@@ -5,6 +5,8 @@ import type { Event } from "../src/wire.gen.ts";
 import { createDetector, THRESHOLDS } from "../src/frustration-logic.ts";
 import type { ClickFact, Fact, Signal } from "../src/frustration-logic.ts";
 import { init } from "../src/index.ts";
+import { Window } from "happy-dom";
+import { initNavigationFacts } from "../src/navigation.ts";
 import { createMemoryOutbox } from "../src/outbox.ts";
 
 function harness() {
@@ -158,16 +160,12 @@ test("navigation facts suppress dead and rage clicks when navigation events are 
       }
     }
   };
-  // The production adapter reads the real clock; this test replaces it below
-  // after init installed the navigation fact producer.
+  const win = new Window({ url: "https://example.test/" });
+  const stopFacts = initNavigationFacts({ win: win as unknown as globalThis.Window });
   let stop: (() => void) | undefined;
   try {
     document.body.innerHTML = '<button>Pay</button>';
-    await init({ token: "tmt1.payload.signature", ingestUrl: "https://ingest.example.test",
-      features: { frustration: true, navigation: false, vitals: false, network: false, errors: false,
-        console: false, autocapture: false },
-      outbox: createMemoryOutbox(), setInterval: () => 0,
-      fetch: async () => new Response(null, { status: 200 }) });
+    // An isolated history producer avoids observers installed by other init tests.
     stop = installFrustration({
       maskAllText: false,
       now: () => at,
@@ -183,18 +181,15 @@ test("navigation facts suppress dead and rage clicks when navigation events are 
       document.querySelector("button")!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
       advance(100);
     }
-    history.pushState({}, "", "/next");
+    win.history.pushState({}, "", "/next");
     advance(700);
     expect(emitted.map(s => s.name)).toEqual(["$frustration_score"]);
     advance(1500);
     expect(emitted.map(s => s.name)).toEqual(["$frustration_score"]);
   } finally {
     stop?.();
-    await init({ token: "tmt1.payload.signature", ingestUrl: "https://ingest.example.test",
-      features: { frustration: false, navigation: false, vitals: false, network: false, errors: false,
-        console: false, autocapture: false },
-      outbox: createMemoryOutbox(), setInterval: () => 0,
-      fetch: async () => new Response(null, { status: 200 }) });
+    stopFacts();
+    await win.happyDOM.close();
     globalThis.Worker = original;
     document.body.innerHTML = "";
   }
