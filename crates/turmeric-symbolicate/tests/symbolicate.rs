@@ -67,10 +67,10 @@ fn failures_preserve_raw_and_template_fallback() {
     assert_eq!(missing.fingerprint, run(&mut s, &store, "b", "order 456 id f99e", &[]).fingerprint);
     assert_ne!(missing.fingerprint, run(&mut s, &store, "b", "payment failed", &[]).fingerprint);
     store.maps.insert("sourcemaps/p/a/assets/app.js.map".into(), b"not json");
-    assert_eq!(run(&mut s, &store, "a", "", &[raw.clone()]).frames[0].reason, Some(Reason::InvalidMap));
+    assert_eq!(run(&mut s, &store, "a", "", std::slice::from_ref(&raw)).frames[0].reason, Some(Reason::InvalidMap));
     store.unavailable = true;
-    assert_eq!(run(&mut s, &store, "a", "", &[raw.clone()]).frames[0].reason, Some(Reason::Unavailable));
-    assert_eq!(run(&mut s, &store, "", "", &[raw.clone()]).frames[0].reason, Some(Reason::MissingRelease));
+    assert_eq!(run(&mut s, &store, "a", "", std::slice::from_ref(&raw)).frames[0].reason, Some(Reason::Unavailable));
+    assert_eq!(run(&mut s, &store, "", "", std::slice::from_ref(&raw)).frames[0].reason, Some(Reason::MissingRelease));
     let mut zero = raw.clone(); zero.column = Some(0);
     assert_eq!(run(&mut s, &store, "a", "", &[zero]).frames[0].reason, Some(Reason::InvalidCoordinates));
     store.unavailable = false;
