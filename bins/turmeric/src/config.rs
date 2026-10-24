@@ -1368,4 +1368,77 @@ mod tests {
         assert_eq!(storage.bucket, "prod-bucket");
         assert_eq!(storage.region, "eu-west-1");
     }
+
+    #[test]
+    fn replay_keks_come_from_env_and_caps_default() {
+        let kek = format!("rk1={}", env_key());
+        let config = Config::load_with_env(
+            &secretless(),
+            &load_with(vec![
+                (API_TOKEN_ENV, "env-api-token".to_owned()),
+                (SIGNING_KEYS_ENV, format!("env-k1={}", env_key())),
+                (ACTIVE_KID_ENV, "env-k1".to_owned()),
+                (REPLAY_KEKS_ENV, kek),
+                (REPLAY_ACTIVE_KID_ENV, "rk1".to_owned()),
+            ]),
+        )
+        .expect("loads");
+        let replay = config.replay.expect("replay configured");
+        assert_eq!(replay.max_raw_bytes, config.ingest.max_raw_bytes);
+        assert_eq!(replay.max_decompressed_bytes, 8 * 1024 * 1024);
+        assert_eq!(replay.asset_min_bytes, 256);
+        assert_eq!(replay.active().unwrap().kid, "rk1");
+        assert!(!format!("{replay:?}").contains(&env_key()));
+    }
+
+    #[test]
+    fn replay_caps_override_and_unknown_active_kid_fails() {
+        let secrets = vec![
+            (API_TOKEN_ENV, "env-api-token".to_owned()),
+            (SIGNING_KEYS_ENV, format!("env-k1={}", env_key())),
+            (ACTIVE_KID_ENV, "env-k1".to_owned()),
+            (REPLAY_KEKS_ENV, format!("rk1={}", env_key())),
+        ];
+        let mut missing = secrets.clone();
+        missing.push((REPLAY_ACTIVE_KID_ENV, "missing".to_owned()));
+        let err = Config::load_with_env(
+            &format!("{}\n[replay]\nmax_raw_bytes = 1024\n", secretless()),
+            &load_with(missing),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("not in TURMERIC_REPLAY_KEKS"), "{err}");
+        let mut present = secrets;
+        present.push((REPLAY_ACTIVE_KID_ENV, "rk1".to_owned()));
+        let loaded = Config::load_with_env(
+            &format!(
+                "{}\n[replay]\nmax_raw_bytes = 1024\nmax_decompressed_bytes = 2048\nasset_min_bytes = 64\n",
+                secretless()
+            ),
+            &load_with(present),
+        )
+        .expect("caps load");
+        let replay = loaded.replay.expect("replay");
+        assert_eq!(
+            (
+                replay.max_raw_bytes,
+                replay.max_decompressed_bytes,
+                replay.asset_min_bytes
+            ),
+            (1024, 2048, 64)
+        );
+        assert!(config_without_replay_env().replay.is_none());
+    }
+
+    fn config_without_replay_env() -> Config {
+        Config::load_with_env(
+            &secretless(),
+            &load_with(vec![
+                (API_TOKEN_ENV, "env-api-token".to_owned()),
+                (SIGNING_KEYS_ENV, format!("env-k1={}", env_key())),
+                (ACTIVE_KID_ENV, "env-k1".to_owned()),
+            ]),
+        )
+        .expect("loads without replay")
+    }
 }

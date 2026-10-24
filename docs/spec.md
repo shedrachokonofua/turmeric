@@ -273,6 +273,15 @@ The live flag is computed at query time from last activity (`end` within five
 minutes), never persisted. Replay index messages are published only after the
 object writer has durably stored the chunk, using the internal
 `turmeric_protocol::replay_index::IngestedReplayIndex` contract.
+`POST /_turmeric/r` applies the batch origin and token checks, then the replay
+raw and decompressed caps. Redaction and asset extraction happen before
+session encryption. Chunk and asset writes are conditional. The index is
+published with `Nats-Msg-Id` equal to `chunk_id`, and `2xx` waits for its
+`PubAck`. A duplicate chunk or shared asset adds no object. `bytes_raw` counts
+only a newly stored chunk; `bytes_stored` counts ciphertext and asset bytes
+written by that request; `bytes_deduped` counts extracted bytes already present.
+A retry adds none of the three. A shredded session is `410 session_shredded`
+and cannot mint another DEK.
 
 Until symbolication supplies in-app frame flags, provisional error fingerprints
 hash the type and first five same-origin frames (frame origin versus page URL).
@@ -288,6 +297,11 @@ than inferred from unrelated records.
 - `assets/{project_id}/{hash}`: content-addressed stylesheets, fonts and images.
 - `sourcemaps/{project_id}/{release}/…`.
 - Lifecycle per the retention-by-interest policy. Tenants never hold bucket credentials; the API issues presigned URLs after checking authorization.
+
+Replay caps live in `[replay]`; `TURMERIC_REPLAY_KEKS` and
+`TURMERIC_REPLAY_ACTIVE_KID` come from an aether-owned secret referenced by
+Helm (`secrets.keys.replayKeks`, `secrets.keys.replayActiveKid`), never from the
+ConfigMap.
 
 ### 8.3 Postgres (CNPG, sqlx)
 
@@ -400,6 +414,10 @@ Ownership rule: the provider manages only resources tagged as its own, never del
 ## 18. Turmeric's own telemetry
 
 The `turmeric-telemetry` crate follows daimyo's `daimyo-telemetry` (`tracing` + `tracing-opentelemetry` + OTLP) and reports to aether's collector. Metrics include ingest acceptance and rejection by reason, NATS consumer lag, ClickHouse insert latency and errors, query job latency, scanner spend, and MCP tool calls.
+Replay records `turmeric.replay.bytes_raw`, `turmeric.replay.bytes_stored` and
+`turmeric.replay.bytes_deduped` (spec/replay.md). `bytes_stored` includes newly
+written chunk ciphertext and asset bytes; dedupe savings and retries do not
+inflate it.
 
 ## 19. Deployment on aether (argos/daimyo pattern)
 

@@ -612,9 +612,9 @@ impl Metrics {
         );
     }
     /// One accepted replay chunk. `raw` is the decompressed JSON size before
-    /// redaction and dedupe, `stored` the ciphertext bytes written (zero when a
-    /// retry stored nothing), `deduped` the extracted asset bytes that already
-    /// existed and were not written again.
+    /// redaction and dedupe (zero on a retry). `stored` is ciphertext plus asset
+    /// bytes this request wrote (zero when a retry stored nothing). `deduped` is
+    /// extracted asset bytes already present; a retry adds nothing.
     pub fn record_replay_chunk(&self, raw: u64, stored: u64, deduped: u64) {
         let Some(instruments) = self.recorder.instruments() else {
             return;

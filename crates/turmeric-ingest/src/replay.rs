@@ -212,3 +212,172 @@ pub fn chunk_name(chunk: &AcceptedChunk) -> String {
     replay::chunk_name(chunk.seq, &chunk.chunk_id.to_string())
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+    use std::io::Write;
+    use turmeric_protocol::replay_assets::reinline;
+
+    const ORIGIN: &str = "http://127.0.0.1:4173";
+    const KEY: &[u8] = &[7u8; 32];
+    const NOW: i64 = 1_792_454_400;
+
+    fn limits() -> Limits {
+        Limits {
+            project_id: "dev".into(),
+            allowed_origins: vec![ORIGIN.into()],
+            max_raw_bytes: 64,
+            max_decompressed_bytes: 64,
+            max_events_per_batch: 500,
+            max_json_depth: 8,
+        }
+    }
+
+    fn replay_limits() -> ReplayLimits {
+        ReplayLimits {
+            max_raw_bytes: 256,
+            max_decompressed_bytes: 512,
+            asset_min_bytes: 32,
+        }
+    }
+
+    fn keys(kid: &str) -> Option<Vec<u8>> {
+        (kid == "k1").then(|| KEY.to_vec())
+    }
+
+    fn token(session: &str) -> String {
+        turmeric_token::mint(
+            &turmeric_token::Claims {
+                kid: "k1".into(),
+                project: "dev".into(),
+                origin: ORIGIN.into(),
+                session_id: session.into(),
+                user: None,
+                iat: NOW - 10,
+                exp: NOW + 3600,
+            },
+            KEY,
+        )
+    }
+
+    fn received() -> DateTime<Utc> {
+        Utc.timestamp_opt(NOW, 0).unwrap()
+    }
+
+    fn body(session: &str, events: Value) -> Vec<u8> {
+        let stamp = "2026-10-20T12:00:00.000Z";
+        serde_json::to_vec(&serde_json::json!({
+            "session_id": session,
+            "seq": 3,
+            "chunk_id": "0f0d4a7e-6b1a-4e0e-9a55-2a5c8b1d9e11",
+            "first_ts": stamp,
+            "last_ts": stamp,
+            "sent_at": stamp,
+            "events": events,
+        }))
+        .unwrap()
+    }
+
+    fn run(body: &[u8], gzipped: bool, replay: &ReplayLimits) -> Result<AcceptedChunk, ChunkRejection> {
+        accept(
+            &limits(),
+            replay,
+            &keys,
+            ChunkRequest {
+                token: &token("s1"),
+                origin: ORIGIN,
+                body,
+                gzipped,
+                received_at: received(),
+            },
+        )
+    }
+
+    fn gzip(bytes: &[u8]) -> Vec<u8> {
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(bytes).unwrap();
+        enc.finish().unwrap()
+    }
+
+    #[test]
+    fn replay_raw_cap_is_independent_of_the_batch_cap() {
+        let json = body("s1", serde_json::json!([{"type": 2}]));
+        assert!(json.len() > limits().max_raw_bytes);
+        assert!(json.len() <= replay_limits().max_raw_bytes);
+        assert!(run(&json, false, &replay_limits()).is_ok());
+        let mut tight = replay_limits();
+        tight.max_raw_bytes = json.len() - 1;
+        assert_eq!(
+            run(&json, false, &tight).unwrap_err().error_key(),
+            "body_too_large"
+        );
+    }
+
+    #[test]
+    fn decompressed_cap_rejects_an_inflated_gzip_body() {
+        let json = body("s1", serde_json::json!([{"type": 2, "text": "x".repeat(400)}]));
+        let packed = gzip(&json);
+        assert!(packed.len() <= replay_limits().max_raw_bytes);
+        assert!(json.len() > replay_limits().max_decompressed_bytes);
+        assert_eq!(
+            run(&packed, true, &replay_limits()).unwrap_err().error_key(),
+            "body_too_large"
+        );
+        assert_eq!(run(b"not-gzip", true, &replay_limits()).unwrap_err().error_key(), "bad_gzip");
+    }
+
+    #[test]
+    fn origin_token_and_session_match_the_batch_rules() {
+        let json = body("s1", serde_json::json!([{"type": 3}]));
+        let err = accept(
+            &limits(),
+            &replay_limits(),
+            &keys,
+            ChunkRequest {
+                token: &token("s1"),
+                origin: "http://evil.test",
+                body: &json,
+                gzipped: false,
+                received_at: received(),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.error_key(), "origin_not_allowed");
+        let other = body("other", serde_json::json!([{"type": 3}]));
+        assert_eq!(run(&other, false, &replay_limits()).unwrap_err().error_key(), "session_mismatch");
+        assert_eq!(run(b"{}", false, &replay_limits()).unwrap_err(), ChunkRejection::Malformed);
+        assert_eq!(session_open(SessionKey::Shredded).unwrap_err(), ChunkRejection::Shredded);
+    }
+
+    #[test]
+    fn redaction_and_dedupe_happen_before_the_plaintext_is_sealed() {
+        let css = format!(".a{{color:red}} {}", "user@example.com ".repeat(8));
+        let json = body("s1", serde_json::json!([{"type": 2, "data": {"_cssText": css}}]));
+        let accepted = run(&json, false, &replay_limits()).unwrap();
+        let events: Value = serde_json::from_slice(&accepted.plaintext).unwrap();
+        let text = events.to_string();
+        assert!(!text.contains("user@example.com"));
+        assert!(!text.contains("_cssText"));
+        let reference = events[0]["data"]["_cssRef"].as_str().unwrap();
+        assert!(reference.starts_with("assets/dev/"));
+        assert_eq!(accepted.dedupe.assets.len(), 1);
+        assert_eq!(accepted.dedupe.assets.keys().next().unwrap(), reference);
+        let asset = accepted.dedupe.assets.values().next().unwrap();
+        assert!(!asset.bytes.windows(b"user@example.com".len()).any(|w| w == b"user@example.com"));
+        let mut restored = events.clone();
+        reinline(&mut restored, &|key| {
+            accepted.dedupe.assets.get(key).map(|asset| asset.bytes.clone())
+        });
+        assert!(!restored.to_string().contains("user@example.com"));
+        let index = index_message(&accepted, "replay/dev/s1/00000003-id", "replay/dev/s1/key", 40);
+        let record = &index.records[0];
+        assert_eq!(record.asset_refs, vec![reference.to_owned()]);
+        assert!(!record.asset_refs[0].contains('#'));
+        assert_eq!(record.bytes, 40);
+        assert_eq!(record.raw_bytes, json.len() as u64);
+        assert_eq!(record.key_ref, "replay/dev/s1/key");
+        assert_eq!(chunk_name(&accepted), format!("00000003-{}", accepted.chunk_id));
+    }
+}
+

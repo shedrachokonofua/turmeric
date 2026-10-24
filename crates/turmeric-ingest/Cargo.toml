@@ -33,6 +33,7 @@ woothee.workspace = true
 
 [dev-dependencies]
 futures-util.workspace = true
+clickhouse.workspace = true
 tokio = { workspace = true, features = ["sync"] }
 tower = { workspace = true, features = ["util"] }
 uuid = { workspace = true, features = ["v4"] }
