@@ -327,11 +327,26 @@ describe("JS self-profiling", () => {
     expect(huge).toBeNull();
   });
 
+  test("redacts profile resources and frame strings before compression", async () => {
+    const profile = await encodeProfile({
+      samples: [{ timestamp: 1, stackId: 0 }], stacks: [{ frameId: 0 }],
+      frames: [{ name: "alice@example.com" }],
+      resources: ["https://example.test/app.js?token=private-secret&email=alice@example.com"],
+    });
+    const decoded = JSON.stringify(await decodeProfile(profile!));
+    expect(decoded).not.toContain("private-secret");
+    expect(decoded).not.toContain("alice@example.com");
+    expect(decoded).toContain("REDACTED");
+  });
+
   test("a profile record is enqueued with its payload and the session is only read", async () => {
     FakeObserver.instances = [];
     FakeObserver.supported = ["event"];
     const seen: string[] = [];
+    let constructed = false;
+    let identity = IDENTITY;
     class Profiler {
+      constructor() { constructed = true; }
       stop(): Promise<{ samples: Array<{ timestamp: number; stackId: number }>; stacks: Array<{ frameId: number }>; frames: []; resources: string[] }> {
         return Promise.resolve({
           samples: [{ timestamp: 1, stackId: 0 }],
@@ -351,10 +366,12 @@ describe("JS self-profiling", () => {
       identity: () => {
         reads += 1;
         seen.push("read");
-        return IDENTITY;
+        return identity;
       },
       host: { ...options.host, Profiler },
     });
+    expect(constructed).toBe(true);
+    identity = { session_id: "session-B", distinct_id: "user-B" };
     FakeObserver.instances.find((observer) => observer.types.includes("event"))?.emit([{ startTime: 5, duration: 30 }]);
     await Promise.resolve();
     expect(records).toHaveLength(0);
@@ -364,7 +381,7 @@ describe("JS self-profiling", () => {
     expect(records[0]?.name).toBe("loaf");
     expect(records[0]?.profile?.startsWith("tp1.")).toBe(true);
     expect(records[0]?.loaf_scripts).toEqual([]);
-    expect(reads).toBe(1);
+    expect(records[0]?.session_id).toBe(IDENTITY.session_id);
     const decoded = await decodeProfile(records[0]!.profile!);
     expect(decoded).toMatchObject({ resources: ["https://app.example/app.js"] });
     stopVitals();

@@ -2,6 +2,7 @@ import type { MetricWithAttribution } from "web-vitals/attribution";
 import { isIgnored, isSensitive, resolveElementName } from "./elements.ts";
 import { uuidv7 } from "./identity.ts";
 import type { LoafScript, VitalAttribution, VitalName, VitalRating, VitalRecord } from "./wire.gen.ts";
+import { redactText, redactUrl } from "./redact.ts";
 
 /**
  * Performance capture (§5): web-vitals attribution, long animation frames, a
@@ -43,9 +44,9 @@ interface ProfilerStop {
 }
 
 /** Resolves when the in-flight profile window has stopped. Tests await this. */
-let inflight: Promise<void> = Promise.resolve();
-export function profileSettled(): Promise<void> {
-  return inflight;
+let inflight: Promise<boolean> = Promise.resolve(false);
+export async function profileSettled(): Promise<void> {
+  await inflight;
 }
 
 interface ProfilerConstructor {
@@ -224,11 +225,14 @@ function startJank(current: State, host: VitalsHost): void {
 }
 
 function armProfiler(current: State, host: VitalsHost): void {
+  const Profiler = host.Profiler;
+  const options = current.options;
+  if (Profiler === undefined || options === null) return;
+  let relevant = false;
   for (const type of ["event", "longtask", "long-animation-frame"]) {
     if (!entryTypes(host).includes(type)) continue;
     const observer = new host.PerformanceObserver((list) => {
-      if (stoppedByCore(current) || list.getEntries().length === 0) return;
-      takeProfile(current, host);
+      if (!stoppedByCore(current) && list.getEntries().length > 0) relevant = true;
     });
     try {
       observer.observe({ type, buffered: false });
@@ -237,18 +241,19 @@ function armProfiler(current: State, host: VitalsHost): void {
       observer.disconnect();
     }
   }
+  // Sampling precedes task execution; observers select windows, not start them.
+  const next = () => {
+    if (stoppedByCore(current) || current.options !== options) return;
+    relevant = false;
+    inflight = captureProfile(current, Profiler, options, () => relevant);
+    void inflight.then((available) => { if (available) next(); });
+  };
+  next();
 }
 
-let profiling = false;
-
-function takeProfile(current: State, host: VitalsHost): void {
-  const options = current.options;
-  if (profiling || options === null || !options.profiling || current.stopped || host.Profiler === undefined) return;
-  profiling = true;
-  inflight = captureProfile(current, host.Profiler, options);
-}
-
-async function captureProfile(current: State, Profiler: ProfilerConstructor, options: VitalsOptions): Promise<void> {
+async function captureProfile(current: State, Profiler: ProfilerConstructor, options: VitalsOptions, relevant: () => boolean): Promise<boolean> {
+  const identity = { ...options.identity() };
+  const captured = { ...options, identity: () => identity };
   let trace: ProfilerTrace | null = null;
   try {
     const profiler = new Profiler({
@@ -261,18 +266,17 @@ async function captureProfile(current: State, Profiler: ProfilerConstructor, opt
     if (!current.stopped && current.options === options) trace = await profiler.stop();
     else await profiler.stop().catch(() => undefined);
   } catch {
-    trace = null;
-  } finally {
-    profiling = false;
+    return false;
   }
-  if (trace === null || current.options !== options || current.stopped) return;
+  if (trace === null || current.options !== options || stoppedByCore(current)) return false;
+  if (!relevant()) return true;
   const profile = await encodeProfile(trace);
-  if (profile === null) return;
+  if (profile === null) return true;
   // The trace is its own record. It is not attached to the LoAF or INP that
   // triggered it: those finalise on their own clocks, and a reference with no
   // payload would not resolve. `loaf` keeps it on the vitals channel; value is
   // the sampled window in milliseconds.
-  const record = buildRecord(options, {
+  const record = buildRecord(captured, {
     name: "loaf",
     value: trace.samples.length * PROFILE_SAMPLE_INTERVAL_MS,
     attribution: emptyAttribution(),
@@ -281,6 +285,7 @@ async function captureProfile(current: State, Profiler: ProfilerConstructor, opt
     profile,
   });
   if (record !== null) options.enqueue(record);
+  return true;
 }
 
 /**
@@ -293,12 +298,10 @@ export async function encodeProfile(trace: ProfilerTrace): Promise<string | null
   const body = JSON.stringify({
     samples: trace.samples.slice(0, MAX_PROFILE_SAMPLES).map((sample) => [sample.timestamp, sample.stackId ?? null]),
     stacks: trace.stacks.map((stack) => [stack.frameId, stack.parentId ?? null]),
-    frames: (trace.frames ?? []).map((frame) => [frame.name ?? "", frame.resourceId ?? null, frame.line ?? null, frame.column ?? null]),
-    resources: trace.resources ?? [],
+    frames: (trace.frames ?? []).map((frame) => [redactText(frame.name ?? ""), frame.resourceId ?? null, frame.line ?? null, frame.column ?? null]),
+    resources: (trace.resources ?? []).map(redactUrl),
   });
-  // Gzip cannot shrink below the raw size, so an already-oversized trace is
-  // dropped before compression. A trace that fits raw but gzips over the cap
-  // is dropped after.
+  // Bound both the pre-compression allocation and the transmitted payload.
   if (byteLength(body) > MAX_PROFILE_GZIP_BYTES || typeof CompressionStream !== "function") return null;
   try {
     const stream = new Blob([body]).stream().pipeThrough(new CompressionStream("gzip"));
@@ -538,6 +541,9 @@ type ReportFn = (onReport: (metric: MetricWithAttribution) => void, opts?: objec
  * finalise when the page becomes hidden, which is the pagehide flush.
  */
 export async function startWebVitals(currentOptions: () => VitalsOptions | null): Promise<void> {
+  const initial = currentOptions();
+  if (initial === null) return;
+  const identity = { ...initial.identity() };
   // Dynamic: this module is itself the lazy chunk, and tests call the mapper
   // without loading observers. The specifier is fixed; the import is deferred
   // so a unit test of mapping does not require the observers to construct.
@@ -545,7 +551,7 @@ export async function startWebVitals(currentOptions: () => VitalsOptions | null)
   const report = (metric: MetricWithAttribution) => {
     const options = currentOptions();
     if (options === null) return;
-    const record = buildRecord(options, mapMetric(metric, options.maskAllText === true));
+    const record = buildRecord({ ...options, identity: () => identity }, mapMetric(metric, options.maskAllText === true));
     if (record === null) return;
     try {
       options.enqueue(record);

@@ -1,0 +1,23 @@
+# Browser self-profiling payload
+
+`VitalRecord.profile` contains `tp1.` followed by standard base64 of gzip JSON.
+The decoded object has four arrays:
+
+- `samples`: `[timestamp, stackId|null]` tuples; browser performance-clock milliseconds.
+- `stacks`: `[frameId, parentId|null]` tuples.
+- `frames`: `[name, resourceId|null, line|null, column|null]` tuples.
+- `resources`: resource URL strings.
+
+Frame names pass through the SDK text privacy filter and resources through the
+URL privacy filter before serialization or compression. Array indexes retain
+browser trace references. Payloads exceeding 24 KiB before or after gzip are
+dropped; sampling buffers contain at most 200 samples at a 10 ms interval.
+
+When profiling is enabled and the browser permits it, sampling starts before
+performance observer notifications. Buffers rotate in 200 ms windows (timers
+may be delayed by a long task). Only windows selected by an interaction, long
+task, or long animation frame notification are sent. Each trace is inline in a
+separate `loaf` record, not a reference to unavailable data. Its identity is
+snapshotted at the start of its sampling window; document web-vitals retain the
+identity present when their reporters are installed. Neither refreshes session
+activity. Profiling stops when capture policy is disabled or replaced.
