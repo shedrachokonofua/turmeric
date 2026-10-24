@@ -511,6 +511,11 @@ async fn capture_channels_redeliver_once_and_aggregate_one_session() {
                 r["received_at"] = r["ts"].clone();
             }
         }
+        if channel == "errors" {
+            // A coalesced record stands for two occurrences, which the session
+            // view must sum rather than count as one row.
+            payload["records"][0]["count"] = json!(2);
+        }
         js.publish(
             format!("turmeric.ingest.{project}.{channel}"),
             serde_json::to_vec(&payload).unwrap().into(),
@@ -586,7 +591,7 @@ async fn capture_channels_redeliver_once_and_aggregate_one_session() {
         health,
         Health {
             events: 1,
-            errors: 1,
+            errors: 2,
             console: 1,
             network: 1,
             failed: 1,

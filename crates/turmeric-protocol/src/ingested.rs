@@ -129,6 +129,7 @@ pub struct IngestedErrorRecord {
     #[serde(default = "count_default")]
     pub count: u32,
     pub message: String,
+    pub type_name: String,
     pub stack: Vec<IngestedStackFrame>,
     pub args: Vec<String>,
     pub url: String,

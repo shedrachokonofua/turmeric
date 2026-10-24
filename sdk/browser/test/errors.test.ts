@@ -54,6 +54,14 @@ test("burst counts survive a copying enqueue gate and flush boundary", () => {
   s.consoleTarget.error("same"); flushErrorCapture();
   expect(s.rows.map(r => r.count ?? 1)).toEqual([2, 1]);
 });
+test("identical records outside the dedupe window stay separate", () => {
+  const s = setup();
+  s.consoleTarget.error("same");
+  s.advance();
+  s.consoleTarget.error("same");
+  flushErrorCapture();
+  expect(s.rows.map(r => r.count ?? 1)).toEqual([1, 1]);
+});
 test("rejections accept non-Errors and messages and args redact PII", () => {
   const s = setup();
   s.target.dispatchEvent(Object.assign(new Event("unhandledrejection"), { reason: { code: 42 } }));
