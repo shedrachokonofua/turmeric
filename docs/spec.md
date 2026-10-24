@@ -303,6 +303,40 @@ Replay caps live in `[replay]`; `TURMERIC_REPLAY_KEKS` and
 Helm (`secrets.keys.replayKeks`, `secrets.keys.replayActiveKid`), never from the
 ConfigMap.
 
+#### Sourcemap release objects
+
+The project bearer token authenticates all three operations (RFC 9457 errors):
+
+- `PUT /api/v1/projects/{project}/releases/{release}/sourcemaps/{path}` stores
+  raw map bytes, replacing that name atomically; repeated PUTs are idempotent
+  and return `204`. No multipart, compression, remote URL fetch or JSON parsing.
+- `GET /api/v1/projects/{project}/releases/{release}/sourcemaps` returns a
+  path-sorted JSON array of `{ "path": "assets/app.js.map", "size": 123 }`.
+- `DELETE` on the individual map returns `204`, including when already absent.
+
+The path project must equal the token's configured project (`403` otherwise).
+These routes reuse the API role's optional `[object_storage]` configuration and
+S3 credential environment variables; no KEK is needed for sourcemaps. Missing
+storage or storage failure returns `500`; credentials remain server-side.
+Each upload is limited to **16 MiB raw bytes** (`413`, including streamed bodies)
+and a **30 second** body-read deadline (`408`). Failed body reads do not replace
+the previous object. Objects are stored at
+`sourcemaps/{project}/{release}/{path}` via `turmeric_objects::sourcemap_key`.
+Release is one key segment; map paths may nest. Empty, dot, traversal, control,
+backslash and otherwise unsafe key segments are rejected, not normalized.
+
+Upload naming contract for the symbolicator: take the minified frame URL's
+pathname, discard its leading slash, query and fragment, then append `.map`.
+For `https://cdn.example/assets/app.js?v=1`, upload `assets/app.js.map` in that
+frame's release. URL-encode API path segments when uploading (the router decodes
+once). Hosts are not part of the key: one project/release must use distinct
+pathnames for distinct bundles across hosts. No arbitrary client URL, source
+URL or `sourceMappingURL` is ever fetched. Symbolication reads only this local
+project/release key with the same 16 MiB input cap; invalid maps remain raw
+frames, not failed event ingestion. SDK frame lines and columns are one-based;
+source-map lookup columns are zero-based (subtract one on lookup, add one on
+output); source-map lines remain one-based.
+
 ### 8.3 Postgres (CNPG, sqlx)
 
 Control plane: orgs, projects, members, roles, API tokens (hashed), signing keys, edge credentials, quotas, retention policies, definitions, scanners and scouts, insights and dashboards, cohorts, LLM policy, audit log (OCSF-exportable), usage. Async query jobs and leases use daimyo's advisory-lock plus `NOTIFY` pattern.
