@@ -288,6 +288,7 @@ async fn load_gaps(
         .fetch_all::<GapRow>()
         .await
         .map_err(|error| {
+            eprintln!("gap query failed: {error}");
             tracing::error!(error = %error, "api: replay gap query failed");
             Problem::internal()
         })?;
