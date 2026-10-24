@@ -53,9 +53,9 @@ path_style = {{ .Values.objectStorage.pathStyle }}
 listen = "0.0.0.0:8081"
 
 [replay]
-max_raw_bytes = {{ .Values.config.replay.maxRawBytes }}
-max_decompressed_bytes = {{ .Values.config.replay.maxDecompressedBytes }}
-asset_min_bytes = {{ .Values.config.replay.assetMinBytes }}
+max_raw_bytes = {{ .Values.config.replay.maxRawBytes | int }}
+max_decompressed_bytes = {{ .Values.config.replay.maxDecompressedBytes | int }}
+asset_min_bytes = {{ .Values.config.replay.assetMinBytes | int }}
 
 [api]
 listen = "0.0.0.0:8082"
