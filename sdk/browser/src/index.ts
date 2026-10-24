@@ -12,6 +12,9 @@ import {
 } from "./identity.ts";
 import { resolveFeatures, type EffectiveFeatures } from "./features.ts";
 import { initNavigation } from "./navigation.ts";
+import { initNetwork } from "./network.ts";
+import { isSessionSampled } from "./sampling.ts";
+import { parseTraceparent } from "./trace.ts";
 import { createMemoryOutbox, openOutbox, type Outbox } from "./outbox.ts";
 import {
   activeStoredSession,
@@ -44,6 +47,8 @@ export interface TurmericOptions {
   // type after the client redaction floor, and returns null to drop it or a
   // record to replace it. Contract documented on the types in diagnostics.ts.
   before_send_network?: BeforeSendNetwork;
+  redact_network?: BeforeSendNetwork;
+  traceOrigins?: string[];
   before_send_errors?: BeforeSendError;
   before_send_vitals?: BeforeSendVital;
   flushIntervalMs?: number;
@@ -200,7 +205,10 @@ async function startInit(opts: TurmericOptions): Promise<Turmeric> {
       burst: opts.rateLimit?.burst ?? DEFAULT_RATE_LIMIT.burst,
     },
     clock,
-    beforeSendNetwork: opts.before_send_network,
+    beforeSendNetwork(record) {
+      const redacted = opts.redact_network ? opts.redact_network(record) : record;
+      return redacted === null ? null : opts.before_send_network ? opts.before_send_network(redacted) : redacted;
+    },
     beforeSendErrors: opts.before_send_errors,
     beforeSendVitals: opts.before_send_vitals,
     pushNetwork: delivery.pushNetwork,
@@ -212,6 +220,15 @@ async function startInit(opts: TurmericOptions): Promise<Turmeric> {
   registerDiagnostics(diagnostics);
   await transport.replay();
 
+  initNetwork(features.network && !cookieless ? {
+    bodies: features.networkBodies,
+    sampled: () => isSessionSampled(sessionId(false), opts.sampleRate ?? 1),
+    identity: () => ({ session_id: recordActivity(), distinct_id: distinctId() }),
+    enqueue: diagnostics.enqueueNetwork,
+    ownUrls: [`${opts.ingestUrl}/_turmeric/e`, opts.renewUrl ?? "/_turmeric/renew"],
+    traceOrigins: opts.traceOrigins,
+    clock,
+  } : null);
   if (features.autocapture) {
     initAutocapture({
       enqueue: capture.enqueue,
@@ -220,8 +237,14 @@ async function startInit(opts: TurmericOptions): Promise<Turmeric> {
     });
   }
   if (features.navigation) {
+    let firstPageview = true;
     initNavigation({
       enqueue: (name, properties) => {
+        if (name === "$pageview" && firstPageview) {
+          firstPageview = false;
+          const trace = parseTraceparent(document.querySelector('meta[name="traceparent"]')?.getAttribute("content") ?? null);
+          if (trace) properties = { ...properties, $trace_id: trace.trace_id, $span_id: trace.span_id };
+        }
         capture.enqueue(name, properties, {
           pageUrl: properties.$current_url ? String(properties.$current_url) : undefined,
         });

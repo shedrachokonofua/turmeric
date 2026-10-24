@@ -114,6 +114,41 @@ Each piece is at most 52,428 UTF-8 JSON bytes. Keepalive requests share that
 in-flight budget; deferred pieces and indivisible oversized records remain in
 the bounded outbox for ordinary delivery. Recorder transport is separate.
 
+### SDK network capture and trace link
+
+`features.network` installs fetch/XHR instrumentation and resource timing;
+`features.networkBodies` additionally permits same-origin text-like bodies.
+Cookieless mode installs no network instrumentation. The patch is shared across
+ESM and IIFE bundles via a global symbol; subsequent initialization updates its
+policy instead of wrapping again. SDK `/_turmeric/` traffic and the configured
+renewal URL are excluded before capture or trace propagation.
+Relative request URLs use the effective document base (`document.baseURI`),
+including cross-origin `<base href>` values. XHR retains that resolved URL at
+`open()` so subsequent base changes cannot alter body or trace policy.
+
+Bodies retain at most 153,600 UTF-8 bytes, with `original_size` counting the
+complete stream and `truncated` marking the retained prefix. Fetch responses
+are read through `clone()`; application responses and promises are returned
+unchanged. Binary, form-data and request streams are not inspected. Resource
+timing phases merge into matching recent fetch/XHR records where available.
+
+`redact_network(record)` receives the redacted request record and returns a
+replacement or `null`; `before_send_network` runs next. Both are followed by
+the non-overridable header/body/URL redaction floor. Capture and callback
+failures cannot throw into application requests. `before_send` remains Event-only.
+
+Same-origin HTTP requests carry W3C `traceparent`; `traceOrigins: string[]`
+adds exact cross-origin origins (the API must allow the header through CORS).
+Unsampled sessions and `no-cors` fetches do not receive generated trace headers.
+Existing application trace headers are preserved. Trace IDs use 32 lowercase
+hex characters and span IDs use 16, matching event properties. The initial
+pageview reuses valid edge `<meta name="traceparent">` IDs; SPA views do not
+reuse the document span.
+
+Network capture increases the measured ESM gzip baseline from 9,985 to 12,299
+bytes (+2,314 bytes); the size cap retains 10% headroom.
+
+
 
 ## 6. Edge
 
