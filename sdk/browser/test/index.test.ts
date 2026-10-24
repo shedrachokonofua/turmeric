@@ -5,6 +5,7 @@ import { openOutbox } from "../src/outbox.ts";
 import { SESSION_KEY } from "../src/session.ts";
 import { uuidv7 } from "../src/identity.ts";
 import type { Batch, Event } from "../src/wire.gen.ts";
+import { recordMetric, type VitalsOptions } from "../src/vitals.ts";
 
 beforeEach(() => {
   localStorage.clear();
@@ -13,6 +14,21 @@ beforeEach(() => {
 
 const INGEST = "https://ingest.example.test";
 const TOKEN = "tmt1.payload.signature";
+
+test("rollover-triggering INP uses the new session despite capture listener delay", async () => {
+  let now = Date.now();
+  const { turmeric } = await instance({ clock: () => now, features: { vitals: true }, schedule: () => {} });
+  const oldSession = turmeric.sessionId();
+  now += 30 * 60 * 1000 + 100;
+  const interactionTime = now - performance.timeOrigin;
+  now += 5;
+  turmeric.capture("click");
+  const newSession = turmeric.sessionId();
+  expect(newSession).not.toBe(oldSession);
+  const options = Reflect.get(globalThis, Symbol.for("turmeric.vitals")).options as VitalsOptions;
+  const record = recordMetric(options, { name: "INP", value: 80, attribution: { interactionTime } });
+  expect(record?.session_id).toBe(newSession);
+});
 
 async function decodeGzipBatch(body: BodyInit): Promise<Batch> {
   const bytes = new Uint8Array(await new Response(body).arrayBuffer());

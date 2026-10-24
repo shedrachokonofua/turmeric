@@ -583,11 +583,7 @@ let subscribed = false;
 /** Entry used by the core. Loads web-vitals only when vitals are enabled. */
 export function installVitals(options: VitalsOptions | null): void {
   const stopKey = Symbol.for("turmeric.vitals.stop");
-  if (Reflect.get(globalThis, stopKey) === true) {
-    Reflect.deleteProperty(globalThis, stopKey);
-    stopVitals();
-    return;
-  }
+  Reflect.deleteProperty(globalThis, stopKey);
   initVitals(options);
   if (options !== null && !subscribed) {
     subscribed = true;

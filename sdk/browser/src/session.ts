@@ -21,6 +21,10 @@ export function sessionActive(current: Session | null, now: number): boolean {
   return !(now - current.lastActivityAt > IDLE_LIMIT_MS || now - current.startedAt > MAX_AGE_MS);
 }
 
+export function sessionExpiresAt(current: Session): number {
+  return Math.min(current.lastActivityAt + IDLE_LIMIT_MS, current.startedAt + MAX_AGE_MS);
+}
+
 export function advanceSession(current: Session | null, now: number): Session {
   if (sessionActive(current, now)) {
     return { ...current!, lastActivityAt: now };

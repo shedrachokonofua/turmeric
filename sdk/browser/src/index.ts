@@ -23,6 +23,7 @@ import {
   currentSessionId,
   endSession,
   sessionActive,
+  sessionExpiresAt,
   SESSION_KEY,
   touchSession,
   writeSidCookie,
@@ -171,13 +172,18 @@ async function startInit(opts: TurmericOptions): Promise<Turmeric> {
 
   let activeId = sessionId(false);
   tokens.setSession(activeId);
+  let observedSession = activeStoredSession(clock());
   const vitalIdentities = [{ at: -Infinity, session_id: activeId, distinct_id: distinctId() }];
   function observeSession(id: string): string {
     if (id !== activeId) {
       activeId = id;
       tokens.setSession(id);
-      vitalIdentities.push({ at: clock(), session_id: id, distinct_id: distinctId() });
+      const now = clock();
+      const at = observedSession !== null && !sessionActive(observedSession, now)
+        ? sessionExpiresAt(observedSession) : now;
+      vitalIdentities.push({ at, session_id: id, distinct_id: distinctId() });
     }
+    observedSession = activeStoredSession(clock());
     return id;
   }
   const recordActivity = () => observeSession(sessionId(true));

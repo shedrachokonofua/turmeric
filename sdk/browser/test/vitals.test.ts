@@ -6,6 +6,7 @@ import {
   MAX_PROFILE_GZIP_BYTES,
   encodeProfile,
   initVitals,
+  installVitals,
   mapMetric,
   mapScripts,
   stopVitals,
@@ -18,6 +19,18 @@ import {
 import type { VitalRecord } from "../src/wire.gen.ts";
 
 const IDENTITY = { session_id: "sess-1", distinct_id: "user-1" };
+
+test("enabled installation replaces a prior disabled stop flag", () => {
+  FakeObserver.instances = [];
+  FakeObserver.supported = ["long-animation-frame"];
+  Reflect.set(globalThis, Symbol.for("turmeric.vitals.stop"), true);
+  const { options, records } = recordsOf();
+  installVitals(options);
+  FakeObserver.instances.find((observer) => observer.types.includes("long-animation-frame"))?.emit([{ startTime: 1, duration: 80, scripts: [] }]);
+  expect(records[0]?.name).toBe("loaf");
+  expect(records[0]?.value).toBe(80);
+  stopVitals();
+});
 
 test("INP uses interaction identity across rollover rather than installation or report identity", () => {
   const { options } = recordsOf();
