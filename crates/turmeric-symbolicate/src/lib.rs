@@ -28,7 +28,7 @@
 //! into their error-row payload. Storage failures must be returned as `Unavailable`,
 //! absence as `MissingMap`. This crate intentionally does not wire a worker.
 
-use std::{collections::VecDeque, mem::size_of, sync::LazyLock, time::Instant};
+use std::{collections::LinkedList, mem::size_of, sync::LazyLock, time::Instant};
 use regex::Regex;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -98,8 +98,18 @@ struct Entry {
     bytes: usize,
 }
 
+/// Borrowed fields from an error record plus its tenant scope.
+pub struct ErrorInput<'a> {
+    pub project: &'a str,
+    pub release: &'a str,
+    pub page: &'a str,
+    pub exception_type: &'a str,
+    pub message: &'a str,
+    pub stack: &'a [IngestedStackFrame],
+}
+
 pub struct Symbolicator {
-    entries: VecDeque<Entry>,
+    entries: LinkedList<Entry>,
     budget: usize,
     used: usize,
     metrics: Metrics,
@@ -107,13 +117,13 @@ pub struct Symbolicator {
 
 impl Symbolicator {
     pub fn new(budget: usize, metrics: Metrics) -> Self {
-        Self { entries: VecDeque::new(), budget, used: 0, metrics }
+        Self { entries: LinkedList::new(), budget, used: 0, metrics }
     }
     pub fn cache_bytes(&self) -> usize { self.used }
-    pub fn clear(&mut self) { self.entries.clear(); self.entries.shrink_to_fit(); self.used = 0; }
+    pub fn clear(&mut self) { self.entries.clear(); self.used = 0; }
 
-    pub fn symbolicate(&mut self, artifacts: &impl Artifacts, project: &str, release: &str,
-        page: &str, exception_type: &str, message: &str, stack: &[IngestedStackFrame]) -> SymbolicatedError {
+    pub fn symbolicate(&mut self, artifacts: &impl Artifacts, input: ErrorInput<'_>) -> SymbolicatedError {
+        let ErrorInput { project, release, page, exception_type, message, stack } = input;
         let started = Instant::now();
         let page = http_url(page).ok();
         let frames: Vec<_> = stack.iter().map(|raw| {
@@ -148,7 +158,10 @@ impl Symbolicator {
         let key = sourcemap_key(project, release, &path).map_err(|_| Reason::InvalidKey)?;
         let entry = if let Some(index) = self.entries.iter().position(|e| e.key == key) {
             self.metrics.record_symbolication_cache(true);
-            self.entries.remove(index).expect("existing entry")
+            let mut suffix = self.entries.split_off(index);
+            let entry = suffix.pop_front().expect("existing entry");
+            self.entries.append(&mut suffix);
+            entry
         } else {
             self.metrics.record_symbolication_cache(false);
             let bytes = artifacts.map(&key, MAX_MAP_BYTES)?;
@@ -184,7 +197,7 @@ fn parse(key: String, bytes: &[u8]) -> Result<Entry, Reason> {
         })),
     }).collect();
     tokens.sort_by_key(|t| (t.line, t.column));
-    let bytes = size_of::<Entry>() + key.capacity() + tokens.capacity() * size_of::<Token>()
+    let bytes = size_of::<Entry>() + 2 * size_of::<usize>() + key.capacity() + tokens.capacity() * size_of::<Token>()
         + tokens.iter().filter_map(|t| t.original.as_ref()).map(|o|
             o.source.capacity() + o.function.as_ref().map_or(0, String::capacity)).sum::<usize>();
     Ok(Entry { key, tokens, bytes })
