@@ -1,4 +1,7 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test, spyOn } from "bun:test";
+import { init } from "../src/index.ts";
+import { createMemoryOutbox } from "../src/outbox.ts";
+import { installFrustration, STOP_KEY } from "../src/frustration.ts";
 import { createDetector } from "../src/frustration-logic.ts";
 import type { ClickFact, Fact, Signal } from "../src/frustration-logic.ts";
 
@@ -78,4 +81,42 @@ describe("frustration fake monotonic clock", () => {
       { $el_name: "Pay", $frustration_type: "api_error_click", $click_id: 1, $click_ts: 100, $network_uuid: "bad", $trace_id: "trace" },
     ]);
   });
+});
+
+test("blocked-worker fallback emits and feature-off reinit stops capture", async () => {
+  const emitted: Signal[] = [];
+  const original = globalThis.Worker;
+  let at = 0;
+  let tick = () => {};
+  const clock = spyOn(performance, "now").mockImplementation(() => at);
+  const timer = spyOn(globalThis, "setInterval").mockImplementation(((run: () => void) => {
+    tick = run;
+    return 0;
+  }) as typeof setInterval);
+  globalThis.Worker = class { constructor() { throw new Error("CSP"); } } as unknown as typeof Worker;
+  let stop: (() => void) | undefined;
+  try {
+    document.body.innerHTML = '<button data-turmeric-name="Pay">Pay</button>';
+    stop = installFrustration({ maskAllText: false,
+      enqueue: (name, properties) => emitted.push({ id: "", name, properties }) });
+    for (let i = 0; i < 3; i++) document.querySelector("button")!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    at = 1000; tick();
+    expect(emitted.map(s => s.name)).toEqual(["$rageclick"]);
+    expect(emitted[0]!.properties.$el_name).toBe("Pay");
+    await init({ token: "tmt1.payload.signature", ingestUrl: "https://ingest.example.test",
+      features: { frustration: false, vitals: false, network: false, errors: false, console: false,
+        autocapture: false, navigation: false },
+      outbox: createMemoryOutbox(), setInterval: () => 0,
+      fetch: async () => new Response(null, { status: 200 }) });
+    emitted.length = 0;
+    for (let i = 0; i < 3; i++) document.querySelector("button")!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    at = 4000; tick();
+    expect(emitted).toEqual([]);
+  } finally {
+    stop?.();
+    (Reflect.get(globalThis, STOP_KEY) as (() => void) | undefined)?.();
+    globalThis.Worker = original;
+    clock.mockRestore(); timer.mockRestore();
+    document.body.innerHTML = "";
+  }
 });

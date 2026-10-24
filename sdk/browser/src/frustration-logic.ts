@@ -17,6 +17,13 @@ export function createDetector(emit: (signal: Signal) => void) {
   const RETAIN_MS = 30000, MAX_CLICKS = 100, MAX_REQUESTS = 200;
   type Pending = { click: ClickFact; response: boolean; activity: boolean; suppressed: boolean; dead: boolean; rage: boolean };
   let clicks: Pending[] = [];
+  function latest(at: number, window: number): Pending | undefined {
+    for (let i = clicks.length - 1; i >= 0; i--) {
+      const p = clicks[i]!;
+      if (at >= p.click.at && at - p.click.at <= window) return p;
+    }
+    return undefined;
+  }
   const requests = new Map<string, Pending>();
   function signal(p: Pending, type: string, refs: Record<string, unknown> = {}) {
     emit({ id: `${p.click.id}:${type}:${String(refs.$error_uuid ?? refs.$network_uuid ?? "")}`,
@@ -30,7 +37,7 @@ export function createDetector(emit: (signal: Signal) => void) {
       clicks.push({ click: fact, response: false, activity: false, suppressed: false, dead: false, rage: false });
       if (clicks.length > MAX_CLICKS) clicks.shift();
     } else if (fact.kind === "start") {
-      const p = clicks.findLast(p => fact.at >= p.click.at && fact.at - p.click.at <= API_MS);
+      const p = latest(fact.at, API_MS);
       for (const q of clicks) if (fact.at >= q.click.at && fact.at - q.click.at <= DEAD_MS) q.activity = true;
       if (p) requests.set(fact.uuid, p);
       if (requests.size > MAX_REQUESTS) requests.delete(requests.keys().next().value!);
@@ -39,7 +46,7 @@ export function createDetector(emit: (signal: Signal) => void) {
       if (p && fact.failed) signal(p, "api_error_click", { $network_uuid: fact.uuid, $trace_id: fact.trace_id ?? null });
       requests.delete(fact.uuid);
     } else if (fact.kind === "error") {
-      const p = clicks.findLast(p => fact.at >= p.click.at && fact.at - p.click.at <= ERROR_MS);
+      const p = latest(fact.at, ERROR_MS);
       if (p) signal(p, "error_click", { $error_uuid: fact.uuid });
     } else {
       for (const p of clicks) {

@@ -214,7 +214,12 @@ export function initNetwork(options: NetworkOptions | null): void {
             request: phase(resource.requestStart, resource.responseStart),
             response: phase(resource.responseStart, resource.responseEnd),
           });
-          if (!matched && opts) finish(record, opts);
+          if (!matched && opts) {
+            // Resource timing supplies original lifecycle times, never observer delivery time.
+            notifyNetwork({ kind: "start", at: resource.startTime, uuid: record.uuid });
+            notifyNetwork({ kind: "end", at: resource.responseEnd, uuid: record.uuid, failed: false });
+            finish(record, opts);
+          }
         } catch { /* Resource entries are optional. */ }
       }
     });
