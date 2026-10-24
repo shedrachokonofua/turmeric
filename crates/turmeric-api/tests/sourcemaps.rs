@@ -45,6 +45,11 @@ async fn json_body(response: axum::response::Response) -> Value {
 #[tokio::test]
 async fn authorization_and_key_validation_precede_storage_access() {
     let app = app("dev", None);
+    let response = app.clone().oneshot(Request::builder()
+        .uri("/api/v1/projects/dev/releases/r/sourcemaps")
+        .body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(response.headers()[header::WWW_AUTHENTICATE], "Bearer");
     for (method, suffix) in [("GET", ""), ("PUT", "/js/app.js.map"), ("DELETE", "/js/app.js.map")] {
         for (project, token, expected) in [
             ("dev", "wrong", StatusCode::UNAUTHORIZED),
