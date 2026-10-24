@@ -1,11 +1,13 @@
 //! Authorised session replay (spec §8.2, `spec/replay.md` "Read path").
 //!
-//! `GET …/replay` lists `replay_index` for the session, decrypts each chunk
+//! `GET …/replay` pages `replay_index` for the session, decrypts each chunk
 //! with [`turmeric_store::replay::load_chunk`], and re-inlines the assets that
 //! chunk references before writing one NDJSON event. Assets are restored in
 //! the API process: a tenant never receives a bucket credential or a presigned
-//! continues. Missing runs are emitted as `replay_gap` NDJSON records. The stream
-//! continues. A shredded session, a missing key, or an empty index is 404.
+//!
+//! URL. Missing runs are listed in `X-Replay-Gaps`. A shredded session, a
+//! missing key, or an empty index is 404; a later chunk failure becomes a body
+//! error so the client cannot mistake a short stream for a complete replay.
 //!
 //! `GET …/replay/assets/{hash}` serves one content-addressed object only when
 //! this session's index references it. `DELETE …/replay` calls
@@ -58,21 +60,21 @@ pub async fn stream(
     let rows = load_index(&state, &project, &session_id, None).await?;
     let mut rows = rows.into_iter();
     let first_row = rows.next().ok_or_else(missing)?;
+    let gaps = load_gaps(&state, &project, &session_id).await?;
     let first = decrypt(&state, &project, &session_id, &chunk_ref(&first_row)?).await?;
     let body = futures_util::stream::unfold(
         StreamCursor {
             state,
             project,
             session_id,
-            pending: Some((first_row.seq, first)),
+            pending: Some(first),
             after: Some((first_row.seq, first_row.object_key)),
             rows,
-            expected: Some(0),
             failed: false,
         },
         StreamCursor::next,
     );
-    Ok(ndjson(body))
+    Ok(ndjson(body, &gaps))
 }
 
 /// `GET /api/v1/projects/{project}/sessions/{session_id}/replay/assets/{hash}`.
@@ -139,10 +141,9 @@ struct StreamCursor {
     state: AppState,
     project: String,
     session_id: String,
-    pending: Option<(u64, Vec<Value>)>,
+    pending: Option<Vec<Value>>,
     after: Option<(u64, String)>,
     rows: std::vec::IntoIter<IndexRow>,
-    expected: Option<u64>,
     failed: bool,
 }
 
@@ -161,7 +162,7 @@ impl StreamCursor {
     }
 
     async fn read_next(&mut self) -> Result<Option<Bytes>, Problem> {
-        let (seq, events) = if let Some(pending) = self.pending.take() {
+        let events = if let Some(pending) = self.pending.take() {
             pending
         } else {
             if self.rows.len() == 0 {
@@ -172,16 +173,9 @@ impl StreamCursor {
             let events = decrypt(&self.state, &self.project, &self.session_id,
                 &chunk_ref(&row)?).await?;
             self.after = Some((row.seq, row.object_key));
-            (row.seq, events)
+            events
         };
         let mut body = Vec::new();
-        if let Some((first, last)) = gap(self.expected, seq) {
-            serde_json::to_writer(&mut body, &serde_json::json!({
-                "replay_gap": {"first": first, "last": last}
-            })).map_err(|_| Problem::internal())?;
-            body.push(b'\n');
-        }
-        self.expected = seq.checked_add(1);
         for event in events {
             serde_json::to_writer(&mut body, &event).map_err(|_| Problem::internal())?;
             body.push(b'\n');
@@ -208,10 +202,9 @@ async fn load_index(
 ) -> Result<Vec<IndexRow>, Problem> {
     let mut sql = String::from("SELECT seq, object_key, asset_refs FROM turmeric.replay_index \
         WHERE project_id = ? AND session_id = ?");
-    if after.is_some() { sql.push_str(" AND (seq, object_key) > (?, ?)"); }
+    if after.is_some() { sql.push_str(" AND (seq > ? OR (seq = ? AND object_key > ?))"); }
     sql.push_str(" ORDER BY seq, object_key LIMIT ?");
-    let mut query = state.clickhouse.query(&sql).bind(project).bind(session_id);
-    if let Some((seq, key)) = after { query = query.bind(seq).bind(key); }
+    if let Some((seq, key)) = after { query = query.bind(seq).bind(seq).bind(key); }
     query.bind(PAGE_SIZE as u64).fetch_all::<IndexRow>().await.map_err(|error| {
         tracing::error!(error = %error, "api: replay index query failed");
         Problem::internal()
@@ -225,8 +218,32 @@ fn chunk_ref(row: &IndexRow) -> Result<ChunkRef, Problem> {
     Ok(ChunkRef { seq: row.seq, chunk: chunk.to_owned(), asset_refs: row.asset_refs.clone() })
 }
 
-fn gap(expected: Option<u64>, seq: u64) -> Option<(u64, u64)> {
-    expected.filter(|first| *first < seq).map(|first| (first, seq - 1))
+#[derive(Debug, Deserialize, Row)]
+struct GapRow { first: u64, last: u64 }
+
+/// Missing runs, computed from adjacent sorted sequences so a sparse or
+/// adversarial `seq` costs one row, not one iteration per absent number.
+async fn load_gaps(
+    state: &AppState,
+    project: &str,
+    session_id: &str,
+) -> Result<Vec<(u64, u64)>, Problem> {
+    let rows = state.clickhouse.query(concat!(
+        "SELECT if(rn = 1, 0, prev + 1) AS first, seq - 1 AS last FROM (",
+        "SELECT seq, lagInFrame(seq, 1, 0) OVER (ORDER BY seq) AS prev, ",
+        "row_number() OVER (ORDER BY seq) AS rn ",
+        "FROM turmeric.replay_index WHERE project_id = ? AND session_id = ?",
+        ") WHERE (rn = 1 AND seq > 0) OR (rn > 1 AND seq - prev > 1) ORDER BY first",
+    ))
+    .bind(project)
+    .bind(session_id)
+    .fetch_all::<GapRow>()
+    .await
+    .map_err(|error| {
+        tracing::error!(error = %error, "api: replay gap query failed");
+        Problem::internal()
+    })?;
+    Ok(rows.into_iter().map(|row| (row.first, row.last)).collect())
 }
 
 async fn decrypt(
@@ -320,13 +337,32 @@ fn map_crypto(error: &CryptoError) -> Problem {
     }
 }
 
-fn ndjson<S>(stream: S) -> Response
+fn ndjson<S>(stream: S, gaps: &[(u64, u64)]) -> Response
 where
     S: Stream<Item = Result<Bytes, io::Error>> + Send + 'static,
 {
     let mut response = Body::from_stream(stream).into_response();
-    response.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static(NDJSON));
+    let headers = response.headers_mut();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(NDJSON));
+    if !gaps.is_empty()
+        && let Ok(value) = HeaderValue::from_str(&gap_header(gaps))
+    {
+        headers.insert(GAPS_HEADER, value);
+    }
     response
+}
+
+fn gap_header(gaps: &[(u64, u64)]) -> String {
+    gaps.iter()
+        .map(|(start, end)| {
+            if start == end {
+                start.to_string()
+            } else {
+                format!("{start}-{end}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",")
 }
 /// Asset keys this chunk's index allows [`reinline`] to restore. Nested CSS
 /// references are included with the stylesheet key; [`reinline`] restores
@@ -429,14 +465,6 @@ pub fn kek_lookup(keks: std::sync::Arc<std::collections::BTreeMap<String, Vec<u8
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn sparse_sequences_and_maximum_have_constant_cost() {
-        assert_eq!(gap(Some(0), 0), None);
-        assert_eq!(gap(Some(1), 2), Some((1, 1)));
-        assert_eq!(gap(Some(0), u64::MAX), Some((0, u64::MAX - 1)));
-        assert_eq!(gap(None, u64::MAX), None);
-    }
 
     #[test]
     fn a_foreign_project_is_forbidden() {
