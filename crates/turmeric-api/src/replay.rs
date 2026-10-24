@@ -4,7 +4,7 @@
 //! with [`turmeric_store::replay::load_chunk`], and re-inlines the assets that
 //! chunk references before writing one NDJSON event. Assets are restored in
 //! the API process: a tenant never receives a bucket credential or a presigned
-//! URL. A missing sequence is named in `X-Replay-Gaps` and the stream
+//! continues. Missing runs are emitted as `replay_gap` NDJSON records. The stream
 //! continues. A shredded session, a missing key, or an empty index is 404.
 //!
 //! `GET …/replay/assets/{hash}` serves one content-addressed object only when
@@ -13,7 +13,7 @@
 //! is idempotent. The DEK is unwrapped per request and never cached.
 
 use std::collections::BTreeSet;
-use std::convert::Infallible;
+use std::io;
 
 use axum::body::Body;
 use axum::extract::{Path, State};
@@ -31,7 +31,7 @@ use turmeric_store::replay::{self, ReplayError};
 
 use crate::{AppState, Problem};
 
-const GAPS_HEADER: &str = "x-replay-gaps";
+const PAGE_SIZE: usize = 64;
 const NDJSON: &str = "application/x-ndjson";
 
 #[derive(Debug, Deserialize, Row)]
@@ -55,27 +55,24 @@ pub async fn stream(
     Path((project, session_id)): Path<(String, String)>,
 ) -> Result<Response, Problem> {
     authorize(&state, &project)?;
-    let rows = load_index(&state, &project, &session_id).await?;
-    if rows.is_empty() {
-        return Err(missing());
-    }
-    let chunks = chunk_refs(&rows)?;
-    let gaps = gap_list(&chunks);
-    // A shredded session fails before the first byte, so the body is a problem
-    // document rather than a truncated NDJSON stream.
-    let first = decrypt(&state, &project, &session_id, &chunks[0]).await?;
-    let rest = chunks.into_iter().skip(1).collect::<Vec<_>>();
+    let rows = load_index(&state, &project, &session_id, None).await?;
+    let mut rows = rows.into_iter();
+    let first_row = rows.next().ok_or_else(missing)?;
+    let first = decrypt(&state, &project, &session_id, &chunk_ref(&first_row)?).await?;
     let body = futures_util::stream::unfold(
         StreamCursor {
-            state: state.clone(),
-            project: project.clone(),
-            session_id: session_id.clone(),
-            pending: Some(first),
-            rest: rest.into_iter(),
+            state,
+            project,
+            session_id,
+            pending: Some((first_row.seq, first)),
+            after: Some((first_row.seq, first_row.object_key)),
+            rows,
+            expected: Some(0),
+            failed: false,
         },
         StreamCursor::next,
     );
-    Ok(ndjson(body, &gaps))
+    Ok(ndjson(body))
 }
 
 /// `GET /api/v1/projects/{project}/sessions/{session_id}/replay/assets/{hash}`.
@@ -85,8 +82,14 @@ pub async fn asset(
 ) -> Result<Response, Problem> {
     authorize(&state, &project)?;
     let key = keys::asset_key(&project, &hash).map_err(|_| Problem::not_found())?;
-    let rows = load_index(&state, &project, &session_id).await?;
-    if rows.is_empty() || !referenced(&rows, &key) {
+    #[derive(Deserialize, Row)]
+    struct Match { found: u8 }
+    let matched = state.clickhouse.query(
+        "SELECT 1 AS found FROM turmeric.replay_index WHERE project_id = ? \
+         AND session_id = ? AND has(asset_refs, ?) LIMIT 1"
+    ).bind(&project).bind(&session_id).bind(&key).fetch_optional::<Match>()
+        .await.map_err(|_| Problem::internal())?;
+    if !matched.is_some_and(|row| row.found == 1) {
         return Err(Problem::not_found());
     }
     // The index can outlive a shred. Refuse the asset once the session key is
@@ -136,38 +139,54 @@ struct StreamCursor {
     state: AppState,
     project: String,
     session_id: String,
-    pending: Option<Vec<Value>>,
-    rest: std::vec::IntoIter<ChunkRef>,
+    pending: Option<(u64, Vec<Value>)>,
+    after: Option<(u64, String)>,
+    rows: std::vec::IntoIter<IndexRow>,
+    expected: Option<u64>,
+    failed: bool,
 }
 
 impl StreamCursor {
-    async fn next(mut self) -> Option<(Result<Bytes, Infallible>, Self)> {
-        loop {
-            if let Some(events) = self.pending.take() {
-                let mut body = Vec::new();
-                for event in events {
-                    serde_json::to_writer(&mut body, &event).ok()?;
-                    body.push(b'\n');
-                }
-                if body.is_empty() {
-                    continue;
-                }
-                return Some((Ok(Bytes::from(body)), self));
-            }
-            let chunk = self.rest.next()?;
-            match decrypt(&self.state, &self.project, &self.session_id, &chunk).await {
-                Ok(events) => self.pending = Some(events),
-                Err(problem) => {
-                    tracing::error!(
-                        status = problem.status_code().as_u16(),
-                        detail = problem.detail(),
-                        seq = chunk.seq,
-                        "api: replay stream stopped"
-                    );
-                    return None;
-                }
+    async fn next(mut self) -> Option<(Result<Bytes, io::Error>, Self)> {
+        if self.failed { return None; }
+        let result = self.read_next().await;
+        match result {
+            Ok(Some(bytes)) => Some((Ok(bytes), self)),
+            Ok(None) => None,
+            Err(problem) => {
+                self.failed = true;
+                Some((Err(io::Error::other(problem.detail().to_owned())), self))
             }
         }
+    }
+
+    async fn read_next(&mut self) -> Result<Option<Bytes>, Problem> {
+        let (seq, events) = if let Some(pending) = self.pending.take() {
+            pending
+        } else {
+            if self.rows.len() == 0 {
+                self.rows = load_index(&self.state, &self.project, &self.session_id,
+                    self.after.as_ref()).await?.into_iter();
+            }
+            let Some(row) = self.rows.next() else { return Ok(None); };
+            let events = decrypt(&self.state, &self.project, &self.session_id,
+                &chunk_ref(&row)?).await?;
+            self.after = Some((row.seq, row.object_key));
+            (row.seq, events)
+        };
+        let mut body = Vec::new();
+        if let Some((first, last)) = gap(self.expected, seq) {
+            serde_json::to_writer(&mut body, &serde_json::json!({
+                "replay_gap": {"first": first, "last": last}
+            })).map_err(|_| Problem::internal())?;
+            body.push(b'\n');
+        }
+        self.expected = seq.checked_add(1);
+        for event in events {
+            serde_json::to_writer(&mut body, &event).map_err(|_| Problem::internal())?;
+            body.push(b'\n');
+        }
+        Ok(Some(Bytes::from(body)))
     }
 }
 
@@ -185,80 +204,29 @@ async fn load_index(
     state: &AppState,
     project: &str,
     session_id: &str,
+    after: Option<&(u64, String)>,
 ) -> Result<Vec<IndexRow>, Problem> {
-    state
-        .clickhouse
-        .query(
-            "SELECT seq, object_key, asset_refs FROM turmeric.replay_index \
-             WHERE project_id = ? AND session_id = ? ORDER BY seq",
-        )
-        .bind(project)
-        .bind(session_id)
-        .fetch_all::<IndexRow>()
-        .await
-        .map_err(|error| {
-            tracing::error!(error = %error, "api: replay index query failed");
-            Problem::internal()
-        })
+    let mut sql = String::from("SELECT seq, object_key, asset_refs FROM turmeric.replay_index \
+        WHERE project_id = ? AND session_id = ?");
+    if after.is_some() { sql.push_str(" AND (seq, object_key) > (?, ?)"); }
+    sql.push_str(" ORDER BY seq, object_key LIMIT ?");
+    let mut query = state.clickhouse.query(&sql).bind(project).bind(session_id);
+    if let Some((seq, key)) = after { query = query.bind(seq).bind(key); }
+    query.bind(PAGE_SIZE as u64).fetch_all::<IndexRow>().await.map_err(|error| {
+        tracing::error!(error = %error, "api: replay index query failed");
+        Problem::internal()
+    })
 }
 
-fn chunk_refs(rows: &[IndexRow]) -> Result<Vec<ChunkRef>, Problem> {
-    rows.iter()
-        .map(|row| {
-            let chunk = row
-                .object_key
-                .rsplit_once('/')
-                .map(|(_, name)| name)
-                .filter(|name| !name.is_empty() && *name != replay::KEY_SEGMENT)
-                .ok_or_else(|| {
-                    tracing::error!(object_key = %row.object_key, "api: replay index key is not a chunk");
-                    Problem::internal()
-                })?;
-            Ok(ChunkRef {
-                seq: row.seq,
-                chunk: chunk.to_owned(),
-                asset_refs: row.asset_refs.clone(),
-            })
-        })
-        .collect()
+fn chunk_ref(row: &IndexRow) -> Result<ChunkRef, Problem> {
+    let chunk = row.object_key.rsplit_once('/').map(|(_, name)| name)
+        .filter(|name| !name.is_empty() && *name != replay::KEY_SEGMENT)
+        .ok_or_else(Problem::internal)?;
+    Ok(ChunkRef { seq: row.seq, chunk: chunk.to_owned(), asset_refs: row.asset_refs.clone() })
 }
 
-/// Inclusive runs of missing `seq`, starting from 0 through the last stored
-/// sequence. Duplicate rows for one sequence are not a gap.
-fn gap_list(chunks: &[ChunkRef]) -> Vec<(u64, u64)> {
-    let mut present = BTreeSet::new();
-    let mut last = 0u64;
-    for chunk in chunks {
-        present.insert(chunk.seq);
-        last = last.max(chunk.seq);
-    }
-    let mut gaps = Vec::new();
-    let mut seq = 0u64;
-    while seq <= last {
-        if present.contains(&seq) {
-            seq += 1;
-            continue;
-        }
-        let start = seq;
-        while seq <= last && !present.contains(&seq) {
-            seq += 1;
-        }
-        gaps.push((start, seq - 1));
-    }
-    gaps
-}
-
-fn gap_header(gaps: &[(u64, u64)]) -> String {
-    gaps.iter()
-        .map(|(start, end)| {
-            if start == end {
-                start.to_string()
-            } else {
-                format!("{start}-{end}")
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(",")
+fn gap(expected: Option<u64>, seq: u64) -> Option<(u64, u64)> {
+    expected.filter(|first| *first < seq).map(|first| (first, seq - 1))
 }
 
 async fn decrypt(
@@ -325,10 +293,6 @@ async fn ensure_readable(state: &AppState, project: &str, session_id: &str) -> R
     }
 }
 
-fn referenced(rows: &[IndexRow], key: &str) -> bool {
-    rows.iter()
-        .any(|row| row.asset_refs.iter().any(|referent| referent == key))
-}
 
 fn missing() -> Problem {
     Problem::not_found_detail("replay not found")
@@ -356,18 +320,12 @@ fn map_crypto(error: &CryptoError) -> Problem {
     }
 }
 
-fn ndjson<S>(stream: S, gaps: &[(u64, u64)]) -> Response
+fn ndjson<S>(stream: S) -> Response
 where
-    S: Stream<Item = Result<Bytes, Infallible>> + Send + 'static,
+    S: Stream<Item = Result<Bytes, io::Error>> + Send + 'static,
 {
     let mut response = Body::from_stream(stream).into_response();
-    let headers = response.headers_mut();
-    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(NDJSON));
-    if !gaps.is_empty()
-        && let Ok(value) = HeaderValue::from_str(&gap_header(gaps))
-    {
-        headers.insert(GAPS_HEADER, value);
-    }
+    response.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static(NDJSON));
     response
 }
 /// Asset keys this chunk's index allows [`reinline`] to restore. Nested CSS
@@ -472,20 +430,12 @@ pub fn kek_lookup(keks: std::sync::Arc<std::collections::BTreeMap<String, Vec<u8
 mod tests {
     use super::*;
 
-    fn chunk(seq: u64) -> ChunkRef {
-        ChunkRef {
-            seq,
-            chunk: format!("{seq:08}-chunk"),
-            asset_refs: Vec::new(),
-        }
-    }
-
     #[test]
-    fn gaps_cover_a_hole_and_a_missing_zero() {
-        assert_eq!(gap_list(&[chunk(0), chunk(1), chunk(2)]), Vec::new());
-        assert_eq!(gap_list(&[chunk(0), chunk(2)]), vec![(1, 1)]);
-        assert_eq!(gap_list(&[chunk(2), chunk(5)]), vec![(0, 1), (3, 4)]);
-        assert_eq!(gap_header(&[(0, 1), (3, 3)]), "0-1,3");
+    fn sparse_sequences_and_maximum_have_constant_cost() {
+        assert_eq!(gap(Some(0), 0), None);
+        assert_eq!(gap(Some(1), 2), Some((1, 1)));
+        assert_eq!(gap(Some(0), u64::MAX), Some((0, u64::MAX - 1)));
+        assert_eq!(gap(None, u64::MAX), None);
     }
 
     #[test]
