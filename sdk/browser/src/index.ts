@@ -1,7 +1,8 @@
 import { initAutocapture } from "./autocapture.ts";
 import { createCapture, registerCapture, type BeforeSend, type PageContext, type RateLimit } from "./capture.ts";
 import { createDelivery } from "./delivery.ts";
-import { createDiagnostics, registerDiagnostics, type BeforeSendError, type BeforeSendNetwork, type BeforeSendVital } from "./diagnostics.ts";
+import { createDiagnostics, enqueueError, registerDiagnostics, type BeforeSendError, type BeforeSendNetwork, type BeforeSendVital } from "./diagnostics.ts";
+import { initErrorCapture } from "./errors.ts";
 import {
   adoptInjectedDistinctId,
   anonymousDistinctId,
@@ -219,6 +220,17 @@ async function startInit(opts: TurmericOptions): Promise<Turmeric> {
   registerCapture(capture);
   registerDiagnostics(diagnostics);
   await transport.replay();
+  initErrorCapture(features.console || features.errors ? {
+    console: features.console,
+    errors: features.errors,
+    // Reads only: a background console call or rejection must not count as
+    // user activity and roll the session.
+    identity: () => ({ session_id: sessionId(false), distinct_id: distinctId() }),
+    release: opts.release ?? "",
+    enqueue: enqueueError,
+    clock,
+    uuid: () => uuidv7(clock()),
+  } : null);
 
   initNetwork(features.network && !cookieless ? {
     bodies: features.networkBodies,

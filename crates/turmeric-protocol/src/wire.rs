@@ -104,6 +104,11 @@ pub struct ErrorRecord {
     pub kind: ErrorKind,
     /// Console level. Null for an exception or a rejection.
     pub level: Option<ConsoleLevel>,
+    /// Number of identical occurrences the SDK coalesced into this record,
+    /// at least 1. An older SDK omits the field, which means one occurrence.
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    #[schemars(range(min = 1))]
+    pub count: u32,
     pub message: String,
     /// Error constructor name, or empty for a console call.
     #[serde(rename = "type")]
@@ -114,6 +119,14 @@ pub struct ErrorRecord {
     pub args: Vec<String>,
     pub url: String,
     pub release: String,
+}
+
+fn one() -> u32 {
+    1
+}
+
+fn is_one(count: &u32) -> bool {
+    *count == 1
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

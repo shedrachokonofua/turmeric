@@ -36,7 +36,7 @@ capture_row!(NetworkRow {
     request_body: String, response_body: String, trace_id: &'a str, span_id: &'a str, error: &'a str,
 });
 capture_row!(ErrorRow {
-    kind: &'a str, level: &'a str, r#type: &'a str, message: &'a str,
+    kind: &'a str, level: &'a str, r#type: &'a str, count: u32, message: &'a str,
     raw_stack: String, fingerprint: String, args: String, release: &'a str, url: &'a str,
 });
 capture_row!(VitalRow {
@@ -145,6 +145,7 @@ fn error_row<'a>(
         kind: &r.kind,
         level: r.level.as_deref().unwrap_or_default(),
         r#type: &r.type_name,
+        count: r.count,
         message: &r.message,
         raw_stack: serde_json::to_string(&r.stack)?,
         fingerprint: hash
@@ -363,6 +364,18 @@ mod tests {
             error_row(&batch, &batch.records[0], 365)
                 .unwrap()
                 .fingerprint
+        );
+    }
+
+    #[test]
+    fn error_row_carries_coalesced_count() {
+        let mut batch: IngestedErrors = serde_json::from_value(fixture("errors")).unwrap();
+        // The fixture omits count, as an older SDK does: it defaults to one.
+        assert_eq!(batch.records[0].count, 1);
+        batch.records[0].count = 3;
+        assert_eq!(
+            error_row(&batch, &batch.records[0], 365).unwrap().count,
+            3
         );
     }
 
