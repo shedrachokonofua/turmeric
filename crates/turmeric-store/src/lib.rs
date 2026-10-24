@@ -4,6 +4,7 @@
 pub mod capture;
 pub mod insert;
 pub mod migrate;
+pub mod replay;
 pub mod writer;
 
 pub use insert::insert_batch;

@@ -8,6 +8,9 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+bytes.workspace = true
+thiserror.workspace = true
+turmeric-objects.workspace = true
 async-nats.workspace = true
 chrono.workspace = true
 clickhouse.workspace = true

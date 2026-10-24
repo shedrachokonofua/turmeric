@@ -22,6 +22,7 @@ panic = "unwind"
 
 # Every third-party version is pinned here once; crates use `.workspace = true`.
 [workspace.dependencies]
+aes-gcm = "0.11.0"
 anyhow = "1.0.104"
 async-nats = "0.50.0"
 axum = "0.8.9"

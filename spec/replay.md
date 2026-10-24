@@ -1,0 +1,180 @@
+# Replay chunk upload
+
+The SDK posts one session's rrweb events as a chunk. Ingest stores the chunk
+in object storage under a per-session key and publishes only the index to
+NATS (decision 9: the stream's `max_payload` is 1 MB, and a chunk is larger
+than that). The browser is acknowledged only after the index `PubAck`.
+
+This is the SDK → ingest contract. The NATS message is the existing
+`turmeric_protocol::replay_index::{IngestedReplayIndex, ReplayChunk}`, not a
+second envelope.
+
+## Transport
+
+```
+POST /_turmeric/r?t=<token>[&c=gzip]
+```
+
+Same-origin on every proxied host, and on the public ingest host. The Caddy
+module proxies every `/_turmeric/*` path except `/_turmeric/renew` with the
+path and raw query preserved, so this path needs no edge change.
+
+| Query | Meaning |
+| --- | --- |
+| `t` | The ingest token (`spec/token.md`). Same carrier as `POST /_turmeric/e`. |
+| `c` | `gzip` when the body is gzip; absent otherwise. |
+
+The token rides in the query, so ingest never logs the request URI or the raw
+query string. `Origin` is checked against `project.allowed_origins` before the
+token is parsed. A disallowed origin is `403 origin_not_allowed` even when
+the token is missing or malformed.
+
+Verification order matches the batch endpoint: origin allowlist, token verify
+with the origin bound, project match, gunzip under the decompressed cap, JSON
+depth, typed parse, session binding. Caps come from `[replay]` and fall back
+to the batch caps where the two mean the same thing (raw size, JSON depth,
+body timeout).
+
+The chunk's `session_id` must equal the token's session claim. A mismatch
+rejects the chunk with `403 session_mismatch`.
+
+## Body
+
+One JSON object, gzip when `c=gzip`:
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `session_id` | string | Session this chunk belongs to. Must equal the token claim. |
+| `seq` | integer | Monotonic per session, SDK-assigned, starting at 0. Stored as `UInt64`. |
+| `chunk_id` | string | UUID the SDK reuses on every retry of this chunk. |
+| `first_ts` | string | RFC 3339 UTC with milliseconds. Timestamp of the first event. |
+| `last_ts` | string | RFC 3339 UTC with milliseconds. Timestamp of the last event. `last_ts >= first_ts`. |
+| `sent_at` | string | RFC 3339 UTC with milliseconds, client clock at send time. |
+| `events` | array | rrweb events, in order. Non-empty. |
+
+`chunk_id` is the idempotency key. A retry of the same chunk posts the same
+`chunk_id` and the same `seq`. Ingest writes the object only when it is
+absent and publishes the index with `Nats-Msg-Id` = `chunk_id`, so a retry
+stores one object and one index row.
+
+## Caps
+
+| Cap | Default | Rejection |
+| --- | --- | --- |
+| Raw body | `[ingest] max_raw_bytes` (512 KiB) | `413 body_too_large` |
+| Decompressed JSON | `[replay] max_decompressed_bytes` (8 MiB) | `413 body_too_large` |
+| JSON depth | `[ingest] max_json_depth` (32) | `413 json_too_deep` |
+| Body read | `[ingest] body_timeout_ms` (10 s) | `408` |
+
+A gzip stream that does not decode is `400 bad_gzip`. A body that is not the
+object above is `400 malformed_chunk`.
+
+## What ingest stores
+
+After the checks, ingest:
+
+1. Applies the DOM text redaction floor (§17) to text nodes, attribute values
+   and inline style values in `events`. Inputs are masked by the SDK before
+   they are posted; this floor catches emails, JWTs, OAuth parameter values,
+   Luhn-valid card numbers and long digit runs that landed in text.
+2. Extracts inlined stylesheets (`_cssText`), font data URIs and image data
+   URIs at or above `[replay] asset_min_bytes` (default 256). Each extracted
+   blob is SHA-256 hashed and written once to `assets/{project_id}/{hash}`
+   with a conditional put. The inline content is replaced by a reference (see
+   below). A second session that inlines the same stylesheet adds no object.
+3. Encrypts the resulting JSON with the session DEK and writes it to
+   `replay/{project_id}/{session_id}/{seq:08}-{chunk_id}`.
+4. Publishes one `IngestedReplayIndex` (one record) to
+   `turmeric.ingest.<project_id>.replay_index` with `Nats-Msg-Id` = `chunk_id`.
+
+`asset_refs` on the index record are the full project-scoped keys
+(`assets/{project_id}/{hash}`), not bare hashes. `key_ref` is
+`replay/{project_id}/{session_id}/key`. `bytes` is the stored ciphertext
+size; `raw_bytes` is the decompressed JSON size before redaction and dedupe.
+
+### Asset references
+
+A replaced stylesheet node keeps `_cssText` absent and gains:
+
+```json
+{"_cssRef": "assets/<project_id>/<sha256-hex>"}
+```
+
+A replaced data URI (`data:image/…` or `data:font/…`, and
+`data:application/font-…` / `data:application/x-font-…`) keeps the attribute
+or property and sets its value to:
+
+```
+asset:assets/<project_id>/<sha256-hex>
+```
+
+The hash is lowercase hex of SHA-256 over the raw decoded bytes (the CSS
+text as UTF-8, or the decoded data-URI payload). Assets are **not**
+session-encrypted. They are shared across sessions of one project and contain
+no PII after the redaction floor: a stylesheet is CSS, and a data URI is an
+image or a font. Re-inlining the referenced bytes restores the snapshot the
+redaction floor produced.
+
+## Envelope encryption
+
+Crypto-shredding (spec §17). Each session has one 256-bit data key (DEK).
+
+- On the first chunk for a session, ingest generates a random DEK, wraps it
+  with the project's active key-encryption key (KEK) and stores the wrap at
+  `replay/{project_id}/{session_id}/key` with a conditional put. A concurrent
+  first chunk that loses the race reads the winner's key and uses that DEK.
+  Two chunks of one session never end up under different DEKs.
+- The wrap is `kid || nonce (12) || AES-256-GCM(KEK, dek)`. `kid` is the
+  length-prefixed UTF-8 key id, so a rotation can unwrap a DEK written under
+  an older KEK. KEKs are configured like signing keys: `TURMERIC_REPLAY_KEKS`
+  is `kid=base64url,…` and `TURMERIC_REPLAY_ACTIVE_KID` names the KEK used to
+  wrap new DEKs. Both come from an aether-owned secret, never from the
+  ConfigMap.
+- A chunk is `nonce (12) || AES-256-GCM(DEK, json)`. The nonce is random per
+  chunk. The AAD is the object key, so a ciphertext moved to another key does
+  not decrypt.
+
+### Shredding
+
+Deleting the key object is not enough: a late or retried upload would generate
+a new DEK and make the new chunk readable. `shred_session(project, session)`:
+
+1. Writes a tombstone at `replay/{project_id}/{session_id}/shredded` with a
+   conditional put. The tombstone is the durable deletion marker.
+2. Deletes `replay/{project_id}/{session_id}/key`.
+
+Opening a session checks the tombstone first. While it exists, ingest does
+not create a DEK, does not store a chunk, and responds `410 session_shredded`.
+A chunk posted after shred leaves no object and no index message. Existing
+ciphertext stays where it is and cannot be decrypted: the DEK is gone, and
+the tombstone forbids minting another.
+
+## Response
+
+| Status | When |
+| --- | --- |
+| `200` | The chunk object is durable **and** the index `PubAck` has been received. A retry of an already-stored chunk is also `200`. |
+| `401` / `403` | Token or origin failure, same keys as the batch endpoint. |
+| `400` | `bad_gzip`, `malformed_chunk`. |
+| `408` | Body read exceeded the timeout. |
+| `410` | `session_shredded`. The session was deleted; the SDK drops the chunk. |
+| `413` | `body_too_large`, `json_too_deep`. |
+| `503` | Object storage or NATS failed before the `PubAck`. The SDK retries with the same `chunk_id`. |
+
+A `2xx` is never returned before the `PubAck`. A failed publish after a
+durable write returns `503`; the retry finds the object and the DEK already
+there and republishes the same `chunk_id`, which JetStream dedupes.
+
+## Telemetry
+
+Each accepted chunk records (spec §23):
+
+| Instrument | Meaning |
+| --- | --- |
+| `turmeric.replay.bytes_raw` | Decompressed JSON bytes before redaction and dedupe. |
+| `turmeric.replay.bytes_stored` | Ciphertext bytes written for the chunk. A retry that stores nothing adds nothing. |
+| `turmeric.replay.bytes_deduped` | Bytes of extracted assets that already existed and were not written again. |
+
+Bytes per 1,000 sessions, before and after dedupe, are derived from these
+counters. `bytes_raw` is the before number; `bytes_stored` plus the asset
+bytes actually written is the after number.
