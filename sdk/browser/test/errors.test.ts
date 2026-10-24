@@ -160,7 +160,7 @@ describe("console and error capture", () => {
     expect(stringifyArg(new TypeError("bad"))).toBe("TypeError: bad");
     const div = document.createElement("div");
     expect(stringifyArg(div)).toBe("<div>");
-    expect(stringifyArg(div.childNodes)).toBe("[]");
+    expect(stringifyArg(new Set([1, 2]))).toBe("Set{1, 2}");
     expect(stringifyArg(Symbol("s"))).toBe("Symbol(s)");
     expect(stringifyArg(10n)).toBe("10n");
     expect(stringifyArg(new Date(0))).toBe("1970-01-01T00:00:00.000Z");
@@ -299,7 +299,9 @@ describe("console and error capture", () => {
     const child = new EventTarget();
     const event = new Event("error", { bubbles: true });
     child.dispatchEvent(event);
-    target.dispatchEvent(Object.assign(new Event("error"), { target: child }));
+    const forged = new Event("error");
+    Object.defineProperty(forged, "target", { value: child });
+    target.dispatchEvent(forged);
     expect(rows).toHaveLength(0);
   });
 
@@ -308,7 +310,7 @@ describe("console and error capture", () => {
     const captured: unknown[][] = [];
     const consoleFake = fakeConsole(captured);
     const realConsole = globalThis.console;
-    globalThis.console = consoleFake;
+    globalThis.console = consoleFake as unknown as Console;
     try {
       const instance = await init({
         token: "tmt1.payload.signature",
@@ -321,9 +323,10 @@ describe("console and error capture", () => {
         setInterval: () => 0,
         lifecycle: { on() {} },
         features: { console: true, errors: true, autocapture: false, navigation: false, network: false },
+        gzip: false,
       });
       consoleFake.error("integration boom");
-      window.dispatchEvent(errorEvent({ error: new Error("wired") }));
+      globalThis.dispatchEvent(errorEvent({ error: new Error("wired") }));
       await instance.flush();
     } finally {
       globalThis.console = realConsole;

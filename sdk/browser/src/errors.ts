@@ -547,7 +547,7 @@ function emit(current: State, options: ErrorCaptureOptions, record: ErrorRecord,
   const key = signature(record);
   const existing = current.dedupe.get(key);
   if (existing !== undefined && now - existing.at <= DEDUPE_WINDOW_MS) {
-    existing.record.count = (existing.record.count ?? 1) + 1;
+    existing.record.count = (typeof existing.record.count === "number" ? existing.record.count : 1) + 1;
     existing.at = now;
     notify(current, existing.record);
     return;
