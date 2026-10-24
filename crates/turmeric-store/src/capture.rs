@@ -373,10 +373,7 @@ mod tests {
         // The fixture omits count, as an older SDK does: it defaults to one.
         assert_eq!(batch.records[0].count, 1);
         batch.records[0].count = 3;
-        assert_eq!(
-            error_row(&batch, &batch.records[0], 365).unwrap().count,
-            3
-        );
+        assert_eq!(error_row(&batch, &batch.records[0], 365).unwrap().count, 3);
     }
 
     #[test]
