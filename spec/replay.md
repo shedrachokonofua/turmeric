@@ -1,5 +1,9 @@
 # Replay chunk upload
 
+Status: the asset and envelope-encryption libraries are implemented. Transport,
+configuration, index publication and telemetry below describe the ingest
+integration contract; this foundation does not register an upload endpoint.
+
 The SDK posts one session's rrweb events as a chunk. Ingest stores the chunk
 in object storage under a per-session key and publishes only the index to
 NATS (decision 9: the stream's `max_payload` is 1 MB, and a chunk is larger
@@ -105,15 +109,25 @@ A replaced data URI (`data:image/…` or `data:font/…`, and
 or property and sets its value to:
 
 ```
-asset:assets/<project_id>/<sha256-hex>
+asset:assets/<project_id>/<sha256-hex>#<base64url-representation-json>
 ```
 
-The hash is lowercase hex of SHA-256 over the raw decoded bytes (the CSS
-text as UTF-8, or the decoded data-URI payload). Assets are **not**
-session-encrypted. They are shared across sessions of one project and contain
-no PII after the redaction floor: a stylesheet is CSS, and a data URI is an
-image or a font. Re-inlining the referenced bytes restores the snapshot the
-redaction floor produced.
+The fragment encodes the original data-URI header (MIME and parameters),
+base64 padding/whitespace or percent-encoding layout. It contains no payload.
+Re-inlining preserves the exact URI, including literal `+` and hex case, when
+the privacy floor leaves its decoded content unchanged. Redacted payloads use
+the same MIME and encoding mode with canonical encoding of the redacted bytes.
+The index lists object keys without these representation fragments.
+
+The hash is lowercase SHA-256 over stored bytes. CSS is UTF-8 after redaction
+and nested data-URI extraction; data URIs are decoded before redaction and
+hashing, even below the extraction threshold. Font/image URLs inside CSS are
+extracted before the enclosing stylesheet. Re-inlining resolves that dependency
+in the same pass. Missing objects retain visible references.
+
+Assets are not session-encrypted. All UTF-8 decoded payloads, including SVG and
+mislabeled textual data, pass through `redact_text` before sharing. Binary data
+is opaque; this text floor does not perform OCR or remove binary metadata.
 
 ## Envelope encryption
 
@@ -143,11 +157,17 @@ a new DEK and make the new chunk readable. `shred_session(project, session)`:
    conditional put. The tombstone is the durable deletion marker.
 2. Deletes `replay/{project_id}/{session_id}/key`.
 
-Opening a session checks the tombstone first. While it exists, ingest does
-not create a DEK, does not store a chunk, and responds `410 session_shredded`.
-A chunk posted after shred leaves no object and no index message. Existing
-ciphertext stays where it is and cannot be decrypted: the DEK is gone, and
-the tombstone forbids minting another.
+Opening a session checks the marker before and after reading or conditionally
+creating its wrapped DEK. A racing creation is removed when the marker is found.
+Reads also check the marker after fetching ciphertext. The marker must never
+expire independently: it must outlive all possible late uploads and retries.
+Erasure is idempotent and storage errors fail closed.
+
+An in-flight caller can already hold a DEK; erasure cannot revoke process
+memory. Such a caller may finish a ciphertext write, but subsequent opens and
+loads refuse it and cannot create a usable key. The ingest integration must
+map `SessionKey::Shredded` to `410 session_shredded` without publishing an index.
+Callers must not cache DEKs across requests.
 
 ## Response
 

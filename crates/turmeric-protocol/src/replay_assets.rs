@@ -124,7 +124,7 @@ fn uri(project: &str, value: &str, min: usize, out: &mut DedupeOutcome) -> Optio
             }
         }
         repr.padded = compact.ends_with('=');
-        base64::engine::general_purpose::STANDARD_INDIFFERENT.decode(compact).ok()?
+        base64::engine::general_purpose::STANDARD_PAD_INDIFFERENT.decode(compact).ok()?
     } else {
         let mut bytes = Vec::new();
         let mut layout = String::new();
@@ -167,7 +167,12 @@ fn uri(project: &str, value: &str, min: usize, out: &mut DedupeOutcome) -> Optio
 }
 
 fn record(project: &str, bytes: Vec<u8>, out: &mut DedupeOutcome) -> String {
-    let hash = format!("{:x}", Sha256::digest(&bytes));
+    let mut hash = String::with_capacity(64);
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for byte in Sha256::digest(&bytes) {
+        hash.push(char::from(HEX[usize::from(byte >> 4)]));
+        hash.push(char::from(HEX[usize::from(byte & 15)]));
+    }
     let key = format!("assets/{project}/{hash}");
     out.extracted_bytes = out.extracted_bytes.saturating_add(bytes.len() as u64);
     out.assets.entry(key.clone()).or_insert_with(|| ExtractedAsset {
