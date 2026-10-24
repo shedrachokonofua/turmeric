@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { installFrustration, STOP_KEY } from "../src/frustration.ts";
 import type { FrustrationEnqueueOptions } from "../src/frustration.ts";
 import type { Event } from "../src/wire.gen.ts";
@@ -239,6 +239,7 @@ test("pagehide keeps page attribution and clicked evidence after journal expiry"
   const originalWorker = globalThis.Worker;
   const captured: Captured[] = [];
   const clock = clockHarness();
+  const listeners = spyOn(window, "addEventListener");
   let stop: (() => void) | undefined;
   try {
     history.pushState({}, "", "/orders/123");
@@ -256,7 +257,8 @@ test("pagehide keeps page attribution and clicked evidence after journal expiry"
       clock.advance(1000);
       document.dispatchEvent(new MouseEvent("pointermove", { bubbles: true, clientX: elapsed }));
     }
-    window.dispatchEvent(new Event("pagehide"));
+    const leave = listeners.mock.calls.find(([type]) => type === "pagehide")![1] as EventListener;
+    leave(new Event("pagehide"));
     expect(captured.map(entry => entry.signal.name)).toEqual(["$dead_click", "$frustration_score"]);
     expect(captured[1]!.signal.properties).toMatchObject({
       $page_group: "/orders/:id",
@@ -267,6 +269,7 @@ test("pagehide keeps page attribution and clicked evidence after journal expiry"
     expect(captured[1]!.options?.pageUrl).toBe(`${location.origin}/orders/123`);
   } finally {
     stop?.();
+    listeners.mockRestore();
     (Reflect.get(globalThis, STOP_KEY) as (() => void) | undefined)?.();
     globalThis.Worker = originalWorker;
     document.body.innerHTML = "";
@@ -334,6 +337,7 @@ test("pagehide judges a click whose deadline has not fired", () => {
   const originalWorker = globalThis.Worker;
   const captured: Captured[] = [];
   const clock = clockHarness();
+  const listeners = spyOn(window, "addEventListener");
   let stop: (() => void) | undefined;
   try {
     globalThis.Worker = synchronousWorker();
@@ -348,13 +352,15 @@ test("pagehide judges a click whose deadline has not fired", () => {
     clock.advance(2400);
     document.querySelector("button")!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
     clock.advance(200);
-    window.dispatchEvent(new Event("pagehide"));
+    const leave = listeners.mock.calls.find(([type]) => type === "pagehide")![1] as EventListener;
+    leave(new Event("pagehide"));
     expect(captured.map(entry => entry.signal.name)).toEqual(["$dead_click", "$frustration_score"]);
     expect(captured[1]!.signal.properties).toMatchObject({
       $frustration_score: 10, $frustration_counts: { dead_click: 1 },
     });
   } finally {
     stop?.();
+    listeners.mockRestore();
     (Reflect.get(globalThis, STOP_KEY) as (() => void) | undefined)?.();
     globalThis.Worker = originalWorker;
     document.body.innerHTML = "";
