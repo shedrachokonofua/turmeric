@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { Window } from "happy-dom";
-import { initNavigation } from "../src/navigation.ts";
+import { initNavigation, initNavigationFacts, onNavigate } from "../src/navigation.ts";
 
 let cleanup = () => {};
 afterEach(() => cleanup());
@@ -28,6 +28,42 @@ test("initial view and unchanged history URLs emit no extra events", () => {
   }
   expect(events).toHaveLength(1);
   expect(touches()).toBeGreaterThan(1);
+});
+
+test("internal navigation subscription fires per URL change and unsubscribes", () => {
+  const { win } = harness();
+  let navigations = 0;
+  const off = onNavigate(() => { navigations++; });
+  win.history.pushState({}, "", "/old");
+  expect(navigations).toBe(0);
+  win.history.pushState({}, "", "/route");
+  expect(navigations).toBe(1);
+  off();
+  win.history.pushState({}, "", "/later");
+  expect(navigations).toBe(1);
+  cleanup();
+});
+
+test("navigation facts install without pageview emission and restore history", () => {
+  const win = new Window({ url: "https://example.test/old" });
+  const origPush = win.history.pushState;
+  const origReplace = win.history.replaceState;
+  let navigations = 0;
+  const off = onNavigate(() => { navigations++; });
+  cleanup = initNavigationFacts({ win: win as unknown as globalThis.Window });
+  expect(win.history.pushState).not.toBe(origPush);
+  (win.history as unknown as History).pushState({}, "", "/old");
+  expect(navigations).toBe(0);
+  (win.history as unknown as History).pushState({}, "", "/route");
+  expect(navigations).toBe(1);
+  win.dispatchEvent(new win.PopStateEvent("popstate"));
+  expect(navigations).toBe(1);
+  cleanup();
+  expect(win.history.pushState).toBe(origPush);
+  expect(win.history.replaceState).toBe(origReplace);
+  (win.history as unknown as History).pushState({}, "", "/later");
+  expect(navigations).toBe(1);
+  off();
 });
 
 test("successful history changes leave the old URL then view the new URL", () => {

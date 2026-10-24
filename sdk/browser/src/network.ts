@@ -7,6 +7,22 @@ export const BODY_CAP = 150 * 1024;
 const PATCH_KEY = Symbol.for("turmeric.network");
 const TEXT_TYPE = /^(text\/|application\/(?:json|[^;]+\+json|xml|[^;]+\+xml|javascript|x-www-form-urlencoded)(?:;|$))/i;
 
+export type NetworkFact = { kind: "start"; at: number; uuid: string }
+  | { kind: "end"; at: number; uuid: string; failed: boolean; trace_id?: string };
+const FACTS_KEY = Symbol.for("turmeric.network.facts");
+export function onNetwork(listener: (fact: NetworkFact) => void): () => void {
+  let listeners = Reflect.get(globalThis, FACTS_KEY) as Set<(fact: NetworkFact) => void> | undefined;
+  if (!listeners) Reflect.set(globalThis, FACTS_KEY, listeners = new Set());
+  listeners.add(listener);
+  return () => { listeners.delete(listener); };
+}
+function notifyNetwork(fact: NetworkFact): void {
+  const listeners = Reflect.get(globalThis, FACTS_KEY) as Set<(fact: NetworkFact) => void> | undefined;
+  for (const listener of listeners ?? []) {
+    try { listener(fact); } catch { /* Consumers cannot break requests. */ }
+  }
+}
+
 export interface NetworkOptions {
   bodies: boolean;
   sampled: () => boolean;
@@ -42,6 +58,7 @@ export function initNetwork(options: NetworkOptions | null): void {
     };
     recent.push(record);
     if (recent.length > 100) recent.shift();
+    if (initiator !== "resource") notifyNetwork({ kind: "start", at: record.start, uuid: record.uuid });
     return record;
   }
 
@@ -96,6 +113,8 @@ export function initNetwork(options: NetworkOptions | null): void {
           try {
             captured.duration = performance.now() - captured.start;
             captured.status = response.status;
+            if (state.options === opts) notifyNetwork({ kind: "end", at: performance.now(), uuid: captured.uuid,
+              failed: response.status >= 400, trace_id: captured.trace_id ?? undefined });
             captured.response_headers = Object.fromEntries(response.headers);
             const body = opts.bodies && new URL(captured.url).origin === location.origin
               && (!response.url || new URL(response.url).origin === location.origin)
@@ -110,6 +129,8 @@ export function initNetwork(options: NetworkOptions | null): void {
         }, () => {
           captured.duration = performance.now() - captured.start;
           captured.error = "Network request failed";
+          if (state.options === opts) notifyNetwork({ kind: "end", at: performance.now(), uuid: captured.uuid,
+            failed: true, trace_id: captured.trace_id ?? undefined });
           finish(captured, opts);
         }).catch(() => {});
       }
@@ -150,6 +171,8 @@ export function initNetwork(options: NetworkOptions | null): void {
               record.duration = performance.now() - record.start;
               record.status = this.status || null;
               if (!this.status) record.error = "Network request failed";
+              if (state.options === opts) notifyNetwork({ kind: "end", at: performance.now(), uuid: record.uuid,
+                failed: !this.status || this.status >= 400, trace_id: record.trace_id ?? undefined });
               record.response_headers = parseHeaders(this.getAllResponseHeaders());
               const type = this.getResponseHeader("content-type");
               let res: Promise<CapturedBody | null> = Promise.resolve(null);
@@ -191,7 +214,12 @@ export function initNetwork(options: NetworkOptions | null): void {
             request: phase(resource.requestStart, resource.responseStart),
             response: phase(resource.responseStart, resource.responseEnd),
           });
-          if (!matched && opts) finish(record, opts);
+          if (!matched && opts) {
+            // Resource timing supplies original lifecycle times, never observer delivery time.
+            notifyNetwork({ kind: "start", at: resource.startTime, uuid: record.uuid });
+            notifyNetwork({ kind: "end", at: resource.responseEnd, uuid: record.uuid, failed: false });
+            finish(record, opts);
+          }
         } catch { /* Resource entries are optional. */ }
       }
     });

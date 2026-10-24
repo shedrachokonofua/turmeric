@@ -1,0 +1,198 @@
+import { describe, expect, test } from "bun:test";
+import { installFrustration, STOP_KEY } from "../src/frustration.ts";
+import { createDetector, THRESHOLDS } from "../src/frustration-logic.ts";
+import type { ClickFact, Fact, Signal } from "../src/frustration-logic.ts";
+import { init } from "../src/index.ts";
+import { createMemoryOutbox } from "../src/outbox.ts";
+
+function harness() {
+  const signals: Signal[] = [];
+  const send = createDetector(signal => signals.push(signal), THRESHOLDS);
+  let id = 0;
+  return {
+    signals,
+    send,
+    click(at: number, overrides: Partial<ClickFact> = {}) {
+      send({ kind: "click", at, id: ++id, target: 1, x: 0, y: 0,
+        properties: { $el_name: "Pay" }, rageExcluded: false, deadExcluded: false, ...overrides });
+    },
+    tick(at: number) {
+      send({ kind: "tick", at });
+    },
+  };
+}
+
+describe("frustration fake monotonic clock", () => {
+  test("rage includes 1000 ms and 30 px, carries clicked properties", () => {
+    const h = harness();
+    h.click(0); h.click(500); h.click(1000, { x: 30 }); h.tick(1000);
+    expect(h.signals.map(s => s.name)).toEqual(["$rageclick"]);
+    expect(h.signals[0]!.properties).toMatchObject({ $el_name: "Pay", $frustration_type: "rageclick", $click_id: 1 });
+    h.tick(2000);
+    expect(h.signals.filter(s => s.name === "$rageclick")).toHaveLength(1);
+  });
+  for (const variant of ["time", "radius", "target", "stepper", "navigation", "selection"] as const) {
+    test(`rage suppression: ${variant}`, () => {
+      const h = harness();
+      const excluded = variant === "stepper";
+      h.click(0, { rageExcluded: excluded }); h.click(500, { rageExcluded: excluded });
+      h.click(variant === "time" ? 1001 : 999, {
+        rageExcluded: excluded, x: variant === "radius" ? 31 : 0, target: variant === "target" ? 2 : 1,
+      });
+      if (variant === "navigation" || variant === "selection") h.send({ kind: variant, at: 999 });
+      h.tick(1100);
+      expect(h.signals).toEqual([]);
+    });
+  }
+  test("dead at 2500; late first response becomes slow only beyond 3000", () => {
+    for (const response of [2499, 2500, 3000, 3001]) {
+      const h = harness(); h.click(0); h.tick(2499);
+      expect(h.signals).toEqual([]);
+      if (response <= 2500) h.send({ kind: "mutation", at: response });
+      h.tick(2500);
+      if (response > 2500) h.send({ kind: "mutation", at: response });
+      expect(h.signals.map(s => s.name)).toEqual(response <= 2500 ? [] : response === 3000 ? ["$dead_click"] : ["$dead_click", "$slow_click"]);
+      h.send({ kind: "mutation", at: 4000 });
+      expect(h.signals.filter(s => s.name === "$slow_click")).toHaveLength(response > 3000 ? 1 : 0);
+    }
+  });
+  for (const kind of ["mutation", "navigation", "selection", "activity", "start", "input"] as const) {
+    test(`dead suppression: ${kind}`, () => {
+      const h = harness(); h.click(0, { deadExcluded: kind === "input" });
+      if (kind === "start") h.send({ kind, at: 2400, uuid: "request" });
+      else if (kind !== "input") h.send({ kind, at: 500 });
+      h.tick(2500);
+      expect(h.signals).toEqual([]);
+    });
+  }
+  test("error occurrences use inclusive click window and retain UUID", () => {
+    const h = harness(); h.click(100);
+    for (const at of [99, 1100, 1101]) h.send({ kind: "error", at, uuid: "error" });
+    expect(h.signals.map(s => s.properties.$error_uuid)).toEqual(["error"]);
+  });
+  test("API window is request start, not completion; success excluded", () => {
+    const h = harness(); h.click(100);
+    const facts: Fact[] = [
+      { kind: "start", at: 2100, uuid: "bad" },
+      { kind: "start", at: 2101, uuid: "late" },
+      { kind: "start", at: 2100, uuid: "ok" },
+      { kind: "end", at: 6000, uuid: "ok", failed: false },
+      { kind: "end", at: 6000, uuid: "late", failed: true },
+      { kind: "end", at: 6000, uuid: "bad", failed: true, trace_id: "trace" },
+    ];
+    for (const fact of facts) h.send(fact);
+    expect(h.signals.map(s => s.properties)).toEqual([
+      { $el_name: "Pay", $frustration_type: "api_error_click", $click_id: 1, $click_ts: 100, $network_uuid: "bad", $trace_id: "trace" },
+    ]);
+  });
+});
+
+test("blocked-worker fallback emits and feature-off reinit stops capture", async () => {
+  const emitted: Signal[] = [];
+  const original = globalThis.Worker;
+  globalThis.Worker = class { constructor() { throw new Error("CSP"); } } as unknown as typeof Worker;
+  let at = 0;
+  let nextHandle = 0;
+  const timers = new Map<number, { due: number; run: () => void }>();
+  const advance = (ms: number) => {
+    at += ms;
+    for (const [handle, timer] of [...timers].sort((a, b) => a[1].due - b[1].due)) {
+      if (timer.due <= at) {
+        timers.delete(handle);
+        timer.run();
+      }
+    }
+  };
+  let stop: (() => void) | undefined;
+  try {
+    document.body.innerHTML = '<button data-turmeric-name="Pay">Pay</button>';
+    stop = installFrustration({
+      maskAllText: false,
+      now: () => at,
+      setTimeout: (run, ms) => {
+        const handle = ++nextHandle;
+        timers.set(handle, { due: at + ms, run });
+        return handle;
+      },
+      clearTimeout: handle => { timers.delete(handle as number); },
+      enqueue: (name, properties) => emitted.push({ id: "", name, properties }),
+    });
+    for (let i = 0; i < 3; i++) document.querySelector("button")!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    advance(1000);
+    expect(emitted.map(s => s.name)).toEqual(["$rageclick"]);
+    expect(emitted[0]!.properties.$el_name).toBe("Pay");
+    await init({ token: "tmt1.payload.signature", ingestUrl: "https://ingest.example.test",
+      features: { frustration: false, vitals: false, network: false, errors: false, console: false,
+        autocapture: false, navigation: false },
+      outbox: createMemoryOutbox(), setInterval: () => 0,
+      fetch: async () => new Response(null, { status: 200 }) });
+    expect(timers.size).toBe(0);
+    emitted.length = 0;
+    for (let i = 0; i < 3; i++) document.querySelector("button")!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    advance(3000);
+    expect(emitted).toEqual([]);
+  } finally {
+    stop?.();
+    (Reflect.get(globalThis, STOP_KEY) as (() => void) | undefined)?.();
+    globalThis.Worker = original;
+    document.body.innerHTML = "";
+  }
+});
+
+test("navigation facts suppress dead and rage clicks when navigation events are off", async () => {
+  const original = globalThis.Worker;
+  globalThis.Worker = class { constructor() { throw new Error("CSP"); } } as unknown as typeof Worker;
+  const emitted: Signal[] = [];
+  let at = 0;
+  let nextHandle = 0;
+  const timers = new Map<number, { due: number; run: () => void }>();
+  const advance = (ms: number) => {
+    at += ms;
+    for (const [handle, timer] of [...timers].sort((a, b) => a[1].due - b[1].due)) {
+      if (timer.due <= at) {
+        timers.delete(handle);
+        timer.run();
+      }
+    }
+  };
+  // The production adapter reads the real clock; this test replaces it below
+  // after init installed the navigation fact producer.
+  let stop: (() => void) | undefined;
+  try {
+    document.body.innerHTML = '<button>Pay</button>';
+    await init({ token: "tmt1.payload.signature", ingestUrl: "https://ingest.example.test",
+      features: { frustration: true, navigation: false, vitals: false, network: false, errors: false,
+        console: false, autocapture: false },
+      outbox: createMemoryOutbox(), setInterval: () => 0,
+      fetch: async () => new Response(null, { status: 200 }) });
+    stop = installFrustration({
+      maskAllText: false,
+      now: () => at,
+      setTimeout: (run, ms) => {
+        const handle = ++nextHandle;
+        timers.set(handle, { due: at + ms, run });
+        return handle;
+      },
+      clearTimeout: handle => { timers.delete(handle as number); },
+      enqueue: (name, properties) => emitted.push({ id: "", name, properties }),
+    });
+    for (let i = 0; i < 3; i++) {
+      document.querySelector("button")!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      advance(100);
+    }
+    history.pushState({}, "", "/next");
+    advance(700);
+    expect(emitted.map(s => s.name)).toEqual([]);
+    advance(1500);
+    expect(emitted.map(s => s.name)).toEqual([]);
+  } finally {
+    stop?.();
+    await init({ token: "tmt1.payload.signature", ingestUrl: "https://ingest.example.test",
+      features: { frustration: false, navigation: false, vitals: false, network: false, errors: false,
+        console: false, autocapture: false },
+      outbox: createMemoryOutbox(), setInterval: () => 0,
+      fetch: async () => new Response(null, { status: 200 }) });
+    globalThis.Worker = original;
+    document.body.innerHTML = "";
+  }
+});
