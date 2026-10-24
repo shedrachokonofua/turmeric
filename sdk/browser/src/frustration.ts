@@ -10,9 +10,6 @@ export const STOP_KEY = Symbol.for("turmeric.frustration.stop");
 // supplies the route template it is given in each page fact.
 const ID_SEGMENT = /\/(?:\d+|[0-9a-f]{8}-[0-9a-f-]{27,}|[0-9a-f]{16,})(?=\/|$)/gi;
 
-function collapsePath(path: string): string {
-  return path.replace(ID_SEGMENT, "/:id");
-}
 
 export interface FrustrationEnqueueOptions {
   pageUrl?: string;
@@ -56,7 +53,7 @@ export function installFrustration(options: FrustrationOptions): () => void {
   const pageTotals = new Map<string, { score: number; counts: Record<string, number> }>();
   let pagePath = location.pathname;
   let pageHref = location.href;
-  let pageGroup = collapsePath(pagePath);
+  let pageGroup = pagePath.replace(ID_SEGMENT, "/:id");
   let pageClicks = 0;
   let visible = document.visibilityState !== "hidden";
   let visibleStart = now();
@@ -250,7 +247,7 @@ export function installFrustration(options: FrustrationOptions): () => void {
     const at = now();
     pagePath = location.pathname;
     pageHref = location.href;
-    pageGroup = collapsePath(pagePath);
+    pageGroup = pagePath.replace(ID_SEGMENT, "/:id");
     const fact: Fact = { kind: "page", at, path: pagePath, group: pageGroup };
     anchor = fact;
     touch(at);
@@ -274,7 +271,7 @@ export function installFrustration(options: FrustrationOptions): () => void {
     // deadlines that the journal still holds reach this score synchronously.
     if (worker) fallback();
     if (visible && !idleEmitted && at - lastInput > THRESHOLDS.idleMs) {
-      idleEmitted = true;
+      // deliver marks the stretch after accepting the signal.
       deliver({
         id: `adapter:${++adapterSerial}:inactivity`, name: "$inactivity",
         properties: {
@@ -322,6 +319,7 @@ export function installFrustration(options: FrustrationOptions): () => void {
       }
       const at = now();
       const sensitive = isSensitive(el);
+      pageClicks++;
       send({
         kind: "click", at, id: ++sequence, target, x: e.clientX, y: e.clientY,
         rageExcluded: !!el.closest('input[type="number"], [role="spinbutton"], [data-turmeric-increment], [data-turmeric-stepper]'),

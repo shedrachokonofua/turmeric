@@ -262,13 +262,14 @@ test("pagehide keeps page attribution and clicked evidence after journal expiry"
       document.dispatchEvent(new MouseEvent("pointermove", { bubbles: true, clientX: elapsed }));
     }
     window.dispatchEvent(new Event("pagehide"));
-    expect(captured.map(entry => entry.signal.name)).toEqual(["$frustration_score"]);
-    expect(captured[0]!.signal.properties).toMatchObject({
+    expect(captured.map(entry => entry.signal.name)).toEqual(["$dead_click", "$frustration_score"]);
+    expect(captured[1]!.signal.properties).toMatchObject({
       $page_group: "/orders/:id",
       $current_url: "/orders/123",
-      $frustration_counts: {},
+      $frustration_counts: { dead_click: 1 },
+      $frustration_score: 10,
     });
-    expect(captured[0]!.options?.pageUrl).toBe(`${location.origin}/orders/123`);
+    expect(captured[1]!.options?.pageUrl).toBe(`${location.origin}/orders/123`);
   } finally {
     stop?.();
     (Reflect.get(globalThis, STOP_KEY) as (() => void) | undefined)?.();
