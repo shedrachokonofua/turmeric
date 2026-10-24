@@ -67,7 +67,7 @@ fn chunk(session: &str, id: Uuid, stylesheet: &str) -> String {
     json!({
         "session_id": session, "seq": 0, "chunk_id": id, "first_ts": sent,
         "last_ts": sent, "sent_at": sent,
-        "events": [{"type": 2, "data": {"node": {"id": 1, "_cssText": stylesheet}}}]
+        "events": [{"type": 2, "data": {"_cssText": stylesheet}}]
     })
     .to_string()
 }
