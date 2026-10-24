@@ -336,6 +336,8 @@ struct Instruments {
     clickhouse_insert_duration: Histogram<f64>,
     clickhouse_insert_errors: Counter<u64>,
     http_request_duration: Histogram<f64>,
+    symbolication_cache: Counter<u64>,
+    symbolication_duration: Histogram<f64>,
     /// The gauge handle; the meter provider owns the callback registration.
     _consumer_lag: ObservableGauge<u64>,
     lag: Arc<Mutex<BTreeMap<String, u64>>>,
@@ -411,6 +413,11 @@ impl Instruments {
                 .build(),
             http_request_duration: meter
                 .f64_histogram("turmeric.http.request_duration")
+                .with_unit("s")
+                .build(),
+            symbolication_cache: meter.u64_counter("turmeric.symbolicate.cache").build(),
+            symbolication_duration: meter
+                .f64_histogram("turmeric.symbolicate.duration")
                 .with_unit("s")
                 .build(),
             _consumer_lag: consumer_lag,
@@ -635,6 +642,32 @@ impl Metrics {
             "turmeric.replay.bytes_deduped",
             &instruments.replay_bytes_deduped,
             deduped,
+            Vec::new(),
+        );
+    }
+
+    /// One parsed-map lookup. Labels are bounded: hit or miss, never tenant/URL.
+    pub fn record_symbolication_cache(&self, hit: bool) {
+        let Some(i) = self.recorder.instruments() else {
+            return;
+        };
+        self.counter(
+            "turmeric.symbolicate.cache",
+            &i.symbolication_cache,
+            1,
+            labels(&[("result", if hit { "hit" } else { "miss" })]),
+        );
+    }
+
+    /// End-to-end error symbolication, including raw-frame fallbacks.
+    pub fn record_symbolication(&self, duration: Duration) {
+        let Some(i) = self.recorder.instruments() else {
+            return;
+        };
+        self.histogram(
+            "turmeric.symbolicate.duration",
+            &i.symbolication_duration,
+            duration,
             Vec::new(),
         );
     }

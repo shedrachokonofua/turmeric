@@ -1,0 +1,20 @@
+[package]
+name = "turmeric-symbolicate"
+description = "Bounded local-artifact JavaScript symbolication and versioned error fingerprints"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+regex.workspace = true
+serde.workspace = true
+sha2.workspace = true
+sourcemap.workspace = true
+turmeric-objects.workspace = true
+turmeric-protocol.workspace = true
+turmeric-telemetry.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }
