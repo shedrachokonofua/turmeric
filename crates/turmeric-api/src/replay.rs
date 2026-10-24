@@ -314,7 +314,7 @@ async fn ensure_readable(state: &AppState, project: &str, session_id: &str) -> R
     }
     match objects.get(&key_ref).await {
         Ok(wrap) => {
-            turmeric_protocol::replay_crypto::unwrap_dek(wrap.as_ref(), &**lookup).map_err(
+            turmeric_protocol::replay_crypto::unwrap_dek(wrap.as_ref(), &*lookup).map_err(
                 |error| {
                     tracing::warn!(error = %error, "api: replay key unwrap failed");
                     map_crypto(&error)

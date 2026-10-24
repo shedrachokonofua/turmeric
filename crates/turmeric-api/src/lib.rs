@@ -19,7 +19,7 @@ use axum::{
     http::{HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Redirect, Response},
-    routing::{delete, get},
+    routing::get,
 };
 use serde_json::json;
 use subtle::ConstantTimeEq as _;
