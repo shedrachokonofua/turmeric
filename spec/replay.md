@@ -1,7 +1,7 @@
 # Replay chunk upload
 
 Status: ingest accepts `POST /_turmeric/r`, stores encrypted chunks and assets,
-publishes the index after `PubAck`, and shreds sessions. Helm renders `[replay]`
+acknowledges uploads after index `PubAck`, and shreds sessions. Helm renders `[replay]`
 caps and references `TURMERIC_REPLAY_KEKS` / `TURMERIC_REPLAY_ACTIVE_KID` from an
 aether-owned secret. The chart does not create that secret.
 
