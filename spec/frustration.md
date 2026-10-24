@@ -48,8 +48,10 @@ that horizon are intentionally not attributed. Each click schedules exactly
 two one-shot deadline checks, at `RAGE_WINDOW_MS` and `DEAD_MS`; the adapter
 never runs an interval, and DOM facts keep their original timestamps.
 Same-document navigation arrives from the navigation module's internal
-subscription. Reinitialization stops observers, timers, subscriptions and
-workers, including when the feature is switched off.
+subscription. Its URL-change producer is installed whenever frustration is
+enabled, even when `features.navigation` is off and no pageview/pageleave is
+emitted. Reinitialization stops observers, timers, subscriptions and workers,
+including when the feature is switched off.
 
 Selected text excludes a click from dead-click detection for the full
 `DEAD_MS`, and excludes it from a rage group only within `RAGE_WINDOW_MS`.

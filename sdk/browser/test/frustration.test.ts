@@ -138,3 +138,61 @@ test("blocked-worker fallback emits and feature-off reinit stops capture", async
     document.body.innerHTML = "";
   }
 });
+
+test("navigation facts suppress dead and rage clicks when navigation events are off", async () => {
+  const original = globalThis.Worker;
+  globalThis.Worker = class { constructor() { throw new Error("CSP"); } } as unknown as typeof Worker;
+  const emitted: Signal[] = [];
+  let at = 0;
+  let nextHandle = 0;
+  const timers = new Map<number, { due: number; run: () => void }>();
+  const advance = (ms: number) => {
+    at += ms;
+    for (const [handle, timer] of [...timers].sort((a, b) => a[1].due - b[1].due)) {
+      if (timer.due <= at) {
+        timers.delete(handle);
+        timer.run();
+      }
+    }
+  };
+  // The production adapter reads the real clock; this test replaces it below
+  // after init installed the navigation fact producer.
+  let stop: (() => void) | undefined;
+  try {
+    document.body.innerHTML = '<button>Pay</button>';
+    await init({ token: "tmt1.payload.signature", ingestUrl: "https://ingest.example.test",
+      features: { frustration: true, navigation: false, vitals: false, network: false, errors: false,
+        console: false, autocapture: false },
+      outbox: createMemoryOutbox(), setInterval: () => 0,
+      fetch: async () => new Response(null, { status: 200 }) });
+    stop = installFrustration({
+      maskAllText: false,
+      now: () => at,
+      setTimeout: (run, ms) => {
+        const handle = ++nextHandle;
+        timers.set(handle, { due: at + ms, run });
+        return handle;
+      },
+      clearTimeout: handle => { timers.delete(handle as number); },
+      enqueue: (name, properties) => emitted.push({ id: "", name, properties }),
+    });
+    for (let i = 0; i < 3; i++) {
+      document.querySelector("button")!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      advance(100);
+    }
+    history.pushState({}, "", "/next");
+    advance(700);
+    expect(emitted.map(s => s.name)).toEqual([]);
+    advance(1500);
+    expect(emitted.map(s => s.name)).toEqual([]);
+  } finally {
+    stop?.();
+    await init({ token: "tmt1.payload.signature", ingestUrl: "https://ingest.example.test",
+      features: { frustration: false, navigation: false, vitals: false, network: false, errors: false,
+        console: false, autocapture: false },
+      outbox: createMemoryOutbox(), setInterval: () => 0,
+      fetch: async () => new Response(null, { status: 200 }) });
+    globalThis.Worker = original;
+    document.body.innerHTML = "";
+  }
+});

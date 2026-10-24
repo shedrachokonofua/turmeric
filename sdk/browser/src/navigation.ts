@@ -37,12 +37,115 @@ function notifyNavigate(): void {
 }
 
 const historyPatches = new WeakMap<History, HistoryPatchState>();
+function patchHistory(history: History, handler: () => void): () => void {
+  let state = historyPatches.get(history);
+  if (!state || history.pushState !== state.wrappedPushState || history.replaceState !== state.wrappedReplaceState) {
+    const origPush = history.pushState;
+    const origReplace = history.replaceState;
+    const handlers = new Set<() => void>();
+
+    const wrappedPushState = function (this: History, data: unknown, unused: string, url?: string | URL | null): void {
+      origPush.call(this, data, unused, url);
+      for (const handler of Array.from(handlers)) {
+        try {
+          handler();
+        } catch {
+          // Isolate SDK callback failures without swallowing native history errors
+        }
+      }
+    };
+
+    const wrappedReplaceState = function (this: History, data: unknown, unused: string, url?: string | URL | null): void {
+      origReplace.call(this, data, unused, url);
+      for (const handler of Array.from(handlers)) {
+        try {
+          handler();
+        } catch {
+          // Isolate SDK callback failures without swallowing native history errors
+        }
+      }
+    };
+
+    history.pushState = wrappedPushState;
+    history.replaceState = wrappedReplaceState;
+
+    state = {
+      origPushState: origPush,
+      origReplaceState: origReplace,
+      wrappedPushState,
+      wrappedReplaceState,
+      handlers,
+    };
+    historyPatches.set(history, state);
+  }
+  const patch = state;
+  patch.handlers.add(handler);
+  return () => {
+    patch.handlers.delete(handler);
+    if (patch.handlers.size === 0) {
+      if (history.pushState === patch.wrappedPushState) {
+        history.pushState = patch.origPushState;
+      }
+      if (history.replaceState === patch.wrappedReplaceState) {
+        history.replaceState = patch.origReplaceState;
+      }
+      if (historyPatches.get(history) === patch) historyPatches.delete(history);
+    }
+  };
+}
+
+function watchHistory(win: Window, handler: () => void): () => void {
+  const history = win.history;
+  if (!history || typeof history.pushState !== "function" || typeof history.replaceState !== "function") {
+    return () => {};
+  }
+  return patchHistory(history, handler);
+}
+
+/**
+ * Navigation facts for other capture modules (frustration) without installing
+ * pageview/pageleave emission, scroll measurement or session activity.
+ * Returns the unsubscribe function.
+ */
+export function initNavigationFacts(options: NavigationOptions = {}): () => void {
+  const win = options.win ?? (typeof window !== "undefined" ? window : null);
+  if (!win) {
+    return () => {};
+  }
+  let currentHref = win.location.href;
+  let handling = false;
+  const handleUrlChange = () => {
+    if (handling) return;
+    handling = true;
+    try {
+      while (win.location.href !== currentHref) {
+        currentHref = win.location.href;
+        notifyNavigate();
+      }
+    } catch {
+      // Ignore location access errors
+    } finally {
+      handling = false;
+    }
+  };
+  const unwatchHistory = watchHistory(win, handleUrlChange);
+  win.addEventListener("popstate", handleUrlChange);
+  win.addEventListener("hashchange", handleUrlChange);
+  return () => {
+    unwatchHistory();
+    win.removeEventListener("popstate", handleUrlChange);
+    win.removeEventListener("hashchange", handleUrlChange);
+  };
+}
 
 export function initNavigation(options: NavigationOptions = {}): () => void {
   const win = options.win ?? (typeof window !== "undefined" ? window : null);
   if (!win) {
     return () => {};
   }
+  // Facts fire even when navigation events are disabled; this producer also
+  // backs onNavigate for consumers such as frustration.
+  const stopFacts = initNavigationFacts({ win });
 
   const emit = options.enqueue ?? enqueue;
   const touch = options.touchSession ?? touchSession;
@@ -137,7 +240,6 @@ export function initNavigation(options: NavigationOptions = {}): () => void {
         emitPageleave();
         // Hooks may navigate again; attribute the view to the reconciled URL.
         currentHref = win!.location.href;
-        notifyNavigate();
         emitPageview();
       }
     } catch {
@@ -147,51 +249,7 @@ export function initNavigation(options: NavigationOptions = {}): () => void {
     }
   }
 
-  const history = win.history;
-  if (history && typeof history.pushState === "function" && typeof history.replaceState === "function") {
-    let state = historyPatches.get(history);
-    if (!state || history.pushState !== state.wrappedPushState || history.replaceState !== state.wrappedReplaceState) {
-      const origPush = history.pushState;
-      const origReplace = history.replaceState;
-      const handlers = new Set<() => void>();
-
-      const wrappedPushState = function (this: History, data: unknown, unused: string, url?: string | URL | null): void {
-        origPush.call(this, data, unused, url);
-        for (const handler of Array.from(handlers)) {
-          try {
-            handler();
-          } catch {
-            // Isolate SDK callback failures without swallowing native history errors
-          }
-        }
-      };
-
-      const wrappedReplaceState = function (this: History, data: unknown, unused: string, url?: string | URL | null): void {
-        origReplace.call(this, data, unused, url);
-        for (const handler of Array.from(handlers)) {
-          try {
-            handler();
-          } catch {
-            // Isolate SDK callback failures without swallowing native history errors
-          }
-        }
-      };
-
-      history.pushState = wrappedPushState;
-      history.replaceState = wrappedReplaceState;
-
-      state = {
-        origPushState: origPush,
-        origReplaceState: origReplace,
-        wrappedPushState,
-        wrappedReplaceState,
-        handlers,
-      };
-      historyPatches.set(history, state);
-    }
-    state.handlers.add(handleUrlChange);
-  }
-
+  const unwatchHistory = watchHistory(win, handleUrlChange);
   const popstateListener = handleUrlChange;
   const hashchangeListener = handleUrlChange;
 
@@ -214,20 +272,7 @@ export function initNavigation(options: NavigationOptions = {}): () => void {
     win.removeEventListener("hashchange", hashchangeListener);
     win.removeEventListener("pagehide", pagehideListener);
 
-    if (history) {
-      const state = historyPatches.get(history);
-      if (state) {
-        state.handlers.delete(handleUrlChange);
-        if (state.handlers.size === 0) {
-          if (history.pushState === state.wrappedPushState) {
-            history.pushState = state.origPushState;
-          }
-          if (history.replaceState === state.wrappedReplaceState) {
-            history.replaceState = state.origReplaceState;
-          }
-          historyPatches.delete(history);
-        }
-      }
-    }
+    unwatchHistory();
+    stopFacts();
   };
 }

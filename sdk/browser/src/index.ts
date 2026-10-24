@@ -12,7 +12,7 @@ import {
   uuidv7Timestamp,
 } from "./identity.ts";
 import { resolveFeatures, type EffectiveFeatures } from "./features.ts";
-import { initNavigation } from "./navigation.ts";
+import { initNavigation, initNavigationFacts } from "./navigation.ts";
 import { initNetwork } from "./network.ts";
 import { isSessionSampled } from "./sampling.ts";
 import { parseTraceparent } from "./trace.ts";
@@ -267,10 +267,16 @@ async function startInit(opts: TurmericOptions): Promise<Turmeric> {
 
   const frustrationStop = Symbol.for("turmeric.frustration.stop");
   (Reflect.get(globalThis, frustrationStop) as (() => void) | undefined)?.();
+  const navigationFactsStop = Symbol.for("turmeric.navigation.facts.stop");
+  (Reflect.get(globalThis, navigationFactsStop) as (() => void) | undefined)?.();
   if (features.frustration && !cookieless) {
     // Lazy boundary: static import would add the detector and worker adapter to the core budget.
     const { installFrustration } = await import("./frustration.ts");
     installFrustration({ enqueue: capture.enqueue, maskAllText: opts.maskAllText === true });
+    // Suppression needs URL-change facts even when pageview/pageleave is off.
+    if (!features.navigation) {
+      Reflect.set(globalThis, navigationFactsStop, initNavigationFacts());
+    }
   }
 
   initNetwork(features.network && !cookieless ? {
