@@ -6,6 +6,7 @@ pub mod assets;
 pub mod edge;
 pub mod events;
 pub mod replay;
+pub mod sourcemaps;
 
 pub use edge::EdgeSettings;
 
@@ -37,8 +38,8 @@ pub struct AppState {
     /// HTTP metrics (spec §18); injected so tests assert recordings from a
     /// fresh in-memory handle instead of the process-global one.
     pub metrics: Metrics,
-    /// Object storage for replay chunks and assets. `None` when this
-    /// deployment stores no objects; replay routes then answer 500.
+    /// Object storage for replay chunks, assets and sourcemaps. `None` when
+    /// this deployment stores no objects; object routes then answer 500.
     pub objects: Option<turmeric_objects::Storage>,
     /// Project KEKs that unwrap session DEKs. `None` when replay is off.
     /// Lookups run per request; unwrapped DEKs are not retained.
@@ -94,6 +95,14 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/v1/projects/{project}/sessions/{session_id}/replay/assets/{hash}",
             get(replay::asset),
+        )
+        .route(
+            "/api/v1/projects/{project}/releases/{release}/sourcemaps",
+            get(sourcemaps::list),
+        )
+        .route(
+            "/api/v1/projects/{project}/releases/{release}/sourcemaps/{*path}",
+            axum::routing::put(sourcemaps::put).delete(sourcemaps::delete),
         )
         .route_layer(middleware::from_fn_with_state(
             state.clone(),

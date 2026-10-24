@@ -14,6 +14,7 @@ bytes.workspace = true
 chrono.workspace = true
 clickhouse.workspace = true
 futures-util.workspace = true
+http-body-util.workspace = true
 rust-embed.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -29,7 +30,6 @@ uuid.workspace = true
 
 [dev-dependencies]
 chrono.workspace = true
-http-body-util.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 tower = { workspace = true, features = ["util"] }
 turmeric-protocol.workspace = true
