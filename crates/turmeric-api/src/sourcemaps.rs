@@ -59,7 +59,10 @@ pub async fn put(
     })?
     .map_err(|error| {
         use std::error::Error as _;
-        if error.source().is_some_and(|source| source.is::<http_body_util::LengthLimitError>()) {
+        if error
+            .source()
+            .is_some_and(|source| source.is::<http_body_util::LengthLimitError>())
+        {
             Problem {
                 status: StatusCode::PAYLOAD_TOO_LARGE,
                 title: "Content Too Large",
