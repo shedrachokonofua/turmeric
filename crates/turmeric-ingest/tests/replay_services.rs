@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_nats::jetstream::{self, AckKind};
+use bytes::Bytes;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use clickhouse::Client;
@@ -270,13 +271,14 @@ async fn duplicate_retry_shared_asset_and_shred_are_durable() {
     );
     consume_index(&js, &clickhouse, &project).await;
     assert_eq!(index_rows(&clickhouse, &project).await, 1);
+    let assets = storage
+        .list(&format!("assets/{project}/"))
+        .await
+        .expect("assets");
+    assert_eq!(assets.len(), 1);
     assert_eq!(
-        storage
-            .list(&format!("assets/{project}/"))
-            .await
-            .expect("assets")
-            .len(),
-        1
+        storage.get(&assets[0].key).await.expect("asset bytes"),
+        Bytes::from(stylesheet.clone())
     );
     assert_eq!(
         post(
@@ -300,10 +302,11 @@ async fn duplicate_retry_shared_asset_and_shred_are_durable() {
         .await
         .expect("load")
         .expect("chunk");
-    assert!(
-        opened
-            .windows(stylesheet.len())
-            .any(|window| window == stylesheet.as_bytes())
+    let plaintext: serde_json::Value = serde_json::from_slice(&opened).expect("plaintext");
+    assert_eq!(
+        plaintext[0]["data"]["_cssRef"].as_str(),
+        Some(assets[0].key.as_str()),
+        "the chunk stores a reference, not the stylesheet"
     );
     replay::shred_session(&storage, &project, &first)
         .await
