@@ -29,6 +29,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "003_error_count.sql",
         sql: include_str!("../../../schema/003_error_count.sql"),
     },
+    Migration {
+        version: 4,
+        name: "004_frustration.sql",
+        sql: include_str!("../../../schema/004_frustration.sql"),
+    },
 ];
 
 const SCHEMA_MIGRATIONS_DDL: &str = "CREATE TABLE IF NOT EXISTS turmeric.schema_migrations (version UInt32, name String, checksum String, applied_at DateTime DEFAULT now()) ENGINE = ReplacingMergeTree ORDER BY version";

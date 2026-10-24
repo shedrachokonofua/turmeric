@@ -100,8 +100,55 @@ export function installFrustration(options: FrustrationOptions): () => void {
     listeners.push(() => target.removeEventListener(type, fn, true));
   }
 
+  function targetId(el: Element): number {
+    let id = targets.get(el);
+    if (id === undefined) { id = ++sequence; targets.set(el, id); }
+    return id;
+  }
+  let idleTimer: unknown;
+  function armIdle(): void {
+    if (idleTimer !== undefined) { cancel(idleTimer); timers.delete(idleTimer); }
+    if (document.visibilityState === "hidden") return;
+    idleTimer = later(() => {
+      timers.delete(idleTimer);
+      send({ kind: "tick", at: now() });
+    }, THRESHOLDS.idleMs + 1);
+    timers.add(idleTimer);
+  }
+  function input(): void { send({ kind: "input", at: now() }); armIdle(); }
+  listen(document, "pointermove", event => {
+    const e = event as PointerEvent;
+    send({ kind: "pointer", at: now(), x: e.clientX, y: e.clientY }); armIdle();
+  });
+  for (const type of ["pointerover", "pointerout"]) listen(document, type, event => {
+    const el = event.target;
+    if (!(el instanceof Element) || isIgnored(el)) return;
+    if (el.contains((event as MouseEvent).relatedTarget as Node | null)) return;
+    send({ kind: "hover", at: now(), target: targetId(el), entered: type === "pointerover" }); armIdle();
+  });
+  listen(document, "input", event => {
+    input();
+    const el = event.target;
+    if (!(el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) || isIgnored(el) || isSensitive(el)) return;
+    send({ kind: "field", at: now(), target: targetId(el), empty: el.value.length === 0 });
+  });
+  listen(document, "keydown", input);
+  listen(document, "visibilitychange", () => {
+    send({ kind: "visibility", at: now(), visible: document.visibilityState !== "hidden" }); armIdle();
+  });
+  function page(): void {
+    send({ kind: "page", at: now(), path: location.pathname }); armIdle();
+  }
+  listen(window, "pagehide", () => {
+    // Unload cannot wait for a worker message. Replay before transport flush.
+    if (worker) fallback();
+    send({ kind: "leave", at: now() });
+  });
+  page();
+  send({ kind: "visibility", at: now(), visible: document.visibilityState !== "hidden" });
   listen(document, "click", event => {
     try {
+      input();
       const e = event as MouseEvent;
       const el = e.target instanceof Element ? e.target : (e.target as Node | null)?.parentElement;
       if (!el || isIgnored(el)) return;
@@ -131,8 +178,8 @@ export function installFrustration(options: FrustrationOptions): () => void {
   listen(document, "selectionchange", () => {
     if (!document.getSelection()?.isCollapsed) send({ kind: "selection", at: now() });
   });
-  listen(document, "focusin", () => send({ kind: "activity", at: now() }));
-  listen(document, "scroll", () => send({ kind: "activity", at: now() }));
+  listen(document, "focusin", () => { input(); send({ kind: "activity", at: now() }); });
+  listen(document, "scroll", () => { send({ kind: "scroll", at: now(), y: window.scrollY }); armIdle(); });
   const offNetwork = onNetwork(send);
 
   const observer = new MutationObserver(records => {
@@ -145,7 +192,7 @@ export function installFrustration(options: FrustrationOptions): () => void {
       send({ kind: "error", at: Date.parse(record.ts) - performance.timeOrigin, uuid: record.uuid });
     }
   });
-  const offNavigate = onNavigate(() => send({ kind: "navigation", at: now() }));
+  const offNavigate = onNavigate(() => { send({ kind: "navigation", at: now() }); page(); });
 
   const stop = () => {
     stopped = true;

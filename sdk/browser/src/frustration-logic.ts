@@ -3,6 +3,14 @@ export interface ClickFact {
   properties: Record<string, unknown>; rageExcluded: boolean; deadExcluded: boolean;
 }
 export type Fact = ClickFact
+  | { kind: "pointer"; at: number; x: number; y: number }
+  | { kind: "scroll"; at: number; y: number }
+  | { kind: "hover"; at: number; target: number; entered: boolean }
+  | { kind: "field"; at: number; target: number; empty: boolean }
+  | { kind: "input"; at: number }
+  | { kind: "visibility"; at: number; visible: boolean }
+  | { kind: "page"; at: number; path: string; group?: string }
+  | { kind: "leave"; at: number }
   | { kind: "mutation" | "navigation" | "selection" | "activity" | "tick"; at: number }
   | { kind: "error"; at: number; uuid: string }
   | { kind: "start"; at: number; uuid: string }
@@ -23,6 +31,16 @@ export interface Thresholds {
   slowMs: number;
   errorMs: number;
   apiMs: number;
+  movementWindowMs: number;
+  mouseReversals: number;
+  mouseMinPx: number;
+  scrollReversals: number;
+  scrollMinPx: number;
+  hoverTransitions: number;
+  fieldCycles: number;
+  zeroClickMs: number;
+  idleMs: number;
+  routeWindowMs: number;
 }
 
 export const THRESHOLDS: Thresholds = {
@@ -33,6 +51,16 @@ export const THRESHOLDS: Thresholds = {
   slowMs: 3000,
   errorMs: 1000,
   apiMs: 2000,
+  movementWindowMs: 2000,
+  mouseReversals: 4,
+  mouseMinPx: 10,
+  scrollReversals: 4,
+  scrollMinPx: 20,
+  hoverTransitions: 6,
+  fieldCycles: 3,
+  zeroClickMs: 5000,
+  idleMs: 10000,
+  routeWindowMs: 10000,
 };
 
 interface Pending {
@@ -62,6 +90,56 @@ export function createDetector(
   const maxRequests = 200;
   let clicks: Pending[] = [];
   const requests = new Map<string, Pending>();
+  const weights: Record<string, number> = { rageclick: 20, dead_click: 10, slow_click: 10,
+    error_click: 25, api_error_click: 25, mouse_thrash: 10, excessive_scroll: 10,
+    hover_thrash: 5, field_thrash: 15, zero_click_page: 5, inactivity: 5, back_and_forth: 10 };
+  let counts: Record<string, number> = {};
+  let score = 0;
+  let serial = 0;
+  let page = "";
+  let group = "";
+  let pageClicks = 0;
+  let visible = true;
+  let visibleStart = 0;
+  let visibleMs = 0;
+  let lastInput = 0;
+  let idleEmitted = false;
+  let routes: { path: string; at: number }[] = [];
+  let pointer: { x: number; y: number; dx: number; dy: number } | undefined;
+  let scroll: { y: number; direction: number } | undefined;
+  const windows = new Map<string, number[]>();
+  const fields = new Map<number, boolean>();
+
+  function publish(type: string, properties: Record<string, unknown> = {}, id = `signal:${++serial}`): void {
+    counts[type] = (counts[type] ?? 0) + 1;
+    const weight = weights[type] ?? 0;
+    score = Math.min(100, score + weight);
+    emit({ id, name: `$${type}`, properties: { ...properties, $frustration_type: type,
+      $frustration_weight: weight, $page_group: group, $current_url: page } });
+  }
+
+  function repeat(key: string, type: string, at: number, count: number): void {
+    const times = (windows.get(key) ?? []).filter(t => at - t <= limits.movementWindowMs);
+    times.push(at);
+    if (times.length >= count) { publish(type); windows.delete(key); }
+    else windows.set(key, times);
+    if (windows.size > 100) windows.delete(windows.keys().next().value!);
+  }
+
+  function idle(at: number): void {
+    if (visible && !idleEmitted && at - lastInput > limits.idleMs) {
+      idleEmitted = true;
+      publish("inactivity", { $duration_ms: at - lastInput });
+    }
+  }
+
+  function leave(at: number): void {
+    idle(at);
+    if (!pageClicks && visibleMs + (visible ? at - visibleStart : 0) >= limits.zeroClickMs) publish("zero_click_page");
+    emit({ id: `score:${++serial}`, name: "$frustration_score", properties: {
+      $frustration_score: score, $frustration_counts: { ...counts }, $page_group: group, $current_url: page,
+    } });
+  }
 
   function latest(at: number, window: number): Pending | undefined {
     for (let i = clicks.length - 1; i >= 0; i--) {
@@ -73,24 +151,74 @@ export function createDetector(
 
   function signal(p: Pending, type: string, refs: Record<string, unknown> = {}): void {
     const reference = String(refs.$error_uuid ?? refs.$network_uuid ?? "");
-    emit({
-      id: `${p.click.id}:${type}:${reference}`,
-      name: `$${type}`,
-      properties: {
-        ...p.click.properties,
-        $frustration_type: type,
-        $click_id: p.click.id,
-        $click_ts: p.click.at,
-        ...refs,
-      },
-    });
+    publish(type, {
+      ...p.click.properties,
+      $click_id: p.click.id,
+      $click_ts: p.click.at,
+      ...refs,
+    }, `${p.click.id}:${type}:${reference}`);
   }
 
   return (fact: Fact) => {
+    if (fact.kind === "page") {
+      if (page) leave(fact.at);
+      page = fact.path;
+      group = fact.group ?? fact.path.replace(/\/(?:\d+|[0-9a-f]{8}-[0-9a-f-]{27,}|[0-9a-f]{16,})(?=\/|$)/gi, "/:id");
+      counts = {}; score = 0; pageClicks = 0; visibleMs = 0; visibleStart = fact.at;
+      lastInput = fact.at; idleEmitted = false;
+      clicks = []; requests.clear(); windows.clear(); fields.clear(); pointer = undefined; scroll = undefined;
+      routes = routes.filter(r => fact.at - r.at <= limits.routeWindowMs).slice(-2);
+      if (routes.length === 2 && routes[0]!.path === page && routes[1]!.path !== page) publish("back_and_forth");
+      routes.push({ path: page, at: fact.at });
+      return;
+    }
+    if (fact.kind === "leave") { leave(fact.at); return; }
+    if (fact.kind === "visibility") {
+      if (visible === fact.visible) return;
+      idle(fact.at);
+      if (visible) visibleMs += fact.at - visibleStart;
+      visible = fact.visible; visibleStart = fact.at; lastInput = fact.at; idleEmitted = false;
+      return;
+    }
+    if (fact.kind === "tick") idle(fact.at);
+    if (["click", "input", "pointer", "scroll", "hover", "field"].includes(fact.kind)) {
+      idle(fact.at); lastInput = fact.at; idleEmitted = false;
+    }
+    if (fact.kind === "pointer") {
+      const p = pointer;
+      if (!p) pointer = { x: fact.x, y: fact.y, dx: 0, dy: 0 };
+      else {
+        const dx = fact.x - p.x, dy = fact.y - p.y;
+        if (Math.hypot(dx, dy) >= limits.mouseMinPx) {
+          if (dx * p.dx + dy * p.dy < 0) repeat("mouse", "mouse_thrash", fact.at, limits.mouseReversals);
+          pointer = { x: fact.x, y: fact.y, dx, dy };
+        }
+      }
+      return;
+    }
+    if (fact.kind === "scroll") {
+      if (!scroll) scroll = { y: fact.y, direction: 0 };
+      else if (Math.abs(fact.y - scroll.y) >= limits.scrollMinPx) {
+        const direction = Math.sign(fact.y - scroll.y);
+        if (scroll.direction && direction !== scroll.direction) repeat("scroll", "excessive_scroll", fact.at, limits.scrollReversals);
+        scroll = { y: fact.y, direction };
+      }
+    }
+    if (fact.kind === "hover") {
+      repeat(`hover:${fact.target}`, "hover_thrash", fact.at, limits.hoverTransitions);
+      return;
+    }
+    if (fact.kind === "field") {
+      if (fields.get(fact.target) === true && !fact.empty) repeat(`field:${fact.target}`, "field_thrash", fact.at, limits.fieldCycles);
+      fields.set(fact.target, fact.empty);
+      if (fields.size > 100) fields.delete(fields.keys().next().value!);
+      return;
+    }
     clicks = clicks.filter(p => fact.at - p.click.at <= retainMs);
     for (const [id, p] of requests) if (fact.at - p.click.at > retainMs) requests.delete(id);
 
     if (fact.kind === "click") {
+      pageClicks++;
       clicks.push({ click: fact, responded: false, activity: false, selected: false,
         rageSelected: false, navigated: false, dead: false, rage: false });
       if (clicks.length > maxClicks) clicks.shift();
@@ -121,7 +249,7 @@ export function createDetector(
           if (age <= deadMs) p.selected = true;
         }
         if (fact.kind === "navigation") p.navigated = true;
-        if (fact.kind === "activity" && age <= deadMs) p.activity = true;
+        if ((fact.kind === "activity" || fact.kind === "scroll") && age <= deadMs) p.activity = true;
         if (fact.kind === "mutation" || fact.kind === "navigation") {
           if (!p.responded && age > slowMs) signal(p, "slow_click");
           p.responded = true;
