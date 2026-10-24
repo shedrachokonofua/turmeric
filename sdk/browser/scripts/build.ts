@@ -2,7 +2,13 @@ import { stat } from "node:fs/promises";
 
 const common = { target: "browser" as const, minify: true, outdir: "dist" };
 
-const esm = await Bun.build({ ...common, entrypoints: ["src/index.ts"], format: "esm", naming: "turmeric.js" });
+const esm = await Bun.build({
+  ...common,
+  entrypoints: ["src/index.ts"],
+  format: "esm",
+  splitting: true,
+  naming: { entry: "turmeric.js", chunk: "chunk-[hash].js" },
+});
 const iife = await Bun.build({ ...common, entrypoints: ["src/iife.ts"], format: "iife", naming: "turmeric.iife.js" });
 
 for (const result of [esm, iife]) {
