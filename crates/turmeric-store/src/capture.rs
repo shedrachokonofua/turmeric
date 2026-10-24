@@ -354,41 +354,33 @@ mod tests {
         assert_eq!((row.host.as_str(), row.path.as_str()), ("host.test", "/cb"));
     }
 
-    #[test]
-    fn error_fingerprint_ignores_message_and_external_frames_but_tracks_app_frames() {
-        let mut batch: IngestedErrors = serde_json::from_value(fixture("errors")).unwrap();
-        let first = error_row(&batch, &batch.records[0], 365)
-            .unwrap()
-            .fingerprint;
-        batch.records[0].message = "different user data".into();
-        batch.records[0].stack.push(IngestedStackFrame {
-            url: "https://cdn.test/vendor.js".into(),
-            function: "vendor".into(),
-            line: Some(1),
-            column: None,
-        });
-        assert_eq!(
-            first,
-            error_row(&batch, &batch.records[0], 365)
-                .unwrap()
-                .fingerprint
-        );
-        batch.records[0].stack[0].line = Some(43);
-        assert_ne!(
-            first,
-            error_row(&batch, &batch.records[0], 365)
-                .unwrap()
-                .fingerprint
-        );
+    fn symbolicated(fingerprint: &str, frames: Vec<turmeric_symbolicate::Frame>) -> SymbolicatedError {
+        SymbolicatedError {
+            frames,
+            fingerprint: fingerprint.into(),
+        }
     }
 
     #[test]
-    fn error_row_carries_coalesced_count() {
+    fn error_row_carries_symbolicated_fields() {
         let mut batch: IngestedErrors = serde_json::from_value(fixture("errors")).unwrap();
-        // The fixture omits count, as an older SDK does: it defaults to one.
-        assert_eq!(batch.records[0].count, 1);
         batch.records[0].count = 3;
-        assert_eq!(error_row(&batch, &batch.records[0], 365).unwrap().count, 3);
+        let raw = batch.records[0].stack[0].clone();
+        let frame = turmeric_symbolicate::Frame {
+            raw: raw.clone(),
+            in_app: true,
+            original: None,
+            reason: Some(turmeric_symbolicate::Reason::MissingMap),
+        };
+        let row = error_row(&batch, &batch.records[0], &symbolicated("v1:abc", vec![frame]), 365)
+            .unwrap();
+        assert_eq!(row.fingerprint, "v1:abc");
+        assert_eq!(row.count, 3);
+        let frames: Value = serde_json::from_str(&row.symbolicated_stack).unwrap();
+        assert_eq!(frames[0]["reason"], "missing_map");
+        assert_eq!(frames[0]["raw"]["url"], raw.url);
+        let raws: Value = serde_json::from_str(&row.raw_stack).unwrap();
+        assert_eq!(raws[0]["url"], raw.url);
     }
 
     #[test]
