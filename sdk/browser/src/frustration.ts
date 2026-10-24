@@ -28,6 +28,7 @@ export function installFrustration(options: FrustrationOptions): () => void {
   let stopped = false;
   let sequence = 0;
   const targets = new WeakMap<Element, number>();
+  const seen = new Set<string>();
   const timers = new Set<unknown>();
   const journal: Fact[] = [];
   const now = options.now ?? (() => performance.now());
@@ -135,10 +136,6 @@ export function installFrustration(options: FrustrationOptions): () => void {
   });
   observer.observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
 
-  const offNetwork = onNetwork(fact => {
-    const { at, uuid, ...rest } = fact;
-    send({ ...rest, at, uuid });
-  });
   const offError = onError(record => {
     if (record.kind === "exception" || record.kind === "unhandledrejection") {
       send({ kind: "error", at: Date.parse(record.ts) - performance.timeOrigin, uuid: record.uuid });

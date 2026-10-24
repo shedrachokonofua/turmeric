@@ -6,6 +6,7 @@ import { init } from "../src/index.ts";
 import { createMemoryOutbox } from "../src/outbox.ts";
 
 function harness() {
+  const signals: Signal[] = [];
   const send = createDetector(signal => signals.push(signal), THRESHOLDS);
   let id = 0;
   return {
