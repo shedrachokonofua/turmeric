@@ -244,6 +244,9 @@ async fn duplicate_retry_shared_asset_and_shred_are_durable() {
         .snapshot()
         .counter("turmeric.replay.bytes_stored", &[]);
     let raw_before = metrics.snapshot().counter("turmeric.replay.bytes_raw", &[]);
+    let deduped_before = metrics
+        .snapshot()
+        .counter("turmeric.replay.bytes_deduped", &[]);
     assert!(stored_before > 0 && raw_before > 0);
     assert_eq!(
         post(&app, &token(&project, &first), body).await.status(),
@@ -294,6 +297,17 @@ async fn duplicate_retry_shared_asset_and_shred_are_durable() {
         .status(),
         StatusCode::OK
     );
+    let second_stored = metrics
+        .snapshot()
+        .counter("turmeric.replay.bytes_stored", &[]);
+    let second_deduped = metrics
+        .snapshot()
+        .counter("turmeric.replay.bytes_deduped", &[]);
+    let second_raw = metrics.snapshot().counter("turmeric.replay.bytes_raw", &[]);
+    assert!(second_stored > stored_before);
+    assert!(second_stored - stored_before < stylesheet.len() as u64);
+    assert_eq!(second_deduped - deduped_before, stylesheet.len() as u64);
+    assert!(second_raw > raw_before);
     assert_eq!(
         storage
             .list(&format!("assets/{project}/"))

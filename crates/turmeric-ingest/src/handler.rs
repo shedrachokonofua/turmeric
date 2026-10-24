@@ -302,9 +302,9 @@ async fn replay_inner(state: &AppState, query: &IngestQuery, request: Request) -
     };
     // Count durable storage even when index publication subsequently fails.
     state.metrics.record_replay_chunk(
-        if stored.created { chunk.raw_bytes } else { 0 },
+        if stored.chunk_written { chunk.raw_bytes } else { 0 },
         stored.written,
-        if stored.created { stored.deduped } else { 0 },
+        stored.deduped,
     );
     let message = crate::replay::index_message(&chunk, &object_key, &key_ref, stored.bytes);
     let payload = match serde_json::to_vec(&message) {
@@ -366,11 +366,12 @@ async fn replay_inner(state: &AppState, query: &IngestQuery, request: Request) -
 struct StoredChunk {
     /// Ciphertext size, whether this request wrote it or a retry found it.
     bytes: u64,
-    /// Ciphertext bytes this request wrote. Zero on a retry.
+    /// Ciphertext and asset bytes this request wrote.
     written: u64,
-    /// Extracted asset bytes that already existed and were not written again.
+    /// Extracted asset bytes already present, including on a new chunk.
     deduped: u64,
-    created: bool,
+    /// Whether this request wrote the chunk object.
+    chunk_written: bool,
 }
 
 /// Writes each extracted asset once, then the sealed chunk once. A retry finds
@@ -402,7 +403,7 @@ async fn store_chunk(
     }
     let sealed = turmeric_store::replay::seal_chunk(dek, object_key, &chunk.plaintext)?;
     let mut bytes = sealed.len() as u64;
-    let written = match objects
+    let chunk_written = match objects
         .put_if_absent(
             object_key,
             Bytes::from(sealed),
@@ -418,9 +419,9 @@ async fn store_chunk(
     };
     Ok(StoredChunk {
         bytes,
-        written: written.saturating_add(asset_written),
-        deduped,
-        created: written != 0,
+        written: chunk_written.saturating_add(asset_written),
+        deduped: if chunk_written == 0 { 0 } else { deduped },
+        chunk_written: chunk_written != 0,
     })
 }
 
