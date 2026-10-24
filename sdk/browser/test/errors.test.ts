@@ -77,6 +77,8 @@ test("structured OAuth credentials redact in console messages and arguments", ()
   for (const value of [
     { access_token: "opaque-secret", refresh_token: "refresh-secret" },
     { nested: [{ access_token: 'escaped-"secret', refresh_token: "refresh-secret" }] },
+    { access_token: "opaque-secret-" + "x".repeat(MAX_ARG_LENGTH + 100) },
+    { padding: "x".repeat(MAX_ARG_LENGTH - 100), refresh_token: "refresh-secret-" + "x".repeat(MAX_ARG_LENGTH) },
   ]) s.consoleTarget.log(value);
   flushErrorCapture();
   for (const row of s.rows) {

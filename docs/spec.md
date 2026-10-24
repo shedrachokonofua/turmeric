@@ -173,8 +173,10 @@ from bootstrap.
 The shared redaction floor applies to messages and arguments before egress, so
 `before_send_errors` sees already-redacted records. Nested string values retain
 JSON quoting so structured OAuth credentials pass through the same redaction
-rules as JSON text. Programmatic cookieless initialization also disables both
-producers, regardless of diagnostic feature defaults.
+rules as JSON text. Serialized arguments are redacted before length truncation,
+so the cap cannot remove a credential's closing quote before it is matched.
+Programmatic cookieless initialization also disables both producers, regardless
+of diagnostic feature defaults.
 Identical records within 1 s coalesce into one pending record whose `count`
 grows, with the winner keeping its UUID; that count crosses the wire in the
 `errors[].count` field. At most 200 records are queued per page; later records

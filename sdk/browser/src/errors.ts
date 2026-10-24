@@ -421,7 +421,7 @@ function normalizeName(name: string): string {
 
 /** Safely serializes one console argument with a bounded depth and size. */
 export function stringifyArg(value: unknown): string {
-  return capString(serialize(value, 0, new WeakSet()), MAX_ARG_LENGTH);
+  return capString(redactText(serialize(value, 0, new WeakSet())), MAX_ARG_LENGTH);
 }
 
 /** Caps count and per-arg length, plus depth through {@link stringifyArg}. */
