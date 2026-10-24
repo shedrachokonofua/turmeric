@@ -80,6 +80,8 @@ inclusive except inactivity, which is strictly greater than 10000 ms.
 - `idleMs = 10000`: `$inactivity` once per visible idle stretch, with
   `$duration_ms` at detection. Input starts another stretch; hidden time is
   excluded. Keyboard, pointer, click, field, focus and scroll are input.
+  Query strings and fragments do not change idle-stretch deduplication; leaving
+  a page after its idle signal does not emit another for the same stretch.
 - `routeWindowMs = 10000`: A -> B -> A within ten seconds produces
   `$back_and_forth` on the returning page; A and B must differ.
 

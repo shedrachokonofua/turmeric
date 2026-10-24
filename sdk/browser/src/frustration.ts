@@ -90,10 +90,11 @@ export function installFrustration(options: FrustrationOptions): () => void {
     if (seen.size > 1000) seen.delete(seen.values().next().value!);
     const key = absoluteUrl(signal.properties.$current_url) ?? pageHref;
     if (signal.name === "$inactivity") {
-      // One idle stretch per page. A delayed signal from the previous page
-      // must not mark the new page's stretch as already reported.
-      if (key === pageHref && idleEmitted) return;
-      if (key === pageHref) idleEmitted = true;
+      // Detector facts carry pathnames, without query strings or fragments.
+      // Compare the same key so one stretch is counted only once on leave.
+      const currentKey = absoluteUrl(pagePath);
+      if (key === currentKey && idleEmitted) return;
+      if (key === currentKey) idleEmitted = true;
     }
     // After a worker failure the journal may have lost clicks older than 30 s.
     // The adapter's exact counter still knows the page was clicked.

@@ -366,3 +366,43 @@ test("pagehide judges a click whose deadline has not fired", () => {
     document.body.innerHTML = "";
   }
 });
+
+for (const suffix of ["", "?utm=x", "#details", "?utm=x#details"]) {
+  for (const worker of [false, true]) {
+    test(`idle stretch counts once on leave: ${suffix || "pathname"}, worker=${worker}`, () => {
+      const originalWorker = globalThis.Worker;
+      const originalHref = location.href;
+      const captured: Captured[] = [];
+      const clock = clockHarness();
+      const listeners = spyOn(window, "addEventListener");
+      let stop: (() => void) | undefined;
+      try {
+        history.replaceState({}, "", `/orders/123${suffix}`);
+        globalThis.Worker = worker ? synchronousWorker()
+          : class { constructor() { throw new Error("CSP"); } } as unknown as typeof Worker;
+        stop = installFrustration({
+          maskAllText: false,
+          now: clock.now,
+          setTimeout: clock.setTimeout,
+          clearTimeout: clock.clearTimeout,
+          enqueue: (name, properties, options) => captured.push({ signal: { id: "", name, properties }, options }),
+        });
+        clock.advance(10001);
+        const leave = listeners.mock.calls.find(([type]) => type === "pagehide")![1] as EventListener;
+        leave(new Event("pagehide"));
+        expect(captured.map(entry => entry.signal.name)).toEqual([
+          "$inactivity", "$zero_click_page", "$frustration_score",
+        ]);
+        expect(captured[0]!.signal.properties.$duration_ms).toBe(10001);
+        expect(captured[2]!.signal.properties).toMatchObject({
+          $frustration_score: 10, $frustration_counts: { inactivity: 1, zero_click_page: 1 },
+        });
+      } finally {
+        stop?.();
+        listeners.mockRestore();
+        globalThis.Worker = originalWorker;
+        history.replaceState({}, "", originalHref);
+      }
+    });
+  }
+}
