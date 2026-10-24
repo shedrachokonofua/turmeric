@@ -47,6 +47,12 @@ const S3_REGION_ENV: &str = "TURMERIC_S3_REGION";
 
 const S3_ACCESS_KEY_ID_ENV: &str = "TURMERIC_S3_ACCESS_KEY_ID";
 const S3_SECRET_ACCESS_KEY_ENV: &str = "TURMERIC_S3_SECRET_ACCESS_KEY";
+const REPLAY_KEKS_ENV: &str = "TURMERIC_REPLAY_KEKS";
+const REPLAY_ACTIVE_KID_ENV: &str = "TURMERIC_REPLAY_ACTIVE_KID";
+/// A replay chunk carries a DOM snapshot, so its decompressed cap is above
+/// the batch cap. The raw cap stays the batch cap: both ride the same body.
+const DEFAULT_REPLAY_MAX_DECOMPRESSED_BYTES: usize = 8 * 1024 * 1024;
+const DEFAULT_REPLAY_ASSET_MIN_BYTES: usize = 256;
 const MIN_CREDENTIAL_LEN: usize = 16;
 
 /// How the edge starts sessions before the browser consents.
@@ -84,6 +90,9 @@ pub struct Config {
     /// None when the deployment stores no objects; every role that reads or
     /// writes replay chunks, assets or sourcemaps requires it at startup.
     pub object_storage: Option<ObjectStorageConfig>,
+    /// Replay caps and KEKs. `None` when no KEK is configured: the chunk
+    /// endpoint then refuses every upload instead of storing it in the clear.
+    pub replay: Option<ReplayConfig>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -163,6 +172,32 @@ pub struct IngestConfig {
     pub body_timeout_ms: u64,
 }
 
+/// `[replay]`: caps for one chunk and the project KEKs that wrap session DEKs.
+///
+/// KEKs come from `TURMERIC_REPLAY_KEKS` and `TURMERIC_REPLAY_ACTIVE_KID`, the
+/// same shape as the signing keys, so a `turmeric.toml` in a ConfigMap never
+/// holds one (spec §19). `None` when the deployment stores no replay.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ReplayConfig {
+    pub max_raw_bytes: usize,
+    pub max_decompressed_bytes: usize,
+    pub asset_min_bytes: usize,
+    pub keks: BTreeMap<String, Vec<u8>>,
+    pub active_kid: String,
+}
+
+impl fmt::Debug for ReplayConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReplayConfig")
+            .field("max_raw_bytes", &self.max_raw_bytes)
+            .field("max_decompressed_bytes", &self.max_decompressed_bytes)
+            .field("asset_min_bytes", &self.asset_min_bytes)
+            .field("active_kid", &self.active_kid)
+            .field("keks", &self.keks.keys().collect::<Vec<_>>())
+            .finish()
+    }
+}
+
 /// `tmc1` remote-config policy the edge ships the browser. Signed, so no secret.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RemoteConfigSettings {
@@ -231,7 +266,22 @@ struct RawConfig {
     #[serde(default)]
     api: RawApi,
     object_storage: Option<RawObjectStorage>,
+    #[serde(default)]
+    replay: RawReplay,
 }
+#[derive(Deserialize, Default)]
+struct RawReplay {
+    max_raw_bytes: Option<usize>,
+    max_decompressed_bytes: Option<usize>,
+    asset_min_bytes: Option<usize>,
+    /// Skipped by serde: a `[replay]` table in a file cannot carry KEKs, and
+    /// `apply_env` is the only writer.
+    #[serde(skip)]
+    keks: BTreeMap<String, String>,
+    #[serde(skip)]
+    active_kid: Option<String>,
+}
+
 
 #[derive(Deserialize, Default)]
 struct RawObjectStorage {
@@ -351,17 +401,19 @@ impl Config {
         if raw.retention.network_days == 0 {
             return Err(invalid("retention.network_days must be at least 1".into()));
         }
+        let ingest = IngestConfig::validate(raw.ingest)?;
         Ok(Self {
             retention: raw.retention,
             project: ProjectConfig::validate(raw.project)?,
             nats: NatsConfig::validate(raw.nats)?,
-            ingest: IngestConfig::validate(raw.ingest)?,
             clickhouse: ClickhouseConfig::validate(raw.clickhouse)?,
             api: ApiConfig::validate(raw.api),
             object_storage: raw
                 .object_storage
                 .map(ObjectStorageConfig::validate)
                 .transpose()?,
+            replay: ReplayConfig::validate(raw.replay, &ingest)?,
+            ingest,
         })
     }
 }
@@ -429,6 +481,18 @@ fn apply_env(config: &mut RawConfig, env: &dyn Fn(&str) -> Option<String>) {
         }
         storage.access_key_id = env(S3_ACCESS_KEY_ID_ENV);
         storage.secret_access_key = env(S3_SECRET_ACCESS_KEY_ENV);
+    }
+    if let Some(list) = env(REPLAY_KEKS_ENV) {
+        config.replay.keks = list
+            .split(',')
+            .map(|pair| match pair.split_once('=') {
+                Some((kid, key)) => (kid.trim().to_owned(), key.trim().to_owned()),
+                None => (format!("<malformed {pair:?}>"), pair.to_owned()),
+            })
+            .collect();
+    }
+    if let Some(kid) = env(REPLAY_ACTIVE_KID_ENV) {
+        config.replay.active_kid = Some(kid);
     }
 }
 
@@ -613,6 +677,64 @@ impl IngestConfig {
         Ok(config)
     }
 }
+
+impl ReplayConfig {
+    /// `None` when no KEK is configured: replay is off and the chunk endpoint
+    /// refuses uploads. A KEK that is present but not a 32-byte key, or an
+    /// active kid that names none of them, is a config error.
+    fn validate(raw: RawReplay, ingest: &IngestConfig) -> Result<Option<Self>, ConfigError> {
+        if raw.keks.is_empty() {
+            return Ok(None);
+        }
+        let mut keks = BTreeMap::new();
+        for (kid, b64) in &raw.keks {
+            let key = decode_key(b64).map_err(|e| {
+                invalid(format!("replay kek {kid:?} is not a valid key: {e}"))
+            })?;
+            keks.insert(kid.clone(), key);
+        }
+        let Some(active_kid) = raw.active_kid.clone().filter(|kid| {
+            !kid.trim().is_empty() && keks.contains_key(kid.trim())
+        }) else {
+            return Err(invalid(format!(
+                "replay active kid {:?} is not in TURMERIC_REPLAY_KEKS",
+                raw.active_kid.as_deref().unwrap_or("")
+            )));
+        };
+        let config = Self {
+            max_raw_bytes: raw.max_raw_bytes.unwrap_or(ingest.max_raw_bytes),
+            max_decompressed_bytes: raw
+                .max_decompressed_bytes
+                .unwrap_or(DEFAULT_REPLAY_MAX_DECOMPRESSED_BYTES),
+            asset_min_bytes: raw.asset_min_bytes.unwrap_or(DEFAULT_REPLAY_ASSET_MIN_BYTES),
+            keks,
+            active_kid: active_kid.trim().to_owned(),
+        };
+        if config.max_raw_bytes == 0 || config.max_decompressed_bytes == 0 {
+            return Err(invalid(
+                "replay caps must be at least 1 byte".into(),
+            ));
+        }
+        Ok(Some(config))
+    }
+
+    /// The KEK new sessions are wrapped with.
+    pub fn active(&self) -> Result<turmeric_protocol::replay_crypto::Kek, ConfigError> {
+        let key = self
+            .keks
+            .get(&self.active_kid)
+            .ok_or_else(|| invalid(format!("replay active kid {:?} is not configured", self.active_kid)))?;
+        let key: [u8; 32] = key
+            .as_slice()
+            .try_into()
+            .map_err(|_| invalid(format!("replay kek {:?} is not 32 bytes", self.active_kid)))?;
+        Ok(turmeric_protocol::replay_crypto::Kek {
+            kid: self.active_kid.clone(),
+            key,
+        })
+    }
+}
+
 
 impl ConsentMode {
     fn parse(mode: Option<String>) -> Result<Option<Self>, ConfigError> {

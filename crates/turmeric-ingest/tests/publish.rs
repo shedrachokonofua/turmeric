@@ -119,6 +119,8 @@ async fn harness(
         max_raw_bytes: 524_288,
         max_payload: client.server_info().max_payload,
         metrics: metrics.clone(),
+        objects: None,
+        replay: None,
     };
     Some((handler::router(state), js, metrics))
 }

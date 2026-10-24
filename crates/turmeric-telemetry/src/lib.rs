@@ -328,6 +328,9 @@ struct Instruments {
     batches_accepted: Counter<u64>,
     events_accepted: Counter<u64>,
     batches_rejected: Counter<u64>,
+    replay_bytes_raw: Counter<u64>,
+    replay_bytes_stored: Counter<u64>,
+    replay_bytes_deduped: Counter<u64>,
     ingest_request_duration: Histogram<f64>,
     nats_publish_duration: Histogram<f64>,
     clickhouse_insert_duration: Histogram<f64>,
@@ -393,6 +396,18 @@ impl Instruments {
             clickhouse_insert_errors: meter
                 .u64_counter("turmeric.clickhouse.insert_errors")
                 .with_unit("{error}")
+                .build(),
+            replay_bytes_raw: meter
+                .u64_counter("turmeric.replay.bytes_raw")
+                .with_unit("By")
+                .build(),
+            replay_bytes_stored: meter
+                .u64_counter("turmeric.replay.bytes_stored")
+                .with_unit("By")
+                .build(),
+            replay_bytes_deduped: meter
+                .u64_counter("turmeric.replay.bytes_deduped")
+                .with_unit("By")
                 .build(),
             http_request_duration: meter
                 .f64_histogram("turmeric.http.request_duration")
@@ -596,6 +611,34 @@ impl Metrics {
             Vec::new(),
         );
     }
+    /// One accepted replay chunk. `raw` is the decompressed JSON size before
+    /// redaction and dedupe, `stored` the ciphertext bytes written (zero when a
+    /// retry stored nothing), `deduped` the extracted asset bytes that already
+    /// existed and were not written again.
+    pub fn record_replay_chunk(&self, raw: u64, stored: u64, deduped: u64) {
+        let Some(instruments) = self.recorder.instruments() else {
+            return;
+        };
+        self.counter(
+            "turmeric.replay.bytes_raw",
+            &instruments.replay_bytes_raw,
+            raw,
+            Vec::new(),
+        );
+        self.counter(
+            "turmeric.replay.bytes_stored",
+            &instruments.replay_bytes_stored,
+            stored,
+            Vec::new(),
+        );
+        self.counter(
+            "turmeric.replay.bytes_deduped",
+            &instruments.replay_bytes_deduped,
+            deduped,
+            Vec::new(),
+        );
+    }
+
 
     /// One batch was refused; `reason` is `Rejection::error_key()`.
     pub fn record_batch_rejected(&self, reason: &str) {

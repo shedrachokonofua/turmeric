@@ -260,7 +260,7 @@ fn stream_settings(config: &Config) -> turmeric_ingest::stream::StreamSettings {
 /// Runs the ingest role until SIGINT or SIGTERM. The runtime is built here,
 /// not in `main`, so the synchronous subcommands never start one.
 fn run_ingest(config: &Config) -> Result<()> {
-    let settings = ingest_settings(config);
+    let settings = ingest_settings(config)?;
     tokio::runtime::Runtime::new()
         .context("starting the async runtime")?
         .block_on(turmeric_ingest::serve::serve(settings, shutdown_signal()))
@@ -290,14 +290,33 @@ async fn shutdown_signal() {
     }
 }
 
-fn ingest_settings(config: &Config) -> turmeric_ingest::serve::ServeSettings {
+fn ingest_settings(config: &Config) -> Result<turmeric_ingest::serve::ServeSettings> {
+    use std::sync::Arc;
     use std::time::Duration;
     use turmeric_ingest::pipeline::Limits;
     use turmeric_ingest::serve::ServeSettings;
     use turmeric_ingest::stream::StreamSettings;
 
     let ingest = &config.ingest;
-    ServeSettings {
+    let objects = object_storage(config)?;
+    let replay = match &config.replay {
+        Some(replay) => {
+            let keks = replay.keks.clone();
+            Some(turmeric_ingest::handler::ReplayState {
+                limits: turmeric_ingest::replay::ReplayLimits {
+                    max_raw_bytes: replay.max_raw_bytes,
+                    max_decompressed_bytes: replay.max_decompressed_bytes,
+                    asset_min_bytes: replay.asset_min_bytes,
+                },
+                active: replay.active()?,
+                lookup: Arc::new(move |kid: &str| {
+                    keks.get(kid).and_then(|key| key.as_slice().try_into().ok())
+                }),
+            })
+        }
+        None => None,
+    };
+    Ok(ServeSettings {
         nats_url: config.nats.url.clone(),
         listen: ingest.listen,
         stream: StreamSettings {
@@ -315,7 +334,9 @@ fn ingest_settings(config: &Config) -> turmeric_ingest::serve::ServeSettings {
         },
         body_timeout: Duration::from_millis(ingest.body_timeout_ms),
         keys: config.project.signing_keys.clone(),
-    }
+        objects,
+        replay,
+    })
 }
 
 fn now_unix() -> i64 {
@@ -421,6 +442,7 @@ mod tests {
                 listen: "127.0.0.1:8082".parse().expect("socket address"),
             },
             object_storage: None,
+            replay: None,
         }
     }
 
