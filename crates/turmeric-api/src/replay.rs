@@ -154,9 +154,7 @@ impl StreamCursor {
                 }
                 return Some((Ok(Bytes::from(body)), self));
             }
-            let Some(chunk) = self.rest.next() else {
-                return None;
-            };
+            let chunk = self.rest.next()?;
             match decrypt(&self.state, &self.project, &self.session_id, &chunk).await {
                 Ok(events) => self.pending = Some(events),
                 Err(problem) => {
