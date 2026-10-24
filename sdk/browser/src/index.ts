@@ -265,6 +265,14 @@ async function startInit(opts: TurmericOptions): Promise<Turmeric> {
     Reflect.set(globalThis, Symbol.for("turmeric.vitals.stop"), true);
   }
 
+  const frustrationStop = Symbol.for("turmeric.frustration.stop");
+  (Reflect.get(globalThis, frustrationStop) as (() => void) | undefined)?.();
+  if (features.frustration && !cookieless) {
+    // Lazy boundary: static import would add the detector and worker adapter to the core budget.
+    const { installFrustration } = await import("./frustration.ts");
+    installFrustration({ enqueue: capture.enqueue, maskAllText: opts.maskAllText === true });
+  }
+
   initNetwork(features.network && !cookieless ? {
     bodies: features.networkBodies,
     sampled: () => isSessionSampled(sessionId(false), opts.sampleRate ?? 1),
