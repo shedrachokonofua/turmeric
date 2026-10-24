@@ -73,7 +73,7 @@ async fn uploaded_map_symbolicates_the_inserted_error_row() {
         .unwrap();
 
     let project = format!("sym-{}", Uuid::new_v4().simple());
-    let release = "rel/a";
+    let release = "rel-a";
     let app = router(AppState {
         project_id: project.clone().into(),
         api_token: "token".into(),
@@ -84,8 +84,7 @@ async fn uploaded_map_symbolicates_the_inserted_error_row() {
         kek_lookup: None,
     });
     let path = format!(
-        "/api/v1/projects/{project}/releases/{}/sourcemaps/assets/app.js.map",
-        release.replace('/', "%2F")
+        "/api/v1/projects/{project}/releases/{release}/sourcemaps/assets%2Fapp.js.map"
     );
     let uploaded = app
         .oneshot(
@@ -100,8 +99,7 @@ async fn uploaded_map_symbolicates_the_inserted_error_row() {
         .unwrap();
     assert_eq!(uploaded.status(), StatusCode::NO_CONTENT);
     let broken = format!(
-        "/api/v1/projects/{project}/releases/{}/sourcemaps/assets/broken.js.map",
-        release.replace('/', "%2F")
+        "/api/v1/projects/{project}/releases/{release}/sourcemaps/assets%2Fbroken.js.map"
     );
     let invalid = router(AppState {
         project_id: project.clone().into(),
@@ -164,6 +162,16 @@ async fn uploaded_map_symbolicates_the_inserted_error_row() {
                 "bad map",
                 vec![IngestedStackFrame {
                     url: "https://app.test/assets/broken.js".into(),
+                    function: "minified".into(),
+                    line: Some(1),
+                    column: Some(1),
+                }],
+            ),
+            record(
+                Uuid::new_v4(),
+                "missing map",
+                vec![IngestedStackFrame {
+                    url: "https://app.test/assets/missing.js".into(),
                     function: "minified".into(),
                     line: Some(1),
                     column: Some(1),
@@ -239,7 +247,7 @@ async fn uploaded_map_symbolicates_the_inserted_error_row() {
         .fetch_all()
         .await
         .unwrap();
-    assert_eq!(rows.len(), 2, "count is a column, not extra rows");
+    assert_eq!(rows.len(), 3, "count is a column, not extra rows");
     assert!(rows.iter().all(|row| row.count == 2));
     let symbolicated = rows
         .iter()
@@ -253,11 +261,16 @@ async fn uploaded_map_symbolicates_the_inserted_error_row() {
     assert!(symbolicated.fingerprint.starts_with("v1:"));
     let missing = rows
         .iter()
-        .find(|row| !row.symbolicated_stack.contains("checkout"))
+        .find(|row| row.symbolicated_stack.contains("invalid_map"))
         .unwrap();
     assert!(missing.symbolicated_stack.contains("invalid_map"));
     assert!(missing.fingerprint.starts_with("v1:"));
     assert_ne!(symbolicated.fingerprint, missing.fingerprint);
+    let missing = rows
+        .iter()
+        .find(|row| row.symbolicated_stack.contains("missing_map"))
+        .unwrap();
+    assert!(missing.fingerprint.starts_with("v1:"));
 
     let summed: u64 = client
         .query("SELECT sumMerge(error_count) FROM turmeric.sessions WHERE project_id = ?")
@@ -265,7 +278,7 @@ async fn uploaded_map_symbolicates_the_inserted_error_row() {
         .fetch_one()
         .await
         .unwrap();
-    assert_eq!(summed, 4, "two coalesced records of count 2");
+    assert_eq!(summed, 6, "three coalesced records of count 2");
     let snapshot = metrics.snapshot();
     assert!(snapshot.counter("turmeric.symbolicate.cache", &[("result", "miss")]) >= 1);
 }
