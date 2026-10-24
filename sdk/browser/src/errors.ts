@@ -445,7 +445,7 @@ function serialize(value: unknown, depth: number, seen: WeakSet<object>): string
     case "undefined":
       return "undefined";
     case "string":
-      return value;
+      return depth === 0 ? value : JSON.stringify(value);
     case "number":
       return Object.is(value, -0) ? "-0" : String(value);
     case "boolean":

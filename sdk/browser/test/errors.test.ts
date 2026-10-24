@@ -72,6 +72,20 @@ test("rejections accept non-Errors and messages and args redact PII", () => {
   expect(s.rows[1]!.message).not.toContain("ada@example.com");
   expect(s.rows[1]!.args.join()).toContain("[REDACTED:oauth]");
 });
+test("structured OAuth credentials redact in console messages and arguments", () => {
+  const s = setup();
+  for (const value of [
+    { access_token: "opaque-secret", refresh_token: "refresh-secret" },
+    { nested: [{ access_token: 'escaped-"secret', refresh_token: "refresh-secret" }] },
+  ]) s.consoleTarget.log(value);
+  flushErrorCapture();
+  for (const row of s.rows) {
+    expect(row.message).toContain('[REDACTED:oauth]');
+    expect(row.args[0]).toContain('[REDACTED:oauth]');
+    expect(row.message).not.toContain("secret");
+    expect(row.args[0]).not.toContain("secret");
+  }
+});
 test("uncaught hook preserves UUID and actual duplicate occurrence time without recursion", () => {
   const s = setup();
   const seen: ErrorRecord[] = [];
@@ -104,4 +118,16 @@ test("init delivers coalesced console records through diagnostics on explicit fl
   await instance.flush();
   const batch = JSON.parse(bodies[0]!);
   expect(batch.errors.map((r: ErrorRecord) => [r.message, r.count])).toEqual([["integration capture", 2]]);
+});
+test("cookieless init suppresses console and uncaught error producers", async () => {
+  const bodies: string[] = [];
+  const instance = await init({ cookieless: true, token: "tmt1.payload.signature", ingestUrl: "https://ingest.test", outbox: createMemoryOutbox(), gzip: false, fetch: async (_url, options) => { bodies.push(String(options?.body)); return new Response(null, { status: 200 }); }, setInterval: () => 0, lifecycle: { on() {} }, features: { network: false, navigation: false, autocapture: false } });
+  console.log("cookieless message");
+  globalThis.dispatchEvent(Object.assign(new Event("error"), { error: new Error("cookieless exception") }));
+  globalThis.dispatchEvent(Object.assign(new Event("unhandledrejection"), { reason: "cookieless rejection" }));
+  instance.capture("allowed event");
+  await instance.flush();
+  const batches = bodies.map(body => JSON.parse(body));
+  expect(batches.flatMap(batch => batch.events).map(event => event.event)).toEqual(["allowed event"]);
+  expect(batches.flatMap(batch => batch.errors ?? [])).toEqual([]);
 });

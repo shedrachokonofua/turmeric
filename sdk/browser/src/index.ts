@@ -220,7 +220,7 @@ async function startInit(opts: TurmericOptions): Promise<Turmeric> {
   registerCapture(capture);
   registerDiagnostics(diagnostics);
   await transport.replay();
-  initErrorCapture(features.console || features.errors ? {
+  initErrorCapture(!cookieless && (features.console || features.errors) ? {
     console: features.console,
     errors: features.errors,
     // Reads only: a background console call or rejection must not count as
