@@ -354,8 +354,6 @@ impl Storage {
         Ok(bytes)
     }
 
-
-
     /// Reads an object's metadata without its body.
     ///
     /// # Errors
