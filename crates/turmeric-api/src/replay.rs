@@ -277,7 +277,8 @@ async fn load_gaps(
     let rows = state
         .clickhouse
         .query(concat!(
-            "SELECT if(rn = 1, 0, prev + 1) AS first, seq - 1 AS last FROM (",
+            "SELECT toUInt64(if(rn = 1, 0, prev + 1)) AS first, ",
+            "toUInt64(seq - 1) AS last FROM (",
             "SELECT seq, lagInFrame(seq, 1, 0) OVER (ORDER BY seq) AS prev, ",
             "row_number() OVER (ORDER BY seq) AS rn ",
             "FROM turmeric.replay_index WHERE project_id = ? AND session_id = ?",
@@ -288,7 +289,6 @@ async fn load_gaps(
         .fetch_all::<GapRow>()
         .await
         .map_err(|error| {
-            eprintln!("gap query failed: {error}");
             tracing::error!(error = %error, "api: replay gap query failed");
             Problem::internal()
         })?;
