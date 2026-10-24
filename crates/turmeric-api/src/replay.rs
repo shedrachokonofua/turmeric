@@ -85,12 +85,21 @@ pub async fn asset(
     authorize(&state, &project)?;
     let key = keys::asset_key(&project, &hash).map_err(|_| Problem::not_found())?;
     #[derive(Deserialize, Row)]
-    struct Match { found: u8 }
-    let matched = state.clickhouse.query(
-        "SELECT 1 AS found FROM turmeric.replay_index WHERE project_id = ? \
-         AND session_id = ? AND has(asset_refs, ?) LIMIT 1"
-    ).bind(&project).bind(&session_id).bind(&key).fetch_optional::<Match>()
-        .await.map_err(|_| Problem::internal())?;
+    struct Match {
+        found: u8,
+    }
+    let matched = state
+        .clickhouse
+        .query(
+            "SELECT 1 AS found FROM turmeric.replay_index WHERE project_id = ? \
+         AND session_id = ? AND has(asset_refs, ?) LIMIT 1",
+        )
+        .bind(&project)
+        .bind(&session_id)
+        .bind(&key)
+        .fetch_optional::<Match>()
+        .await
+        .map_err(|_| Problem::internal())?;
     if !matched.is_some_and(|row| row.found == 1) {
         return Err(Problem::not_found());
     }
@@ -149,7 +158,9 @@ struct StreamCursor {
 
 impl StreamCursor {
     async fn next(mut self) -> Option<(Result<Bytes, io::Error>, Self)> {
-        if self.failed { return None; }
+        if self.failed {
+            return None;
+        }
         let result = self.read_next().await;
         match result {
             Ok(Some(bytes)) => Some((Ok(bytes), self)),
@@ -166,12 +177,25 @@ impl StreamCursor {
             pending
         } else {
             if self.rows.len() == 0 {
-                self.rows = load_index(&self.state, &self.project, &self.session_id,
-                    self.after.as_ref()).await?.into_iter();
+                self.rows = load_index(
+                    &self.state,
+                    &self.project,
+                    &self.session_id,
+                    self.after.as_ref(),
+                )
+                .await?
+                .into_iter();
             }
-            let Some(row) = self.rows.next() else { return Ok(None); };
-            let events = decrypt(&self.state, &self.project, &self.session_id,
-                &chunk_ref(&row)?).await?;
+            let Some(row) = self.rows.next() else {
+                return Ok(None);
+            };
+            let events = decrypt(
+                &self.state,
+                &self.project,
+                &self.session_id,
+                &chunk_ref(&row)?,
+            )
+            .await?;
             self.after = Some((row.seq, row.object_key));
             events
         };
@@ -200,26 +224,46 @@ async fn load_index(
     session_id: &str,
     after: Option<&(u64, String)>,
 ) -> Result<Vec<IndexRow>, Problem> {
-    let mut sql = String::from("SELECT seq, object_key, asset_refs FROM turmeric.replay_index \
-        WHERE project_id = ? AND session_id = ?");
-    if after.is_some() { sql.push_str(" AND (seq > ? OR (seq = ? AND object_key > ?))"); }
+    let mut sql = String::from(
+        "SELECT seq, object_key, asset_refs FROM turmeric.replay_index \
+        WHERE project_id = ? AND session_id = ?",
+    );
+    if after.is_some() {
+        sql.push_str(" AND (seq > ? OR (seq = ? AND object_key > ?))");
+    }
     sql.push_str(" ORDER BY seq, object_key LIMIT ?");
-    if let Some((seq, key)) = after { query = query.bind(seq).bind(seq).bind(key); }
-    query.bind(PAGE_SIZE as u64).fetch_all::<IndexRow>().await.map_err(|error| {
-        tracing::error!(error = %error, "api: replay index query failed");
-        Problem::internal()
-    })
+    if let Some((seq, key)) = after {
+        query = query.bind(seq).bind(seq).bind(key);
+    }
+    query
+        .bind(PAGE_SIZE as u64)
+        .fetch_all::<IndexRow>()
+        .await
+        .map_err(|error| {
+            tracing::error!(error = %error, "api: replay index query failed");
+            Problem::internal()
+        })
 }
 
 fn chunk_ref(row: &IndexRow) -> Result<ChunkRef, Problem> {
-    let chunk = row.object_key.rsplit_once('/').map(|(_, name)| name)
+    let chunk = row
+        .object_key
+        .rsplit_once('/')
+        .map(|(_, name)| name)
         .filter(|name| !name.is_empty() && *name != replay::KEY_SEGMENT)
         .ok_or_else(Problem::internal)?;
-    Ok(ChunkRef { seq: row.seq, chunk: chunk.to_owned(), asset_refs: row.asset_refs.clone() })
+    Ok(ChunkRef {
+        seq: row.seq,
+        chunk: chunk.to_owned(),
+        asset_refs: row.asset_refs.clone(),
+    })
 }
 
 #[derive(Debug, Deserialize, Row)]
-struct GapRow { first: u64, last: u64 }
+struct GapRow {
+    first: u64,
+    last: u64,
+}
 
 /// Missing runs, computed from adjacent sorted sequences so a sparse or
 /// adversarial `seq` costs one row, not one iteration per absent number.
@@ -228,21 +272,23 @@ async fn load_gaps(
     project: &str,
     session_id: &str,
 ) -> Result<Vec<(u64, u64)>, Problem> {
-    let rows = state.clickhouse.query(concat!(
-        "SELECT if(rn = 1, 0, prev + 1) AS first, seq - 1 AS last FROM (",
-        "SELECT seq, lagInFrame(seq, 1, 0) OVER (ORDER BY seq) AS prev, ",
-        "row_number() OVER (ORDER BY seq) AS rn ",
-        "FROM turmeric.replay_index WHERE project_id = ? AND session_id = ?",
-        ") WHERE (rn = 1 AND seq > 0) OR (rn > 1 AND seq - prev > 1) ORDER BY first",
-    ))
-    .bind(project)
-    .bind(session_id)
-    .fetch_all::<GapRow>()
-    .await
-    .map_err(|error| {
-        tracing::error!(error = %error, "api: replay gap query failed");
-        Problem::internal()
-    })?;
+    let rows = state
+        .clickhouse
+        .query(concat!(
+            "SELECT if(rn = 1, 0, prev + 1) AS first, seq - 1 AS last FROM (",
+            "SELECT seq, lagInFrame(seq, 1, 0) OVER (ORDER BY seq) AS prev, ",
+            "row_number() OVER (ORDER BY seq) AS rn ",
+            "FROM turmeric.replay_index WHERE project_id = ? AND session_id = ?",
+            ") WHERE (rn = 1 AND seq > 0) OR (rn > 1 AND seq - prev > 1) ORDER BY first",
+        ))
+        .bind(project)
+        .bind(session_id)
+        .fetch_all::<GapRow>()
+        .await
+        .map_err(|error| {
+            tracing::error!(error = %error, "api: replay gap query failed");
+            Problem::internal()
+        })?;
     Ok(rows.into_iter().map(|row| (row.first, row.last)).collect())
 }
 
@@ -309,7 +355,6 @@ async fn ensure_readable(state: &AppState, project: &str, session_id: &str) -> R
         }
     }
 }
-
 
 fn missing() -> Problem {
     Problem::not_found_detail("replay not found")

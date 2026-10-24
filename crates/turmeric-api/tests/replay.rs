@@ -44,7 +44,12 @@ fn storage(endpoint: String) -> Storage {
     .expect("storage config")
 }
 
-async fn request(app: &axum::Router, method: &str, path: &str, token: &str) -> axum::response::Response {
+async fn request(
+    app: &axum::Router,
+    method: &str,
+    path: &str,
+    token: &str,
+) -> axum::response::Response {
     app.clone()
         .oneshot(
             Request::builder()
@@ -98,9 +103,10 @@ async fn put_chunk(
 
 #[tokio::test]
 async fn replay_restores_chunks_authorizes_assets_and_fails_closed() {
-    let (Some(endpoint), Some(url)) =
-        (service("TURMERIC_S3_ENDPOINT"), service("TURMERIC_CLICKHOUSE_URL"))
-    else {
+    let (Some(endpoint), Some(url)) = (
+        service("TURMERIC_S3_ENDPOINT"),
+        service("TURMERIC_CLICKHOUSE_URL"),
+    ) else {
         eprintln!("skipping: object storage is not configured");
         return;
     };
@@ -111,7 +117,10 @@ async fn replay_restores_chunks_authorizes_assets_and_fails_closed() {
         .expect("migrates the schema");
     let project = format!("read-{}", Uuid::new_v4().simple());
     let lookup: replay::KekLookup = Arc::new(|kid: &str| (kid == "rk1").then_some(KEK));
-    let kek = Kek { kid: "rk1".into(), key: KEK };
+    let kek = Kek {
+        kid: "rk1".into(),
+        key: KEK,
+    };
 
     let session = "session";
     let SessionKey::Open { dek, key_ref } =
@@ -155,22 +164,36 @@ async fn replay_restores_chunks_authorizes_assets_and_fails_closed() {
 
     // A sparse sequence must cost the API one gap row, not 10^12 iterations.
     let sparse = "sparse";
-    let SessionKey::Open { dek: sparse_dek, key_ref: sparse_ref } =
-        replay::open_session(&storage, &project, sparse, &kek, &lookup)
-            .await
-            .expect("opens the sparse session")
+    let SessionKey::Open {
+        dek: sparse_dek,
+        key_ref: sparse_ref,
+    } = replay::open_session(&storage, &project, sparse, &kek, &lookup)
+        .await
+        .expect("opens the sparse session")
     else {
         panic!("a new session is open");
     };
     for seq in [3u64, 1_000_000_000_000] {
         let events = json!([{"type": 2, "data": {"seq": seq}}]);
         records.push(
-            put_chunk(&storage, &project, sparse, seq, &sparse_dek, &sparse_ref, &events).await,
+            put_chunk(
+                &storage,
+                &project,
+                sparse,
+                seq,
+                &sparse_dek,
+                &sparse_ref,
+                &events,
+            )
+            .await,
         );
     }
     turmeric_store::capture::insert_replay(
         &client,
-        &IngestedReplayIndex { project_id: project.clone(), records },
+        &IngestedReplayIndex {
+            project_id: project.clone(),
+            records,
+        },
         &project,
         365,
     )
@@ -190,9 +213,14 @@ async fn replay_restores_chunks_authorizes_assets_and_fails_closed() {
 
     let response = request(&app, "GET", &path, TOKEN).await;
     assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(response.headers()[header::CONTENT_TYPE], "application/x-ndjson");
+    assert_eq!(
+        response.headers()[header::CONTENT_TYPE],
+        "application/x-ndjson"
+    );
     assert!(!response.headers().contains_key("x-replay-gaps"));
-    let body = to_bytes(response.into_body(), usize::MAX).await.expect("body");
+    let body = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
     let actual: Vec<String> = std::str::from_utf8(&body)
         .expect("UTF-8")
         .lines()
@@ -204,7 +232,9 @@ async fn replay_restores_chunks_authorizes_assets_and_fails_closed() {
     let response = request(&app, "GET", &sparse_path, TOKEN).await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.headers()["x-replay-gaps"], "0-2,4-999999999999");
-    let body = to_bytes(response.into_body(), usize::MAX).await.expect("body");
+    let body = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
     assert_eq!(body.iter().filter(|byte| **byte == b'\n').count(), 2);
 
     // A token for another project, and a path for another project, are refused.
@@ -224,16 +254,24 @@ async fn replay_restores_chunks_authorizes_assets_and_fails_closed() {
     let response = request(&app, "GET", &format!("{path}/assets/{hash}"), TOKEN).await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(
-        to_bytes(response.into_body(), usize::MAX).await.expect("asset"),
+        to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("asset"),
         asset_bytes
     );
     let unused = "f".repeat(64);
     storage
-        .put(&format!("assets/{project}/{unused}"), Bytes::from_static(b"unreferenced"), None)
+        .put(
+            &format!("assets/{project}/{unused}"),
+            Bytes::from_static(b"unreferenced"),
+            None,
+        )
         .await
         .expect("stores an unreferenced object");
     assert_eq!(
-        request(&app, "GET", &format!("{path}/assets/{unused}"), TOKEN).await.status(),
+        request(&app, "GET", &format!("{path}/assets/{unused}"), TOKEN)
+            .await
+            .status(),
         StatusCode::NOT_FOUND
     );
 
@@ -255,9 +293,14 @@ async fn replay_restores_chunks_authorizes_assets_and_fails_closed() {
     }
     let response = request(&app, "GET", &path, TOKEN).await;
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
-    assert_eq!(response.headers()[header::CONTENT_TYPE], "application/problem+json");
     assert_eq!(
-        request(&app, "GET", &format!("{path}/assets/{hash}"), TOKEN).await.status(),
+        response.headers()[header::CONTENT_TYPE],
+        "application/problem+json"
+    );
+    assert_eq!(
+        request(&app, "GET", &format!("{path}/assets/{hash}"), TOKEN)
+            .await
+            .status(),
         StatusCode::NOT_FOUND
     );
 }
