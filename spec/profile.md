@@ -13,6 +13,10 @@ URL privacy filter before serialization or compression. Array indexes retain
 browser trace references. Payloads exceeding 24 KiB before or after gzip are
 dropped; sampling buffers contain at most 200 samples at a 10 ms interval.
 
+Web-vitals target generation applies the SDK element naming, sensitive-element,
+and ignore policies while the target node is available. Rejected targets return
+an empty selector, preventing the library's raw-selector fallback.
+
 When profiling is enabled and the browser permits it, sampling starts before
 performance observer notifications. Buffers rotate in 200 ms windows (timers
 may be delayed by a long task). Only windows selected by an interaction, long

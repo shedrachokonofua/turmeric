@@ -155,12 +155,12 @@ describe("metric attribution mapping", () => {
       value: 320,
       rating: "poor",
       navigationType: "back-forward-cache",
+      entries: [{ target: button } as unknown as PerformanceEntry],
       attribution: {
         inputDelay: 40,
         processingDuration: 200,
         presentationDelay: 80,
         interactionTarget: "button",
-        interactionTargetElement: button,
         longAnimationFrameEntries: [
           {
             scripts: [
@@ -184,6 +184,18 @@ describe("metric attribution mapping", () => {
       duration: 180,
       forced_style_and_layout_duration: 12,
     });
+  });
+
+  test("real INP entries reject sensitive and ignored targets without selector fallback", () => {
+    document.body.innerHTML = `<input type="password" data-turmeric-sensitive id="private-password"><button data-turmeric-ignore id="private-button">private</button>`;
+    for (const target of document.body.children) {
+      const mapped = mapMetric({
+        name: "INP", value: 100,
+        entries: [{ target } as unknown as PerformanceEntry],
+        attribution: { interactionTarget: `${target.localName}#${target.id}` },
+      }, true);
+      expect(mapped.attribution.interaction_target).toBeNull();
+    }
   });
 
   test("maps CLS largest shift and TTFB timing parts", () => {

@@ -369,7 +369,7 @@ export function mapMetric(metric: MetricLike, maskAllText = false): MappedVital 
       input_delay: finite(attribution.inputDelay),
       processing_duration: finite(attribution.processingDuration),
       presentation_delay: finite(attribution.presentationDelay),
-      interaction_target: selectorOf(nodeOf(attribution, "interactionTargetElement"), attribution.interactionTarget, maskAllText),
+      interaction_target: selectorOf(nodeOf(recordOf(metric.entries?.[0]), "target") ?? nodeOf(attribution, "interactionTargetElement"), attribution.interactionTarget, maskAllText),
       time_to_first_byte: finite(attribution.timeToFirstByte),
       resource_load_delay: finite(attribution.resourceLoadDelay),
       resource_load_duration: finite(attribution.resourceLoadDuration),
@@ -561,7 +561,14 @@ export async function startWebVitals(currentOptions: () => VitalsOptions | null)
   const reporters: ReportFn[] = [onLCP, onINP, onCLS, onTTFB, onFCP];
   for (const reporter of reporters) {
     try {
-      reporter(report);
+      reporter(report, {
+        generateTarget: (node: Node | null) => {
+          const options = currentOptions();
+          // Nullish results make web-vitals fall back to its raw selector.
+          // Empty string suppresses that fallback for rejected targets.
+          return options === null ? "" : selectorOf(node, null, options.maskAllText === true) ?? "";
+        },
+      });
     } catch {
       // One unsupported metric does not cancel the others.
     }
