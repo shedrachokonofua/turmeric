@@ -209,3 +209,39 @@ Bytes per 1,000 sessions, before and after dedupe, are derived from these
 counters. `bytes_raw` is the before number; `bytes_stored` is the after number,
 including newly written asset bytes. Dedupe savings are `bytes_deduped` and do
 not inflate `bytes_stored`.
+
+## Read path
+
+The API reads a session without handing the tenant a bucket credential or a
+presigned URL. Restoration happens in the API process.
+
+`GET /api/v1/projects/{project}/sessions/{session_id}/replay` requires the
+project bearer token. The path project must be the token's project; any other
+project is `403`. The handler lists `turmeric.replay_index` for that session
+ordered by `seq`, decrypts each chunk with `turmeric_store::replay::load_chunk`
+and re-inlines every asset that chunk's `asset_refs` name. The body is
+`application/x-ndjson`, one rrweb event per line, written one chunk at a time.
+The unwrapped DEK is dropped at the end of the chunk and is not cached.
+
+A missing sequence, from `0` through the highest stored `seq`, is listed in
+`X-Replay-Gaps` as comma-separated inclusive runs (`1`, `0-1,3-4`). The stream
+continues. A header is absent when the stored sequences have no hole.
+
+`404` with an RFC 9457 body means the index is empty, the session key is
+missing, or the session is shredded. A storage or decode failure is `500`.
+The first chunk is decrypted before any byte is written, so a shredded session
+is a problem document rather than a truncated stream. A later chunk that fails
+ends the stream after the bytes already sent; the client treats a short body
+as incomplete.
+
+`GET .../replay/assets/{hash}` returns the object at
+`assets/{project}/{hash}` only when some index row of this session lists that
+key in `asset_refs`, and only while the session key still unwraps. Anything
+else, including a hash the session never referenced, is `404`. The body is
+`application/octet-stream`. This route exists so a caller can fetch one asset
+without replaying the session; the event stream does not redirect to it.
+
+`DELETE .../replay` calls `turmeric_store::replay::shred_session`: the
+tombstone is written first, then the wrapped DEK is deleted. A second delete
+is `204`. The route does not delete chunk objects or index rows.
+

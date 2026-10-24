@@ -48,6 +48,8 @@ async fn app_for(url: &str, project: &str) -> axum::Router {
         clickhouse: client,
         edge: turmeric_api::EdgeSettings::default().into(),
         metrics: turmeric_telemetry::Metrics::in_memory(),
+        objects: None,
+        kek_lookup: None,
     })
 }
 
