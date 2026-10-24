@@ -61,8 +61,8 @@ after 3000 ms. A first response at exactly 3000 ms is not slow, but does not
 undo a dead-click event already emitted at 2500 ms.
 
 Measured with Bun 1.3.14 after a clean build: the lazy frustration chunk is
-2272 gzip bytes. The ESM entry is 6114 bytes, but its complete static import
-graph totals 16774 bytes (shared chunks included); the entry-only size gate
+2271 gzip bytes. The ESM entry is 6157 bytes, but its complete static import
+graph totals 16919 bytes (shared chunks included); the entry-only size gate
 does not count those shared chunks. The recorded pre-item entry baseline was
 14646 bytes. These entry measurements are not directly comparable after
-chunk splitting. The IIFE is 25224 gzip bytes, including lazy features.
+chunk splitting. The IIFE is 25380 gzip bytes, including lazy features.
