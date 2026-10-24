@@ -302,7 +302,11 @@ async fn replay_inner(state: &AppState, query: &IngestQuery, request: Request) -
     };
     // Count durable storage even when index publication subsequently fails.
     state.metrics.record_replay_chunk(
-        if stored.chunk_written { chunk.raw_bytes } else { 0 },
+        if stored.chunk_written {
+            chunk.raw_bytes
+        } else {
+            0
+        },
         stored.written,
         stored.deduped,
     );
