@@ -13,6 +13,9 @@
 //! string, so headers such as `If-None-Match` are signed through the action's
 //! header map without a separate signing path. Every request is signed
 //! immediately before it is sent, with [`REQUEST_EXPIRY`] to spare.
+//! Conditional PUTs request connection closure: MinIO can reject them before
+//! consuming the upload and close without advertising it in the response.
+//! Other operations retain normal connection pooling.
 //!
 //! `reqwest` is built with `rustls-no-provider`, so Rustls needs a process
 //! crypto provider. [`ensure_crypto_provider`] installs the one already in the
@@ -272,7 +275,10 @@ impl Storage {
         let mut request = self
             .client
             .put(action.sign(REQUEST_EXPIRY))
-            .header("if-none-match", "*");
+            .header("if-none-match", "*")
+            // MinIO can reject before consuming the upload, then close without
+            // a response Connection header. Do not pool that closing socket.
+            .header(reqwest::header::CONNECTION, "close");
         if let Some(content_type) = content_type {
             request = request.header(reqwest::header::CONTENT_TYPE, content_type);
         }
