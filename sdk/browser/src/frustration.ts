@@ -40,6 +40,7 @@ export function installFrustration(options: FrustrationOptions): () => void {
   const targets = new WeakMap<Element, number>();
   const seen = new Set<string>();
   const timers = new Set<unknown>();
+  const deadlines: number[] = [];
   const journal: Fact[] = [];
   const now = options.now ?? (() => performance.now());
   const later = options.setTimeout ?? ((run, ms) => setTimeout(run, ms));
@@ -267,9 +268,13 @@ export function installFrustration(options: FrustrationOptions): () => void {
     const at = now();
     for (const handle of timers) cancel(handle);
     timers.clear();
-    // Unload cannot wait for a worker response. Replay now so pending
-    // deadlines that the journal still holds reach this score synchronously.
+    // Unload cannot wait for the scheduled deadline. Judge every click at
+    // its own deadline: a response already in the journal still suppresses
+    // it, and a click younger than 2500 ms is not invented as dead.
+    const due = deadlines.reduce((latest, value) => Math.max(latest, value), at);
+    deadlines.length = 0;
     if (worker) fallback();
+    send({ kind: "tick", at: due });
     if (visible && !idleEmitted && at - lastInput > THRESHOLDS.idleMs) {
       // deliver marks the stretch after accepting the signal.
       deliver({
@@ -330,6 +335,7 @@ export function installFrustration(options: FrustrationOptions): () => void {
         },
       });
       // The worker has no clock: its deadlines are ticks from this thread.
+      deadlines.push(at + THRESHOLDS.deadMs);
       scheduleTick(at + THRESHOLDS.rageWindowMs);
       scheduleTick(at + THRESHOLDS.deadMs);
     } catch {

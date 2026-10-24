@@ -102,6 +102,10 @@ Consumers group these pageview scores by `$page_group`; groups do not mix
 individual pageview counts. State resets on each pageview, not visibility.
 Repeated pagehide is idempotent. On pagehide the bounded worker journal is
 replayed synchronously to avoid waiting for a worker response during unload.
+The replay then ticks at the furthest scheduled click deadline, so a click
+with no response is judged dead or rage even though its timer was cancelled.
+A click younger than that deadline is not. Same-document navigation is not
+this path: its navigation fact still excludes the click from both signals.
 
 Migration 004 adds per-type count states and `frustration_weight` to sessions.
 `session_frustration` exposes capped `frustration_score` and `notability`.

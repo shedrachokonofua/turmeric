@@ -334,3 +334,34 @@ test("idle signals ask capture not to refresh session activity", () => {
     globalThis.Worker = originalWorker;
   }
 });
+
+test("pagehide judges a click whose deadline has not fired", () => {
+  const originalWorker = globalThis.Worker;
+  const captured: Captured[] = [];
+  const clock = clockHarness();
+  let stop: (() => void) | undefined;
+  try {
+    globalThis.Worker = synchronousWorker();
+    document.body.innerHTML = '<button data-turmeric-name="Pay">Pay</button>';
+    stop = installFrustration({
+      maskAllText: false,
+      now: clock.now,
+      setTimeout: clock.setTimeout,
+      clearTimeout: clock.clearTimeout,
+      enqueue: (name, properties, options) => captured.push({ signal: { id: "", name, properties }, options }),
+    });
+    clock.advance(2400);
+    document.querySelector("button")!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    clock.advance(200);
+    window.dispatchEvent(new Event("pagehide"));
+    expect(captured.map(entry => entry.signal.name)).toEqual(["$dead_click", "$frustration_score"]);
+    expect(captured[1]!.signal.properties).toMatchObject({
+      $frustration_score: 10, $frustration_counts: { dead_click: 1 },
+    });
+  } finally {
+    stop?.();
+    (Reflect.get(globalThis, STOP_KEY) as (() => void) | undefined)?.();
+    globalThis.Worker = originalWorker;
+    document.body.innerHTML = "";
+  }
+});
