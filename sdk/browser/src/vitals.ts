@@ -98,7 +98,7 @@ interface MetricLike {
   rating?: VitalRating;
   navigationType?: string;
   entries?: PerformanceEntry[];
-  attribution?: Record<string, unknown>;
+  attribution?: object;
 }
 
 interface State {
@@ -245,13 +245,13 @@ function takeProfile(current: State, host: VitalsHost): void {
   const options = current.options;
   if (profiling || options === null || !options.profiling || current.stopped || host.Profiler === undefined) return;
   profiling = true;
-  inflight = captureProfile(current, host, options);
+  inflight = captureProfile(current, host.Profiler, options);
 }
 
-async function captureProfile(current: State, host: VitalsHost, options: VitalsOptions): Promise<void> {
+async function captureProfile(current: State, Profiler: ProfilerConstructor, options: VitalsOptions): Promise<void> {
   let trace: ProfilerTrace | null = null;
   try {
-    const profiler = new host.Profiler({
+    const profiler = new Profiler({
       sampleInterval: PROFILE_SAMPLE_INTERVAL_MS,
       maxBufferSize: MAX_PROFILE_SAMPLES,
     });
@@ -350,7 +350,7 @@ export interface MappedVital {
  * node is already gone, and redaction still runs on egress.
  */
 export function mapMetric(metric: MetricLike, maskAllText = false): MappedVital {
-  const attribution = metric.attribution ?? {};
+  const attribution = recordOf(metric.attribution);
   const loaf = scriptsFromFrames(attribution.longAnimationFrameEntries);
   const longest = scriptEntry(attribution.longestScript);
   if (loaf.length === 0 && longest !== null) loaf.push(...mapScripts([longest]));
@@ -406,7 +406,7 @@ function nodeOf(record: Record<string, unknown>, key: string): Node | null {
 }
 
 function lcpElement(metric: MetricLike): Node | null {
-  const fromAttribution = metric.attribution ? nodeOf(recordOf(metric.attribution.lcpEntry), "element") : null;
+  const fromAttribution = nodeOf(recordOf(recordOf(metric.attribution).lcpEntry), "element");
   if (fromAttribution) return fromAttribution;
   const first = metric.entries?.[0];
   return first ? nodeOf(recordOf(first), "element") : null;
@@ -545,7 +545,7 @@ export async function startWebVitals(currentOptions: () => VitalsOptions | null)
   const report = (metric: MetricWithAttribution) => {
     const options = currentOptions();
     if (options === null) return;
-    const record = buildRecord(options, mapMetric(metric as MetricLike, options.maskAllText === true));
+    const record = buildRecord(options, mapMetric(metric, options.maskAllText === true));
     if (record === null) return;
     try {
       options.enqueue(record);

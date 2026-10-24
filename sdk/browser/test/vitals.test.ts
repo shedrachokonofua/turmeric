@@ -9,6 +9,8 @@ import {
   mapMetric,
   mapScripts,
   stopVitals,
+  emptyAttribution,
+  profileSettled,
   type VitalsHost,
   type VitalsOptions,
 } from "../src/vitals.ts";
