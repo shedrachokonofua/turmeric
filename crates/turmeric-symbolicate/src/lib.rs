@@ -59,7 +59,7 @@ pub trait Artifacts: Send {
         limit: usize,
     ) -> impl Future<Output = Result<(), Reason>> + Send {
         let _ = (key, limit);
-        async { Err(Reason::MissingMap) }
+        async { Ok(()) }
     }
     /// Bytes stored for `key`, after [`Self::load_map`] for a miss. Return
     /// `MissingMap` when absent, `OversizedMap` when the object exceeds
