@@ -201,18 +201,7 @@ async fn replay_restores_chunks_authorizes_assets_and_fails_closed() {
     };
     for seq in (0u64..=258).step_by(2) {
         let events = json!([{"type": 2, "data": {"seq": seq}}]);
-        records.push(
-            put_chunk(
-                &storage,
-                &project,
-                many,
-                seq,
-                &many_dek,
-                &many_ref,
-                &events,
-            )
-            .await,
-        );
+        records.push(put_chunk(&storage, &project, many, seq, &many_dek, &many_ref, &events).await);
     }
     turmeric_store::capture::insert_replay(
         &client,
@@ -273,10 +262,7 @@ async fn replay_restores_chunks_authorizes_assets_and_fails_closed() {
         .map(|seq| seq.to_string())
         .collect::<Vec<_>>()
         .join(",");
-    assert_eq!(
-        response.headers()["x-replay-gaps"],
-        capped_gaps.as_str()
-    );
+    assert_eq!(response.headers()["x-replay-gaps"], capped_gaps.as_str());
     assert_eq!(response.headers()["x-replay-gaps-truncated"], "true");
     let body = to_bytes(response.into_body(), usize::MAX)
         .await

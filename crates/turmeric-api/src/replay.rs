@@ -281,11 +281,7 @@ struct Gaps {
 /// adversarial `seq` costs one row, not one iteration per absent number.
 /// At most [`GAP_RUN_LIMIT`] runs are materialised; the query asks for one
 /// extra row to distinguish an exact list from a truncated one.
-async fn load_gaps(
-    state: &AppState,
-    project: &str,
-    session_id: &str,
-) -> Result<Gaps, Problem> {
+async fn load_gaps(state: &AppState, project: &str, session_id: &str) -> Result<Gaps, Problem> {
     let rows = state
         .clickhouse
         .query(concat!(
@@ -420,10 +416,7 @@ where
         headers.insert(GAPS_HEADER, value);
     }
     if gaps.truncated {
-        headers.insert(
-            GAPS_TRUNCATED_HEADER,
-            HeaderValue::from_static("true"),
-        );
+        headers.insert(GAPS_TRUNCATED_HEADER, HeaderValue::from_static("true"));
     }
     response
 }
