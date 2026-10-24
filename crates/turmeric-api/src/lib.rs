@@ -5,6 +5,7 @@
 pub mod assets;
 pub mod edge;
 pub mod events;
+pub mod replay;
 
 pub use edge::EdgeSettings;
 
@@ -36,6 +37,12 @@ pub struct AppState {
     /// HTTP metrics (spec §18); injected so tests assert recordings from a
     /// fresh in-memory handle instead of the process-global one.
     pub metrics: Metrics,
+    /// Object storage for replay chunks and assets. `None` when this
+    /// deployment stores no objects; replay routes then answer 500.
+    pub objects: Option<turmeric_objects::Storage>,
+    /// Project KEKs that unwrap session DEKs. `None` when replay is off.
+    /// Lookups run per request; unwrapped DEKs are not retained.
+    pub kek_lookup: Option<replay::KekLookup>,
 }
 
 /// Everything the API role needs to start. `api_token` is compared against the
@@ -46,6 +53,8 @@ pub struct ServeSettings {
     pub api_token: String,
     pub clickhouse: clickhouse::Client,
     pub edge: EdgeSettings,
+    pub objects: Option<turmeric_objects::Storage>,
+    pub kek_lookup: Option<replay::KekLookup>,
 }
 
 /// Binds `listen` and serves until `shutdown` resolves. The bind is the first
@@ -62,6 +71,8 @@ pub async fn serve(
         clickhouse: settings.clickhouse,
         edge: settings.edge.into(),
         metrics: turmeric_telemetry::metrics(),
+        objects: settings.objects,
+        kek_lookup: settings.kek_lookup,
     };
     let listener = tokio::net::TcpListener::bind(listen)
         .await
@@ -76,6 +87,14 @@ pub fn router(state: AppState) -> Router {
     let api = Router::new()
         .route("/api/v1/events", get(events::list))
         .route("/api/v1/events/counts", get(events::counts))
+        .route(
+            "/api/v1/projects/{project}/sessions/{session_id}/replay",
+            get(replay::stream).delete(replay::shred),
+        )
+        .route(
+            "/api/v1/projects/{project}/sessions/{session_id}/replay/assets/{hash}",
+            get(replay::asset),
+        )
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             require_bearer,
@@ -163,12 +182,40 @@ impl Problem {
         }
     }
 
+    pub fn forbidden() -> Self {
+        Self {
+            status: StatusCode::FORBIDDEN,
+            title: "Forbidden",
+            detail: "the token is not valid for this project".into(),
+        }
+    }
+
+    pub fn not_found() -> Self {
+        Self::not_found_detail("not found")
+    }
+
+    pub fn not_found_detail(detail: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::NOT_FOUND,
+            title: "Not Found",
+            detail: detail.into(),
+        }
+    }
+
     pub fn internal() -> Self {
         Self {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             title: "Internal Server Error",
             detail: "the query failed".into(),
         }
+    }
+
+    pub fn status_code(&self) -> StatusCode {
+        self.status
+    }
+
+    pub fn detail(&self) -> &str {
+        &self.detail
     }
 }
 
@@ -224,6 +271,8 @@ mod tests {
             clickhouse: clickhouse::Client::default().with_url("http://127.0.0.1:1"),
             edge: EdgeSettings::default().into(),
             metrics: Metrics::in_memory(),
+            objects: None,
+            kek_lookup: None,
         })
     }
 
@@ -318,6 +367,8 @@ mod tests {
             clickhouse: clickhouse::Client::default().with_url("http://127.0.0.1:1"),
             edge: EdgeSettings::default().into(),
             metrics: metrics.clone(),
+            objects: None,
+            kek_lookup: None,
         });
         for path in ["/healthz", "/api/v1/events", "/no-such-route"] {
             let response = app

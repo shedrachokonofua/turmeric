@@ -60,6 +60,8 @@ fn app() -> axum::Router {
         clickhouse: clickhouse::Client::default().with_url("http://127.0.0.1:1"),
         edge: edge().into(),
         metrics: turmeric_telemetry::Metrics::in_memory(),
+        objects: None,
+        kek_lookup: None,
     })
 }
 
@@ -223,6 +225,8 @@ async fn empty_credentials_reject_everything() {
         }
         .into(),
         metrics: turmeric_telemetry::Metrics::in_memory(),
+        objects: None,
+        kek_lookup: None,
     };
     let response = router(state)
         .oneshot(

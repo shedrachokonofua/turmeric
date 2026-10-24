@@ -123,12 +123,19 @@ fn init_telemetry(role: &str) -> turmeric_telemetry::Guard {
 }
 
 fn run_api(config: &Config) -> Result<()> {
+    use std::sync::Arc;
+    let keks = config
+        .replay
+        .as_ref()
+        .map(|replay| Arc::new(replay.keks.clone()));
     let settings = turmeric_api::ServeSettings {
         listen: config.api.listen,
         project_id: config.project.id.clone(),
         api_token: config.project.api_token.clone().unwrap_or_default(),
         clickhouse: clickhouse_client(config),
         edge: edge_settings(config),
+        objects: object_storage(config)?,
+        kek_lookup: keks.map(turmeric_api::replay::kek_lookup),
     };
     tokio::runtime::Runtime::new()
         .context("starting the async runtime")?
