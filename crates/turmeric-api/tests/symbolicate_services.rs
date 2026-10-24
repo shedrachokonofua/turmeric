@@ -83,9 +83,8 @@ async fn uploaded_map_symbolicates_the_inserted_error_row() {
         objects: Some(storage.clone()),
         kek_lookup: None,
     });
-    let path = format!(
-        "/api/v1/projects/{project}/releases/{release}/sourcemaps/assets%2Fapp.js.map"
-    );
+    let path =
+        format!("/api/v1/projects/{project}/releases/{release}/sourcemaps/assets%2Fapp.js.map");
     let uploaded = app
         .oneshot(
             Request::builder()
@@ -98,9 +97,8 @@ async fn uploaded_map_symbolicates_the_inserted_error_row() {
         .await
         .unwrap();
     assert_eq!(uploaded.status(), StatusCode::NO_CONTENT);
-    let broken = format!(
-        "/api/v1/projects/{project}/releases/{release}/sourcemaps/assets%2Fbroken.js.map"
-    );
+    let broken =
+        format!("/api/v1/projects/{project}/releases/{release}/sourcemaps/assets%2Fbroken.js.map");
     let invalid = router(AppState {
         project_id: project.clone().into(),
         api_token: "token".into(),
