@@ -97,6 +97,7 @@ export function createDetector(
   let score = 0;
   let serial = 0;
   let page = "";
+  let left = false;
   let group = "";
   let pageClicks = 0;
   let visible = true;
@@ -109,6 +110,7 @@ export function createDetector(
   let scroll: { y: number; direction: number } | undefined;
   const windows = new Map<string, number[]>();
   const fields = new Map<number, boolean>();
+  const hovers = new Map<number, boolean>();
 
   function publish(type: string, properties: Record<string, unknown> = {}, id = `signal:${++serial}`): void {
     counts[type] = (counts[type] ?? 0) + 1;
@@ -134,6 +136,8 @@ export function createDetector(
   }
 
   function leave(at: number): void {
+    if (left) return;
+    left = true;
     idle(at);
     if (!pageClicks && visibleMs + (visible ? at - visibleStart : 0) >= limits.zeroClickMs) publish("zero_click_page");
     emit({ id: `score:${++serial}`, name: "$frustration_score", properties: {
@@ -162,6 +166,7 @@ export function createDetector(
   return (fact: Fact) => {
     if (fact.kind === "page") {
       if (page) leave(fact.at);
+      left = false;
       page = fact.path;
       group = fact.group ?? fact.path.replace(/\/(?:\d+|[0-9a-f]{8}-[0-9a-f-]{27,}|[0-9a-f]{16,})(?=\/|$)/gi, "/:id");
       counts = {}; score = 0; pageClicks = 0; visibleMs = 0; visibleStart = fact.at;
@@ -205,6 +210,9 @@ export function createDetector(
       }
     }
     if (fact.kind === "hover") {
+      if (hovers.get(fact.target) === fact.entered) return;
+      hovers.set(fact.target, fact.entered);
+      if (hovers.size > 100) hovers.delete(hovers.keys().next().value!);
       repeat(`hover:${fact.target}`, "hover_thrash", fact.at, limits.hoverTransitions);
       return;
     }

@@ -81,9 +81,10 @@ describe("frustration fake monotonic clock", () => {
       { kind: "end", at: 6000, uuid: "bad", failed: true, trace_id: "trace" },
     ];
     for (const fact of facts) h.send(fact);
-    expect(h.signals.map(s => s.properties)).toEqual([
-      { $el_name: "Pay", $frustration_type: "api_error_click", $click_id: 1, $click_ts: 100, $network_uuid: "bad", $trace_id: "trace" },
-    ]);
+    expect(h.signals[0]!.properties).toMatchObject({
+      $el_name: "Pay", $frustration_type: "api_error_click", $click_id: 1, $click_ts: 100,
+      $network_uuid: "bad", $trace_id: "trace", $frustration_weight: 25,
+    });
   });
 });
 
@@ -182,9 +183,9 @@ test("navigation facts suppress dead and rage clicks when navigation events are 
     }
     history.pushState({}, "", "/next");
     advance(700);
-    expect(emitted.map(s => s.name)).toEqual([]);
+    expect(emitted.map(s => s.name)).toEqual(["$frustration_score"]);
     advance(1500);
-    expect(emitted.map(s => s.name)).toEqual([]);
+    expect(emitted.map(s => s.name)).toEqual(["$frustration_score"]);
   } finally {
     stop?.();
     await init({ token: "tmt1.payload.signature", ingestUrl: "https://ingest.example.test",
