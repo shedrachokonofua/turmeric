@@ -18,12 +18,12 @@ const TOKEN = "tmt1.payload.signature";
 test("rollover-triggering INP uses the new session despite capture listener delay", async () => {
   let now = Date.now();
   const { turmeric } = await instance({ clock: () => now, features: { vitals: true }, schedule: () => {} });
-  const oldSession = turmeric.sessionId();
+  const oldSession = turmeric.getSessionId();
   now += 30 * 60 * 1000 + 100;
   const interactionTime = now - performance.timeOrigin;
   now += 5;
   turmeric.capture("click");
-  const newSession = turmeric.sessionId();
+  const newSession = turmeric.getSessionId();
   expect(newSession).not.toBe(oldSession);
   const options = Reflect.get(globalThis, Symbol.for("turmeric.vitals")).options as VitalsOptions;
   const record = recordMetric(options, { name: "INP", value: 80, attribution: { interactionTime } });
