@@ -33,8 +33,7 @@ pub struct DedupeOutcome {
 static CSS_URI: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"data:[^\s\"')]+"#).expect("constant regex"));
 static REFERENCE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"asset:assets/[a-z0-9_-]+/[a-f0-9]{64}#[A-Za-z0-9_-]+")
-        .expect("constant regex")
+    Regex::new(r"asset:assets/[a-z0-9_-]+/[a-f0-9]{64}#[A-Za-z0-9_-]+").expect("constant regex")
 });
 
 #[derive(Serialize, Deserialize)]
@@ -93,7 +92,9 @@ fn walk(project: &str, value: &mut Value, min: usize, out: &mut DedupeOutcome) {
 }
 
 fn text(project: &str, value: &str, min: usize, out: &mut DedupeOutcome) -> String {
-    if value.starts_with("data:") && let Some(uri) = uri(project, value, min, out) {
+    if value.starts_with("data:")
+        && let Some(uri) = uri(project, value, min, out)
+    {
         return uri;
     }
     let replaced = CSS_URI.replace_all(value, |caps: &regex::Captures<'_>| {
@@ -105,14 +106,23 @@ fn text(project: &str, value: &str, min: usize, out: &mut DedupeOutcome) -> Stri
 fn uri(project: &str, value: &str, min: usize, out: &mut DedupeOutcome) -> Option<String> {
     let (header, payload) = value.strip_prefix("data:")?.split_once(',')?;
     let mime = header.split(';').next()?.to_ascii_lowercase();
-    if !(mime.starts_with("image/") || mime.starts_with("font/")
-        || mime.starts_with("application/font-") || mime.starts_with("application/x-font-")
-        || mime == "application/octet-stream" || mime.starts_with("text/")) {
+    if !(mime.starts_with("image/")
+        || mime.starts_with("font/")
+        || mime.starts_with("application/font-")
+        || mime.starts_with("application/x-font-")
+        || mime == "application/octet-stream"
+        || mime.starts_with("text/"))
+    {
         return None;
     }
-    let base64 = header.split(';').any(|part| part.eq_ignore_ascii_case("base64"));
+    let base64 = header
+        .split(';')
+        .any(|part| part.eq_ignore_ascii_case("base64"));
     let mut repr = Representation {
-        header: header.into(), percent: None, whitespace: Vec::new(), padded: true,
+        header: header.into(),
+        percent: None,
+        whitespace: Vec::new(),
+        padded: true,
     };
     let bytes = if base64 {
         let mut compact = String::new();
@@ -124,7 +134,9 @@ fn uri(project: &str, value: &str, min: usize, out: &mut DedupeOutcome) -> Optio
             }
         }
         repr.padded = compact.ends_with('=');
-        base64::engine::general_purpose::STANDARD_PAD_INDIFFERENT.decode(compact).ok()?
+        base64::engine::general_purpose::STANDARD_PAD_INDIFFERENT
+            .decode(compact)
+            .ok()?
     } else {
         let mut bytes = Vec::new();
         let mut layout = String::new();
@@ -175,40 +187,64 @@ fn record(project: &str, bytes: Vec<u8>, out: &mut DedupeOutcome) -> String {
     }
     let key = format!("assets/{project}/{hash}");
     out.extracted_bytes = out.extracted_bytes.saturating_add(bytes.len() as u64);
-    out.assets.entry(key.clone()).or_insert_with(|| ExtractedAsset {
-        key: key.clone(), hash, bytes,
-    });
+    out.assets
+        .entry(key.clone())
+        .or_insert_with(|| ExtractedAsset {
+            key: key.clone(),
+            hash,
+            bytes,
+        });
     key
 }
 
 fn render(bytes: &[u8], repr: &Representation) -> Option<String> {
     let payload = if let Some(layout) = &repr.percent {
-        if layout.len() != bytes.len() { return None; }
+        if layout.len() != bytes.len() {
+            return None;
+        }
         let mut payload = Vec::new();
         for (&byte, mode) in bytes.iter().zip(layout.bytes()) {
             if mode == b'r' {
                 payload.push(byte);
             } else {
                 let flags = mode.checked_sub(b'0')?;
-                if flags > 3 { return None; }
+                if flags > 3 {
+                    return None;
+                }
                 payload.push(b'%');
                 let digits = format!("{byte:02X}").into_bytes();
-                payload.push(if flags & 2 != 0 { digits[0].to_ascii_lowercase() } else { digits[0] });
-                payload.push(if flags & 1 != 0 { digits[1].to_ascii_lowercase() } else { digits[1] });
+                payload.push(if flags & 2 != 0 {
+                    digits[0].to_ascii_lowercase()
+                } else {
+                    digits[0]
+                });
+                payload.push(if flags & 1 != 0 {
+                    digits[1].to_ascii_lowercase()
+                } else {
+                    digits[1]
+                });
             }
         }
         String::from_utf8(payload).ok()?
     } else {
-        let encoded = if repr.padded { STANDARD.encode(bytes) } else { base64::engine::general_purpose::STANDARD_NO_PAD.encode(bytes) };
+        let encoded = if repr.padded {
+            STANDARD.encode(bytes)
+        } else {
+            base64::engine::general_purpose::STANDARD_NO_PAD.encode(bytes)
+        };
         let mut payload = String::new();
         let mut spaces = repr.whitespace.iter().peekable();
         for i in 0..=encoded.len() {
             while spaces.peek().is_some_and(|(at, _)| *at == i) {
                 payload.push(spaces.next()?.1);
             }
-            if let Some(&ch) = encoded.as_bytes().get(i) { payload.push(char::from(ch)); }
+            if let Some(&ch) = encoded.as_bytes().get(i) {
+                payload.push(char::from(ch));
+            }
         }
-        if spaces.next().is_some() { return None; }
+        if spaces.next().is_some() {
+            return None;
+        }
         payload
     };
     Some(format!("data:{},{payload}", repr.header))
@@ -218,7 +254,9 @@ fn render(bytes: &[u8], repr: &Representation) -> Option<String> {
 pub fn reinline(events: &mut Value, lookup: &dyn Fn(&str) -> Option<Vec<u8>>) {
     match events {
         Value::Array(items) => {
-            for item in items { reinline(item, lookup); }
+            for item in items {
+                reinline(item, lookup);
+            }
         }
         Value::Object(map) => {
             if let Some(key) = map.get("_cssRef").and_then(Value::as_str)
@@ -228,18 +266,23 @@ pub fn reinline(events: &mut Value, lookup: &dyn Fn(&str) -> Option<Vec<u8>>) {
                 map.remove("_cssRef");
                 map.insert("_cssText".into(), Value::String(css));
             }
-            for value in map.values_mut() { reinline(value, lookup); }
+            for value in map.values_mut() {
+                reinline(value, lookup);
+            }
         }
         Value::String(text) => {
-            *text = REFERENCE.replace_all(text, |caps: &regex::Captures<'_>| {
-                let reference = &caps[0];
-                let restored = (|| {
-                    let (key, metadata) = reference.strip_prefix("asset:")?.split_once('#')?;
-                    let repr: Representation = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(metadata).ok()?).ok()?;
-                    render(&lookup(key)?, &repr)
-                })();
-                restored.unwrap_or_else(|| reference.into())
-            }).into_owned();
+            *text = REFERENCE
+                .replace_all(text, |caps: &regex::Captures<'_>| {
+                    let reference = &caps[0];
+                    let restored = (|| {
+                        let (key, metadata) = reference.strip_prefix("asset:")?.split_once('#')?;
+                        let repr: Representation =
+                            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(metadata).ok()?).ok()?;
+                        render(&lookup(key)?, &repr)
+                    })();
+                    restored.unwrap_or_else(|| reference.into())
+                })
+                .into_owned();
         }
         _ => {}
     }
@@ -260,9 +303,15 @@ mod tests {
         }]);
         let out = dedupe("dev", &events, 1);
         assert!(out.assets.values().any(|asset| asset.bytes == [0, 1, 2, 3]));
-        assert!(out.assets.values().any(|asset| String::from_utf8_lossy(&asset.bytes).contains("asset:assets/dev/")));
+        assert!(
+            out.assets
+                .values()
+                .any(|asset| String::from_utf8_lossy(&asset.bytes).contains("asset:assets/dev/"))
+        );
         let mut restored = out.events.clone();
-        reinline(&mut restored, &|key| out.assets.get(key).map(|a| a.bytes.clone()));
+        reinline(&mut restored, &|key| {
+            out.assets.get(key).map(|a| a.bytes.clone())
+        });
         assert_eq!(restored, events);
     }
 
@@ -280,19 +329,31 @@ mod tests {
                 assert!(!String::from_utf8_lossy(&asset.bytes).contains("ada@example.com"));
             }
             let mut restored = out.events.clone();
-            reinline(&mut restored, &|key| out.assets.get(key).map(|a| a.bytes.clone()));
-            assert_eq!(restored[0]["src"], format!("data:image/svg+xml;base64,{}", STANDARD.encode("<svg>[REDACTED:email]</svg>")));
+            reinline(&mut restored, &|key| {
+                out.assets.get(key).map(|a| a.bytes.clone())
+            });
+            assert_eq!(
+                restored[0]["src"],
+                format!(
+                    "data:image/svg+xml;base64,{}",
+                    STANDARD.encode("<svg>[REDACTED:email]</svg>")
+                )
+            );
             assert_eq!(restored[0]["textContent"], "[REDACTED:email]");
         }
     }
 
     #[test]
     fn dedupe_shares_bytes_not_uri_metadata_and_scopes_projects() {
-        let events = json!([{"src":"data:image/png;base64,AQID", "font":"data:font/woff,%01%02%03"}]);
+        let events =
+            json!([{"src":"data:image/png;base64,AQID", "font":"data:font/woff,%01%02%03"}]);
         let out = dedupe("dev", &events, 3);
         assert_eq!(out.assets.len(), 1);
         assert_eq!(out.extracted_bytes, 6);
-        assert_ne!(out.assets.keys().next(), dedupe("other", &events, 3).assets.keys().next());
+        assert_ne!(
+            out.assets.keys().next(),
+            dedupe("other", &events, 3).assets.keys().next()
+        );
         let mut missing = out.events.clone();
         reinline(&mut missing, &|_| None);
         assert_eq!(missing, out.events);

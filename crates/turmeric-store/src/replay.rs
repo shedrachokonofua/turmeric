@@ -57,7 +57,10 @@ pub async fn open_session(
     active: &Kek,
     lookup: &KekLookup,
 ) -> Result<SessionKey, ReplayError> {
-    open_session_inner(storage, project_id, session_id, active, lookup, |_| std::future::ready(())).await
+    open_session_inner(storage, project_id, session_id, active, lookup, |_| {
+        std::future::ready(())
+    })
+    .await
 }
 
 async fn open_session_inner<F, Fut>(
@@ -84,7 +87,14 @@ where
     } else {
         let candidate = replay_crypto::random_dek()?;
         let wrap = replay_crypto::wrap_dek(active, &candidate)?;
-        match storage.put_if_absent(&key_ref, Bytes::from(wrap), Some("application/octet-stream")).await? {
+        match storage
+            .put_if_absent(
+                &key_ref,
+                Bytes::from(wrap),
+                Some("application/octet-stream"),
+            )
+            .await?
+        {
             PutOutcome::Created => Some(candidate),
             PutOutcome::AlreadyExists => read_dek(storage, &key_ref, lookup).await?,
         }
@@ -96,7 +106,9 @@ where
         storage.delete(&key_ref).await?;
         return Ok(SessionKey::Shredded);
     }
-    let dek = dek.ok_or_else(|| ObjectError::NotFound { target: key_ref.clone() })?;
+    let dek = dek.ok_or_else(|| ObjectError::NotFound {
+        target: key_ref.clone(),
+    })?;
     Ok(SessionKey::Open { dek, key_ref })
 }
 
@@ -159,7 +171,13 @@ pub async fn shred_session(
 ) -> Result<(), ReplayError> {
     let tombstone = keys::replay_key(project_id, session_id, SHREDDED_SEGMENT)?;
     let key_ref = keys::replay_key(project_id, session_id, KEY_SEGMENT)?;
-    storage.put_if_absent(&tombstone, Bytes::from_static(b"shredded"), Some("application/octet-stream")).await?;
+    storage
+        .put_if_absent(
+            &tombstone,
+            Bytes::from_static(b"shredded"),
+            Some("application/octet-stream"),
+        )
+        .await?;
     match storage.delete(&key_ref).await {
         Ok(()) => Ok(()),
         Err(error) if error.is_not_found() => Ok(()),
