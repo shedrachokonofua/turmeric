@@ -108,7 +108,8 @@ for (const mode of ["enabled", "failure", "disabled", "cookieless"] as const) {
     if (mode === "enabled" || mode === "failure") {
       await expect.poll(() => urls.length).toBe(3);
       await page.locator("#dead").click({ clickCount: 3 });
-      expect(urls.sort()).toEqual(manifest.outputs.map((name: string) => `${origin}/_turmeric/s/${name}`).sort());
+      // The catalog also contains replay-only assets, which stay lazy here.
+      expect(urls.sort()).toEqual([manifest.entry, manifest.assets.vitals, manifest.assets.frustration].map(name => `${origin}/_turmeric/s/${name}`).sort());
       await expect.poll(() => responses.length).toBe(mode === "enabled" ? 3 : 2);
     } else {
       await page.waitForTimeout(500);

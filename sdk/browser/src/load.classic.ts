@@ -29,3 +29,9 @@ export function loadAsset(id: AssetId): Promise<unknown> {
   loaded.set(id, pending);
   return pending;
 }
+
+export function replayCompressionWorker(): Worker | null {
+  const name = ASSET_MANIFEST["replay-gzip"];
+  if (!base || !name) return null;
+  return new Worker(new URL(name, base));
+}
