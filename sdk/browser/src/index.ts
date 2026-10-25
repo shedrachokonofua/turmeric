@@ -299,7 +299,7 @@ async function startInit(opts: TurmericOptions, generation: number): Promise<Tur
         recorder = await install({
           partition: destinationOf(opts.ingestUrl, opts.token), tokens, ingestUrl: opts.ingestUrl,
           origin: opts.origin, fetch: opts.fetch, sendBeacon: opts.sendBeacon, schedule: opts.schedule,
-          session: () => sessionId(false),
+          session: () => observeSession(sessionId(false)),
           sampled: () => isSessionSampled(sessionId(false), opts.sampleRate ?? 1),
           active: replayActive, maskAllText: opts.maskAllText === true,
           canvas: features.canvas, maskRegions: opts.maskCanvasRegions,

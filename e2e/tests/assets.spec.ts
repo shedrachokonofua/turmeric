@@ -86,7 +86,7 @@ test("classic recorder uploads masked snapshots and mutations, rotates snapshots
       features: { replay: true, vitals: false, frustration: false, network: false, console: false, errors: false, navigation: false, autocapture: false },
       schedule: () => {},
     });
-    Reflect.set(window, "recorderSmoke", { sdk, rotate: () => { now += 31 * 60_000; return sdk.getSessionId(); } });
+    Reflect.set(window, "recorderSmoke", { sdk, rotate: () => { now += 31 * 60_000; document.querySelector("#mutable")!.textContent = "rollover-visible"; } });
   });
   await expect.poll(() => page.evaluate(() => Reflect.get(globalThis, Symbol.for("turmeric.asset.recorder")) !== undefined)).toBe(true);
   await page.waitForTimeout(300);
@@ -97,11 +97,16 @@ test("classic recorder uploads masked snapshots and mutations, rotates snapshots
   expect(JSON.stringify(chunks)).toContain("mutation-visible");
   expect(JSON.stringify(chunks)).not.toMatch(/MASK_SECRET|BLOCK_SECRET|INPUT_SECRET/);
   const oldSession = chunks[0]!.session_id;
-  const newSession = await page.evaluate(() => Reflect.get(window, "recorderSmoke").rotate());
-  expect(newSession).not.toBe(oldSession);
+  await page.evaluate(() => Reflect.get(window, "recorderSmoke").rotate());
   await page.waitForTimeout(100);
+  const newSession = await page.evaluate(() => Reflect.get(window, "recorderSmoke").sdk.getSessionId());
+  expect(newSession).not.toBe(oldSession);
   await page.evaluate(() => Reflect.get(window, "recorderSmoke").sdk.flush());
   await expect.poll(() => chunks.some(chunk => chunk.session_id === newSession && chunk.events.some(event => event.type === 2))).toBe(true);
+  const nextEvents = chunks.filter(chunk => chunk.session_id === newSession).flatMap(chunk => chunk.events);
+  const snapshotIndex = nextEvents.findIndex(event => event.type === 2);
+  expect(nextEvents.slice(0, snapshotIndex).some(event => event.type === 3)).toBe(false);
+  expect(nextEvents.slice(snapshotIndex + 1).some(event => event.type === 3)).toBe(false);
   await page.locator("#mutable").evaluate(node => { node.textContent = "final-beacon-visible"; });
   await page.waitForTimeout(100);
   await page.evaluate(() => dispatchEvent(new Event("pagehide")));

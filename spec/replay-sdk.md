@@ -47,3 +47,30 @@ browser's shared 64 KiB). Oversized chunks remain durable. Beacon acceptance
 is not PubAck: a queued beacon keeps its durable chunk for acknowledged replay.
 Beacon quota reservations remain for the document lifetime because the browser
 exposes no completion callback. Keepalive reservations release on completion.
+
+## Lazy browser recorder
+
+The standalone immutable classic recorder installs at
+`Symbol.for("turmeric.asset.recorder")`. Replay consent, the replay switch,
+session sampling and non-cookieless identity gate idle loading. Every observed
+session transition re-evaluates sampling, including initially unsampled sessions.
+Recorder epochs discard callbacks from a retired mirror; a new session waits
+for delivery's session boundary before starting its full snapshot.
+
+Inputs are always masked. `data-turmeric-mask` takes precedence over
+`data-turmeric-unmask`; `data-turmeric-block` excludes subtrees. Canvas hooks
+remain disabled; optional bitmap capture requires explicit region masks, and
+a null mask skips the frame. Load failure emits `$replay_blocked` without
+stopping core capture.
+
+`bun run size` reports recorder raw/gzip bytes independently of performance
+assets and startup, enforces the recorder gzip budget in `size-cap.json`, and
+rejects recorder/rrweb code in the startup graph.
+
+### Change Log
+
+- Recorder session generations prevent stale mutations crossing snapshots;
+  sampled sessions can activate recording after an unsampled initial session.
+- Separate recorder size enforcement and real classic Chromium upload coverage
+  include masked snapshots, mutations, session snapshots and pagehide handoff.
+
