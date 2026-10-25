@@ -212,8 +212,6 @@ try {
     mode.exporters = structuredClone(received);
     for (const role of Object.keys(roles)) mode.rssMiB[role] = Math.max(...mode.idleSamples[role]!);
     await Promise.all(Object.values(roles).map(stop));
-    assert(Object.values(mode.rssMiB).every(value => Number(value) < budgets.idleRoleRssMiB), "warmed idle RSS budget");
-    assert(mode.throughput.p99Ms <= budgets.ingestP99MsTarget, "p99 latency target");
   }
   const original = await topology();
   const leaderIndex = Number(original.cluster.leader.replace("budget-", ""));
@@ -224,6 +222,10 @@ try {
   for (const proof of report.modes.at(-1)!.channelProof) {
     const message = await stored(survivorPort, { seq: proof.sequence });
     assert(object(JSON.parse(Buffer.from(message.message.data, "base64").toString())).batch_id === proof.batchId, "acknowledged channel survives leader loss");
+  }
+  for (const mode of report.modes) {
+    assert(Object.values(mode.rssMiB).every(value => value < budgets.idleRoleRssMiB), "warmed idle RSS budget");
+    assert(mode.throughput!.p99Ms <= budgets.ingestP99MsTarget, "p99 latency target");
   }
   report.passed = true;
 } catch (error) { report.error = String(error); throw error; }
