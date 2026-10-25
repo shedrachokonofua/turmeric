@@ -33,6 +33,7 @@ test("deployed recorder forwards cross-origin children and masks shadow trees an
     await route.fulfill({ response, body: (await response.text()).replace('id="turmeric-config"', 'id="boundary-config"') });
   });
   await page.goto(`${edge}/replay?boundaries=1`);
+  await expect.poll(() => page.evaluate(() => typeof Reflect.get(window, "turmeric"))).toBe("function");
   const session = await page.evaluate(async () => {
     for (const [id, text] of [["shadow-visible", "shadow-snapshot-visible"], ["shadow-private", "SHADOW_SECRET"]]) {
       document.getElementById(id!)!.attachShadow({ mode: "open" }).innerHTML = `<span>${text}</span><input value="SHADOW_INPUT_SECRET">`;

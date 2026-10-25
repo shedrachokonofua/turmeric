@@ -15,6 +15,11 @@ test("current deployed manifest satisfies classic and ESM graph budgets", async 
   await mkdir(out, { recursive: true });
   // Persist before assertions so an overrun still leaves its exact graph.
   await writeFile(resolve(out, "graph.json"), JSON.stringify(report, null, 2));
+  for (const result of Object.values(report.measurements)) {
+    for (const name of [...result.startup, ...result.lazy, ...result.recorder]) {
+      await writeFile(resolve(out, name), readFileSync(resolve(dist, name)));
+    }
+  }
   for (const name of report.manifest.outputs) {
     const response = await request.get(`http://127.0.0.1:4174/_turmeric/s/${name}`);
     expect(response.status()).toBe(200);
