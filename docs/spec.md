@@ -174,6 +174,14 @@ route coverage lives in `e2e/tests/assets.spec.ts`; the service-independent
 `sdk-assets` example mounts the same production router, not a second server
 implementation. Graph budgets and real-service delivery remain e2e gates.
 
+The classic startup size gate measures the standalone entry, not optional URL
+strings embedded in its catalog. The measured injected baseline is 16,688 gzip
+bytes (the earlier 14,646-byte baseline measured ESM); the existing 10% growth
+allowance gives an 18,357-byte cap. Optional vitals/profiling and frustration
+leaves total 16,422 gzip bytes, reported separately rather than charged as
+eager imports. This regression allowance does not replace the spec §23 graph
+budgets, which remain a dependent e2e acceptance requirement.
+
 ### SDK console and error capture
 
 `features.console` captures `console.{log,info,warn,error,debug}`;
