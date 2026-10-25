@@ -7,6 +7,14 @@
   "sharedAssetMinBytes": 256,
   "storageTargetBytesPer1000": null,
   "ingestEventsPerSecondTarget": null,
-  "ingestP99MsTarget": null,
+  "ingestP99MsTarget": 250,
   "idleRoleRssMiB": 100
+  ,"runtime": {
+    "batches": 200,
+    "eventsPerBatch": 100,
+    "concurrency": 4,
+    "warmBatches": 4,
+    "idleSamples": 10,
+    "idleSampleMs": 500
+  }
 }
