@@ -7,6 +7,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { startHarnessServers } from "./server";
 
 export default async function globalSetup() {
+  if (process.env.TURMERIC_ASSET_SMOKE === "1") return await startHarnessServers();
   if (
     !process.env.TURMERIC_NATS_URL ||
     !process.env.TURMERIC_CLICKHOUSE_URL ||

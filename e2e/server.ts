@@ -47,6 +47,27 @@ function close(server: Server): Promise<void> {
 
 async function fixtureHandler(req: IncomingMessage, res: ServerResponse) {
   const path = new URL(req.url ?? "/", "http://127.0.0.1:4173").pathname;
+  if (/^\/sdk\/[0-9a-f]{16}\.js$/.test(path)) {
+    res.writeHead(307, { Location: `http://127.0.0.1:8081/_turmeric/s/${path.slice(5)}` }).end();
+    return;
+  }
+  if (path === "/nested/assets/page") {
+    const manifest = JSON.parse(await readFile(new URL("../sdk/browser/dist/manifest.json", import.meta.url), "utf8"));
+    const nonce = "asset-smoke-nonce";
+    res.writeHead(200, {
+      "Content-Type": "text/html",
+      "Content-Security-Policy": `script-src 'nonce-${nonce}' 'strict-dynamic'; object-src 'none'`,
+    });
+    const config = {
+      v: 1, token: `tmt1.e30.${"a".repeat(43)}`, session_id: "01900000-0000-7000-8000-000000000001",
+      distinct_id: null, user: null, ingest_url: "http://127.0.0.1:8081", renew_url: "/_turmeric/renew", release: null, cookieless: false,
+      consent: { analytics: true, replay: false, network: false },
+      remote_config: { version: 1, autocapture: false, canvas: false, console: false, errors: false, flush_interval_ms: 30000, frustration: true, mask_all_text: true, navigation: false, network: false, network_bodies: false, profiling: true, replay: false, sample_rate: 1, vitals: true },
+    };
+    const bootstrap = req.url?.includes("injected=1") ? `<script id="turmeric-config" type="application/json" nonce="${nonce}" data-turmeric="v1">${JSON.stringify(config)}</script>` : "";
+    res.end(`<html><head><base href="https://unrelated.invalid/base/"></head><body><button id="dead">Dead</button>${bootstrap}<script nonce="${nonce}" src="http://127.0.0.1:8081/_turmeric/s/${manifest.entry}"></script></body></html>`);
+    return;
+  }
   const asset = path === "/sdk/turmeric.iife.js"
     ? new URL("../sdk/browser/dist/turmeric.iife.js", import.meta.url)
     : path === "/fixture/app.js"

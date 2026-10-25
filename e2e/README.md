@@ -44,3 +44,22 @@ mkdir -p .caddy && xcaddy build "$(cd edge/caddy && go list -m -f '{{.Version}}'
 
 `e2e/tsconfig.json` includes `fixture/**/*.js`, so `bunx tsc --noEmit -p .` typechecks every harness script under `fixture/`. `fixture/plain/` is HTML only and must contain no turmeric code; a helper JS file added there is covered by that include and must stay free of turmeric as well.
 
+## Isolated Classic Asset Smoke
+
+This exercises the production Rust ingest asset router without backing services:
+
+```bash
+(cd sdk/browser && bun install --frozen-lockfile && bun run build)
+cargo run -p turmeric-ingest --example sdk-assets
+# In another terminal:
+cd e2e && bun install --frozen-lockfile
+TURMERIC_ASSET_SMOKE=1 bunx playwright test tests/assets.spec.ts
+```
+
+Restart the Rust host after rebuilding assets: the catalog is process-lifetime.
+Without smoke mode the same tests use the real ingest launched by global setup.
+They verify current SHA URLs, GET/HEAD/404, nested documents, cross-origin base,
+nonce CSP, auto-bootstrap, rage capture, failed optional loads and no optional
+requests under disabled/cookieless policy. Full service delivery and graph-size
+budgets remain in the dependent real-service e2e work.
+

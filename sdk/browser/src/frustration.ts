@@ -382,3 +382,5 @@ export function installFrustration(options: FrustrationOptions): () => void {
   Reflect.set(globalThis, STOP_KEY, stop);
   return stop;
 }
+
+Reflect.set(globalThis, Symbol.for("turmeric.asset.frustration"), { installFrustration });

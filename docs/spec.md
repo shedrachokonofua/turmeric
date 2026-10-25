@@ -149,6 +149,39 @@ Network capture increases the measured ESM gzip baseline from 9,985 to 12,299
 bytes (+2,314 bytes); the size cap retains 10% headroom.
 
 
+### SDK classic asset extension
+
+`sdk/browser/scripts/build.ts` cleans dist and builds standalone classic leaf
+bundles before the entry. Each filename is the first 16 lowercase SHA-256 hex
+digits of its final bytes plus `.js`. The entry embeds those final addresses;
+its own address therefore changes when any lazy dependency changes. There are
+no runtime module imports or shared chunks in the classic graph. Profiling is
+part of the lazy vitals leaf. ESM consumers retain native lazy imports in
+`turmeric.js`; `turmeric.iife.js` remains the manual classic entry alias.
+
+To add a lazy asset: extend `AssetId` and the build's leaf list, register the
+leaf's exports at `Symbol.for("turmeric.asset.<id>")`, add the native import
+branch in `load.ts`, and call `loadAsset` only behind effective consent and
+cookieless policy. `load.classic.ts` captures `currentScript.src` and `.nonce`
+synchronously, deduplicates concurrent loads, and resolves URLs against that
+script, never the document or its base element. A rejected optional load must
+not disable core capture. Do not add replay recording or uploads through this API
+without the replay consent and privacy contract.
+
+The ingest build embeds only `dist/classic`, populated from current manifest
+outputs. Run the SDK build before compiling release Rust artifacts. Browser
+route coverage lives in `e2e/tests/assets.spec.ts`; the service-independent
+`sdk-assets` example mounts the same production router, not a second server
+implementation. Graph budgets and real-service delivery remain e2e gates.
+
+The classic startup size gate measures the standalone entry, not optional URL
+strings embedded in its catalog. The measured injected baseline is 16,688 gzip
+bytes (the earlier 14,646-byte baseline measured ESM); the existing 10% growth
+allowance gives an 18,357-byte cap. Optional vitals/profiling and frustration
+leaves total 16,422 gzip bytes, reported separately rather than charged as
+eager imports. This regression allowance does not replace the spec §23 graph
+budgets, which remain a dependent e2e acceptance requirement.
+
 ### SDK console and error capture
 
 `features.console` captures `console.{log,info,warn,error,debug}`;
