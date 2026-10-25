@@ -155,6 +155,7 @@ async function plainAppHandler(req: IncomingMessage, res: ServerResponse) {
       <p data-turmeric-unmask id="mutable">snapshot-visible</p>
       <div data-turmeric-mask data-turmeric-unmask>MASK_SECRET</div>
       <div data-turmeric-block>BLOCK_SECRET</div>
+      ${params.has("boundaries") ? '<div id="shadow-visible" data-turmeric-unmask></div><div id="shadow-private" data-turmeric-mask data-turmeric-unmask></div><canvas id="region" width="20" height="10" style="width:40px;height:20px"></canvas><canvas id="null-mask" width="20" height="10"></canvas>' : ""}
       <input id="private-input" value="INPUT_SECRET"><textarea>TEXTAREA_SECRET</textarea>
       </body></html>`);
     return;

@@ -126,6 +126,36 @@ The removed test only copied injected options; browser delivery now covers
 the affected endpoint behavior. All 13 ci-config tests pass; CI is unchanged.
 This is not full item 20 budget verification or M3 closure.
 
+## Current SDK Graph Budgets
+
+Measured in the CI image at `c042711` with the current manifest, not the
+historical filenames in `size-cap.json`:
+
+| Graph | Startup gzip | Lazy performance gzip | Recorder + worker gzip |
+| --- | ---: | ---: | ---: |
+| Classic (`7257411eb1c43cf4.js`) | 17,151 | 16,422 | 64,985 |
+| ESM (`turmeric.js` static closure) | 18,313 | 12,088 | 64,442 |
+
+Startup caps remain 18,357 classic and 18,706 ESM: cumulative growth since
+the recorded 16,688 / 17,005 baselines is 463 / 1,308 bytes, leaving 1,206 /
+393 bytes. These are fixed cumulative ceilings, not per-change allowances.
+Recorder plus mandatory worker is capped at 75,000 gzip bytes per format,
+leaving 10,015 classic / 10,558 ESM bytes. The worker is unioned into each
+recorder graph once; shared startup modules are excluded. Lazy performance
+is reported separately and never charged as startup or recorder bytes.
+
+`sdk-budget.spec.ts` executes the shared Bun graph tooling from Playwright's
+Node process. It retains the current manifest, graph report, measured classic
+and ESM bytes, and deployed classic gzip measurements in
+`benchmark-results/sdk`, including reports on budget failure. Asset requests
+use the same authentication gate as the deployed application.
+
+The recorder boundary fixture uses a second allowed, authenticated Caddy
+origin on port 4176. Its SDK forwards child mutations into the parent's
+restored replay. Shadow snapshot/mutation assertions enforce composed masks;
+canvas assertions decode emitted PNG pixels to verify CSS-scaled region
+masking and exclusion of null-mask frames, rather than just recorder flags.
+
 ## R3 Runtime Budgets
 
 After building SDK/UI assets, run `cargo build --release --locked -p turmeric`,

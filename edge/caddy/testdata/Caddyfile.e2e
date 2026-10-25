@@ -18,6 +18,22 @@ http://127.0.0.1:4174 {
 	reverse_proxy 127.0.0.1:4180
 }
 
+# A second SDK-instrumented origin for rrweb child-to-parent forwarding.
+http://127.0.0.1:4176 {
+	forward_auth 127.0.0.1:4181 {
+		uri /__auth
+		copy_headers X-Auth-Request-User X-Auth-Request-Email
+	}
+	turmeric {
+		api http://127.0.0.1:8082
+		credential e2e-edge-credential-0001
+		ingest http://127.0.0.1:8081
+		identity_headers X-Auth-Request-User X-Auth-Request-Email
+		release e2e-1
+	}
+	reverse_proxy 127.0.0.1:4180
+}
+
 http://127.0.0.1:4175 {
 	turmeric {
 		api http://127.0.0.1:1

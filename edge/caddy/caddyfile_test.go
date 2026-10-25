@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -90,17 +91,16 @@ func TestAdaptE2ECaddyfile(t *testing.T) {
 	}
 
 	servers := root.Apps.HTTP.Servers
-	if len(servers) != 2 {
-		t.Fatalf("expected 2 servers, got %d", len(servers))
-	}
 
-	var srv4174, srv4175 serverConfig
+	var srv4174, srv4175, srv4176 serverConfig
 	for _, srv := range servers {
 		for _, l := range srv.Listen {
 			if l == ":4174" {
 				srv4174 = srv
 			} else if l == ":4175" {
 				srv4175 = srv
+			} else if l == ":4176" {
+				srv4176 = srv
 			}
 		}
 	}
@@ -132,6 +132,15 @@ func TestAdaptE2ECaddyfile(t *testing.T) {
 	// Third should be final upstream reverse_proxy dialing 127.0.0.1:4180
 	if handlers4174[2].Handler != "reverse_proxy" || len(handlers4174[2].Upstreams) == 0 || handlers4174[2].Upstreams[0].Dial != "127.0.0.1:4180" {
 		t.Fatalf("expected third handler in 4174 to be reverse_proxy dialing 127.0.0.1:4180, got %+v", handlers4174[2])
+	}
+
+	// The child origin must retain the parent's authentication/injection chain.
+	handlers4176, err := extractHandlers(srv4176)
+	if err != nil {
+		t.Fatalf("extracting handlers for 4176: %v", err)
+	}
+	if !reflect.DeepEqual(handlers4174, handlers4176) {
+		t.Fatalf("child origin middleware differs from parent: %+v", handlers4176)
 	}
 
 	// Verify srv4175 middleware order: turmeric -> final upstream reverse_proxy

@@ -23,10 +23,10 @@ export function graph(root: string, entries: string[], dynamic = false): Set<str
   return seen;
 }
 
-export function measure(root: string, startupEntries: string[], optionalEntries: string[], recorderEntries: string[] = []) {
+export function measure(root: string, startupEntries: string[], optionalEntries: string[], recorderEntries: string[] = [], workerEntries: string[] = []) {
   const startup = graph(root, startupEntries);
   for (const name of recorderEntries) if (startup.has(name)) throw new Error(`recorder in core graph: ${name}`);
-  const recorder = new Set([...graph(root, recorderEntries)].filter(name => !startup.has(name)));
+  const recorder = new Set([...graph(root, [...recorderEntries, ...workerEntries])].filter(name => !startup.has(name)));
   for (const name of startup) {
     if (readFileSync(resolve(root, name), "utf8").includes("takeFullSnapshot")) throw new Error(`rrweb in core graph: ${name}`);
   }
@@ -39,6 +39,7 @@ export function measure(root: string, startupEntries: string[], optionalEntries:
     startup: [...startup].sort(), startup_gzip_bytes: bytes(startup),
     lazy: [...performance].filter(name => !startup.has(name) && !recorder.has(name)).sort(),
     performance_gzip_bytes: bytes(new Set([...performance].filter(name => !startup.has(name) && !recorder.has(name)))),
+    recorder: [...recorder].sort(),
     recorder_raw_bytes: bytes(recorder, false), recorder_gzip_bytes: bytes(recorder),
   };
 }
