@@ -1,0 +1,12 @@
+{
+  "sessions": 10,
+  "normalizationSessions": 1000,
+  "settleMs": 500,
+  "pollTimeoutMs": 30000,
+  "benchmarkTimeoutMs": 180000,
+  "sharedAssetMinBytes": 256,
+  "storageTargetBytesPer1000": null,
+  "ingestEventsPerSecondTarget": null,
+  "ingestP99MsTarget": null,
+  "idleRoleRssMiB": 100
+}

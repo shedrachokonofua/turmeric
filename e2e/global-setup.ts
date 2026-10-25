@@ -53,11 +53,13 @@ export default async function globalSetup() {
     // Fixture-only KEK, inherited by ingest and API; production keys stay external.
     process.env.TURMERIC_REPLAY_KEKS ??= "e2e=AUqmfKqmjjmvOBRJ5fhvLMtS5kgBJjHVSbOXXPycSsA";
     process.env.TURMERIC_REPLAY_ACTIVE_KID ??= "e2e";
+    closeServers = await startHarnessServers();
     execFileSync(binary, ["--config", config, "migrate"], { stdio: "inherit", timeout: 60000 });
     mkdirSync(resolve(dir, "logs"), { recursive: true });
     for (const role of ["ingest", "worker", "api"]) {
       const fd = openSync(resolve(dir, "logs", `turmeric-${role}.log`), "w");
-      const child = spawn(binary, ["--config", config, role], { stdio: ["ignore", fd, fd] });
+      const env = role === "ingest" ? { ...process.env, OTEL_EXPORTER_OTLP_METRICS_ENDPOINT: "http://127.0.0.1:4173/__metrics", OTEL_METRIC_EXPORT_INTERVAL: "100" } : process.env;
+      const child = spawn(binary, ["--config", config, role], { stdio: ["ignore", fd, fd], env });
       closeSync(fd);
       child.on("error", error => failures.push(`${role}: ${error.message}`));
       child.on("exit", (code, signal) => failures.push(`${role} exited: ${code ?? signal}`));
@@ -79,7 +81,6 @@ export default async function globalSetup() {
     for (const mode of ["enabled", "failure", "disabled", "cookieless"]) {
       process.env[`TURMERIC_E2E_TOKEN_${mode}`] = execFileSync(binary, ["--config", config, "token", "mint", "--origin", "http://127.0.0.1:4173", "--session-id", randomUUID()], { encoding: "utf8", timeout: 10000 }).trim();
     }
-    closeServers = await startHarnessServers();
     if (caddyBin !== undefined && caddyAvailable) {
       const fd = openSync(resolve(dir, "logs", "caddy.log"), "w");
       const caddy = spawn(caddyBin, ["run", "--config", caddyfile, "--adapter", "caddyfile"], { stdio: ["ignore", fd, fd] });

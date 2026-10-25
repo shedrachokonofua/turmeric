@@ -167,6 +167,8 @@ test("CI e2e job configures Caddy binary and inherits service environment variab
   expect(ci[".services"].variables.TURMERIC_REQUIRE_SERVICES).toBe("1");
   expect(ci.e2e.needs).toBeUndefined();
   expect(ci[".cargo-job"].needs).toEqual([{ job: "build:ci", optional: true }]);
+  expect(ci.e2e.artifacts.when).toBe("always");
+  expect(ci.e2e.artifacts.paths).toContain("e2e/benchmark-results");
 });
 
 test("Taskfile e2e builds Caddy with local edge module when xcaddy is present", () => {

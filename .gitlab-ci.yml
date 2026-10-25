@@ -219,11 +219,12 @@ e2e:
     - mkdir -p e2e/logs
     - cp /tmp/nats.log /tmp/clickhouse.log /tmp/minio.log e2e/logs/ 2>/dev/null || true
   artifacts:
-    when: on_failure
+    when: always
     paths:
       - e2e/playwright-report
       - e2e/test-results
       - e2e/logs
+      - e2e/benchmark-results
 
 build:turmeric:
   extends: .buildah
