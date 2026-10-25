@@ -2,6 +2,8 @@ import { test, expect } from "@playwright/test";
 import { readFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
 
+test.skip(process.env.TURMERIC_E2E_SKIP === "1", "ingest asset host unavailable");
+
 const manifest = JSON.parse(await readFile(new URL("../../sdk/browser/dist/manifest.json", import.meta.url), "utf8"));
 const origin = "http://127.0.0.1:8081";
 

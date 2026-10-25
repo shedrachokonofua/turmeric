@@ -47,6 +47,10 @@ function close(server: Server): Promise<void> {
 
 async function fixtureHandler(req: IncomingMessage, res: ServerResponse) {
   const path = new URL(req.url ?? "/", "http://127.0.0.1:4173").pathname;
+  if (/^\/sdk\/[0-9a-f]{16}\.js$/.test(path)) {
+    res.writeHead(307, { Location: `http://127.0.0.1:8081/_turmeric/s/${path.slice(5)}` }).end();
+    return;
+  }
   if (path === "/nested/assets/page") {
     const manifest = JSON.parse(await readFile(new URL("../sdk/browser/dist/manifest.json", import.meta.url), "utf8"));
     const nonce = "asset-smoke-nonce";
