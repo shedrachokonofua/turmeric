@@ -168,12 +168,13 @@ try {
     const upload = await fetch("http://127.0.0.1:8182/api/v1/projects/e2e/releases/runtime/sourcemaps/assets%2Fapp.js.map", { method: "PUT", headers: { Authorization: "Bearer e2e-api-token" }, body: map.toString() });
     assert(upload.status === 204, `map upload ${upload.status}`);
     const ids: string[] = [];
+    const column = readFileSync(resolve(root, "crates/turmeric-symbolicate/tests/fixtures/a/app.js"), "utf8").indexOf("checkout") + 1;
     async function send(count: number) {
       const batch_id = randomUUID(); ids.push(batch_id); const ts = new Date().toISOString();
       const base = () => ({ uuid: randomUUID(), ts, session_id: session, distinct_id: "synthetic-runtime" });
       const body = JSON.stringify({ batch_id, sent_at: ts, attempt: 1, sdk: { name: "runtime-budget", version: "1" },
         events: Array.from({ length: count }, () => ({ ...base(), event: "runtime-budget", properties: {} })),
-        errors: [{ ...base(), kind: "exception", type: "TypeError", message: "synthetic", args: [], release: "runtime", url: "https://app.test/", stack: [{ url: "https://app.test/assets/app.js", function: "checkout", line: 1, column: 1 }] }] });
+        errors: [{ ...base(), kind: "exception", type: "TypeError", message: "synthetic", args: [], release: "runtime", url: "https://app.test/", stack: [{ url: "https://app.test/assets/app.js", function: "checkout", line: 1, column }] }] });
       const start = performance.now();
       const response = await fetch(`http://127.0.0.1:8181/_turmeric/e?t=${encodeURIComponent(token)}`, { method: "POST", headers: { Origin: "http://127.0.0.1:4173", "content-type": "application/json" }, body });
       await response.text(); assert(response.status === 200, `ingest ${response.status}`); return performance.now() - start;
