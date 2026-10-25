@@ -657,6 +657,10 @@ miss. Per-core efficiency divides accepted event count by ingest user+system CPU
 seconds from `/proc/<pid>/stat` and `getconf CLK_TCK`; measured CPU intervals were
 0.18/0.21 seconds and elapsed intervals 0.806/0.789 seconds. This excludes NATS,
 worker, storage and load-generator CPU, and tick quantization is material.
+CPU quota metadata records v2 `cpu.max` and v1 CPU quota/period files when
+visible; absent mount files are `null`, not an unlimited-core claim. CPU-second
+normalization does not depend on cgroup metadata. Pipeline 8329 exposed an
+absent v2 mount; optional metadata must not prevent benchmark/report creation.
 All nodes share one host and storage substrate: R3 here proves replication
 semantics, not independent fault domains, network delay or power-loss fsync.
 

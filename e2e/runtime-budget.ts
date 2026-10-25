@@ -33,6 +33,14 @@ function object(value: unknown): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
+function optionalCpuLimit(path: string): string | null {
+  try { return readFileSync(path, "utf8").trim(); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT" || (error as NodeJS.ErrnoException).code === "ENOTDIR") return null;
+    throw error;
+  }
+}
+
 const root = resolve(import.meta.dir, "..");
 const out = resolve(import.meta.dir, "benchmark-results/runtime");
 mkdirSync(out, { recursive: true });
@@ -40,7 +48,10 @@ const binary = process.env.TURMERIC_BIN ?? resolve(root, process.env.CARGO_TARGE
 const children: ChildProcess[] = [];
 const report: { workload: typeof budgets.runtime; p99TargetMs: number; environment: object; modes: ModeEvidence[]; failover?: object; passed?: boolean; error?: string } = { workload: budgets.runtime, p99TargetMs: budgets.ingestP99MsTarget,
   environment: { kernel: release(), cpu: cpus()[0]?.model, logicalCpus: cpus().length,
-    cgroupCpuMax: readFileSync("/sys/fs/cgroup/cpu.max", "utf8").trim(), build: "release", topology: "three local file-backed JetStream nodes; shared host/storage" }, modes: [] };
+    cgroupCpuMax: optionalCpuLimit("/sys/fs/cgroup/cpu.max"),
+    cgroupV1CpuQuotaUs: optionalCpuLimit("/sys/fs/cgroup/cpu/cpu.cfs_quota_us"),
+    cgroupV1CpuPeriodUs: optionalCpuLimit("/sys/fs/cgroup/cpu/cpu.cfs_period_us"),
+    build: "release", topology: "three local file-backed JetStream nodes; shared host/storage" }, modes: [] };
 const assert = (ok: unknown, message: string) => { if (!ok) throw new Error(message); };
 async function poll<T>(fn: () => Promise<T>, valid: (value: T) => boolean): Promise<T> {
   const end = Date.now() + budgets.pollTimeoutMs;
