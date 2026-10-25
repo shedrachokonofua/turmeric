@@ -33,6 +33,7 @@ import { createTokens, decodeClaims } from "./token.ts";
 import { createTransport, type FetchLike, type ScheduleRetry } from "./transport.ts";
 import type { Event, VitalRecord } from "./wire.gen.ts";
 import { loadAsset } from "./load.ts";
+import type { CanvasRegion, Recorder, RecorderOptions } from "./recorder.ts";
 
 export interface TurmericOptions {
   token: string;
@@ -69,6 +70,7 @@ export interface TurmericOptions {
   navigation?: boolean;
   features?: Partial<EffectiveFeatures>;
   maskAllText?: boolean;
+  maskCanvasRegions?: (canvas: HTMLCanvasElement) => CanvasRegion[] | null;
 }
 
 export interface Lifecycle {
@@ -86,9 +88,13 @@ export interface Turmeric {
 
 const DEFAULT_RATE_LIMIT: RateLimit = { perSecond: 10, burst: 100 };
 const DEFAULT_FLUSH_INTERVAL_MS = 3000;
+let recorderGeneration = 0;
+let stopRecorder: (() => void) | undefined;
 
 export function init(opts: TurmericOptions): Promise<Turmeric> {
-  const created = startInit(opts);
+  const generation = ++recorderGeneration;
+  stopRecorder?.();
+  const created = startInit(opts, generation);
   Reflect.set(globalThis, INIT_KEY, created);
   created.catch(() => {
     if (recordedInit() === created) {
@@ -106,7 +112,7 @@ const INIT_KEY = Symbol.for("turmeric.init");
 export function recordedInit(): Promise<Turmeric> | undefined {
   return Reflect.get(globalThis, INIT_KEY);
 }
-async function startInit(opts: TurmericOptions): Promise<Turmeric> {
+async function startInit(opts: TurmericOptions, generation: number): Promise<Turmeric> {
   const features = resolveFeatures(opts.features, opts.autocapture, opts.navigation);
   const clock = opts.clock ?? (() => Date.now());
   const claims = decodeClaims(opts.token);
@@ -172,6 +178,7 @@ async function startInit(opts: TurmericOptions): Promise<Turmeric> {
   const distinctId = () => (cookieless ? sessionId(false) : anonymousDistinctId());
 
   let activeId = sessionId(false);
+  let recorder: Recorder | undefined;
   tokens.setSession(activeId);
   let observedSession = activeStoredSession(clock());
   const vitalIdentities = [{ at: -Infinity, session_id: activeId, distinct_id: distinctId() }];
@@ -183,6 +190,7 @@ async function startInit(opts: TurmericOptions): Promise<Turmeric> {
       const at = observedSession !== null && !sessionActive(observedSession, now)
         ? sessionExpiresAt(observedSession) : now;
       vitalIdentities.push({ at, session_id: id, distinct_id: distinctId() });
+      recorder?.session(id);
     }
     observedSession = activeStoredSession(clock());
     return id;
@@ -275,6 +283,34 @@ async function startInit(opts: TurmericOptions): Promise<Turmeric> {
     Reflect.set(globalThis, Symbol.for("turmeric.vitals.stop"), true);
   }
 
+  const replayActive = () => generation === recorderGeneration && features.replay && !cookieless;
+  if (replayActive() && isSessionSampled(sessionId(false), opts.sampleRate ?? 1)) {
+    const run = () => {
+      if (!replayActive() || !isSessionSampled(sessionId(false), opts.sampleRate ?? 1)) return;
+      void loadAsset("recorder").then(async loaded => {
+        if (!replayActive()) return;
+        const install = exportOf<(options: RecorderOptions) => Promise<Recorder | undefined>>(loaded, "installRecorder");
+        if (!install) throw new Error("recorder did not install");
+        recorder = await install({
+          partition: destinationOf(opts.ingestUrl, opts.token), tokens, ingestUrl: opts.ingestUrl,
+          origin: opts.origin, fetch: opts.fetch, sendBeacon: opts.sendBeacon, schedule: opts.schedule,
+          session: () => observeSession(sessionId(false)),
+          sampled: () => isSessionSampled(sessionId(false), opts.sampleRate ?? 1),
+          active: replayActive, maskAllText: opts.maskAllText === true,
+          canvas: features.canvas, maskRegions: opts.maskCanvasRegions,
+        });
+        if (!replayActive()) recorder?.stop();
+      }).catch(() => { if (replayActive()) capture.enqueue("$replay_blocked", {}); });
+    };
+    if (typeof requestIdleCallback === "function") {
+      const idle = requestIdleCallback(run);
+      stopRecorder = () => { cancelIdleCallback(idle); recorder?.stop(); };
+    } else {
+      const idle = setTimeout(run, 0);
+      stopRecorder = () => { clearTimeout(idle); recorder?.stop(); };
+    }
+  }
+
   const frustrationStop = Symbol.for("turmeric.frustration.stop");
   (Reflect.get(globalThis, frustrationStop) as (() => void) | undefined)?.();
   const navigationFactsStop = Symbol.for("turmeric.navigation.facts.stop");
@@ -295,7 +331,7 @@ async function startInit(opts: TurmericOptions): Promise<Turmeric> {
     sampled: () => isSessionSampled(sessionId(false), opts.sampleRate ?? 1),
     identity: () => ({ session_id: recordActivity(), distinct_id: distinctId() }),
     enqueue: diagnostics.enqueueNetwork,
-    ownUrls: [`${opts.ingestUrl}/_turmeric/e`, opts.renewUrl ?? "/_turmeric/renew"],
+    ownUrls: [`${opts.ingestUrl}/_turmeric/e`, `${opts.ingestUrl}/_turmeric/r`, opts.renewUrl ?? "/_turmeric/renew"],
     traceOrigins: opts.traceOrigins,
     clock,
   } : null);
@@ -324,8 +360,8 @@ async function startInit(opts: TurmericOptions): Promise<Turmeric> {
   }
 
   const lifecycle = opts.lifecycle ?? defaultLifecycle;
-  lifecycle.on("pagehide", () => { flushErrorCapture(); delivery.flushOnUnload(); });
-  lifecycle.on("hidden", () => { flushErrorCapture(); delivery.flushOnUnload(); });
+  lifecycle.on("pagehide", () => { flushErrorCapture(); delivery.flushOnUnload(); recorder?.finalHandoff(); });
+  lifecycle.on("hidden", () => { flushErrorCapture(); delivery.flushOnUnload(); recorder?.finalHandoff(); });
   lifecycle.on("online", () => void transport.replay());
   lifecycle.on("pageshow", (e) => {
     if (e?.persisted) {
@@ -363,7 +399,7 @@ async function startInit(opts: TurmericOptions): Promise<Turmeric> {
         endSession();
       }
     },
-    flush: () => { flushErrorCapture(); return delivery.flush(); },
+    flush: () => { flushErrorCapture(); return Promise.all([delivery.flush(), recorder?.flush()]).then(() => {}); },
     getSessionId: () => observeSession(sessionId(false)),
     getDistinctId: distinctId,
   };

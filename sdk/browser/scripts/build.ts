@@ -11,7 +11,7 @@ const outputs: string[] = [];
 
 // Independent classic bundles have no runtime imports or shared-chunk URLs.
 // Build leaves first, then embed their final content addresses into the entry.
-for (const [id, source] of [["replay-gzip", "src/replay-gzip-worker.ts"], ["vitals", "src/vitals/entry.ts"], ["frustration", "src/frustration.ts"]] as const) {
+for (const [id, source] of [["replay-gzip", "src/replay-gzip-worker.ts"], ["recorder", "src/recorder.ts"], ["vitals", "src/vitals/entry.ts"], ["frustration", "src/frustration.ts"]] as const) {
   const result = await Bun.build({ ...common, entrypoints: [source], format: "iife" });
   assets[id] = await publish(result);
 }
