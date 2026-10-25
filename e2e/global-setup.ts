@@ -50,6 +50,9 @@ export default async function globalSetup() {
     delete process.env.TURMERIC_E2E_EDGE_SKIP;
   }
   try {
+    // Fixture-only KEK, inherited by ingest and API; production keys stay external.
+    process.env.TURMERIC_REPLAY_KEKS ??= "e2e=AUqmfKqmjjmvOBRJ5fhvLMtS5kgBJjHVSbOXXPycSsA";
+    process.env.TURMERIC_REPLAY_ACTIVE_KID ??= "e2e";
     execFileSync(binary, ["--config", config, "migrate"], { stdio: "inherit", timeout: 60000 });
     mkdirSync(resolve(dir, "logs"), { recursive: true });
     for (const role of ["ingest", "worker", "api"]) {
