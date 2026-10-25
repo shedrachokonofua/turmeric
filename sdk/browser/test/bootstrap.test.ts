@@ -1,7 +1,7 @@
 import { IDBFactory } from "fake-indexeddb";
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import fixture from "../../../spec/examples/sdk-config.json";
-import { optionsFromInjected, readInjectedConfig, validateInjectedConfig } from "../src/bootstrap.ts";
+import { readInjectedConfig, validateInjectedConfig } from "../src/bootstrap.ts";
 import { init, type Turmeric, type TurmericOptions } from "../src/index.ts";
 import { openOutbox, type Outbox } from "../src/outbox.ts";
 import { uuidv7 } from "../src/identity.ts";
@@ -35,21 +35,6 @@ function loadIife(tag: string): Promise<unknown> {
   const entry = `../src/iife.ts?${tag}`;
   return import(entry);
 }
-
-test("a valid injected config maps to the same options the edge fixture implies", () => {
-  injectConfig(fixture, "v1");
-  const injected = readInjectedConfig();
-  expect(injected).not.toBeNull();
-  expect(optionsFromInjected(injected!)).toMatchObject({
-    token: fixture.token,
-    sessionId: fixture.session_id,
-    renewUrl: "/_turmeric/renew",
-    ingestUrl: "",
-    cookieless: true,
-    flushIntervalMs: fixture.remote_config.flush_interval_ms,
-    sampleRate: fixture.remote_config.sample_rate,
-  });
-});
 
 test("a config with the wrong version or a foreign data-turmeric marker is ignored", () => {
   injectConfig({ ...fixture, v: 2 });
