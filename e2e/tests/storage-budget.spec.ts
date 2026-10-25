@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { randomUUID, createHash } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import { gunzipSync } from "node:zlib";
-import budgets from "../budgets.json";
+import budgets from "../budgets.json" with { type: "json" };
 import { setTimeout as delay } from "node:timers/promises";
 
 interface ReplayIndex { session_id: string; object_key: string; raw_bytes: number; bytes: number; asset_refs: string[] }
