@@ -99,3 +99,30 @@ Recorder plus worker: 200,825 raw / 64,985 gzip bytes, lazy and excluded from
 startup. Existing `bun run size` caps pass without adjustment; these are asset
 budgets, not full-channel storage/RSS/throughput measurements (item 20).
 
+## Composed Capture Proof
+
+At `8ac343c`, the same command passes all 15 replay/lifecycle Chromium
+scenarios with required-services enabled, Caddy, NATS, ClickHouse and MinIO.
+The `/capture` upstream fixture contains no SDK: Caddy injects the shipped
+classic build. Worker and worker-src-none runs assert redacted 500 fetch
+diagnostics with trace IDs, uploaded-map original function/file/line and
+fingerprint, missing-map raw fallback, coalesced console occurrence counts,
+actual LCP and CLS/INP/LoAF, rage/dead/slow/API-error clicks, merged session
+counters and capped session frustration. Repeated pagehide emits one score.
+Complete replay NDJSON restores CSS and masked typed input; deletion returns
+204 then replay returns 404. Existing retry, lifecycle and deployment tests
+remain in place.
+
+Analytics-only retains errors, vitals and frustration without network/replay
+or a recorder request. Undecided uses the injected cookieless SDK and produces
+no errors/network/replay/frustration; denied consent injects nothing.
+A cross-origin base proves effective-destination body/trace privacy and
+origin-anchored injected transport. The latter fixes a defect found by this
+scenario: relative ingest/renew URLs previously followed the document base.
+
+SDK checks pass: TypeScript, 528 tests, build, wire check and size. Injected
+startup is 17,151 gzip bytes (cap 18,357); ESM startup is 18,313 (cap 18,706).
+The removed test only copied injected options; browser delivery now covers
+the affected endpoint behavior. All 13 ci-config tests pass; CI is unchanged.
+This is not full item 20 budget verification or M3 closure.
+

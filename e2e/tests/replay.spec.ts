@@ -231,6 +231,9 @@ for (const fallback of [false, true]) {
       expect(network[0]!.trace_id).toMatch(/^[a-f0-9]{32}$/);
       expect(network[0]!.request_headers.authorization).toBe("[REDACTED:header]");
       expect(network[0]!.response_body).toContain("[REDACTED:email]");
+      const responseBody = JSON.parse(JSON.parse(network[0]!.response_body).text);
+      expect(responseBody.authorized).toBe(true);
+      expect(responseBody.traceparent.split("-")[1]).toBe(network[0]!.trace_id);
       expect(JSON.stringify(network)).not.toMatch(/capture-private@example.com|COMPOSED_AUTH_SECRET/);
       const errors = await rows(`SELECT * FROM turmeric.errors WHERE ${where}`);
       const mapped = errors.find(row => row.message === "composed mapped failure");
@@ -246,6 +249,10 @@ for (const fallback of [false, true]) {
       expect(vitals.some(row => ["cls", "inp", "loaf"].includes(row.name))).toBe(true);
       const events = await rows(`SELECT event, properties FROM turmeric.events WHERE ${where}`);
       for (const event of ["$rageclick", "$dead_click", "$slow_click", "$api_error_click"]) expect(events.some(row => row.event === event)).toBe(true);
+      const apiClick = events.find(row => row.event === "$api_error_click")!;
+      const properties = typeof apiClick.properties === "string" ? JSON.parse(apiClick.properties) : apiClick.properties;
+      expect(properties.$network_uuid).toBe(network[0]!.uuid);
+      expect(properties.$trace_id).toBe(network[0]!.trace_id);
       const scores = events.filter(row => row.event === "$frustration_score");
       expect(scores).toHaveLength(1);
       const [counts] = await rows(`SELECT sumMerge(error_count) AS errors, sumMerge(console_error_count) AS console, sumMerge(network_error_count) AS network, sumMerge(rageclick_count) AS rage, sumMerge(dead_click_count) AS dead, sumMerge(slow_click_count) AS slow, sumMerge(api_error_click_count) AS api, sumMerge(frustration_weight) AS weight FROM turmeric.sessions WHERE ${where}`);
