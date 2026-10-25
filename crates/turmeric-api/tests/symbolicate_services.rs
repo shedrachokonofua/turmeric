@@ -287,7 +287,7 @@ async fn uploaded_map_symbolicates_the_inserted_error_row() {
 
     // Reuse the running worker's settings/cache across API mutations.
     for (method, body, expected_source) in [
-        ("PUT", MAP.replace("app.js", "replacement.js"), Some("replacement.js")),
+        ("PUT", std::str::from_utf8(MAP).unwrap().replace("app.js", "replacement.js"), Some("replacement.js")),
         ("DELETE", String::new(), None),
     ] {
         let response = app.clone().oneshot(
