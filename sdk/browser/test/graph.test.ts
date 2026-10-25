@@ -22,3 +22,18 @@ test("startup includes side effects and transitive imports once; lazy excludes s
     expect(result.startup_gzip_bytes).toBe(["entry.js", "mandatory.js", "shared.js"].reduce((n, name) => n + gzipSync(files[name]!).length, 0));
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
+
+test("recorder is separate from performance and forbidden in startup", () => {
+  const root = mkdtempSync(join(tmpdir(), "turmeric-recorder-graph-"));
+  try {
+    writeFileSync(join(root, "entry.js"), 'import("./recorder.js"); import("./vitals.js");');
+    writeFileSync(join(root, "recorder.js"), 'console.log("rrweb");');
+    writeFileSync(join(root, "vitals.js"), 'console.log("vitals");');
+    const result = measure(root, ["entry.js"], ["vitals.js"], ["recorder.js"]);
+    expect(result.performance_gzip_bytes).toBe(gzipSync('console.log("vitals");').length);
+    expect(result.recorder_raw_bytes).toBe(Buffer.byteLength('console.log("rrweb");'));
+    expect(() => measure(root, ["recorder.js"], [], ["recorder.js"])).toThrow("recorder in core graph");
+    writeFileSync(join(root, "entry.js"), 'function takeFullSnapshot() {}');
+    expect(() => measure(root, ["entry.js"], [], [])).toThrow("rrweb in core graph");
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
