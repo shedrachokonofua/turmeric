@@ -122,8 +122,9 @@ export function optionsFromInjected(injected: InjectedConfig): TurmericOptions {
   return {
     token: injected.token,
     sessionId: injected.session_id,
-    renewUrl: injected.renew_url,
-    ingestUrl: injected.ingest_url,
+    // Injected endpoints belong to the document origin, never its <base>.
+    renewUrl: new URL(injected.renew_url, location.origin).href,
+    ingestUrl: new URL(injected.ingest_url || "/", location.origin).href.replace(/\/$/, ""),
     release: injected.release ?? undefined,
     flushIntervalMs: injected.remote_config.flush_interval_ms,
     features: effectiveFeatures(injected.remote_config, injected.consent, injected.cookieless),

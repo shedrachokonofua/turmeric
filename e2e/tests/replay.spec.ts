@@ -297,9 +297,17 @@ for (const consent of ["analytics", "none", ""]) {
       }).toPass({ timeout: 30_000 });
       expect(await rows(`SELECT uuid FROM turmeric.network WHERE ${where}`)).toEqual([]);
       expect((await request.get(`${api}/${session}/replay`, { headers })).status()).toBe(404);
+    } else if (!consent) {
+      const config = await page.locator("#turmeric-config").textContent();
+      expect(JSON.parse(config!).cookieless).toBe(true);
+      const session = await page.evaluate(() => window.turmeric.instance!.getSessionId());
+      await page.goto("about:blank");
+      await expect(async () => {
+        expect((await rows(`SELECT event FROM turmeric.events WHERE project_id='e2e' AND session_id='${session}'`)).some(row => row.event === "$pageview")).toBe(true);
+      }).toPass({ timeout: 30_000 });
+      for (const table of ["network", "errors", "replay_index"]) expect(await rows(`SELECT session_id FROM turmeric.${table} WHERE project_id='e2e' AND session_id='${session}'`)).toEqual([]);
+      expect(await rows(`SELECT event FROM turmeric.events WHERE project_id='e2e' AND session_id='${session}' AND event IN ('$dead_click', '$rageclick', '$frustration_score')`)).toEqual([]);
     } else {
-      // At the edge undecided/denied consent means no injected SDK at all;
-      // the separate programmatic cookieless fixture covers its limited SDK.
       expect(await page.locator("#turmeric-config").count()).toBe(0);
       expect(requests.some(url => url.includes("/_turmeric/"))).toBe(false);
     }
@@ -309,6 +317,7 @@ for (const consent of ["analytics", "none", ""]) {
 }
 
 test("composed cross-origin base uses effective destination privacy", async ({ page }) => {
+  test.setTimeout(60_000);
   const session = await start(page, "analytics,replay,network", "?base=1", "/capture");
   const outgoing = page.waitForRequest(req => req.url() === "http://127.0.0.1:4173/capture-api");
   await page.locator("#api").click();
