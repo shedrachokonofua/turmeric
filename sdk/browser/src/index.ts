@@ -242,9 +242,8 @@ async function startInit(opts: TurmericOptions): Promise<Turmeric> {
   } : null);
   // Optional chunks resolve from the SDK script location. A load failure leaves
   // event capture and flush installed.
-  const assetNonce = document.querySelector('script[data-turmeric="v1"][src]')?.getAttribute("nonce");
   if (features.vitals && !cookieless) {
-    void loadAsset("vitals", assetNonce).then(loaded => {
+    void loadAsset("vitals").then(loaded => {
       const install = exportOf<(options: {
         profiling: boolean;
         identity: () => { session_id: string; distinct_id: string };
@@ -281,7 +280,7 @@ async function startInit(opts: TurmericOptions): Promise<Turmeric> {
   const navigationFactsStop = Symbol.for("turmeric.navigation.facts.stop");
   (Reflect.get(globalThis, navigationFactsStop) as (() => void) | undefined)?.();
   if (features.frustration && !cookieless) {
-    void loadAsset("frustration", assetNonce).then(loaded => {
+    void loadAsset("frustration").then(loaded => {
       const install = exportOf<(options: { enqueue: Capture["enqueue"]; maskAllText: boolean }) => unknown>(loaded, "installFrustration");
       install?.({ enqueue: capture.enqueue, maskAllText: opts.maskAllText === true });
     }).catch(() => {});

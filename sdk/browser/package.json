@@ -26,8 +26,7 @@
     "fake-indexeddb": "6.2.6",
     "happy-dom": "21.0.3",
     "json-schema-to-typescript": "16.0.0",
-    "typescript": "5.9.3",
-    "playwright": "1.50.1"
+    "typescript": "5.9.3"
   },
   "dependencies": {
     "web-vitals": "5.1.0"

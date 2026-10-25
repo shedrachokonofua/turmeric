@@ -26,7 +26,7 @@ struct SdkDist;
 pub struct SdkAsset {
     pub path: String,
     pub integrity: String,
-    pub bytes: &'static [u8],
+    pub bytes: bytes::Bytes,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -40,7 +40,7 @@ pub fn describe(bytes: &'static [u8]) -> SdkAsset {
     SdkAsset {
         path: format!("/_turmeric/s/{}.js", content_id(bytes)),
         integrity: integrity_of(bytes),
-        bytes,
+        bytes: bytes::Bytes::from_static(bytes),
     }
 }
 
@@ -68,10 +68,16 @@ fn manifest() -> Option<&'static Manifest> {
 }
 
 fn embedded(name: &str) -> Option<SdkAsset> {
-    match SdkDist::get(name)?.data {
-        std::borrow::Cow::Borrowed(bytes) => Some(describe(bytes)),
-        std::borrow::Cow::Owned(_) => None,
-    }
+    let bytes = match SdkDist::get(name)?.data {
+        std::borrow::Cow::Borrowed(bytes) => bytes::Bytes::from_static(bytes),
+        std::borrow::Cow::Owned(bytes) => bytes::Bytes::from(bytes),
+    };
+    let asset = SdkAsset {
+        path: format!("/_turmeric/s/{}.js", content_id(&bytes)),
+        integrity: integrity_of(&bytes),
+        bytes,
+    };
+    (asset.path == format!("/_turmeric/s/{name}")).then_some(asset)
 }
 
 /// Builds the HTTP response for one known asset under `/_turmeric/s/{file}`.
@@ -82,7 +88,7 @@ pub fn asset_response(assets: &[SdkAsset], file: &str, head: bool) -> Response {
     let mut response = if head {
         StatusCode::OK.into_response()
     } else {
-        asset.bytes.into_response()
+        asset.bytes.clone().into_response()
     };
     let headers = response.headers_mut();
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/javascript; charset=utf-8"));

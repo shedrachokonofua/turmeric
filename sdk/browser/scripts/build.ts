@@ -1,49 +1,49 @@
-import { rm, stat, writeFile } from "node:fs/promises";
+import type { BuildOutput } from "bun";
+import { rm, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
 import { join } from "node:path";
 
 const outdir = "dist";
 await rm(outdir, { recursive: true, force: true });
-const common = { target: "browser" as const, minify: true, outdir };
-const esm = await Bun.build({
+const common = { target: "browser" as const, minify: true };
+const assets: Record<string, string> = {};
+const outputs: string[] = [];
+
+// Independent classic bundles have no runtime imports or shared-chunk URLs.
+// Build leaves first, then embed their final content addresses into the entry.
+for (const [id, source] of [["vitals", "src/vitals/entry.ts"], ["frustration", "src/frustration.ts"]] as const) {
+  const result = await Bun.build({ ...common, entrypoints: [source], format: "iife" });
+  assets[id] = await publish(result);
+}
+const result = await Bun.build({
   ...common,
-  entrypoints: ["src/index.ts"],
-  format: "esm",
-  splitting: true,
+  entrypoints: ["src/iife.ts"],
+  format: "iife",
+  plugins: [{ name: "classic-assets", setup(build) {
+    build.onLoad({ filter: /assets\.manifest\.ts$/ }, () => ({
+      contents: `export const ASSET_MANIFEST: Record<string, string> = ${JSON.stringify(assets)};`, loader: "ts",
+    }));
+    build.onResolve({ filter: /^\.\/load\.ts$/ }, () => ({ path: join(process.cwd(), "src/load.classic.ts") }));
+  } }],
+});
+const entry = await publish(result);
+// Keep the historical manually included classic entry, byte-identical to the
+// injected entry; only SHA-named outputs belong in the ingest catalog.
+await writeFile(join(outdir, "turmeric.iife.js"), await Bun.file(join(outdir, entry)).arrayBuffer());
+const esm = await Bun.build({
+  ...common, outdir, entrypoints: ["src/index.ts"], format: "esm", splitting: true,
   naming: { entry: "turmeric.js", chunk: "chunk-[hash].js" },
 });
-const iife = await Bun.build({
-  ...common,
-  entrypoints: ["src/iife.ts", "src/vitals/entry.ts", "src/frustration.ts"],
-  format: "iife",
-  splitting: true,
-  naming: { entry: "[name]-[hash].js", chunk: "shared-[hash].js" },
-});
-for (const result of [esm, iife]) {
-  if (!result.success) {
-    for (const log of result.logs) console.error(log);
-    process.exit(1);
-  }
-}
+if (!esm.success) throw new AggregateError(esm.logs, "ESM build failed");
+await writeFile(join(outdir, "manifest.json"), `${JSON.stringify({ entry, assets, outputs }, null, 2)}\n`);
+console.log(`built injected ${entry}; optional ${Object.values(assets).join(", ")}`);
 
-const assets: Record<string, string> = {};
-for (const [id, sourceName] of [["vitals", "entry"], ["frustration", "frustration"]] as const) {
-  const output = iife.outputs.find(candidate => candidate.path.includes(`/${sourceName}-`));
-  if (output === undefined) throw new Error(`missing ${id} asset`);
-  assets[id] = basename(output.path);
-}
-const entry = iife.outputs.find(candidate => candidate.path.includes("/iife-"));
-if (entry === undefined) throw new Error("missing injected entry");
-const entryName = basename(entry.path);
-const outputs = [...new Set([...esm.outputs, ...iife.outputs].map(output => basename(output.path)))].sort();
-for (const name of ["turmeric.js", entryName, ...Object.values(assets)]) {
-  if (!outputs.includes(name) || (await stat(join(outdir, name))).size === 0) {
-    console.error(`dist/${name} is not a current build output`);
-    process.exit(1);
-  }
-}
-await writeFile(join(outdir, "manifest.json"), `${JSON.stringify({ entry: entryName, assets, outputs }, null, 2)}\n`);
-console.log(`built injected ${entryName}; optional ${Object.values(assets).join(", ")}`);
-
-function basename(path: string): string {
-  return path.slice(path.lastIndexOf("/") + 1);
+async function publish(result: BuildOutput): Promise<string> {
+  if (!result.success) throw new AggregateError(result.logs, "classic build failed");
+  if (result.outputs.length !== 1) throw new Error("classic assets must be standalone");
+  const bytes = await result.outputs[0]!.arrayBuffer();
+  const name = `${createHash("sha256").update(new Uint8Array(bytes)).digest("hex").slice(0, 16)}.js`;
+  await Bun.write(join(outdir, name), bytes);
+  outputs.push(name);
+  return name;
 }
