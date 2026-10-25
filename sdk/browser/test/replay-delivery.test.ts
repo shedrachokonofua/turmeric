@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { IDBFactory } from "fake-indexeddb";
+import { openOutbox } from "../src/outbox.ts";
 import { createReplayDelivery } from "../src/replay-delivery.ts";
 import { openReplayOutbox, type ReplayChunk } from "../src/replay-outbox.ts";
 import { createHandoffBudget, KEEPALIVE_BUDGET_BYTES } from "../src/handoff.ts";
@@ -60,6 +61,9 @@ test("final handoff is synchronous, shares quota, and beacon is not acknowledgem
 
 test("destination isolation, byte eviction and expiry do not reset session watermarks", async () => {
   const factory = new IDBFactory();
+  const events = await openOutbox(factory);
+  await events.save({ batch_id: "event-batch", sent_at: new Date().toISOString(), attempt: 1,
+    sdk: { name: "test", version: "1" }, events: [] });
   const a = await openReplayOutbox("a", factory, 1000);
   const b = await openReplayOutbox("b", factory, 1000);
   const chunk: ReplayChunk = { session_id: "s", seq: 0, chunk_id: "one", first_ts: new Date(event.timestamp).toISOString(),
@@ -70,4 +74,23 @@ test("destination isolation, byte eviction and expiry do not reset session water
   await a.save({ chunk: { ...chunk, chunk_id: "oversize", events: [{ ...event, data: "x".repeat(2000) }] }, attempt: 1, createdAt: Date.now() });
   expect(await a.pending()).toEqual([]);
   expect(await a.allocate("s")).toBe(1);
+  expect((await events.pending()).map(batch => batch.batch_id)).toEqual(["event-batch"]);
+  await a.save({ chunk: { ...chunk, chunk_id: "expired" }, attempt: 1, createdAt: Date.now() - 86_400_001 });
+  expect(await a.pending()).toEqual([]);
+  expect(await a.allocate("s")).toBe(2);
+});
+
+test("oversized handoff remains durable and size chunks preserve event ordering", async () => {
+  const outbox = await openReplayOutbox("p", new IDBFactory());
+  let beacons = 0;
+  const delivery = createReplayDelivery({ outbox, tokens: createTokens({ initial: "legacy" }), ingestUrl: "https://ingest.test",
+    handoffBudget: createHandoffBudget(), sendBeacon: () => { beacons++; return true; } });
+  await delivery.beginSession("s");
+  for (let i = 0; i < 3; i++) await delivery.append({ ...event, data: i === 0 ? "a".repeat(220_000) : String(i).repeat(220_000) });
+  delivery.finalHandoff();
+  expect(beacons).toBe(0);
+  const chunks = await outbox.pending();
+  expect(chunks.map(entry => entry.chunk.seq)).toEqual([0, 1]);
+  expect(chunks.flatMap(entry => entry.chunk.events.map(e => typeof e.data === "string" ? e.data[0] : null))).toEqual(["a", "1", "2"]);
+  for (const entry of chunks) expect(new TextEncoder().encode(JSON.stringify(entry.chunk)).length).toBeLessThan(512 * 1024);
 });

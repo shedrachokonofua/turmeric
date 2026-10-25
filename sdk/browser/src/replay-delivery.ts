@@ -172,6 +172,9 @@ export function createReplayDelivery(opts: ReplayDeliveryOptions): ReplayDeliver
         current.chunk = candidate;
         // Keep a durable copy of the open chunk as well as sealed chunks.
         await opts.outbox.save(current);
+        const durable = await opts.outbox.pending();
+        const ids = new Set(durable.map(entry => entry.chunk.chunk_id));
+        for (const id of ready.keys()) if (!ids.has(id)) ready.delete(id);
       });
     },
     async flush() { await queue(seal); await drain(); },
