@@ -22,8 +22,11 @@ test("e2e uses services and builds embedded artifacts before Rust", () => {
   expect(script[4]).toBe("cd e2e && bun install --frozen-lockfile && bun test tests/ci-config.test.ts && bunx playwright test");
 });
 
-test("failure artifacts include role and service logs inside the project", () => {
-  expect(ci.e2e.artifacts).toEqual({ when: "on_failure", paths: ["e2e/playwright-report", "e2e/test-results", "e2e/logs"] });
+test("e2e retains benchmark results and diagnostic artifacts on success and failure", () => {
+  expect(ci.e2e.artifacts.when).toBe("always");
+  for (const path of ["e2e/playwright-report", "e2e/test-results", "e2e/logs", "e2e/benchmark-results"]) {
+    expect(ci.e2e.artifacts.paths).toContain(path);
+  }
   expect(ci.e2e.after_script).toContain("mkdir -p e2e/logs");
   expect(ci.e2e.after_script.join("\n")).toContain("cp /tmp/nats.log /tmp/clickhouse.log /tmp/minio.log e2e/logs/");
   expect(read("../global-setup.ts")).toContain('resolve(dir, "logs", `turmeric-${role}.log`)');
