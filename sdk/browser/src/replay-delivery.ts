@@ -51,8 +51,10 @@ export function createReplayDelivery(opts: ReplayDeliveryOptions): ReplayDeliver
     if (!current) return;
     const entry = current;
     current = null;
-    await opts.outbox.save(entry);
     ready.set(entry.chunk.chunk_id, entry);
+    await opts.outbox.save(entry);
+    const ids = new Set((await opts.outbox.pending()).map(pending => pending.chunk.chunk_id));
+    for (const id of ready.keys()) if (!ids.has(id)) ready.delete(id);
   }
   async function compress(json: string): Promise<ArrayBuffer | null> {
     if (typeof CompressionStream !== "function") return null;
@@ -119,7 +121,7 @@ export function createReplayDelivery(opts: ReplayDeliveryOptions): ReplayDeliver
     draining = (async () => {
       // Refresh after each acknowledgement so a shred cannot leave stale queued chunks.
       for (;;) {
-        const entry = (await opts.outbox.pending()).find(e => e.chunk.chunk_id !== current?.chunk.chunk_id);
+        const entry = (await opts.outbox.pending())[0];
         if (!entry) break;
         const token = await opts.tokens.forSession(entry.chunk.session_id);
         if (!token) { await settle(entry, "retry"); break; }
@@ -153,7 +155,10 @@ export function createReplayDelivery(opts: ReplayDeliveryOptions): ReplayDeliver
         const timestamp = new Date(copy.timestamp).toISOString();
         if (current) {
           const candidate = { ...current.chunk, last_ts: timestamp, events: [...current.chunk.events, copy] };
-          if (new TextEncoder().encode(JSON.stringify(candidate)).length > limit) await seal();
+          if (new TextEncoder().encode(JSON.stringify(candidate)).length > limit) {
+            await seal();
+            void drain();
+          }
         }
         if (!current) {
           const seq = await opts.outbox.allocate(session);
@@ -170,17 +175,14 @@ export function createReplayDelivery(opts: ReplayDeliveryOptions): ReplayDeliver
           return;
         }
         current.chunk = candidate;
-        // Keep a durable copy of the open chunk as well as sealed chunks.
-        await opts.outbox.save(current);
-        const durable = await opts.outbox.pending();
-        const ids = new Set(durable.map(entry => entry.chunk.chunk_id));
-        for (const id of ready.keys()) if (!ids.has(id)) ready.delete(id);
       });
     },
     async flush() { await queue(seal); await drain(); },
     finalHandoff() {
       clearTimeout(timer);
-      if (current) { ready.set(current.chunk.chunk_id, current); current = null; }
+      const saved = seal();
+      // seal clears current synchronously, but storage completion is asynchronous.
+      // Snapshot the sealed chunk immediately so pagehide never waits on IndexedDB.
       for (const entry of ready.values()) {
         const token = opts.tokens.cachedFor(entry.chunk.session_id);
         if (!token) continue;
@@ -193,6 +195,7 @@ export function createReplayDelivery(opts: ReplayDeliveryOptions): ReplayDeliver
         if (!queued) void post(entry, token, json, false, true).then(async outcome => {
           release();
           if (outcome === "renew") opts.tokens.invalidate(entry.chunk.session_id);
+          await saved;
           await settle(entry, outcome);
         });
       }

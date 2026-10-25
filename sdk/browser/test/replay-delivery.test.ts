@@ -84,6 +84,7 @@ test("oversized handoff remains durable and size chunks preserve event ordering"
   const outbox = await openReplayOutbox("p", new IDBFactory());
   let beacons = 0;
   const delivery = createReplayDelivery({ outbox, tokens: createTokens({ initial: "legacy" }), ingestUrl: "https://ingest.test",
+    fetch: () => Promise.withResolvers<Response>().promise,
     handoffBudget: createHandoffBudget(), sendBeacon: () => { beacons++; return true; } });
   await delivery.beginSession("s");
   for (let i = 0; i < 3; i++) await delivery.append({ ...event, data: i === 0 ? "a".repeat(220_000) : String(i).repeat(220_000) });
@@ -93,4 +94,44 @@ test("oversized handoff remains durable and size chunks preserve event ordering"
   expect(chunks.map(entry => entry.chunk.seq)).toEqual([0, 1]);
   expect(chunks.flatMap(entry => entry.chunk.events.map(e => typeof e.data === "string" ? e.data[0] : null))).toEqual(["a", "1", "2"]);
   for (const entry of chunks) expect(new TextEncoder().encode(JSON.stringify(entry.chunk)).length).toBeLessThan(512 * 1024);
+});
+
+test("size rollover uploads without waiting for flush or the capture timer", async () => {
+  const outbox = await openReplayOutbox("p", new IDBFactory());
+  const posted = Promise.withResolvers<ReplayChunk>();
+  const delivery = createReplayDelivery({ outbox, tokens: createTokens({ initial: "legacy" }), ingestUrl: "https://ingest.test",
+    maxRawBytes: 2048, chunkIntervalMs: 60_000, worker: () => null,
+    fetch: async (_url, init) => {
+      const json = typeof init.body === "string" ? init.body : await new Response(new Blob([init.body as ArrayBuffer]).stream().pipeThrough(new DecompressionStream("gzip"))).text();
+      posted.resolve(JSON.parse(json));
+      return new Response(null, { status: 200 });
+    } });
+  await delivery.beginSession("s");
+  await delivery.append({ ...event, data: "a".repeat(500) });
+  await delivery.append({ ...event, data: "b".repeat(500) });
+  const chunk = await posted.promise;
+  expect(chunk.seq).toBe(0);
+  expect(chunk.events.map(e => e.data)).toEqual(["a".repeat(500)]);
+  await delivery.flush();
+});
+
+test("another instance cannot send a mutable chunk under its eventual retry identity", async () => {
+  const factory = new IDBFactory();
+  const posts: ReplayChunk[] = [];
+  const options = { tokens: createTokens({ initial: "legacy" }), ingestUrl: "https://ingest.test", worker: () => null,
+    fetch: async (_url: string, init: RequestInit) => {
+      const json = typeof init.body === "string" ? init.body : await new Response(new Blob([init.body as ArrayBuffer]).stream().pipeThrough(new DecompressionStream("gzip"))).text();
+      posts.push(JSON.parse(json));
+      return new Response(null, { status: 200 });
+    } };
+  const a = createReplayDelivery({ ...options, outbox: await openReplayOutbox("p", factory) });
+  const b = createReplayDelivery({ ...options, outbox: await openReplayOutbox("p", factory) });
+  await a.beginSession("s");
+  await a.append({ ...event, data: "A" });
+  await b.beginSession("s");
+  await b.flush();
+  expect(posts).toEqual([]);
+  await a.append({ ...event, data: "B" });
+  await a.flush();
+  expect(posts.map(chunk => ({ seq: chunk.seq, events: chunk.events.map(e => e.data) }))).toEqual([{ seq: 0, events: ["A", "B"] }]);
 });

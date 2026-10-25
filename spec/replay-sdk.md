@@ -18,6 +18,13 @@ are allowed, reuse is not. Terminal 410 persists a session marker and removes
 all its pending chunks. Recorder session IDs must never be recycled.
 
 Chunks seal after five seconds or before the next event exceeds the size cap.
+Size rollover starts draining immediately, even during continuous capture.
+Only sealed immutable chunks enter the shared outbox: an open chunk remains
+private to its delivery instance until a size/time/session/flush boundary.
+This prevents another tab from uploading a partial body under the same retry
+identity. A crash before sealing can lose that open capture window.
+Final handoff seals synchronously and starts its IndexedDB write before queuing
+beacon/keepalive; keepalive acknowledgement removal waits for that write.
 Plain JSON is conservatively bounded below 512 KiB, also below the 8 MiB
 expanded cap; indivisible events exceeding that limit are discarded. Gzip
 runs in an immutable SHA-named classic worker asset published through the SDK
