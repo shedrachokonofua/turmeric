@@ -204,7 +204,7 @@ try {
       mode.channelProof.push({ channel, sequence: msg.message.seq, batchId: payload.batch_id, headers });
     }
     await poll(() => sql(`SELECT count() FROM turmeric.errors WHERE session_id='${session}'`), value => Number(value) === ids.length);
-    if (telemetry) await poll(async () => Object.values(received), rows => rows.length === 3 && rows.every(row => row.metrics > 0 && row.traces > 0));
+    if (telemetry) await poll(async () => received, rows => ["turmeric-ingest", "turmeric-worker", "turmeric-api"].every(role => (rows[role]?.metrics ?? 0) > 0) && (rows["turmeric-ingest"]?.traces ?? 0) > 0);
     for (let i = 0; i < budgets.runtime.idleSamples; i++) {
       await delay(budgets.runtime.idleSampleMs);
       for (const [role, child] of Object.entries(roles)) (mode.idleSamples[role] ??= []).push(rss(child.pid!));
@@ -212,6 +212,7 @@ try {
     mode.exporters = structuredClone(received);
     for (const role of Object.keys(roles)) mode.rssMiB[role] = Math.max(...mode.idleSamples[role]!);
     await Promise.all(Object.values(roles).map(stop));
+    if (!telemetry) assert(Object.keys(received).length === 0, "telemetry-off must export nothing");
   }
   const original = await topology();
   const leaderIndex = Number(original.cluster.leader.replace("budget-", ""));
