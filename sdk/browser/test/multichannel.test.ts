@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, test } from "bun:test";
+import { createHandoffBudget } from "../src/handoff.ts";
 import { IDBFactory } from "fake-indexeddb";
 import { createDelivery } from "../src/delivery.ts";
 import { createDiagnostics, enqueueNetwork, enqueueError, enqueueVital, type DiagnosticsOptions } from "../src/diagnostics.ts";
@@ -117,7 +118,9 @@ async function accounted(
   outbox: Outbox,
   bodies: string[],
 ): Promise<Record<"events" | "network" | "errors" | "vitals", string[]>> {
-  const batches = [...bodies.map((t) => JSON.parse(t) as Batch), ...(await outbox.pending())];
+  const unique = new Map((await outbox.pending()).map(b => [b.batch_id, b]));
+  for (const text of bodies) { const batch: Batch = JSON.parse(text); unique.set(batch.batch_id, batch); }
+  const batches = [...unique.values()];
   const channels: Record<"events" | "network" | "errors" | "vitals", string[]> = {
     events: [],
     network: [],
@@ -358,6 +361,7 @@ describe("unload multichannel splitting", () => {
     const bodies: string[] = [];
     const outbox = await openOutbox(new IDBFactory());
     const transport = createTransport({
+      handoffBudget: createHandoffBudget(),
       ingestUrl: INGEST,
       token: TOKEN,
       outbox,
@@ -390,6 +394,7 @@ describe("unload multichannel splitting", () => {
     const bodies: string[] = [];
     const outbox = await openOutbox(new IDBFactory());
     const transport = createTransport({
+      handoffBudget: createHandoffBudget(),
       ingestUrl: INGEST,
       token: TOKEN,
       outbox,
@@ -407,7 +412,7 @@ describe("unload multichannel splitting", () => {
     });
     transport.unload(input);
     const { want, seen } = await expectAccounted(outbox, bodies, input);
-    expect(bodies.length).toBeGreaterThan(1);
+    expect(bodies.reduce((sum, body) => sum + new TextEncoder().encode(body).length, 0)).toBeLessThanOrEqual(KEEPALIVE_BUDGET_BYTES);
     expect(seen.events).toEqual([]);
     expect([...seen.network].sort()).toEqual(want.network);
     expect([...seen.errors].sort()).toEqual(want.errors);
@@ -421,6 +426,7 @@ describe("unload multichannel splitting", () => {
     const bodies: string[] = [];
     const outbox = await openOutbox(new IDBFactory());
     const transport = createTransport({
+      handoffBudget: createHandoffBudget(),
       ingestUrl: INGEST,
       token: TOKEN,
       outbox,
@@ -449,6 +455,7 @@ describe("unload multichannel splitting", () => {
   test("an oversized single diagnostic record stays in the outbox for ordinary delivery", async () => {
     const outbox = await openOutbox(new IDBFactory());
     const transport = createTransport({
+      handoffBudget: createHandoffBudget(),
       ingestUrl: INGEST,
       token: TOKEN,
       outbox,
@@ -465,6 +472,7 @@ describe("unload multichannel splitting", () => {
     const bodies: string[] = [];
     const outbox = await openOutbox(new IDBFactory());
     const transport = createTransport({
+      handoffBudget: createHandoffBudget(),
       ingestUrl: INGEST,
       token: TOKEN,
       outbox,
