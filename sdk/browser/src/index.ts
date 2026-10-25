@@ -31,7 +31,7 @@ import {
 } from "./session.ts";
 import { createTokens, decodeClaims } from "./token.ts";
 import { createTransport, type FetchLike, type ScheduleRetry } from "./transport.ts";
-import type { Event } from "./wire.gen.ts";
+import type { Event, VitalRecord } from "./wire.gen.ts";
 import { loadAsset } from "./load.ts";
 
 export interface TurmericOptions {
@@ -245,7 +245,15 @@ async function startInit(opts: TurmericOptions): Promise<Turmeric> {
   const assetNonce = document.querySelector('script[data-turmeric="v1"][src]')?.getAttribute("nonce");
   if (features.vitals && !cookieless) {
     void loadAsset("vitals", assetNonce).then(loaded => {
-      const install = exportOf(loaded, "installVitals");
+      const install = exportOf<(options: {
+        profiling: boolean;
+        identity: () => { session_id: string; distinct_id: string };
+        identityAt: (timestamp: number) => { session_id: string; distinct_id: string; at: number };
+        enqueue: (record: VitalRecord) => void;
+        clock: () => number;
+        uuid: () => string;
+        maskAllText: boolean;
+      }) => unknown>(loaded, "installVitals");
       install?.({
         profiling: features.profiling,
         // Reads only: a background vital or profile must not count as activity.
@@ -412,18 +420,8 @@ function defaultPage(): PageContext {
   };
 }
 
-type AssetInstaller = (options: {
-  enqueue: Capture["enqueue"];
-  maskAllText: boolean;
-  profiling: boolean;
-  identity: () => { session_id: string; distinct_id: string };
-  identityAt: (timestamp: number) => { session_id: string; distinct_id: string; at: number };
-  clock: () => number;
-  uuid: () => string;
-}) => unknown;
-
-function exportOf(loaded: unknown, name: string): AssetInstaller | undefined {
+function exportOf<T extends (...args: never[]) => unknown>(loaded: unknown, name: string): T | undefined {
   if (typeof loaded !== "object" || loaded === null || !(name in loaded)) return undefined;
   const value = Reflect.get(loaded, name);
-  return typeof value === "function" ? value as AssetInstaller : undefined;
+  return typeof value === "function" ? value as T : undefined;
 }
