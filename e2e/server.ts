@@ -99,6 +99,20 @@ async function plainAppHandler(req: IncomingMessage, res: ServerResponse) {
     return;
   }
   plainPaths.push(path);
+  if (path === "/replay") {
+    const params = new URL(req.url!, `http://127.0.0.1:${PLAIN_APP_PORT}`).searchParams;
+    const script = params.get("csp") === "hash" ? "'sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=' 'strict-dynamic'" : "'nonce-replay-e2e' 'strict-dynamic'";
+    res.writeHead(200, {
+      "Content-Type": "text/html; charset=utf-8",
+      "Content-Security-Policy": `script-src ${script}; worker-src ${params.has("no-worker") ? "'none'" : "'self'"}; object-src 'none'`,
+    }).end(`<!doctype html><html><head><style>${".replay-fixture { color: rgb(10, 20, 30); }\n".repeat(20)}</style></head><body>
+      <p data-turmeric-unmask id="mutable">snapshot-visible</p>
+      <div data-turmeric-mask data-turmeric-unmask>MASK_SECRET</div>
+      <div data-turmeric-block>BLOCK_SECRET</div>
+      <input id="private-input" value="INPUT_SECRET"><textarea>TEXTAREA_SECRET</textarea>
+      </body></html>`);
+    return;
+  }
   if (path !== "/" && path !== "/rotate") {
     res.writeHead(404).end("not found");
     return;
