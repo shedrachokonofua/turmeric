@@ -156,7 +156,7 @@ try {
     const session = randomUUID();
     const token = execFileSync(binary, ["--config", config, "token", "mint", "--origin", "http://127.0.0.1:4173", "--session-id", session], { env, encoding: "utf8" }).trim();
     const map = readFileSync(resolve(root, "crates/turmeric-symbolicate/tests/fixtures/a/app.js.map"));
-    const upload = await fetch("http://127.0.0.1:8182/api/v1/projects/e2e/releases/runtime/sourcemaps/assets%2Fapp.js.map", { method: "PUT", headers: { Authorization: "Bearer e2e-api-token" }, body: map });
+    const upload = await fetch("http://127.0.0.1:8182/api/v1/projects/e2e/releases/runtime/sourcemaps/assets%2Fapp.js.map", { method: "PUT", headers: { Authorization: "Bearer e2e-api-token" }, body: map.toString() });
     assert(upload.status === 204, `map upload ${upload.status}`);
     const ids: string[] = [];
     async function send(count: number) {
@@ -173,7 +173,7 @@ try {
     await poll(() => sql(`SELECT count() FROM turmeric.errors WHERE session_id='${session}' AND symbolicated_stack LIKE '%original%'`), value => Number(value) === budgets.runtime.warmBatches);
     // A cache hit has no second storage GET. The exported hit/miss counters
     // prove the shared worker cache in telemetry-on mode; off uses the same path.
-    if (telemetry) await poll(async () => received["turmeric-worker"], row => row?.cacheHit > 0 && row?.cacheMiss > 0);
+    if (telemetry) await poll(async () => received["turmeric-worker"], row => (row?.cacheHit ?? 0) > 0 && (row?.cacheMiss ?? 0) > 0);
     const before = await info(); const cpuBefore = ticks(roles.ingest!.pid!); const started = performance.now();
     const latencies: number[] = []; let next = 0;
     await Promise.all(Array.from({ length: budgets.runtime.concurrency }, async () => { while (next++ < budgets.runtime.batches) latencies.push(await send(budgets.runtime.eventsPerBatch)); }));
@@ -201,7 +201,7 @@ try {
       for (const [role, child] of Object.entries(roles)) (mode.idleSamples[role] ??= []).push(rss(child.pid!));
     }
     mode.exporters = structuredClone(received);
-    for (const role of Object.keys(roles)) mode.rssMiB[role] = Math.max(...mode.idleSamples[role]);
+    for (const role of Object.keys(roles)) mode.rssMiB[role] = Math.max(...mode.idleSamples[role]!);
     await Promise.all(Object.values(roles).map(stop));
     assert(Object.values(mode.rssMiB).every(value => Number(value) < budgets.idleRoleRssMiB), "warmed idle RSS budget");
     assert(mode.throughput.p99Ms <= budgets.ingestP99MsTarget, "p99 latency target");
