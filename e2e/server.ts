@@ -99,6 +99,37 @@ async function plainAppHandler(req: IncomingMessage, res: ServerResponse) {
     return;
   }
   plainPaths.push(path);
+  if (path === "/capture-api") {
+    res.writeHead(500, { "Content-Type": "application/json" }).end(JSON.stringify({ email: "capture-private@example.com", authorized: req.headers.authorization === "Bearer COMPOSED_AUTH_SECRET", traceparent: req.headers.traceparent }));
+    return;
+  }
+  if (path === "/capture.min.js" || path === "/capture-raw.js") {
+    const body = path === "/capture.min.js"
+      ? await readFile(new URL("fixture/plain/capture.min.js", import.meta.url), "utf8")
+      : 'document.getElementById("raw").onclick=function(){throw new Error("composed raw failure")};';
+    res.writeHead(200, { "Content-Type": "text/javascript" }).end(body);
+    return;
+  }
+  if (path === "/capture.css") {
+    res.writeHead(200, { "Content-Type": "text/css" }).end(".capture-shared { color: rgb(10, 20, 30); padding: 12px; }\n".repeat(20));
+    return;
+  }
+  if (path === "/capture") {
+    const params = new URL(req.url!, `http://127.0.0.1:${PLAIN_APP_PORT}`).searchParams;
+    res.writeHead(200, {
+      "Content-Type": "text/html; charset=utf-8",
+      "Content-Security-Policy": `script-src 'nonce-capture-e2e' 'strict-dynamic'; worker-src ${params.has("no-worker") ? "'none'" : "'self' blob:"}; object-src 'none'`,
+    }).end(`<!doctype html><html><head>${params.has("base") ? '<base href="http://127.0.0.1:4173/">' : ""}<link rel="stylesheet" href="${"http://127.0.0.1:4174"}/capture.css"></head><body>
+      <h1 class="capture-shared" data-turmeric-unmask>Composed capture largest contentful paint</h1>
+      <button id="dead">Dead</button><button id="rage">Rage</button><button id="slow">Slow</button>
+      <button id="api">API</button><button id="mapped">Mapped</button><button id="raw">Raw</button>
+      <button id="console">Console</button><button id="long">Long task</button>
+      <input id="private-input"><p id="result" data-turmeric-unmask></p>
+      <script nonce="capture-e2e" src="http://127.0.0.1:4174/capture.min.js"></script>
+      <script nonce="capture-e2e" src="http://127.0.0.1:4174/capture-raw.js"></script>
+      </body></html>`);
+    return;
+  }
   if (path === "/replay") {
     const params = new URL(req.url!, `http://127.0.0.1:${PLAIN_APP_PORT}`).searchParams;
     const script = params.get("csp") === "hash" ? "'sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=' 'strict-dynamic'" : "'nonce-replay-e2e' 'strict-dynamic'";
