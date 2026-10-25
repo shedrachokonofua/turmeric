@@ -672,3 +672,81 @@ messages are synthetic only; no credentials from the runtime environment are
 written to reports. A preliminary run at `be8d411` measured 304.15 ms p99 (off)
 and failed the same 250 ms target; shared-host variability is not hidden by
 raising the target. Query budgets and overall M3 acceptance remain separate.
+
+### M3 final acceptance evidence
+
+Final M3 head `211e93e77fdff14455dca5127de177c05cccc630` (main merge of MR!50;
+its tree is byte-identical to MR head `0047595666de6605818fe1c1709695343e82d55a`).
+Two same-run executions of the full acceptance exist at this exact head; these
+are not a collage of earlier runs:
+
+- **Main pipeline 8360** (push to main): all thirteen jobs success at
+  2026-10-25T21:43Z, including e2e job 39035 (all 39 Chromium scenarios,
+  storage benchmark run `228752218c8942f4a734a4cbdc11fb58`) and runtime-budget
+  job 39036. Retained archives hold both JSON reports, the SDK graph report
+  and the deployed measured bytes.
+  <https://gitlab.home.shdr.ch/so/turmeric/-/pipelines/8360>
+- **ci_exec sandbox** at the same head: the goal acceptance command (fmt,
+  clippy, workspace tests against real services, SDK/UI checks, Go checks,
+  Helm), the full-harness `tsc --noEmit`, all 39 Chromium scenarios and
+  `bun run runtime-budget.ts` passed; storage benchmark run
+  `d91c43c699dd49689206b82fe2599d6d`.
+
+MR pipeline 8357 at the MR head was already success (twelve jobs, e2e job
+38995, runtime-budget job 38996); it is MR evidence, not main evidence.
+<https://gitlab.home.shdr.ch/so/turmeric/-/pipelines/8357>
+
+SDK graph, byte-identical in both executions (deterministic build). Caps are
+unchanged (18,357 / 18,706 / 75,000 gzip bytes) and the 16,688 / 17,005
+baselines stay as historical labels in `sdk/browser/size-cap.json`:
+
+| Graph | Startup gzip | Lazy performance gzip | Recorder + worker gzip |
+|---|---:|---:|---:|
+| Classic (`7257411eb1c43cf4.js`) | 17,151 | 16,422 | 64,985 |
+| ESM (`turmeric.js` static closure) | 18,313 | 12,088 | 64,442 |
+
+Storage benchmark at the final head, ten sessions, normalization ×100; the
+storage target remains `null` and the baseline table above is not rebaselined:
+
+| Measured bytes | Main run `22875221…` | Sandbox run `d91c43c6…` |
+|---|---:|---:|
+| Replay raw upload JSON | 92,551 | 92,552 |
+| Replay ciphertext plus newly stored assets | 51,064 | 50,675 |
+| Existing extracted asset bytes avoided | 38,331 | 35,379 |
+| Events ClickHouse disk bytes | 6,580 | 6,719 |
+| Network ClickHouse disk bytes | 7,640 | 7,677 |
+
+Per 1,000 sessions in the main run: raw 9,255,100; stored 5,106,400; avoided
+3,833,100; events 658,000; network 764,000. Both runs reposted all ten chunks
+with fresh session-bound credentials and observed zero counter and
+object-listing deltas; three content-addressed assets were stored once across
+ten sessions. Stored/avoided bytes vary run to run with asset payload encoding;
+each row above is one same-run measurement, and the workload, timing and
+normalization limits of the baseline section apply unchanged.
+
+Runtime benchmark at the final head (200 batches × 100 events, concurrency 4,
+four warmup batches; p99 target 250 ms, RSS cap 100 MiB, throughput floor
+`null`):
+
+| Run | Mode | Ingest / worker / API RSS MiB | Events/s | Events/ingest CPU-second | p99 ms |
+|---|---|---|---:|---:|---:|
+| Main job 39036 | OTLP off | 16.42 / 21.98 / 12.65 | 35,245 | 200,000 | 94.18 |
+| Main job 39036 | OTLP on | 18.92 / 25.15 / 14.70 | 39,512 | 200,000 | 96.95 |
+| Sandbox | OTLP off | 11.40 / 17.81 / 6.20 | 24,622 | 111,111 | 47.38 |
+| Sandbox | OTLP on | 15.28 / 20.63 / 9.19 | 24,732 | 100,000 | 39.96 |
+
+Main job environment: Linux 6.18.54-talos, AMD Ryzen 9 9950X, 32 logical CPUs,
+no visible cgroup CPU quota (recorded as `null`, not an unlimited-core claim).
+Sandbox environment: Linux 6.18.35, AMD Ryzen 7 3700X, four logical CPUs,
+cgroup quota three cores. Telemetry-on exported real metrics from every role
+plus worker traces (203 cache hits, one miss, in both runs); telemetry-off
+exported nothing. Both runs proved the R3 stream (three file-backed nodes on
+one host), a named leader with two current peers, per-batch `Nats-Msg-Id`
+channel proofs, and successful reads of acknowledged sequences after SIGKILL
+of the stream leader and a new election. The baseline limits apply unchanged:
+warmed-idle RSS, a closed-loop non-saturation workload, shared-host R3, and
+material CPU tick quantization (main run measured 0.1 ingest CPU-seconds).
+
+This evidence closes the M3 gate on main. §22 unverified items and query
+budgets remain open for later milestones; no cap was raised and no target was
+rebaselined to produce these rows.
