@@ -100,7 +100,7 @@ async function plainAppHandler(req: IncomingMessage, res: ServerResponse) {
   }
   plainPaths.push(path);
   if (path === "/capture-api") {
-    res.writeHead(500, { "Content-Type": "application/json" }).end(JSON.stringify({ email: "capture-private@example.com", authorization: req.headers.authorization, traceparent: req.headers.traceparent }));
+    res.writeHead(500, { "Content-Type": "application/json" }).end(JSON.stringify({ email: "capture-private@example.com", authorized: req.headers.authorization === "Bearer COMPOSED_AUTH_SECRET", traceparent: req.headers.traceparent }));
     return;
   }
   if (path === "/capture.min.js" || path === "/capture-raw.js") {

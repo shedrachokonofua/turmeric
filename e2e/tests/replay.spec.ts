@@ -229,8 +229,8 @@ for (const fallback of [false, true]) {
       expect(network).toHaveLength(1);
       expect(network[0]!.status).toBe(500);
       expect(network[0]!.trace_id).toMatch(/^[a-f0-9]{32}$/);
-      expect(network[0]!.request_headers.authorization).toBe("[REDACTED]");
-      expect(network[0]!.response_body).toContain("[REDACTED]");
+      expect(network[0]!.request_headers.authorization).toBe("[REDACTED:header]");
+      expect(network[0]!.response_body).toContain("[REDACTED:email]");
       expect(JSON.stringify(network)).not.toMatch(/capture-private@example.com|COMPOSED_AUTH_SECRET/);
       const errors = await rows(`SELECT * FROM turmeric.errors WHERE ${where}`);
       const mapped = errors.find(row => row.message === "composed mapped failure");
@@ -242,8 +242,8 @@ for (const fallback of [false, true]) {
       const consoleRow = errors.find(row => row.kind === "console" && row.message.includes("composed console failure"));
       expect(consoleRow!.count).toBe(3);
       const vitals = await rows(`SELECT name, value FROM turmeric.vitals WHERE ${where}`);
-      expect(vitals.some(row => row.name === "LCP" && row.value > 0)).toBe(true);
-      expect(vitals.some(row => ["CLS", "INP", "LoAF", "LOAF"].includes(row.name))).toBe(true);
+      expect(vitals.some(row => row.name === "lcp" && row.value > 0)).toBe(true);
+      expect(vitals.some(row => ["cls", "inp", "loaf"].includes(row.name))).toBe(true);
       const events = await rows(`SELECT event, properties FROM turmeric.events WHERE ${where}`);
       for (const event of ["$rageclick", "$dead_click", "$slow_click", "$api_error_click"]) expect(events.some(row => row.event === event)).toBe(true);
       const scores = events.filter(row => row.event === "$frustration_score");
@@ -268,3 +268,54 @@ for (const fallback of [false, true]) {
     expect((await request.get(`${api}/${session}/replay`, { headers })).status()).toBe(404);
   });
 }
+
+for (const consent of ["analytics", "none", ""]) {
+  test(`composed consent ${consent || "undecided"} retains only permitted channels`, async ({ page, request }) => {
+    const requests: string[] = [];
+    page.on("request", req => requests.push(req.url()));
+    await page.context().addCookies([{ name: "stub_auth", value: "1", url: edge }]);
+    if (consent) await page.context().addCookies([{ name: "turmeric_consent", value: consent, url: edge }]);
+    await page.goto(`${edge}/capture`);
+    await page.waitForTimeout(700);
+    await page.locator("#mapped").click();
+    await page.locator("#console").click();
+    await page.locator("#dead").click();
+    await page.waitForTimeout(2800);
+    await page.evaluate(() => {
+      dispatchEvent(new PageTransitionEvent("pagehide"));
+      window.turmeric?.instance?.flush();
+    });
+    if (consent === "analytics") {
+      const session = await page.evaluate(() => window.turmeric.instance!.getSessionId());
+      const where = `project_id='e2e' AND session_id='${session}'`;
+      await expect(async () => {
+        const errors = await rows(`SELECT kind, count FROM turmeric.errors WHERE ${where}`);
+        expect(errors).toContainEqual(expect.objectContaining({ kind: "exception" }));
+        expect(errors).toContainEqual({ kind: "console", count: 3 });
+        expect((await rows(`SELECT name FROM turmeric.vitals WHERE ${where}`)).some(row => row.name === "lcp")).toBe(true);
+        expect((await rows(`SELECT event FROM turmeric.events WHERE ${where}`)).some(row => row.event === "$dead_click")).toBe(true);
+      }).toPass({ timeout: 30_000 });
+      expect(await rows(`SELECT uuid FROM turmeric.network WHERE ${where}`)).toEqual([]);
+      expect((await request.get(`${api}/${session}/replay`, { headers })).status()).toBe(404);
+    } else {
+      // At the edge undecided/denied consent means no injected SDK at all;
+      // the separate programmatic cookieless fixture covers its limited SDK.
+      expect(await page.locator("#turmeric-config").count()).toBe(0);
+      expect(requests.some(url => url.includes("/_turmeric/"))).toBe(false);
+    }
+    expect(requests.some(url => url.endsWith(manifest.assets.recorder))).toBe(false);
+    expect(requests.some(url => url.includes("/_turmeric/r?"))).toBe(false);
+  });
+}
+
+test("composed cross-origin base uses effective destination privacy", async ({ page }) => {
+  const session = await start(page, "analytics,replay,network", "?base=1", "/capture");
+  const outgoing = page.waitForRequest(req => req.url() === "http://127.0.0.1:4173/capture-api");
+  await page.locator("#api").click();
+  expect((await outgoing).headers()["traceparent"]).toBeUndefined();
+  await expect(async () => {
+    await page.evaluate(() => window.turmeric.instance!.flush());
+    const network = await rows(`SELECT url, request_body, response_body, trace_id FROM turmeric.network WHERE project_id='e2e' AND session_id='${session}' AND initiator='fetch'`);
+    expect(network).toContainEqual({ url: "http://127.0.0.1:4173/capture-api", request_body: "null", response_body: "null", trace_id: "" });
+  }).toPass({ timeout: 30_000 });
+});
