@@ -2,6 +2,8 @@ import type { Tokens } from "./token.ts";
 import { uuidv7 } from "./identity.ts";
 import type { Outbox } from "./outbox.ts";
 import type { Batch, ErrorRecord, Event, NetworkRecord, VitalRecord } from "./wire.gen.ts";
+import { KEEPALIVE_BUDGET_BYTES, reserveHandoff } from "./handoff.ts";
+export { KEEPALIVE_BUDGET_BYTES } from "./handoff.ts";
 
 export type FetchLike = (url: string, init: RequestInit) => Promise<Response>;
 export type ScheduleRetry = (run: () => Promise<void>, ms: number) => void;
@@ -53,7 +55,6 @@ export function createTransport(opts: TransportOptions): Transport {
   // the body goes out plain and the marker is dropped with it.
   const gzip = opts.gzip && typeof CompressionStream === "function";
   let retryScheduled = false;
-  let keepaliveInFlightBytes = 0;
 
   // A batch's session is whichever channel holds its records: an
   // events-only batch answers from events, a diagnostics-only batch from its
@@ -98,22 +99,20 @@ export function createTransport(opts: TransportOptions): Transport {
   function handOff(piece: Batch, saved: Promise<void>): void {
     const json = serialize(piece);
     const size = byteLength(json);
-    if (size > KEEPALIVE_BUDGET_BYTES - keepaliveInFlightBytes) {
-      return;
-    }
+    const release = reserveHandoff(size);
+    if (!release) return;
     const token = opts.tokens ? opts.tokens.cachedFor(batchSession(piece)) : opts.token;
-    if (!token) return;
+    if (!token) { release(); return; }
     const target = url(token, false);
     // sendBeacon has no referrerPolicy option and follows the document's policy,
     // so under a lax policy the query string can reach Referer. The fetch path sets no-referrer.
     if (sendBeacon(target, new Blob([json], { type: "text/plain" }))) {
-      void saved.then(() => opts.outbox.remove(piece.batch_id));
+      // Queued is not an ingest acknowledgement; replay retains the durable copy.
       return;
     }
-    keepaliveInFlightBytes += size;
     void post(target, json, { keepalive: true })
       .finally(() => {
-        keepaliveInFlightBytes -= size;
+        release();
       })
       .then(async (outcome) => {
         if (outcome === "renew") opts.tokens?.invalidate(batchSession(piece));
@@ -238,9 +237,6 @@ function isRetryable(status: number): boolean {
   return status === 408 || status === 429 || status >= 500;
 }
 
-// The page's keepalive quota is 64 KiB shared with every other request; staying
-// under 80% of it leaves room for requests the SDK does not own.
-export const KEEPALIVE_BUDGET_BYTES = 52_428;
 
 function serialize(batch: Batch): string {
   return JSON.stringify({ ...batch, sent_at: new Date().toISOString() });
