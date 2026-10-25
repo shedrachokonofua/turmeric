@@ -175,7 +175,7 @@ try {
         events: Array.from({ length: count }, () => ({ ...base(), event: "runtime-budget", properties: {} })),
         errors: [{ ...base(), kind: "exception", type: "TypeError", message: "synthetic", args: [], release: "runtime", url: "https://app.test/", stack: [{ url: "https://app.test/assets/app.js", function: "checkout", line: 1, column: 1 }] }] });
       const start = performance.now();
-      const response = await fetch(`http://127.0.0.1:8181/_turmeric/e?token=${encodeURIComponent(token)}`, { method: "POST", headers: { Origin: "http://127.0.0.1:4173", "content-type": "application/json" }, body });
+      const response = await fetch(`http://127.0.0.1:8181/_turmeric/e?t=${encodeURIComponent(token)}`, { method: "POST", headers: { Origin: "http://127.0.0.1:4173", "content-type": "application/json" }, body });
       await response.text(); assert(response.status === 200, `ingest ${response.status}`); return performance.now() - start;
     }
     for (let i = 0; i < budgets.runtime.warmBatches; i++) await send(1);
