@@ -23,14 +23,22 @@ export function graph(root: string, entries: string[], dynamic = false): Set<str
   return seen;
 }
 
-export function measure(root: string, startupEntries: string[], optionalEntries: string[]) {
+export function measure(root: string, startupEntries: string[], optionalEntries: string[], recorderEntries: string[] = []) {
   const startup = graph(root, startupEntries);
-  const reachable = graph(root, [...startupEntries, ...optionalEntries], true);
-  const lazy = new Set([...reachable].filter(name => !startup.has(name)));
-  const bytes = (names: Set<string>) => [...names].reduce((sum, name) =>
-    sum + gzipSync(readFileSync(resolve(root, name))).length, 0);
+  for (const name of recorderEntries) if (startup.has(name)) throw new Error(`recorder in core graph: ${name}`);
+  const recorder = new Set([...graph(root, recorderEntries)].filter(name => !startup.has(name)));
+  for (const name of startup) {
+    if (readFileSync(resolve(root, name), "utf8").includes("takeFullSnapshot")) throw new Error(`rrweb in core graph: ${name}`);
+  }
+  const performance = graph(root, [...startupEntries, ...optionalEntries], true);
+  const bytes = (names: Set<string>, gzip = true) => [...names].reduce((sum, name) => {
+    const raw = readFileSync(resolve(root, name));
+    return sum + (gzip ? gzipSync(raw).length : raw.length);
+  }, 0);
   return {
     startup: [...startup].sort(), startup_gzip_bytes: bytes(startup),
-    lazy: [...lazy].sort(), performance_gzip_bytes: bytes(lazy),
+    lazy: [...performance].filter(name => !startup.has(name) && !recorder.has(name)).sort(),
+    performance_gzip_bytes: bytes(new Set([...performance].filter(name => !startup.has(name) && !recorder.has(name)))),
+    recorder_raw_bytes: bytes(recorder, false), recorder_gzip_bytes: bytes(recorder),
   };
 }

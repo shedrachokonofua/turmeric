@@ -179,6 +179,7 @@ async function startInit(opts: TurmericOptions, generation: number): Promise<Tur
 
   let activeId = sessionId(false);
   let recorder: Recorder | undefined;
+  let activateReplay: (() => void) | undefined;
   tokens.setSession(activeId);
   let observedSession = activeStoredSession(clock());
   const vitalIdentities = [{ at: -Infinity, session_id: activeId, distinct_id: distinctId() }];
@@ -191,6 +192,7 @@ async function startInit(opts: TurmericOptions, generation: number): Promise<Tur
         ? sessionExpiresAt(observedSession) : now;
       vitalIdentities.push({ at, session_id: id, distinct_id: distinctId() });
       recorder?.session(id);
+      activateReplay?.();
     }
     observedSession = activeStoredSession(clock());
     return id;
@@ -284,23 +286,27 @@ async function startInit(opts: TurmericOptions, generation: number): Promise<Tur
   }
 
   const replayActive = () => generation === recorderGeneration && features.replay && !cookieless;
-  if (replayActive() && isSessionSampled(sessionId(false), opts.sampleRate ?? 1)) {
+  let replayPending = false;
+  activateReplay = () => {
+    if (recorder || replayPending || !replayActive() || !isSessionSampled(sessionId(false), opts.sampleRate ?? 1)) return;
+    replayPending = true;
     const run = () => {
-      if (!replayActive() || !isSessionSampled(sessionId(false), opts.sampleRate ?? 1)) return;
+      if (!replayActive() || !isSessionSampled(sessionId(false), opts.sampleRate ?? 1)) { replayPending = false; return; }
       void loadAsset("recorder").then(async loaded => {
-        if (!replayActive()) return;
+        if (!replayActive() || !isSessionSampled(sessionId(false), opts.sampleRate ?? 1)) return;
         const install = exportOf<(options: RecorderOptions) => Promise<Recorder | undefined>>(loaded, "installRecorder");
         if (!install) throw new Error("recorder did not install");
         recorder = await install({
           partition: destinationOf(opts.ingestUrl, opts.token), tokens, ingestUrl: opts.ingestUrl,
           origin: opts.origin, fetch: opts.fetch, sendBeacon: opts.sendBeacon, schedule: opts.schedule,
-          session: () => observeSession(sessionId(false)),
+          session: () => sessionId(false),
           sampled: () => isSessionSampled(sessionId(false), opts.sampleRate ?? 1),
           active: replayActive, maskAllText: opts.maskAllText === true,
           canvas: features.canvas, maskRegions: opts.maskCanvasRegions,
         });
         if (!replayActive()) recorder?.stop();
-      }).catch(() => { if (replayActive()) capture.enqueue("$replay_blocked", {}); });
+      }).catch(() => { if (replayActive()) capture.enqueue("$replay_blocked", {}); })
+        .finally(() => { replayPending = false; });
     };
     if (typeof requestIdleCallback === "function") {
       const idle = requestIdleCallback(run);
@@ -309,7 +315,8 @@ async function startInit(opts: TurmericOptions, generation: number): Promise<Tur
       const idle = setTimeout(run, 0);
       stopRecorder = () => { clearTimeout(idle); recorder?.stop(); };
     }
-  }
+  };
+  activateReplay();
 
   const frustrationStop = Symbol.for("turmeric.frustration.stop");
   (Reflect.get(globalThis, frustrationStop) as (() => void) | undefined)?.();

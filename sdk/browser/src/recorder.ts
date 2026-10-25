@@ -55,15 +55,17 @@ export async function installRecorder(opts: RecorderOptions): Promise<Recorder |
   let stopped = false;
   let stopRecord: (() => void) | undefined;
   let canvasTimer: number | NodeJS.Timeout | undefined;
-  function emit(event: ReplayEvent) {
-    if (stopped || !opts.active()) return;
+  let epoch = 0;
+  function emit(event: ReplayEvent, sourceEpoch = epoch) {
+    if (stopped || !opts.active() || sourceEpoch !== epoch) return;
     const next = opts.session();
     if (next !== id) { controller.session(next); return; }
-    if (opts.sampled()) void delivery.append(event);
+    if (sourceEpoch === epoch && opts.sampled()) void delivery.append(event);
   }
   function start() {
+    const sourceEpoch = epoch;
     stopRecord = record({
-      emit,
+      emit: event => emit(event, sourceEpoch),
       checkoutEveryNms: 60_000,
       checkoutEveryNth: 1000,
       inlineStylesheet: true,
@@ -81,13 +83,16 @@ export async function installRecorder(opts: RecorderOptions): Promise<Recorder |
     session(next) {
       if (stopped || next === id) return;
       id = next;
+      const pendingEpoch = ++epoch;
       stopRecord?.();
-      void delivery.beginSession(id);
-      if (opts.sampled()) start();
+      stopRecord = undefined;
+      void delivery.beginSession(id).then(() => {
+        if (!stopped && opts.active() && pendingEpoch === epoch && opts.sampled()) start();
+      });
     },
     flush: () => delivery.flush(),
     finalHandoff: () => delivery.finalHandoff(),
-    stop() { stopped = true; stopRecord?.(); clearInterval(canvasTimer); void delivery.flush(); },
+    stop() { stopped = true; epoch++; stopRecord?.(); clearInterval(canvasTimer); void delivery.flush(); },
   };
   start();
   // Never enable rrweb's raw canvas hooks: only sanitized bitmap frames enter
