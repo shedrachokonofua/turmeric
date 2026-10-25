@@ -85,11 +85,11 @@ async fn uploaded_map_symbolicates_the_inserted_error_row() {
     });
     let path =
         format!("/api/v1/projects/{project}/releases/{release}/sourcemaps/assets%2Fapp.js.map");
-    let uploaded = app
+    let uploaded = app.clone()
         .oneshot(
             Request::builder()
                 .method("PUT")
-                .uri(path)
+                .uri(&path)
                 .header(header::AUTHORIZATION, "Bearer token")
                 .body(Body::from(MAP))
                 .unwrap(),
@@ -284,4 +284,42 @@ async fn uploaded_map_symbolicates_the_inserted_error_row() {
     let snapshot = metrics.snapshot();
     assert!(snapshot.counter("turmeric.symbolicate.cache", &[("result", "miss")]) >= 1);
     assert!(snapshot.counter("turmeric.symbolicate.cache", &[("result", "hit")]) >= 1);
+
+    // Reuse the running worker's settings/cache across API mutations.
+    for (method, body, expected_source) in [
+        ("PUT", MAP.replace("app.js", "replacement.js"), Some("replacement.js")),
+        ("DELETE", String::new(), None),
+    ] {
+        let response = app.clone().oneshot(
+            Request::builder().method(method).uri(&path)
+                .header(header::AUTHORIZATION, "Bearer token")
+                .body(Body::from(body)).unwrap(),
+        ).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        tokio::time::sleep(turmeric_symbolicate::CACHE_MAX_AGE + Duration::from_millis(50)).await;
+        let mut next = batch.clone();
+        next.records = vec![record(Uuid::new_v4(), "cannot read total", vec![frame.clone()])];
+        let uuid = next.records[0].uuid;
+        js.publish(format!("turmeric.ingest.{project}.errors"), serde_json::to_vec(&next).unwrap().into())
+            .await.unwrap().await.unwrap();
+        let message = tokio::time::timeout(Duration::from_secs(10), messages.next())
+            .await.unwrap().unwrap().unwrap();
+        assert_eq!(writer::store(&client, &settings, created, &message).await.unwrap(), writer::Disposition::Ack);
+        message.ack().await.unwrap();
+        let row: Row = client.query("SELECT fingerprint, symbolicated_stack, count FROM turmeric.errors WHERE project_id = ? AND uuid = ?")
+            .bind(&project).bind(uuid).fetch_one().await.unwrap();
+        let frames: serde_json::Value = serde_json::from_str(&row.symbolicated_stack).unwrap();
+        if let Some(source) = expected_source {
+            assert_eq!(frames[0]["original"]["source"], source);
+            assert_eq!(frames[0]["original"]["function"], "checkout");
+            assert_eq!(frames[0]["original"]["line"], 1);
+            assert_eq!(frames[0]["original"]["column"], 17);
+        } else {
+            assert!(frames[0]["original"].is_null());
+            assert_eq!(frames[0]["reason"], "missing_map");
+            assert_eq!(frames[0]["raw"]["url"], frame.url);
+        }
+        assert_ne!(row.fingerprint, symbolicated.fingerprint);
+        assert_eq!(row.count, 2);
+    }
 }

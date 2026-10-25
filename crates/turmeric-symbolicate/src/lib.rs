@@ -22,9 +22,9 @@
 //! Oversized entries are used once but never cached; zero disables caching.
 //! Raw input is capped at 16 MiB before parsing. Transient parser allocations
 //! are not part of the retained-cache budget. Only regular v3 maps are supported;
-//! indexed and Hermes maps are `InvalidMap` and stay raw. PUT replacement and
-//! DELETE happen in the API and never reach this cache: call `clear` after either
-//! (or use a fresh symbolicator), otherwise entries live until eviction.
+//! indexed and Hermes maps are `InvalidMap` and stay raw. Entries expire 30 seconds
+//! after loading, independently of LRU hits. The next lookup reloads storage;
+//! replacement, deletion and storage failures never reuse an expired map.
 //!
 //! The worker preloads bounded artifact bytes asynchronously through
 //! [`Artifacts::load_map`], implements [`Artifacts::map`] over that snapshot,
@@ -45,14 +45,16 @@ use url::Url;
 pub const MAX_MAP_BYTES: usize = 16 * 1024 * 1024;
 /// Default parsed-cache budget, sized to leave room in the worker's RSS target.
 pub const DEFAULT_CACHE_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum age of parsed maps before reloading shared object storage.
+pub const CACHE_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Only stored bytes may be returned. Implementations must enforce `limit`
 /// during reads, not after allocating an arbitrarily large object.
 pub trait Artifacts: Send {
     /// Loads `key` without retaining more than `limit` bytes. Return
     /// `MissingMap` when absent, `OversizedMap` when the object exceeds
-    /// `limit`, and `Unavailable` on storage failure. Called only on a cache
-    /// miss; the result is then borrowed through [`Self::map`].
+    /// `limit`, and `Unavailable` on storage failure. Called on a cache
+    /// miss or expiry; the result is then borrowed through [`Self::map`].
     fn load_map(
         &mut self,
         key: &str,
@@ -142,6 +144,7 @@ struct Entry {
     key: String,
     tokens: Vec<Token>,
     bytes: usize,
+    loaded_at: Instant,
 }
 
 /// Borrowed fields from an error record plus its tenant scope.
@@ -179,7 +182,7 @@ impl Symbolicator {
     pub fn cache_bytes(&self) -> usize {
         self.used
     }
-    /// Drops every cached entry; call after an artifact PUT or DELETE.
+    /// Drops every cached entry immediately; expiry also works across processes.
     pub fn clear(&mut self) {
         self.entries.clear();
         self.used = 0;
@@ -260,22 +263,27 @@ impl Symbolicator {
             None => format!("{}.map", file.path().trim_start_matches('/')),
         };
         let key = sourcemap_key(project, release, &path).map_err(|_| Reason::InvalidKey)?;
-        let entry = if let Some(index) = self.entries.iter().position(|e| e.key == key) {
-            self.metrics.record_symbolication_cache(true);
+        let cached = self.entries.iter().position(|e| e.key == key).map(|index| {
             let mut suffix = self.entries.split_off(index);
             let entry = suffix.pop_front().expect("existing entry");
             self.entries.append(&mut suffix);
-            // A hit was accounted on insertion; re-add it as most recent.
             self.used -= entry.bytes;
+            entry
+        });
+        let entry = if let Some(entry) = cached.filter(|e| e.loaded_at.elapsed() < CACHE_MAX_AGE) {
+            self.metrics.record_symbolication_cache(true);
             entry
         } else {
             self.metrics.record_symbolication_cache(false);
+            let loaded_at = Instant::now();
             artifacts.load_map(&key, MAX_MAP_BYTES).await?;
             let bytes = artifacts.map(&key, MAX_MAP_BYTES)?;
             if bytes.len() > MAX_MAP_BYTES {
                 return Err(Reason::OversizedMap);
             }
-            parse(key, bytes)?
+            let mut entry = parse(key, bytes)?;
+            entry.loaded_at = loaded_at;
+            entry
         };
         let original = lookup(&entry.tokens, line, column - 1);
         if entry.bytes <= self.budget {
@@ -326,7 +334,7 @@ fn parse(key: String, bytes: &[u8]) -> Result<Entry, Reason> {
             .filter_map(|t| t.original.as_ref())
             .map(|o| o.source.capacity() + o.function.as_ref().map_or(0, String::capacity))
             .sum::<usize>();
-    Ok(Entry { key, tokens, bytes })
+    Ok(Entry { key, tokens, bytes, loaded_at: Instant::now() })
 }
 
 fn lookup(tokens: &[Token], line: u32, column: u32) -> Result<Original, Reason> {

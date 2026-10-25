@@ -342,13 +342,16 @@ source-map lookup columns are zero-based (subtract one on lookup, add one on
 output); source-map lines remain one-based.
 
 `turmeric-symbolicate` is the algorithm; the errors worker in `turmeric-store`
-owns storage. On a cache miss it calls `Artifacts::load_map` (bounded by the
-16 MiB cap via `Storage::get_limited`) and then `Artifacts::map`. Cache hits
-do not read storage. Crate docs define the v1 hash and one-based coordinates.
-The parsed-token LRU defaults to 8 MiB of accounted retained allocations;
-oversized entries are used once, not cached. A stored build artifact may supply
-`sourceMappingURL`; only its local project/release key is read. Call `clear`
-after an artifact PUT or DELETE. Metrics: `turmeric.symbolicate.cache`
+owns storage. On a cache miss or expiry it calls `Artifacts::load_map` (bounded
+by the 16 MiB cap via `Storage::get_limited`) and then `Artifacts::map`.
+Entries expire 30 seconds after loading; hits do not extend their lifetime.
+Thus API replacement/deletion becomes visible to every worker on its first
+lookup after expiry, without API-local invalidation. Failed reloads leave raw
+frames with a reason, never stale originals. Crate docs define the v1 hash and
+one-based coordinates. The parsed-token LRU defaults to 8 MiB of accounted
+retained allocations; oversized entries are used once, not cached. A stored
+build artifact may supply `sourceMappingURL`; only its local project/release
+key is read. Metrics: `turmeric.symbolicate.cache`
 (`result=hit|miss`) and `turmeric.symbolicate.duration` (seconds); no tenant
 or URL labels.
 
