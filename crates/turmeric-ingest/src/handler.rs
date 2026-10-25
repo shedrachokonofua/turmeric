@@ -72,9 +72,14 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/_turmeric/e", post(ingest).options(preflight))
         .route("/_turmeric/r", post(replay_chunk).options(preflight))
-        .route("/_turmeric/s/{file}", get(asset_get).head(asset_head))
+        .merge(asset_router())
         .route("/healthz", get(healthz))
         .with_state(state)
+}
+
+/// Immutable embedded SDK routes, also usable without ingest service state.
+pub fn asset_router<S: Clone + Send + Sync + 'static>() -> Router<S> {
+    Router::new().route("/_turmeric/s/{file}", get(asset_get).head(asset_head))
 }
 
 async fn asset_get(Path(file): Path<String>) -> Response {

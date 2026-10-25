@@ -29,7 +29,7 @@ const result = await Bun.build({
 const entry = await publish(result);
 // Keep the historical manually included classic entry, byte-identical to the
 // injected entry; only SHA-named outputs belong in the ingest catalog.
-await writeFile(join(outdir, "turmeric.iife.js"), await Bun.file(join(outdir, entry)).arrayBuffer());
+await Bun.write(join(outdir, "turmeric.iife.js"), await Bun.file(join(outdir, entry)).arrayBuffer());
 const esm = await Bun.build({
   ...common, outdir, entrypoints: ["src/index.ts"], format: "esm", splitting: true,
   naming: { entry: "turmeric.js", chunk: "chunk-[hash].js" },

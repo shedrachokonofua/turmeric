@@ -47,6 +47,16 @@ function close(server: Server): Promise<void> {
 
 async function fixtureHandler(req: IncomingMessage, res: ServerResponse) {
   const path = new URL(req.url ?? "/", "http://127.0.0.1:4173").pathname;
+  if (path === "/nested/assets/page") {
+    const manifest = JSON.parse(await readFile(new URL("../sdk/browser/dist/manifest.json", import.meta.url), "utf8"));
+    const nonce = "asset-smoke-nonce";
+    res.writeHead(200, {
+      "Content-Type": "text/html",
+      "Content-Security-Policy": `script-src 'nonce-${nonce}' 'strict-dynamic'; object-src 'none'`,
+    });
+    res.end(`<html><head><base href="https://unrelated.invalid/base/"></head><body><button id="dead">Dead</button><script nonce="${nonce}" src="http://127.0.0.1:8081/_turmeric/s/${manifest.entry}"></script></body></html>`);
+    return;
+  }
   const asset = path === "/sdk/turmeric.iife.js"
     ? new URL("../sdk/browser/dist/turmeric.iife.js", import.meta.url)
     : path === "/fixture/app.js"
