@@ -1,6 +1,3 @@
-export { createReplayDelivery, type ReplayDelivery, type ReplayDeliveryOptions } from "./replay-delivery.ts";
-export { openReplayOutbox, type ReplayOutbox, type ReplayChunk, type ReplayEvent } from "./replay-outbox.ts";
-
 import { initAutocapture } from "./autocapture.ts";
 import { createCapture, registerCapture, type BeforeSend, type Capture, type PageContext, type RateLimit } from "./capture.ts";
 import { createDelivery } from "./delivery.ts";
