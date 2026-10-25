@@ -557,7 +557,7 @@ Contracts shared across languages, each with a CI drift check: the wire schema (
 - That daimyo's `map` workflows suit batch scanning, and the tool-permission defaults (`ask`) for unattended scans.
 - Ceph RGW capacity and buckets; NATS PVC storage class.
 - Whether Cloudflare WAF/Bot Fight Mode or CrowdSec scenarios interfere with beacons.
-- Savings from content-addressed assets, and storage per 1,000 sessions (both to be measured).
+- Production asset savings and storage depend on workload; the synthetic real-service baseline is recorded in §23.
 
 ## 23. Budgets and benchmark
 
@@ -570,3 +570,46 @@ Contracts shared across languages, each with a CI drift check: the wire schema (
 | Query | p95 per insight type on a reference dataset |
 
 Benchmark against PostHog Cloud on the same app with seeded bugs (dead button, slow query, third-party long task, hydration mismatch). Measure setup steps and app code lines, signal coverage per session, time to root cause, funnel/retention/lifecycle agreement (including offline and multi-device sessions), footprint, and query p95.
+
+### M3 synthetic storage baseline
+
+`e2e/tests/storage-budget.spec.ts` reuses the deployed `/capture` fixture through
+Caddy, the injected SDK at configured defaults, ingest, worker and authenticated
+replay/asset API. `e2e/budgets.json` centralizes the ten-session workload and
+1,000-session normalization. Storage and throughput targets remain unspecified
+(`null`); these measurements are not a new numeric acceptance target.
+
+Observed via `ci_exec` at `78c79f82defef9a0690bbe095ee564499fd2e98a`, run
+`4d9b0171fbff4077b173b1528f80748e`, with real single-replica NATS, ClickHouse
+and MinIO, Chromium and Caddy:
+
+| Measured bytes | 10 sessions | Normalized per 1,000 sessions |
+|---|---:|---:|
+| Replay raw decompressed upload JSON | 92,550 | 9,255,000 |
+| Replay ciphertext plus newly stored assets | 50,651 | 5,065,100 |
+| Existing extracted asset bytes avoided | 35,379 | 3,537,900 |
+| Events ClickHouse bytes on disk | 6,801 | 680,100 |
+| Network ClickHouse bytes on disk | 7,726 | 772,600 |
+
+Each session loads shared stylesheet, image and synthetic font data-URI bytes
+(the font payload exercises storage extraction, not font rendering), clicks the
+fixture API button, waits for its network row, and flushes capture. Each of the
+three content-addressed assets is present once across all ten sessions, verified
+by object listing and authenticated asset retrieval with SHA-256 checks.
+The 50,651 stored bytes comprise 46,720 ciphertext bytes and 3,931 new asset
+bytes; do not add assets again to `bytes_stored`. Session key envelopes add a
+separately reported 640 bytes, outside that telemetry counter. Reposting all ten
+chunks with fresh session-bound credentials leaves all three byte counters and
+object listings unchanged.
+
+Events/network storage is measured by copying only the run's session rows into
+temporary tables with the production schema and reading active `system.parts`
+compressed/uncompressed/on-disk sizes, then dropping those tables. This run has
+50 event rows and 40 network rows. Disk bytes include part metadata; normalization
+multiplies this small workload by 100, not a prediction of compression for a
+single 1,000-session insert. Replay raw includes the upload envelope; ciphertext
+contains redacted, asset-referenced events, so raw-minus-stored is not solely
+asset savings. Neither NATS retention nor replicated backend overhead is included.
+Timing-dependent rows and part sizes can vary. JSON evidence is retained under
+`e2e/benchmark-results/` and attached to Playwright on success and failure.
+This benchmark does not close overall M3 acceptance.

@@ -1,5 +1,6 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { readFile } from "node:fs/promises";
+import { receiveMetrics, replayMetrics } from "./metrics";
 
 export const AUTH_STUB_COOKIE = "stub_auth=1";
 export const AUTH_STUB_USER = "ada@example.com";
@@ -48,6 +49,17 @@ function close(server: Server): Promise<void> {
 async function fixtureHandler(req: IncomingMessage, res: ServerResponse) {
   const path = new URL(req.url ?? "/", "http://127.0.0.1:4173").pathname;
   const params = new URL(req.url ?? "/", "http://127.0.0.1:4173").searchParams;
+  if (path === "/__metrics" && req.method === "POST") {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(Buffer.from(chunk));
+    receiveMetrics(Buffer.concat(chunks));
+    res.writeHead(200, { "Content-Type": "application/x-protobuf" }).end();
+    return;
+  }
+  if (path === "/__metrics") {
+    res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify(replayMetrics));
+    return;
+  }
   if (/^\/sdk\/[0-9a-f]{16}\.js$/.test(path)) {
     res.writeHead(307, { Location: `http://127.0.0.1:8081/_turmeric/s/${path.slice(5)}` }).end();
     return;
@@ -111,7 +123,9 @@ async function plainAppHandler(req: IncomingMessage, res: ServerResponse) {
     return;
   }
   if (path === "/capture.css") {
-    res.writeHead(200, { "Content-Type": "text/css" }).end(".capture-shared { color: rgb(10, 20, 30); padding: 12px; }\n".repeat(20));
+    const run = new URL(req.url!, "http://fixture").searchParams.get("budget");
+    const font = Buffer.from(`synthetic-font-${run ?? "capture"}-`.repeat(40)).toString("base64");
+    res.writeHead(200, { "Content-Type": "text/css" }).end((run ? `@font-face{font-family:budget;src:url(data:font/woff2;base64,${font})}\n` : "") + ".capture-shared { color: rgb(10, 20, 30); padding: 12px; }\n".repeat(20));
     return;
   }
   if (path === "/capture") {
@@ -119,8 +133,9 @@ async function plainAppHandler(req: IncomingMessage, res: ServerResponse) {
     res.writeHead(200, {
       "Content-Type": "text/html; charset=utf-8",
       "Content-Security-Policy": `script-src 'nonce-capture-e2e' 'strict-dynamic'; worker-src ${params.has("no-worker") ? "'none'" : "'self' blob:"}; object-src 'none'`,
-    }).end(`<!doctype html><html><head>${params.has("base") ? '<base href="http://127.0.0.1:4173/">' : ""}<link rel="stylesheet" href="${"http://127.0.0.1:4174"}/capture.css"></head><body>
+    }).end(`<!doctype html><html><head>${params.has("base") ? '<base href="http://127.0.0.1:4173/">' : ""}<link rel="stylesheet" href="http://127.0.0.1:4174/capture.css${params.has("budget") ? `?budget=${params.get("budget")}` : ""}"></head><body>
       <h1 class="capture-shared" data-turmeric-unmask>Composed capture largest contentful paint</h1>
+      ${params.has("budget") ? `<img alt="shared benchmark" src="data:image/svg+xml;base64,${Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><!--${params.get("budget")}${"shared-image".repeat(40)}--><rect width="10" height="10"/></svg>`).toString("base64")}">` : ""}
       <button id="dead">Dead</button><button id="rage">Rage</button><button id="slow">Slow</button>
       <button id="api">API</button><button id="mapped">Mapped</button><button id="raw">Raw</button>
       <button id="console">Console</button><button id="long">Long task</button>
