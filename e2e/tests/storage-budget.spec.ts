@@ -4,12 +4,16 @@ import { randomUUID, createHash } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import { gunzipSync } from "node:zlib";
 import budgets from "../budgets.json";
+import { setTimeout as delay } from "node:timers/promises";
+
+interface ReplayIndex { session_id: string; object_key: string; raw_bytes: number; bytes: number; asset_refs: string[] }
+interface TableSize { rows: number; compressedBytes: number; uncompressedBytes: number; diskBytes: number }
 
 const edge = "http://127.0.0.1:4174";
 const api = "http://127.0.0.1:8082/api/v1/projects/e2e/sessions";
 const headers = { Authorization: "Bearer e2e-api-token" };
 test.skip(process.env.TURMERIC_E2E_SKIP === "1" || process.env.TURMERIC_E2E_EDGE_SKIP === "1", "real services and Caddy required");
-async function sql(query: string): Promise<any[]> {
+async function sql<T = Record<string, number>>(query: string): Promise<T[]> {
   const response = await fetch(process.env.TURMERIC_CLICKHOUSE_URL!, { method: "POST", body: `${query} FORMAT JSONEachRow` });
   expect(response.ok, await response.clone().text()).toBe(true);
   return (await response.text()).trim().split("\n").filter(Boolean).map(line => JSON.parse(line));
@@ -30,7 +34,7 @@ test("real-service storage per 1000 sessions and one-copy shared assets", async 
   const run = randomUUID().replaceAll("-", "");
   const sessions: string[] = [];
   const chunks = new Map<string, { url: string; body: Buffer; raw: number; session: string }>();
-  const report: Record<string, any> = { schema: 1, run, budgets, status: "failed", sessions, chunks: [], serviceTopology: "single-replica NATS, ClickHouse, MinIO; deployed Caddy/ingest/worker/API" };
+  const report: { schema: number; run: string; budgets: typeof budgets; status: string; sessions: string[]; chunks: ReplayIndex[]; serviceTopology: string; replay?: unknown; duplicateRetry?: unknown; clickhouse: Partial<Record<"events" | "network", TableSize>>; per1000Sessions?: Record<string, number> } = { schema: 1, run, budgets, status: "failed", sessions, chunks: [], clickhouse: {}, serviceTopology: "single-replica NATS, ClickHouse, MinIO; deployed Caddy/ingest/worker/API" };
   execFileSync("mc", ["alias", "set", "budget", process.env.TURMERIC_S3_ENDPOINT!, process.env.TURMERIC_S3_ACCESS_KEY_ID!, process.env.TURMERIC_S3_SECRET_ACCESS_KEY!]);
   const before = await counters();
   const initialAssets = objects("assets/e2e/");
@@ -67,9 +71,9 @@ test("real-service storage per 1000 sessions and one-copy shared assets", async 
       } finally { await context.close(); }
     }
     const where = `project_id='e2e' AND session_id IN (${sessions.map(s => `'${s}'`).join(",")})`;
-    let index: any[] = [];
+    let index: ReplayIndex[] = [];
     await expect(async () => {
-      index = await sql(`SELECT session_id, object_key, raw_bytes, bytes, asset_refs FROM turmeric.replay_index FINAL WHERE ${where}`);
+      index = await sql<ReplayIndex>(`SELECT session_id, object_key, raw_bytes, bytes, asset_refs FROM turmeric.replay_index FINAL WHERE ${where}`);
       expect(new Set(index.map(row => row.session_id)).size).toBe(budgets.sessions);
       expect(index).toHaveLength(chunks.size);
       expect((await sql(`SELECT count() n FROM turmeric.network WHERE ${where} AND path='/capture-api'`))[0].n).toBe(budgets.sessions);
@@ -116,24 +120,24 @@ test("real-service storage per 1000 sessions and one-copy shared assets", async 
       const response = await fetch(chunk.url, { method: "POST", headers: { Origin: edge, "Content-Type": "application/json" }, body: chunk.body });
       expect(response.status).toBe(200);
     }
-    await new Promise(resolve => setTimeout(resolve, budgets.settleMs));
+    await delay(budgets.settleMs);
     expect(await counters()).toEqual(retryBefore);
     expect(objects("replay/e2e/")).toEqual(objectBefore);
     expect(objects("assets/e2e/")).toEqual(assets);
     report.duplicateRetry = { chunks: chunks.size, delta: { raw: 0, stored: 0, deduped: 0 } };
     report.clickhouse = {};
-    for (const table of ["events", "network"]) {
+    for (const table of ["events", "network"] as const) {
       const name = `budget_${table}_${run}`;
       try {
         await sql(`CREATE TABLE turmeric.${name} AS turmeric.${table}`);
         await sql(`INSERT INTO turmeric.${name} SELECT * FROM turmeric.${table} WHERE ${where}`);
-        const [size] = await sql(`SELECT sum(rows) rows, sum(data_compressed_bytes) compressedBytes, sum(data_uncompressed_bytes) uncompressedBytes, sum(bytes_on_disk) diskBytes FROM system.parts WHERE active AND database='turmeric' AND table='${name}'`);
+        const [size] = await sql<TableSize>(`SELECT sum(rows) rows, sum(data_compressed_bytes) compressedBytes, sum(data_uncompressed_bytes) uncompressedBytes, sum(bytes_on_disk) diskBytes FROM system.parts WHERE active AND database='turmeric' AND table='${name}'`);
         expect(Number(size.rows)).toBeGreaterThan(0);
         report.clickhouse[table] = size;
       } finally { await sql(`DROP TABLE IF EXISTS turmeric.${name} SYNC`); }
     }
     const factor = budgets.normalizationSessions / sessions.length;
-    report.per1000Sessions = { replayRawBytes: raw * factor, replayStoredBytes: stored * factor, replayDedupedBytes: measured.deduped! * factor, eventsDiskBytes: Number(report.clickhouse.events.diskBytes) * factor, networkDiskBytes: Number(report.clickhouse.network.diskBytes) * factor };
+    report.per1000Sessions = { replayRawBytes: raw * factor, replayStoredBytes: stored * factor, replayDedupedBytes: measured.deduped! * factor, eventsDiskBytes: Number(report.clickhouse.events!.diskBytes) * factor, networkDiskBytes: Number(report.clickhouse.network!.diskBytes) * factor };
     report.chunks = index;
     report.status = "passed";
   } finally {
