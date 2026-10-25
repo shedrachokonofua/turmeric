@@ -22,6 +22,7 @@ interface ModeEvidence {
   rssMiB: Record<string, number>;
   idleSamples: Record<string, number[]>;
   exporters: Record<string, ExportEvidence>;
+  warmup?: { session: string; mappedErrorRows: number; cache?: ExportEvidence };
   topology?: StreamInfo;
   after?: StreamInfo;
   throughput?: { batches: number; events: number; seconds: number; ingestCpuSeconds: number; eventsPerSecond: number; eventsPerCpuSecond: number; p99Ms: number; latenciesMs: number[] };
@@ -180,10 +181,12 @@ try {
       await response.text(); assert(response.status === 200, `ingest ${response.status}`); return performance.now() - start;
     }
     for (let i = 0; i < budgets.runtime.warmBatches; i++) await send(1);
-    await poll(() => sql(`SELECT count() FROM turmeric.errors WHERE session_id='${session}' AND symbolicated_stack LIKE '%"original":{%'`), value => Number(value) === budgets.runtime.warmBatches);
+    const mapped = await poll(() => sql(`SELECT count() FROM turmeric.errors WHERE session_id='${session}' AND symbolicated_stack LIKE '%"original":{%'`), value => Number(value) === budgets.runtime.warmBatches);
+    mode.warmup = { session, mappedErrorRows: Number(mapped) };
     // A cache hit has no second storage GET. The exported hit/miss counters
     // prove the shared worker cache in telemetry-on mode; off uses the same path.
     if (telemetry) await poll(async () => received["turmeric-worker"], row => (row?.cacheHit ?? 0) > 0 && (row?.cacheMiss ?? 0) > 0);
+    if (telemetry) mode.warmup.cache = structuredClone(received["turmeric-worker"]!);
     const before = await info(); const cpuBefore = ticks(roles.ingest!.pid!); const started = performance.now();
     const latencies: number[] = []; let next = 0;
     await Promise.all(Array.from({ length: budgets.runtime.concurrency }, async () => { while (next++ < budgets.runtime.batches) latencies.push(await send(budgets.runtime.eventsPerBatch)); }));
@@ -228,6 +231,7 @@ try {
     const message = await stored(survivorPort, { seq: proof.sequence });
     assert(object(JSON.parse(Buffer.from(message.message.data, "base64").toString())).batch_id === proof.batchId, "acknowledged channel survives leader loss");
   }
+  report.failover = { previousLeader: original.cluster.leader, surviving, acknowledgedChannelsReadable: true };
   for (const mode of report.modes) {
     assert(Object.values(mode.rssMiB).every(value => value < budgets.idleRoleRssMiB), "warmed idle RSS budget");
     assert(mode.throughput!.p99Ms <= budgets.ingestP99MsTarget, "p99 latency target");

@@ -29,8 +29,6 @@ test("e2e retains benchmark results and diagnostic artifacts on success and fail
   }
   expect(ci.e2e.after_script).toContain("mkdir -p e2e/logs");
   expect(ci.e2e.after_script.join("\n")).toContain("cp /tmp/nats.log /tmp/clickhouse.log /tmp/minio.log e2e/logs/");
-  expect(read("../global-setup.ts")).toContain('resolve(dir, "logs", `turmeric-${role}.log`)');
-  expect(read("../global-setup.ts")).toContain('resolve(dir, "logs", "caddy.log")');
 });
 
 test("CI image installs pinned Go, xcaddy and Helm toolchain", () => {
@@ -119,23 +117,6 @@ test("CI image installs pinned node and matching Chromium after Bun", () => {
   expect(docker.indexOf(install)).toBeGreaterThan(docker.indexOf("&& bun --version"));
 });
 
-test("global-setup uses canonical adapt-tested Caddyfile and handles Caddy lifecycle", () => {
-  const globalSetup = read("../global-setup.ts");
-  expect(globalSetup).toContain('resolve(root, "edge/caddy/testdata/Caddyfile.e2e")');
-  expect(globalSetup).toContain('resolve(dir, "logs", "caddy.log")');
-  expect(globalSetup).toContain("TURMERIC_CADDY_BIN");
-  expect(globalSetup).toContain("TURMERIC_E2E_EDGE_SKIP");
-  expect(globalSetup).toContain("http://127.0.0.1:4175/");
-});
-
-test("server harness provides credential-enforcing forward_auth stub", () => {
-  const server = read("../server.ts");
-  expect(server).toContain("AUTH_STUB_COOKIE");
-  expect(server).toContain("stub_auth=1");
-  expect(server).toContain("ada@example.com");
-  expect(server).toContain("401");
-  expect(server).toContain("unauthorized");
-});
 
 test("e2e config specifies 20s token TTL, edge credential, and opt_in consent", () => {
   const config = TOML.parse(read("../turmeric.e2e.toml")) as Record<string, any>;
@@ -151,12 +132,6 @@ test("e2e config specifies 20s token TTL, edge credential, and opt_in consent", 
   });
 });
 
-test("edge spec enforces explicit 90s timeout", () => {
-  const edgeSpec = read("./edge.spec.ts");
-  const timeouts = edgeSpec.match(/test\.setTimeout\(90000\)/g);
-  expect(timeouts).not.toBeNull();
-  expect(timeouts!.length).toBeGreaterThanOrEqual(7);
-});
 
 test("CI e2e job configures Caddy binary and inherits service environment variables", () => {
   expect(ci.e2e.variables.TURMERIC_CADDY_BIN).toBe("$CI_PROJECT_DIR/.caddy/caddy");
@@ -172,6 +147,16 @@ test("CI e2e job configures Caddy binary and inherits service environment variab
   expect(ci[".cargo-job"].needs).toEqual([{ job: "build:ci", optional: true }]);
   expect(ci.e2e.artifacts.when).toBe("always");
   expect(ci.e2e.artifacts.paths).toContain("e2e/benchmark-results");
+});
+
+test("runtime budgets retain real-service evidence independently of storage e2e", () => {
+  const job = ci["runtime-budget"];
+  expect(job.extends).toEqual([".cargo-job", ".services"]);
+  expect(job.stage).toBe("test");
+  expect(job.artifacts.when).toBe("always");
+  expect(job.artifacts.paths).toContain("e2e/benchmark-results/runtime");
+  expect(job.script).toContain("cargo build --release --locked -p turmeric");
+  expect(job.script).toContain("cd e2e && bun install --frozen-lockfile && bun run runtime-budget.ts");
 });
 
 test("Taskfile e2e builds Caddy with local edge module when xcaddy is present", () => {

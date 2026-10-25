@@ -8,8 +8,8 @@
   "storageTargetBytesPer1000": null,
   "ingestEventsPerSecondTarget": null,
   "ingestP99MsTarget": 250,
-  "idleRoleRssMiB": 100
-  ,"runtime": {
+  "idleRoleRssMiB": 100,
+  "runtime": {
     "batches": 200,
     "eventsPerBatch": 100,
     "concurrency": 4,
