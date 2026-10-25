@@ -8,36 +8,45 @@ impl Artifacts for Fixture {
     }
 }
 fn main() {
-    let js = include_str!("../tests/fixtures/a/app.js");
-    let frames = [IngestedStackFrame {
-        url: "https://app.test/assets/app.js".into(),
-        function: "minified".into(),
-        line: Some(1),
-        column: Some((js.find("checkout").unwrap() + 1) as u32),
-    }];
-    let result = Symbolicator::new(DEFAULT_CACHE_BYTES, Metrics::in_memory()).symbolicate(
-        &Fixture,
-        ErrorInput {
-            project: "p",
-            release: "a",
-            page: "https://app.test/",
-            exception_type: "TypeError",
-            message: "cannot read total",
-            stack: &frames,
-        },
-    );
-    let o = result.frames[0]
-        .original
-        .as_ref()
-        .expect("fixture symbolicates");
-    assert_eq!(o.function.as_deref(), Some("checkout"));
-    assert_eq!(o.line, 1);
-    println!(
-        "{}:{}:{} {} {}",
-        o.source,
-        o.line,
-        o.column,
-        o.function.as_deref().unwrap(),
-        result.fingerprint
-    );
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let js = include_str!("../tests/fixtures/a/app.js");
+            let frames = [IngestedStackFrame {
+                url: "https://app.test/assets/app.js".into(),
+                function: "minified".into(),
+                line: Some(1),
+                column: Some((js.find("checkout").unwrap() + 1) as u32),
+            }];
+            let mut artifacts = Fixture;
+            let result = Symbolicator::new(DEFAULT_CACHE_BYTES, Metrics::in_memory())
+                .symbolicate(
+                    &mut artifacts,
+                    ErrorInput {
+                        project: "p",
+                        release: "a",
+                        page: "https://app.test/",
+                        exception_type: "TypeError",
+                        message: "cannot read total",
+                        stack: &frames,
+                    },
+                )
+                .await;
+            let o = result.frames[0]
+                .original
+                .as_ref()
+                .expect("fixture symbolicates");
+            assert_eq!(o.function.as_deref(), Some("checkout"));
+            assert_eq!(o.line, 1);
+            println!(
+                "{}:{}:{} {} {}",
+                o.source,
+                o.line,
+                o.column,
+                o.function.as_deref().unwrap(),
+                result.fingerprint
+            );
+        });
 }

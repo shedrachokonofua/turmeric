@@ -149,6 +149,8 @@ pub enum Error {
     },
     #[error("object storage has no {target:?}")]
     NotFound { target: String },
+    #[error("object {target:?} exceeds the {limit} byte read limit")]
+    Oversized { target: String, limit: usize },
     #[error("presigned URL expiry must be between 1 and {MAX_PRESIGN_SECS} seconds")]
     Expiry,
     #[error("cannot parse the list of {prefix:?}: {message}")]
@@ -307,6 +309,52 @@ impl Storage {
             target: key.to_owned(),
             source,
         })
+    }
+    /// Reads at most `limit` bytes. An object larger than `limit` is
+    /// [`Error::Oversized`], even when the server ignores the Range header.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotFound`] for a missing key, [`Error::Oversized`] past
+    /// `limit`, otherwise any transport or non-2xx response.
+    pub async fn get_limited(&self, key: &str, limit: usize) -> Result<Bytes, Error> {
+        let action = GetObject::new(&self.bucket, Some(&self.credentials), key);
+        let end = u64::try_from(limit).unwrap_or(u64::MAX);
+        let request = self
+            .client
+            .get(action.sign(REQUEST_EXPIRY))
+            .header(reqwest::header::RANGE, format!("bytes=0-{end}"));
+        let response = self.send(request, key).await?;
+        if response.status().as_u16() == 416 {
+            return Ok(Bytes::new());
+        }
+        let mut response = self.check(response, key).await?;
+        let known = response
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.rsplit('/').next())
+            .and_then(|value| value.parse::<u64>().ok());
+        if known.is_some_and(|size| size > end) {
+            return Err(Error::Oversized {
+                target: key.to_owned(),
+                limit,
+            });
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|source| Error::Transport {
+            target: key.to_owned(),
+            source,
+        })? {
+            if chunk.len() > limit.saturating_sub(bytes.len()) {
+                return Err(Error::Oversized {
+                    target: key.to_owned(),
+                    limit,
+                });
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(Bytes::from(bytes))
     }
 
     /// Reads an object's metadata without its body.

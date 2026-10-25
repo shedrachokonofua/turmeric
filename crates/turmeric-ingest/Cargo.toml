@@ -36,4 +36,5 @@ futures-util.workspace = true
 clickhouse.workspace = true
 tokio = { workspace = true, features = ["sync"] }
 tower = { workspace = true, features = ["util"] }
+turmeric-symbolicate.workspace = true
 uuid = { workspace = true, features = ["v4"] }

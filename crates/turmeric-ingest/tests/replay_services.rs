@@ -206,6 +206,13 @@ async fn consume_index(js: &jetstream::Context, clickhouse: &Client, project: &s
             network_days: 30,
             retention_days: 365,
             metrics: turmeric_telemetry::Metrics::in_memory(),
+            object_storage: None,
+            symbolicator: std::sync::Arc::new(tokio::sync::Mutex::new(
+                turmeric_symbolicate::Symbolicator::new(
+                    turmeric_symbolicate::DEFAULT_CACHE_BYTES,
+                    turmeric_telemetry::Metrics::in_memory(),
+                ),
+            )),
         },
         created,
         &message,

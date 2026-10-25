@@ -3,8 +3,9 @@ use anyhow::{Context as _, Result};
 use chrono::{DateTime, TimeDelta, Utc};
 use clickhouse::Client;
 use serde::Serialize;
-use sha2::{Digest, Sha256};
+
 use turmeric_protocol::{ingested::*, replay_index::*};
+use turmeric_symbolicate::{ErrorInput, SymbolicatedError};
 use uuid::Uuid;
 
 macro_rules! capture_row {
@@ -37,7 +38,7 @@ capture_row!(NetworkRow {
 });
 capture_row!(ErrorRow {
     kind: &'a str, level: &'a str, r#type: &'a str, count: u32, message: &'a str,
-    raw_stack: String, fingerprint: String, args: String, release: &'a str, url: &'a str,
+    raw_stack: String, fingerprint: String, symbolicated_stack: String, args: String, release: &'a str, url: &'a str,
 });
 capture_row!(VitalRow {
     name: &'a str, value: f64, rating: &'a str, navigation_type: &'a str,
@@ -114,25 +115,9 @@ fn network_row<'a>(
 fn error_row<'a>(
     batch: &'a IngestedErrors,
     r: &'a IngestedErrorRecord,
+    symbolicated: &SymbolicatedError,
     days: u32,
 ) -> Result<ErrorRow<'a>> {
-    // Until symbolication supplies in_app flags, same-origin frames are the
-    // provisional application frames. Exclude message text (often contains PII).
-    let origin = url::Url::parse(&r.url).ok().map(|u| u.origin());
-    let mut hash = Sha256::new();
-    hash.update(serde_json::to_vec(&r.type_name)?);
-    for frame in r
-        .stack
-        .iter()
-        .filter(|f| {
-            origin
-                .as_ref()
-                .is_some_and(|origin| url::Url::parse(&f.url).is_ok_and(|u| &u.origin() == origin))
-        })
-        .take(5)
-    {
-        hash.update(serde_json::to_vec(frame)?);
-    }
     Ok(ErrorRow {
         project_id: &batch.project_id,
         uuid: r.uuid,
@@ -148,11 +133,8 @@ fn error_row<'a>(
         count: r.count,
         message: &r.message,
         raw_stack: serde_json::to_string(&r.stack)?,
-        fingerprint: hash
-            .finalize()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect(),
+        fingerprint: symbolicated.fingerprint.clone(),
+        symbolicated_stack: serde_json::to_string(&symbolicated.frames)?,
         args: serde_json::to_string(&r.args)?,
         release: &r.release,
         url: &r.url,
@@ -256,13 +238,46 @@ channel_insert!(
     network_row,
     "turmeric.network"
 );
-channel_insert!(
-    insert_errors,
-    IngestedErrors,
-    ErrorRow,
-    error_row,
-    "turmeric.errors"
-);
+pub async fn insert_errors(
+    client: &Client,
+    batch: &IngestedErrors,
+    token: &str,
+    days: u32,
+    symbolicator: &mut turmeric_symbolicate::Symbolicator,
+    artifacts: &mut crate::symbolicate::StoredMaps,
+) -> Result<()> {
+    let mut rows = Vec::with_capacity(batch.records.len());
+    for record in &batch.records {
+        let symbolicated = symbolicator
+            .symbolicate(
+                artifacts,
+                ErrorInput {
+                    project: &batch.project_id,
+                    release: &record.release,
+                    page: &record.url,
+                    exception_type: &record.type_name,
+                    message: &record.message,
+                    stack: &record.stack,
+                },
+            )
+            .await;
+        rows.push(error_row(batch, record, &symbolicated, days)?);
+    }
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let mut insert = client
+        .insert_unescaped::<ErrorRow<'_>>("turmeric.errors")
+        .await?
+        .with_setting("insert_deduplication_token", token)
+        .with_setting("deduplicate_blocks_in_dependent_materialized_views", "1")
+        .with_setting("async_insert", "0");
+    for row in &rows {
+        insert.write(row).await?;
+    }
+    insert.end().await?;
+    Ok(())
+}
 channel_insert!(
     insert_vitals,
     IngestedVitals,
@@ -339,41 +354,41 @@ mod tests {
         assert_eq!((row.host.as_str(), row.path.as_str()), ("host.test", "/cb"));
     }
 
-    #[test]
-    fn error_fingerprint_ignores_message_and_external_frames_but_tracks_app_frames() {
-        let mut batch: IngestedErrors = serde_json::from_value(fixture("errors")).unwrap();
-        let first = error_row(&batch, &batch.records[0], 365)
-            .unwrap()
-            .fingerprint;
-        batch.records[0].message = "different user data".into();
-        batch.records[0].stack.push(IngestedStackFrame {
-            url: "https://cdn.test/vendor.js".into(),
-            function: "vendor".into(),
-            line: Some(1),
-            column: None,
-        });
-        assert_eq!(
-            first,
-            error_row(&batch, &batch.records[0], 365)
-                .unwrap()
-                .fingerprint
-        );
-        batch.records[0].stack[0].line = Some(43);
-        assert_ne!(
-            first,
-            error_row(&batch, &batch.records[0], 365)
-                .unwrap()
-                .fingerprint
-        );
+    fn symbolicated(
+        fingerprint: &str,
+        frames: Vec<turmeric_symbolicate::Frame>,
+    ) -> SymbolicatedError {
+        SymbolicatedError {
+            frames,
+            fingerprint: fingerprint.into(),
+        }
     }
 
     #[test]
-    fn error_row_carries_coalesced_count() {
+    fn error_row_carries_symbolicated_fields() {
         let mut batch: IngestedErrors = serde_json::from_value(fixture("errors")).unwrap();
-        // The fixture omits count, as an older SDK does: it defaults to one.
-        assert_eq!(batch.records[0].count, 1);
         batch.records[0].count = 3;
-        assert_eq!(error_row(&batch, &batch.records[0], 365).unwrap().count, 3);
+        let raw = batch.records[0].stack[0].clone();
+        let frame = turmeric_symbolicate::Frame {
+            raw: raw.clone(),
+            in_app: true,
+            original: None,
+            reason: Some(turmeric_symbolicate::Reason::MissingMap),
+        };
+        let row = error_row(
+            &batch,
+            &batch.records[0],
+            &symbolicated("v1:abc", vec![frame]),
+            365,
+        )
+        .unwrap();
+        assert_eq!(row.fingerprint, "v1:abc");
+        assert_eq!(row.count, 3);
+        let frames: Value = serde_json::from_str(&row.symbolicated_stack).unwrap();
+        assert_eq!(frames[0]["reason"], "missing_map");
+        assert_eq!(frames[0]["raw"]["url"], raw.url);
+        let raws: Value = serde_json::from_str(&row.raw_stack).unwrap();
+        assert_eq!(raws[0]["url"], raw.url);
     }
 
     #[test]

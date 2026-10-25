@@ -28,14 +28,14 @@ const ACK_WAIT: Duration = Duration::from_secs(30);
 const LAG_POLL: Duration = Duration::from_secs(5);
 const MAX_NAK_DELAY: Duration = Duration::from_secs(60);
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct WriterSettings {
     pub consumer_name: String,
     pub network_days: u32,
     pub retention_days: u32,
-    /// ClickHouse/lag metrics (spec §18); injected so tests can assert
-    /// recordings from a fresh in-memory handle.
     pub metrics: Metrics,
+    pub object_storage: Option<turmeric_objects::Storage>,
+    pub symbolicator: std::sync::Arc<tokio::sync::Mutex<turmeric_symbolicate::Symbolicator>>,
 }
 
 /// How a delivered message must be settled once its batch has been handled.
@@ -232,11 +232,17 @@ pub async fn store(
             .await
         }
         Some("errors") => {
+            let batch = decode!(IngestedErrors);
+            let mut symbolicator = settings.symbolicator.lock().await;
+            let mut artifacts =
+                crate::symbolicate::StoredMaps::new(settings.object_storage.clone());
             crate::capture::insert_errors(
                 client,
-                &decode!(IngestedErrors),
+                &batch,
                 &token,
                 settings.retention_days,
+                &mut symbolicator,
+                &mut artifacts,
             )
             .await
         }
