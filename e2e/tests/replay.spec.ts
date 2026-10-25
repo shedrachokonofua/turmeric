@@ -167,7 +167,9 @@ test("deployed blocked recorder reports replay_blocked through the event API", a
   await expect(async () => {
     await page.evaluate(() => window.turmeric.instance!.flush());
     const response = await request.get(`http://127.0.0.1:8082/api/v1/events?session_id=${session}&limit=500`, { headers });
-    expect((await response.json()).events.some(event => event.event === "$replay_blocked")).toBe(true);
+    const body: unknown = await response.json();
+    if (!body || typeof body !== "object" || !("events" in body) || !Array.isArray(body.events)) throw new Error("invalid events response");
+    expect(body.events.some((event: unknown) => event !== null && typeof event === "object" && "event" in event && event.event === "$replay_blocked")).toBe(true);
   }).toPass({ timeout: 30_000 });
 });
 

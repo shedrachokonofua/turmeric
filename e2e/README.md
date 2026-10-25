@@ -60,6 +60,42 @@ Restart the Rust host after rebuilding assets: the catalog is process-lifetime.
 Without smoke mode the same tests use the real ingest launched by global setup.
 They verify current SHA URLs, GET/HEAD/404, nested documents, cross-origin base,
 nonce CSP, auto-bootstrap, rage capture, failed optional loads and no optional
-requests under disabled/cookieless policy. Full service delivery and graph-size
-budgets remain in the dependent real-service e2e work.
+requests under disabled/cookieless policy.
+
+## Deployed Replay Proof
+
+Run `bunx playwright test tests/replay.spec.ts tests/replay-lifecycle.spec.ts`
+with the service environment above plus `TURMERIC_S3_ENDPOINT`,
+`TURMERIC_S3_BUCKET`, `TURMERIC_S3_REGION`, `TURMERIC_S3_ACCESS_KEY_ID` and
+`TURMERIC_S3_SECRET_ACCESS_KEY`. Global setup supplies a fixture-only KEK via
+`TURMERIC_REPLAY_KEKS` and `TURMERIC_REPLAY_ACTIVE_KID` to ingest and API;
+an explicit environment value takes precedence. These are not deployment keys.
+
+Observed in the CI image at `1517461`: all nine replay scenarios pass against
+NATS, ClickHouse, MinIO and Caddy. Nonce and hash/strict-dynamic policies each
+restore six initial rrweb events, including the full snapshot, visible text
+mutation and input mutation bound to the snapshot's input node ID with the
+exact masked value. Plaintext secrets are absent. The immutable gzip worker
+loads; `worker-src 'none'` falls back successfully. Lost acknowledgements retry
+the original identity. A sealed failed chunk survives reload as sequence zero
+and reaches the API after recovery. Navigation delivers the final mutation
+using native browser transport with replay interception removed. Session reset
+starts a fresh snapshot. Both sessions reference the same extracted stylesheet
+asset; deletion makes replay/assets 404 and subsequent upload 410 terminal.
+Consent and zero-sampling gates request neither recorder nor worker. The
+sampling test changes only `sample_rate` in the real edge-injected response.
+Full-body NDJSON reads reject transport truncation and sequence-gap headers.
+
+Measured classic artifacts (bytes; gzip uses `node:zlib.gzipSync`, matching
+`sdk/browser/scripts/graph.ts`; SDK acceptance: 529 tests passed):
+
+| Artifact | SHA filename | Raw | Gzip |
+| --- | --- | ---: | ---: |
+| Startup | `eb329b74e37c7fae.js` | 48,527 | 17,123 |
+| Recorder | `27415fd241389e8c.js` | 200,584 | 64,794 |
+| Gzip worker | `f1f068e88067e6f3.js` | 241 | 191 |
+
+Recorder plus worker: 200,825 raw / 64,985 gzip bytes, lazy and excluded from
+startup. Existing `bun run size` caps pass without adjustment; these are asset
+budgets, not full-channel storage/RSS/throughput measurements (item 20).
 
