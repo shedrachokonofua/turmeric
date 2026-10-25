@@ -282,7 +282,7 @@ async function startInit(opts: TurmericOptions): Promise<Turmeric> {
   (Reflect.get(globalThis, navigationFactsStop) as (() => void) | undefined)?.();
   if (features.frustration && !cookieless) {
     void loadAsset("frustration", assetNonce).then(loaded => {
-      const install = exportOf(loaded, "installFrustration");
+      const install = exportOf<(options: { enqueue: Capture["enqueue"]; maskAllText: boolean }) => unknown>(loaded, "installFrustration");
       install?.({ enqueue: capture.enqueue, maskAllText: opts.maskAllText === true });
     }).catch(() => {});
     // Suppression needs URL-change facts even when pageview/pageleave is off.
