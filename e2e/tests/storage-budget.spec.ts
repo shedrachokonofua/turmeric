@@ -5,6 +5,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { gunzipSync } from "node:zlib";
 import budgets from "../budgets.json" with { type: "json" };
 import { setTimeout as delay } from "node:timers/promises";
+import { resolve } from "node:path";
 
 interface ReplayIndex { session_id: string; object_key: string; raw_bytes: number; bytes: number; asset_refs: string[] }
 interface TableSize { rows: number; compressedBytes: number; uncompressedBytes: number; diskBytes: number }
@@ -117,7 +118,11 @@ test("real-service storage per 1000 sessions and one-copy shared assets", async 
     const retryBefore = await counters();
     const objectBefore = objects("replay/e2e/");
     for (const chunk of chunks.values()) {
-      const response = await fetch(chunk.url, { method: "POST", headers: { Origin: edge, "Content-Type": "application/json" }, body: chunk.body });
+      const binary = process.env.TURMERIC_BIN ?? resolve("..", process.env.CARGO_TARGET_DIR ?? "target", "debug/turmeric");
+      const token = execFileSync(binary, ["--config", "turmeric.e2e.toml", "token", "mint", "--origin", edge, "--session-id", chunk.session], { encoding: "utf8" }).trim();
+      const url = new URL(chunk.url);
+      url.searchParams.set("t", token);
+      const response = await fetch(url, { method: "POST", headers: { Origin: edge, Cookie: "stub_auth=1", "Content-Type": "application/json" }, body: chunk.body });
       expect(response.status).toBe(200);
     }
     await delay(budgets.settleMs);
