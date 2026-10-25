@@ -179,7 +179,7 @@ try {
       await response.text(); assert(response.status === 200, `ingest ${response.status}`); return performance.now() - start;
     }
     for (let i = 0; i < budgets.runtime.warmBatches; i++) await send(1);
-    await poll(() => sql(`SELECT count() FROM turmeric.errors WHERE session_id='${session}' AND symbolicated_stack LIKE '%original%'`), value => Number(value) === budgets.runtime.warmBatches);
+    await poll(() => sql(`SELECT count() FROM turmeric.errors WHERE session_id='${session}' AND symbolicated_stack LIKE '%"original":{%'`), value => Number(value) === budgets.runtime.warmBatches);
     // A cache hit has no second storage GET. The exported hit/miss counters
     // prove the shared worker cache in telemetry-on mode; off uses the same path.
     if (telemetry) await poll(async () => received["turmeric-worker"], row => (row?.cacheHit ?? 0) > 0 && (row?.cacheMiss ?? 0) > 0);
@@ -204,7 +204,7 @@ try {
       mode.channelProof.push({ channel, sequence: msg.message.seq, batchId: payload.batch_id, headers });
     }
     await poll(() => sql(`SELECT count() FROM turmeric.errors WHERE session_id='${session}'`), value => Number(value) === ids.length);
-    if (telemetry) await poll(async () => received, rows => ["turmeric-ingest", "turmeric-worker", "turmeric-api"].every(role => (rows[role]?.metrics ?? 0) > 0) && (rows["turmeric-ingest"]?.traces ?? 0) > 0);
+    if (telemetry) await poll(async () => received, rows => ["turmeric-ingest", "turmeric-worker", "turmeric-api"].every(role => (rows[role]?.metrics ?? 0) > 0) && (rows["turmeric-worker"]?.traces ?? 0) > 0);
     for (let i = 0; i < budgets.runtime.idleSamples; i++) {
       await delay(budgets.runtime.idleSampleMs);
       for (const [role, child] of Object.entries(roles)) (mode.idleSamples[role] ??= []).push(rss(child.pid!));
@@ -216,7 +216,10 @@ try {
   }
   const original = await topology();
   const leaderIndex = Number(original.cluster.leader.replace("budget-", ""));
-  await stop(children[leaderIndex]!);
+  const { promise: crashed, resolve: crashDone } = Promise.withResolvers<void>();
+  children[leaderIndex]!.once("exit", () => crashDone());
+  children[leaderIndex]!.kill("SIGKILL");
+  await crashed;
   const survivorPort = 4322 + (leaderIndex + 1) % 3;
   const surviving = await poll(() => info(survivorPort), i => Boolean(i.cluster.leader) && i.cluster.leader !== original.cluster.leader);
   report.failover = { previousLeader: original.cluster.leader, surviving };
