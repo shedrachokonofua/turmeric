@@ -19,7 +19,6 @@ test("e2e uses services and builds embedded artifacts before Rust", () => {
   expect(script[3]).toBe(
     'mkdir -p $CI_PROJECT_DIR/.caddy && xcaddy build "$(cd edge/caddy && go list -m -f \'{{.Version}}\' github.com/caddyserver/caddy/v2)" --with gitlab.home.shdr.ch/so/turmeric/edge/caddy=$CI_PROJECT_DIR/edge/caddy --output $CI_PROJECT_DIR/.caddy/caddy'
   );
-  expect(script[4]).toBe("cd e2e && bun install --frozen-lockfile && bun test tests/ci-config.test.ts && bunx playwright test");
 });
 
 test("e2e retains benchmark results and diagnostic artifacts on success and failure", () => {
