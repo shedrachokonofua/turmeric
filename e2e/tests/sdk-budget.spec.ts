@@ -1,0 +1,29 @@
+import { test, expect } from "@playwright/test";
+import { mkdir, writeFile } from "node:fs/promises";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { gzipSync } from "node:zlib";
+import { sdkBudget } from "../../sdk/browser/scripts/budget";
+
+test.skip(process.env.TURMERIC_E2E_SKIP === "1" || process.env.TURMERIC_E2E_EDGE_SKIP === "1", "real Caddy required");
+
+test("current deployed manifest satisfies classic and ESM graph budgets", async ({ request }, info) => {
+  const dist = resolve(import.meta.dir, "../../sdk/browser/dist");
+  const report = sdkBudget(dist);
+  const deployed: Record<string, { raw: number; gzip: number }> = {};
+  const out = resolve(import.meta.dir, "../benchmark-results/sdk");
+  await mkdir(out, { recursive: true });
+  // Persist before assertions so an overrun still leaves its exact graph.
+  await writeFile(resolve(out, "graph.json"), JSON.stringify(report, null, 2));
+  for (const name of report.manifest.outputs) {
+    const response = await request.get(`http://127.0.0.1:4174/_turmeric/s/${name}`);
+    expect(response.status()).toBe(200);
+    const bytes = await response.body();
+    expect(bytes.equals(readFileSync(resolve(dist, name)))).toBe(true);
+    deployed[name] = { raw: bytes.length, gzip: gzipSync(bytes).length };
+    await writeFile(resolve(out, name), bytes);
+  }
+  await writeFile(resolve(out, "deployed.json"), JSON.stringify(deployed, null, 2));
+  await info.attach("sdk-graph", { body: JSON.stringify({ ...report, deployed }, null, 2), contentType: "application/json" });
+  expect(report.violations).toEqual([]);
+});
