@@ -2,7 +2,18 @@ import { readFileSync, readdirSync } from "node:fs";
 import { resolve } from "node:path";
 import { measure } from "./graph.ts";
 
-export function sdkBudget(dist: string) {
+export interface SdkBudgetReport {
+  manifest: { entry: string; assets: Record<string, string>; outputs: string[] };
+  caps: { cap_gzip_bytes: number; esm_cap_gzip_bytes: number; recorder_cap_gzip_bytes: number };
+  measurements: Record<"injected" | "esm", {
+    startup: string[]; startup_gzip_bytes: number;
+    lazy: string[]; performance_gzip_bytes: number;
+    recorder: string[]; recorder_raw_bytes: number; recorder_gzip_bytes: number;
+  }>;
+  violations: string[];
+}
+
+export function sdkBudget(dist: string): SdkBudgetReport {
   const manifest = JSON.parse(readFileSync(resolve(dist, "manifest.json"), "utf8")) as {
     entry: string; assets: Record<string, string>; outputs: string[];
   };

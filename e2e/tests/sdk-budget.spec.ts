@@ -3,13 +3,17 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { gzipSync } from "node:zlib";
-import { sdkBudget } from "../../sdk/browser/scripts/budget";
+import { spawnSync } from "node:child_process";
+import type { SdkBudgetReport } from "../../sdk/browser/scripts/budget";
 
 test.skip(process.env.TURMERIC_E2E_SKIP === "1" || process.env.TURMERIC_E2E_EDGE_SKIP === "1", "real Caddy required");
 
 test("current deployed manifest satisfies classic and ESM graph budgets", async ({ request }, info) => {
   const dist = resolve(import.meta.dir, "../../sdk/browser/dist");
-  const report = sdkBudget(dist);
+  // Playwright runs in Node; graph scanning uses Bun.Transpiler.
+  const measured = spawnSync("bun", [resolve(dist, "../scripts/size.ts")], { encoding: "utf8" });
+  if (measured.error) throw measured.error;
+  const report: SdkBudgetReport = JSON.parse(measured.stdout);
   const deployed: Record<string, { raw: number; gzip: number }> = {};
   const out = resolve(import.meta.dir, "../benchmark-results/sdk");
   await mkdir(out, { recursive: true });
@@ -31,4 +35,5 @@ test("current deployed manifest satisfies classic and ESM graph budgets", async 
   await writeFile(resolve(out, "deployed.json"), JSON.stringify(deployed, null, 2));
   await info.attach("sdk-graph", { body: JSON.stringify({ ...report, deployed }, null, 2), contentType: "application/json" });
   expect(report.violations).toEqual([]);
+  expect(measured.status, measured.stderr).toBe(0);
 });
