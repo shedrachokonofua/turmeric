@@ -334,7 +334,12 @@ fn parse(key: String, bytes: &[u8]) -> Result<Entry, Reason> {
             .filter_map(|t| t.original.as_ref())
             .map(|o| o.source.capacity() + o.function.as_ref().map_or(0, String::capacity))
             .sum::<usize>();
-    Ok(Entry { key, tokens, bytes, loaded_at: Instant::now() })
+    Ok(Entry {
+        key,
+        tokens,
+        bytes,
+        loaded_at: Instant::now(),
+    })
 }
 
 fn lookup(tokens: &[Token], line: u32, column: u32) -> Result<Original, Reason> {

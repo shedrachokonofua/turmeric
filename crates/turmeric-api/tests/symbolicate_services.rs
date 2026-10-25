@@ -85,7 +85,8 @@ async fn uploaded_map_symbolicates_the_inserted_error_row() {
     });
     let path =
         format!("/api/v1/projects/{project}/releases/{release}/sourcemaps/assets%2Fapp.js.map");
-    let uploaded = app.clone()
+    let uploaded = app
+        .clone()
         .oneshot(
             Request::builder()
                 .method("PUT")
@@ -287,24 +288,55 @@ async fn uploaded_map_symbolicates_the_inserted_error_row() {
 
     // Reuse the running worker's settings/cache across API mutations.
     for (method, body, expected_source) in [
-        ("PUT", std::str::from_utf8(MAP).unwrap().replace("app.js", "replacement.js"), Some("replacement.js")),
+        (
+            "PUT",
+            std::str::from_utf8(MAP)
+                .unwrap()
+                .replace("app.js", "replacement.js"),
+            Some("replacement.js"),
+        ),
         ("DELETE", String::new(), None),
     ] {
-        let response = app.clone().oneshot(
-            Request::builder().method(method).uri(&path)
-                .header(header::AUTHORIZATION, "Bearer token")
-                .body(Body::from(body)).unwrap(),
-        ).await.unwrap();
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(&path)
+                    .header(header::AUTHORIZATION, "Bearer token")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
         tokio::time::sleep(turmeric_symbolicate::CACHE_MAX_AGE + Duration::from_millis(50)).await;
         let mut next = batch.clone();
-        next.records = vec![record(Uuid::new_v4(), "cannot read total", vec![frame.clone()])];
+        next.records = vec![record(
+            Uuid::new_v4(),
+            "cannot read total",
+            vec![frame.clone()],
+        )];
         let uuid = next.records[0].uuid;
-        js.publish(format!("turmeric.ingest.{project}.errors"), serde_json::to_vec(&next).unwrap().into())
-            .await.unwrap().await.unwrap();
+        js.publish(
+            format!("turmeric.ingest.{project}.errors"),
+            serde_json::to_vec(&next).unwrap().into(),
+        )
+        .await
+        .unwrap()
+        .await
+        .unwrap();
         let message = tokio::time::timeout(Duration::from_secs(10), messages.next())
-            .await.unwrap().unwrap().unwrap();
-        assert_eq!(writer::store(&client, &settings, created, &message).await.unwrap(), writer::Disposition::Ack);
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            writer::store(&client, &settings, created, &message)
+                .await
+                .unwrap(),
+            writer::Disposition::Ack
+        );
         message.ack().await.unwrap();
         let row: Row = client.query("SELECT fingerprint, symbolicated_stack, count FROM turmeric.errors WHERE project_id = ? AND uuid = ?")
             .bind(&project).bind(uuid).fetch_one().await.unwrap();
