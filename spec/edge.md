@@ -89,4 +89,7 @@ The loader propagates the entry element's `.nonce` property (nonce attributes
 can be hidden by browsers); it never relaxes CSP. Nested documents and a
 cross-origin `<base>` do not change asset resolution. Extension instructions
 are in the SDK classic asset section of `docs/spec.md`.
+Real-service browser coverage requests those manifest URLs, verifies core and
+vital delivery, optional-load policy, failed-leaf isolation, nonce CSP,
+immutable GET/HEAD and unknown 404. The image-provided Chromium is used.
 

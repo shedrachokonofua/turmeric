@@ -145,8 +145,8 @@ hex characters and span IDs use 16, matching event properties. The initial
 pageview reuses valid edge `<meta name="traceparent">` IDs; SPA views do not
 reuse the document span.
 
-Network capture increases the measured ESM gzip baseline from 9,985 to 12,299
-bytes (+2,314 bytes); the size cap retains 10% headroom.
+Network capture increased the historical full-graph ESM gzip baseline from 9,985
+to 12,299 bytes (+2,314 bytes).
 
 
 ### SDK classic asset extension
@@ -174,13 +174,20 @@ route coverage lives in `e2e/tests/assets.spec.ts`; the service-independent
 `sdk-assets` example mounts the same production router, not a second server
 implementation. Graph budgets and real-service delivery remain e2e gates.
 
-The classic startup size gate measures the standalone entry, not optional URL
-strings embedded in its catalog. The measured injected baseline is 16,688 gzip
-bytes (the earlier 14,646-byte baseline measured ESM); the existing 10% growth
-allowance gives an 18,357-byte cap. Optional vitals/profiling and frustration
-leaves total 16,422 gzip bytes, reported separately rather than charged as
-eager imports. This regression allowance does not replace the spec §23 graph
-budgets, which remain a dependent e2e acceptance requirement.
+`bun run size` traverses emitted JavaScript, not catalog URL strings. Startup
+is every module reachable from the injected entry or `turmeric.js`, including
+side effects and transitive imports, deduplicated once. Dynamic imports and
+their exclusive transitive modules are performance-only; rrweb is absent.
+Repeated builds clear stale dist outputs, and only current manifest outputs
+are embedded or served.
+
+The verified injected startup graph is 16,688 gzip bytes, cap 18,357 (10%).
+Its lazy performance leaves are 16,422 gzip bytes. The full static ESM startup
+graph is 17,005 gzip bytes, cap 18,706 (10%), with 12,077 gzip bytes of
+performance-only modules. Relative to the pre-standalone-cutover ESM graph
+(16,933 startup / 12,042 performance), this is +72 / +35 bytes and stays inside
+the existing allowance. The earlier 7,448 / 11,875 figures were WIP string
+estimates, not deployment measurements.
 
 ### SDK console and error capture
 
@@ -219,8 +226,8 @@ session reset and page exit, so a lone record waits at most one flush interval.
 every captured occurrence with the delivered UUID and its own capture time,
 including coalesced and page-capped ones.
 
-Console and error capture increase the measured ESM gzip baseline from 12,299
-to 14,646 bytes (+2,347 bytes); the size cap retains 10% headroom.
+Console and error capture increased the historical full-graph ESM gzip baseline
+from 12,299 to 14,646 bytes (+2,347 bytes).
 
 
 ## 6. Edge

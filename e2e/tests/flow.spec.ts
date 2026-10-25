@@ -1,4 +1,5 @@
 import { test, expect } from "@playwright/test";
+import { readFile } from "node:fs/promises";
 
 test.skip(process.env.TURMERIC_E2E_SKIP === "1", "TURMERIC_NATS_URL/TURMERIC_CLICKHOUSE_URL/TURMERIC_S3_ENDPOINT not set");
 
@@ -83,3 +84,75 @@ test("fixture events survive offline replay and reach the embedded UI API", asyn
   expect(asset).toBeTruthy();
   expect((await request.get(`http://127.0.0.1:8082${asset}`)).status()).toBe(200);
 });
+
+for (const mode of ["enabled", "failure", "disabled", "cookieless"] as const) {
+  test(`injected SDK delivers through services with ${mode} lazy performance`, async ({ page, request }) => {
+    test.setTimeout(90000);
+    const manifest = JSON.parse(await readFile(new URL("../../sdk/browser/dist/manifest.json", import.meta.url), "utf8"));
+    const origin = "http://127.0.0.1:8081";
+    const urls: string[] = [];
+    const responses: { url: string; status: number; mime: string }[] = [];
+    page.on("request", req => { if (req.url().includes("/_turmeric/s/")) urls.push(req.url()); });
+    page.on("response", res => {
+      if (res.url().includes("/_turmeric/s/")) responses.push({ url: res.url(), status: res.status(), mime: res.headers()["content-type"] ?? "" });
+    });
+    if (mode === "failure") await page.route(`**/${manifest.assets.vitals}`, route => route.abort());
+    const params = new URLSearchParams({ injected: "1", mode, token: process.env[`TURMERIC_E2E_TOKEN_${mode}`]! });
+    await page.goto(`/nested/assets/page?${params}`);
+    await expect.poll(() => page.evaluate(() => window.turmeric?.instance !== undefined)).toBe(true);
+    const session = await page.evaluate(() => {
+      const sdk = window.turmeric.instance!;
+      sdk.capture("injected-core-delivery");
+      return sdk.getSessionId();
+    });
+    if (mode === "enabled" || mode === "failure") {
+      await expect.poll(() => urls.length).toBe(3);
+      await page.locator("#dead").click({ clickCount: 3 });
+      expect(urls.sort()).toEqual(manifest.outputs.map((name: string) => `${origin}/_turmeric/s/${name}`).sort());
+      await expect.poll(() => responses.length).toBe(mode === "enabled" ? 3 : 2);
+    } else {
+      await page.waitForTimeout(500);
+      expect(urls).toEqual([`${origin}/_turmeric/s/${manifest.entry}`]);
+    }
+    for (const response of responses) {
+      expect(response.status).toBe(200);
+      expect(response.mime).toContain("javascript");
+    }
+    expect(await page.locator("script[src]").evaluateAll(scripts => scripts.every(script => (script as HTMLScriptElement).nonce === "asset-smoke-nonce"))).toBe(true);
+    await page.evaluate(() => window.turmeric.instance!.flush());
+    // Real visibility/pagehide finalizes browser web-vitals, not a synthetic enqueue.
+    await page.goto("about:blank");
+    await expect(async () => {
+      const response = await request.get(`http://127.0.0.1:8082/api/v1/events?session_id=${session}&limit=500`, { headers: { Authorization: "Bearer e2e-api-token" } });
+      expect(response.status()).toBe(200);
+      const events = (await response.json()).events as StoredEvent[];
+      expect(events.some(event => event.event === "injected-core-delivery")).toBe(true);
+      expect(events.some(event => event.event === "$pageview")).toBe(true);
+    }).toPass({ timeout: 60000 });
+    if (mode === "enabled") {
+      await expect(async () => {
+        const sql = `SELECT name, value FROM turmeric.vitals WHERE session_id = '${session}' AND name IN ('fcp', 'ttfb', 'lcp') FORMAT JSONEachRow`;
+        const response = await request.post(process.env.TURMERIC_CLICKHOUSE_URL!, { data: sql });
+        expect(response.status()).toBe(200);
+        const rows = (await response.text()).trim().split("\n").filter(Boolean).map(line => JSON.parse(line));
+        expect(rows.some(row => Number.isFinite(row.value) && row.value > 0)).toBe(true);
+        console.log(`stored browser vitals session=${session}: ${JSON.stringify(rows)}`);
+      }).toPass({ timeout: 60000 });
+    }
+    console.log(`injected ${mode}: core delivered session=${session}; assets=${JSON.stringify(responses)}; requested=${JSON.stringify(urls)}`);
+    for (const name of manifest.outputs) {
+      const url = `${origin}/_turmeric/s/${name}`;
+      for (const method of ["get", "head"] as const) {
+        const response = await request[method](url);
+        expect(response.status()).toBe(200);
+        expect(response.headers()["cache-control"]).toBe("public, max-age=31536000, immutable");
+        expect(response.headers()["content-type"]).toContain("javascript");
+        if (method === "head") expect(await response.body()).toHaveLength(0);
+      }
+    }
+    for (const name of ["unknown.js", "turmeric.js", "turmeric.iife.js", "manifest.json"]) {
+      expect((await request.get(`${origin}/_turmeric/s/${name}`)).status()).toBe(404);
+      expect((await request.head(`${origin}/_turmeric/s/${name}`)).status()).toBe(404);
+    }
+  });
+}
