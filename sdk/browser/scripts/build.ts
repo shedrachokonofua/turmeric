@@ -36,6 +36,8 @@ const esm = await Bun.build({
 });
 if (!esm.success) throw new AggregateError(esm.logs, "ESM build failed");
 await writeFile(join(outdir, "manifest.json"), `${JSON.stringify({ entry, assets, outputs }, null, 2)}\n`);
+await Bun.write(join(outdir, "classic/manifest.json"), await Bun.file(join(outdir, "manifest.json")).arrayBuffer());
+for (const name of outputs) await Bun.write(join(outdir, "classic", name), await Bun.file(join(outdir, name)).arrayBuffer());
 console.log(`built injected ${entry}; optional ${Object.values(assets).join(", ")}`);
 
 async function publish(result: BuildOutput): Promise<string> {

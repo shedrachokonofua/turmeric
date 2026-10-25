@@ -29,9 +29,12 @@ for (const mode of ["enabled", "failure", "disabled", "cookieless"] as const) {
     await page.goto("/nested/assets/page");
     await page.evaluate(async mode => {
       const wrapper = Reflect.get(window, "turmeric");
+      const events: string[] = [];
+      Reflect.set(window, "assetSmokeEvents", events);
       const sdk = await wrapper({
         token: "test", ingestUrl: "http://127.0.0.1:8081", cookieless: mode === "cookieless",
         features: { vitals: mode !== "disabled", frustration: mode !== "disabled", profiling: true, network: false, console: false, errors: false, navigation: false, autocapture: false },
+        before_send: (event: { event: string }) => { events.push(event.event); return event; },
       });
       sdk.capture("core-still-works");
       Reflect.set(window, "assetSmokeSdk", sdk);
@@ -42,6 +45,8 @@ for (const mode of ["enabled", "failure", "disabled", "cookieless"] as const) {
       if (mode === "enabled") await expect.poll(() => page.evaluate(() => Reflect.get(globalThis, Symbol.for("turmeric.asset.vitals")) !== undefined)).toBe(true);
       expect(requests.slice(1).sort()).toEqual(Object.values(manifest.assets).map(name => `${origin}/_turmeric/s/${name}`).sort());
       expect(await page.locator("script[src]").evaluateAll(scripts => scripts.every(script => (script as HTMLScriptElement).nonce === "asset-smoke-nonce"))).toBe(true);
+      await page.locator("#dead").click({ clickCount: 3 });
+      await expect.poll(() => page.evaluate(() => Reflect.get(window, "assetSmokeEvents").includes("$rage_click"))).toBe(true);
     } else {
       await page.waitForTimeout(300);
       expect(requests).toEqual([`${origin}/_turmeric/s/${manifest.entry}`]);
@@ -49,3 +54,10 @@ for (const mode of ["enabled", "failure", "disabled", "cookieless"] as const) {
     expect(await page.evaluate(() => typeof Reflect.get(window, "assetSmokeSdk").flush)).toBe("function");
   });
 }
+
+test("injected config auto-starts classic lazy capture", async ({ page }) => {
+  await page.goto("/nested/assets/page?injected=1");
+  await expect.poll(() => page.evaluate(() => Reflect.get(window, "turmeric")?.instance?.getSessionId())).toBe("01900000-0000-7000-8000-000000000001");
+  await expect.poll(() => page.evaluate(() => typeof Reflect.get(globalThis, Symbol.for("turmeric.frustration.stop")))).toBe("function");
+  await expect.poll(() => page.evaluate(() => Reflect.get(globalThis, Symbol.for("turmeric.asset.vitals")) !== undefined)).toBe(true);
+});

@@ -75,3 +75,18 @@ Sessions rotate after 30 minutes idle or 24 hours maximum age, including cookiel
 ## Examples
 
 `examples/edge-config.json` uses project `dev` and `k1` from `token-vectors.json` (bytes 0 through 31). Its signed remote configuration and the `tmt1` token in `examples/sdk-config.json` are reproducible fixtures, not production credentials. The asset metadata demonstrates hashing an illustrative IIFE, not a promise that the repository's current SDK build has those bytes.
+
+## Classic SDK asset catalog
+
+The SDK build selects the injected entry in `dist/classic/manifest.json`.
+Ingest advertises its `/_turmeric/s/<16 lowercase SHA-256 hex>.js` path and
+SHA-384 SRI from final bytes. The same route serves current lazy leaves with
+GET/HEAD, JavaScript MIME, wildcard CORS and one-year immutable caching;
+unknown names (including legacy aliases) are 404. Only current manifest
+outputs are embedded. Rebuild the SDK before compiling ingest.
+The edge must proxy the whole `/_turmeric/s/` namespace, not just the entry.
+The loader propagates the entry element's `.nonce` property (nonce attributes
+can be hidden by browsers); it never relaxes CSP. Nested documents and a
+cross-origin `<base>` do not change asset resolution. Extension instructions
+are in the SDK classic asset section of `docs/spec.md`.
+

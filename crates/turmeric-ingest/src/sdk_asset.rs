@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256, Sha384};
 const MANIFEST_FILENAME: &str = "manifest.json";
 
 #[derive(Embed)]
-#[folder = "../../sdk/browser/dist"]
+#[folder = "../../sdk/browser/dist/classic"]
 #[allow_missing = true]
 struct SdkDist;
 
@@ -47,7 +47,9 @@ pub fn describe(bytes: &'static [u8]) -> SdkAsset {
 /// The injected classic entry selected by the current build manifest.
 pub fn sdk_asset() -> Option<&'static SdkAsset> {
     let manifest = manifest()?;
-    ASSETS.iter().find(|asset| asset.path == format!("/_turmeric/s/{}", manifest.entry))
+    ASSETS
+        .iter()
+        .find(|asset| asset.path == format!("/_turmeric/s/{}", manifest.entry))
 }
 
 /// Every current embedded JavaScript output, including the entry and lazy chunks.
@@ -56,7 +58,15 @@ pub fn assets() -> &'static [SdkAsset] {
 }
 
 static ASSETS: LazyLock<Vec<SdkAsset>> = LazyLock::new(|| {
-    manifest().map(|manifest| manifest.outputs.iter().filter_map(|name| embedded(name)).collect()).unwrap_or_default()
+    manifest()
+        .map(|manifest| {
+            manifest
+                .outputs
+                .iter()
+                .filter_map(|name| embedded(name))
+                .collect()
+        })
+        .unwrap_or_default()
 });
 
 fn manifest() -> Option<&'static Manifest> {
@@ -82,7 +92,10 @@ fn embedded(name: &str) -> Option<SdkAsset> {
 
 /// Builds the HTTP response for one known asset under `/_turmeric/s/{file}`.
 pub fn asset_response(assets: &[SdkAsset], file: &str, head: bool) -> Response {
-    let Some(asset) = assets.iter().find(|asset| asset.path == format!("/_turmeric/s/{file}")) else {
+    let Some(asset) = assets
+        .iter()
+        .find(|asset| asset.path == format!("/_turmeric/s/{file}"))
+    else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let mut response = if head {
@@ -91,16 +104,31 @@ pub fn asset_response(assets: &[SdkAsset], file: &str, head: bool) -> Response {
         asset.bytes.clone().into_response()
     };
     let headers = response.headers_mut();
-    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/javascript; charset=utf-8"));
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=31536000, immutable"));
-    headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
-    headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/javascript; charset=utf-8"),
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=31536000, immutable"),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        HeaderValue::from_static("*"),
+    );
     response
 }
 
 fn content_id(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
-    digest[..8].iter().map(|byte| format!("{byte:02x}")).collect()
+    digest[..8]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 fn integrity_of(bytes: &[u8]) -> String {
@@ -132,14 +160,30 @@ mod tests {
         let file = first.path.trim_start_matches("/_turmeric/s/");
         let response = asset_response(&assets, file, false);
         assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(response.headers().get(header::CACHE_CONTROL).unwrap(), "public, max-age=31536000, immutable");
+        assert_eq!(
+            response.headers().get(header::CACHE_CONTROL).unwrap(),
+            "public, max-age=31536000, immutable"
+        );
         let body = response.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(body.as_ref(), FIXTURE_BYTES);
 
         let head = asset_response(&assets, file, true);
         assert_eq!(head.status(), StatusCode::OK);
-        assert!(head.into_body().collect().await.unwrap().to_bytes().is_empty());
-        assert_eq!(asset_response(&assets, "missing.js", false).status(), StatusCode::NOT_FOUND);
-        assert_eq!(asset_response(&[], file, false).status(), StatusCode::NOT_FOUND);
+        assert!(
+            head.into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .is_empty()
+        );
+        assert_eq!(
+            asset_response(&assets, "missing.js", false).status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            asset_response(&[], file, false).status(),
+            StatusCode::NOT_FOUND
+        );
     }
 }
