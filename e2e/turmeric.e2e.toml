@@ -1,6 +1,6 @@
 [project]
 id = "e2e"
-allowed_origins = ["http://127.0.0.1:4173", "http://127.0.0.1:4174"]
+allowed_origins = ["http://127.0.0.1:4173", "http://127.0.0.1:4174", "http://127.0.0.1:4176"]
 api_token = "e2e-api-token"
 retention_days = 365
 active_kid = "k1"
