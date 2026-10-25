@@ -49,6 +49,16 @@ tests and Chromium suite. M3 closure additionally requires the original goal
 acceptance command, the real-service storage and runtime benchmarks, and a
 green post-landing main pipeline; an MR or sandbox result alone is not closure.
 
+Observed closure: main pipeline 8360 at
+`211e93e77fdff14455dca5127de177c05cccc630` succeeded with all jobs, including
+e2e (39 Chromium scenarios, storage benchmark run
+`228752218c8942f4a734a4cbdc11fb58`) and runtime-budget
+(<https://gitlab.home.shdr.ch/so/turmeric/-/pipelines/8360>); a `ci_exec`
+sandbox at the same head independently passed the full goal acceptance, the
+Chromium suite (storage run `d91c43c699dd49689206b82fe2599d6d`) and
+`bun run runtime-budget.ts`. Final same-run measurements and limits are
+consolidated in `docs/spec.md` section 23 (M3 final acceptance evidence).
+
 ## Isolated Classic Asset Smoke
 
 This exercises the production Rust ingest asset router without backing services:
@@ -134,7 +144,10 @@ This is not full item 20 budget verification or M3 closure.
 ## Current SDK Graph Budgets
 
 Measured in the CI image at `c042711` with the current manifest, not the
-historical filenames in `size-cap.json`:
+historical filenames in `size-cap.json`; re-verified byte-identical at the
+final M3 head `211e93e` in main pipeline 8360 e2e job 39035 (retained
+`benchmark-results/sdk` graph and deployed bytes) and in the acceptance
+sandbox:
 
 | Graph | Startup gzip | Lazy performance gzip | Recorder + worker gzip |
 | --- | ---: | ---: | ---: |
