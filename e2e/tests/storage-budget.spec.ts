@@ -73,7 +73,7 @@ test("real-service storage per 1000 sessions and one-copy shared assets", async 
     const where = `project_id='e2e' AND session_id IN (${sessions.map(s => `'${s}'`).join(",")})`;
     let index: ReplayIndex[] = [];
     await expect(async () => {
-      index = await sql<ReplayIndex>(`SELECT session_id, object_key, raw_bytes, bytes, asset_refs FROM turmeric.replay_index FINAL WHERE ${where}`);
+      index = await sql<ReplayIndex>(`SELECT session_id, object_key, raw_bytes, bytes, asset_refs FROM turmeric.replay_index WHERE ${where}`);
       expect(new Set(index.map(row => row.session_id)).size).toBe(budgets.sessions);
       expect(index).toHaveLength(chunks.size);
       expect((await sql(`SELECT count() n FROM turmeric.network WHERE ${where} AND path='/capture-api'`))[0].n).toBe(budgets.sessions);
