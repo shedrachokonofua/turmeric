@@ -35,7 +35,7 @@ for (const mode of ["enabled", "failure", "disabled", "cookieless"] as const) {
       Reflect.set(window, "assetSmokeEvents", events);
       const sdk = await wrapper({
         token: "test", ingestUrl: "http://127.0.0.1:8081", cookieless: mode === "cookieless",
-        features: { vitals: mode !== "disabled", frustration: mode !== "disabled", profiling: true, network: false, console: false, errors: false, navigation: false, autocapture: false },
+        features: { replay: false, vitals: mode !== "disabled", frustration: mode !== "disabled", profiling: true, network: false, console: false, errors: false, navigation: false, autocapture: false },
         before_send: event => { events.push(event.event); return event; },
       });
       sdk.capture("core-still-works");
