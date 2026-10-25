@@ -214,7 +214,7 @@ e2e:
     - (cd ui && bun install --frozen-lockfile && bun run build)
     - cargo build --locked -p turmeric
     - mkdir -p $CI_PROJECT_DIR/.caddy && xcaddy build "$(cd edge/caddy && go list -m -f '{{.Version}}' github.com/caddyserver/caddy/v2)" --with gitlab.home.shdr.ch/so/turmeric/edge/caddy=$CI_PROJECT_DIR/edge/caddy --output $CI_PROJECT_DIR/.caddy/caddy
-    - cd e2e && bun install --frozen-lockfile && bun test tests/ci-config.test.ts && bunx playwright test
+    - cd e2e && bun install --frozen-lockfile && bunx tsc --noEmit && bun test tests/ci-config.test.ts && bunx playwright test
   after_script:
     - mkdir -p e2e/logs
     - cp /tmp/nats.log /tmp/clickhouse.log /tmp/minio.log e2e/logs/ 2>/dev/null || true

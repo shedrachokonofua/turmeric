@@ -82,7 +82,7 @@ test("real-service storage per 1000 sessions and one-copy shared assets", async 
       index = await sql<ReplayIndex>(`SELECT session_id, object_key, raw_bytes, bytes, asset_refs FROM turmeric.replay_index WHERE ${where}`);
       expect(new Set(index.map(row => row.session_id)).size).toBe(budgets.sessions);
       expect(index).toHaveLength(chunks.size);
-      expect((await sql(`SELECT count() n FROM turmeric.network WHERE ${where} AND path='/capture-api'`))[0].n).toBe(budgets.sessions);
+      expect((await sql(`SELECT count() n FROM turmeric.network WHERE ${where} AND path='/capture-api'`))[0]!.n).toBe(budgets.sessions);
     }).toPass({ timeout: budgets.pollTimeoutMs });
     const assets = objects("assets/e2e/");
     const newAssets = assets.filter(a => !initialAssets.some(b => b.key === a.key));
@@ -127,7 +127,7 @@ test("real-service storage per 1000 sessions and one-copy shared assets", async 
       const token = execFileSync(binary, ["--config", "turmeric.e2e.toml", "token", "mint", "--origin", edge, "--session-id", chunk.session], { encoding: "utf8" }).trim();
       const url = new URL(chunk.url);
       url.searchParams.set("t", token);
-      const response = await fetch(url, { method: "POST", headers: { Origin: edge, Cookie: "stub_auth=1", "Content-Type": "application/json" }, body: chunk.body });
+      const response = await fetch(url, { method: "POST", headers: { Origin: edge, Cookie: "stub_auth=1", "Content-Type": "application/json" }, body: new Uint8Array(chunk.body) });
       expect(response.status).toBe(200);
     }
     await delay(budgets.settleMs);
@@ -141,7 +141,7 @@ test("real-service storage per 1000 sessions and one-copy shared assets", async 
       try {
         await sql(`CREATE TABLE turmeric.${name} AS turmeric.${table}`);
         await sql(`INSERT INTO turmeric.${name} SELECT * FROM turmeric.${table} WHERE ${where}`);
-        const [size] = await sql<TableSize>(`SELECT sum(rows) rows, sum(data_compressed_bytes) compressedBytes, sum(data_uncompressed_bytes) uncompressedBytes, sum(bytes_on_disk) diskBytes FROM system.parts WHERE active AND database='turmeric' AND table='${name}'`);
+        const size = (await sql<TableSize>(`SELECT sum(rows) rows, sum(data_compressed_bytes) compressedBytes, sum(data_uncompressed_bytes) uncompressedBytes, sum(bytes_on_disk) diskBytes FROM system.parts WHERE active AND database='turmeric' AND table='${name}'`))[0]!;
         expect(Number(size.rows)).toBeGreaterThan(0);
         report.clickhouse[table] = size;
       } finally { await sql(`DROP TABLE IF EXISTS turmeric.${name} SYNC`); }
