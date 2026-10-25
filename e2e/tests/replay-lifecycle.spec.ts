@@ -7,7 +7,7 @@ const edge = "http://127.0.0.1:4174";
 const manifest = JSON.parse(await readFile(new URL("../../sdk/browser/dist/manifest.json", import.meta.url), "utf8"));
 test.skip(process.env.TURMERIC_E2E_SKIP === "1" || process.env.TURMERIC_E2E_EDGE_SKIP === "1", "real services and Caddy required");
 
- test("sealed failed replay survives reload and uploads with original identity", async ({ page }) => {
+test("sealed failed replay survives reload and uploads with original identity", async ({ page }) => {
   test.setTimeout(90_000);
   await page.context().addCookies([{ name: "stub_auth", value: "1", url: edge }, { name: "turmeric_consent", value: "analytics,replay", url: edge }]);
   // Isolate durable recovery from final delivery, which the other test exercises
@@ -15,7 +15,7 @@ test.skip(process.env.TURMERIC_E2E_SKIP === "1" || process.env.TURMERIC_E2E_EDGE
   await page.addInitScript(() => { navigator.sendBeacon = () => false; });
   await page.route("**/_turmeric/r?*", route => route.abort());
   await page.goto(`${edge}/replay`);
-  await page.waitForFunction(() => window.turmeric?.instance !== undefined && Reflect.get(globalThis, Symbol.for("turmeric.asset.recorder")) !== undefined);
+  await expect.poll(() => page.evaluate(() => window.turmeric?.instance !== undefined && Reflect.get(globalThis, Symbol.for("turmeric.asset.recorder")) !== undefined)).toBe(true);
   await page.waitForTimeout(200);
   const session = await page.evaluate(() => window.turmeric.instance!.getSessionId());
   await page.locator("#mutable").evaluate(node => { node.textContent = "durable-reload-visible"; });
@@ -39,7 +39,7 @@ test.skip(process.env.TURMERIC_E2E_SKIP === "1" || process.env.TURMERIC_E2E_EDGE
   await expect.poll(async () => JSON.stringify(await stored())).toContain("durable-reload-visible");
   const sealed = (await stored()).find(chunk => JSON.stringify(chunk.events).includes("durable-reload-visible"))!;
   await page.reload();
-  await page.waitForFunction(() => window.turmeric?.instance !== undefined);
+  await expect.poll(() => page.evaluate(() => window.turmeric?.instance !== undefined)).toBe(true);
   expect((await stored()).find(chunk => chunk.chunk_id === sealed.chunk_id)).toEqual(sealed);
   await page.unroute("**/_turmeric/r?*");
   const recovered = page.waitForRequest(req => {
@@ -74,7 +74,7 @@ test("injected unsampled session requests neither recorder nor gzip worker", asy
   const requests: string[] = [];
   page.on("request", req => requests.push(req.url()));
   await page.goto(`${edge}/replay`);
-  await page.waitForFunction(() => window.turmeric?.instance !== undefined);
+  await expect.poll(() => page.evaluate(() => window.turmeric?.instance !== undefined)).toBe(true);
   await page.waitForTimeout(1000);
   expect(requests).toContain(`${edge}/_turmeric/s/${manifest.entry}`);
   expect(requests.some(url => url.endsWith(manifest.assets.recorder))).toBe(false);
