@@ -9,12 +9,12 @@ const api = "http://127.0.0.1:8082/api/v1/projects/e2e/sessions";
 const headers = { Authorization: "Bearer e2e-api-token" };
 test.skip(process.env.TURMERIC_E2E_SKIP === "1" || process.env.TURMERIC_E2E_EDGE_SKIP === "1", "real services and Caddy required");
 
-async function start(page: Page, consent = "analytics,replay", query = "") {
+async function start(page: Page, consent = "analytics,replay", query = "", path = "/replay") {
   await page.context().addCookies([
     { name: "stub_auth", value: "1", url: edge },
     { name: "turmeric_consent", value: consent, url: edge },
   ]);
-  await page.goto(`${edge}/replay${query}`);
+  await page.goto(`${edge}${path}${query}`);
   await expect.poll(() => page.evaluate(() => window.turmeric?.instance !== undefined)).toBe(true);
   return page.evaluate(() => window.turmeric.instance!.getSessionId());
 }
@@ -183,3 +183,88 @@ test("worker-src none falls back to gzip without loading a worker", async ({ pag
   }).toPass({ timeout: 30_000 });
   expect(workers).toEqual([]);
 });
+
+async function rows(sql: string): Promise<Array<Record<string, any>>> {
+  const response = await fetch(`${process.env.TURMERIC_CLICKHOUSE_URL}/?query=${encodeURIComponent(`${sql} FORMAT JSONEachRow`)}`);
+  expect(response.ok, await response.clone().text()).toBe(true);
+  return (await response.text()).trim().split("\n").filter(Boolean).map(line => JSON.parse(line));
+}
+
+for (const fallback of [false, true]) {
+  test(`composed deployed capture with ${fallback ? "worker-src-none fallback" : "workers"}`, async ({ page, request }) => {
+    test.setTimeout(120_000);
+    // The minified throw is at generated line 1; map it to a named original
+    // function at line 7. Other frames deliberately have no uploaded map.
+    expect((await request.put("http://127.0.0.1:8082/api/v1/projects/e2e/releases/e2e-1/sourcemaps/capture.min.js.map", {
+      headers, data: JSON.stringify({ version: 3, sources: ["src/checkout.ts"], names: ["submitCheckout"], mappings: "AAMAA" }),
+    })).status()).toBe(204);
+    const workers: string[] = [];
+    page.on("worker", worker => workers.push(worker.url()));
+    const session = await start(page, "analytics,replay,network", fallback ? "?no-worker=1" : "", "/capture");
+    await expect.poll(() => page.evaluate(() => Reflect.get(globalThis, Symbol.for("turmeric.asset.recorder")) !== undefined)).toBe(true);
+    await page.waitForTimeout(500);
+    await page.locator("#private-input").fill("COMPOSED_INPUT_SECRET");
+    await page.locator("#dead").click();
+    await page.waitForTimeout(2700);
+    await page.locator("#rage").click({ clickCount: 3, delay: 80 });
+    await page.waitForTimeout(2700);
+    await page.locator("#slow").click();
+    await expect(page.locator("#result")).toHaveText("slow response", { timeout: 5000 });
+    await page.locator("#api").click();
+    await page.locator("#mapped").click();
+    await page.locator("#raw").click();
+    await page.locator("#console").click();
+    await page.locator("#long").click();
+    await page.waitForTimeout(500);
+    // Repeated leave exercises detector score idempotence without replacing
+    // the real browser observers or producers with synthetic record payloads.
+    await page.evaluate(() => {
+      dispatchEvent(new PageTransitionEvent("pagehide"));
+      dispatchEvent(new PageTransitionEvent("pagehide"));
+      window.turmeric.instance!.flush();
+    });
+    const where = `project_id='e2e' AND session_id='${session}'`;
+    await expect(async () => {
+      const network = await rows(`SELECT * FROM turmeric.network WHERE ${where} AND path='/capture-api'`);
+      expect(network).toHaveLength(1);
+      expect(network[0]!.status).toBe(500);
+      expect(network[0]!.trace_id).toMatch(/^[a-f0-9]{32}$/);
+      expect(network[0]!.request_headers.authorization).toBe("[REDACTED]");
+      expect(network[0]!.response_body).toContain("[REDACTED]");
+      expect(JSON.stringify(network)).not.toMatch(/capture-private@example.com|COMPOSED_AUTH_SECRET/);
+      const errors = await rows(`SELECT * FROM turmeric.errors WHERE ${where}`);
+      const mapped = errors.find(row => row.message === "composed mapped failure");
+      expect(mapped).toBeDefined();
+      expect(mapped!.fingerprint).toMatch(/^v1:[a-f0-9]{64}$/);
+      expect(JSON.parse(mapped!.symbolicated_stack)).toContainEqual(expect.objectContaining({ in_app: true, original: { source: "src/checkout.ts", function: "submitCheckout", line: 7, column: 1 } }));
+      const raw = errors.find(row => row.message === "composed raw failure");
+      expect(JSON.parse(raw!.symbolicated_stack)).toContainEqual(expect.objectContaining({ original: null, reason: "missing_map" }));
+      const consoleRow = errors.find(row => row.kind === "console" && row.message.includes("composed console failure"));
+      expect(consoleRow!.count).toBe(3);
+      const vitals = await rows(`SELECT name, value FROM turmeric.vitals WHERE ${where}`);
+      expect(vitals.some(row => row.name === "LCP" && row.value > 0)).toBe(true);
+      expect(vitals.some(row => ["CLS", "INP", "LoAF", "LOAF"].includes(row.name))).toBe(true);
+      const events = await rows(`SELECT event, properties FROM turmeric.events WHERE ${where}`);
+      for (const event of ["$rageclick", "$dead_click", "$slow_click", "$api_error_click"]) expect(events.some(row => row.event === event)).toBe(true);
+      const scores = events.filter(row => row.event === "$frustration_score");
+      expect(scores).toHaveLength(1);
+      const [counts] = await rows(`SELECT sumMerge(error_count) AS errors, sumMerge(console_error_count) AS console, sumMerge(network_error_count) AS network, sumMerge(rageclick_count) AS rage, sumMerge(dead_click_count) AS dead, sumMerge(slow_click_count) AS slow, sumMerge(api_error_click_count) AS api, sumMerge(frustration_weight) AS weight FROM turmeric.sessions WHERE ${where}`);
+      expect(Number(counts!.errors)).toBe(2);
+      expect(Number(counts!.console)).toBe(3);
+      for (const key of ["network", "rage", "dead", "slow", "api"]) expect(Number(counts![key])).toBeGreaterThan(0);
+      const [score] = await rows(`SELECT frustration_score FROM turmeric.session_frustration WHERE ${where}`);
+      expect(Number(score!.frustration_score)).toBe(Math.min(100, Number(counts!.weight)));
+    }).toPass({ timeout: 30_000 });
+    await expect(async () => {
+      const events = await restored(session);
+      expect(events.some(event => event.type === 2)).toBe(true);
+      expect(JSON.stringify(events)).toContain(".capture-shared");
+      expect(JSON.stringify(events)).not.toContain("COMPOSED_INPUT_SECRET");
+      expect(events).toContainEqual(expect.objectContaining({ type: 3, data: expect.objectContaining({ source: 5, text: "*".repeat("COMPOSED_INPUT_SECRET".length) }) }));
+    }).toPass({ timeout: 30_000 });
+    if (fallback) expect(workers).toEqual([]);
+    else expect(workers).toContain(`${edge}/_turmeric/s/${manifest.assets["replay-gzip"]}`);
+    expect((await request.delete(`${api}/${session}/replay`, { headers })).status()).toBe(204);
+    expect((await request.get(`${api}/${session}/replay`, { headers })).status()).toBe(404);
+  });
+}

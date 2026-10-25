@@ -11,6 +11,9 @@ token_ttl_secs = 20
 [project.consent]
 mode = "opt_in"
 
+[project.remote_config]
+network_bodies = true
+
 [project.signing_keys]
 k1 = "AUqmfKqmjjmvOBRJ5fhvLMtS5kgBJjHVSbOXXPycSsA"
 
