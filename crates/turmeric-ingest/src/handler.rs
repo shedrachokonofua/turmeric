@@ -78,11 +78,11 @@ pub fn router(state: AppState) -> Router {
 }
 
 async fn asset_get(Path(file): Path<String>) -> Response {
-    asset_response(sdk_asset::sdk_asset(), &file, false)
+    asset_response(sdk_asset::assets(), &file, false)
 }
 
 async fn asset_head(Path(file): Path<String>) -> Response {
-    asset_response(sdk_asset::sdk_asset(), &file, true)
+    asset_response(sdk_asset::assets(), &file, true)
 }
 
 async fn healthz() -> StatusCode {

@@ -1,5 +1,5 @@
 import { initAutocapture } from "./autocapture.ts";
-import { createCapture, registerCapture, type BeforeSend, type PageContext, type RateLimit } from "./capture.ts";
+import { createCapture, registerCapture, type BeforeSend, type Capture, type PageContext, type RateLimit } from "./capture.ts";
 import { createDelivery } from "./delivery.ts";
 import { createDiagnostics, enqueueError, enqueueVital, registerDiagnostics, type BeforeSendError, type BeforeSendNetwork, type BeforeSendVital } from "./diagnostics.ts";
 import { flushErrorCapture, initErrorCapture } from "./errors.ts";
@@ -32,6 +32,7 @@ import {
 import { createTokens, decodeClaims } from "./token.ts";
 import { createTransport, type FetchLike, type ScheduleRetry } from "./transport.ts";
 import type { Event } from "./wire.gen.ts";
+import { loadAsset } from "./load.ts";
 
 export interface TurmericOptions {
   token: string;
@@ -239,28 +240,30 @@ async function startInit(opts: TurmericOptions): Promise<Turmeric> {
     clock,
     uuid: () => uuidv7(clock()),
   } : null);
-
-  // Dynamic: web-vitals and the profiler are a separate chunk. A static import
-  // would put them in dist/turmeric.js, which bun run size measures.
+  // Optional chunks resolve from the SDK script location. A load failure leaves
+  // event capture and flush installed.
+  const assetNonce = document.querySelector('script[data-turmeric="v1"][src]')?.getAttribute("nonce");
   if (features.vitals && !cookieless) {
-    const { installVitals } = await import("./vitals/entry.ts");
-    installVitals({
-      profiling: features.profiling,
-      // Reads only: a background vital or profile must not count as activity.
-      identity: () => ({ session_id: sessionId(false), distinct_id: distinctId() }),
-      identityAt: (timestamp) => {
-        observeSession(sessionId(false));
-        for (let i = vitalIdentities.length - 1; i >= 0; i--) {
-          const identity = vitalIdentities[i]!;
-          if (identity.at <= timestamp) return identity;
-        }
-        return vitalIdentities[0]!;
-      },
-      enqueue: enqueueVital,
-      clock,
-      uuid: () => uuidv7(clock()),
-      maskAllText: opts.maskAllText === true,
-    });
+    void loadAsset("vitals", assetNonce).then(loaded => {
+      const install = exportOf(loaded, "installVitals");
+      install?.({
+        profiling: features.profiling,
+        // Reads only: a background vital or profile must not count as activity.
+        identity: () => ({ session_id: sessionId(false), distinct_id: distinctId() }),
+        identityAt: (timestamp) => {
+          observeSession(sessionId(false));
+          for (let i = vitalIdentities.length - 1; i >= 0; i--) {
+            const identity = vitalIdentities[i]!;
+            if (identity.at <= timestamp) return identity;
+          }
+          return vitalIdentities[0]!;
+        },
+        enqueue: enqueueVital,
+        clock,
+        uuid: () => uuidv7(clock()),
+        maskAllText: opts.maskAllText === true,
+      });
+    }).catch(() => {});
   } else {
     Reflect.set(globalThis, Symbol.for("turmeric.vitals.stop"), true);
   }
@@ -270,9 +273,10 @@ async function startInit(opts: TurmericOptions): Promise<Turmeric> {
   const navigationFactsStop = Symbol.for("turmeric.navigation.facts.stop");
   (Reflect.get(globalThis, navigationFactsStop) as (() => void) | undefined)?.();
   if (features.frustration && !cookieless) {
-    // Lazy boundary: static import would add the detector and worker adapter to the core budget.
-    const { installFrustration } = await import("./frustration.ts");
-    installFrustration({ enqueue: capture.enqueue, maskAllText: opts.maskAllText === true });
+    void loadAsset("frustration", assetNonce).then(loaded => {
+      const install = exportOf(loaded, "installFrustration");
+      install?.({ enqueue: capture.enqueue, maskAllText: opts.maskAllText === true });
+    }).catch(() => {});
     // Suppression needs URL-change facts even when pageview/pageleave is off.
     if (!features.navigation) {
       Reflect.set(globalThis, navigationFactsStop, initNavigationFacts());
@@ -406,4 +410,20 @@ function defaultPage(): PageContext {
     screenWidth: screen.width,
     screenHeight: screen.height,
   };
+}
+
+type AssetInstaller = (options: {
+  enqueue: Capture["enqueue"];
+  maskAllText: boolean;
+  profiling: boolean;
+  identity: () => { session_id: string; distinct_id: string };
+  identityAt: (timestamp: number) => { session_id: string; distinct_id: string; at: number };
+  clock: () => number;
+  uuid: () => string;
+}) => unknown;
+
+function exportOf(loaded: unknown, name: string): AssetInstaller | undefined {
+  if (typeof loaded !== "object" || loaded === null || !(name in loaded)) return undefined;
+  const value = Reflect.get(loaded, name);
+  return typeof value === "function" ? value as AssetInstaller : undefined;
 }
