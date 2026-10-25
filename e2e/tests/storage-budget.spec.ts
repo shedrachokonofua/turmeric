@@ -57,6 +57,11 @@ test("real-service storage per 1000 sessions and one-copy shared assets", async 
         sessions.push(await page.evaluate(() => window.turmeric.instance!.getSessionId()));
         await page.waitForTimeout(budgets.settleMs);
         await page.locator("#api").click();
+        await expect(async () => {
+          await page.evaluate(() => window.turmeric.instance!.flush());
+          const rows = await sql(`SELECT count() n FROM turmeric.network WHERE project_id='e2e' AND session_id='${sessions.at(-1)}' AND path='/capture-api'`);
+          expect(Number(rows[0]!.n)).toBe(1);
+        }).toPass({ timeout: budgets.pollTimeoutMs });
         await page.evaluate(() => { dispatchEvent(new PageTransitionEvent("pagehide")); window.turmeric.instance!.flush(); });
         await expect(async () => {
           const response = await fetch(`${api}/${sessions.at(-1)}/replay`, { headers });
