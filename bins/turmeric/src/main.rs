@@ -119,6 +119,8 @@ fn main() -> Result<()> {
 /// Installs JSON stderr logs and, when `OTEL_*` names an endpoint, the OTLP
 /// exporters (spec §18). The returned guard flushes them when the role exits.
 fn init_telemetry(role: &str) -> turmeric_telemetry::Guard {
+    // OTLP constructs its HTTP client before storage can install the TLS provider.
+    turmeric_objects::ensure_crypto_provider();
     turmeric_telemetry::init(&turmeric_telemetry::Config::from_env(role))
 }
 
