@@ -44,6 +44,11 @@ mkdir -p .caddy && xcaddy build "$(cd edge/caddy && go list -m -f '{{.Version}}'
 
 `e2e/tsconfig.json` includes `fixture/**/*.js`, so `bunx tsc --noEmit -p .` typechecks every harness script under `fixture/`. `fixture/plain/` is HTML only and must contain no turmeric code; a helper JS file added there is covered by that include and must stay free of turmeric as well.
 
+The CI e2e job typechecks the full harness before running the pipeline contract
+tests and Chromium suite. M3 closure additionally requires the original goal
+acceptance command, the real-service storage and runtime benchmarks, and a
+green post-landing main pipeline; an MR or sandbox result alone is not closure.
+
 ## Isolated Classic Asset Smoke
 
 This exercises the production Rust ingest asset router without backing services:
