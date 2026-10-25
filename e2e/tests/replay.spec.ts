@@ -87,9 +87,27 @@ for (const csp of ["nonce", "hash"]) {
       expect(events.some(event => event.type === 2)).toBe(true);
       expect(JSON.stringify(events)).toContain("mutation-visible");
     }).toPass({ timeout: 30_000 });
+    const snapshot = events.find(event => event.type === 2)!.data as { node: unknown };
+    function inputId(node: unknown): number | undefined {
+      if (!node || typeof node !== "object") return;
+      if ("attributes" in node && node.attributes && typeof node.attributes === "object" &&
+        "id" in node.attributes && node.attributes.id === "private-input" && "id" in node && typeof node.id === "number") return node.id;
+      for (const child of "childNodes" in node && Array.isArray(node.childNodes) ? node.childNodes : []) {
+        const id = inputId(child);
+        if (id !== undefined) return id;
+      }
+    }
+    const id = inputId(snapshot.node);
+    expect(id).toBeDefined();
+    expect(events).toContainEqual(expect.objectContaining({ type: 3, data: expect.objectContaining({
+      source: 5, id, text: "*".repeat("MUTATED_INPUT_SECRET".length),
+    }) }));
     expect(JSON.stringify(events)).toContain("snapshot-visible");
     expect(JSON.stringify(events)).not.toMatch(/MASK_SECRET|BLOCK_SECRET|INPUT_SECRET|TEXTAREA_SECRET|MUTATED_INPUT_SECRET/);
     expect(JSON.stringify(events)).not.toContain("assets/e2e/");
+    // End retry interception before navigation: only Chromium's native
+    // beacon/keepalive may deliver the final mutation to the real edge.
+    await page.unroute("**/_turmeric/r?*");
 
     await page.locator("#mutable").evaluate(node => { node.textContent = "final-pagehide-visible"; });
     await page.waitForTimeout(100);
