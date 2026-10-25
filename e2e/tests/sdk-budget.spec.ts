@@ -26,7 +26,7 @@ test("current deployed manifest satisfies classic and ESM graph budgets", async 
     }
   }
   for (const name of report.manifest.outputs) {
-    const response = await request.get(`http://127.0.0.1:4174/_turmeric/s/${name}`);
+    const response = await request.get(`http://127.0.0.1:4174/_turmeric/s/${name}`, { headers: { Cookie: "stub_auth=1" } });
     expect(response.status()).toBe(200);
     const bytes = await response.body();
     expect(bytes.equals(readFileSync(resolve(dist, name)))).toBe(true);
