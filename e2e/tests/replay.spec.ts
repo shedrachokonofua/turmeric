@@ -231,7 +231,7 @@ for (const fallback of [false, true]) {
       expect(network[0]!.trace_id).toMatch(/^[a-f0-9]{32}$/);
       expect(network[0]!.request_headers.authorization).toBe("[REDACTED:header]");
       expect(network[0]!.response_body).toContain("[REDACTED:email]");
-      const responseBody = JSON.parse(JSON.parse(network[0]!.response_body).text);
+      const responseBody = JSON.parse(JSON.parse(network[0]!.response_body).body);
       expect(responseBody.authorized).toBe(true);
       expect(responseBody.traceparent.split("-")[1]).toBe(network[0]!.trace_id);
       expect(JSON.stringify(network)).not.toMatch(/capture-private@example.com|COMPOSED_AUTH_SECRET/);
