@@ -17,8 +17,10 @@ const measurements = {
 const caps = JSON.parse(readFileSync(resolve(root, "size-cap.json"), "utf8")) as {
   cap_gzip_bytes: number; esm_cap_gzip_bytes: number; recorder_cap_gzip_bytes: number;
 };
-if (measurements.injected.recorder_gzip_bytes > caps.recorder_cap_gzip_bytes || !Number.isFinite(caps.recorder_cap_gzip_bytes)) {
-  throw new Error(`recorder cap exceeded or missing: ${measurements.injected.recorder_gzip_bytes}`);
+for (const result of Object.values(measurements)) {
+  if (result.recorder_gzip_bytes > caps.recorder_cap_gzip_bytes || !Number.isFinite(caps.recorder_cap_gzip_bytes)) {
+    throw new Error(`recorder cap exceeded or missing: ${result.recorder_gzip_bytes}`);
+  }
 }
 for (const [kind, result] of Object.entries(measurements)) {
   const cap = kind === "injected" ? caps.cap_gzip_bytes : caps.esm_cap_gzip_bytes;
