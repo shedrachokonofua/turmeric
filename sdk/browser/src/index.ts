@@ -280,7 +280,7 @@ async function startInit(opts: TurmericOptions): Promise<Turmeric> {
   const navigationFactsStop = Symbol.for("turmeric.navigation.facts.stop");
   (Reflect.get(globalThis, navigationFactsStop) as (() => void) | undefined)?.();
   if (features.frustration && !cookieless) {
-    void loadAsset("frustration").then(loaded => {
+    await loadAsset("frustration").then(loaded => {
       const install = exportOf<(options: { enqueue: Capture["enqueue"]; maskAllText: boolean }) => unknown>(loaded, "installFrustration");
       install?.({ enqueue: capture.enqueue, maskAllText: opts.maskAllText === true });
     }).catch(() => {});
