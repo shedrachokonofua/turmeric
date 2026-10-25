@@ -118,6 +118,9 @@ export function createReplayDelivery(opts: ReplayDeliveryOptions): ReplayDeliver
   }
   function drain(): Promise<void> {
     if (draining) return draining;
+    // Capture and flush may seal more chunks during backoff, but only the
+    // scheduled callback may make the oldest failed chunk eligible again.
+    if (retryScheduled) return Promise.resolve();
     draining = (async () => {
       // Refresh after each acknowledgement so a shred cannot leave stale queued chunks.
       for (;;) {

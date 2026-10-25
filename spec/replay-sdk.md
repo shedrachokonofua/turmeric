@@ -38,6 +38,9 @@ use the event transport's jittered exponential backoff. Retries preserve seq
 and chunk_id, including a 503 after object write. Tokens are selected for the
 chunk session through Tokens; expired/not-yet-valid and session-mismatch
 responses invalidate that session and permit one immediate renewed attempt.
+While a retry is scheduled, size/time/session boundaries and explicit flush
+continue sealing and persisting chunks but do not start another normal upload.
+Only the scheduled callback re-enables draining the oldest failed chunk.
 
 All SDK channels reserve from one 52,428-byte final-handoff quota (80% of the
 browser's shared 64 KiB). Oversized chunks remain durable. Beacon acceptance

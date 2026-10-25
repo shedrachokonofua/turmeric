@@ -135,3 +135,36 @@ test("another instance cannot send a mutable chunk under its eventual retry iden
   await a.flush();
   expect(posts.map(chunk => ({ seq: chunk.seq, events: chunk.events.map(e => e.data) }))).toEqual([{ seq: 0, events: ["A", "B"] }]);
 });
+
+test("capture rollover and flush persist without bypassing scheduled retry backoff", async () => {
+  const outbox = await openReplayOutbox("p", new IDBFactory());
+  const scheduled = Promise.withResolvers<void>();
+  const retries: Array<{ run: () => Promise<void>; delay: number }> = [];
+  const posts: ReplayChunk[] = [];
+  const delivery = createReplayDelivery({ outbox, tokens: createTokens({ initial: "legacy" }), ingestUrl: "https://ingest.test",
+    maxRawBytes: 2048, chunkIntervalMs: 60_000, random: () => 0.5, worker: () => null,
+    schedule: (run, delay) => { retries.push({ run, delay }); scheduled.resolve(); },
+    fetch: async (_url, init) => {
+      const json = typeof init.body === "string" ? init.body : await new Response(new Blob([init.body as ArrayBuffer]).stream().pipeThrough(new DecompressionStream("gzip"))).text();
+      posts.push(JSON.parse(json));
+      return new Response(null, { status: 503 });
+    } });
+  await delivery.beginSession("s");
+  await delivery.append({ ...event, data: "a".repeat(500) });
+  await delivery.append({ ...event, data: "b".repeat(500) });
+  await scheduled.promise;
+  // flush waits for any first attempt still settling, then must honor backoff.
+  await delivery.flush();
+  for (let i = 0; i < 4; i++) await delivery.append({ ...event, data: String(i).repeat(500) });
+  await delivery.flush();
+  expect(posts).toHaveLength(1);
+  expect(retries.map(retry => retry.delay)).toEqual([750]);
+  expect((await outbox.pending()).map(entry => entry.chunk.seq)).toEqual([0, 1, 2, 3, 4, 5]);
+  await retries[0]!.run();
+  expect(posts).toHaveLength(2);
+  expect(posts[1]!.chunk_id).toBe(posts[0]!.chunk_id);
+  expect(posts[1]!.seq).toBe(0);
+  expect(retries.map(retry => retry.delay)).toEqual([750, 1500]);
+  await delivery.flush();
+  expect(posts).toHaveLength(2);
+});
