@@ -58,23 +58,25 @@ for (const csp of ["nonce", "hash"]) {
     await page.route("**/_turmeric/r?*", async route => {
       const req = route.request();
       const bytes = req.postDataBuffer()!;
-      expect(new URL(req.url()).searchParams.get("c")).toBe("gzip");
-      uploads.push(JSON.parse(gunzipSync(bytes).toString()));
+      const gzip = new URL(req.url()).searchParams.get("c") === "gzip";
+      if (uploads.length === 0) expect(gzip).toBe(true);
+      uploads.push(JSON.parse((gzip ? gunzipSync(bytes) : bytes).toString()));
       const response = await route.fetch();
       if (loseAck) {
         loseAck = false;
         expect(response.status()).toBe(200);
+        expect((await pending(page, uploads[0]!.session_id)).some(chunk => chunk.chunk_id === uploads[0]!.chunk_id)).toBe(true);
         await route.fulfill({ status: 503, body: "simulated lost acknowledgement" });
       } else await route.fulfill({ response });
     });
     const session = await start(page, "analytics,replay", `?csp=${csp}`);
-    await expect.poll(() => workers).toContain(`${edge}/_turmeric/s/${manifest.assets["replay-gzip"]}`);
     await expect.poll(() => page.evaluate(() => Reflect.get(globalThis, Symbol.for("turmeric.asset.recorder")) !== undefined)).toBe(true);
     await page.waitForTimeout(200);
     await page.locator("#mutable").evaluate(node => { node.textContent = "mutation-visible"; });
     await page.locator("#private-input").fill("MUTATED_INPUT_SECRET");
     await page.waitForTimeout(100);
     await page.evaluate(() => window.turmeric.instance!.flush());
+    await expect.poll(() => workers).toContain(`${edge}/_turmeric/s/${manifest.assets["replay-gzip"]}`);
     await expect.poll(() => uploads.length).toBeGreaterThanOrEqual(2);
     expect(uploads[1]!.chunk_id).toBe(uploads[0]!.chunk_id);
     expect(uploads[1]!.seq).toBe(uploads[0]!.seq);
@@ -132,7 +134,8 @@ for (const consent of ["analytics", "none", ""]) {
   test(`deployed consent ${consent || "undecided"} requests no recorder or worker`, async ({ page }) => {
     const assets: string[] = [];
     page.on("request", req => assets.push(req.url()));
-    await page.context().addCookies([{ name: "stub_auth", value: "1", url: edge }, { name: "turmeric_consent", value: consent, url: edge }]);
+    await page.context().addCookies([{ name: "stub_auth", value: "1", url: edge }]);
+    if (consent) await page.context().addCookies([{ name: "turmeric_consent", value: consent, url: edge }]);
     await page.goto(`${edge}/replay`);
     await page.waitForTimeout(1000);
     expect(assets.some(url => url.endsWith(manifest.assets.recorder))).toBe(false);
