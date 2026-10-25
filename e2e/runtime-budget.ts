@@ -114,10 +114,15 @@ let receiver: Server<undefined> | undefined;
 try {
   assert(process.env.TURMERIC_CLICKHOUSE_URL && process.env.TURMERIC_S3_ENDPOINT, "real storage service environment required");
   for (let i = 0; i < 3; i++) {
-    const store = resolve(out, `nats-${i}`); mkdirSync(store, { recursive: true });
-    start(`nats-${i}`, "nats-server", ["-js", "-sd", store, "-n", `budget-${i}`, "-a", "127.0.0.1", "-p", `${4322 + i}`, "-m", `${8322 + i}`, "--cluster_name", "budget", "--cluster", `nats://127.0.0.1:${6322 + i}`, "--routes", [0, 1, 2].filter(n => n !== i).map(n => `nats://127.0.0.1:${6322 + n}`).join(",")]);
+    const store = resolve(out, `nats-${i}-${randomUUID()}`); mkdirSync(store, { recursive: true });
+    const nodeConfig = resolve(out, `nats-${i}.conf`);
+    writeFileSync(nodeConfig, JSON.stringify({ server_name: `budget-${i}`, host: "127.0.0.1", port: 4322 + i, http_port: 8322 + i,
+      jetstream: { store_dir: store }, cluster: { name: "budget", host: "127.0.0.1", port: 6322 + i, advertise: `127.0.0.1:${6322 + i}`, pool_size: -1,
+        routes: [0, 1, 2].filter(n => n !== i).map(n => `nats://127.0.0.1:${6322 + n}`) } }));
+    start(`nats-${i}`, "nats-server", ["-c", nodeConfig]);
   }
   await Promise.all([8322, 8323, 8324].map(port => poll(async () => (await fetch(`http://127.0.0.1:${port}/healthz?js-enabled-only=true`)).ok, Boolean)));
+  await poll(() => jsRequest(4322, "$JS.API.INFO"), value => !value.error);
   const received: Record<string, { metrics: number; traces: number; cacheHit: number; cacheMiss: number }> = {};
   receiver = Bun.serve({ hostname: "127.0.0.1", port: 4318, async fetch(req) {
     const body = Buffer.from(await req.arrayBuffer());
@@ -150,7 +155,11 @@ try {
     for (const key of Object.keys(env)) if (key.startsWith("OTEL_EXPORTER_OTLP")) delete env[key];
     if (telemetry) env.OTEL_EXPORTER_OTLP_ENDPOINT = "http://127.0.0.1:4318";
     execFileSync(binary, ["--config", config, "migrate"], { env, stdio: "inherit" });
-    const roles = Object.fromEntries(["ingest", "worker", "api"].map(role => [role, start(`${telemetry}-${role}`, binary, ["--config", config, role], env)]));
+    const roles: Record<string, ChildProcess> = {};
+    roles.ingest = start(`${telemetry}-ingest`, binary, ["--config", config, "ingest"], env);
+    await poll(async () => (await fetch("http://127.0.0.1:8181/healthz")).ok, Boolean);
+    await topology();
+    for (const role of ["worker", "api"]) roles[role] = start(`${telemetry}-${role}`, binary, ["--config", config, role], env);
     await Promise.all([8181, 8182].map(port => poll(async () => (await fetch(`http://127.0.0.1:${port}/healthz`)).ok, Boolean)));
     mode.topology = await topology();
     const session = randomUUID();
