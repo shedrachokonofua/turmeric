@@ -226,6 +226,19 @@ e2e:
       - e2e/logs
       - e2e/benchmark-results
 
+runtime-budget:
+  stage: test
+  extends: [.cargo-job, .services]
+  script:
+    - (cd sdk/browser && bun install --frozen-lockfile && bun run build)
+    - (cd ui && bun install --frozen-lockfile && bun run build)
+    - cargo build --release --locked -p turmeric
+    - cd e2e && bun install --frozen-lockfile && bun run runtime-budget.ts
+  artifacts:
+    when: always
+    paths:
+      - e2e/benchmark-results/runtime
+
 build:turmeric:
   extends: .buildah
   stage: images

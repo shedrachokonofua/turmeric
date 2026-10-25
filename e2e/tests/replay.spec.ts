@@ -2,6 +2,7 @@ import { test, expect, type Page } from "@playwright/test";
 import { readFile } from "node:fs/promises";
 import { gunzipSync } from "node:zlib";
 import type { ReplayChunk } from "../../sdk/browser/src/replay-outbox";
+import { redactText } from "../../sdk/browser/src/redact";
 
 const manifest = JSON.parse(await readFile(new URL("../../sdk/browser/dist/manifest.json", import.meta.url), "utf8"));
 const edge = "http://127.0.0.1:4174";
@@ -199,6 +200,10 @@ for (const fallback of [false, true]) {
       headers, data: JSON.stringify({ version: 3, sources: ["src/checkout.ts"], names: ["submitCheckout"], mappings: "AAMAA" }),
     })).status()).toBe(204);
     const workers: string[] = [];
+    let requestTraceparent: string | undefined;
+    page.on("request", request => {
+      if (new URL(request.url()).pathname === "/capture-api") requestTraceparent = request.headers()["traceparent"];
+    });
     page.on("worker", worker => workers.push(worker.url()));
     const session = await start(page, "analytics,replay,network", fallback ? "?no-worker=1" : "", "/capture");
     await expect.poll(() => page.evaluate(() => Reflect.get(globalThis, Symbol.for("turmeric.asset.recorder")) !== undefined)).toBe(true);
@@ -233,7 +238,10 @@ for (const fallback of [false, true]) {
       expect(network[0]!.response_body).toContain("[REDACTED:email]");
       const responseBody = JSON.parse(JSON.parse(network[0]!.response_body).body);
       expect(responseBody.authorized).toBe(true);
-      expect(responseBody.traceparent.split("-")[1]).toBe(network[0]!.trace_id);
+      expect(requestTraceparent).toBeDefined();
+      expect(requestTraceparent!.split("-")[1]).toBe(network[0]!.trace_id);
+      // Body text obeys the privacy floor even when a random trace ID has a long digit run.
+      expect(responseBody.traceparent).toBe(redactText(requestTraceparent!));
       expect(JSON.stringify(network)).not.toMatch(/capture-private@example.com|COMPOSED_AUTH_SECRET/);
       const errors = await rows(`SELECT * FROM turmeric.errors WHERE ${where}`);
       const mapped = errors.find(row => row.message === "composed mapped failure");

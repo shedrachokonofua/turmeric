@@ -1,0 +1,256 @@
+import { spawn, execFileSync, type ChildProcess } from "node:child_process";
+import { mkdirSync, readFileSync, writeFileSync, openSync, closeSync } from "node:fs";
+import { resolve } from "node:path";
+import { connect } from "node:net";
+import { randomUUID } from "node:crypto";
+import { cpus, release } from "node:os";
+import { setTimeout as delay } from "node:timers/promises";
+import { messages } from "./metrics";
+import budgets from "./budgets.json";
+import type { Server } from "bun";
+
+interface StreamInfo {
+  raw: Record<string, unknown>;
+  config: { num_replicas: number };
+  cluster: { leader: string; replicas: { current: boolean; offline: boolean }[] };
+  state: { messages: number };
+}
+interface StoredMessage { message: { data: string; hdrs: string; seq: number } }
+interface ExportEvidence { metrics: number; traces: number; cacheHit: number; cacheMiss: number }
+interface ModeEvidence {
+  telemetry: boolean;
+  rssMiB: Record<string, number>;
+  idleSamples: Record<string, number[]>;
+  exporters: Record<string, ExportEvidence>;
+  warmup?: { session: string; mappedErrorRows: number; cache?: ExportEvidence };
+  topology?: StreamInfo;
+  after?: StreamInfo;
+  throughput?: { batches: number; events: number; seconds: number; ingestCpuSeconds: number; eventsPerSecond: number; eventsPerCpuSecond: number; p99Ms: number; latenciesMs: number[] };
+  channelProof: { channel: string; sequence: number; batchId: string; headers: string }[];
+}
+function object(value: unknown): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("expected object");
+  return value as Record<string, unknown>;
+}
+
+function optionalCpuLimit(path: string): string | null {
+  try { return readFileSync(path, "utf8").trim(); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT" || (error as NodeJS.ErrnoException).code === "ENOTDIR") return null;
+    throw error;
+  }
+}
+
+const root = resolve(import.meta.dir, "..");
+const out = resolve(import.meta.dir, "benchmark-results/runtime");
+mkdirSync(out, { recursive: true });
+const binary = process.env.TURMERIC_BIN ?? resolve(root, process.env.CARGO_TARGET_DIR ?? "target", "release/turmeric");
+const children: ChildProcess[] = [];
+const report: { workload: typeof budgets.runtime; p99TargetMs: number; environment: object; modes: ModeEvidence[]; failover?: object; passed?: boolean; error?: string } = { workload: budgets.runtime, p99TargetMs: budgets.ingestP99MsTarget,
+  environment: { kernel: release(), cpu: cpus()[0]?.model, logicalCpus: cpus().length,
+    cgroupCpuMax: optionalCpuLimit("/sys/fs/cgroup/cpu.max"),
+    cgroupV1CpuQuotaUs: optionalCpuLimit("/sys/fs/cgroup/cpu/cpu.cfs_quota_us"),
+    cgroupV1CpuPeriodUs: optionalCpuLimit("/sys/fs/cgroup/cpu/cpu.cfs_period_us"),
+    build: "release", topology: "three local file-backed JetStream nodes; shared host/storage" }, modes: [] };
+const assert = (ok: unknown, message: string) => { if (!ok) throw new Error(message); };
+async function poll<T>(fn: () => Promise<T>, valid: (value: T) => boolean): Promise<T> {
+  const end = Date.now() + budgets.pollTimeoutMs;
+  let last: unknown;
+  do { try { const value = await fn(); if (valid(value)) return value; last = value; } catch (e) { last = e; } await delay(100); } while (Date.now() < end);
+  throw new Error(`poll timeout: ${JSON.stringify(last)}`);
+}
+function start(name: string, command: string, args: string[], env = process.env) {
+  const fd = openSync(resolve(out, `${name}.log`), "w");
+  const child = spawn(command, args, { env, stdio: ["ignore", fd, fd] });
+  closeSync(fd); children.push(child); return child;
+}
+async function stop(child: ChildProcess) {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  const { promise: exited, resolve: done } = Promise.withResolvers<void>();
+  child.once("exit", () => done());
+  child.kill("SIGTERM"); const timer = setTimeout(() => child.kill("SIGKILL"), 5000);
+  await exited; clearTimeout(timer);
+}
+// Minimal NATS request/reply client. JetStream API responses, not HTTP 200,
+// establish the retained channel contents and quorum topology.
+async function jsRequest(port: number, subject: string, body: object = {}) {
+    const { promise, resolve: done, reject } = Promise.withResolvers<Record<string, unknown>>();
+    const socket = connect(port, "127.0.0.1");
+    const inbox = `_INBOX.${randomUUID().replaceAll("-", "")}`;
+    let data = Buffer.alloc(0);
+    const timer = setTimeout(() => socket.destroy(new Error(`NATS timeout ${subject}`)), 5000);
+    socket.on("connect", () => {
+      const payload = JSON.stringify(body);
+      socket.write(`CONNECT {"verbose":false}\r\nSUB ${inbox} 1\r\nUNSUB 1 1\r\nPUB ${subject} ${inbox} ${Buffer.byteLength(payload)}\r\n${payload}\r\n`);
+    });
+    socket.on("error", e => { clearTimeout(timer); reject(e); });
+    socket.on("data", chunk => {
+      data = Buffer.concat([data, chunk]);
+      for (;;) {
+        const end = data.indexOf("\r\n"); if (end < 0) return;
+        const line = data.subarray(0, end).toString();
+        if (line.startsWith("MSG ")) {
+          const size = Number(line.split(" ").at(-1)); if (data.length < end + 2 + size + 2) return;
+          const result = object(JSON.parse(data.subarray(end + 2, end + 2 + size).toString()));
+          clearTimeout(timer); socket.end(); if (result.error) reject(new Error(JSON.stringify(result))); else done(result); return;
+        }
+        if (line === "PING") socket.write("PONG\r\n");
+        data = data.subarray(end + 2);
+      }
+    });
+    return promise;
+}
+async function info(port = 4322): Promise<StreamInfo> {
+  const value = await jsRequest(port, "$JS.API.STREAM.INFO.TURMERIC_INGEST");
+  const config = object(value.config), cluster = object(value.cluster), state = object(value.state);
+  if (typeof config.num_replicas !== "number" || typeof cluster.leader !== "string" || !Array.isArray(cluster.replicas) || typeof state.messages !== "number") throw new Error("invalid stream info");
+  const replicas = cluster.replicas.map(value => { const r = object(value); return { current: r.current === true, offline: r.offline === true }; });
+  return { raw: value, config: { num_replicas: config.num_replicas }, cluster: { leader: cluster.leader, replicas }, state: { messages: state.messages } };
+}
+async function stored(port: number, query: object): Promise<StoredMessage> {
+  const value = await jsRequest(port, "$JS.API.STREAM.MSG.GET.TURMERIC_INGEST", query);
+  const m = object(value.message);
+  if (typeof m.data !== "string" || typeof m.hdrs !== "string" || typeof m.seq !== "number") throw new Error("invalid stored message");
+  return { message: { data: m.data, hdrs: m.hdrs, seq: m.seq } };
+}
+async function topology(port = 4322) {
+  return poll(() => info(port), i => i.config.num_replicas === 3 && i.cluster.replicas.length === 2 && i.cluster.replicas.every(r => r.current && !r.offline));
+}
+const sql = async (query: string) => {
+  const response = await fetch(process.env.TURMERIC_CLICKHOUSE_URL!, { method: "POST", body: query });
+  assert(response.ok, await response.clone().text()); return response.text();
+};
+const rss = (pid: number) => Number(readFileSync(`/proc/${pid}/status`, "utf8").match(/^VmRSS:\s+(\d+)/m)![1]) / 1024;
+const ticks = (pid: number) => { const f = readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1]!.split(" "); return Number(f[11]) + Number(f[12]); };
+let receiver: Server<undefined> | undefined;
+try {
+  assert(process.env.TURMERIC_CLICKHOUSE_URL && process.env.TURMERIC_S3_ENDPOINT, "real storage service environment required");
+  for (let i = 0; i < 3; i++) {
+    const store = resolve(out, `nats-${i}-${randomUUID()}`); mkdirSync(store, { recursive: true });
+    const nodeConfig = resolve(out, `nats-${i}.conf`);
+    writeFileSync(nodeConfig, JSON.stringify({ server_name: `budget-${i}`, host: "127.0.0.1", port: 4322 + i, http_port: 8322 + i,
+      jetstream: { store_dir: store }, cluster: { name: "budget", host: "127.0.0.1", port: 6322 + i, advertise: `127.0.0.1:${6322 + i}`, pool_size: -1,
+        routes: [0, 1, 2].filter(n => n !== i).map(n => `nats://127.0.0.1:${6322 + n}`) } }));
+    start(`nats-${i}`, "nats-server", ["-c", nodeConfig]);
+  }
+  await Promise.all([8322, 8323, 8324].map(port => poll(async () => (await fetch(`http://127.0.0.1:${port}/healthz?js-enabled-only=true`)).ok, Boolean)));
+  await poll(() => jsRequest(4322, "$JS.API.INFO"), value => !value.error);
+  const received: Record<string, { metrics: number; traces: number; cacheHit: number; cacheMiss: number }> = {};
+  receiver = Bun.serve({ hostname: "127.0.0.1", port: 4318, async fetch(req) {
+    const body = Buffer.from(await req.arrayBuffer());
+    const signal = new URL(req.url).pathname.endsWith("metrics") ? "metrics" : "traces";
+    for (const resource of messages(body, 1)) {
+      const resourceMessage = messages(resource, 1)[0]!;
+      let name = "";
+      for (const attr of messages(resourceMessage, 1)) if (messages(attr, 1)[0]?.toString() === "service.name") name = messages(messages(attr, 2)[0]!, 1)[0]?.toString() ?? "";
+      const row = received[name] ??= { metrics: 0, traces: 0, cacheHit: 0, cacheMiss: 0 }; row[signal]++;
+      if (signal === "metrics") for (const scope of messages(resource, 2)) for (const metric of messages(scope, 2)) {
+        if (messages(metric, 1)[0]?.toString() !== "turmeric.symbolicate.cache") continue;
+        for (const sum of messages(metric, 7)) for (const point of messages(sum, 1)) {
+          const value = messages(point, 6)[0];
+          for (const attr of messages(point, 7)) {
+            const label = messages(messages(attr, 2)[0]!, 1)[0]?.toString();
+            if (label === "hit") row.cacheHit = Number(value?.readBigInt64LE() ?? 0);
+            if (label === "miss") row.cacheMiss = Number(value?.readBigInt64LE() ?? 0);
+          }
+        }
+      }
+    }
+    return new Response(null, { status: 200, headers: { "content-type": "application/x-protobuf" } });
+  } });
+  for (const telemetry of [false, true]) {
+    for (const key of Object.keys(received)) delete received[key];
+    const mode: ModeEvidence = { telemetry, rssMiB: {}, idleSamples: {}, exporters: {}, channelProof: [] }; report.modes.push(mode);
+    const config = resolve(out, "runtime.toml");
+    writeFileSync(config, readFileSync(resolve(import.meta.dir, "turmeric.e2e.toml"), "utf8").replace('stream_replicas = 1', 'stream_replicas = 3').replace('token_ttl_secs = 20', 'token_ttl_secs = 3600').replaceAll('8081', '8181').replaceAll('8082', '8182'));
+    const env: NodeJS.ProcessEnv = { ...process.env, TURMERIC_NATS_URL: "nats://127.0.0.1:4322", OTEL_METRIC_EXPORT_INTERVAL: "100", OTEL_BSP_SCHEDULE_DELAY: "100" };
+    for (const key of Object.keys(env)) if (key.startsWith("OTEL_EXPORTER_OTLP")) delete env[key];
+    if (telemetry) env.OTEL_EXPORTER_OTLP_ENDPOINT = "http://127.0.0.1:4318";
+    execFileSync(binary, ["--config", config, "migrate"], { env, stdio: "inherit" });
+    const roles: Record<string, ChildProcess> = {};
+    roles.ingest = start(`${telemetry}-ingest`, binary, ["--config", config, "ingest"], env);
+    await poll(async () => (await fetch("http://127.0.0.1:8181/healthz")).ok, Boolean);
+    await topology();
+    for (const role of ["worker", "api"]) roles[role] = start(`${telemetry}-${role}`, binary, ["--config", config, role], env);
+    await Promise.all([8181, 8182].map(port => poll(async () => (await fetch(`http://127.0.0.1:${port}/healthz`)).ok, Boolean)));
+    mode.topology = await topology();
+    const session = randomUUID();
+    const token = execFileSync(binary, ["--config", config, "token", "mint", "--origin", "http://127.0.0.1:4173", "--session-id", session], { env, encoding: "utf8" }).trim();
+    const map = readFileSync(resolve(root, "crates/turmeric-symbolicate/tests/fixtures/a/app.js.map"));
+    const upload = await fetch("http://127.0.0.1:8182/api/v1/projects/e2e/releases/runtime/sourcemaps/assets%2Fapp.js.map", { method: "PUT", headers: { Authorization: "Bearer e2e-api-token" }, body: map.toString() });
+    assert(upload.status === 204, `map upload ${upload.status}`);
+    const ids: string[] = [];
+    const column = readFileSync(resolve(root, "crates/turmeric-symbolicate/tests/fixtures/a/app.js"), "utf8").indexOf("checkout") + 1;
+    async function send(count: number) {
+      const batch_id = randomUUID(); ids.push(batch_id); const ts = new Date().toISOString();
+      const base = () => ({ uuid: randomUUID(), ts, session_id: session, distinct_id: "synthetic-runtime" });
+      const body = JSON.stringify({ batch_id, sent_at: ts, attempt: 1, sdk: { name: "runtime-budget", version: "1" },
+        events: Array.from({ length: count }, () => ({ ...base(), event: "runtime-budget", properties: {} })),
+        errors: [{ ...base(), kind: "exception", type: "TypeError", message: "synthetic", args: [], release: "runtime", url: "https://app.test/", stack: [{ url: "https://app.test/assets/app.js", function: "checkout", line: 1, column }] }] });
+      const start = performance.now();
+      const response = await fetch(`http://127.0.0.1:8181/_turmeric/e?t=${encodeURIComponent(token)}`, { method: "POST", headers: { Origin: "http://127.0.0.1:4173", "content-type": "application/json" }, body });
+      await response.text(); assert(response.status === 200, `ingest ${response.status}`); return performance.now() - start;
+    }
+    for (let i = 0; i < budgets.runtime.warmBatches; i++) await send(1);
+    const mapped = await poll(() => sql(`SELECT count() FROM turmeric.errors WHERE session_id='${session}' AND symbolicated_stack LIKE '%"original":{%'`), value => Number(value) === budgets.runtime.warmBatches);
+    mode.warmup = { session, mappedErrorRows: Number(mapped) };
+    // A cache hit has no second storage GET. The exported hit/miss counters
+    // prove the shared worker cache in telemetry-on mode; off uses the same path.
+    if (telemetry) await poll(async () => received["turmeric-worker"], row => (row?.cacheHit ?? 0) > 0 && (row?.cacheMiss ?? 0) > 0);
+    if (telemetry) mode.warmup.cache = structuredClone(received["turmeric-worker"]!);
+    const before = await info(); const cpuBefore = ticks(roles.ingest!.pid!); const started = performance.now();
+    const latencies: number[] = []; let next = 0;
+    await Promise.all(Array.from({ length: budgets.runtime.concurrency }, async () => { while (next++ < budgets.runtime.batches) latencies.push(await send(budgets.runtime.eventsPerBatch)); }));
+    const seconds = (performance.now() - started) / 1000;
+    const cpuSeconds = (ticks(roles.ingest!.pid!) - cpuBefore) / Number(execFileSync("getconf", ["CLK_TCK"], { encoding: "utf8" }));
+    latencies.sort((a, b) => a - b);
+    mode.throughput = { batches: latencies.length, events: latencies.length * budgets.runtime.eventsPerBatch, seconds, ingestCpuSeconds: cpuSeconds,
+      eventsPerSecond: latencies.length * budgets.runtime.eventsPerBatch / seconds, eventsPerCpuSecond: latencies.length * budgets.runtime.eventsPerBatch / cpuSeconds,
+      p99Ms: latencies[Math.ceil(latencies.length * 0.99) - 1]!, latenciesMs: latencies };
+    const after = await topology(); mode.after = after;
+    assert(after.state.messages - before.state.messages === budgets.runtime.batches * 2, "two retained channels per acknowledged batch");
+    mode.channelProof = [];
+    for (const channel of ["events", "errors"]) {
+      const msg = await stored(4322, { last_by_subj: `turmeric.ingest.e2e.${channel}` });
+      const payload = object(JSON.parse(Buffer.from(msg.message.data, "base64").toString()));
+      if (typeof payload.batch_id !== "string") throw new Error("missing channel batch id");
+      const headers = Buffer.from(msg.message.hdrs, "base64").toString();
+      assert(ids.includes(payload.batch_id) && headers.includes(`${payload.batch_id}:${channel}`), "channel dedupe id");
+      mode.channelProof.push({ channel, sequence: msg.message.seq, batchId: payload.batch_id, headers });
+    }
+    await poll(() => sql(`SELECT count() FROM turmeric.errors WHERE session_id='${session}'`), value => Number(value) === ids.length);
+    if (telemetry) await poll(async () => received, rows => ["turmeric-ingest", "turmeric-worker", "turmeric-api"].every(role => (rows[role]?.metrics ?? 0) > 0) && (rows["turmeric-worker"]?.traces ?? 0) > 0);
+    for (let i = 0; i < budgets.runtime.idleSamples; i++) {
+      await delay(budgets.runtime.idleSampleMs);
+      for (const [role, child] of Object.entries(roles)) (mode.idleSamples[role] ??= []).push(rss(child.pid!));
+    }
+    mode.exporters = structuredClone(received);
+    for (const role of Object.keys(roles)) mode.rssMiB[role] = Math.max(...mode.idleSamples[role]!);
+    await Promise.all(Object.values(roles).map(stop));
+    if (!telemetry) assert(Object.keys(received).length === 0, "telemetry-off must export nothing");
+  }
+  const original = await topology();
+  const leaderIndex = Number(original.cluster.leader.replace("budget-", ""));
+  const { promise: crashed, resolve: crashDone } = Promise.withResolvers<void>();
+  children[leaderIndex]!.once("exit", () => crashDone());
+  children[leaderIndex]!.kill("SIGKILL");
+  await crashed;
+  const survivorPort = 4322 + (leaderIndex + 1) % 3;
+  const surviving = await poll(() => info(survivorPort), i => Boolean(i.cluster.leader) && i.cluster.leader !== original.cluster.leader);
+  report.failover = { previousLeader: original.cluster.leader, surviving };
+  for (const proof of report.modes.at(-1)!.channelProof) {
+    const message = await stored(survivorPort, { seq: proof.sequence });
+    assert(object(JSON.parse(Buffer.from(message.message.data, "base64").toString())).batch_id === proof.batchId, "acknowledged channel survives leader loss");
+  }
+  report.failover = { previousLeader: original.cluster.leader, surviving, acknowledgedChannelsReadable: true };
+  for (const mode of report.modes) {
+    assert(Object.values(mode.rssMiB).every(value => value < budgets.idleRoleRssMiB), "warmed idle RSS budget");
+    assert(mode.throughput!.p99Ms <= budgets.ingestP99MsTarget, "p99 latency target");
+  }
+  report.passed = true;
+} catch (error) { report.error = String(error); throw error; }
+finally {
+  writeFileSync(resolve(out, "report.json"), JSON.stringify(report, null, 2));
+  receiver?.stop(true); await Promise.all(children.map(stop));
+  console.log(JSON.stringify(report, null, 2));
+}

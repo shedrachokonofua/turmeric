@@ -613,3 +613,62 @@ asset savings. Neither NATS retention nor replicated backend overhead is include
 Timing-dependent rows and part sizes can vary. JSON evidence is retained under
 `e2e/benchmark-results/` and attached to Playwright on success and failure.
 This benchmark does not close overall M3 acceptance.
+
+### M3 synthetic runtime baseline
+
+`e2e/runtime-budget.ts` runs release ingest/worker/api against existing real
+ClickHouse/MinIO and an isolated three-process, file-backed JetStream R3 cluster.
+The `runtime-budget` CI job retains JSON, role/node logs, configuration and
+JetStream stores under `e2e/benchmark-results/runtime` on success and failure.
+The storage benchmark and its single-node service setup remain unchanged.
+
+The centralized workload is 200 batches of 100 synthetic events plus one mapped
+exception each, four closed-loop concurrent HTTP requests, after four warmup
+batches. Its explicit p99 target is **250 ms**, not a throughput floor. The
+throughput/storage floors remain `null`. Latency runs from HTTP send through
+response-body completion, including ingest validation and both channel PubAck
+waits; p99 uses nearest rank over all 200 requests. There is no latency retry or
+automatic rebaseline. Payload generation happens outside each request timer but
+inside total elapsed time. This short closed-loop workload is not a saturation
+curve or a production capacity claim.
+
+Each mode restarts all roles with every OTLP endpoint override removed; on sets
+the generic endpoint to a local OTLP/protobuf receiver. Metrics export every
+100 ms (more aggressively than the production default). The receiver decodes
+resource identities and worker cache hit/miss counters; it observes real metrics
+from every role and worker traces, not mock exporters. Ingest/API currently emit
+no trace spans on this path. Off must emit nothing. A real sourcemap upload and
+repeated errors must yield non-null original frames in ClickHouse before timing;
+on additionally proves cache misses and hits. The small fixture warms a parsed
+map, not a full 8 MiB cache. After worker inserts complete, ten `/proc` RSS samples
+at 500 ms intervals gate each role's maximum at under 100 MiB. This measures
+warmed idle, not peak RSS or a long-running soak.
+
+Observed passing `ci_exec` head `36dfa52409cb0d3f0e35bd39fe4a634484c0012e`:
+
+| Mode | Ingest / worker / API RSS MiB | Events/s | Events/ingest CPU-second | p99 ms |
+|---|---|---:|---:|---:|
+| OTLP off | 11.24 / 17.87 / 6.10 | 24,824 | 111,111 | 41.37 |
+| OTLP on | 14.92 / 19.96 / 9.21 | 25,355 | 95,238 | 42.14 |
+
+Linux 6.18.35, AMD Ryzen 7 3700X, four visible logical CPUs, cgroup quota three
+cores (`cpu.max=300000 100000`), NATS 2.11.17. On exported 203 cache hits and one
+miss. Per-core efficiency divides accepted event count by ingest user+system CPU
+seconds from `/proc/<pid>/stat` and `getconf CLK_TCK`; measured CPU intervals were
+0.18/0.21 seconds and elapsed intervals 0.806/0.789 seconds. This excludes NATS,
+worker, storage and load-generator CPU, and tick quantization is material.
+CPU quota metadata records v2 `cpu.max` and v1 CPU quota/period files when
+visible; absent mount files are `null`, not an unlimited-core claim. CPU-second
+normalization does not depend on cgroup metadata. Pipeline 8329 exposed an
+absent v2 mount; optional metadata must not prevent benchmark/report creation.
+All nodes share one host and storage substrate: R3 here proves replication
+semantics, not independent fault domains, network delay or power-loss fsync.
+
+The report captures stream configuration, named leader and two current peers,
+two retained messages per acknowledged batch, each channel's `Nats-Msg-Id`, and
+successful reads of those sequences after SIGKILL of the stream leader and a new
+election. HTTP acceptance alone is not used as durability evidence. Retained
+messages are synthetic only; no credentials from the runtime environment are
+written to reports. A preliminary run at `be8d411` measured 304.15 ms p99 (off)
+and failed the same 250 ms target; shared-host variability is not hidden by
+raising the target. Query budgets and overall M3 acceptance remain separate.

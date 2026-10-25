@@ -126,3 +126,20 @@ The removed test only copied injected options; browser delivery now covers
 the affected endpoint behavior. All 13 ci-config tests pass; CI is unchanged.
 This is not full item 20 budget verification or M3 closure.
 
+## R3 Runtime Budgets
+
+After building SDK/UI assets, run `cargo build --release --locked -p turmeric`,
+then `cd e2e && bun install --frozen-lockfile && bun run runtime-budget.ts`.
+Use the real ClickHouse and S3 environment listed above. The harness starts
+its own three local NATS nodes on client ports 4322-4324, route ports 6322-6324,
+monitor ports 8322-8324, role ports 8181/8182 and OTLP receiver port 4318.
+Do not run overlapping runtime harness instances. `TURMERIC_BIN` can select
+another release binary; otherwise `CARGO_TARGET_DIR` is respected.
+
+`budgets.json` owns the workload and unchanged RSS cap, with a 250 ms p99 target
+and no throughput floor. `benchmark-results/runtime/report.json` retains both
+telemetry modes, successful map warmup, actual exporter activity, RSS samples,
+latency samples, ingest CPU normalization and R3 hard-leader-loss evidence.
+The `runtime-budget` pipeline job always retains that directory, including
+failure logs. See `docs/spec.md` section 23 for observed measurements and limits.
+

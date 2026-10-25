@@ -1,7 +1,7 @@
 // Minimal OTLP/protobuf receiver: only cumulative replay Sum data points.
 // Keep the real exporter and its byte counters on the measured path.
 export const replayMetrics: Record<string, number> = {};
-function fields(bytes: Buffer): Map<number, Array<Buffer | bigint>> {
+export function fields(bytes: Buffer): Map<number, Array<Buffer | bigint>> {
   let pos = 0;
   const out = new Map<number, Array<Buffer | bigint>>();
   function variable(): bigint {
@@ -19,7 +19,7 @@ function fields(bytes: Buffer): Map<number, Array<Buffer | bigint>> {
   }
   return out;
 }
-function messages(bytes: Buffer, field: number): Buffer[] {
+export function messages(bytes: Buffer, field: number): Buffer[] {
   return (fields(bytes).get(field) ?? []).filter((v): v is Buffer => Buffer.isBuffer(v));
 }
 export function receiveMetrics(body: Buffer) {
