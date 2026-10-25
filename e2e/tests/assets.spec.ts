@@ -45,7 +45,8 @@ for (const mode of ["enabled", "failure", "disabled", "cookieless"] as const) {
       await expect.poll(() => requests.length).toBe(3);
       await expect.poll(() => page.evaluate(() => typeof Reflect.get(globalThis, Symbol.for("turmeric.frustration.stop")))).toBe("function");
       if (mode === "enabled") await expect.poll(() => page.evaluate(() => Reflect.get(globalThis, Symbol.for("turmeric.asset.vitals")) !== undefined)).toBe(true);
-      expect(requests.slice(1).sort()).toEqual(Object.values(manifest.assets).map(name => `${origin}/_turmeric/s/${name}`).sort());
+      // Replay's worker is published, but these features must not load it.
+      expect(requests.slice(1).sort()).toEqual([manifest.assets.vitals, manifest.assets.frustration].map(name => `${origin}/_turmeric/s/${name}`).sort());
       expect(await page.locator("script[src]").evaluateAll(scripts => scripts.every(script => (script as HTMLScriptElement).nonce === "asset-smoke-nonce"))).toBe(true);
       await page.locator("#dead").click({ clickCount: 3 });
       await expect.poll(() => page.evaluate(() => Reflect.get(window, "assetSmokeEvents").includes("$rageclick"))).toBe(true);
