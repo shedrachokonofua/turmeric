@@ -14,6 +14,9 @@ This is the SDK → ingest contract. The NATS message is the existing
 `turmeric_protocol::replay_index::{IngestedReplayIndex, ReplayChunk}`, not a
 second envelope.
 
+Browser delivery and the typed recorder-child API are specified in
+`spec/replay-sdk.md`.
+
 ## Transport
 
 ```

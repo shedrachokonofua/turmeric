@@ -1,6 +1,6 @@
 import { uuidv7 } from "./identity.ts";
 import { replayCompressionWorker } from "./load.ts";
-import { reserveHandoff } from "./handoff.ts";
+import { sharedHandoffBudget, type HandoffBudget } from "./handoff.ts";
 import { backoffDelay, type FetchLike, type ScheduleRetry } from "./transport.ts";
 import type { Tokens } from "./token.ts";
 import type { PendingReplay, ReplayChunk, ReplayEvent, ReplayOutbox } from "./replay-outbox.ts";
@@ -17,6 +17,7 @@ export interface ReplayDeliveryOptions {
   ingestUrl: string;
   origin?: string;
   fetch?: FetchLike;
+  handoffBudget?: HandoffBudget;
   sendBeacon?: (url: string, body: Blob) => boolean;
   schedule?: ScheduleRetry;
   random?: () => number;
@@ -125,7 +126,7 @@ export function createReplayDelivery(opts: ReplayDeliveryOptions): ReplayDeliver
         const json = JSON.stringify({ ...entry.chunk, sent_at: new Date().toISOString() });
         const compressed = await compress(json);
         const gzip = compressed !== null && compressed.byteLength <= maxRaw;
-        const body = gzip ? compressed : json;
+        const body = compressed !== null && gzip ? compressed : json;
         let outcome = await post(entry, token, body, gzip);
         if (outcome === "renew") {
           opts.tokens.invalidate(entry.chunk.session_id);
@@ -181,7 +182,7 @@ export function createReplayDelivery(opts: ReplayDeliveryOptions): ReplayDeliver
         const token = opts.tokens.cachedFor(entry.chunk.session_id);
         if (!token) continue;
         const json = JSON.stringify({ ...entry.chunk, sent_at: new Date().toISOString() });
-        const release = reserveHandoff(new TextEncoder().encode(json).length);
+        const release = (opts.handoffBudget ?? sharedHandoffBudget).reserve(new TextEncoder().encode(json).length);
         if (!release) continue;
         let queued = false;
         try { queued = (opts.sendBeacon ?? ((url, body) => navigator.sendBeacon(url, body)))(target(token), new Blob([json], { type: "text/plain" })); }

@@ -2,13 +2,14 @@ import type { Tokens } from "./token.ts";
 import { uuidv7 } from "./identity.ts";
 import type { Outbox } from "./outbox.ts";
 import type { Batch, ErrorRecord, Event, NetworkRecord, VitalRecord } from "./wire.gen.ts";
-import { KEEPALIVE_BUDGET_BYTES, reserveHandoff } from "./handoff.ts";
+import { KEEPALIVE_BUDGET_BYTES, sharedHandoffBudget, type HandoffBudget } from "./handoff.ts";
 export { KEEPALIVE_BUDGET_BYTES } from "./handoff.ts";
 
 export type FetchLike = (url: string, init: RequestInit) => Promise<Response>;
 export type ScheduleRetry = (run: () => Promise<void>, ms: number) => void;
 
 export interface TransportOptions {
+  handoffBudget?: HandoffBudget;
   ingestUrl: string;
   token?: string;
   tokens?: Tokens;
@@ -99,7 +100,7 @@ export function createTransport(opts: TransportOptions): Transport {
   function handOff(piece: Batch, saved: Promise<void>): void {
     const json = serialize(piece);
     const size = byteLength(json);
-    const release = reserveHandoff(size);
+    const release = (opts.handoffBudget ?? sharedHandoffBudget).reserve(size);
     if (!release) return;
     const token = opts.tokens ? opts.tokens.cachedFor(batchSession(piece)) : opts.token;
     if (!token) { release(); return; }

@@ -1,0 +1,39 @@
+# Browser replay delivery
+
+`src/replay-delivery.ts` exports the recorder-child boundary `ReplayDelivery`.
+The recorder owns consent, masking and lazy rrweb loading; it must await
+`beginSession(session_id)` before `append(event)`. Session changes seal the old
+chunk. Await append calls in capture order. `flush()` seals and drains;
+`finalHandoff()` queues cached-token beacon/keepalive work synchronously and
+must be called directly from pagehide, without awaiting asynchronous work.
+Only already-appended events are eligible for final handoff.
+
+`openReplayOutbox(destination, factory?, budget?)` opens a dedicated IndexedDB
+store. The caller must use the same project/ingest destination identity as the
+events outbox; never share a partition between projects. Replay has a separate
+16 MiB byte budget and 24-hour chunk expiry. Oldest chunks are evicted first.
+Session sequence watermarks survive eviction, acknowledgement and expiry.
+Allocation is transactional across tabs and starts at zero; allocation gaps
+are allowed, reuse is not. Terminal 410 persists a session marker and removes
+all its pending chunks. Recorder session IDs must never be recycled.
+
+Chunks seal after five seconds or before the next event exceeds the size cap.
+Plain JSON is conservatively bounded below 512 KiB, also below the 8 MiB
+expanded cap; indivisible events exceeding that limit are discarded. Gzip
+runs in an immutable SHA-named classic worker asset published through the SDK
+manifest, not blob URLs or module workers. CSP/worker failures fall back to
+main-thread CompressionStream, then plain JSON. Deployments allowing workers
+must allow the SDK asset origin in worker-src; no unsafe-eval is needed.
+
+Normal delivery persists before posting to `/_turmeric/r`. A 200 removes the
+chunk only after the IndexedDB deletion commits. 408/429/5xx and network errors
+use the event transport's jittered exponential backoff. Retries preserve seq
+and chunk_id, including a 503 after object write. Tokens are selected for the
+chunk session through Tokens; expired/not-yet-valid and session-mismatch
+responses invalidate that session and permit one immediate renewed attempt.
+
+All SDK channels reserve from one 52,428-byte final-handoff quota (80% of the
+browser's shared 64 KiB). Oversized chunks remain durable. Beacon acceptance
+is not PubAck: a queued beacon keeps its durable chunk for acknowledged replay.
+Beacon quota reservations remain for the document lifetime because the browser
+exposes no completion callback. Keepalive reservations release on completion.

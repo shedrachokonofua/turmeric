@@ -26,24 +26,24 @@ export interface ReplayOutbox {
 // Sequence watermarks and terminal markers deliberately outlive chunk expiry.
 export async function openReplayOutbox(partition: string, factory: IDBFactory = indexedDB,
   budget = REPLAY_BUDGET_BYTES): Promise<ReplayOutbox> {
-  const db = await new Promise<IDBDatabase>((resolve, reject) => {
-    const req = factory.open("turmeric-replay", 1);
-    req.onupgradeneeded = () => {
-      req.result.createObjectStore("chunks", { keyPath: "key" });
-      req.result.createObjectStore("sessions", { keyPath: "key" });
-    };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
-  });
+  const opened = Promise.withResolvers<IDBDatabase>();
+  const req = factory.open("turmeric-replay", 1);
+  req.onupgradeneeded = () => {
+    req.result.createObjectStore("chunks", { keyPath: "key" });
+    req.result.createObjectStore("sessions", { keyPath: "key" });
+  };
+  req.onsuccess = () => opened.resolve(req.result);
+  req.onerror = () => opened.reject(req.error);
+  const db = await opened.promise;
   const key = (id: string) => JSON.stringify([partition, id]);
   function transaction<T>(run: (chunks: IDBObjectStore, sessions: IDBObjectStore, result: (v: T) => void) => void): Promise<T> {
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction(["chunks", "sessions"], "readwrite");
-      let value: T;
-      tx.oncomplete = () => resolve(value);
-      tx.onerror = tx.onabort = () => reject(tx.error);
-      run(tx.objectStore("chunks"), tx.objectStore("sessions"), v => { value = v; });
-    });
+    const { promise, resolve, reject } = Promise.withResolvers<T>();
+    const tx = db.transaction(["chunks", "sessions"], "readwrite");
+    let value: T;
+    tx.oncomplete = () => resolve(value);
+    tx.onerror = tx.onabort = () => reject(tx.error);
+    run(tx.objectStore("chunks"), tx.objectStore("sessions"), v => { value = v; });
+    return promise;
   }
   return {
     allocate(session) {

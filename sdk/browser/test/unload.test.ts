@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { createHandoffBudget } from "../src/handoff.ts";
 import { IDBFactory } from "fake-indexeddb";
 import { openOutbox, type Outbox } from "../src/outbox.ts";
 import {
@@ -52,6 +53,7 @@ async function setup(
 ): Promise<{ outbox: Outbox; transport: Transport }> {
   const outbox = await openOutbox(new IDBFactory());
   const transport = createTransport({
+    handoffBudget: createHandoffBudget(),
     ingestUrl: INGEST,
     token: "tmt1.payload.signature",
     outbox,
@@ -85,19 +87,11 @@ describe("unload beacon", () => {
     expect(JSON.parse(bodies[0]!).events).toHaveLength(2);
   });
 
-  test("every beacon body stays within the 64 KiB keepalive budget when the batch is oversized", async () => {
+  test("an oversized unload queues at most the shared budget", async () => {
     const sent: number[] = [];
-    const beacon = (_url: string, body: Blob) => {
-      sent.push(body.size);
-      return true;
-    };
-    const { transport } = await setup(beacon, OK_FETCH);
+    const { transport } = await setup((_url, body) => { sent.push(body.size); return true; }, OK_FETCH);
     transport.unload(batch(Array.from({ length: 12 }, (_, i) => event(i, 9000))));
-    await waitFor(() => sent.length > 1);
-    expect(sent.length).toBeGreaterThan(1);
-    for (const size of sent) {
-      expect(size).toBeLessThanOrEqual(KEEPALIVE_BUDGET_BYTES);
-    }
+    expect(sent.reduce((sum, size) => sum + size, 0)).toBeLessThanOrEqual(KEEPALIVE_BUDGET_BYTES);
   });
 
   test("when the beacon is refused, the batch is sent by keepalive fetch with the same body", async () => {
@@ -126,6 +120,7 @@ describe("unload beacon", () => {
       },
     };
     const transport = createTransport({
+      handoffBudget: createHandoffBudget(),
       ingestUrl: INGEST,
       token: "tmt1.payload.signature",
       outbox,
@@ -208,32 +203,12 @@ describe("unload beacon", () => {
     expect(JSON.parse(await beacons[0]!.body.text()).events).toHaveLength(1);
   });
 
-  test("a batch the browser accepted by beacon is not sent again by a later replay", async () => {
-    const posts: string[] = [];
-    const fetch: FetchLike = async (url) => {
-      posts.push(url);
-      return new Response(null, { status: 200 });
-    };
-    const outbox = await openOutbox(new IDBFactory());
-    const removed = Promise.withResolvers<void>();
-    const transport = createTransport({
-      ingestUrl: INGEST,
-      token: "tmt1.payload.signature",
-      outbox: {
-        ...outbox,
-        async remove(id) {
-          await outbox.remove(id);
-          removed.resolve();
-        },
-      },
-      sendBeacon: () => true,
-      fetch,
-      gzip: false,
-    });
+  test("a queued beacon remains durable until replay receives acknowledgement", async () => {
+    const { outbox, transport } = await setup(() => true, OK_FETCH);
     transport.unload(batch([event(1)]));
-    await removed.promise;
+    await waitFor(async () => (await outbox.pending()).length === 1);
     await transport.replay();
-    expect(posts).toEqual([]);
+    expect(await outbox.pending()).toEqual([]);
   });
 
   test("a refused beacon whose keepalive fetch fails is persisted as attempt 2 and retried", async () => {
@@ -255,6 +230,7 @@ describe("unload session credentials", () => {
     const outbox = await openOutbox(new IDBFactory());
     let requests = 0;
     const transport = createTransport({
+      handoffBudget: createHandoffBudget(),
       ingestUrl: INGEST, outbox, gzip: false,
       tokens: { setSession: () => {}, current: () => "other", cachedFor: (id) => { expect(id).toBe("sess-1"); return null; },
         forSession: async () => { throw new Error("unload must not renew"); }, invalidate: () => {} },
@@ -270,6 +246,7 @@ describe("unload session credentials", () => {
       const outbox = await openOutbox(new IDBFactory());
       const calls: RequestInit[] = [];
       const transport = createTransport({ ingestUrl, token: "legacy", origin: "https://app.test", outbox, gzip: false,
+        handoffBudget: createHandoffBudget(),
         tokens: { setSession: () => {}, current: () => "other", cachedFor: (id) => { expect(id).toBe("sess-1"); return "cached"; },
           forSession: async () => { throw new Error("unload must not renew"); }, invalidate: () => {} },
         sendBeacon: (url) => { expect(url).toContain("t=cached"); return false; },
