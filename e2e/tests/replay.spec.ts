@@ -15,7 +15,7 @@ async function start(page: Page, consent = "analytics,replay", query = "") {
     { name: "turmeric_consent", value: consent, url: edge },
   ]);
   await page.goto(`${edge}/replay${query}`);
-  await page.waitForFunction(() => window.turmeric?.instance !== undefined);
+  await expect.poll(() => page.evaluate(() => window.turmeric?.instance !== undefined)).toBe(true);
   return page.evaluate(() => window.turmeric.instance!.getSessionId());
 }
 
@@ -115,7 +115,7 @@ for (const csp of ["nonce", "hash"]) {
     await expect(async () => expect(JSON.stringify(await restored(session))).toContain("final-pagehide-visible")).toPass({ timeout: 30_000 });
 
     await page.goto(`${edge}/replay`);
-    await page.waitForFunction(() => window.turmeric?.instance !== undefined);
+    await expect.poll(() => page.evaluate(() => window.turmeric?.instance !== undefined)).toBe(true);
     await page.evaluate(() => window.turmeric.instance!.reset());
     const rotated = await page.evaluate(() => window.turmeric.instance!.getSessionId());
     expect(rotated).not.toBe(session);
