@@ -97,9 +97,9 @@ for (const mode of ["enabled", "failure", "disabled", "cookieless"] as const) {
       if (res.url().includes("/_turmeric/s/")) responses.push({ url: res.url(), status: res.status(), mime: res.headers()["content-type"] ?? "" });
     });
     if (mode === "failure") await page.route(`**/${manifest.assets.vitals}`, route => route.abort());
-    const params = new URLSearchParams({ injected: "1", mode, token: process.env.TURMERIC_E2E_TOKEN! });
+    const params = new URLSearchParams({ injected: "1", mode, token: process.env[`TURMERIC_E2E_TOKEN_${mode}`]! });
     await page.goto(`/nested/assets/page?${params}`);
-    await page.waitForFunction(() => window.turmeric?.instance !== undefined);
+    await expect.poll(() => page.evaluate(() => window.turmeric?.instance !== undefined)).toBe(true);
     const session = await page.evaluate(() => {
       const sdk = window.turmeric.instance!;
       sdk.capture("injected-core-delivery");

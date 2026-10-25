@@ -73,6 +73,9 @@ export default async function globalSetup() {
       }
     }
     process.env.TURMERIC_E2E_TOKEN = execFileSync(binary, ["--config", config, "token", "mint", "--origin", "http://127.0.0.1:4173", "--session-id", randomUUID()], { encoding: "utf8", timeout: 10000 }).trim();
+    for (const mode of ["enabled", "failure", "disabled", "cookieless"]) {
+      process.env[`TURMERIC_E2E_TOKEN_${mode}`] = execFileSync(binary, ["--config", config, "token", "mint", "--origin", "http://127.0.0.1:4173", "--session-id", randomUUID()], { encoding: "utf8", timeout: 10000 }).trim();
+    }
     closeServers = await startHarnessServers();
     if (caddyBin !== undefined && caddyAvailable) {
       const fd = openSync(resolve(dir, "logs", "caddy.log"), "w");
