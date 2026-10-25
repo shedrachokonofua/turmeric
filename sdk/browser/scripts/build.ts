@@ -12,7 +12,14 @@ const outputs: string[] = [];
 // Independent classic bundles have no runtime imports or shared-chunk URLs.
 // Build leaves first, then embed their final content addresses into the entry.
 for (const [id, source] of [["replay-gzip", "src/replay-gzip-worker.ts"], ["recorder", "src/recorder.ts"], ["vitals", "src/vitals/entry.ts"], ["frustration", "src/frustration.ts"]] as const) {
-  const result = await Bun.build({ ...common, entrypoints: [source], format: "iife" });
+  const result = await Bun.build({ ...common, entrypoints: [source], format: "iife",
+    plugins: [{ name: "leaf-assets", setup(build) {
+      build.onLoad({ filter: /assets\.manifest\.ts$/ }, () => ({
+        contents: `export const ASSET_MANIFEST: Record<string, string> = ${JSON.stringify(assets)};`, loader: "ts",
+      }));
+      build.onResolve({ filter: /^\.\/load\.ts$/ }, () => ({ path: join(process.cwd(), "src/load.classic.ts") }));
+    } }],
+  });
   assets[id] = await publish(result);
 }
 const result = await Bun.build({
