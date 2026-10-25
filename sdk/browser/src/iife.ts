@@ -47,7 +47,9 @@ function bootstrap() {
     if (recordedInit() !== undefined) return;
     const injected = readInjectedConfig();
     if (injected === null) return;
-    void turmeric(fromInjected(injected)).catch(() => {});
+    void turmeric(fromInjected(injected)).then(() => {
+      document.documentElement.dataset.turmericReady = "1";
+    }).catch(() => {});
   } catch {
     // The host page's load must not see an exception from the SDK.
   }

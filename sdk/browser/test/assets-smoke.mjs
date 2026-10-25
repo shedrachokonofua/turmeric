@@ -22,7 +22,8 @@ const server = createServer((request, response) => {
     const mode = url.searchParams.get("mode");
     const csp = mode === "nonce" ? "script-src 'nonce-asset-nonce'" : "script-src 'self'";
     response.writeHead(200, { "content-type": "text/html", "content-security-policy": csp });
-    response.end(`<!doctype html><html><head><base href="https://cdn.example.test/assets/"></head><body><button id="buy">Buy</button><script async nonce="asset-nonce" src="/_turmeric/s/${entry}" data-turmeric="v1"></script><script nonce="asset-nonce">window.__mode=${JSON.stringify(mode)};</script></body></html>`);
+    const config = JSON.stringify({ token: "header.eyJwcm9qZWN0IjoiZTJlIn0.sig", ingestUrl: `http://127.0.0.1:${port}`, flush_interval_ms: 1000, vitals: mode !== "disabled", frustration: mode !== "disabled", autocapture: true, cookieless: mode === "disabled" });
+    response.end(`<!doctype html><html><head><base href="https://cdn.example.test/assets/"></head><body><button id="buy">Buy</button><script id="turmeric-config" type="application/json" nonce="asset-nonce">${config}</script><script async nonce="asset-nonce" src="/_turmeric/s/${entry}" data-turmeric="v1"></script></body></html>`);
     return;
   }
   if (url.pathname === "/_turmeric/e") {
@@ -51,11 +52,10 @@ const browser = await chromium.launch();
 const page = await browser.newPage();
 page.on("request", request => requested.push(`browser ${request.method()} ${request.url()}`));
 await page.goto(`http://127.0.0.1:${port}/nested/app?mode=${process.argv[3] ?? "enabled"}`);
-await page.waitForFunction(() => window.turmeric?.instance);
-if (process.argv[3] !== "disabled") await page.waitForTimeout(1000);
+await page.waitForFunction(() => document.documentElement.dataset.turmericReady === "1", undefined, { timeout: 5000 });
+if ((process.argv[3] ?? "enabled") !== "disabled") await page.waitForTimeout(1000);
 await page.locator("#buy").click();
-await page.evaluate(() => window.turmeric.instance.flush());
-await page.waitForTimeout(300);
+await page.waitForTimeout(1500);
 const result = { requested, received, nonce: await page.locator('script[data-turmeric="v1"]').getAttribute("nonce"), vitals };
 console.log(JSON.stringify(result));
 await browser.close();
