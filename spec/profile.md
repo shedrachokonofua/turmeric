@@ -36,7 +36,10 @@ disabled or replaced.
 Vitals and profiling share a standalone lazy classic leaf, registered at
 `Symbol.for("turmeric.asset.vitals")` with `installVitals`. ESM uses native
 lazy imports. The content-addressed build compiles leaves before the entry;
-no profiler code is fetched in disabled or cookieless mode. Optional load
+Frustration is the other performance-only leaf and is not part of startup.
+Measured injected startup is 16,688 gzip bytes; both leaves are 16,422.
+Measured ESM startup is 17,005 gzip bytes; performance-only modules are 12,077.
+No profiler code is fetched in disabled or cookieless mode. Optional load
 failure leaves event capture operational. New optional producers follow the
 asset extension API in `docs/spec.md` and the edge catalog in `spec/edge.md`.
 
