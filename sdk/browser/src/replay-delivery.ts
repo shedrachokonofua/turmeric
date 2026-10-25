@@ -35,7 +35,7 @@ export function createReplayDelivery(opts: ReplayDeliveryOptions): ReplayDeliver
   const limit = Math.min(maxRaw - 1024, opts.maxDecompressedBytes ?? 8 * 1024 * 1024);
   let session = "";
   let current: PendingReplay | null = null;
-  let timer: number | undefined;
+  let timer: number | NodeJS.Timeout | undefined;
   let serial = Promise.resolve();
   let draining: Promise<void> | null = null;
   let retryScheduled = false;
