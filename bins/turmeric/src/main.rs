@@ -6,6 +6,7 @@
 #![warn(missing_docs)]
 
 mod config;
+mod identity;
 
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -86,6 +87,18 @@ struct MintArgs {
 
 #[derive(Subcommand)]
 enum BootstrapCommand {
+    Member {
+        #[command(subcommand)]
+        command: identity::MemberCommand,
+    },
+    ApiToken {
+        #[command(subcommand)]
+        command: identity::ApiTokenCommand,
+    },
+    Audit {
+        #[command(subcommand)]
+        command: identity::AuditCommand,
+    },
     /// Create an organisation.
     Org {
         #[command(subcommand)]
@@ -340,6 +353,9 @@ fn run_bootstrap(config: &Config, command: BootstrapCommand) -> Result<()> {
                 .await
                 .context("connecting to the control-plane database")?;
             match command {
+                BootstrapCommand::Member { command } => identity::member(&control, command).await?,
+                BootstrapCommand::ApiToken { command } => identity::token(&control, command).await?,
+                BootstrapCommand::Audit { command } => identity::audit(&control, command).await?,
                 BootstrapCommand::Org {
                     command: OrgCommand::Create(args),
                 } => {
