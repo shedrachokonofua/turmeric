@@ -16,6 +16,7 @@ serde_json.workspace = true
 tracing.workspace = true
 toml.workspace = true
 turmeric-api.workspace = true
+turmeric-chaccess.workspace = true
 turmeric-control.workspace = true
 turmeric-ingest.workspace = true
 turmeric-objects.workspace = true

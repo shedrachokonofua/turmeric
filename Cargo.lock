@@ -3462,6 +3462,7 @@ dependencies = [
  "toml",
  "tracing",
  "turmeric-api",
+ "turmeric-chaccess",
  "turmeric-control",
  "turmeric-ingest",
  "turmeric-objects",
@@ -3502,6 +3503,25 @@ dependencies = [
  "turmeric-telemetry",
  "turmeric-token",
  "url",
+ "uuid",
+]
+
+[[package]]
+name = "turmeric-chaccess"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "chrono",
+ "clickhouse",
+ "serde",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "turmeric-control",
+ "turmeric-protocol",
+ "turmeric-store",
+ "turmeric-symbolicate",
+ "turmeric-telemetry",
  "uuid",
 ]
 

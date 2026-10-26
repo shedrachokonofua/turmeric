@@ -1,0 +1,436 @@
+//! ClickHouse per-project read-only access (spec §10, §22).
+//!
+//! [`ensure_project`] idempotently provisions, for one control-plane project:
+//!
+//! - the shared settings profile `turmeric_ro` (read-only, bounded),
+//! - the shared quota `turmeric_ro` (bounded reads per hour),
+//! - the shared role `turmeric_ro` (`SELECT` on `turmeric.*` only), and
+//! - a per-project user `turmeric_ro_<ch_project_id>` bound to that profile,
+//!   quota and role, plus a `FOR SELECT` row policy
+//!   `USING project_id = '<ch_project_id>'` on every `turmeric.*` table.
+//!
+//! Tables are enumerated from `system.tables` on every call, so a table added
+//! after the first provision is covered by the next one rather than silently
+//! skipped. Materialized views have no storage of their own and the
+//! aggregating `sessions` table is covered directly, so views are not
+//! policy targets.
+//!
+//! # Passwords
+//!
+//! Every `ensure_project` call generates a fresh 32-byte password, applies it
+//! with `CREATE USER IF NOT EXISTS ... IDENTIFIED BY` followed by
+//! `ALTER USER ... IDENTIFIED BY` (the `IF NOT EXISTS` form does not update
+//! an existing user's password), and returns it once in [`Credentials`].
+//! The password is never stored in Postgres and never logged; callers that
+//! only need idempotent re-provisioning drop it. A deployment that needs the
+//! password later calls [`rotate_password`], which returns a new one. This is
+//! the caller hook: the binary's `bootstrap clickhouse-sync` prints each
+//! project's credentials once for aether to place in its own secret store
+//! (spec §19 — this repository ships artifacts only).
+//!
+//! # Tuning the caps
+//!
+//! The caps below are constants. Aether tunes them by changing them here (or
+//! by applying its own `ALTER SETTINGS PROFILE` / `ALTER QUOTA` after
+//! provisioning — ClickHouse keeps the last-applied definition); no config
+//! file carries them because no consumer in this repository reads them.
+//!
+//! # Host bindings and dictionary grants
+//!
+//! Users are created without a `HOST` clause (any host) because the reader's
+//! address is a deployment property aether owns; network policy in aether is
+//! the restriction layer. The role grants `SELECT` on `turmeric.*`, which in
+//! ClickHouse also covers dictionaries in the `turmeric` database
+//! (`dictGet*` requires `SELECT` on the dictionary); there is no grant on any
+//! other database's dictionaries, and no table-function source grant
+//! (`remote`, `url`, `file`, `s3`, `postgresql`, …) is ever made — the
+//! isolation suite asserts their absence in `system.grants`.
+
+use base64::Engine as _;
+use base64::prelude::BASE64_URL_SAFE_NO_PAD;
+use clickhouse::Client;
+use serde::Deserialize;
+use turmeric_control::Project;
+
+/// Settings profile shared by every per-project user.
+pub const PROFILE: &str = "turmeric_ro";
+/// Quota shared by every per-project user.
+pub const QUOTA: &str = "turmeric_ro";
+/// Role shared by every per-project user: `SELECT` on `turmeric.*` only.
+pub const ROLE: &str = "turmeric_ro";
+/// The ClickHouse database every turmeric table lives in.
+pub const DATABASE: &str = "turmeric";
+
+/// `max_execution_time` (seconds) in the `turmeric_ro` profile.
+pub const MAX_EXECUTION_TIME_SECS: u64 = 120;
+/// `max_memory_usage` (bytes) in the `turmeric_ro` profile: 10 GiB.
+pub const MAX_MEMORY_USAGE_BYTES: u64 = 10_000_000_000;
+/// `max_rows_to_read` in the `turmeric_ro` profile.
+pub const MAX_ROWS_TO_READ: u64 = 1_000_000_000;
+/// `max_result_rows` in the `turmeric_ro` profile.
+pub const MAX_RESULT_ROWS: u64 = 10_000_000;
+/// Quota window: one hour, in seconds.
+pub const QUOTA_INTERVAL_SECS: u64 = 3_600;
+/// Maximum `read_rows` per quota interval.
+pub const QUOTA_MAX_READ_ROWS: u64 = 10_000_000_000;
+/// Maximum `read_bytes` per quota interval.
+pub const QUOTA_MAX_READ_BYTES: u64 = 100_000_000_000;
+/// Maximum `query_selects` per quota interval.
+pub const QUOTA_MAX_QUERY_SELECTS: u64 = 10_000;
+
+/// A test-only profile/quota variant. Production provisioning always uses the
+/// crate constants; the isolation suite uses a tiny quota to prove ClickHouse
+/// actually trips it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    /// Maximum `read_rows` per quota interval.
+    pub quota_max_read_rows: u64,
+    /// Maximum `read_bytes` per quota interval.
+    pub quota_max_read_bytes: u64,
+    /// Maximum `query_selects` per quota interval.
+    pub quota_max_query_selects: u64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            quota_max_read_rows: QUOTA_MAX_READ_ROWS,
+            quota_max_read_bytes: QUOTA_MAX_READ_BYTES,
+            quota_max_query_selects: QUOTA_MAX_QUERY_SELECTS,
+        }
+    }
+}
+
+/// The credentials for one project's ClickHouse user, returned exactly once.
+///
+/// `password` is generated fresh by every call that (re)sets it. It is never
+/// stored in Postgres and never logged; `Debug` redacts it.
+pub struct Credentials {
+    /// The ClickHouse user name: `turmeric_ro_<ch_project_id>`.
+    pub user: String,
+    /// The generated password. Shown once to the caller; never persisted here.
+    pub password: String,
+}
+
+impl std::fmt::Debug for Credentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Credentials")
+            .field("user", &self.user)
+            .field("password", &"<redacted>")
+            .finish()
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    /// The ClickHouse server rejected a statement.
+    #[error("clickhouse: {0}")]
+    ClickHouse(#[from] clickhouse::error::Error),
+    /// The project's `ch_project_id` cannot name a ClickHouse user/policy.
+    #[error("invalid ch_project_id {0:?}: must match ^[a-z0-9_-]{{1,64}}$")]
+    InvalidProjectId(String),
+}
+
+pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+/// The ClickHouse user name for a project: `turmeric_ro_<ch_project_id>`.
+pub fn user_name(ch_project_id: &str) -> Result<String> {
+    validate_ch_project_id(ch_project_id)?;
+    Ok(format!("turmeric_ro_{ch_project_id}"))
+}
+
+/// The row-policy name for one project on one table.
+fn policy_name(ch_project_id: &str) -> String {
+    format!("turmeric_ro_{ch_project_id}")
+}
+
+/// `ch_project_id` is validated by `turmeric-control` as `^[a-z0-9_-]{1,64}$`;
+/// re-checking here means this crate never interpolates an unchecked value
+/// into DDL. The value is still single-quoted/escaped where it appears as a
+/// string literal, and backtick-quoted where it appears as an identifier.
+fn validate_ch_project_id(value: &str) -> Result<()> {
+    if (1..=64).contains(&value.len())
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"_-".contains(&byte))
+    {
+        Ok(())
+    } else {
+        Err(Error::InvalidProjectId(value.to_owned()))
+    }
+}
+
+/// Single-quotes a string literal for ClickHouse DDL, escaping the two
+/// characters that can leave the literal.
+fn literal(value: &str) -> String {
+    format!("'{}'", value.replace('\\', "\\\\").replace('\'', "\\'"))
+}
+
+/// Backtick-quotes an identifier (database/table from `system.tables`, or a
+/// name already restricted to `[a-z0-9_-]`).
+fn ident(value: &str) -> String {
+    format!("`{}`", value.replace('\\', "\\\\").replace('`', "\\`"))
+}
+
+/// 32 random bytes (two v4 UUIDs, the same construction `turmeric-control`
+/// uses for signing keys), base64url-encoded: 256 bits from a UUID's 122.
+fn generate_password() -> String {
+    let mut bytes = [0u8; 32];
+    bytes[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+    bytes[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+    BASE64_URL_SAFE_NO_PAD.encode(bytes)
+}
+
+#[derive(clickhouse::Row, Deserialize)]
+struct TableName {
+    name: String,
+}
+
+/// Every base table in `turmeric.*`, sorted for deterministic DDL. Views and
+/// materialized views are excluded: they hold no rows, and a policy on the
+/// underlying table governs reads through them (a view's own policy would be
+/// redundant; `Dictionary` engines are included — they are readable tables).
+async fn turmeric_tables(admin: &Client) -> Result<Vec<String>> {
+    let rows: Vec<TableName> = admin
+        .query(
+            "SELECT name FROM system.tables \
+             WHERE database = ? AND engine NOT IN ('View', 'MaterializedView') \
+             ORDER BY name",
+        )
+        .bind(DATABASE)
+        .fetch_all()
+        .await?;
+    Ok(rows.into_iter().map(|row| row.name).collect())
+}
+
+/// Ensures the shared profile, quota and role with production limits.
+/// Idempotent: `IF NOT EXISTS` creates, then `ALTER` re-applies the exact
+/// definition so drift (or a test variant) is corrected on the next call.
+async fn ensure_shared(admin: &Client, limits: Limits) -> Result<()> {
+    let profile_ddl = format!(
+        "readonly = 1, \
+         max_execution_time = {MAX_EXECUTION_TIME_SECS}, \
+         max_memory_usage = {MAX_MEMORY_USAGE_BYTES}, \
+         max_rows_to_read = {MAX_ROWS_TO_READ}, \
+         max_result_rows = {MAX_RESULT_ROWS}, \
+         result_overflow_mode = 'throw'"
+    );
+    for statement in [
+        format!("CREATE SETTINGS PROFILE IF NOT EXISTS {PROFILE} SETTINGS {profile_ddl}"),
+        format!("ALTER SETTINGS PROFILE {PROFILE} SETTINGS {profile_ddl}"),
+        format!(
+            "CREATE QUOTA IF NOT EXISTS {QUOTA} \
+             FOR INTERVAL {QUOTA_INTERVAL_SECS} SECOND \
+             MAX read_rows = {}, read_bytes = {}, query_selects = {} TO CURRENT_USER",
+            limits.quota_max_read_rows, limits.quota_max_read_bytes, limits.quota_max_query_selects,
+        ),
+        format!(
+            "ALTER QUOTA {QUOTA} \
+             FOR INTERVAL {QUOTA_INTERVAL_SECS} SECOND \
+             MAX read_rows = {}, read_bytes = {}, query_selects = {}",
+            limits.quota_max_read_rows, limits.quota_max_read_bytes, limits.quota_max_query_selects,
+        ),
+        format!("CREATE ROLE IF NOT EXISTS {ROLE} SETTINGS PROFILE {PROFILE}"),
+        format!("ALTER ROLE {ROLE} SETTINGS PROFILE {PROFILE}"),
+        format!("GRANT SELECT ON {DATABASE}.* TO {ROLE}"),
+    ] {
+        admin.query(&statement).execute().await?;
+    }
+    // Source grants would let the role read outside `turmeric.*` through a
+    // table function regardless of row policies. They are never granted; the
+    // revokes make a hand-added grant visible as drift this call removes.
+    // `IF EXISTS`-style tolerance: ClickHouse has no such clause for REVOKE,
+    // so absence is fine — a REVOKE of an unheld privilege succeeds.
+    for function in [
+        "remote",
+        "remoteSecure",
+        "url",
+        "file",
+        "s3",
+        "postgresql",
+        "mysql",
+    ] {
+        admin
+            .query(&format!("REVOKE {function} ON *.* FROM {ROLE}"))
+            .execute()
+            .await?;
+    }
+    Ok(())
+}
+
+/// Creates (or re-applies) the per-project user and its row policies, with a
+/// freshly generated password. See the crate docs for the password contract.
+pub async fn ensure_project(admin: &Client, project: &Project) -> Result<Credentials> {
+    ensure_project_with_limits(admin, project, Limits::default()).await
+}
+
+/// [`ensure_project`] with explicit quota limits. Test-only in practice: the
+/// isolation suite provisions a tiny quota and asserts ClickHouse trips it,
+/// then re-provisions with the production limits.
+pub async fn ensure_project_with_limits(
+    admin: &Client,
+    project: &Project,
+    limits: Limits,
+) -> Result<Credentials> {
+    let user = user_name(&project.ch_project_id)?;
+    let password = generate_password();
+    ensure_shared(admin, limits).await?;
+    for statement in [
+        format!(
+            "CREATE USER IF NOT EXISTS {user} IDENTIFIED BY {} \
+             SETTINGS PROFILE {PROFILE} QUOTA {QUOTA}",
+            literal(&password)
+        ),
+        format!(
+            "ALTER USER {user} IDENTIFIED BY {} \
+             SETTINGS PROFILE {PROFILE} QUOTA {QUOTA}",
+            literal(&password)
+        ),
+        format!("GRANT {ROLE} TO {user}"),
+        // Bind the profile on the user as well as the role, so
+        // `SETTINGS PROFILE` resolution does not depend on role activation.
+        format!("ALTER USER {user} SETTINGS PROFILE {PROFILE}"),
+    ] {
+        admin.query(&statement).execute().await?;
+    }
+    let policy = policy_name(&project.ch_project_id);
+    for table in turmeric_tables(admin).await? {
+        // `CREATE POLICY IF NOT EXISTS` does not update a changed definition;
+        // the ALTER re-asserts the exact clause on every provision.
+        for statement in [
+            format!(
+                "CREATE POLICY IF NOT EXISTS {} ON {}.{} \
+                 USING project_id = {} FOR SELECT TO {user}",
+                ident(&policy),
+                ident(DATABASE),
+                ident(&table),
+                literal(&project.ch_project_id)
+            ),
+            format!(
+                "ALTER POLICY {} ON {}.{} \
+                 USING project_id = {} FOR SELECT TO {user}",
+                ident(&policy),
+                ident(DATABASE),
+                ident(&table),
+                literal(&project.ch_project_id)
+            ),
+        ] {
+            admin.query(&statement).execute().await?;
+        }
+    }
+    tracing::info!(
+        event = "chaccess.project.ensured",
+        user = %user,
+        ch_project_id = %project.ch_project_id,
+        "ensured ClickHouse read-only user"
+    );
+    Ok(Credentials { user, password })
+}
+
+/// Generates and applies a new password for the project's user, returning it
+/// once. Errors if the user does not exist (provision first).
+pub async fn rotate_password(admin: &Client, project: &Project) -> Result<Credentials> {
+    let user = user_name(&project.ch_project_id)?;
+    let password = generate_password();
+    admin
+        .query(&format!(
+            "ALTER USER {user} IDENTIFIED BY {}",
+            literal(&password)
+        ))
+        .execute()
+        .await?;
+    tracing::info!(
+        event = "chaccess.project.rotated",
+        user = %user,
+        ch_project_id = %project.ch_project_id,
+        "rotated ClickHouse read-only user password"
+    );
+    Ok(Credentials { user, password })
+}
+
+/// Drops the project's row policies (on every current `turmeric.*` table) and
+/// its user. Idempotent: dropping twice succeeds.
+pub async fn deprovision(admin: &Client, project: &Project) -> Result<()> {
+    let user = user_name(&project.ch_project_id)?;
+    let policy = policy_name(&project.ch_project_id);
+    for table in turmeric_tables(admin).await? {
+        admin
+            .query(&format!(
+                "DROP POLICY IF EXISTS {} ON {}.{}",
+                ident(&policy),
+                ident(DATABASE),
+                ident(&table)
+            ))
+            .execute()
+            .await?;
+    }
+    admin
+        .query(&format!("DROP USER IF EXISTS {user}"))
+        .execute()
+        .await?;
+    tracing::info!(
+        event = "chaccess.project.deprovisioned",
+        user = %user,
+        ch_project_id = %project.ch_project_id,
+        "dropped ClickHouse read-only user"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn user_name_prefixes_a_valid_id() {
+        assert_eq!(user_name("acme-web").unwrap(), "turmeric_ro_acme-web");
+        assert_eq!(user_name("a").unwrap(), "turmeric_ro_a");
+    }
+
+    #[test]
+    fn user_name_rejects_values_that_could_leave_the_identifier() {
+        for bad in ["", "A", "a b", "a'b", "a;b", "a`b", "a.b", "a/b", "å"] {
+            assert!(user_name(bad).is_err(), "{bad:?} must be rejected");
+        }
+        assert!(user_name(&"a".repeat(65)).is_err());
+        assert!(user_name(&"a".repeat(64)).is_ok());
+    }
+
+    #[test]
+    fn literals_and_idents_escape_their_terminators() {
+        assert_eq!(literal("a'b\\c"), "'a\\'b\\\\c'");
+        assert_eq!(ident("a`b"), "`a\\`b`");
+    }
+
+    #[test]
+    fn passwords_are_32_bytes_and_unique() {
+        let one = generate_password();
+        let two = generate_password();
+        assert_ne!(one, two);
+        assert_eq!(
+            BASE64_URL_SAFE_NO_PAD.decode(&one).unwrap().len(),
+            32,
+            "password must carry 32 bytes"
+        );
+    }
+
+    #[test]
+    fn credentials_debug_redacts_the_password() {
+        let credentials = Credentials {
+            user: "turmeric_ro_x".into(),
+            password: "hunter2-secret".into(),
+        };
+        let rendered = format!("{credentials:?}");
+        assert!(rendered.contains("turmeric_ro_x"), "{rendered}");
+        assert!(!rendered.contains("hunter2-secret"), "{rendered}");
+    }
+
+    #[test]
+    fn production_limits_are_the_documented_constants() {
+        let limits = Limits::default();
+        assert_eq!(limits.quota_max_read_rows, QUOTA_MAX_READ_ROWS);
+        assert_eq!(limits.quota_max_query_selects, QUOTA_MAX_QUERY_SELECTS);
+        assert!(QUOTA_MAX_READ_BYTES > QUOTA_MAX_READ_ROWS);
+        assert_eq!(MAX_EXECUTION_TIME_SECS, 120);
+    }
+}

@@ -118,6 +118,9 @@ enum BootstrapCommand {
         #[command(subcommand)]
         command: SigningKeyCommand,
     },
+    /// Ensure every project's ClickHouse read-only user, row policies, profile
+    /// and quota, printing each password once (spec §10).
+    ClickhouseSync,
 }
 
 #[derive(Subcommand)]
@@ -439,9 +442,43 @@ fn run_bootstrap(config: &Config, command: BootstrapCommand) -> Result<()> {
                     );
                     println!("signing_kid={}", key.kid);
                 }
+                BootstrapCommand::ClickhouseSync => {
+                    clickhouse_sync(config, &control).await?;
+                }
             }
             Ok(())
         })
+}
+
+/// Applies the ClickHouse schema, then ensures every project's read-only user,
+/// row policies, profile and quota. The ClickHouse schema runs first so a table
+/// added by a migration is enumerated and covered in the same call. Each
+/// project's password is printed once; re-running rotates it, so the operator
+/// hands the output to aether's secret store (spec §19) rather than a file here.
+async fn clickhouse_sync(config: &Config, control: &Control) -> Result<()> {
+    let client = clickhouse_client(config);
+    turmeric_store::migrate(&client)
+        .await
+        .context("applying the ClickHouse schema")?;
+    let projects = control.all_projects().await.context("listing projects")?;
+    for project in &projects {
+        let credentials = turmeric_chaccess::ensure_project(&client, project)
+            .await
+            .with_context(|| format!("provisioning project {}", project.ch_project_id))?;
+        tracing::info!(
+            event = "bootstrap.clickhouse.synced",
+            project_id = %project.id,
+            ch_project_id = %project.ch_project_id,
+            user = %credentials.user,
+            "ensured ClickHouse read-only user"
+        );
+        println!("project_id={}", project.id);
+        println!("ch_project_id={}", project.ch_project_id);
+        println!("clickhouse_user={}", credentials.user);
+        println!("clickhouse_password={}", credentials.password);
+    }
+    eprintln!("synced {} project(s)", projects.len());
+    Ok(())
 }
 
 /// Connects to NATS, makes sure the ingest stream exists with the configured

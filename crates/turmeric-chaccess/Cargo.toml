@@ -1,0 +1,25 @@
+[package]
+name = "turmeric-chaccess"
+description = "ClickHouse per-project read-only users: row policies, settings profile, quota and role (spec §10)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64.workspace = true
+clickhouse.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+turmeric-control.workspace = true
+uuid = { workspace = true, features = ["v4"] }
+
+[dev-dependencies]
+chrono.workspace = true
+serde.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+turmeric-protocol.workspace = true
+turmeric-store.workspace = true
+turmeric-symbolicate.workspace = true
+turmeric-telemetry.workspace = true
