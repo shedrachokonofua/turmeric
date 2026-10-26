@@ -317,7 +317,6 @@ pub async fn ensure_project_with_limits(
             "ALTER USER {sql_user} IDENTIFIED BY {} SETTINGS PROFILE {PROFILE}",
             literal(&password)
         ),
-        format!("GRANT {ROLE} TO {sql_user}"),
     ] {
         admin.query(&statement).execute().await?;
     }
@@ -347,6 +346,8 @@ pub async fn ensure_project_with_limits(
             admin.query(&statement).execute().await?;
         }
     }
+    // Do not expose a newly created user until every policy is installed.
+    admin.query(&format!("GRANT {ROLE} TO {sql_user}")).execute().await?;
     tracing::info!(
         event = "chaccess.project.ensured",
         user = %user,
@@ -382,6 +383,10 @@ pub async fn rotate_password(admin: &Client, project: &Project) -> Result<Creden
 pub async fn deprovision(admin: &Client, project: &Project) -> Result<()> {
     let user = user_name(&project.ch_project_id)?;
     let policy = policy_name(&project.ch_project_id);
+    admin
+        .query(&format!("DROP USER IF EXISTS {}", ident(&user)))
+        .execute()
+        .await?;
     for table in turmeric_tables(admin).await? {
         admin
             .query(&format!(
@@ -393,10 +398,6 @@ pub async fn deprovision(admin: &Client, project: &Project) -> Result<()> {
             .execute()
             .await?;
     }
-    admin
-        .query(&format!("DROP USER IF EXISTS {}", ident(&user)))
-        .execute()
-        .await?;
     // A dropped user otherwise stays named in the quota's grantee list.
     assign_quota(admin).await?;
     tracing::info!(

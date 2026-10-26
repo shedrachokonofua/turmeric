@@ -317,6 +317,9 @@ async fn per_project_users_see_only_their_own_rows() {
     let creds_empty = turmeric_chaccess::ensure_project(&admin, &empty)
         .await
         .expect("provision empty");
+    let added = format!("chaccess_{suffix}");
+    admin.query(&format!("CREATE TABLE turmeric.{added} (project_id String, secret String) ENGINE = MergeTree ORDER BY project_id")).execute().await.expect("new table");
+    admin.query(&format!("INSERT INTO turmeric.{added} VALUES ('{a_id}', 'a'), ('{b_id}', 'b')")).execute().await.expect("new table seed");
     // Re-provision is idempotent — and rotates the password, so the original
     // A credentials no longer authenticate.
     let creds_a2 = turmeric_chaccess::ensure_project(&admin, &a)
@@ -334,6 +337,7 @@ async fn per_project_users_see_only_their_own_rows() {
     let a_client = as_user(&url, &creds_a2);
     let b_client = as_user(&url, &creds_b);
     let empty_client = as_user(&url, &creds_empty);
+    assert_eq!(count(&a_client, &format!("SELECT count() AS rows FROM turmeric.{added}")).await, 1, "re-provision covers newly added table");
 
     // Case 1 + 4: each user sees exactly its own rows; the empty project is
     // indistinguishable from a wrong project.
@@ -382,6 +386,7 @@ async fn per_project_users_see_only_their_own_rows() {
         0,
         "empty sessions FINAL"
     );
+    assert_eq!(count(&a_client, &format!("SELECT count() AS rows FROM turmeric.sessions FINAL WHERE project_id = '{b_id}'")).await, 0);
 
     // A plain view over a policy-protected table must not widen the policy:
     // if it ran with definer rights, A would see B's session too.
@@ -544,10 +549,8 @@ async fn per_project_users_see_only_their_own_rows() {
         .query("SELECT count() AS rows FROM turmeric.events")
         .fetch_one::<Count>()
         .await;
-    assert!(
-        quota_result.is_err(),
-        "tiny quota must trip ClickHouse quota errors, got {quota_result:?}"
-    );
+    let quota_error = quota_result.expect_err("tiny quota must reject reads");
+    assert!(quota_error.to_string().contains("QUOTA_EXCEEDED"), "{quota_error}");
     // Restore production limits and a fresh password.
     let creds_final = turmeric_chaccess::ensure_project(&admin, &a)
         .await
@@ -595,7 +598,7 @@ async fn per_project_users_see_only_their_own_rows() {
     let remaining: Count = admin
         .query(
             "SELECT count() AS rows FROM system.row_policies \
-             WHERE database = 'turmeric' AND name = ?",
+             WHERE database = 'turmeric' AND short_name = ?",
         )
         .bind(format!("turmeric_ro_{empty_id}"))
         .fetch_one()
@@ -604,6 +607,7 @@ async fn per_project_users_see_only_their_own_rows() {
     assert_eq!(remaining.rows, 0, "deprovision drops every policy");
 
     // Cleanup so a re-run starts from known users.
+    admin.query(&format!("DROP TABLE turmeric.{added}")).execute().await.expect("drop added table");
     for p in [&a, &b] {
         turmeric_chaccess::deprovision(&admin, p)
             .await

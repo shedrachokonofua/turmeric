@@ -431,6 +431,24 @@ The M4 control schema adds migration targets in Postgres itself: `turmeric migra
 - Within a tenant: property-level access (hidden columns return NULL in SQL and MCP) and data views.
 - Platform: usage metering, spike detection, hard caps per tenant.
 
+`turmeric bootstrap clickhouse-sync` applies the ClickHouse schema and provisions
+every Postgres project through `turmeric-chaccess`. Run after `turmeric migrate`
+with an admin ClickHouse connection and `[control]` configured. It prints each
+project's user and fresh password to stdout once; capture directly into aether's
+secret store, not application logs or Postgres. Re-running rotates passwords.
+`rotate_password` and `deprovision` are also library operations. Provisioning is
+sequential; concurrent sync processes require external serialization.
+
+The shared `turmeric_ro` profile sets readonly=1, 120-second execution, 10 GB
+memory, one billion scanned rows, ten million result rows and overflow=throw.
+The hourly quota bounds read_rows (ten billion), read_bytes (100 GB) and
+query_selects (10,000). Aether tunes the constants in `turmeric-chaccess`, or
+applies overrides after sync (the next sync reasserts constants). Only SELECT
+on `turmeric.*` is granted; source privileges are explicitly revoked. Base
+tables are enumerated at every provision; synchronize before exposing newly
+created tables to tenant SQL. Views rely on their underlying tables' policies.
+
+
 M4 identity library and bootstrap:
 - `bootstrap member add --org SLUG --user SUBJECT --email EMAIL --role owner`
   records an IdP subject; `api-token create --org SLUG --actor member:UUID
@@ -671,7 +689,7 @@ Contracts shared across languages, each with a CI drift check: the wire schema (
 ## 22. Unverified items
 
 - LiteLLM model availability (especially vision models) at `litellm.home.shdr.ch`.
-- Whether ClickHouse row policies, settings profiles, quotas and source grants cover every cross-tenant read path (system tables, table functions, dictionaries). Must be a test.
+- ClickHouse isolation: `turmeric-chaccess/tests/isolation.rs`, required with `TURMERIC_REQUIRE_SERVICES=1`, proves project-only reads after OPTIMIZE FINAL on events/sessions/network/errors/vitals/replay_index, aggregate FINAL paths, wrong-project/empty equivalence, settings bypass rejection, table-function and write rejection, quota exhaustion, rotation, re-provision and deprovision. ClickHouse 26.6 exposes filtered `system.columns`/INFORMATION_SCHEMA metadata for granted turmeric tables without an explicit system grant; the suite checks no other database metadata escapes. Complete denial of those metadata reads remains environment-limited. Plain session_frustration view reads are checked for tenant-only results or denial. Future schemas/views/dictionaries require renewed isolation coverage; this is not a proof for arbitrary future read paths.
 - That daimyo's `map` workflows suit batch scanning, and the tool-permission defaults (`ask`) for unattended scans.
 - Ceph RGW capacity and buckets; NATS PVC storage class.
 - Whether Cloudflare WAF/Bot Fight Mode or CrowdSec scenarios interfere with beacons.
