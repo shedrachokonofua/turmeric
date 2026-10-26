@@ -38,7 +38,7 @@ type EdgeConfig struct {
 // and injection; Get returns false when no fresh or bounded-stale snapshot exists.
 // An injected client and clock may be nil to use the standard defaults.
 type EdgeConfigCache struct {
-	endpoint, credential, project    string
+	endpoint, credential, project   string
 	timeout                         time.Duration
 	client                          *http.Client
 	now                             func() time.Time
