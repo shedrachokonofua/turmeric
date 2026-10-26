@@ -822,7 +822,10 @@ async fn pageview_events_are_counted_on_the_session_row() {
         .await
         .expect("reads the session row");
     assert_eq!(row.pageviews, 5, "five SDK pageviews");
-    assert_eq!(row.events, 6, "the pageleave is an event but not a pageview");
+    assert_eq!(
+        row.events, 6,
+        "the pageleave is an event but not a pageview"
+    );
 }
 
 #[tokio::test]
