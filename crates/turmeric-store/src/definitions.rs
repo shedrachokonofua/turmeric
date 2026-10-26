@@ -110,7 +110,7 @@ async fn insert(client: &Client, row: &MirrorDefinition) -> Result<()> {
 /// Sends the JSON body separately from the statement, so definition values are
 /// data for the server and never client-side `?`-placeholders.
 async fn insert_rows(client: &Client, sql: &str, value: &serde_json::Value) -> Result<()> {
-    let mut insert = client.insert_formatted_with(sql);
+    let mut insert = client.insert_formatted_with(sql).buffered();
     insert.write(value.to_string().as_bytes()).await?;
     insert.end().await?;
     Ok(())
