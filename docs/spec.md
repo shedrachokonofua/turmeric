@@ -466,10 +466,11 @@ Control resource library prerequisites:
   authorization before calling the library.
 - HTTP token creation uses `issue_api_token`: scopes, role ceiling and project
   pin cannot exceed the issuer's, and tenant actors cannot mint platform tokens.
-  Actor-only `create_api_token` is the trusted bootstrap primitive. Token lists
-  include actor, org, project, scopes, role ceiling and timestamps, never hashes
-  or plaintext. Authentication updates usage timestamps best-effort outside
-  mutation transactions.
+  Actor-only `create_api_token` is the trusted bootstrap primitive. Composite
+  foreign keys keep token subjects and project pins inside the token's org.
+  Token lists include actor, org, project, scopes, role ceiling and
+  timestamps, never hashes or plaintext. Authentication updates usage
+  timestamps best-effort outside mutation transactions.
 
 ## 11. Query compiler and API
 
