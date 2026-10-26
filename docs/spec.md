@@ -690,6 +690,7 @@ Contracts shared across languages, each with a CI drift check: the wire schema (
 
 - LiteLLM model availability (especially vision models) at `litellm.home.shdr.ch`.
 - ClickHouse isolation: `turmeric-chaccess/tests/isolation.rs`, required with `TURMERIC_REQUIRE_SERVICES=1`, proves project-only reads after OPTIMIZE FINAL on events/sessions/network/errors/vitals/replay_index, aggregate FINAL paths, wrong-project/empty equivalence, settings bypass rejection, table-function and write rejection, quota exhaustion, rotation, re-provision and deprovision. ClickHouse 26.6 exposes filtered `system.columns`/INFORMATION_SCHEMA metadata for granted turmeric tables without an explicit system grant; the suite checks no other database metadata escapes. Complete denial of those metadata reads remains environment-limited. Plain session_frustration view reads are checked for tenant-only results or denial. Future schemas/views/dictionaries require renewed isolation coverage; this is not a proof for arbitrary future read paths.
+  Dictionary isolation is checked against an existing dictionary outside `turmeric`: the admin reads its known String value, while the project user must receive `ACCESS_DENIED` (not a missing-object or result-decoding error).
 - That daimyo's `map` workflows suit batch scanning, and the tool-permission defaults (`ask`) for unattended scans.
 - Ceph RGW capacity and buckets; NATS PVC storage class.
 - Whether Cloudflare WAF/Bot Fight Mode or CrowdSec scenarios interfere with beacons.
