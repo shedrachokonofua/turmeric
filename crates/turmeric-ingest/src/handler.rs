@@ -98,7 +98,7 @@ async fn healthz() -> StatusCode {
 async fn preflight(State(state): State<AppState>, Query(query): Query<IngestQuery>, request: Request) -> Response {
     let state = match project_state(&state, &query, request.headers().get(header::ORIGIN).cloned()).await {
         Ok(state) => state,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let origin = request.headers().get(header::ORIGIN).cloned();
     let mut response = StatusCode::NO_CONTENT.into_response();
@@ -117,21 +117,21 @@ async fn preflight(State(state): State<AppState>, Query(query): Query<IngestQuer
 
 /// Claims route the lookup only. Authenticate before applying project origins
 /// or allowing any downstream code to consume the resolved project identity.
-async fn project_state(state: &AppState, query: &IngestQuery, origin: Option<HeaderValue>) -> Result<AppState, Response> {
+async fn project_state(state: &AppState, query: &IngestQuery, origin: Option<HeaderValue>) -> Result<AppState, Box<Response>> {
     let Some(cache) = &state.projects else { return Ok(state.clone()) };
     let origin = origin.as_ref();
-    let denied = || reject(state, None, Rejection::Token(turmeric_token::TokenError::BadSignature));
+    let denied = || Box::new(reject(state, None, Rejection::Token(turmeric_token::TokenError::BadSignature)));
     let token = query.t.as_deref().unwrap_or_default();
     let claims = turmeric_token::unverified_claims(token).map_err(|_| denied())?;
     let project = cache.resolve(&claims.project).await
-        .map_err(|_| finish(state, None, StatusCode::SERVICE_UNAVAILABLE))?
+        .map_err(|_| Box::new(finish(state, None, StatusCode::SERVICE_UNAVAILABLE)))?
         .ok_or_else(denied)?;
     let origins = project.origins.clone();
     let keys: Arc<KeyLookup> = Arc::new(move |kid| project.keys.get(kid).cloned());
     turmeric_token::verify(token, &*keys, chrono::Utc::now().timestamp(), origin.and_then(|o| o.to_str().ok()))
         .map_err(|error| match error {
             turmeric_token::TokenError::UnknownKid | turmeric_token::TokenError::BadSignature => denied(),
-            other => reject(state, None, Rejection::Token(other)),
+            other => Box::new(reject(state, None, Rejection::Token(other))),
         })?;
     let mut limits = (*state.limits).clone();
     limits.project_id = claims.project;
@@ -147,7 +147,7 @@ async fn ingest(
     let started = Instant::now();
     let response = match project_state(&state, &query, request.headers().get(header::ORIGIN).cloned()).await {
         Ok(resolved) => ingest_inner(&resolved, &query, request).await,
-        Err(response) => response,
+        Err(response) => *response,
     };
     state.metrics.record_ingest_request(started.elapsed());
     response
@@ -254,7 +254,7 @@ async fn replay_chunk(
     let started = Instant::now();
     let response = match project_state(&state, &query, request.headers().get(header::ORIGIN).cloned()).await {
         Ok(resolved) => replay_inner(&resolved, &query, request).await,
-        Err(response) => response,
+        Err(response) => *response,
     };
     state.metrics.record_ingest_request(started.elapsed());
     response
