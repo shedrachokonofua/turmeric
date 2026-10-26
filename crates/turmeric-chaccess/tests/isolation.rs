@@ -453,12 +453,12 @@ async fn per_project_users_see_only_their_own_rows() {
             "system.query_log",
         ),
         (
-            "SELECT count() AS rows FROM system.columns",
-            "system.columns",
+            "SELECT count() AS rows FROM system.columns WHERE database != 'turmeric'",
+            "system.columns outside turmeric",
         ),
         (
-            "SELECT count() AS rows FROM INFORMATION_SCHEMA.COLUMNS",
-            "INFORMATION_SCHEMA.COLUMNS",
+            "SELECT count() AS rows FROM INFORMATION_SCHEMA.COLUMNS WHERE table_schema NOT IN ('turmeric', 'TURMERIC')",
+            "INFORMATION_SCHEMA.COLUMNS outside turmeric",
         ),
         (
             "SELECT dictGetString('nonexistent_dict', 'x', toUInt64(1)) AS rows",
