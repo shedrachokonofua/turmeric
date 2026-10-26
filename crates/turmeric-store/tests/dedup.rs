@@ -101,7 +101,17 @@ async fn worker_uses_project_retention_and_dead_letters_unknown_projects() {
                 .expire_at
         }
     };
-    let base = batch("x", "x", 1).events[0].ts;
+    let base = DateTime::from_timestamp(Utc::now().timestamp(), 0).expect("current timestamp");
+    let retention_batch = |project: &str, id: &str| {
+        let mut batch = batch(project, id, 1);
+        batch.received_at = base;
+        batch.sent_at = base;
+        for event in &mut batch.events {
+            event.ts = base;
+            event.client_ts = base;
+        }
+        batch
+    };
     for (index, (project_name, _, days, network_days)) in made.clone().into_iter().enumerate() {
         for channel in [SubjectKind::Events, SubjectKind::Network] {
             let subject = ingest_subject(&project_name, channel);
@@ -128,7 +138,7 @@ async fn worker_uses_project_retention_and_dead_letters_unknown_projects() {
                 symbolicator: test_symbolicator(),
             };
             let payload = if channel == SubjectKind::Events {
-                serde_json::to_vec(&batch(&project_name, "retention", 1)).expect("encodes")
+                serde_json::to_vec(&retention_batch(&project_name, "retention")).expect("encodes")
             } else {
                 let ts = base;
                 serde_json::to_vec(&IngestedNetwork {
@@ -272,7 +282,7 @@ async fn worker_uses_project_retention_and_dead_letters_unknown_projects() {
         .expect("creates changed consumer");
     js.publish(
         subject,
-        serde_json::to_vec(&batch(&project_name, "changed", 1))
+        serde_json::to_vec(&retention_batch(&project_name, "changed"))
             .expect("encodes")
             .into(),
     )
