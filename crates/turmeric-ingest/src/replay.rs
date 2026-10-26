@@ -234,8 +234,6 @@ mod tests {
 
     fn limits() -> Limits {
         Limits {
-            project_id: "dev".into(),
-            allowed_origins: vec![ORIGIN.into()],
             max_raw_bytes: 64,
             max_decompressed_bytes: 64,
             max_events_per_batch: 500,
@@ -295,6 +293,10 @@ mod tests {
     ) -> Result<AcceptedChunk, ChunkRejection> {
         accept(
             &limits(),
+            &ProjectIdentity {
+                project_id: "dev".into(),
+                allowed_origins: vec![ORIGIN.into()],
+            },
             replay,
             &keys,
             ChunkRequest {

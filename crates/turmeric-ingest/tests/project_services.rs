@@ -73,15 +73,12 @@ async fn project_keys_origins_and_ttl() {
     let ttl = Duration::from_millis(100);
     let app = router(AppState {
         limits: Arc::new(Limits {
-            project_id: "static".into(),
-            allowed_origins: vec![],
             max_raw_bytes: 4096,
             max_decompressed_bytes: 4096,
             max_events_per_batch: 500,
             max_json_depth: 32,
         }),
-        keys: Arc::new(|_| None),
-        projects: Some(Arc::new(ProjectCache::with_ttl(c.clone(), ttl))),
+        projects: Arc::new(ProjectCache::with_ttl(c.clone(), ttl)), 
         body_timeout: Duration::from_secs(1),
         jetstream: Some(async_nats::jetstream::new(nats)),
         max_raw_bytes: 4096,

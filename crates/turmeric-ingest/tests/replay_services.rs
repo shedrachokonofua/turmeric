@@ -116,7 +116,10 @@ async fn services() -> Option<(Storage, jetstream::Context, Client)> {
     Some((storage, js, clickhouse))
 }
 
-fn router(
+#[path = "../src/test_support.rs"]
+mod test_support;
+
+async fn router(
     project: &str,
     storage: Storage,
     js: jetstream::Context,
@@ -124,15 +127,12 @@ fn router(
 ) -> axum::Router {
     handler::router(AppState {
         limits: Arc::new(Limits {
-            project_id: project.into(),
-            allowed_origins: vec![ORIGIN.into()],
             max_raw_bytes: 512,
             max_decompressed_bytes: 4096,
             max_events_per_batch: 500,
             max_json_depth: 32,
         }),
-        keys: Arc::new(|kid: &str| (kid == "k1").then(|| SIGNING_KEY.to_vec())),
-        projects: None,
+        projects: test_support::projects(project, ORIGIN, SIGNING_KEY).await.expect("database configured"),
         jetstream: Some(js),
         body_timeout: Duration::from_secs(10),
         max_raw_bytes: 512,
@@ -240,7 +240,7 @@ async fn duplicate_retry_shared_asset_and_shred_are_durable() {
     let second = format!("s-{}", &Uuid::new_v4().simple().to_string()[..16]);
     let stylesheet = "a".repeat(300);
     let metrics = turmeric_telemetry::Metrics::in_memory();
-    let app = router(&project, storage.clone(), js.clone(), metrics.clone());
+    let app = router(&project, storage.clone(), js.clone(), metrics.clone()).await;
     let id = Uuid::new_v4();
     let body = chunk(&first, id, &stylesheet);
     assert_eq!(

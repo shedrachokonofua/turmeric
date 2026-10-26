@@ -113,7 +113,7 @@ async fn preflight(
     };
     let origin = request.headers().get(header::ORIGIN).cloned();
     let mut response = StatusCode::NO_CONTENT.into_response();
-    allow_origin(&state, origin.as_ref(), &mut response);
+    allow_origin(&state.project.allowed_origins, origin.as_ref(), &mut response);
     let headers = response.headers_mut();
     headers.insert(
         header::ACCESS_CONTROL_ALLOW_METHODS,
@@ -141,26 +141,24 @@ async fn project_state(
     origin: Option<HeaderValue>,
 ) -> Result<Resolved, Box<Response>> {
     let origin = origin.as_ref();
-    // A token that cannot even name a project has no origins to grant, so its
-    // rejection carries none. Once the project resolves, the project's origins
-    // apply to the response even though authentication failed: the SDK has to
-    // read the 401 instead of a cross-origin network error.
-    let denied = |origins: &[String]| {
+    // Unauthenticated routing hints must not disclose project existence or
+    // origins through response bodies, status codes, or CORS headers.
+    let denied = || {
         Box::new(reject(
             state,
-            origins,
+            &[],
             None,
             Rejection::Token(turmeric_token::TokenError::BadSignature),
         ))
     };
     let token = query.t.as_deref().unwrap_or_default();
-    let claims = turmeric_token::unverified_claims(token).map_err(|_| denied(&[]))?;
+    let claims = turmeric_token::unverified_claims(token).map_err(|_| denied())?;
     let project = state
         .projects
         .resolve(&claims.project)
         .await
         .map_err(|_| Box::new(finish(state, &[], None, StatusCode::SERVICE_UNAVAILABLE)))?
-        .ok_or_else(|| denied(&[]))?;
+        .ok_or_else(denied)?;
     let origins = &project.origins;
     let keys: Arc<KeyLookup> = Arc::new({
         let project = project.clone();
@@ -174,9 +172,9 @@ async fn project_state(
     )
     .map_err(|error| match error {
         turmeric_token::TokenError::UnknownKid | turmeric_token::TokenError::BadSignature => {
-            denied(origins)
+            denied()
         }
-        other => Box::new(reject(state, origins, None, Rejection::Token(other))),
+        other => Box::new(reject(state, origins, origin, Rejection::Token(other))),
     })?;
     Ok(Resolved {
         project: ProjectIdentity {
@@ -685,9 +683,14 @@ mod tests {
     const ORIGIN: &str = "http://127.0.0.1:4173";
     const KEY: &[u8] = &[7u8; 32];
 
-    fn keys(kid: &str) -> Option<Vec<u8>> {
-        (kid == "k1").then(|| KEY.to_vec())
+    fn token() -> String {
+        let now = chrono::Utc::now().timestamp();
+        turmeric_token::mint(&turmeric_token::Claims {
+            kid: "k1".into(), project: "dev".into(), origin: ORIGIN.into(),
+            session_id: "s1".into(), user: None, iat: now, exp: now + 3600,
+        }, KEY)
     }
+
 
     async fn state() -> Option<AppState> {
         let url = match std::env::var("TURMERIC_NATS_URL") {
@@ -699,17 +702,16 @@ mod tests {
         };
         let client = async_nats::connect(url).await.expect("connects to NATS");
         let max_payload = client.server_info().max_payload;
+        static PROJECTS: tokio::sync::OnceCell<Option<Arc<turmeric_control::ProjectCache>>> = tokio::sync::OnceCell::const_new();
+        let projects = PROJECTS.get_or_init(|| crate::test_support::projects("dev", ORIGIN, KEY)).await.clone()?;
         Some(AppState {
             limits: Arc::new(Limits {
-                project_id: "dev".into(),
-                allowed_origins: vec![ORIGIN.into()],
                 max_raw_bytes: 524_288,
                 max_decompressed_bytes: 4_194_304,
                 max_events_per_batch: 500,
                 max_json_depth: 32,
             }),
-            keys: Arc::new(keys),
-            projects: None,
+            projects,
             jetstream: Some(async_nats::jetstream::new(client)),
             body_timeout: Duration::from_secs(10),
             max_raw_bytes: 524_288,
@@ -734,7 +736,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_401_carries_the_origin_so_the_sdk_sees_the_status() {
+    async fn an_unauthenticated_401_grants_no_origin() {
         let Some(state) = state().await else {
             eprintln!("skipping: TURMERIC_NATS_URL not set");
             return;
@@ -745,10 +747,7 @@ mod tests {
             .await
             .expect("responds");
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-        assert_eq!(
-            response.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN),
-            Some(&HeaderValue::from_static(ORIGIN)),
-        );
+        assert!(response.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
     }
 
     #[tokio::test]
@@ -772,7 +771,7 @@ mod tests {
         let app = router(state);
         let oversized = "x".repeat(cap + 1);
         let response = app
-            .oneshot(post_with(Some(ORIGIN), &oversized, "not-a-token"))
+            .oneshot(post_with(Some(ORIGIN), &oversized, &token()))
             .await
             .expect("responds");
         assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
@@ -805,7 +804,7 @@ mod tests {
         };
         let request = HttpRequest::builder()
             .method("OPTIONS")
-            .uri("/_turmeric/e")
+            .uri(format!("/_turmeric/e?t={}", token()))
             .header("origin", ORIGIN)
             .body(Body::empty())
             .expect("request builds");
@@ -825,7 +824,7 @@ mod tests {
         };
         let request = HttpRequest::builder()
             .method("OPTIONS")
-            .uri("/_turmeric/e")
+            .uri(format!("/_turmeric/e?t={}", token()))
             .header("origin", "https://evil.test")
             .body(Body::empty())
             .expect("request builds");
@@ -839,7 +838,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_missing_token_from_a_disallowed_origin_is_403_not_401() {
+    async fn a_missing_token_is_401_without_trusting_the_origin() {
         let Some(state) = state().await else {
             eprintln!("skipping: TURMERIC_NATS_URL not set");
             return;
@@ -852,33 +851,15 @@ mod tests {
             .body(Body::from("{}"))
             .expect("request builds");
         let response = app.oneshot(request).await.expect("responds");
-        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]
     async fn a_rejected_request_records_the_rejection_reason_and_latency() {
-        // Rejection is decided before any publish, so this runs with no
-        // NATS server. A connected context would only matter past accept.
+        let Some(mut state) = state().await else { return };
         let metrics = Metrics::in_memory();
-        let state = AppState {
-            limits: Arc::new(Limits {
-                project_id: "dev".into(),
-                allowed_origins: vec![ORIGIN.into()],
-                max_raw_bytes: 524_288,
-                max_decompressed_bytes: 4_194_304,
-                max_events_per_batch: 500,
-                max_json_depth: 32,
-            }),
-            keys: Arc::new(keys),
-            projects: None,
-            jetstream: None,
-            body_timeout: Duration::from_secs(10),
-            max_raw_bytes: 524_288,
-            max_payload: 1024 * 1024,
-            metrics: metrics.clone(),
-            objects: None,
-            replay: None,
-        };
+        state.metrics = metrics.clone();
+        state.jetstream = None;
         let app = router(state);
         let response = app
             .oneshot(post_with(Some(ORIGIN), "{}", "not-a-token"))
@@ -889,7 +870,7 @@ mod tests {
         assert_eq!(
             snapshot.counter(
                 "turmeric.ingest.batches_rejected",
-                &[("reason", "malformed")]
+                &[("reason", "bad_signature")]
             ),
             1
         );
@@ -902,35 +883,20 @@ mod tests {
         );
     }
 
-    fn metrics_state(max_raw_bytes: usize, body_timeout: Duration) -> (AppState, Metrics) {
-        let metrics = Metrics::in_memory();
-        let state = AppState {
-            limits: Arc::new(Limits {
-                project_id: "dev".into(),
-                allowed_origins: vec![ORIGIN.into()],
-                max_raw_bytes,
-                max_decompressed_bytes: 4_194_304,
-                max_events_per_batch: 500,
-                max_json_depth: 32,
-            }),
-            keys: Arc::new(keys),
-            projects: None,
-            jetstream: None,
-            body_timeout,
-            max_raw_bytes,
-            max_payload: 1024 * 1024,
-            metrics: metrics.clone(),
-            objects: None,
-            replay: None,
-        };
-        (state, metrics)
+    async fn metrics_state(max_raw_bytes: usize, body_timeout: Duration) -> Option<(AppState, Metrics)> {
+        let mut state = state().await?;
+        state.max_raw_bytes = max_raw_bytes;
+        state.body_timeout = body_timeout;
+        state.jetstream = None;
+        let metrics = state.metrics.clone();
+        Some((state, metrics))
     }
 
     #[tokio::test]
     async fn a_body_the_reader_refuses_records_the_rejection_reason() {
-        let (state, metrics) = metrics_state(1, Duration::from_secs(10));
+        let Some((state, metrics)) = metrics_state(1, Duration::from_secs(10)).await else { return };
         let response = router(state)
-            .oneshot(post_with(Some(ORIGIN), "xx", "not-a-token"))
+            .oneshot(post_with(Some(ORIGIN), "xx", &token()))
             .await
             .expect("responds");
         assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
@@ -942,13 +908,13 @@ mod tests {
             1
         );
 
-        let (state, metrics) = metrics_state(524_288, Duration::from_secs(10));
+        let Some((state, metrics)) = metrics_state(524_288, Duration::from_secs(10)).await else { return };
         let broken = futures_util::stream::once(async {
             Err::<&str, std::io::Error>(std::io::Error::other("closed"))
         });
         let request = HttpRequest::builder()
             .method("POST")
-            .uri("/_turmeric/e?t=not-a-token")
+            .uri(format!("/_turmeric/e?t={}", token()))
             .header("origin", ORIGIN)
             .body(Body::from_stream(broken))
             .expect("request builds");
@@ -962,11 +928,11 @@ mod tests {
             1
         );
 
-        let (state, metrics) = metrics_state(524_288, Duration::from_millis(20));
+        let Some((state, metrics)) = metrics_state(524_288, Duration::from_millis(20)).await else { return };
         let stalled = futures_util::stream::pending::<Result<&str, std::io::Error>>();
         let request = HttpRequest::builder()
             .method("POST")
-            .uri("/_turmeric/e?t=not-a-token")
+            .uri(format!("/_turmeric/e?t={}", token()))
             .header("origin", ORIGIN)
             .body(Body::from_stream(stalled))
             .expect("request builds");
@@ -989,10 +955,10 @@ mod tests {
         };
         let app = router(state);
         let response = app
-            .oneshot(post_with(Some("https://evil.test"), "{}", "x"))
+            .oneshot(post_with(Some("https://evil.test"), "{}", &token()))
             .await
             .expect("responds");
-        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
         assert!(
             response
                 .headers()

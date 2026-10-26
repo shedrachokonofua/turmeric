@@ -332,8 +332,6 @@ mod tests {
 
     fn limits() -> Limits {
         Limits {
-            project_id: "dev".into(),
-            allowed_origins: vec![ORIGIN.into()],
             max_raw_bytes: 524_288,
             max_decompressed_bytes: 4_194_304,
             max_events_per_batch: 500,
@@ -418,6 +416,10 @@ mod tests {
     ) -> Result<normalize::Channels, Rejection> {
         accept(
             limits,
+            &ProjectIdentity {
+                project_id: "dev".into(),
+                allowed_origins: vec![ORIGIN.into(), "http://localhost:4173".into()],
+            },
             &keys,
             Request {
                 token: token_text,
@@ -449,9 +451,7 @@ mod tests {
     fn a_token_minted_for_another_origin_is_401_origin_mismatch() {
         let body = batch_json(1);
         let other = "http://localhost:4173";
-        let mut allowed = limits();
-        allowed.allowed_origins.push(other.into());
-        let err = run(other, &token(ORIGIN, "dev"), &body, false, &allowed);
+        let err = run(other, &token(ORIGIN, "dev"), &body, false, &limits());
         assert_eq!(err, Err(Rejection::Token(TokenError::OriginMismatch)));
         assert_eq!(Rejection::Token(TokenError::OriginMismatch).status(), 401);
         assert_eq!(

@@ -524,8 +524,8 @@ fn run_ingest(config: &Config) -> Result<()> {
     tokio::runtime::Runtime::new()
         .context("starting the async runtime")?
         .block_on(async {
-            let mut settings = ingest_settings(config)?;
-            settings.projects = Some(std::sync::Arc::new(turmeric_control::ProjectCache::new(connect_control(config).await?)));
+            let projects = std::sync::Arc::new(turmeric_control::ProjectCache::new(connect_control(config).await?));
+            let settings = ingest_settings(config, projects)?;
             turmeric_ingest::serve::serve(settings, shutdown_signal()).await
         })
 }
@@ -554,7 +554,7 @@ async fn shutdown_signal() {
     }
 }
 
-fn ingest_settings(config: &Config) -> Result<turmeric_ingest::serve::ServeSettings> {
+fn ingest_settings(config: &Config, projects: std::sync::Arc<turmeric_control::ProjectCache>) -> Result<turmeric_ingest::serve::ServeSettings> {
     use std::sync::Arc;
     use std::time::Duration;
     use turmeric_ingest::pipeline::Limits;
@@ -589,16 +589,13 @@ fn ingest_settings(config: &Config) -> Result<turmeric_ingest::serve::ServeSetti
             max_age: Duration::from_secs(config.nats.max_age_secs),
         },
         limits: Limits {
-            project_id: String::new(),
-            allowed_origins: Vec::new(),
             max_raw_bytes: ingest.max_raw_bytes,
             max_decompressed_bytes: ingest.max_decompressed_bytes,
             max_events_per_batch: ingest.max_events_per_batch,
             max_json_depth: ingest.max_json_depth,
         },
         body_timeout: Duration::from_millis(ingest.body_timeout_ms),
-        keys: Default::default(),
-        projects: None,
+        projects,
         objects,
         replay,
     })

@@ -24,14 +24,14 @@ use turmeric_ingest::handler::{self, AppState};
 use turmeric_ingest::pipeline::Limits;
 use turmeric_ingest::stream::{self, StreamSettings};
 
+
+#[path = "../src/test_support.rs"]
+mod test_support;
 static STREAM: Mutex<()> = Mutex::const_new(());
 
 const ORIGIN: &str = "http://127.0.0.1:4173";
 const KEY: &[u8] = &[7u8; 32];
 
-fn key_lookup(kid: &str) -> Option<Vec<u8>> {
-    (kid == "k1").then(|| KEY.to_vec())
-}
 
 fn token(project: &str, now: i64) -> String {
     turmeric_token::mint(
@@ -106,15 +106,12 @@ async fn harness(
     let metrics = turmeric_telemetry::Metrics::in_memory();
     let state = AppState {
         limits: Arc::new(Limits {
-            project_id: project.into(),
-            allowed_origins: vec![ORIGIN.into()],
             max_raw_bytes: 524_288,
             max_decompressed_bytes: 4_194_304,
             max_events_per_batch: 500,
             max_json_depth: 32,
         }),
-        keys: Arc::new(key_lookup),
-        projects: None,
+        projects: test_support::projects(project, ORIGIN, KEY).await?, 
         jetstream: Some(js.clone()),
         body_timeout: Duration::from_secs(10),
         max_raw_bytes: 524_288,
