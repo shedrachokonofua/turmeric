@@ -512,7 +512,8 @@ list/put/delete need `sourcemaps:write`. A pinned token binds its project and
 an org-wide token supplies `?project=<ch_project_id>` for events/counts; the
 replay and sourcemap `{project}` path segment remains `ch_project_id`. Missing
 role or scope is 403, cross-org or pinned mismatch is 404. Replay shred and
-sourcemap put/delete commit their audit rows in the mutation's transaction.
+sourcemap put/delete commit their audit rows in the mutation's transaction; a
+failed external mutation leaves no audit row.
 Without `[control]` the static bearer path is unchanged.
 
 `deploy/acceptance/api.sh` is the full HTTP acceptance for this surface:
