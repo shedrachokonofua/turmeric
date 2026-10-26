@@ -1,10 +1,10 @@
-#[path = "support.rs"]
-mod support;
-
 //! Authenticated sourcemap upload, then the errors worker, then the ClickHouse row.
 //!
 //! Skips unless MinIO, NATS and ClickHouse are configured. `TURMERIC_REQUIRE_SERVICES=1`
 //! turns a missing service into a failure.
+
+#[path = "support.rs"]
+mod support;
 
 use std::time::Duration;
 
@@ -15,7 +15,7 @@ use chrono::Utc;
 use futures_util::StreamExt as _;
 use serde::Deserialize;
 use tower::ServiceExt as _;
-use turmeric_api::{AppState, router};
+use turmeric_api::router;
 use turmeric_objects::{Storage, StorageConfig};
 use turmeric_protocol::{
     STREAM_NAME,

@@ -1,9 +1,9 @@
-#[path = "support.rs"]
-mod support;
-
 //! The replay read path against real ClickHouse and MinIO. Each test uses its
 //! own project id. Without storage configuration these return with a skip
 //! notice; `TURMERIC_REQUIRE_SERVICES=1` makes a missing service fatal.
+
+#[path = "support.rs"]
+mod support;
 use std::sync::Arc;
 
 use axum::body::{Body, to_bytes};
@@ -12,7 +12,7 @@ use bytes::Bytes;
 use chrono::Utc;
 use serde_json::{Value, json};
 use tower::ServiceExt as _;
-use turmeric_api::{AppState, router};
+use turmeric_api::router;
 use turmeric_objects::{Storage, StorageConfig};
 use turmeric_protocol::replay_assets;
 use turmeric_protocol::replay_crypto::Kek;

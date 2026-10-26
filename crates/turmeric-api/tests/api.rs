@@ -1,12 +1,12 @@
-#[path = "support.rs"]
-mod support;
-
 //! The read API against real ClickHouse. Each test uses its own project id, so
 //! runs share the table without seeing each other's rows.
 //!
 //! Without `TURMERIC_CLICKHOUSE_URL` these print a skip notice and return. With
 //! `TURMERIC_REQUIRE_SERVICES=1` they panic instead, so CI cannot pass by
 //! skipping.
+
+#[path = "support.rs"]
+mod support;
 
 use std::collections::BTreeSet;
 

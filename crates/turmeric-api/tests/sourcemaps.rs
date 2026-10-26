@@ -1,12 +1,12 @@
+//! Authenticated object lifecycle against real MinIO; no ClickHouse required.
+
 #[path = "support.rs"]
 mod support;
-
-//! Authenticated object lifecycle against real MinIO; no ClickHouse required.
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
 use serde_json::{Value, json};
 use tower::ServiceExt as _;
-use turmeric_api::{AppState, router, sourcemaps::MAX_MAP_BYTES};
+use turmeric_api::{router, sourcemaps::MAX_MAP_BYTES};
 use turmeric_objects::{Storage, StorageConfig, sourcemap_key};
 
 async fn app(project: &str, objects: Option<Storage>) -> (axum::Router, String) {
