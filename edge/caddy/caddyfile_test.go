@@ -165,6 +165,7 @@ func TestEncodeOrder(t *testing.T) {
 		turmeric {
 			api http://127.0.0.1:8082
 			credential e2e-edge-credential-0001
+			project 56926871-0a0c-4b6f-bbad-714aacb38e21
 			ingest http://127.0.0.1:8081
 		}
 		reverse_proxy 127.0.0.1:4180
@@ -219,6 +220,17 @@ func TestMalformedBlocks(t *testing.T) {
 		caddyfile   string
 		errContains string
 	}{
+		{
+			name: "missing project",
+			caddyfile: `http://localhost {
+				turmeric {
+					api http://localhost:8082
+					credential secret
+					ingest http://localhost:8081
+				}
+			}`,
+			errContains: "project UUID is required",
+		},
 		{
 			name: "unexpected arg on directive",
 			caddyfile: `http://localhost {

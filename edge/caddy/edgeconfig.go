@@ -51,8 +51,11 @@ type EdgeConfigCache struct {
 // NewEdgeConfigCache accepts an API base URL and bounds every fetch by timeout.
 func NewEdgeConfigCache(apiURL, credential, project string, timeout time.Duration, client *http.Client, now func() time.Time) (*EdgeConfigCache, error) {
 	u, err := url.Parse(apiURL)
-	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.RawQuery != "" || u.Fragment != "" || credential == "" || strings.ContainsAny(credential, "\r\n") || strings.ContainsAny(project, "\r\n") || timeout <= 0 {
+	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.RawQuery != "" || u.Fragment != "" || credential == "" || strings.ContainsAny(credential, "\r\n") || timeout <= 0 {
 		return nil, errors.New("invalid edge configuration client settings")
+	}
+	if !projectIDPattern.MatchString(project) {
+		return nil, errors.New("project must be a UUID")
 	}
 	if client == nil {
 		client = http.DefaultClient
@@ -128,9 +131,7 @@ func (c *EdgeConfigCache) fetch(ctx context.Context) (*EdgeConfig, error) {
 		return nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+c.credential)
-	if c.project != "" {
-		req.Header.Set("X-Turmeric-Project", c.project)
-	}
+	req.Header.Set("X-Turmeric-Project", c.project)
 	// Redirects must not forward the edge credential to another endpoint.
 	client := *c.client
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }

@@ -8,7 +8,7 @@ The edge fetches `GET /api/v1/edge/config` from the turmeric API with `Authoriza
 
 The edge also sends `X-Turmeric-Project: <project UUID>` to select the project; the header is additive, and the response keeps exactly the nine keys below with `project` still the ClickHouse `project_id`. A missing or malformed project, an unknown project, a credential that belongs to another project, and a revoked credential are all `401`. When the control plane is configured, every request reads the credential hash, active signing key, origins and settings from Postgres, so rotation and revocation take effect on the next request without restarting the edge.
 
-Configure the Caddy edge's `project <project UUID>` subdirective (JSON: `"project"`) alongside `credential`; environment placeholders such as `{env.TURMERIC_PROJECT}` resolve at provisioning. The selector is optional only while using the legacy static endpoint without `[control]`.
+Configure the Caddy edge's required `project <project UUID>` subdirective (JSON: `"project"`) alongside `credential`. This is the control-plane `projects.id`, not `ch_project_id` (which remains the project in config and tokens). A directive without `project` fails Caddyfile adaptation; provisioning and validation reject a non-UUID selector. Environment placeholders such as `{env.TURMERIC_PROJECT}` resolve at provisioning. Every fetch sends the selector, including while using the static endpoint without `[control]`; there is no headerless fallback. A `401` uses the same stale-cache and negative-cache rules as any other fetch failure.
 
 1. `v`: integer `1`.
 2. `project`: nonempty project ID.
