@@ -19,7 +19,6 @@ use crate::{AppState, Problem};
 /// The header that selects the project when the route reads the control plane.
 pub const PROJECT_HEADER: &str = "x-turmeric-project";
 
-
 struct EdgeConfigView<'a> {
     project_id: &'a str,
     kid: &'a str,
@@ -65,7 +64,6 @@ fn render(view: EdgeConfigView<'_>) -> Response {
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
 }
-
 
 fn now_unix() -> i64 {
     SystemTime::now()

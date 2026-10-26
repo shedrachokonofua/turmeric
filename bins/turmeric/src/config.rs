@@ -164,7 +164,6 @@ impl fmt::Debug for ReplayConfig {
     }
 }
 
-
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
     #[error("cannot read {path}: {source}")]
@@ -300,7 +299,6 @@ struct RawIngest {
     body_timeout_ms: Option<u64>,
 }
 
-
 impl Config {
     /// `TURMERIC_*` variables override secrets and endpoints from the file, so
     /// one deployment file serves hosts that reach NATS at different addresses
@@ -341,7 +339,12 @@ impl Config {
             nats: NatsConfig::validate(raw.nats)?,
             clickhouse: ClickhouseConfig::validate(raw.clickhouse)?,
             api: ApiConfig::validate(raw.api),
-            control: ControlConfig::validate(raw.control.ok_or_else(|| invalid("[control] is required; set control.database_url or TURMERIC_DATABASE_URL".into()))?)?,
+            control: ControlConfig::validate(raw.control.ok_or_else(|| {
+                invalid(
+                    "[control] is required; set control.database_url or TURMERIC_DATABASE_URL"
+                        .into(),
+                )
+            })?)?,
             object_storage: raw
                 .object_storage
                 .map(ObjectStorageConfig::validate)
@@ -655,37 +658,53 @@ fn invalid(message: String) -> ConfigError {
     ConfigError::Invalid(message)
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn control_table_is_required_even_with_database_environment() {
-        let err = Config::load_with_env("", &|_| Some("postgres://localhost/turmeric".into())).unwrap_err();
+        let err = Config::load_with_env("", &|_| Some("postgres://localhost/turmeric".into()))
+            .unwrap_err();
         assert!(err.to_string().contains("[control] is required"), "{err}");
     }
 
     #[test]
     fn control_requires_postgres_url_and_redacts_secrets() {
-        for text in ["[control]", "[control]\ndatabase_url = 'http://localhost/db'"] {
+        for text in [
+            "[control]",
+            "[control]\ndatabase_url = 'http://localhost/db'",
+        ] {
             assert!(Config::load_with_env(text, &|_| None).is_err());
         }
         let config = Config::load_with_env("[control]", &|name| {
             (name == DATABASE_URL_ENV).then(|| "postgres://user:secret@localhost/db".into())
-        }).unwrap();
-        assert_eq!(config.control.database_url, "postgres://user:secret@localhost/db");
+        })
+        .unwrap();
+        assert_eq!(
+            config.control.database_url,
+            "postgres://user:secret@localhost/db"
+        );
         assert!(!format!("{config:?}").contains("secret"));
     }
 
     #[test]
     fn removed_project_table_is_rejected() {
-        assert!(Config::load_with_env("[project]\nid = 'dev'\n[control]\ndatabase_url = 'postgres://localhost/db'", &|_| None).is_err());
+        assert!(
+            Config::load_with_env(
+                "[project]\nid = 'dev'\n[control]\ndatabase_url = 'postgres://localhost/db'",
+                &|_| None
+            )
+            .is_err()
+        );
     }
 
     #[test]
     fn zero_retention_and_ingest_caps_are_rejected() {
-        for table in ["[retention]\nnetwork_days = 0", "[ingest]\nmax_raw_bytes = 0"] {
+        for table in [
+            "[retention]\nnetwork_days = 0",
+            "[ingest]\nmax_raw_bytes = 0",
+        ] {
             let text = format!("[control]\ndatabase_url = 'postgres://localhost/db'\n{table}");
             assert!(Config::load_with_env(&text, &|_| None).is_err());
         }

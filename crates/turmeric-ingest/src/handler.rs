@@ -113,7 +113,11 @@ async fn preflight(
     };
     let origin = request.headers().get(header::ORIGIN).cloned();
     let mut response = StatusCode::NO_CONTENT.into_response();
-    allow_origin(&state.project.allowed_origins, origin.as_ref(), &mut response);
+    allow_origin(
+        &state.project.allowed_origins,
+        origin.as_ref(),
+        &mut response,
+    );
     let headers = response.headers_mut();
     headers.insert(
         header::ACCESS_CONTROL_ALLOW_METHODS,
@@ -256,7 +260,12 @@ async fn ingest_inner(
     let events = u64::try_from(batch.events.events.len()).unwrap_or(u64::MAX);
     let Some(jetstream) = &state.jetstream else {
         tracing::warn!("ingest: no NATS connection");
-        return finish(state, origins, origin.as_ref(), StatusCode::SERVICE_UNAVAILABLE);
+        return finish(
+            state,
+            origins,
+            origin.as_ref(),
+            StatusCode::SERVICE_UNAVAILABLE,
+        );
     };
 
     // All-or-nothing: every channel is submitted before any PubAck is waited
@@ -279,7 +288,12 @@ async fn ingest_inner(
                     .metrics
                     .record_nats_publish("submit", submit_started.elapsed());
                 tracing::warn!(error = %err, "ingest: NATS publish failed");
-                return finish(state, origins, origin.as_ref(), StatusCode::SERVICE_UNAVAILABLE);
+                return finish(
+                    state,
+                    origins,
+                    origin.as_ref(),
+                    StatusCode::SERVICE_UNAVAILABLE,
+                );
             }
         }
     }
@@ -294,7 +308,12 @@ async fn ingest_inner(
                 .metrics
                 .record_nats_publish("puback", puback_started.elapsed());
             tracing::warn!(error = %err, "ingest: NATS PubAck failed");
-            return finish(state, origins, origin.as_ref(), StatusCode::SERVICE_UNAVAILABLE);
+            return finish(
+                state,
+                origins,
+                origin.as_ref(),
+                StatusCode::SERVICE_UNAVAILABLE,
+            );
         }
     }
     state
@@ -380,7 +399,12 @@ async fn replay_inner(
         Ok(session) => session,
         Err(error) => {
             tracing::warn!(error = %error, "ingest: replay session key failed");
-            return finish(state, origins, origin.as_ref(), StatusCode::SERVICE_UNAVAILABLE);
+            return finish(
+                state,
+                origins,
+                origin.as_ref(),
+                StatusCode::SERVICE_UNAVAILABLE,
+            );
         }
     };
     let session = match crate::replay::session_open(session) {
@@ -388,7 +412,12 @@ async fn replay_inner(
         Err(rejection) => return reject_chunk(state, origins, origin.as_ref(), rejection),
     };
     let turmeric_store::replay::SessionKey::Open { dek, key_ref } = session else {
-        return finish(state, origins, origin.as_ref(), StatusCode::INTERNAL_SERVER_ERROR);
+        return finish(
+            state,
+            origins,
+            origin.as_ref(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+        );
     };
     let object_key = match turmeric_objects::keys::replay_key(
         &chunk.project_id,
@@ -410,7 +439,12 @@ async fn replay_inner(
         Ok(stored) => stored,
         Err(error) => {
             tracing::warn!(error = %error, "ingest: replay store failed");
-            return finish(state, origins, origin.as_ref(), StatusCode::SERVICE_UNAVAILABLE);
+            return finish(
+                state,
+                origins,
+                origin.as_ref(),
+                StatusCode::SERVICE_UNAVAILABLE,
+            );
         }
     };
     // Count durable storage even when index publication subsequently fails.
@@ -428,7 +462,12 @@ async fn replay_inner(
         Ok(payload) => payload,
         Err(error) => {
             tracing::warn!(error = %error, "ingest: replay index failed to serialize");
-            return finish(state, origins, origin.as_ref(), StatusCode::INTERNAL_SERVER_ERROR);
+            return finish(
+                state,
+                origins,
+                origin.as_ref(),
+                StatusCode::INTERNAL_SERVER_ERROR,
+            );
         }
     };
     if payload.len() > state.max_payload {
@@ -441,7 +480,12 @@ async fn replay_inner(
     }
     let Some(jetstream) = &state.jetstream else {
         tracing::warn!("ingest: no NATS connection");
-        return finish(state, origins, origin.as_ref(), StatusCode::SERVICE_UNAVAILABLE);
+        return finish(
+            state,
+            origins,
+            origin.as_ref(),
+            StatusCode::SERVICE_UNAVAILABLE,
+        );
     };
     let mut headers = async_nats::header::HeaderMap::new();
     headers.insert(NATS_MESSAGE_ID, chunk.chunk_id.to_string().as_str());
@@ -460,7 +504,12 @@ async fn replay_inner(
                 .metrics
                 .record_nats_publish("submit", submit_started.elapsed());
             tracing::warn!(error = %error, "ingest: replay index publish failed");
-            return finish(state, origins, origin.as_ref(), StatusCode::SERVICE_UNAVAILABLE);
+            return finish(
+                state,
+                origins,
+                origin.as_ref(),
+                StatusCode::SERVICE_UNAVAILABLE,
+            );
         }
     };
     state
@@ -472,7 +521,12 @@ async fn replay_inner(
             .metrics
             .record_nats_publish("puback", puback_started.elapsed());
         tracing::warn!(error = %error, "ingest: replay index PubAck failed");
-        return finish(state, origins, origin.as_ref(), StatusCode::SERVICE_UNAVAILABLE);
+        return finish(
+            state,
+            origins,
+            origin.as_ref(),
+            StatusCode::SERVICE_UNAVAILABLE,
+        );
     }
     state
         .metrics
@@ -687,12 +741,19 @@ mod tests {
     fn token() -> String {
         let now = chrono::Utc::now().timestamp();
         let project = PROJECT.get().expect("project fixture initialized").clone();
-        turmeric_token::mint(&turmeric_token::Claims {
-            kid: "k1".into(), project, origin: ORIGIN.into(),
-            session_id: "s1".into(), user: None, iat: now, exp: now + 3600,
-        }, KEY)
+        turmeric_token::mint(
+            &turmeric_token::Claims {
+                kid: "k1".into(),
+                project,
+                origin: ORIGIN.into(),
+                session_id: "s1".into(),
+                user: None,
+                iat: now,
+                exp: now + 3600,
+            },
+            KEY,
+        )
     }
-
 
     async fn state() -> Option<AppState> {
         let url = match std::env::var("TURMERIC_NATS_URL") {
@@ -704,8 +765,9 @@ mod tests {
         };
         let client = async_nats::connect(url).await.expect("connects to NATS");
         let max_payload = client.server_info().max_payload;
-        static PROJECTS: tokio::sync::OnceCell<Option<(Arc<turmeric_control::ProjectCache>, String)>> =
-            tokio::sync::OnceCell::const_new();
+        static PROJECTS: tokio::sync::OnceCell<
+            Option<(Arc<turmeric_control::ProjectCache>, String)>,
+        > = tokio::sync::OnceCell::const_new();
         let Some((projects, project)) = PROJECTS
             .get_or_init(|| crate::test_support::projects(ORIGIN, KEY))
             .await
@@ -757,7 +819,12 @@ mod tests {
             .await
             .expect("responds");
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-        assert!(response.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
+        assert!(
+            response
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -866,7 +933,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_rejected_request_records_the_rejection_reason_and_latency() {
-        let Some(mut state) = state().await else { return };
+        let Some(mut state) = state().await else {
+            return;
+        };
         let metrics = Metrics::in_memory();
         state.metrics = metrics.clone();
         state.jetstream = None;
@@ -893,7 +962,10 @@ mod tests {
         );
     }
 
-    async fn metrics_state(max_raw_bytes: usize, body_timeout: Duration) -> Option<(AppState, Metrics)> {
+    async fn metrics_state(
+        max_raw_bytes: usize,
+        body_timeout: Duration,
+    ) -> Option<(AppState, Metrics)> {
         let mut state = state().await?;
         state.max_raw_bytes = max_raw_bytes;
         state.body_timeout = body_timeout;
@@ -904,7 +976,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_body_the_reader_refuses_records_the_rejection_reason() {
-        let Some((state, metrics)) = metrics_state(1, Duration::from_secs(10)).await else { return };
+        let Some((state, metrics)) = metrics_state(1, Duration::from_secs(10)).await else {
+            return;
+        };
         let response = router(state)
             .oneshot(post_with(Some(ORIGIN), "xx", &token()))
             .await
@@ -918,7 +992,9 @@ mod tests {
             1
         );
 
-        let Some((state, metrics)) = metrics_state(524_288, Duration::from_secs(10)).await else { return };
+        let Some((state, metrics)) = metrics_state(524_288, Duration::from_secs(10)).await else {
+            return;
+        };
         let broken = futures_util::stream::once(async {
             Err::<&str, std::io::Error>(std::io::Error::other("closed"))
         });
@@ -938,7 +1014,9 @@ mod tests {
             1
         );
 
-        let Some((state, metrics)) = metrics_state(524_288, Duration::from_millis(20)).await else { return };
+        let Some((state, metrics)) = metrics_state(524_288, Duration::from_millis(20)).await else {
+            return;
+        };
         let stalled = futures_util::stream::pending::<Result<&str, std::io::Error>>();
         let request = HttpRequest::builder()
             .method("POST")

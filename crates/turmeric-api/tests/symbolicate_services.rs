@@ -104,16 +104,16 @@ async fn uploaded_map_symbolicates_the_inserted_error_row() {
     let broken =
         format!("/api/v1/projects/{project}/releases/{release}/sourcemaps/assets%2Fbroken.js.map");
     let invalid = router(state.clone())
-    .oneshot(
-        Request::builder()
-            .method("PUT")
-            .uri(broken)
-            .header(header::AUTHORIZATION, format!("Bearer {token}"))
-            .body(Body::from("not a sourcemap"))
-            .unwrap(),
-    )
-    .await
-    .unwrap();
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(broken)
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::from("not a sourcemap"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
     assert_eq!(invalid.status(), StatusCode::NO_CONTENT);
 
     let column = (JS.find("checkout").unwrap() + 1) as u32;

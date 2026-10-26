@@ -78,7 +78,7 @@ async fn project_keys_origins_and_ttl() {
             max_events_per_batch: 500,
             max_json_depth: 32,
         }),
-        projects: Arc::new(ProjectCache::with_ttl(c.clone(), ttl)), 
+        projects: Arc::new(ProjectCache::with_ttl(c.clone(), ttl)),
         body_timeout: Duration::from_secs(1),
         jetstream: Some(async_nats::jetstream::new(nats)),
         max_raw_bytes: 4096,

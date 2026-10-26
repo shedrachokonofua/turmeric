@@ -357,7 +357,10 @@ mod tests {
         let json = body("s1", serde_json::json!([{"type": 3}]));
         let err = accept(
             &limits(),
-            &ProjectIdentity { project_id: "dev".into(), allowed_origins: vec![ORIGIN.into()] },
+            &ProjectIdentity {
+                project_id: "dev".into(),
+                allowed_origins: vec![ORIGIN.into()],
+            },
             &replay_limits(),
             &keys,
             ChunkRequest {

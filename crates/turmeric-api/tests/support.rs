@@ -5,7 +5,10 @@ pub async fn control() -> Option<Control> {
     let url = match std::env::var("TURMERIC_DATABASE_URL") {
         Ok(url) => url,
         Err(_) => {
-            assert_ne!(std::env::var("TURMERIC_REQUIRE_SERVICES").as_deref(), Ok("1"));
+            assert_ne!(
+                std::env::var("TURMERIC_REQUIRE_SERVICES").as_deref(),
+                Ok("1")
+            );
             return None;
         }
     };
@@ -13,7 +16,6 @@ pub async fn control() -> Option<Control> {
     control.migrate().await.unwrap();
     Some(control)
 }
-
 
 pub async fn project_state(
     ch_project_id: &str,
@@ -23,7 +25,10 @@ pub async fn project_state(
 ) -> Option<(AppState, String, uuid::Uuid)> {
     let control = control().await?;
     let suffix = uuid::Uuid::new_v4().simple().to_string();
-    let org = control.create_org(&suffix, "API test", &Actor::Platform).await.unwrap();
+    let org = control
+        .create_org(&suffix, "API test", &Actor::Platform)
+        .await
+        .unwrap();
     let project = control
         .create_project(
             NewProject {

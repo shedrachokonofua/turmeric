@@ -24,7 +24,6 @@ use turmeric_ingest::handler::{self, AppState};
 use turmeric_ingest::pipeline::Limits;
 use turmeric_ingest::stream::{self, StreamSettings};
 
-
 #[path = "../src/test_support.rs"]
 mod test_support;
 
@@ -32,7 +31,6 @@ static STREAM: Mutex<()> = Mutex::const_new(());
 
 const ORIGIN: &str = "http://127.0.0.1:4173";
 const KEY: &[u8] = &[7u8; 32];
-
 
 fn token(project: &str, now: i64) -> String {
     turmeric_token::mint(
@@ -137,8 +135,6 @@ async fn post(app: axum::Router, token: &str, body: String) -> axum::response::R
     .await
     .expect("responds")
 }
-
-
 
 fn now() -> i64 {
     chrono::Utc::now().timestamp()

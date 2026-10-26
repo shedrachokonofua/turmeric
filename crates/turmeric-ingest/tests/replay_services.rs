@@ -119,7 +119,6 @@ async fn services() -> Option<(Storage, jetstream::Context, Client)> {
 #[path = "../src/test_support.rs"]
 mod test_support;
 
-
 async fn router(
     storage: Storage,
     js: jetstream::Context,

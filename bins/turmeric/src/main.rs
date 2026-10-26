@@ -264,7 +264,8 @@ fn run_api(config: &Config) -> Result<()> {
                 listen: config.api.listen,
                 clickhouse: clickhouse_client(config),
                 control: connect_control(config).await?,
-                sdk: turmeric_ingest::sdk_asset::sdk_asset().map(|asset| (asset.path.clone(), asset.integrity.clone())),
+                sdk: turmeric_ingest::sdk_asset::sdk_asset()
+                    .map(|asset| (asset.path.clone(), asset.integrity.clone())),
                 objects: object_storage(config)?,
                 kek_lookup: keks.map(turmeric_api::replay::kek_lookup),
             };
@@ -285,7 +286,10 @@ fn run_migrate(config: &Config) -> Result<()> {
         .context("starting the async runtime")?
         .block_on(async {
             let control = connect_control(config).await?;
-            control.migrate().await.context("applying the Postgres control-plane schema")?;
+            control
+                .migrate()
+                .await
+                .context("applying the Postgres control-plane schema")?;
             let client = clickhouse_client(config);
             turmeric_store::migrate(&client)
                 .await
@@ -456,10 +460,16 @@ fn run_worker(config: &Config) -> Result<()> {
                     turmeric_telemetry::metrics(),
                 ),
             ));
-            let projects = Some(std::sync::Arc::new(turmeric_control::RetentionCache::new(control.clone())));
+            let projects = Some(std::sync::Arc::new(turmeric_control::RetentionCache::new(
+                control.clone(),
+            )));
             let (stop, mut stopped) = tokio::sync::watch::channel(false);
             let mirror = tokio::spawn(turmeric_store::definitions::run(
-                control, clickhouse_client(config), async move { let _ = stopped.changed().await; },
+                control,
+                clickhouse_client(config),
+                async move {
+                    let _ = stopped.changed().await;
+                },
             ));
             let result = turmeric_store::writer::run(
                 js,
@@ -524,7 +534,9 @@ fn run_ingest(config: &Config) -> Result<()> {
     tokio::runtime::Runtime::new()
         .context("starting the async runtime")?
         .block_on(async {
-            let projects = std::sync::Arc::new(turmeric_control::ProjectCache::new(connect_control(config).await?));
+            let projects = std::sync::Arc::new(turmeric_control::ProjectCache::new(
+                connect_control(config).await?,
+            ));
             let settings = ingest_settings(config, projects)?;
             turmeric_ingest::serve::serve(settings, shutdown_signal()).await
         })
@@ -554,7 +566,10 @@ async fn shutdown_signal() {
     }
 }
 
-fn ingest_settings(config: &Config, projects: std::sync::Arc<turmeric_control::ProjectCache>) -> Result<turmeric_ingest::serve::ServeSettings> {
+fn ingest_settings(
+    config: &Config,
+    projects: std::sync::Arc<turmeric_control::ProjectCache>,
+) -> Result<turmeric_ingest::serve::ServeSettings> {
     use std::sync::Arc;
     use std::time::Duration;
     use turmeric_ingest::pipeline::Limits;
@@ -614,27 +629,46 @@ async fn mint_token(control: &Control, args: &MintArgs, now: i64) -> Result<Stri
     let project = match Uuid::parse_str(&args.project) {
         Ok(id) => projects.into_iter().find(|project| project.id == id),
         Err(_) => {
-            let mut matches = projects.into_iter().filter(|project| project.slug == args.project);
+            let mut matches = projects
+                .into_iter()
+                .filter(|project| project.slug == args.project);
             let project = matches.next();
-            if matches.next().is_some() { bail!("project slug is ambiguous; use --project UUID"); }
+            if matches.next().is_some() {
+                bail!("project slug is ambiguous; use --project UUID");
+            }
             project
         }
-    }.context("--project does not resolve to a database project")?;
+    }
+    .context("--project does not resolve to a database project")?;
     let details = control.read_project(project.id).await?;
-    if !details.origins.contains(&args.origin) { bail!("origin is not in project.allowed_origins"); }
-    if args.ttl_secs < 1 { bail!("--ttl-secs must be at least 1"); }
-    let exp = now.checked_add(args.ttl_secs).context("--ttl-secs overflows the token expiry")?;
+    if !details.origins.contains(&args.origin) {
+        bail!("origin is not in project.allowed_origins");
+    }
+    if args.ttl_secs < 1 {
+        bail!("--ttl-secs must be at least 1");
+    }
+    let exp = now
+        .checked_add(args.ttl_secs)
+        .context("--ttl-secs overflows the token expiry")?;
     let key = match &args.kid {
-        Some(kid) => control.signing_keys(project.id).await?.into_iter().find(|key| &key.kid == kid).context("--kid is not a project signing key")?,
+        Some(kid) => control
+            .signing_keys(project.id)
+            .await?
+            .into_iter()
+            .find(|key| &key.kid == kid)
+            .context("--kid is not a project signing key")?,
         None => details.signing_key,
     };
-    Ok(mint(&Claims {
-        kid: key.kid,
-        project: project.ch_project_id,
-        origin: args.origin.clone(),
-        session_id: args.session_id.clone(),
-        user: args.user.clone(),
-        iat: now,
-        exp,
-    }, &key.key_bytes))
+    Ok(mint(
+        &Claims {
+            kid: key.kid,
+            project: project.ch_project_id,
+            origin: args.origin.clone(),
+            session_id: args.session_id.clone(),
+            user: args.user.clone(),
+            iat: now,
+            exp,
+        },
+        &key.key_bytes,
+    ))
 }

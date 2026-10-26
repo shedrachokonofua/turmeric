@@ -558,7 +558,6 @@ pub fn kek_lookup(keks: std::sync::Arc<std::collections::BTreeMap<String, Vec<u8
 mod tests {
     use super::*;
 
-
     #[test]
     fn an_unreferenced_key_is_not_restored() {
         let mut events = serde_json::json!([{

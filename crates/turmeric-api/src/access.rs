@@ -57,7 +57,12 @@ pub(crate) async fn begin_audit<'a>(
 ) -> Result<Option<ProjectAudit<'a>>, Problem> {
     let project = project.ok_or_else(Problem::unauthorized)?;
     let principal = &principal.ok_or_else(Problem::unauthorized)?.0;
-    Ok(Some(state.control.begin_project_audit(project.id, &principal.actor, details).await?))
+    Ok(Some(
+        state
+            .control
+            .begin_project_audit(project.id, &principal.actor, details)
+            .await?,
+    ))
 }
 
 /// Commits the audit row only once its external mutation succeeded.

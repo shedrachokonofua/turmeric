@@ -9,7 +9,6 @@ pub mod events;
 pub mod replay;
 pub mod sourcemaps;
 
-
 use std::net::SocketAddr;
 use std::time::Instant;
 
@@ -96,10 +95,12 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/projects/{project}/releases/{release}/sourcemaps/{*path}",
             axum::routing::put(sourcemaps::put).delete(sourcemaps::delete),
         );
-    let api = api.merge(control::routes()).route_layer(middleware::from_fn_with_state(
-        state.clone(),
-        require_bearer,
-    ));
+    let api = api
+        .merge(control::routes())
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_bearer,
+        ));
     Router::new()
         .merge(api)
         .route("/api/v1/edge/config", get(edge::config_route))
@@ -146,17 +147,15 @@ async fn require_bearer(
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "));
     match presented {
-            Some(token) => match state.control.authenticate(token).await {
-                Ok(principal) => {
-                    request.extensions_mut().insert(principal);
-                    next.run(request).await
-                }
-                Err(turmeric_control::Error::Unauthorized) => {
-                    Problem::unauthorized().into_response()
-                }
-                Err(_) => Problem::internal().into_response(),
-            },
-            None => Problem::unauthorized().into_response(),
+        Some(token) => match state.control.authenticate(token).await {
+            Ok(principal) => {
+                request.extensions_mut().insert(principal);
+                next.run(request).await
+            }
+            Err(turmeric_control::Error::Unauthorized) => Problem::unauthorized().into_response(),
+            Err(_) => Problem::internal().into_response(),
+        },
+        None => Problem::unauthorized().into_response(),
     }
 }
 
@@ -243,4 +242,3 @@ impl IntoResponse for Problem {
         response
     }
 }
-

@@ -19,8 +19,6 @@ use turmeric_api::router;
 use turmeric_protocol::ingested::{IngestedBatch, IngestedEvent};
 use uuid::Uuid;
 
-
-
 fn clickhouse_url() -> Option<String> {
     match std::env::var("TURMERIC_CLICKHOUSE_URL") {
         Ok(url) => Some(url),
@@ -228,7 +226,8 @@ async fn counts_bucket_each_event_per_hour_in_utc() {
     insert(&url, &batch(&project, base, 4, &["s1"], &["$pageview"])).await;
 
     let (status, body) = get(
-        &app, &token,
+        &app,
+        &token,
         "/api/v1/events/counts?interval=hour&from=2026-10-20T00:00:00Z&to=2026-10-21T00:00:00Z",
     )
     .await;
@@ -257,7 +256,8 @@ async fn rows_of_another_project_are_never_returned() {
     assert_eq!(page["events"].as_array().expect("events").len(), 3);
 
     let (_, counts) = get(
-        &app, &token,
+        &app,
+        &token,
         "/api/v1/events/counts?from=2026-10-20T00:00:00Z&to=2026-10-21T00:00:00Z",
     )
     .await;
