@@ -24,7 +24,7 @@ impl Mirror {
     pub async fn poll(&mut self, control: &Control, client: &Client) -> Result<()> {
         for project in control.all_projects().await? {
             let mut cursor = (
-                self.watermarks.get(&project.id).copied().unwrap_or(DateTime::<Utc>::MIN_UTC),
+                self.watermarks.get(&project.id).copied().unwrap_or(DateTime::<Utc>::UNIX_EPOCH),
                 Uuid::nil(),
             );
             loop {
@@ -69,7 +69,7 @@ async fn insert(client: &Client, row: &MirrorDefinition) -> Result<()> {
         _ => anyhow::bail!("unknown definition kind"),
     };
     let mut value = json!({
-        "project_id": row.ch_project_id, key: row.name,
+        "project_id": row.ch_project_id, (key): row.name,
         "version": row.version, "deleted": u8::from(row.deleted),
         "updated_at": row.updated_at.format("%Y-%m-%d %H:%M:%S%.6f").to_string(),
     });

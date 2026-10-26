@@ -606,3 +606,75 @@ async fn definitions_crud() {
         }
     }
 }
+
+#[tokio::test]
+async fn http_definition_mirror_and_row_policies() {
+    let (Ok(pg), Ok(ch)) = (std::env::var("TURMERIC_DATABASE_URL"), std::env::var("TURMERIC_CLICKHOUSE_URL")) else {
+        assert_ne!(std::env::var("TURMERIC_REQUIRE_SERVICES").as_deref(), Ok("1"));
+        return;
+    };
+    let c = Control::connect(&pg).await.unwrap();
+    c.migrate().await.unwrap();
+    let admin = clickhouse::Client::default().with_url(&ch);
+    turmeric_store::migrate(&admin).await.unwrap();
+    let suffix = Uuid::new_v4().simple().to_string();
+    let org = c.create_org(&format!("mirror-{suffix}"), "Mirror", &Actor::Platform).await.unwrap();
+    let mut projects = Vec::new();
+    for label in ["a", "b"] {
+        projects.push(c.create_project(turmeric_control::NewProject {
+            org_id: org.id, slug: label.into(), name: label.into(),
+            ch_project_id: format!("mirror-{label}-{suffix}"),
+            origins: vec!["https://example.test".into()],
+            settings: turmeric_control::ProjectSettings::default(),
+        }, &Actor::Platform).await.unwrap().project);
+    }
+    let token = c.create_api_token(NewApiToken {
+        org: org.id, actor: Actor::Platform, scopes: Scope::ALL.to_vec(),
+        project: None, min_role: Role::Owner, expires_at: None,
+    }, &Actor::Platform).await.unwrap().plaintext;
+    let app = app(Some(c.clone()));
+    let mut mirror = turmeric_store::definitions::Mirror::default();
+    #[derive(clickhouse::Row, serde::Deserialize, Debug, PartialEq)]
+    struct State { version: u64, deleted: u8 }
+    for (kind, table) in [("virtual-events", "virtual_events"), ("property-rules", "property_rules"), ("lookup-tables", "lookup_tables"), ("endpoint-patterns", "endpoint_patterns")] {
+        let path = format!("/api/v1/projects/{}/definitions/{kind}/test", projects[0].id);
+        for (version, method) in [(1, "PUT"), (2, "PUT"), (3, "DELETE"), (4, "PUT")] {
+            let rows = if kind == "lookup-tables" && version == 1 { json!({"removed": 1, "kept": 2}) }
+                else if kind == "lookup-tables" { json!({"kept": version}) } else { json!({}) };
+            let (status, _) = send(&app, method, &path, &token, json!({"definition":{"revision":version}, "rows":rows})).await;
+            assert_eq!(status, if method == "DELETE" { StatusCode::NO_CONTENT } else { StatusCode::OK });
+            let unavailable = clickhouse::Client::default().with_url("http://127.0.0.1:1");
+            assert!(mirror.poll(&c, &unavailable).await.is_err());
+            mirror.poll(&c, &admin).await.unwrap();
+            // Replaying the inclusive boundary and rebuilding after a restart
+            // must not revive a removed lookup key.
+            mirror.poll(&c, &admin).await.unwrap();
+            turmeric_store::definitions::Mirror::default().poll(&c, &admin).await.unwrap();
+            let state = admin.query(&format!("SELECT version, deleted FROM turmeric.{table} FINAL WHERE project_id = ?"))
+                .bind(&projects[0].ch_project_id).fetch_one::<State>().await.unwrap();
+            assert_eq!(state, State { version, deleted: u8::from(method == "DELETE") });
+            if kind == "lookup-tables" {
+                let removed = admin.query("SELECT version, deleted FROM turmeric.lookup_rows FINAL WHERE project_id = ? AND key = 'removed'")
+                    .bind(&projects[0].ch_project_id).fetch_one::<State>().await.unwrap();
+                assert_eq!(removed, State { version, deleted: u8::from(version != 1) });
+            }
+        }
+    }
+    for project in &projects {
+        turmeric_chaccess::ensure_project(&admin, project).await.unwrap();
+        let credentials = turmeric_chaccess::ensure_project(&admin, project).await.unwrap();
+        let reader = clickhouse::Client::default().with_url(&ch).with_user(credentials.user).with_password(credentials.password);
+        for table in ["virtual_events", "property_rules", "lookup_tables", "endpoint_patterns", "lookup_rows"] {
+            let count = reader.query(&format!("SELECT count() FROM turmeric.{table} FINAL WHERE project_id = ?"))
+                .bind(&projects[0].ch_project_id).fetch_one::<u64>().await.unwrap();
+            assert_eq!(count, if project.id == projects[0].id { if table == "lookup_rows" { 2 } else { 1 } } else { 0 });
+        }
+    }
+    // Equal timestamps spanning multiple pages require the UUID tie-breaker.
+    sqlx::query("INSERT INTO definitions (id, project_id, kind, name, definition, version, updated_at) SELECT gen_random_uuid(), $1, 'virtual-events', 'boundary-' || i, '{}'::jsonb, 1, '2090-01-01'::timestamptz FROM generate_series(1, 130) i")
+        .bind(projects[0].id).execute(c.pool()).await.unwrap();
+    mirror.poll(&c, &admin).await.unwrap();
+    let count = admin.query("SELECT count() FROM turmeric.virtual_events FINAL WHERE project_id = ? AND startsWith(name, 'boundary-')")
+        .bind(&projects[0].ch_project_id).fetch_one::<u64>().await.unwrap();
+    assert_eq!(count, 130);
+}
