@@ -2915,6 +2915,7 @@ dependencies = [
  "turmeric-symbolicate",
  "turmeric-telemetry",
  "turmeric-token",
+ "url",
  "uuid",
 ]
 

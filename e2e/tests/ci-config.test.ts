@@ -27,12 +27,35 @@ test("e2e retains benchmark results and diagnostic artifacts on success and fail
     expect(ci.e2e.artifacts.paths).toContain(path);
   }
   expect(ci.e2e.after_script).toContain("mkdir -p e2e/logs");
-  expect(ci.e2e.after_script.join("\n")).toContain("cp /tmp/nats.log /tmp/clickhouse.log /tmp/minio.log e2e/logs/");
+  expect(ci.e2e.after_script.join("\n")).toContain("cp /tmp/postgres.log /tmp/nats.log /tmp/clickhouse.log /tmp/minio.log e2e/logs/");
+});
+
+test("CI image and services provide pinned Postgres 17", () => {
+  const digest = "sha256:858bb5e98eed02eb8cafbcdc007f9a65d1b613972028944a8ec2133ccaf80d27";
+  expect(docker).toContain(`COPY --from=docker.io/library/postgres:17-bookworm@${digest}`);
+  expect(docker).toContain("&& postgres --version");
+  expect(docker).toContain("&& initdb --version");
+  expect(docker).toContain("/usr/share/postgresql /usr/share/postgresql");
+  expect(docker).toContain("&& test -f /usr/share/postgresql/17/postgresql.conf.sample");
+  expect(docker).toContain("/usr/lib/postgresql/17/bin:/usr/local/go/bin:$PATH");
+
+  expect(ci[".services"].variables.TURMERIC_DATABASE_URL).toBe("postgres://turmeric@127.0.0.1:5432/turmeric");
+  const before = (ci[".services"].before_script as string[]).join("\n");
+  expect(before).toContain("deploy/ci/postgres.sh initdb -D /tmp/pg -U turmeric --auth=trust");
+  expect(before).toContain("deploy/ci/postgres.sh postgres -D /tmp/pg -h 127.0.0.1 -p 5432 -k /tmp -c jit=off");
+  expect(before).toContain("pg_isready -h 127.0.0.1 -p 5432 -U turmeric");
+  expect(before).toContain("createdb -h 127.0.0.1 -p 5432 -U turmeric turmeric");
+  expect(before).toContain("cat /tmp/postgres.log");
+
+  const compose = YAML.parse(read("../../deploy/dev/compose.yaml")) as Record<string, any>;
+  expect(compose.services.postgres.image).toBe(`docker.io/library/postgres:17-bookworm@${digest}`);
+  const taskfile = YAML.parse(read("../../Taskfile.yml")) as Record<string, any>;
+  expect(taskfile.env.TURMERIC_DATABASE_URL).toBe("{{.TEST_DATABASE_URL}}");
 });
 
 test("CI image installs pinned Go, xcaddy and Helm toolchain", () => {
   expect(docker).toMatch(/COPY --from=docker.io\/library\/golang:1\.26\.10-bookworm@sha256:fe3da92a5cb2881e4aa75e625cb0b7c50571632fb4cf340cbe53e6ccdcffdd51\s+\/usr\/local\/go \/usr\/local\/go/);
-  expect(docker).toContain("ENV PATH=/usr/local/go/bin:$PATH");
+  expect(docker).toContain("ENV PATH=/usr/lib/postgresql/17/bin:/usr/local/go/bin:$PATH");
   expect(docker).toContain("GOBIN=/usr/local/bin");
   expect(docker).toContain("go install github.com/caddyserver/xcaddy/cmd/xcaddy@v0.4.7");
   expect(docker).toMatch(/COPY --from=docker.io\/alpine\/helm:4\.3\.0@sha256:a6cf54599ccb99d90cf0712b30f03fdb3cab062e6b94e0418cc4db7e8a1464b2\s+\/usr\/bin\/helm \/usr\/local\/bin\/helm/);
@@ -73,7 +96,9 @@ test("CI image provisions the toolchain rust-toolchain.toml selects, offline", (
   expect(docker).toContain("&& cargo clippy --version");
   // Every pipeline rebuilds and publishes the image for its own commit, so a
   // pin change cannot leave a sandbox on a stale toolchain.
-  expect(ci["build:ci"].rules).toBeUndefined();
+  // build:ci tags the image by commit: jobs must consume that image, not
+  // main's last :latest (which never has an MR's Dockerfile changes).
+  expect(ci.default.image).toBe("$CI_REGISTRY_IMAGE/ci:$CI_COMMIT_SHA");
   expect(ci["build:ci"].script.join("\n")).toContain('"$IMAGE:$CI_COMMIT_SHA"');
 });
 

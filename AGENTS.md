@@ -9,14 +9,18 @@ Your own container has no Rust, Go or Caddy toolchain. Run builds and tests
 with Cicada's `ci_exec` tool: it runs your last pushed commit in the image
 this repository's own pipeline built for that commit (`deploy/ci`, published
 as `registry.gitlab.home.shdr.ch/so/turmeric/ci:<commit sha>`; Rust 1.99.0,
-Go, xcaddy, Helm, bun, node, Playwright Chromium, nats-server, clickhouse),
-and the sandbox persists for the session. Push first.
+Go, xcaddy, Helm, bun, node, Playwright Chromium, Postgres 17, nats-server,
+clickhouse), and the sandbox persists for the session. Push first.
 
 - Gate: the commands in `colony.gate.yaml` (cargo fmt/clippy/test, the SDK
   and UI bun checks).
 - Go module: `cd edge/caddy && test -z "$(gofmt -l .)" && go vet ./... && go test ./...`.
-- Services: start NATS, ClickHouse and MinIO inside the sandbox the way the
-  `.services` template in `.gitlab-ci.yml` does, then export
+- Services: start Postgres, NATS, ClickHouse and MinIO inside the sandbox the
+  way the `.services` template in `.gitlab-ci.yml` does (Postgres:
+  `rm -rf /tmp/pg && deploy/ci/postgres.sh initdb -D /tmp/pg -U turmeric
+  --auth=trust`, then `deploy/ci/postgres.sh postgres -D /tmp/pg -h 127.0.0.1
+  -p 5432 -k /tmp -c jit=off`, then `createdb -h 127.0.0.1 -p 5432 -U turmeric
+  turmeric`), then export `TURMERIC_DATABASE_URL`,
   `TURMERIC_NATS_URL`, `TURMERIC_CLICKHOUSE_URL`,
   `TURMERIC_S3_ENDPOINT`, `TURMERIC_S3_BUCKET`, `TURMERIC_S3_REGION`,
   `TURMERIC_S3_ACCESS_KEY_ID`, `TURMERIC_S3_SECRET_ACCESS_KEY` and

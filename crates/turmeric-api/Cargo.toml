@@ -37,4 +37,5 @@ turmeric-store.workspace = true
 turmeric-symbolicate.workspace = true
 async-nats.workspace = true
 futures-util.workspace = true
+url.workspace = true
 uuid = { workspace = true, features = ["v4"] }

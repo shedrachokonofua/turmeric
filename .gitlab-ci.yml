@@ -3,8 +3,8 @@
 # Stages:
 #   prepare — the CI base image (deploy/ci), rebuilt when its inputs change.
 #   check   — Rust fmt/clippy/build, Go fmt/vet/test, and xcaddy build/adapt.
-#   test    — cargo test --workspace with NATS and ClickHouse started inside
-#             the job from the CI image (.services).
+#   test    — cargo test --workspace with Postgres, NATS, ClickHouse and MinIO
+#             started inside the job from the CI image (.services).
 #   images  — buildah build of the turmeric image, on main and tags.
 #
 # The runner tags, the .buildah template, registry login, image naming and
@@ -34,11 +34,12 @@ workflow:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
 
-# Check/test jobs run in the CI image (deploy/ci): Rust, curl, nats-server,
-# clickhouse, bun, Go, xcaddy and Helm. A pipeline that edits deploy/ci tests
-# against the image it just built (build:ci below).
+# Check/test jobs run in the CI image this pipeline's build:ci produced
+# (deploy/ci): Rust, curl, Postgres, nats-server, clickhouse, minio, bun, Go,
+# xcaddy and Helm. The image is tagged by commit, so a Dockerfile change is
+# tested by the pipeline that made it, not by main's last :latest.
 default:
-  image: $CI_REGISTRY_IMAGE/ci:latest
+  image: $CI_REGISTRY_IMAGE/ci:$CI_COMMIT_SHA
   interruptible: true
 
 .buildah:
@@ -88,13 +89,18 @@ build:ci:
     - job: build:ci
       optional: true
 
-# NATS (JetStream), ClickHouse and MinIO inside the job, from the CI image's
-# own binaries, each with a readiness check that fails the job. Tests that need
-# them read TURMERIC_NATS_URL / TURMERIC_CLICKHOUSE_URL / TURMERIC_S3_ENDPOINT;
-# with TURMERIC_REQUIRE_SERVICES=1 a test that would skip for a missing
-# service fails instead. MinIO listens on 9002: ClickHouse owns 9000.
+# Postgres 17, NATS (JetStream), ClickHouse and MinIO inside the job, from the
+# CI image's own binaries, each with a readiness check that fails the job.
+# Tests that need them read TURMERIC_DATABASE_URL / TURMERIC_NATS_URL /
+# TURMERIC_CLICKHOUSE_URL / TURMERIC_S3_ENDPOINT; with
+# TURMERIC_REQUIRE_SERVICES=1 a test that would skip for a missing service
+# fails instead. MinIO listens on 9002: ClickHouse owns 9000. The Postgres
+# cluster is throwaway: initdb and its data directory live under /tmp, trust
+# auth applies only to this job's local test user. When the job runs as root,
+# deploy/ci/postgres.sh drops to the image's postgres user for the server.
 .services:
   variables:
+    TURMERIC_DATABASE_URL: "postgres://turmeric@127.0.0.1:5432/turmeric"
     TURMERIC_NATS_URL: "nats://127.0.0.1:4222"
     TURMERIC_CLICKHOUSE_URL: "http://127.0.0.1:8123"
     TURMERIC_S3_ENDPOINT: "http://127.0.0.1:9002"
@@ -104,6 +110,14 @@ build:ci:
     TURMERIC_S3_SECRET_ACCESS_KEY: "minio-secret"
     TURMERIC_REQUIRE_SERVICES: "1"
   before_script:
+    - rm -rf /tmp/pg
+    - deploy/ci/postgres.sh initdb -D /tmp/pg -U turmeric --auth=trust
+    # JIT is off: the tests never exercise it, so the copied server does not
+    # depend on the base image's LLVM version.
+    - (deploy/ci/postgres.sh postgres -D /tmp/pg -h 127.0.0.1 -p 5432 -k /tmp -c jit=off >/tmp/postgres.log 2>&1 &)
+    - for i in $(seq 1 30); do pg_isready -h 127.0.0.1 -p 5432 -U turmeric >/dev/null 2>&1 && break || sleep 1; done
+    - pg_isready -h 127.0.0.1 -p 5432 -U turmeric || { cat /tmp/postgres.log; exit 1; }
+    - createdb -h 127.0.0.1 -p 5432 -U turmeric turmeric || { cat /tmp/postgres.log; exit 1; }
     - mkdir -p /tmp/nats-js && (nats-server -js -sd /tmp/nats-js -a 127.0.0.1 -p 4222 -m 8222 >/tmp/nats.log 2>&1 &)
     - mkdir -p /tmp/clickhouse && (cd /tmp/clickhouse && clickhouse server >/tmp/clickhouse.log 2>&1 &)
     - for i in $(seq 1 30); do curl -fsS -o /dev/null "http://127.0.0.1:8222/healthz?js-enabled-only=true" && break || sleep 1; done
@@ -217,7 +231,7 @@ e2e:
     - cd e2e && bun install --frozen-lockfile && bunx tsc --noEmit && bun test tests/ci-config.test.ts && bunx playwright test
   after_script:
     - mkdir -p e2e/logs
-    - cp /tmp/nats.log /tmp/clickhouse.log /tmp/minio.log e2e/logs/ 2>/dev/null || true
+    - cp /tmp/postgres.log /tmp/nats.log /tmp/clickhouse.log /tmp/minio.log e2e/logs/ 2>/dev/null || true
   artifacts:
     when: always
     paths:

@@ -2,6 +2,8 @@ version: "3"
 
 vars:
   COMPOSE_FILE: deploy/dev/compose.yaml
+  TEST_DATABASE_URL:
+    sh: echo "${TURMERIC_DATABASE_URL:-postgres://turmeric@localhost:5432/turmeric}"
   TEST_NATS_URL:
     sh: echo "${TURMERIC_NATS_URL:-nats://localhost:4222}"
   TEST_CLICKHOUSE_URL:
@@ -20,6 +22,7 @@ vars:
     sh: echo "${TURMERIC_CADDY_BIN:-$PWD/.caddy/caddy}"
 
 env:
+  TURMERIC_DATABASE_URL: "{{.TEST_DATABASE_URL}}"
   TURMERIC_NATS_URL: "{{.TEST_NATS_URL}}"
   TURMERIC_CLICKHOUSE_URL: "{{.TEST_CLICKHOUSE_URL}}"
   TURMERIC_CADDY_BIN: "{{.TEST_CADDY_BIN}}"
@@ -36,7 +39,7 @@ tasks:
       - task: test
 
   dev:up:
-    desc: Start the dev stack (NATS 2.11 + JetStream, ClickHouse 26.6)
+    desc: Start the dev stack (Postgres 17, NATS 2.11 + JetStream, ClickHouse 26.6, MinIO)
     cmds:
       - docker compose -f {{.COMPOSE_FILE}} up -d --wait
       - docker compose -f {{.COMPOSE_FILE}} ps
