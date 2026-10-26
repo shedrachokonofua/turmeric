@@ -12,7 +12,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
+use turmeric_control::{Control, NewProject, ProjectSettings};
 use turmeric_token::{Claims, mint};
+use uuid::Uuid;
 
 use crate::config::Config;
 
@@ -46,6 +48,11 @@ enum Command {
     Ingest,
     /// Serve the read API and the embedded UI over ClickHouse.
     Api,
+    /// Create the first org, project, signing key or edge credential (spec §4).
+    Bootstrap {
+        #[command(subcommand)]
+        command: BootstrapCommand,
+    },
     /// Apply the ClickHouse schema. Safe to run again.
     Migrate,
     /// Write batches from NATS JetStream into ClickHouse until shutdown.
@@ -77,6 +84,99 @@ struct MintArgs {
     ttl_secs: i64,
 }
 
+#[derive(Subcommand)]
+enum BootstrapCommand {
+    /// Create an organisation.
+    Org {
+        #[command(subcommand)]
+        command: OrgCommand,
+    },
+    Project {
+        #[command(subcommand)]
+        command: ProjectCommand,
+    },
+    /// Create an edge credential and print its secret once.
+    EdgeCredential {
+        #[command(subcommand)]
+        command: EdgeCredentialCommand,
+    },
+    /// Rotate the project's active signing key; earlier keys keep verifying.
+    SigningKey {
+        #[command(subcommand)]
+        command: SigningKeyCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum OrgCommand {
+    /// Create an organisation.
+    Create(OrgCreateArgs),
+}
+
+#[derive(Subcommand)]
+enum ProjectCommand {
+    /// Create a project with its origins, settings and first signing key.
+    Create(ProjectCreateArgs),
+}
+
+#[derive(Subcommand)]
+enum EdgeCredentialCommand {
+    /// Create an edge credential and print its secret once.
+    Create(EdgeCredentialCreateArgs),
+}
+
+#[derive(Subcommand)]
+enum SigningKeyCommand {
+    /// Generate a new active key and retire the previous active one.
+    Rotate(SigningKeyRotateArgs),
+}
+
+#[derive(Args)]
+struct OrgCreateArgs {
+    /// Stable organisation identifier, `^[a-z0-9_-]{1,64}$`.
+    #[arg(long)]
+    slug: String,
+    /// Display name; defaults to the slug.
+    #[arg(long)]
+    name: Option<String>,
+}
+
+#[derive(Args)]
+struct ProjectCreateArgs {
+    /// Organisation slug, as `bootstrap org create` prints it.
+    #[arg(long)]
+    org: String,
+    /// Stable project identifier, `^[a-z0-9_-]{1,64}$`.
+    #[arg(long)]
+    slug: String,
+    /// Display name.
+    #[arg(long)]
+    name: String,
+    /// Browser origin, repeatable. `--origins` is an alias.
+    #[arg(long = "origin", alias = "origins", required = true)]
+    origins: Vec<String>,
+    /// ClickHouse `project_id`; defaults to the slug.
+    #[arg(long)]
+    ch_project_id: Option<String>,
+}
+
+#[derive(Args)]
+struct EdgeCredentialCreateArgs {
+    /// Project UUID, as `bootstrap project create` prints it.
+    #[arg(long)]
+    project: Uuid,
+    /// Operator-facing credential name.
+    #[arg(long, default_value = "default")]
+    name: String,
+}
+
+#[derive(Args)]
+struct SigningKeyRotateArgs {
+    /// Project UUID.
+    #[arg(long)]
+    project: Uuid,
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
@@ -100,6 +200,12 @@ fn main() -> Result<()> {
                 .with_context(|| format!("loading {}", cli.config.display()))?;
             let _telemetry = init_telemetry("api");
             run_api(&config)
+        }
+        Command::Bootstrap { command } => {
+            let config = Config::load(&cli.config)
+                .with_context(|| format!("loading {}", cli.config.display()))?;
+            let _telemetry = init_telemetry("bootstrap");
+            run_bootstrap(&config, command)
         }
         Command::Migrate => {
             let config = Config::load(&cli.config)
@@ -130,24 +236,26 @@ fn run_api(config: &Config) -> Result<()> {
         .replay
         .as_ref()
         .map(|replay| Arc::new(replay.keks.clone()));
-    let settings = turmeric_api::ServeSettings {
-        listen: config.api.listen,
-        project_id: config.project.id.clone(),
-        api_token: config.project.api_token.clone().unwrap_or_default(),
-        clickhouse: clickhouse_client(config),
-        edge: edge_settings(config),
-        objects: object_storage(config)?,
-        kek_lookup: keks.map(turmeric_api::replay::kek_lookup),
-    };
     tokio::runtime::Runtime::new()
         .context("starting the async runtime")?
-        .block_on(turmeric_api::serve(settings, shutdown_signal()))
+        .block_on(async {
+            let settings = turmeric_api::ServeSettings {
+                listen: config.api.listen,
+                project_id: config.project.id.clone(),
+                api_token: config.project.api_token.clone().unwrap_or_default(),
+                clickhouse: clickhouse_client(config),
+                edge: edge_settings(config).await?,
+                objects: object_storage(config)?,
+                kek_lookup: keks.map(turmeric_api::replay::kek_lookup),
+            };
+            turmeric_api::serve(settings, shutdown_signal()).await
+        })
 }
 
-/// The edge-credential state the API's `/api/v1/edge/config` route checks:
-/// credentials from the config, the one active signing key, and the token and
-/// remote-config policy. Empty credentials disable the endpoint entirely.
-fn edge_settings(config: &Config) -> turmeric_api::EdgeSettings {
+/// The edge's static project state from the config, plus the control-plane
+/// pool when `[control]` is configured. With the pool, the route reads every
+/// project field from Postgres; without it, it keeps the static path.
+async fn edge_settings(config: &Config) -> Result<turmeric_api::EdgeSettings> {
     use turmeric_ingest::sdk_asset::sdk_asset;
 
     let project = &config.project;
@@ -157,7 +265,15 @@ fn edge_settings(config: &Config) -> turmeric_api::EdgeSettings {
         .and_then(|kid| project.signing_keys.get(kid))
         .cloned()
         .unwrap_or_default();
-    turmeric_api::EdgeSettings {
+    let control = match &config.control {
+        Some(control) => Some(
+            Control::connect(&control.database_url)
+                .await
+                .context("connecting to the control-plane database")?,
+        ),
+        None => None,
+    };
+    Ok(turmeric_api::EdgeSettings {
         credentials: project.edge_credentials.clone(),
         active_kid: project.active_kid.clone().unwrap_or_default(),
         active_key,
@@ -183,17 +299,123 @@ fn edge_settings(config: &Config) -> turmeric_api::EdgeSettings {
             "sample_rate": project.remote_config.sample_rate,
             "vitals": project.remote_config.vitals,
         }),
-    }
+        control,
+    })
 }
 
+/// Postgres control-plane migrations run before the ClickHouse schema, so the
+/// edge config endpoint can read its first rows as soon as the API starts.
 fn run_migrate(config: &Config) -> Result<()> {
     tokio::runtime::Runtime::new()
         .context("starting the async runtime")?
         .block_on(async {
+            if let Some(control) = &config.control {
+                let control = Control::connect(&control.database_url)
+                    .await
+                    .context("connecting to the control-plane database")?;
+                control
+                    .migrate()
+                    .await
+                    .context("applying the Postgres control-plane schema")?;
+                tracing::info!(event = "control.migrate", "control-plane schema is current");
+            }
             let client = clickhouse_client(config);
             turmeric_store::migrate(&client)
                 .await
-                .context("applying the schema")
+                .context("applying the ClickHouse schema")
+        })
+}
+
+/// Runs one operator bootstrap action. Values go to stdout because an edge
+/// credential's secret is shown exactly once and must not enter logs.
+fn run_bootstrap(config: &Config, command: BootstrapCommand) -> Result<()> {
+    let control = config
+        .control
+        .as_ref()
+        .context("bootstrap needs [control] database_url or TURMERIC_DATABASE_URL")?;
+    tokio::runtime::Runtime::new()
+        .context("starting the async runtime")?
+        .block_on(async {
+            let control = Control::connect(&control.database_url)
+                .await
+                .context("connecting to the control-plane database")?;
+            match command {
+                BootstrapCommand::Org {
+                    command: OrgCommand::Create(args),
+                } => {
+                    let name = args.name.unwrap_or_else(|| args.slug.clone());
+                    let org = control.create_org(&args.slug, &name).await?;
+                    tracing::info!(
+                        event = "bootstrap.org.created",
+                        org_id = %org.id,
+                        slug = %org.slug,
+                        "created organisation"
+                    );
+                    println!("org_id={}", org.id);
+                    println!("slug={}", org.slug);
+                    println!("name={}", org.name);
+                }
+                BootstrapCommand::Project {
+                    command: ProjectCommand::Create(args),
+                } => {
+                    let org = control
+                        .org_by_slug(&args.org)
+                        .await
+                        .with_context(|| format!("looking up org {:?}", args.org))?;
+                    let ch_project_id = args.ch_project_id.unwrap_or_else(|| args.slug.clone());
+                    let created = control
+                        .create_project(NewProject {
+                            org_id: org.id,
+                            slug: args.slug,
+                            name: args.name,
+                            ch_project_id,
+                            origins: args.origins,
+                            settings: ProjectSettings::default(),
+                        })
+                        .await?;
+                    tracing::info!(
+                        event = "bootstrap.project.created",
+                        project_id = %created.project.id,
+                        org_id = %created.project.org_id,
+                        slug = %created.project.slug,
+                        "created project"
+                    );
+                    println!("project_id={}", created.project.id);
+                    println!("org_id={}", created.project.org_id);
+                    println!("slug={}", created.project.slug);
+                    println!("ch_project_id={}", created.project.ch_project_id);
+                    println!("signing_kid={}", created.signing_key.kid);
+                }
+                BootstrapCommand::EdgeCredential {
+                    command: EdgeCredentialCommand::Create(args),
+                } => {
+                    let created = control
+                        .create_edge_credential(args.project, &args.name)
+                        .await?;
+                    tracing::info!(
+                        event = "bootstrap.edge_credential.created",
+                        edge_credential_id = %created.credential.id,
+                        project_id = %created.credential.project_id,
+                        "created edge credential"
+                    );
+                    println!("edge_credential_id={}", created.credential.id);
+                    println!("project_id={}", created.credential.project_id);
+                    println!("secret={}", created.secret);
+                }
+                BootstrapCommand::SigningKey {
+                    command: SigningKeyCommand::Rotate(args),
+                } => {
+                    let key = control.rotate_signing_key(args.project).await?;
+                    tracing::info!(
+                        event = "bootstrap.signing_key.rotated",
+                        project_id = %key.project_id,
+                        kid = %key.kid,
+                        "rotated signing key"
+                    );
+                    println!("signing_kid={}", key.kid);
+                }
+            }
+            Ok(())
         })
 }
 

@@ -409,6 +409,8 @@ Smoke: `cargo run -p turmeric-symbolicate --example fixture`.
 
 Control plane: orgs, projects, members, roles, API tokens (hashed), signing keys, edge credentials, quotas, retention policies, definitions, scanners and scouts, insights and dashboards, cohorts, LLM policy, audit log (OCSF-exportable), usage. Async query jobs and leases use daimyo's advisory-lock plus `NOTIFY` pattern.
 
+The M4 control schema adds migration targets in Postgres itself: `turmeric migrate` applies the embedded `turmeric-control` migrations before the ClickHouse schema, recording version and SHA-256 checksum under an advisory lock. `turmeric bootstrap` creates the first org, project, signing key and edge credential. `GET /api/v1/edge/config` selects a project with the additive `X-Turmeric-Project` header and authenticates its credential against the database when `[control]` is configured; when it is absent the static config path remains until M4-08.
+
 ## 9. Identity
 
 - An anonymous ID is minted per device. `identify` (or identity from the edge) records the mapping; resolution happens at read time through the dictionary.

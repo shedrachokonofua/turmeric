@@ -6,6 +6,8 @@ This is the shared Rust ingest, Go edge, and TypeScript SDK contract. `edge-conf
 
 The edge fetches `GET /api/v1/edge/config` from the turmeric API with `Authorization: Bearer <credential>` using its project-scoped edge credential. Never expose this credential or the signing key to the browser. A successful response is `200 application/json`, with `Cache-Control: no-store`. Missing or incorrect credentials return `401 application/problem+json` using RFC 9457. Producers emit fields in this order:
 
+The edge also sends `X-Turmeric-Project: <project UUID>` to select the project; the header is additive, and the response keeps exactly the nine keys below with `project` still the ClickHouse `project_id`. A missing or malformed project, an unknown project, a credential that belongs to another project, and a revoked credential are all `401`. When the control plane is configured, every request reads the credential hash, active signing key, origins and settings from Postgres, so rotation and revocation take effect on the next request without restarting the edge.
+
 1. `v`: integer `1`.
 2. `project`: nonempty project ID.
 3. `signing_key`: `{kid, key}` in that order. `key` is canonical, unpadded base64url decoding to at least 32 bytes. Return only the active key, never the key ring.
