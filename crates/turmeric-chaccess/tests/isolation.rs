@@ -16,9 +16,8 @@ use serde::Deserialize;
 use turmeric_chaccess::{Credentials, Limits};
 use turmeric_control::Project;
 use turmeric_protocol::ingested::{
-    IngestedAttribution, IngestedBatch, IngestedErrorRecord, IngestedErrors,
-    IngestedEvent, IngestedNetwork, IngestedNetworkRecord, IngestedTiming, IngestedVitalRecord,
-    IngestedVitals,
+    IngestedAttribution, IngestedBatch, IngestedErrorRecord, IngestedErrors, IngestedEvent,
+    IngestedNetwork, IngestedNetworkRecord, IngestedTiming, IngestedVitalRecord, IngestedVitals,
 };
 use turmeric_protocol::replay_index::{IngestedReplayIndex, ReplayChunk};
 use uuid::Uuid;
@@ -280,7 +279,9 @@ fn as_user(url: &str, credentials: &Credentials) -> Client {
 async fn per_project_users_see_only_their_own_rows() {
     let Some(url) = clickhouse_url() else { return };
     let admin = turmeric_store::client(&url, "default", "");
-    turmeric_store::migrate(&admin).await.expect("migrate schema");
+    turmeric_store::migrate(&admin)
+        .await
+        .expect("migrate schema");
 
     let suffix = Uuid::new_v4().simple().to_string();
     let a_id = format!("cha-{suffix}a");
@@ -294,7 +295,14 @@ async fn per_project_users_see_only_their_own_rows() {
     seed(&admin, &b_id, "b").await;
     // Force merges so AggregatingMergeTree state and FINAL paths are what the
     // assertions read, not unmerged parts.
-    for table in ["events", "sessions", "network", "errors", "vitals", "replay_index"] {
+    for table in [
+        "events",
+        "sessions",
+        "network",
+        "errors",
+        "vitals",
+        "replay_index",
+    ] {
         admin
             .query(&format!("OPTIMIZE TABLE turmeric.{table} FINAL"))
             .execute()
@@ -319,7 +327,13 @@ async fn per_project_users_see_only_their_own_rows() {
         .expect("provision empty");
     let added = format!("chaccess_{suffix}");
     admin.query(&format!("CREATE TABLE turmeric.{added} (project_id String, secret String) ENGINE = MergeTree ORDER BY project_id")).execute().await.expect("new table");
-    admin.query(&format!("INSERT INTO turmeric.{added} VALUES ('{a_id}', 'a'), ('{b_id}', 'b')")).execute().await.expect("new table seed");
+    admin
+        .query(&format!(
+            "INSERT INTO turmeric.{added} VALUES ('{a_id}', 'a'), ('{b_id}', 'b')"
+        ))
+        .execute()
+        .await
+        .expect("new table seed");
     // Re-provision is idempotent — and rotates the password, so the original
     // A credentials no longer authenticate.
     let creds_a2 = turmeric_chaccess::ensure_project(&admin, &a)
@@ -337,7 +351,15 @@ async fn per_project_users_see_only_their_own_rows() {
     let a_client = as_user(&url, &creds_a2);
     let b_client = as_user(&url, &creds_b);
     let empty_client = as_user(&url, &creds_empty);
-    assert_eq!(count(&a_client, &format!("SELECT count() AS rows FROM turmeric.{added}")).await, 1, "re-provision covers newly added table");
+    assert_eq!(
+        count(
+            &a_client,
+            &format!("SELECT count() AS rows FROM turmeric.{added}")
+        )
+        .await,
+        1,
+        "re-provision covers newly added table"
+    );
 
     // Case 1 + 4: each user sees exactly its own rows; the empty project is
     // indistinguishable from a wrong project.
@@ -347,14 +369,21 @@ async fn per_project_users_see_only_their_own_rows() {
         assert_eq!(count(&b_client, &sql).await, 1, "B in {table}");
         assert_eq!(count(&empty_client, &sql).await, 0, "empty in {table}");
         // Explicit wrong-project predicate still returns zero, not an error.
-        let wrong = format!(
-            "SELECT count() AS rows FROM turmeric.{table} WHERE project_id = '{b_id}'"
+        let wrong =
+            format!("SELECT count() AS rows FROM turmeric.{table} WHERE project_id = '{b_id}'");
+        assert_eq!(
+            count(&a_client, &wrong).await,
+            0,
+            "A asking for B in {table}"
         );
-        assert_eq!(count(&a_client, &wrong).await, 0, "A asking for B in {table}");
     }
     // Sessions: aggregating table via FINAL and via merge functions.
     assert_eq!(
-        count(&a_client, "SELECT count() AS rows FROM turmeric.sessions FINAL").await,
+        count(
+            &a_client,
+            "SELECT count() AS rows FROM turmeric.sessions FINAL"
+        )
+        .await,
         1,
         "A sessions FINAL"
     );
@@ -377,16 +406,33 @@ async fn per_project_users_see_only_their_own_rows() {
         "A sessions FINAL countMerge"
     );
     assert_eq!(
-        count(&b_client, "SELECT count() AS rows FROM turmeric.sessions FINAL").await,
+        count(
+            &b_client,
+            "SELECT count() AS rows FROM turmeric.sessions FINAL"
+        )
+        .await,
         1,
         "B sessions FINAL"
     );
     assert_eq!(
-        count(&empty_client, "SELECT count() AS rows FROM turmeric.sessions FINAL").await,
+        count(
+            &empty_client,
+            "SELECT count() AS rows FROM turmeric.sessions FINAL"
+        )
+        .await,
         0,
         "empty sessions FINAL"
     );
-    assert_eq!(count(&a_client, &format!("SELECT count() AS rows FROM turmeric.sessions FINAL WHERE project_id = '{b_id}'")).await, 0);
+    assert_eq!(
+        count(
+            &a_client,
+            &format!(
+                "SELECT count() AS rows FROM turmeric.sessions FINAL WHERE project_id = '{b_id}'"
+            )
+        )
+        .await,
+        0
+    );
 
     // A plain view over a policy-protected table must not widen the policy:
     // if it ran with definer rights, A would see B's session too.
@@ -449,10 +495,7 @@ async fn per_project_users_see_only_their_own_rows() {
             "SELECT count() AS rows FROM postgresql('127.0.0.1:5432', 'turmeric', 't', 'u', 'p')",
             "postgresql() table function",
         ),
-        (
-            "SELECT count() AS rows FROM system.parts",
-            "system.parts",
-        ),
+        ("SELECT count() AS rows FROM system.parts", "system.parts"),
         (
             "SELECT count() AS rows FROM system.query_log",
             "system.query_log",
@@ -484,7 +527,10 @@ async fn per_project_users_see_only_their_own_rows() {
             "INSERT",
         ),
         ("ALTER TABLE turmeric.events DELETE WHERE 1", "ALTER DELETE"),
-        ("ALTER TABLE turmeric.events UPDATE project_id = 'x' WHERE 1", "ALTER UPDATE"),
+        (
+            "ALTER TABLE turmeric.events UPDATE project_id = 'x' WHERE 1",
+            "ALTER UPDATE",
+        ),
         ("DELETE FROM turmeric.events WHERE 1", "lightweight DELETE"),
         ("TRUNCATE TABLE turmeric.events", "TRUNCATE"),
         ("CREATE TABLE turmeric.pwn (x UInt8)", "CREATE TABLE"),
@@ -550,7 +596,10 @@ async fn per_project_users_see_only_their_own_rows() {
         .fetch_one::<Count>()
         .await;
     let quota_error = quota_result.expect_err("tiny quota must reject reads");
-    assert!(quota_error.to_string().contains("QUOTA_EXCEEDED"), "{quota_error}");
+    assert!(
+        quota_error.to_string().contains("QUOTA_EXCEEDED"),
+        "{quota_error}"
+    );
     // Restore production limits and a fresh password.
     let creds_final = turmeric_chaccess::ensure_project(&admin, &a)
         .await
@@ -607,7 +656,11 @@ async fn per_project_users_see_only_their_own_rows() {
     assert_eq!(remaining.rows, 0, "deprovision drops every policy");
 
     // Cleanup so a re-run starts from known users.
-    admin.query(&format!("DROP TABLE turmeric.{added}")).execute().await.expect("drop added table");
+    admin
+        .query(&format!("DROP TABLE turmeric.{added}"))
+        .execute()
+        .await
+        .expect("drop added table");
     for p in [&a, &b] {
         turmeric_chaccess::deprovision(&admin, p)
             .await

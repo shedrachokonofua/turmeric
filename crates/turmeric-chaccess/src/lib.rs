@@ -239,14 +239,7 @@ async fn ensure_shared(admin: &Client, limits: Limits) -> Result<()> {
     // revokes make a hand-added grant visible as drift this call removes.
     // ClickHouse has no `REVOKE IF EXISTS`, and revoking an unheld privilege
     // succeeds, so the call is safe on every provision.
-    for function in [
-        "remote",
-        "url",
-        "file",
-        "s3",
-        "postgres",
-        "mysql",
-    ] {
+    for function in ["remote", "url", "file", "s3", "postgres", "mysql"] {
         admin
             .query(&format!("REVOKE {function} ON *.* FROM {ROLE}"))
             .execute()
@@ -347,7 +340,10 @@ pub async fn ensure_project_with_limits(
         }
     }
     // Do not expose a newly created user until every policy is installed.
-    admin.query(&format!("GRANT {ROLE} TO {sql_user}")).execute().await?;
+    admin
+        .query(&format!("GRANT {ROLE} TO {sql_user}"))
+        .execute()
+        .await?;
     tracing::info!(
         event = "chaccess.project.ensured",
         user = %user,
@@ -365,7 +361,8 @@ pub async fn rotate_password(admin: &Client, project: &Project) -> Result<Creden
     admin
         .query(&format!(
             "ALTER USER {} IDENTIFIED BY {}",
-            ident(&user), literal(&password)
+            ident(&user),
+            literal(&password)
         ))
         .execute()
         .await?;
