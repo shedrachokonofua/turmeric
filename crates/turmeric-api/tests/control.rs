@@ -491,7 +491,13 @@ async fn definitions_crud() {
         "endpoint-patterns",
     ] {
         let base = format!("/api/v1/projects/{id}/definitions/{kind}");
-        let path = format!("{base}/test");
+        // Endpoint patterns are addressed by their URL-encoded pattern.
+        let (encoded, name) = if kind == "endpoint-patterns" {
+            ("%2Fusers%2F%3Aid", "/users/:id")
+        } else {
+            ("test", "test")
+        };
+        let path = format!("{base}/{encoded}");
         assert_eq!(
             send(&a, "PUT", &path, &read_token, json!({"definition":{}}))
                 .await
@@ -521,6 +527,18 @@ async fn definitions_crud() {
         let rows = if kind == "lookup-tables" {
             json!({"key":{"label":"value"},"removed":42})
         } else {
+            assert_eq!(
+                send(
+                    &a,
+                    "PUT",
+                    &path,
+                    &token,
+                    json!({"definition":{},"rows":{"key":"value"}})
+                )
+                .await
+                .0,
+                StatusCode::BAD_REQUEST
+            );
             json!({})
         };
         let (status, first) = send(
@@ -532,6 +550,7 @@ async fn definitions_crud() {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
+        assert_eq!(first["name"], name);
         assert_eq!(first["version"], 1);
         assert_eq!(send(&a, "GET", &path, &token, Value::Null).await.1, first);
         assert_eq!(
