@@ -25,7 +25,7 @@ func edgeConfigDocument(t *testing.T, kid string) map[string]any {
 
 func newTestEdgeCache(t *testing.T, server *httptest.Server, now func() time.Time) *EdgeConfigCache {
 	t.Helper()
-	cache, err := NewEdgeConfigCache(server.URL+"/", "secret", time.Second, server.Client(), now)
+	cache, err := NewEdgeConfigCache(server.URL+"/", "secret", "", time.Second, server.Client(), now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -266,7 +266,7 @@ func TestEdgeConfigFetchTimeout(t *testing.T) {
 	canceled := make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { <-r.Context().Done(); close(canceled) }))
 	defer server.Close()
-	cache, err := NewEdgeConfigCache(server.URL, "secret", 50*time.Millisecond, server.Client(), nil)
+	cache, err := NewEdgeConfigCache(server.URL, "secret", "", 50*time.Millisecond, server.Client(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

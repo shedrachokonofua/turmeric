@@ -8,6 +8,8 @@ The edge fetches `GET /api/v1/edge/config` from the turmeric API with `Authoriza
 
 The edge also sends `X-Turmeric-Project: <project UUID>` to select the project; the header is additive, and the response keeps exactly the nine keys below with `project` still the ClickHouse `project_id`. A missing or malformed project, an unknown project, a credential that belongs to another project, and a revoked credential are all `401`. When the control plane is configured, every request reads the credential hash, active signing key, origins and settings from Postgres, so rotation and revocation take effect on the next request without restarting the edge.
 
+Configure the Caddy edge's `project <project UUID>` subdirective (JSON: `"project"`) alongside `credential`; environment placeholders such as `{env.TURMERIC_PROJECT}` resolve at provisioning. The selector is optional only while using the legacy static endpoint without `[control]`.
+
 1. `v`: integer `1`.
 2. `project`: nonempty project ID.
 3. `signing_key`: `{kid, key}` in that order. `key` is canonical, unpadded base64url decoding to at least 32 bytes. Return only the active key, never the key ring.

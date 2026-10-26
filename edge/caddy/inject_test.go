@@ -1169,7 +1169,7 @@ func TestInjectFailOpenUnavailableAndPanic(t *testing.T) {
 			http.Error(w, "boom", http.StatusInternalServerError)
 		}))
 		defer server.Close()
-		cache, err := NewEdgeConfigCache(server.URL+"/", "secret", time.Second, server.Client(), nil)
+		cache, err := NewEdgeConfigCache(server.URL+"/", "secret", "", time.Second, server.Client(), nil)
 		if err != nil {
 			t.Fatal(err)
 		}

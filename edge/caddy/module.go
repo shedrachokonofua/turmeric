@@ -24,6 +24,7 @@ var defaultIdentityHeaders = []string{"X-Auth-Request-User", "X-Auth-Request-Ema
 type Handler struct {
 	API             string         `json:"api,omitempty"`
 	Credential      string         `json:"credential,omitempty"`
+	Project         string         `json:"project,omitempty"`
 	Ingest          string         `json:"ingest,omitempty"`
 	IdentityHeaders []string       `json:"identity_headers,omitempty"`
 	Release         string         `json:"release,omitempty"`
@@ -59,6 +60,7 @@ func (h *Handler) Provision(ctx caddy.Context) error {
 	repl := caddy.NewReplacer()
 	h.API = repl.ReplaceKnown(h.API, "")
 	h.Credential = repl.ReplaceKnown(h.Credential, "")
+	h.Project = repl.ReplaceKnown(h.Project, "")
 	h.Ingest = repl.ReplaceKnown(h.Ingest, "")
 	h.Release = repl.ReplaceKnown(h.Release, "")
 	h.ReleaseHeader = repl.ReplaceKnown(h.ReleaseHeader, "")
@@ -81,7 +83,7 @@ func (h *Handler) Provision(ctx caddy.Context) error {
 		h.Timeout = caddy.Duration(defaultTimeout)
 	}
 
-	cache, err := NewEdgeConfigCache(h.API, h.Credential, time.Duration(h.Timeout), nil, nil)
+	cache, err := NewEdgeConfigCache(h.API, h.Credential, h.Project, time.Duration(h.Timeout), nil, nil)
 	if err != nil {
 		return fmt.Errorf("edge configuration: %w", err)
 	}
