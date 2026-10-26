@@ -532,10 +532,10 @@ fn apply_env(config: &mut RawConfig, env: &dyn Fn(&str) -> Option<String>) {
     // Like object storage, the database is enabled by its table: a stray
     // `TURMERIC_DATABASE_URL` in CI must not switch the API off the static
     // edge path. Inside a present table it overrides the file's URL.
-    if let Some(control) = config.control.as_mut() {
-        if let Some(database_url) = env(DATABASE_URL_ENV) {
-            control.database_url = Some(database_url);
-        }
+    if let Some(control) = config.control.as_mut()
+        && let Some(database_url) = env(DATABASE_URL_ENV)
+    {
+        control.database_url = Some(database_url);
     }
     if let Some(list) = env(REPLAY_KEKS_ENV) {
         config.replay.keks = list

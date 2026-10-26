@@ -237,7 +237,7 @@ async fn each_project_is_served_from_its_own_rows_and_revoke_is_immediate() {
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_problem(&value);
 
-    let (status, _, value) = get(
+    let (status, _, _) = get(
         &app,
         Some(&b_credential.secret),
         Some(&b.project.id.to_string()),
