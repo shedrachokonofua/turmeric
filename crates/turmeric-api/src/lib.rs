@@ -3,11 +3,11 @@
 //! every query is bound to the configured project id.
 
 pub mod assets;
+pub mod control;
 pub mod edge;
 pub mod events;
 pub mod replay;
 pub mod sourcemaps;
-pub mod control;
 
 pub use edge::EdgeSettings;
 
@@ -165,7 +165,9 @@ async fn require_bearer(
                     request.extensions_mut().insert(principal);
                     next.run(request).await
                 }
-                Err(turmeric_control::Error::Unauthorized) => Problem::unauthorized().into_response(),
+                Err(turmeric_control::Error::Unauthorized) => {
+                    Problem::unauthorized().into_response()
+                }
                 Err(_) => Problem::internal().into_response(),
             },
             None => Problem::unauthorized().into_response(),
