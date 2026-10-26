@@ -364,7 +364,12 @@ async fn replay_inner(
     };
     let (Some(objects), Some(replay)) = (&state.objects, &state.replay) else {
         tracing::warn!("ingest: replay is not configured");
-        return finish(state, origins, origin.as_ref(), StatusCode::SERVICE_UNAVAILABLE);
+        return finish(
+            state,
+            origins,
+            origin.as_ref(),
+            StatusCode::SERVICE_UNAVAILABLE,
+        );
     };
     let token = query.t.as_deref().unwrap_or_default();
     let origin_text = origin
