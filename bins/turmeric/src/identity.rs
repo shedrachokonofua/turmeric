@@ -1,6 +1,9 @@
 //! Operator commands for members, API tokens and the audit log. Secrets go to
 //! stdout because the token is printed exactly once and must bypass logs.
 
+use anyhow::{Result, bail};
+use chrono::{DateTime, Utc};
+use clap::Subcommand;
 use turmeric_control::{Actor, AuditFilter, Control, NewApiToken, Role, Scope, export_ocsf_jsonl};
 use uuid::Uuid;
 
