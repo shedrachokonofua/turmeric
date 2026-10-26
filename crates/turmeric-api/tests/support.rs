@@ -49,7 +49,7 @@ pub async fn project_state(
                 org: org.id,
                 actor: Actor::Platform,
                 scopes: Scope::ALL.to_vec(),
-                project: None,
+                project: Some(project.project.id),
                 min_role: Role::Owner,
                 expires_at: None,
             },
