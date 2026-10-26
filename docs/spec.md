@@ -441,6 +441,8 @@ M4 identity library and bootstrap:
   `bootstrap audit list --org SLUG --format ocsf-jsonl` exports OCSF 1.1 Account
   Change / API Activity records. Project, actor and inclusive-since/exclusive-until
   filters are available. Audit details use a closed, secret-free vocabulary.
+  Account changes use Create/Enable/Disable/Delete; a role change has no Account
+  Change activity and exports as 99 (Other) with the new role in `unmapped.details`.
 - Token `min_role` is the requested privilege ceiling, independent of scopes.
   Authentication caps it by the current member role (or member for service
   accounts). `require` checks org, scope and minimum role; viewer writes fail.

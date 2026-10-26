@@ -386,13 +386,19 @@ fn ocsf_export_has_account_and_api_activity_shapes() {
     row.action = "service_account.disable".to_owned();
     row.resource_type = "service_account".to_owned();
     row.details = serde_json::json!({ "disabled": true });
-    assert_eq!(to_ocsf(&row)["activity_id"], 5);
+    assert_eq!(to_ocsf(&row)["activity_id"], 4);
     row.details = serde_json::json!({ "disabled": false });
     assert_eq!(to_ocsf(&row)["activity_id"], 2);
     row.action = "member.remove".to_owned();
     row.resource_type = "member".to_owned();
     row.details = serde_json::json!({});
-    assert_eq!(to_ocsf(&row)["activity_id"], 4);
+    assert_eq!(to_ocsf(&row)["activity_id"], 5);
+    row.action = "member.role".to_owned();
+    row.details = serde_json::json!({ "role": "admin" });
+    let role_change = to_ocsf(&row);
+    assert_eq!(role_change["activity_id"], 99);
+    assert_eq!(role_change["type_uid"], 300199);
+    assert_eq!(role_change["unmapped"]["details"]["role"], "admin");
 
     row.action = "token.revoke".to_owned();
     row.resource_type = "api_token".to_owned();

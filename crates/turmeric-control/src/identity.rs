@@ -751,16 +751,18 @@ fn audit_row(row: PgRow) -> AuditRow {
 }
 
 /// Maps an audit row to OCSF 1.1: class 3001 Account Change for membership and
-/// service accounts, class 6003 API Activity for tokens.
+/// service accounts, class 6003 API Activity for tokens. Account Change has no
+/// role-change activity, so `member.role` exports as 99 Other with the new role
+/// kept in `unmapped.details`.
 pub fn to_ocsf(row: &AuditRow) -> Value {
     let account_change = matches!(row.resource_type.as_str(), "member" | "service_account");
     let class_uid = if account_change { 3001 } else { 6003 };
     let activity_id = match row.action.as_str() {
         "member.add" | "service_account.create" | "token.create" => 1,
         "service_account.disable" if row.details["disabled"] == false => 2,
-        "member.role" => 3,
-        "member.remove" | "token.revoke" => 4,
-        "service_account.disable" => 5,
+        "service_account.disable" => 4,
+        "member.remove" => 5,
+        "token.revoke" => 4,
         _ => 99,
     };
     let mut value = json!({
