@@ -6,6 +6,7 @@ use anyhow::Result;
 use chrono::{DateTime, Utc};
 use clickhouse::Client;
 use serde_json::json;
+use tokio::io::AsyncWriteExt;
 use turmeric_control::{Control, MirrorDefinition};
 use uuid::Uuid;
 
@@ -111,7 +112,7 @@ async fn insert(client: &Client, row: &MirrorDefinition) -> Result<()> {
 /// data for the server and never client-side `?`-placeholders.
 async fn insert_rows(client: &Client, sql: &str, value: &serde_json::Value) -> Result<()> {
     let mut insert = client.insert_formatted_with(sql).buffered();
-    insert.write(value.to_string().as_bytes()).await?;
+    insert.write_all(value.to_string().as_bytes()).await?;
     insert.end().await?;
     Ok(())
 }
