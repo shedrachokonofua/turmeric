@@ -96,7 +96,7 @@ async fn healthz() -> StatusCode {
 }
 
 async fn preflight(State(state): State<AppState>, Query(query): Query<IngestQuery>, request: Request) -> Response {
-    let state = match project_state(&state, &query, &request).await {
+    let state = match project_state(&state, &query, request.headers().get(header::ORIGIN).cloned()).await {
         Ok(state) => state,
         Err(response) => return response,
     };
@@ -117,9 +117,9 @@ async fn preflight(State(state): State<AppState>, Query(query): Query<IngestQuer
 
 /// Claims route the lookup only. Authenticate before applying project origins
 /// or allowing any downstream code to consume the resolved project identity.
-async fn project_state(state: &AppState, query: &IngestQuery, request: &Request) -> Result<AppState, Response> {
+async fn project_state(state: &AppState, query: &IngestQuery, origin: Option<HeaderValue>) -> Result<AppState, Response> {
     let Some(cache) = &state.projects else { return Ok(state.clone()) };
-    let origin = request.headers().get(header::ORIGIN);
+    let origin = origin.as_ref();
     let denied = || reject(state, None, Rejection::Token(turmeric_token::TokenError::BadSignature));
     let token = query.t.as_deref().unwrap_or_default();
     let claims = turmeric_token::unverified_claims(token).map_err(|_| denied())?;
@@ -145,7 +145,7 @@ async fn ingest(
     request: Request,
 ) -> Response {
     let started = Instant::now();
-    let response = match project_state(&state, &query, &request).await {
+    let response = match project_state(&state, &query, request.headers().get(header::ORIGIN).cloned()).await {
         Ok(resolved) => ingest_inner(&resolved, &query, request).await,
         Err(response) => response,
     };
@@ -252,7 +252,7 @@ async fn replay_chunk(
     request: Request,
 ) -> Response {
     let started = Instant::now();
-    let response = match project_state(&state, &query, &request).await {
+    let response = match project_state(&state, &query, request.headers().get(header::ORIGIN).cloned()).await {
         Ok(resolved) => replay_inner(&resolved, &query, request).await,
         Err(response) => response,
     };
