@@ -1,6 +1,5 @@
 //! Resource operations used by the control REST surface.
 
-use sqlx::Row as _;
 use uuid::Uuid;
 
 use crate::*;
@@ -122,7 +121,7 @@ impl Control {
     }
 
     /// HTTP issuance must use this attenuating entry point, not bootstrap's
-    /// actor-only creation method. A child cannot outlive or broaden its issuer.
+    /// actor-only creation method. A child cannot broaden its issuer.
     pub async fn issue_api_token(&self, new: NewApiToken, issuer: &Principal) -> Result<CreatedApiToken> {
         require(issuer, Role::Admin, Scope::TokensWrite, new.org)?;
         if new.min_role > issuer.role

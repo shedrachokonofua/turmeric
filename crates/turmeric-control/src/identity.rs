@@ -720,7 +720,7 @@ impl Control {
         .bind(org)
         .fetch_all(&self.pool)
         .await?;
-        Ok(rows
+        rows
             .into_iter()
             .map(|row| Ok(ApiTokenSummary {
                 id: row.get("id"),
@@ -738,7 +738,7 @@ impl Control {
                 last_used_at: row.get("last_used_at"),
                 revoked_at: row.get("revoked_at"),
             }))
-            .collect::<Result<_>>()?)
+            .collect::<Result<_>>()
     }
 
     pub async fn list_audit(&self, filter: &AuditFilter) -> Result<Vec<AuditRow>> {

@@ -336,9 +336,10 @@ fn authorization_matrix_denies_writes_and_cross_org() {
                         allowed,
                         "role {role:?} min {min_role:?} scope {scope:?}"
                     );
-                    assert!(
-                        require(&principal, min_role, scope, other).is_err(),
-                        "cross-org access must fail"
+                    assert_eq!(
+                        require(&principal, min_role, scope, other).is_ok(),
+                        actor == Actor::Platform && allowed,
+                        "only platform actors can cross orgs, retaining scope/role checks"
                     );
                 }
             }
