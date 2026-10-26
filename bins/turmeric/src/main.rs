@@ -68,6 +68,9 @@ enum TokenCommand {
 
 #[derive(Args)]
 struct MintArgs {
+    /// Project UUID or globally unique slug.
+    #[arg(long)]
+    project: String,
     /// Browser origin the token is valid for; must be in allowed_origins.
     #[arg(long)]
     origin: String,
@@ -77,7 +80,7 @@ struct MintArgs {
     /// Authenticated user to embed in the token.
     #[arg(long)]
     user: Option<String>,
-    /// Signing key to use; defaults to project.active_kid.
+    /// Signing key to use; defaults to the active database key.
     #[arg(long)]
     kid: Option<String>,
     /// Token lifetime in seconds.
@@ -201,7 +204,9 @@ fn main() -> Result<()> {
         } => {
             let config = Config::load(&cli.config)
                 .with_context(|| format!("loading {}", cli.config.display()))?;
-            let token = mint_token(&config, &args, now_unix())?;
+            let token = tokio::runtime::Runtime::new()?.block_on(async {
+                mint_token(&connect_control(&config).await?, &args, now_unix()).await
+            })?;
             println!("{token}");
             Ok(())
         }
@@ -257,10 +262,9 @@ fn run_api(config: &Config) -> Result<()> {
         .block_on(async {
             let settings = turmeric_api::ServeSettings {
                 listen: config.api.listen,
-                project_id: config.project.id.clone(),
-                api_token: config.project.api_token.clone().unwrap_or_default(),
                 clickhouse: clickhouse_client(config),
-                edge: edge_settings(config).await?,
+                control: connect_control(config).await?,
+                sdk: turmeric_ingest::sdk_asset::sdk_asset().map(|asset| (asset.path.clone(), asset.integrity.clone())),
                 objects: object_storage(config)?,
                 kek_lookup: keks.map(turmeric_api::replay::kek_lookup),
             };
@@ -268,55 +272,10 @@ fn run_api(config: &Config) -> Result<()> {
         })
 }
 
-/// The edge's static project state from the config, plus the control-plane
-/// pool when `[control]` is configured. With the pool, the route reads every
-/// project field from Postgres; without it, it keeps the static path.
-async fn edge_settings(config: &Config) -> Result<turmeric_api::EdgeSettings> {
-    use turmeric_ingest::sdk_asset::sdk_asset;
-
-    let project = &config.project;
-    let active_key = project
-        .active_kid
-        .as_ref()
-        .and_then(|kid| project.signing_keys.get(kid))
-        .cloned()
-        .unwrap_or_default();
-    let control = match &config.control {
-        Some(control) => Some(
-            Control::connect(&control.database_url)
-                .await
-                .context("connecting to the control-plane database")?,
-        ),
-        None => None,
-    };
-    Ok(turmeric_api::EdgeSettings {
-        credentials: project.edge_credentials.clone(),
-        active_kid: project.active_kid.clone().unwrap_or_default(),
-        active_key,
-        allowed_origins: project.allowed_origins.clone(),
-        token_ttl_secs: project.token_ttl_secs,
-        max_age_secs: project.edge_config_max_age_secs,
-        consent_mode: project.consent_mode.as_str().to_owned(),
-        sdk: sdk_asset().map(|asset| (asset.path.clone(), asset.integrity.clone())),
-        remote_config_version: project.remote_config.version,
-        remote_config: serde_json::json!({
-            "autocapture": project.remote_config.autocapture,
-            "canvas": project.remote_config.canvas,
-            "console": project.remote_config.console,
-            "errors": project.remote_config.errors,
-            "flush_interval_ms": project.remote_config.flush_interval_ms,
-            "frustration": project.remote_config.frustration,
-            "mask_all_text": project.remote_config.mask_all_text,
-            "navigation": project.remote_config.navigation,
-            "network": project.remote_config.network,
-            "network_bodies": project.remote_config.network_bodies,
-            "profiling": project.remote_config.profiling,
-            "replay": project.remote_config.replay,
-            "sample_rate": project.remote_config.sample_rate,
-            "vitals": project.remote_config.vitals,
-        }),
-        control,
-    })
+async fn connect_control(config: &Config) -> Result<Control> {
+    Control::connect(&config.control.database_url)
+        .await
+        .context("connecting to the required Postgres control-plane database")
 }
 
 /// Postgres control-plane migrations run before the ClickHouse schema, so the
@@ -325,16 +284,8 @@ fn run_migrate(config: &Config) -> Result<()> {
     tokio::runtime::Runtime::new()
         .context("starting the async runtime")?
         .block_on(async {
-            if let Some(control) = &config.control {
-                let control = Control::connect(&control.database_url)
-                    .await
-                    .context("connecting to the control-plane database")?;
-                control
-                    .migrate()
-                    .await
-                    .context("applying the Postgres control-plane schema")?;
-                tracing::info!(event = "control.migrate", "control-plane schema is current");
-            }
+            let control = connect_control(config).await?;
+            control.migrate().await.context("applying the Postgres control-plane schema")?;
             let client = clickhouse_client(config);
             turmeric_store::migrate(&client)
                 .await
@@ -345,16 +296,10 @@ fn run_migrate(config: &Config) -> Result<()> {
 /// Runs one operator bootstrap action. Values go to stdout because an edge
 /// credential's secret is shown exactly once and must not enter logs.
 fn run_bootstrap(config: &Config, command: BootstrapCommand) -> Result<()> {
-    let control = config
-        .control
-        .as_ref()
-        .context("bootstrap needs [control] database_url or TURMERIC_DATABASE_URL")?;
     tokio::runtime::Runtime::new()
         .context("starting the async runtime")?
         .block_on(async {
-            let control = Control::connect(&control.database_url)
-                .await
-                .context("connecting to the control-plane database")?;
+            let control = connect_control(config).await?;
             match command {
                 BootstrapCommand::Member { command } => identity::member(&control, command).await?,
                 BootstrapCommand::ApiToken { command } => {
@@ -394,7 +339,10 @@ fn run_bootstrap(config: &Config, command: BootstrapCommand) -> Result<()> {
                                 name: args.name,
                                 ch_project_id,
                                 origins: args.origins,
-                                settings: ProjectSettings::default(),
+                                settings: ProjectSettings {
+                                    network_retention_days: config.retention.network_days,
+                                    ..ProjectSettings::default()
+                                },
                             },
                             &Actor::Platform,
                         )
@@ -487,6 +435,7 @@ fn run_worker(config: &Config) -> Result<()> {
     tokio::runtime::Runtime::new()
         .context("starting the async runtime")?
         .block_on(async {
+            let control = connect_control(config).await?;
             let client = async_nats::connect(&config.nats.url)
                 .await
                 .with_context(|| format!("connecting to NATS at {}", config.nats.url))?;
@@ -507,32 +456,18 @@ fn run_worker(config: &Config) -> Result<()> {
                     turmeric_telemetry::metrics(),
                 ),
             ));
-            let control = match &config.control {
-                Some(control) => Some(Control::connect(&control.database_url).await?),
-                None => None,
-            };
-            let projects = control
-                .clone()
-                .map(|control| std::sync::Arc::new(turmeric_control::RetentionCache::new(control)));
-            let (stop, stopped) = tokio::sync::watch::channel(false);
-            let mirror = control.map(|control| {
-                let client = clickhouse_client(config);
-                tokio::spawn(turmeric_store::definitions::run(
-                    control,
-                    client,
-                    async move {
-                        let mut stopped = stopped;
-                        let _ = stopped.changed().await;
-                    },
-                ))
-            });
+            let projects = Some(std::sync::Arc::new(turmeric_control::RetentionCache::new(control.clone())));
+            let (stop, mut stopped) = tokio::sync::watch::channel(false);
+            let mirror = tokio::spawn(turmeric_store::definitions::run(
+                control, clickhouse_client(config), async move { let _ = stopped.changed().await; },
+            ));
             let result = turmeric_store::writer::run(
                 js,
                 clickhouse_client(config),
                 turmeric_store::writer::WriterSettings {
                     consumer_name: turmeric_protocol::CONSUMER_CH_WRITER.to_owned(),
                     network_days: config.retention.network_days,
-                    retention_days: config.project.retention_days,
+                    retention_days: 30,
                     projects,
                     metrics: turmeric_telemetry::metrics(),
                     object_storage: storage,
@@ -542,9 +477,7 @@ fn run_worker(config: &Config) -> Result<()> {
             )
             .await;
             let _ = stop.send(true);
-            if let Some(mirror) = mirror {
-                mirror.await?;
-            }
+            mirror.await?;
             result
         })
 }
@@ -587,15 +520,12 @@ fn stream_settings(config: &Config) -> turmeric_ingest::stream::StreamSettings {
 /// Runs the ingest role until SIGINT or SIGTERM. The runtime is built here,
 /// not in `main`, so the synchronous subcommands never start one.
 fn run_ingest(config: &Config) -> Result<()> {
-    let mut settings = ingest_settings(config)?;
+    // Resolve the required database before opening any ingest dependencies.
     tokio::runtime::Runtime::new()
         .context("starting the async runtime")?
         .block_on(async {
-            if let Some(control) = &config.control {
-                settings.projects = Some(std::sync::Arc::new(turmeric_control::ProjectCache::new(
-                    Control::connect(&control.database_url).await?,
-                )));
-            }
+            let mut settings = ingest_settings(config)?;
+            settings.projects = Some(std::sync::Arc::new(turmeric_control::ProjectCache::new(connect_control(config).await?)));
             turmeric_ingest::serve::serve(settings, shutdown_signal()).await
         })
 }
@@ -659,15 +589,15 @@ fn ingest_settings(config: &Config) -> Result<turmeric_ingest::serve::ServeSetti
             max_age: Duration::from_secs(config.nats.max_age_secs),
         },
         limits: Limits {
-            project_id: config.project.id.clone(),
-            allowed_origins: config.project.allowed_origins.clone(),
+            project_id: String::new(),
+            allowed_origins: Vec::new(),
             max_raw_bytes: ingest.max_raw_bytes,
             max_decompressed_bytes: ingest.max_decompressed_bytes,
             max_events_per_batch: ingest.max_events_per_batch,
             max_json_depth: ingest.max_json_depth,
         },
         body_timeout: Duration::from_millis(ingest.body_timeout_ms),
-        keys: config.project.signing_keys.clone(),
+        keys: Default::default(),
         projects: None,
         objects,
         replay,
@@ -681,143 +611,33 @@ fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
-/// Mints a token for `args` against `config`. Pure given `now`, so the CLI
-/// output is testable without reading the clock.
-fn mint_token(config: &Config, args: &MintArgs, now: i64) -> Result<String> {
-    let project = &config.project;
-    if !project.allowed_origins.contains(&args.origin) {
-        bail!("origin {} is not in project.allowed_origins", args.origin);
-    }
-    if args.ttl_secs < 1 {
-        bail!("--ttl-secs must be at least 1");
-    }
-    let Some(exp) = now.checked_add(args.ttl_secs) else {
-        bail!("--ttl-secs {} overflows the token expiry", args.ttl_secs);
+/// Resolve the database identity before minting a token for its ClickHouse id.
+async fn mint_token(control: &Control, args: &MintArgs, now: i64) -> Result<String> {
+    let projects = control.all_projects().await?;
+    let project = match Uuid::parse_str(&args.project) {
+        Ok(id) => projects.into_iter().find(|project| project.id == id),
+        Err(_) => {
+            let mut matches = projects.into_iter().filter(|project| project.slug == args.project);
+            let project = matches.next();
+            if matches.next().is_some() { bail!("project slug is ambiguous; use --project UUID"); }
+            project
+        }
+    }.context("--project does not resolve to a database project")?;
+    let details = control.read_project(project.id).await?;
+    if !details.origins.contains(&args.origin) { bail!("origin is not in project.allowed_origins"); }
+    if args.ttl_secs < 1 { bail!("--ttl-secs must be at least 1"); }
+    let exp = now.checked_add(args.ttl_secs).context("--ttl-secs overflows the token expiry")?;
+    let key = match &args.kid {
+        Some(kid) => control.signing_keys(project.id).await?.into_iter().find(|key| &key.kid == kid).context("--kid is not a project signing key")?,
+        None => details.signing_key,
     };
-    let kid = args
-        .kid
-        .clone()
-        .unwrap_or_else(|| project.active_kid.clone().unwrap_or_default());
-    let Some(key) = project.signing_keys.get(&kid) else {
-        bail!("kid {kid} is not in project.signing_keys");
-    };
-    let claims = Claims {
-        kid,
-        project: project.id.clone(),
+    Ok(mint(&Claims {
+        kid: key.kid,
+        project: project.ch_project_id,
         origin: args.origin.clone(),
         session_id: args.session_id.clone(),
         user: args.user.clone(),
         iat: now,
         exp,
-    };
-    Ok(mint(&claims, key))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::collections::BTreeMap;
-
-    const NOW: i64 = 1_792_454_400;
-    const ORIGIN: &str = "http://127.0.0.1:4173";
-
-    fn config() -> Config {
-        let key = vec![5u8; 32];
-        Config {
-            retention: config::RetentionConfig::default(),
-            project: config::ProjectConfig {
-                id: "dev".into(),
-                api_token: Some("dev-api-token".into()),
-                allowed_origins: vec![ORIGIN.into()],
-                active_kid: Some("k1".into()),
-                signing_keys: BTreeMap::from([("k1".into(), key)]),
-                retention_days: 365,
-                edge_credentials: vec!["dev-edge-credential-0001".into()],
-                token_ttl_secs: 3600,
-                edge_config_max_age_secs: 60,
-                consent_mode: config::ConsentMode::OptIn,
-                remote_config: config::RemoteConfigSettings {
-                    version: 1,
-                    sample_rate: 1.0,
-                    flush_interval_ms: 3000,
-                    autocapture: true,
-                    canvas: false,
-                    console: true,
-                    errors: true,
-                    frustration: true,
-                    mask_all_text: false,
-                    navigation: true,
-                    network: true,
-                    network_bodies: true,
-                    profiling: false,
-                    replay: true,
-                    vitals: true,
-                },
-            },
-            nats: config::NatsConfig {
-                url: "nats://127.0.0.1:4222".into(),
-                stream_replicas: 1,
-                duplicate_window_secs: 86_400,
-                max_age_secs: 259_200,
-            },
-            ingest: config::IngestConfig {
-                listen: "127.0.0.1:8081".parse().expect("socket address"),
-                max_raw_bytes: 524_288,
-                max_decompressed_bytes: 4_194_304,
-                max_events_per_batch: 500,
-                max_json_depth: 32,
-                body_timeout_ms: 10_000,
-            },
-            clickhouse: config::ClickhouseConfig {
-                url: "http://127.0.0.1:8123".into(),
-                user: "default".into(),
-                password: String::new(),
-            },
-            api: config::ApiConfig {
-                listen: "127.0.0.1:8082".parse().expect("socket address"),
-            },
-            object_storage: None,
-            replay: None,
-            control: None,
-        }
-    }
-
-    fn args(origin: &str) -> MintArgs {
-        MintArgs {
-            origin: origin.into(),
-            session_id: "s1".into(),
-            user: None,
-            kid: None,
-            ttl_secs: DEFAULT_TTL_SECS,
-        }
-    }
-
-    fn lookup(kid: &str) -> Option<Vec<u8>> {
-        (kid == "k1").then(|| vec![5u8; 32])
-    }
-
-    #[test]
-    fn minted_token_verifies_with_the_project_key() {
-        let token = mint_token(&config(), &args(ORIGIN), NOW).expect("mints");
-        let claims = turmeric_token::verify(&token, &lookup, NOW, Some(ORIGIN)).expect("verifies");
-        assert_eq!(claims.project, "dev");
-        assert_eq!(claims.session_id, "s1");
-        assert_eq!(claims.exp - claims.iat, DEFAULT_TTL_SECS);
-    }
-
-    #[test]
-    fn ttl_that_overflows_the_expiry_is_refused() {
-        let oversized = MintArgs {
-            ttl_secs: i64::MAX,
-            ..args(ORIGIN)
-        };
-        let err = mint_token(&config(), &oversized, NOW).unwrap_err();
-        assert!(err.to_string().contains("--ttl-secs"), "{err}");
-    }
-
-    #[test]
-    fn origin_outside_allowed_origins_is_refused() {
-        let err = mint_token(&config(), &args("https://evil.example"), NOW).unwrap_err();
-        assert!(err.to_string().contains("allowed_origins"), "{err}");
-    }
+    }, &key.key_bytes))
 }

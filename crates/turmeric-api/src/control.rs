@@ -37,10 +37,7 @@ fn query<T>(value: Search<T>) -> Result<T, Problem> {
         .map_err(|e| Problem::bad_request(e.body_text()))
 }
 fn db(s: &AppState) -> &Control {
-    s.edge
-        .control
-        .as_ref()
-        .expect("control routes mounted only with control")
+    &s.control
 }
 fn ok(value: Value) -> Response {
     Json(value).into_response()
