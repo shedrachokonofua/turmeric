@@ -1,226 +1,796 @@
 //! Identity, scoped credentials and secret-free transactional auditing.
-use std::{fmt, str::FromStr};
+
+use std::fmt;
+use std::io::Write as _;
+use std::str::FromStr;
 
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use sqlx::{Postgres, Row, Transaction, postgres::PgRow};
+use sqlx::postgres::PgRow;
+use sqlx::{Postgres, Row as _, Transaction};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
 use crate::{Control, Error, Result};
 
+/// Organisation roles, ordered viewer < member < admin < owner.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Role { Viewer, Member, Admin, Owner }
-impl Role {
-    pub fn as_str(self) -> &'static str {
-        match self { Self::Viewer => "viewer", Self::Member => "member", Self::Admin => "admin", Self::Owner => "owner" }
-    }
-}
-impl FromStr for Role {
-    type Err = Error;
-    fn from_str(s: &str) -> Result<Self> {
-        match s { "viewer" => Ok(Self::Viewer), "member" => Ok(Self::Member), "admin" => Ok(Self::Admin), "owner" => Ok(Self::Owner), _ => Err(Error::Invalid("invalid role".into())) }
-    }
+pub enum Role {
+    Viewer,
+    Member,
+    Admin,
+    Owner,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Scope { ProjectsRead, ProjectsWrite, EventsRead, ReplayRead, ReplayShred, SourcemapsWrite, MembersWrite, TokensWrite, AuditRead, MeteringRead, DefinitionRead, DefinitionWrite }
-impl Scope {
-    pub const ALL: [Self; 12] = [Self::ProjectsRead, Self::ProjectsWrite, Self::EventsRead, Self::ReplayRead, Self::ReplayShred, Self::SourcemapsWrite, Self::MembersWrite, Self::TokensWrite, Self::AuditRead, Self::MeteringRead, Self::DefinitionRead, Self::DefinitionWrite];
+impl Role {
+    /// The value stored in Postgres.
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::ProjectsRead => "projects:read", Self::ProjectsWrite => "projects:write", Self::EventsRead => "events:read", Self::ReplayRead => "replay:read", Self::ReplayShred => "replay:shred", Self::SourcemapsWrite => "sourcemaps:write", Self::MembersWrite => "members:write", Self::TokensWrite => "tokens:write", Self::AuditRead => "audit:read", Self::MeteringRead => "metering:read", Self::DefinitionRead => "definition:read", Self::DefinitionWrite => "definition:write"
+            Self::Viewer => "viewer",
+            Self::Member => "member",
+            Self::Admin => "admin",
+            Self::Owner => "owner",
         }
     }
-    fn writes(self) -> bool { matches!(self, Self::ProjectsWrite | Self::ReplayShred | Self::SourcemapsWrite | Self::MembersWrite | Self::TokensWrite | Self::DefinitionWrite) }
-}
-impl FromStr for Scope {
-    type Err = Error;
-    fn from_str(s: &str) -> Result<Self> { Self::ALL.into_iter().find(|scope| scope.as_str() == s).ok_or_else(|| Error::Invalid("invalid scope".into())) }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Actor { Member(Uuid), ServiceAccount(Uuid), Platform }
-impl Actor {
-    fn kind(&self) -> &'static str { match self { Self::Member(_) => "member", Self::ServiceAccount(_) => "service_account", Self::Platform => "platform" } }
-    fn id(&self) -> String { match self { Self::Member(id) | Self::ServiceAccount(id) => id.to_string(), Self::Platform => "bootstrap".into() } }
+impl FromStr for Role {
+    type Err = Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        match value {
+            "viewer" => Ok(Self::Viewer),
+            "member" => Ok(Self::Member),
+            "admin" => Ok(Self::Admin),
+            "owner" => Ok(Self::Owner),
+            _ => Err(Error::Invalid(format!("unknown role {value:?}"))),
+        }
+    }
 }
+
+/// The closed scope vocabulary of an API token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scope {
+    ProjectsRead,
+    ProjectsWrite,
+    EventsRead,
+    ReplayRead,
+    ReplayShred,
+    SourcemapsWrite,
+    MembersWrite,
+    TokensWrite,
+    AuditRead,
+    MeteringRead,
+    DefinitionRead,
+    DefinitionWrite,
+}
+
+impl Scope {
+    /// Every scope, in contract order.
+    pub const ALL: [Self; 12] = [
+        Self::ProjectsRead,
+        Self::ProjectsWrite,
+        Self::EventsRead,
+        Self::ReplayRead,
+        Self::ReplayShred,
+        Self::SourcemapsWrite,
+        Self::MembersWrite,
+        Self::TokensWrite,
+        Self::AuditRead,
+        Self::MeteringRead,
+        Self::DefinitionRead,
+        Self::DefinitionWrite,
+    ];
+
+    /// The value stored in Postgres.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ProjectsRead => "projects:read",
+            Self::ProjectsWrite => "projects:write",
+            Self::EventsRead => "events:read",
+            Self::ReplayRead => "replay:read",
+            Self::ReplayShred => "replay:shred",
+            Self::SourcemapsWrite => "sourcemaps:write",
+            Self::MembersWrite => "members:write",
+            Self::TokensWrite => "tokens:write",
+            Self::AuditRead => "audit:read",
+            Self::MeteringRead => "metering:read",
+            Self::DefinitionRead => "definition:read",
+            Self::DefinitionWrite => "definition:write",
+        }
+    }
+
+    /// Scopes that mutate state; a viewer may never hold them.
+    pub fn is_write(self) -> bool {
+        matches!(
+            self,
+            Self::ProjectsWrite
+                | Self::ReplayShred
+                | Self::SourcemapsWrite
+                | Self::MembersWrite
+                | Self::TokensWrite
+                | Self::DefinitionWrite
+        )
+    }
+}
+
+impl FromStr for Scope {
+    type Err = Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|scope| scope.as_str() == value)
+            .ok_or_else(|| Error::Invalid(format!("unknown scope {value:?}")))
+    }
+}
+
+/// Who a token acts as.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Actor {
+    /// A member row, which also supplies the live role.
+    Member(Uuid),
+    /// A service account; its tokens cap at member.
+    ServiceAccount(Uuid),
+    /// The operator bootstrap, which has no member row.
+    Platform,
+}
+
+impl Actor {
+    /// The `audit_log.actor_type` value.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Member(_) => "member",
+            Self::ServiceAccount(_) => "service_account",
+            Self::Platform => "platform",
+        }
+    }
+
+    /// The `audit_log.actor_id` value.
+    pub fn id(&self) -> String {
+        match self {
+            Self::Member(id) | Self::ServiceAccount(id) => id.to_string(),
+            Self::Platform => "bootstrap".to_owned(),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Principal {
     pub org: Uuid,
     pub actor: Actor,
+    /// The current member role, already capped by the token's `min_role`.
     pub role: Role,
     pub scopes: Vec<Scope>,
+    /// `None` means the token reaches every project in the org.
     pub project: Option<Uuid>,
 }
-/// Org authorization. Project routes must additionally call `require_project`.
-pub fn require(p: &Principal, min_role: Role, scope: Scope, org: Uuid) -> Result<()> {
-    let role = if matches!(p.actor, Actor::ServiceAccount(_)) { p.role.min(Role::Member) } else { p.role };
-    if p.org != org || role < min_role || !p.scopes.contains(&scope) || (scope.writes() && role == Role::Viewer) { return Err(Error::Unauthorized); }
-    Ok(())
+
+/// The single org-level authorization check routes call. Cross-org access,
+/// missing scopes, insufficient roles and viewer writes are all denied.
+pub fn require(principal: &Principal, min_role: Role, scope: Scope, org: Uuid) -> Result<()> {
+    let role = match principal.actor {
+        Actor::ServiceAccount(_) => principal.role.min(Role::Member),
+        _ => principal.role,
+    };
+    let allowed = principal.org == org
+        && role >= min_role
+        && principal.scopes.contains(&scope)
+        && !(scope.is_write() && role == Role::Viewer);
+    if allowed {
+        Ok(())
+    } else {
+        Err(Error::Unauthorized)
+    }
 }
-pub fn require_project(p: &Principal, project: Uuid) -> Result<()> {
-    if p.project.is_some_and(|id| id != project) { return Err(Error::Unauthorized); }
-    Ok(())
+
+/// Project-level half of the check: a token pinned to a project reaches only it.
+pub fn require_project(principal: &Principal, project: Uuid) -> Result<()> {
+    match principal.project {
+        Some(pinned) if pinned != project => Err(Error::Unauthorized),
+        _ => Ok(()),
+    }
 }
 
 #[derive(Debug)]
-pub struct Member { pub id: Uuid, pub org: Uuid, pub user_id: String, pub email: String, pub role: Role }
+pub struct Member {
+    pub id: Uuid,
+    pub org: Uuid,
+    pub user_id: String,
+    pub email: String,
+    pub role: Role,
+}
+
 #[derive(Debug)]
-pub struct ServiceAccount { pub id: Uuid, pub org: Uuid, pub name: String, pub disabled: bool }
+pub struct ServiceAccount {
+    pub id: Uuid,
+    pub org: Uuid,
+    pub name: String,
+    pub disabled: bool,
+}
+
 #[derive(Debug)]
 pub struct NewApiToken {
-    pub org: Uuid, pub actor: Actor, pub scopes: Vec<Scope>, pub project: Option<Uuid>,
-    /// Requested privilege ceiling, separate from granted scopes.
+    pub org: Uuid,
+    pub actor: Actor,
+    pub scopes: Vec<Scope>,
+    /// `None` scopes the token to the whole org.
+    pub project: Option<Uuid>,
+    /// The requested privilege ceiling, independent of the granted scopes.
     pub min_role: Role,
     pub expires_at: Option<DateTime<Utc>>,
 }
-pub struct CreatedApiToken { pub id: Uuid, pub prefix: String, pub plaintext: String }
-impl fmt::Debug for CreatedApiToken {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.debug_struct("CreatedApiToken").field("id", &self.id).field("prefix", &self.prefix).finish_non_exhaustive() }
-}
-#[derive(Debug)]
-pub struct ApiTokenSummary { pub id: Uuid, pub prefix: String, pub revoked_at: Option<DateTime<Utc>>, pub expires_at: Option<DateTime<Utc>>, pub last_used_at: Option<DateTime<Utc>> }
 
-/// Closed vocabulary: no arbitrary JSON or strings that could carry credentials.
-#[derive(Clone, Debug)]
-pub enum AuditDetails { MemberAdded { role: Role }, MemberRemoved, MemberRoleChanged { role: Role }, ServiceAccountCreated, ServiceAccountDisabled { disabled: bool }, TokenCreated, TokenRevoked }
-impl AuditDetails {
-    fn action(&self) -> &'static str { match self { Self::MemberAdded { .. } => "member.add", Self::MemberRemoved => "member.remove", Self::MemberRoleChanged { .. } => "member.role", Self::ServiceAccountCreated => "service_account.create", Self::ServiceAccountDisabled { .. } => "service_account.disable", Self::TokenCreated => "token.create", Self::TokenRevoked => "token.revoke" } }
-    fn resource(&self) -> &'static str { match self { Self::MemberAdded { .. } | Self::MemberRemoved | Self::MemberRoleChanged { .. } => "member", Self::ServiceAccountCreated | Self::ServiceAccountDisabled { .. } => "service_account", _ => "api_token" } }
-    fn json(&self) -> Value { match self { Self::MemberAdded { role } | Self::MemberRoleChanged { role } => json!({"role": role.as_str()}), Self::ServiceAccountDisabled { disabled } => json!({"disabled": disabled}), _ => json!({}) } }
+/// The only time the plaintext exists; it is never stored or logged.
+pub struct CreatedApiToken {
+    pub id: Uuid,
+    pub prefix: String,
+    pub plaintext: String,
 }
-pub struct AuditEvent { pub org: Uuid, pub project: Option<Uuid>, pub actor: Actor, pub resource_id: Uuid, pub details: AuditDetails }
-#[derive(Default)]
-pub struct AuditFilter { pub org: Option<Uuid>, pub project: Option<Uuid>, pub actor: Option<Actor>, pub since: Option<DateTime<Utc>>, pub until: Option<DateTime<Utc>> }
+
+impl fmt::Debug for CreatedApiToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CreatedApiToken")
+            .field("id", &self.id)
+            .field("prefix", &self.prefix)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What listings show: never the hash, never the plaintext.
 #[derive(Debug)]
-pub struct AuditRow { pub id: i64, pub at: DateTime<Utc>, pub org: Option<Uuid>, pub project: Option<Uuid>, pub actor_type: String, pub actor_id: String, pub action: String, pub resource_type: String, pub resource_id: Uuid, pub details: Value }
-/// Caller supplies the mutation's transaction; audit failure rolls back with it.
+pub struct ApiTokenSummary {
+    pub id: Uuid,
+    pub prefix: String,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub last_used_at: Option<DateTime<Utc>>,
+    pub revoked_at: Option<DateTime<Utc>>,
+}
+
+/// A closed vocabulary of audit details, so no secret value can reach
+/// `audit_log.details`.
+#[derive(Clone, Debug)]
+pub enum AuditDetails {
+    MemberAdded { role: Role },
+    MemberRemoved,
+    MemberRoleChanged { role: Role },
+    ServiceAccountCreated,
+    ServiceAccountDisabled { disabled: bool },
+    TokenCreated,
+    TokenRevoked,
+}
+
+impl AuditDetails {
+    fn action(&self) -> &'static str {
+        match self {
+            Self::MemberAdded { .. } => "member.add",
+            Self::MemberRemoved => "member.remove",
+            Self::MemberRoleChanged { .. } => "member.role",
+            Self::ServiceAccountCreated => "service_account.create",
+            Self::ServiceAccountDisabled { .. } => "service_account.disable",
+            Self::TokenCreated => "token.create",
+            Self::TokenRevoked => "token.revoke",
+        }
+    }
+
+    fn resource_type(&self) -> &'static str {
+        match self {
+            Self::MemberAdded { .. }
+            | Self::MemberRemoved
+            | Self::MemberRoleChanged { .. } => "member",
+            Self::ServiceAccountCreated | Self::ServiceAccountDisabled { .. } => "service_account",
+            Self::TokenCreated | Self::TokenRevoked => "api_token",
+        }
+    }
+
+    fn json(&self) -> Value {
+        match self {
+            Self::MemberAdded { role } | Self::MemberRoleChanged { role } => {
+                json!({ "role": role.as_str() })
+            }
+            Self::ServiceAccountDisabled { disabled } => json!({ "disabled": disabled }),
+            _ => json!({}),
+        }
+    }
+}
+
+pub struct AuditEvent {
+    pub org: Uuid,
+    pub project: Option<Uuid>,
+    pub actor: Actor,
+    pub resource_id: Uuid,
+    pub details: AuditDetails,
+}
+
+#[derive(Default)]
+pub struct AuditFilter {
+    pub org: Option<Uuid>,
+    pub project: Option<Uuid>,
+    pub actor: Option<Actor>,
+    /// Inclusive lower bound.
+    pub since: Option<DateTime<Utc>>,
+    /// Exclusive upper bound.
+    pub until: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug)]
+pub struct AuditRow {
+    pub id: i64,
+    pub at: DateTime<Utc>,
+    pub org: Option<Uuid>,
+    pub project: Option<Uuid>,
+    pub actor_type: String,
+    pub actor_id: String,
+    pub action: String,
+    pub resource_type: String,
+    pub resource_id: Uuid,
+    pub details: Value,
+}
+
+/// Writes the audit row inside the caller's mutation transaction, so both
+/// commit or neither does.
 pub async fn emit(tx: &mut Transaction<'_, Postgres>, event: AuditEvent) -> Result<()> {
-    sqlx::query("INSERT INTO audit_log (org_id, project_id, actor_type, actor_id, action, resource_type, resource_id, details) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)")
-        .bind(event.org).bind(event.project).bind(event.actor.kind()).bind(event.actor.id()).bind(event.details.action()).bind(event.details.resource()).bind(event.resource_id).bind(event.details.json()).execute(&mut **tx).await?;
+    sqlx::query(
+        "INSERT INTO audit_log
+             (org_id, project_id, actor_type, actor_id, action, resource_type,
+              resource_id, details)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+    )
+    .bind(event.org)
+    .bind(event.project)
+    .bind(event.actor.kind())
+    .bind(event.actor.id())
+    .bind(event.details.action())
+    .bind(event.details.resource_type())
+    .bind(event.resource_id)
+    .bind(event.details.json())
+    .execute(&mut **tx)
+    .await?;
     Ok(())
 }
-fn event(org: Uuid, actor: &Actor, id: Uuid, details: AuditDetails) -> AuditEvent { AuditEvent { org, project: None, actor: actor.clone(), resource_id: id, details } }
+
+fn event(org: Uuid, actor: &Actor, resource_id: Uuid, details: AuditDetails) -> AuditEvent {
+    AuditEvent {
+        org,
+        project: None,
+        actor: actor.clone(),
+        resource_id,
+        details,
+    }
+}
 
 impl Control {
-    // Lock the org, not just existing owners: this also serializes first-member creation.
+    /// Serializes every membership change for an org, including the creation
+    /// of its first member, so last-owner protection cannot race.
     async fn lock_org(tx: &mut Transaction<'_, Postgres>, org: Uuid) -> Result<()> {
-        sqlx::query("SELECT id FROM orgs WHERE id=$1 FOR UPDATE").bind(org).fetch_optional(&mut **tx).await?.ok_or(Error::NotFound("org"))?;
+        let row = sqlx::query("SELECT id FROM orgs WHERE id = $1 FOR UPDATE")
+            .bind(org)
+            .fetch_optional(&mut **tx)
+            .await?;
+        if row.is_none() {
+            return Err(Error::NotFound("org"));
+        }
         Ok(())
     }
-    pub async fn add_member(&self, org: Uuid, user: &str, email: &str, role: Role, actor: &Actor) -> Result<Member> {
-        if user.trim().is_empty() || email.trim().is_empty() { return Err(Error::Invalid("user and email must not be empty".into())); }
+
+    pub async fn add_member(
+        &self,
+        org: Uuid,
+        user: &str,
+        email: &str,
+        role: Role,
+        actor: &Actor,
+    ) -> Result<Member> {
+        if user.trim().is_empty() || email.trim().is_empty() {
+            return Err(Error::Invalid(
+                "member user_id and email must not be empty".to_owned(),
+            ));
+        }
         let mut tx = self.pool.begin().await?;
         Self::lock_org(&mut tx, org).await?;
         let id = Uuid::new_v4();
-        sqlx::query("INSERT INTO members (id,org_id,user_id,email,role) VALUES ($1,$2,$3,$4,$5)").bind(id).bind(org).bind(user).bind(email).bind(role.as_str()).execute(&mut *tx).await?;
+        sqlx::query(
+            "INSERT INTO members (id, org_id, user_id, email, role)
+             VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(id)
+        .bind(org)
+        .bind(user)
+        .bind(email)
+        .bind(role.as_str())
+        .execute(&mut *tx)
+        .await
+        .map_err(crate::conflict)?;
         emit(&mut tx, event(org, actor, id, AuditDetails::MemberAdded { role })).await?;
         tx.commit().await?;
-        Ok(Member { id, org, user_id: user.into(), email: email.into(), role })
+        Ok(Member {
+            id,
+            org,
+            user_id: user.to_owned(),
+            email: email.to_owned(),
+            role,
+        })
     }
-    pub async fn change_member_role(&self, org: Uuid, id: Uuid, role: Role, actor: &Actor) -> Result<()> { self.update_member(org, id, Some(role), actor).await }
-    pub async fn remove_member(&self, org: Uuid, id: Uuid, actor: &Actor) -> Result<()> { self.update_member(org, id, None, actor).await }
-    async fn update_member(&self, org: Uuid, id: Uuid, role: Option<Role>, actor: &Actor) -> Result<()> {
+
+    pub async fn change_member_role(
+        &self,
+        org: Uuid,
+        id: Uuid,
+        role: Role,
+        actor: &Actor,
+    ) -> Result<()> {
+        self.update_member(org, id, Some(role), actor).await
+    }
+
+    pub async fn remove_member(&self, org: Uuid, id: Uuid, actor: &Actor) -> Result<()> {
+        self.update_member(org, id, None, actor).await
+    }
+
+    /// Removing or demoting the last owner fails; the org row lock makes the
+    /// count authoritative.
+    async fn update_member(
+        &self,
+        org: Uuid,
+        id: Uuid,
+        role: Option<Role>,
+        actor: &Actor,
+    ) -> Result<()> {
         let mut tx = self.pool.begin().await?;
         Self::lock_org(&mut tx, org).await?;
-        let old: String = sqlx::query_scalar("SELECT role FROM members WHERE org_id=$1 AND id=$2").bind(org).bind(id).fetch_optional(&mut *tx).await?.ok_or(Error::NotFound("member"))?;
-        if old == "owner" && role != Some(Role::Owner) {
-            let count: i64 = sqlx::query_scalar("SELECT count(*) FROM members WHERE org_id=$1 AND role='owner'").bind(org).fetch_one(&mut *tx).await?;
-            if count == 1 { return Err(Error::Conflict("cannot remove or demote the last owner".into())); }
+        let current: String =
+            sqlx::query_scalar("SELECT role FROM members WHERE org_id = $1 AND id = $2")
+            .bind(org)
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(Error::NotFound("member"))?;
+        if current == "owner" && role != Some(Role::Owner) {
+            let owners: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM members WHERE org_id = $1 AND role = 'owner'",
+            )
+            .bind(org)
+            .fetch_one(&mut *tx)
+            .await?;
+            if owners == 1 {
+                return Err(Error::Conflict(
+                    "cannot remove or demote the last owner".to_owned(),
+                ));
+            }
         }
-        let details = if let Some(role) = role {
-            sqlx::query("UPDATE members SET role=$3 WHERE org_id=$1 AND id=$2").bind(org).bind(id).bind(role.as_str()).execute(&mut *tx).await?;
-            AuditDetails::MemberRoleChanged { role }
-        } else {
-            sqlx::query("DELETE FROM members WHERE org_id=$1 AND id=$2").bind(org).bind(id).execute(&mut *tx).await?;
-            AuditDetails::MemberRemoved
+        let details = match role {
+            Some(role) => {
+                sqlx::query("UPDATE members SET role = $3 WHERE org_id = $1 AND id = $2")
+                    .bind(org)
+                    .bind(id)
+                    .bind(role.as_str())
+                    .execute(&mut *tx)
+                    .await?;
+                AuditDetails::MemberRoleChanged { role }
+            }
+            None => {
+                sqlx::query("DELETE FROM members WHERE org_id = $1 AND id = $2")
+                    .bind(org)
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
+                AuditDetails::MemberRemoved
+            }
         };
         emit(&mut tx, event(org, actor, id, details)).await?;
         tx.commit().await?;
         Ok(())
     }
-    pub async fn create_service_account(&self, org: Uuid, name: &str, actor: &Actor) -> Result<ServiceAccount> {
-        if name.trim().is_empty() { return Err(Error::Invalid("name must not be empty".into())); }
+
+    pub async fn create_service_account(
+        &self,
+        org: Uuid,
+        name: &str,
+        actor: &Actor,
+    ) -> Result<ServiceAccount> {
+        if name.trim().is_empty() {
+            return Err(Error::Invalid(
+                "service account name must not be empty".to_owned(),
+            ));
+        }
         let id = Uuid::new_v4();
         let mut tx = self.pool.begin().await?;
-        sqlx::query("INSERT INTO service_accounts (id,org_id,name) VALUES ($1,$2,$3)").bind(id).bind(org).bind(name).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO service_accounts (id, org_id, name) VALUES ($1, $2, $3)")
+            .bind(id)
+            .bind(org)
+            .bind(name)
+            .execute(&mut *tx)
+            .await
+            .map_err(crate::conflict)?;
         emit(&mut tx, event(org, actor, id, AuditDetails::ServiceAccountCreated)).await?;
         tx.commit().await?;
-        Ok(ServiceAccount { id, org, name: name.into(), disabled: false })
+        Ok(ServiceAccount {
+            id,
+            org,
+            name: name.to_owned(),
+            disabled: false,
+        })
     }
-    pub async fn disable_service_account(&self, org: Uuid, id: Uuid, disabled: bool, actor: &Actor) -> Result<()> {
+
+    pub async fn set_service_account_disabled(
+        &self,
+        org: Uuid,
+        id: Uuid,
+        disabled: bool,
+        actor: &Actor,
+    ) -> Result<()> {
         let mut tx = self.pool.begin().await?;
-        let result = sqlx::query("UPDATE service_accounts SET disabled=$3 WHERE org_id=$1 AND id=$2").bind(org).bind(id).bind(disabled).execute(&mut *tx).await?;
-        if result.rows_affected() == 0 { return Err(Error::NotFound("service account")); }
-        emit(&mut tx, event(org, actor, id, AuditDetails::ServiceAccountDisabled { disabled })).await?;
+        let result = sqlx::query(
+            "UPDATE service_accounts SET disabled = $3 WHERE org_id = $1 AND id = $2",
+        )
+        .bind(org)
+        .bind(id)
+        .bind(disabled)
+        .execute(&mut *tx)
+        .await?;
+        if result.rows_affected() == 0 {
+            return Err(Error::NotFound("service account"));
+        }
+        let details = AuditDetails::ServiceAccountDisabled { disabled };
+        emit(&mut tx, event(org, actor, id, details)).await?;
         tx.commit().await?;
         Ok(())
     }
-    pub async fn create_api_token(&self, new: NewApiToken, actor: &Actor) -> Result<CreatedApiToken> {
-        if new.expires_at.is_some_and(|at| at <= Utc::now()) { return Err(Error::Invalid("expiry must be in the future".into())); }
+
+    /// Creates a token; the plaintext is returned here and nowhere else.
+    /// Prefix and SHA-256 hash are what the database keeps.
+    pub async fn create_api_token(
+        &self,
+        new: NewApiToken,
+        actor: &Actor,
+    ) -> Result<CreatedApiToken> {
+        let expired = new.expires_at.is_some_and(|at| at <= Utc::now());
+        if expired {
+            return Err(Error::Invalid(
+                "token expiry must be in the future".to_owned(),
+            ));
+        }
         let id = Uuid::new_v4();
         let plaintext = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
         let prefix = plaintext[..8].to_owned();
+        let (member, service_account) = match new.actor {
+            Actor::Member(id) => (Some(id), None),
+            Actor::ServiceAccount(id) => (None, Some(id)),
+            Actor::Platform => (None, None),
+        };
         let mut tx = self.pool.begin().await?;
-        let (member, service) = match new.actor { Actor::Member(id) => (Some(id), None), Actor::ServiceAccount(id) => (None, Some(id)), Actor::Platform => (None, None) };
-        sqlx::query("INSERT INTO api_tokens (id,prefix,token_hash,org_id,member_id,service_account_id,platform,project_id,scopes,min_role,expires_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)")
-            .bind(id).bind(&prefix).bind(Sha256::digest(plaintext.as_bytes()).to_vec()).bind(new.org).bind(member).bind(service).bind(new.actor == Actor::Platform).bind(new.project).bind(new.scopes.iter().map(|s| s.as_str()).collect::<Vec<_>>()).bind(new.min_role.as_str()).bind(new.expires_at).execute(&mut *tx).await?;
+        sqlx::query(
+            "INSERT INTO api_tokens
+                 (id, prefix, token_hash, org_id, member_id, service_account_id,
+                  platform, project_id, scopes, min_role, expires_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+        )
+        .bind(id)
+        .bind(&prefix)
+        .bind(Sha256::digest(plaintext.as_bytes()).to_vec())
+        .bind(new.org)
+        .bind(member)
+        .bind(service_account)
+        .bind(new.actor == Actor::Platform)
+        .bind(new.project)
+        .bind(new.scopes.iter().map(|scope| scope.as_str()).collect::<Vec<_>>())
+        .bind(new.min_role.as_str())
+        .bind(new.expires_at)
+        .execute(&mut *tx)
+        .await?;
         let mut audit = event(new.org, actor, id, AuditDetails::TokenCreated);
         audit.project = new.project;
         emit(&mut tx, audit).await?;
         tx.commit().await?;
-        Ok(CreatedApiToken { id, prefix, plaintext })
+        Ok(CreatedApiToken {
+            id,
+            prefix,
+            plaintext,
+        })
     }
+
+    /// Prefix lookup, then constant-time hash comparison. Revoked, expired and
+    /// disabled-service-account tokens are rejected with one undistinguished
+    /// error.
     pub async fn authenticate(&self, presented: &str) -> Result<Principal> {
-        if presented.len() != 64 || !presented.bytes().all(|b| b.is_ascii_hexdigit()) { return Err(Error::Unauthorized); }
+        if presented.len() != 64 || !presented.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(Error::Unauthorized);
+        }
         let hash = Sha256::digest(presented.as_bytes());
-        let rows = sqlx::query("SELECT t.*, m.role AS member_role, s.disabled FROM api_tokens t LEFT JOIN members m ON m.id=t.member_id LEFT JOIN service_accounts s ON s.id=t.service_account_id WHERE prefix=$1 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>now())").bind(&presented[..8]).fetch_all(&self.pool).await?;
+        let rows = sqlx::query(
+            "SELECT t.id, t.token_hash, t.org_id, t.member_id, t.service_account_id,
+                    t.project_id, t.scopes, t.min_role,
+                    m.role AS member_role, s.disabled AS service_disabled
+             FROM api_tokens t
+             LEFT JOIN members m ON m.id = t.member_id
+             LEFT JOIN service_accounts s ON s.id = t.service_account_id
+             WHERE t.prefix = $1
+               AND t.revoked_at IS NULL
+               AND (t.expires_at IS NULL OR t.expires_at > now())",
+        )
+        .bind(&presented[..8])
+        .fetch_all(&self.pool)
+        .await?;
         for row in rows {
             let stored: Vec<u8> = row.get("token_hash");
-            if !bool::from(stored.as_slice().ct_eq(hash.as_slice())) { continue; }
-            if row.get::<Option<bool>, _>("disabled") == Some(true) { return Err(Error::Unauthorized); }
-            let actor = if let Some(id) = row.get::<Option<Uuid>, _>("member_id") { Actor::Member(id) } else if let Some(id) = row.get::<Option<Uuid>, _>("service_account_id") { Actor::ServiceAccount(id) } else { Actor::Platform };
+            if !bool::from(stored.as_slice().ct_eq(hash.as_slice())) {
+                continue;
+            }
+            if row.get::<Option<bool>, _>("service_disabled") == Some(true) {
+                return Err(Error::Unauthorized);
+            }
+            let member: Option<Uuid> = row.get("member_id");
+            let service_account: Option<Uuid> = row.get("service_account_id");
+            let (actor, live_role) = match (member, service_account) {
+                (Some(id), _) => (
+                    Actor::Member(id),
+                    row.get::<String, _>("member_role").parse()?,
+                ),
+                (None, Some(id)) => (Actor::ServiceAccount(id), Role::Member),
+                (None, None) => (Actor::Platform, Role::Owner),
+            };
             let ceiling: Role = row.get::<String, _>("min_role").parse()?;
-            let live_role = match actor { Actor::Member(_) => row.get::<String, _>("member_role").parse()?, Actor::ServiceAccount(_) => Role::Member, Actor::Platform => Role::Owner };
             let id: Uuid = row.get("id");
-            let updated = sqlx::query("UPDATE api_tokens SET last_used_at=now() WHERE id=$1 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>now())").bind(id).execute(&self.pool).await?;
-            if updated.rows_affected() != 1 { return Err(Error::Unauthorized); }
-            return Ok(Principal { org: row.get("org_id"), actor, role: live_role.min(ceiling), scopes: row.get::<Vec<String>, _>("scopes").iter().map(|s| s.parse()).collect::<Result<_>>()?, project: row.get("project_id") });
+            let touched = sqlx::query(
+                "UPDATE api_tokens SET last_used_at = now()
+                 WHERE id = $1 AND revoked_at IS NULL
+                   AND (expires_at IS NULL OR expires_at > now())",
+            )
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+            if touched.rows_affected() != 1 {
+                return Err(Error::Unauthorized);
+            }
+            let scopes: Vec<String> = row.get("scopes");
+            let scopes = scopes
+                .iter()
+                .map(|scope| scope.parse())
+                .collect::<Result<Vec<_>>>()?;
+            return Ok(Principal {
+                org: row.get("org_id"),
+                actor,
+                role: live_role.min(ceiling),
+                scopes,
+                project: row.get("project_id"),
+            });
         }
         Err(Error::Unauthorized)
     }
+
     pub async fn revoke_api_token(&self, org: Uuid, id: Uuid, actor: &Actor) -> Result<()> {
         let mut tx = self.pool.begin().await?;
-        let row = sqlx::query("UPDATE api_tokens SET revoked_at=COALESCE(revoked_at,now()) WHERE org_id=$1 AND id=$2 RETURNING project_id").bind(org).bind(id).fetch_optional(&mut *tx).await?.ok_or(Error::NotFound("token"))?;
+        let row = sqlx::query(
+            "UPDATE api_tokens SET revoked_at = COALESCE(revoked_at, now())
+             WHERE org_id = $1 AND id = $2
+             RETURNING project_id",
+        )
+        .bind(org)
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(Error::NotFound("token"))?;
         let mut audit = event(org, actor, id, AuditDetails::TokenRevoked);
         audit.project = row.get("project_id");
         emit(&mut tx, audit).await?;
         tx.commit().await?;
         Ok(())
     }
+
+    /// Listings carry only the prefix and timestamps.
     pub async fn list_api_tokens(&self, org: Uuid) -> Result<Vec<ApiTokenSummary>> {
-        Ok(sqlx::query("SELECT id,prefix,expires_at,last_used_at,revoked_at FROM api_tokens WHERE org_id=$1 ORDER BY id").bind(org).fetch_all(&self.pool).await?.into_iter().map(|r| ApiTokenSummary { id: r.get("id"), prefix: r.get("prefix"), expires_at: r.get("expires_at"), last_used_at: r.get("last_used_at"), revoked_at: r.get("revoked_at") }).collect())
+        let rows = sqlx::query(
+            "SELECT id, prefix, expires_at, last_used_at, revoked_at
+             FROM api_tokens WHERE org_id = $1 ORDER BY id",
+        )
+        .bind(org)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| ApiTokenSummary {
+                id: row.get("id"),
+                prefix: row.get("prefix"),
+                expires_at: row.get("expires_at"),
+                last_used_at: row.get("last_used_at"),
+                revoked_at: row.get("revoked_at"),
+            })
+            .collect())
     }
+
     pub async fn list_audit(&self, filter: &AuditFilter) -> Result<Vec<AuditRow>> {
-        let rows = sqlx::query("SELECT * FROM audit_log WHERE ($1::uuid IS NULL OR org_id=$1) AND ($2::uuid IS NULL OR project_id=$2) AND ($3::text IS NULL OR actor_type=$3) AND ($4::text IS NULL OR actor_id=$4) AND ($5::timestamptz IS NULL OR at >= $5) AND ($6::timestamptz IS NULL OR at < $6) ORDER BY at,id")
-            .bind(filter.org).bind(filter.project).bind(filter.actor.as_ref().map(Actor::kind)).bind(filter.actor.as_ref().map(Actor::id)).bind(filter.since).bind(filter.until).fetch_all(&self.pool).await?;
+        let rows = sqlx::query(
+            "SELECT id, at, org_id, project_id, actor_type, actor_id, action,
+                    resource_type, resource_id, details
+             FROM audit_log
+             WHERE ($1::uuid IS NULL OR org_id = $1)
+               AND ($2::uuid IS NULL OR project_id = $2)
+               AND ($3::text IS NULL OR actor_type = $3)
+               AND ($4::text IS NULL OR actor_id = $4)
+               AND ($5::timestamptz IS NULL OR at >= $5)
+               AND ($6::timestamptz IS NULL OR at < $6)
+             ORDER BY at, id",
+        )
+        .bind(filter.org)
+        .bind(filter.project)
+        .bind(filter.actor.as_ref().map(Actor::kind))
+        .bind(filter.actor.as_ref().map(Actor::id))
+        .bind(filter.since)
+        .bind(filter.until)
+        .fetch_all(&self.pool)
+        .await?;
         Ok(rows.into_iter().map(audit_row).collect())
     }
 }
-fn audit_row(r: PgRow) -> AuditRow { AuditRow { id: r.get("id"), at: r.get("at"), org: r.get("org_id"), project: r.get("project_id"), actor_type: r.get("actor_type"), actor_id: r.get("actor_id"), action: r.get("action"), resource_type: r.get("resource_type"), resource_id: r.get("resource_id"), details: r.get("details") } }
 
-/// OCSF 1.1 Account Change (3001) and API Activity (6003).
+fn audit_row(row: PgRow) -> AuditRow {
+    AuditRow {
+        id: row.get("id"),
+        at: row.get("at"),
+        org: row.get("org_id"),
+        project: row.get("project_id"),
+        actor_type: row.get("actor_type"),
+        actor_id: row.get("actor_id"),
+        action: row.get("action"),
+        resource_type: row.get("resource_type"),
+        resource_id: row.get("resource_id"),
+        details: row.get("details"),
+    }
+}
+
+/// Maps an audit row to OCSF 1.1: class 3001 Account Change for membership and
+/// service accounts, class 6003 API Activity for tokens.
 pub fn to_ocsf(row: &AuditRow) -> Value {
-    let account = row.resource_type == "member" || row.resource_type == "service_account";
-    let class_uid = if account { 3001 } else { 6003 };
-    let activity_id = match row.action.as_str() { "member.add" | "service_account.create" => 1, "member.remove" => 6, "member.role" => 3, "service_account.disable" if row.details["disabled"] == true => 2, "service_account.disable" => 4, "token.create" => 1, "token.revoke" => 4, _ => 99 };
-    let mut value = json!({"class_uid": class_uid, "category_uid": if account { 3 } else { 6 }, "activity_id": activity_id, "type_uid": class_uid * 100 + activity_id, "time": row.at.timestamp_millis(), "severity_id": 1, "metadata": {"version": "1.1.0", "product": {"name": "turmeric", "vendor_name": "turmeric"}}, "actor": {"user": {"uid": row.actor_id, "type": row.actor_type}}, "unmapped": {"org_id": row.org, "project_id": row.project, "audit_id": row.id, "details": row.details}});
-    if account { value["user"] = json!({"uid": row.resource_id.to_string()}); } else { value["api"] = json!({"operation": row.action}); }
+    let account_change = matches!(row.resource_type.as_str(), "member" | "service_account");
+    let class_uid = if account_change { 3001 } else { 6003 };
+    let activity_id = match row.action.as_str() {
+        "member.add" | "service_account.create" | "token.create" => 1,
+        "service_account.disable" if row.details["disabled"] == true => 2,
+        "member.role" => 3,
+        "service_account.disable" | "token.revoke" => 4,
+        "member.remove" => 6,
+        _ => 99,
+    };
+    let mut value = json!({
+        "class_uid": class_uid,
+        "category_uid": if account_change { 3 } else { 6 },
+        "activity_id": activity_id,
+        "type_uid": class_uid * 100 + activity_id,
+        "time": row.at.timestamp_millis(),
+        "severity_id": 1,
+        "metadata": {
+            "version": "1.1.0",
+            "product": {
+                "name": "turmeric",
+                "vendor_name": "turmeric",
+            },
+        },
+        "actor": {
+            "user": {
+                "uid": row.actor_id,
+                "type": row.actor_type,
+            },
+        },
+        "unmapped": {
+            "org_id": row.org,
+            "project_id": row.project,
+            "audit_id": row.id,
+            "details": row.details,
+        },
+    });
+    if account_change {
+        value["user"] = json!({ "uid": row.resource_id.to_string() });
+    } else {
+        value["api"] = json!({ "operation": row.action });
+    }
     value
 }
-pub fn export_ocsf_jsonl(rows: &[AuditRow], writer: &mut impl std::io::Write) -> std::io::Result<()> {
-    for row in rows { serde_json::to_writer(&mut *writer, &to_ocsf(row))?; writer.write_all(b"\n")?; }
+
+/// Writes one OCSF record per line.
+pub fn export_ocsf_jsonl(rows: &[AuditRow], writer: &mut impl Write) -> std::io::Result<()> {
+    for row in rows {
+        serde_json::to_writer(&mut *writer, &to_ocsf(row))?;
+        writer.write_all(b"\n")?;
+    }
     Ok(())
 }
