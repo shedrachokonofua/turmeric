@@ -537,9 +537,8 @@ async fn per_project_users_see_only_their_own_rows() {
         .execute()
         .await
         .expect("create external dictionary");
-    let dictionary_query = format!(
-        "SELECT dictGetString('{dictionary_db}.secrets', 'value', toUInt64(1)) AS value"
-    );
+    let dictionary_query =
+        format!("SELECT dictGetString('{dictionary_db}.secrets', 'value', toUInt64(1)) AS value");
     let known = admin
         .query(&dictionary_query)
         .fetch_one::<DictionaryValue>()
