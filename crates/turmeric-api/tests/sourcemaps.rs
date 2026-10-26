@@ -63,7 +63,7 @@ async fn authorization_and_key_validation_precede_storage_access() {
     ] {
         for (project, presented, expected) in [
             ("dev", "wrong", StatusCode::UNAUTHORIZED),
-            ("other", token.as_str(), StatusCode::FORBIDDEN),
+            ("other", token.as_str(), StatusCode::NOT_FOUND),
         ] {
             let response = request(
                 &app,

@@ -297,7 +297,8 @@ async fn replay_restores_chunks_authorizes_assets_and_fails_closed() {
         .expect("body");
     assert_eq!(body.iter().filter(|byte| **byte == b'\n').count(), 130);
 
-    // A token for another project, and a path for another project, are refused.
+    // A token for another project, and a path outside this token's pin, are
+    // refused. Under control a pinned or cross-org mismatch is 404 (spec §11).
     assert_eq!(
         request(&app, "GET", &path, "foreign").await.status(),
         StatusCode::UNAUTHORIZED
@@ -305,7 +306,7 @@ async fn replay_restores_chunks_authorizes_assets_and_fails_closed() {
     let foreign_path = format!("/api/v1/projects/other/sessions/{session}/replay");
     assert_eq!(
         request(&app, "GET", &foreign_path, &token).await.status(),
-        StatusCode::FORBIDDEN
+        StatusCode::NOT_FOUND
     );
 
     // An asset the session referenced is served; any other hash is not.

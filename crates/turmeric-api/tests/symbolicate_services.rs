@@ -299,7 +299,7 @@ async fn uploaded_map_symbolicates_the_inserted_error_row() {
                 Request::builder()
                     .method(method)
                     .uri(&path)
-                    .header(header::AUTHORIZATION, "Bearer token")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
                     .body(Body::from(body))
                     .unwrap(),
             )

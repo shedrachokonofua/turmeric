@@ -256,7 +256,7 @@ from 12,299 to 14,646 bytes (+2,347 bytes).
 
 1. Verify the token (kid → project key), Origin, and caps (raw size, decompressed size, batch count, JSON depth, timeouts).
 
-With `[control]`, ingest uses unverified token `project` (the control plane's
+Ingest uses the unverified token `project` (the control plane's
 `ch_project_id`) only to resolve a project; MAC verification uses only that
 project's key ring. Origins and keys share a bounded, per-process cache entry
 with a 60-second TTL, including negative entries for unknown projects. Rotation
@@ -265,8 +265,8 @@ revocations, origin edits and newly created projects propagate within 60 seconds
 plus the next lookup's database latency; expired entries are not served on a
 database failure (503). Unknown project, unknown kid and bad MAC all return the
 same 401 `bad_signature` response without project-specific CORS headers. No
-token, key or project lookup input is logged. Without `[control]`, the static
-single-project key/origin configuration remains in force until M4-08.
+token, key or project lookup input is logged. The control plane is required:
+a deployment cannot configure a static project, signing key or origin list.
 
 2. Correct clock skew, normalize, enrich (UA, geo from `CF-IPCountry`, bot taxonomy inputs), apply the per-channel PII redaction floor, apply ingestion filters (dry-run support).
 3. Replay chunks go to RGW (per-session encryption key, content-addressed assets); the index record goes to NATS.
@@ -315,12 +315,11 @@ zero `pageview_count` they already stored; events received afterwards add to
 those rows.
 
 Capture storage uses migration `002_capture.sql`. The ClickHouse writer has a
-durable wildcard consumer per channel (`turmeric.ingest.*.<channel>`). When
-`[control]` is configured, the worker resolves each batch's project to its
-database `retention_days` and `network_retention_days` through a 60-second
-positive/negative cache; unknown projects are terminated without insertion,
-and lookup failures are retried without static fallback. Without `[control]`,
-`[retention] network_days = 30` and `project.retention_days` remain static.
+durable wildcard consumer per channel (`turmeric.ingest.*.<channel>`). The
+worker resolves each batch's project to its database `retention_days` and
+`network_retention_days` through a 60-second positive/negative cache; unknown
+projects are terminated without insertion, and lookup failures are retried.
+`[retention] network_days` seeds a new project's `network_retention_days`.
 Session health merges counters and worst LCP/INP/CLS.
 Network URLs are stored exactly as accepted after redaction. `host` and `path`
 are derived when WHATWG parsing succeeds (a scheme-relative reference parses
@@ -377,7 +376,8 @@ The project bearer token authenticates all three operations (RFC 9457 errors):
   path-sorted JSON array of `{ "path": "assets/app.js.map", "size": 123 }`.
 - `DELETE` on the individual map returns `204`, including when already absent.
 
-The path project must equal the token's configured project (`403` otherwise).
+The path project must resolve inside the token's org and equal a pinned token's
+project; a missing role or scope is `403` and a tenant or pin mismatch is `404`.
 These routes reuse the API role's optional `[object_storage]` configuration and
 S3 credential environment variables; no KEK is needed for sourcemaps. Missing
 storage or storage failure returns `500`; credentials remain server-side.
@@ -423,7 +423,7 @@ Smoke: `cargo run -p turmeric-symbolicate --example fixture`.
 
 Control plane: orgs, projects, members, roles, API tokens (hashed), signing keys, edge credentials, quotas, retention policies, definitions, scanners and scouts, insights and dashboards, cohorts, LLM policy, audit log (OCSF-exportable), usage. Async query jobs and leases use daimyo's advisory-lock plus `NOTIFY` pattern.
 
-The M4 control schema adds migration targets in Postgres itself: `turmeric migrate` applies the embedded `turmeric-control` migrations before the ClickHouse schema, recording version and SHA-256 checksum under an advisory lock. `turmeric bootstrap` creates the first org, project, signing key and edge credential. `GET /api/v1/edge/config` selects a project with the additive `X-Turmeric-Project` header and authenticates its credential against the database when `[control]` is configured; when it is absent the static config path remains until M4-08.
+The M4 control schema adds migration targets in Postgres itself: `turmeric migrate` applies the embedded `turmeric-control` migrations before the ClickHouse schema, recording version and SHA-256 checksum under an advisory lock. `turmeric bootstrap` creates the first org, project, signing key and edge credential. `GET /api/v1/edge/config` selects a project with the additive `X-Turmeric-Project` header and authenticates its credential against the database.
 
 Definitions are authoritative in Postgres (`003_definitions.sql`), with stable UUIDs and project/kind/name keys. `GET /api/v1/projects/{project UUID}/definitions/{kind}` lists active definitions; `GET`, `PUT`, and `DELETE` on `/{name}` read, replace, and tombstone a definition. Kinds are `virtual-events`, `property-rules`, `lookup-tables`, and `endpoint-patterns`; endpoint patterns use the pattern as the URL-encoded name. Reads require `definition:read` and viewer; writes require `definition:write` and member. Project resolution conceals tenant and token-pin mismatches. PUT accepts `{ "definition": { ... }, "rows": { "key": <JSON value> } }`; rows default to empty and are only allowed for lookup tables. Definitions must be JSON objects; semantic expansion belongs to M5. Responses include `id`, `project_id`, `kind`, `name`, `definition`, `rows`, `version`, and `updated_at`; PUT returns 200 and DELETE 204 (404 when already absent). Every successful replacement, deletion, and recreation advances the retained version; audit rows commit in the same transaction and contain only kind/version, never definition content or lookup values.
 
@@ -494,9 +494,8 @@ M4 identity library and bootstrap:
 
 ### Control resource HTTP API
 
-With `[control]`, the API reuses the configured edge control pool and authenticates
-database API tokens once per request, attaching a `Principal`. Without it these
-resource routes are absent and static bearer authentication is unchanged.
+The API reuses the required control pool and authenticates database API tokens
+once per request, attaching a `Principal`.
 All paths below are relative to `/api/v1`; identifiers are UUIDs except member
 `user_id` (the URL-encoded IdP subject) and signing-key `kid`.
 
@@ -546,7 +545,7 @@ Audit filters: `project`, `actor=type:id`, inclusive RFC3339 `since`, exclusive
 invalid/revoked authentication is 401, insufficient privilege 403, tenant or
 project-pin mismatch 404, last-owner removal/demotion 409.
 
-Existing read routes use the same principal when `[control]` is configured:
+Existing read routes use the same principal:
 `/events` and `/events/counts` need `events:read`, replay read/stream/asset
 need `replay:read`, `DELETE` replay needs `replay:shred`, and sourcemap
 list/put/delete need `sourcemaps:write`. A pinned token binds its project and
@@ -554,8 +553,8 @@ an org-wide token supplies `?project=<ch_project_id>` for events/counts; the
 replay and sourcemap `{project}` path segment remains `ch_project_id`. Missing
 role or scope is 403, cross-org or pinned mismatch is 404. Replay shred and
 sourcemap put/delete commit their audit rows in the mutation's transaction; a
-failed external mutation leaves no audit row.
-Without `[control]` the static bearer path is unchanged.
+failed external mutation leaves no audit row. There is no static bearer
+fallback.
 
 `deploy/acceptance/api.sh` is the full HTTP acceptance for this surface:
 bootstrap, org/project/member/edge-credential creation, edge-config and signing
