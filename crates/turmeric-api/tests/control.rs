@@ -1,0 +1,426 @@
+//! Real database router smoke: HTTP-created resources feed the edge contract.
+use axum::{
+    Router,
+    body::{Body, to_bytes},
+    http::{Request, StatusCode, header},
+};
+use serde_json::{Value, json};
+use tower::ServiceExt as _;
+use turmeric_api::{AppState, EdgeSettings, router};
+use turmeric_control::{Actor, Control, NewApiToken, Role, Scope};
+use uuid::Uuid;
+
+fn app(control: Option<Control>) -> Router {
+    router(AppState {
+        project_id: "static".into(),
+        api_token: "static-token".into(),
+        clickhouse: clickhouse::Client::default(),
+        edge: EdgeSettings {
+            control,
+            ..EdgeSettings::default()
+        }
+        .into(),
+        metrics: turmeric_telemetry::Metrics::in_memory(),
+        objects: None,
+        kek_lookup: None,
+    })
+}
+async fn send(
+    app: &Router,
+    method: &str,
+    path: &str,
+    token: &str,
+    body: Value,
+) -> (StatusCode, Value) {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(method)
+                .uri(path)
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    if status.is_client_error() {
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "application/problem+json"
+        );
+    }
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+#[tokio::test]
+async fn static_resources_are_absent() {
+    let a = app(None);
+    let response = a
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/orgs")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        send(&a, "GET", "/api/v1/events", "wrong", Value::Null)
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+}
+#[tokio::test]
+async fn resource_lifecycle_and_isolation() {
+    let url = match std::env::var("TURMERIC_DATABASE_URL") {
+        Ok(url) => url,
+        Err(_) => {
+            assert_ne!(
+                std::env::var("TURMERIC_REQUIRE_SERVICES").as_deref(),
+                Ok("1")
+            );
+            return;
+        }
+    };
+    let c = Control::connect(&url).await.unwrap();
+    c.migrate().await.unwrap();
+    let suffix = Uuid::new_v4().simple().to_string();
+    let bootstrap = c
+        .create_org(&format!("boot-{suffix}"), "Bootstrap", &Actor::Platform)
+        .await
+        .unwrap();
+    let token = c
+        .create_api_token(
+            NewApiToken {
+                org: bootstrap.id,
+                actor: Actor::Platform,
+                scopes: Scope::ALL.to_vec(),
+                project: None,
+                min_role: Role::Owner,
+                expires_at: None,
+            },
+            &Actor::Platform,
+        )
+        .await
+        .unwrap()
+        .plaintext;
+    let a = app(Some(c.clone()));
+    let (status, org) = send(
+        &a,
+        "POST",
+        "/api/v1/orgs",
+        &token,
+        json!({"slug":format!("http-{suffix}"),"name":"HTTP"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let org = org["id"].as_str().unwrap();
+    let base = format!("/api/v1/orgs/{org}");
+    let (status, member) = send(
+        &a,
+        "POST",
+        &format!("{base}/members"),
+        &token,
+        json!({"user_id":"owner","email":"owner@example.test","role":"owner"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(
+        send(
+            &a,
+            "DELETE",
+            &format!("{base}/members/owner"),
+            &token,
+            Value::Null
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+    let (status,project)=send(&a,"POST",&format!("{base}/projects"),&token,json!({"slug":"web","name":"Web","ch_project_id":format!("http-{suffix}"),"origins":["https://example.test"]})).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let id = project["project"]["id"].as_str().unwrap();
+    let project_path = format!("/api/v1/projects/{id}");
+    let first_kid = project["signing_key"]["kid"].clone();
+    assert!(project["signing_key"].get("key_bytes").is_none());
+    let (status, credential) = send(
+        &a,
+        "POST",
+        &format!("{project_path}/edge-credentials"),
+        &token,
+        json!({"name":"edge"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let secret = credential["secret"].as_str().unwrap();
+    let edge = |secret: &str| {
+        Request::builder()
+            .uri("/api/v1/edge/config")
+            .header(header::AUTHORIZATION, format!("Bearer {secret}"))
+            .header(turmeric_api::edge::PROJECT_HEADER, id)
+            .body(Body::empty())
+            .unwrap()
+    };
+    let response = a.clone().oneshot(edge(secret)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let (_, rotated) = send(
+        &a,
+        "POST",
+        &format!("{project_path}/signing-keys:rotate"),
+        &token,
+        Value::Null,
+    )
+    .await;
+    assert_ne!(rotated["kid"], first_kid);
+    let response = a.clone().oneshot(edge(secret)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let edge_json: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert!(
+        edge_json
+            .to_string()
+            .contains(rotated["kid"].as_str().unwrap())
+    );
+    let (_, listing) = send(
+        &a,
+        "GET",
+        &format!("{project_path}/edge-credentials"),
+        &token,
+        Value::Null,
+    )
+    .await;
+    assert!(!listing.to_string().contains(secret));
+    assert!(listing[0].get("secret").is_none());
+    let viewer = c
+        .add_member(
+            org.parse().unwrap(),
+            "viewer",
+            "viewer@example.test",
+            Role::Viewer,
+            &Actor::Platform,
+        )
+        .await
+        .unwrap();
+    let viewer_token = c
+        .create_api_token(
+            NewApiToken {
+                org: org.parse().unwrap(),
+                actor: Actor::Member(viewer.id),
+                scopes: vec![Scope::ProjectsRead],
+                project: None,
+                min_role: Role::Viewer,
+                expires_at: None,
+            },
+            &Actor::Platform,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        send(
+            &a,
+            "POST",
+            &format!("{base}/projects"),
+            &viewer_token.plaintext,
+            json!({})
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    let owner_token = c
+        .create_api_token(
+            NewApiToken {
+                org: org.parse().unwrap(),
+                actor: Actor::Member(member["id"].as_str().unwrap().parse().unwrap()),
+                scopes: Scope::ALL.to_vec(),
+                project: None,
+                min_role: Role::Owner,
+                expires_at: None,
+            },
+            &Actor::Platform,
+        )
+        .await
+        .unwrap();
+    let other = format!("/api/v1/orgs/{}", bootstrap.id);
+    for resource in [
+        "members",
+        "service-accounts",
+        "api-tokens",
+        "projects",
+        "audit",
+    ] {
+        assert_eq!(
+            send(
+                &a,
+                "GET",
+                &format!("{other}/{resource}"),
+                &owner_token.plaintext,
+                Value::Null
+            )
+            .await
+            .0,
+            StatusCode::NOT_FOUND
+        );
+    }
+    let foreign = c
+        .create_project(
+            turmeric_control::NewProject {
+                org_id: bootstrap.id,
+                slug: "foreign".into(),
+                name: "Foreign".into(),
+                ch_project_id: format!("foreign-{suffix}"),
+                origins: vec!["https://foreign.test".into()],
+                settings: Default::default(),
+            },
+            &Actor::Platform,
+        )
+        .await
+        .unwrap();
+    for resource in ["", "/signing-keys", "/edge-credentials"] {
+        assert_eq!(
+            send(
+                &a,
+                "GET",
+                &format!("/api/v1/projects/{}{resource}", foreign.project.id),
+                &owner_token.plaintext,
+                Value::Null
+            )
+            .await
+            .0,
+            StatusCode::NOT_FOUND
+        );
+    }
+    let (status, account) = send(
+        &a,
+        "POST",
+        &format!("{base}/service-accounts"),
+        &token,
+        json!({"name":"bot"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(
+        send(
+            &a,
+            "PATCH",
+            &format!(
+                "{base}/service-accounts/{}",
+                account["id"].as_str().unwrap()
+            ),
+            &token,
+            json!({"disabled":true})
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+    let (status,issued)=send(&a,"POST",&format!("{base}/api-tokens"),&token,json!({"actor":{"type":"member","id":member["id"]},"scopes":["projects:read"],"min_role":"viewer","project":id})).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let plaintext = issued["plaintext"].as_str().unwrap();
+    assert_eq!(
+        send(&a, "GET", &project_path, plaintext, Value::Null)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let (_, listing) = send(
+        &a,
+        "GET",
+        &format!("{base}/api-tokens"),
+        &token,
+        Value::Null,
+    )
+    .await;
+    assert!(!listing.to_string().contains(plaintext));
+    assert_eq!(
+        send(
+            &a,
+            "DELETE",
+            &format!("{base}/api-tokens/{}", issued["id"].as_str().unwrap()),
+            &token,
+            Value::Null
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        send(&a, "GET", &project_path, plaintext, Value::Null)
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        send(
+            &a,
+            "PATCH",
+            &project_path,
+            &token,
+            json!({"name":"Renamed","origins":["https://updated.test"]})
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+    let (_, updated) = send(&a, "GET", &project_path, &token, Value::Null).await;
+    assert_eq!(updated["project"]["name"], "Renamed");
+    assert_eq!(updated["origins"], json!(["https://updated.test"]));
+    let (_, audit) = send(
+        &a,
+        "GET",
+        &format!("{base}/audit?project={id}"),
+        &token,
+        Value::Null,
+    )
+    .await;
+    assert!(
+        audit
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["project"] == id)
+    );
+    assert_eq!(
+        send(
+            &a,
+            "POST",
+            &format!(
+                "{project_path}/signing-keys/{}/revoke",
+                first_kid.as_str().unwrap()
+            ),
+            &token,
+            Value::Null
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        send(
+            &a,
+            "DELETE",
+            &format!(
+                "{project_path}/edge-credentials/{}",
+                credential["credential"]["id"].as_str().unwrap()
+            ),
+            &token,
+            Value::Null
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        a.oneshot(edge(secret)).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+}
