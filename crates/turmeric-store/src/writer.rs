@@ -213,12 +213,12 @@ pub async fn store(
                             Ok(Some(retention)) => retention,
                             Ok(None) => {
                                 settings.metrics.record_worker_resolution_error("unknown_project");
-                                tracing::error!(sequence, "ch-writer: unknown project, dead-lettering batch");
+                                tracing::error!(sequence, project = %batch.project_id, "ch-writer: unknown project, dead-lettering batch");
                                 return Ok(Disposition::Term);
                             }
                             Err(_) => {
                                 settings.metrics.record_worker_resolution_error("database");
-                                tracing::error!(sequence, "ch-writer: project lookup failed, retrying batch");
+                                tracing::error!(sequence, project = %batch.project_id, "ch-writer: project lookup failed, retrying batch");
                                 return Ok(Disposition::Nak(nak_delay(info.delivered)));
                             }
                         },
