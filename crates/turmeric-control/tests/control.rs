@@ -70,13 +70,15 @@ async fn project_round_trips_settings_origins_and_the_first_key() {
         eprintln!("skipping control project round trip");
         return;
     };
-    let mut settings = ProjectSettings::default();
-    settings.consent_mode = "full".into();
-    settings.token_ttl_secs = 120;
-    settings.edge_config_max_age_secs = 15;
-    settings.remote_config_version = 9;
+    let mut settings = ProjectSettings {
+        consent_mode: "full".into(),
+        token_ttl_secs: 120,
+        edge_config_max_age_secs: 15,
+        remote_config_version: 9,
+        max_events_per_day: Some(10_000),
+        ..ProjectSettings::default()
+    };
     settings.remote_config["sample_rate"] = json!(0.25);
-    settings.max_events_per_day = Some(10_000);
     let created = seed(&control, settings.clone()).await;
     assert!(created.signing_key.active);
     assert_eq!(created.signing_key.key_bytes.len(), 32);

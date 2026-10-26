@@ -89,11 +89,13 @@ async fn each_project_is_served_from_its_own_rows_and_revoke_is_immediate() {
         .await
         .expect("create org");
 
-    let mut settings_a = ProjectSettings::default();
-    settings_a.token_ttl_secs = 120;
-    settings_a.edge_config_max_age_secs = 15;
-    settings_a.consent_mode = "full".into();
-    settings_a.remote_config_version = 9;
+    let mut settings_a = ProjectSettings {
+        token_ttl_secs: 120,
+        edge_config_max_age_secs: 15,
+        consent_mode: "full".into(),
+        remote_config_version: 9,
+        ..ProjectSettings::default()
+    };
     settings_a.remote_config["sample_rate"] = json!(0.25);
     let a = control
         .create_project(NewProject {
@@ -107,8 +109,10 @@ async fn each_project_is_served_from_its_own_rows_and_revoke_is_immediate() {
         .await
         .expect("create project A");
 
-    let mut settings_b = ProjectSettings::default();
-    settings_b.remote_config_version = 8;
+    let mut settings_b = ProjectSettings {
+        remote_config_version: 8,
+        ..ProjectSettings::default()
+    };
     settings_b.remote_config["canvas"] = json!(true);
     let b = control
         .create_project(NewProject {
