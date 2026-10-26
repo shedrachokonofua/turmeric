@@ -174,7 +174,7 @@ pub fn require(principal: &Principal, min_role: Role, scope: Scope, org: Uuid) -
         Actor::ServiceAccount(_) => principal.role.min(Role::Member),
         _ => principal.role,
     };
-    let allowed = principal.org == org
+    let allowed = (principal.org == org || principal.actor == Actor::Platform)
         && role >= min_role
         && principal.scopes.contains(&scope)
         && !(scope.is_write() && role == Role::Viewer);
@@ -243,6 +243,11 @@ impl fmt::Debug for CreatedApiToken {
 pub struct ApiTokenSummary {
     pub id: Uuid,
     pub prefix: String,
+    pub org: Uuid,
+    pub actor: Actor,
+    pub project: Option<Uuid>,
+    pub scopes: Vec<Scope>,
+    pub min_role: Role,
     pub expires_at: Option<DateTime<Utc>>,
     pub last_used_at: Option<DateTime<Utc>>,
     pub revoked_at: Option<DateTime<Utc>>,
@@ -259,6 +264,15 @@ pub enum AuditDetails {
     ServiceAccountDisabled { disabled: bool },
     TokenCreated,
     TokenRevoked,
+    OrgCreated,
+    OrgUpdated,
+    ProjectCreated,
+    ProjectUpdated,
+    SigningKeyAdded,
+    SigningKeyRotated,
+    SigningKeyRevoked,
+    EdgeCredentialCreated,
+    EdgeCredentialRevoked,
 }
 
 impl AuditDetails {
@@ -271,6 +285,15 @@ impl AuditDetails {
             Self::ServiceAccountDisabled { .. } => "service_account.disable",
             Self::TokenCreated => "token.create",
             Self::TokenRevoked => "token.revoke",
+            Self::OrgCreated => "org.create",
+            Self::OrgUpdated => "org.update",
+            Self::ProjectCreated => "project.create",
+            Self::ProjectUpdated => "project.update",
+            Self::SigningKeyAdded => "signing_key.add",
+            Self::SigningKeyRotated => "signing_key.rotate",
+            Self::SigningKeyRevoked => "signing_key.revoke",
+            Self::EdgeCredentialCreated => "edge_credential.create",
+            Self::EdgeCredentialRevoked => "edge_credential.revoke",
         }
     }
 
@@ -281,6 +304,10 @@ impl AuditDetails {
             }
             Self::ServiceAccountCreated | Self::ServiceAccountDisabled { .. } => "service_account",
             Self::TokenCreated | Self::TokenRevoked => "api_token",
+            Self::OrgCreated | Self::OrgUpdated => "org",
+            Self::ProjectCreated | Self::ProjectUpdated => "project",
+            Self::SigningKeyAdded | Self::SigningKeyRotated | Self::SigningKeyRevoked => "signing_key",
+            Self::EdgeCredentialCreated | Self::EdgeCredentialRevoked => "edge_credential",
         }
     }
 
@@ -643,17 +670,11 @@ impl Control {
             };
             let ceiling: Role = row.get::<String, _>("min_role").parse()?;
             let id: Uuid = row.get("id");
-            let touched = sqlx::query(
-                "UPDATE api_tokens SET last_used_at = now()
-                 WHERE id = $1 AND revoked_at IS NULL
-                   AND (expires_at IS NULL OR expires_at > now())",
-            )
-            .bind(id)
-            .execute(&self.pool)
-            .await?;
-            if touched.rows_affected() != 1 {
-                return Err(Error::Unauthorized);
-            }
+            // Usage metadata must not turn a valid authentication into a failure.
+            let _ = sqlx::query("UPDATE api_tokens SET last_used_at = now() WHERE id = $1")
+                .bind(id)
+                .execute(&self.pool)
+                .await;
             let scopes: Vec<String> = row.get("scopes");
             let scopes = scopes
                 .iter()
@@ -689,10 +710,11 @@ impl Control {
         Ok(())
     }
 
-    /// Listings carry only the prefix and timestamps.
+    /// Listings expose authorization metadata, never credential material.
     pub async fn list_api_tokens(&self, org: Uuid) -> Result<Vec<ApiTokenSummary>> {
         let rows = sqlx::query(
-            "SELECT id, prefix, expires_at, last_used_at, revoked_at
+            "SELECT id, prefix, org_id, member_id, service_account_id, project_id,
+                    scopes, min_role, expires_at, last_used_at, revoked_at
              FROM api_tokens WHERE org_id = $1 ORDER BY id",
         )
         .bind(org)
@@ -700,14 +722,23 @@ impl Control {
         .await?;
         Ok(rows
             .into_iter()
-            .map(|row| ApiTokenSummary {
+            .map(|row| Ok(ApiTokenSummary {
                 id: row.get("id"),
                 prefix: row.get("prefix"),
+                org: row.get("org_id"),
+                actor: match (row.get::<Option<Uuid>, _>("member_id"), row.get::<Option<Uuid>, _>("service_account_id")) {
+                    (Some(id), _) => Actor::Member(id),
+                    (_, Some(id)) => Actor::ServiceAccount(id),
+                    _ => Actor::Platform,
+                },
+                project: row.get("project_id"),
+                scopes: row.get::<Vec<String>, _>("scopes").iter().map(|s| s.parse()).collect::<Result<_>>()?,
+                min_role: row.get::<String, _>("min_role").parse()?,
                 expires_at: row.get("expires_at"),
                 last_used_at: row.get("last_used_at"),
                 revoked_at: row.get("revoked_at"),
-            })
-            .collect())
+            }))
+            .collect::<Result<_>>()?)
     }
 
     pub async fn list_audit(&self, filter: &AuditFilter) -> Result<Vec<AuditRow>> {

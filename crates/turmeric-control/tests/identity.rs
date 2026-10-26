@@ -26,7 +26,7 @@ async fn setup() -> Option<(Control, Uuid)> {
     let control = Control::connect(&url).await.expect("connect to Postgres");
     control.migrate().await.expect("migrate the control schema");
     let org = control
-        .create_org(&format!("identity-{}", Uuid::new_v4().simple()), "Identity")
+        .create_org(&format!("identity-{}", Uuid::new_v4().simple()), "Identity", &Actor::Platform)
         .await
         .expect("create org");
     Some((control, org.id))
@@ -253,7 +253,7 @@ async fn service_accounts_and_project_pinning_stay_in_their_org() {
     assert!(control.authenticate(&created.plaintext).await.is_err());
 
     let other = control
-        .create_org(&format!("other-{}", Uuid::new_v4().simple()), "Other")
+        .create_org(&format!("other-{}", Uuid::new_v4().simple()), "Other", &Actor::Platform)
         .await
         .expect("create second org");
     assert!(
@@ -274,7 +274,7 @@ async fn service_accounts_and_project_pinning_stay_in_their_org() {
             ch_project_id: format!("ch-{}", Uuid::new_v4().simple()),
             origins: vec!["https://example.test".to_owned()],
             settings: ProjectSettings::default(),
-        })
+        }, &Actor::Platform)
         .await
         .expect("create project");
     let mut pinned = token_for(other.id, Actor::Platform);

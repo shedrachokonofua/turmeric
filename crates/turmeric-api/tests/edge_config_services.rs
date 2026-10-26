@@ -85,7 +85,7 @@ async fn each_project_is_served_from_its_own_rows_and_revoke_is_immediate() {
     control.migrate().await.expect("migrate the control schema");
     let suffix = Uuid::new_v4().simple().to_string();
     let org = control
-        .create_org(&format!("org-{suffix}"), "Edge service test")
+        .create_org(&format!("org-{suffix}"), "Edge service test", &turmeric_control::Actor::Platform)
         .await
         .expect("create org");
 
@@ -105,7 +105,7 @@ async fn each_project_is_served_from_its_own_rows_and_revoke_is_immediate() {
             ch_project_id: format!("ch-a-{suffix}"),
             origins: vec!["https://b.example".into(), "https://a.example".into()],
             settings: settings_a,
-        })
+        }, &turmeric_control::Actor::Platform)
         .await
         .expect("create project A");
 
@@ -122,16 +122,16 @@ async fn each_project_is_served_from_its_own_rows_and_revoke_is_immediate() {
             ch_project_id: format!("ch-b-{suffix}"),
             origins: vec!["https://only-b.example".into()],
             settings: settings_b,
-        })
+        }, &turmeric_control::Actor::Platform)
         .await
         .expect("create project B");
 
     let a_credential = control
-        .create_edge_credential(a.project.id, "a")
+        .create_edge_credential(a.project.id, "a", &turmeric_control::Actor::Platform)
         .await
         .expect("credential A");
     let b_credential = control
-        .create_edge_credential(b.project.id, "b")
+        .create_edge_credential(b.project.id, "b", &turmeric_control::Actor::Platform)
         .await
         .expect("credential B");
     let app = app(control.clone());
@@ -246,7 +246,7 @@ async fn each_project_is_served_from_its_own_rows_and_revoke_is_immediate() {
     assert_eq!(status, StatusCode::OK, "project B keeps working");
 
     control
-        .revoke_edge_credential(a.project.id, a_credential.credential.id)
+        .revoke_edge_credential(a.project.id, a_credential.credential.id, &turmeric_control::Actor::Platform)
         .await
         .expect("revoke credential A");
     let (status, _, value) = get(
