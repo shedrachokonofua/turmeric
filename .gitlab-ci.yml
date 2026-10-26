@@ -227,8 +227,8 @@ e2e:
     - (cd sdk/browser && bun install --frozen-lockfile && bun run build)
     - (cd ui && bun install --frozen-lockfile && bun run build)
     - cargo build --locked -p turmeric
-    - bun run e2e/data-path.ts
     - mkdir -p $CI_PROJECT_DIR/.caddy && xcaddy build "$(cd edge/caddy && go list -m -f '{{.Version}}' github.com/caddyserver/caddy/v2)" --with gitlab.home.shdr.ch/so/turmeric/edge/caddy=$CI_PROJECT_DIR/edge/caddy --output $CI_PROJECT_DIR/.caddy/caddy
+    - bun run e2e/data-path.ts
     - cd e2e && bun install --frozen-lockfile && bunx tsc --noEmit && bun test tests/ci-config.test.ts && bunx playwright test
   after_script:
     - mkdir -p e2e/logs

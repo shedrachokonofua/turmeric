@@ -3,15 +3,17 @@ import assert from "node:assert/strict";
 import { createHmac, randomUUID } from "node:crypto";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { mkdtempSync, writeFileSync, rmSync, openSync, closeSync, mkdirSync } from "node:fs";
+import { resolve, dirname } from "node:path";
+import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
-import { resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
 for (const name of ["TURMERIC_DATABASE_URL", "TURMERIC_NATS_URL", "TURMERIC_CLICKHOUSE_URL"]) {
   assert(process.env[name], `${name} is required; this acceptance never skips services`);
 }
 assert.equal(process.env.TURMERIC_REQUIRE_SERVICES, "1");
-const root = resolve(import.meta.dir, "..");
+const here = dirname(fileURLToPath(import.meta.url));
+const root = resolve(here, "..");
 const binary = process.env.TURMERIC_BIN ?? resolve(root, process.env.CARGO_TARGET_DIR ?? "target", "debug/turmeric");
 const dir = mkdtempSync(resolve(tmpdir(), "turmeric-data-path-"));
 const config = resolve(dir, "turmeric.toml");
@@ -20,7 +22,7 @@ const api = "http://127.0.0.1:18082";
 const ingest = "http://127.0.0.1:18081";
 const children: ChildProcess[] = [];
 const failures: string[] = [];
-mkdirSync(resolve(import.meta.dir, "logs"), { recursive: true });
+mkdirSync(resolve(here, "logs"), { recursive: true });
 writeFileSync(config, `
 [project]
 id = "unused-static"
@@ -46,7 +48,7 @@ function field(text: string, key: string) {
   return line.slice(key.length + 1);
 }
 function start(role: string) {
-  const fd = openSync(resolve(import.meta.dir, "logs", `data-path-${role}.log`), "w");
+  const fd = openSync(resolve(here, "logs", `data-path-${role}.log`), "w");
   const child = spawn(binary, ["--config", config, role], { stdio: ["ignore", fd, fd] });
   closeSync(fd);
   child.on("error", error => failures.push(`${role}: ${error.message}`));
@@ -154,7 +156,7 @@ try {
     for (const [table, days] of [["events", project.days], ["network", project.networkDays]] as const) {
       await until(async () => (await query(project, `SELECT uuid FROM turmeric.${table} WHERE session_id IN ('${a.session}', '${b.session}')`)).length === 1,
         30000, `${table} ingestion`);
-      const rows = await query(project, `SELECT project_id, session_id, dateDiff('second', ts, expire_at) AS ttl FROM turmeric.${table} WHERE session_id IN ('${a.session}', '${b.session}')`);
+      const rows = await query(project, `SELECT project_id, session_id, toInt32(dateDiff('second', ts, expire_at)) AS ttl FROM turmeric.${table} WHERE session_id IN ('${a.session}', '${b.session}')`);
       assert.deepEqual(rows, [{ project_id: project.ch, session_id: project.session, ttl: days * 86400 }]);
       const foreign = project === a ? b : a;
       assert.deepEqual(await query(project, `SELECT uuid FROM turmeric.${table} WHERE project_id = '${foreign.ch}'`), []);

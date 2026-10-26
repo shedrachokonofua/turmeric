@@ -16,6 +16,32 @@ When running Playwright directly after building artifacts and the backend binary
 cd e2e && bun install --frozen-lockfile && bunx playwright test tests/edge.spec.ts tests/flow.spec.ts
 ```
 
+### Multi-project control data path
+
+From the repository root, after building `turmeric`, run:
+
+```bash
+TURMERIC_REQUIRE_SERVICES=1 bun run e2e/data-path.ts
+```
+
+This never skips: `TURMERIC_DATABASE_URL`, `TURMERIC_NATS_URL` and
+`TURMERIC_CLICKHOUSE_URL` must identify real services with migration/provisioning
+privileges. `TURMERIC_BIN` optionally overrides the debug binary. It creates a
+temporary `[control]` config, starts API/ingest on 18082/18081 and the real worker,
+and stops all three on exit. Logs remain in `e2e/logs/data-path-*.log`; the
+temporary config is removed. Unique project/org/session IDs isolate rows across
+runs; use disposable services because fixture rows and CH users remain.
+
+The scenario creates projects and edge credentials over HTTP, mints bootstrap
+tokens from their edge configuration, rejects a cross-signed token, and verifies
+event/network routing and exact retention offsets through each project's CH
+read-only credentials. It then PUTs a virtual-event definition after the worker
+is live and observes the scheduled mirror within 65 seconds, including foreign
+user exclusion. It does not expand virtual-event semantics (M5). CI runs it
+before the static Playwright suite; the static fixture stays unchanged until
+M4-08. Focused `project_services` and store `dedup` tests cover key lifecycle and
+retention cache refresh.
+
 ## Service requirements and environment variables
 
 The e2e suite tests against real backing services and an edge proxy:
