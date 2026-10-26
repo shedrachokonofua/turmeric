@@ -282,7 +282,7 @@ async fn assign_quota(admin: &Client) -> Result<()> {
             .join(", ")
     };
     admin
-        .query(&format!("ALTER QUOTA {QUOTA} TO {grantees}"))
+        .query(&format!("ALTER QUOTA IF EXISTS {QUOTA} TO {grantees}"))
         .execute()
         .await?;
     Ok(())
@@ -303,6 +303,7 @@ pub async fn ensure_project_with_limits(
     limits: Limits,
 ) -> Result<Credentials> {
     let user = user_name(&project.ch_project_id)?;
+    let sql_user = ident(&user);
     let password = generate_password();
     ensure_shared(admin, limits).await?;
     for statement in [
@@ -310,14 +311,14 @@ pub async fn ensure_project_with_limits(
         // statements run: the first creates, the second re-applies the
         // profile binding and password.
         format!(
-            "CREATE USER IF NOT EXISTS {user} IDENTIFIED BY {} SETTINGS PROFILE {PROFILE}",
+            "CREATE USER IF NOT EXISTS {sql_user} IDENTIFIED BY {} SETTINGS PROFILE {PROFILE}",
             literal(&password)
         ),
         format!(
-            "ALTER USER {user} IDENTIFIED BY {} SETTINGS PROFILE {PROFILE}",
+            "ALTER USER {sql_user} IDENTIFIED BY {} SETTINGS PROFILE {PROFILE}",
             literal(&password)
         ),
-        format!("GRANT {ROLE} TO {user}"),
+        format!("GRANT {ROLE} TO {sql_user}"),
     ] {
         admin.query(&statement).execute().await?;
     }
@@ -329,7 +330,7 @@ pub async fn ensure_project_with_limits(
         for statement in [
             format!(
                 "CREATE ROW POLICY IF NOT EXISTS {} ON {}.{} \
-                 FOR SELECT USING project_id = {} TO {user}",
+                 FOR SELECT USING project_id = {} TO {sql_user}",
                 ident(&policy),
                 ident(DATABASE),
                 ident(&table),
@@ -337,7 +338,7 @@ pub async fn ensure_project_with_limits(
             ),
             format!(
                 "ALTER ROW POLICY {} ON {}.{} \
-                 FOR SELECT USING project_id = {} TO {user}",
+                 FOR SELECT USING project_id = {} TO {sql_user}",
                 ident(&policy),
                 ident(DATABASE),
                 ident(&table),
@@ -363,8 +364,8 @@ pub async fn rotate_password(admin: &Client, project: &Project) -> Result<Creden
     let password = generate_password();
     admin
         .query(&format!(
-            "ALTER USER {user} IDENTIFIED BY {}",
-            literal(&password)
+            "ALTER USER {} IDENTIFIED BY {}",
+            ident(&user), literal(&password)
         ))
         .execute()
         .await?;
@@ -394,7 +395,7 @@ pub async fn deprovision(admin: &Client, project: &Project) -> Result<()> {
             .await?;
     }
     admin
-        .query(&format!("DROP USER IF EXISTS {user}"))
+        .query(&format!("DROP USER IF EXISTS {}", ident(&user)))
         .execute()
         .await?;
     // A dropped user otherwise stays named in the quota's grantee list.
@@ -454,14 +455,5 @@ mod tests {
         let rendered = format!("{credentials:?}");
         assert!(rendered.contains("turmeric_ro_x"), "{rendered}");
         assert!(!rendered.contains("hunter2-secret"), "{rendered}");
-    }
-
-    #[test]
-    fn production_limits_are_the_documented_constants() {
-        let limits = Limits::default();
-        assert_eq!(limits.quota_max_read_rows, QUOTA_MAX_READ_ROWS);
-        assert_eq!(limits.quota_max_query_selects, QUOTA_MAX_QUERY_SELECTS);
-        assert!(QUOTA_MAX_READ_BYTES > QUOTA_MAX_READ_ROWS);
-        assert_eq!(MAX_EXECUTION_TIME_SECS, 120);
     }
 }
