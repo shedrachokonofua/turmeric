@@ -203,6 +203,7 @@ async fn uploaded_map_symbolicates_the_inserted_error_row() {
         consumer_name: format!("sym-{project}"),
         network_days: 30,
         retention_days: 365,
+        projects: None,
         metrics: metrics.clone(),
         object_storage: Some(storage),
         symbolicator: std::sync::Arc::new(tokio::sync::Mutex::new(
