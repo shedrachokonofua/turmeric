@@ -683,6 +683,7 @@ mod tests {
             },
             object_storage: None,
             replay: None,
+            control: None,
         }
     }
 
