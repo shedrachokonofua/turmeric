@@ -72,6 +72,18 @@ impl Control {
         Ok(org_row(row))
     }
 
+    /// Every project in every org, ordered by id. Operator provisioning
+    /// (`turmeric bootstrap clickhouse-sync`) iterates this; there is no
+    /// principal because the caller is the platform operator, not a request.
+    pub async fn all_projects(&self) -> Result<Vec<Project>> {
+        let rows = sqlx::query(
+            "SELECT id, org_id, slug, name, ch_project_id, created_at FROM projects ORDER BY id",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(project_row).collect())
+    }
+
     pub async fn list_projects(&self, org: Uuid, principal: &Principal) -> Result<Vec<Project>> {
         require(principal, Role::Viewer, Scope::ProjectsRead, org)?;
         let rows = sqlx::query("SELECT id, org_id, slug, name, ch_project_id, created_at FROM projects WHERE org_id = $1 AND ($2::uuid IS NULL OR id = $2) ORDER BY id")
