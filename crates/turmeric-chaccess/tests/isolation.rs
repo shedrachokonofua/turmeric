@@ -248,6 +248,11 @@ struct Count {
     rows: u64,
 }
 
+#[derive(Debug, clickhouse::Row, Deserialize)]
+struct DictionaryValue {
+    value: String,
+}
+
 async fn count(client: &Client, sql: &str) -> u64 {
     client
         .query(sql)
@@ -508,10 +513,6 @@ async fn per_project_users_see_only_their_own_rows() {
             "SELECT count() AS rows FROM INFORMATION_SCHEMA.COLUMNS WHERE table_schema NOT IN ('turmeric', 'TURMERIC')",
             "INFORMATION_SCHEMA.COLUMNS outside turmeric",
         ),
-        (
-            "SELECT dictGetString('nonexistent_dict', 'x', toUInt64(1)) AS rows",
-            "dictionary outside turmeric.*",
-        ),
     ] {
         // A fetch error is a pass; a success must have returned zero rows.
         match a_client.query(sql).fetch_one::<Count>().await {
@@ -519,6 +520,46 @@ async fn per_project_users_see_only_their_own_rows() {
             Ok(row) => assert_eq!(row.rows, 0, "{what} returned rows: {sql}"),
         }
     }
+
+    let dictionary_db = format!("chaccess_dictionary_{suffix}");
+    admin
+        .query(&format!("CREATE DATABASE {dictionary_db}"))
+        .execute()
+        .await
+        .expect("create external dictionary database");
+    admin
+        .query(&format!(
+            "CREATE DICTIONARY {dictionary_db}.secrets (id UInt64, value String) \
+             PRIMARY KEY id SOURCE(CLICKHOUSE(HOST '127.0.0.1' PORT 9000 USER 'default' \
+             QUERY 'SELECT toUInt64(1) AS id, toString(42) AS value')) \
+             LAYOUT(FLAT()) LIFETIME(0)"
+        ))
+        .execute()
+        .await
+        .expect("create external dictionary");
+    let dictionary_query = format!(
+        "SELECT dictGetString('{dictionary_db}.secrets', 'value', toUInt64(1)) AS value"
+    );
+    let known = admin
+        .query(&dictionary_query)
+        .fetch_one::<DictionaryValue>()
+        .await
+        .expect("admin reads existing external dictionary");
+    assert_eq!(known.value, "42");
+    let denied = a_client
+        .query(&dictionary_query)
+        .fetch_one::<DictionaryValue>()
+        .await
+        .expect_err("project user must not read external dictionary");
+    assert!(
+        matches!(&denied, clickhouse::error::Error::BadResponse(message) if message.contains("ACCESS_DENIED")),
+        "expected dictionary authorization denial, got {denied}"
+    );
+    admin
+        .query(&format!("DROP DATABASE {dictionary_db}"))
+        .execute()
+        .await
+        .expect("drop external dictionary database");
 
     // Case 3: every write class fails.
     for (sql, what) in [
