@@ -1,6 +1,7 @@
 //! ClickHouse storage for SDK event batches: the schema migration, the batch
 //! insert that is safe to repeat, and the JetStream writer that drives it.
 
+pub mod definitions;
 pub mod capture;
 pub mod insert;
 pub mod migrate;

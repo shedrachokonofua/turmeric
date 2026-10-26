@@ -507,13 +507,22 @@ fn run_worker(config: &Config) -> Result<()> {
                     turmeric_telemetry::metrics(),
                 ),
             ));
-            let projects = match &config.control {
-                Some(control) => Some(std::sync::Arc::new(turmeric_control::RetentionCache::new(
-                    Control::connect(&control.database_url).await?,
-                ))),
+            let control = match &config.control {
+                Some(control) => Some(Control::connect(&control.database_url).await?),
                 None => None,
             };
-            turmeric_store::writer::run(
+            let projects = control.clone().map(|control| {
+                std::sync::Arc::new(turmeric_control::RetentionCache::new(control))
+            });
+            let (stop, stopped) = tokio::sync::watch::channel(false);
+            let mirror = control.map(|control| {
+                let client = clickhouse_client(config);
+                tokio::spawn(turmeric_store::definitions::run(control, client, async move {
+                    let mut stopped = stopped;
+                    let _ = stopped.changed().await;
+                }))
+            });
+            let result = turmeric_store::writer::run(
                 js,
                 clickhouse_client(config),
                 turmeric_store::writer::WriterSettings {
@@ -527,7 +536,12 @@ fn run_worker(config: &Config) -> Result<()> {
                 },
                 shutdown_signal(),
             )
-            .await
+            .await;
+            let _ = stop.send(true);
+            if let Some(mirror) = mirror {
+                mirror.await?;
+            }
+            result
         })
 }
 

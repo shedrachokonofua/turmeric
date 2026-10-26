@@ -16,6 +16,8 @@ use sqlx::postgres::{PgPool, PgPoolOptions};
 use sqlx::{Postgres, Row as _, Transaction};
 use uuid::Uuid;
 
+mod definition_mirror;
+pub use definition_mirror::MirrorDefinition;
 mod definitions;
 pub use definitions::*;
 mod identity;
