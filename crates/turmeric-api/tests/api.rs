@@ -154,7 +154,7 @@ async fn paging_visits_every_event_once_newest_first() {
     let project = unique_project("paging");
     let app = app_for(&url, &project).await;
     let base: DateTime<Utc> = "2026-10-20T12:00:00.000Z".parse().expect("time");
-    insert(&url, &batch(&project, base, 23, &["s1"], &["page_view"])).await;
+    insert(&url, &batch(&project, base, 23, &["s1"], &["$pageview"])).await;
 
     let pages = walk(&app, "", 5).await;
     let all: Vec<String> = pages.iter().flatten().cloned().collect();
@@ -173,7 +173,7 @@ async fn session_filter_returns_only_that_session() {
     let base: DateTime<Utc> = "2026-10-20T12:00:00.000Z".parse().expect("time");
     insert(
         &url,
-        &batch(&project, base, 20, &["alpha", "beta"], &["page_view"]),
+        &batch(&project, base, 20, &["alpha", "beta"], &["$pageview"]),
     )
     .await;
 
@@ -192,7 +192,7 @@ async fn event_filter_returns_only_that_event_name() {
     let base: DateTime<Utc> = "2026-10-20T12:00:00.000Z".parse().expect("time");
     insert(
         &url,
-        &batch(&project, base, 12, &["s1"], &["page_view", "signup"]),
+        &batch(&project, base, 12, &["s1"], &["$pageview", "signup"]),
     )
     .await;
 
@@ -209,7 +209,7 @@ async fn events_are_returned_with_parsed_properties() {
     let project = unique_project("shape");
     let app = app_for(&url, &project).await;
     let base: DateTime<Utc> = "2026-10-20T12:00:00.000Z".parse().expect("time");
-    insert(&url, &batch(&project, base, 1, &["s1"], &["page_view"])).await;
+    insert(&url, &batch(&project, base, 1, &["s1"], &["$pageview"])).await;
 
     let (status, page) = get(&app, "/api/v1/events").await;
     assert_eq!(status, StatusCode::OK, "{page}");
@@ -227,7 +227,7 @@ async fn counts_bucket_each_event_per_hour_in_utc() {
     let project = unique_project("counts");
     let app = app_for(&url, &project).await;
     let base: DateTime<Utc> = "2026-10-20T12:00:00.000Z".parse().expect("time");
-    insert(&url, &batch(&project, base, 4, &["s1"], &["page_view"])).await;
+    insert(&url, &batch(&project, base, 4, &["s1"], &["$pageview"])).await;
 
     let (status, body) = get(
         &app,
@@ -238,7 +238,7 @@ async fn counts_bucket_each_event_per_hour_in_utc() {
     assert_eq!(body["interval"], "hour");
     let series = body["series"].as_array().expect("series");
     assert_eq!(series.len(), 1);
-    assert_eq!(series[0]["event"], "page_view");
+    assert_eq!(series[0]["event"], "$pageview");
     let points = series[0]["points"].as_array().expect("points");
     assert_eq!(points.len(), 1, "all four events fall in the 12:00 hour");
     assert_eq!(points[0]["t"], "2026-10-20T12:00:00Z");
@@ -252,8 +252,8 @@ async fn rows_of_another_project_are_never_returned() {
     let theirs = unique_project("theirs");
     let app = app_for(&url, &mine).await;
     let base: DateTime<Utc> = "2026-10-20T12:00:00.000Z".parse().expect("time");
-    insert(&url, &batch(&theirs, base, 7, &["s1"], &["page_view"])).await;
-    insert(&url, &batch(&mine, base, 3, &["s1"], &["page_view"])).await;
+    insert(&url, &batch(&theirs, base, 7, &["s1"], &["$pageview"])).await;
+    insert(&url, &batch(&mine, base, 3, &["s1"], &["$pageview"])).await;
 
     let (_, page) = get(&app, "/api/v1/events?limit=500").await;
     assert_eq!(page["events"].as_array().expect("events").len(), 3);

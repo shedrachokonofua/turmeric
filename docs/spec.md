@@ -296,6 +296,11 @@ Notability `[INFERENCE]` is frustration weights + 20 per exception occurrence
 vital record, capped only after merging. See `spec/frustration.md` for all
 thresholds, weights, pageview and page-group semantics.
 
+Pageview migration `005_pageview_count.sql` recreates `sessions_mv` to count
+`$pageview`, the name the SDK emits. Sessions aggregated before it keep the
+zero `pageview_count` they already stored; events received afterwards add to
+those rows.
+
 Capture storage uses migration `002_capture.sql`. The ClickHouse writer has a
 durable wildcard consumer per channel (`turmeric.ingest.*.<channel>`). Network
 retention defaults to 30 days; deployments override it with
