@@ -130,7 +130,7 @@ async fn each_project_is_served_from_its_own_rows_and_revoke_is_immediate() {
         .create_edge_credential(b.project.id, "b")
         .await
         .expect("credential B");
-    let app = app(control);
+    let app = app(control.clone());
 
     let (status, headers, value) = get(
         &app,
@@ -250,11 +250,28 @@ async fn each_project_is_served_from_its_own_rows_and_revoke_is_immediate() {
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_problem(&value);
 
-    let (status, _, _) = get(
+    let (status, _, value) = get(
         &app,
         Some(&b_credential.secret),
         Some(&b.project.id.to_string()),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "project B keeps working");
+
+    control
+        .revoke_edge_credential(a.project.id, a_credential.credential.id)
+        .await
+        .expect("revoke credential A");
+    let (status, _, value) = get(
+        &app,
+        Some(&a_credential.secret),
+        Some(&a.project.id.to_string()),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "a revoked credential stops working on the next request"
+    );
+    assert_problem(&value);
 }

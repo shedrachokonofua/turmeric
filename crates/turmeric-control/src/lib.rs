@@ -2,7 +2,7 @@
 //! and the project settings the edge config endpoint serves.
 //!
 //! Runtime queries only: the binary must build offline, so there are no
-//! compile-time `sqlx::query!` macros and no checked-in `.sqlx` metadata.
+//! compile-time SQLx macros and no checked-in `.sqlx` metadata.
 
 use std::collections::BTreeSet;
 use std::fmt;
