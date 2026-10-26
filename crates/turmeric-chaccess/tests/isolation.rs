@@ -16,7 +16,7 @@ use serde::Deserialize;
 use turmeric_chaccess::{Credentials, Limits};
 use turmeric_control::Project;
 use turmeric_protocol::ingested::{
-    IngestedAttribution, IngestedBatch, IngestedBody, IngestedErrorRecord, IngestedErrors,
+    IngestedAttribution, IngestedBatch, IngestedErrorRecord, IngestedErrors,
     IngestedEvent, IngestedNetwork, IngestedNetworkRecord, IngestedTiming, IngestedVitalRecord,
     IngestedVitals,
 };
@@ -244,7 +244,7 @@ async fn seed(admin: &Client, project_id: &str, label: &str) {
         .expect("insert replay index");
 }
 
-#[derive(clickhouse::Row, Deserialize)]
+#[derive(Debug, clickhouse::Row, Deserialize)]
 struct Count {
     rows: u64,
 }
@@ -492,7 +492,7 @@ async fn per_project_users_see_only_their_own_rows() {
     }
 
     // Grants audit: no system.*, no grant options, no source grants.
-    #[derive(clickhouse::Row, Deserialize)]
+    #[derive(Debug, clickhouse::Row, Deserialize)]
     struct GrantRow {
         access_type: String,
         database: Option<String>,
