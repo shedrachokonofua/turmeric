@@ -38,7 +38,10 @@ fn postgres_answers_an_ssl_request() {
     let addresses = url
         .socket_addrs(|| Some(5432))
         .expect("resolve TURMERIC_DATABASE_URL");
-    assert!(!addresses.is_empty(), "TURMERIC_DATABASE_URL has an address");
+    assert!(
+        !addresses.is_empty(),
+        "TURMERIC_DATABASE_URL has an address"
+    );
 
     let mut last_error = None;
     let mut stream = None;
