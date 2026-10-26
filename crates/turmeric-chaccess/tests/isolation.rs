@@ -501,7 +501,7 @@ async fn per_project_users_see_only_their_own_rows() {
     }
     let grants: Vec<GrantRow> = admin
         .query(
-            "SELECT access_type, database, is_partial_revoke, grant_option \
+            "SELECT toString(access_type) AS access_type, database, is_partial_revoke, grant_option \
              FROM system.grants WHERE role_name = 'turmeric_ro'",
         )
         .fetch_all()
