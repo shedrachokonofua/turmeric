@@ -116,8 +116,6 @@ async fn services() -> Option<(Storage, jetstream::Context, Client)> {
     Some((storage, js, clickhouse))
 }
 
-#[path = "../src/test_support.rs"]
-mod test_support;
 
 async fn router(
     project: &str,
@@ -132,7 +130,7 @@ async fn router(
             max_events_per_batch: 500,
             max_json_depth: 32,
         }),
-        projects: test_support::projects(project, ORIGIN, SIGNING_KEY).await.expect("database configured"),
+        projects: turmeric_ingest::test_support::projects(project, ORIGIN, SIGNING_KEY).await.expect("database configured"),
         jetstream: Some(js),
         body_timeout: Duration::from_secs(10),
         max_raw_bytes: 512,

@@ -1,21 +1,17 @@
+#[path = "support.rs"]
+mod support;
+
 //! Authenticated object lifecycle against real MinIO; no ClickHouse required.
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
 use serde_json::{Value, json};
 use tower::ServiceExt as _;
-use turmeric_api::{AppState, EdgeSettings, router, sourcemaps::MAX_MAP_BYTES};
+use turmeric_api::{AppState, router, sourcemaps::MAX_MAP_BYTES};
 use turmeric_objects::{Storage, StorageConfig, sourcemap_key};
 
-fn app(project: &str, objects: Option<Storage>) -> axum::Router {
-    router(AppState {
-        project_id: project.into(),
-        api_token: "token".into(),
-        clickhouse: clickhouse::Client::default(),
-        edge: EdgeSettings::default().into(),
-        metrics: turmeric_telemetry::Metrics::in_memory(),
-        objects,
-        kek_lookup: None,
-    })
+async fn app(project: &str, objects: Option<Storage>) -> (axum::Router, String) {
+    let (state, token, _) = support::project_state(project, clickhouse::Client::default(), objects, None).await.expect("database configured");
+    (router(state), token)
 }
 
 async fn request(
@@ -44,7 +40,7 @@ async fn json_body(response: axum::response::Response) -> Value {
 
 #[tokio::test]
 async fn authorization_and_key_validation_precede_storage_access() {
-    let app = app("dev", None);
+    let (app, token) = app("dev", None).await;
     let response = app
         .clone()
         .oneshot(
@@ -62,15 +58,15 @@ async fn authorization_and_key_validation_precede_storage_access() {
         ("PUT", "/js/app.js.map"),
         ("DELETE", "/js/app.js.map"),
     ] {
-        for (project, token, expected) in [
+        for (project, presented, expected) in [
             ("dev", "wrong", StatusCode::UNAUTHORIZED),
-            ("other", "token", StatusCode::FORBIDDEN),
+            ("other", token.as_str(), StatusCode::FORBIDDEN),
         ] {
             let response = request(
                 &app,
                 method,
                 &format!("/api/v1/projects/{project}/releases/r/sourcemaps{suffix}"),
-                token,
+                presented,
                 Body::empty(),
             )
             .await;
@@ -92,7 +88,7 @@ async fn authorization_and_key_validation_precede_storage_access() {
             &app,
             "PUT",
             &format!("/api/v1/projects/dev/releases/r/sourcemaps/{path}"),
-            "token",
+            token.as_str(),
             Body::empty(),
         )
         .await;
@@ -102,7 +98,7 @@ async fn authorization_and_key_validation_precede_storage_access() {
         &app,
         "GET",
         "/api/v1/projects/dev/releases/%2e%2e/sourcemaps",
-        "token",
+        token.as_str(),
         Body::empty(),
     )
     .await;
@@ -133,7 +129,7 @@ async fn minio_upload_replace_cap_list_and_delete() {
     })
     .unwrap();
     let project = format!("maps-{}", uuid::Uuid::new_v4().simple());
-    let app = app(&project, Some(storage.clone()));
+    let (app, token) = app(&project, Some(storage.clone())).await;
     let base = format!("/api/v1/projects/{project}/releases/r/sourcemaps");
     let path = format!("{base}/assets/app.js.map");
     let key = sourcemap_key(&project, "r", "assets/app.js.map").unwrap();
@@ -144,13 +140,13 @@ async fn minio_upload_replace_cap_list_and_delete() {
         .unwrap();
     for body in ["first", "first", "replacement"] {
         assert_eq!(
-            request(&app, "PUT", &path, "token", Body::from(body))
+            request(&app, "PUT", &path, &token, Body::from(body))
                 .await
                 .status(),
             StatusCode::NO_CONTENT
         );
         assert_eq!(storage.get(&key).await.unwrap().as_ref(), body.as_bytes());
-        let response = request(&app, "GET", &base, "token", Body::empty()).await;
+        let response = request(&app, "GET", &base, &token, Body::empty()).await;
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(
             json_body(response).await,
@@ -159,7 +155,7 @@ async fn minio_upload_replace_cap_list_and_delete() {
     }
     let exact = vec![b' '; MAX_MAP_BYTES];
     assert_eq!(
-        request(&app, "PUT", &path, "token", Body::from(exact))
+        request(&app, "PUT", &path, &token, Body::from(exact))
             .await
             .status(),
         StatusCode::NO_CONTENT
@@ -168,7 +164,7 @@ async fn minio_upload_replace_cap_list_and_delete() {
         &app,
         "PUT",
         &path,
-        "token",
+        &token,
         Body::from(vec![b' '; MAX_MAP_BYTES + 1]),
     )
     .await;
@@ -184,14 +180,14 @@ async fn minio_upload_replace_cap_list_and_delete() {
         Ok(bytes::Bytes::from_static(b"x")),
     ]);
     assert_eq!(
-        request(&app, "PUT", &path, "token", Body::from_stream(chunks))
+        request(&app, "PUT", &path, &token, Body::from_stream(chunks))
             .await
             .status(),
         StatusCode::PAYLOAD_TOO_LARGE
     );
     for _ in 0..2 {
         assert_eq!(
-            request(&app, "DELETE", &path, "token", Body::empty())
+            request(&app, "DELETE", &path, &token, Body::empty())
                 .await
                 .status(),
             StatusCode::NO_CONTENT
@@ -199,7 +195,7 @@ async fn minio_upload_replace_cap_list_and_delete() {
     }
     assert!(storage.get(&key).await.unwrap_err().is_not_found());
     assert_eq!(
-        json_body(request(&app, "GET", &base, "token", Body::empty()).await).await,
+        json_body(request(&app, "GET", &base, &token, Body::empty()).await).await,
         json!([])
     );
     assert_eq!(

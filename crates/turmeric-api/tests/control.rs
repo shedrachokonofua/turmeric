@@ -6,20 +6,15 @@ use axum::{
 };
 use serde_json::{Value, json};
 use tower::ServiceExt as _;
-use turmeric_api::{AppState, EdgeSettings, router};
+use turmeric_api::{AppState, router};
 use turmeric_control::{Actor, Control, NewApiToken, Role, Scope};
 use uuid::Uuid;
 
-fn app(control: Option<Control>) -> Router {
+fn app(control: Control) -> Router {
     router(AppState {
-        project_id: "static".into(),
-        api_token: "static-token".into(),
+        control,
+        sdk: None,
         clickhouse: clickhouse::Client::default(),
-        edge: EdgeSettings {
-            control,
-            ..EdgeSettings::default()
-        }
-        .into(),
         metrics: turmeric_telemetry::Metrics::in_memory(),
         objects: None,
         kek_lookup: None,
@@ -59,27 +54,6 @@ async fn send(
     )
 }
 #[tokio::test]
-async fn static_resources_are_absent() {
-    let a = app(None);
-    let response = a
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/api/v1/orgs")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
-    assert_eq!(
-        send(&a, "GET", "/api/v1/events", "wrong", Value::Null)
-            .await
-            .0,
-        StatusCode::UNAUTHORIZED
-    );
-}
-#[tokio::test]
 async fn resource_lifecycle_and_isolation() {
     let url = match std::env::var("TURMERIC_DATABASE_URL") {
         Ok(url) => url,
@@ -113,7 +87,7 @@ async fn resource_lifecycle_and_isolation() {
         .await
         .unwrap()
         .plaintext;
-    let a = app(Some(c.clone()));
+    let a = app(c.clone());
     let (status, org) = send(
         &a,
         "POST",
@@ -459,7 +433,7 @@ async fn definitions_crud() {
         .await
         .unwrap()
         .plaintext;
-    let a = app(Some(c.clone()));
+    let a = app(c.clone());
     let (_, project) = send(&a, "POST", &format!("/api/v1/orgs/{}/projects", org.id), &token, json!({"slug":"defs","name":"Definitions","ch_project_id":format!("defs-{suffix}"),"origins":["https://example.test"]})).await;
     let id = project["project"]["id"].as_str().unwrap();
     let project_id = Uuid::parse_str(id).unwrap();
@@ -662,7 +636,7 @@ async fn http_definition_mirror_and_row_policies() {
         .await
         .unwrap()
         .plaintext;
-    let app = app(Some(c.clone()));
+    let app = app(c.clone());
     let mut mirror = turmeric_store::definitions::Mirror::default();
     #[derive(clickhouse::Row, serde::Deserialize, Debug, PartialEq)]
     struct State {

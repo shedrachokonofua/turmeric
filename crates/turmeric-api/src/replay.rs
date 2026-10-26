@@ -558,30 +558,6 @@ pub fn kek_lookup(keks: std::sync::Arc<std::collections::BTreeMap<String, Vec<u8
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn a_foreign_project_is_forbidden_in_static_mode() {
-        let state = AppState {
-            project_id: "dev".into(),
-            api_token: "token".into(),
-            clickhouse: clickhouse::Client::default().with_url("http://127.0.0.1:1"),
-            edge: crate::EdgeSettings::default().into(),
-            metrics: turmeric_telemetry::Metrics::in_memory(),
-            objects: None,
-            kek_lookup: None,
-        };
-        assert!(
-            crate::access::project(&state, None, "dev", Role::Viewer, Scope::ReplayRead)
-                .await
-                .is_ok()
-        );
-        assert_eq!(
-            crate::access::project(&state, None, "other", Role::Viewer, Scope::ReplayRead)
-                .await
-                .unwrap_err()
-                .status_code(),
-            StatusCode::FORBIDDEN
-        );
-    }
 
     #[test]
     fn an_unreferenced_key_is_not_restored() {

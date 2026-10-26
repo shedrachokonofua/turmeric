@@ -1,3 +1,6 @@
+#[path = "support.rs"]
+mod support;
+
 //! The replay read path against real ClickHouse and MinIO. Each test uses its
 //! own project id. Without storage configuration these return with a skip
 //! notice; `TURMERIC_REQUIRE_SERVICES=1` makes a missing service fatal.
@@ -9,7 +12,7 @@ use bytes::Bytes;
 use chrono::Utc;
 use serde_json::{Value, json};
 use tower::ServiceExt as _;
-use turmeric_api::{AppState, EdgeSettings, router};
+use turmeric_api::{AppState, router};
 use turmeric_objects::{Storage, StorageConfig};
 use turmeric_protocol::replay_assets;
 use turmeric_protocol::replay_crypto::Kek;
@@ -17,7 +20,6 @@ use turmeric_protocol::replay_index::{IngestedReplayIndex, ReplayChunk};
 use turmeric_store::replay::{self, SessionKey};
 use uuid::Uuid;
 
-const TOKEN: &str = "replay-api-token";
 const KEK: [u8; 32] = [9; 32];
 
 fn service(name: &str) -> Option<String> {
@@ -245,18 +247,11 @@ async fn replay_restores_chunks_authorizes_assets_and_fails_closed() {
     .await
     .expect("inserts the replay index");
 
-    let app = router(AppState {
-        project_id: project.clone().into(),
-        api_token: TOKEN.into(),
-        clickhouse: client,
-        edge: EdgeSettings::default().into(),
-        metrics: turmeric_telemetry::Metrics::in_memory(),
-        objects: Some(storage.clone()),
-        kek_lookup: Some(lookup),
-    });
+    let (state, token, _) = support::project_state(&project, client, Some(storage.clone()), Some(lookup)).await.expect("database configured");
+    let app = router(state);
     let path = format!("/api/v1/projects/{project}/sessions/{session}/replay");
 
-    let response = request(&app, "GET", &path, TOKEN).await;
+    let response = request(&app, "GET", &path, &token).await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(
         response.headers()[header::CONTENT_TYPE],
@@ -274,7 +269,7 @@ async fn replay_restores_chunks_authorizes_assets_and_fails_closed() {
     assert_eq!(actual, expected);
 
     let sparse_path = format!("/api/v1/projects/{project}/sessions/{sparse}/replay");
-    let response = request(&app, "GET", &sparse_path, TOKEN).await;
+    let response = request(&app, "GET", &sparse_path, &token).await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.headers()["x-replay-gaps"], "0-2,4-999999999999");
     assert!(!response.headers().contains_key("x-replay-gaps-truncated"));
@@ -285,7 +280,7 @@ async fn replay_restores_chunks_authorizes_assets_and_fails_closed() {
 
     // A hole after every chunk cannot grow the header past its cap.
     let many_path = format!("/api/v1/projects/{project}/sessions/{many}/replay");
-    let response = request(&app, "GET", &many_path, TOKEN).await;
+    let response = request(&app, "GET", &many_path, &token).await;
     assert_eq!(response.status(), StatusCode::OK);
     let capped_gaps = (1u64..=127)
         .step_by(2)
@@ -306,14 +301,14 @@ async fn replay_restores_chunks_authorizes_assets_and_fails_closed() {
     );
     let foreign_path = format!("/api/v1/projects/other/sessions/{session}/replay");
     assert_eq!(
-        request(&app, "GET", &foreign_path, TOKEN).await.status(),
+        request(&app, "GET", &foreign_path, &token).await.status(),
         StatusCode::FORBIDDEN
     );
 
     // An asset the session referenced is served; any other hash is not.
     let (asset_key, asset_bytes) = asset.expect("the CSS font asset");
     let hash = asset_key.rsplit('/').next().expect("asset hash");
-    let response = request(&app, "GET", &format!("{path}/assets/{hash}"), TOKEN).await;
+    let response = request(&app, "GET", &format!("{path}/assets/{hash}"), &token).await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(
         to_bytes(response.into_body(), usize::MAX)
@@ -331,7 +326,7 @@ async fn replay_restores_chunks_authorizes_assets_and_fails_closed() {
         .await
         .expect("stores an unreferenced object");
     assert_eq!(
-        request(&app, "GET", &format!("{path}/assets/{unused}"), TOKEN)
+        request(&app, "GET", &format!("{path}/assets/{unused}"), &token)
             .await
             .status(),
         StatusCode::NOT_FOUND
@@ -344,7 +339,7 @@ async fn replay_restores_chunks_authorizes_assets_and_fails_closed() {
         .delete(first_asset)
         .await
         .expect("deletes first asset");
-    let response = request(&app, "GET", &broken_path, TOKEN).await;
+    let response = request(&app, "GET", &broken_path, &token).await;
     assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     assert_eq!(
         response.headers()[header::CONTENT_TYPE],
@@ -358,7 +353,7 @@ async fn replay_restores_chunks_authorizes_assets_and_fails_closed() {
         .delete(&required_assets[1].0)
         .await
         .expect("deletes later asset");
-    let response = request(&app, "GET", &broken_path, TOKEN).await;
+    let response = request(&app, "GET", &broken_path, &token).await;
     assert_eq!(response.status(), StatusCode::OK);
     assert!(to_bytes(response.into_body(), usize::MAX).await.is_err());
 
@@ -367,25 +362,25 @@ async fn replay_restores_chunks_authorizes_assets_and_fails_closed() {
         .delete(&last_main)
         .await
         .expect("deletes the last main chunk");
-    let response = request(&app, "GET", &path, TOKEN).await;
+    let response = request(&app, "GET", &path, &token).await;
     assert_eq!(response.status(), StatusCode::OK);
     assert!(to_bytes(response.into_body(), usize::MAX).await.is_err());
 
     // Shredding is idempotent and closes both the stream and its assets.
     for _ in 0..2 {
         assert_eq!(
-            request(&app, "DELETE", &path, TOKEN).await.status(),
+            request(&app, "DELETE", &path, &token).await.status(),
             StatusCode::NO_CONTENT
         );
     }
-    let response = request(&app, "GET", &path, TOKEN).await;
+    let response = request(&app, "GET", &path, &token).await;
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
     assert_eq!(
         response.headers()[header::CONTENT_TYPE],
         "application/problem+json"
     );
     assert_eq!(
-        request(&app, "GET", &format!("{path}/assets/{hash}"), TOKEN)
+        request(&app, "GET", &format!("{path}/assets/{hash}"), &token)
             .await
             .status(),
         StatusCode::NOT_FOUND
