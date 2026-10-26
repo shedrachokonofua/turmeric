@@ -20,6 +20,8 @@ mod identity;
 mod migrate;
 mod project_cache;
 mod resources;
+mod retention_cache;
+pub use retention_cache::{Retention, RetentionCache};
 pub use identity::*;
 pub use project_cache::{ProjectCache, ProjectVerification};
 pub use resources::*;

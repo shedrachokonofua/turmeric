@@ -206,6 +206,7 @@ async fn consume_index(js: &jetstream::Context, clickhouse: &Client, project: &s
             consumer_name: "replay-it".into(),
             network_days: 30,
             retention_days: 365,
+            projects: None,
             metrics: turmeric_telemetry::Metrics::in_memory(),
             object_storage: None,
             symbolicator: std::sync::Arc::new(tokio::sync::Mutex::new(

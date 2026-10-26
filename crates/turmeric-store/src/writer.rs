@@ -33,6 +33,7 @@ pub struct WriterSettings {
     pub consumer_name: String,
     pub network_days: u32,
     pub retention_days: u32,
+    pub projects: Option<std::sync::Arc<turmeric_control::RetentionCache>>,
     pub metrics: Metrics,
     pub object_storage: Option<turmeric_objects::Storage>,
     pub symbolicator: std::sync::Arc<tokio::sync::Mutex<turmeric_symbolicate::Symbolicator>>,
@@ -202,7 +203,28 @@ pub async fn store(
     macro_rules! decode {
         ($ty:ty) => {
             match serde_json::from_slice::<$ty>(&message.payload) {
-                Ok(batch) => batch,
+                Ok(batch) => {
+                    let retention = match &settings.projects {
+                        None => turmeric_control::Retention {
+                            retention_days: settings.retention_days,
+                            network_days: settings.network_days,
+                        },
+                        Some(projects) => match projects.resolve(&batch.project_id).await {
+                            Ok(Some(retention)) => retention,
+                            Ok(None) => {
+                                settings.metrics.record_worker_resolution_error("unknown_project");
+                                tracing::error!(sequence, "ch-writer: unknown project, dead-lettering batch");
+                                return Ok(Disposition::Term);
+                            }
+                            Err(_) => {
+                                settings.metrics.record_worker_resolution_error("database");
+                                tracing::error!(sequence, "ch-writer: project lookup failed, retrying batch");
+                                return Ok(Disposition::Nak(nak_delay(info.delivered)));
+                            }
+                        },
+                    };
+                    (batch, retention)
+                },
                 Err(err) => {
                     tracing::warn!(sequence, error = %err, "ch-writer: terminating undecodable batch");
                     return Ok(Disposition::Term);
@@ -214,25 +236,15 @@ pub async fn store(
     let insert_started = Instant::now();
     let result = match message.subject.rsplit('.').next() {
         Some("events") => {
-            insert_batch(
-                client,
-                &decode!(IngestedBatch),
-                &token,
-                settings.retention_days,
-            )
-            .await
+            let (batch, retention) = decode!(IngestedBatch);
+            insert_batch(client, &batch, &token, retention.retention_days).await
         }
         Some("network") => {
-            crate::capture::insert_network(
-                client,
-                &decode!(IngestedNetwork),
-                &token,
-                settings.network_days,
-            )
-            .await
+            let (batch, retention) = decode!(IngestedNetwork);
+            crate::capture::insert_network(client, &batch, &token, retention.network_days).await
         }
         Some("errors") => {
-            let batch = decode!(IngestedErrors);
+            let (batch, retention) = decode!(IngestedErrors);
             let mut symbolicator = settings.symbolicator.lock().await;
             let mut artifacts =
                 crate::symbolicate::StoredMaps::new(settings.object_storage.clone());
@@ -240,29 +252,19 @@ pub async fn store(
                 client,
                 &batch,
                 &token,
-                settings.retention_days,
+                retention.retention_days,
                 &mut symbolicator,
                 &mut artifacts,
             )
             .await
         }
         Some("vitals") => {
-            crate::capture::insert_vitals(
-                client,
-                &decode!(IngestedVitals),
-                &token,
-                settings.retention_days,
-            )
-            .await
+            let (batch, retention) = decode!(IngestedVitals);
+            crate::capture::insert_vitals(client, &batch, &token, retention.retention_days).await
         }
         Some("replay_index") => {
-            crate::capture::insert_replay(
-                client,
-                &decode!(IngestedReplayIndex),
-                &token,
-                settings.retention_days,
-            )
-            .await
+            let (batch, retention) = decode!(IngestedReplayIndex);
+            crate::capture::insert_replay(client, &batch, &token, retention.retention_days).await
         }
         _ => return Ok(Disposition::Term),
     };
