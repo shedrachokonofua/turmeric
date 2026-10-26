@@ -24,12 +24,19 @@ impl Mirror {
     pub async fn poll(&mut self, control: &Control, client: &Client) -> Result<()> {
         for project in control.all_projects().await? {
             let mut cursor = (
-                self.watermarks.get(&project.id).copied().unwrap_or(DateTime::<Utc>::UNIX_EPOCH),
+                self.watermarks
+                    .get(&project.id)
+                    .copied()
+                    .unwrap_or(DateTime::<Utc>::UNIX_EPOCH),
                 Uuid::nil(),
             );
             loop {
-                let page = control.definition_mirror_page(project.id, cursor, PAGE_SIZE).await?;
-                if page.is_empty() { break; }
+                let page = control
+                    .definition_mirror_page(project.id, cursor, PAGE_SIZE)
+                    .await?;
+                if page.is_empty() {
+                    break;
+                }
                 for row in page {
                     insert(client, &row).await?;
                     cursor = (row.updated_at, row.id);
@@ -76,8 +83,12 @@ async fn insert(client: &Client, row: &MirrorDefinition) -> Result<()> {
     if matches!(table, "virtual_events" | "property_rules") {
         value["definition"] = json!(row.definition.to_string());
     }
-    client.query(&format!("INSERT INTO turmeric.{table} FORMAT JSONEachRow {value}"))
-        .execute().await?;
+    client
+        .query(&format!(
+            "INSERT INTO turmeric.{table} FORMAT JSONEachRow {value}"
+        ))
+        .execute()
+        .await?;
     if table == "lookup_tables" {
         for entry in row.rows.as_array().expect("snapshot rows are an array") {
             let value = json!({
@@ -85,8 +96,12 @@ async fn insert(client: &Client, row: &MirrorDefinition) -> Result<()> {
                 "key": entry["key"], "value": entry["value"].to_string(),
                 "version": entry["version"], "deleted": u8::from(entry["deleted"].as_bool().expect("deleted is boolean")),
             });
-            client.query(&format!("INSERT INTO turmeric.lookup_rows FORMAT JSONEachRow {value}"))
-                .execute().await?;
+            client
+                .query(&format!(
+                    "INSERT INTO turmeric.lookup_rows FORMAT JSONEachRow {value}"
+                ))
+                .execute()
+                .await?;
         }
     }
     Ok(())

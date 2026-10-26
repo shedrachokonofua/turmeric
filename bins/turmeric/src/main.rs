@@ -511,16 +511,20 @@ fn run_worker(config: &Config) -> Result<()> {
                 Some(control) => Some(Control::connect(&control.database_url).await?),
                 None => None,
             };
-            let projects = control.clone().map(|control| {
-                std::sync::Arc::new(turmeric_control::RetentionCache::new(control))
-            });
+            let projects = control
+                .clone()
+                .map(|control| std::sync::Arc::new(turmeric_control::RetentionCache::new(control)));
             let (stop, stopped) = tokio::sync::watch::channel(false);
             let mirror = control.map(|control| {
                 let client = clickhouse_client(config);
-                tokio::spawn(turmeric_store::definitions::run(control, client, async move {
-                    let mut stopped = stopped;
-                    let _ = stopped.changed().await;
-                }))
+                tokio::spawn(turmeric_store::definitions::run(
+                    control,
+                    client,
+                    async move {
+                        let mut stopped = stopped;
+                        let _ = stopped.changed().await;
+                    },
+                ))
             });
             let result = turmeric_store::writer::run(
                 js,
