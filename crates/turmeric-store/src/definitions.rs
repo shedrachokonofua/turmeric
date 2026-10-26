@@ -83,7 +83,12 @@ async fn insert(client: &Client, row: &MirrorDefinition) -> Result<()> {
     if matches!(table, "virtual_events" | "property_rules") {
         value["definition"] = json!(row.definition.to_string());
     }
-    insert_rows(client, &format!("INSERT INTO turmeric.{table} FORMAT JSONEachRow"), &value).await?;
+    insert_rows(
+        client,
+        &format!("INSERT INTO turmeric.{table} FORMAT JSONEachRow"),
+        &value,
+    )
+    .await?;
     if table == "lookup_tables" {
         for entry in row.rows.as_array().expect("snapshot rows are an array") {
             let value = json!({
