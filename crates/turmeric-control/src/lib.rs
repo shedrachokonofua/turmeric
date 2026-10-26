@@ -19,8 +19,8 @@ use uuid::Uuid;
 mod identity;
 mod migrate;
 mod resources;
-pub use resources::*;
 pub use identity::*;
+pub use resources::*;
 /// The exact remote-configuration keys `spec/edge.md` defines.
 pub const REMOTE_CONFIG_KEYS: [&str; 14] = [
     "autocapture",
@@ -130,7 +130,17 @@ impl Control {
         .fetch_one(&mut *tx)
         .await
         .map_err(conflict)?;
-        emit(&mut tx, AuditEvent { org: id, project: None, actor: actor.clone(), resource_id: id, details: AuditDetails::OrgCreated }).await?;
+        emit(
+            &mut tx,
+            AuditEvent {
+                org: id,
+                project: None,
+                actor: actor.clone(),
+                resource_id: id,
+                details: AuditDetails::OrgCreated,
+            },
+        )
+        .await?;
         tx.commit().await?;
         Ok(Org {
             id,
@@ -206,7 +216,17 @@ impl Control {
         .bind(&key_bytes)
         .execute(&mut *transaction)
         .await?;
-        emit(&mut transaction, AuditEvent { org: new.org_id, project: Some(project_id), actor: actor.clone(), resource_id: project_id, details: AuditDetails::ProjectCreated }).await?;
+        emit(
+            &mut transaction,
+            AuditEvent {
+                org: new.org_id,
+                project: Some(project_id),
+                actor: actor.clone(),
+                resource_id: project_id,
+                details: AuditDetails::ProjectCreated,
+            },
+        )
+        .await?;
         transaction.commit().await?;
 
         let project = Project {
@@ -340,7 +360,17 @@ impl Control {
         .fetch_one(&mut *tx)
         .await
         .map_err(conflict)?;
-        emit(&mut tx, AuditEvent { org, project: Some(project_id), actor: actor.clone(), resource_id: project_id, details: AuditDetails::SigningKeyAdded }).await?;
+        emit(
+            &mut tx,
+            AuditEvent {
+                org,
+                project: Some(project_id),
+                actor: actor.clone(),
+                resource_id: project_id,
+                details: AuditDetails::SigningKeyAdded,
+            },
+        )
+        .await?;
         tx.commit().await?;
         Ok(SigningKey {
             project_id,
@@ -378,7 +408,17 @@ impl Control {
         .fetch_one(&mut *transaction)
         .await?;
         let org = project_org(&mut transaction, project_id).await?;
-        emit(&mut transaction, AuditEvent { org, project: Some(project_id), actor: actor.clone(), resource_id: project_id, details: AuditDetails::SigningKeyRotated }).await?;
+        emit(
+            &mut transaction,
+            AuditEvent {
+                org,
+                project: Some(project_id),
+                actor: actor.clone(),
+                resource_id: project_id,
+                details: AuditDetails::SigningKeyRotated,
+            },
+        )
+        .await?;
         transaction.commit().await?;
         Ok(SigningKey {
             project_id,
@@ -391,7 +431,12 @@ impl Control {
 
     /// Deletes an inactive key. The active key must be rotated first, so a
     /// project always has exactly one key that verifies.
-    pub async fn revoke_signing_key(&self, project_id: Uuid, kid: &str, actor: &Actor) -> Result<()> {
+    pub async fn revoke_signing_key(
+        &self,
+        project_id: Uuid,
+        kid: &str,
+        actor: &Actor,
+    ) -> Result<()> {
         let mut tx = self.pool.begin().await?;
         let org = project_org(&mut tx, project_id).await?;
         let active: Option<bool> = sqlx::query_scalar(
@@ -410,7 +455,17 @@ impl Control {
                     .bind(kid)
                     .execute(&mut *tx)
                     .await?;
-                emit(&mut tx, AuditEvent { org, project: Some(project_id), actor: actor.clone(), resource_id: project_id, details: AuditDetails::SigningKeyRevoked }).await?;
+                emit(
+                    &mut tx,
+                    AuditEvent {
+                        org,
+                        project: Some(project_id),
+                        actor: actor.clone(),
+                        resource_id: project_id,
+                        details: AuditDetails::SigningKeyRevoked,
+                    },
+                )
+                .await?;
                 tx.commit().await?;
                 Ok(())
             }
@@ -448,7 +503,17 @@ impl Control {
         let Some(row) = row else {
             return Err(Error::NotFound("project"));
         };
-        emit(&mut tx, AuditEvent { org, project: Some(project_id), actor: actor.clone(), resource_id: id, details: AuditDetails::EdgeCredentialCreated }).await?;
+        emit(
+            &mut tx,
+            AuditEvent {
+                org,
+                project: Some(project_id),
+                actor: actor.clone(),
+                resource_id: id,
+                details: AuditDetails::EdgeCredentialCreated,
+            },
+        )
+        .await?;
         tx.commit().await?;
         Ok(CreatedEdgeCredential {
             credential: EdgeCredential {
@@ -503,7 +568,17 @@ impl Control {
         if result.rows_affected() == 0 {
             return Err(Error::NotFound("edge credential"));
         }
-        emit(&mut tx, AuditEvent { org, project: Some(project_id), actor: actor.clone(), resource_id: credential_id, details: AuditDetails::EdgeCredentialRevoked }).await?;
+        emit(
+            &mut tx,
+            AuditEvent {
+                org,
+                project: Some(project_id),
+                actor: actor.clone(),
+                resource_id: credential_id,
+                details: AuditDetails::EdgeCredentialRevoked,
+            },
+        )
+        .await?;
         tx.commit().await?;
         Ok(())
     }
@@ -931,7 +1006,9 @@ fn u32_from(row: &sqlx::postgres::PgRow, name: &str) -> Result<u32> {
 
 async fn project_org(tx: &mut Transaction<'_, Postgres>, project: Uuid) -> Result<Uuid> {
     sqlx::query_scalar("SELECT org_id FROM projects WHERE id = $1 FOR UPDATE")
-        .bind(project).fetch_optional(&mut **tx).await?
+        .bind(project)
+        .fetch_optional(&mut **tx)
+        .await?
         .ok_or(Error::NotFound("project"))
 }
 

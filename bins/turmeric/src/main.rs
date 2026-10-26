@@ -362,7 +362,9 @@ fn run_bootstrap(config: &Config, command: BootstrapCommand) -> Result<()> {
                     command: OrgCommand::Create(args),
                 } => {
                     let name = args.name.unwrap_or_else(|| args.slug.clone());
-                    let org = control.create_org(&args.slug, &name, &Actor::Platform).await?;
+                    let org = control
+                        .create_org(&args.slug, &name, &Actor::Platform)
+                        .await?;
                     tracing::info!(
                         event = "bootstrap.org.created",
                         org_id = %org.id,
@@ -382,14 +384,17 @@ fn run_bootstrap(config: &Config, command: BootstrapCommand) -> Result<()> {
                         .with_context(|| format!("looking up org {:?}", args.org))?;
                     let ch_project_id = args.ch_project_id.unwrap_or_else(|| args.slug.clone());
                     let created = control
-                        .create_project(NewProject {
-                            org_id: org.id,
-                            slug: args.slug,
-                            name: args.name,
-                            ch_project_id,
-                            origins: args.origins,
-                            settings: ProjectSettings::default(),
-                        }, &Actor::Platform)
+                        .create_project(
+                            NewProject {
+                                org_id: org.id,
+                                slug: args.slug,
+                                name: args.name,
+                                ch_project_id,
+                                origins: args.origins,
+                                settings: ProjectSettings::default(),
+                            },
+                            &Actor::Platform,
+                        )
                         .await?;
                     tracing::info!(
                         event = "bootstrap.project.created",
@@ -423,7 +428,9 @@ fn run_bootstrap(config: &Config, command: BootstrapCommand) -> Result<()> {
                 BootstrapCommand::SigningKey {
                     command: SigningKeyCommand::Rotate(args),
                 } => {
-                    let key = control.rotate_signing_key(args.project, &Actor::Platform).await?;
+                    let key = control
+                        .rotate_signing_key(args.project, &Actor::Platform)
+                        .await?;
                     tracing::info!(
                         event = "bootstrap.signing_key.rotated",
                         project_id = %key.project_id,

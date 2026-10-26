@@ -306,7 +306,9 @@ impl AuditDetails {
             Self::TokenCreated | Self::TokenRevoked => "api_token",
             Self::OrgCreated | Self::OrgUpdated => "org",
             Self::ProjectCreated | Self::ProjectUpdated => "project",
-            Self::SigningKeyAdded | Self::SigningKeyRotated | Self::SigningKeyRevoked => "signing_key",
+            Self::SigningKeyAdded | Self::SigningKeyRotated | Self::SigningKeyRevoked => {
+                "signing_key"
+            }
             Self::EdgeCredentialCreated | Self::EdgeCredentialRevoked => "edge_credential",
         }
     }
@@ -720,24 +722,32 @@ impl Control {
         .bind(org)
         .fetch_all(&self.pool)
         .await?;
-        rows
-            .into_iter()
-            .map(|row| Ok(ApiTokenSummary {
-                id: row.get("id"),
-                prefix: row.get("prefix"),
-                org: row.get("org_id"),
-                actor: match (row.get::<Option<Uuid>, _>("member_id"), row.get::<Option<Uuid>, _>("service_account_id")) {
-                    (Some(id), _) => Actor::Member(id),
-                    (_, Some(id)) => Actor::ServiceAccount(id),
-                    _ => Actor::Platform,
-                },
-                project: row.get("project_id"),
-                scopes: row.get::<Vec<String>, _>("scopes").iter().map(|s| s.parse()).collect::<Result<_>>()?,
-                min_role: row.get::<String, _>("min_role").parse()?,
-                expires_at: row.get("expires_at"),
-                last_used_at: row.get("last_used_at"),
-                revoked_at: row.get("revoked_at"),
-            }))
+        rows.into_iter()
+            .map(|row| {
+                Ok(ApiTokenSummary {
+                    id: row.get("id"),
+                    prefix: row.get("prefix"),
+                    org: row.get("org_id"),
+                    actor: match (
+                        row.get::<Option<Uuid>, _>("member_id"),
+                        row.get::<Option<Uuid>, _>("service_account_id"),
+                    ) {
+                        (Some(id), _) => Actor::Member(id),
+                        (_, Some(id)) => Actor::ServiceAccount(id),
+                        _ => Actor::Platform,
+                    },
+                    project: row.get("project_id"),
+                    scopes: row
+                        .get::<Vec<String>, _>("scopes")
+                        .iter()
+                        .map(|s| s.parse())
+                        .collect::<Result<_>>()?,
+                    min_role: row.get::<String, _>("min_role").parse()?,
+                    expires_at: row.get("expires_at"),
+                    last_used_at: row.get("last_used_at"),
+                    revoked_at: row.get("revoked_at"),
+                })
+            })
             .collect::<Result<_>>()
     }
 

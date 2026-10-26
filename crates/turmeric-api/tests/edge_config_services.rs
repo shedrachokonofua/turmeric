@@ -85,7 +85,11 @@ async fn each_project_is_served_from_its_own_rows_and_revoke_is_immediate() {
     control.migrate().await.expect("migrate the control schema");
     let suffix = Uuid::new_v4().simple().to_string();
     let org = control
-        .create_org(&format!("org-{suffix}"), "Edge service test", &turmeric_control::Actor::Platform)
+        .create_org(
+            &format!("org-{suffix}"),
+            "Edge service test",
+            &turmeric_control::Actor::Platform,
+        )
         .await
         .expect("create org");
 
@@ -98,14 +102,17 @@ async fn each_project_is_served_from_its_own_rows_and_revoke_is_immediate() {
     };
     settings_a.remote_config["sample_rate"] = json!(0.25);
     let a = control
-        .create_project(NewProject {
-            org_id: org.id,
-            slug: format!("a-{suffix}"),
-            name: "Project A".into(),
-            ch_project_id: format!("ch-a-{suffix}"),
-            origins: vec!["https://b.example".into(), "https://a.example".into()],
-            settings: settings_a,
-        }, &turmeric_control::Actor::Platform)
+        .create_project(
+            NewProject {
+                org_id: org.id,
+                slug: format!("a-{suffix}"),
+                name: "Project A".into(),
+                ch_project_id: format!("ch-a-{suffix}"),
+                origins: vec!["https://b.example".into(), "https://a.example".into()],
+                settings: settings_a,
+            },
+            &turmeric_control::Actor::Platform,
+        )
         .await
         .expect("create project A");
 
@@ -115,14 +122,17 @@ async fn each_project_is_served_from_its_own_rows_and_revoke_is_immediate() {
     };
     settings_b.remote_config["canvas"] = json!(true);
     let b = control
-        .create_project(NewProject {
-            org_id: org.id,
-            slug: format!("b-{suffix}"),
-            name: "Project B".into(),
-            ch_project_id: format!("ch-b-{suffix}"),
-            origins: vec!["https://only-b.example".into()],
-            settings: settings_b,
-        }, &turmeric_control::Actor::Platform)
+        .create_project(
+            NewProject {
+                org_id: org.id,
+                slug: format!("b-{suffix}"),
+                name: "Project B".into(),
+                ch_project_id: format!("ch-b-{suffix}"),
+                origins: vec!["https://only-b.example".into()],
+                settings: settings_b,
+            },
+            &turmeric_control::Actor::Platform,
+        )
         .await
         .expect("create project B");
 
@@ -246,7 +256,11 @@ async fn each_project_is_served_from_its_own_rows_and_revoke_is_immediate() {
     assert_eq!(status, StatusCode::OK, "project B keeps working");
 
     control
-        .revoke_edge_credential(a.project.id, a_credential.credential.id, &turmeric_control::Actor::Platform)
+        .revoke_edge_credential(
+            a.project.id,
+            a_credential.credential.id,
+            &turmeric_control::Actor::Platform,
+        )
         .await
         .expect("revoke credential A");
     let (status, _, value) = get(
