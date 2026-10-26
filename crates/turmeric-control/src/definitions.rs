@@ -94,8 +94,8 @@ impl Control {
 }
 
 async fn lock_project(tx: &mut Transaction<'_, Postgres>, project: Uuid) -> Result<Uuid> {
-    Ok(sqlx::query_scalar("SELECT org_id FROM projects WHERE id = $1 FOR UPDATE")
-        .bind(project).fetch_optional(&mut **tx).await?.ok_or(Error::NotFound("project"))?)
+    sqlx::query_scalar("SELECT org_id FROM projects WHERE id = $1 FOR UPDATE")
+        .bind(project).fetch_optional(&mut **tx).await?.ok_or(Error::NotFound("project"))
 }
 
 fn definition_row(row: sqlx::postgres::PgRow, kind: DefinitionKind) -> Result<Definition> {
