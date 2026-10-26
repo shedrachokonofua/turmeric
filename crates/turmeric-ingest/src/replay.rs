@@ -17,7 +17,7 @@ use turmeric_protocol::replay_index::{IngestedReplayIndex, ReplayChunk};
 use turmeric_store::replay::{self, SessionKey};
 use uuid::Uuid;
 
-use crate::pipeline::{self, KeyLookup, Limits, Rejection};
+use crate::pipeline::{self, KeyLookup, Limits, ProjectIdentity, Rejection};
 
 /// Replay byte caps; JSON depth and body timeout use the batch settings.
 #[derive(Debug, Clone)]
@@ -97,6 +97,7 @@ struct RawChunk {
 /// Runs the acceptance rules. Storage and NATS happen after this returns.
 pub fn accept(
     limits: &Limits,
+    project: &ProjectIdentity,
     replay: &ReplayLimits,
     keys: &KeyLookup,
     request: ChunkRequest<'_>,
@@ -111,7 +112,7 @@ pub fn accept(
     if body.len() > replay.max_raw_bytes {
         return Err(reject(Rejection::BodyTooLarge));
     }
-    if !limits
+    if !project
         .allowed_origins
         .iter()
         .any(|allowed| allowed == origin)
@@ -120,7 +121,7 @@ pub fn accept(
     }
     let claims = turmeric_token::verify(token, keys, received_at.timestamp(), Some(origin))
         .map_err(|error| reject(Rejection::Token(error)))?;
-    if claims.project != limits.project_id {
+    if claims.project != project.project_id {
         return Err(reject(Rejection::TokenProjectMismatch));
     }
     let json = if gzipped {
@@ -149,7 +150,7 @@ pub fn accept(
         return Err(ChunkRejection::Malformed);
     }
     let _ = chunk.sent_at;
-    let dedupe = replay_assets::dedupe(&limits.project_id, &chunk.events, replay.asset_min_bytes);
+    let dedupe = replay_assets::dedupe(&project.project_id, &chunk.events, replay.asset_min_bytes);
     let plaintext = serde_json::to_vec(&dedupe.events).map_err(|_| ChunkRejection::Malformed)?;
     Ok(AcceptedChunk {
         project_id: claims.project,

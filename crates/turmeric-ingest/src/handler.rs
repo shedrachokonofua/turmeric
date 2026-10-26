@@ -22,18 +22,19 @@ use turmeric_protocol::ingest_subject;
 use turmeric_telemetry::Metrics;
 
 use crate::normalize::RequestFacts;
-use crate::pipeline::{self, KeyLookup, Limits, Rejection};
+use crate::pipeline::{self, KeyLookup, Limits, ProjectIdentity, Rejection};
 use crate::sdk_asset;
 
 pub use crate::sdk_asset::{SdkAsset, asset_response};
 
-/// Shared by every request: the verified-keys lookup, the caps, and the
-/// connection that publishes accepted batches.
+/// Shared by every request: the project cache, the caps, and the connection
+/// that publishes accepted batches.
 #[derive(Clone)]
 pub struct AppState {
     pub limits: Arc<Limits>,
-    pub keys: Arc<KeyLookup>,
-    pub projects: Option<Arc<turmeric_control::ProjectCache>>,
+    /// The required control-plane cache. Every request authenticates against a
+    /// project resolved here; there is no deployment-configured fallback.
+    pub projects: Arc<turmeric_control::ProjectCache>,
     /// `None` when the role has not connected yet. Acceptance rules run
     /// without it; a batch that passes them is refused as unavailable rather
     /// than published, which is how the rejection-metric test drives the
@@ -125,33 +126,46 @@ async fn preflight(
     response
 }
 
+/// What one request needs after its token names a project: that project's
+/// database identity and the key ring of the resolved project.
+pub struct Resolved {
+    pub project: ProjectIdentity,
+    pub keys: Arc<KeyLookup>,
+}
+
 /// Claims route the lookup only. Authenticate before applying project origins
 /// or allowing any downstream code to consume the resolved project identity.
 async fn project_state(
     state: &AppState,
     query: &IngestQuery,
     origin: Option<HeaderValue>,
-) -> Result<AppState, Box<Response>> {
-    let Some(cache) = &state.projects else {
-        return Ok(state.clone());
-    };
+) -> Result<Resolved, Box<Response>> {
     let origin = origin.as_ref();
-    let denied = || {
+    // A token that cannot even name a project has no origins to grant, so its
+    // rejection carries none. Once the project resolves, the project's origins
+    // apply to the response even though authentication failed: the SDK has to
+    // read the 401 instead of a cross-origin network error.
+    let denied = |origins: &[String]| {
         Box::new(reject(
             state,
+            origins,
             None,
             Rejection::Token(turmeric_token::TokenError::BadSignature),
         ))
     };
     let token = query.t.as_deref().unwrap_or_default();
-    let claims = turmeric_token::unverified_claims(token).map_err(|_| denied())?;
-    let project = cache
+    let claims = turmeric_token::unverified_claims(token).map_err(|_| denied(&[]))?;
+    let project = state
+        .projects
         .resolve(&claims.project)
         .await
-        .map_err(|_| Box::new(finish(state, None, StatusCode::SERVICE_UNAVAILABLE)))?
-        .ok_or_else(denied)?;
-    let origins = project.origins.clone();
-    let keys: Arc<KeyLookup> = Arc::new(move |kid| project.keys.get(kid).cloned());
+        .map_err(|_| Box::new(finish(state, &[], None, StatusCode::SERVICE_UNAVAILABLE)))?
+        .ok_or_else(|| denied(&[]))?;
+    let origins = &project.origins;
+    let keys: Arc<KeyLookup> = Arc::new({
+        let project = project.clone();
+        move |kid: &str| project.keys.get(kid).cloned()
+    });
     turmeric_token::verify(
         token,
         &*keys,
@@ -160,17 +174,16 @@ async fn project_state(
     )
     .map_err(|error| match error {
         turmeric_token::TokenError::UnknownKid | turmeric_token::TokenError::BadSignature => {
-            denied()
+            denied(origins)
         }
-        other => Box::new(reject(state, None, Rejection::Token(other))),
+        other => Box::new(reject(state, origins, None, Rejection::Token(other))),
     })?;
-    let mut limits = (*state.limits).clone();
-    limits.project_id = claims.project;
-    limits.allowed_origins = origins;
-    Ok(AppState {
-        limits: Arc::new(limits),
+    Ok(Resolved {
+        project: ProjectIdentity {
+            project_id: claims.project,
+            allowed_origins: project.origins.clone(),
+        },
         keys,
-        ..state.clone()
     })
 }
 
@@ -187,15 +200,21 @@ async fn ingest(
     )
     .await
     {
-        Ok(resolved) => ingest_inner(&resolved, &query, request).await,
+        Ok(resolved) => ingest_inner(&state, &resolved, &query, request).await,
         Err(response) => *response,
     };
     state.metrics.record_ingest_request(started.elapsed());
     response
 }
 
-async fn ingest_inner(state: &AppState, query: &IngestQuery, request: Request) -> Response {
+async fn ingest_inner(
+    state: &AppState,
+    resolved: &Resolved,
+    query: &IngestQuery,
+    request: Request,
+) -> Response {
     let origin = request.headers().get(header::ORIGIN).cloned();
+    let origins = &resolved.project.allowed_origins;
     let user_agent = header_text(&request, header::USER_AGENT);
     let country = header_text_named(&request, "cf-ipcountry");
     let received_at = chrono::Utc::now();
@@ -203,7 +222,7 @@ async fn ingest_inner(state: &AppState, query: &IngestQuery, request: Request) -
 
     let body = match read_body(request.into_body(), state).await {
         Ok(bytes) => bytes,
-        Err(status) => return finish(state, origin.as_ref(), status),
+        Err(status) => return finish(state, origins, origin.as_ref(), status),
     };
 
     let token = query.t.as_deref().unwrap_or_default();
@@ -217,7 +236,8 @@ async fn ingest_inner(state: &AppState, query: &IngestQuery, request: Request) -
     };
     let batch = match pipeline::accept(
         &state.limits,
-        &*state.keys,
+        &resolved.project,
+        &*resolved.keys,
         pipeline::Request {
             token,
             origin: origin_text,
@@ -228,17 +248,17 @@ async fn ingest_inner(state: &AppState, query: &IngestQuery, request: Request) -
         },
     ) {
         Ok(batch) => batch,
-        Err(rejection) => return reject(state, origin.as_ref(), rejection),
+        Err(rejection) => return reject(state, origins, origin.as_ref(), rejection),
     };
 
     let messages = match pipeline::outbound(&batch, state.max_payload) {
         Ok(messages) => messages,
-        Err(rejection) => return reject(state, origin.as_ref(), rejection),
+        Err(rejection) => return reject(state, origins, origin.as_ref(), rejection),
     };
     let events = u64::try_from(batch.events.events.len()).unwrap_or(u64::MAX);
     let Some(jetstream) = &state.jetstream else {
         tracing::warn!("ingest: no NATS connection");
-        return finish(state, origin.as_ref(), StatusCode::SERVICE_UNAVAILABLE);
+        return finish(state, origins, origin.as_ref(), StatusCode::SERVICE_UNAVAILABLE);
     };
 
     // All-or-nothing: every channel is submitted before any PubAck is waited
@@ -261,7 +281,7 @@ async fn ingest_inner(state: &AppState, query: &IngestQuery, request: Request) -
                     .metrics
                     .record_nats_publish("submit", submit_started.elapsed());
                 tracing::warn!(error = %err, "ingest: NATS publish failed");
-                return finish(state, origin.as_ref(), StatusCode::SERVICE_UNAVAILABLE);
+                return finish(state, origins, origin.as_ref(), StatusCode::SERVICE_UNAVAILABLE);
             }
         }
     }
@@ -276,7 +296,7 @@ async fn ingest_inner(state: &AppState, query: &IngestQuery, request: Request) -
                 .metrics
                 .record_nats_publish("puback", puback_started.elapsed());
             tracing::warn!(error = %err, "ingest: NATS PubAck failed");
-            return finish(state, origin.as_ref(), StatusCode::SERVICE_UNAVAILABLE);
+            return finish(state, origins, origin.as_ref(), StatusCode::SERVICE_UNAVAILABLE);
         }
     }
     state
@@ -284,7 +304,7 @@ async fn ingest_inner(state: &AppState, query: &IngestQuery, request: Request) -
         .record_nats_publish("puback", puback_started.elapsed());
     state.metrics.record_batch_accepted(events);
     tracing::debug!(events, channels = channel_count, "ingest: batch accepted");
-    finish(state, origin.as_ref(), StatusCode::OK)
+    finish(state, origins, origin.as_ref(), StatusCode::OK)
 }
 
 async fn replay_chunk(
@@ -300,15 +320,21 @@ async fn replay_chunk(
     )
     .await
     {
-        Ok(resolved) => replay_inner(&resolved, &query, request).await,
+        Ok(resolved) => replay_inner(&state, &resolved, &query, request).await,
         Err(response) => *response,
     };
     state.metrics.record_ingest_request(started.elapsed());
     response
 }
 
-async fn replay_inner(state: &AppState, query: &IngestQuery, request: Request) -> Response {
+async fn replay_inner(
+    state: &AppState,
+    resolved: &Resolved,
+    query: &IngestQuery,
+    request: Request,
+) -> Response {
     let origin = request.headers().get(header::ORIGIN).cloned();
+    let origins = &resolved.project.allowed_origins;
     let received_at = chrono::Utc::now();
     let gzipped = query.c.as_deref() == Some("gzip");
     let cap = state
@@ -317,11 +343,11 @@ async fn replay_inner(state: &AppState, query: &IngestQuery, request: Request) -
         .map_or(state.max_raw_bytes, |r| r.limits.max_raw_bytes);
     let body = match read_body_capped(request.into_body(), cap, state.body_timeout).await {
         Ok(bytes) => bytes,
-        Err(status) => return finish(state, origin.as_ref(), status),
+        Err(status) => return finish(state, origins, origin.as_ref(), status),
     };
     let (Some(objects), Some(replay)) = (&state.objects, &state.replay) else {
         tracing::warn!("ingest: replay is not configured");
-        return finish(state, origin.as_ref(), StatusCode::SERVICE_UNAVAILABLE);
+        return finish(state, origins, origin.as_ref(), StatusCode::SERVICE_UNAVAILABLE);
     };
     let token = query.t.as_deref().unwrap_or_default();
     let origin_text = origin
@@ -330,8 +356,9 @@ async fn replay_inner(state: &AppState, query: &IngestQuery, request: Request) -
         .unwrap_or_default();
     let chunk = match crate::replay::accept(
         &state.limits,
+        &resolved.project,
         &replay.limits,
-        &*state.keys,
+        &*resolved.keys,
         crate::replay::ChunkRequest {
             token,
             origin: origin_text,
@@ -341,7 +368,7 @@ async fn replay_inner(state: &AppState, query: &IngestQuery, request: Request) -
         },
     ) {
         Ok(chunk) => chunk,
-        Err(rejection) => return reject_chunk(state, origin.as_ref(), rejection),
+        Err(rejection) => return reject_chunk(state, origins, origin.as_ref(), rejection),
     };
     let session = match turmeric_store::replay::open_session(
         objects,
@@ -355,15 +382,15 @@ async fn replay_inner(state: &AppState, query: &IngestQuery, request: Request) -
         Ok(session) => session,
         Err(error) => {
             tracing::warn!(error = %error, "ingest: replay session key failed");
-            return finish(state, origin.as_ref(), StatusCode::SERVICE_UNAVAILABLE);
+            return finish(state, origins, origin.as_ref(), StatusCode::SERVICE_UNAVAILABLE);
         }
     };
     let session = match crate::replay::session_open(session) {
         Ok(session) => session,
-        Err(rejection) => return reject_chunk(state, origin.as_ref(), rejection),
+        Err(rejection) => return reject_chunk(state, origins, origin.as_ref(), rejection),
     };
     let turmeric_store::replay::SessionKey::Open { dek, key_ref } = session else {
-        return finish(state, origin.as_ref(), StatusCode::INTERNAL_SERVER_ERROR);
+        return finish(state, origins, origin.as_ref(), StatusCode::INTERNAL_SERVER_ERROR);
     };
     let object_key = match turmeric_objects::keys::replay_key(
         &chunk.project_id,
@@ -375,6 +402,7 @@ async fn replay_inner(state: &AppState, query: &IngestQuery, request: Request) -
             tracing::warn!(error = %error, "ingest: replay object key rejected");
             return reject_chunk(
                 state,
+                origins,
                 origin.as_ref(),
                 crate::replay::ChunkRejection::Malformed,
             );
@@ -384,7 +412,7 @@ async fn replay_inner(state: &AppState, query: &IngestQuery, request: Request) -
         Ok(stored) => stored,
         Err(error) => {
             tracing::warn!(error = %error, "ingest: replay store failed");
-            return finish(state, origin.as_ref(), StatusCode::SERVICE_UNAVAILABLE);
+            return finish(state, origins, origin.as_ref(), StatusCode::SERVICE_UNAVAILABLE);
         }
     };
     // Count durable storage even when index publication subsequently fails.
@@ -402,19 +430,20 @@ async fn replay_inner(state: &AppState, query: &IngestQuery, request: Request) -
         Ok(payload) => payload,
         Err(error) => {
             tracing::warn!(error = %error, "ingest: replay index failed to serialize");
-            return finish(state, origin.as_ref(), StatusCode::INTERNAL_SERVER_ERROR);
+            return finish(state, origins, origin.as_ref(), StatusCode::INTERNAL_SERVER_ERROR);
         }
     };
     if payload.len() > state.max_payload {
         return reject_chunk(
             state,
+            origins,
             origin.as_ref(),
             crate::replay::ChunkRejection::Batch(Rejection::PayloadTooLarge),
         );
     }
     let Some(jetstream) = &state.jetstream else {
         tracing::warn!("ingest: no NATS connection");
-        return finish(state, origin.as_ref(), StatusCode::SERVICE_UNAVAILABLE);
+        return finish(state, origins, origin.as_ref(), StatusCode::SERVICE_UNAVAILABLE);
     };
     let mut headers = async_nats::header::HeaderMap::new();
     headers.insert(NATS_MESSAGE_ID, chunk.chunk_id.to_string().as_str());
@@ -433,7 +462,7 @@ async fn replay_inner(state: &AppState, query: &IngestQuery, request: Request) -
                 .metrics
                 .record_nats_publish("submit", submit_started.elapsed());
             tracing::warn!(error = %error, "ingest: replay index publish failed");
-            return finish(state, origin.as_ref(), StatusCode::SERVICE_UNAVAILABLE);
+            return finish(state, origins, origin.as_ref(), StatusCode::SERVICE_UNAVAILABLE);
         }
     };
     state
@@ -445,13 +474,13 @@ async fn replay_inner(state: &AppState, query: &IngestQuery, request: Request) -
             .metrics
             .record_nats_publish("puback", puback_started.elapsed());
         tracing::warn!(error = %error, "ingest: replay index PubAck failed");
-        return finish(state, origin.as_ref(), StatusCode::SERVICE_UNAVAILABLE);
+        return finish(state, origins, origin.as_ref(), StatusCode::SERVICE_UNAVAILABLE);
     }
     state
         .metrics
         .record_nats_publish("puback", puback_started.elapsed());
     tracing::debug!(seq = chunk.seq, "ingest: replay chunk accepted");
-    finish(state, origin.as_ref(), StatusCode::OK)
+    finish(state, origins, origin.as_ref(), StatusCode::OK)
 }
 
 struct StoredChunk {
@@ -518,6 +547,7 @@ async fn store_chunk(
 
 fn reject_chunk(
     state: &AppState,
+    origins: &[String],
     origin: Option<&HeaderValue>,
     rejection: crate::replay::ChunkRejection,
 ) -> Response {
@@ -533,7 +563,7 @@ fn reject_chunk(
         axum::Json(json!({ "error": rejection.error_key() })),
     )
         .into_response();
-    allow_origin(state, origin, &mut response);
+    allow_origin(origins, origin, &mut response);
     response
 }
 
@@ -564,7 +594,12 @@ fn is_length_limit(err: &axum::Error) -> bool {
     false
 }
 
-fn reject(state: &AppState, origin: Option<&HeaderValue>, rejection: Rejection) -> Response {
+fn reject(
+    state: &AppState,
+    origins: &[String],
+    origin: Option<&HeaderValue>,
+    rejection: Rejection,
+) -> Response {
     state.metrics.record_batch_rejected(rejection.error_key());
     tracing::debug!(
         reason = rejection.error_key(),
@@ -577,11 +612,16 @@ fn reject(state: &AppState, origin: Option<&HeaderValue>, rejection: Rejection) 
         axum::Json(json!({ "error": rejection.error_key() })),
     )
         .into_response();
-    allow_origin(state, origin, &mut response);
+    allow_origin(origins, origin, &mut response);
     response
 }
 
-fn finish(state: &AppState, origin: Option<&HeaderValue>, status: StatusCode) -> Response {
+fn finish(
+    state: &AppState,
+    origins: &[String],
+    origin: Option<&HeaderValue>,
+    status: StatusCode,
+) -> Response {
     // Body-read failures never reach `reject`, but they are rejections: the
     // SDK sees the same `error` key, so the reason counter has to see it too.
     // Post-accept failures (unavailable, internal) are not rejections.
@@ -602,22 +642,17 @@ fn finish(state: &AppState, origin: Option<&HeaderValue>, status: StatusCode) ->
         state.metrics.record_batch_rejected(reason);
     }
     let mut response = (status, axum::Json(body)).into_response();
-    allow_origin(state, origin, &mut response);
+    allow_origin(origins, origin, &mut response);
     response
 }
 
 /// Every response to an allowed origin carries `Access-Control-Allow-Origin`,
 /// 4xx and 5xx included. Without it a cross-origin `fetch` sees a network
 /// error instead of the status, and the SDK retries a rejected batch forever.
-fn allow_origin(state: &AppState, origin: Option<&HeaderValue>, response: &mut Response) {
+fn allow_origin(origins: &[String], origin: Option<&HeaderValue>, response: &mut Response) {
     let Some(origin) = origin else { return };
     let Ok(text) = origin.to_str() else { return };
-    if state
-        .limits
-        .allowed_origins
-        .iter()
-        .any(|allowed| allowed == text)
-    {
+    if origins.iter().any(|allowed| allowed == text) {
         response
             .headers_mut()
             .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin.clone());
