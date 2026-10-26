@@ -241,11 +241,10 @@ async fn ensure_shared(admin: &Client, limits: Limits) -> Result<()> {
     // succeeds, so the call is safe on every provision.
     for function in [
         "remote",
-        "remoteSecure",
         "url",
         "file",
         "s3",
-        "postgresql",
+        "postgres",
         "mysql",
     ] {
         admin
