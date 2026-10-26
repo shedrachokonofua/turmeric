@@ -703,16 +703,9 @@ async fn http_definition_mirror_and_row_policies() {
                     StatusCode::OK
                 }
             );
-            let unavailable = clickhouse::Client::default().with_url("http://127.0.0.1:1");
-            assert!(mirror.poll(&c, &unavailable).await.is_err());
             mirror.poll(&c, &admin).await.unwrap();
-            // Replaying the inclusive boundary and rebuilding after a restart
-            // must not revive a removed lookup key.
+            // Replaying the inclusive boundary must not revive a removed key.
             mirror.poll(&c, &admin).await.unwrap();
-            turmeric_store::definitions::Mirror::default()
-                .poll(&c, &admin)
-                .await
-                .unwrap();
             let state = admin
                 .query(&format!(
                     "SELECT version, deleted FROM turmeric.{table} FINAL WHERE project_id = ?"
@@ -777,6 +770,81 @@ async fn http_definition_mirror_and_row_policies() {
             }
         }
     }
+    // A failed insert must not advance the watermark: the retry re-sends the
+    // row that the failed poll left unsynced.
+    let retry_path = format!(
+        "/api/v1/projects/{}/definitions/virtual-events/retry",
+        projects[0].id
+    );
+    assert_eq!(
+        send(
+            &app,
+            "PUT",
+            &retry_path,
+            &token,
+            json!({"definition":{"revision":5}}),
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let unavailable = clickhouse::Client::default().with_url("http://127.0.0.1:1");
+    assert!(mirror.poll(&c, &unavailable).await.is_err());
+    mirror.poll(&c, &admin).await.unwrap();
+    let retried = admin
+        .query("SELECT version, deleted FROM turmeric.virtual_events FINAL WHERE project_id = ? AND name = 'retry'")
+        .bind(&projects[0].ch_project_id)
+        .fetch_one::<State>()
+        .await
+        .unwrap();
+    assert_eq!(
+        retried,
+        State {
+            version: 5,
+            deleted: 0
+        }
+    );
+    // A restarted worker rebuilds the same latest state from retained PG rows
+    // and must not revive the removed lookup key.
+    turmeric_store::definitions::Mirror::default()
+        .poll(&c, &admin)
+        .await
+        .unwrap();
+    for (table, key) in [
+        ("virtual_events", "name"),
+        ("property_rules", "name"),
+        ("lookup_tables", "name"),
+        ("endpoint_patterns", "pattern"),
+    ] {
+        let state = admin
+            .query(&format!(
+                "SELECT version, deleted FROM turmeric.{table} FINAL WHERE project_id = ? AND {key} = 'test???fields'"
+            ))
+            .bind(&projects[0].ch_project_id)
+            .fetch_one::<State>()
+            .await
+            .unwrap();
+        assert_eq!(
+            state,
+            State {
+                version: 4,
+                deleted: 0
+            }
+        );
+    }
+    let removed = admin
+        .query("SELECT version, deleted FROM turmeric.lookup_rows FINAL WHERE project_id = ? AND key = 'removed'")
+        .bind(&projects[0].ch_project_id)
+        .fetch_one::<State>()
+        .await
+        .unwrap();
+    assert_eq!(
+        removed,
+        State {
+            version: 2,
+            deleted: 1
+        }
+    );
     for project in &projects {
         turmeric_chaccess::ensure_project(&admin, project)
             .await

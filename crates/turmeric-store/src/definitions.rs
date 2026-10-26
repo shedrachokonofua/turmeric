@@ -83,12 +83,7 @@ async fn insert(client: &Client, row: &MirrorDefinition) -> Result<()> {
     if matches!(table, "virtual_events" | "property_rules") {
         value["definition"] = json!(row.definition.to_string());
     }
-    client
-        .query_raw(&format!(
-            "INSERT INTO turmeric.{table} FORMAT JSONEachRow {value}"
-        ))
-        .execute()
-        .await?;
+    insert_rows(client, &format!("INSERT INTO turmeric.{table} FORMAT JSONEachRow"), &value).await?;
     if table == "lookup_tables" {
         for entry in row.rows.as_array().expect("snapshot rows are an array") {
             let value = json!({
@@ -96,13 +91,22 @@ async fn insert(client: &Client, row: &MirrorDefinition) -> Result<()> {
                 "key": entry["key"], "value": entry["value"].to_string(),
                 "version": entry["version"], "deleted": u8::from(entry["deleted"].as_bool().expect("deleted is boolean")),
             });
-            client
-                .query_raw(&format!(
-                    "INSERT INTO turmeric.lookup_rows FORMAT JSONEachRow {value}"
-                ))
-                .execute()
-                .await?;
+            insert_rows(
+                client,
+                "INSERT INTO turmeric.lookup_rows FORMAT JSONEachRow",
+                &value,
+            )
+            .await?;
         }
     }
+    Ok(())
+}
+
+/// Sends the JSON body separately from the statement, so definition values are
+/// data for the server and never client-side `?`-placeholders.
+async fn insert_rows(client: &Client, sql: &str, value: &serde_json::Value) -> Result<()> {
+    let mut insert = client.insert_formatted_with(sql);
+    insert.write(value.to_string().as_bytes()).await?;
+    insert.end().await?;
     Ok(())
 }
