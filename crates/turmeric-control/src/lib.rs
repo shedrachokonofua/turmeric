@@ -18,8 +18,10 @@ use uuid::Uuid;
 
 mod identity;
 mod migrate;
+mod project_cache;
 mod resources;
 pub use identity::*;
+pub use project_cache::{ProjectCache, ProjectVerification};
 pub use resources::*;
 /// The exact remote-configuration keys `spec/edge.md` defines.
 pub const REMOTE_CONFIG_KEYS: [&str; 14] = [

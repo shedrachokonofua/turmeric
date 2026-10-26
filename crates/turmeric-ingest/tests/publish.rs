@@ -114,6 +114,7 @@ async fn harness(
             max_json_depth: 32,
         }),
         keys: Arc::new(key_lookup),
+        projects: None,
         jetstream: Some(js.clone()),
         body_timeout: Duration::from_secs(10),
         max_raw_bytes: 524_288,

@@ -255,6 +255,19 @@ from 12,299 to 14,646 bytes (+2,347 bytes).
 ## 7. Ingest and transport
 
 1. Verify the token (kid → project key), Origin, and caps (raw size, decompressed size, batch count, JSON depth, timeouts).
+
+With `[control]`, ingest uses unverified token `project` (the control plane's
+`ch_project_id`) only to resolve a project; MAC verification uses only that
+project's key ring. Origins and keys share a bounded, per-process cache entry
+with a 60-second TTL, including negative entries for unknown projects. Rotation
+retains previous keys; explicit revocation deletes an inactive key. New keys,
+revocations, origin edits and newly created projects propagate within 60 seconds
+plus the next lookup's database latency; expired entries are not served on a
+database failure (503). Unknown project, unknown kid and bad MAC all return the
+same 401 `bad_signature` response without project-specific CORS headers. No
+token, key or project lookup input is logged. Without `[control]`, the static
+single-project key/origin configuration remains in force until M4-08.
+
 2. Correct clock skew, normalize, enrich (UA, geo from `CF-IPCountry`, bot taxonomy inputs), apply the per-channel PII redaction floor, apply ingestion filters (dry-run support).
 3. Replay chunks go to RGW (per-session encryption key, content-addressed assets); the index record goes to NATS.
 4. Split each accepted batch into non-empty channels and publish to NATS JetStream `TURMERIC_INGEST` with `Nats-Msg-Id` = `<batch_id>:<channel>`. **Acknowledge the browser only after every channel's R3 `PubAck`.** A failed publish returns 503; retries deduplicate channels that already landed. Each serialized channel must fit NATS's message cap or the whole request is refused with 413 before publishing.

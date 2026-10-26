@@ -60,6 +60,16 @@ pub fn mint(claims: &Claims, key: &[u8]) -> String {
     format!("{signing_input}.{sig}")
 }
 
+/// Unauthenticated routing inputs only. Never use these claims as identity;
+/// callers must still verify the original token against the resolved key ring.
+pub fn unverified_claims(token: &str) -> Result<Claims, TokenError> {
+    let (_, payload, _) = split(token)?;
+    let payload = BASE64_URL_SAFE_NO_PAD
+        .decode(payload)
+        .map_err(|_| TokenError::Malformed)?;
+    serde_json::from_slice(&payload).map_err(|_| TokenError::Malformed)
+}
+
 /// Verifies `token` in the order parse, kid lookup, MAC, time, origin. Each
 /// step runs only after the previous one passes, so an unauthenticated token
 /// never reaches the time or origin checks.

@@ -562,10 +562,17 @@ fn stream_settings(config: &Config) -> turmeric_ingest::stream::StreamSettings {
 /// Runs the ingest role until SIGINT or SIGTERM. The runtime is built here,
 /// not in `main`, so the synchronous subcommands never start one.
 fn run_ingest(config: &Config) -> Result<()> {
-    let settings = ingest_settings(config)?;
+    let mut settings = ingest_settings(config)?;
     tokio::runtime::Runtime::new()
         .context("starting the async runtime")?
-        .block_on(turmeric_ingest::serve::serve(settings, shutdown_signal()))
+        .block_on(async {
+            if let Some(control) = &config.control {
+                settings.projects = Some(std::sync::Arc::new(turmeric_control::ProjectCache::new(
+                    Control::connect(&control.database_url).await?,
+                )));
+            }
+            turmeric_ingest::serve::serve(settings, shutdown_signal()).await
+        })
 }
 
 /// Resolves on Ctrl-C or, on Unix, SIGTERM: the signal a supervisor sends
@@ -636,6 +643,7 @@ fn ingest_settings(config: &Config) -> Result<turmeric_ingest::serve::ServeSetti
         },
         body_timeout: Duration::from_millis(ingest.body_timeout_ms),
         keys: config.project.signing_keys.clone(),
+        projects: None,
         objects,
         replay,
     })

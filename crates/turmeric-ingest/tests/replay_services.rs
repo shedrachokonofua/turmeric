@@ -132,6 +132,7 @@ fn router(
             max_json_depth: 32,
         }),
         keys: Arc::new(|kid: &str| (kid == "k1").then(|| SIGNING_KEY.to_vec())),
+        projects: None,
         jetstream: Some(js),
         body_timeout: Duration::from_secs(10),
         max_raw_bytes: 512,

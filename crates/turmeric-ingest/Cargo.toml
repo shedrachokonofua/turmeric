@@ -22,6 +22,7 @@ sha2.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "signal", "time"] }
 tracing.workspace = true
+turmeric-control.workspace = true
 turmeric-protocol.workspace = true
 turmeric-telemetry.workspace = true
 turmeric-token.workspace = true
