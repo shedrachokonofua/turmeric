@@ -15,11 +15,18 @@ struct Migration {
     sql: &'static str,
 }
 
-const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    name: "001_control.sql",
-    sql: include_str!("../migrations/001_control.sql"),
-}];
+const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        name: "001_control.sql",
+        sql: include_str!("../migrations/001_control.sql"),
+    },
+    Migration {
+        version: 2,
+        name: "002_identity.sql",
+        sql: include_str!("../migrations/002_identity.sql"),
+    },
+];
 
 // Any constant is fine; this one is arbitrary but fixed.
 const MIGRATION_LOCK: i64 = 0x7463_6f6e_7472_6f6c;
