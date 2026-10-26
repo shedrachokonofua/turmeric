@@ -773,13 +773,10 @@ mod tests {
         static PROJECTS: tokio::sync::OnceCell<
             Option<(Arc<turmeric_control::ProjectCache>, String)>,
         > = tokio::sync::OnceCell::const_new();
-        let Some((projects, project)) = PROJECTS
+        let (projects, project) = PROJECTS
             .get_or_init(|| crate::test_support::projects(ORIGIN, KEY))
             .await
-            .clone()
-        else {
-            return None;
-        };
+            .clone()?;
         let _ = PROJECT.set(project);
         Some(AppState {
             limits: Arc::new(Limits {
