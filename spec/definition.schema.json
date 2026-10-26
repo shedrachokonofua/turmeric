@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://turmeric.dev/spec/definition.schema.json",
+  "title": "Definition PUT request",
+  "description": "PUT /api/v1/projects/{project UUID}/definitions/{virtual-events|property-rules|lookup-tables|endpoint-patterns}/{name}. Endpoint patterns use the URL-encoded pattern as name. Rows are permitted only for lookup tables. Semantic compilation is not performed by CRUD.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["definition"],
+  "properties": {
+    "definition": { "type": "object" },
+    "rows": {
+      "type": "object",
+      "description": "Replacement lookup rows keyed by lookup key; omitted means empty. Values may be any JSON value.",
+      "additionalProperties": true
+    }
+  }
+}

@@ -5,6 +5,7 @@
 mod access;
 pub mod assets;
 pub mod control;
+mod definitions;
 pub mod edge;
 pub mod events;
 pub mod replay;

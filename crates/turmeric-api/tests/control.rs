@@ -424,3 +424,185 @@ async fn resource_lifecycle_and_isolation() {
         StatusCode::UNAUTHORIZED
     );
 }
+
+#[tokio::test]
+async fn definitions_crud() {
+    let url = match std::env::var("TURMERIC_DATABASE_URL") {
+        Ok(url) => url,
+        Err(_) => {
+            assert_ne!(
+                std::env::var("TURMERIC_REQUIRE_SERVICES").as_deref(),
+                Ok("1")
+            );
+            return;
+        }
+    };
+    let c = Control::connect(&url).await.unwrap();
+    c.migrate().await.unwrap();
+    let suffix = Uuid::new_v4().simple().to_string();
+    let org = c
+        .create_org(&format!("defs-{suffix}"), "Definitions", &Actor::Platform)
+        .await
+        .unwrap();
+    let token = c
+        .create_api_token(
+            NewApiToken {
+                org: org.id,
+                actor: Actor::Platform,
+                scopes: Scope::ALL.to_vec(),
+                project: None,
+                min_role: Role::Owner,
+                expires_at: None,
+            },
+            &Actor::Platform,
+        )
+        .await
+        .unwrap()
+        .plaintext;
+    let a = app(Some(c.clone()));
+    let (_, project) = send(&a, "POST", &format!("/api/v1/orgs/{}/projects", org.id), &token, json!({"slug":"defs","name":"Definitions","ch_project_id":format!("defs-{suffix}"),"origins":["https://example.test"]})).await;
+    let id = project["project"]["id"].as_str().unwrap();
+    let project_id = Uuid::parse_str(id).unwrap();
+    let account = c
+        .create_service_account(org.id, "reader", &Actor::Platform)
+        .await
+        .unwrap();
+    let read_token = c
+        .create_api_token(
+            NewApiToken {
+                org: org.id,
+                actor: Actor::ServiceAccount(account.id),
+                scopes: vec![Scope::DefinitionRead],
+                project: Some(project_id),
+                min_role: Role::Viewer,
+                expires_at: None,
+            },
+            &Actor::Platform,
+        )
+        .await
+        .unwrap()
+        .plaintext;
+    let (_, other) = send(&a, "POST", &format!("/api/v1/orgs/{}/projects", org.id), &token, json!({"slug":"other","name":"Other","ch_project_id":format!("other-{suffix}"),"origins":["https://example.test"]})).await;
+    let other_id = other["project"]["id"].as_str().unwrap();
+    for kind in [
+        "virtual-events",
+        "property-rules",
+        "lookup-tables",
+        "endpoint-patterns",
+    ] {
+        let base = format!("/api/v1/projects/{id}/definitions/{kind}");
+        // Endpoint patterns are addressed by their URL-encoded pattern.
+        let (encoded, name) = if kind == "endpoint-patterns" {
+            ("%2Fusers%2F%3Aid", "/users/:id")
+        } else {
+            ("test", "test")
+        };
+        let path = format!("{base}/{encoded}");
+        assert_eq!(
+            send(&a, "PUT", &path, &read_token, json!({"definition":{}}))
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            send(
+                &a,
+                "GET",
+                &format!("/api/v1/projects/{other_id}/definitions/{kind}"),
+                &read_token,
+                Value::Null
+            )
+            .await
+            .0,
+            StatusCode::NOT_FOUND
+        );
+        for invalid in [Value::Null, json!([]), json!("string"), json!(1)] {
+            assert_eq!(
+                send(&a, "PUT", &path, &token, json!({"definition":invalid}))
+                    .await
+                    .0,
+                StatusCode::BAD_REQUEST
+            );
+        }
+        let rows = if kind == "lookup-tables" {
+            json!({"key":{"label":"value"},"removed":42})
+        } else {
+            assert_eq!(
+                send(
+                    &a,
+                    "PUT",
+                    &path,
+                    &token,
+                    json!({"definition":{},"rows":{"key":"value"}})
+                )
+                .await
+                .0,
+                StatusCode::BAD_REQUEST
+            );
+            json!({})
+        };
+        let (status, first) = send(
+            &a,
+            "PUT",
+            &path,
+            &token,
+            json!({"definition":{"filter":"test"},"rows":rows}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(first["name"], name);
+        assert_eq!(first["version"], 1);
+        assert_eq!(send(&a, "GET", &path, &token, Value::Null).await.1, first);
+        assert_eq!(
+            send(&a, "GET", &path, &read_token, Value::Null).await.1,
+            first
+        );
+        assert_eq!(
+            send(
+                &a,
+                "GET",
+                &format!("/api/v1/projects/{other_id}/definitions/{kind}"),
+                &token,
+                Value::Null
+            )
+            .await
+            .1,
+            json!([])
+        );
+        assert_eq!(
+            send(&a, "GET", &base, &token, Value::Null).await.1,
+            json!([first.clone()])
+        );
+        let (_, second) = send(
+            &a,
+            "PUT",
+            &path,
+            &token,
+            json!({"definition":{"filter":"updated"}}),
+        )
+        .await;
+        assert_eq!(second["version"], 2);
+        assert!(second["updated_at"].as_str().unwrap() > first["updated_at"].as_str().unwrap());
+        assert_eq!(
+            send(&a, "DELETE", &path, &token, Value::Null).await.0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            send(&a, "GET", &path, &token, Value::Null).await.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            send(&a, "DELETE", &path, &token, Value::Null).await.0,
+            StatusCode::NOT_FOUND
+        );
+        let (_, again) = send(&a, "PUT", &path, &token, json!({"definition":{}})).await;
+        assert_eq!(again["id"], first["id"]);
+        assert_eq!(again["version"], 4);
+        let audits: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE resource_id = $1 AND action IN ('definition.put', 'definition.delete')").bind(Uuid::parse_str(first["id"].as_str().unwrap()).unwrap()).fetch_one(c.pool()).await.unwrap();
+        assert_eq!(audits, 4);
+        if kind == "lookup-tables" {
+            let tombstones: i64 = sqlx::query_scalar("SELECT count(*) FROM definition_lookup_rows WHERE definition_id = $1 AND deleted AND version = 4").bind(Uuid::parse_str(first["id"].as_str().unwrap()).unwrap()).fetch_one(c.pool()).await.unwrap();
+            assert_eq!(tombstones, 2);
+        }
+    }
+}
