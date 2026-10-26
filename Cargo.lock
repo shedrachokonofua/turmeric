@@ -3496,6 +3496,7 @@ dependencies = [
  "tokio",
  "tower",
  "tracing",
+ "turmeric-chaccess",
  "turmeric-control",
  "turmeric-objects",
  "turmeric-protocol",
