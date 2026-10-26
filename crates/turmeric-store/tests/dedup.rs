@@ -14,13 +14,296 @@ use futures_util::StreamExt as _;
 use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::Mutex;
+use turmeric_control::{Actor, Control, NewProject, ProjectSettings, RetentionCache};
 use turmeric_ingest::stream::{self, StreamSettings};
 use turmeric_protocol::{
     STREAM_NAME, SubjectKind, ingest_subject,
-    ingested::{IngestedBatch, IngestedEvent},
+    ingested::{
+        IngestedBatch, IngestedEvent, IngestedNetwork, IngestedNetworkRecord, IngestedTiming,
+    },
 };
 use turmeric_store::writer::{self, WriterSettings};
 use uuid::Uuid;
+
+#[derive(clickhouse::Row, Deserialize)]
+struct Expiry {
+    #[serde(with = "clickhouse::serde::chrono::datetime")]
+    expire_at: DateTime<Utc>,
+}
+
+#[tokio::test]
+async fn worker_uses_project_retention_and_dead_letters_unknown_projects() {
+    let (Some(client), Some(js)) = (clickhouse_client(), nats_context().await) else {
+        return;
+    };
+    let url = match std::env::var("TURMERIC_DATABASE_URL") {
+        Ok(url) => url,
+        Err(_) if std::env::var("TURMERIC_REQUIRE_SERVICES").as_deref() == Ok("1") => {
+            panic!("TURMERIC_DATABASE_URL must be set when TURMERIC_REQUIRE_SERVICES=1")
+        }
+        Err(_) => {
+            eprintln!("skipping: TURMERIC_DATABASE_URL not set");
+            return;
+        }
+    };
+    let _serial = STREAM.lock().await;
+    turmeric_store::migrate(&client).await.expect("migrates");
+    ensure_stream(&js).await;
+    let control = Control::connect(&url).await.expect("connects");
+    control.migrate().await.expect("migrates control");
+    let org = control
+        .create_org(
+            &format!("org-{}", Uuid::new_v4().simple()),
+            "test",
+            &Actor::Platform,
+        )
+        .await
+        .expect("creates org");
+    let mut made = Vec::new();
+    for (label, days, network) in [("alpha", 7, 3), ("beta", 11, 5)] {
+        let ch = unique_project(label);
+        let settings = ProjectSettings {
+            retention_days: days,
+            network_retention_days: network,
+            ..Default::default()
+        };
+        let created = control
+            .create_project(
+                NewProject {
+                    org_id: org.id,
+                    slug: ch.clone(),
+                    name: "test".into(),
+                    ch_project_id: ch.clone(),
+                    origins: vec!["https://app.test".into()],
+                    settings,
+                },
+                &Actor::Platform,
+            )
+            .await
+            .expect("creates project");
+        made.push((ch, created.project.id, days, network));
+    }
+    let cache = std::sync::Arc::new(RetentionCache::with_ttl(
+        control.clone(),
+        Duration::from_millis(50),
+    ));
+    let stream = js.get_stream(STREAM_NAME).await.expect("stream");
+    let created_nanos = stream.cached_info().created.unix_timestamp_nanos();
+    let expiry = |project: String| {
+        let client = client.clone();
+        async move {
+            client
+                .query("SELECT expire_at FROM turmeric.events WHERE project_id = ? ORDER BY expire_at DESC LIMIT 1")
+                .bind(project)
+                .fetch_one::<Expiry>()
+                .await
+                .expect("reads event")
+                .expire_at
+        }
+    };
+    let base = DateTime::from_timestamp(Utc::now().timestamp(), 0).expect("current timestamp");
+    let retention_batch = |project: &str, id: &str| {
+        let mut batch = batch(project, id, 1);
+        batch.received_at = base;
+        batch.sent_at = base;
+        for event in &mut batch.events {
+            event.ts = base;
+            event.client_ts = base;
+        }
+        batch
+    };
+    for (index, (project_name, _, days, network_days)) in made.clone().into_iter().enumerate() {
+        for channel in [SubjectKind::Events, SubjectKind::Network] {
+            let subject = ingest_subject(&project_name, channel);
+            let consumer = stream
+                .create_consumer(jetstream::consumer::pull::Config {
+                    durable_name: Some(format!(
+                        "retention-{index}-{}-{}",
+                        channel.as_str(),
+                        Uuid::new_v4().simple()
+                    )),
+                    filter_subject: subject.clone(),
+                    ack_policy: jetstream::consumer::AckPolicy::Explicit,
+                    ..Default::default()
+                })
+                .await
+                .expect("creates consumer");
+            let settings = WriterSettings {
+                consumer_name: "retention".into(),
+                network_days: 30,
+                retention_days: 365,
+                projects: Some(cache.clone()),
+                metrics: turmeric_telemetry::Metrics::in_memory(),
+                object_storage: None,
+                symbolicator: test_symbolicator(),
+            };
+            let payload = if channel == SubjectKind::Events {
+                serde_json::to_vec(&retention_batch(&project_name, "retention")).expect("encodes")
+            } else {
+                let ts = base;
+                serde_json::to_vec(&IngestedNetwork {
+                    batch_id: "network".into(),
+                    project_id: project_name.clone(),
+                    received_at: ts,
+                    sent_at: ts,
+                    skew_ms: 0,
+                    attempt: 1,
+                    token_session_id: "session".into(),
+                    token_user: None,
+                    records: vec![IngestedNetworkRecord {
+                        uuid: Uuid::new_v4(),
+                        distinct_id: "anon".into(),
+                        session_id: "session".into(),
+                        client_ts: ts,
+                        ts,
+                        method: "GET".into(),
+                        url: "https://app.test/api".into(),
+                        status: Some(200),
+                        initiator: "fetch".into(),
+                        start: 0.0,
+                        duration: 1.0,
+                        timing: IngestedTiming {
+                            dns: None,
+                            connect: None,
+                            tls: None,
+                            request: None,
+                            response: None,
+                        },
+                        request_headers: Default::default(),
+                        response_headers: Default::default(),
+                        request_body: None,
+                        response_body: None,
+                        trace_id: String::new(),
+                        span_id: String::new(),
+                        error: None,
+                    }],
+                })
+                .expect("encodes network")
+            };
+            js.publish(subject, payload.into())
+                .await
+                .expect("publishes")
+                .await
+                .expect("acked");
+            let mut messages = consumer.messages().await.expect("messages");
+            let message = messages.next().await.expect("delivery").expect("ok");
+            assert_eq!(
+                writer::store(&client, &settings, created_nanos, &message)
+                    .await
+                    .expect("stores"),
+                writer::Disposition::Ack
+            );
+            if channel == SubjectKind::Events {
+                assert_eq!(
+                    expiry(project_name.clone()).await - base,
+                    chrono::TimeDelta::days(i64::from(days))
+                );
+            } else {
+                let row: Expiry = client.query("SELECT expire_at FROM turmeric.network WHERE project_id = ? ORDER BY expire_at DESC LIMIT 1").bind(&project_name).fetch_one().await.expect("reads network");
+                assert_eq!(
+                    row.expire_at - base,
+                    chrono::TimeDelta::days(i64::from(network_days))
+                );
+            }
+        }
+    }
+
+    let unknown = unique_project("unknown");
+    let subject = ingest_subject(&unknown, SubjectKind::Events);
+    let consumer = stream
+        .create_consumer(jetstream::consumer::pull::Config {
+            durable_name: Some(format!("retention-unknown-{}", Uuid::new_v4().simple())),
+            filter_subject: subject.clone(),
+            ack_policy: jetstream::consumer::AckPolicy::Explicit,
+            ..Default::default()
+        })
+        .await
+        .expect("creates unknown consumer");
+    let metrics = turmeric_telemetry::Metrics::in_memory();
+    let settings = WriterSettings {
+        consumer_name: "retention".into(),
+        network_days: 30,
+        retention_days: 365,
+        projects: Some(cache.clone()),
+        metrics: metrics.clone(),
+        object_storage: None,
+        symbolicator: test_symbolicator(),
+    };
+    js.publish(
+        subject,
+        serde_json::to_vec(&batch(&unknown, "unknown", 1))
+            .expect("encodes")
+            .into(),
+    )
+    .await
+    .expect("publishes")
+    .await
+    .expect("acked");
+    let mut messages = consumer.messages().await.expect("messages");
+    let message = messages.next().await.expect("delivery").expect("ok");
+    assert_eq!(
+        writer::store(&client, &settings, created_nanos, &message)
+            .await
+            .expect("dead-letters"),
+        writer::Disposition::Term
+    );
+    assert_eq!(event_rows(&client, &unknown).await, 0);
+    assert_eq!(
+        metrics.snapshot().counter(
+            "turmeric.ch_writer.resolution_errors",
+            &[("reason", "unknown_project")]
+        ),
+        1
+    );
+
+    // After the test-scale TTL, changed project settings must be observed.
+    let (project_name, project_id, _, _) = made[0].clone();
+    let url_for_update = url.clone();
+    // Project settings have no control-plane update API yet; write the row this cache reads.
+    let pool = sqlx::PgPool::connect(&url_for_update)
+        .await
+        .expect("connects directly");
+    sqlx::query("UPDATE project_settings SET retention_days = 9 WHERE project_id = $1")
+        .bind(project_id)
+        .execute(&pool)
+        .await
+        .expect("updates retention");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let subject = ingest_subject(&project_name, SubjectKind::Events);
+    let consumer = stream
+        .create_consumer(jetstream::consumer::pull::Config {
+            durable_name: Some(format!("retention-changed-{}", Uuid::new_v4().simple())),
+            filter_subject: subject.clone(),
+            ack_policy: jetstream::consumer::AckPolicy::Explicit,
+            deliver_policy: jetstream::consumer::DeliverPolicy::New,
+            ..Default::default()
+        })
+        .await
+        .expect("creates changed consumer");
+    js.publish(
+        subject,
+        serde_json::to_vec(&retention_batch(&project_name, "changed"))
+            .expect("encodes")
+            .into(),
+    )
+    .await
+    .expect("publishes")
+    .await
+    .expect("acked");
+    let mut messages = consumer.messages().await.expect("messages");
+    let message = messages.next().await.expect("delivery").expect("ok");
+    assert_eq!(
+        writer::store(&client, &settings, created_nanos, &message)
+            .await
+            .expect("stores changed"),
+        writer::Disposition::Ack
+    );
+    assert_eq!(
+        expiry(project_name.clone()).await - base,
+        chrono::TimeDelta::days(9)
+    );
+    assert_eq!(event_rows(&client, &project_name).await, 2);
+}
 
 /// The stream is shared by every test in this binary, so the stream tests take
 /// this lock. ClickHouse-only tests do not touch the stream.
@@ -253,6 +536,7 @@ async fn a_redelivered_stream_message_creates_no_duplicates() {
         consumer_name: format!("redeliver-{project}"),
         network_days: 30,
         retention_days: RETENTION_DAYS,
+        projects: None,
         metrics: metrics.clone(),
         object_storage: None,
         symbolicator: test_symbolicator(),
@@ -341,6 +625,7 @@ async fn an_undecodable_payload_is_terminated_not_redelivered() {
         consumer_name: format!("garbage-{project}"),
         network_days: 30,
         retention_days: RETENTION_DAYS,
+        projects: None,
         metrics: turmeric_telemetry::Metrics::in_memory(),
         object_storage: None,
         symbolicator: test_symbolicator(),
@@ -382,6 +667,7 @@ async fn starting_the_writer_updates_an_existing_consumer_to_its_settings() {
         consumer_name: consumer_name.clone(),
         network_days: 30,
         retention_days: RETENTION_DAYS,
+        projects: None,
         metrics: turmeric_telemetry::Metrics::in_memory(),
         object_storage: None,
         symbolicator: test_symbolicator(),
@@ -442,6 +728,7 @@ async fn the_writer_stores_a_published_batch_end_to_end() {
         consumer_name: consumer_name.clone(),
         network_days: 30,
         retention_days: RETENTION_DAYS,
+        projects: None,
         metrics: metrics.clone(),
         object_storage: None,
         symbolicator: test_symbolicator(),
@@ -494,6 +781,7 @@ async fn capture_channels_redeliver_once_and_aggregate_one_session() {
         consumer_name: format!("capture-{project}"),
         network_days: 30,
         retention_days: 365,
+        projects: None,
         metrics: turmeric_telemetry::Metrics::in_memory(),
         object_storage: None,
         symbolicator: test_symbolicator(),
@@ -649,6 +937,7 @@ async fn an_unparseable_network_url_does_not_block_or_retry_its_batch() {
         consumer_name: format!("network-url-{project}"),
         network_days: 30,
         retention_days: RETENTION_DAYS,
+        projects: None,
         metrics: turmeric_telemetry::Metrics::in_memory(),
         object_storage: None,
         symbolicator: test_symbolicator(),

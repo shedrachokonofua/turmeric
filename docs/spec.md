@@ -315,12 +315,13 @@ zero `pageview_count` they already stored; events received afterwards add to
 those rows.
 
 Capture storage uses migration `002_capture.sql`. The ClickHouse writer has a
-durable wildcard consumer per channel (`turmeric.ingest.*.<channel>`). Network
-retention defaults to 30 days; deployments override it with
-`[retention] network_days = 30` in `turmeric.toml`. Other capture rows use
-`project.retention_days`. Session health merges counters and worst LCP/INP/CLS
-states across channels; replay chunks contribute bytes and `last_replay_ts`.
-Vital aggregate predicates use the producer's lowercase names (`lcp`, `inp`, `cls`).
+durable wildcard consumer per channel (`turmeric.ingest.*.<channel>`). When
+`[control]` is configured, the worker resolves each batch's project to its
+database `retention_days` and `network_retention_days` through a 60-second
+positive/negative cache; unknown projects are terminated without insertion,
+and lookup failures are retried without static fallback. Without `[control]`,
+`[retention] network_days = 30` and `project.retention_days` remain static.
+Session health merges counters and worst LCP/INP/CLS.
 Network URLs are stored exactly as accepted after redaction. `host` and `path`
 are derived when WHATWG parsing succeeds (a scheme-relative reference parses
 against a synthetic scheme; the scheme is not stored). A redacted URL that

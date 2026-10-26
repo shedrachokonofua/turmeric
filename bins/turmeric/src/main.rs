@@ -507,6 +507,12 @@ fn run_worker(config: &Config) -> Result<()> {
                     turmeric_telemetry::metrics(),
                 ),
             ));
+            let projects = match &config.control {
+                Some(control) => Some(std::sync::Arc::new(turmeric_control::RetentionCache::new(
+                    Control::connect(&control.database_url).await?,
+                ))),
+                None => None,
+            };
             turmeric_store::writer::run(
                 js,
                 clickhouse_client(config),
@@ -514,6 +520,7 @@ fn run_worker(config: &Config) -> Result<()> {
                     consumer_name: turmeric_protocol::CONSUMER_CH_WRITER.to_owned(),
                     network_days: config.retention.network_days,
                     retention_days: config.project.retention_days,
+                    projects,
                     metrics: turmeric_telemetry::metrics(),
                     object_storage: storage,
                     symbolicator,

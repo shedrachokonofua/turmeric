@@ -20,9 +20,11 @@ mod identity;
 mod migrate;
 mod project_cache;
 mod resources;
+mod retention_cache;
 pub use identity::*;
 pub use project_cache::{ProjectCache, ProjectVerification};
 pub use resources::*;
+pub use retention_cache::{Retention, RetentionCache};
 /// The exact remote-configuration keys `spec/edge.md` defines.
 pub const REMOTE_CONFIG_KEYS: [&str; 14] = [
     "autocapture",

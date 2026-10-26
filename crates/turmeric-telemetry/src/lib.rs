@@ -335,6 +335,7 @@ struct Instruments {
     nats_publish_duration: Histogram<f64>,
     clickhouse_insert_duration: Histogram<f64>,
     clickhouse_insert_errors: Counter<u64>,
+    worker_resolution_errors: Counter<u64>,
     http_request_duration: Histogram<f64>,
     symbolication_cache: Counter<u64>,
     symbolication_duration: Histogram<f64>,
@@ -397,6 +398,10 @@ impl Instruments {
                 .build(),
             clickhouse_insert_errors: meter
                 .u64_counter("turmeric.clickhouse.insert_errors")
+                .with_unit("{error}")
+                .build(),
+            worker_resolution_errors: meter
+                .u64_counter("turmeric.ch_writer.resolution_errors")
                 .with_unit("{error}")
                 .build(),
             replay_bytes_raw: meter
@@ -752,6 +757,19 @@ impl Metrics {
                 Vec::new(),
             );
         }
+    }
+
+    /// One fail-closed retention decision; `reason` is bounded to known lookup outcomes.
+    pub fn record_worker_resolution_error(&self, reason: &str) {
+        let Some(instruments) = self.recorder.instruments() else {
+            return;
+        };
+        self.counter(
+            "turmeric.ch_writer.resolution_errors",
+            &instruments.worker_resolution_errors,
+            1,
+            labels(&[("reason", reason)]),
+        );
     }
 
     /// One HTTP request to the api role. `route` is the matched route
