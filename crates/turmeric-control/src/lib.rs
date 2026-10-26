@@ -749,10 +749,10 @@ fn invalid(message: impl Into<String>) -> Error {
 }
 
 fn conflict(error: sqlx::Error) -> Error {
-    if let sqlx::Error::Database(database) = &error {
-        if database.code().as_deref() == Some("23505") {
-            return Error::Conflict(database.message().to_owned());
-        }
+    if let sqlx::Error::Database(database) = &error
+        && database.code().as_deref() == Some("23505")
+    {
+        return Error::Conflict(database.message().to_owned());
     }
     Error::Database(error)
 }
