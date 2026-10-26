@@ -676,14 +676,14 @@ async fn http_definition_mirror_and_row_policies() {
         ("endpoint-patterns", "endpoint_patterns"),
     ] {
         let path = format!(
-            "/api/v1/projects/{}/definitions/{kind}/test",
+            "/api/v1/projects/{}/definitions/{kind}/test%3F%3F%3Ffields",
             projects[0].id
         );
         for (version, method) in [(1, "PUT"), (2, "PUT"), (3, "DELETE"), (4, "PUT")] {
             let rows = if kind == "lookup-tables" && version == 1 {
-                json!({"removed": 1, "kept": 2})
+                json!({"removed": 1, "kept": "/search?q=??fields"})
             } else if kind == "lookup-tables" {
-                json!({"kept": version})
+                json!({"kept": "/search?q=??fields"})
             } else {
                 json!({})
             };
@@ -692,7 +692,7 @@ async fn http_definition_mirror_and_row_policies() {
                 method,
                 &path,
                 &token,
-                json!({"definition":{"revision":version}, "rows":rows}),
+                json!({"definition":{"revision":version, "url":"/search?q=??fields"}, "rows":rows}),
             )
             .await;
             assert_eq!(
@@ -728,6 +728,20 @@ async fn http_definition_mirror_and_row_policies() {
                     deleted: u8::from(method == "DELETE")
                 }
             );
+            let key = if table == "endpoint_patterns" { "pattern" } else { "name" };
+            let name = admin.query(&format!("SELECT {key} FROM turmeric.{table} FINAL WHERE project_id = ?"))
+                .bind(&projects[0].ch_project_id).fetch_one::<String>().await.unwrap();
+            assert_eq!(name, "test???fields");
+            if method != "DELETE" && matches!(table, "virtual_events" | "property_rules") {
+                let document = admin.query(&format!("SELECT definition FROM turmeric.{table} FINAL WHERE project_id = ?"))
+                    .bind(&projects[0].ch_project_id).fetch_one::<String>().await.unwrap();
+                assert_eq!(serde_json::from_str::<Value>(&document).unwrap(), json!({"revision": version, "url": "/search?q=??fields"}));
+            }
+            if kind == "lookup-tables" && method != "DELETE" {
+                let value = admin.query("SELECT value FROM turmeric.lookup_rows FINAL WHERE project_id = ? AND key = 'kept'")
+                    .bind(&projects[0].ch_project_id).fetch_one::<String>().await.unwrap();
+                assert_eq!(serde_json::from_str::<Value>(&value).unwrap(), json!("/search?q=??fields"));
+            }
             if kind == "lookup-tables" {
                 let removed = admin.query("SELECT version, deleted FROM turmeric.lookup_rows FINAL WHERE project_id = ? AND key = 'removed'")
                     .bind(&projects[0].ch_project_id).fetch_one::<State>().await.unwrap();

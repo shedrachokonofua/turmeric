@@ -84,7 +84,7 @@ async fn insert(client: &Client, row: &MirrorDefinition) -> Result<()> {
         value["definition"] = json!(row.definition.to_string());
     }
     client
-        .query(&format!(
+        .query_raw(&format!(
             "INSERT INTO turmeric.{table} FORMAT JSONEachRow {value}"
         ))
         .execute()
@@ -97,7 +97,7 @@ async fn insert(client: &Client, row: &MirrorDefinition) -> Result<()> {
                 "version": entry["version"], "deleted": u8::from(entry["deleted"].as_bool().expect("deleted is boolean")),
             });
             client
-                .query(&format!(
+                .query_raw(&format!(
                     "INSERT INTO turmeric.lookup_rows FORMAT JSONEachRow {value}"
                 ))
                 .execute()
