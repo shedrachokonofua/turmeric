@@ -14,11 +14,13 @@ use futures_util::StreamExt as _;
 use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::Mutex;
-use turmeric_control::{Actor, Control, NewOrg, NewProject, ProjectSettings, RetentionCache};
+use turmeric_control::{Actor, Control, NewProject, ProjectSettings, RetentionCache};
 use turmeric_ingest::stream::{self, StreamSettings};
 use turmeric_protocol::{
     STREAM_NAME, SubjectKind, ingest_subject,
-    ingested::{IngestedBatch, IngestedEvent, IngestedNetwork, IngestedNetworkRecord, IngestedTiming},
+    ingested::{
+        IngestedBatch, IngestedEvent, IngestedNetwork, IngestedNetworkRecord, IngestedTiming,
+    },
 };
 use turmeric_store::writer::{self, WriterSettings};
 use uuid::Uuid;
@@ -51,10 +53,8 @@ async fn worker_uses_project_retention_and_dead_letters_unknown_projects() {
     control.migrate().await.expect("migrates control");
     let org = control
         .create_org(
-            NewOrg {
-                slug: format!("org-{}", Uuid::new_v4().simple()),
-                name: "test".into(),
-            },
+            &format!("org-{}", Uuid::new_v4().simple()),
+            "test",
             &Actor::Platform,
         )
         .await
