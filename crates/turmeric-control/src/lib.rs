@@ -16,6 +16,8 @@ use sqlx::postgres::{PgPool, PgPoolOptions};
 use sqlx::{Postgres, Row as _, Transaction};
 use uuid::Uuid;
 
+mod definitions;
+pub use definitions::*;
 mod identity;
 mod migrate;
 mod project_cache;

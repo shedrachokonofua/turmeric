@@ -26,6 +26,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "002_identity.sql",
         sql: include_str!("../migrations/002_identity.sql"),
     },
+    Migration {
+        version: 3,
+        name: "003_definitions.sql",
+        sql: include_str!("../migrations/003_definitions.sql"),
+    },
 ];
 
 // Any constant is fine; this one is arbitrary but fixed.

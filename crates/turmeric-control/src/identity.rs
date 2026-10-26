@@ -276,6 +276,8 @@ pub enum AuditDetails {
     ReplayShredded,
     SourcemapStored,
     SourcemapDeleted,
+    DefinitionStored { kind: DefinitionKind, version: i64 },
+    DefinitionDeleted { kind: DefinitionKind, version: i64 },
 }
 
 impl AuditDetails {
@@ -300,6 +302,8 @@ impl AuditDetails {
             Self::ReplayShredded => "replay.shred",
             Self::SourcemapStored => "sourcemap.put",
             Self::SourcemapDeleted => "sourcemap.delete",
+            Self::DefinitionStored { .. } => "definition.put",
+            Self::DefinitionDeleted { .. } => "definition.delete",
         }
     }
 
@@ -318,6 +322,7 @@ impl AuditDetails {
             Self::EdgeCredentialCreated | Self::EdgeCredentialRevoked => "edge_credential",
             Self::ReplayShredded => "replay",
             Self::SourcemapStored | Self::SourcemapDeleted => "sourcemap",
+            Self::DefinitionStored { .. } | Self::DefinitionDeleted { .. } => "definition",
         }
     }
 
@@ -327,6 +332,7 @@ impl AuditDetails {
                 json!({ "role": role.as_str() })
             }
             Self::ServiceAccountDisabled { disabled } => json!({ "disabled": disabled }),
+            Self::DefinitionStored { kind, version } | Self::DefinitionDeleted { kind, version } => json!({"kind": kind.as_str(), "version": version}),
             _ => json!({}),
         }
     }

@@ -39,6 +39,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "005_pageview_count.sql",
         sql: include_str!("../../../schema/005_pageview_count.sql"),
     },
+    Migration {
+        version: 6,
+        name: "006_definitions.sql",
+        sql: include_str!("../../../schema/006_definitions.sql"),
+    },
 ];
 
 const SCHEMA_MIGRATIONS_DDL: &str = "CREATE TABLE IF NOT EXISTS turmeric.schema_migrations (version UInt32, name String, checksum String, applied_at DateTime DEFAULT now()) ENGINE = ReplacingMergeTree ORDER BY version";
