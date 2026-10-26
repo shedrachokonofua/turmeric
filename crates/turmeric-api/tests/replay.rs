@@ -247,7 +247,10 @@ async fn replay_restores_chunks_authorizes_assets_and_fails_closed() {
     .await
     .expect("inserts the replay index");
 
-    let (state, token, _) = support::project_state(&project, client, Some(storage.clone()), Some(lookup)).await.expect("database configured");
+    let (state, token, _) =
+        support::project_state(&project, client, Some(storage.clone()), Some(lookup))
+            .await
+            .expect("database configured");
     let app = router(state);
     let path = format!("/api/v1/projects/{project}/sessions/{session}/replay");
 

@@ -24,13 +24,44 @@ pub async fn project_state(
     let control = control().await?;
     let suffix = uuid::Uuid::new_v4().simple().to_string();
     let org = control.create_org(&suffix, "API test", &Actor::Platform).await.unwrap();
-    let project = control.create_project(NewProject {
-        org_id: org.id, slug: "test".into(), name: "Test".into(), ch_project_id: ch_project_id.into(),
-        origins: vec!["https://test.example".into()], settings: ProjectSettings::default(),
-    }, &Actor::Platform).await.unwrap();
-    let token = control.create_api_token(NewApiToken {
-        org: org.id, actor: Actor::Platform, scopes: Scope::ALL.to_vec(), project: None,
-        min_role: Role::Owner, expires_at: None,
-    }, &Actor::Platform).await.unwrap();
-    Some((AppState { control, sdk: None, clickhouse, metrics: turmeric_telemetry::Metrics::in_memory(), objects, kek_lookup }, token.plaintext, project.project.id))
+    let project = control
+        .create_project(
+            NewProject {
+                org_id: org.id,
+                slug: "test".into(),
+                name: "Test".into(),
+                ch_project_id: ch_project_id.into(),
+                origins: vec!["https://test.example".into()],
+                settings: ProjectSettings::default(),
+            },
+            &Actor::Platform,
+        )
+        .await
+        .unwrap();
+    let token = control
+        .create_api_token(
+            NewApiToken {
+                org: org.id,
+                actor: Actor::Platform,
+                scopes: Scope::ALL.to_vec(),
+                project: None,
+                min_role: Role::Owner,
+                expires_at: None,
+            },
+            &Actor::Platform,
+        )
+        .await
+        .unwrap();
+    Some((
+        AppState {
+            control,
+            sdk: None,
+            clickhouse,
+            metrics: turmeric_telemetry::Metrics::in_memory(),
+            objects,
+            kek_lookup,
+        },
+        token.plaintext,
+        project.project.id,
+    ))
 }

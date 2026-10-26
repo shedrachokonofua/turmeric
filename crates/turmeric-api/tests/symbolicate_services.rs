@@ -77,7 +77,14 @@ async fn uploaded_map_symbolicates_the_inserted_error_row() {
 
     let project = format!("sym-{}", Uuid::new_v4().simple());
     let release = "rel-a";
-    let (state, token, _) = support::project_state(&project, clickhouse::Client::default(), Some(storage.clone()), None).await.expect("database configured");
+    let (state, token, _) = support::project_state(
+        &project,
+        clickhouse::Client::default(),
+        Some(storage.clone()),
+        None,
+    )
+    .await
+    .expect("database configured");
     let app = router(state.clone());
     let path =
         format!("/api/v1/projects/{project}/releases/{release}/sourcemaps/assets%2Fapp.js.map");

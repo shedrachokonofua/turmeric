@@ -10,7 +10,10 @@ use turmeric_api::{router, sourcemaps::MAX_MAP_BYTES};
 use turmeric_objects::{Storage, StorageConfig, sourcemap_key};
 
 async fn app(project: &str, objects: Option<Storage>) -> (axum::Router, String) {
-    let (state, token, _) = support::project_state(project, clickhouse::Client::default(), objects, None).await.expect("database configured");
+    let (state, token, _) =
+        support::project_state(project, clickhouse::Client::default(), objects, None)
+            .await
+            .expect("database configured");
     (router(state), token)
 }
 

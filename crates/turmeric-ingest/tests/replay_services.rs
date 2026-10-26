@@ -125,7 +125,9 @@ async fn router(
     js: jetstream::Context,
     metrics: turmeric_telemetry::Metrics,
 ) -> (axum::Router, String) {
-    let (projects, project) = test_support::projects(ORIGIN, SIGNING_KEY).await.expect("database configured");
+    let (projects, project) = test_support::projects(ORIGIN, SIGNING_KEY)
+        .await
+        .expect("database configured");
     let router = handler::router(AppState {
         limits: Arc::new(Limits {
             max_raw_bytes: 512,
