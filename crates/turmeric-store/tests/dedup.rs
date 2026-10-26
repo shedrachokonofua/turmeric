@@ -62,9 +62,11 @@ async fn worker_uses_project_retention_and_dead_letters_unknown_projects() {
     let mut made = Vec::new();
     for (label, days, network) in [("alpha", 7, 3), ("beta", 11, 5)] {
         let ch = unique_project(label);
-        let mut settings = ProjectSettings::default();
-        settings.retention_days = days;
-        settings.network_retention_days = network;
+        let settings = ProjectSettings {
+            retention_days: days,
+            network_retention_days: network,
+            ..Default::default()
+        };
         let created = control
             .create_project(
                 NewProject {
