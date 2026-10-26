@@ -15,7 +15,7 @@ use axum::http::{Request, StatusCode, header};
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use tower::ServiceExt as _;
-use turmeric_api::{AppState, router};
+use turmeric_api::router;
 use turmeric_protocol::ingested::{IngestedBatch, IngestedEvent};
 use uuid::Uuid;
 
