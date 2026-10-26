@@ -176,12 +176,13 @@ async fn patches_validate_version_and_audit_atomically() {
             "missing audit action {action}"
         );
     }
-    let dump: String =
-        sqlx::query_scalar("SELECT jsonb_agg(to_jsonb(a))::text FROM audit_log a WHERE org_id = $1")
-            .bind(org.id)
-            .fetch_one(c.pool())
-            .await
-            .unwrap();
+    let dump: String = sqlx::query_scalar(
+        "SELECT jsonb_agg(to_jsonb(a))::text FROM audit_log a WHERE org_id = $1",
+    )
+    .bind(org.id)
+    .fetch_one(c.pool())
+    .await
+    .unwrap();
     assert!(!dump.contains(&credential.secret));
     let key_hex = key_bytes
         .iter()
