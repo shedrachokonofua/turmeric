@@ -40,6 +40,10 @@ func (h *Handler) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 			if !d.AllArgs(&h.Credential) {
 				return d.ArgErr()
 			}
+		case "project":
+			if !d.AllArgs(&h.Project) {
+				return d.ArgErr()
+			}
 		case "ingest":
 			if !d.AllArgs(&h.Ingest) {
 				return d.ArgErr()

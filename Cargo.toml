@@ -47,6 +47,7 @@ schemars = "1.2.3"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha2 = "0.11.1"
+sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "tls-rustls-ring", "postgres", "chrono", "json", "uuid"] }
 sourcemap = "9.3.2"
 subtle = "2.6.1"
 thiserror = "2.0.21"
@@ -56,6 +57,7 @@ tower = "0.5.3"
 tracing = "0.1.44"
 tracing-opentelemetry = "0.33.0"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
+turmeric-control = { path = "crates/turmeric-control" }
 turmeric-api = { path = "crates/turmeric-api" }
 turmeric-ingest = { path = "crates/turmeric-ingest" }
 turmeric-objects = { path = "crates/turmeric-objects" }

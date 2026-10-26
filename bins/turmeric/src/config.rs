@@ -41,6 +41,7 @@ const ACTIVE_KID_ENV: &str = "TURMERIC_ACTIVE_KID";
 const EDGE_CREDENTIALS_ENV: &str = "TURMERIC_EDGE_CREDENTIALS";
 const CLICKHOUSE_USER_ENV: &str = "TURMERIC_CLICKHOUSE_USER";
 const CLICKHOUSE_PASSWORD_ENV: &str = "TURMERIC_CLICKHOUSE_PASSWORD";
+const DATABASE_URL_ENV: &str = "TURMERIC_DATABASE_URL";
 const S3_ENDPOINT_ENV: &str = "TURMERIC_S3_ENDPOINT";
 const S3_BUCKET_ENV: &str = "TURMERIC_S3_BUCKET";
 const S3_REGION_ENV: &str = "TURMERIC_S3_REGION";
@@ -93,6 +94,9 @@ pub struct Config {
     /// Replay caps and KEKs. `None` when no KEK is configured: the chunk
     /// endpoint then refuses every upload instead of storing it in the clear.
     pub replay: Option<ReplayConfig>,
+    /// `None` when the file has no `[control]` table: the edge config endpoint
+    /// then keeps serving the static project from this file.
+    pub control: Option<ControlConfig>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -266,6 +270,7 @@ struct RawConfig {
     #[serde(default)]
     api: RawApi,
     object_storage: Option<RawObjectStorage>,
+    control: Option<RawControl>,
     #[serde(default)]
     replay: RawReplay,
 }
@@ -294,6 +299,48 @@ struct RawObjectStorage {
     access_key_id: Option<String>,
     #[serde(skip)]
     secret_access_key: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct RawControl {
+    database_url: Option<String>,
+}
+
+/// `[control]`: the Postgres database holding orgs, projects, edge
+/// credentials and signing keys.
+///
+/// The URL may come from `TURMERIC_DATABASE_URL` instead of the file, so a
+/// chart's ConfigMap never carries the password. Its `Debug` redacts the URL
+/// because a URL can hold one.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ControlConfig {
+    pub database_url: String,
+}
+
+impl fmt::Debug for ControlConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ControlConfig")
+            .field("database_url", &"<redacted>")
+            .finish()
+    }
+}
+
+impl ControlConfig {
+    fn validate(raw: RawControl) -> Result<Self, ConfigError> {
+        let Some(database_url) = raw.database_url.filter(|url| !url.is_empty()) else {
+            return Err(invalid(
+                "control.database_url must be set in [control] or TURMERIC_DATABASE_URL".into(),
+            ));
+        };
+        if !Url::parse(&database_url)
+            .is_ok_and(|url| matches!(url.scheme(), "postgres" | "postgresql"))
+        {
+            return Err(invalid(
+                "control.database_url must be a postgres:// or postgresql:// URL".into(),
+            ));
+        }
+        Ok(Self { database_url })
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -407,6 +454,7 @@ impl Config {
             nats: NatsConfig::validate(raw.nats)?,
             clickhouse: ClickhouseConfig::validate(raw.clickhouse)?,
             api: ApiConfig::validate(raw.api),
+            control: raw.control.map(ControlConfig::validate).transpose()?,
             object_storage: raw
                 .object_storage
                 .map(ObjectStorageConfig::validate)
@@ -480,6 +528,14 @@ fn apply_env(config: &mut RawConfig, env: &dyn Fn(&str) -> Option<String>) {
         }
         storage.access_key_id = env(S3_ACCESS_KEY_ID_ENV);
         storage.secret_access_key = env(S3_SECRET_ACCESS_KEY_ENV);
+    }
+    // Like object storage, the database is enabled by its table: a stray
+    // `TURMERIC_DATABASE_URL` in CI must not switch the API off the static
+    // edge path. Inside a present table it overrides the file's URL.
+    if let Some(control) = config.control.as_mut()
+        && let Some(database_url) = env(DATABASE_URL_ENV)
+    {
+        control.database_url = Some(database_url);
     }
     if let Some(list) = env(REPLAY_KEKS_ENV) {
         config.replay.keks = list
@@ -1441,5 +1497,72 @@ mod tests {
             ]),
         )
         .expect("loads without replay")
+    }
+
+    #[test]
+    fn control_table_takes_its_url_from_the_file_then_the_environment() {
+        let text = format!(
+            "{}\n[control]\ndatabase_url = \"postgres://file/turmeric\"\n",
+            project("dev", "\"http://a.test\"", "k1", &key())
+        );
+        let config = parse(&text, "test.toml").expect("loads");
+        assert_eq!(
+            config.control.as_ref().expect("control").database_url,
+            "postgres://file/turmeric"
+        );
+        let config = Config::load_with_env(
+            &text,
+            &load_with(vec![(
+                DATABASE_URL_ENV,
+                "postgresql://env/turmeric".to_owned(),
+            )]),
+        )
+        .expect("loads with the override");
+        assert_eq!(
+            config.control.expect("control").database_url,
+            "postgresql://env/turmeric"
+        );
+    }
+
+    #[test]
+    fn control_table_without_a_url_needs_the_environment() {
+        let text = format!(
+            "{}\n[control]\n",
+            project("dev", "\"http://a.test\"", "k1", &key())
+        );
+        let err = invalid_message(&text);
+        assert!(err.contains("TURMERIC_DATABASE_URL"), "{err}");
+        let config = Config::load_with_env(
+            &text,
+            &load_with(vec![(
+                DATABASE_URL_ENV,
+                "postgres://env/turmeric".to_owned(),
+            )]),
+        )
+        .expect("loads from the environment");
+        assert!(config.control.is_some());
+        assert!(
+            parse(&project("dev", "\"http://a.test\"", "k1", &key()), "t")
+                .expect("loads")
+                .control
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn control_url_must_be_postgres_and_is_redacted_from_debug() {
+        let text = format!(
+            "{}\n[control]\ndatabase_url = \"http://user:hunter2@db/turmeric\"\n",
+            project("dev", "\"http://a.test\"", "k1", &key())
+        );
+        let err = invalid_message(&text);
+        assert!(err.contains("postgres://"), "{err}");
+        let text = format!(
+            "{}\n[control]\ndatabase_url = \"postgres://user:hunter2@db/turmeric\"\n",
+            project("dev", "\"http://a.test\"", "k1", &key())
+        );
+        let config = parse(&text, "test.toml").expect("loads");
+        let debug = format!("{config:?}");
+        assert!(!debug.contains("hunter2"), "{debug}");
     }
 }

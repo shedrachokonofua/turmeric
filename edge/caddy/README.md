@@ -60,6 +60,7 @@ Syntax:
 turmeric {
     api <api_url>
     credential <edge_credential>
+    project <project_uuid>
     ingest <ingest_url>
     identity_headers <headers...>
     release <release_string>
@@ -73,6 +74,7 @@ turmeric {
 
 - `api` (required): URL of Turmeric API (e.g. `http://127.0.0.1:8082`). Must be `http` or `https` with a host.
 - `credential` (required): Edge credential token used to authenticate with Turmeric API.
+- `project` (required with `[control]`): Project UUID printed by `turmeric bootstrap project create`, sent as `X-Turmeric-Project` on configuration fetches. JSON uses `"project"` too. Omit only for the legacy static endpoint; this is not the ClickHouse project ID returned in the response.
 - `ingest` (required): URL of Turmeric Ingest service (e.g. `http://127.0.0.1:8081`). Must be `http` or `https` with a host.
 - `identity_headers` (optional): Headers populated by upstream authentication gateways that identify the user (defaults to `X-Auth-Request-User` and `X-Auth-Request-Email`).
 - `release` (optional): Release/version identifier, supporting request placeholders such as `{http.request.uri.path}`. Environment placeholders resolve during provisioning; request placeholders remain for per-request resolution. Emitted as `release` in injected bootstrap JSON (`null` when unset).

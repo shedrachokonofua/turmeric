@@ -2,6 +2,7 @@ package turmeric
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"github.com/caddyserver/caddy/v2"
+	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
 )
 
@@ -193,5 +195,39 @@ func TestHandlerServeHTTPPassThrough(t *testing.T) {
 	}
 	if w.Code != http.StatusOK {
 		t.Errorf("expected status 200, got %d", w.Code)
+	}
+}
+
+func TestConfiguredProjectAuthenticatesConfigFetch(t *testing.T) {
+	const project = "56926871-0a0c-4b6f-bbad-714aacb38e21"
+	t.Setenv("TURMERIC_TEST_PROJECT", project)
+	doc := edgeConfigDocument(t, "db-key")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Turmeric-Project") != project || r.Header.Get("Authorization") != "Bearer secret" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		json.NewEncoder(w).Encode(doc)
+	}))
+	defer server.Close()
+	for _, selector := range []string{"", "project {env.TURMERIC_TEST_PROJECT}"} {
+		h := new(Handler)
+		if err := h.UnmarshalCaddyfile(caddyfile.NewTestDispenser("turmeric {\napi " + server.URL + "\ncredential secret\ningest " + server.URL + "\n" + selector + "\n}")); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := caddy.NewContext(caddy.Context{Context: context.Background()})
+		if err := h.Provision(ctx); err != nil {
+			cancel()
+			t.Fatal(err)
+		}
+		config, ok := h.edgeConfig.Get(context.Background())
+		cancel()
+		if selector == "" {
+			if ok {
+				t.Fatal("DB endpoint accepted a missing project selector")
+			}
+		} else if !ok || config.SigningKey.Kid != "db-key" || config.Project != "project" {
+			t.Fatalf("configured UUID did not load the ClickHouse project configuration: %+v, %v", config, ok)
+		}
 	}
 }

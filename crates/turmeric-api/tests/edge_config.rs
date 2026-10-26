@@ -50,6 +50,7 @@ fn edge() -> EdgeSettings {
             "sample_rate": 1.0,
             "vitals": true,
         }),
+        control: None,
     }
 }
 
