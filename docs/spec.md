@@ -562,6 +562,20 @@ bootstrap, org/project/member/edge-credential creation, edge-config and signing
 rotation, the two-org isolation matrix, viewer 403, revoked 401, replay
 `DELETE` 403 versus 204, and audit coverage.
 
+`TURMERIC_REQUIRE_SERVICES=1 bun run e2e/data-path.ts` composes the M4 data
+path against real Postgres, JetStream and ClickHouse. It launches API, ingest
+and worker with `[control]`, creates two projects over HTTP with distinct
+origins, keys and event/network retention, obtains edge signing configuration
+and mints session-bound bootstrap tokens. A cross-signed batch receives 401;
+valid batches reach each project's `ch_project_id`. Queries authenticated as
+each project's ClickHouse read-only user verify own rows, foreign-row exclusion
+and exact `expire_at - ts` offsets for events and network records. A virtual
+event created through the shipped PUT definition route is mirrored by the live
+worker within the 60-second poll interval (plus five seconds scheduling/query
+allowance), visible to A and absent for B. The CI e2e job runs this before the
+unchanged static browser suite; key rotation/revocation and cache refresh remain
+covered by `project_services`, retention refresh by the store `dedup` suite.
+
 Control resource library prerequisites:
 - Org/project creation and PATCH, signing-key changes and edge-credential
   changes now require an audit actor; each mutation and its secret-free audit
