@@ -770,6 +770,42 @@ async fn http_definition_mirror_and_row_policies() {
             }
         }
     }
+    for project in &projects {
+        turmeric_chaccess::ensure_project(&admin, project)
+            .await
+            .unwrap();
+        let credentials = turmeric_chaccess::ensure_project(&admin, project)
+            .await
+            .unwrap();
+        let reader = clickhouse::Client::default()
+            .with_url(&ch)
+            .with_user(credentials.user)
+            .with_password(credentials.password);
+        for table in [
+            "virtual_events",
+            "property_rules",
+            "lookup_tables",
+            "endpoint_patterns",
+            "lookup_rows",
+        ] {
+            let count = reader
+                .query(&format!(
+                    "SELECT count() FROM turmeric.{table} FINAL WHERE project_id = ?"
+                ))
+                .bind(&projects[0].ch_project_id)
+                .fetch_one::<u64>()
+                .await
+                .unwrap();
+            assert_eq!(
+                count,
+                if project.id == projects[0].id {
+                    if table == "lookup_rows" { 2 } else { 1 }
+                } else {
+                    0
+                }
+            );
+        }
+    }
     // A failed insert must not advance the watermark: the retry re-sends the
     // row that the failed poll left unsynced.
     let retry_path = format!(
@@ -846,42 +882,6 @@ async fn http_definition_mirror_and_row_policies() {
             deleted: 1
         }
     );
-    for project in &projects {
-        turmeric_chaccess::ensure_project(&admin, project)
-            .await
-            .unwrap();
-        let credentials = turmeric_chaccess::ensure_project(&admin, project)
-            .await
-            .unwrap();
-        let reader = clickhouse::Client::default()
-            .with_url(&ch)
-            .with_user(credentials.user)
-            .with_password(credentials.password);
-        for table in [
-            "virtual_events",
-            "property_rules",
-            "lookup_tables",
-            "endpoint_patterns",
-            "lookup_rows",
-        ] {
-            let count = reader
-                .query(&format!(
-                    "SELECT count() FROM turmeric.{table} FINAL WHERE project_id = ?"
-                ))
-                .bind(&projects[0].ch_project_id)
-                .fetch_one::<u64>()
-                .await
-                .unwrap();
-            assert_eq!(
-                count,
-                if project.id == projects[0].id {
-                    if table == "lookup_rows" { 2 } else { 1 }
-                } else {
-                    0
-                }
-            );
-        }
-    }
     // Equal timestamps spanning multiple pages require the UUID tie-breaker.
     sqlx::query("INSERT INTO definitions (id, project_id, kind, name, definition, version, updated_at) SELECT gen_random_uuid(), $1, 'virtual-events', 'boundary-' || i, '{}'::jsonb, 1, '2090-01-01'::timestamptz FROM generate_series(1, 130) i")
         .bind(projects[0].id).execute(c.pool()).await.unwrap();
