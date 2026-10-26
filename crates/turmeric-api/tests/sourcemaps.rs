@@ -43,12 +43,13 @@ async fn json_body(response: axum::response::Response) -> Value {
 
 #[tokio::test]
 async fn authorization_and_key_validation_precede_storage_access() {
-    let (app, token) = app("dev", None).await;
+    let project = format!("dev-{}", uuid::Uuid::new_v4().simple());
+    let (app, token) = app(&project, None).await;
     let response = app
         .clone()
         .oneshot(
             Request::builder()
-                .uri("/api/v1/projects/dev/releases/r/sourcemaps")
+                .uri(format!("/api/v1/projects/{project}/releases/r/sourcemaps"))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -61,14 +62,14 @@ async fn authorization_and_key_validation_precede_storage_access() {
         ("PUT", "/js/app.js.map"),
         ("DELETE", "/js/app.js.map"),
     ] {
-        for (project, presented, expected) in [
-            ("dev", "wrong", StatusCode::UNAUTHORIZED),
+        for (path_project, presented, expected) in [
+            (project.as_str(), "wrong", StatusCode::UNAUTHORIZED),
             ("other", token.as_str(), StatusCode::NOT_FOUND),
         ] {
             let response = request(
                 &app,
                 method,
-                &format!("/api/v1/projects/{project}/releases/r/sourcemaps{suffix}"),
+                &format!("/api/v1/projects/{path_project}/releases/r/sourcemaps{suffix}"),
                 presented,
                 Body::empty(),
             )
@@ -90,7 +91,7 @@ async fn authorization_and_key_validation_precede_storage_access() {
         let response = request(
             &app,
             "PUT",
-            &format!("/api/v1/projects/dev/releases/r/sourcemaps/{path}"),
+            &format!("/api/v1/projects/{project}/releases/r/sourcemaps/{path}"),
             token.as_str(),
             Body::empty(),
         )
@@ -100,7 +101,7 @@ async fn authorization_and_key_validation_precede_storage_access() {
     let response = request(
         &app,
         "GET",
-        "/api/v1/projects/dev/releases/%2e%2e/sourcemaps",
+        &format!("/api/v1/projects/{project}/releases/%2e%2e/sourcemaps"),
         token.as_str(),
         Body::empty(),
     )
