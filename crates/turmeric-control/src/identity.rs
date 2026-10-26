@@ -1,7 +1,7 @@
 //! Identity, scoped credentials and secret-free transactional auditing.
 
 use std::fmt;
-use std::io::Write as _;
+use std::io::Write;
 use std::str::FromStr;
 
 use chrono::{DateTime, Utc};
