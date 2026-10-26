@@ -265,6 +265,7 @@ async fn worker_uses_project_retention_and_dead_letters_unknown_projects() {
             durable_name: Some(format!("retention-changed-{}", Uuid::new_v4().simple())),
             filter_subject: subject.clone(),
             ack_policy: jetstream::consumer::AckPolicy::Explicit,
+            deliver_policy: jetstream::consumer::DeliverPolicy::New,
             ..Default::default()
         })
         .await

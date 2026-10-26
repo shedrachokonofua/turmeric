@@ -321,7 +321,7 @@ database `retention_days` and `network_retention_days` through a 60-second
 positive/negative cache; unknown projects are terminated without insertion,
 and lookup failures are retried without static fallback. Without `[control]`,
 `[retention] network_days = 30` and `project.retention_days` remain static.
-Session health merges counters and worst LCP/INP/CLS
+Session health merges counters and worst LCP/INP/CLS.
 Network URLs are stored exactly as accepted after redaction. `host` and `path`
 are derived when WHATWG parsing succeeds (a scheme-relative reference parses
 against a synthetic scheme; the scheme is not stored). A redacted URL that
