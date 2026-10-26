@@ -25,7 +25,11 @@ impl RetentionCache {
     }
 
     pub fn with_ttl(control: Control, ttl: Duration) -> Self {
-        Self { control, ttl, entries: Mutex::new(HashMap::new()) }
+        Self {
+            control,
+            ttl,
+            entries: Mutex::new(HashMap::new()),
+        }
     }
 
     pub async fn resolve(&self, project: &str) -> Result<Option<Retention>> {
@@ -48,7 +52,9 @@ impl RetentionCache {
             }
         };
         if entries.len() >= 1024
-            && let Some(oldest) = entries.iter().min_by_key(|(_, (expires, _))| *expires)
+            && let Some(oldest) = entries
+                .iter()
+                .min_by_key(|(_, (expires, _))| *expires)
                 .map(|(key, _)| key.clone())
         {
             entries.remove(&oldest);
