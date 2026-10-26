@@ -706,7 +706,7 @@ mod tests {
         let max_payload = client.server_info().max_payload;
         static PROJECTS: tokio::sync::OnceCell<Option<(Arc<turmeric_control::ProjectCache>, String)>> = tokio::sync::OnceCell::const_new();
         let Some((projects, project)) = PROJECTS.get_or_init(|| crate::test_support::projects(ORIGIN, KEY)).await.clone() else { return None };
-        PROJECT.set(project).expect("project fixture initialized once");
+        let _ = PROJECT.set(project);
         Some(AppState {
             limits: Arc::new(Limits {
                 max_raw_bytes: 524_288,
