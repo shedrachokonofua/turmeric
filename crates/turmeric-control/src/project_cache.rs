@@ -32,7 +32,11 @@ impl ProjectCache {
     }
 
     pub fn with_ttl(control: Control, ttl: Duration) -> Self {
-        Self { control, ttl, entries: Mutex::new(HashMap::new()) }
+        Self {
+            control,
+            ttl,
+            entries: Mutex::new(HashMap::new()),
+        }
     }
 
     pub async fn resolve(&self, project: &str) -> Result<Option<Arc<ProjectVerification>>> {
@@ -49,20 +53,30 @@ impl ProjectCache {
             None => None,
             Some(id) => Some(Arc::new(ProjectVerification {
                 origins: self.control.origins(id).await?,
-                keys: self.control.signing_keys(id).await?.into_iter()
-                    .map(|key| (key.kid, key.key_bytes)).collect(),
+                keys: self
+                    .control
+                    .signing_keys(id)
+                    .await?
+                    .into_iter()
+                    .map(|key| (key.kid, key.key_bytes))
+                    .collect(),
             })),
         };
         if entries.len() >= 1024
-            && let Some(oldest) = entries.iter().min_by_key(|(_, entry)| entry.expires)
+            && let Some(oldest) = entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.expires)
                 .map(|(key, _)| key.clone())
         {
             entries.remove(&oldest);
         }
-        entries.insert(project.to_owned(), Entry {
-            expires: Instant::now() + self.ttl,
-            project: resolved.clone(),
-        });
+        entries.insert(
+            project.to_owned(),
+            Entry {
+                expires: Instant::now() + self.ttl,
+                project: resolved.clone(),
+            },
+        );
         Ok(resolved)
     }
 }

@@ -23,10 +23,12 @@ pub struct ProjectPatch {
 impl Control {
     /// Internal data-plane lookup; not an authorization decision.
     pub async fn ingest_project_id(&self, ch_project_id: &str) -> Result<Option<Uuid>> {
-        Ok(sqlx::query_scalar("SELECT id FROM projects WHERE ch_project_id = $1")
-            .bind(ch_project_id)
-            .fetch_optional(&self.pool)
-            .await?)
+        Ok(
+            sqlx::query_scalar("SELECT id FROM projects WHERE ch_project_id = $1")
+                .bind(ch_project_id)
+                .fetch_optional(&self.pool)
+                .await?,
+        )
     }
 
     pub async fn list_orgs(&self, principal: &Principal) -> Result<Vec<Org>> {
