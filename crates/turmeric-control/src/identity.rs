@@ -276,9 +276,9 @@ impl AuditDetails {
 
     fn resource_type(&self) -> &'static str {
         match self {
-            Self::MemberAdded { .. }
-            | Self::MemberRemoved
-            | Self::MemberRoleChanged { .. } => "member",
+            Self::MemberAdded { .. } | Self::MemberRemoved | Self::MemberRoleChanged { .. } => {
+                "member"
+            }
             Self::ServiceAccountCreated | Self::ServiceAccountDisabled { .. } => "service_account",
             Self::TokenCreated | Self::TokenRevoked => "api_token",
         }
@@ -402,7 +402,11 @@ impl Control {
         .execute(&mut *tx)
         .await
         .map_err(crate::conflict)?;
-        emit(&mut tx, event(org, actor, id, AuditDetails::MemberAdded { role })).await?;
+        emit(
+            &mut tx,
+            event(org, actor, id, AuditDetails::MemberAdded { role }),
+        )
+        .await?;
         tx.commit().await?;
         Ok(Member {
             id,
@@ -440,11 +444,11 @@ impl Control {
         Self::lock_org(&mut tx, org).await?;
         let current: String =
             sqlx::query_scalar("SELECT role FROM members WHERE org_id = $1 AND id = $2")
-            .bind(org)
-            .bind(id)
-            .fetch_optional(&mut *tx)
-            .await?
-            .ok_or(Error::NotFound("member"))?;
+                .bind(org)
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or(Error::NotFound("member"))?;
         if current == "owner" && role != Some(Role::Owner) {
             let owners: i64 = sqlx::query_scalar(
                 "SELECT count(*) FROM members WHERE org_id = $1 AND role = 'owner'",
@@ -502,7 +506,11 @@ impl Control {
             .execute(&mut *tx)
             .await
             .map_err(crate::conflict)?;
-        emit(&mut tx, event(org, actor, id, AuditDetails::ServiceAccountCreated)).await?;
+        emit(
+            &mut tx,
+            event(org, actor, id, AuditDetails::ServiceAccountCreated),
+        )
+        .await?;
         tx.commit().await?;
         Ok(ServiceAccount {
             id,
@@ -520,14 +528,13 @@ impl Control {
         actor: &Actor,
     ) -> Result<()> {
         let mut tx = self.pool.begin().await?;
-        let result = sqlx::query(
-            "UPDATE service_accounts SET disabled = $3 WHERE org_id = $1 AND id = $2",
-        )
-        .bind(org)
-        .bind(id)
-        .bind(disabled)
-        .execute(&mut *tx)
-        .await?;
+        let result =
+            sqlx::query("UPDATE service_accounts SET disabled = $3 WHERE org_id = $1 AND id = $2")
+                .bind(org)
+                .bind(id)
+                .bind(disabled)
+                .execute(&mut *tx)
+                .await?;
         if result.rows_affected() == 0 {
             return Err(Error::NotFound("service account"));
         }
@@ -573,7 +580,12 @@ impl Control {
         .bind(service_account)
         .bind(new.actor == Actor::Platform)
         .bind(new.project)
-        .bind(new.scopes.iter().map(|scope| scope.as_str()).collect::<Vec<_>>())
+        .bind(
+            new.scopes
+                .iter()
+                .map(|scope| scope.as_str())
+                .collect::<Vec<_>>(),
+        )
         .bind(new.min_role.as_str())
         .bind(new.expires_at)
         .execute(&mut *tx)

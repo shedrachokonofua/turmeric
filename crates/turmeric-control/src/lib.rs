@@ -16,8 +16,8 @@ use sqlx::postgres::{PgPool, PgPoolOptions};
 use sqlx::{Postgres, Row as _, Transaction};
 use uuid::Uuid;
 
-mod migrate;
 mod identity;
+mod migrate;
 pub use identity::*;
 /// The exact remote-configuration keys `spec/edge.md` defines.
 pub const REMOTE_CONFIG_KEYS: [&str; 14] = [

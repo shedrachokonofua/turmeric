@@ -74,13 +74,12 @@ async fn credentials_are_hashed_revocable_expiring_and_role_bounded() {
         .await
         .expect("create token");
 
-    let row = sqlx::query(
-        "SELECT token_hash, to_jsonb(t)::text AS dump FROM api_tokens t WHERE id = $1",
-    )
-    .bind(created.id)
-    .fetch_one(control.pool())
-    .await
-    .expect("read token row");
+    let row =
+        sqlx::query("SELECT token_hash, to_jsonb(t)::text AS dump FROM api_tokens t WHERE id = $1")
+            .bind(created.id)
+            .fetch_one(control.pool())
+            .await
+            .expect("read token row");
     assert_eq!(
         row.get::<Vec<u8>, _>("token_hash"),
         Sha256::digest(created.plaintext.as_bytes()).to_vec()
@@ -131,13 +130,11 @@ async fn credentials_are_hashed_revocable_expiring_and_role_bounded() {
         .await
         .expect("create expiring token");
     assert!(control.authenticate(&expiring.plaintext).await.is_ok());
-    sqlx::query(
-        "UPDATE api_tokens SET expires_at = now() - interval '1 second' WHERE id = $1",
-    )
-    .bind(expiring.id)
-    .execute(control.pool())
-    .await
-    .expect("expire token");
+    sqlx::query("UPDATE api_tokens SET expires_at = now() - interval '1 second' WHERE id = $1")
+        .bind(expiring.id)
+        .execute(control.pool())
+        .await
+        .expect("expire token");
     assert!(control.authenticate(&expiring.plaintext).await.is_err());
 
     let mut forged = created.plaintext.clone().into_bytes();
@@ -244,7 +241,11 @@ async fn service_accounts_and_project_pinning_stay_in_their_org() {
         .authenticate(&created.plaintext)
         .await
         .expect("authenticate");
-    assert_eq!(principal.role, Role::Member, "service accounts cap at member");
+    assert_eq!(
+        principal.role,
+        Role::Member,
+        "service accounts cap at member"
+    );
     control
         .set_service_account_disabled(org, account.id, true, &Actor::Platform)
         .await
@@ -329,8 +330,7 @@ fn authorization_matrix_denies_writes_and_cross_org() {
                         scopes: vec![scope],
                         project: Some(pinned),
                     };
-                    let allowed =
-                        effective >= min_role && !(writes && effective == Role::Viewer);
+                    let allowed = effective >= min_role && !(writes && effective == Role::Viewer);
                     assert_eq!(
                         require(&principal, min_role, scope, org).is_ok(),
                         allowed,

@@ -354,7 +354,9 @@ fn run_bootstrap(config: &Config, command: BootstrapCommand) -> Result<()> {
                 .context("connecting to the control-plane database")?;
             match command {
                 BootstrapCommand::Member { command } => identity::member(&control, command).await?,
-                BootstrapCommand::ApiToken { command } => identity::token(&control, command).await?,
+                BootstrapCommand::ApiToken { command } => {
+                    identity::token(&control, command).await?
+                }
                 BootstrapCommand::Audit { command } => identity::audit(&control, command).await?,
                 BootstrapCommand::Org {
                     command: OrgCommand::Create(args),
