@@ -679,11 +679,14 @@ async fn http_definition_mirror_and_row_policies() {
             "/api/v1/projects/{}/definitions/{kind}/test%3F%3F%3Ffields",
             projects[0].id
         );
+        // Exceed ClickHouse's 256 KiB formatted-insert buffer for both parent
+        // definitions and lookup values, while staying within the HTTP limit.
+        let payload = format!("/search?q=??fields{}", "x".repeat(300_000));
         for (version, method) in [(1, "PUT"), (2, "PUT"), (3, "DELETE"), (4, "PUT")] {
             let rows = if kind == "lookup-tables" && version == 1 {
-                json!({"removed": 1, "kept": "/search?q=??fields"})
+                json!({"removed": 1, "kept": payload})
             } else if kind == "lookup-tables" {
-                json!({"kept": "/search?q=??fields"})
+                json!({"kept": payload})
             } else {
                 json!({})
             };
@@ -692,7 +695,7 @@ async fn http_definition_mirror_and_row_policies() {
                 method,
                 &path,
                 &token,
-                json!({"definition":{"revision":version, "url":"/search?q=??fields"}, "rows":rows}),
+                json!({"definition":{"revision":version, "url":payload}, "rows":rows}),
             )
             .await;
             assert_eq!(
@@ -746,7 +749,7 @@ async fn http_definition_mirror_and_row_policies() {
                     .unwrap();
                 assert_eq!(
                     serde_json::from_str::<Value>(&document).unwrap(),
-                    json!({"revision": version, "url": "/search?q=??fields"})
+                    json!({"revision": version, "url": payload})
                 );
             }
             if kind == "lookup-tables" && method != "DELETE" {
@@ -754,7 +757,7 @@ async fn http_definition_mirror_and_row_policies() {
                     .bind(&projects[0].ch_project_id).fetch_one::<String>().await.unwrap();
                 assert_eq!(
                     serde_json::from_str::<Value>(&value).unwrap(),
-                    json!("/search?q=??fields")
+                    json!(payload)
                 );
             }
             if kind == "lookup-tables" {
