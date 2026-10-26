@@ -757,10 +757,10 @@ pub fn to_ocsf(row: &AuditRow) -> Value {
     let class_uid = if account_change { 3001 } else { 6003 };
     let activity_id = match row.action.as_str() {
         "member.add" | "service_account.create" | "token.create" => 1,
-        "service_account.disable" if row.details["disabled"] == true => 2,
+        "service_account.disable" if row.details["disabled"] == false => 2,
         "member.role" => 3,
-        "service_account.disable" | "token.revoke" => 4,
-        "member.remove" => 6,
+        "member.remove" | "token.revoke" => 4,
+        "service_account.disable" => 5,
         _ => 99,
     };
     let mut value = json!({

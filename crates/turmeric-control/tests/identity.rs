@@ -383,6 +383,17 @@ fn ocsf_export_has_account_and_api_activity_shapes() {
     assert_eq!(account["metadata"]["product"]["name"], "turmeric");
     assert_eq!(account["user"]["uid"], resource_id.to_string());
 
+    row.action = "service_account.disable".to_owned();
+    row.resource_type = "service_account".to_owned();
+    row.details = serde_json::json!({ "disabled": true });
+    assert_eq!(to_ocsf(&row)["activity_id"], 5);
+    row.details = serde_json::json!({ "disabled": false });
+    assert_eq!(to_ocsf(&row)["activity_id"], 2);
+    row.action = "member.remove".to_owned();
+    row.resource_type = "member".to_owned();
+    row.details = serde_json::json!({});
+    assert_eq!(to_ocsf(&row)["activity_id"], 4);
+
     row.action = "token.revoke".to_owned();
     row.resource_type = "api_token".to_owned();
     let mut out = Vec::new();
