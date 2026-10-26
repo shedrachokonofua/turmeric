@@ -5,6 +5,9 @@
 #   nats-server 2.11       — JetStream for ingest/worker tests
 #   clickhouse 26.6.1.1193 — production's ClickHouse version (aether
 #                            monitoring_stack), for storage/worker tests
+#   postgres 17            — control-plane tests (CNPG's default major); the
+#                            server binaries are copied from the digest-pinned
+#                            official image (see below)
 #   minio RELEASE.2025-09-07T16-13-09Z — S3-compatible object storage for
 #                            replay/asset/sourcemap tests, plus mc
 #                            RELEASE.2025-08-13T08-35-41Z. Installed from the
@@ -18,10 +21,11 @@
 #   xcaddy 0.4.7           — custom Caddy builder for edge/caddy
 #   helm 4.3.0             — Helm chart packaging and linting
 #
-# NATS, ClickHouse and MinIO run inside the test job from this image, not as
-# GitLab service containers: daimyo's NATS service container intermittently
-# never started on these runners ("Connection refused"), so all start in
-# before_script with readiness checks that fail the job (see .gitlab-ci.yml).
+# NATS, ClickHouse, Postgres and MinIO run inside the test job from this
+# image, not as GitLab service containers: daimyo's NATS service container
+# intermittently never started on these runners ("Connection refused"), so all
+# start in before_script with readiness checks that fail the job (see
+# .gitlab-ci.yml).
 #
 # Rebuilt by the `build:ci` job on every pipeline; check/test jobs run on the
 # image that change produced (via `needs`, optional when skipped).
@@ -39,10 +43,28 @@ RUN apt-get update \
         curl \
     && rm -rf /var/lib/apt/lists/*
 
+# initdb and postgres refuse to run as root. When GitLab runs the image as
+# root, deploy/ci/postgres.sh drops to this user; the Cicada sandbox runs as
+# uid 10001 and starts the server directly.
+RUN useradd --system --uid 999 --user-group --home-dir /nonexistent --shell /bin/sh postgres
+
 COPY --from=docker.io/library/nats:2.11-alpine@sha256:e4bf19f15fd3218814a4e3c9e0064e1334bd8aa20d5984b9f1a0afd084f8cc00 \
     /usr/local/bin/nats-server /usr/local/bin/nats-server
 COPY --from=docker.io/clickhouse/clickhouse-server:26.6.1.1193@sha256:1d1f6508eba2dccce2cee9913907c5f7766327debc57a6b1991f2c9e3176c163 \
     /usr/bin/clickhouse /usr/local/bin/clickhouse
+# Postgres server and client binaries for control-plane tests, from the
+# digest-pinned official image. The base image has the C libraries these
+# binaries need (libicu72, libssl3, libxml2, libldap, libreadline, libzstd,
+# liblz4, ...); libpq is copied because the 17 client tools need their own.
+# JIT is off in the test cluster (.gitlab-ci.yml), so the LLVM provider is
+# never loaded. `initdb` creates its data directory under the job's /tmp at
+# runtime, never in this image.
+COPY --from=docker.io/library/postgres:17-bookworm@sha256:858bb5e98eed02eb8cafbcdc007f9a65d1b613972028944a8ec2133ccaf80d27 \
+    /usr/lib/postgresql/17 /usr/lib/postgresql/17
+COPY --from=docker.io/library/postgres:17-bookworm@sha256:858bb5e98eed02eb8cafbcdc007f9a65d1b613972028944a8ec2133ccaf80d27 \
+    /usr/share/postgresql/17 /usr/share/postgresql/17
+COPY --from=docker.io/library/postgres:17-bookworm@sha256:858bb5e98eed02eb8cafbcdc007f9a65d1b613972028944a8ec2133ccaf80d27 \
+    /usr/lib/x86_64-linux-gnu/libpq.so.5* /usr/lib/x86_64-linux-gnu/
 # Checksums are the published sha256sums of those two releases.
 ARG MINIO_VERSION=RELEASE.2025-09-07T16-13-09Z
 ARG MINIO_SHA256=7c5bd8512c6e966455b1d198209358b2d191c77a83ab377c4073281065fb855f
@@ -62,7 +84,7 @@ COPY --from=docker.io/library/golang:1.26.10-bookworm@sha256:fe3da92a5cb2881e4aa
 COPY --from=docker.io/alpine/helm:4.3.0@sha256:a6cf54599ccb99d90cf0712b30f03fdb3cab062e6b94e0418cc4db7e8a1464b2 \
     /usr/bin/helm /usr/local/bin/helm
 
-ENV PATH=/usr/local/go/bin:$PATH \
+ENV PATH=/usr/lib/postgresql/17/bin:/usr/local/go/bin:$PATH \
     GOBIN=/usr/local/bin
 RUN go install github.com/caddyserver/xcaddy/cmd/xcaddy@v0.4.7
 
@@ -75,6 +97,8 @@ RUN curl -fsSL https://bun.sh/install | BUN_INSTALL=/usr/local/bun bash -s -- "b
     && minio --version \
     && mc --version \
     && clickhouse --version \
+    && postgres --version \
+    && initdb --version \
     && go version \
     && xcaddy version \
     && helm version
@@ -107,4 +131,5 @@ RUN cd /tmp/toolchain-check \
 
 # daimyo runs this image as uid 10001 with only /workspace writable: tools
 # must be readable/executable by any uid.
-RUN chmod -R a+rX /usr/local/rustup /usr/local/cargo /usr/local/go /usr/local/bun /ms-playwright
+RUN chmod -R a+rX /usr/local/rustup /usr/local/cargo /usr/local/go /usr/local/bun /ms-playwright \
+    /usr/lib/postgresql /usr/share/postgresql
