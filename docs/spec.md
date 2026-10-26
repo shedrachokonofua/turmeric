@@ -431,6 +431,24 @@ The M4 control schema adds migration targets in Postgres itself: `turmeric migra
 - Within a tenant: property-level access (hidden columns return NULL in SQL and MCP) and data views.
 - Platform: usage metering, spike detection, hard caps per tenant.
 
+M4 identity library and bootstrap:
+- `bootstrap member add --org SLUG --user SUBJECT --email EMAIL --role owner`
+  records an IdP subject; `api-token create --org SLUG --actor member:UUID
+  --scopes projects:read,events:read --role member` prints the credential once.
+  Actors also accept `service-account:UUID` and `platform`. Optional `--project`
+  restricts a token to that project; `--expiry` is an RFC3339 timestamp.
+- `bootstrap api-token revoke --org SLUG --id UUID` revokes immediately;
+  `bootstrap audit list --org SLUG --format ocsf-jsonl` exports OCSF 1.1 Account
+  Change / API Activity records. Project, actor and inclusive-since/exclusive-until
+  filters are available. Audit details use a closed, secret-free vocabulary.
+- Token `min_role` is the requested privilege ceiling, independent of scopes.
+  Authentication caps it by the current member role (or member for service
+  accounts). `require` checks org, scope and minimum role; viewer writes fail.
+  Project routes must also call `require_project` with the resolved project's
+  UUID. Every identity mutation and its audit record commit together.
+- OIDC login/config consumption waits for the M6 UI. SCIM remains tracked for a
+  later milestone with a real IdP; neither is implemented by bootstrap.
+
 ## 11. Query compiler and API
 
 - **Insight spec** (`spec/insight.schema.json`, versioned): the contract for every chart type. The UI edits specs, OpenTofu stores them, MCP agents fill them in, alerts and scouts evaluate them.
