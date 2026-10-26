@@ -56,13 +56,15 @@ COPY --from=docker.io/clickhouse/clickhouse-server:26.6.1.1193@sha256:1d1f6508eb
 # digest-pinned official image. The base image has the C libraries these
 # binaries need (libicu72, libssl3, libxml2, libldap, libreadline, libzstd,
 # liblz4, ...); libpq is copied because the 17 client tools need their own.
-# JIT is off in the test cluster (.gitlab-ci.yml), so the LLVM provider is
-# never loaded. `initdb` creates its data directory under the job's /tmp at
-# runtime, never in this image.
+# The whole share tree is copied: 17/postgresql.conf.sample is a symlink to
+# ../postgresql.conf.sample, so the versioned directory alone leaves initdb
+# with a dangling symlink. JIT is off in the test cluster (.gitlab-ci.yml),
+# so the LLVM provider is never loaded. `initdb` creates its data directory
+# under the job's /tmp at runtime, never in this image.
 COPY --from=docker.io/library/postgres:17-bookworm@sha256:858bb5e98eed02eb8cafbcdc007f9a65d1b613972028944a8ec2133ccaf80d27 \
     /usr/lib/postgresql/17 /usr/lib/postgresql/17
 COPY --from=docker.io/library/postgres:17-bookworm@sha256:858bb5e98eed02eb8cafbcdc007f9a65d1b613972028944a8ec2133ccaf80d27 \
-    /usr/share/postgresql/17 /usr/share/postgresql/17
+    /usr/share/postgresql /usr/share/postgresql
 COPY --from=docker.io/library/postgres:17-bookworm@sha256:858bb5e98eed02eb8cafbcdc007f9a65d1b613972028944a8ec2133ccaf80d27 \
     /usr/lib/x86_64-linux-gnu/libpq.so.5* /usr/lib/x86_64-linux-gnu/
 # Checksums are the published sha256sums of those two releases.
@@ -99,6 +101,7 @@ RUN curl -fsSL https://bun.sh/install | BUN_INSTALL=/usr/local/bun bash -s -- "b
     && clickhouse --version \
     && postgres --version \
     && initdb --version \
+    && test -f /usr/share/postgresql/17/postgresql.conf.sample \
     && go version \
     && xcaddy version \
     && helm version
