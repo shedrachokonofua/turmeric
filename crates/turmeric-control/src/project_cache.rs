@@ -53,12 +53,11 @@ impl ProjectCache {
                     .map(|key| (key.kid, key.key_bytes)).collect(),
             })),
         };
-        if entries.len() >= 1024 {
-            if let Some(oldest) = entries.iter().min_by_key(|(_, entry)| entry.expires)
+        if entries.len() >= 1024
+            && let Some(oldest) = entries.iter().min_by_key(|(_, entry)| entry.expires)
                 .map(|(key, _)| key.clone())
-            {
-                entries.remove(&oldest);
-            }
+        {
+            entries.remove(&oldest);
         }
         entries.insert(project.to_owned(), Entry {
             expires: Instant::now() + self.ttl,
