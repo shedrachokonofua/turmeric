@@ -664,8 +664,10 @@ mod tests {
 
     #[test]
     fn control_table_is_required_even_with_database_environment() {
-        let err = Config::load_with_env("", &|_| Some("postgres://localhost/turmeric".into()))
-            .unwrap_err();
+        let err = Config::load_with_env("", &|name| {
+            (name == DATABASE_URL_ENV).then(|| "postgres://localhost/turmeric".into())
+        })
+        .unwrap_err();
         assert!(err.to_string().contains("[control] is required"), "{err}");
     }
 
