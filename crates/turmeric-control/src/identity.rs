@@ -12,7 +12,7 @@ use sqlx::{Postgres, Row as _, Transaction};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
-use crate::{Control, Error, Result};
+use crate::{Control, DefinitionKind, Error, Result};
 
 /// Organisation roles, ordered viewer < member < admin < owner.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
