@@ -13,7 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
-use turmeric_control::{Control, NewProject, ProjectSettings};
+use turmeric_control::{Actor, Control, NewProject, ProjectSettings};
 use turmeric_token::{Claims, mint};
 use uuid::Uuid;
 
