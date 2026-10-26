@@ -682,11 +682,13 @@ mod tests {
 
     const ORIGIN: &str = "http://127.0.0.1:4173";
     const KEY: &[u8] = &[7u8; 32];
+    static PROJECT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
     fn token() -> String {
         let now = chrono::Utc::now().timestamp();
+        let project = PROJECT.get().expect("project fixture initialized").clone();
         turmeric_token::mint(&turmeric_token::Claims {
-            kid: "k1".into(), project: "dev".into(), origin: ORIGIN.into(),
+            kid: "k1".into(), project, origin: ORIGIN.into(),
             session_id: "s1".into(), user: None, iat: now, exp: now + 3600,
         }, KEY)
     }
@@ -702,8 +704,9 @@ mod tests {
         };
         let client = async_nats::connect(url).await.expect("connects to NATS");
         let max_payload = client.server_info().max_payload;
-        static PROJECTS: tokio::sync::OnceCell<Option<Arc<turmeric_control::ProjectCache>>> = tokio::sync::OnceCell::const_new();
-        let projects = PROJECTS.get_or_init(|| crate::test_support::projects("dev", ORIGIN, KEY)).await.clone()?;
+        static PROJECTS: tokio::sync::OnceCell<Option<(Arc<turmeric_control::ProjectCache>, String)>> = tokio::sync::OnceCell::const_new();
+        let Some((projects, project)) = PROJECTS.get_or_init(|| crate::test_support::projects(ORIGIN, KEY)).await.clone() else { return None };
+        PROJECT.set(project).expect("project fixture initialized once");
         Some(AppState {
             limits: Arc::new(Limits {
                 max_raw_bytes: 524_288,

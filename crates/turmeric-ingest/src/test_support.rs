@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use turmeric_control::{Actor, Control, NewProject, ProjectCache, ProjectSettings};
 
-pub async fn projects(project: &str, origin: &str, key: &[u8]) -> Option<Arc<ProjectCache>> {
+pub async fn projects(origin: &str, key: &[u8]) -> Option<(Arc<ProjectCache>, String)> {
     let url = match std::env::var("TURMERIC_DATABASE_URL") {
         Ok(url) => url,
         Err(_) => {
@@ -18,10 +18,10 @@ pub async fn projects(project: &str, origin: &str, key: &[u8]) -> Option<Arc<Pro
         org_id: org.id,
         slug: "test".into(),
         name: "Test".into(),
-        ch_project_id: project.into(),
+        ch_project_id: format!("it-{suffix}"),
         origins: vec![origin.into()],
         settings: ProjectSettings::default(),
     }, &actor).await.unwrap();
     control.add_signing_key(created.project.id, "k1", key.to_vec(), &actor).await.unwrap();
-    Some(Arc::new(ProjectCache::new(control)))
+    Some((Arc::new(ProjectCache::new(control)), created.project.ch_project_id))
 }

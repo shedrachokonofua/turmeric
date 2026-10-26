@@ -84,13 +84,12 @@ async fn connect() -> Option<async_nats::Client> {
     }
 }
 
-/// Builds the stream with the spec settings and the router for `project`.
-async fn harness(
-    project: &str,
-) -> Option<(
+/// Builds the stream with the spec settings and a unique database project.
+async fn harness() -> Option<(
     axum::Router,
     jetstream::Context,
     turmeric_telemetry::Metrics,
+    String,
 )> {
     let client = connect().await?;
     let js = jetstream::new(client.clone());
@@ -105,6 +104,7 @@ async fn harness(
     .await
     .expect("ensure_stream");
     let metrics = turmeric_telemetry::Metrics::in_memory();
+    let (projects, project) = test_support::projects(ORIGIN, KEY).await?;
     let state = AppState {
         limits: Arc::new(Limits {
             max_raw_bytes: 524_288,
@@ -112,7 +112,7 @@ async fn harness(
             max_events_per_batch: 500,
             max_json_depth: 32,
         }),
-        projects: test_support::projects(project, ORIGIN, KEY).await?,
+        projects,
         jetstream: Some(js.clone()),
         body_timeout: Duration::from_secs(10),
         max_raw_bytes: 524_288,
@@ -121,7 +121,7 @@ async fn harness(
         objects: None,
         replay: None,
     };
-    Some((handler::router(state), js, metrics))
+    Some((handler::router(state), js, metrics, project))
 }
 
 async fn post(app: axum::Router, token: &str, body: String) -> axum::response::Response {
@@ -138,9 +138,7 @@ async fn post(app: axum::Router, token: &str, body: String) -> axum::response::R
     .expect("responds")
 }
 
-fn unique_project(tag: &str) -> String {
-    format!("it-{tag}-{}", uuid::Uuid::new_v4().simple())
-}
+
 
 fn now() -> i64 {
     chrono::Utc::now().timestamp()
@@ -155,8 +153,7 @@ fn sent_at_now() -> String {
 #[tokio::test]
 async fn a_valid_post_is_200_and_lands_on_the_stream_with_its_subject_and_msg_id() {
     let _stream = STREAM.lock().await;
-    let project = unique_project("ok");
-    let Some((app, js, metrics)) = harness(&project).await else {
+    let Some((app, js, metrics, project)) = harness().await else {
         return;
     };
     let batch_id = format!("batch-{}", uuid::Uuid::new_v4());
@@ -208,8 +205,7 @@ async fn a_valid_post_is_200_and_lands_on_the_stream_with_its_subject_and_msg_id
 #[tokio::test]
 async fn an_event_on_another_session_is_403_session_mismatch_with_allow_origin() {
     let _stream = STREAM.lock().await;
-    let project = unique_project("mismatch");
-    let Some((app, _js, metrics)) = harness(&project).await else {
+    let Some((app, _js, metrics, project)) = harness().await else {
         return;
     };
     let batch_id = format!("batch-{}", uuid::Uuid::new_v4());
@@ -249,8 +245,7 @@ async fn an_event_on_another_session_is_403_session_mismatch_with_allow_origin()
 #[tokio::test]
 async fn posting_the_same_batch_twice_is_200_both_times_and_stores_one_message() {
     let _stream = STREAM.lock().await;
-    let project = unique_project("dup");
-    let Some((app, js, _metrics)) = harness(&project).await else {
+    let Some((app, js, _metrics, project)) = harness().await else {
         return;
     };
     let batch_id = format!("batch-{}", uuid::Uuid::new_v4());
@@ -373,8 +368,7 @@ async fn stored_on(js: &jetstream::Context, subject: &str) -> usize {
 #[tokio::test]
 async fn a_mixed_batch_lands_one_message_on_each_channel_and_a_retry_dedupes() {
     let _stream = STREAM.lock().await;
-    let project = unique_project("mix");
-    let Some((app, js, _metrics)) = harness(&project).await else {
+    let Some((app, js, _metrics, project)) = harness().await else {
         return;
     };
     let batch_id = format!("batch-{}", uuid::Uuid::new_v4());

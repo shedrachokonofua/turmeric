@@ -121,19 +121,19 @@ mod test_support;
 
 
 async fn router(
-    project: &str,
     storage: Storage,
     js: jetstream::Context,
     metrics: turmeric_telemetry::Metrics,
-) -> axum::Router {
-    handler::router(AppState {
+) -> (axum::Router, String) {
+    let (projects, project) = test_support::projects(ORIGIN, SIGNING_KEY).await.expect("database configured");
+    let router = handler::router(AppState {
         limits: Arc::new(Limits {
             max_raw_bytes: 512,
             max_decompressed_bytes: 4096,
             max_events_per_batch: 500,
             max_json_depth: 32,
         }),
-        projects: test_support::projects(project, ORIGIN, SIGNING_KEY).await.expect("database configured"),
+        projects,
         jetstream: Some(js),
         body_timeout: Duration::from_secs(10),
         max_raw_bytes: 512,
@@ -152,7 +152,8 @@ async fn router(
             },
             lookup: Arc::new(|kid: &str| (kid == "rk1").then_some(KEK_KEY)),
         }),
-    })
+    });
+    (router, project)
 }
 
 async fn post(app: &axum::Router, token: &str, body: String) -> axum::response::Response {
@@ -236,12 +237,11 @@ async fn duplicate_retry_shared_asset_and_shred_are_durable() {
     let Some((storage, js, clickhouse)) = services().await else {
         return;
     };
-    let project = format!("replay-{}", Uuid::new_v4().simple());
     let first = format!("s-{}", &Uuid::new_v4().simple().to_string()[..16]);
     let second = format!("s-{}", &Uuid::new_v4().simple().to_string()[..16]);
     let stylesheet = "a".repeat(300);
     let metrics = turmeric_telemetry::Metrics::in_memory();
-    let app = router(&project, storage.clone(), js.clone(), metrics.clone()).await;
+    let (app, project) = router(storage.clone(), js.clone(), metrics.clone()).await;
     let id = Uuid::new_v4();
     let body = chunk(&first, id, &stylesheet);
     assert_eq!(
