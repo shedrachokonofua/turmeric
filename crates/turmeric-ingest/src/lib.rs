@@ -10,4 +10,4 @@ pub mod serve;
 pub mod stream;
 
 #[cfg(test)]
-pub mod test_support;
+mod test_support;

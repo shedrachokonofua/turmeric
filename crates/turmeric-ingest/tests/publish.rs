@@ -25,6 +25,9 @@ use turmeric_ingest::pipeline::Limits;
 use turmeric_ingest::stream::{self, StreamSettings};
 
 
+#[path = "../src/test_support.rs"]
+mod test_support;
+
 static STREAM: Mutex<()> = Mutex::const_new(());
 
 const ORIGIN: &str = "http://127.0.0.1:4173";
@@ -109,7 +112,7 @@ async fn harness(
             max_events_per_batch: 500,
             max_json_depth: 32,
         }),
-        projects: turmeric_ingest::test_support::projects(project, ORIGIN, KEY).await?,
+        projects: test_support::projects(project, ORIGIN, KEY).await?,
         jetstream: Some(js.clone()),
         body_timeout: Duration::from_secs(10),
         max_raw_bytes: 524_288,
