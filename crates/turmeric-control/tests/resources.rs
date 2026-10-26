@@ -139,13 +139,8 @@ async fn patches_validate_version_and_audit_atomically() {
     // Every resource mutator writes its audit row in the same transaction.
     let added = c.add_signing_key(id, &actor).await.unwrap();
     c.rotate_signing_key(id, &actor).await.unwrap();
-    c.revoke_signing_key(id, &added.kid, &actor)
-        .await
-        .unwrap();
-    let credential = c
-        .create_edge_credential(id, "edge", &actor)
-        .await
-        .unwrap();
+    c.revoke_signing_key(id, &added.kid, &actor).await.unwrap();
+    let credential = c.create_edge_credential(id, "edge", &actor).await.unwrap();
     c.revoke_edge_credential(id, credential.credential.id, &actor)
         .await
         .unwrap();
@@ -172,13 +167,12 @@ async fn patches_validate_version_and_audit_atomically() {
             "missing audit action {action}"
         );
     }
-    let dump: String = sqlx::query_scalar(
-        "SELECT jsonb_agg(to_jsonb(a))::text FROM audit_log WHERE org_id = $1",
-    )
-    .bind(org.id)
-    .fetch_one(c.pool())
-    .await
-    .unwrap();
+    let dump: String =
+        sqlx::query_scalar("SELECT jsonb_agg(to_jsonb(a))::text FROM audit_log WHERE org_id = $1")
+            .bind(org.id)
+            .fetch_one(c.pool())
+            .await
+            .unwrap();
     assert!(!dump.contains(&credential.plaintext));
     let key_hex = added
         .key_bytes
