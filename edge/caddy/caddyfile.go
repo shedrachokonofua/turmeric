@@ -81,6 +81,10 @@ func (h *Handler) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 		}
 	}
 
+	if h.Project == "" {
+		return d.Err("project UUID is required")
+	}
+
 	return nil
 }
 

@@ -19,7 +19,7 @@ var testSigningKey = []byte(strings.Repeat("k", 32))
 
 func provisionRouteHandler(t *testing.T, api, ingest string) *Handler {
 	t.Helper()
-	h := &Handler{API: api, Credential: "secret", Ingest: ingest}
+	h := &Handler{API: api, Credential: "secret", Project: testProjectID, Ingest: ingest}
 	ctx, cancel := caddy.NewContext(caddy.Context{Context: context.Background()})
 	t.Cleanup(cancel)
 	if err := h.Provision(ctx); err != nil {

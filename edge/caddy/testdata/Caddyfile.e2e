@@ -11,6 +11,7 @@ http://127.0.0.1:4174 {
 	turmeric {
 		api http://127.0.0.1:8082
 		credential e2e-edge-credential-0001
+		project 56926871-0a0c-4b6f-bbad-714aacb38e21
 		ingest http://127.0.0.1:8081
 		identity_headers X-Auth-Request-User X-Auth-Request-Email
 		release e2e-1
@@ -27,6 +28,7 @@ http://127.0.0.1:4176 {
 	turmeric {
 		api http://127.0.0.1:8082
 		credential e2e-edge-credential-0001
+		project 56926871-0a0c-4b6f-bbad-714aacb38e21
 		ingest http://127.0.0.1:8081
 		identity_headers X-Auth-Request-User X-Auth-Request-Email
 		release e2e-1
@@ -38,6 +40,7 @@ http://127.0.0.1:4175 {
 	turmeric {
 		api http://127.0.0.1:1
 		credential e2e-edge-credential-0001
+		project 56926871-0a0c-4b6f-bbad-714aacb38e21
 		ingest http://127.0.0.1:8081
 		identity_headers X-Auth-Request-User X-Auth-Request-Email
 		release e2e-1

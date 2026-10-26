@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
 
@@ -19,6 +20,8 @@ const (
 )
 
 var defaultIdentityHeaders = []string{"X-Auth-Request-User", "X-Auth-Request-Email"}
+
+var projectIDPattern = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 
 // Handler implements the turmeric Caddy HTTP handler module.
 type Handler struct {
@@ -111,6 +114,9 @@ func (h *Handler) Validate() error {
 
 	if h.Credential == "" {
 		return fmt.Errorf("credential is required")
+	}
+	if !projectIDPattern.MatchString(h.Project) {
+		return fmt.Errorf("project must be a UUID")
 	}
 
 	if h.Ingest == "" {

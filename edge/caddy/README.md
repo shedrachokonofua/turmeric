@@ -74,7 +74,7 @@ turmeric {
 
 - `api` (required): URL of Turmeric API (e.g. `http://127.0.0.1:8082`). Must be `http` or `https` with a host.
 - `credential` (required): Edge credential token used to authenticate with Turmeric API.
-- `project` (required with `[control]`): Project UUID printed by `turmeric bootstrap project create`, sent as `X-Turmeric-Project` on configuration fetches. JSON uses `"project"` too. Omit only for the legacy static endpoint; this is not the ClickHouse project ID returned in the response.
+- `project` (required): Control-plane `projects.id` UUID printed by `turmeric bootstrap project create`, sent as `X-Turmeric-Project` on every configuration fetch, including the static path. JSON uses `"project"` too. Missing options fail Caddyfile adaptation; non-UUID values fail provisioning/validation. This is not the ClickHouse project ID returned in config and tokens.
 - `ingest` (required): URL of Turmeric Ingest service (e.g. `http://127.0.0.1:8081`). Must be `http` or `https` with a host.
 - `identity_headers` (optional): Headers populated by upstream authentication gateways that identify the user (defaults to `X-Auth-Request-User` and `X-Auth-Request-Email`).
 - `release` (optional): Release/version identifier, supporting request placeholders such as `{http.request.uri.path}`. Environment placeholders resolve during provisioning; request placeholders remain for per-request resolution. Emitted as `release` in injected bootstrap JSON (`null` when unset).
@@ -113,6 +113,7 @@ http://example.com {
     turmeric {
         api http://127.0.0.1:8082
         credential edge-credential-secret
+        project 56926871-0a0c-4b6f-bbad-714aacb38e21
         ingest http://127.0.0.1:8081
         identity_headers X-Auth-Request-User X-Auth-Request-Email
     }

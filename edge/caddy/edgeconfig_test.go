@@ -23,9 +23,11 @@ func edgeConfigDocument(t *testing.T, kid string) map[string]any {
 	return map[string]any{"v": 1, "project": "project", "signing_key": map[string]any{"kid": kid, "key": base64.RawURLEncoding.EncodeToString(key)}, "allowed_origins": []string{"https://example.com"}, "token_ttl_secs": 60, "consent": map[string]any{"mode": "opt_in"}, "sdk": map[string]any{"path": "/_turmeric/s/0123456789abcdef.js", "integrity": "sha384-" + strings.Repeat("A", 64)}, "remote_config": signed, "max_age_secs": 10}
 }
 
+const testProjectID = "56926871-0a0c-4b6f-bbad-714aacb38e21"
+
 func newTestEdgeCache(t *testing.T, server *httptest.Server, now func() time.Time) *EdgeConfigCache {
 	t.Helper()
-	cache, err := NewEdgeConfigCache(server.URL+"/", "secret", "", time.Second, server.Client(), now)
+	cache, err := NewEdgeConfigCache(server.URL+"/", "secret", testProjectID, time.Second, server.Client(), now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -38,6 +40,9 @@ func TestEdgeConfigResponse(t *testing.T) {
 	var calls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
+		if r.Header.Get("X-Turmeric-Project") != testProjectID {
+			t.Errorf("project header = %q, want %q", r.Header.Get("X-Turmeric-Project"), testProjectID)
+		}
 		if r.Method != http.MethodGet || r.URL.RequestURI() != "/api/v1/edge/config" || r.Header.Get("Authorization") != "Bearer secret" {
 			t.Errorf("unexpected request: %s %s authorization=%q", r.Method, r.URL, r.Header.Get("Authorization"))
 		}
@@ -186,7 +191,7 @@ func TestEdgeConfigRotationAndStaleBounds(t *testing.T) {
 		case 2:
 			json.NewEncoder(w).Encode(second)
 		default:
-			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
 		}
 	}))
 	defer server.Close()
@@ -242,7 +247,7 @@ func TestEdgeConfigColdFailureCaching(t *testing.T) {
 	var calls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
-		http.Error(w, "unavailable", http.StatusServiceUnavailable)
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
 	}))
 	defer server.Close()
 	now := time.Unix(1000, 0)
@@ -266,7 +271,7 @@ func TestEdgeConfigFetchTimeout(t *testing.T) {
 	canceled := make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { <-r.Context().Done(); close(canceled) }))
 	defer server.Close()
-	cache, err := NewEdgeConfigCache(server.URL, "secret", "", 50*time.Millisecond, server.Client(), nil)
+	cache, err := NewEdgeConfigCache(server.URL, "secret", testProjectID, 50*time.Millisecond, server.Client(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

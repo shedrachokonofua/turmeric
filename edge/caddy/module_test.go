@@ -18,6 +18,7 @@ func TestHandlerProvisionDefaults(t *testing.T) {
 	h := &Handler{
 		API:        "http://127.0.0.1:8082",
 		Credential: "cred",
+		Project:    testProjectID,
 		Ingest:     "http://127.0.0.1:8081",
 	}
 
@@ -52,6 +53,7 @@ func TestHandlerProvisionEnvReplacements(t *testing.T) {
 	h := &Handler{
 		API:        "{env.TEST_API}",
 		Credential: "{env.TEST_CRED}",
+		Project:    testProjectID,
 		Ingest:     "{env.TEST_INGEST}",
 		Release:    "{env.TEST_RELEASE}-{http.request.uri.path}",
 	}
@@ -85,11 +87,13 @@ func TestHandlerValidateErrors(t *testing.T) {
 		name string
 		h    Handler
 	}{
-		{"missing api", Handler{Credential: "c", Ingest: "http://ingest"}},
-		{"invalid api scheme", Handler{API: "ftp://api", Credential: "c", Ingest: "http://ingest"}},
-		{"missing credential", Handler{API: "http://api", Ingest: "http://ingest"}},
-		{"missing ingest", Handler{API: "http://api", Credential: "c"}},
-		{"invalid ingest scheme", Handler{API: "http://api", Credential: "c", Ingest: "ftp://ingest"}},
+		{"missing api", Handler{Project: testProjectID, Credential: "c", Ingest: "http://ingest"}},
+		{"invalid api scheme", Handler{Project: testProjectID, API: "ftp://api", Credential: "c", Ingest: "http://ingest"}},
+		{"missing credential", Handler{Project: testProjectID, API: "http://api", Ingest: "http://ingest"}},
+		{"missing ingest", Handler{Project: testProjectID, API: "http://api", Credential: "c"}},
+		{"invalid ingest scheme", Handler{Project: testProjectID, API: "http://api", Credential: "c", Ingest: "ftp://ingest"}},
+		{"missing project", Handler{API: "http://api", Credential: "c", Ingest: "http://ingest"}},
+		{"invalid project", Handler{Project: "e2e", API: "http://api", Credential: "c", Ingest: "http://ingest"}},
 	}
 
 	for _, tc := range cases {
@@ -138,7 +142,7 @@ func TestHandlerOfflineProvisionAndPassThrough(t *testing.T) {
 		t.Error("handler contacted an offline service")
 	}))
 	server.Close()
-	h := &Handler{API: server.URL, Ingest: server.URL, Credential: "credential"}
+	h := &Handler{API: server.URL, Ingest: server.URL, Credential: "credential", Project: testProjectID}
 	ctx, cancel := caddy.NewContext(caddy.Context{Context: context.Background()})
 	defer cancel()
 	if err := h.Provision(ctx); err != nil {
@@ -172,6 +176,7 @@ func TestHandlerServeHTTPPassThrough(t *testing.T) {
 	h := &Handler{
 		API:        "http://127.0.0.1:8082",
 		Credential: "cred",
+		Project:    testProjectID,
 		Ingest:     "http://127.0.0.1:8081",
 	}
 
@@ -210,7 +215,7 @@ func TestConfiguredProjectAuthenticatesConfigFetch(t *testing.T) {
 		json.NewEncoder(w).Encode(doc)
 	}))
 	defer server.Close()
-	for _, selector := range []string{"", "project {env.TURMERIC_TEST_PROJECT}"} {
+	for _, selector := range []string{"project " + project, "project {env.TURMERIC_TEST_PROJECT}"} {
 		h := new(Handler)
 		if err := h.UnmarshalCaddyfile(caddyfile.NewTestDispenser("turmeric {\napi " + server.URL + "\ncredential secret\ningest " + server.URL + "\n" + selector + "\n}")); err != nil {
 			t.Fatal(err)
@@ -222,11 +227,7 @@ func TestConfiguredProjectAuthenticatesConfigFetch(t *testing.T) {
 		}
 		config, ok := h.edgeConfig.Get(context.Background())
 		cancel()
-		if selector == "" {
-			if ok {
-				t.Fatal("DB endpoint accepted a missing project selector")
-			}
-		} else if !ok || config.SigningKey.Kid != "db-key" || config.Project != "project" {
+		if !ok || config.SigningKey.Kid != "db-key" || config.Project != "project" {
 			t.Fatalf("configured UUID did not load the ClickHouse project configuration: %+v, %v", config, ok)
 		}
 	}
