@@ -199,6 +199,10 @@ async fn resolution_and_issuance_preserve_boundaries() {
         .create_org(&suffix, "Org", &Actor::Platform)
         .await
         .unwrap();
+    let other = c
+        .create_org(&format!("{suffix}-other"), "Other", &Actor::Platform)
+        .await
+        .unwrap();
     let p = c
         .create_project(
             NewProject {
@@ -233,13 +237,9 @@ async fn resolution_and_issuance_preserve_boundaries() {
             .id,
         p.project.id
     );
-    assert!(
-        c.list_orgs(&principal)
-            .await
-            .unwrap()
-            .iter()
-            .any(|o| o.id == org.id)
-    );
+    let seen = c.list_orgs(&principal).await.unwrap();
+    assert!(seen.iter().any(|o| o.id == org.id));
+    assert!(seen.iter().any(|o| o.id == other.id));
     principal.project = Some(Uuid::new_v4());
     assert!(matches!(
         c.resolve_project(p.project.id, &principal, Role::Viewer, Scope::ProjectsRead)
@@ -259,6 +259,14 @@ async fn resolution_and_issuance_preserve_boundaries() {
         .await
         .unwrap();
     principal.actor = Actor::Member(member.id);
+    let listed = c.list_orgs(&principal).await.unwrap();
+    assert_eq!(listed.iter().map(|o| o.id).collect::<Vec<_>>(), vec![org.id]);
+    let mut unscoped = principal.clone();
+    unscoped.scopes.clear();
+    assert!(matches!(
+        c.list_orgs(&unscoped).await,
+        Err(Error::Unauthorized)
+    ));
     let new = || NewApiToken {
         org: org.id,
         actor: Actor::Platform,
