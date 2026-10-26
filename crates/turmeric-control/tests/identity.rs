@@ -26,7 +26,11 @@ async fn setup() -> Option<(Control, Uuid)> {
     let control = Control::connect(&url).await.expect("connect to Postgres");
     control.migrate().await.expect("migrate the control schema");
     let org = control
-        .create_org(&format!("identity-{}", Uuid::new_v4().simple()), "Identity")
+        .create_org(
+            &format!("identity-{}", Uuid::new_v4().simple()),
+            "Identity",
+            &Actor::Platform,
+        )
         .await
         .expect("create org");
     Some((control, org.id))
@@ -253,7 +257,11 @@ async fn service_accounts_and_project_pinning_stay_in_their_org() {
     assert!(control.authenticate(&created.plaintext).await.is_err());
 
     let other = control
-        .create_org(&format!("other-{}", Uuid::new_v4().simple()), "Other")
+        .create_org(
+            &format!("other-{}", Uuid::new_v4().simple()),
+            "Other",
+            &Actor::Platform,
+        )
         .await
         .expect("create second org");
     assert!(
@@ -267,14 +275,17 @@ async fn service_accounts_and_project_pinning_stay_in_their_org() {
         "a service account cannot back a token in another org"
     );
     let project = control
-        .create_project(NewProject {
-            org_id: other.id,
-            slug: "app".to_owned(),
-            name: "App".to_owned(),
-            ch_project_id: format!("ch-{}", Uuid::new_v4().simple()),
-            origins: vec!["https://example.test".to_owned()],
-            settings: ProjectSettings::default(),
-        })
+        .create_project(
+            NewProject {
+                org_id: other.id,
+                slug: "app".to_owned(),
+                name: "App".to_owned(),
+                ch_project_id: format!("ch-{}", Uuid::new_v4().simple()),
+                origins: vec!["https://example.test".to_owned()],
+                settings: ProjectSettings::default(),
+            },
+            &Actor::Platform,
+        )
         .await
         .expect("create project");
     let mut pinned = token_for(other.id, Actor::Platform);
@@ -336,9 +347,10 @@ fn authorization_matrix_denies_writes_and_cross_org() {
                         allowed,
                         "role {role:?} min {min_role:?} scope {scope:?}"
                     );
-                    assert!(
-                        require(&principal, min_role, scope, other).is_err(),
-                        "cross-org access must fail"
+                    assert_eq!(
+                        require(&principal, min_role, scope, other).is_ok(),
+                        actor == Actor::Platform && allowed,
+                        "only platform actors can cross orgs, retaining scope/role checks"
                     );
                 }
             }

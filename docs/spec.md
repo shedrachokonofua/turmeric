@@ -451,6 +451,27 @@ M4 identity library and bootstrap:
 - OIDC login/config consumption waits for the M6 UI. SCIM remains tracked for a
   later milestone with a real IdP; neither is implemented by bootstrap.
 
+Control resource library prerequisites:
+- Org/project creation and PATCH, signing-key changes and edge-credential
+  changes now require an audit actor; each mutation and its secret-free audit
+  row commit in the same Postgres transaction, as identity mutations do.
+- `ProjectPatch` replaces supplied origins/settings and preserves omitted
+  fields. Origins must be canonical browser origins. Settings validate all
+  fourteen remote-config keys; the library owns the version and increments it
+  only when the remote-config document changes, under the project row lock.
+- `resolve_project` and `resolve_ch_project` conceal cross-tenant and pinned
+  project mismatches as not-found, then apply `require` for role/scope checks.
+  Platform actors can list all orgs and cross org boundaries, but cannot bypass
+  scope or role checks. Other resource reads/mutations require route-level
+  authorization before calling the library.
+- HTTP token creation uses `issue_api_token`: scopes, role ceiling and project
+  pin cannot exceed the issuer's, and tenant actors cannot mint platform tokens.
+  Actor-only `create_api_token` is the trusted bootstrap primitive. Composite
+  foreign keys keep token subjects and project pins inside the token's org.
+  Token lists include actor, org, project, scopes, role ceiling and
+  timestamps, never hashes or plaintext. Authentication updates usage
+  timestamps best-effort outside mutation transactions.
+
 ## 11. Query compiler and API
 
 - **Insight spec** (`spec/insight.schema.json`, versioned): the contract for every chart type. The UI edits specs, OpenTofu stores them, MCP agents fill them in, alerts and scouts evaluate them.

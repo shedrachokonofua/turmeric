@@ -34,18 +34,25 @@ fn suffix() -> String {
 async fn seed(control: &Control, settings: ProjectSettings) -> CreatedProject {
     let suffix = suffix();
     let org = control
-        .create_org(&format!("org-{suffix}"), "Test org")
+        .create_org(
+            &format!("org-{suffix}"),
+            "Test org",
+            &turmeric_control::Actor::Platform,
+        )
         .await
         .expect("create org");
     control
-        .create_project(NewProject {
-            org_id: org.id,
-            slug: format!("project-{suffix}"),
-            name: "Test project".into(),
-            ch_project_id: format!("ch-{suffix}"),
-            origins: vec!["https://b.test".into(), "https://a.test".into()],
-            settings,
-        })
+        .create_project(
+            NewProject {
+                org_id: org.id,
+                slug: format!("project-{suffix}"),
+                name: "Test project".into(),
+                ch_project_id: format!("ch-{suffix}"),
+                origins: vec!["https://b.test".into(), "https://a.test".into()],
+                settings,
+            },
+            &turmeric_control::Actor::Platform,
+        )
         .await
         .expect("create project")
 }
@@ -107,7 +114,11 @@ async fn edge_credentials_store_only_the_hash_and_revoke_is_immediate() {
     let created = seed(&control, ProjectSettings::default()).await;
     let other = seed(&control, ProjectSettings::default()).await;
     let credential = control
-        .create_edge_credential(created.project.id, "test")
+        .create_edge_credential(
+            created.project.id,
+            "test",
+            &turmeric_control::Actor::Platform,
+        )
         .await
         .expect("create credential");
     let secret = credential.secret.clone();
@@ -156,7 +167,11 @@ async fn edge_credentials_store_only_the_hash_and_revoke_is_immediate() {
     ));
 
     control
-        .revoke_edge_credential(created.project.id, credential.credential.id)
+        .revoke_edge_credential(
+            created.project.id,
+            credential.credential.id,
+            &turmeric_control::Actor::Platform,
+        )
         .await
         .expect("revoke");
     assert!(matches!(
@@ -165,7 +180,11 @@ async fn edge_credentials_store_only_the_hash_and_revoke_is_immediate() {
     ));
     assert!(matches!(
         control
-            .revoke_edge_credential(created.project.id, Uuid::new_v4())
+            .revoke_edge_credential(
+                created.project.id,
+                Uuid::new_v4(),
+                &turmeric_control::Actor::Platform
+            )
             .await,
         Err(Error::NotFound("edge credential"))
     ));
@@ -182,7 +201,7 @@ async fn rotation_keeps_the_old_key_and_leaves_exactly_one_active() {
     let old_bytes = created.signing_key.key_bytes.clone();
 
     let new_key = control
-        .rotate_signing_key(created.project.id)
+        .rotate_signing_key(created.project.id, &turmeric_control::Actor::Platform)
         .await
         .expect("rotate");
     assert!(new_key.active);
@@ -209,7 +228,11 @@ async fn rotation_keeps_the_old_key_and_leaves_exactly_one_active() {
         .edge_authenticate(
             created.project.id,
             &control
-                .create_edge_credential(created.project.id, "rotation")
+                .create_edge_credential(
+                    created.project.id,
+                    "rotation",
+                    &turmeric_control::Actor::Platform,
+                )
                 .await
                 .expect("credential")
                 .secret,
@@ -221,17 +244,29 @@ async fn rotation_keeps_the_old_key_and_leaves_exactly_one_active() {
 
     assert!(matches!(
         control
-            .revoke_signing_key(created.project.id, &new_key.kid)
+            .revoke_signing_key(
+                created.project.id,
+                &new_key.kid,
+                &turmeric_control::Actor::Platform
+            )
             .await,
         Err(Error::Invalid(_))
     ));
     control
-        .revoke_signing_key(created.project.id, &old_kid)
+        .revoke_signing_key(
+            created.project.id,
+            &old_kid,
+            &turmeric_control::Actor::Platform,
+        )
         .await
         .expect("retire the old key");
     assert!(matches!(
         control
-            .revoke_signing_key(created.project.id, &old_kid)
+            .revoke_signing_key(
+                created.project.id,
+                &old_kid,
+                &turmeric_control::Actor::Platform
+            )
             .await,
         Err(Error::NotFound("signing key"))
     ));
@@ -246,7 +281,12 @@ async fn adding_a_key_leaves_it_inactive_until_rotation() -> Result<()> {
     let created = seed(&control, ProjectSettings::default()).await;
     let kid = format!("k-{}", Uuid::new_v4().simple());
     let key = control
-        .add_signing_key(created.project.id, &kid, vec![7u8; 32])
+        .add_signing_key(
+            created.project.id,
+            &kid,
+            vec![7u8; 32],
+            &turmeric_control::Actor::Platform,
+        )
         .await?;
     assert!(!key.active);
     let keys = control.signing_keys(created.project.id).await?;

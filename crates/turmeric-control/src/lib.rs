@@ -18,7 +18,9 @@ use uuid::Uuid;
 
 mod identity;
 mod migrate;
+mod resources;
 pub use identity::*;
+pub use resources::*;
 /// The exact remote-configuration keys `spec/edge.md` defines.
 pub const REMOTE_CONFIG_KEYS: [&str; 14] = [
     "autocapture",
@@ -112,21 +114,34 @@ impl Control {
         migrate::migrate_schema(&self.pool).await
     }
 
-    pub async fn create_org(&self, slug: &str, name: &str) -> Result<Org> {
+    pub async fn create_org(&self, slug: &str, name: &str, actor: &Actor) -> Result<Org> {
         validate_slug(slug, "org.slug")?;
         if name.trim().is_empty() {
             return Err(invalid("org.name must not be empty"));
         }
         let id = Uuid::new_v4();
+        let mut tx = self.pool.begin().await?;
         let row = sqlx::query(
             "INSERT INTO orgs (id, slug, name) VALUES ($1, $2, $3) RETURNING created_at",
         )
         .bind(id)
         .bind(slug)
         .bind(name)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await
         .map_err(conflict)?;
+        emit(
+            &mut tx,
+            AuditEvent {
+                org: id,
+                project: None,
+                actor: actor.clone(),
+                resource_id: id,
+                details: AuditDetails::OrgCreated,
+            },
+        )
+        .await?;
+        tx.commit().await?;
         Ok(Org {
             id,
             slug: slug.to_owned(),
@@ -153,7 +168,7 @@ impl Control {
 
     /// Creates the project, its origins, settings and first (active) signing
     /// key in one transaction.
-    pub async fn create_project(&self, new: NewProject) -> Result<CreatedProject> {
+    pub async fn create_project(&self, new: NewProject, actor: &Actor) -> Result<CreatedProject> {
         validate_slug(&new.slug, "project.slug")?;
         validate_slug(&new.ch_project_id, "project.ch_project_id")?;
         if new.name.trim().is_empty() {
@@ -200,6 +215,17 @@ impl Control {
         .bind(&kid)
         .bind(&key_bytes)
         .execute(&mut *transaction)
+        .await?;
+        emit(
+            &mut transaction,
+            AuditEvent {
+                org: new.org_id,
+                project: Some(project_id),
+                actor: actor.clone(),
+                resource_id: project_id,
+                details: AuditDetails::ProjectCreated,
+            },
+        )
         .await?;
         transaction.commit().await?;
 
@@ -314,6 +340,7 @@ impl Control {
         project_id: Uuid,
         kid: &str,
         key_bytes: Vec<u8>,
+        actor: &Actor,
     ) -> Result<SigningKey> {
         if kid.trim().is_empty() {
             return Err(invalid("signing key kid must not be empty"));
@@ -321,7 +348,8 @@ impl Control {
         if key_bytes.len() < 32 {
             return Err(invalid("signing key must be at least 32 bytes"));
         }
-        ensure_project(&self.pool, project_id).await?;
+        let mut tx = self.pool.begin().await?;
+        let org = project_org(&mut tx, project_id).await?;
         let row = sqlx::query(
             "INSERT INTO signing_keys (project_id, kid, key_bytes, active)
              VALUES ($1, $2, $3, false) RETURNING created_at",
@@ -329,9 +357,21 @@ impl Control {
         .bind(project_id)
         .bind(kid)
         .bind(&key_bytes)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await
         .map_err(conflict)?;
+        emit(
+            &mut tx,
+            AuditEvent {
+                org,
+                project: Some(project_id),
+                actor: actor.clone(),
+                resource_id: project_id,
+                details: AuditDetails::SigningKeyAdded,
+            },
+        )
+        .await?;
+        tx.commit().await?;
         Ok(SigningKey {
             project_id,
             kid: kid.to_owned(),
@@ -343,7 +383,7 @@ impl Control {
 
     /// Inserts a new active key and marks the previous one inactive. The
     /// project row lock serializes concurrent rotations.
-    pub async fn rotate_signing_key(&self, project_id: Uuid) -> Result<SigningKey> {
+    pub async fn rotate_signing_key(&self, project_id: Uuid, actor: &Actor) -> Result<SigningKey> {
         let (kid, key_bytes) = generate_key();
         let mut transaction = self.pool.begin().await?;
         let locked: Option<Uuid> =
@@ -367,6 +407,18 @@ impl Control {
         .bind(&key_bytes)
         .fetch_one(&mut *transaction)
         .await?;
+        let org = project_org(&mut transaction, project_id).await?;
+        emit(
+            &mut transaction,
+            AuditEvent {
+                org,
+                project: Some(project_id),
+                actor: actor.clone(),
+                resource_id: project_id,
+                details: AuditDetails::SigningKeyRotated,
+            },
+        )
+        .await?;
         transaction.commit().await?;
         Ok(SigningKey {
             project_id,
@@ -379,13 +431,20 @@ impl Control {
 
     /// Deletes an inactive key. The active key must be rotated first, so a
     /// project always has exactly one key that verifies.
-    pub async fn revoke_signing_key(&self, project_id: Uuid, kid: &str) -> Result<()> {
+    pub async fn revoke_signing_key(
+        &self,
+        project_id: Uuid,
+        kid: &str,
+        actor: &Actor,
+    ) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        let org = project_org(&mut tx, project_id).await?;
         let active: Option<bool> = sqlx::query_scalar(
             "SELECT active FROM signing_keys WHERE project_id = $1 AND kid = $2",
         )
         .bind(project_id)
         .bind(kid)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await?;
         match active {
             None => Err(Error::NotFound("signing key")),
@@ -394,8 +453,20 @@ impl Control {
                 sqlx::query("DELETE FROM signing_keys WHERE project_id = $1 AND kid = $2")
                     .bind(project_id)
                     .bind(kid)
-                    .execute(&self.pool)
+                    .execute(&mut *tx)
                     .await?;
+                emit(
+                    &mut tx,
+                    AuditEvent {
+                        org,
+                        project: Some(project_id),
+                        actor: actor.clone(),
+                        resource_id: project_id,
+                        details: AuditDetails::SigningKeyRevoked,
+                    },
+                )
+                .await?;
+                tx.commit().await?;
                 Ok(())
             }
         }
@@ -407,6 +478,7 @@ impl Control {
         &self,
         project_id: Uuid,
         name: &str,
+        actor: &Actor,
     ) -> Result<CreatedEdgeCredential> {
         if name.trim().is_empty() {
             return Err(invalid("edge credential name must not be empty"));
@@ -414,6 +486,8 @@ impl Control {
         let secret = generate_secret();
         let secret_hash = Sha256::digest(secret.as_bytes()).to_vec();
         let id = Uuid::new_v4();
+        let mut tx = self.pool.begin().await?;
+        let org = project_org(&mut tx, project_id).await?;
         let row = sqlx::query(
             "INSERT INTO edge_credentials (id, project_id, name, secret_hash)
              SELECT $1, project.id, $3, $4 FROM projects project WHERE project.id = $2
@@ -423,12 +497,24 @@ impl Control {
         .bind(project_id)
         .bind(name)
         .bind(&secret_hash)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(conflict)?;
         let Some(row) = row else {
             return Err(Error::NotFound("project"));
         };
+        emit(
+            &mut tx,
+            AuditEvent {
+                org,
+                project: Some(project_id),
+                actor: actor.clone(),
+                resource_id: id,
+                details: AuditDetails::EdgeCredentialCreated,
+            },
+        )
+        .await?;
+        tx.commit().await?;
         Ok(CreatedEdgeCredential {
             credential: EdgeCredential {
                 id,
@@ -467,18 +553,33 @@ impl Control {
         &self,
         project_id: Uuid,
         credential_id: Uuid,
+        actor: &Actor,
     ) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        let org = project_org(&mut tx, project_id).await?;
         let result = sqlx::query(
             "UPDATE edge_credentials SET revoked_at = COALESCE(revoked_at, now())
              WHERE id = $1 AND project_id = $2",
         )
         .bind(credential_id)
         .bind(project_id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
         if result.rows_affected() == 0 {
             return Err(Error::NotFound("edge credential"));
         }
+        emit(
+            &mut tx,
+            AuditEvent {
+                org,
+                project: Some(project_id),
+                actor: actor.clone(),
+                resource_id: credential_id,
+                details: AuditDetails::EdgeCredentialRevoked,
+            },
+        )
+        .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -903,16 +1004,12 @@ fn u32_from(row: &sqlx::postgres::PgRow, name: &str) -> Result<u32> {
     u32::try_from(value).map_err(|_| invalid(format!("database column {name} is negative")))
 }
 
-async fn ensure_project(pool: &PgPool, project_id: Uuid) -> Result<()> {
-    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM projects WHERE id = $1)")
-        .bind(project_id)
-        .fetch_one(pool)
-        .await?;
-    if exists {
-        Ok(())
-    } else {
-        Err(Error::NotFound("project"))
-    }
+async fn project_org(tx: &mut Transaction<'_, Postgres>, project: Uuid) -> Result<Uuid> {
+    sqlx::query_scalar("SELECT org_id FROM projects WHERE id = $1 FOR UPDATE")
+        .bind(project)
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or(Error::NotFound("project"))
 }
 
 /// 32 bytes from two v4 UUIDs: 244 random bits, ample for a signing key.
