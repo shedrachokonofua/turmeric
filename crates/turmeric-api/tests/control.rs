@@ -776,18 +776,18 @@ async fn http_definition_mirror_and_row_policies() {
         "/api/v1/projects/{}/definitions/virtual-events/retry",
         projects[0].id
     );
-    assert_eq!(
-        send(
+    for (version, revision) in [(1, 5), (2, 6)] {
+        let (status, body) = send(
             &app,
             "PUT",
             &retry_path,
             &token,
-            json!({"definition":{"revision":5}}),
+            json!({"definition":{"revision":revision}}),
         )
-        .await
-        .0,
-        StatusCode::OK
-    );
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["version"], version);
+    }
     let unavailable = clickhouse::Client::default().with_url("http://127.0.0.1:1");
     assert!(mirror.poll(&c, &unavailable).await.is_err());
     mirror.poll(&c, &admin).await.unwrap();
@@ -800,7 +800,7 @@ async fn http_definition_mirror_and_row_policies() {
     assert_eq!(
         retried,
         State {
-            version: 5,
+            version: 2,
             deleted: 0
         }
     );
