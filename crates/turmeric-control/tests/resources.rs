@@ -137,7 +137,16 @@ async fn patches_validate_version_and_audit_atomically() {
     assert_eq!(c.settings(id).await.unwrap().remote_config_version, 2);
 
     // Every resource mutator writes its audit row in the same transaction.
-    let added = c.add_signing_key(id, &actor).await.unwrap();
+    let key_bytes = vec![7u8; 32];
+    let added = c
+        .add_signing_key(
+            id,
+            &format!("k-{}", Uuid::new_v4().simple()),
+            key_bytes.clone(),
+            &actor,
+        )
+        .await
+        .unwrap();
     c.rotate_signing_key(id, &actor).await.unwrap();
     c.revoke_signing_key(id, &added.kid, &actor).await.unwrap();
     let credential = c.create_edge_credential(id, "edge", &actor).await.unwrap();
@@ -173,9 +182,8 @@ async fn patches_validate_version_and_audit_atomically() {
             .fetch_one(c.pool())
             .await
             .unwrap();
-    assert!(!dump.contains(&credential.plaintext));
-    let key_hex = added
-        .key_bytes
+    assert!(!dump.contains(&credential.secret));
+    let key_hex = key_bytes
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
