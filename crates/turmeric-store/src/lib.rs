@@ -2,6 +2,7 @@
 //! insert that is safe to repeat, and the JetStream writer that drives it.
 
 pub mod capture;
+pub mod definitions;
 pub mod insert;
 pub mod migrate;
 pub mod replay;

@@ -30,6 +30,7 @@ turmeric-token.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+turmeric-chaccess.workspace = true
 sqlx.workspace = true
 chrono.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

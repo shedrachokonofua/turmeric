@@ -606,3 +606,297 @@ async fn definitions_crud() {
         }
     }
 }
+
+#[tokio::test]
+async fn http_definition_mirror_and_row_policies() {
+    let (Ok(pg), Ok(ch)) = (
+        std::env::var("TURMERIC_DATABASE_URL"),
+        std::env::var("TURMERIC_CLICKHOUSE_URL"),
+    ) else {
+        assert_ne!(
+            std::env::var("TURMERIC_REQUIRE_SERVICES").as_deref(),
+            Ok("1")
+        );
+        return;
+    };
+    let c = Control::connect(&pg).await.unwrap();
+    c.migrate().await.unwrap();
+    let admin = clickhouse::Client::default().with_url(&ch);
+    turmeric_store::migrate(&admin).await.unwrap();
+    let suffix = Uuid::new_v4().simple().to_string();
+    let org = c
+        .create_org(&format!("mirror-{suffix}"), "Mirror", &Actor::Platform)
+        .await
+        .unwrap();
+    let mut projects = Vec::new();
+    for label in ["a", "b"] {
+        projects.push(
+            c.create_project(
+                turmeric_control::NewProject {
+                    org_id: org.id,
+                    slug: label.into(),
+                    name: label.into(),
+                    ch_project_id: format!("mirror-{label}-{suffix}"),
+                    origins: vec!["https://example.test".into()],
+                    settings: turmeric_control::ProjectSettings::default(),
+                },
+                &Actor::Platform,
+            )
+            .await
+            .unwrap()
+            .project,
+        );
+    }
+    let token = c
+        .create_api_token(
+            NewApiToken {
+                org: org.id,
+                actor: Actor::Platform,
+                scopes: Scope::ALL.to_vec(),
+                project: None,
+                min_role: Role::Owner,
+                expires_at: None,
+            },
+            &Actor::Platform,
+        )
+        .await
+        .unwrap()
+        .plaintext;
+    let app = app(Some(c.clone()));
+    let mut mirror = turmeric_store::definitions::Mirror::default();
+    #[derive(clickhouse::Row, serde::Deserialize, Debug, PartialEq)]
+    struct State {
+        version: u64,
+        deleted: u8,
+    }
+    for (kind, table) in [
+        ("virtual-events", "virtual_events"),
+        ("property-rules", "property_rules"),
+        ("lookup-tables", "lookup_tables"),
+        ("endpoint-patterns", "endpoint_patterns"),
+    ] {
+        let path = format!(
+            "/api/v1/projects/{}/definitions/{kind}/test%3F%3F%3Ffields",
+            projects[0].id
+        );
+        // Exceed ClickHouse's 256 KiB formatted-insert buffer for both parent
+        // definitions and lookup values, while staying within the HTTP limit.
+        let payload = format!("/search?q=??fields{}", "x".repeat(300_000));
+        for (version, method) in [(1, "PUT"), (2, "PUT"), (3, "DELETE"), (4, "PUT")] {
+            let rows = if kind == "lookup-tables" && version == 1 {
+                json!({"removed": 1, "kept": payload})
+            } else if kind == "lookup-tables" {
+                json!({"kept": payload})
+            } else {
+                json!({})
+            };
+            let (status, _) = send(
+                &app,
+                method,
+                &path,
+                &token,
+                json!({"definition":{"revision":version, "url":payload}, "rows":rows}),
+            )
+            .await;
+            assert_eq!(
+                status,
+                if method == "DELETE" {
+                    StatusCode::NO_CONTENT
+                } else {
+                    StatusCode::OK
+                }
+            );
+            mirror.poll(&c, &admin).await.unwrap();
+            // Replaying the inclusive boundary must not revive a removed key.
+            mirror.poll(&c, &admin).await.unwrap();
+            let state = admin
+                .query(&format!(
+                    "SELECT version, deleted FROM turmeric.{table} FINAL WHERE project_id = ?"
+                ))
+                .bind(&projects[0].ch_project_id)
+                .fetch_one::<State>()
+                .await
+                .unwrap();
+            assert_eq!(
+                state,
+                State {
+                    version,
+                    deleted: u8::from(method == "DELETE")
+                }
+            );
+            let key = if table == "endpoint_patterns" {
+                "pattern"
+            } else {
+                "name"
+            };
+            let name = admin
+                .query(&format!(
+                    "SELECT {key} FROM turmeric.{table} FINAL WHERE project_id = ?"
+                ))
+                .bind(&projects[0].ch_project_id)
+                .fetch_one::<String>()
+                .await
+                .unwrap();
+            assert_eq!(name, "test???fields");
+            if method != "DELETE" && matches!(table, "virtual_events" | "property_rules") {
+                let document = admin
+                    .query(&format!(
+                        "SELECT definition FROM turmeric.{table} FINAL WHERE project_id = ?"
+                    ))
+                    .bind(&projects[0].ch_project_id)
+                    .fetch_one::<String>()
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    serde_json::from_str::<Value>(&document).unwrap(),
+                    json!({"revision": version, "url": payload})
+                );
+            }
+            if kind == "lookup-tables" && method != "DELETE" {
+                let value = admin.query("SELECT value FROM turmeric.lookup_rows FINAL WHERE project_id = ? AND key = 'kept'")
+                    .bind(&projects[0].ch_project_id).fetch_one::<String>().await.unwrap();
+                assert_eq!(
+                    serde_json::from_str::<Value>(&value).unwrap(),
+                    json!(payload)
+                );
+            }
+            if kind == "lookup-tables" {
+                let removed = admin.query("SELECT version, deleted FROM turmeric.lookup_rows FINAL WHERE project_id = ? AND key = 'removed'")
+                    .bind(&projects[0].ch_project_id).fetch_one::<State>().await.unwrap();
+                assert_eq!(
+                    removed,
+                    State {
+                        version,
+                        deleted: u8::from(version != 1)
+                    }
+                );
+            }
+        }
+    }
+    for project in &projects {
+        turmeric_chaccess::ensure_project(&admin, project)
+            .await
+            .unwrap();
+        let credentials = turmeric_chaccess::ensure_project(&admin, project)
+            .await
+            .unwrap();
+        let reader = clickhouse::Client::default()
+            .with_url(&ch)
+            .with_user(credentials.user)
+            .with_password(credentials.password);
+        for table in [
+            "virtual_events",
+            "property_rules",
+            "lookup_tables",
+            "endpoint_patterns",
+            "lookup_rows",
+        ] {
+            let count = reader
+                .query(&format!(
+                    "SELECT count() FROM turmeric.{table} FINAL WHERE project_id = ?"
+                ))
+                .bind(&projects[0].ch_project_id)
+                .fetch_one::<u64>()
+                .await
+                .unwrap();
+            assert_eq!(
+                count,
+                if project.id == projects[0].id {
+                    if table == "lookup_rows" { 2 } else { 1 }
+                } else {
+                    0
+                }
+            );
+        }
+    }
+    // A failed insert must not advance the watermark: the retry re-sends the
+    // row that the failed poll left unsynced.
+    let retry_path = format!(
+        "/api/v1/projects/{}/definitions/virtual-events/retry",
+        projects[0].id
+    );
+    for (version, revision) in [(1, 5), (2, 6)] {
+        let (status, body) = send(
+            &app,
+            "PUT",
+            &retry_path,
+            &token,
+            json!({"definition":{"revision":revision}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["version"], version);
+    }
+    let unavailable = clickhouse::Client::default().with_url("http://127.0.0.1:1");
+    assert!(mirror.poll(&c, &unavailable).await.is_err());
+    let unsynced = admin
+        .query("SELECT count() FROM turmeric.virtual_events FINAL WHERE project_id = ? AND name = 'retry'")
+        .bind(&projects[0].ch_project_id)
+        .fetch_one::<u64>()
+        .await
+        .unwrap();
+    assert_eq!(unsynced, 0);
+    mirror.poll(&c, &admin).await.unwrap();
+    let retried = admin
+        .query("SELECT version, deleted FROM turmeric.virtual_events FINAL WHERE project_id = ? AND name = 'retry'")
+        .bind(&projects[0].ch_project_id)
+        .fetch_one::<State>()
+        .await
+        .unwrap();
+    assert_eq!(
+        retried,
+        State {
+            version: 2,
+            deleted: 0
+        }
+    );
+    // A restarted worker rebuilds the same latest state from retained PG rows
+    // and must not revive the removed lookup key.
+    turmeric_store::definitions::Mirror::default()
+        .poll(&c, &admin)
+        .await
+        .unwrap();
+    for (table, key) in [
+        ("virtual_events", "name"),
+        ("property_rules", "name"),
+        ("lookup_tables", "name"),
+        ("endpoint_patterns", "pattern"),
+    ] {
+        let state = admin
+            .query(&format!(
+                "SELECT version, deleted FROM turmeric.{table} FINAL WHERE project_id = ? AND {key} = ?"
+            ))
+            .bind(&projects[0].ch_project_id)
+            .bind("test???fields")
+            .fetch_one::<State>()
+            .await
+            .unwrap();
+        assert_eq!(
+            state,
+            State {
+                version: 4,
+                deleted: 0
+            }
+        );
+    }
+    let removed = admin
+        .query("SELECT version, deleted FROM turmeric.lookup_rows FINAL WHERE project_id = ? AND key = 'removed'")
+        .bind(&projects[0].ch_project_id)
+        .fetch_one::<State>()
+        .await
+        .unwrap();
+    assert_eq!(
+        removed,
+        State {
+            version: 4,
+            deleted: 1
+        }
+    );
+    // Equal timestamps spanning multiple pages require the UUID tie-breaker.
+    sqlx::query("INSERT INTO definitions (id, project_id, kind, name, definition, version, updated_at) SELECT gen_random_uuid(), $1, 'virtual-events', 'boundary-' || i, '{}'::jsonb, 1, '2090-01-01'::timestamptz FROM generate_series(1, 130) i")
+        .bind(projects[0].id).execute(c.pool()).await.unwrap();
+    mirror.poll(&c, &admin).await.unwrap();
+    let count = admin.query("SELECT count() FROM turmeric.virtual_events FINAL WHERE project_id = ? AND startsWith(name, 'boundary-')")
+        .bind(&projects[0].ch_project_id).fetch_one::<u64>().await.unwrap();
+    assert_eq!(count, 130);
+}

@@ -19,7 +19,7 @@ futures-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-tokio = { workspace = true, features = ["macros", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "time"] }
 tracing.workspace = true
 turmeric-protocol.workspace = true
 turmeric-symbolicate.workspace = true
