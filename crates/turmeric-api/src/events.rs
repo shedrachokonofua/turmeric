@@ -2,7 +2,7 @@
 //! over `turmeric.events`. Every query is bound to the configured project id.
 
 use axum::{
-    Json,
+    Extension, Json,
     extract::{Query, State},
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -13,6 +13,7 @@ use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use crate::{AppState, Problem};
+use turmeric_control::Principal;
 
 const DEFAULT_LIMIT: u32 = 50;
 const MAX_LIMIT: u32 = 500;
@@ -20,6 +21,7 @@ const DEFAULT_COUNTS_WINDOW: TimeDelta = TimeDelta::hours(24);
 
 #[derive(Debug, Deserialize)]
 pub struct ListParams {
+    project: Option<String>,
     limit: Option<u32>,
     cursor: Option<String>,
     event: Option<String>,
@@ -29,6 +31,7 @@ pub struct ListParams {
 
 #[derive(Debug, Deserialize)]
 pub struct CountsParams {
+    project: Option<String>,
     interval: Option<String>,
     from: Option<String>,
     to: Option<String>,
@@ -105,8 +108,12 @@ pub struct EventsPage {
 
 pub async fn list(
     State(state): State<AppState>,
+    principal: Option<Extension<Principal>>,
     Query(params): Query<ListParams>,
 ) -> Result<Json<EventsPage>, Problem> {
+    let project =
+        crate::access::events_project(&state, principal.as_ref(), params.project.as_deref())
+            .await?;
     let limit = parse_limit(params.limit)?;
     let cursor = params.cursor.as_deref().map(Cursor::decode).transpose()?;
     let since = params.since.as_deref().map(parse_time).transpose()?;
@@ -132,7 +139,7 @@ pub async fn list(
         filters.join(" AND "),
         limit + 1,
     );
-    let mut query = state.clickhouse.query(&sql).bind(state.project_id.as_ref());
+    let mut query = state.clickhouse.query(&sql).bind(project.as_str());
     if let Some(event) = &params.event {
         query = query.bind(event.as_str());
     }
@@ -231,8 +238,12 @@ struct CountPoint {
 
 pub async fn counts(
     State(state): State<AppState>,
+    principal: Option<Extension<Principal>>,
     Query(params): Query<CountsParams>,
 ) -> Result<Json<CountsResponse>, Problem> {
+    let project =
+        crate::access::events_project(&state, principal.as_ref(), params.project.as_deref())
+            .await?;
     let interval = Interval::parse(params.interval.as_deref())?;
     let to = match params.to.as_deref() {
         Some(raw) => parse_time(raw)?,
@@ -256,7 +267,7 @@ pub async fn counts(
     let rows: Vec<CountRow> = state
         .clickhouse
         .query(&sql)
-        .bind(state.project_id.as_ref())
+        .bind(project.as_str())
         .bind(from.timestamp_millis())
         .bind(to.timestamp_millis())
         .fetch_all()

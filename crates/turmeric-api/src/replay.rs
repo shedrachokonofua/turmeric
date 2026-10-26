@@ -18,6 +18,7 @@
 use std::collections::BTreeSet;
 use std::io;
 
+use axum::Extension;
 use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::http::{HeaderValue, StatusCode, header};
@@ -27,6 +28,7 @@ use clickhouse::Row;
 use futures_util::Stream;
 use serde::Deserialize;
 use serde_json::Value;
+use turmeric_control::{AuditDetails, Principal, Role, Scope};
 use turmeric_objects::keys;
 use turmeric_protocol::replay_assets::reinline;
 use turmeric_protocol::replay_crypto::CryptoError;
@@ -60,9 +62,17 @@ struct ChunkRef {
 /// `GET /api/v1/projects/{project}/sessions/{session_id}/replay`.
 pub async fn stream(
     State(state): State<AppState>,
+    principal: Option<Extension<Principal>>,
     Path((project, session_id)): Path<(String, String)>,
 ) -> Result<Response, Problem> {
-    authorize(&state, &project)?;
+    crate::access::project(
+        &state,
+        principal.as_ref(),
+        &project,
+        Role::Viewer,
+        Scope::ReplayRead,
+    )
+    .await?;
     let rows = load_index(&state, &project, &session_id, None).await?;
     let mut rows = rows.into_iter();
     let first_row = rows.next().ok_or_else(missing)?;
@@ -86,9 +96,17 @@ pub async fn stream(
 /// `GET /api/v1/projects/{project}/sessions/{session_id}/replay/assets/{hash}`.
 pub async fn asset(
     State(state): State<AppState>,
+    principal: Option<Extension<Principal>>,
     Path((project, session_id, hash)): Path<(String, String, String)>,
 ) -> Result<Response, Problem> {
-    authorize(&state, &project)?;
+    crate::access::project(
+        &state,
+        principal.as_ref(),
+        &project,
+        Role::Viewer,
+        Scope::ReplayRead,
+    )
+    .await?;
     let key = keys::asset_key(&project, &hash).map_err(|_| Problem::not_found())?;
     #[derive(Deserialize, Row)]
     struct Match {
@@ -139,9 +157,24 @@ pub async fn asset(
 /// `DELETE /api/v1/projects/{project}/sessions/{session_id}/replay`.
 pub async fn shred(
     State(state): State<AppState>,
+    principal: Option<Extension<Principal>>,
     Path((project, session_id)): Path<(String, String)>,
 ) -> Result<StatusCode, Problem> {
-    authorize(&state, &project)?;
+    let resolved = crate::access::project(
+        &state,
+        principal.as_ref(),
+        &project,
+        Role::Member,
+        Scope::ReplayShred,
+    )
+    .await?;
+    let audit = crate::access::begin_audit(
+        &state,
+        resolved.as_ref(),
+        principal.as_ref(),
+        AuditDetails::ReplayShredded,
+    )
+    .await?;
     let objects = state.objects.as_ref().ok_or_else(replay_unconfigured)?;
     replay::shred_session(objects, &project, &session_id)
         .await
@@ -149,6 +182,7 @@ pub async fn shred(
             tracing::error!(error = %error, "api: replay shred failed");
             map_replay(&error)
         })?;
+    crate::access::commit_audit(audit).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -211,16 +245,6 @@ impl StreamCursor {
             body.push(b'\n');
         }
         Ok(Some(Bytes::from(body)))
-    }
-}
-
-fn authorize(state: &AppState, project: &str) -> Result<(), Problem> {
-    if project == state.project_id.as_ref() {
-        Ok(())
-    } else {
-        // The bearer token belongs to one configured project. A path for any
-        // other project is the same refusal as a foreign token.
-        Err(Problem::forbidden())
     }
 }
 
@@ -534,8 +558,8 @@ pub fn kek_lookup(keks: std::sync::Arc<std::collections::BTreeMap<String, Vec<u8
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_foreign_project_is_forbidden() {
+    #[tokio::test]
+    async fn a_foreign_project_is_forbidden_in_static_mode() {
         let state = AppState {
             project_id: "dev".into(),
             api_token: "token".into(),
@@ -545,11 +569,18 @@ mod tests {
             objects: None,
             kek_lookup: None,
         };
-        assert!(authorize(&state, "dev").is_ok());
-        assert!(matches!(
-            authorize(&state, "other").unwrap_err().status_code(),
+        assert!(
+            crate::access::project(&state, None, "dev", Role::Viewer, Scope::ReplayRead)
+                .await
+                .is_ok()
+        );
+        assert_eq!(
+            crate::access::project(&state, None, "other", Role::Viewer, Scope::ReplayRead)
+                .await
+                .unwrap_err()
+                .status_code(),
             StatusCode::FORBIDDEN
-        ));
+        );
     }
 
     #[test]
