@@ -4,9 +4,9 @@
 -- original migration stays untouched because applied versions are checksummed.
 --
 -- Sessions aggregated before this migration keep the zero they already
--- stored; events received after it add to those rows. Recomputing every old
--- row from `events` here would double-count blocks inserted while the
--- migration runs, so this migration changes the view only.
+-- stored; events received after it add to those rows. Backfilling them from
+-- `events` would rescan the table and needs a marker to stay idempotent, so
+-- this migration changes the view only.
 DROP VIEW IF EXISTS turmeric.sessions_mv;
 
 CREATE MATERIALIZED VIEW IF NOT EXISTS turmeric.sessions_mv TO turmeric.sessions AS
