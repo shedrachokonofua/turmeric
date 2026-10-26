@@ -818,9 +818,10 @@ async fn http_definition_mirror_and_row_policies() {
     ] {
         let state = admin
             .query(&format!(
-                "SELECT version, deleted FROM turmeric.{table} FINAL WHERE project_id = ? AND {key} = 'test???fields'"
+                "SELECT version, deleted FROM turmeric.{table} FINAL WHERE project_id = ? AND {key} = ?"
             ))
             .bind(&projects[0].ch_project_id)
+            .bind("test???fields")
             .fetch_one::<State>()
             .await
             .unwrap();
