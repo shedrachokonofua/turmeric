@@ -689,7 +689,8 @@ pub struct ProjectDetails {
     pub signing_key: SigningKey,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct ProjectSettings {
     pub retention_days: u32,
     pub network_retention_days: u32,

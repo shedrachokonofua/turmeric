@@ -7,6 +7,7 @@ pub mod edge;
 pub mod events;
 pub mod replay;
 pub mod sourcemaps;
+pub mod control;
 
 pub use edge::EdgeSettings;
 
@@ -85,7 +86,7 @@ pub async fn serve(
 }
 
 pub fn router(state: AppState) -> Router {
-    let api = Router::new()
+    let mut api = Router::new()
         .route("/api/v1/events", get(events::list))
         .route("/api/v1/events/counts", get(events::counts))
         .route(
@@ -103,11 +104,14 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/v1/projects/{project}/releases/{release}/sourcemaps/{*path}",
             axum::routing::put(sourcemaps::put).delete(sourcemaps::delete),
-        )
-        .route_layer(middleware::from_fn_with_state(
-            state.clone(),
-            require_bearer,
-        ));
+        );
+    if state.edge.control.is_some() {
+        api = api.merge(control::routes());
+    }
+    let api = api.route_layer(middleware::from_fn_with_state(
+        state.clone(),
+        require_bearer,
+    ));
     Router::new()
         .merge(api)
         .route("/api/v1/edge/config", get(edge::config_route))
@@ -146,7 +150,7 @@ async fn healthz() -> StatusCode {
 /// comparison runs over the full token length so a wrong token leaks no prefix.
 async fn require_bearer(
     axum::extract::State(state): axum::extract::State<AppState>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Response {
     let presented = request
@@ -154,6 +158,19 @@ async fn require_bearer(
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "));
+    if let Some(control) = &state.edge.control {
+        return match presented {
+            Some(token) => match control.authenticate(token).await {
+                Ok(principal) => {
+                    request.extensions_mut().insert(principal);
+                    next.run(request).await
+                }
+                Err(turmeric_control::Error::Unauthorized) => Problem::unauthorized().into_response(),
+                Err(_) => Problem::internal().into_response(),
+            },
+            None => Problem::unauthorized().into_response(),
+        };
+    }
     match presented {
         Some(token) if bytes_eq(token.as_bytes(), state.api_token.as_bytes()) => {
             next.run(request).await
