@@ -460,7 +460,7 @@ async fn definitions_crud() {
         .unwrap()
         .plaintext;
     let a = app(Some(c.clone()));
-    let (_, project) = send(&a, "POST", &format!("/api/v1/orgs/{}/projects", org.id), &token, json!({"slug":"defs","name":"Definitions","ch_project_id":format!("defs-{suffix}"),"origins":[]})).await;
+    let (_, project) = send(&a, "POST", &format!("/api/v1/orgs/{}/projects", org.id), &token, json!({"slug":"defs","name":"Definitions","ch_project_id":format!("defs-{suffix}"),"origins":["https://example.test"]})).await;
     let id = project["project"]["id"].as_str().unwrap();
     let project_id = Uuid::parse_str(id).unwrap();
     let account = c
@@ -482,7 +482,7 @@ async fn definitions_crud() {
         .await
         .unwrap()
         .plaintext;
-    let (_, other) = send(&a, "POST", &format!("/api/v1/orgs/{}/projects", org.id), &token, json!({"slug":"other","name":"Other","ch_project_id":format!("other-{suffix}"),"origins":[]})).await;
+    let (_, other) = send(&a, "POST", &format!("/api/v1/orgs/{}/projects", org.id), &token, json!({"slug":"other","name":"Other","ch_project_id":format!("other-{suffix}"),"origins":["https://example.test"]})).await;
     let other_id = other["project"]["id"].as_str().unwrap();
     for kind in [
         "virtual-events",
