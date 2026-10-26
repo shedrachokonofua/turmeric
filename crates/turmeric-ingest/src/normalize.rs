@@ -628,8 +628,8 @@ mod tests {
     #[test]
     fn event_name_is_trimmed_and_empty_names_are_rejected() {
         assert_eq!(
-            normalize_event_name("  page_view "),
-            Some("page_view".into())
+            normalize_event_name("  $pageview "),
+            Some("$pageview".into())
         );
         assert_eq!(normalize_event_name("   "), None);
         assert_eq!(normalize_event_name(""), None);

@@ -60,7 +60,7 @@ fn batch_for_session(batch_id: &str, sent_at: &str, session_id: &str) -> String 
         "sdk": {"name": "turmeric-js", "version": "0.1.0"},
         "events": [{
             "uuid": "0f0d4a7e-6b1a-4e0e-9a55-2a5c8b1d9e11",
-            "event": "page_view",
+            "event": "$pageview",
             "ts": sent_at,
             "distinct_id": "anon-1",
             "session_id": session_id,
@@ -289,7 +289,7 @@ fn mixed_batch(batch_id: &str, sent_at: &str) -> String {
         "sdk": {"name": "turmeric-js", "version": "0.1.0"},
         "events": [{
             "uuid": "0f0d4a7e-6b1a-4e0e-9a55-2a5c8b1d9e11",
-            "event": "page_view",
+            "event": "$pageview",
             "ts": sent_at,
             "distinct_id": "anon-1",
             "session_id": "session-1",

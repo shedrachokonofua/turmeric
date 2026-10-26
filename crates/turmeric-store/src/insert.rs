@@ -119,7 +119,7 @@ mod tests {
             token_user: None,
             events: vec![IngestedEvent {
                 uuid: Uuid::nil(),
-                event: "page_view".into(),
+                event: "$pageview".into(),
                 distinct_id: "anon-1".into(),
                 session_id: "sdk-1".into(),
                 client_ts: ts,

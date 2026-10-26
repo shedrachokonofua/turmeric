@@ -102,7 +102,7 @@ fn batch(project: &str, batch_id: &str, event_count: usize) -> IngestedBatch {
         events: (0..event_count)
             .map(|i| IngestedEvent {
                 uuid: Uuid::new_v4(),
-                event: "page_view".into(),
+                event: "$pageview".into(),
                 distinct_id: "anon-1".into(),
                 session_id: format!("sdk-{project}"),
                 client_ts: ts,
@@ -784,6 +784,45 @@ async fn capture_migration_upgrades_an_existing_001_database_idempotently() {
         .execute()
         .await
         .unwrap();
+}
+
+/// The SDK emits `$pageview`, but 001 counted a different name, so every
+/// session reported zero pageviews. 005 recreates the sessions view with the
+/// producer's name. A pageleave in the same batch proves the counter does not
+/// count every event.
+#[tokio::test]
+async fn pageview_events_are_counted_on_the_session_row() {
+    let Some(client) = clickhouse_client() else {
+        return;
+    };
+    turmeric_store::migrate(&client).await.expect("migrates");
+    let project = unique_project("pageviews");
+    let mut events = batch(&project, "pageviews-1", 6);
+    for (i, event) in events.events.iter_mut().enumerate() {
+        event.event = if i < 5 { "$pageview" } else { "$pageleave" }.into();
+    }
+    turmeric_store::insert_batch(&client, &events, &fresh_token(), RETENTION_DAYS)
+        .await
+        .expect("inserts pageviews");
+
+    #[derive(clickhouse::Row, Deserialize, Debug)]
+    struct Pageviews {
+        pageviews: u64,
+        events: u64,
+    }
+    let session = format!("sdk-{project}");
+    let row: Pageviews = client
+        .query(
+            "SELECT sumMerge(pageview_count) AS pageviews, countMerge(event_count) AS events \
+             FROM turmeric.sessions WHERE project_id = ? AND session_id = ?",
+        )
+        .bind(&project)
+        .bind(&session)
+        .fetch_one()
+        .await
+        .expect("reads the session row");
+    assert_eq!(row.pageviews, 5, "five SDK pageviews");
+    assert_eq!(row.events, 6, "the pageleave is an event but not a pageview");
 }
 
 #[tokio::test]
