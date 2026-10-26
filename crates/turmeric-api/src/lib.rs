@@ -2,6 +2,7 @@
 //! served at `/app`. Every `/api` route requires the project's bearer token;
 //! every query is bound to the configured project id.
 
+mod access;
 pub mod assets;
 pub mod control;
 pub mod edge;

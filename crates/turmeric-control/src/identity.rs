@@ -273,6 +273,9 @@ pub enum AuditDetails {
     SigningKeyRevoked,
     EdgeCredentialCreated,
     EdgeCredentialRevoked,
+    ReplayShredded,
+    SourcemapStored,
+    SourcemapDeleted,
 }
 
 impl AuditDetails {
@@ -294,6 +297,9 @@ impl AuditDetails {
             Self::SigningKeyRevoked => "signing_key.revoke",
             Self::EdgeCredentialCreated => "edge_credential.create",
             Self::EdgeCredentialRevoked => "edge_credential.revoke",
+            Self::ReplayShredded => "replay.shred",
+            Self::SourcemapStored => "sourcemap.put",
+            Self::SourcemapDeleted => "sourcemap.delete",
         }
     }
 
@@ -310,6 +316,8 @@ impl AuditDetails {
                 "signing_key"
             }
             Self::EdgeCredentialCreated | Self::EdgeCredentialRevoked => "edge_credential",
+            Self::ReplayShredded => "replay",
+            Self::SourcemapStored | Self::SourcemapDeleted => "sourcemap",
         }
     }
 

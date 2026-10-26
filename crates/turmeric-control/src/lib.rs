@@ -90,6 +90,20 @@ impl fmt::Debug for Control {
     }
 }
 
+/// A project-object mutation's audit row, committed only with its mutation.
+/// Dropping the guard rolls the row back.
+pub struct ProjectAudit<'a> {
+    tx: Transaction<'a, Postgres>,
+}
+
+impl ProjectAudit<'_> {
+    /// Commits the audit row after the external mutation succeeded.
+    pub async fn commit(self) -> Result<()> {
+        self.tx.commit().await?;
+        Ok(())
+    }
+}
+
 impl Control {
     /// Connects to the URL from `[control] database_url` (or
     /// `TURMERIC_DATABASE_URL`). Fails when the database is unreachable, so
@@ -581,6 +595,32 @@ impl Control {
         .await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    /// Starts the audit transaction for a project object mutation whose bytes
+    /// live outside Postgres (object storage, ClickHouse). The caller commits
+    /// only after the external mutation succeeded; dropping the guard rolls
+    /// the audit row back.
+    pub async fn begin_project_audit(
+        &self,
+        project_id: Uuid,
+        actor: &Actor,
+        details: AuditDetails,
+    ) -> Result<ProjectAudit<'_>> {
+        let mut tx = self.pool.begin().await?;
+        let org = project_org(&mut tx, project_id).await?;
+        emit(
+            &mut tx,
+            AuditEvent {
+                org,
+                project: Some(project_id),
+                actor: actor.clone(),
+                resource_id: project_id,
+                details,
+            },
+        )
+        .await?;
+        Ok(ProjectAudit { tx })
     }
 
     /// Hash-looks up the presented secret, then loads the active key, origins

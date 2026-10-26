@@ -1,11 +1,12 @@
 //! Authenticated release objects; names are local object keys, never URLs to fetch.
 use axum::{
-    Json,
+    Extension, Json,
     body::to_bytes,
     extract::{Path, Request, State},
     http::StatusCode,
 };
 use serde::Serialize;
+use turmeric_control::{AuditDetails, Principal, Role, Scope};
 use turmeric_objects::{Storage, sourcemap_key};
 
 use crate::{AppState, Problem};
@@ -17,13 +18,6 @@ pub const MAX_MAP_BYTES: usize = 16 * 1024 * 1024;
 pub struct MapEntry {
     path: String,
     size: u64,
-}
-
-fn authorize(state: &AppState, project: &str) -> Result<(), Problem> {
-    if project != state.project_id.as_ref() {
-        return Err(Problem::forbidden());
-    }
-    Ok(())
 }
 
 fn key(project: &str, release: &str, path: &str) -> Result<String, Problem> {
@@ -41,10 +35,18 @@ fn storage_error(error: turmeric_objects::Error) -> Problem {
 
 pub async fn put(
     State(state): State<AppState>,
+    principal: Option<Extension<Principal>>,
     Path((project, release, path)): Path<(String, String, String)>,
     request: Request,
 ) -> Result<StatusCode, Problem> {
-    authorize(&state, &project)?;
+    let resolved = crate::access::project(
+        &state,
+        principal.as_ref(),
+        &project,
+        Role::Member,
+        Scope::SourcemapsWrite,
+    )
+    .await?;
     let key = key(&project, &release, &path)?;
     let storage = storage(&state)?;
     let body = tokio::time::timeout(
@@ -72,18 +74,34 @@ pub async fn put(
             Problem::bad_request("cannot read sourcemap upload")
         }
     })?;
+    let audit = crate::access::begin_audit(
+        &state,
+        resolved.as_ref(),
+        principal.as_ref(),
+        AuditDetails::SourcemapStored,
+    )
+    .await?;
     storage
         .put(&key, body, Some("application/json"))
         .await
         .map_err(storage_error)?;
+    crate::access::commit_audit(audit).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 pub async fn list(
     State(state): State<AppState>,
+    principal: Option<Extension<Principal>>,
     Path((project, release)): Path<(String, String)>,
 ) -> Result<Json<Vec<MapEntry>>, Problem> {
-    authorize(&state, &project)?;
+    crate::access::project(
+        &state,
+        principal.as_ref(),
+        &project,
+        Role::Viewer,
+        Scope::SourcemapsWrite,
+    )
+    .await?;
     // Derive the release prefix through the same validation as individual keys.
     let key = key(&project, &release, "_")?;
     let prefix = &key[..key.len() - 1];
@@ -105,10 +123,26 @@ pub async fn list(
 
 pub async fn delete(
     State(state): State<AppState>,
+    principal: Option<Extension<Principal>>,
     Path((project, release, path)): Path<(String, String, String)>,
 ) -> Result<StatusCode, Problem> {
-    authorize(&state, &project)?;
+    let resolved = crate::access::project(
+        &state,
+        principal.as_ref(),
+        &project,
+        Role::Member,
+        Scope::SourcemapsWrite,
+    )
+    .await?;
     let key = key(&project, &release, &path)?;
+    let audit = crate::access::begin_audit(
+        &state,
+        resolved.as_ref(),
+        principal.as_ref(),
+        AuditDetails::SourcemapDeleted,
+    )
+    .await?;
     storage(&state)?.delete(&key).await.map_err(storage_error)?;
+    crate::access::commit_audit(audit).await?;
     Ok(StatusCode::NO_CONTENT)
 }

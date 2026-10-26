@@ -505,6 +505,21 @@ Audit filters: `project`, `actor=type:id`, inclusive RFC3339 `since`, exclusive
 invalid/revoked authentication is 401, insufficient privilege 403, tenant or
 project-pin mismatch 404, last-owner removal/demotion 409.
 
+Existing read routes use the same principal when `[control]` is configured:
+`/events` and `/events/counts` need `events:read`, replay read/stream/asset
+need `replay:read`, `DELETE` replay needs `replay:shred`, and sourcemap
+list/put/delete need `sourcemaps:write`. A pinned token binds its project and
+an org-wide token supplies `?project=<ch_project_id>` for events/counts; the
+replay and sourcemap `{project}` path segment remains `ch_project_id`. Missing
+role or scope is 403, cross-org or pinned mismatch is 404. Replay shred and
+sourcemap put/delete commit their audit rows in the mutation's transaction.
+Without `[control]` the static bearer path is unchanged.
+
+`deploy/acceptance/api.sh` is the full HTTP acceptance for this surface:
+bootstrap, org/project/member/edge-credential creation, edge-config and signing
+rotation, the two-org isolation matrix, viewer 403, revoked 401, replay
+`DELETE` 403 versus 204, and audit coverage.
+
 Control resource library prerequisites:
 - Org/project creation and PATCH, signing-key changes and edge-credential
   changes now require an audit actor; each mutation and its secret-free audit
