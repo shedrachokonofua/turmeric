@@ -826,6 +826,13 @@ async fn http_definition_mirror_and_row_policies() {
     }
     let unavailable = clickhouse::Client::default().with_url("http://127.0.0.1:1");
     assert!(mirror.poll(&c, &unavailable).await.is_err());
+    let unsynced = admin
+        .query("SELECT count() FROM turmeric.virtual_events FINAL WHERE project_id = ? AND name = 'retry'")
+        .bind(&projects[0].ch_project_id)
+        .fetch_one::<u64>()
+        .await
+        .unwrap();
+    assert_eq!(unsynced, 0);
     mirror.poll(&c, &admin).await.unwrap();
     let retried = admin
         .query("SELECT version, deleted FROM turmeric.virtual_events FINAL WHERE project_id = ? AND name = 'retry'")
