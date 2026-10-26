@@ -43,10 +43,7 @@ async fn seed(control: &Control, settings: ProjectSettings) -> CreatedProject {
             slug: format!("project-{suffix}"),
             name: "Test project".into(),
             ch_project_id: format!("ch-{suffix}"),
-            origins: vec![
-                "https://b.test".into(),
-                "https://a.test".into(),
-            ],
+            origins: vec!["https://b.test".into(), "https://a.test".into()],
             settings,
         })
         .await
@@ -60,11 +57,10 @@ async fn migrate_twice_is_idempotent() {
         return;
     };
     control.migrate().await.expect("second migrate");
-    let rows: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM schema_migrations WHERE version = 1")
-            .fetch_one(control.pool())
-            .await
-            .expect("read migration record");
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM schema_migrations WHERE version = 1")
+        .fetch_one(control.pool())
+        .await
+        .expect("read migration record");
     assert_eq!(rows, 1);
 }
 

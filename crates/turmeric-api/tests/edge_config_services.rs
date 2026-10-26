@@ -176,9 +176,7 @@ async fn each_project_is_served_from_its_own_rows_and_revoke_is_immediate() {
     assert_eq!(value["consent"]["mode"], "full");
     let claims = remote_config::verify(
         value["remote_config"].as_str().expect("tmc1 string"),
-        &|kid: &str| {
-            (kid == a.signing_key.kid).then(|| a.signing_key.key_bytes.clone())
-        },
+        &|kid: &str| (kid == a.signing_key.kid).then(|| a.signing_key.key_bytes.clone()),
         &a.project.ch_project_id,
     )
     .expect("remote config verifies with the served key");
@@ -195,15 +193,10 @@ async fn each_project_is_served_from_its_own_rows_and_revoke_is_immediate() {
     assert_eq!(value["project"], b.project.ch_project_id);
     assert_eq!(value["signing_key"]["kid"], b.signing_key.kid);
     assert_ne!(value["signing_key"]["kid"], a.signing_key.kid);
-    assert_eq!(
-        value["allowed_origins"],
-        json!(["https://only-b.example"])
-    );
+    assert_eq!(value["allowed_origins"], json!(["https://only-b.example"]));
     let claims = remote_config::verify(
         value["remote_config"].as_str().expect("tmc1 string"),
-        &|kid: &str| {
-            (kid == b.signing_key.kid).then(|| b.signing_key.key_bytes.clone())
-        },
+        &|kid: &str| (kid == b.signing_key.kid).then(|| b.signing_key.key_bytes.clone()),
         &b.project.ch_project_id,
     )
     .expect("project B remote config verifies");
@@ -228,12 +221,7 @@ async fn each_project_is_served_from_its_own_rows_and_revoke_is_immediate() {
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_problem(&value);
 
-    let (status, _, value) = get(
-        &app,
-        Some(&a_credential.secret),
-        Some("not-a-uuid"),
-    )
-    .await;
+    let (status, _, value) = get(&app, Some(&a_credential.secret), Some("not-a-uuid")).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_problem(&value);
 
@@ -241,12 +229,7 @@ async fn each_project_is_served_from_its_own_rows_and_revoke_is_immediate() {
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_problem(&value);
 
-    let (status, _, value) = get(
-        &app,
-        Some(API_TOKEN),
-        Some(&a.project.id.to_string()),
-    )
-    .await;
+    let (status, _, value) = get(&app, Some(API_TOKEN), Some(&a.project.id.to_string())).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_problem(&value);
 

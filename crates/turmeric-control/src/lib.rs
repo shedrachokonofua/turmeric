@@ -624,7 +624,9 @@ impl Default for ProjectSettings {
 impl ProjectSettings {
     pub fn validate(&self) -> Result<()> {
         if self.retention_days < 1 {
-            return Err(invalid("project settings retention_days must be at least 1"));
+            return Err(invalid(
+                "project settings retention_days must be at least 1",
+            ));
         }
         if self.network_retention_days < 1 {
             return Err(invalid(
@@ -650,8 +652,14 @@ impl ProjectSettings {
         for (name, value) in [
             ("max_events_per_day", self.max_events_per_day),
             ("max_replay_bytes_per_day", self.max_replay_bytes_per_day),
-            ("max_network_body_bytes_per_day", self.max_network_body_bytes_per_day),
-            ("max_console_records_per_day", self.max_console_records_per_day),
+            (
+                "max_network_body_bytes_per_day",
+                self.max_network_body_bytes_per_day,
+            ),
+            (
+                "max_console_records_per_day",
+                self.max_console_records_per_day,
+            ),
         ] {
             if value.is_some_and(|value| value < 0) {
                 return Err(invalid(format!(
@@ -687,7 +695,10 @@ impl fmt::Debug for SigningKey {
         f.debug_struct("SigningKey")
             .field("project_id", &self.project_id)
             .field("kid", &self.kid)
-            .field("key_bytes", &format_args!("<{} bytes>", self.key_bytes.len()))
+            .field(
+                "key_bytes",
+                &format_args!("<{} bytes>", self.key_bytes.len()),
+            )
             .field("active", &self.active)
             .field("created_at", &self.created_at)
             .finish()
@@ -786,10 +797,14 @@ fn valid_origin(origin: &str) -> bool {
 
 fn validate_remote_config(value: &Value) -> Result<()> {
     let Some(object) = value.as_object() else {
-        return Err(invalid("project settings remote_config must be a JSON object"));
+        return Err(invalid(
+            "project settings remote_config must be a JSON object",
+        ));
     };
     if object.len() != REMOTE_CONFIG_KEYS.len()
-        || REMOTE_CONFIG_KEYS.iter().any(|key| !object.contains_key(*key))
+        || REMOTE_CONFIG_KEYS
+            .iter()
+            .any(|key| !object.contains_key(*key))
     {
         return Err(invalid(format!(
             "project settings remote_config must have exactly the keys {}",
@@ -887,11 +902,10 @@ fn u32_from(row: &sqlx::postgres::PgRow, name: &str) -> Result<u32> {
 }
 
 async fn ensure_project(pool: &PgPool, project_id: Uuid) -> Result<()> {
-    let exists: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM projects WHERE id = $1)")
-            .bind(project_id)
-            .fetch_one(pool)
-            .await?;
+    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM projects WHERE id = $1)")
+        .bind(project_id)
+        .fetch_one(pool)
+        .await?;
     if exists {
         Ok(())
     } else {

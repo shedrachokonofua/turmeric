@@ -58,14 +58,12 @@ pub(super) async fn migrate_schema(pool: &PgPool) -> Result<()> {
         sqlx::raw_sql(migration.sql)
             .execute(&mut *transaction)
             .await?;
-        sqlx::query(
-            "INSERT INTO schema_migrations (version, name, checksum) VALUES ($1, $2, $3)",
-        )
-        .bind(migration.version)
-        .bind(migration.name)
-        .bind(checksum(migration.sql))
-        .execute(&mut *transaction)
-        .await?;
+        sqlx::query("INSERT INTO schema_migrations (version, name, checksum) VALUES ($1, $2, $3)")
+            .bind(migration.version)
+            .bind(migration.name)
+            .bind(checksum(migration.sql))
+            .execute(&mut *transaction)
+            .await?;
         tracing::info!(
             event = "control.migration.applied",
             version = migration.version,
@@ -127,7 +125,10 @@ mod tests {
         let migrations = [migration(1, "CREATE A;\n")];
         let applied = [(1, checksum("CREATE B;\n"))];
         let error = verify_checksums(&applied, &migrations).expect_err("checksum mismatch");
-        assert!(error.to_string().contains("was applied with checksum"), "{error}");
+        assert!(
+            error.to_string().contains("was applied with checksum"),
+            "{error}"
+        );
     }
 
     #[test]
