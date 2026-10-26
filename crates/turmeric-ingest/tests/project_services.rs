@@ -102,10 +102,7 @@ async fn project_keys_origins_and_ttl() {
     };
     // An authenticated empty batch is accepted without publishing a channel.
     let valid = mint(&claims, &b.signing_key.key_bytes);
-    assert_eq!(
-        post(&app, &valid, "https://b.test").await.0,
-        StatusCode::OK
-    );
+    assert_eq!(post(&app, &valid, "https://b.test").await.0, StatusCode::OK);
     let bad_signature = post(&app, &mint(&claims, &[7; 32]), "https://b.test").await;
     assert_eq!(bad_signature.0, StatusCode::UNAUTHORIZED);
     claims.kid = "missing".into();
@@ -147,17 +144,11 @@ async fn project_keys_origins_and_ttl() {
         post(&app, &rotated, "https://b.test").await.0,
         StatusCode::OK
     );
-    assert_eq!(
-        post(&app, &valid, "https://b.test").await.0,
-        StatusCode::OK
-    );
+    assert_eq!(post(&app, &valid, "https://b.test").await.0, StatusCode::OK);
     c.revoke_signing_key(b.project.id, &b.signing_key.kid, &actor)
         .await
         .unwrap();
-    assert_eq!(
-        post(&app, &valid, "https://b.test").await.0,
-        StatusCode::OK
-    );
+    assert_eq!(post(&app, &valid, "https://b.test").await.0, StatusCode::OK);
     c.patch_project(
         b.project.id,
         ProjectPatch {
