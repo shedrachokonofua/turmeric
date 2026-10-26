@@ -260,7 +260,10 @@ async fn resolution_and_issuance_preserve_boundaries() {
         .unwrap();
     principal.actor = Actor::Member(member.id);
     let listed = c.list_orgs(&principal).await.unwrap();
-    assert_eq!(listed.iter().map(|o| o.id).collect::<Vec<_>>(), vec![org.id]);
+    assert_eq!(
+        listed.iter().map(|o| o.id).collect::<Vec<_>>(),
+        vec![org.id]
+    );
     let mut unscoped = principal.clone();
     unscoped.scopes.clear();
     assert!(matches!(
