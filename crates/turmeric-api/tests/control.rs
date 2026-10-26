@@ -842,7 +842,7 @@ async fn http_definition_mirror_and_row_policies() {
     assert_eq!(
         removed,
         State {
-            version: 2,
+            version: 4,
             deleted: 1
         }
     );
