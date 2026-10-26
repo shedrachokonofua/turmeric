@@ -206,6 +206,10 @@ async fn turmeric_tables(admin: &Client) -> Result<Vec<String>> {
 /// Ensures the shared profile, quota and role with production limits.
 /// Idempotent: `IF NOT EXISTS` creates, then `ALTER` re-applies the exact
 /// definition so drift (or a test variant) is corrected on the next call.
+///
+/// The quota is created without grantees: `TO CURRENT_USER` would throttle the
+/// admin connection that runs ingestion, and `TO ALL` would throttle every
+/// other cluster user. [`assign_quota`] binds it to the project users instead.
 async fn ensure_shared(admin: &Client, limits: Limits) -> Result<()> {
     let profile_ddl = format!(
         "readonly = 1, \
@@ -215,23 +219,17 @@ async fn ensure_shared(admin: &Client, limits: Limits) -> Result<()> {
          max_result_rows = {MAX_RESULT_ROWS}, \
          result_overflow_mode = 'throw'"
     );
+    let quota_limits = format!(
+        "FOR INTERVAL {QUOTA_INTERVAL_SECS} SECOND \
+         MAX read_rows = {}, read_bytes = {}, query_selects = {}",
+        limits.quota_max_read_rows, limits.quota_max_read_bytes, limits.quota_max_query_selects,
+    );
     for statement in [
         format!("CREATE SETTINGS PROFILE IF NOT EXISTS {PROFILE} SETTINGS {profile_ddl}"),
         format!("ALTER SETTINGS PROFILE {PROFILE} SETTINGS {profile_ddl}"),
-        format!(
-            "CREATE QUOTA IF NOT EXISTS {QUOTA} \
-             FOR INTERVAL {QUOTA_INTERVAL_SECS} SECOND \
-             MAX read_rows = {}, read_bytes = {}, query_selects = {} TO CURRENT_USER",
-            limits.quota_max_read_rows, limits.quota_max_read_bytes, limits.quota_max_query_selects,
-        ),
-        format!(
-            "ALTER QUOTA {QUOTA} \
-             FOR INTERVAL {QUOTA_INTERVAL_SECS} SECOND \
-             MAX read_rows = {}, read_bytes = {}, query_selects = {}",
-            limits.quota_max_read_rows, limits.quota_max_read_bytes, limits.quota_max_query_selects,
-        ),
-        format!("CREATE ROLE IF NOT EXISTS {ROLE} SETTINGS PROFILE {PROFILE}"),
-        format!("ALTER ROLE {ROLE} SETTINGS PROFILE {PROFILE}"),
+        format!("CREATE QUOTA IF NOT EXISTS {QUOTA} {quota_limits}"),
+        format!("ALTER QUOTA {QUOTA} {quota_limits}"),
+        format!("CREATE ROLE IF NOT EXISTS {ROLE}"),
         format!("GRANT SELECT ON {DATABASE}.* TO {ROLE}"),
     ] {
         admin.query(&statement).execute().await?;
@@ -239,8 +237,8 @@ async fn ensure_shared(admin: &Client, limits: Limits) -> Result<()> {
     // Source grants would let the role read outside `turmeric.*` through a
     // table function regardless of row policies. They are never granted; the
     // revokes make a hand-added grant visible as drift this call removes.
-    // `IF EXISTS`-style tolerance: ClickHouse has no such clause for REVOKE,
-    // so absence is fine — a REVOKE of an unheld privilege succeeds.
+    // ClickHouse has no `REVOKE IF EXISTS`, and revoking an unheld privilege
+    // succeeds, so the call is safe on every provision.
     for function in [
         "remote",
         "remoteSecure",
@@ -255,6 +253,38 @@ async fn ensure_shared(admin: &Client, limits: Limits) -> Result<()> {
             .execute()
             .await?;
     }
+    Ok(())
+}
+
+/// Binds the shared quota to exactly the project users that exist in
+/// ClickHouse. `ALTER QUOTA ... TO` replaces the grantee list, so the call is
+/// idempotent and drops a deprovisioned user from the quota. Bootstrap is one
+/// operator process walking projects in order (spec §10), which is what makes
+/// the read-modify-write of the list safe; a parallel bootstrap would need a
+/// lock this crate cannot get from ClickHouse.
+async fn assign_quota(admin: &Client) -> Result<()> {
+    #[derive(clickhouse::Row, Deserialize)]
+    struct UserName {
+        name: String,
+    }
+    let users: Vec<UserName> = admin
+        .query("SELECT name FROM system.users WHERE startsWith(name, ?) ORDER BY name")
+        .bind(format!("{ROLE}_"))
+        .fetch_all()
+        .await?;
+    let grantees = if users.is_empty() {
+        "NONE".to_string()
+    } else {
+        users
+            .iter()
+            .map(|user| ident(&user.name))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    admin
+        .query(&format!("ALTER QUOTA {QUOTA} TO {grantees}"))
+        .execute()
+        .await?;
     Ok(())
 }
 
@@ -276,39 +306,38 @@ pub async fn ensure_project_with_limits(
     let password = generate_password();
     ensure_shared(admin, limits).await?;
     for statement in [
+        // `IF NOT EXISTS` does not update an existing definition, so both
+        // statements run: the first creates, the second re-applies the
+        // profile binding and password.
         format!(
-            "CREATE USER IF NOT EXISTS {user} IDENTIFIED BY {} \
-             SETTINGS PROFILE {PROFILE} QUOTA {QUOTA}",
+            "CREATE USER IF NOT EXISTS {user} IDENTIFIED BY {} SETTINGS PROFILE {PROFILE}",
             literal(&password)
         ),
         format!(
-            "ALTER USER {user} IDENTIFIED BY {} \
-             SETTINGS PROFILE {PROFILE} QUOTA {QUOTA}",
+            "ALTER USER {user} IDENTIFIED BY {} SETTINGS PROFILE {PROFILE}",
             literal(&password)
         ),
         format!("GRANT {ROLE} TO {user}"),
-        // Bind the profile on the user as well as the role, so
-        // `SETTINGS PROFILE` resolution does not depend on role activation.
-        format!("ALTER USER {user} SETTINGS PROFILE {PROFILE}"),
     ] {
         admin.query(&statement).execute().await?;
     }
+    assign_quota(admin).await?;
     let policy = policy_name(&project.ch_project_id);
     for table in turmeric_tables(admin).await? {
-        // `CREATE POLICY IF NOT EXISTS` does not update a changed definition;
-        // the ALTER re-asserts the exact clause on every provision.
+        // The policy restricts SELECT only; writes are refused by the
+        // `readonly` profile and by the absence of any write grant.
         for statement in [
             format!(
-                "CREATE POLICY IF NOT EXISTS {} ON {}.{} \
-                 USING project_id = {} FOR SELECT TO {user}",
+                "CREATE ROW POLICY IF NOT EXISTS {} ON {}.{} \
+                 FOR SELECT USING project_id = {} TO {user}",
                 ident(&policy),
                 ident(DATABASE),
                 ident(&table),
                 literal(&project.ch_project_id)
             ),
             format!(
-                "ALTER POLICY {} ON {}.{} \
-                 USING project_id = {} FOR SELECT TO {user}",
+                "ALTER ROW POLICY {} ON {}.{} \
+                 FOR SELECT USING project_id = {} TO {user}",
                 ident(&policy),
                 ident(DATABASE),
                 ident(&table),
@@ -368,6 +397,8 @@ pub async fn deprovision(admin: &Client, project: &Project) -> Result<()> {
         .query(&format!("DROP USER IF EXISTS {user}"))
         .execute()
         .await?;
+    // A dropped user otherwise stays named in the quota's grantee list.
+    assign_quota(admin).await?;
     tracing::info!(
         event = "chaccess.project.deprovisioned",
         user = %user,
