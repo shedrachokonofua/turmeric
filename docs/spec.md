@@ -451,6 +451,60 @@ M4 identity library and bootstrap:
 - OIDC login/config consumption waits for the M6 UI. SCIM remains tracked for a
   later milestone with a real IdP; neither is implemented by bootstrap.
 
+### Control resource HTTP API
+
+With `[control]`, the API reuses the configured edge control pool and authenticates
+database API tokens once per request, attaching a `Principal`. Without it these
+resource routes are absent and static bearer authentication is unchanged.
+All paths below are relative to `/api/v1`; identifiers are UUIDs except member
+`user_id` (the URL-encoded IdP subject) and signing-key `kid`.
+
+| Path | Methods |
+|---|---|
+| `/orgs` | GET visible orgs; POST platform-only create (`slug`, `name`) |
+| `/orgs/{org}` | GET; PATCH `slug`, `name` (owner) |
+| `/orgs/{org}/members` | GET; POST `user_id`, `email`, `role` |
+| `/orgs/{org}/members/{user_id}` | PATCH `role`; DELETE remove |
+| `/orgs/{org}/service-accounts` | GET; POST `name` |
+| `/orgs/{org}/service-accounts/{id}` | PATCH `disabled` boolean |
+| `/orgs/{org}/api-tokens` | GET metadata; POST token issuance |
+| `/orgs/{org}/api-tokens/{id}` | DELETE revoke immediately |
+| `/orgs/{org}/projects` | GET scoped projects; POST project |
+| `/projects/{project}` | GET details; PATCH project |
+| `/projects/{project}/signing-keys` | GET metadata only |
+| `/projects/{project}/signing-keys:rotate` | POST new active key metadata |
+| `/projects/{project}/signing-keys/{kid}/revoke` | POST remove inactive key |
+| `/projects/{project}/edge-credentials` | GET metadata; POST `name` |
+| `/projects/{project}/edge-credentials/{id}` | DELETE revoke immediately |
+| `/orgs/{org}/audit` | GET JSON array or `format=ocsf` JSONL |
+
+Lists are JSON arrays; creates return 201, updates and revocations return 204
+(org PATCH returns the updated org). Project GET/create return `project`,
+`origins`, `settings`, `signing_key` metadata. Project creation accepts `slug`,
+`name`, globally unique `ch_project_id`, optional `origins` and `settings`.
+PATCH accepts `slug`, `name`, `origins`, `settings` and/or `remote_config`;
+origins and settings replace their documents, omitted fields remain unchanged.
+Settings documents default omitted keys; remote-config version is server-owned.
+Top-level `remote_config` overrides the settings document's remote config.
+
+Token issuance accepts `actor: {type, id}` (`member`, `service_account`, or
+platform with id `bootstrap`), `scopes`, `min_role`, optional `project` and
+RFC3339 `expires_at`. It cannot broaden the issuer's role/scopes/project.
+Only create responses contain token `plaintext` or edge credential `secret`.
+Signing keys never expose key bytes on this surface; `spec/edge.md` is unchanged.
+
+Org/project reads use `projects:read`; writes require admin and
+`projects:write`. Identity administration uses admin plus `members:write`;
+owner membership changes require owner. Tokens use admin plus `tokens:write`;
+audit uses admin plus `audit:read`. Edge credential listing requires admin.
+Project-pinned tokens cannot administer org identity or create orgs/projects;
+project/token/audit lists respect the pin. Platform tokens can list all orgs.
+Audit filters: `project`, `actor=type:id`, inclusive RFC3339 `since`, exclusive
+`until`; project pins always constrain export. OCSF uses
+`application/x-ndjson`. Errors and extractor rejections are RFC9457 problems;
+invalid/revoked authentication is 401, insufficient privilege 403, tenant or
+project-pin mismatch 404, last-owner removal/demotion 409.
+
 Control resource library prerequisites:
 - Org/project creation and PATCH, signing-key changes and edge-credential
   changes now require an audit actor; each mutation and its secret-free audit

@@ -141,7 +141,17 @@ impl ActorInput { fn parse(self) -> Result<Actor,Problem> { match self.r#type.as
 struct TokenInput { actor: ActorInput, scopes: Vec<String>, project: Option<Uuid>, min_role: String, expires_at: Option<DateTime<Utc>> }
 async fn create_token(State(s): State<AppState>, Extension(p): Extension<Principal>, param: Params<Uuid>, input: Body<TokenInput>) -> ApiResult {
     let org=path(param)?; org_access(&p,org,Role::Admin,Scope::TokensWrite)?; let n=body(input)?;
-    let t=db(&s).issue_api_token(NewApiToken {org,actor:n.actor.parse()?,scopes:n.scopes.iter().map(|s|s.parse()).collect::<turmeric_control::Result<_>>()?,project:n.project,min_role:n.min_role.parse()?,expires_at:n.expires_at},&p).await?;
+    if let Some(project) = n.project {
+        let target = db(&s).resolve_project(project, &p, Role::Admin, Scope::TokensWrite).await?;
+        if target.org_id != org { return Err(Problem::not_found()); }
+    }
+    let actor = n.actor.parse()?;
+    match &actor {
+        Actor::Member(id) if !db(&s).list_members(org).await?.iter().any(|m| m.id == *id) => return Err(Problem::not_found()),
+        Actor::ServiceAccount(id) if !db(&s).list_service_accounts(org).await?.iter().any(|a| a.id == *id) => return Err(Problem::not_found()),
+        _ => {}
+    }
+    let t=db(&s).issue_api_token(NewApiToken {org,actor,scopes:n.scopes.iter().map(|s|s.parse()).collect::<turmeric_control::Result<_>>()?,project:n.project,min_role:n.min_role.parse()?,expires_at:n.expires_at},&p).await?;
     Ok(created(json!({"id":t.id,"prefix":t.prefix,"plaintext":t.plaintext})))
 }
 async fn revoke_token(State(s): State<AppState>, Extension(p): Extension<Principal>, param: Params<(Uuid,Uuid)>) -> ApiResult {
