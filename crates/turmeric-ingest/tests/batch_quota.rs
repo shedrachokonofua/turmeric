@@ -1,10 +1,10 @@
 use std::sync::{
-    atomic::{AtomicI64, Ordering},
     Arc,
+    atomic::{AtomicI64, Ordering},
 };
 
 use chrono::{DateTime, Duration, Utc};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use turmeric_ingest::{
     batch_quota::Adapter,
     normalize::RequestFacts,
@@ -34,12 +34,20 @@ impl Source for Data {
         _: DayRange,
         _: &'a [turmeric_store::usage::Contribution],
     ) -> ReadFuture<'a, Evidence> {
-        Box::pin(async { Ok(Evidence { usage: Usage::default(), visible: vec![] }) })
+        Box::pin(async {
+            Ok(Evidence {
+                usage: Usage::default(),
+                visible: vec![],
+            })
+        })
     }
 }
 
 pub fn events_limited() -> Data {
-    Data(Quota { events: Some(1), ..Quota::default() })
+    Data(Quota {
+        events: Some(1),
+        ..Quota::default()
+    })
 }
 
 pub fn validated_json(
@@ -190,24 +198,55 @@ async fn retained_retries_conflicts_rollover_and_outcomes() {
     let project = Uuid::new_v4();
     let id = Uuid::new_v4();
     let first = adapter
-        .prepare(project, validated("p", "b", id, "a", start, start, 1), RequestFacts::default(), start, 65536)
+        .prepare(
+            project,
+            validated("p", "b", id, "a", start, start, 1),
+            RequestFacts::default(),
+            start,
+            65536,
+        )
         .await
         .unwrap();
     assert_eq!(first.decision(), Decision::Accepted);
     let rejected_id = Uuid::new_v4();
     let rejected = adapter
-        .prepare(project, validated("p", "r", rejected_id, "a", start, start, 1), RequestFacts::default(), start, 65536)
+        .prepare(
+            project,
+            validated("p", "r", rejected_id, "a", start, start, 1),
+            RequestFacts::default(),
+            start,
+            65536,
+        )
         .await
         .unwrap();
     assert_eq!(rejected.decision(), Decision::Rejected);
     assert!(adapter.outbound(project, &rejected, 65536).await.is_err());
-    adapter.finish(project, &first, SubjectKind::Events, Outcome::Ambiguous).await.unwrap();
-    assert!(adapter.finish(project, &first, SubjectKind::Events, Outcome::DefiniteFailure).await.is_err());
+    adapter
+        .finish(project, &first, SubjectKind::Events, Outcome::Ambiguous)
+        .await
+        .unwrap();
+    assert!(
+        adapter
+            .finish(
+                project,
+                &first,
+                SubjectKind::Events,
+                Outcome::DefiniteFailure
+            )
+            .await
+            .is_err()
+    );
     clock.0.fetch_add(120, Ordering::SeqCst);
     evaluator.refresh(project, "p").await.unwrap();
     let now = clock.now();
     let retry = adapter
-        .prepare(project, validated("p", "b", id, "a", start, now, 2), RequestFacts::default(), now, 65536)
+        .prepare(
+            project,
+            validated("p", "b", id, "a", start, now, 2),
+            RequestFacts::default(),
+            now,
+            65536,
+        )
         .await
         .unwrap();
     assert_eq!(retry.channels(), first.channels());
@@ -216,41 +255,87 @@ async fn retained_retries_conflicts_rollover_and_outcomes() {
         adapter.outbound(project, &first, 65536).await.unwrap()
     );
     let rejected_retry = adapter
-        .prepare(project, validated("p", "r", rejected_id, "a", start, now, 2), RequestFacts::default(), now, 65536)
+        .prepare(
+            project,
+            validated("p", "r", rejected_id, "a", start, now, 2),
+            RequestFacts::default(),
+            now,
+            65536,
+        )
         .await
         .unwrap();
     assert_eq!(rejected_retry.decision(), Decision::Rejected);
     assert!(
         adapter
-            .prepare(project, validated("p", "b", id, "changed", start, now, 2), RequestFacts::default(), now, 65536)
+            .prepare(
+                project,
+                validated("p", "b", id, "changed", start, now, 2),
+                RequestFacts::default(),
+                now,
+                65536
+            )
             .await
             .is_err()
     );
     assert!(
         adapter
-            .prepare(project, validated("p", "other", id, "changed", start, now, 2), RequestFacts::default(), now, 65536)
+            .prepare(
+                project,
+                validated("p", "other", id, "changed", start, now, 2),
+                RequestFacts::default(),
+                now,
+                65536
+            )
             .await
             .is_err()
     );
     let repacked = adapter
-        .prepare(project, validated("p", "repacked", id, "a", start, now, 2), RequestFacts::default(), now, 65536)
+        .prepare(
+            project,
+            validated("p", "repacked", id, "a", start, now, 2),
+            RequestFacts::default(),
+            now,
+            65536,
+        )
         .await
         .unwrap();
     assert_eq!(repacked.channels().events.events[0].ts, start);
     let fresh_id = Uuid::new_v4();
     let fresh = adapter
-        .prepare(project, validated("p", "fresh", fresh_id, "a", now, now, 1), RequestFacts::default(), now, 65536)
+        .prepare(
+            project,
+            validated("p", "fresh", fresh_id, "a", now, now, 1),
+            RequestFacts::default(),
+            now,
+            65536,
+        )
         .await
         .unwrap();
     assert_eq!(fresh.decision(), Decision::Accepted);
-    adapter.finish(project, &fresh, SubjectKind::Events, Outcome::DefiniteFailure).await.unwrap();
+    adapter
+        .finish(
+            project,
+            &fresh,
+            SubjectKind::Events,
+            Outcome::DefiniteFailure,
+        )
+        .await
+        .unwrap();
     assert!(!adapter.publishable(project, &fresh).await);
     assert!(adapter.outbound(project, &fresh, 65536).await.is_err());
     assert!(adapter.publishable(project, &first).await);
-    clock.0.fetch_add(Duration::hours(49).num_seconds(), Ordering::SeqCst);
+    clock
+        .0
+        .fetch_add(Duration::hours(49).num_seconds(), Ordering::SeqCst);
     let now = clock.now();
     let expired = adapter
-        .prepare(project, validated("p", "b", id, "changed", now, now, 1), RequestFacts::default(), now, 65536)
+        .prepare(
+            project,
+            validated("p", "b", id, "changed", now, now, 1),
+            RequestFacts::default(),
+            now,
+            65536,
+        )
         .await
         .unwrap();
     assert_eq!(expired.decision(), Decision::Accepted);
@@ -267,7 +352,13 @@ async fn attempts_and_receipt_skew_keep_one_logical_identity() {
     let project = Uuid::new_v4();
     let id = Uuid::new_v4();
     let first = adapter
-        .prepare(project, validated("p", "b", id, "a", start, start, 1), RequestFacts::default(), start, 65536)
+        .prepare(
+            project,
+            validated("p", "b", id, "a", start, start, 1),
+            RequestFacts::default(),
+            start,
+            65536,
+        )
         .await
         .unwrap();
     // Retry two hours later: a new attempt, a new `sent_at`, a new receipt
@@ -298,7 +389,13 @@ async fn retained_record_identity_keeps_its_day_through_day_plus_two() {
     let project = Uuid::new_v4();
     let id = Uuid::new_v4();
     let first = adapter
-        .prepare(project, validated("p", "b", id, "a", start, start, 1), RequestFacts::default(), start, 65536)
+        .prepare(
+            project,
+            validated("p", "b", id, "a", start, start, 1),
+            RequestFacts::default(),
+            start,
+            65536,
+        )
         .await
         .unwrap();
     assert_eq!(first.decision(), Decision::Accepted);
@@ -309,7 +406,13 @@ async fn retained_record_identity_keeps_its_day_through_day_plus_two() {
     let late = clock.now();
     assert_eq!(late.date_naive().to_string(), "2026-10-29");
     let repacked = adapter
-        .prepare(project, validated("p", "repacked", id, "a", late, late, 1), RequestFacts::default(), late, 65536)
+        .prepare(
+            project,
+            validated("p", "repacked", id, "a", late, late, 1),
+            RequestFacts::default(),
+            late,
+            65536,
+        )
         .await
         .unwrap();
     assert_eq!(repacked.decision(), Decision::Accepted);
@@ -320,7 +423,13 @@ async fn retained_record_identity_keeps_its_day_through_day_plus_two() {
     let after = clock.now();
     assert_eq!(after.date_naive().to_string(), "2026-10-30");
     let fresh = adapter
-        .prepare(project, validated("p", "after", id, "a", after, after, 1), RequestFacts::default(), after, 65536)
+        .prepare(
+            project,
+            validated("p", "after", id, "a", after, after, 1),
+            RequestFacts::default(),
+            after,
+            65536,
+        )
         .await
         .unwrap();
     assert_eq!(fresh.decision(), Decision::Accepted);
@@ -333,7 +442,10 @@ async fn network_body_projection_and_redaction_keep_one_identity() {
     let clock = Arc::new(Time(AtomicI64::new(start.timestamp())));
     let adapter = Arc::new(Adapter::new(
         Arc::new(Evaluator::new(
-            Arc::new(Data(Quota { network_body_bytes: Some(0), ..Quota::default() })),
+            Arc::new(Data(Quota {
+                network_body_bytes: Some(0),
+                ..Quota::default()
+            })),
             clock.clone(),
         )),
         clock.clone(),
@@ -352,7 +464,12 @@ async fn network_body_projection_and_redaction_keep_one_identity() {
                     start,
                     1,
                     vec![],
-                    vec![network(id, start, "https://q.test/api?access_token=one", Some("hello"))],
+                    vec![network(
+                        id,
+                        start,
+                        "https://q.test/api?access_token=one",
+                        Some("hello"),
+                    )],
                     vec![],
                 ),
             ),
@@ -377,7 +494,12 @@ async fn network_body_projection_and_redaction_keep_one_identity() {
                     start,
                     1,
                     vec![],
-                    vec![network(id, start, "https://q.test/api?access_token=two", None)],
+                    vec![network(
+                        id,
+                        start,
+                        "https://q.test/api?access_token=two",
+                        None,
+                    )],
                     vec![],
                 ),
             ),
@@ -403,7 +525,12 @@ async fn network_body_projection_and_redaction_keep_one_identity() {
                         start,
                         1,
                         vec![],
-                        vec![network(id, start, "https://q.test/other?access_token=one", None)],
+                        vec![network(
+                            id,
+                            start,
+                            "https://q.test/other?access_token=one",
+                            None
+                        )],
                         vec![],
                     ),
                 ),
@@ -429,7 +556,13 @@ async fn concurrent_first_retries_share_one_decision() {
         let adapter = adapter.clone();
         tasks.push(tokio::spawn(async move {
             adapter
-                .prepare(project, validated("p", "same", id, "a", start, start, 1), RequestFacts::default(), start, 65536)
+                .prepare(
+                    project,
+                    validated("p", "same", id, "a", start, start, 1),
+                    RequestFacts::default(),
+                    start,
+                    65536,
+                )
                 .await
                 .unwrap()
                 .decision()
@@ -465,7 +598,10 @@ async fn channel_outcomes_are_independent_and_terminal_failures_block() {
             ),
         )
     };
-    let batch = adapter.prepare(project, prepare("b"), RequestFacts::default(), start, 65536).await.unwrap();
+    let batch = adapter
+        .prepare(project, prepare("b"), RequestFacts::default(), start, 65536)
+        .await
+        .unwrap();
     assert_eq!(batch.decision(), Decision::Accepted);
     let kinds = adapter
         .outbound(project, &batch, 65536)
@@ -474,10 +610,31 @@ async fn channel_outcomes_are_independent_and_terminal_failures_block() {
         .into_iter()
         .map(|message| message.kind)
         .collect::<Vec<_>>();
-    assert_eq!(kinds, vec![SubjectKind::Events, SubjectKind::Network, SubjectKind::Errors]);
-    adapter.finish(project, &batch, SubjectKind::Network, Outcome::Published).await.unwrap();
-    adapter.finish(project, &batch, SubjectKind::Errors, Outcome::Ambiguous).await.unwrap();
-    adapter.finish(project, &batch, SubjectKind::Events, Outcome::DefiniteFailure).await.unwrap();
+    assert_eq!(
+        kinds,
+        vec![
+            SubjectKind::Events,
+            SubjectKind::Network,
+            SubjectKind::Errors
+        ]
+    );
+    adapter
+        .finish(project, &batch, SubjectKind::Network, Outcome::Published)
+        .await
+        .unwrap();
+    adapter
+        .finish(project, &batch, SubjectKind::Errors, Outcome::Ambiguous)
+        .await
+        .unwrap();
+    adapter
+        .finish(
+            project,
+            &batch,
+            SubjectKind::Events,
+            Outcome::DefiniteFailure,
+        )
+        .await
+        .unwrap();
     assert!(!adapter.publishable(project, &batch).await);
     assert!(adapter.outbound(project, &batch, 65536).await.is_err());
     assert!(
@@ -488,10 +645,33 @@ async fn channel_outcomes_are_independent_and_terminal_failures_block() {
     );
     // A definite failure releases the retained residual, so a new request on
     // the same day is admitted again; its own channels still fail closed.
-    let other = adapter.prepare(project, prepare("other"), RequestFacts::default(), start, 65536).await.unwrap();
+    let other = adapter
+        .prepare(
+            project,
+            prepare("other"),
+            RequestFacts::default(),
+            start,
+            65536,
+        )
+        .await
+        .unwrap();
     assert_eq!(other.decision(), Decision::Accepted);
-    adapter.finish(project, &other, SubjectKind::Network, Outcome::DefiniteFailure).await.unwrap();
-    adapter.finish(project, &other, SubjectKind::Events, Outcome::Published).await.unwrap();
-    adapter.finish(project, &other, SubjectKind::Errors, Outcome::Published).await.unwrap();
+    adapter
+        .finish(
+            project,
+            &other,
+            SubjectKind::Network,
+            Outcome::DefiniteFailure,
+        )
+        .await
+        .unwrap();
+    adapter
+        .finish(project, &other, SubjectKind::Events, Outcome::Published)
+        .await
+        .unwrap();
+    adapter
+        .finish(project, &other, SubjectKind::Errors, Outcome::Published)
+        .await
+        .unwrap();
     assert!(!adapter.publishable(project, &other).await);
 }

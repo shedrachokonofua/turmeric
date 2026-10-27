@@ -32,7 +32,7 @@ use crate::{
     normalize::{self, Channels, RequestFacts},
     pipeline::{self, Validated},
     quota::{
-        Charge, Clock, Counters, Decision, Evaluator, Fingerprint, Outcome, RequestId, RETENTION,
+        Charge, Clock, Counters, Decision, Evaluator, Fingerprint, Outcome, RETENTION, RequestId,
     },
 };
 
@@ -238,10 +238,7 @@ impl Adapter {
             self.finish(project, batch, message.kind, Outcome::Ambiguous)
                 .await?;
             let mut headers = async_nats::HeaderMap::new();
-            headers.insert(
-                async_nats::header::NATS_MESSAGE_ID,
-                message.msg_id.as_str(),
-            );
+            headers.insert(async_nats::header::NATS_MESSAGE_ID, message.msg_id.as_str());
             js.publish_with_headers(
                 turmeric_protocol::ingest_subject(&batch.channels.project_id, message.kind),
                 headers,
@@ -314,7 +311,12 @@ impl Adapter {
         for charge in &batch.charges {
             if !self
                 .evaluator
-                .publishable(project, &batch.channels.project_id, &charge.identity, charge.day)
+                .publishable(
+                    project,
+                    &batch.channels.project_id,
+                    &charge.identity,
+                    charge.day,
+                )
                 .await
             {
                 return false;
@@ -329,12 +331,8 @@ impl Adapter {
 /// and [`canonical_record`] removes the fields a retry may change.
 fn logical_fingerprint(batch: &Batch, claims: &Claims) -> Result<Fingerprint> {
     let sent_at = DateTime::parse_from_rfc3339(&batch.sent_at)?.with_timezone(&Utc);
-    let channels = normalize::normalize_batch(
-        batch.clone(),
-        claims,
-        RequestFacts::default(),
-        sent_at,
-    )?;
+    let channels =
+        normalize::normalize_batch(batch.clone(), claims, RequestFacts::default(), sent_at)?;
     let mut records = [
         serde_json::to_value(&channels.events.events)?,
         serde_json::to_value(&channels.network.records)?,
