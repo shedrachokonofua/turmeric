@@ -342,6 +342,73 @@ from retry clock normalization require per-day reservations and evidence, not
 identity-only cancellation. These are local cached accounting guarantees,
 not distributed strict-limit enforcement or spike detection.
 
+### Quota evaluator core
+
+`turmeric-ingest::quota::Evaluator::{admit, finish, publishable, projected,
+refresh}` is the admission path shared by `/v1/batch` and replay. `admit`
+takes the request identity (`RequestId`), the fingerprint of the retained
+payload and the per-contribution `Charge`s, and returns `Accepted` or
+`Rejected`; `finish` records `DefiniteFailure`, `Ambiguous` or `Published`
+per contribution identity. The invariants are:
+
+- Serialization. One mutex per project holds settings, the day baselines,
+  residuals and the request log; the complete check-and-reserve runs under
+  it, so admissions of one project on one replica are additive and never
+  interleave.
+- Settings. Live `project_settings` (NULL unlimited) is read at most once per
+  60 s per project, together with evidence. A failed read keeps the previous
+  state and fails the decision. A change takes effect within 60 s plus one
+  database round trip.
+- Identity and stability. A `RequestId` retried with a different payload
+  fingerprint, or a known contribution identity with a different
+  payload/day/amount, is an error, never a second admission. A retried
+  request receives its first decision while it is retained; an accepted
+  retry must resend exactly its charges, a rejected one may send a subset
+  (§8.1 degradation) and still charges no identity twice.
+- Attribution. A charge belongs to the retained record's UTC day (replay:
+  the chunk's `first_ts`), never the receipt day. A retry whose normalized
+  day moved is charged against the new day only.
+- Refresh. Before reading, the evaluator freezes every retained identity with
+  its generation and charge day; one lock then replaces the per-day
+  baselines. A reservation whose generation changed during the read keeps the
+  residual set at admission, so admission during a refresh is never retired
+  by a snapshot that predates it.
+- Residual. Per frozen identity and day, `max(reserved - visible, 0)` per
+  dimension. Only evidence for the same identity and day reduces a residual;
+  any increase elsewhere (another replica, duplicate inserts) saturates at
+  zero and neither retires the identity nor refunds a rejected request.
+  `DefiniteFailure` zeroes the residual; `Ambiguous` and `Published` keep
+  `max(reserved - visible, 0)`.
+- Retention and restart. Request decisions live for 48 h (twice the SDK
+  outbox); batch identities for their charge day + 2, past the 25 h
+  backdating horizon; replay identities for the process lifetime because
+  replay accepts any `first_ts`. The ledger is in memory: a restart forgets
+  decisions and residuals, and later retries are evaluated against durable
+  usage alone.
+
+Overshoot bounds, per limited dimension and UTC day:
+
+- One replica with an unchanged setting admits at most `cap`: a charge is
+  accepted only if durable usage plus every retained residual plus the charge
+  is at most `cap`, and residuals already count every accepted record the
+  writer has not materialized. Durable usage therefore cannot exceed `cap`,
+  and a request larger than `cap` is rejected even on an empty day.
+- The excess accepted-but-not-durable usage is bounded by `cap`, in amounts,
+  not in time: with unbounded writer lag it persists for unbounded time, and
+  no finite staleness bound makes the ledger exact.
+- `N` replicas each admit up to `cap`, so aggregate durable usage can reach
+  `N × cap`; no replica sees another's residuals, and duplicate stores of the
+  same records add further metered usage. A replica that restarts can
+  re-admit up to `cap` until fresh evidence arrives.
+- Settings changes are not linearized. Raising a cap or switching from a
+  value to NULL takes effect within the cache window; lowering a cap, or
+  switching from NULL, can be exceeded without a byte bound during that
+  window, and by up to the previous cap per dimension otherwise.
+
+This is a local accounting guarantee, not distributed strict-limit
+enforcement and not spike detection; bursts that fit within the writer's lag
+are admitted up to the cap.
+
 
 ### NATS JetStream (Turmeric's own cluster)
 
