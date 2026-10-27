@@ -102,6 +102,11 @@ async fn project_keys_origins_and_ttl() {
     assert_eq!(post(&app, &valid, "https://b.test").await.0, StatusCode::OK);
     let bad_signature = post(&app, &mint(&claims, &[7; 32]), "https://b.test").await;
     assert_eq!(bad_signature.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(bad_signature.2, None);
+    let malformed_signature = format!("{}.*", valid.rsplit_once('.').unwrap().0);
+    for origin in ["https://b.test", "https://foreign.test"] {
+        assert_eq!(post(&app, &malformed_signature, origin).await, bad_signature);
+    }
     claims.kid = "missing".into();
     assert_eq!(
         post(&app, &mint(&claims, &[7; 32]), "https://b.test").await,
@@ -110,6 +115,11 @@ async fn project_keys_origins_and_ttl() {
     claims.project = format!("unknown-{suffix}");
     let unknown = mint(&claims, &[7; 32]);
     assert_eq!(post(&app, &unknown, "https://b.test").await, bad_signature);
+    let unknown_malformed = format!("{}.*", unknown.rsplit_once('.').unwrap().0);
+    assert_eq!(
+        post(&app, &unknown_malformed, "https://b.test").await,
+        bad_signature
+    );
     claims.project = a.project.ch_project_id.clone();
     claims.kid = b.signing_key.kid.clone();
     assert_eq!(
