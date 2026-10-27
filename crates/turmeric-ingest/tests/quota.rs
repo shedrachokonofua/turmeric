@@ -1,10 +1,10 @@
 //! Behaviour of the quota evaluator without services: concurrency, caching,
 //! refresh races, reconciliation, limits, outcomes, retries and rollover.
+use chrono::{DateTime, Duration, Utc};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicI64, Ordering},
 };
-use chrono::{DateTime, Duration, Utc};
 use tokio::sync::{Mutex, Notify, Semaphore};
 use turmeric_ingest::quota::*;
 use turmeric_store::usage::{Contribution, DayRange, Evidence, Quota, Usage, VisibleContribution};
@@ -153,10 +153,7 @@ impl Fixture {
     }
 
     async fn refresh(&self) {
-        self.evaluator
-            .refresh(self.project, "p")
-            .await
-            .unwrap();
+        self.evaluator.refresh(self.project, "p").await.unwrap();
     }
 
     async fn set_quota(&self, events: Option<u64>) {
@@ -350,10 +347,7 @@ async fn limits_rollover_and_late_record_days() {
         },
     );
     assert_eq!(
-        fixture
-            .admit(request(), b"late", vec![late])
-            .await
-            .unwrap(),
+        fixture.admit(request(), b"late", vec![late]).await.unwrap(),
         Decision::Accepted
     );
     assert_eq!(

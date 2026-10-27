@@ -1,12 +1,12 @@
 //! The evaluator against real Postgres project_settings and ClickHouse
 //! evidence: cached settings, partial visibility, unrelated usage, limits,
 //! rollover and late-record days.
+use chrono::{DateTime, Days, Duration, NaiveDate, Utc};
+use clickhouse::Client;
 use std::sync::{
     Arc,
     atomic::{AtomicI64, Ordering},
 };
-use chrono::{DateTime, Days, Duration, NaiveDate, Utc};
-use clickhouse::Client;
 use turmeric_control::{Actor, Control, NewProject, ProjectPatch, ProjectSettings};
 use turmeric_ingest::quota::*;
 use turmeric_store::usage::Contribution;
@@ -183,7 +183,9 @@ async fn quota_evaluator_uses_durable_evidence_and_settings() {
     let b = charge(&clock, b"b", clock.now(), 1);
     let c = charge(&clock, b"c", clock.now(), 1);
     assert_eq!(
-        harness.admit("abc", vec![a.clone(), b.clone(), c.clone()]).await,
+        harness
+            .admit("abc", vec![a.clone(), b.clone(), c.clone()])
+            .await,
         Decision::Accepted
     );
 
@@ -257,7 +259,10 @@ async fn quota_evaluator_uses_durable_evidence_and_settings() {
     limit(&control, id, Some(5)).await;
     clock.advance(Duration::seconds(61));
     let g = charge(&clock, b"g", clock.now(), 1);
-    assert_eq!(harness.admit("g", vec![g.clone()]).await, Decision::Accepted);
+    assert_eq!(
+        harness.admit("g", vec![g.clone()]).await,
+        Decision::Accepted
+    );
     assert_eq!(
         harness
             .admit("h", vec![charge(&clock, b"h", clock.now(), 1)])
@@ -270,7 +275,12 @@ async fn quota_evaluator_uses_durable_evidence_and_settings() {
     // occupies its slot.
     event(&clickhouse, &ch_project, Uuid::new_v4(), clock.now()).await;
     harness.refresh().await;
-    assert!(harness.evaluator.publishable(id, &ch_project, &g.identity).await);
+    assert!(
+        harness
+            .evaluator
+            .publishable(id, &ch_project, &g.identity)
+            .await
+    );
     assert_eq!(
         harness
             .admit("i", vec![charge(&clock, b"i", clock.now(), 1)])

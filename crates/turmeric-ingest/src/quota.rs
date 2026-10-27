@@ -461,10 +461,13 @@ impl Evaluator {
                     affected.insert(charge.day);
                 }
             }
-            let decision = if affected
-                .iter()
-                .all(|day| totals.get(day).copied().unwrap_or_default().fits(state.quota))
-            {
+            let decision = if affected.iter().all(|day| {
+                totals
+                    .get(day)
+                    .copied()
+                    .unwrap_or_default()
+                    .fits(state.quota)
+            }) {
                 Decision::Accepted
             } else {
                 Decision::Rejected
