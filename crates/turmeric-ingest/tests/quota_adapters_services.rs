@@ -272,7 +272,12 @@ async fn consume_index(js: &jetstream::Context, clickhouse: &Client, project: &s
         })
         .await
         .expect("consumer");
-    let mut messages = consumer.messages().await.expect("messages");
+    let mut messages = consumer
+        .stream()
+        .max_messages_per_batch(1)
+        .messages()
+        .await
+        .expect("messages");
     let message = tokio::time::timeout(Duration::from_secs(5), messages.next())
         .await
         .expect("index arrives")
