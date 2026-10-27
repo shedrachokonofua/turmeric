@@ -61,6 +61,9 @@ async fn batch_adapter_real_settings_evidence_and_nats() {
         .unwrap();
     let project = created.project.id;
     let ch = created.project.ch_project_id;
+    // The stream outlives the test; a fresh batch id keeps this run's message
+    // ids out of the 24 h duplicate window of an earlier run.
+    let batch = format!("b-{suffix}");
     let now = Utc::now();
     let clock = Arc::new(batch::Time(std::sync::atomic::AtomicI64::new(
         now.timestamp(),
@@ -92,7 +95,7 @@ async fn batch_adapter_real_settings_evidence_and_nats() {
     let accepted = adapter
         .prepare(
             project,
-            batch::validated(&ch, "b", id, "a", now, now, 1),
+            batch::validated(&ch, &batch, id, "a", now, now, 1),
             RequestFacts::default(),
             now,
             65536,
@@ -126,7 +129,7 @@ async fn batch_adapter_real_settings_evidence_and_nats() {
         adapter
             .prepare(
                 project,
-                batch::validated(&ch, "b", id, "changed", now, now, 2),
+                batch::validated(&ch, &batch, id, "changed", now, now, 2),
                 RequestFacts::default(),
                 now,
                 65536
@@ -156,12 +159,13 @@ async fn batch_adapter_real_settings_evidence_and_nats() {
         .get_last_raw_message_by_subject(&subject)
         .await
         .unwrap();
+    let message_id = format!("{batch}:events");
     assert_eq!(
         stored
             .headers
             .get("Nats-Msg-Id")
             .map(|value| value.as_str()),
-        Some("b:events")
+        Some(message_id.as_str())
     );
     clickhouse.query("INSERT INTO turmeric.events (project_id, uuid, ts, expire_at) VALUES (?, toUUID(?), toDateTime64(?, 3, 'UTC'), now() + INTERVAL 1 DAY)")
         .bind(&ch).bind(id.to_string()).bind(accepted.channels().events.events[0].ts.format("%Y-%m-%d %H:%M:%S%.3f").to_string()).execute().await.unwrap();
@@ -201,7 +205,7 @@ async fn batch_adapter_real_settings_evidence_and_nats() {
     let retry = adapter
         .prepare(
             project,
-            batch::validated(&ch, "b", id, "a", now, clock.now(), 2),
+            batch::validated(&ch, &batch, id, "a", now, clock.now(), 2),
             RequestFacts::default(),
             clock.now(),
             65536,
@@ -382,6 +386,7 @@ async fn batch_adapter_multichannel_publication_and_partial_outcomes() {
         .unwrap();
     let project = created.project.id;
     let ch = created.project.ch_project_id;
+    let multi = format!("multi-{suffix}");
     let now = Utc::now();
     let clock = Arc::new(batch::Time(std::sync::atomic::AtomicI64::new(
         now.timestamp(),
@@ -412,7 +417,7 @@ async fn batch_adapter_multichannel_publication_and_partial_outcomes() {
     let published = adapter
         .prepare(
             project,
-            channels("multi"),
+            channels(&multi),
             RequestFacts::default(),
             now,
             65536,
@@ -435,15 +440,16 @@ async fn batch_adapter_multichannel_publication_and_partial_outcomes() {
             .get_last_raw_message_by_subject(&subject)
             .await
             .unwrap();
+        let message_id = format!("{multi}:{}", kind.as_str());
         assert_eq!(
             stored
                 .headers
                 .get("Nats-Msg-Id")
                 .map(|value| value.as_str()),
-            Some(format!("multi:{}", kind.as_str()).as_str())
+            Some(message_id.as_str())
         );
         let payload: Value = serde_json::from_slice(&stored.payload).unwrap();
-        assert_eq!(payload["batch_id"], "multi");
+        assert_eq!(payload["batch_id"].as_str(), Some(multi.as_str()));
         assert!(payload["records"].is_array() || payload["events"].is_array());
     }
     // Channels report independently: an uncertain network attempt keeps its
