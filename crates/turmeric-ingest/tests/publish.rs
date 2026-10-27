@@ -89,6 +89,18 @@ async fn harness() -> Option<(
     turmeric_telemetry::Metrics,
     String,
 )> {
+    let (state, js, metrics, project) = harness_state().await?;
+    Some((handler::router(state), js, metrics, project))
+}
+
+/// The same harness without a router, for tests that drive the warning
+/// response helper directly.
+async fn harness_state() -> Option<(
+    AppState,
+    jetstream::Context,
+    turmeric_telemetry::Metrics,
+    String,
+)> {
     let client = connect().await?;
     let js = jetstream::new(client.clone());
     stream::ensure_stream(
@@ -119,7 +131,86 @@ async fn harness() -> Option<(
         objects: None,
         replay: None,
     };
-    Some((handler::router(state), js, metrics, project))
+    Some((state, js, metrics, project))
+}
+
+/// The response helper is the quota child's only path: a degraded 200 or 429
+/// must follow every warning's durable PubAck, and a publish failure must be a
+/// retryable 503 instead of a response with the warning silently dropped.
+#[tokio::test]
+async fn warning_responses_wait_for_durable_publication_and_quote_retry_semantics() {
+    let _stream = STREAM.lock().await;
+    let Some((mut state, js, metrics, project)) = harness_state().await else {
+        return;
+    };
+    use turmeric_protocol::warnings::{IngestResponse, WarningReason};
+    let warning = turmeric_ingest::warnings::decision(
+        project.clone(),
+        uuid::Uuid::new_v4(),
+        chrono::Utc::now(),
+        WarningReason::EventsRejected,
+    );
+    let origins = vec![ORIGIN.to_string()];
+    let origin = HeaderValue::from_static(ORIGIN);
+    let labels = [("project", project.as_str()), ("reason", "events_rejected")];
+
+    state.jetstream = None;
+    let failed = turmeric_ingest::warnings::respond(
+        &state,
+        &origins,
+        Some(&origin),
+        std::slice::from_ref(&warning),
+        true,
+    )
+    .await;
+    assert_eq!(failed.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        failed.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN),
+        Some(&origin)
+    );
+    assert_eq!(metrics.snapshot().counter("turmeric.ingest.warnings", &labels), 0);
+
+    state.jetstream = Some(js);
+    for (rejected, status) in [
+        (true, StatusCode::TOO_MANY_REQUESTS),
+        (false, StatusCode::OK),
+    ] {
+        let response = turmeric_ingest::warnings::respond(
+            &state,
+            &origins,
+            Some(&origin),
+            std::slice::from_ref(&warning),
+            rejected,
+        )
+        .await;
+        assert_eq!(response.status(), status);
+        assert_eq!(
+            response.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN),
+            Some(&origin)
+        );
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .expect("reads the body");
+        let parsed: IngestResponse = serde_json::from_slice(&body).expect("response contract");
+        let expected = if rejected {
+            IngestResponse::Rejected {
+                error: "quota_exceeded".into(),
+                warnings: vec![WarningReason::EventsRejected],
+            }
+        } else {
+            IngestResponse::Accepted {
+                ok: true,
+                warnings: vec![WarningReason::EventsRejected],
+            }
+        };
+        assert_eq!(parsed, expected);
+    }
+    let snapshot = metrics.snapshot();
+    assert_eq!(snapshot.counter("turmeric.ingest.warnings", &labels), 2);
+    assert_eq!(
+        snapshot.counter("turmeric.ingest.batches_rejected", &[("reason", "quota_exceeded")]),
+        1
+    );
 }
 
 async fn post(app: axum::Router, token: &str, body: String) -> axum::response::Response {

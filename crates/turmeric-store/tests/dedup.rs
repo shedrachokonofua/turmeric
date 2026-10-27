@@ -610,57 +610,129 @@ async fn durable_warnings_survive_retries_without_payload_or_duplicate_rows() {
     let Some(client) = clickhouse_client() else { return; };
     let Some(js) = nats_context().await else { return; };
     let _serial = STREAM.lock().await;
-    turmeric_store::migrate(&client).await.unwrap();
+    turmeric_store::migrate(&client).await.expect("migrates");
     ensure_stream(&js).await;
     let project = unique_project("warning");
+    let database = std::env::var("TURMERIC_DATABASE_URL").expect("database configured");
     let projects = project_retention(&project).await;
-    let control = Control::connect(&std::env::var("TURMERIC_DATABASE_URL").unwrap()).await.unwrap();
+    let projects_cache = std::sync::Arc::new(turmeric_control::ProjectCache::new(
+        Control::connect(&database).await.expect("connects control"),
+    ));
     let metrics = turmeric_telemetry::Metrics::in_memory();
     let mut state = turmeric_ingest::handler::AppState {
         limits: std::sync::Arc::new(turmeric_ingest::pipeline::Limits {
-            max_raw_bytes: 1024, max_decompressed_bytes: 1024, max_events_per_batch: 10, max_json_depth: 32,
+            max_raw_bytes: 1024,
+            max_decompressed_bytes: 1024,
+            max_events_per_batch: 10,
+            max_json_depth: 32,
         }),
-        projects: std::sync::Arc::new(turmeric_control::ProjectCache::new(control)),
-        jetstream: Some(js.clone()), body_timeout: Duration::from_secs(1),
-        max_raw_bytes: 1024, max_payload: 1024, metrics: metrics.clone(), objects: None, replay: None,
+        projects: projects_cache,
+        jetstream: None,
+        body_timeout: Duration::from_secs(1),
+        max_raw_bytes: 1024,
+        max_payload: 1024,
+        metrics: metrics.clone(),
+        objects: None,
+        replay: None,
     };
-    use turmeric_protocol::warnings::{WarningReason, IngestResponse};
-    let warning = turmeric_ingest::warnings::decision(project.clone(), Uuid::new_v4(), Utc::now(), WarningReason::EventsRejected);
-    let origin = axum::http::HeaderValue::from_static("https://app.test");
-    let origins = vec!["https://app.test".into()];
-    state.jetstream = None;
-    let failed = turmeric_ingest::warnings::respond(&state, &origins, Some(&origin), std::slice::from_ref(&warning), true).await;
-    assert_eq!(failed.status(), 503);
-    assert_eq!(failed.headers()["access-control-allow-origin"], origin);
-    assert_eq!(metrics.snapshot().counter("turmeric.ingest.warnings", &[("project", &project), ("reason", "events_rejected")]), 0);
+    let warning = turmeric_ingest::warnings::decision(
+        project.clone(),
+        Uuid::new_v4(),
+        Utc::now(),
+        turmeric_protocol::warnings::WarningReason::EventsRejected,
+    );
+    let labels = [("project", project.as_str()), ("reason", "events_rejected")];
+
+    assert!(
+        turmeric_ingest::warnings::emit(&state, &warning).await.is_err(),
+        "a missing NATS connection must fail the decision"
+    );
+    assert_eq!(metrics.snapshot().counter("turmeric.ingest.warnings", &labels), 0);
+
+    // Two attempts of the same logical decision: telemetry counts both, the
+    // stream's message id keeps one message, so the worker stores one row.
     state.jetstream = Some(js.clone());
     for _ in 0..2 {
-        let response = turmeric_ingest::warnings::respond(&state, &origins, Some(&origin), std::slice::from_ref(&warning), true).await;
-        assert_eq!(response.status(), 429);
-        let body = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
-        assert_eq!(serde_json::from_slice::<IngestResponse>(&body).unwrap(), IngestResponse::Rejected { error: "quota_exceeded".into(), warnings: vec![WarningReason::EventsRejected] });
+        turmeric_ingest::warnings::emit(&state, &warning)
+            .await
+            .expect("publishes and awaits PubAck");
     }
-    assert_eq!(metrics.snapshot().counter("turmeric.ingest.warnings", &[("project", &project), ("reason", "events_rejected")]), 2);
-    let stream = js.get_stream(STREAM_NAME).await.unwrap();
+    assert_eq!(metrics.snapshot().counter("turmeric.ingest.warnings", &labels), 2);
+
+    let stream = js.get_stream(STREAM_NAME).await.expect("stream");
     let created = stream.cached_info().created.unix_timestamp_nanos();
     let name = format!("warnings-{project}");
-    let consumer = stream.create_consumer(jetstream::consumer::pull::Config {
-        durable_name: Some(name.clone()), filter_subject: ingest_subject(&project, SubjectKind::Warnings),
-        ack_policy: jetstream::consumer::AckPolicy::Explicit, ack_wait: Duration::from_secs(1), ..Default::default()
-    }).await.unwrap();
-    let settings = WriterSettings { consumer_name: name.clone(), projects, metrics, object_storage: None, symbolicator: test_symbolicator() };
-    let mut messages = consumer.messages().await.unwrap();
-    let first = tokio::time::timeout(Duration::from_secs(10), messages.next()).await.unwrap().unwrap().unwrap();
-    assert_eq!(serde_json::from_slice::<serde_json::Value>(&first.payload).unwrap().as_object().unwrap().keys().map(String::as_str).collect::<Vec<_>>(), vec!["batch_id", "channel", "project_id", "reason", "ts"]);
-    assert_eq!(writer::store(&client, &settings, created, &first).await.unwrap(), writer::Disposition::Ack);
+    let consumer = stream
+        .create_consumer(jetstream::consumer::pull::Config {
+            durable_name: Some(name.clone()),
+            filter_subject: ingest_subject(&project, SubjectKind::Warnings),
+            ack_policy: jetstream::consumer::AckPolicy::Explicit,
+            ack_wait: Duration::from_secs(1),
+            ..Default::default()
+        })
+        .await
+        .expect("creates a consumer");
+    let settings = WriterSettings {
+        consumer_name: name.clone(),
+        projects,
+        metrics,
+        object_storage: None,
+        symbolicator: test_symbolicator(),
+    };
+    let mut messages = consumer.messages().await.expect("messages");
+    let first = tokio::time::timeout(Duration::from_secs(10), messages.next())
+        .await
+        .expect("a delivery")
+        .expect("stream open")
+        .expect("ok");
+    let payload: serde_json::Value = serde_json::from_slice(&first.payload).expect("json");
+    let mut keys: Vec<_> = payload
+        .as_object()
+        .expect("object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["batch_id", "channel", "project_id", "reason", "ts"]);
+    assert_eq!(
+        writer::store(&client, &settings, created, &first)
+            .await
+            .expect("stores"),
+        writer::Disposition::Ack
+    );
     drop(first);
-    let retry = tokio::time::timeout(Duration::from_secs(10), messages.next()).await.unwrap().unwrap().unwrap();
-    assert_eq!(retry.info().unwrap().delivered, 2);
-    writer::deliver(&client, &settings, created, &retry).await.unwrap();
-    let count = client.query("SELECT count() AS rows FROM turmeric.ingestion_warnings WHERE project_id = ? AND reason = 'events_rejected' AND channel = 'events'").bind(&project).fetch_one::<Count>().await.unwrap();
+
+    let retry = tokio::time::timeout(Duration::from_secs(10), messages.next())
+        .await
+        .expect("a redelivery")
+        .expect("stream open")
+        .expect("ok");
+    assert_eq!(
+        retry.info().expect("info").delivered,
+        2,
+        "the unacked delivery must come back"
+    );
+    writer::deliver(&client, &settings, created, &retry)
+        .await
+        .expect("redelivery stores");
+
+    let count = client
+        .query(
+            "SELECT count() AS rows FROM turmeric.ingestion_warnings \
+             WHERE project_id = ? AND reason = 'events_rejected' AND channel = 'events'",
+        )
+        .bind(&project)
+        .fetch_one::<Count>()
+        .await
+        .expect("counts");
     assert_eq!(count.rows, 1);
-    assert!(tokio::time::timeout(Duration::from_millis(1200), messages.next()).await.is_err(), "publish retry must not add another stream message");
-    stream.delete_consumer(&name).await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1200), messages.next())
+            .await
+            .is_err(),
+        "the publish retry must not add another stream message"
+    );
+    stream.delete_consumer(&name).await.expect("deletes consumer");
 }
 
 #[tokio::test]
