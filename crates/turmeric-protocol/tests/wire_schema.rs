@@ -11,7 +11,17 @@ fn schema_path() -> PathBuf {
 }
 
 fn generated() -> String {
-    let mut text = serde_json::to_string_pretty(&schema_for!(Batch)).expect("schema serializes");
+    let mut schema = serde_json::to_value(schema_for!(Batch)).expect("batch schema");
+    let response = serde_json::to_value(schema_for!(turmeric_protocol::warnings::IngestResponse)).expect("response schema");
+    let defs = schema["$defs"].as_object_mut().expect("definitions");
+    if let Some(response_defs) = response.get("$defs").and_then(|v| v.as_object()) {
+        defs.extend(response_defs.clone());
+    }
+    let mut response = response;
+    response.as_object_mut().unwrap().remove("$defs");
+    response.as_object_mut().unwrap().remove("$schema");
+    defs.insert("IngestResponse".into(), response);
+    let mut text = serde_json::to_string_pretty(&schema).expect("schema serializes");
     text.push('\n');
     text
 }

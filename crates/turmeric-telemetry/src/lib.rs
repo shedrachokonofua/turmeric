@@ -42,6 +42,7 @@
 //! | `turmeric.ingest.batches_accepted` | counter | — | ingest: batch published + `PubAck` |
 //! | `turmeric.ingest.events_accepted` | counter | — | ingest: events in the accepted batch |
 //! | `turmeric.ingest.batches_rejected` | counter | `reason` = `Rejection::error_key()` | ingest: every rejection |
+//! | `turmeric.ingest.warnings` | counter | `project`, `reason` | ingest: warning PubAck received (request attempts, including retries) |
 //! | `turmeric.ingest.request_duration` | histogram (s) | — | ingest: `POST /_turmeric/e` handling |
 //! | `turmeric.nats.publish_duration` | histogram (s) | `stage` = `submit`/`puback` | ingest: NATS publish + `PubAck` waits |
 //! | `turmeric.ch_writer.consumer_lag` | gauge | `consumer` | worker: pending (`num_pending`) polled from consumer info |
@@ -328,6 +329,7 @@ struct Instruments {
     batches_accepted: Counter<u64>,
     events_accepted: Counter<u64>,
     batches_rejected: Counter<u64>,
+    ingest_warnings: Counter<u64>,
     replay_bytes_raw: Counter<u64>,
     replay_bytes_stored: Counter<u64>,
     replay_bytes_deduped: Counter<u64>,
@@ -372,6 +374,7 @@ impl Instruments {
             })
             .build();
         Self {
+            ingest_warnings: meter.u64_counter("turmeric.ingest.warnings").with_unit("{warning}").build(),
             batches_accepted: meter
                 .u64_counter("turmeric.ingest.batches_accepted")
                 .with_unit("{batch}")
@@ -688,6 +691,13 @@ impl Metrics {
             1,
             labels(&[("reason", reason)]),
         );
+    }
+
+    /// A privacy-safe warning reached JetStream. Counts attempts, not unique batches.
+    pub fn record_ingest_warning(&self, project: &str, reason: &str) {
+        let Some(i) = self.recorder.instruments() else { return; };
+        self.counter("turmeric.ingest.warnings", &i.ingest_warnings, 1,
+            labels(&[("project", project), ("reason", reason)]));
     }
 
     /// Wall time of one ingest request, accepted or rejected.

@@ -9,6 +9,7 @@ pub mod replay;
 pub mod symbolicate;
 pub mod usage;
 pub mod writer;
+pub mod warnings;
 
 pub use insert::insert_batch;
 pub use migrate::migrate;

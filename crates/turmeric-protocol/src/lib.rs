@@ -12,6 +12,7 @@ pub mod replay_assets;
 pub mod replay_crypto;
 pub mod replay_index;
 pub mod wire;
+pub mod warnings;
 
 /// JetStream stream that carries accepted batches from ingest to the workers.
 pub const STREAM_NAME: &str = "TURMERIC_INGEST";
@@ -26,6 +27,7 @@ pub enum SubjectKind {
     Errors,
     Vitals,
     ReplayIndex,
+    Warnings,
 }
 
 impl SubjectKind {
@@ -36,6 +38,7 @@ impl SubjectKind {
             Self::Errors => "errors",
             Self::Vitals => "vitals",
             Self::ReplayIndex => "replay_index",
+            Self::Warnings => "warnings",
         }
     }
 }
