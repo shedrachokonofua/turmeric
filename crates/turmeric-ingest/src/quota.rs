@@ -1,0 +1,686 @@
+//! Additive daily-quota admission, shared by the batch and replay endpoints.
+//!
+//! The normative invariants and overshoot bounds are in `docs/spec.md` §7.
+//! In short: one decision lock per project, a 60-second settings/usage cache,
+//! reservations retained until durable evidence proves visibility, and a
+//! refresh that freezes identities and generations before its reads and
+//! installs the new baseline atomically.
+//!
+//! Decisions are stable per exact charge variant for [`RETENTION`]. Logical
+//! fingerprints exclude attempt-dependent timestamp correction and body
+//! stripping. Rejected requests may try subsets or body-free network
+//! projections, each with its own retained decision. Day moves reserve a new
+//! identity/day pair without cancelling potentially published old attempts.
+
+use std::{
+    collections::{HashMap, HashSet},
+    future::Future,
+    pin::Pin,
+    sync::Arc,
+};
+
+use anyhow::{Result, bail, ensure};
+use chrono::{DateTime, Days, Duration, NaiveDate, Utc};
+use sha2::{Digest, Sha256};
+use tokio::sync::{Mutex, RwLock};
+use turmeric_control::Control;
+use turmeric_store::usage::{self, Contribution, DayRange, Evidence, Quota, Usage};
+use uuid::Uuid;
+
+/// Settings and usage are reused for at most this long. A refresh slower than
+/// this simply replaces the baseline again on the next decision.
+pub const CACHE_TTL: Duration = Duration::seconds(60);
+
+/// Request variant decisions are retained for 48 hours. Batch identity/day
+/// reservations survive through charge day + 2; replay reservations survive
+/// for the process lifetime.
+pub const RETENTION: Duration = Duration::hours(48);
+
+/// The only time source. Tests inject it; production uses [`UtcClock`].
+pub trait Clock: Send + Sync {
+    fn now(&self) -> DateTime<Utc>;
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct UtcClock;
+
+impl Clock for UtcClock {
+    fn now(&self) -> DateTime<Utc> {
+        Utc::now()
+    }
+}
+
+/// A future returned by [`Source`], which must stay object safe.
+pub type ReadFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
+
+/// The reads a decision needs. Neither is cached here: the evaluator owns
+/// caching and serialization.
+pub trait Source: Send + Sync {
+    fn settings(&self, project: Uuid) -> ReadFuture<'_, Quota>;
+
+    fn evidence<'a>(
+        &'a self,
+        ch_project: &'a str,
+        range: DayRange,
+        candidates: &'a [Contribution],
+    ) -> ReadFuture<'a, Evidence>;
+}
+
+/// Reads live `project_settings` (NULL means unlimited) and ClickHouse
+/// evidence. This is the production [`Source`].
+pub struct DatabaseSource {
+    pub control: Control,
+    pub clickhouse: clickhouse::Client,
+}
+
+impl Source for DatabaseSource {
+    fn settings(&self, project: Uuid) -> ReadFuture<'_, Quota> {
+        Box::pin(async move { Ok(Quota::from(&self.control.settings(project).await?)) })
+    }
+
+    fn evidence<'a>(
+        &'a self,
+        ch_project: &'a str,
+        range: DayRange,
+        candidates: &'a [Contribution],
+    ) -> ReadFuture<'a, Evidence> {
+        Box::pin(usage::read_evidence(
+            &self.clickhouse,
+            ch_project,
+            range,
+            candidates,
+        ))
+    }
+}
+
+/// The identity a client retries with. Batch ids are SDK-generated UUIDs,
+/// checked to be header-safe at ingest; replay chunk ids are UUIDs.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum RequestId {
+    Batch(String),
+    Replay(Uuid),
+}
+
+/// SHA-256 of stable logical input after redaction, before body stripping,
+/// attempt-dependent timestamp correction, encryption or serialization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Fingerprint([u8; 32]);
+
+impl Fingerprint {
+    pub fn of(bytes: &[u8]) -> Self {
+        Self(Sha256::digest(bytes).into())
+    }
+}
+
+/// One contribution's quota charge on the UTC day its retained timestamp
+/// belongs to. `day` must come from the retained record time (or a replay
+/// chunk's `first_ts`), never from the receipt time.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Charge {
+    pub identity: Contribution,
+    pub payload: Fingerprint,
+    pub day: NaiveDate,
+    pub amount: Counters,
+}
+
+impl Charge {
+    /// Remove bodies while retaining the network record and logical fingerprint.
+    pub fn without_network_bodies(mut self) -> Self {
+        self.amount.network_bytes = 0;
+        self
+    }
+
+    fn same_record(&self, other: &Self) -> bool {
+        self.identity == other.identity && self.payload == other.payload
+    }
+
+    fn projection_of(&self, other: &Self) -> bool {
+        self.same_record(other)
+            && (self.amount == other.amount
+                || (matches!(self.identity, Contribution::Network(_))
+                    && self.amount.network_bytes == 0
+                    && Counters {
+                        network_bytes: other.amount.network_bytes,
+                        ..self.amount
+                    } == other.amount))
+    }
+
+    pub fn at(
+        identity: Contribution,
+        payload: Fingerprint,
+        retained_ts: DateTime<Utc>,
+        amount: Counters,
+    ) -> Self {
+        Self {
+            identity,
+            payload,
+            day: retained_ts.date_naive(),
+            amount,
+        }
+    }
+}
+
+/// The four limited dimensions. Sessions, vitals and diagnostic record counts
+/// are reported by `usage` but are not admission quotas.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Counters {
+    pub events: u64,
+    pub replay_bytes: u64,
+    pub network_bytes: u64,
+    pub console: u64,
+}
+
+impl Counters {
+    fn from_usage(usage: &Usage) -> Self {
+        Self {
+            events: usage.events,
+            replay_bytes: usage.replay_bytes_stored,
+            network_bytes: usage.network_body_bytes,
+            console: usage.console_records,
+        }
+    }
+
+    fn add(self, other: Self) -> Result<Self> {
+        let add = |a: u64, b: u64| {
+            a.checked_add(b)
+                .ok_or_else(|| anyhow::anyhow!("quota counter overflow"))
+        };
+        Ok(Self {
+            events: add(self.events, other.events)?,
+            replay_bytes: add(self.replay_bytes, other.replay_bytes)?,
+            network_bytes: add(self.network_bytes, other.network_bytes)?,
+            console: add(self.console, other.console)?,
+        })
+    }
+
+    /// `max(reserved - visible, 0)` per dimension. `saturating_sub` keeps a
+    /// larger durable amount (another replica, a coalesced count) from
+    /// producing a negative residual.
+    fn residual(self, visible: Self) -> Self {
+        Self {
+            events: self.events.saturating_sub(visible.events),
+            replay_bytes: self.replay_bytes.saturating_sub(visible.replay_bytes),
+            network_bytes: self.network_bytes.saturating_sub(visible.network_bytes),
+            console: self.console.saturating_sub(visible.console),
+        }
+    }
+
+    fn fits(self, quota: Quota) -> bool {
+        [
+            (self.events, quota.events),
+            (self.replay_bytes, quota.replay_bytes_stored),
+            (self.network_bytes, quota.network_body_bytes),
+            (self.console, quota.console_records),
+        ]
+        .into_iter()
+        .all(|(amount, limit)| limit.is_none_or(|limit| amount <= limit))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Decision {
+    Accepted,
+    Rejected,
+}
+
+/// Why a reservation exists or no longer needs to. `Ambiguous` covers an
+/// interrupted publish: the reservation is kept because the contribution may
+/// have been stored, so retiring it could double-admit the same records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    /// Proven never published. Terminal: the identity must not be published.
+    DefiniteFailure,
+    /// Publication may have succeeded; keep the reservation.
+    Ambiguous,
+    Published,
+}
+
+struct Reservation {
+    charge: Charge,
+    /// `max(amount - visible, 0)`; zero for a definite failure.
+    residual: Counters,
+    outcome: Option<Outcome>,
+    /// Refresh only installs results for generations it froze, so a
+    /// reservation accepted during that refresh keeps its full residual.
+    generation: u64,
+}
+
+struct Request {
+    payload: Fingerprint,
+    charges: Vec<Charge>,
+    decisions: Vec<(Vec<Charge>, Decision)>,
+    seen_at: DateTime<Utc>,
+}
+
+#[derive(Default)]
+struct State {
+    quota: Quota,
+    loaded: Option<DateTime<Utc>>,
+    baseline: HashMap<NaiveDate, Counters>,
+    reservations: HashMap<(Contribution, NaiveDate), Reservation>,
+    requests: HashMap<RequestId, Request>,
+    generation: u64,
+}
+
+#[derive(Default)]
+struct Project {
+    state: Mutex<State>,
+    /// Serializes refreshes so concurrent misses perform one read.
+    refresh: Mutex<()>,
+}
+
+/// Process-local admission state for every project this replica serves.
+/// One instance per ingest process; there is no cross-process coordination,
+/// so replicas can each admit up to a cap until evidence reaches them.
+pub struct Evaluator {
+    source: Arc<dyn Source>,
+    clock: Arc<dyn Clock>,
+    projects: RwLock<HashMap<(Uuid, String), Arc<Project>>>,
+}
+
+impl Evaluator {
+    pub fn new(source: Arc<dyn Source>, clock: Arc<dyn Clock>) -> Self {
+        Self {
+            source,
+            clock,
+            projects: RwLock::new(HashMap::new()),
+        }
+    }
+
+    async fn project(&self, id: Uuid, ch_project: &str) -> Arc<Project> {
+        let key = (id, ch_project.to_owned());
+        if let Some(project) = self.projects.read().await.get(&key) {
+            return project.clone();
+        }
+        let project = Arc::new(Project::default());
+        self.projects
+            .write()
+            .await
+            .entry(key)
+            .or_insert(project)
+            .clone()
+    }
+
+    /// Reloads settings and the days this process is accountable for: the
+    /// three-day late-record window and every day with a retained
+    /// reservation. Admission also refreshes on a miss or expiry; this entry
+    /// point is for an explicit background warm.
+    pub async fn refresh(&self, id: Uuid, ch_project: &str) -> Result<()> {
+        let project = self.project(id, ch_project).await;
+        let _refresh = project.refresh.lock().await;
+        self.load(&project, id, ch_project, &[]).await
+    }
+
+    /// Reads one settings value and one evidence snapshot per day, then
+    /// installs all of them under a single state lock. A failed read leaves
+    /// the previous baseline and settings in place.
+    async fn load(
+        &self,
+        project: &Project,
+        id: Uuid,
+        ch_project: &str,
+        extra_days: &[NaiveDate],
+    ) -> Result<()> {
+        let started = self.clock.now();
+        // Read the three-day late-record window, the days this admission
+        // needs and the days of retained reservations. Never every cached day:
+        // that would grow with process lifetime.
+        let mut days: HashSet<NaiveDate> = (0..=2)
+            .filter_map(|days_ago| started.date_naive().checked_sub_days(Days::new(days_ago)))
+            .collect();
+        days.extend(extra_days.iter().copied());
+        let frozen = {
+            let state = project.state.lock().await;
+            // Freeze identities and generations before the reads: results for
+            // a reservation accepted meanwhile must not be installed.
+            let frozen = state
+                .reservations
+                .iter()
+                .map(|(key, reservation)| Frozen {
+                    key: key.clone(),
+                    day: reservation.charge.day,
+                    generation: reservation.generation,
+                })
+                .collect::<Vec<_>>();
+            days.extend(frozen.iter().map(|frozen| frozen.day));
+            frozen
+        };
+        let days = days.into_iter().collect::<Vec<_>>();
+        let quota = self.source.settings(id).await?;
+        let mut snapshots = Vec::with_capacity(days.len());
+        for day in days {
+            let candidates = frozen
+                .iter()
+                .filter(|frozen| frozen.day == day)
+                .map(|frozen| frozen.key.0.clone())
+                .collect::<Vec<_>>();
+            let end = day
+                .succ_opt()
+                .ok_or_else(|| anyhow::anyhow!("day range overflow"))?;
+            let evidence = self
+                .source
+                .evidence(ch_project, DayRange { start: day, end }, &candidates)
+                .await?;
+            snapshots.push((day, evidence));
+        }
+        let loaded = snapshots.iter().map(|(day, _)| *day).collect();
+        let mut state = project.state.lock().await;
+        for (day, evidence) in snapshots {
+            state
+                .baseline
+                .insert(day, Counters::from_usage(&evidence.usage));
+            for frozen in frozen.iter().filter(|frozen| frozen.day == day) {
+                let Some(reservation) = state.reservations.get_mut(&frozen.key) else {
+                    continue;
+                };
+                // A reservation accepted after the freeze already holds its
+                // full residual; this snapshot cannot retire it.
+                if reservation.generation != frozen.generation {
+                    continue;
+                }
+                // A contribution is only subtracted where it was charged;
+                // evidence for another day leaves the reservation intact.
+                let visible = evidence
+                    .visible
+                    .iter()
+                    .filter(|visible| visible.day == day && visible.contribution == frozen.key.0)
+                    .map(|visible| Counters::from_usage(&visible.usage))
+                    .try_fold(Counters::default(), |total, amount| total.add(amount));
+                let Ok(visible) = visible else {
+                    continue;
+                };
+                reservation.residual = if reservation.outcome == Some(Outcome::DefiniteFailure) {
+                    Counters::default()
+                } else {
+                    reservation.charge.amount.residual(visible)
+                };
+            }
+        }
+        state.quota = quota;
+        state.loaded = Some(started);
+        state.prune(started, &loaded);
+        Ok(())
+    }
+
+    /// All-or-nothing additive admission for one request's charge set.
+    ///
+    /// Identical charge variants keep their first decision. Rejected variants
+    /// may drop records or strip network bodies; accepted projections may
+    /// only change attribution days. Fingerprints identify logical input,
+    /// not the attempt-dependent normalized timestamp or body projection.
+    pub async fn admit(
+        &self,
+        id: Uuid,
+        ch_project: &str,
+        request: RequestId,
+        payload: Fingerprint,
+        charges: Vec<Charge>,
+    ) -> Result<Decision> {
+        let project = self.project(id, ch_project).await;
+        loop {
+            let mut state = project.state.lock().await;
+            if let Some(known) = state.requests.get(&request) {
+                ensure!(
+                    known.payload == payload,
+                    "request payload conflicts with its admitted payload"
+                );
+                ensure!(
+                    charges.iter().all(|charge| known
+                        .charges
+                        .iter()
+                        .any(|original| charge.projection_of(original))),
+                    "a retry must not add or change logical contributions"
+                );
+                if let Some((_, decision)) = known
+                    .decisions
+                    .iter()
+                    .find(|(variant, _)| *variant == charges)
+                {
+                    return Ok(*decision);
+                }
+                if let Some((accepted, _)) = known
+                    .decisions
+                    .iter()
+                    .find(|(_, decision)| *decision == Decision::Accepted)
+                {
+                    ensure!(
+                        accepted.len() == charges.len()
+                            && charges.iter().all(|charge| accepted
+                                .iter()
+                                .any(|old| charge.same_record(old) && charge.amount == old.amount)),
+                        "accepted request retried with different contributions"
+                    );
+                }
+            }
+            let mut seen = HashSet::new();
+            for charge in &charges {
+                ensure!(seen.insert(&charge.identity), "duplicate contribution");
+                for known in state
+                    .reservations
+                    .values()
+                    .filter(|known| known.charge.identity == charge.identity)
+                {
+                    ensure!(
+                        known.charge.same_record(charge) && known.charge.amount == charge.amount,
+                        "contribution payload conflicts with its reservation"
+                    );
+                }
+            }
+            let now = self.clock.now();
+            let missing_day = |state: &State, charges: &[Charge]| {
+                charges
+                    .iter()
+                    .map(|charge| charge.day)
+                    .chain(std::iter::once(now.date_naive()))
+                    .any(|day| !state.baseline.contains_key(&day))
+            };
+            if !state.is_fresh(now) || missing_day(&state, &charges) {
+                drop(state);
+                let _refresh = project.refresh.lock().await;
+                // Another waiter may already have refreshed while we queued.
+                let state = project.state.lock().await;
+                let stale = !state.is_fresh(now) || missing_day(&state, &charges);
+                drop(state);
+                if stale {
+                    let days = charges.iter().map(|charge| charge.day).collect::<Vec<_>>();
+                    self.load(&project, id, ch_project, &days).await?;
+                }
+                continue;
+            }
+            let mut totals = state.baseline.clone();
+            for reservation in state.reservations.values() {
+                let total = totals.entry(reservation.charge.day).or_default();
+                *total = total.add(reservation.residual)?;
+            }
+            let mut affected = HashSet::new();
+            for charge in &charges {
+                if !state
+                    .reservations
+                    .contains_key(&(charge.identity.clone(), charge.day))
+                {
+                    let total = totals.entry(charge.day).or_default();
+                    *total = total.add(charge.amount)?;
+                    affected.insert(charge.day);
+                }
+            }
+            let decision = if affected.iter().all(|day| {
+                totals
+                    .get(day)
+                    .copied()
+                    .unwrap_or_default()
+                    .fits(state.quota)
+            }) {
+                Decision::Accepted
+            } else {
+                Decision::Rejected
+            };
+            if decision == Decision::Accepted {
+                for charge in &charges {
+                    if state
+                        .reservations
+                        .contains_key(&(charge.identity.clone(), charge.day))
+                    {
+                        continue;
+                    }
+                    state.generation = state
+                        .generation
+                        .checked_add(1)
+                        .ok_or_else(|| anyhow::anyhow!("generation overflow"))?;
+                    let generation = state.generation;
+                    state.reservations.insert(
+                        (charge.identity.clone(), charge.day),
+                        Reservation {
+                            charge: charge.clone(),
+                            residual: charge.amount,
+                            outcome: None,
+                            generation,
+                        },
+                    );
+                }
+            }
+            if let Some(known) = state.requests.get_mut(&request) {
+                known.decisions.push((charges, decision));
+            } else {
+                state.requests.insert(
+                    request,
+                    Request {
+                        payload,
+                        decisions: vec![(charges.clone(), decision)],
+                        charges,
+                        seen_at: now,
+                    },
+                );
+            }
+            return Ok(decision);
+        }
+    }
+
+    /// Records one contribution/day's publication outcome. A moved retry
+    /// never releases another day's residual. Mark PubAck-confirmed records
+    /// `Published`, uncertain attempts `Ambiguous`, and only proven unattempted
+    /// publications `DefiniteFailure`.
+    pub async fn finish(
+        &self,
+        id: Uuid,
+        ch_project: &str,
+        identity: &Contribution,
+        day: NaiveDate,
+        outcome: Outcome,
+    ) -> Result<()> {
+        let project = self.project(id, ch_project).await;
+        let mut state = project.state.lock().await;
+        let reservation = state
+            .reservations
+            .get_mut(&(identity.clone(), day))
+            .ok_or_else(|| anyhow::anyhow!("unknown reservation"))?;
+        match (reservation.outcome, outcome) {
+            (Some(Outcome::DefiniteFailure), Outcome::DefiniteFailure) => return Ok(()),
+            (Some(Outcome::DefiniteFailure), _) => {
+                bail!("a definite failure cannot become a publication")
+            }
+            (Some(_), Outcome::DefiniteFailure) => {
+                bail!("a publication attempt cannot become a definite failure")
+            }
+            _ => {}
+        }
+        reservation.outcome = Some(outcome);
+        if outcome == Outcome::DefiniteFailure {
+            reservation.residual = Counters::default();
+        }
+        Ok(())
+    }
+
+    /// Whether a retry may publish this identity. A stable `Accepted` decision
+    /// is not enough: a definite failure is terminal for the identity.
+    pub async fn publishable(
+        &self,
+        id: Uuid,
+        ch_project: &str,
+        identity: &Contribution,
+        day: NaiveDate,
+    ) -> bool {
+        let project = self.project(id, ch_project).await;
+        project
+            .state
+            .lock()
+            .await
+            .reservations
+            .get(&(identity.clone(), day))
+            .is_some_and(|reservation| reservation.outcome != Some(Outcome::DefiniteFailure))
+    }
+
+    /// Today's limits and the day's projected usage: durable totals plus every
+    /// retained residual. The caller orders degradation from this (§8.1).
+    pub async fn projected(&self, id: Uuid, ch_project: &str) -> Result<(Quota, Usage)> {
+        let project = self.project(id, ch_project).await;
+        let mut state = project.state.lock().await;
+        let now = self.clock.now();
+        if !state.is_fresh(now) || !state.baseline.contains_key(&now.date_naive()) {
+            drop(state);
+            self.refresh(id, ch_project).await?;
+            state = project.state.lock().await;
+        }
+        let day = self.clock.now().date_naive();
+        let mut total = state.baseline.get(&day).copied().unwrap_or_default();
+        for reservation in state.reservations.values() {
+            if reservation.charge.day == day {
+                total = total.add(reservation.residual)?;
+            }
+        }
+        Ok((
+            state.quota,
+            Usage {
+                events: total.events,
+                network_body_bytes: total.network_bytes,
+                console_records: total.console,
+                replay_bytes_stored: total.replay_bytes,
+                ..Usage::default()
+            },
+        ))
+    }
+}
+
+struct Frozen {
+    key: (Contribution, NaiveDate),
+    day: NaiveDate,
+    generation: u64,
+}
+
+impl State {
+    fn is_fresh(&self, now: DateTime<Utc>) -> bool {
+        self.loaded
+            .is_some_and(|loaded| now >= loaded && now.signed_duration_since(loaded) < CACHE_TTL)
+    }
+
+    /// Bounds memory on a long-lived process. A request decision is kept for
+    /// [`RETENTION`], twice the SDK's outbox lifetime. A batch contribution
+    /// identity is kept for the day it charges plus two, past the 25 h ts
+    /// horizon in which any batch carrying that record can still be admitted.
+    /// Replay accepts any `first_ts`, so replay identities are never dropped.
+    fn prune(&mut self, now: DateTime<Utc>, loaded: &HashSet<NaiveDate>) {
+        let expired = |seen_at: DateTime<Utc>| now.signed_duration_since(seen_at) > RETENTION;
+        self.requests.retain(|_, request| !expired(request.seen_at));
+        if let Some(cutoff) = now.date_naive().checked_sub_days(Days::new(2)) {
+            self.reservations.retain(|identity, reservation| {
+                matches!(identity.0, Contribution::Replay(_)) || reservation.charge.day >= cutoff
+            });
+        }
+        // A day stays cached while a retained request or reservation still
+        // refers to it, so an old replay day is read once, not per admission.
+        let mut referenced = loaded.clone();
+        referenced.extend(
+            self.requests
+                .values()
+                .flat_map(|request| request.charges.iter().map(|charge| charge.day)),
+        );
+        referenced.extend(
+            self.reservations
+                .values()
+                .map(|reservation| reservation.charge.day),
+        );
+        if let Some(cutoff) = now.date_naive().checked_sub_days(Days::new(2)) {
+            self.baseline
+                .retain(|day, _| *day >= cutoff || referenced.contains(day));
+        }
+    }
+}
