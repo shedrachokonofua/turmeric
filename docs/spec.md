@@ -297,6 +297,52 @@ body, URL, user, session or free-form metadata. Ingest never writes it directly.
 `project` and bounded `reason` labels; retries may increment telemetry while
 JetStream and ClickHouse dedupe the durable record.
 
+### Durable quota reconciliation evidence
+
+`turmeric_store::usage::read_evidence(client, project, DayRange, candidates)`
+returns `Evidence { usage, visible }`. It reads only `usage_daily`, once.
+`Contribution::{Event, Network, Error, Vital}` uses the record UUID parsed by
+normalization, namespaced by channel and project; `Replay` uses the chunk
+object key. Batch IDs identify transport retries, not individual contributions.
+The evaluator must validate batch headers before reserving and reserve only
+normalized, retained records; malformed UUIDs and dropped records contribute
+nothing. Retried records reuse their identity, not their attempt or received_at.
+Replay reservations use recovered `bytes_stored`: ciphertext plus assets whose
+conditional creation metadata names this chunk key, stable across retries.
+
+Migration 009 retains identity in the same SummingMergeTree row and sorting
+key as its usage counters. Anonymous historical rows still count in totals but
+cannot retire reservations. Source tables and session states are independently
+materialized: their visibility is never evidence that usage counters landed.
+Neither source TTL nor source deletion removes the counter/evidence row;
+usage evidence has the same indefinite retention as channel usage. Sessions
+are zero in this API (not a quota dimension); reporting still uses `usage::read`.
+The identity includes no payload, URL, body, user or session; replay keys follow
+the existing object-key contract. Deploy migration 009 with writers paused:
+it replaces materialized views and does not backfill or infer historical IDs.
+
+The single table scan groups requested identities by UTC day and all other
+usage anonymously. Totals and visible amounts derive from exactly those same
+rows, including before/after merges. A concurrent insert is therefore included
+in both or neither, never evidence from a newer snapshot than the totals.
+Partial publication returns only included record/day amounts, not a batch-wide
+acknowledgement. Duplicate durable inserts remain metered; evidence reports
+their actual summed amounts rather than claiming global exactly-once delivery.
+No counter increase from another replica retires a local reservation.
+
+Dependent evaluator contract: freeze candidates and their local reservation
+generation before the read; install the result atomically with ledger updates,
+preserving reservations accepted during refresh. For each frozen record/day
+and quota dimension compute `max(local_reserved - visible_amount, 0)`, then
+add these residuals and all later reservations to durable usage. Do not retire
+an entire identity on partial evidence, reuse a stale response to retire newer
+reservations, or permanently forget identity merely because this snapshot
+included it. Refresh replaces a baseline; it does not increment it. Day moves
+from retry clock normalization require per-day reservations and evidence, not
+identity-only cancellation. These are local cached accounting guarantees,
+not distributed strict-limit enforcement or spike detection.
+
+
 ### NATS JetStream (Turmeric's own cluster)
 
 - Subchart of the Turmeric Helm chart; 3 replicas; file store on a PVC sized for the retention window.
