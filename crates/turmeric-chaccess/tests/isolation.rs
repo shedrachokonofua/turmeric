@@ -308,6 +308,7 @@ async fn per_project_users_see_only_their_own_rows() {
         "errors",
         "vitals",
         "replay_index",
+        "usage_daily",
     ] {
         admin
             .query(&format!("OPTIMIZE TABLE turmeric.{table} FINAL"))
@@ -369,7 +370,14 @@ async fn per_project_users_see_only_their_own_rows() {
 
     // Case 1 + 4: each user sees exactly its own rows; the empty project is
     // indistinguishable from a wrong project.
-    for table in ["events", "network", "errors", "vitals", "replay_index"] {
+    for table in [
+        "events",
+        "network",
+        "errors",
+        "vitals",
+        "replay_index",
+        "usage_daily",
+    ] {
         let sql = format!("SELECT count() AS rows FROM turmeric.{table}");
         assert_eq!(count(&a_client, &sql).await, 1, "A in {table}");
         assert_eq!(count(&b_client, &sql).await, 1, "B in {table}");
@@ -438,6 +446,26 @@ async fn per_project_users_see_only_their_own_rows() {
         )
         .await,
         0
+    );
+    // The usage view has no policy of its own; it must read `sessions`
+    // through the caller's row policy.
+    assert_eq!(
+        count(
+            &a_client,
+            "SELECT count() AS rows FROM turmeric.usage_session_daily"
+        )
+        .await,
+        1,
+        "A usage_session_daily"
+    );
+    assert_eq!(
+        count(
+            &empty_client,
+            "SELECT count() AS rows FROM turmeric.usage_session_daily"
+        )
+        .await,
+        0,
+        "empty usage_session_daily"
     );
 
     // A plain view over a policy-protected table must not widen the policy:

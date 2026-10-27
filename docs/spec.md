@@ -442,6 +442,15 @@ filtering. Late arrivals can move a session to an earlier day. The ordinary
 `usage_daily.sessions` column stays zero rather than counting aggregate input
 blocks. Session usage follows session retention; channel counters persist.
 
+`Quota::from(&ProjectSettings)` maps the four `max_*_per_day` settings and
+`exceeded` reports every daily limit the recorded usage has reached, in the
+§8.1 degradation order replay → network bodies → console → events. Acceptance
+reads `DayRange::today(now)` before admitting data and blocks when usage is
+at or over a limit (`usage >= limit`): a request that would land exactly on a
+cap is the last one admitted, so recorded usage never exceeds it. Limits are
+per UTC calendar day, not a rolling 24 hours; a project with no limit set is
+unlimited.
+
 ### 8.3 Postgres (CNPG, sqlx)
 
 Control plane: orgs, projects, members, roles, API tokens (hashed), signing keys, edge credentials, quotas, retention policies, definitions, scanners and scouts, insights and dashboards, cohorts, LLM policy, audit log (OCSF-exportable), usage. Async query jobs and leases use daimyo's advisory-lock plus `NOTIFY` pattern.
@@ -504,7 +513,8 @@ origins/settings, definitions, audit, database edge credentials, per-project
 ClickHouse users and project-prefixed object storage. The ingest route derives
 the project from the token only. OIDC login/config consumption is not
 implemented; it waits for the M6 UI. SCIM is not implemented and needs a real
-IdP. Quotas, usage metering, spike detection and hard caps remain future work.
+IdP. Usage storage and the quota evaluator are implemented (M4-09a); quota
+enforcement at ingest, spike detection and hard caps remain future work.
 The query-compiler guard, property-level access, data views, scanners, LLM
 policy and fair worker scheduling land with their milestones.
 

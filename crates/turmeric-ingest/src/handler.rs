@@ -462,7 +462,13 @@ async fn replay_inner(
         stored.written,
         stored.deduped,
     );
-    let message = crate::replay::index_message(&chunk, &object_key, &key_ref, stored.bytes, stored.accounted);
+    let message = crate::replay::index_message(
+        &chunk,
+        &object_key,
+        &key_ref,
+        stored.bytes,
+        stored.accounted,
+    );
     let payload = match serde_json::to_vec(&message) {
         Ok(payload) => payload,
         Err(error) => {
