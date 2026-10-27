@@ -895,8 +895,13 @@ async fn capture_channels_redeliver_once_and_aggregate_one_session() {
             }
         );
     }
+    let now = Utc::now();
     let mut events = batch(&project, "events", 1);
     events.events[0].session_id = "sdk-session".into();
+    events.events[0].ts = now;
+    events.events[0].client_ts = now;
+    events.received_at = now;
+    events.sent_at = now;
     turmeric_store::insert_batch(&client, &events, &fresh_token(), 365)
         .await
         .unwrap();
