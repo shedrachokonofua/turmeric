@@ -41,12 +41,13 @@ struct State {
     records: HashMap<Contribution, (Fingerprint, DateTime<Utc>, DateTime<Utc>)>,
 }
 
+type Projects = HashMap<(Uuid, String), Arc<Mutex<State>>>;
 /// Serializes preparation within each project, including concurrent first retries.
 /// State is process-local and expires 48 hours after first preparation, not last retry.
 pub struct Adapter {
     evaluator: Arc<Evaluator>,
     clock: Arc<dyn Clock>,
-    projects: Mutex<HashMap<(Uuid, String), Arc<Mutex<State>>>>,
+    projects: Mutex<Projects>,
 }
 
 impl Adapter {
@@ -69,6 +70,8 @@ impl Adapter {
         let mut logical = serde_json::to_value(&input.batch)?;
         logical.as_object_mut().unwrap().remove("attempt");
         let fingerprint = Fingerprint::of(&serde_json::to_vec(&(logical, &input.claims.session_id, &input.claims.user))?);
+        let mut channels = input.normalize(facts, received_at)
+            .map_err(|error| anyhow::anyhow!("{}", error.error_key()))?;
         let state = self.projects.lock().await.entry((project, ch_project.clone())).or_default().clone();
         let mut state = state.lock().await;
         let now = self.clock.now();
@@ -78,8 +81,6 @@ impl Adapter {
             ensure!(known.fingerprint == fingerprint, "batch payload conflict");
             return Ok(known.prepared.clone());
         }
-        let mut channels = input.normalize(facts, received_at)
-            .map_err(|error| anyhow::anyhow!("{}", error.error_key()))?;
         let mut charges = Vec::new();
         let mut records = Vec::new();
         let mut seen = std::collections::HashSet::new();
@@ -100,7 +101,8 @@ impl Adapter {
                     }
                     let amount = ($amount)(&*record);
                     charges.push(Charge::at(identity.clone(), payload, record.ts, amount));
-                    records.push((identity, (payload, record.ts, now + RETENTION)));
+                    let expires = state.records.get(&identity).map_or(now + RETENTION, |known| known.2);
+                    records.push((identity, (payload, record.ts, expires)));
                 }
             };
         }
