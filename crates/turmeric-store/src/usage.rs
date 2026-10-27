@@ -139,8 +139,16 @@ impl Usage {
                     .ok_or_else(|| anyhow::anyhow!("usage overflow: {}", stringify!($field)))?;
             )*};
         }
-        add!(events, network_records, network_body_bytes, errors, console_records,
-            vitals, replay_bytes_stored, sessions);
+        add!(
+            events,
+            network_records,
+            network_body_bytes,
+            errors,
+            console_records,
+            vitals,
+            replay_bytes_stored,
+            sessions
+        );
         Ok(())
     }
 }
@@ -167,7 +175,10 @@ pub async fn read_evidence(
          GROUP BY day, identity",
     ).bind(&keys).bind(project).bind(range.start.to_string()).bind(range.end.to_string())
         .fetch_all::<EvidenceRow>().await?;
-    let mut evidence = Evidence { usage: Usage::default(), visible: Vec::new() };
+    let mut evidence = Evidence {
+        usage: Usage::default(),
+        visible: Vec::new(),
+    };
     for row in rows {
         let usage = Usage {
             events: row.events,
@@ -181,7 +192,9 @@ pub async fn read_evidence(
         };
         evidence.usage.checked_add(&usage)?;
         if !row.contribution.is_empty() {
-            let index = keys.iter().position(|key| key == &row.contribution)
+            let index = keys
+                .iter()
+                .position(|key| key == &row.contribution)
                 .ok_or_else(|| anyhow::anyhow!("unexpected contribution"))?;
             evidence.visible.push(VisibleContribution {
                 contribution: candidates[index].clone(),
