@@ -453,6 +453,33 @@ admission decision, and callers cannot mutate either.
   serialized payload exceeds the NATS cap refuses the whole batch before
   reservation.
 
+### Replay preparation adapter
+
+`turmeric-ingest::replay_quota::{Adapter, Prepared}` retains authenticated
+`replay::accept` output and the first admission decision for the process
+lifetime. Use the same evaluator as batch admission. Endpoint quota response
+and degradation wiring remains separate (item 110).
+
+Before writing, reserve the exact sealed chunk length plus every absent asset
+and every asset already attributed to this chunk. An absent asset is an upper
+bound: another chunk can win its conditional creation. After successful storage,
+settle downward to ciphertext plus assets whose metadata names this chunk.
+Only proven foreign ownership releases that difference. Retries recover these
+amounts with HEAD, not the current request's newly written byte count.
+
+`store_and_publish` serializes attempts for each retained chunk and marks the
+reservation ambiguous before session creation or object writes. Partial asset
+errors, interrupted chunk writes and failed index publication retain possible
+usage. `cancel` releases only an unattempted reservation and makes it terminal.
+It cannot release after any storage attempt. Successful publication records a
+published outcome; ClickHouse evidence reconciles it on refresh.
+
+Chunk conditional creation stores the logical fingerprint in accounting-owner
+metadata. Both preparation and conditional-put losers reject a different
+fingerprint before publishing an index for another payload. Legacy chunks
+without this metadata cannot prove their full logical identity and fail closed
+on upload retries; their existing read path is unchanged.
+
 
 ### NATS JetStream (Turmeric's own cluster)
 
