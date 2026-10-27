@@ -224,7 +224,6 @@ struct Reservation {
     /// Refresh only installs results for generations it froze, so a
     /// reservation accepted during that refresh keeps its full residual.
     generation: u64,
-    seen_at: DateTime<Utc>,
 }
 
 struct Request {
@@ -343,19 +342,21 @@ impl Evaluator {
                 .source
                 .evidence(ch_project, DayRange { start: day, end }, &candidates)
                 .await?;
-            snapshots.push((day, candidates, evidence));
+            snapshots.push((day, evidence));
         }
-        let loaded = snapshots.iter().map(|(day, _, _)| *day).collect();
+        let loaded = snapshots.iter().map(|(day, _)| *day).collect();
         let mut state = project.state.lock().await;
-        for (day, candidates, evidence) in snapshots {
+        for (day, evidence) in snapshots {
             state
                 .baseline
                 .insert(day, Counters::from_usage(&evidence.usage));
-            for key in candidates {
-                let Some(reservation) = state.reservations.get_mut(&key) else {
+            for frozen in frozen.iter().filter(|frozen| frozen.day == day) {
+                let Some(reservation) = state.reservations.get_mut(&frozen.key) else {
                     continue;
                 };
-                if reservation.charge.day != day {
+                // A reservation accepted after the freeze already holds its
+                // full residual; this snapshot cannot retire it.
+                if reservation.generation != frozen.generation {
                     continue;
                 }
                 // A contribution is only subtracted where it was charged;
@@ -363,7 +364,7 @@ impl Evaluator {
                 let visible = evidence
                     .visible
                     .iter()
-                    .filter(|visible| visible.day == day && visible.contribution == key)
+                    .filter(|visible| visible.day == day && visible.contribution == frozen.key)
                     .map(|visible| Counters::from_usage(&visible.usage))
                     .try_fold(Counters::default(), |total, amount| total.add(amount));
                 let Ok(visible) = visible else {
@@ -493,7 +494,6 @@ impl Evaluator {
                             residual: charge.amount,
                             outcome: None,
                             generation,
-                            seen_at: now,
                         },
                     );
                 }
