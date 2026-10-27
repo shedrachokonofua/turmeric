@@ -68,11 +68,9 @@ function workload(doc, role,    pod,container,resources,security,volumes,mounts)
     check(gsub(/\n        - name:/, "&", container) == 1, "exactly one role container")
     expect(container, "image", "example.test/turmeric@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
     check(value(container, "args") == "[\"--config\", \"/etc/turmeric/turmeric.toml\", \"" role "\"]", "exact arguments for " role)
-    secret_env(container, "TURMERIC_API_TOKEN", "api-token", "turmeric-secrets")
-    secret_env(container, "TURMERIC_SIGNING_KEYS", "signing-keys", "turmeric-secrets")
-    secret_env(container, "TURMERIC_ACTIVE_KID", "active-kid", "turmeric-secrets")
-    secret_env(container, "TURMERIC_EDGE_CREDENTIALS", "edge-credentials", "turmeric-secrets")
+    secret_env(container, "TURMERIC_DATABASE_URL", "TURMERIC_DATABASE_URL", "turmeric-control")
     secret_env(container, "TURMERIC_CLICKHOUSE_PASSWORD", "clickhouse-password", "turmeric-secrets")
+    check(container !~ /TURMERIC_(API_TOKEN|SIGNING_KEYS|ACTIVE_KID|EDGE_CREDENTIALS)/, "no static project credentials in env")
     secret_env(container, "TURMERIC_S3_ACCESS_KEY_ID", "access-key-id", "turmeric-object-storage")
     secret_env(container, "TURMERIC_S3_SECRET_ACCESS_KEY", "secret-access-key", "turmeric-object-storage")
     secret_env(container, "TURMERIC_REPLAY_KEKS", "replay-keks", "turmeric-secrets")
@@ -125,6 +123,9 @@ function document(doc,    kind,name,role,config,spec,security) {
     if (kind == "ConfigMap" && name ~ /^test-turmeric-(config|migrate-config)$/) {
         config = block(block(doc, "data"), "turmeric.toml")
         check(config != "", "TOML configuration exists")
+        check(config ~ /\n    \[control\]\n/, "control table")
+        check(config !~ /\[project\]/, "no static project configuration")
+        check(config !~ /database_url/, "control URL omitted from TOML")
         check(config !~ /(api_token|signing_keys|password|access_key_id|secret_access_key)/, "secrets omitted from TOML")
         check(config ~ /\n    endpoint = "http:\/\/rgw\.example\.test:7480"\n/, "object storage endpoint")
         check(config ~ /\n    bucket = "turmeric"\n/, "object storage bucket")
@@ -201,7 +202,7 @@ elif printf '%s\n' "$empty" | grep -q 'OTEL_EXPORTER_OTLP_ENDPOINT'; then
     printf '%s\n' 'FAIL: an empty telemetry endpoint must render no OTLP env' >&2
     failures=$((failures + 1))
 fi
-for override in objectStorage.endpoint= objectStorage.bucket= objectStorage.existingSecret=; do
+for override in control.existingSecret= objectStorage.endpoint= objectStorage.bucket= objectStorage.existingSecret=; do
     if helm template test deploy/helm/turmeric -f deploy/helm/turmeric/values-example.yaml --set "$override" >/dev/null 2>&1; then
         printf '%s\n' "FAIL: rendering with $override must fail" >&2
         failures=$((failures + 1))

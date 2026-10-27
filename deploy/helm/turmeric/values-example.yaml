@@ -5,6 +5,12 @@ telemetry:
   otlpEndpoint: http://collector.example.test:4318
 secrets:
   name: turmeric-secrets
+# Aether owns the CNPG Cluster and this secret; the chart only consumes it.
+# `TURMERIC_DATABASE_URL` points at the Cluster's read-write service for
+# database `turmeric`, e.g.
+# postgres://turmeric:<password>@turmeric-db-rw.turmeric.svc.cluster.local:5432/turmeric
+control:
+  existingSecret: turmeric-control
 objectStorage:
   endpoint: http://rgw.example.test:7480
   bucket: turmeric
@@ -12,9 +18,6 @@ objectStorage:
   pathStyle: true
   existingSecret: turmeric-object-storage
 config:
-  project:
-    id: example
-    allowedOrigins: [https://example.test]
   clickhouse:
     url: http://clickhouse:8123
     user: turmeric

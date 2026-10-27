@@ -55,6 +55,12 @@ tasks:
       - docker compose -f {{.COMPOSE_FILE}} down -v
       - task: dev:up
 
+  dev:seed:
+    desc: Migrate Postgres and seed the dev org, project and credentials (idempotent)
+    cmds:
+      - cargo build -p turmeric
+      - sh deploy/dev/seed.sh
+
   fmt:
     desc: Format the workspace
     cmds:
