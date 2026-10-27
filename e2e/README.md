@@ -39,7 +39,11 @@ read-only credentials. It then PUTs a virtual-event definition after the worker
 is live and observes the scheduled mirror within 65 seconds, including foreign
 user exclusion. It does not expand virtual-event semantics (M5). CI runs it
 before the Playwright suite; that suite bootstraps its own database project
-(`e2e/project.ts`) and renders Caddy's project UUID and credential from it.
+(`e2e/project.ts`) and passes Caddy's project UUID and edge credential through
+`TURMERIC_E2E_PROJECT_ID` and `TURMERIC_E2E_EDGE_CREDENTIAL`. The Caddyfile
+template carries no static project or credential, and no secret is written to
+the retained logs.
+
 Focused `project_services` and store `dedup` tests cover key lifecycle and
 retention cache refresh.
 
@@ -49,8 +53,9 @@ The e2e suite tests against real backing services and an edge proxy:
 - `TURMERIC_DATABASE_URL`: Postgres URL carrying the migration and control tables.
 - `TURMERIC_NATS_URL`: NATS JetStream URL (e.g. `nats://127.0.0.1:4222`).
 - `TURMERIC_CLICKHOUSE_URL`: ClickHouse HTTP endpoint (e.g. `http://127.0.0.1:8123`).
+- `TURMERIC_S3_ENDPOINT`, `TURMERIC_S3_ACCESS_KEY_ID`, `TURMERIC_S3_SECRET_ACCESS_KEY`: object storage used by replay and sourcemaps; the bucket and region come from `turmeric.e2e.toml`.
 - `TURMERIC_CADDY_BIN`: Absolute path to a Caddy executable built with the local `edge/caddy` module. Defaults to `$PWD/.caddy/caddy` in `Taskfile.yml`.
-- `TURMERIC_REQUIRE_SERVICES=1`: When set, missing NATS, ClickHouse, or Caddy throws an error during global-setup instead of skipping. In CI, this enforces that services run.
+- `TURMERIC_REQUIRE_SERVICES=1`: When set, a missing required service environment or Caddy throws during global-setup instead of skipping. In CI, this enforces that services run.
 
 ## Caddy binary with edge module
 
@@ -66,7 +71,7 @@ mkdir -p .caddy && xcaddy build "$(cd edge/caddy && go list -m -f '{{.Version}}'
 
 ## Skip behavior
 
-- **Missing NATS or ClickHouse**: If `TURMERIC_NATS_URL` or `TURMERIC_CLICKHOUSE_URL` is unset, global-setup skips server launch and sets `TURMERIC_E2E_SKIP=1`. If `TURMERIC_REQUIRE_SERVICES=1`, global-setup throws immediately.
+- **Missing services**: If any of `TURMERIC_DATABASE_URL`, `TURMERIC_NATS_URL`, `TURMERIC_CLICKHOUSE_URL`, `TURMERIC_S3_ENDPOINT`, `TURMERIC_S3_ACCESS_KEY_ID` or `TURMERIC_S3_SECRET_ACCESS_KEY` is unset, global-setup skips server launch and sets `TURMERIC_E2E_SKIP=1`. If `TURMERIC_REQUIRE_SERVICES=1`, global-setup throws immediately.
 - **Missing Caddy**: If `TURMERIC_CADDY_BIN` is unset or does not point to an existing executable, global-setup sets `TURMERIC_E2E_EDGE_SKIP=1` and `tests/edge.spec.ts` is skipped while `tests/flow.spec.ts` can still run. If `TURMERIC_REQUIRE_SERVICES=1`, global-setup throws immediately.
 - `tests/edge.spec.ts` skips when either `TURMERIC_E2E_SKIP=1` or `TURMERIC_E2E_EDGE_SKIP=1` is set.
 

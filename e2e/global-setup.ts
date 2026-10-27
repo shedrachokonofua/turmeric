@@ -1,19 +1,27 @@
 import { spawn, execFileSync, type ChildProcess } from "node:child_process";
-import { mkdirSync, openSync, closeSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, openSync, closeSync, existsSync } from "node:fs";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { startHarnessServers } from "./server";
 import { PROJECT } from "./project";
+// Roles always migrate and bootstrap Postgres, so a missing database URL is
+// not a skippable optional dependency.
+const REQUIRED_SERVICES = [
+  "TURMERIC_DATABASE_URL",
+  "TURMERIC_NATS_URL",
+  "TURMERIC_CLICKHOUSE_URL",
+  "TURMERIC_S3_ENDPOINT",
+  "TURMERIC_S3_ACCESS_KEY_ID",
+  "TURMERIC_S3_SECRET_ACCESS_KEY",
+] as const;
+
 export default async function globalSetup() {
   if (process.env.TURMERIC_ASSET_SMOKE === "1") return await startHarnessServers();
-  if (
-    !process.env.TURMERIC_NATS_URL ||
-    !process.env.TURMERIC_CLICKHOUSE_URL ||
-    !process.env.TURMERIC_S3_ENDPOINT
-  ) {
-    const message = "TURMERIC_NATS_URL/TURMERIC_CLICKHOUSE_URL/TURMERIC_S3_ENDPOINT not set";
+  const missing = REQUIRED_SERVICES.filter(name => !process.env[name]);
+  if (missing.length > 0) {
+    const message = `${missing.join("/")} not set`;
     if (process.env.TURMERIC_REQUIRE_SERVICES === "1") throw new Error(message);
     console.log(`skipping e2e: ${message}`);
     process.env.TURMERIC_E2E_SKIP = "1";
@@ -25,7 +33,6 @@ export default async function globalSetup() {
   const binary = process.env.TURMERIC_BIN ?? resolve(root, process.env.CARGO_TARGET_DIR ?? "target", "debug/turmeric");
   const config = resolve(dir, "turmeric.e2e.toml");
   const caddyTemplate = resolve(root, "edge/caddy/testdata/Caddyfile.e2e");
-  const caddyfile = resolve(dir, "logs", "Caddyfile.e2e");
   const children: ChildProcess[] = [];
   const failures: string[] = [];
   let closeServers: (() => Promise<void>) | undefined;
@@ -79,14 +86,17 @@ export default async function globalSetup() {
         await delay(100);
       }
     }
-    await bootstrapApi(config, binary, caddyTemplate, caddyfile);
+    const edge = await bootstrapApi(config, binary);
     process.env.TURMERIC_E2E_TOKEN = execFileSync(binary, ["--config", config, "token", "mint", "--project", PROJECT.slug, "--origin", PROJECT.origins[0]!, "--session-id", randomUUID()], { encoding: "utf8", timeout: 10000 }).trim();
     for (const mode of ["enabled", "failure", "disabled", "cookieless"]) {
       process.env[`TURMERIC_E2E_TOKEN_${mode}`] = execFileSync(binary, ["--config", config, "token", "mint", "--project", PROJECT.slug, "--origin", PROJECT.origins[0]!, "--session-id", randomUUID()], { encoding: "utf8", timeout: 10000 }).trim();
     }
     if (caddyBin !== undefined && caddyAvailable) {
       const fd = openSync(resolve(dir, "logs", "caddy.log"), "w");
-      const caddy = spawn(caddyBin, ["run", "--config", caddyfile, "--adapter", "caddyfile"], { stdio: ["ignore", fd, fd] });
+      const caddy = spawn(caddyBin, ["run", "--config", caddyTemplate, "--adapter", "caddyfile"], {
+        stdio: ["ignore", fd, fd],
+        env: { ...process.env, TURMERIC_E2E_PROJECT_ID: edge.projectId, TURMERIC_E2E_EDGE_CREDENTIAL: edge.credential },
+      });
       closeSync(fd);
       caddy.on("error", error => failures.push(`caddy: ${error.message}`));
       caddy.on("exit", (code, signal) => failures.push(`caddy exited: ${code ?? signal}`));
@@ -142,8 +152,8 @@ function ensureProject(binary: string, config: string) {
 }
 
 // Issues the platform token, applies the edge contract the static config used
-// to carry, and renders Caddy's project UUID and credential from the database.
-async function bootstrapApi(config: string, binary: string, template: string, caddyfile: string): Promise<string> {
+// to carry, and returns Caddy's project UUID and credential for its environment.
+async function bootstrapApi(config: string, binary: string): Promise<{ projectId: string; credential: string }> {
   const adminCreated = cli(binary, config, "bootstrap", "api-token", "create", "--org", PROJECT.slug, "--actor", "platform", "--scopes", ALL_SCOPES, "--role", "owner");
   const admin = /^token=(.+)$/m.exec(adminCreated)?.[1];
   if (admin === undefined) throw new Error("bootstrap api-token create printed no token");
@@ -160,11 +170,8 @@ async function bootstrapApi(config: string, binary: string, template: string, ca
   if (token === undefined) throw new Error("bootstrap api-token create printed no token");
   await api(admin, "PATCH", `/api/v1/projects/${project.id}`, 204, { settings: { token_ttl_secs: PROJECT.tokenTtlSecs } });
   const credential = await api(admin, "POST", `/api/v1/projects/${project.id}/edge-credentials`, 201, { name: "e2e" }) as { secret: string };
-  writeFileSync(caddyfile, readFileSync(template, "utf8")
-    .replaceAll("e2e-edge-credential-0001", credential.secret)
-    .replaceAll("56926871-0a0c-4b6f-bbad-714aacb38e21", project.id));
   process.env.TURMERIC_E2E_API_TOKEN = token;
-  return token;
+  return { projectId: project.id, credential: credential.secret };
 }
 
 async function api(token: string, method: string, path: string, status: number, body?: unknown): Promise<unknown> {

@@ -165,7 +165,7 @@ func TestEncodeOrder(t *testing.T) {
 		turmeric {
 			api http://127.0.0.1:8082
 			credential e2e-edge-credential-0001
-			project 56926871-0a0c-4b6f-bbad-714aacb38e21
+			project 8c7c1e2a-5b3d-4f6e-9a0b-1c2d3e4f5a6b
 			ingest http://127.0.0.1:8081
 		}
 		reverse_proxy 127.0.0.1:4180

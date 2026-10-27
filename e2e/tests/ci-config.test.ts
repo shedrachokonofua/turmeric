@@ -157,6 +157,17 @@ test("e2e stack bootstraps project identity from the database", () => {
   });
 });
 
+test("Caddy e2e sites take the bootstrapped identity from the harness environment", () => {
+  const caddyfile = read("../../edge/caddy/testdata/Caddyfile.e2e");
+  expect(caddyfile.match(/project \{\$TURMERIC_E2E_PROJECT_ID:/g)).toHaveLength(3);
+  expect(caddyfile.match(/credential \{\$TURMERIC_E2E_EDGE_CREDENTIAL:/g)).toHaveLength(3);
+  expect(caddyfile).not.toMatch(/\bproject [0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/);
+  expect(caddyfile).toContain("http://127.0.0.1:4174");
+  expect(caddyfile).toContain("http://127.0.0.1:4176");
+  expect(caddyfile).toContain("http://127.0.0.1:4175");
+  expect(caddyfile).toContain("api http://127.0.0.1:1");
+});
+
 
 test("CI e2e job configures Caddy binary and inherits service environment variables", () => {
   expect(ci.e2e.variables.TURMERIC_CADDY_BIN).toBe("$CI_PROJECT_DIR/.caddy/caddy");
