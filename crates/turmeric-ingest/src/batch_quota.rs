@@ -295,10 +295,10 @@ impl Adapter {
         pipeline::outbound(&channels, max_payload)
             .map_err(|error| anyhow::anyhow!("{}", error.error_key()))?;
         for charge in &mut charges {
-            if let Contribution::Network(id) = &charge.identity {
-                if let Some(retained) = reserved_network.get(id) {
-                    *charge = retained.clone();
-                }
+            if let Contribution::Network(id) = &charge.identity
+                && let Some(retained) = reserved_network.get(id)
+            {
+                *charge = retained.clone();
             }
         }
         let mut decision = self
