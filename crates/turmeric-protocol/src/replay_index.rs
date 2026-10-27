@@ -16,6 +16,8 @@ pub struct ReplayChunk {
     pub first_ts: DateTime<Utc>,
     pub last_ts: DateTime<Utc>,
     pub bytes: u64,
+    /// Ciphertext plus assets first stored on behalf of this chunk, stable on retries.
+    pub bytes_stored: u64,
     pub raw_bytes: u64,
     pub asset_refs: Vec<String>,
     pub key_ref: String,

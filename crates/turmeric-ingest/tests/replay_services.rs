@@ -323,6 +323,14 @@ async fn duplicate_retry_shared_asset_and_shred_are_durable() {
     assert!(second_stored - stored_before < stylesheet.len() as u64);
     assert_eq!(second_deduped - deduped_before, stylesheet.len() as u64);
     assert!(second_raw > raw_before);
+    consume_index(&js, &clickhouse, &project).await;
+    for table in ["replay_index", "sessions", "usage_daily"] {
+        clickhouse.query(&format!("OPTIMIZE TABLE turmeric.{table} FINAL")).execute().await.unwrap();
+    }
+    let usage = turmeric_store::usage::read(&clickhouse, &project,
+        turmeric_store::usage::DayRange::trailing(Utc::now(), 365).unwrap()).await.unwrap();
+    assert_eq!(usage.replay_bytes_stored, second_stored);
+    assert_eq!(usage.sessions, 2);
     assert_eq!(
         storage
             .list(&format!("assets/{project}/"))

@@ -176,6 +176,7 @@ struct ReplayRow<'a> {
     #[serde(with = "clickhouse::serde::chrono::datetime64::millis")]
     last_ts: DateTime<Utc>,
     bytes: u64,
+    bytes_stored: u64,
     raw_bytes: u64,
     asset_refs: &'a [String],
     key_ref: &'a str,
@@ -197,6 +198,7 @@ fn replay_row<'a>(
         first_ts: r.first_ts,
         last_ts: r.last_ts,
         bytes: r.bytes,
+        bytes_stored: r.bytes_stored,
         raw_bytes: r.raw_bytes,
         asset_refs: &r.asset_refs,
         key_ref: &r.key_ref,

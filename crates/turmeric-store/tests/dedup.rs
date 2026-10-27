@@ -922,6 +922,17 @@ async fn capture_channels_redeliver_once_and_aggregate_one_session() {
             bytes: 100
         }
     );
+    let range = turmeric_store::usage::DayRange::trailing(Utc::now(), 365).unwrap();
+    let expected = turmeric_store::usage::Usage {
+        events: 1, network_records: 1, network_body_bytes: 10,
+        errors: 2, console_records: 1, vitals: 3,
+        replay_bytes_stored: 120, sessions: 1,
+    };
+    assert_eq!(turmeric_store::usage::read(&client, &project, range).await.unwrap(), expected);
+    for table in ["events", "network", "errors", "vitals", "replay_index", "sessions", "usage_daily"] {
+        client.query(&format!("OPTIMIZE TABLE turmeric.{table} FINAL")).execute().await.unwrap();
+    }
+    assert_eq!(turmeric_store::usage::read(&client, &project, range).await.unwrap(), expected);
     stream
         .delete_consumer(&settings.consumer_name)
         .await

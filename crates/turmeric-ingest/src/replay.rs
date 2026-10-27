@@ -190,6 +190,7 @@ pub fn index_message(
     object_key: &str,
     key_ref: &str,
     stored_bytes: u64,
+    bytes_stored: u64,
 ) -> IngestedReplayIndex {
     IngestedReplayIndex {
         project_id: chunk.project_id.clone(),
@@ -200,6 +201,7 @@ pub fn index_message(
             first_ts: chunk.first_ts,
             last_ts: chunk.last_ts,
             bytes: stored_bytes,
+            bytes_stored,
             raw_bytes: chunk.raw_bytes,
             asset_refs: chunk.dedupe.assets.keys().cloned().collect(),
             key_ref: key_ref.to_owned(),
@@ -429,6 +431,7 @@ mod tests {
             &accepted,
             "replay/dev/s1/00000003-id",
             "replay/dev/s1/key",
+            40,
             40,
         );
         let record = &index.records[0];

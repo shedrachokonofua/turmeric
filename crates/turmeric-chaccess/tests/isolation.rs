@@ -232,6 +232,7 @@ async fn seed(admin: &Client, project_id: &str, label: &str) {
             first_ts: t,
             last_ts: t,
             bytes: 10,
+            bytes_stored: 10,
             raw_bytes: 10,
             asset_refs: Vec::new(),
             key_ref: "k1".into(),
