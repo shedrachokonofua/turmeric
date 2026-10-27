@@ -403,4 +403,10 @@ async fn duplicate_retry_shared_asset_and_shred_are_durable() {
     let deduped = snapshot.counter("turmeric.replay.bytes_deduped", &[]);
     assert!(stored > stored_before);
     assert!(deduped >= stylesheet.len() as u64);
+    js.get_stream(STREAM_NAME)
+        .await
+        .unwrap()
+        .delete_consumer(&format!("usage-{project}"))
+        .await
+        .unwrap();
 }
