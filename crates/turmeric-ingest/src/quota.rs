@@ -465,9 +465,9 @@ impl Evaluator {
                 {
                     ensure!(
                         accepted.len() == charges.len()
-                            && charges.iter().all(|charge| accepted
+                            && charges
                                 .iter()
-                                .any(|old| charge.same_record(old)
+                                .all(|charge| accepted.iter().any(|old| charge.same_record(old)
                                     && (charge.amount == old.amount || settled_replay(charge)))),
                         "accepted request retried with different contributions"
                     );
