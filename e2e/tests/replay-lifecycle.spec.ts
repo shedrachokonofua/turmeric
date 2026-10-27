@@ -51,7 +51,7 @@ test("sealed failed replay survives reload and uploads with original identity", 
   await recovered;
   await expect.poll(stored).toEqual([]);
   await expect(async () => {
-    const response = await fetch(`http://127.0.0.1:8082/api/v1/projects/e2e/sessions/${session}/replay`, { headers: { Authorization: "Bearer e2e-api-token" } });
+    const response = await fetch(`http://127.0.0.1:8082/api/v1/projects/e2e/sessions/${session}/replay`, { headers: { Authorization: `Bearer ${process.env.TURMERIC_E2E_API_TOKEN!}` } });
     expect(response.status).toBe(200);
     expect(response.headers.get("x-replay-gaps")).toBeNull();
     const body = await response.text();

@@ -158,15 +158,26 @@ try {
     }
     return new Response(null, { status: 200, headers: { "content-type": "application/x-protobuf" } });
   } });
+  // The project is a database row. A unique slug and ClickHouse id keep repeat
+  // runs isolated; the NATS subject, sourcemap path and token claims all use it.
+  const project = `runtime-${randomUUID()}`;
+  const config = resolve(out, "runtime.toml");
+  writeFileSync(config, readFileSync(resolve(import.meta.dir, "turmeric.e2e.toml"), "utf8")
+    .replace('stream_replicas = 1', 'stream_replicas = 3')
+    .replaceAll('8081', '8181').replaceAll('8082', '8182'));
+  const baseEnv: NodeJS.ProcessEnv = { ...process.env, TURMERIC_NATS_URL: "nats://127.0.0.1:4322", OTEL_METRIC_EXPORT_INTERVAL: "100", OTEL_BSP_SCHEDULE_DELAY: "100" };
+  for (const key of Object.keys(baseEnv)) if (key.startsWith("OTEL_EXPORTER_OTLP")) delete baseEnv[key];
+  const cli = (...args: string[]) => execFileSync(binary, ["--config", config, ...args], { env: baseEnv, encoding: "utf8" });
+  execFileSync(binary, ["--config", config, "migrate"], { env: baseEnv, stdio: "inherit" });
+  cli("bootstrap", "org", "create", "--slug", project);
+  cli("bootstrap", "project", "create", "--org", project, "--slug", project, "--name", project, "--ch-project-id", project, "--origin", "http://127.0.0.1:4173");
+  const apiToken = /^token=(.+)$/m.exec(cli("bootstrap", "api-token", "create", "--org", project, "--actor", "platform", "--scopes", "sourcemaps:write", "--role", "owner"))?.[1];
+  if (apiToken === undefined) throw new Error("bootstrap api-token create printed no token");
   for (const telemetry of [false, true]) {
     for (const key of Object.keys(received)) delete received[key];
     const mode: ModeEvidence = { telemetry, rssMiB: {}, idleSamples: {}, exporters: {}, channelProof: [] }; report.modes.push(mode);
-    const config = resolve(out, "runtime.toml");
-    writeFileSync(config, readFileSync(resolve(import.meta.dir, "turmeric.e2e.toml"), "utf8").replace('stream_replicas = 1', 'stream_replicas = 3').replace('token_ttl_secs = 20', 'token_ttl_secs = 3600').replaceAll('8081', '8181').replaceAll('8082', '8182'));
-    const env: NodeJS.ProcessEnv = { ...process.env, TURMERIC_NATS_URL: "nats://127.0.0.1:4322", OTEL_METRIC_EXPORT_INTERVAL: "100", OTEL_BSP_SCHEDULE_DELAY: "100" };
-    for (const key of Object.keys(env)) if (key.startsWith("OTEL_EXPORTER_OTLP")) delete env[key];
+    const env: NodeJS.ProcessEnv = { ...baseEnv };
     if (telemetry) env.OTEL_EXPORTER_OTLP_ENDPOINT = "http://127.0.0.1:4318";
-    execFileSync(binary, ["--config", config, "migrate"], { env, stdio: "inherit" });
     const roles: Record<string, ChildProcess> = {};
     roles.ingest = start(`${telemetry}-ingest`, binary, ["--config", config, "ingest"], env);
     await poll(async () => (await fetch("http://127.0.0.1:8181/healthz")).ok, Boolean);
@@ -175,9 +186,9 @@ try {
     await Promise.all([8181, 8182].map(port => poll(async () => (await fetch(`http://127.0.0.1:${port}/healthz`)).ok, Boolean)));
     mode.topology = await topology();
     const session = randomUUID();
-    const token = execFileSync(binary, ["--config", config, "token", "mint", "--origin", "http://127.0.0.1:4173", "--session-id", session], { env, encoding: "utf8" }).trim();
+    const token = execFileSync(binary, ["--config", config, "token", "mint", "--project", project, "--origin", "http://127.0.0.1:4173", "--session-id", session], { env, encoding: "utf8" }).trim();
     const map = readFileSync(resolve(root, "crates/turmeric-symbolicate/tests/fixtures/a/app.js.map"));
-    const upload = await fetch("http://127.0.0.1:8182/api/v1/projects/e2e/releases/runtime/sourcemaps/assets%2Fapp.js.map", { method: "PUT", headers: { Authorization: "Bearer e2e-api-token" }, body: map.toString() });
+    const upload = await fetch(`http://127.0.0.1:8182/api/v1/projects/${project}/releases/runtime/sourcemaps/assets%2Fapp.js.map`, { method: "PUT", headers: { Authorization: `Bearer ${apiToken}` }, body: map.toString() });
     assert(upload.status === 204, `map upload ${upload.status}`);
     const ids: string[] = [];
     const column = readFileSync(resolve(root, "crates/turmeric-symbolicate/tests/fixtures/a/app.js"), "utf8").indexOf("checkout") + 1;
@@ -211,7 +222,7 @@ try {
     assert(after.state.messages - before.state.messages === budgets.runtime.batches * 2, "two retained channels per acknowledged batch");
     mode.channelProof = [];
     for (const channel of ["events", "errors"]) {
-      const msg = await stored(4322, { last_by_subj: `turmeric.ingest.e2e.${channel}` });
+      const msg = await stored(4322, { last_by_subj: `turmeric.ingest.${project}.${channel}` });
       const payload = object(JSON.parse(Buffer.from(msg.message.data, "base64").toString()));
       if (typeof payload.batch_id !== "string") throw new Error("missing channel batch id");
       const headers = Buffer.from(msg.message.hdrs, "base64").toString();

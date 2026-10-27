@@ -2,7 +2,7 @@ import { test, expect } from "@playwright/test";
 
 const edge = "http://127.0.0.1:4174";
 const api = "http://127.0.0.1:8082/api/v1/projects/e2e/sessions";
-const headers = { Authorization: "Bearer e2e-api-token" };
+const headers = { Authorization: `Bearer ${process.env.TURMERIC_E2E_API_TOKEN!}` };
 test.skip(process.env.TURMERIC_E2E_SKIP === "1" || process.env.TURMERIC_E2E_EDGE_SKIP === "1", "real services and Caddy required");
 
 interface BoundaryEvent {

@@ -1,11 +1,11 @@
 import { spawn, execFileSync, type ChildProcess } from "node:child_process";
-import { mkdirSync, openSync, closeSync, existsSync } from "node:fs";
+import { mkdirSync, openSync, closeSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { startHarnessServers } from "./server";
-
+import { PROJECT } from "./project";
 export default async function globalSetup() {
   if (process.env.TURMERIC_ASSET_SMOKE === "1") return await startHarnessServers();
   if (
@@ -24,7 +24,8 @@ export default async function globalSetup() {
   const root = resolve(dir, "..");
   const binary = process.env.TURMERIC_BIN ?? resolve(root, process.env.CARGO_TARGET_DIR ?? "target", "debug/turmeric");
   const config = resolve(dir, "turmeric.e2e.toml");
-  const caddyfile = resolve(root, "edge/caddy/testdata/Caddyfile.e2e");
+  const caddyTemplate = resolve(root, "edge/caddy/testdata/Caddyfile.e2e");
+  const caddyfile = resolve(dir, "logs", "Caddyfile.e2e");
   const children: ChildProcess[] = [];
   const failures: string[] = [];
   let closeServers: (() => Promise<void>) | undefined;
@@ -55,6 +56,7 @@ export default async function globalSetup() {
     process.env.TURMERIC_REPLAY_ACTIVE_KID ??= "e2e";
     closeServers = await startHarnessServers();
     execFileSync(binary, ["--config", config, "migrate"], { stdio: "inherit", timeout: 60000 });
+    ensureProject(binary, config);
     mkdirSync(resolve(dir, "logs"), { recursive: true });
     for (const role of ["ingest", "worker", "api"]) {
       const fd = openSync(resolve(dir, "logs", `turmeric-${role}.log`), "w");
@@ -77,9 +79,10 @@ export default async function globalSetup() {
         await delay(100);
       }
     }
-    process.env.TURMERIC_E2E_TOKEN = execFileSync(binary, ["--config", config, "token", "mint", "--origin", "http://127.0.0.1:4173", "--session-id", randomUUID()], { encoding: "utf8", timeout: 10000 }).trim();
+    const apiToken = await bootstrapApi(config, binary, caddyTemplate, caddyfile);
+    process.env.TURMERIC_E2E_TOKEN = execFileSync(binary, ["--config", config, "token", "mint", "--project", PROJECT.slug, "--origin", PROJECT.origins[0]!, "--session-id", randomUUID()], { encoding: "utf8", timeout: 10000 }).trim();
     for (const mode of ["enabled", "failure", "disabled", "cookieless"]) {
-      process.env[`TURMERIC_E2E_TOKEN_${mode}`] = execFileSync(binary, ["--config", config, "token", "mint", "--origin", "http://127.0.0.1:4173", "--session-id", randomUUID()], { encoding: "utf8", timeout: 10000 }).trim();
+      process.env[`TURMERIC_E2E_TOKEN_${mode}`] = execFileSync(binary, ["--config", config, "token", "mint", "--project", PROJECT.slug, "--origin", PROJECT.origins[0]!, "--session-id", randomUUID()], { encoding: "utf8", timeout: 10000 }).trim();
     }
     if (caddyBin !== undefined && caddyAvailable) {
       const fd = openSync(resolve(dir, "logs", "caddy.log"), "w");
@@ -110,4 +113,60 @@ async function waitForCaddy(failures: string[]) {
     if (Date.now() > deadline) throw new Error("caddy readiness timeout on 4175; see e2e/logs/caddy.log");
     await delay(100);
   }
+}
+
+const ALL_SCOPES = "projects:read,projects:write,events:read,replay:read,replay:shred,sourcemaps:write,members:write,tokens:write,audit:read,metering:read,definition:read,definition:write";
+
+function cli(binary: string, config: string, ...args: string[]): string {
+  return execFileSync(binary, ["--config", config, ...args], { encoding: "utf8", timeout: 60000 });
+}
+
+// The project is a database row now. Probe the real contract (`token mint`
+// needs a project, an origin and a signing key) and create the row only when
+// that probe fails, so a re-run against the same database reuses it.
+function ensureProject(binary: string, config: string) {
+  try {
+    cli(binary, config, "token", "mint", "--project", PROJECT.slug, "--origin", PROJECT.origins[0]!, "--session-id", randomUUID());
+    return;
+  } catch {
+    // Missing project or origin: create both below.
+  }
+  try {
+    cli(binary, config, "bootstrap", "org", "create", "--slug", PROJECT.slug);
+  } catch {
+    // The organisation already exists; project creation below is the check.
+  }
+  cli(binary, config, "bootstrap", "project", "create", "--org", PROJECT.slug,
+    "--slug", PROJECT.slug, "--name", PROJECT.name, "--ch-project-id", PROJECT.chProjectId,
+    ...PROJECT.origins.flatMap(origin => ["--origin", origin]));
+}
+
+// Issues the platform token, applies the edge contract the static config used
+// to carry, and renders Caddy's project UUID and credential from the database.
+async function bootstrapApi(config: string, binary: string, template: string, caddyfile: string): Promise<string> {
+  const created = cli(binary, config, "bootstrap", "api-token", "create", "--org", PROJECT.slug, "--actor", "platform", "--scopes", ALL_SCOPES, "--role", "owner");
+  const token = /^token=(.+)$/m.exec(created)?.[1];
+  if (token === undefined) throw new Error("bootstrap api-token create printed no token");
+  const orgs = await api(token, "GET", "/api/v1/orgs", 200) as Array<{ id: string; slug: string }>;
+  const org = orgs.find(candidate => candidate.slug === PROJECT.slug);
+  if (org === undefined) throw new Error(`organization ${PROJECT.slug} is missing`);
+  const projects = await api(token, "GET", `/api/v1/orgs/${org.id}/projects`, 200) as Array<{ id: string; slug: string }>;
+  const project = projects.find(candidate => candidate.slug === PROJECT.slug);
+  if (project === undefined) throw new Error(`project ${PROJECT.slug} is missing`);
+  await api(token, "PATCH", `/api/v1/projects/${project.id}`, 204, { settings: { token_ttl_secs: PROJECT.tokenTtlSecs } });
+  const credential = await api(token, "POST", `/api/v1/projects/${project.id}/edge-credentials`, 201, { name: "e2e" }) as { secret: string };
+  writeFileSync(caddyfile, readFileSync(template, "utf8")
+    .replaceAll("e2e-edge-credential-0001", credential.secret)
+    .replaceAll("56926871-0a0c-4b6f-bbad-714aacb38e21", project.id));
+  process.env.TURMERIC_E2E_API_TOKEN = token;
+  return token;
+}
+
+async function api(token: string, method: string, path: string, status: number, body?: unknown): Promise<unknown> {
+  const response = await fetch(`http://127.0.0.1:8082${path}`, {
+    method, headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(5000),
+  });
+  if (response.status !== status) throw new Error(`${method} ${path}: ${response.status} ${await response.text()}`);
+  return status === 204 ? undefined : response.json();
 }

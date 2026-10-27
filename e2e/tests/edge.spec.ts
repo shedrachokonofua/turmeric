@@ -10,7 +10,7 @@ const UNGATED = "http://127.0.0.1:4175";
 const PLAIN = "http://127.0.0.1:4180";
 const AUTH_STUB = "http://127.0.0.1:4181/__auth";
 const API = "http://127.0.0.1:8082";
-const API_TOKEN = "e2e-api-token";
+const API_TOKEN = process.env.TURMERIC_E2E_API_TOKEN!;
 const RELEASE = "e2e-1";
 const AUTH_USER = "ada@example.com";
 

@@ -42,7 +42,7 @@ test("fixture events survive offline replay and reach the embedded UI API", asyn
   await page.goto("about:blank");
   await page.close({ runBeforeUnload: true });
 
-  const headers = { Authorization: "Bearer e2e-api-token" };
+  const headers = { Authorization: `Bearer ${process.env.TURMERIC_E2E_API_TOKEN!}` };
   let events: StoredEvent[] = [];
   await expect(async () => {
     const response = await request.get(`http://127.0.0.1:8082/api/v1/events?session_id=${encodeURIComponent(session)}&limit=500`, { headers });
@@ -124,7 +124,7 @@ for (const mode of ["enabled", "failure", "disabled", "cookieless"] as const) {
     // Real visibility/pagehide finalizes browser web-vitals, not a synthetic enqueue.
     await page.goto("about:blank");
     await expect(async () => {
-      const response = await request.get(`http://127.0.0.1:8082/api/v1/events?session_id=${session}&limit=500`, { headers: { Authorization: "Bearer e2e-api-token" } });
+      const response = await request.get(`http://127.0.0.1:8082/api/v1/events?session_id=${session}&limit=500`, { headers: { Authorization: `Bearer ${process.env.TURMERIC_E2E_API_TOKEN!}` } });
       expect(response.status()).toBe(200);
       const events = (await response.json()).events as StoredEvent[];
       expect(events.some(event => event.event === "injected-core-delivery")).toBe(true);

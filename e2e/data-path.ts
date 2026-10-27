@@ -24,13 +24,6 @@ const children: ChildProcess[] = [];
 const failures: string[] = [];
 mkdirSync(resolve(here, "logs"), { recursive: true });
 writeFileSync(config, `
-[project]
-id = "unused-static"
-allowed_origins = ["https://unused.test"]
-api_token = "unused-static-api"
-active_kid = "unused"
-[project.signing_keys]
-unused = "AUqmfKqmjjmvOBRJ5fhvLMtS5kgBJjHVSbOXXPycSsA"
 [control]
 [nats]
 stream_replicas = 1
