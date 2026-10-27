@@ -286,6 +286,33 @@ async fn batch_adapter_real_settings_evidence_and_nats() {
     assert_eq!(first.channels().errors.records.len(), 1);
     assert_eq!(first.channels().errors.records[0].kind, "exception");
     adapter.publish(project, &first, &js, 65536).await.unwrap();
+    let mut body_only = degraded_body.clone();
+    body_only["batch_id"] = Value::String(format!("body-only-{suffix}"));
+    body_only["events"] = serde_json::json!([]);
+    body_only["errors"] = serde_json::json!([]);
+    body_only["network"][0]["uuid"] = Value::String(Uuid::new_v4().to_string());
+    let body_only = adapter
+        .prepare(
+            project,
+            batch::validated_json(&ch, "s", now, body_only),
+            RequestFacts::default(),
+            now,
+            65536,
+        )
+        .await
+        .unwrap();
+    assert_eq!(body_only.decision(), Decision::Accepted);
+    assert_eq!(body_only.reasons(), &[NetworkBodiesRemoved]);
+    adapter
+        .finish(
+            project,
+            &body_only,
+            SubjectKind::Network,
+            Outcome::DefiniteFailure,
+        )
+        .await
+        .unwrap();
+    assert!(!adapter.publishable(project, &body_only).await);
     control
         .patch_project(
             project,
