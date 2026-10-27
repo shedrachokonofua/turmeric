@@ -283,8 +283,10 @@ impl Evaluator {
             .clone()
     }
 
-    /// Reloads settings and every remembered day. Admission also refreshes on
-    /// a miss or expiry; this entry point is for an explicit background warm.
+    /// Reloads settings and the days this process is accountable for: the
+    /// three-day late-record window and every day with a retained
+    /// reservation. Admission also refreshes on a miss or expiry; this entry
+    /// point is for an explicit background warm.
     pub async fn refresh(&self, id: Uuid, ch_project: &str) -> Result<()> {
         let project = self.project(id, ch_project).await;
         let _refresh = project.refresh.lock().await;
@@ -326,6 +328,7 @@ impl Evaluator {
             frozen
         };
         let days = days.into_iter().collect::<Vec<_>>();
+        let quota = self.source.settings(id).await?;
         let mut snapshots = Vec::with_capacity(days.len());
         for day in days {
             let candidates = frozen
@@ -376,6 +379,7 @@ impl Evaluator {
         state.quota = quota;
         state.loaded = Some(started);
         state.prune(started, &loaded);
+        Ok(())
     }
 
     /// All-or-nothing additive admission for one request's charge set.
