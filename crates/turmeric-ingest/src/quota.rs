@@ -419,6 +419,8 @@ impl Evaluator {
         let project = self.project(id, ch_project).await;
         loop {
             let mut state = project.state.lock().await;
+            let now = self.clock.now();
+            state.prune(now, &HashSet::new());
             if let Some(known) = state.requests.get(&request) {
                 ensure!(
                     known.payload == payload,
@@ -658,7 +660,7 @@ impl State {
     /// horizon in which any batch carrying that record can still be admitted.
     /// Replay accepts any `first_ts`, so replay identities are never dropped.
     fn prune(&mut self, now: DateTime<Utc>, loaded: &HashSet<NaiveDate>) {
-        let expired = |seen_at: DateTime<Utc>| now.signed_duration_since(seen_at) > RETENTION;
+        let expired = |seen_at: DateTime<Utc>| now.signed_duration_since(seen_at) >= RETENTION;
         self.requests.retain(|_, request| !expired(request.seen_at));
         if let Some(cutoff) = now.date_naive().checked_sub_days(Days::new(2)) {
             self.reservations.retain(|identity, reservation| {
