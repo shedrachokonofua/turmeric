@@ -434,11 +434,21 @@ impl Evaluator {
                     known.payload == payload,
                     "request payload conflicts with its admitted payload"
                 );
+                // Storage may have reduced a replay's upper bound since admission.
+                // Only the exact retained reservation authorizes a changed amount.
+                let settled_replay = |charge: &Charge| {
+                    matches!(charge.identity, Contribution::Replay(_))
+                        && state
+                            .reservations
+                            .get(&(charge.identity.clone(), charge.day))
+                            .is_some_and(|reservation| reservation.charge == *charge)
+                };
                 ensure!(
                     charges.iter().all(|charge| known
                         .charges
                         .iter()
-                        .any(|original| charge.projection_of(original))),
+                        .any(|original| charge.projection_of(original)
+                            || (charge.same_record(original) && settled_replay(charge)))),
                     "a retry must not add or change logical contributions"
                 );
                 if let Some((_, decision)) = known
@@ -457,7 +467,8 @@ impl Evaluator {
                         accepted.len() == charges.len()
                             && charges.iter().all(|charge| accepted
                                 .iter()
-                                .any(|old| charge.same_record(old) && charge.amount == old.amount)),
+                                .any(|old| charge.same_record(old)
+                                    && (charge.amount == old.amount || settled_replay(charge)))),
                         "accepted request retried with different contributions"
                     );
                 }

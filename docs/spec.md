@@ -466,6 +466,9 @@ bound: another chunk can win its conditional creation. After successful storage,
 settle downward to ciphertext plus assets whose metadata names this chunk.
 Only proven foreign ownership releases that difference. Retries recover these
 amounts with HEAD, not the current request's newly written byte count.
+Fresh adapters sharing the evaluator may recover a reduced charge only when it
+exactly matches that contribution's retained reservation; arbitrary replay charge
+changes remain conflicts. The original accepted decision survives settlement.
 
 `store_and_publish` serializes attempts for each retained chunk and marks the
 reservation ambiguous before session creation or object writes. Partial asset
