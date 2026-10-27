@@ -376,7 +376,6 @@ async fn per_project_users_see_only_their_own_rows() {
         "errors",
         "vitals",
         "replay_index",
-        "usage_daily",
     ] {
         let sql = format!("SELECT count() AS rows FROM turmeric.{table}");
         assert_eq!(count(&a_client, &sql).await, 1, "A in {table}");
@@ -391,6 +390,15 @@ async fn per_project_users_see_only_their_own_rows() {
             "A asking for B in {table}"
         );
     }
+    // Usage retains one row per contribution, not one physical row per day.
+    let sql = "SELECT sum(events) AS rows FROM turmeric.usage_daily";
+    assert_eq!(count(&a_client, sql).await, 1);
+    assert_eq!(count(&b_client, sql).await, 1);
+    assert_eq!(count(&empty_client, sql).await, 0);
+    assert_eq!(
+        count(&a_client, &format!("{sql} WHERE project_id = '{b_id}'")).await,
+        0
+    );
     // Sessions: aggregating table via FINAL and via merge functions.
     assert_eq!(
         count(
