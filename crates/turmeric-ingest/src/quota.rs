@@ -145,6 +145,19 @@ impl Charge {
                     } == other.amount))
     }
 
+    /// A replay upper bound covers assets that were absent before storage.
+    /// A retry that finds one owned elsewhere may lower the amount; growth or
+    /// any other counter change is still a conflict.
+    fn replay_recovery_of(&self, other: &Self) -> bool {
+        matches!(self.identity, Contribution::Replay(_))
+            && self.same_record(other)
+            && self.amount.replay_bytes <= other.amount.replay_bytes
+            && Counters {
+                replay_bytes: other.amount.replay_bytes,
+                ..self.amount
+            } == other.amount
+    }
+
     pub fn at(
         identity: Contribution,
         payload: Fingerprint,
@@ -434,11 +447,16 @@ impl Evaluator {
                     known.payload == payload,
                     "request payload conflicts with its admitted payload"
                 );
+                // A retry recomputes replay bytes from HEAD: a shared asset
+                // won by another chunk shrinks a charge that storage has not
+                // settled yet. Growth stays a conflict, and the reservation
+                // keeps the upper bound until storage settles exact ownership.
                 ensure!(
                     charges.iter().all(|charge| known
                         .charges
                         .iter()
-                        .any(|original| charge.projection_of(original))),
+                        .any(|original| charge.projection_of(original)
+                            || charge.replay_recovery_of(original))),
                     "a retry must not add or change logical contributions"
                 );
                 if let Some((_, decision)) = known
@@ -455,9 +473,11 @@ impl Evaluator {
                 {
                     ensure!(
                         accepted.len() == charges.len()
-                            && charges.iter().all(|charge| accepted
-                                .iter()
-                                .any(|old| charge.same_record(old) && charge.amount == old.amount)),
+                            && charges.iter().all(|charge| accepted.iter().any(|old| {
+                                charge.same_record(old)
+                                    && (charge.amount == old.amount
+                                        || charge.replay_recovery_of(old))
+                            })),
                         "accepted request retried with different contributions"
                     );
                 }
@@ -471,7 +491,9 @@ impl Evaluator {
                     .filter(|known| known.charge.identity == charge.identity)
                 {
                     ensure!(
-                        known.charge.same_record(charge) && known.charge.amount == charge.amount,
+                        known.charge.same_record(charge)
+                            && (known.charge.amount == charge.amount
+                                || charge.replay_recovery_of(&known.charge)),
                         "contribution payload conflicts with its reservation"
                     );
                 }
@@ -563,6 +585,47 @@ impl Evaluator {
             }
             return Ok(decision);
         }
+    }
+
+    /// Reduce a replay upper bound only after storage proves exact ownership.
+    /// Keep the durable amount reserved even when index publication fails.
+    pub async fn settle_replay(
+        &self,
+        id: Uuid,
+        ch_project: &str,
+        charge: &Charge,
+        bytes: u64,
+    ) -> Result<()> {
+        ensure!(
+            matches!(charge.identity, Contribution::Replay(_)),
+            "not replay"
+        );
+        let project = self.project(id, ch_project).await;
+        let mut state = project.state.lock().await;
+        state.generation = state
+            .generation
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("generation overflow"))?;
+        let generation = state.generation;
+        let reservation = state
+            .reservations
+            .get_mut(&(charge.identity.clone(), charge.day))
+            .ok_or_else(|| anyhow::anyhow!("unknown reservation"))?;
+        ensure!(
+            reservation.charge.payload == charge.payload
+                && bytes <= reservation.charge.amount.replay_bytes,
+            "invalid replay settlement"
+        );
+        ensure!(
+            reservation.outcome != Some(Outcome::DefiniteFailure),
+            "replay cancelled"
+        );
+        let reduction = reservation.charge.amount.replay_bytes - bytes;
+        reservation.charge.amount.replay_bytes = bytes;
+        reservation.residual.replay_bytes =
+            reservation.residual.replay_bytes.saturating_sub(reduction);
+        reservation.generation = generation;
+        Ok(())
     }
 
     /// Records one contribution/day's publication outcome. A moved retry

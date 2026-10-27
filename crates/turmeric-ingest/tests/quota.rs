@@ -599,6 +599,94 @@ async fn rejected_requests_may_degrade_but_never_grow() {
 }
 
 #[tokio::test]
+async fn replay_retry_shrinks_to_proven_ownership_but_never_grows() {
+    let fixture = fixture(DAY, None);
+    let charge = |bytes: u64| {
+        Charge::at(
+            Contribution::Replay("project/session/chunk".into()),
+            Fingerprint::of(b"chunk"),
+            fixture.clock.now(),
+            Counters {
+                replay_bytes: bytes,
+                ..Counters::default()
+            },
+        )
+    };
+    let request = request();
+    assert_eq!(
+        fixture
+            .admit(request.clone(), b"chunk", vec![charge(400)])
+            .await
+            .unwrap(),
+        Decision::Accepted
+    );
+    // A shared asset won by another chunk shrinks a retry before settlement,
+    // but the reservation keeps the pre-storage upper bound.
+    assert_eq!(
+        fixture
+            .admit(request.clone(), b"chunk", vec![charge(100)])
+            .await
+            .unwrap(),
+        Decision::Accepted
+    );
+    assert!(
+        fixture
+            .admit(
+                request.clone(),
+                b"chunk",
+                vec![Charge::at(
+                    Contribution::Replay("project/session/chunk".into()),
+                    Fingerprint::of(b"another chunk"),
+                    fixture.clock.now(),
+                    Counters {
+                        replay_bytes: 50,
+                        ..Counters::default()
+                    },
+                )]
+            )
+            .await
+            .is_err(),
+        "a shrunk retry cannot change its contribution payload"
+    );
+    assert_eq!(
+        fixture
+            .evaluator
+            .projected(fixture.project, "p")
+            .await
+            .unwrap()
+            .1
+            .replay_bytes_stored,
+        400
+    );
+    assert!(
+        fixture
+            .admit(request.clone(), b"chunk", vec![charge(500)])
+            .await
+            .is_err(),
+        "a replay retry cannot grow its upper bound"
+    );
+    fixture
+        .evaluator
+        .settle_replay(fixture.project, "p", &charge(400), 100)
+        .await
+        .unwrap();
+    assert_eq!(
+        fixture
+            .admit(request.clone(), b"chunk", vec![charge(100)])
+            .await
+            .unwrap(),
+        Decision::Accepted
+    );
+    assert!(
+        fixture
+            .admit(request, b"chunk", vec![charge(101)])
+            .await
+            .is_err(),
+        "a replay retry cannot grow past its settled reservation"
+    );
+}
+
+#[tokio::test]
 async fn retention_bounds_memory_and_is_the_documented_retry_scope() {
     let fixture = fixture(DAY, Some(1));
     let a = events(&fixture, 1);
