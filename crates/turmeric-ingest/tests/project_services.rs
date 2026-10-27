@@ -105,7 +105,10 @@ async fn project_keys_origins_and_ttl() {
     assert_eq!(bad_signature.2, None);
     let malformed_signature = format!("{}.*", valid.rsplit_once('.').unwrap().0);
     for origin in ["https://b.test", "https://foreign.test"] {
-        assert_eq!(post(&app, &malformed_signature, origin).await, bad_signature);
+        assert_eq!(
+            post(&app, &malformed_signature, origin).await,
+            bad_signature
+        );
     }
     claims.kid = "missing".into();
     assert_eq!(
