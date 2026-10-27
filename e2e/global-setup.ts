@@ -79,7 +79,7 @@ export default async function globalSetup() {
         await delay(100);
       }
     }
-    const apiToken = await bootstrapApi(config, binary, caddyTemplate, caddyfile);
+    await bootstrapApi(config, binary, caddyTemplate, caddyfile);
     process.env.TURMERIC_E2E_TOKEN = execFileSync(binary, ["--config", config, "token", "mint", "--project", PROJECT.slug, "--origin", PROJECT.origins[0]!, "--session-id", randomUUID()], { encoding: "utf8", timeout: 10000 }).trim();
     for (const mode of ["enabled", "failure", "disabled", "cookieless"]) {
       process.env[`TURMERIC_E2E_TOKEN_${mode}`] = execFileSync(binary, ["--config", config, "token", "mint", "--project", PROJECT.slug, "--origin", PROJECT.origins[0]!, "--session-id", randomUUID()], { encoding: "utf8", timeout: 10000 }).trim();
@@ -163,7 +163,6 @@ async function bootstrapApi(config: string, binary: string, template: string, ca
   writeFileSync(caddyfile, readFileSync(template, "utf8")
     .replaceAll("e2e-edge-credential-0001", credential.secret)
     .replaceAll("56926871-0a0c-4b6f-bbad-714aacb38e21", project.id));
-  console.log("[e2e] admin", admin.slice(0, 8), "pinned", token.slice(0, 8), "project", project.id);
   process.env.TURMERIC_E2E_API_TOKEN = token;
   return token;
 }
