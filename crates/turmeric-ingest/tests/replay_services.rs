@@ -674,6 +674,9 @@ async fn quota_adapter_storage_ownership_and_index_failure() {
         )
         .await
         .unwrap();
+    let recovering = Adapter::new(evaluator.clone());
+    let recovered = recovering.prepare(project, partial.clone(), &storage).await.unwrap();
+    assert!(recovering.cancel(project, &recovered).await.is_err());
     let offline = storage_from_env("http://127.0.0.1:1".into());
     assert!(
         adapter

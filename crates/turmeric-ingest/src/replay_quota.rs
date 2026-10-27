@@ -74,19 +74,22 @@ impl Adapter {
             chunk.seq,
             &chunk.chunk_id.to_string(),
         )?;
+        let mut bytes = chunk.plaintext.len() as u64 + 28;
+        let mut recovered = false;
         match objects.head(&object_key).await {
-            Ok(meta) => ensure!(
-                meta.accounting_owner.as_deref() == Some(format!("{payload:?}").as_str()),
-                "durable replay payload conflict"
-            ),
+            Ok(meta) => {
+                ensure!(meta.accounting_owner.as_deref() == Some(format!("{payload:?}").as_str()), "durable replay payload conflict");
+                bytes = meta.size;
+                recovered = true;
+            }
             Err(error) if error.is_not_found() => {}
             Err(error) => return Err(error.into()),
         }
-        let mut bytes = chunk.plaintext.len() as u64 + 28;
         for asset in chunk.dedupe.assets.values() {
             match objects.head(&asset.key).await {
                 Ok(meta) if meta.accounting_owner.as_deref() == Some(&object_key) => {
-                    bytes += meta.size
+                    bytes += meta.size;
+                    recovered = true;
                 }
                 Ok(_) => {}
                 Err(error) if error.is_not_found() => bytes += asset.bytes.len() as u64,
@@ -119,6 +122,9 @@ impl Adapter {
             object_key,
             operation: Arc::new(Mutex::new(())),
         };
+        if recovered && decision == Decision::Accepted {
+            self.outcome(project, &prepared, Outcome::Ambiguous).await?;
+        }
         requests.insert((project, prepared.chunk.chunk_id), prepared.clone());
         Ok(prepared)
     }
