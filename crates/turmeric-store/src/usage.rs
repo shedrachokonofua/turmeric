@@ -118,7 +118,9 @@ pub struct Evidence {
 
 #[derive(clickhouse::Row, serde::Deserialize)]
 struct EvidenceRow {
+    #[serde(rename = "day_text")]
     day: String,
+    #[serde(rename = "identity")]
     contribution: String,
     events: u64,
     network_records: u64,
@@ -156,7 +158,7 @@ pub async fn read_evidence(
     ensure!(range.start < range.end, "usage range must be nonempty");
     let keys: Vec<String> = candidates.iter().map(Contribution::key).collect();
     let rows = client.query(
-        "SELECT toString(day) AS day, if(has(?, contribution), contribution, '') AS identity, \
+        "SELECT toString(day) AS day_text, if(has(?, contribution), contribution, '') AS identity, \
          sum(events) AS events, sum(network_records) AS network_records, \
          sum(network_body_bytes) AS network_body_bytes, sum(errors) AS errors, \
          sum(console_records) AS console_records, sum(vitals) AS vitals, \
