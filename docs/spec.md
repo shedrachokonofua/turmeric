@@ -263,8 +263,9 @@ with a 60-second TTL, including negative entries for unknown projects. Rotation
 retains previous keys; explicit revocation deletes an inactive key. New keys,
 revocations, origin edits and newly created projects propagate within 60 seconds
 plus the next lookup's database latency; expired entries are not served on a
-database failure (503). Unknown project, unknown kid and bad MAC all return the
-same 401 `bad_signature` response without project-specific CORS headers. No
+database failure (503). Malformed tokens (including invalid signature encoding),
+unknown project, unknown kid and bad MAC all return the same 401 `bad_signature`
+response without project-specific CORS headers. No
 token, key or project lookup input is logged. The control plane is required:
 a deployment cannot configure a static project, signing key or origin list.
 

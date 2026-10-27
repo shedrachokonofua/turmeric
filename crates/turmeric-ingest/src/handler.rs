@@ -175,9 +175,9 @@ async fn project_state(
         origin.and_then(|o| o.to_str().ok()),
     )
     .map_err(|error| match error {
-        turmeric_token::TokenError::UnknownKid | turmeric_token::TokenError::BadSignature => {
-            denied()
-        }
+        turmeric_token::TokenError::Malformed
+        | turmeric_token::TokenError::UnknownKid
+        | turmeric_token::TokenError::BadSignature => denied(),
         other => Box::new(reject(state, origins, origin, Rejection::Token(other))),
     })?;
     Ok(Resolved {
