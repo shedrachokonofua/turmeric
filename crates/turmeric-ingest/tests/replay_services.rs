@@ -153,6 +153,7 @@ async fn router(
             },
             lookup: Arc::new(|kid: &str| (kid == "rk1").then_some(KEK_KEY)),
         }),
+        quota: None,
     };
     let app = handler::router(state.clone());
     let unavailable = handler::router(AppState {

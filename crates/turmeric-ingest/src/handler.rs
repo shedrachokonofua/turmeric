@@ -53,6 +53,10 @@ pub struct AppState {
     pub objects: Option<turmeric_objects::Storage>,
     /// Project KEKs and the replay caps. `None` when no KEK is configured.
     pub replay: Option<ReplayState>,
+    /// Process-scoped batch admission. `None` in tests that are not proving
+    /// quotas; production always installs the one evaluator shared by the
+    /// process. Replay does not use it.
+    pub quota: Option<Arc<crate::batch_quota::Adapter>>,
 }
 
 /// What the chunk route needs beyond the batch route: the caps, the active KEK
@@ -133,6 +137,7 @@ async fn preflight(
 /// What one request needs after its token names a project: that project's
 /// database identity and the key ring of the resolved project.
 pub struct Resolved {
+    pub project_id: uuid::Uuid,
     pub project: ProjectIdentity,
     pub keys: Arc<KeyLookup>,
 }
@@ -181,6 +186,7 @@ async fn project_state(
         other => Box::new(reject(state, origins, origin, Rejection::Token(other))),
     })?;
     Ok(Resolved {
+        project_id: project.id,
         project: ProjectIdentity {
             project_id: claims.project,
             allowed_origins: project.origins.clone(),
@@ -236,41 +242,144 @@ async fn ingest_inner(
         user_agent: user_agent.as_deref(),
         country: country.as_deref(),
     };
-    let batch = match pipeline::accept(
-        &state.limits,
-        &resolved.project,
-        &*resolved.keys,
-        pipeline::Request {
-            token,
-            origin: origin_text,
-            body: &body,
-            gzipped,
-            facts,
-            received_at,
-        },
-    ) {
+    let request = pipeline::Request {
+        token,
+        origin: origin_text,
+        body: &body,
+        gzipped,
+        facts,
+        received_at,
+    };
+    if state.quota.is_some() {
+        return admit(state, resolved, origins, origin.as_ref(), facts, request).await;
+    }
+    let batch = match pipeline::accept(&state.limits, &resolved.project, &*resolved.keys, request)
+    {
         Ok(batch) => batch,
         Err(rejection) => return reject(state, origins, origin.as_ref(), rejection),
     };
+    publish_without_quota(state, origins, origin.as_ref(), &batch).await
+}
 
-    let messages = match pipeline::outbound(&batch, state.max_payload) {
+/// Quota path: authenticate, admit through the process adapter, publish
+/// accepted channels, then emit warnings. No second reconciliation.
+async fn admit(
+    state: &AppState,
+    resolved: &Resolved,
+    origins: &[String],
+    origin: Option<&HeaderValue>,
+    facts: RequestFacts<'_>,
+    request: pipeline::Request<'_>,
+) -> Response {
+    let received_at = request.received_at;
+    let validated = match pipeline::validate(
+        &state.limits,
+        &resolved.project,
+        &*resolved.keys,
+        request,
+    ) {
+        Ok(validated) => validated,
+        Err(rejection) => return reject(state, origins, origin, rejection),
+    };
+    let Some(adapter) = &state.quota else {
+        return finish(state, origins, origin, StatusCode::SERVICE_UNAVAILABLE);
+    };
+    let Some(jetstream) = &state.jetstream else {
+        tracing::warn!("ingest: no NATS connection");
+        return finish(state, origins, origin, StatusCode::SERVICE_UNAVAILABLE);
+    };
+    let prepared = match adapter
+        .prepare(
+            resolved.project_id,
+            validated,
+            facts,
+            received_at,
+            state.max_payload,
+        )
+        .await
+    {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            let message = error.to_string();
+            if message == "payload_too_large" {
+                return reject(state, origins, origin, Rejection::PayloadTooLarge);
+            }
+            tracing::warn!(error = %message, "ingest: quota admission failed");
+            return finish(state, origins, origin, StatusCode::SERVICE_UNAVAILABLE);
+        }
+    };
+    let accepted = prepared.decision() == crate::quota::Decision::Accepted;
+    if accepted {
+        let started = Instant::now();
+        if let Err(error) = adapter
+            .publish(
+                resolved.project_id,
+                &prepared,
+                jetstream,
+                state.max_payload,
+            )
+            .await
+        {
+            // The adapter already marked every submitted channel Ambiguous and
+            // left later channels unattempted. A 503 retries them; it must not
+            // mark those later channels DefiniteFailure or the retained
+            // acceptance could never be published.
+            state
+                .metrics
+                .record_nats_publish("publish", started.elapsed());
+            tracing::warn!(error = %error, "ingest: quota publication failed");
+            return finish(state, origins, origin, StatusCode::SERVICE_UNAVAILABLE);
+        }
+        state
+            .metrics
+            .record_nats_publish("publish", started.elapsed());
+        let events = u64::try_from(prepared.channels().events.events.len()).unwrap_or(u64::MAX);
+        state.metrics.record_batch_accepted(events);
+    }
+    let warnings = warning_records(&prepared);
+    if warnings.is_empty() {
+        return finish(state, origins, origin, StatusCode::OK);
+    }
+    crate::warnings::respond(state, origins, origin, &warnings, !accepted).await
+}
+
+fn warning_records(
+    prepared: &crate::batch_quota::Prepared,
+) -> Vec<turmeric_protocol::warnings::IngestionWarning> {
+    let Ok(batch_id) = uuid::Uuid::parse_str(prepared.batch_id()) else {
+        return Vec::new();
+    };
+    prepared
+        .reasons()
+        .iter()
+        .map(|reason| {
+            crate::warnings::decision(
+                prepared.channels().project_id.clone(),
+                batch_id,
+                prepared.received_at(),
+                *reason,
+            )
+        })
+        .collect()
+}
+
+/// Pre-quota publisher kept for tests that construct `AppState` without an
+/// adapter. Production serve always sets `quota`.
+async fn publish_without_quota(
+    state: &AppState,
+    origins: &[String],
+    origin: Option<&HeaderValue>,
+    batch: &crate::normalize::Channels,
+) -> Response {
+    let messages = match pipeline::outbound(batch, state.max_payload) {
         Ok(messages) => messages,
-        Err(rejection) => return reject(state, origins, origin.as_ref(), rejection),
+        Err(rejection) => return reject(state, origins, origin, rejection),
     };
     let events = u64::try_from(batch.events.events.len()).unwrap_or(u64::MAX);
     let Some(jetstream) = &state.jetstream else {
         tracing::warn!("ingest: no NATS connection");
-        return finish(
-            state,
-            origins,
-            origin.as_ref(),
-            StatusCode::SERVICE_UNAVAILABLE,
-        );
+        return finish(state, origins, origin, StatusCode::SERVICE_UNAVAILABLE);
     };
-
-    // All-or-nothing: every channel is submitted before any PubAck is waited
-    // on, and one failure refuses the request. A retry republishes the same
-    // `<batch_id>:<channel>` ids, so the channels that already landed dedupe.
     let submit_started = Instant::now();
     let channel_count = messages.len();
     let mut pending = Vec::with_capacity(channel_count);
@@ -288,19 +397,13 @@ async fn ingest_inner(
                     .metrics
                     .record_nats_publish("submit", submit_started.elapsed());
                 tracing::warn!(error = %err, "ingest: NATS publish failed");
-                return finish(
-                    state,
-                    origins,
-                    origin.as_ref(),
-                    StatusCode::SERVICE_UNAVAILABLE,
-                );
+                return finish(state, origins, origin, StatusCode::SERVICE_UNAVAILABLE);
             }
         }
     }
     state
         .metrics
         .record_nats_publish("submit", submit_started.elapsed());
-
     let puback_started = Instant::now();
     for ack in pending {
         if let Err(err) = ack.await {
@@ -308,12 +411,7 @@ async fn ingest_inner(
                 .metrics
                 .record_nats_publish("puback", puback_started.elapsed());
             tracing::warn!(error = %err, "ingest: NATS PubAck failed");
-            return finish(
-                state,
-                origins,
-                origin.as_ref(),
-                StatusCode::SERVICE_UNAVAILABLE,
-            );
+            return finish(state, origins, origin, StatusCode::SERVICE_UNAVAILABLE);
         }
     }
     state
@@ -321,7 +419,7 @@ async fn ingest_inner(
         .record_nats_publish("puback", puback_started.elapsed());
     state.metrics.record_batch_accepted(events);
     tracing::debug!(events, channels = channel_count, "ingest: batch accepted");
-    finish(state, origins, origin.as_ref(), StatusCode::OK)
+    finish(state, origins, origin, StatusCode::OK)
 }
 
 async fn replay_chunk(
@@ -741,6 +839,7 @@ mod tests {
             metrics: Metrics::in_memory(),
             objects: None,
             replay: None,
+            quota: None,
         })
     }
 

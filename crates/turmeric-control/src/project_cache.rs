@@ -4,11 +4,14 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tokio::sync::Mutex;
+use uuid::Uuid;
 
 use crate::{Control, Result};
 
 pub struct ProjectVerification {
+    /// Database project id. Quota admission keys reservations by this id,
+    /// never by the token's ClickHouse project string.
+    pub id: Uuid,
     pub origins: Vec<String>,
     pub keys: BTreeMap<String, Vec<u8>>,
 }
@@ -38,6 +41,12 @@ impl ProjectCache {
             entries: Mutex::new(HashMap::new()),
         }
     }
+    /// The control connection this cache was built with. Ingest uses it as
+    /// the process-scoped quota source without opening a second pool.
+    pub fn control(&self) -> Control {
+        self.control.clone()
+    }
+
 
     pub async fn resolve(&self, project: &str) -> Result<Option<Arc<ProjectVerification>>> {
         // Serialize misses to bound database concurrency even for attacker-chosen
@@ -52,6 +61,7 @@ impl ProjectCache {
         let resolved = match self.control.ingest_project_id(project).await? {
             None => None,
             Some(id) => Some(Arc::new(ProjectVerification {
+                id,
                 origins: self.control.origins(id).await?,
                 keys: self
                     .control

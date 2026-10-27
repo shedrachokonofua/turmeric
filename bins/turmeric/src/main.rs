@@ -610,6 +610,7 @@ fn ingest_settings(
         projects,
         objects,
         replay,
+        clickhouse: clickhouse_client(config),
     })
 }
 

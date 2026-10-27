@@ -24,9 +24,11 @@ pub struct ServeSettings {
     /// and signing keys from the database.
     pub projects: Arc<turmeric_control::ProjectCache>,
     /// Object storage and the replay KEKs. `None` keeps the chunk route
-    /// answering 503, which is how a deployment without replay runs.
     pub objects: Option<turmeric_objects::Storage>,
     pub replay: Option<handler::ReplayState>,
+    /// ClickHouse evidence for the process-scoped batch evaluator. The
+    /// control connection comes from `projects`.
+    pub clickhouse: clickhouse::Client,
 }
 
 /// Connects, ensures the stream, and serves until `shutdown` resolves.
@@ -47,6 +49,15 @@ pub async fn serve(
         .context("ensuring the ingest stream")?;
 
     let max_raw_bytes = settings.limits.max_raw_bytes;
+    let clock = Arc::new(crate::quota::UtcClock);
+    let evaluator = Arc::new(crate::quota::Evaluator::new(
+        Arc::new(crate::quota::DatabaseSource {
+            control: settings.projects.control(),
+            clickhouse: settings.clickhouse,
+        }),
+        clock.clone(),
+    ));
+    let quota = Arc::new(crate::batch_quota::Adapter::new(evaluator, clock));
     let state = AppState {
         limits: Arc::new(settings.limits),
         projects: settings.projects,
@@ -57,6 +68,7 @@ pub async fn serve(
         metrics: turmeric_telemetry::metrics(),
         objects: settings.objects,
         replay: settings.replay,
+        quota: Some(quota),
     };
     let listener = tokio::net::TcpListener::bind(settings.listen)
         .await

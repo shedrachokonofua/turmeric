@@ -130,6 +130,7 @@ async fn harness_state() -> Option<(
         metrics: metrics.clone(),
         objects: None,
         replay: None,
+        quota: None,
     };
     Some((state, js, metrics, project))
 }

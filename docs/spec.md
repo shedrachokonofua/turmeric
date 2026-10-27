@@ -348,7 +348,13 @@ One ingest process owns one `quota::Evaluator`, shared by
 `batch_quota::Adapter` and `replay_quota::Adapter`. These are service-usable
 preparation/publication APIs, not just ledger helpers. Batch preparation chooses
 ordered network-body, console and final event degradation. HTTP quota responses
-and warning integration remain separate; HTTP handlers do not enforce it yet.
+and warning integration run through `POST /_turmeric/e`: the handler admits
+with `pipeline::validate`, then the shared `batch_quota::Adapter`, publishes
+accepted channels, and answers every degraded or rejected outcome with
+`warnings::respond` (429 and zero data publication on event rejection; 503
+when a warning or publication cannot be confirmed). Replay stays on its own
+adapter. One ingest process owns the evaluator wired to Postgres and
+ClickHouse at startup.
 
 Authentication precedes admission reads: batch preparation takes
 `pipeline::Validated`; replay preparation takes `replay::accept` output.
