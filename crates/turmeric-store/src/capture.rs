@@ -195,6 +195,8 @@ fn replay_row<'a>(
         session_id: &r.session_id,
         seq: r.seq,
         object_key: &r.object_key,
+        first_ts: r.first_ts,
+        last_ts: r.last_ts,
         // Messages queued before `bytes_stored` existed carry no asset
         // attribution; count their ciphertext rather than dropping them.
         bytes: r.bytes,
