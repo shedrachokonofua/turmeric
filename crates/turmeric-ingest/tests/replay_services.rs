@@ -271,7 +271,9 @@ async fn duplicate_retry_shared_asset_and_shred_are_durable() {
     let durable_bytes = storage.head(&key).await.unwrap().size + asset.size;
     assert_eq!(asset.size, stylesheet.len() as u64);
     assert_eq!(
-        metrics.snapshot().counter("turmeric.replay.bytes_stored", &[]),
+        metrics
+            .snapshot()
+            .counter("turmeric.replay.bytes_stored", &[]),
         durable_bytes
     );
     assert_eq!(
