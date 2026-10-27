@@ -62,7 +62,10 @@ async fn cli_mints_uuid_and_slug_with_database_identity_origins_and_keys() {
     let url = match std::env::var("TURMERIC_DATABASE_URL") {
         Ok(url) => url,
         Err(_) => {
-            assert_ne!(std::env::var("TURMERIC_REQUIRE_SERVICES").as_deref(), Ok("1"));
+            assert_ne!(
+                std::env::var("TURMERIC_REQUIRE_SERVICES").as_deref(),
+                Ok("1")
+            );
             eprintln!("skipping: TURMERIC_DATABASE_URL not set");
             return;
         }
@@ -70,29 +73,69 @@ async fn cli_mints_uuid_and_slug_with_database_identity_origins_and_keys() {
     let control = Control::connect(&url).await.unwrap();
     control.migrate().await.unwrap();
     let slug = format!("mint-{}", Uuid::new_v4().simple());
-    let org = control.create_org(&slug, "CLI test", &Actor::Platform).await.unwrap();
-    let created = control.create_project(NewProject {
-        org_id: org.id,
-        slug: slug.clone(),
-        name: "CLI test".into(),
-        ch_project_id: format!("ch-{}", Uuid::new_v4().simple()),
-        origins: vec!["https://app.test".into()],
-        settings: ProjectSettings::default(),
-    }, &Actor::Platform).await.unwrap();
+    let org = control
+        .create_org(&slug, "CLI test", &Actor::Platform)
+        .await
+        .unwrap();
+    let created = control
+        .create_project(
+            NewProject {
+                org_id: org.id,
+                slug: slug.clone(),
+                name: "CLI test".into(),
+                ch_project_id: format!("ch-{}", Uuid::new_v4().simple()),
+                origins: vec!["https://app.test".into()],
+                settings: ProjectSettings::default(),
+            },
+            &Actor::Platform,
+        )
+        .await
+        .unwrap();
     let config = Config::new(&format!("[control]\ndatabase_url = {url:?}"));
     for selector in [created.project.id.to_string(), slug] {
-        let args = ["token", "mint", "--project", &selector, "--origin", "https://app.test", "--session-id", "session", "--ttl-secs", "60"];
+        let args = [
+            "token",
+            "mint",
+            "--project",
+            &selector,
+            "--origin",
+            "https://app.test",
+            "--session-id",
+            "session",
+            "--ttl-secs",
+            "60",
+        ];
         let output = config.run(&args);
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         let token = String::from_utf8(output.stdout).unwrap();
-        let claims = turmeric_token::verify(token.trim(), &|kid| {
-            (kid == created.signing_key.kid).then(|| created.signing_key.key_bytes.clone())
-        }, chrono::Utc::now().timestamp(), Some("https://app.test")).unwrap();
+        let claims = turmeric_token::verify(
+            token.trim(),
+            &|kid| (kid == created.signing_key.kid).then(|| created.signing_key.key_bytes.clone()),
+            chrono::Utc::now().timestamp(),
+            Some("https://app.test"),
+        )
+        .unwrap();
         assert_eq!(claims.project, created.project.ch_project_id);
         assert_eq!(claims.session_id, "session");
         assert_eq!(claims.exp - claims.iat, 60);
-        let rejected = config.run(&["token", "mint", "--project", &selector, "--origin", "https://evil.test", "--session-id", "session"]);
+        let rejected = config.run(&[
+            "token",
+            "mint",
+            "--project",
+            &selector,
+            "--origin",
+            "https://evil.test",
+            "--session-id",
+            "session",
+        ]);
         assert!(!rejected.status.success());
-        assert!(String::from_utf8_lossy(&rejected.stderr).contains("origin is not in project.allowed_origins"));
+        assert!(
+            String::from_utf8_lossy(&rejected.stderr)
+                .contains("origin is not in project.allowed_origins")
+        );
     }
 }

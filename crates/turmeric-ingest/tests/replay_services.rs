@@ -208,9 +208,11 @@ async fn consume_index(js: &jetstream::Context, clickhouse: &Client, project: &s
         &WriterSettings {
             consumer_name: "replay-it".into(),
             projects: Arc::new(turmeric_control::RetentionCache::new(
-                turmeric_control::Control::connect(&required("TURMERIC_DATABASE_URL").expect("database configured"))
-                    .await
-                    .expect("control connects"),
+                turmeric_control::Control::connect(
+                    &required("TURMERIC_DATABASE_URL").expect("database configured"),
+                )
+                .await
+                .expect("control connects"),
             )),
             metrics: turmeric_telemetry::Metrics::in_memory(),
             object_storage: None,

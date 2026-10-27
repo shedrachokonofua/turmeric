@@ -30,8 +30,11 @@ async fn project_retention(project: &str) -> std::sync::Arc<RetentionCache> {
     let control = Control::connect(&url).await.expect("connects control");
     control.migrate().await.expect("migrates control");
     let org = control
-        .create_org(&Uuid::new_v4().simple().to_string(), "test", &Actor::Platform)
-        .await
+        .create_org(
+            &Uuid::new_v4().simple().to_string(),
+            "test",
+            &Actor::Platform,
+        )
         .expect("creates org");
     control
         .create_project(
