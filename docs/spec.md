@@ -444,12 +444,13 @@ blocks. Session usage follows session retention; channel counters persist.
 
 `Quota::from(&ProjectSettings)` maps the four `max_*_per_day` settings and
 `exceeded` reports every daily limit the recorded usage has reached, in the
-§8.1 degradation order replay → network bodies → console → events. Acceptance
-reads `DayRange::today(now)` before admitting data and blocks when usage is
-at or over a limit (`usage >= limit`): a request that would land exactly on a
-cap is the last one admitted, so recorded usage never exceeds it. Limits are
-per UTC calendar day, not a rolling 24 hours; a project with no limit set is
-unlimited.
+§8.1 degradation order replay → network bodies → console → events. A future
+admission check reads `DayRange::today(now)` before admitting data and blocks
+when recorded usage is at or over a limit (`usage >= limit`): equality blocks
+because the cap is already consumed. The evaluator compares counters, not the
+size of the request being admitted, so enforcement must still choose how a
+request that would cross a cap is handled. Limits are per UTC calendar day, not
+a rolling 24 hours; a project with no limit set is unlimited.
 
 ### 8.3 Postgres (CNPG, sqlx)
 

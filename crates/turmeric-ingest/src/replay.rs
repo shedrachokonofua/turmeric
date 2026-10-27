@@ -185,6 +185,8 @@ fn gunzip(body: &[u8], cap: usize) -> Result<Vec<u8>, ChunkRejection> {
 
 /// The index message for one stored chunk. `stored_bytes` is the ciphertext
 /// size; a retry that wrote nothing passes the size of the object already there.
+/// `bytes_stored` adds assets first stored on behalf of this chunk and stays
+/// stable when a retry recovers the same chunk and assets.
 pub fn index_message(
     chunk: &AcceptedChunk,
     object_key: &str,
