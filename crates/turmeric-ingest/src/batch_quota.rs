@@ -113,9 +113,6 @@ impl Adapter {
         let ch_project = input.claims.project.clone();
         let batch_id = input.batch.batch_id.clone();
         let fingerprint = logical_fingerprint(&input.batch, &input.claims)?;
-        let mut channels = input
-            .normalize(facts, received_at)
-            .map_err(|error| anyhow::anyhow!("{}", error.error_key()))?;
         let state = self
             .projects
             .lock()
@@ -131,6 +128,9 @@ impl Adapter {
             ensure!(known.fingerprint == fingerprint, "batch payload conflict");
             return Ok(known.prepared.clone());
         }
+        let mut channels = input
+            .normalize(facts, received_at)
+            .map_err(|error| anyhow::anyhow!("{}", error.error_key()))?;
         let mut charges = Vec::new();
         let mut records = Vec::new();
         let mut seen = HashSet::new();
@@ -326,13 +326,24 @@ impl Adapter {
     }
 }
 
-/// SHA-256 over the redacted logical records of one batch. The receipt time
-/// is replaced by the batch's own `sent_at`, so no skew correction applies,
-/// and [`canonical_record`] removes the fields a retry may change.
+/// Normalize redaction and payload validation without attempt-dependent age
+/// filtering. Valid timestamps are replaced before normalization; malformed
+/// timestamps remain malformed and are consistently excluded on every retry.
 fn logical_fingerprint(batch: &Batch, claims: &Claims) -> Result<Fingerprint> {
-    let sent_at = DateTime::parse_from_rfc3339(&batch.sent_at)?.with_timezone(&Utc);
-    let channels =
-        normalize::normalize_batch(batch.clone(), claims, RequestFacts::default(), sent_at)?;
+    DateTime::parse_from_rfc3339(&batch.sent_at)?;
+    let mut batch = batch.clone();
+    let epoch = DateTime::<Utc>::UNIX_EPOCH;
+    batch.sent_at = epoch.to_rfc3339();
+    for ts in batch.events.iter_mut().map(|record| &mut record.ts)
+        .chain(batch.network.iter_mut().map(|record| &mut record.ts))
+        .chain(batch.errors.iter_mut().map(|record| &mut record.ts))
+        .chain(batch.vitals.iter_mut().map(|record| &mut record.ts))
+    {
+        if DateTime::parse_from_rfc3339(ts).is_ok() {
+            *ts = batch.sent_at.clone();
+        }
+    }
+    let channels = normalize::normalize_batch(batch, claims, RequestFacts::default(), epoch)?;
     let mut records = [
         serde_json::to_value(&channels.events.events)?,
         serde_json::to_value(&channels.network.records)?,
