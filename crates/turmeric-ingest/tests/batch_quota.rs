@@ -1,0 +1,823 @@
+use std::sync::{
+    Arc,
+    atomic::{AtomicI64, Ordering},
+};
+
+use chrono::{DateTime, Duration, Utc};
+use serde_json::{Value, json};
+use turmeric_ingest::{
+    batch_quota::Adapter,
+    normalize::RequestFacts,
+    pipeline::{self, Limits, ProjectIdentity},
+    quota::*,
+};
+use turmeric_protocol::SubjectKind;
+use turmeric_store::usage::{DayRange, Evidence, Quota, Usage};
+use uuid::Uuid;
+
+pub struct Time(pub AtomicI64);
+impl Clock for Time {
+    fn now(&self) -> DateTime<Utc> {
+        DateTime::from_timestamp(self.0.load(Ordering::SeqCst), 0).unwrap()
+    }
+}
+
+pub struct Data(pub Quota);
+impl Source for Data {
+    fn settings(&self, _: Uuid) -> ReadFuture<'_, Quota> {
+        let quota = self.0;
+        Box::pin(async move { Ok(quota) })
+    }
+    fn evidence<'a>(
+        &'a self,
+        _: &'a str,
+        _: DayRange,
+        _: &'a [turmeric_store::usage::Contribution],
+    ) -> ReadFuture<'a, Evidence> {
+        Box::pin(async {
+            Ok(Evidence {
+                usage: Usage::default(),
+                visible: vec![],
+            })
+        })
+    }
+}
+
+pub fn events_limited() -> Data {
+    Data(Quota {
+        events: Some(1),
+        ..Quota::default()
+    })
+}
+
+pub fn validated_json(
+    project: &str,
+    session: &str,
+    received: DateTime<Utc>,
+    body: Value,
+) -> pipeline::Validated {
+    let body = serde_json::to_vec(&body).unwrap();
+    let token = turmeric_token::mint(
+        &turmeric_token::Claims {
+            kid: "k".into(),
+            project: project.into(),
+            origin: "https://q.test".into(),
+            session_id: session.into(),
+            user: None,
+            iat: received.timestamp() - 1,
+            exp: received.timestamp() + 3600,
+        },
+        &[7; 32],
+    );
+    pipeline::validate(
+        &Limits {
+            max_raw_bytes: 65536,
+            max_decompressed_bytes: 65536,
+            max_events_per_batch: 500,
+            max_json_depth: 32,
+        },
+        &ProjectIdentity {
+            project_id: project.into(),
+            allowed_origins: vec!["https://q.test".into()],
+        },
+        &|_| Some(vec![7; 32]),
+        pipeline::Request {
+            token: &token,
+            origin: "https://q.test",
+            body: &body,
+            gzipped: false,
+            facts: RequestFacts::default(),
+            received_at: received,
+        },
+    )
+    .unwrap()
+}
+
+pub fn event(id: Uuid, ts: DateTime<Utc>, name: &str) -> Value {
+    json!({
+        "uuid": id, "event": name, "ts": ts.to_rfc3339(), "distinct_id": "a",
+        "session_id": "s", "properties": {}
+    })
+}
+
+pub fn network(id: Uuid, ts: DateTime<Utc>, url: &str, body: Option<&str>) -> Value {
+    json!({
+        "uuid": id, "ts": ts.to_rfc3339(), "session_id": "s", "distinct_id": "a",
+        "method": "GET", "url": url, "status": 200, "initiator": "fetch",
+        "start": 0.0, "duration": 1.0,
+        "timing": {"dns": null, "connect": null, "tls": null, "request": null, "response": null},
+        "request_headers": {}, "response_headers": {},
+        "request_body": body.map(|body| json!({
+            "body": body, "truncated": false, "original_size": body.len()
+        })),
+        "response_body": null, "trace_id": null, "span_id": null, "error": null
+    })
+}
+
+pub fn error(id: Uuid, ts: DateTime<Utc>) -> Value {
+    json!({
+        "uuid": id, "ts": ts.to_rfc3339(), "session_id": "s", "distinct_id": "a",
+        "kind": "console", "level": "log", "count": 1, "message": "hello",
+        "type": "", "stack": [], "args": [], "url": "https://q.test/app.js",
+        "release": "1"
+    })
+}
+
+pub fn batch(
+    batch: &str,
+    sent: DateTime<Utc>,
+    attempt: u32,
+    events: Vec<Value>,
+    network: Vec<Value>,
+    errors: Vec<Value>,
+) -> Value {
+    json!({
+        "batch_id": batch, "sent_at": sent.to_rfc3339(), "attempt": attempt,
+        "sdk": {"name": "turmeric-js", "version": "0.1.0"},
+        "events": events, "network": network, "errors": errors
+    })
+}
+
+pub fn validated(
+    project: &str,
+    batch_id: &str,
+    id: Uuid,
+    name: &str,
+    sent: DateTime<Utc>,
+    received: DateTime<Utc>,
+    attempt: u32,
+) -> pipeline::Validated {
+    validated_json(
+        project,
+        "s",
+        received,
+        batch(
+            batch_id,
+            sent,
+            attempt,
+            vec![event(id, sent, name)],
+            vec![],
+            vec![],
+        ),
+    )
+}
+
+/// Sent and receipt time differ, so the receipt-time skew correction is
+/// attempt-dependent while the logical fingerprint is not.
+pub fn validated_wire(
+    project: &str,
+    batch_id: &str,
+    id: Uuid,
+    name: &str,
+    times: [DateTime<Utc>; 3],
+    attempt: u32,
+) -> pipeline::Validated {
+    let [wire_ts, sent, received] = times;
+    validated_json(
+        project,
+        "s",
+        received,
+        batch(
+            batch_id,
+            sent,
+            attempt,
+            vec![event(id, wire_ts, name)],
+            vec![],
+            vec![],
+        ),
+    )
+}
+
+#[tokio::test]
+async fn retained_retries_conflicts_rollover_and_outcomes() {
+    let start: DateTime<Utc> = "2026-10-27T23:59:00Z".parse().unwrap();
+    let clock = Arc::new(Time(AtomicI64::new(start.timestamp())));
+    let evaluator = Arc::new(Evaluator::new(Arc::new(events_limited()), clock.clone()));
+    let adapter = Arc::new(Adapter::new(evaluator.clone(), clock.clone()));
+    let project = Uuid::new_v4();
+    let id = Uuid::new_v4();
+    let first = adapter
+        .prepare(
+            project,
+            validated("p", "b", id, "a", start, start, 1),
+            RequestFacts::default(),
+            start,
+            65536,
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.decision(), Decision::Accepted);
+    let rejected_id = Uuid::new_v4();
+    let rejected = adapter
+        .prepare(
+            project,
+            validated("p", "r", rejected_id, "a", start, start, 1),
+            RequestFacts::default(),
+            start,
+            65536,
+        )
+        .await
+        .unwrap();
+    assert_eq!(rejected.decision(), Decision::Rejected);
+    assert!(adapter.outbound(project, &rejected, 65536).await.is_err());
+    adapter
+        .finish(project, &first, SubjectKind::Events, Outcome::Ambiguous)
+        .await
+        .unwrap();
+    assert!(
+        adapter
+            .finish(
+                project,
+                &first,
+                SubjectKind::Events,
+                Outcome::DefiniteFailure
+            )
+            .await
+            .is_err()
+    );
+    clock.0.fetch_add(120, Ordering::SeqCst);
+    evaluator.refresh(project, "p").await.unwrap();
+    let now = clock.now();
+    let retry = adapter
+        .prepare(
+            project,
+            validated("p", "b", id, "a", start, now, 2),
+            RequestFacts::default(),
+            now,
+            65536,
+        )
+        .await
+        .unwrap();
+    assert_eq!(retry.channels(), first.channels());
+    assert_eq!(
+        adapter.outbound(project, &retry, 65536).await.unwrap(),
+        adapter.outbound(project, &first, 65536).await.unwrap()
+    );
+    let rejected_retry = adapter
+        .prepare(
+            project,
+            validated("p", "r", rejected_id, "a", start, now, 2),
+            RequestFacts::default(),
+            now,
+            65536,
+        )
+        .await
+        .unwrap();
+    assert_eq!(rejected_retry.decision(), Decision::Rejected);
+    assert!(
+        adapter
+            .prepare(
+                project,
+                validated("p", "b", id, "changed", start, now, 2),
+                RequestFacts::default(),
+                now,
+                65536
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        adapter
+            .prepare(
+                project,
+                validated("p", "other", id, "changed", start, now, 2),
+                RequestFacts::default(),
+                now,
+                65536
+            )
+            .await
+            .is_err()
+    );
+    let repacked = adapter
+        .prepare(
+            project,
+            validated("p", "repacked", id, "a", start, now, 2),
+            RequestFacts::default(),
+            now,
+            65536,
+        )
+        .await
+        .unwrap();
+    assert_eq!(repacked.channels().events.events[0].ts, start);
+    let fresh_id = Uuid::new_v4();
+    let fresh = adapter
+        .prepare(
+            project,
+            validated("p", "fresh", fresh_id, "a", now, now, 1),
+            RequestFacts::default(),
+            now,
+            65536,
+        )
+        .await
+        .unwrap();
+    assert_eq!(fresh.decision(), Decision::Accepted);
+    adapter
+        .finish(
+            project,
+            &fresh,
+            SubjectKind::Events,
+            Outcome::DefiniteFailure,
+        )
+        .await
+        .unwrap();
+    assert!(!adapter.publishable(project, &fresh).await);
+    assert!(adapter.outbound(project, &fresh, 65536).await.is_err());
+    assert!(adapter.publishable(project, &first).await);
+    clock
+        .0
+        .fetch_add(Duration::hours(49).num_seconds(), Ordering::SeqCst);
+    let now = clock.now();
+    let expired = adapter
+        .prepare(
+            project,
+            validated("p", "b", id, "changed", now, now, 1),
+            RequestFacts::default(),
+            now,
+            65536,
+        )
+        .await
+        .unwrap();
+    assert_eq!(expired.decision(), Decision::Accepted);
+}
+
+#[tokio::test]
+async fn attempts_and_receipt_skew_keep_one_logical_identity() {
+    let start: DateTime<Utc> = "2026-10-27T12:00:00Z".parse().unwrap();
+    let clock = Arc::new(Time(AtomicI64::new(start.timestamp())));
+    let adapter = Arc::new(Adapter::new(
+        Arc::new(Evaluator::new(Arc::new(events_limited()), clock.clone())),
+        clock.clone(),
+    ));
+    let project = Uuid::new_v4();
+    let id = Uuid::new_v4();
+    let first = adapter
+        .prepare(
+            project,
+            validated("p", "b", id, "a", start, start, 1),
+            RequestFacts::default(),
+            start,
+            65536,
+        )
+        .await
+        .unwrap();
+    // Retry two hours later: a new attempt, a new `sent_at`, a new receipt
+    // time and a new skew correction, but the same logical event.
+    clock.0.fetch_add(2 * 3600, Ordering::SeqCst);
+    let sent = clock.now();
+    let retry = adapter
+        .prepare(
+            project,
+            validated_wire("p", "b", id, "a", [start, sent, sent], 7),
+            RequestFacts::default(),
+            sent,
+            65536,
+        )
+        .await
+        .unwrap();
+    assert_eq!(retry.decision(), Decision::Accepted);
+    assert_eq!(retry.channels(), first.channels());
+    assert_eq!(retry.channels().events.events[0].ts, start);
+}
+
+#[tokio::test]
+async fn request_enrichment_is_not_part_of_the_logical_identity() {
+    let start: DateTime<Utc> = "2026-10-27T12:00:00Z".parse().unwrap();
+    let clock = Arc::new(Time(AtomicI64::new(start.timestamp())));
+    let adapter = Adapter::new(
+        Arc::new(Evaluator::new(Arc::new(events_limited()), clock.clone())),
+        clock.clone(),
+    );
+    let project = Uuid::new_v4();
+    let id = Uuid::new_v4();
+    let chrome = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+    let first = adapter
+        .prepare(
+            project,
+            validated("p", "b", id, "a", start, start, 1),
+            RequestFacts {
+                user_agent: Some(chrome),
+                country: Some("CH"),
+            },
+            start,
+            65536,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        first.channels().events.events[0].properties["$browser"],
+        "Chrome"
+    );
+    // Another request's User-Agent and geo header are enrichment, not payload:
+    // the retry keeps the first attempt's retained channels.
+    let retry = adapter
+        .prepare(
+            project,
+            validated("p", "b", id, "a", start, start, 2),
+            RequestFacts {
+                user_agent: Some(
+                    "Mozilla/5.0 (X11; Linux x86_64; rv:120.0) Gecko/20100101 Firefox/120.0",
+                ),
+                country: None,
+            },
+            start,
+            65536,
+        )
+        .await
+        .unwrap();
+    assert_eq!(retry.decision(), Decision::Accepted);
+    assert_eq!(retry.channels(), first.channels());
+}
+
+#[tokio::test]
+async fn an_unpublishable_channel_size_refuses_before_reserving() {
+    let start: DateTime<Utc> = "2026-10-27T12:00:00Z".parse().unwrap();
+    let clock = Arc::new(Time(AtomicI64::new(start.timestamp())));
+    let evaluator = Arc::new(Evaluator::new(Arc::new(events_limited()), clock.clone()));
+    let adapter = Adapter::new(evaluator.clone(), clock.clone());
+    let project = Uuid::new_v4();
+    let id = Uuid::new_v4();
+    assert!(
+        adapter
+            .prepare(
+                project,
+                validated("p", "too-big", id, "a", start, start, 1),
+                RequestFacts::default(),
+                start,
+                1
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(evaluator.projected(project, "p").await.unwrap().1.events, 0);
+    let admitted = adapter
+        .prepare(
+            project,
+            validated("p", "fits", id, "a", start, start, 1),
+            RequestFacts::default(),
+            start,
+            65536,
+        )
+        .await
+        .unwrap();
+    assert_eq!(admitted.decision(), Decision::Accepted);
+}
+
+#[tokio::test]
+async fn retained_record_identity_keeps_its_day_through_day_plus_two() {
+    let start: DateTime<Utc> = "2026-10-27T00:30:00Z".parse().unwrap();
+    let clock = Arc::new(Time(AtomicI64::new(start.timestamp())));
+    let evaluator = Arc::new(Evaluator::new(Arc::new(events_limited()), clock.clone()));
+    let adapter = Arc::new(Adapter::new(evaluator, clock.clone()));
+    let project = Uuid::new_v4();
+    let id = Uuid::new_v4();
+    let first = adapter
+        .prepare(
+            project,
+            validated("p", "b", id, "a", start, start, 1),
+            RequestFacts::default(),
+            start,
+            65536,
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.decision(), Decision::Accepted);
+    assert_eq!(first.channels().events.events[0].ts, start);
+    // Late on day + 2 the record identity is still retained, so a repacked
+    // retry with a fresh client timestamp keeps the original charge day.
+    clock.0.fetch_add(70 * 3600 + 1800, Ordering::SeqCst);
+    let late = clock.now();
+    assert_eq!(late.date_naive().to_string(), "2026-10-29");
+    let repacked = adapter
+        .prepare(
+            project,
+            validated("p", "repacked", id, "a", late, late, 1),
+            RequestFacts::default(),
+            late,
+            65536,
+        )
+        .await
+        .unwrap();
+    assert_eq!(repacked.decision(), Decision::Accepted);
+    assert_eq!(repacked.channels().events.events[0].ts, start);
+    // From day + 3 the identity is re-evaluated against durable usage under
+    // the new day, which the evaluator pruned its reservations for.
+    clock.0.fetch_add(3601, Ordering::SeqCst);
+    let after = clock.now();
+    assert_eq!(after.date_naive().to_string(), "2026-10-30");
+    let fresh = adapter
+        .prepare(
+            project,
+            validated("p", "after", id, "a", after, after, 1),
+            RequestFacts::default(),
+            after,
+            65536,
+        )
+        .await
+        .unwrap();
+    assert_eq!(fresh.decision(), Decision::Accepted);
+    assert_eq!(fresh.channels().events.events[0].ts, after);
+}
+
+#[tokio::test]
+async fn network_body_projection_and_redaction_keep_one_identity() {
+    let start: DateTime<Utc> = "2026-10-27T12:00:00Z".parse().unwrap();
+    let clock = Arc::new(Time(AtomicI64::new(start.timestamp())));
+    let adapter = Arc::new(Adapter::new(
+        Arc::new(Evaluator::new(
+            Arc::new(Data(Quota {
+                network_body_bytes: Some(0),
+                ..Quota::default()
+            })),
+            clock.clone(),
+        )),
+        clock.clone(),
+    ));
+    let project = Uuid::new_v4();
+    let id = Uuid::new_v4();
+    let full = adapter
+        .prepare(
+            project,
+            validated_json(
+                "p",
+                "s",
+                start,
+                batch(
+                    "full",
+                    start,
+                    1,
+                    vec![],
+                    vec![network(
+                        id,
+                        start,
+                        "https://q.test/api?access_token=one",
+                        Some("hello"),
+                    )],
+                    vec![],
+                ),
+            ),
+            RequestFacts::default(),
+            start,
+            65536,
+        )
+        .await
+        .unwrap();
+    assert_eq!(full.decision(), Decision::Rejected);
+    // Body stripping and a different redacted secret leave the logical record
+    // unchanged: the same identity, now within the zero-byte limit.
+    let stripped = adapter
+        .prepare(
+            project,
+            validated_json(
+                "p",
+                "s",
+                start,
+                batch(
+                    "stripped",
+                    start,
+                    1,
+                    vec![],
+                    vec![network(
+                        id,
+                        start,
+                        "https://q.test/api?access_token=two",
+                        None,
+                    )],
+                    vec![],
+                ),
+            ),
+            RequestFacts::default(),
+            start,
+            65536,
+        )
+        .await
+        .unwrap();
+    assert_eq!(stripped.decision(), Decision::Accepted);
+    assert_eq!(stripped.channels().network.records[0].ts, start);
+    // A changed path is a changed record payload, not a retry.
+    assert!(
+        adapter
+            .prepare(
+                project,
+                validated_json(
+                    "p",
+                    "s",
+                    start,
+                    batch(
+                        "changed",
+                        start,
+                        1,
+                        vec![],
+                        vec![network(
+                            id,
+                            start,
+                            "https://q.test/other?access_token=one",
+                            None
+                        )],
+                        vec![],
+                    ),
+                ),
+                RequestFacts::default(),
+                start,
+                65536,
+            )
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn concurrent_first_retries_share_one_decision() {
+    let start = Utc::now();
+    let clock = Arc::new(Time(AtomicI64::new(start.timestamp())));
+    let evaluator = Arc::new(Evaluator::new(Arc::new(events_limited()), clock.clone()));
+    let adapter = Arc::new(Adapter::new(evaluator.clone(), clock));
+    let project = Uuid::new_v4();
+    let id = Uuid::new_v4();
+    let mut tasks = Vec::new();
+    for _ in 0..8 {
+        let adapter = adapter.clone();
+        tasks.push(tokio::spawn(async move {
+            adapter
+                .prepare(
+                    project,
+                    validated("p", "same", id, "a", start, start, 1),
+                    RequestFacts::default(),
+                    start,
+                    65536,
+                )
+                .await
+                .unwrap()
+                .decision()
+        }));
+    }
+    for task in tasks {
+        assert_eq!(task.await.unwrap(), Decision::Accepted);
+    }
+    assert_eq!(evaluator.projected(project, "p").await.unwrap().1.events, 1);
+}
+
+#[tokio::test]
+async fn channel_outcomes_are_independent_and_terminal_failures_block() {
+    let start: DateTime<Utc> = "2026-10-27T12:00:00Z".parse().unwrap();
+    let clock = Arc::new(Time(AtomicI64::new(start.timestamp())));
+    let adapter = Arc::new(Adapter::new(
+        Arc::new(Evaluator::new(Arc::new(events_limited()), clock.clone())),
+        clock.clone(),
+    ));
+    let project = Uuid::new_v4();
+    let prepare = |batch_id: &str| {
+        validated_json(
+            "p",
+            "s",
+            start,
+            batch(
+                batch_id,
+                start,
+                1,
+                vec![event(Uuid::new_v4(), start, "a")],
+                vec![network(Uuid::new_v4(), start, "https://q.test/", None)],
+                vec![error(Uuid::new_v4(), start)],
+            ),
+        )
+    };
+    let batch = adapter
+        .prepare(project, prepare("b"), RequestFacts::default(), start, 65536)
+        .await
+        .unwrap();
+    assert_eq!(batch.decision(), Decision::Accepted);
+    let kinds = adapter
+        .outbound(project, &batch, 65536)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|message| message.kind)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        kinds,
+        vec![
+            SubjectKind::Events,
+            SubjectKind::Network,
+            SubjectKind::Errors
+        ]
+    );
+    adapter
+        .finish(project, &batch, SubjectKind::Network, Outcome::Published)
+        .await
+        .unwrap();
+    adapter
+        .finish(project, &batch, SubjectKind::Errors, Outcome::Ambiguous)
+        .await
+        .unwrap();
+    adapter
+        .finish(
+            project,
+            &batch,
+            SubjectKind::Events,
+            Outcome::DefiniteFailure,
+        )
+        .await
+        .unwrap();
+    assert!(!adapter.publishable(project, &batch).await);
+    assert!(adapter.outbound(project, &batch, 65536).await.is_err());
+    assert!(
+        adapter
+            .finish(project, &batch, SubjectKind::Events, Outcome::Published)
+            .await
+            .is_err()
+    );
+    // A definite failure releases the retained residual, so a new request on
+    // the same day is admitted again; its own channels still fail closed.
+    let other = adapter
+        .prepare(
+            project,
+            prepare("other"),
+            RequestFacts::default(),
+            start,
+            65536,
+        )
+        .await
+        .unwrap();
+    assert_eq!(other.decision(), Decision::Accepted);
+    adapter
+        .finish(
+            project,
+            &other,
+            SubjectKind::Network,
+            Outcome::DefiniteFailure,
+        )
+        .await
+        .unwrap();
+    adapter
+        .finish(project, &other, SubjectKind::Events, Outcome::Published)
+        .await
+        .unwrap();
+    adapter
+        .finish(project, &other, SubjectKind::Errors, Outcome::Published)
+        .await
+        .unwrap();
+    assert!(!adapter.publishable(project, &other).await);
+}
+
+#[tokio::test]
+async fn retained_retry_survives_normalization_horizon() {
+    let now = Utc::now();
+    let clock = Arc::new(Time(AtomicI64::new(now.timestamp())));
+    let evaluator = Arc::new(Evaluator::new(Arc::new(events_limited()), clock.clone()));
+    let adapter = Adapter::new(evaluator, clock.clone());
+    let project = Uuid::new_v4();
+    for name in ["accepted", "rejected"] {
+        let mut body = batch(
+            name,
+            now,
+            1,
+            vec![event(Uuid::new_v4(), now - Duration::hours(2), "a")],
+            vec![network(
+                Uuid::new_v4(),
+                now - Duration::hours(2),
+                "https://q.test/",
+                None,
+            )],
+            vec![error(Uuid::new_v4(), now - Duration::hours(2))],
+        );
+        let first = adapter
+            .prepare(
+                project,
+                validated_json("p", "s", now, body.clone()),
+                RequestFacts::default(),
+                now,
+                65536,
+            )
+            .await
+            .unwrap();
+        let retry_at = now + Duration::hours(23) + Duration::seconds(1);
+        clock.0.store(retry_at.timestamp(), Ordering::SeqCst);
+        body["sent_at"] = json!(retry_at.to_rfc3339());
+        body["attempt"] = json!(2);
+        let retry = adapter
+            .prepare(
+                project,
+                validated_json("p", "s", retry_at, body.clone()),
+                RequestFacts::default(),
+                retry_at,
+                65536,
+            )
+            .await
+            .unwrap();
+        assert_eq!(retry.decision(), first.decision());
+        assert_eq!(retry.channels(), first.channels());
+        body["events"][0]["event"] = json!("changed");
+        assert!(
+            adapter
+                .prepare(
+                    project,
+                    validated_json("p", "s", retry_at, body),
+                    RequestFacts::default(),
+                    retry_at,
+                    65536
+                )
+                .await
+                .is_err()
+        );
+        clock.0.store(now.timestamp(), Ordering::SeqCst);
+    }
+}
