@@ -384,6 +384,9 @@ Batch lifecycle:
   exposes read-only typed warning reasons, batch ID and receipt time; retries
   retain these alongside their payload. Bodies are excluded before fingerprint
   normalization; body-byte measurement uses the redacted stored byte length.
+  Repacked admitted network identities keep their evaluator reservation amount
+  and body-free projection if previously degraded; only new identities lose
+  bodies when existing reservations exhaust the quota.
 - SHA-256 fingerprints cover redacted normalized records, excluding delivery
   attempt, raw/corrected timestamps, request enrichment and network bodies.
   Fingerprinting validates without the receipt-dependent age horizon; only

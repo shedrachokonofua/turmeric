@@ -152,7 +152,11 @@ impl Adapter {
             let identity = Contribution::Network(uuid);
             if let Some(known) = state.records.get(&identity) {
                 let charge = Charge::at(identity, known.payload, known.ts, Counters::default());
-                if let Some(charge) = self.evaluator.retained_charge(project, &ch_project, &charge).await {
+                if let Some(charge) = self
+                    .evaluator
+                    .retained_charge(project, &ch_project, &charge)
+                    .await
+                {
                     reserved_network.insert(uuid, charge);
                 }
             }
@@ -160,22 +164,27 @@ impl Adapter {
         let remove_bodies = limits
             .network_body_bytes
             .is_some_and(|limit| usage.network_body_bytes >= limit)
-            && input
-                .batch
-                .network
-                .iter()
-                .any(|record| {
-                    !Uuid::parse_str(&record.uuid).is_ok_and(|id| reserved_network.contains_key(&id))
-                        && (record.request_body.is_some() || record.response_body.is_some())
-                });
+            && input.batch.network.iter().any(|record| {
+                !Uuid::parse_str(&record.uuid).is_ok_and(|id| reserved_network.contains_key(&id))
+                    && (record.request_body.is_some() || record.response_body.is_some())
+            });
         let mut reasons = Vec::new();
         if remove_bodies {
             reasons.push(WarningReason::NetworkBodiesRemoved);
         }
         let mut input = input;
-        if remove_bodies {
+        if remove_bodies
+            || reserved_network
+                .values()
+                .any(|charge| charge.amount.network_bytes == 0)
+        {
             for record in &mut input.batch.network {
-                if !Uuid::parse_str(&record.uuid).is_ok_and(|id| reserved_network.contains_key(&id)) {
+                let retained = Uuid::parse_str(&record.uuid)
+                    .ok()
+                    .and_then(|id| reserved_network.get(&id));
+                if retained.is_some_and(|charge| charge.amount.network_bytes == 0)
+                    || (remove_bodies && retained.is_none())
+                {
                     record.request_body = None;
                     record.response_body = None;
                 }

@@ -843,21 +843,54 @@ async fn repacked_network_at_exact_cap_reuses_reservation() {
     for (name, mixed) in [("first", false), ("repacked", false), ("mixed", true)] {
         let mut records = vec![network(id, now, "https://q.test/api", Some("hello"))];
         if mixed {
-            records.push(network(Uuid::new_v4(), now, "https://q.test/new", Some("world")));
+            records.push(network(
+                Uuid::new_v4(),
+                now,
+                "https://q.test/new",
+                Some("world"),
+            ));
         }
-        let prepared = adapter.prepare(
-            project,
-            validated_json("p", "s", now, batch(name, now, 1, vec![], records, vec![])),
-            RequestFacts::default(), now, 65536,
-        ).await.unwrap();
+        let prepared = adapter
+            .prepare(
+                project,
+                validated_json("p", "s", now, batch(name, now, 1, vec![], records, vec![])),
+                RequestFacts::default(),
+                now,
+                65536,
+            )
+            .await
+            .unwrap();
         assert_eq!(prepared.decision(), Decision::Accepted);
-        assert_eq!(prepared.channels().network.records[0].request_body.as_ref().unwrap().body.as_deref(), Some("hello"));
+        assert_eq!(
+            prepared.channels().network.records[0]
+                .request_body
+                .as_ref()
+                .unwrap()
+                .body
+                .as_deref(),
+            Some("hello")
+        );
         if mixed {
-            assert!(prepared.channels().network.records[1].request_body.is_none());
-            assert_eq!(prepared.reasons(), &[turmeric_protocol::warnings::WarningReason::NetworkBodiesRemoved]);
+            assert!(
+                prepared.channels().network.records[1]
+                    .request_body
+                    .is_none()
+            );
+            assert_eq!(
+                prepared.reasons(),
+                &[turmeric_protocol::warnings::WarningReason::NetworkBodiesRemoved]
+            );
         } else {
             assert!(prepared.reasons().is_empty());
         }
-        assert_eq!(evaluator.projected(project, "p").await.unwrap().1.network_body_bytes, 5);
+        assert_eq!(
+            evaluator
+                .projected(project, "p")
+                .await
+                .unwrap()
+                .1
+                .network_body_bytes,
+            5
+        );
     }
 }
