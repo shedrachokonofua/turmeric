@@ -111,12 +111,39 @@ pub fn accept(
     keys: &KeyLookup,
     request: Request<'_>,
 ) -> Result<normalize::Channels, Rejection> {
+    let validated = validate(limits, project, keys, request)?;
+    validated.normalize(request.facts, request.received_at)
+}
+
+/// Authenticated, capped and session-bound input, before clock normalization.
+pub struct Validated {
+    pub(crate) batch: Batch,
+    pub(crate) claims: Claims,
+}
+
+impl Validated {
+    pub fn normalize(
+        self,
+        facts: RequestFacts<'_>,
+        received_at: DateTime<Utc>,
+    ) -> Result<normalize::Channels, Rejection> {
+        normalize_checked(self.batch, &self.claims, facts, received_at)
+    }
+}
+
+/// Performs every pre-normalization check in the same order as [`accept`].
+pub fn validate(
+    limits: &Limits,
+    project: &ProjectIdentity,
+    keys: &KeyLookup,
+    request: Request<'_>,
+) -> Result<Validated, Rejection> {
     let Request {
         token,
         origin,
         body,
         gzipped,
-        facts,
+        facts: _,
         received_at,
     } = request;
     let now_unix = received_at.timestamp();
@@ -154,7 +181,7 @@ pub fn accept(
     if channel_session_mismatch(&batch, &claims.session_id) {
         return Err(Rejection::SessionMismatch);
     }
-    normalize_checked(batch, &claims, facts, received_at)
+    Ok(Validated { batch, claims })
 }
 
 fn channel_session_mismatch(batch: &Batch, session_id: &str) -> bool {
