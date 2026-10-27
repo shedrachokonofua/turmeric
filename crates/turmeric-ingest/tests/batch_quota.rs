@@ -403,7 +403,10 @@ async fn request_enrichment_is_not_part_of_the_logical_identity() {
         )
         .await
         .unwrap();
-    assert_eq!(first.channels().events.events[0].properties["$browser"], "Chrome");
+    assert_eq!(
+        first.channels().events.events[0].properties["$browser"],
+        "Chrome"
+    );
     // Another request's User-Agent and geo header are enrichment, not payload:
     // the retry keeps the first attempt's retained channels.
     let retry = adapter
@@ -411,7 +414,9 @@ async fn request_enrichment_is_not_part_of_the_logical_identity() {
             project,
             validated("p", "b", id, "a", start, start, 2),
             RequestFacts {
-                user_agent: Some("Mozilla/5.0 (X11; Linux x86_64; rv:120.0) Gecko/20100101 Firefox/120.0"),
+                user_agent: Some(
+                    "Mozilla/5.0 (X11; Linux x86_64; rv:120.0) Gecko/20100101 Firefox/120.0",
+                ),
                 country: None,
             },
             start,
