@@ -370,13 +370,7 @@ async fn per_project_users_see_only_their_own_rows() {
 
     // Case 1 + 4: each user sees exactly its own rows; the empty project is
     // indistinguishable from a wrong project.
-    for table in [
-        "events",
-        "network",
-        "errors",
-        "vitals",
-        "replay_index",
-    ] {
+    for table in ["events", "network", "errors", "vitals", "replay_index"] {
         let sql = format!("SELECT count() AS rows FROM turmeric.{table}");
         assert_eq!(count(&a_client, &sql).await, 1, "A in {table}");
         assert_eq!(count(&b_client, &sql).await, 1, "B in {table}");
