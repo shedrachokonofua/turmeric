@@ -798,4 +798,83 @@ async fn quota_adapter_storage_ownership_and_index_failure() {
             .replay_bytes_stored,
         exact + meta.size + 301
     );
+    let settled = exact + meta.size + 301;
+    // A shared asset can be won by another chunk while the loser's reservation
+    // still holds its pre-storage upper bound. A fresh adapter must recover the
+    // loser at the proven smaller charge instead of failing admission.
+    let shared = "s".repeat(280);
+    let winner_input = accept("quota-winner", Uuid::new_v4(), &shared);
+    let loser_input = accept("quota-loser", Uuid::new_v4(), &shared);
+    let (winner, loser) = tokio::join!(
+        adapter.prepare(project, winner_input.clone(), &storage),
+        adapter.prepare(project, loser_input.clone(), &storage)
+    );
+    let (winner, loser) = (winner.unwrap(), loser.unwrap());
+    assert_eq!(loser.decision(), Decision::Accepted);
+    adapter
+        .store_and_publish(project, &winner, &storage, &active, &lookup(), &js, 65536)
+        .await
+        .unwrap();
+    assert!(
+        adapter
+            .store_and_publish(
+                project,
+                &loser,
+                &storage_from_env("http://127.0.0.1:1".into()),
+                &active,
+                &lookup(),
+                &js,
+                65536
+            )
+            .await
+            .is_err()
+    );
+    let winner_bytes = winner_input.plaintext.len() as u64 + 28 + 280;
+    let loser_bytes = loser_input.plaintext.len() as u64 + 28;
+    assert_eq!(
+        evaluator
+            .projected(project, &ch)
+            .await
+            .unwrap()
+            .1
+            .replay_bytes_stored,
+        settled + winner_bytes + loser_bytes + 280
+    );
+    let recovered = Adapter::new(evaluator.clone());
+    let loser = recovered
+        .prepare(project, loser_input.clone(), &storage)
+        .await
+        .unwrap();
+    assert_eq!(loser.decision(), Decision::Accepted);
+    recovered
+        .store_and_publish(project, &loser, &storage, &active, &lookup(), &js, 65536)
+        .await
+        .unwrap();
+    let total = settled + winner_bytes + loser_bytes;
+    assert_eq!(
+        evaluator
+            .projected(project, &ch)
+            .await
+            .unwrap()
+            .1
+            .replay_bytes_stored,
+        total
+    );
+    assert_eq!(
+        Adapter::new(evaluator.clone())
+            .prepare(project, loser_input, &storage)
+            .await
+            .unwrap()
+            .decision(),
+        Decision::Accepted
+    );
+    assert_eq!(
+        evaluator
+            .projected(project, &ch)
+            .await
+            .unwrap()
+            .1
+            .replay_bytes_stored,
+        total
+    );
 }
