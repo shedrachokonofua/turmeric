@@ -6,12 +6,11 @@
 //! refresh that freezes identities and generations before its reads and
 //! installs the new baseline atomically.
 //!
-//! Decisions are stable for [`RETENTION`], so an SDK retry of the same
-//! payload returns the same answer even after its contributions became
-//! visible. Different bytes for a known request or contribution identity are
-//! an error, never a second admission. A rejected request may be retried with
-//! a subset of its contributions (the §8.1 degradation path) and is still
-//! charged at most once.
+//! Decisions are stable per exact charge variant for [`RETENTION`]. Logical
+//! fingerprints exclude attempt-dependent timestamp correction and body
+//! stripping. Rejected requests may try subsets or body-free network
+//! projections, each with its own retained decision. Day moves reserve a new
+//! identity/day pair without cancelling potentially published old attempts.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -32,10 +31,9 @@ use uuid::Uuid;
 /// this simply replaces the baseline again on the next decision.
 pub const CACHE_TTL: Duration = Duration::seconds(60);
 
-/// Request decisions and contribution identities are remembered this long.
-/// The SDK outbox retains a batch for 24 h, so every retry it can still send
-/// is covered; older entries are forgotten so a long-lived process stays
-/// bounded.
+/// Request variant decisions are retained for 48 hours. Batch identity/day
+/// reservations survive through charge day + 2; replay reservations survive
+/// for the process lifetime.
 pub const RETENTION: Duration = Duration::hours(48);
 
 /// The only time source. Tests inject it; production uses [`UtcClock`].
@@ -406,10 +404,10 @@ impl Evaluator {
 
     /// All-or-nothing additive admission for one request's charge set.
     ///
-    /// The caller derives the charges from its retained payload, so a retry
-    /// of the same client bytes derives the same set. A rejected request may
-    /// be resubmitted with a subset (dropping contributions per §8.1); it is
-    /// never charged twice and never gains a contribution.
+    /// Identical charge variants keep their first decision. Rejected variants
+    /// may drop records or strip network bodies; accepted projections may
+    /// only change attribution days. Fingerprints identify logical input,
+    /// not the attempt-dependent normalized timestamp or body projection.
     pub async fn admit(
         &self,
         id: Uuid,
@@ -557,9 +555,10 @@ impl Evaluator {
         }
     }
 
-    /// Records what happened to one contribution's publication. Call once per
-    /// contribution, so a partially published request can mark the stored
-    /// channels `Published` and the interrupted one `Ambiguous`.
+    /// Records one contribution/day's publication outcome. A moved retry
+    /// never releases another day's residual. Mark PubAck-confirmed records
+    /// `Published`, uncertain attempts `Ambiguous`, and only proven unattempted
+    /// publications `DefiniteFailure`.
     pub async fn finish(
         &self,
         id: Uuid,
