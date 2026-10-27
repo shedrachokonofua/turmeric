@@ -629,6 +629,25 @@ async fn replay_retry_shrinks_to_proven_ownership_but_never_grows() {
             .unwrap(),
         Decision::Accepted
     );
+    assert!(
+        fixture
+            .admit(
+                request.clone(),
+                b"chunk",
+                vec![Charge::at(
+                    Contribution::Replay("project/session/chunk".into()),
+                    Fingerprint::of(b"another chunk"),
+                    fixture.clock.now(),
+                    Counters {
+                        replay_bytes: 50,
+                        ..Counters::default()
+                    },
+                )]
+            )
+            .await
+            .is_err(),
+        "a shrunk retry cannot change its contribution payload"
+    );
     assert_eq!(
         fixture
             .evaluator
