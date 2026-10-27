@@ -375,9 +375,7 @@ async fn limits_rollover_and_late_record_days() {
         .await
         .unwrap();
     assert_eq!(quota.events, Some(3));
-    assert_eq!(projected.events,
-        5
-    );
+    assert_eq!(projected.events, 5);
 
     // NULL is unlimited, picked up by the next refresh.
     fixture.set_quota(None).await;
@@ -425,13 +423,7 @@ async fn partial_publication_and_terminal_failures() {
     );
     fixture
         .evaluator
-        .finish(
-            fixture.project,
-            "p",
-            &a.identity,
-            a.day,
-            Outcome::Ambiguous
-        )
+        .finish(fixture.project, "p", &a.identity, a.day, Outcome::Ambiguous)
         .await
         .unwrap();
     assert!(
@@ -485,13 +477,7 @@ async fn partial_publication_and_terminal_failures() {
     assert!(
         fixture
             .evaluator
-            .finish(
-                fixture.project,
-                "p",
-                &b.identity,
-                b.day,
-                Outcome::Published,
-            )
+            .finish(fixture.project, "p", &b.identity, b.day, Outcome::Published,)
             .await
             .is_err()
     );
@@ -663,13 +649,7 @@ async fn rejected_variant_stays_rejected_after_capacity_changes() {
         Decision::Rejected
     );
     f.evaluator
-        .finish(
-            f.project,
-            "p",
-            &a.identity,
-            a.day,
-            Outcome::DefiniteFailure
-        )
+        .finish(f.project, "p", &a.identity, a.day, Outcome::DefiniteFailure)
         .await
         .unwrap();
     f.set_quota(Some(100)).await;
@@ -758,7 +738,8 @@ async fn moved_retry_keeps_independent_day_reservations() {
         .await
         .unwrap();
     f.refresh().await;
-    assert_eq!(f.evaluator
+    assert_eq!(
+        f.evaluator
             .projected(f.project, "p")
             .await
             .unwrap()
