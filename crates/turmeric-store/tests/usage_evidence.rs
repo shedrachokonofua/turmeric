@@ -7,8 +7,8 @@ use uuid::Uuid;
 async fn event(client: &Client, project: &str, id: Uuid, token: &str) {
     client.query("INSERT INTO turmeric.events (project_id, uuid, ts, expire_at) VALUES (?, toUUID(?), now64(3), now() + INTERVAL 1 DAY)")
         .bind(project).bind(id.to_string())
-        .with_option("insert_deduplication_token", token)
-        .with_option("deduplicate_blocks_in_dependent_materialized_views", "1")
+        .with_setting("insert_deduplication_token", token)
+        .with_setting("deduplicate_blocks_in_dependent_materialized_views", "1")
         .execute().await.unwrap();
 }
 
