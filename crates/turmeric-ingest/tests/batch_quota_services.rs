@@ -463,7 +463,8 @@ async fn batch_adapter_multichannel_publication_and_partial_outcomes() {
         .arg(&directory)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .spawn().unwrap();
+        .spawn()
+        .unwrap();
     let result = async {
         let client = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
@@ -472,49 +473,136 @@ async fn batch_adapter_multichannel_publication_and_partial_outcomes() {
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         let mut failing = async_nats::jetstream::new(client);
         failing.set_timeout(std::time::Duration::from_millis(200));
-        let mut isolated = failing.create_stream(async_nats::jetstream::stream::Config {
-            name: "FAILURES".into(),
-            subjects: vec![turmeric_protocol::ingest_subject(&ch, SubjectKind::Events)],
-            ..Default::default()
-        }).await.unwrap();
-        let partial = adapter.prepare(project, channels("partial"), RequestFacts::default(), now, 65536).await.unwrap();
+        let mut isolated = failing
+            .create_stream(async_nats::jetstream::stream::Config {
+                name: "FAILURES".into(),
+                subjects: vec![turmeric_protocol::ingest_subject(&ch, SubjectKind::Events)],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let partial = adapter
+            .prepare(
+                project,
+                channels("partial"),
+                RequestFacts::default(),
+                now,
+                65536,
+            )
+            .await
+            .unwrap();
         // Events land, network has no stream and fails, errors are never sent.
-        assert!(adapter.publish(project, &partial, &failing, 65536).await.is_err());
+        assert!(
+            adapter
+                .publish(project, &partial, &failing, 65536)
+                .await
+                .is_err()
+        );
         let subject = turmeric_protocol::ingest_subject(&ch, SubjectKind::Events);
-        let stored = isolated.get_last_raw_message_by_subject(&subject).await.unwrap();
+        let stored = isolated
+            .get_last_raw_message_by_subject(&subject)
+            .await
+            .unwrap();
         let payload: Value = serde_json::from_slice(&stored.payload).unwrap();
         assert_eq!(payload["batch_id"], "partial");
-        assert!(adapter.finish(project, &partial, SubjectKind::Events, Outcome::DefiniteFailure).await.is_err());
-        assert!(adapter.finish(project, &partial, SubjectKind::Network, Outcome::DefiniteFailure).await.is_err());
+        assert!(
+            adapter
+                .finish(
+                    project,
+                    &partial,
+                    SubjectKind::Events,
+                    Outcome::DefiniteFailure
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            adapter
+                .finish(
+                    project,
+                    &partial,
+                    SubjectKind::Network,
+                    Outcome::DefiniteFailure
+                )
+                .await
+                .is_err()
+        );
         // The later channel is proven unattempted by serial publication.
-        adapter.finish(project, &partial, SubjectKind::Errors, Outcome::DefiniteFailure).await.unwrap();
+        adapter
+            .finish(
+                project,
+                &partial,
+                SubjectKind::Errors,
+                Outcome::DefiniteFailure,
+            )
+            .await
+            .unwrap();
         assert!(!adapter.publishable(project, &partial).await);
-        assert!(adapter.publish(project, &partial, &failing, 65536).await.is_err());
+        assert!(
+            adapter
+                .publish(project, &partial, &failing, 65536)
+                .await
+                .is_err()
+        );
         assert_eq!(isolated.info().await.unwrap().state.messages, 1);
 
-        failing.update_stream(async_nats::jetstream::stream::Config {
-            name: "FAILURES".into(),
-            subjects: vec![format!("turmeric.ingest.{ch}.>")],
-            no_ack: true,
-            ..Default::default()
-        }).await.unwrap();
-        let lost = adapter.prepare(project, channels("lost-ack"), RequestFacts::default(), now, 65536).await.unwrap();
-        assert!(adapter.publish(project, &lost, &failing, 65536).await.is_err());
-        let stored = isolated.get_last_raw_message_by_subject(&subject).await.unwrap();
+        failing
+            .update_stream(async_nats::jetstream::stream::Config {
+                name: "FAILURES".into(),
+                subjects: vec![format!("turmeric.ingest.{ch}.>")],
+                no_ack: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let lost = adapter
+            .prepare(
+                project,
+                channels("lost-ack"),
+                RequestFacts::default(),
+                now,
+                65536,
+            )
+            .await
+            .unwrap();
+        assert!(
+            adapter
+                .publish(project, &lost, &failing, 65536)
+                .await
+                .is_err()
+        );
+        let stored = isolated
+            .get_last_raw_message_by_subject(&subject)
+            .await
+            .unwrap();
         let payload: Value = serde_json::from_slice(&stored.payload).unwrap();
         assert_eq!(payload["batch_id"], "lost-ack");
         assert!(adapter.publishable(project, &lost).await);
-        assert!(adapter.finish(project, &lost, SubjectKind::Events, Outcome::DefiniteFailure).await.is_err());
+        assert!(
+            adapter
+                .finish(
+                    project,
+                    &lost,
+                    SubjectKind::Events,
+                    Outcome::DefiniteFailure
+                )
+                .await
+                .is_err()
+        );
         assert_eq!(isolated.info().await.unwrap().state.messages, 2);
     };
     result.await;
     server.kill().unwrap();
     server.wait().unwrap();
     std::fs::remove_dir_all(directory).unwrap();
-    println!("batch adapter: actual partial submission, unattempted definite failure, and stored message with lost PubAck");
+    println!(
+        "batch adapter: actual partial submission, unattempted definite failure, and stored message with lost PubAck"
+    );
 }
 
 #[tokio::test]

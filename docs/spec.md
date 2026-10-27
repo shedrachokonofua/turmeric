@@ -435,7 +435,10 @@ admission decision, and callers cannot mutate either.
   removed. A new attempt, a changed `sent_at`, receipt-time skew, a changed
   User-Agent or body stripping therefore keep one identity; a changed record
   payload, including a changed redacted URL, conflicts. Record fingerprints
-  use the same canonical form.
+  use the same canonical form. Fingerprinting validates and redacts records
+  without the receipt-dependent age horizon; only a first preparation applies
+  that horizon. An unchanged retained retry cannot conflict when its records
+  age past 25 hours.
 - Record identities. An admitted record's first payload fingerprint and ts
   are retained through its charge day + 2, matching reservation retention.
   A repacked retry inside that window keeps the retained ts, and therefore

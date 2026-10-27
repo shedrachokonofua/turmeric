@@ -334,7 +334,10 @@ fn logical_fingerprint(batch: &Batch, claims: &Claims) -> Result<Fingerprint> {
     let mut batch = batch.clone();
     let epoch = DateTime::<Utc>::UNIX_EPOCH;
     batch.sent_at = epoch.to_rfc3339();
-    for ts in batch.events.iter_mut().map(|record| &mut record.ts)
+    for ts in batch
+        .events
+        .iter_mut()
+        .map(|record| &mut record.ts)
         .chain(batch.network.iter_mut().map(|record| &mut record.ts))
         .chain(batch.errors.iter_mut().map(|record| &mut record.ts))
         .chain(batch.vitals.iter_mut().map(|record| &mut record.ts))

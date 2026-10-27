@@ -766,20 +766,58 @@ async fn retained_retry_survives_normalization_horizon() {
     let adapter = Adapter::new(evaluator, clock.clone());
     let project = Uuid::new_v4();
     for name in ["accepted", "rejected"] {
-        let mut body = batch(name, now, 1,
+        let mut body = batch(
+            name,
+            now,
+            1,
             vec![event(Uuid::new_v4(), now - Duration::hours(2), "a")],
-            vec![network(Uuid::new_v4(), now - Duration::hours(2), "https://q.test/", None)],
-            vec![error(Uuid::new_v4(), now - Duration::hours(2))]);
-        let first = adapter.prepare(project, validated_json("p", "s", now, body.clone()), RequestFacts::default(), now, 65536).await.unwrap();
+            vec![network(
+                Uuid::new_v4(),
+                now - Duration::hours(2),
+                "https://q.test/",
+                None,
+            )],
+            vec![error(Uuid::new_v4(), now - Duration::hours(2))],
+        );
+        let first = adapter
+            .prepare(
+                project,
+                validated_json("p", "s", now, body.clone()),
+                RequestFacts::default(),
+                now,
+                65536,
+            )
+            .await
+            .unwrap();
         let retry_at = now + Duration::hours(23) + Duration::seconds(1);
         clock.0.store(retry_at.timestamp(), Ordering::SeqCst);
         body["sent_at"] = json!(retry_at.to_rfc3339());
         body["attempt"] = json!(2);
-        let retry = adapter.prepare(project, validated_json("p", "s", retry_at, body.clone()), RequestFacts::default(), retry_at, 65536).await.unwrap();
+        let retry = adapter
+            .prepare(
+                project,
+                validated_json("p", "s", retry_at, body.clone()),
+                RequestFacts::default(),
+                retry_at,
+                65536,
+            )
+            .await
+            .unwrap();
         assert_eq!(retry.decision(), first.decision());
         assert_eq!(retry.channels(), first.channels());
         body["events"][0]["event"] = json!("changed");
-        assert!(adapter.prepare(project, validated_json("p", "s", retry_at, body), RequestFacts::default(), retry_at, 65536).await.is_err());
+        assert!(
+            adapter
+                .prepare(
+                    project,
+                    validated_json("p", "s", retry_at, body),
+                    RequestFacts::default(),
+                    retry_at,
+                    65536
+                )
+                .await
+                .is_err()
+        );
         clock.0.store(now.timestamp(), Ordering::SeqCst);
     }
 }
