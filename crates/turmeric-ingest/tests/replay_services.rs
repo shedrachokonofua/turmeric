@@ -449,7 +449,8 @@ async fn duplicate_retry_shared_asset_and_shred_are_durable() {
 struct ReplayClock(std::sync::atomic::AtomicI64);
 impl turmeric_ingest::quota::Clock for ReplayClock {
     fn now(&self) -> chrono::DateTime<chrono::Utc> {
-        chrono::DateTime::from_timestamp(self.0.load(std::sync::atomic::Ordering::SeqCst), 0).unwrap()
+        chrono::DateTime::from_timestamp(self.0.load(std::sync::atomic::Ordering::SeqCst), 0)
+            .unwrap()
     }
 }
 
@@ -486,7 +487,9 @@ async fn quota_adapter_storage_ownership_and_index_failure() {
         .unwrap();
     let project = created.project.id;
     let ch = created.project.ch_project_id;
-    let clock = Arc::new(ReplayClock(std::sync::atomic::AtomicI64::new(chrono::Utc::now().timestamp())));
+    let clock = Arc::new(ReplayClock(std::sync::atomic::AtomicI64::new(
+        chrono::Utc::now().timestamp(),
+    )));
     let evaluator = Arc::new(Evaluator::new(
         Arc::new(DatabaseSource {
             control: control.clone(),
@@ -548,11 +551,23 @@ async fn quota_adapter_storage_ownership_and_index_failure() {
             .replay_bytes_stored,
         upper
     );
-    control.patch_project(project, turmeric_control::ProjectPatch {
-        settings: Some(ProjectSettings { max_replay_bytes_per_day: Some(0), ..ProjectSettings::default() }),
-        ..turmeric_control::ProjectPatch::default()
-    }, &Actor::Platform).await.unwrap();
-    clock.0.fetch_add(86400, std::sync::atomic::Ordering::SeqCst);
+    control
+        .patch_project(
+            project,
+            turmeric_control::ProjectPatch {
+                settings: Some(ProjectSettings {
+                    max_replay_bytes_per_day: Some(0),
+                    ..ProjectSettings::default()
+                }),
+                ..turmeric_control::ProjectPatch::default()
+            },
+            &Actor::Platform,
+        )
+        .await
+        .unwrap();
+    clock
+        .0
+        .fetch_add(86400, std::sync::atomic::Ordering::SeqCst);
     evaluator.refresh(project, &ch).await.unwrap();
     let mut moved = first.clone();
     moved.received_at += chrono::Duration::days(1);
@@ -560,14 +575,34 @@ async fn quota_adapter_storage_ownership_and_index_failure() {
     assert_eq!(retained.decision(), Decision::Accepted);
     assert_eq!(retained.chunk().first_ts, first.first_ts);
     let rejected_input = accept("quota-rejected", Uuid::new_v4(), "");
-    let rejected = adapter.prepare(project, rejected_input.clone(), &storage).await.unwrap();
+    let rejected = adapter
+        .prepare(project, rejected_input.clone(), &storage)
+        .await
+        .unwrap();
     assert_eq!(rejected.decision(), Decision::Rejected);
-    control.patch_project(project, turmeric_control::ProjectPatch {
-        settings: Some(ProjectSettings::default()), ..turmeric_control::ProjectPatch::default()
-    }, &Actor::Platform).await.unwrap();
-    clock.0.fetch_sub(86400, std::sync::atomic::Ordering::SeqCst);
+    control
+        .patch_project(
+            project,
+            turmeric_control::ProjectPatch {
+                settings: Some(ProjectSettings::default()),
+                ..turmeric_control::ProjectPatch::default()
+            },
+            &Actor::Platform,
+        )
+        .await
+        .unwrap();
+    clock
+        .0
+        .fetch_sub(86400, std::sync::atomic::Ordering::SeqCst);
     evaluator.refresh(project, &ch).await.unwrap();
-    assert_eq!(adapter.prepare(project, rejected_input, &storage).await.unwrap().decision(), Decision::Rejected);
+    assert_eq!(
+        adapter
+            .prepare(project, rejected_input, &storage)
+            .await
+            .unwrap()
+            .decision(),
+        Decision::Rejected
+    );
     let active = Kek {
         kid: "rk1".into(),
         key: KEK_KEY,
@@ -675,7 +710,10 @@ async fn quota_adapter_storage_ownership_and_index_failure() {
         .await
         .unwrap();
     let recovering = Adapter::new(evaluator.clone());
-    let recovered = recovering.prepare(project, partial.clone(), &storage).await.unwrap();
+    let recovered = recovering
+        .prepare(project, partial.clone(), &storage)
+        .await
+        .unwrap();
     assert!(recovering.cancel(project, &recovered).await.is_err());
     let offline = storage_from_env("http://127.0.0.1:1".into());
     assert!(
@@ -686,13 +724,33 @@ async fn quota_adapter_storage_ownership_and_index_failure() {
     );
     assert!(adapter.cancel(project, &prepared).await.is_err());
     js.delete_stream(STREAM_NAME).await.unwrap();
-    assert!(adapter.store_and_publish(project, &prepared, &storage, &active, &lookup(), &js, 65536).await.is_err());
+    assert!(
+        adapter
+            .store_and_publish(project, &prepared, &storage, &active, &lookup(), &js, 65536)
+            .await
+            .is_err()
+    );
     assert!(adapter.cancel(project, &prepared).await.is_err());
     let durable = storage.head(&key).await.unwrap();
-    assert_eq!(evaluator.projected(project, &ch).await.unwrap().1.replay_bytes_stored, exact + durable.size + 301);
-    stream::ensure_stream(&js, &StreamSettings {
-        replicas: 1, duplicate_window: Duration::from_secs(86400), max_age: Duration::from_secs(259200),
-    }).await.unwrap();
+    assert_eq!(
+        evaluator
+            .projected(project, &ch)
+            .await
+            .unwrap()
+            .1
+            .replay_bytes_stored,
+        exact + durable.size + 301
+    );
+    stream::ensure_stream(
+        &js,
+        &StreamSettings {
+            replicas: 1,
+            duplicate_window: Duration::from_secs(86400),
+            max_age: Duration::from_secs(259200),
+        },
+    )
+    .await
+    .unwrap();
     adapter
         .store_and_publish(project, &prepared, &storage, &active, &lookup(), &js, 65536)
         .await

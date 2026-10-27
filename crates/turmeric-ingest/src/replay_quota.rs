@@ -78,7 +78,10 @@ impl Adapter {
         let mut recovered = false;
         match objects.head(&object_key).await {
             Ok(meta) => {
-                ensure!(meta.accounting_owner.as_deref() == Some(format!("{payload:?}").as_str()), "durable replay payload conflict");
+                ensure!(
+                    meta.accounting_owner.as_deref() == Some(format!("{payload:?}").as_str()),
+                    "durable replay payload conflict"
+                );
                 bytes = meta.size;
                 recovered = true;
             }
