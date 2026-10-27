@@ -104,6 +104,12 @@ After the checks, ingest:
 (`assets/{project_id}/{hash}`), not bare hashes. `key_ref` is
 `replay/{project_id}/{session_id}/key`. `bytes` is the stored ciphertext
 size; `raw_bytes` is the decompressed JSON size before redaction and dedupe.
+`bytes_stored` is ciphertext plus assets first created on behalf of this
+chunk; it is stable across retries, unlike the per-request telemetry delta.
+Conditional asset PUTs persist `x-amz-meta-accounting-owner` = chunk object
+key; HEAD recovers ownership after an interrupted request or failed publish.
+Shared assets belong to exactly one chunk. Key envelopes are excluded.
+
 
 ### Asset references
 
@@ -212,6 +218,9 @@ Bytes per 1,000 sessions, before and after dedupe, are derived from these
 counters. `bytes_raw` is the before number; `bytes_stored` is the after number,
 including newly written asset bytes. Dedupe savings are `bytes_deduped` and do
 not inflate `bytes_stored`.
+
+Replay index messages written before the accounting field existed count their
+ciphertext bytes only; their historical asset attribution is unavailable.
 
 ## Read path
 

@@ -420,6 +420,38 @@ inside `crates/turmeric-symbolicate` using terser 5.44.0 with `--module --compre
 `--mangle` for release a only, and external source maps with `includeSources`.
 Smoke: `cargo run -p turmeric-symbolicate --example fixture`.
 
+Daily usage (`schema/007_usage.sql`) is ClickHouse operational/quota input,
+not a spike detector. Channel materialized views meter deduplicated inserts
+into `usage_daily` (SummingMergeTree); reads always sum, before or after merges.
+Events/network/vitals count records; errors and console sum coalesced `count`.
+Network body bytes count UTF-8 bytes in retained redacted `body` strings,
+not JSON envelopes, nulls, original_size, or compressed wire bytes.
+Replay `bytes_stored` includes ciphertext plus newly stored assets. Asset S3
+metadata attributes each conditional creation to its chunk object key, allowing
+publication retries to recover the same accounting without charging shared
+assets twice. Key envelopes are excluded. Existing rows default to ciphertext
+bytes; historical asset attribution cannot be reconstructed.
+
+`turmeric_store::usage::read` is the shared project/date-range read for quota
+evaluation and reporting. Ranges are half-open UTC calendar days; trailing N
+days includes today's partial UTC day and the preceding N-1 days, not a rolling
+N*24-hour window. Channel dates use ts (replay first_ts). Sessions use the day
+of minMerge(start), grouped by project/session across all channels before date
+filtering. Late arrivals can move a session to an earlier day. The ordinary
+`usage_session_daily` view supplies these exact counts; the physical
+`usage_daily.sessions` column stays zero rather than counting aggregate input
+blocks. Session usage follows session retention; channel counters persist.
+
+`Quota::from(&ProjectSettings)` maps the four `max_*_per_day` settings and
+`exceeded` reports every daily limit the recorded usage has reached, in the
+§8.1 degradation order replay → network bodies → console → events. A future
+admission check reads `DayRange::today(now)` before admitting data and blocks
+when recorded usage is at or over a limit (`usage >= limit`): equality blocks
+because the cap is already consumed. The evaluator compares counters, not the
+size of the request being admitted, so enforcement must still choose how a
+request that would cross a cap is handled. Limits are per UTC calendar day, not
+a rolling 24 hours; a project with no limit set is unlimited.
+
 ### 8.3 Postgres (CNPG, sqlx)
 
 Control plane: orgs, projects, members, roles, API tokens (hashed), signing keys, edge credentials, quotas, retention policies, definitions, scanners and scouts, insights and dashboards, cohorts, LLM policy, audit log (OCSF-exportable), usage. Async query jobs and leases use daimyo's advisory-lock plus `NOTIFY` pattern.
@@ -482,7 +514,8 @@ origins/settings, definitions, audit, database edge credentials, per-project
 ClickHouse users and project-prefixed object storage. The ingest route derives
 the project from the token only. OIDC login/config consumption is not
 implemented; it waits for the M6 UI. SCIM is not implemented and needs a real
-IdP. Quotas, usage metering, spike detection and hard caps remain future work.
+IdP. Usage storage and the quota evaluator are implemented (M4-09a); quota
+enforcement at ingest, spike detection and hard caps remain future work.
 The query-compiler guard, property-level access, data views, scanners, LLM
 policy and fair worker scheduling land with their milestones.
 

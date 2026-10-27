@@ -96,6 +96,7 @@ async fn put_chunk(
         first_ts: Utc::now(),
         last_ts: Utc::now(),
         bytes: sealed.len() as u64,
+        bytes_stored: sealed.len() as u64,
         raw_bytes: 0,
         asset_refs: deduped.assets.keys().cloned().collect(),
         key_ref: key_ref.into(),

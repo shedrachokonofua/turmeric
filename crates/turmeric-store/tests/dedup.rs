@@ -836,6 +836,12 @@ async fn capture_channels_redeliver_once_and_aggregate_one_session() {
             // view must sum rather than count as one row.
             payload["records"][0]["count"] = json!(2);
         }
+        if channel == "network" {
+            // Both retained body strings count, in UTF-8 bytes: the fixture's
+            // response body is 10 bytes and this request body is 6.
+            payload["records"][0]["request_body"] =
+                json!({"body": "ééé", "truncated": false, "original_size": 6});
+        }
         js.publish(
             format!("turmeric.ingest.{project}.{channel}"),
             serde_json::to_vec(&payload).unwrap().into(),
@@ -853,7 +859,8 @@ async fn capture_channels_redeliver_once_and_aggregate_one_session() {
             writer::store(&client, &settings, created, &message)
                 .await
                 .unwrap(),
-            writer::Disposition::Ack
+            writer::Disposition::Ack,
+            "{channel}"
         );
         message
             .ack_with(jetstream::AckKind::Nak(None))
@@ -888,8 +895,14 @@ async fn capture_channels_redeliver_once_and_aggregate_one_session() {
             }
         );
     }
+    let now = Utc::now();
+    let today = now.date_naive();
     let mut events = batch(&project, "events", 1);
     events.events[0].session_id = "sdk-session".into();
+    events.events[0].ts = now;
+    events.events[0].client_ts = now;
+    events.received_at = now;
+    events.sent_at = now;
     turmeric_store::insert_batch(&client, &events, &fresh_token(), 365)
         .await
         .unwrap();
@@ -922,6 +935,126 @@ async fn capture_channels_redeliver_once_and_aggregate_one_session() {
             bytes: 100
         }
     );
+    let range = turmeric_store::usage::DayRange::trailing(Utc::now(), 365).unwrap();
+    let expected = turmeric_store::usage::Usage {
+        events: 1,
+        network_records: 1,
+        network_body_bytes: 16,
+        errors: 2,
+        console_records: 1,
+        vitals: 3,
+        replay_bytes_stored: 120,
+        sessions: 1,
+    };
+    assert_eq!(
+        turmeric_store::usage::read(&client, &project, range)
+            .await
+            .unwrap(),
+        expected
+    );
+    for table in [
+        "events",
+        "network",
+        "errors",
+        "vitals",
+        "replay_index",
+        "sessions",
+        "usage_daily",
+    ] {
+        client
+            .query(&format!("OPTIMIZE TABLE turmeric.{table} FINAL"))
+            .execute()
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        turmeric_store::usage::read(&client, &project, range)
+            .await
+            .unwrap(),
+        expected
+    );
+    // A separate batch for the same session must not add a session. An older
+    // event moves its start day, even after aggregate parts have been merged.
+    let yesterday = today.pred_opt().unwrap();
+    let mut late = batch(&project, "late", 1);
+    late.events[0].session_id = "sdk-session".into();
+    late.events[0].ts = yesterday.and_hms_opt(12, 0, 0).unwrap().and_utc();
+    let token = fresh_token();
+    turmeric_store::insert_batch(&client, &late, &token, 365)
+        .await
+        .unwrap();
+    turmeric_store::insert_batch(&client, &late, &token, 365)
+        .await
+        .unwrap();
+    let previous = turmeric_store::usage::DayRange {
+        start: yesterday,
+        end: today,
+    };
+    let current = turmeric_store::usage::DayRange {
+        start: today,
+        end: today.succ_opt().unwrap(),
+    };
+    assert_eq!(
+        turmeric_store::usage::read(&client, &project, previous)
+            .await
+            .unwrap()
+            .sessions,
+        1
+    );
+    assert_eq!(
+        turmeric_store::usage::read(&client, &project, current)
+            .await
+            .unwrap()
+            .sessions,
+        0
+    );
+    let today_usage = turmeric_store::usage::read(&client, &project, current)
+        .await
+        .unwrap();
+    assert_eq!(today_usage.events, 1, "the late event belongs to yesterday");
+    for table in ["events", "sessions", "usage_daily"] {
+        client
+            .query(&format!("OPTIMIZE TABLE turmeric.{table} FINAL"))
+            .execute()
+            .await
+            .unwrap();
+    }
+    let all_usage = turmeric_store::usage::read(&client, &project, range)
+        .await
+        .unwrap();
+    assert_eq!(all_usage.events, 2, "a repeated event insert counts once");
+    assert_eq!(all_usage.sessions, 1, "one session across both batches");
+    assert_eq!(
+        turmeric_store::usage::read(&client, &project, previous)
+            .await
+            .unwrap()
+            .sessions,
+        1,
+        "merged session state still belongs to the earlier day"
+    );
+    assert_eq!(
+        turmeric_store::usage::read(&client, &project, current)
+            .await
+            .unwrap()
+            .sessions,
+        0
+    );
+    let quota = turmeric_store::usage::Quota::from(&ProjectSettings {
+        max_events_per_day: Some(1),
+        max_replay_bytes_per_day: Some(120),
+        max_network_body_bytes_per_day: Some(10),
+        max_console_records_per_day: Some(100),
+        ..ProjectSettings::default()
+    });
+    assert_eq!(
+        quota.exceeded(&today_usage),
+        vec![
+            turmeric_store::usage::QuotaLimit::ReplayBytes,
+            turmeric_store::usage::QuotaLimit::NetworkBodyBytes,
+            turmeric_store::usage::QuotaLimit::Events,
+        ]
+    );
+    assert!(quota.over_quota(&today_usage));
     stream
         .delete_consumer(&settings.consumer_name)
         .await

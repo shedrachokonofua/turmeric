@@ -462,7 +462,13 @@ async fn replay_inner(
         stored.written,
         stored.deduped,
     );
-    let message = crate::replay::index_message(&chunk, &object_key, &key_ref, stored.bytes);
+    let message = crate::replay::index_message(
+        &chunk,
+        &object_key,
+        &key_ref,
+        stored.bytes,
+        stored.accounted,
+    );
     let payload = match serde_json::to_vec(&message) {
         Ok(payload) => payload,
         Err(error) => {
@@ -543,6 +549,8 @@ async fn replay_inner(
 struct StoredChunk {
     /// Ciphertext size, whether this request wrote it or a retry found it.
     bytes: u64,
+    /// Stable attribution recovered from asset metadata on retry.
+    accounted: u64,
     /// Ciphertext and asset bytes this request wrote.
     written: u64,
     /// Extracted asset bytes already present, including on a new chunk.
@@ -561,20 +569,27 @@ async fn store_chunk(
 ) -> anyhow::Result<StoredChunk> {
     let mut deduped = 0u64;
     let mut asset_written = 0u64;
+    let mut asset_accounted = 0u64;
     for asset in chunk.dedupe.assets.values() {
         match objects
-            .put_if_absent(
+            .put_if_absent_owned(
                 &asset.key,
                 Bytes::from(asset.bytes.clone()),
                 Some("application/octet-stream"),
+                Some(object_key),
             )
             .await?
         {
             turmeric_objects::PutOutcome::Created => {
                 asset_written = asset_written.saturating_add(asset.bytes.len() as u64);
+                asset_accounted = asset_accounted.saturating_add(asset.bytes.len() as u64);
             }
             turmeric_objects::PutOutcome::AlreadyExists => {
                 deduped = deduped.saturating_add(asset.bytes.len() as u64);
+                let meta = objects.head(&asset.key).await?;
+                if meta.accounting_owner.as_deref() == Some(object_key) {
+                    asset_accounted = asset_accounted.saturating_add(meta.size);
+                }
             }
         }
     }
@@ -596,6 +611,7 @@ async fn store_chunk(
     };
     Ok(StoredChunk {
         bytes,
+        accounted: bytes.saturating_add(asset_accounted),
         written: chunk_written.saturating_add(asset_written),
         deduped: if chunk_written == 0 { 0 } else { deduped },
         chunk_written: chunk_written != 0,

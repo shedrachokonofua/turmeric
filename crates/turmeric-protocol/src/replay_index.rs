@@ -16,6 +16,11 @@ pub struct ReplayChunk {
     pub first_ts: DateTime<Utc>,
     pub last_ts: DateTime<Utc>,
     pub bytes: u64,
+    /// Ciphertext plus assets first stored on behalf of this chunk, stable on
+    /// retries. Older queued messages lack the field and default to zero;
+    /// the writer then counts their ciphertext bytes instead.
+    #[serde(default)]
+    pub bytes_stored: u64,
     pub raw_bytes: u64,
     pub asset_refs: Vec<String>,
     pub key_ref: String,

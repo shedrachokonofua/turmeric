@@ -110,6 +110,8 @@ pub struct ObjectEntry {
 pub struct ObjectMeta {
     pub size: u64,
     pub etag: Option<String>,
+    /// Durable attribution for replay asset accounting.
+    pub accounting_owner: Option<String>,
 }
 
 /// Whether a conditional put created the object or found it already there.
@@ -269,8 +271,25 @@ impl Storage {
         body: Bytes,
         content_type: Option<&str>,
     ) -> Result<PutOutcome, Error> {
+        self.put_if_absent_owned(key, body, content_type, None)
+            .await
+    }
+
+    /// Conditional put with durable replay accounting attribution.
+    pub async fn put_if_absent_owned(
+        &self,
+        key: &str,
+        body: Bytes,
+        content_type: Option<&str>,
+        owner: Option<&str>,
+    ) -> Result<PutOutcome, Error> {
         let mut action = PutObject::new(&self.bucket, Some(&self.credentials), key);
         action.headers_mut().insert("if-none-match", "*");
+        if let Some(owner) = owner {
+            action
+                .headers_mut()
+                .insert("x-amz-meta-accounting-owner", owner);
+        }
         if let Some(content_type) = content_type {
             action.headers_mut().insert("content-type", content_type);
         }
@@ -281,6 +300,9 @@ impl Storage {
             // MinIO can reject before consuming the upload, then close without
             // a response Connection header. Do not pool that closing socket.
             .header(reqwest::header::CONNECTION, "close");
+        if let Some(owner) = owner {
+            request = request.header("x-amz-meta-accounting-owner", owner);
+        }
         if let Some(content_type) = content_type {
             request = request.header(reqwest::header::CONTENT_TYPE, content_type);
         }
@@ -379,7 +401,16 @@ impl Storage {
             .get(reqwest::header::ETAG)
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
-        Ok(ObjectMeta { size, etag })
+        let accounting_owner = response
+            .headers()
+            .get("x-amz-meta-accounting-owner")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        Ok(ObjectMeta {
+            size,
+            etag,
+            accounting_owner,
+        })
     }
 
     /// Deletes an object. Deleting a key that is already gone succeeds, which

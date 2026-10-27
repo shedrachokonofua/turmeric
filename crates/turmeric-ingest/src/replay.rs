@@ -185,11 +185,14 @@ fn gunzip(body: &[u8], cap: usize) -> Result<Vec<u8>, ChunkRejection> {
 
 /// The index message for one stored chunk. `stored_bytes` is the ciphertext
 /// size; a retry that wrote nothing passes the size of the object already there.
+/// `bytes_stored` adds assets first stored on behalf of this chunk and stays
+/// stable when a retry recovers the same chunk and assets.
 pub fn index_message(
     chunk: &AcceptedChunk,
     object_key: &str,
     key_ref: &str,
     stored_bytes: u64,
+    bytes_stored: u64,
 ) -> IngestedReplayIndex {
     IngestedReplayIndex {
         project_id: chunk.project_id.clone(),
@@ -200,6 +203,7 @@ pub fn index_message(
             first_ts: chunk.first_ts,
             last_ts: chunk.last_ts,
             bytes: stored_bytes,
+            bytes_stored,
             raw_bytes: chunk.raw_bytes,
             asset_refs: chunk.dedupe.assets.keys().cloned().collect(),
             key_ref: key_ref.to_owned(),
@@ -429,6 +433,7 @@ mod tests {
             &accepted,
             "replay/dev/s1/00000003-id",
             "replay/dev/s1/key",
+            40,
             40,
         );
         let record = &index.records[0];
