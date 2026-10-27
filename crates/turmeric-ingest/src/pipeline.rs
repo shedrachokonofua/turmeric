@@ -134,7 +134,7 @@ impl Validated {
             }
         }
         if !console {
-            input.batch.errors.retain(|record| record.kind != "console");
+            input.batch.errors.retain(|record| record.kind != turmeric_protocol::wire::ErrorKind::Console);
         }
         input
     }
