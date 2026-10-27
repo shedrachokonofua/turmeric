@@ -622,26 +622,64 @@ async fn rejected_variant_stays_rejected_after_capacity_changes() {
     let a = events(&f, 1);
     let b = events(&f, 1);
     let id = request();
-    assert_eq!(f.admit(request(), b"a", vec![a.clone()]).await.unwrap(), Decision::Accepted);
-    assert_eq!(f.admit(id.clone(), b"b", vec![b.clone()]).await.unwrap(), Decision::Rejected);
-    f.evaluator.finish(f.project, "p", &a.identity, a.day, Outcome::DefiniteFailure).await.unwrap();
+    assert_eq!(
+        f.admit(request(), b"a", vec![a.clone()]).await.unwrap(),
+        Decision::Accepted
+    );
+    assert_eq!(
+        f.admit(id.clone(), b"b", vec![b.clone()]).await.unwrap(),
+        Decision::Rejected
+    );
+    f.evaluator
+        .finish(f.project, "p", &a.identity, a.day, Outcome::DefiniteFailure)
+        .await
+        .unwrap();
     f.set_quota(Some(100)).await;
     f.refresh().await;
-    assert_eq!(f.admit(id, b"b", vec![b]).await.unwrap(), Decision::Rejected);
+    assert_eq!(
+        f.admit(id, b"b", vec![b]).await.unwrap(),
+        Decision::Rejected
+    );
 }
 
 #[tokio::test]
 async fn body_removal_keeps_network_record_and_rejection_history() {
     let f = fixture(DAY, None);
     f.data.content.lock().await.quota.network_body_bytes = Some(10);
-    let full = Charge::at(Contribution::Network(Uuid::new_v4()), Fingerprint::of(b"logical-network"), f.clock.now(), Counters { network_bytes: 100, ..Counters::default() });
+    let full = Charge::at(
+        Contribution::Network(Uuid::new_v4()),
+        Fingerprint::of(b"logical-network"),
+        f.clock.now(),
+        Counters {
+            network_bytes: 100,
+            ..Counters::default()
+        },
+    );
     let stripped = full.clone().without_network_bodies();
     let id = request();
-    assert_eq!(f.admit(id.clone(), b"network", vec![full.clone()]).await.unwrap(), Decision::Rejected);
-    assert_eq!(f.admit(id.clone(), b"network", vec![stripped.clone()]).await.unwrap(), Decision::Accepted);
-    assert!(f.evaluator.publishable(f.project, "p", &stripped.identity, stripped.day).await);
-    assert_eq!(f.admit(id, b"network", vec![full]).await.unwrap(), Decision::Rejected);
-    assert_eq!(f.evaluator.projected(f.project, "p").await.unwrap().1.network_body_bytes, 0);
+    assert_eq!(
+        f.admit(id.clone(), b"network", vec![full.clone()]).await.unwrap(),
+        Decision::Rejected
+    );
+    assert_eq!(
+        f.admit(id.clone(), b"network", vec![stripped.clone()]).await.unwrap(),
+        Decision::Accepted
+    );
+    assert!(
+        f.evaluator
+            .publishable(f.project, "p", &stripped.identity, stripped.day)
+            .await
+    );
+    assert_eq!(
+        f.admit(id, b"network", vec![full]).await.unwrap(),
+        Decision::Rejected
+    );
+    assert_eq!(f.evaluator
+            .projected(f.project, "p")
+            .await
+            .unwrap()
+            .1
+            .network_body_bytes, 0);
 }
 
 #[tokio::test]
@@ -649,16 +687,44 @@ async fn moved_retry_keeps_independent_day_reservations() {
     let f = fixture(DAY, Some(1));
     let old = events(&f, 1);
     let id = request();
-    assert_eq!(f.admit(id.clone(), b"record", vec![old.clone()]).await.unwrap(), Decision::Accepted);
+    assert_eq!(
+        f.admit(id.clone(), b"record", vec![old.clone()]).await.unwrap(),
+        Decision::Accepted
+    );
     f.clock.advance(Duration::days(1));
     let mut moved = old.clone();
     moved.day = f.clock.now().date_naive();
-    assert_eq!(f.admit(id.clone(), b"record", vec![moved.clone()]).await.unwrap(), Decision::Accepted);
-    f.evaluator.finish(f.project, "p", &old.identity, old.day, Outcome::DefiniteFailure).await.unwrap();
+    assert_eq!(
+        f.admit(id.clone(), b"record", vec![moved.clone()]).await.unwrap(),
+        Decision::Accepted
+    );
+    f.evaluator
+        .finish(f.project, "p", &old.identity, old.day, Outcome::DefiniteFailure)
+        .await
+        .unwrap();
     f.refresh().await;
-    assert_eq!(f.evaluator.projected(f.project, "p").await.unwrap().1.events, 1);
-    assert!(f.evaluator.publishable(f.project, "p", &moved.identity, moved.day).await);
-    assert!(!f.evaluator.publishable(f.project, "p", &old.identity, old.day).await);
-    assert_eq!(f.admit(id, b"record", vec![moved]).await.unwrap(), Decision::Accepted);
-    assert_eq!(f.admit(request(), b"other", vec![events(&f, 1)]).await.unwrap(), Decision::Rejected);
+    assert_eq!(f.evaluator
+            .projected(f.project, "p")
+            .await
+            .unwrap()
+            .1
+            .events, 1);
+    assert!(
+        f.evaluator
+            .publishable(f.project, "p", &moved.identity, moved.day)
+            .await
+    );
+    assert!(
+        !f.evaluator
+            .publishable(f.project, "p", &old.identity, old.day)
+            .await
+    );
+    assert_eq!(
+        f.admit(id, b"record", vec![moved]).await.unwrap(),
+        Decision::Accepted
+    );
+    assert_eq!(
+        f.admit(request(), b"other", vec![events(&f, 1)]).await.unwrap(),
+        Decision::Rejected
+    );
 }

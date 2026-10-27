@@ -141,8 +141,10 @@ impl Charge {
             && (self.amount == other.amount
                 || (matches!(self.identity, Contribution::Network(_))
                     && self.amount.network_bytes == 0
-                    && Counters { network_bytes: other.amount.network_bytes, ..self.amount }
-                        == other.amount))
+                    && Counters {
+                        network_bytes: other.amount.network_bytes,
+                        ..self.amount
+                    } == other.amount))
     }
 
     pub fn at(
@@ -424,22 +426,42 @@ impl Evaluator {
                     known.payload == payload,
                     "request payload conflicts with its admitted payload"
                 );
-                ensure!(charges.iter().all(|charge| known.charges.iter().any(|original| charge.projection_of(original))),
-                    "a retry must not add or change logical contributions");
-                if let Some((_, decision)) = known.decisions.iter().find(|(variant, _)| *variant == charges) {
+                ensure!(
+                    charges.iter().all(|charge| known
+                        .charges
+                        .iter()
+                        .any(|original| charge.projection_of(original))),
+                    "a retry must not add or change logical contributions"
+                );
+                if let Some((_, decision)) = known
+                    .decisions
+                    .iter()
+                    .find(|(variant, _)| *variant == charges)
+                {
                     return Ok(*decision);
                 }
-                if let Some((accepted, _)) = known.decisions.iter().find(|(_, decision)| *decision == Decision::Accepted) {
-                    ensure!(accepted.len() == charges.len()
-                        && charges.iter().all(|charge| accepted.iter().any(|old|
-                            charge.same_record(old) && charge.amount == old.amount)),
-                        "accepted request retried with different contributions");
+                if let Some((accepted, _)) = known
+                    .decisions
+                    .iter()
+                    .find(|(_, decision)| *decision == Decision::Accepted)
+                {
+                    ensure!(
+                        accepted.len() == charges.len()
+                            && charges.iter().all(|charge| accepted
+                                .iter()
+                                .any(|old| charge.same_record(old) && charge.amount == old.amount)),
+                        "accepted request retried with different contributions"
+                    );
                 }
             }
             let mut seen = HashSet::new();
             for charge in &charges {
                 ensure!(seen.insert(&charge.identity), "duplicate contribution");
-                for known in state.reservations.values().filter(|known| known.charge.identity == charge.identity) {
+                for known in state
+                    .reservations
+                    .values()
+                    .filter(|known| known.charge.identity == charge.identity)
+                {
                     ensure!(
                         known.charge.same_record(charge) && known.charge.amount == charge.amount,
                         "contribution payload conflicts with its reservation"
@@ -474,7 +496,10 @@ impl Evaluator {
             }
             let mut affected = HashSet::new();
             for charge in &charges {
-                if !state.reservations.contains_key(&(charge.identity.clone(), charge.day)) {
+                if !state
+                    .reservations
+                    .contains_key(&(charge.identity.clone(), charge.day))
+                {
                     let total = totals.entry(charge.day).or_default();
                     *total = total.add(charge.amount)?;
                     affected.insert(charge.day);
@@ -493,7 +518,10 @@ impl Evaluator {
             };
             if decision == Decision::Accepted {
                 for charge in &charges {
-                    if state.reservations.contains_key(&(charge.identity.clone(), charge.day)) {
+                    if state
+                        .reservations
+                        .contains_key(&(charge.identity.clone(), charge.day))
+                    {
                         continue;
                     }
                     state.generation = state
@@ -515,12 +543,15 @@ impl Evaluator {
             if let Some(known) = state.requests.get_mut(&request) {
                 known.decisions.push((charges, decision));
             } else {
-                state.requests.insert(request, Request {
-                    payload,
-                    decisions: vec![(charges.clone(), decision)],
-                    charges,
-                    seen_at: now,
-                });
+                state.requests.insert(
+                    request,
+                    Request {
+                        payload,
+                        decisions: vec![(charges.clone(), decision)],
+                        charges,
+                        seen_at: now,
+                    },
+                );
             }
             return Ok(decision);
         }
@@ -562,7 +593,13 @@ impl Evaluator {
 
     /// Whether a retry may publish this identity. A stable `Accepted` decision
     /// is not enough: a definite failure is terminal for the identity.
-    pub async fn publishable(&self, id: Uuid, ch_project: &str, identity: &Contribution, day: NaiveDate) -> bool {
+    pub async fn publishable(
+        &self,
+        id: Uuid,
+        ch_project: &str,
+        identity: &Contribution,
+        day: NaiveDate,
+    ) -> bool {
         let project = self.project(id, ch_project).await;
         project
             .state

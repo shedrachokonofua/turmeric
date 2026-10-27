@@ -345,11 +345,11 @@ not distributed strict-limit enforcement or spike detection.
 ### Quota evaluator core
 
 `turmeric-ingest::quota::Evaluator::{admit, finish, publishable, projected,
-refresh}` is the admission path shared by `/v1/batch` and replay. `admit`
-takes the request identity (`RequestId`), the fingerprint of the retained
-payload and the per-contribution `Charge`s, and returns `Accepted` or
-`Rejected`; `finish` records `DefiniteFailure`, `Ambiguous` or `Published`
-per contribution identity. The invariants are:
+refresh}` is the reusable core for batch and replay integration (endpoint
+wiring remains a dependent item). `admit` takes `RequestId`, a stable logical
+payload fingerprint and per-contribution `Charge`s. Fingerprints exclude
+attempt-dependent timestamp correction and quota body stripping. `finish`
+and `publishable` take both contribution identity and charge day.
 
 - Serialization. One mutex per project holds settings, the day baselines,
   residuals and the request log; the complete check-and-reserve runs under
@@ -359,15 +359,19 @@ per contribution identity. The invariants are:
   60 s per project, together with evidence. A failed read keeps the previous
   state and fails the decision. A change takes effect within 60 s plus one
   database round trip.
-- Identity and stability. A `RequestId` retried with a different payload
-  fingerprint, or a known contribution identity with a different
-  payload/day/amount, is an error, never a second admission. A retried
-  request receives its first decision while it is retained; an accepted
-  retry must resend exactly its charges, a rejected one may send a subset
-  (§8.1 degradation) and still charges no identity twice.
-- Attribution. A charge belongs to the retained record's UTC day (replay:
-  the chunk's `first_ts`), never the receipt day. A retry whose normalized
-  day moved is charged against the new day only.
+- Identity and stability. A request's logical fingerprint and each record's
+  logical fingerprint must remain unchanged. Decisions are retained for each
+  exact charge variant, including rejected variants: releasing capacity or
+  raising limits never changes an identical retry's decision. A rejected
+  request may try a distinct subset or `Charge::without_network_bodies()`
+  projection. Body stripping keeps the network UUID, logical fingerprint and
+  non-body counters; callers remove the actual fields before publication.
+  Once a projection is accepted, new variants may only change charge days.
+- Attribution. Reservations are keyed by contribution identity and UTC day
+  from retained record ts (replay `first_ts`). A moved retry reserves against
+  the new day's cap without cancelling the old day's residual: the old
+  attempt may already have published. Each day reconciles only its own
+  evidence and has independent definite/ambiguous/published outcomes.
 - Refresh. Before reading, the evaluator freezes every retained identity with
   its generation and charge day; one lock then replaces the per-day
   baselines. A reservation whose generation changed during the read keeps the
