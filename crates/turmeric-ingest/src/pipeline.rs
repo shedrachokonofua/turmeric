@@ -116,12 +116,29 @@ pub fn accept(
 }
 
 /// Authenticated, capped and session-bound input, before clock normalization.
+#[derive(Clone)]
 pub struct Validated {
     pub(crate) batch: Batch,
     pub(crate) claims: Claims,
 }
 
 impl Validated {
+    /// Project authenticated input before normalization/redaction. Network
+    /// headers and metadata remain; console excludes other error kinds.
+    pub(crate) fn project(&self, bodies: bool, console: bool) -> Self {
+        let mut input = self.clone();
+        if !bodies {
+            for record in &mut input.batch.network {
+                record.request_body = None;
+                record.response_body = None;
+            }
+        }
+        if !console {
+            input.batch.errors.retain(|record| record.kind != "console");
+        }
+        input
+    }
+
     pub fn normalize(
         self,
         facts: RequestFacts<'_>,

@@ -27,6 +27,7 @@ use turmeric_protocol::{SubjectKind, wire::Batch};
 use turmeric_store::usage::Contribution;
 use turmeric_token::Claims;
 use uuid::Uuid;
+use turmeric_protocol::warnings::WarningReason;
 
 use crate::{
     normalize::{self, Channels, RequestFacts},
@@ -43,6 +44,8 @@ pub struct Prepared {
     channels: Channels,
     decision: Decision,
     charges: Vec<Charge>,
+    reasons: Vec<WarningReason>,
+    received_at: DateTime<Utc>,
 }
 
 impl Prepared {
@@ -52,6 +55,18 @@ impl Prepared {
 
     pub fn decision(&self) -> Decision {
         self.decision
+    }
+
+    pub fn reasons(&self) -> &[WarningReason] {
+        &self.reasons
+    }
+
+    pub fn batch_id(&self) -> &str {
+        &self.channels.events.batch_id
+    }
+
+    pub fn received_at(&self) -> DateTime<Utc> {
+        self.received_at
     }
 }
 
@@ -128,9 +143,28 @@ impl Adapter {
             ensure!(known.fingerprint == fingerprint, "batch payload conflict");
             return Ok(known.prepared.clone());
         }
-        let mut channels = input
+        let (limits, usage) = self.evaluator.projected(project, &ch_project).await?;
+        let remove_bodies = limits.network_body_bytes.is_some_and(|limit| usage.network_body_bytes >= limit)
+            && input.batch.network.iter().any(|record| record.request_body.is_some() || record.response_body.is_some());
+        let mut reasons = Vec::new();
+        if remove_bodies {
+            reasons.push(WarningReason::NetworkBodiesRemoved);
+        }
+        let input = if remove_bodies { input.project(false, true) } else { input };
+        // Decide projections on metadata-only normalized input. Bodies are
+        // measured separately, never passed through normalization when removed.
+        let mut channels = input.project(false, true)
             .normalize(facts, received_at)
             .map_err(|error| anyhow::anyhow!("{}", error.error_key()))?;
+        let bodies: HashMap<_, _> = input.batch.network.iter().filter_map(|record| {
+            let id = Uuid::parse_str(&record.uuid).ok()?;
+            let body = |body: &turmeric_protocol::wire::CapturedBody| turmeric_protocol::ingested::IngestedBody {
+                body: body.body.as_deref().map(turmeric_protocol::redact::redact_text),
+                truncated: body.truncated,
+                original_size: body.original_size,
+            };
+            Some((id, (record.request_body.as_ref().map(body), record.response_body.as_ref().map(body))))
+        }).collect();
         let mut charges = Vec::new();
         let mut records = Vec::new();
         let mut seen = HashSet::new();
@@ -169,12 +203,10 @@ impl Adapter {
             &mut channels.network.records,
             Network,
             |record: &turmeric_protocol::ingested::IngestedNetworkRecord| Counters {
-                network_bytes: [&record.request_body, &record.response_body]
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|body| body.body.as_ref())
-                    .map(|body| body.len() as u64)
-                    .sum(),
+                network_bytes: bodies.get(&record.uuid).map_or(0, |(request, response)| {
+                    [request, response].into_iter().flatten()
+                        .filter_map(|body| body.body.as_ref()).map(|body| body.len() as u64).sum()
+                }),
                 ..Counters::default()
             }
         );
@@ -193,10 +225,16 @@ impl Adapter {
         collect!(&mut channels.vitals.records, Vital, |_| {
             Counters::default()
         });
+        for record in &mut channels.network.records {
+            if let Some((request, response)) = bodies.get(&record.uuid) {
+                record.request_body = request.clone();
+                record.response_body = response.clone();
+            }
+        }
         // Refuse before reserving when the batch cannot be published whole.
         pipeline::outbound(&channels, max_payload)
             .map_err(|error| anyhow::anyhow!("{}", error.error_key()))?;
-        let decision = self
+        let mut decision = self
             .evaluator
             .admit(
                 project,
@@ -206,10 +244,37 @@ impl Adapter {
                 charges.clone(),
             )
             .await?;
+        if decision == Decision::Rejected && charges.iter().any(|charge| charge.amount.network_bytes > 0) {
+            reasons.push(WarningReason::NetworkBodiesRemoved);
+            for record in &mut channels.network.records {
+                record.request_body = None;
+                record.response_body = None;
+            }
+            for charge in &mut charges {
+                charge.amount.network_bytes = 0;
+            }
+            decision = self.evaluator.admit(project, &ch_project,
+                RequestId::Batch(batch_id.clone()), fingerprint, charges.clone()).await?;
+        }
+        if decision == Decision::Rejected && channels.errors.records.iter().any(|record| record.kind == "console") {
+            reasons.push(WarningReason::ConsoleDropped);
+            let console: HashSet<_> = channels.errors.records.iter()
+                .filter(|record| record.kind == "console")
+                .map(|record| Contribution::Error(record.uuid)).collect();
+            channels.errors.records.retain(|record| record.kind != "console");
+            charges.retain(|charge| !console.contains(&charge.identity));
+            decision = self.evaluator.admit(project, &ch_project,
+                RequestId::Batch(batch_id.clone()), fingerprint, charges.clone()).await?;
+        }
+        if decision == Decision::Rejected {
+            reasons.push(WarningReason::EventsRejected);
+        }
         let prepared = Prepared {
             channels,
             decision,
             charges,
+            reasons,
+            received_at,
         };
         state.records.extend(records);
         state.requests.insert(
@@ -332,6 +397,10 @@ impl Adapter {
 fn logical_fingerprint(batch: &Batch, claims: &Claims) -> Result<Fingerprint> {
     DateTime::parse_from_rfc3339(&batch.sent_at)?;
     let mut batch = batch.clone();
+    for record in &mut batch.network {
+        record.request_body = None;
+        record.response_body = None;
+    }
     let epoch = DateTime::<Utc>::UNIX_EPOCH;
     batch.sent_at = epoch.to_rfc3339();
     for ts in batch

@@ -561,9 +561,10 @@ async fn network_body_projection_and_redaction_keep_one_identity() {
         )
         .await
         .unwrap();
-    assert_eq!(full.decision(), Decision::Rejected);
-    // Body stripping and a different redacted secret leave the logical record
-    // unchanged: the same identity, now within the zero-byte limit.
+    assert_eq!(full.decision(), Decision::Accepted);
+    assert_eq!(full.reasons(), &[turmeric_protocol::warnings::WarningReason::NetworkBodiesRemoved]);
+    assert!(full.channels().network.records[0].request_body.is_none());
+    // Body-free repacking and a different redacted secret keep one identity.
     let stripped = adapter
         .prepare(
             project,
