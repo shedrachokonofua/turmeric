@@ -14,7 +14,6 @@ use axum::{
     http::{Request, StatusCode, header},
 };
 use chrono::{DateTime, TimeZone, Utc};
-use futures_util::StreamExt as _;
 use http_body_util::BodyExt as _;
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
@@ -28,7 +27,7 @@ use turmeric_ingest::{
     handler::{self, AppState},
     normalize::RequestFacts,
     pipeline::{self, Limits, ProjectIdentity},
-    quota::{self, DatabaseSource, Decision, Evaluator, Outcome, UtcClock},
+    quota::{DatabaseSource, Decision, Evaluator, Outcome, UtcClock},
     stream::{self, StreamSettings},
 };
 use turmeric_protocol::SubjectKind;
