@@ -413,10 +413,10 @@ async fn partial_publication_and_terminal_failures() {
     let fixture = fixture(DAY, Some(10));
     let a = events(&fixture, 6);
     let b = events(&fixture, 4);
-    let request = request();
+    let original = request();
     assert_eq!(
         fixture
-            .admit(request.clone(), b"ab", vec![a.clone(), b.clone()])
+            .admit(original.clone(), b"ab", vec![a.clone(), b.clone()])
             .await
             .unwrap(),
         Decision::Accepted
@@ -496,7 +496,7 @@ async fn partial_publication_and_terminal_failures() {
     // failed contribution publishable.
     assert_eq!(
         fixture
-            .admit(request, b"ab", vec![a, b.clone()])
+            .admit(original, b"ab", vec![a, b.clone()])
             .await
             .unwrap(),
         Decision::Accepted
