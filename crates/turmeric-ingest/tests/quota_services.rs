@@ -224,7 +224,13 @@ async fn quota_evaluator_uses_durable_evidence_and_settings() {
         event(&clickhouse, &ch_project, event_id(reserved), clock.now()).await;
         harness
             .evaluator
-            .finish(id, &ch_project, &reserved.identity, reserved.day, Outcome::Published)
+            .finish(
+                id,
+                &ch_project,
+                &reserved.identity,
+                reserved.day,
+                Outcome::Published,
+            )
             .await
             .unwrap();
     }

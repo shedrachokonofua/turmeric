@@ -425,25 +425,49 @@ async fn partial_publication_and_terminal_failures() {
     );
     fixture
         .evaluator
-        .finish(fixture.project, "p", &a.identity, a.day, Outcome::Ambiguous)
+        .finish(
+            fixture.project,
+            "p",
+            &a.identity,
+            a.day,
+            Outcome::Ambiguous
+        )
         .await
         .unwrap();
     assert!(
         fixture
             .evaluator
-            .finish(fixture.project, "p", &a.identity, a.day, Outcome::DefiniteFailure)
+            .finish(
+                fixture.project,
+                "p",
+                &a.identity,
+                a.day,
+                Outcome::DefiniteFailure
+            )
             .await
             .is_err(),
         "an attempted publish cannot become a definite failure"
     );
     fixture
         .evaluator
-        .finish(fixture.project, "p", &b.identity, b.day, Outcome::DefiniteFailure)
+        .finish(
+            fixture.project,
+            "p",
+            &b.identity,
+            b.day,
+            Outcome::DefiniteFailure,
+        )
         .await
         .unwrap();
     fixture
         .evaluator
-        .finish(fixture.project, "p", &b.identity, b.day, Outcome::DefiniteFailure)
+        .finish(
+            fixture.project,
+            "p",
+            &b.identity,
+            b.day,
+            Outcome::DefiniteFailure,
+        )
         .await
         .unwrap();
     assert!(
@@ -461,7 +485,13 @@ async fn partial_publication_and_terminal_failures() {
     assert!(
         fixture
             .evaluator
-            .finish(fixture.project, "p", &b.identity, b.day, Outcome::Published)
+            .finish(
+                fixture.project,
+                "p",
+                &b.identity,
+                b.day,
+                Outcome::Published,
+            )
             .await
             .is_err()
     );
@@ -633,7 +663,13 @@ async fn rejected_variant_stays_rejected_after_capacity_changes() {
         Decision::Rejected
     );
     f.evaluator
-        .finish(f.project, "p", &a.identity, a.day, Outcome::DefiniteFailure)
+        .finish(
+            f.project,
+            "p",
+            &a.identity,
+            a.day,
+            Outcome::DefiniteFailure
+        )
         .await
         .unwrap();
     f.set_quota(Some(100)).await;
@@ -660,7 +696,9 @@ async fn body_removal_keeps_network_record_and_rejection_history() {
     let stripped = full.clone().without_network_bodies();
     let id = request();
     assert_eq!(
-        f.admit(id.clone(), b"network", vec![full.clone()]).await.unwrap(),
+        f.admit(id.clone(), b"network", vec![full.clone()])
+            .await
+            .unwrap(),
         Decision::Rejected
     );
     assert_eq!(
@@ -695,18 +733,28 @@ async fn moved_retry_keeps_independent_day_reservations() {
     let old = events(&f, 1);
     let id = request();
     assert_eq!(
-        f.admit(id.clone(), b"record", vec![old.clone()]).await.unwrap(),
+        f.admit(id.clone(), b"record", vec![old.clone()])
+            .await
+            .unwrap(),
         Decision::Accepted
     );
     f.clock.advance(Duration::days(1));
     let mut moved = old.clone();
     moved.day = f.clock.now().date_naive();
     assert_eq!(
-        f.admit(id.clone(), b"record", vec![moved.clone()]).await.unwrap(),
+        f.admit(id.clone(), b"record", vec![moved.clone()])
+            .await
+            .unwrap(),
         Decision::Accepted
     );
     f.evaluator
-        .finish(f.project, "p", &old.identity, old.day, Outcome::DefiniteFailure)
+        .finish(
+            f.project,
+            "p",
+            &old.identity,
+            old.day,
+            Outcome::DefiniteFailure,
+        )
         .await
         .unwrap();
     f.refresh().await;
@@ -733,7 +781,9 @@ async fn moved_retry_keeps_independent_day_reservations() {
         Decision::Accepted
     );
     assert_eq!(
-        f.admit(request(), b"other", vec![events(&f, 1)]).await.unwrap(),
+        f.admit(request(), b"other", vec![events(&f, 1)])
+            .await
+            .unwrap(),
         Decision::Rejected
     );
 }
