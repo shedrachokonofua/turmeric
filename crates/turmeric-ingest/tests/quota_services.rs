@@ -48,7 +48,7 @@ async fn event(client: &Client, project: &str, id: Uuid, ts: DateTime<Utc>) {
         .unwrap();
 }
 
-fn charge(clock: &TestClock, tag: &[u8], ts: DateTime<Utc>, events: u64) -> Charge {
+fn charge(tag: &[u8], ts: DateTime<Utc>, events: u64) -> Charge {
     Charge::at(
         Contribution::Event(Uuid::new_v4()),
         Fingerprint::of(tag),
@@ -179,9 +179,9 @@ async fn quota_evaluator_uses_durable_evidence_and_settings() {
     };
 
     // Default project_settings are unlimited.
-    let a = charge(&clock, b"a", clock.now(), 1);
-    let b = charge(&clock, b"b", clock.now(), 1);
-    let c = charge(&clock, b"c", clock.now(), 1);
+    let a = charge(b"a", clock.now(), 1);
+    let b = charge(b"b", clock.now(), 1);
+    let c = charge(b"c", clock.now(), 1);
     assert_eq!(
         harness
             .admit("abc", vec![a.clone(), b.clone(), c.clone()])
@@ -191,7 +191,7 @@ async fn quota_evaluator_uses_durable_evidence_and_settings() {
 
     // A limit written to Postgres is not visible until the cache expires.
     limit(&control, id, Some(1)).await;
-    let d = charge(&clock, b"d", clock.now(), 1);
+    let d = charge(b"d", clock.now(), 1);
     assert_eq!(
         harness.admit("d", vec![d.clone()]).await,
         Decision::Accepted,
@@ -200,7 +200,7 @@ async fn quota_evaluator_uses_durable_evidence_and_settings() {
     harness.refresh().await;
     assert_eq!(
         harness
-            .admit("e", vec![charge(&clock, b"e", clock.now(), 1)])
+            .admit("e", vec![charge(b"e", clock.now(), 1)])
             .await,
         Decision::Rejected,
         "after a refresh the real limit of 1 applies"
@@ -216,7 +216,7 @@ async fn quota_evaluator_uses_durable_evidence_and_settings() {
     harness.refresh().await;
     assert_eq!(
         harness
-            .admit("f", vec![charge(&clock, b"f", clock.now(), 1)])
+            .admit("f", vec![charge(b"f", clock.now(), 1)])
             .await,
         Decision::Rejected,
         "1 visible + 3 local residuals + 1 new exceeds 1"
@@ -258,14 +258,14 @@ async fn quota_evaluator_uses_durable_evidence_and_settings() {
     // Raising the limit in Postgres admits one more event: 4 visible + 1.
     limit(&control, id, Some(5)).await;
     clock.advance(Duration::seconds(61));
-    let g = charge(&clock, b"g", clock.now(), 1);
+    let g = charge(b"g", clock.now(), 1);
     assert_eq!(
         harness.admit("g", vec![g.clone()]).await,
         Decision::Accepted
     );
     assert_eq!(
         harness
-            .admit("h", vec![charge(&clock, b"h", clock.now(), 1)])
+            .admit("h", vec![charge(b"h", clock.now(), 1)])
             .await,
         Decision::Rejected
     );
@@ -283,7 +283,7 @@ async fn quota_evaluator_uses_durable_evidence_and_settings() {
     );
     assert_eq!(
         harness
-            .admit("i", vec![charge(&clock, b"i", clock.now(), 1)])
+            .admit("i", vec![charge(b"i", clock.now(), 1)])
             .await,
         Decision::Rejected
     );
@@ -302,20 +302,20 @@ async fn quota_evaluator_uses_durable_evidence_and_settings() {
     clock.set(at(tomorrow, 0) + Duration::seconds(30));
     assert_eq!(
         harness
-            .admit("late", vec![charge(&clock, b"late", at(today, 23), 1)])
+            .admit("late", vec![charge(b"late", at(today, 23), 1)])
             .await,
         Decision::Rejected
     );
     assert_eq!(
         harness
-            .admit("k", vec![charge(&clock, b"k", clock.now(), 5)])
+            .admit("k", vec![charge(b"k", clock.now(), 5)])
             .await,
         Decision::Accepted,
         "the new day has no durable usage"
     );
     assert_eq!(
         harness
-            .admit("l", vec![charge(&clock, b"l", clock.now(), 1)])
+            .admit("l", vec![charge(b"l", clock.now(), 1)])
             .await,
         Decision::Rejected
     );
@@ -325,7 +325,7 @@ async fn quota_evaluator_uses_durable_evidence_and_settings() {
     clock.advance(Duration::seconds(61));
     assert_eq!(
         harness
-            .admit("j", vec![charge(&clock, b"j", clock.now(), 1000)])
+            .admit("j", vec![charge(b"j", clock.now(), 1000)])
             .await,
         Decision::Accepted
     );
