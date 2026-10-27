@@ -1028,6 +1028,21 @@ async fn capture_channels_redeliver_once_and_aggregate_one_session() {
         .unwrap();
     assert_eq!(all_usage.events, 2, "a repeated event insert counts once");
     assert_eq!(all_usage.sessions, 1, "one session across both batches");
+    assert_eq!(
+        turmeric_store::usage::read(&client, &project, previous)
+            .await
+            .unwrap()
+            .sessions,
+        1,
+        "merged session state still belongs to the earlier day"
+    );
+    assert_eq!(
+        turmeric_store::usage::read(&client, &project, current)
+            .await
+            .unwrap()
+            .sessions,
+        0
+    );
     let quota = turmeric_store::usage::Quota::from(&ProjectSettings {
         max_events_per_day: Some(1),
         max_replay_bytes_per_day: Some(120),
