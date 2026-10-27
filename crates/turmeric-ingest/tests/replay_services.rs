@@ -635,6 +635,17 @@ async fn quota_adapter_storage_ownership_and_index_failure() {
         exact
     );
     consume_index(&js, &clickhouse, &ch).await;
+    let fresh_retry = Adapter::new(evaluator.clone());
+    let recovered = fresh_retry
+        .prepare(project, second.clone(), &storage)
+        .await
+        .unwrap();
+    assert_eq!(recovered.decision(), Decision::Accepted);
+    assert_eq!(recovered.chunk().first_ts, second.first_ts);
+    fresh_retry
+        .store_and_publish(project, &recovered, &storage, &active, &lookup(), &js, 65536)
+        .await
+        .unwrap();
     evaluator.refresh(project, &ch).await.unwrap();
     assert_eq!(
         evaluator
