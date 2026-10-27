@@ -7,7 +7,7 @@ use uuid::Uuid;
 async fn event(client: &Client, project: &str, id: Uuid, token: &str) {
     client.query("INSERT INTO turmeric.events (project_id, uuid, ts, expire_at) VALUES (?, toUUID(?), now64(3), now() + INTERVAL 1 DAY)")
         .bind(project).bind(id.to_string())
-        .with_setting("insert_deduplication_token", token)
+        .with_setting("insert_deduplication_token", format!("{project}:{token}"))
         .with_setting("deduplicate_blocks_in_dependent_materialized_views", "1")
         .execute().await.unwrap();
 }
@@ -80,13 +80,23 @@ async fn durable_evidence_tracks_only_included_contributions() {
     client.query("INSERT INTO turmeric.usage_daily (project_id, day, contribution, network_body_bytes) VALUES (?, today(), ?, 3)")
         .bind(&project).bind(Contribution::Network(network).key()).execute().await.unwrap();
     let amount = usage::read_evidence(&client, &project, range, &[Contribution::Network(network)])
-        .await.unwrap();
+        .await
+        .unwrap();
     assert_eq!(amount.usage.network_body_bytes, 3);
     assert_eq!(amount.visible[0].usage.network_body_bytes, 3);
-    assert_eq!(10_u64.saturating_sub(amount.visible[0].usage.network_body_bytes), 7);
+    assert_eq!(
+        10_u64.saturating_sub(amount.visible[0].usage.network_body_bytes),
+        7
+    );
 
-    client.query("OPTIMIZE TABLE turmeric.usage_daily FINAL").execute().await.unwrap();
-    let merged = usage::read_evidence(&client, &project, range, &candidates).await.unwrap();
+    client
+        .query("OPTIMIZE TABLE turmeric.usage_daily FINAL")
+        .execute()
+        .await
+        .unwrap();
+    let merged = usage::read_evidence(&client, &project, range, &candidates)
+        .await
+        .unwrap();
     assert_eq!(merged.usage.events, 2);
     assert_eq!(merged.visible.len(), 2);
 
