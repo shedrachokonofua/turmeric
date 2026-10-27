@@ -1016,6 +1016,18 @@ async fn capture_channels_redeliver_once_and_aggregate_one_session() {
     .await
     .unwrap();
     assert_eq!(today_usage.events, 1, "the late event belongs to yesterday");
+    for table in ["events", "sessions", "usage_daily"] {
+        client
+            .query(&format!("OPTIMIZE TABLE turmeric.{table} FINAL"))
+            .execute()
+            .await
+            .unwrap();
+    }
+    let all_usage = turmeric_store::usage::read(&client, &project, range)
+        .await
+        .unwrap();
+    assert_eq!(all_usage.events, 2, "a repeated event insert counts once");
+    assert_eq!(all_usage.sessions, 1, "one session across both batches");
     let quota = turmeric_store::usage::Quota::from(&ProjectSettings {
         max_events_per_day: Some(1),
         max_replay_bytes_per_day: Some(120),

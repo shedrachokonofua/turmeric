@@ -582,14 +582,15 @@ async fn store_chunk(
         {
             turmeric_objects::PutOutcome::Created => {
                 asset_written = asset_written.saturating_add(asset.bytes.len() as u64);
+                asset_accounted = asset_accounted.saturating_add(asset.bytes.len() as u64);
             }
             turmeric_objects::PutOutcome::AlreadyExists => {
                 deduped = deduped.saturating_add(asset.bytes.len() as u64);
+                let meta = objects.head(&asset.key).await?;
+                if meta.accounting_owner.as_deref() == Some(object_key) {
+                    asset_accounted = asset_accounted.saturating_add(meta.size);
+                }
             }
-        }
-        let meta = objects.head(&asset.key).await?;
-        if meta.accounting_owner.as_deref() == Some(object_key) {
-            asset_accounted = asset_accounted.saturating_add(meta.size);
         }
     }
     let sealed = turmeric_store::replay::seal_chunk(dek, object_key, &chunk.plaintext)?;
