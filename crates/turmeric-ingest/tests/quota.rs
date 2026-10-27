@@ -10,7 +10,7 @@ use turmeric_ingest::quota::*;
 use turmeric_store::usage::{Contribution, DayRange, Evidence, Quota, Usage, VisibleContribution};
 use uuid::Uuid;
 
-const DAY: &str = "2026-10-27T23:59:30Z";
+const DAY: &str = "2026-10-27T12:00:00Z";
 
 struct TestClock(AtomicI64);
 
@@ -391,7 +391,7 @@ async fn limits_rollover_and_late_record_days() {
     // UTC rollover: the new day starts empty; the previous day's reservations
     // do not count against it, and records dated before it keep charging it.
     fixture.set_quota(Some(5)).await;
-    fixture.clock.advance(Duration::seconds(61));
+    fixture.clock.advance(Duration::hours(12));
     assert_eq!(
         fixture
             .admit(request(), b"new-day", vec![events(&fixture, 5)])
