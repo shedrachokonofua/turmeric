@@ -76,6 +76,121 @@ pub async fn read(client: &Client, project: &str, range: DayRange) -> Result<Usa
         .await?)
 }
 
+/// Stable, project-scoped identity of one accepted record, not a batch or attempt.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Contribution {
+    Event(uuid::Uuid),
+    Network(uuid::Uuid),
+    Error(uuid::Uuid),
+    Vital(uuid::Uuid),
+    /// Chunk object key: owns ciphertext and assets first created for this chunk.
+    Replay(String),
+}
+
+impl Contribution {
+    pub fn key(&self) -> String {
+        match self {
+            Self::Event(id) => format!("events:{id}"),
+            Self::Network(id) => format!("network:{id}"),
+            Self::Error(id) => format!("errors:{id}"),
+            Self::Vital(id) => format!("vitals:{id}"),
+            Self::Replay(key) => format!("replay:{key}"),
+        }
+    }
+}
+
+/// Counters already included for a requested identity on this UTC day.
+/// May be smaller than a local reservation; subtract amounts, not identities.
+#[derive(Debug)]
+pub struct VisibleContribution {
+    pub contribution: Contribution,
+    pub day: NaiveDate,
+    pub usage: Usage,
+}
+
+/// One usage_daily snapshot. Sessions are deliberately zero: session states are
+/// independently materialized and are not admission quota counters.
+#[derive(Debug)]
+pub struct Evidence {
+    pub usage: Usage,
+    pub visible: Vec<VisibleContribution>,
+}
+
+#[derive(clickhouse::Row, serde::Deserialize)]
+struct EvidenceRow {
+    day: String,
+    contribution: String,
+    events: u64,
+    network_records: u64,
+    network_body_bytes: u64,
+    errors: u64,
+    console_records: u64,
+    vitals: u64,
+    replay_bytes_stored: u64,
+}
+
+impl Usage {
+    fn checked_add(&mut self, other: &Self) -> Result<()> {
+        macro_rules! add {
+            ($($field:ident),*) => {$(
+                self.$field = self.$field.checked_add(other.$field)
+                    .ok_or_else(|| anyhow::anyhow!("usage overflow: {}", stringify!($field)))?;
+            )*};
+        }
+        add!(events, network_records, network_body_bytes, errors, console_records,
+            vitals, replay_bytes_stored, sessions);
+        Ok(())
+    }
+}
+
+/// Read durable quota counters and exactly their included local contributions.
+/// A single table scan supplies both; never join source rows or read evidence
+/// after totals. Missing identities (including historical anonymous rows) prove
+/// nothing. Callers freeze their candidate ledger before starting this read.
+pub async fn read_evidence(
+    client: &Client,
+    project: &str,
+    range: DayRange,
+    candidates: &[Contribution],
+) -> Result<Evidence> {
+    ensure!(range.start < range.end, "usage range must be nonempty");
+    let keys: Vec<String> = candidates.iter().map(Contribution::key).collect();
+    let rows = client.query(
+        "SELECT toString(day) AS day, if(has(?, contribution), contribution, '') AS identity, \
+         sum(events) AS events, sum(network_records) AS network_records, \
+         sum(network_body_bytes) AS network_body_bytes, sum(errors) AS errors, \
+         sum(console_records) AS console_records, sum(vitals) AS vitals, \
+         sum(replay_bytes_stored) AS replay_bytes_stored FROM turmeric.usage_daily \
+         WHERE project_id = ? AND day >= toDate(?) AND day < toDate(?) \
+         GROUP BY day, identity",
+    ).bind(&keys).bind(project).bind(range.start.to_string()).bind(range.end.to_string())
+        .fetch_all::<EvidenceRow>().await?;
+    let mut evidence = Evidence { usage: Usage::default(), visible: Vec::new() };
+    for row in rows {
+        let usage = Usage {
+            events: row.events,
+            network_records: row.network_records,
+            network_body_bytes: row.network_body_bytes,
+            errors: row.errors,
+            console_records: row.console_records,
+            vitals: row.vitals,
+            replay_bytes_stored: row.replay_bytes_stored,
+            sessions: 0,
+        };
+        evidence.usage.checked_add(&usage)?;
+        if !row.contribution.is_empty() {
+            let index = keys.iter().position(|key| key == &row.contribution)
+                .ok_or_else(|| anyhow::anyhow!("unexpected contribution"))?;
+            evidence.visible.push(VisibleContribution {
+                contribution: candidates[index].clone(),
+                day: row.day.parse()?,
+                usage,
+            });
+        }
+    }
+    Ok(evidence)
+}
+
 /// Per-UTC-day limits from project settings; `None` is unlimited.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Quota {
