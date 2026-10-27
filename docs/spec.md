@@ -413,6 +413,43 @@ This is a local accounting guarantee, not distributed strict-limit
 enforcement and not spike detection; bursts that fit within the writer's lag
 are admitted up to the cap.
 
+### Batch preparation adapter
+
+`turmeric-ingest::batch_quota::{Adapter, Prepared}` is the service-usable
+layer over the evaluator for SDK batches (HTTP endpoint wiring and
+degradation remain a dependent item). `Adapter::prepare` takes only
+pipeline-validated input, so authentication precedes any usage lookup. Its
+first database access is the admission read. `Prepared` is read-only:
+`channels()` and `decision()` expose the retained normalized channels and the
+admission decision, and callers cannot mutate either.
+
+- Retained retries. The first normalized payload and decision of a batch id
+  are retained for 48 h and returned unchanged to an exact logical retry,
+  including a rejected decision after capacity is released or a limit is
+  raised. A changed logical payload under the same batch id is a conflict.
+  Preparing the same logical batch concurrently on one replica yields one
+  decision because preparation serializes per project.
+- Logical fingerprints. The batch fingerprint is SHA-256 over its redacted,
+  normalized records with the delivery attempt, raw and receipt-corrected
+  timestamps, server request enrichment properties and network bodies
+  removed. A new attempt, a changed `sent_at`, receipt-time skew, a changed
+  User-Agent or body stripping therefore keep one identity; a changed record
+  payload, including a changed redacted URL, conflicts. Record fingerprints
+  use the same canonical form.
+- Record identities. An admitted record's first payload fingerprint and ts
+  are retained through its charge day + 2, matching reservation retention.
+  A repacked retry inside that window keeps the retained ts, and therefore
+  its charge day, even after UTC midnight; after it, the record is evaluated
+  against durable usage under its new day.
+- Outcomes. Publication is serial per non-empty channel: `Ambiguous` before
+  submitting, `Published` after PubAck, so cancellation or a lost PubAck
+  conservatively retains usage. `DefiniteFailure` is terminal, is valid only
+  for proven unattempted data, and blocks republishing the retained
+  acceptance. Channel outcomes are independent; `publishable` is true only
+  while every retained contribution is still publishable. A channel whose
+  serialized payload exceeds the NATS cap refuses the whole batch before
+  reservation.
+
 
 ### NATS JetStream (Turmeric's own cluster)
 
