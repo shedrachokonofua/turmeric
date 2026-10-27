@@ -199,9 +199,7 @@ async fn quota_evaluator_uses_durable_evidence_and_settings() {
     );
     harness.refresh().await;
     assert_eq!(
-        harness
-            .admit("e", vec![charge(b"e", clock.now(), 1)])
-            .await,
+        harness.admit("e", vec![charge(b"e", clock.now(), 1)]).await,
         Decision::Rejected,
         "after a refresh the real limit of 1 applies"
     );
@@ -215,9 +213,7 @@ async fn quota_evaluator_uses_durable_evidence_and_settings() {
         .unwrap();
     harness.refresh().await;
     assert_eq!(
-        harness
-            .admit("f", vec![charge(b"f", clock.now(), 1)])
-            .await,
+        harness.admit("f", vec![charge(b"f", clock.now(), 1)]).await,
         Decision::Rejected,
         "1 visible + 3 local residuals + 1 new exceeds 1"
     );
@@ -264,9 +260,7 @@ async fn quota_evaluator_uses_durable_evidence_and_settings() {
         Decision::Accepted
     );
     assert_eq!(
-        harness
-            .admit("h", vec![charge(b"h", clock.now(), 1)])
-            .await,
+        harness.admit("h", vec![charge(b"h", clock.now(), 1)]).await,
         Decision::Rejected
     );
 
@@ -282,9 +276,7 @@ async fn quota_evaluator_uses_durable_evidence_and_settings() {
             .await
     );
     assert_eq!(
-        harness
-            .admit("i", vec![charge(b"i", clock.now(), 1)])
-            .await,
+        harness.admit("i", vec![charge(b"i", clock.now(), 1)]).await,
         Decision::Rejected
     );
     event(&clickhouse, &ch_project, event_id(&g), clock.now()).await;
@@ -307,16 +299,12 @@ async fn quota_evaluator_uses_durable_evidence_and_settings() {
         Decision::Rejected
     );
     assert_eq!(
-        harness
-            .admit("k", vec![charge(b"k", clock.now(), 5)])
-            .await,
+        harness.admit("k", vec![charge(b"k", clock.now(), 5)]).await,
         Decision::Accepted,
         "the new day has no durable usage"
     );
     assert_eq!(
-        harness
-            .admit("l", vec![charge(b"l", clock.now(), 1)])
-            .await,
+        harness.admit("l", vec![charge(b"l", clock.now(), 1)]).await,
         Decision::Rejected
     );
 
