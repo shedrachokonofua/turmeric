@@ -43,34 +43,35 @@ async fn retained_retries_conflicts_rollover_and_outcomes() {
     let project = Uuid::new_v4();
     let id = Uuid::new_v4();
     let first = adapter.prepare(project, validated("p", "b", id, "a", start, start, 1), RequestFacts::default(), start, 65536).await.unwrap();
-    assert_eq!(first.decision, Decision::Accepted);
+    assert_eq!(first.decision(), Decision::Accepted);
     let rejected_id = Uuid::new_v4();
     let rejected = adapter.prepare(project, validated("p", "r", rejected_id, "a", start, start, 1), RequestFacts::default(), start, 65536).await.unwrap();
-    assert_eq!(rejected.decision, Decision::Rejected);
-    assert!(rejected.outbound(65536).is_err());
+    assert_eq!(rejected.decision(), Decision::Rejected);
+    assert!(adapter.outbound(project, &rejected, 65536).await.is_err());
     adapter.finish(project, &first, SubjectKind::Events, Outcome::Ambiguous).await.unwrap();
     assert!(adapter.finish(project, &first, SubjectKind::Events, Outcome::DefiniteFailure).await.is_err());
     clock.0.fetch_add(120, Ordering::SeqCst);
     evaluator.refresh(project, "p").await.unwrap();
     let now = clock.now();
     let retry = adapter.prepare(project, validated("p", "b", id, "a", start, now, 2), RequestFacts::default(), now, 65536).await.unwrap();
-    assert_eq!(retry.channels, first.channels);
-    assert_eq!(retry.outbound(65536).unwrap(), first.outbound(65536).unwrap());
+    assert_eq!(retry.channels(), first.channels());
+    assert_eq!(adapter.outbound(project, &retry, 65536).await.unwrap(), adapter.outbound(project, &first, 65536).await.unwrap());
     let rejected_retry = adapter.prepare(project, validated("p", "r", rejected_id, "a", start, now, 2), RequestFacts::default(), now, 65536).await.unwrap();
-    assert_eq!(rejected_retry.decision, Decision::Rejected);
+    assert_eq!(rejected_retry.decision(), Decision::Rejected);
     assert!(adapter.prepare(project, validated("p", "b", id, "changed", start, now, 2), RequestFacts::default(), now, 65536).await.is_err());
     assert!(adapter.prepare(project, validated("p", "other", id, "changed", start, now, 2), RequestFacts::default(), now, 65536).await.is_err());
     let repacked = adapter.prepare(project, validated("p", "repacked", id, "a", start, now, 2), RequestFacts::default(), now, 65536).await.unwrap();
-    assert_eq!(repacked.channels.events.events[0].ts, start);
+    assert_eq!(repacked.channels().events.events[0].ts, start);
     let fresh = adapter.prepare(project, validated("p", "fresh", Uuid::new_v4(), "a", now, now, 1), RequestFacts::default(), now, 65536).await.unwrap();
-    assert_eq!(fresh.decision, Decision::Accepted);
+    assert_eq!(fresh.decision(), Decision::Accepted);
     adapter.finish(project, &fresh, SubjectKind::Events, Outcome::DefiniteFailure).await.unwrap();
     assert!(!adapter.publishable(project, &fresh).await);
+    assert!(adapter.outbound(project, &fresh, 65536).await.is_err());
     assert!(adapter.publishable(project, &first).await);
     clock.0.fetch_add(Duration::hours(49).num_seconds(), Ordering::SeqCst);
     let now = clock.now();
     let expired = adapter.prepare(project, validated("p", "b", id, "changed", now, now, 1), RequestFacts::default(), now, 65536).await.unwrap();
-    assert_eq!(expired.decision, Decision::Accepted);
+    assert_eq!(expired.decision(), Decision::Accepted);
 }
 
 #[tokio::test]
@@ -84,7 +85,7 @@ async fn concurrent_batches_reserve_additively() {
     for _ in 0..10 {
         let adapter = adapter.clone();
         tasks.push(tokio::spawn(async move {
-            adapter.prepare(project, validated("p", &Uuid::new_v4().to_string(), Uuid::new_v4(), "a", start, start, 1), RequestFacts::default(), start, 65536).await.unwrap().decision
+            adapter.prepare(project, validated("p", &Uuid::new_v4().to_string(), Uuid::new_v4(), "a", start, start, 1), RequestFacts::default(), start, 65536).await.unwrap().decision()
         }));
     }
     let mut accepted = 0;

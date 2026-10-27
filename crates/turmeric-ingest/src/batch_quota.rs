@@ -16,17 +16,15 @@ use crate::{
 
 #[derive(Clone)]
 pub struct Prepared {
-    pub channels: Channels,
-    pub decision: Decision,
+    channels: Channels,
+    decision: Decision,
     charges: Vec<Charge>,
 }
 
 impl Prepared {
-    pub fn outbound(&self, max_payload: usize) -> Result<Vec<pipeline::Outbound>> {
-        ensure!(self.decision == Decision::Accepted, "batch was rejected");
-        pipeline::outbound(&self.channels, max_payload)
-            .map_err(|error| anyhow::anyhow!("{}", error.error_key()))
-    }
+    pub fn channels(&self) -> &Channels { &self.channels }
+
+    pub fn decision(&self) -> Decision { self.decision }
 }
 
 struct Retained {
@@ -55,7 +53,7 @@ impl Adapter {
     /// cancellation conservatively retains usage, including a lost PubAck.
     pub async fn publish(&self, project: Uuid, batch: &Prepared, js: &async_nats::jetstream::Context, max_payload: usize) -> Result<()> {
         ensure!(self.publishable(project, batch).await, "batch is not publishable");
-        for message in batch.outbound(max_payload)? {
+        for message in self.outbound(project, batch, max_payload).await? {
             self.finish(project, batch, message.kind, Outcome::Ambiguous).await?;
             let mut headers = async_nats::HeaderMap::new();
             headers.insert(async_nats::header::NATS_MESSAGE_ID, message.msg_id.as_str());
@@ -66,6 +64,12 @@ impl Adapter {
     }
     pub fn new(evaluator: Arc<Evaluator>, clock: Arc<dyn Clock>) -> Self {
         Self { evaluator, clock, projects: Mutex::new(HashMap::new()) }
+    }
+    /// Serialize only while every retained contribution remains publishable.
+    pub async fn outbound(&self, project: Uuid, batch: &Prepared, max_payload: usize) -> Result<Vec<pipeline::Outbound>> {
+        ensure!(self.publishable(project, batch).await, "batch is not publishable");
+        pipeline::outbound(&batch.channels, max_payload)
+            .map_err(|error| anyhow::anyhow!("{}", error.error_key()))
     }
 
     /// Call only with pipeline-validated input. No usage lookup precedes authentication.
@@ -80,9 +84,21 @@ impl Adapter {
     ) -> Result<Prepared> {
         let ch_project = input.claims.project.clone();
         let batch_id = input.batch.batch_id.clone();
-        let mut logical = serde_json::to_value(&input.batch)?;
+        // Fingerprint redacted logical records at client time, before receipt-time
+        // correction. Transport metadata and request enrichment are not identity.
+        let logical_time = DateTime::parse_from_rfc3339(&input.batch.sent_at)?.with_timezone(&Utc);
+        let logical_batch = serde_json::from_value(serde_json::to_value(&input.batch)?)?;
+        let logical_channels = crate::normalize::normalize_batch(logical_batch, &input.claims, RequestFacts::default(), logical_time)?;
+        let mut logical = serde_json::to_value(&logical_channels.events)?;
         logical.as_object_mut().unwrap().remove("attempt");
-        let fingerprint = Fingerprint::of(&serde_json::to_vec(&(logical, &input.claims.session_id, &input.claims.user))?);
+        for record in logical["events"].as_array_mut().unwrap() {
+            record["properties"].as_object_mut().unwrap().remove("$delivery_attempt");
+        }
+        let mut other = Vec::new();
+        for records in [serde_json::to_value(&logical_channels.network.records)?, serde_json::to_value(&logical_channels.errors.records)?, serde_json::to_value(&logical_channels.vitals.records)?] {
+            other.push(records);
+        }
+        let fingerprint = Fingerprint::of(&serde_json::to_vec(&(logical, other))?);
         let mut channels = input.normalize(facts, received_at)
             .map_err(|error| anyhow::anyhow!("{}", error.error_key()))?;
         let state = self.projects.lock().await.entry((project, ch_project.clone())).or_default().clone();
@@ -114,7 +130,10 @@ impl Adapter {
                     }
                     let amount = ($amount)(&*record);
                     charges.push(Charge::at(identity.clone(), payload, record.ts, amount));
-                    let expires = state.records.get(&identity).map_or(now + RETENTION, |known| known.2);
+                    let expires = state.records.get(&identity).map_or(
+                        (record.ts.date_naive() + chrono::Days::new(3)).and_hms_opt(0, 0, 0).unwrap().and_utc(),
+                        |known| known.2,
+                    );
                     records.push((identity, (payload, record.ts, expires)));
                 }
             };
