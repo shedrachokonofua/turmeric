@@ -7,6 +7,7 @@ pub mod normalize;
 pub mod pipeline;
 pub mod quota;
 pub mod replay;
+pub mod replay_quota;
 pub mod sdk_asset;
 pub mod serve;
 pub mod stream;

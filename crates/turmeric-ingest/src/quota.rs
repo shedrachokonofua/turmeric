@@ -565,6 +565,28 @@ impl Evaluator {
         }
     }
 
+    /// Reduce a replay upper bound only after storage proves exact ownership.
+    /// Keep the durable amount reserved even when index publication fails.
+    pub async fn settle_replay(
+        &self,
+        id: Uuid,
+        ch_project: &str,
+        charge: &Charge,
+        bytes: u64,
+    ) -> Result<()> {
+        ensure!(matches!(charge.identity, Contribution::Replay(_)), "not replay");
+        let project = self.project(id, ch_project).await;
+        let mut state = project.state.lock().await;
+        let reservation = state.reservations.get_mut(&(charge.identity.clone(), charge.day))
+            .ok_or_else(|| anyhow::anyhow!("unknown reservation"))?;
+        ensure!(reservation.charge.payload == charge.payload && bytes <= reservation.charge.amount.replay_bytes, "invalid replay settlement");
+        ensure!(reservation.outcome != Some(Outcome::DefiniteFailure), "replay cancelled");
+        let reduction = reservation.charge.amount.replay_bytes - bytes;
+        reservation.charge.amount.replay_bytes = bytes;
+        reservation.residual.replay_bytes = reservation.residual.replay_bytes.saturating_sub(reduction);
+        Ok(())
+    }
+
     /// Records one contribution/day's publication outcome. A moved retry
     /// never releases another day's residual. Mark PubAck-confirmed records
     /// `Published`, uncertain attempts `Ambiguous`, and only proven unattempted

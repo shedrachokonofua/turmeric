@@ -445,3 +445,67 @@ async fn duplicate_retry_shared_asset_and_shred_are_durable() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn quota_adapter_storage_ownership_and_index_failure() {
+    use turmeric_control::{Actor, Control, NewProject, ProjectSettings};
+    use turmeric_ingest::{quota::*, replay_quota::Adapter};
+    let _stream = STREAM.lock().await;
+    let Some((storage, js, clickhouse)) = services().await else { return };
+    let control = Control::connect(&required("TURMERIC_DATABASE_URL").unwrap()).await.unwrap();
+    control.migrate().await.unwrap();
+    let suffix = Uuid::new_v4().simple().to_string();
+    let org = control.create_org(&suffix, "Replay quota", &Actor::Platform).await.unwrap();
+    let created = control.create_project(NewProject {
+        org_id: org.id, slug: "quota".into(), name: "Quota".into(),
+        ch_project_id: format!("quota-{suffix}"), origins: vec![ORIGIN.into()],
+        settings: ProjectSettings::default(),
+    }, &Actor::Platform).await.unwrap();
+    let project = created.project.id;
+    let ch = created.project.ch_project_id;
+    let evaluator = Arc::new(Evaluator::new(Arc::new(DatabaseSource { control, clickhouse: clickhouse.clone() }), Arc::new(UtcClock)));
+    let adapter = Adapter::new(evaluator.clone());
+    let identity = turmeric_ingest::pipeline::ProjectIdentity { project_id: ch.clone(), allowed_origins: vec![ORIGIN.into()] };
+    let limits = Limits { max_raw_bytes: 4096, max_decompressed_bytes: 4096, max_events_per_batch: 500, max_json_depth: 32 };
+    let replay_limits = ReplayLimits { max_raw_bytes: 4096, max_decompressed_bytes: 4096, asset_min_bytes: 256 };
+    let keys = |kid: &str| (kid == "k1").then(|| SIGNING_KEY.to_vec());
+    let accept = |session: &str, id, css: &str| {
+        let body = chunk(session, id, css);
+        turmeric_ingest::replay::accept(&limits, &identity, &replay_limits, &keys,
+            turmeric_ingest::replay::ChunkRequest { token: &token(&ch, session), origin: ORIGIN, body: body.as_bytes(), gzipped: false, received_at: chrono::Utc::now() }).unwrap()
+    };
+    let css = "q".repeat(300);
+    let first = accept("quota-first", Uuid::new_v4(), &css);
+    let second = accept("quota-second", Uuid::new_v4(), &css);
+    // Both reserve before either conditional asset write: only the winner owns it.
+    let (a, b) = tokio::join!(adapter.prepare(project, first.clone(), &storage), adapter.prepare(project, second.clone(), &storage));
+    let (a, b) = (a.unwrap(), b.unwrap());
+    assert_eq!(a.decision(), Decision::Accepted);
+    let upper = first.plaintext.len() as u64 + second.plaintext.len() as u64 + 56 + 600;
+    assert_eq!(evaluator.projected(project, &ch).await.unwrap().1.replay_bytes_stored, upper);
+    let active = Kek { kid: "rk1".into(), key: KEK_KEY };
+    // A real storage success followed by a rejected oversized index must retain usage.
+    assert!(adapter.store_and_publish(project, &a, &storage, &active, &lookup(), &js, 1).await.is_err());
+    assert!(adapter.cancel(project, &a).await.is_err());
+    adapter.store_and_publish(project, &b, &storage, &active, &lookup(), &js, 65536).await.unwrap();
+    adapter.store_and_publish(project, &a, &storage, &active, &lookup(), &js, 65536).await.unwrap();
+    let exact = upper - 300;
+    assert_eq!(evaluator.projected(project, &ch).await.unwrap().1.replay_bytes_stored, exact);
+    consume_index(&js, &clickhouse, &ch).await;
+    consume_index(&js, &clickhouse, &ch).await;
+    evaluator.refresh(project, &ch).await.unwrap();
+    assert_eq!(evaluator.projected(project, &ch).await.unwrap().1.replay_bytes_stored, exact);
+    let retry = adapter.prepare(project, first.clone(), &storage).await.unwrap();
+    assert_eq!(retry.chunk().first_ts, first.first_ts);
+    let mut conflict = first.clone();
+    conflict.plaintext.push(b' ');
+    assert!(adapter.prepare(project, conflict.clone(), &storage).await.is_err());
+    // A fresh process must also refuse a durable key with another logical payload.
+    let fresh = Adapter::new(evaluator.clone());
+    conflict.chunk_id = first.chunk_id;
+    assert!(fresh.prepare(project, conflict, &storage).await.is_err());
+    let cancel = adapter.prepare(project, accept("quota-cancel", Uuid::new_v4(), ""), &storage).await.unwrap();
+    adapter.cancel(project, &cancel).await.unwrap();
+    assert!(adapter.store_and_publish(project, &cancel, &storage, &active, &lookup(), &js, 65536).await.is_err());
+    assert_eq!(evaluator.projected(project, &ch).await.unwrap().1.replay_bytes_stored, exact);
+}

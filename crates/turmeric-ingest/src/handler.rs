@@ -440,7 +440,7 @@ async fn replay_inner(
             );
         }
     };
-    let stored = match store_chunk(objects, &chunk, &object_key, &dek).await {
+    let stored = match crate::replay_quota::store_chunk(objects, &chunk, &object_key, &dek).await {
         Ok(stored) => stored,
         Err(error) => {
             tracing::warn!(error = %error, "ingest: replay store failed");
@@ -546,77 +546,6 @@ async fn replay_inner(
     finish(state, origins, origin.as_ref(), StatusCode::OK)
 }
 
-struct StoredChunk {
-    /// Ciphertext size, whether this request wrote it or a retry found it.
-    bytes: u64,
-    /// Stable attribution recovered from asset metadata on retry.
-    accounted: u64,
-    /// Ciphertext and asset bytes this request wrote.
-    written: u64,
-    /// Extracted asset bytes already present, including on a new chunk.
-    deduped: u64,
-    /// Whether this request wrote the chunk object.
-    chunk_written: bool,
-}
-
-/// Writes each extracted asset once, then the sealed chunk once. A retry finds
-/// both already there and writes nothing.
-async fn store_chunk(
-    objects: &turmeric_objects::Storage,
-    chunk: &crate::replay::AcceptedChunk,
-    object_key: &str,
-    dek: &[u8; turmeric_protocol::replay_crypto::DEK_LEN],
-) -> anyhow::Result<StoredChunk> {
-    let mut deduped = 0u64;
-    let mut asset_written = 0u64;
-    let mut asset_accounted = 0u64;
-    for asset in chunk.dedupe.assets.values() {
-        match objects
-            .put_if_absent_owned(
-                &asset.key,
-                Bytes::from(asset.bytes.clone()),
-                Some("application/octet-stream"),
-                Some(object_key),
-            )
-            .await?
-        {
-            turmeric_objects::PutOutcome::Created => {
-                asset_written = asset_written.saturating_add(asset.bytes.len() as u64);
-                asset_accounted = asset_accounted.saturating_add(asset.bytes.len() as u64);
-            }
-            turmeric_objects::PutOutcome::AlreadyExists => {
-                deduped = deduped.saturating_add(asset.bytes.len() as u64);
-                let meta = objects.head(&asset.key).await?;
-                if meta.accounting_owner.as_deref() == Some(object_key) {
-                    asset_accounted = asset_accounted.saturating_add(meta.size);
-                }
-            }
-        }
-    }
-    let sealed = turmeric_store::replay::seal_chunk(dek, object_key, &chunk.plaintext)?;
-    let mut bytes = sealed.len() as u64;
-    let chunk_written = match objects
-        .put_if_absent(
-            object_key,
-            Bytes::from(sealed),
-            Some("application/octet-stream"),
-        )
-        .await?
-    {
-        turmeric_objects::PutOutcome::Created => bytes,
-        turmeric_objects::PutOutcome::AlreadyExists => {
-            bytes = objects.head(object_key).await?.size;
-            0
-        }
-    };
-    Ok(StoredChunk {
-        bytes,
-        accounted: bytes.saturating_add(asset_accounted),
-        written: chunk_written.saturating_add(asset_written),
-        deduped: if chunk_written == 0 { 0 } else { deduped },
-        chunk_written: chunk_written != 0,
-    })
-}
 
 fn reject_chunk(
     state: &AppState,
