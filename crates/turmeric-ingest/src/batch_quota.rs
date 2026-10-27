@@ -144,6 +144,19 @@ impl Adapter {
             return Ok(known.prepared.clone());
         }
         let (limits, usage) = self.evaluator.projected(project, &ch_project).await?;
+        let mut reserved_network = HashMap::new();
+        for record in &input.batch.network {
+            let Ok(uuid) = Uuid::parse_str(&record.uuid) else {
+                continue;
+            };
+            let identity = Contribution::Network(uuid);
+            if let Some(known) = state.records.get(&identity) {
+                let charge = Charge::at(identity, known.payload, known.ts, Counters::default());
+                if let Some(charge) = self.evaluator.retained_charge(project, &ch_project, &charge).await {
+                    reserved_network.insert(uuid, charge);
+                }
+            }
+        }
         let remove_bodies = limits
             .network_body_bytes
             .is_some_and(|limit| usage.network_body_bytes >= limit)
@@ -151,16 +164,23 @@ impl Adapter {
                 .batch
                 .network
                 .iter()
-                .any(|record| record.request_body.is_some() || record.response_body.is_some());
+                .any(|record| {
+                    !Uuid::parse_str(&record.uuid).is_ok_and(|id| reserved_network.contains_key(&id))
+                        && (record.request_body.is_some() || record.response_body.is_some())
+                });
         let mut reasons = Vec::new();
         if remove_bodies {
             reasons.push(WarningReason::NetworkBodiesRemoved);
         }
-        let input = if remove_bodies {
-            input.project(false, true)
-        } else {
-            input
-        };
+        let mut input = input;
+        if remove_bodies {
+            for record in &mut input.batch.network {
+                if !Uuid::parse_str(&record.uuid).is_ok_and(|id| reserved_network.contains_key(&id)) {
+                    record.request_body = None;
+                    record.response_body = None;
+                }
+            }
+        }
         // Decide projections on metadata-only normalized input. Bodies are
         // measured separately, never passed through normalization when removed.
         let mut channels = input
@@ -265,6 +285,13 @@ impl Adapter {
         // Refuse before reserving when the batch cannot be published whole.
         pipeline::outbound(&channels, max_payload)
             .map_err(|error| anyhow::anyhow!("{}", error.error_key()))?;
+        for charge in &mut charges {
+            if let Contribution::Network(id) = &charge.identity {
+                if let Some(retained) = reserved_network.get(id) {
+                    *charge = retained.clone();
+                }
+            }
+        }
         let mut decision = self
             .evaluator
             .admit(
@@ -276,15 +303,19 @@ impl Adapter {
             )
             .await?;
         if decision == Decision::Rejected
-            && charges.iter().any(|charge| charge.amount.network_bytes > 0)
+            && charges.iter().any(|charge| matches!(&charge.identity, Contribution::Network(id) if !reserved_network.contains_key(id)) && charge.amount.network_bytes > 0)
         {
             reasons.push(WarningReason::NetworkBodiesRemoved);
             for record in &mut channels.network.records {
-                record.request_body = None;
-                record.response_body = None;
+                if !reserved_network.contains_key(&record.uuid) {
+                    record.request_body = None;
+                    record.response_body = None;
+                }
             }
             for charge in &mut charges {
-                charge.amount.network_bytes = 0;
+                if matches!(&charge.identity, Contribution::Network(id) if !reserved_network.contains_key(id)) {
+                    charge.amount.network_bytes = 0;
+                }
             }
             decision = self
                 .evaluator
