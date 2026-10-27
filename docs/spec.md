@@ -342,150 +342,133 @@ from retry clock normalization require per-day reservations and evidence, not
 identity-only cancellation. These are local cached accounting guarantees,
 not distributed strict-limit enforcement or spike detection.
 
-### Quota evaluator core
+### Quota admission, adapters and bounds
 
-`turmeric-ingest::quota::Evaluator::{admit, finish, publishable, projected,
-refresh}` is the reusable core for batch and replay integration (endpoint
-wiring remains a dependent item). `admit` takes `RequestId`, a stable logical
-payload fingerprint and per-contribution `Charge`s. Fingerprints exclude
-attempt-dependent timestamp correction and quota body stripping. `finish`
-and `publishable` take both contribution identity and charge day.
+One ingest process owns one `quota::Evaluator`, shared by
+`batch_quota::Adapter` and `replay_quota::Adapter`. These are service-usable
+preparation/publication APIs, not just ledger helpers. HTTP quota responses,
+degradation and warning integration remain separate (item 110); the existing
+HTTP handlers do not yet enforce these admission decisions.
 
-- Serialization. One mutex per project holds settings, the day baselines,
-  residuals and the request log; the complete check-and-reserve runs under
-  it, so admissions of one project on one replica are additive and never
-  interleave.
-- Settings. Live `project_settings` (NULL unlimited) is read at most once per
-  60 s per project, together with evidence. A failed read keeps the previous
-  state and fails the decision. A change takes effect within 60 s plus one
-  database round trip.
-- Identity and stability. A request's logical fingerprint and each record's
-  logical fingerprint must remain unchanged. Decisions are retained for each
-  exact charge variant, including rejected variants: releasing capacity or
-  raising limits never changes an identical retry's decision. A rejected
-  request may try a distinct subset or `Charge::without_network_bodies()`
-  projection. Body stripping keeps the network UUID, logical fingerprint and
-  non-body counters; callers remove the actual fields before publication.
-  Once a projection is accepted, new variants may only change charge days.
-- Attribution. Reservations are keyed by contribution identity and UTC day
-  from retained record ts (replay `first_ts`). A moved retry reserves against
-  the new day's cap without cancelling the old day's residual: the old
-  attempt may already have published. Each day reconciles only its own
-  evidence and has independent definite/ambiguous/published outcomes.
-- Refresh. Before reading, the evaluator freezes every retained identity with
-  its generation and charge day; one lock then replaces the per-day
-  baselines. A reservation whose generation changed during the read keeps the
-  residual set at admission, so admission during a refresh is never retired
-  by a snapshot that predates it.
-- Residual. Per frozen identity and day, `max(reserved - visible, 0)` per
-  dimension. Only evidence for the same identity and day reduces a residual;
-  any increase elsewhere (another replica, duplicate inserts) saturates at
-  zero and neither retires the identity nor refunds a rejected request.
-  `DefiniteFailure` zeroes the residual; `Ambiguous` and `Published` keep
-  `max(reserved - visible, 0)`.
-- Retention and restart. Request decisions live for 48 h (twice the SDK
-  outbox); batch identities for their charge day + 2, past the 25 h
-  backdating horizon; replay identities for the process lifetime because
-  replay accepts any `first_ts`. The ledger is in memory: a restart forgets
-  decisions and residuals, and later retries are evaluated against durable
-  usage alone.
+Authentication precedes admission reads: batch preparation takes
+`pipeline::Validated`; replay preparation takes `replay::accept` output.
+Prepared payloads and decisions are read-only. One project mutex in the
+evaluator serializes the complete check-and-reserve across both adapters.
+NULL settings mean unlimited. Settings and evidence are refreshed together on
+a cache miss or after 60 seconds, or explicitly through `refresh`. Failed
+reads fail admission without installing a partial baseline. Cache age starts
+at refresh initiation; database latency and scheduling have no finite bound,
+so 60 seconds is not an end-to-end propagation deadline. Retained retries can
+return their previous decision without refreshing settings.
 
-Overshoot bounds, per limited dimension and UTC day:
+For each quota dimension and UTC day, projected usage is durable usage plus
+the sum of local residuals. Refresh freezes contribution identities, days and
+generations before reading `usage_daily`, then atomically replaces baselines.
+Each unchanged frozen reservation becomes `max(reserved - visible, 0)` per
+dimension. Reservations admitted or changed during the read retain their
+current residual. Unrelated usage never releases a reservation; excess evidence
+for the same identity saturates at zero, not a credit. Identity remains known
+after reconciliation. A refresh replaces totals rather than accumulating them.
 
-- One replica with an unchanged setting admits at most `cap`: a charge is
-  accepted only if durable usage plus every retained residual plus the charge
-  is at most `cap`, and residuals already count every accepted record the
-  writer has not materialized. Durable usage therefore cannot exceed `cap`,
-  and a request larger than `cap` is rejected even on an empty day.
-- The excess accepted-but-not-durable usage is bounded by `cap`, in amounts,
-  not in time: with unbounded writer lag it persists for unbounded time, and
-  no finite staleness bound makes the ledger exact.
-- `N` replicas each admit up to `cap`, so aggregate durable usage can reach
-  `N × cap`; no replica sees another's residuals, and duplicate stores of the
-  same records add further metered usage. A replica that restarts can
-  re-admit up to `cap` until fresh evidence arrives.
-- Settings changes are not linearized. Raising a cap or switching from a
-  value to NULL takes effect within the cache window; lowering a cap, or
-  switching from NULL, can be exceeded without a byte bound during that
-  window, and by up to the previous cap per dimension otherwise.
+Batch lifecycle:
 
-This is a local accounting guarantee, not distributed strict-limit
-enforcement and not spike detection; bursts that fit within the writer's lag
-are admitted up to the cap.
+- Preparation serializes per project and retains the first normalized channels
+  and decision for 48 hours after first preparation. Identical logical retries
+  return them unchanged, including rejections after a limit increase or release.
+  Changed logical payload under a retained batch ID is a conflict.
+- SHA-256 fingerprints cover redacted normalized records, excluding delivery
+  attempt, raw/corrected timestamps, request enrichment and network bodies.
+  Fingerprinting validates without the receipt-dependent age horizon; only
+  first preparation applies that horizon. Retained retries remain valid after
+  their records age past 25 hours. Changed record payloads, including redacted
+  URLs, conflict; changing attempt, receipt skew or User-Agent does not.
+- Record fingerprints and first retained `ts` survive through charge day + 2
+  (expire at UTC midnight starting day + 3). Repacked records within that
+  window retain their original day, including across midnight. After expiry,
+  normalization and durable usage govern a new admission.
+- Each non-empty channel must fit the NATS cap before reservation. Publication
+  marks its contributions `Ambiguous` before submit and `Published` after
+  PubAck. Channel outcomes are independent: partial publication and lost PubAck
+  keep all possibly published usage. `DefiniteFailure` releases only proven
+  unattempted data, is terminal, and blocks republishing that retained acceptance.
 
-### Batch preparation adapter
+Replay lifecycle:
 
-`turmeric-ingest::batch_quota::{Adapter, Prepared}` is the service-usable
-layer over the evaluator for SDK batches (HTTP endpoint wiring and
-degradation remain a dependent item). `Adapter::prepare` takes only
-pipeline-validated input, so authentication precedes any usage lookup. Its
-first database access is the admission read. `Prepared` is read-only:
-`channels()` and `decision()` expose the retained normalized channels and the
-admission decision, and callers cannot mutate either.
+- The adapter retains the first authenticated chunk and decision for its
+  process lifetime, including rejected chunks. Fingerprints include the logical
+  chunk payload and `first_ts`/`last_ts`, but not receipt time. Changed payload
+  under the same chunk identity conflicts.
+- Before writes, HEAD recovers the exact ciphertext size and assets whose
+  accounting-owner metadata names this chunk. Reserve ciphertext (plaintext
+  length + 28 when absent), owned assets, and every absent asset. This is an
+  upper bound until conditional creation establishes shared-asset ownership.
+- `store_and_publish` serializes retries per retained chunk and marks ambiguity
+  before session creation or object writes. Partial asset writes, interrupted
+  chunk writes, storage errors and index submit/PubAck failures retain possible
+  usage. Cancellation releases only an unattempted reservation and is terminal.
+- Successful storage settles downward to ciphertext plus owned assets; only
+  proven foreign ownership releases the shared-asset difference. Retries use
+  recovered sizes, not newly written bytes. Fresh adapters sharing the evaluator
+  may prepare a smaller HEAD-proven charge, but the existing upper bound remains
+  reserved until storage settles. Growth and payload changes conflict; the
+  original accepted decision survives settlement.
+- Chunk conditional creation stores the logical fingerprint in accounting-owner
+  metadata. Preparation and conditional-put losers reject a different payload
+  before publishing its index. Legacy chunks without metadata fail closed on
+  upload retries; their read path is unchanged. Published index evidence
+  reconciles the settled amount on refresh.
 
-- Retained retries. The first normalized payload and decision of a batch id
-  are retained for 48 h and returned unchanged to an exact logical retry,
-  including a rejected decision after capacity is released or a limit is
-  raised. A changed logical payload under the same batch id is a conflict.
-  Preparing the same logical batch concurrently on one replica yields one
-  decision because preparation serializes per project.
-- Logical fingerprints. The batch fingerprint is SHA-256 over its redacted,
-  normalized records with the delivery attempt, raw and receipt-corrected
-  timestamps, server request enrichment properties and network bodies
-  removed. A new attempt, a changed `sent_at`, receipt-time skew, a changed
-  User-Agent or body stripping therefore keep one identity; a changed record
-  payload, including a changed redacted URL, conflicts. Record fingerprints
-  use the same canonical form. Fingerprinting validates and redacts records
-  without the receipt-dependent age horizon; only a first preparation applies
-  that horizon. An unchanged retained retry cannot conflict when its records
-  age past 25 hours.
-- Record identities. An admitted record's first payload fingerprint and ts
-  are retained through its charge day + 2, matching reservation retention.
-  A repacked retry inside that window keeps the retained ts, and therefore
-  its charge day, even after UTC midnight; after it, the record is evaluated
-  against durable usage under its new day.
-- Outcomes. Publication is serial per non-empty channel: `Ambiguous` before
-  submitting, `Published` after PubAck, so cancellation or a lost PubAck
-  conservatively retains usage. `DefiniteFailure` is terminal, is valid only
-  for proven unattempted data, and blocks republishing the retained
-  acceptance. Channel outcomes are independent; `publishable` is true only
-  while every retained contribution is still publishable. A channel whose
-  serialized payload exceeds the NATS cap refuses the whole batch before
-  reservation.
+Attribution and retention:
 
-### Replay preparation adapter
+Reservations and evidence are keyed by contribution and UTC charge day from
+retained batch `ts` or replay `first_ts`, never receipt time. Midnight resets
+the day being projected, not outstanding old-day usage. Replay accepts arbitrary
+`first_ts`: admission reads that day even outside the usual three-day batch
+window, and refresh continues reading days with retained reservations. At the
+core API, a changed charge day reserves on the new day without cancelling a
+possibly published old-day attempt. Each day has independent evidence/outcomes.
+Adapters instead preserve their retained timestamps as described above.
 
-`turmeric-ingest::replay_quota::{Adapter, Prepared}` retains authenticated
-`replay::accept` output and the first admission decision for the process
-lifetime. Use the same evaluator as batch admission. Endpoint quota response
-and degradation wiring remains separate (item 110).
+Evaluator request-variant decisions last 48 hours. An exact rejected variant
+stays rejected; the core can evaluate a distinct subset or body-free network
+projection. Once accepted, variants cannot add contributions. Adapters retain
+their complete prepared decisions rather than automatically choosing degradation.
+Batch reservations survive through charge day + 2; replay reservations survive
+for the evaluator's lifetime. State is in memory: restart loses local decisions,
+fingerprints and residuals. Object metadata recovers replay ownership, not a
+distributed admission decision. Durable usage remains metered after restart.
 
-Before writing, reserve the exact sealed chunk length plus every absent asset
-and every asset already attributed to this chunk. An absent asset is an upper
-bound: another chunk can win its conditional creation. After successful storage,
-settle downward to ciphertext plus assets whose metadata names this chunk.
-Only proven foreign ownership releases that difference. Retries recover these
-amounts with HEAD, not the current request's newly written byte count.
-Fresh adapters sharing the evaluator may lower a replay charge on retry, down
-to the amount HEAD proves, even before storage settles: another chunk may have
-won the shared asset meanwhile. A retry can never exceed its retained
-reservation or original request, so growth and changed payloads stay conflicts.
-The reservation keeps the pre-storage upper bound until storage settles exact
-ownership, and the original accepted decision survives that settlement.
+Exact scope of bounds, per dimension and UTC day:
 
-`store_and_publish` serializes attempts for each retained chunk and marks the
-reservation ambiguous before session creation or object writes. Partial asset
-errors, interrupted chunk writes and failed index publication retain possible
-usage. `cancel` releases only an unattempted reservation and makes it terminal.
-It cannot release after any storage attempt. Successful publication records a
-published outcome; ClickHouse evidence reconciles it on refresh.
+- With fixed finite cap `C`, one uninterrupted evaluator admits new unique
+  charges only when durable baseline plus every retained residual plus the new
+  charges is at most `C`. A charge larger than `C` is rejected on an empty day.
+  This is a bound on local admitted amounts, assuming retained accounting and
+  no unaccounted external/duplicate writes, not a bound on arbitrary durable
+  inserts. Already admitted retries do not reserve again.
+- Starting with common durable usage `D <= C`, `N` independent evaluators can
+  each reserve up to `C - D` before seeing the others. Their unique admissions
+  plus that baseline can reach `D + N * (C - D)` (at most `N * C`); excess above
+  `C` can reach `(N - 1) * (C - D)`. They do not share residuals or a lock.
+- The accepted-but-not-visible amount within that scope is at most the admitted
+  amount (at most `C` locally from an empty day), not bounded in elapsed time.
+  Writer lag, outages and refresh latency can be unbounded. No finite lag-time
+  guarantee or spike detector is provided.
+- Duplicate stores are additional metered usage, not additional reservations.
+  JetStream and ClickHouse deduplication have finite windows; retries outside
+  them can write again. Restarts, expired batch accounting, bypassing adapters,
+  or arbitrary repeated duplicate writes invalidate a global `N * C` bound.
+  Repeated restarts during invisible usage can each reopen capacity, so there
+  is no finite aggregate bound without bounding those admission epochs/retries.
+- Cap changes are not linearized across replicas. Lowering a finite old cap
+  does not undo old admissions; during stale-cache admission, the old cap still
+  governs each evaluator. The applicable amount bound is the old cap per
+  uninterrupted evaluator, not the new one. A previous unlimited setting has
+  no finite amount bound. Raising caps or setting NULL affects new admissions
+  after refresh, not retained rejections. External durable usage can already
+  exceed either cap; new charges cannot repair it.
 
-Chunk conditional creation stores the logical fingerprint in accounting-owner
-metadata. Both preparation and conditional-put losers reject a different
-fingerprint before publishing an index for another payload. Legacy chunks
-without this metadata cannot prove their full logical identity and fail closed
-on upload retries; their existing read path is unchanged.
-
+These are local cached accounting guarantees, not distributed strict limits.
 
 ### NATS JetStream (Turmeric's own cluster)
 
