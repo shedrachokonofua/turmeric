@@ -896,6 +896,7 @@ async fn capture_channels_redeliver_once_and_aggregate_one_session() {
         );
     }
     let now = Utc::now();
+    let today = now.date_naive();
     let mut events = batch(&project, "events", 1);
     events.events[0].session_id = "sdk-session".into();
     events.events[0].ts = now;
@@ -974,7 +975,6 @@ async fn capture_channels_redeliver_once_and_aggregate_one_session() {
     );
     // A separate batch for the same session must not add a session. An older
     // event moves its start day, even after aggregate parts have been merged.
-    let today = Utc::now().date_naive();
     let yesterday = today.pred_opt().unwrap();
     let mut late = batch(&project, "late", 1);
     late.events[0].session_id = "sdk-session".into();
@@ -1008,13 +1008,9 @@ async fn capture_channels_redeliver_once_and_aggregate_one_session() {
             .sessions,
         0
     );
-    let today_usage = turmeric_store::usage::read(
-        &client,
-        &project,
-        turmeric_store::usage::DayRange::today(Utc::now()).unwrap(),
-    )
-    .await
-    .unwrap();
+    let today_usage = turmeric_store::usage::read(&client, &project, current)
+        .await
+        .unwrap();
     assert_eq!(today_usage.events, 1, "the late event belongs to yesterday");
     for table in ["events", "sessions", "usage_daily"] {
         client
