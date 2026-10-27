@@ -123,11 +123,11 @@ async fn router(
     storage: Storage,
     js: jetstream::Context,
     metrics: turmeric_telemetry::Metrics,
-) -> (axum::Router, String) {
+) -> (axum::Router, axum::Router, String) {
     let (projects, project) = test_support::projects(ORIGIN, SIGNING_KEY)
         .await
         .expect("database configured");
-    let router = handler::router(AppState {
+    let state = AppState {
         limits: Arc::new(Limits {
             max_raw_bytes: 512,
             max_decompressed_bytes: 4096,
@@ -153,8 +153,13 @@ async fn router(
             },
             lookup: Arc::new(|kid: &str| (kid == "rk1").then_some(KEK_KEY)),
         }),
+    };
+    let app = handler::router(state.clone());
+    let unavailable = handler::router(AppState {
+        jetstream: None,
+        ..state
     });
-    (router, project)
+    (app, unavailable, project)
 }
 
 async fn post(app: &axum::Router, token: &str, body: String) -> axum::response::Response {
@@ -247,9 +252,28 @@ async fn duplicate_retry_shared_asset_and_shred_are_durable() {
     let second = format!("s-{}", &Uuid::new_v4().simple().to_string()[..16]);
     let stylesheet = "a".repeat(300);
     let metrics = turmeric_telemetry::Metrics::in_memory();
-    let (app, project) = router(storage.clone(), js.clone(), metrics.clone()).await;
+    let (app, unavailable, project) = router(storage.clone(), js.clone(), metrics.clone()).await;
     let id = Uuid::new_v4();
     let body = chunk(&first, id, &stylesheet);
+    // Persist objects without publishing an index. The connected retry must
+    // recover asset ownership; there is no earlier message for NATS to dedupe.
+    assert_eq!(
+        post(&unavailable, &token(&project, &first), body.clone())
+            .await
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let key = replay::chunk_key(&project, &first, 0, &id.to_string()).expect("key");
+    let assets = storage.list(&format!("assets/{project}/")).await.unwrap();
+    assert_eq!(assets.len(), 1);
+    let asset = storage.head(&assets[0].key).await.unwrap();
+    assert_eq!(asset.accounting_owner.as_deref(), Some(key.as_str()));
+    let durable_bytes = storage.head(&key).await.unwrap().size + asset.size;
+    assert_eq!(asset.size, stylesheet.len() as u64);
+    assert_eq!(
+        metrics.snapshot().counter("turmeric.replay.bytes_stored", &[]),
+        durable_bytes
+    );
     assert_eq!(
         post(&app, &token(&project, &first), body.clone())
             .await
@@ -294,6 +318,15 @@ async fn duplicate_retry_shared_asset_and_shred_are_durable() {
     );
     consume_index(&js, &clickhouse, &project).await;
     assert_eq!(index_rows(&clickhouse, &project).await, 1);
+    let recovered = turmeric_store::usage::read(
+        &clickhouse,
+        &project,
+        turmeric_store::usage::DayRange::today(chrono::Utc::now()).unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(recovered.replay_bytes_stored, durable_bytes);
+    assert_eq!(recovered.sessions, 1);
     let assets = storage
         .list(&format!("assets/{project}/"))
         .await
