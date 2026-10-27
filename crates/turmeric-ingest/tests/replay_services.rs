@@ -191,6 +191,7 @@ async fn consume_index(js: &jetstream::Context, clickhouse: &Client, project: &s
     let created = stream.cached_info().created.unix_timestamp_nanos();
     let consumer = stream
         .create_consumer(jetstream::consumer::pull::Config {
+            durable_name: Some(format!("usage-{project}")),
             filter_subject: ingest_subject(project, SubjectKind::ReplayIndex),
             ack_policy: jetstream::consumer::AckPolicy::Explicit,
             ..Default::default()
