@@ -31,9 +31,7 @@ const MAX_NAK_DELAY: Duration = Duration::from_secs(60);
 #[derive(Clone)]
 pub struct WriterSettings {
     pub consumer_name: String,
-    pub network_days: u32,
-    pub retention_days: u32,
-    pub projects: Option<std::sync::Arc<turmeric_control::RetentionCache>>,
+    pub projects: std::sync::Arc<turmeric_control::RetentionCache>,
     pub metrics: Metrics,
     pub object_storage: Option<turmeric_objects::Storage>,
     pub symbolicator: std::sync::Arc<tokio::sync::Mutex<turmeric_symbolicate::Symbolicator>>,
@@ -204,24 +202,18 @@ pub async fn store(
         ($ty:ty) => {
             match serde_json::from_slice::<$ty>(&message.payload) {
                 Ok(batch) => {
-                    let retention = match &settings.projects {
-                        None => turmeric_control::Retention {
-                            retention_days: settings.retention_days,
-                            network_days: settings.network_days,
-                        },
-                        Some(projects) => match projects.resolve(&batch.project_id).await {
-                            Ok(Some(retention)) => retention,
-                            Ok(None) => {
-                                settings.metrics.record_worker_resolution_error("unknown_project");
-                                tracing::error!(sequence, project = %batch.project_id, "ch-writer: unknown project, dead-lettering batch");
-                                return Ok(Disposition::Term);
-                            }
-                            Err(_) => {
-                                settings.metrics.record_worker_resolution_error("database");
-                                tracing::error!(sequence, project = %batch.project_id, "ch-writer: project lookup failed, retrying batch");
-                                return Ok(Disposition::Nak(nak_delay(info.delivered)));
-                            }
-                        },
+                    let retention = match settings.projects.resolve(&batch.project_id).await {
+                        Ok(Some(retention)) => retention,
+                        Ok(None) => {
+                            settings.metrics.record_worker_resolution_error("unknown_project");
+                            tracing::error!(sequence, project = %batch.project_id, "ch-writer: unknown project, dead-lettering batch");
+                            return Ok(Disposition::Term);
+                        }
+                        Err(_) => {
+                            settings.metrics.record_worker_resolution_error("database");
+                            tracing::error!(sequence, project = %batch.project_id, "ch-writer: project lookup failed, retrying batch");
+                            return Ok(Disposition::Nak(nak_delay(info.delivered)));
+                        }
                     };
                     (batch, retention)
                 },

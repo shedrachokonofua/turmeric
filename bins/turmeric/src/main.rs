@@ -460,9 +460,8 @@ fn run_worker(config: &Config) -> Result<()> {
                     turmeric_telemetry::metrics(),
                 ),
             ));
-            let projects = Some(std::sync::Arc::new(turmeric_control::RetentionCache::new(
-                control.clone(),
-            )));
+            let projects =
+                std::sync::Arc::new(turmeric_control::RetentionCache::new(control.clone()));
             let (stop, mut stopped) = tokio::sync::watch::channel(false);
             let mirror = tokio::spawn(turmeric_store::definitions::run(
                 control,
@@ -476,8 +475,6 @@ fn run_worker(config: &Config) -> Result<()> {
                 clickhouse_client(config),
                 turmeric_store::writer::WriterSettings {
                     consumer_name: turmeric_protocol::CONSUMER_CH_WRITER.to_owned(),
-                    network_days: config.retention.network_days,
-                    retention_days: 30,
                     projects,
                     metrics: turmeric_telemetry::metrics(),
                     object_storage: storage,

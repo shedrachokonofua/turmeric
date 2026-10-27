@@ -196,9 +196,7 @@ async fn uploaded_map_symbolicates_the_inserted_error_row() {
     let metrics = turmeric_telemetry::Metrics::in_memory();
     let settings = WriterSettings {
         consumer_name: format!("sym-{project}"),
-        network_days: 30,
-        retention_days: 365,
-        projects: None,
+        projects: std::sync::Arc::new(turmeric_control::RetentionCache::new(state.control.clone())),
         metrics: metrics.clone(),
         object_storage: Some(storage),
         symbolicator: std::sync::Arc::new(tokio::sync::Mutex::new(

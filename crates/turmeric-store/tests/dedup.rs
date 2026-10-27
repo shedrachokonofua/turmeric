@@ -25,6 +25,38 @@ use turmeric_protocol::{
 use turmeric_store::writer::{self, WriterSettings};
 use uuid::Uuid;
 
+async fn project_retention(project: &str) -> std::sync::Arc<RetentionCache> {
+    let url = std::env::var("TURMERIC_DATABASE_URL").expect("database configured");
+    let control = Control::connect(&url).await.expect("connects control");
+    control.migrate().await.expect("migrates control");
+    let org = control
+        .create_org(
+            &Uuid::new_v4().simple().to_string(),
+            "test",
+            &Actor::Platform,
+        )
+        .await
+        .expect("creates org");
+    control
+        .create_project(
+            NewProject {
+                org_id: org.id,
+                slug: project.into(),
+                name: "test".into(),
+                ch_project_id: project.into(),
+                origins: vec!["https://app.test".into()],
+                settings: ProjectSettings {
+                    retention_days: RETENTION_DAYS,
+                    ..Default::default()
+                },
+            },
+            &Actor::Platform,
+        )
+        .await
+        .expect("creates project");
+    std::sync::Arc::new(RetentionCache::new(control))
+}
+
 #[derive(clickhouse::Row, Deserialize)]
 struct Expiry {
     #[serde(with = "clickhouse::serde::chrono::datetime")]
@@ -130,9 +162,7 @@ async fn worker_uses_project_retention_and_dead_letters_unknown_projects() {
                 .expect("creates consumer");
             let settings = WriterSettings {
                 consumer_name: "retention".into(),
-                network_days: 30,
-                retention_days: 365,
-                projects: Some(cache.clone()),
+                projects: cache.clone(),
                 metrics: turmeric_telemetry::Metrics::in_memory(),
                 object_storage: None,
                 symbolicator: test_symbolicator(),
@@ -222,9 +252,7 @@ async fn worker_uses_project_retention_and_dead_letters_unknown_projects() {
     let metrics = turmeric_telemetry::Metrics::in_memory();
     let settings = WriterSettings {
         consumer_name: "retention".into(),
-        network_days: 30,
-        retention_days: 365,
-        projects: Some(cache.clone()),
+        projects: cache.clone(),
         metrics: metrics.clone(),
         object_storage: None,
         symbolicator: test_symbolicator(),
@@ -534,9 +562,7 @@ async fn a_redelivered_stream_message_creates_no_duplicates() {
     let metrics = turmeric_telemetry::Metrics::in_memory();
     let settings = WriterSettings {
         consumer_name: format!("redeliver-{project}"),
-        network_days: 30,
-        retention_days: RETENTION_DAYS,
-        projects: None,
+        projects: project_retention(&project).await,
         metrics: metrics.clone(),
         object_storage: None,
         symbolicator: test_symbolicator(),
@@ -544,14 +570,10 @@ async fn a_redelivered_stream_message_creates_no_duplicates() {
 
     let mut messages = consumer.messages().await.expect("messages");
     let first = messages.next().await.expect("a delivery").expect("ok");
-    // The retention window overflows the event timestamp before any row is
-    // written, so the failure path is observable without a broken ClickHouse.
-    let failing = WriterSettings {
-        retention_days: u32::MAX,
-        metrics: metrics.clone(),
-        ..settings.clone()
-    };
-    let failed = writer::store(&client, &failing, created_nanos, &first)
+    // A real transport failure must NAK without inserting; redelivery then uses
+    // the same database retention and deduplication token against ClickHouse.
+    let unavailable = turmeric_store::client("http://127.0.0.1:1", "default", "");
+    let failed = writer::store(&unavailable, &settings, created_nanos, &first)
         .await
         .expect("a rejected insert is settled, not fatal");
     assert!(matches!(failed, writer::Disposition::Nak(_)));
@@ -623,9 +645,7 @@ async fn an_undecodable_payload_is_terminated_not_redelivered() {
         .unix_timestamp_nanos();
     let settings = WriterSettings {
         consumer_name: format!("garbage-{project}"),
-        network_days: 30,
-        retention_days: RETENTION_DAYS,
-        projects: None,
+        projects: project_retention(&project).await,
         metrics: turmeric_telemetry::Metrics::in_memory(),
         object_storage: None,
         symbolicator: test_symbolicator(),
@@ -665,9 +685,7 @@ async fn starting_the_writer_updates_an_existing_consumer_to_its_settings() {
     turmeric_store::migrate(&client).await.expect("migrates");
     let settings = WriterSettings {
         consumer_name: consumer_name.clone(),
-        network_days: 30,
-        retention_days: RETENTION_DAYS,
-        projects: None,
+        projects: project_retention(&project).await,
         metrics: turmeric_telemetry::Metrics::in_memory(),
         object_storage: None,
         symbolicator: test_symbolicator(),
@@ -726,9 +744,7 @@ async fn the_writer_stores_a_published_batch_end_to_end() {
     let consumer_name = format!("e2e-{project}");
     let settings = WriterSettings {
         consumer_name: consumer_name.clone(),
-        network_days: 30,
-        retention_days: RETENTION_DAYS,
-        projects: None,
+        projects: project_retention(&project).await,
         metrics: metrics.clone(),
         object_storage: None,
         symbolicator: test_symbolicator(),
@@ -779,9 +795,7 @@ async fn capture_channels_redeliver_once_and_aggregate_one_session() {
     let created = stream.cached_info().created.unix_timestamp_nanos();
     let settings = WriterSettings {
         consumer_name: format!("capture-{project}"),
-        network_days: 30,
-        retention_days: 365,
-        projects: None,
+        projects: project_retention(&project).await,
         metrics: turmeric_telemetry::Metrics::in_memory(),
         object_storage: None,
         symbolicator: test_symbolicator(),
@@ -935,9 +949,7 @@ async fn an_unparseable_network_url_does_not_block_or_retry_its_batch() {
     let created = stream.cached_info().created.unix_timestamp_nanos();
     let settings = WriterSettings {
         consumer_name: format!("network-url-{project}"),
-        network_days: 30,
-        retention_days: RETENTION_DAYS,
-        projects: None,
+        projects: project_retention(&project).await,
         metrics: turmeric_telemetry::Metrics::in_memory(),
         object_storage: None,
         symbolicator: test_symbolicator(),

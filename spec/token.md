@@ -17,12 +17,17 @@ token signed with a per-project key. Rust is the reference implementation in
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `kid` | string | Names the signing key, looked up in the project's `signing_keys`. |
-| `project` | string | Project ID the token authorizes. Ingest takes the project from the token only. |
+| `project` | string | Database project's `ch_project_id`, not its UUID or slug selector. Ingest takes the project from the verified token only. |
 | `origin` | string | Browser origin the token was minted for, `scheme://host[:port]`. |
 | `session_id` | string | Session the token was minted in. |
 | `user` | string, optional | Authenticated user, from the configured auth headers. |
 | `iat` | integer | Issued-at, unix seconds. |
 | `exp` | integer | Expiry, unix seconds. |
+
+Operator minting (`turmeric token mint --project UUID_OR_SLUG`) requires the
+Postgres control plane. The UUID or unambiguous slug resolves a database
+project; its stored origins and signing keys authorize minting. No static
+project or signing-key configuration is accepted by the runtime.
 
 Claims serialize in the order above, with `user` omitted when absent.
 
