@@ -37,6 +37,7 @@ type handlerMeta struct {
 	API        string `json:"api"`
 	Credential string `json:"credential"`
 	Ingest     string `json:"ingest"`
+	Project    string `json:"project"`
 }
 
 func extractHandlers(srv serverConfig) ([]handlerMeta, error) {
@@ -65,6 +66,9 @@ func TestAdaptE2ECaddyfile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to read %s: %v", path, err)
 	}
+
+	t.Setenv("TURMERIC_E2E_PROJECT_ID", testProjectID)
+	t.Setenv("TURMERIC_E2E_EDGE_CREDENTIAL", "test-credential")
 
 	adapter := caddyconfig.GetAdapter("caddyfile")
 	if adapter == nil {
@@ -129,6 +133,9 @@ func TestAdaptE2ECaddyfile(t *testing.T) {
 	if handlers4174[1].Handler != "turmeric" {
 		t.Fatalf("expected second handler in 4174 to be turmeric, got %+v", handlers4174[1])
 	}
+	if handlers4174[1].Project != testProjectID || handlers4174[1].Credential != "test-credential" {
+		t.Fatalf("4174 did not use the harness identity: %+v", handlers4174[1])
+	}
 	// Third should be final upstream reverse_proxy dialing 127.0.0.1:4180
 	if handlers4174[2].Handler != "reverse_proxy" || len(handlers4174[2].Upstreams) == 0 || handlers4174[2].Upstreams[0].Dial != "127.0.0.1:4180" {
 		t.Fatalf("expected third handler in 4174 to be reverse_proxy dialing 127.0.0.1:4180, got %+v", handlers4174[2])
@@ -153,6 +160,9 @@ func TestAdaptE2ECaddyfile(t *testing.T) {
 	}
 	if handlers4175[0].Handler != "turmeric" {
 		t.Fatalf("expected first handler in 4175 to be turmeric, got %+v", handlers4175[0])
+	}
+	if handlers4175[0].Project != testProjectID || handlers4175[0].Credential != "test-credential" {
+		t.Fatalf("4175 did not use the harness identity: %+v", handlers4175[0])
 	}
 	if handlers4175[1].Handler != "reverse_proxy" || len(handlers4175[1].Upstreams) == 0 || handlers4175[1].Upstreams[0].Dial != "127.0.0.1:4180" {
 		t.Fatalf("expected second handler in 4175 to be reverse_proxy dialing 127.0.0.1:4180, got %+v", handlers4175[1])
