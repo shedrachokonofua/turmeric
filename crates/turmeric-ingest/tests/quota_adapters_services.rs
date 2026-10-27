@@ -160,7 +160,7 @@ fn accepted(
             max_decompressed_bytes: 4096,
             asset_min_bytes: 256,
         },
-        &lookup(),
+        &|kid| (kid == "k1").then(|| SIGNING_KEY.to_vec()),
         ChunkRequest {
             token: &token(ch, session, received_at),
             origin: ORIGIN,
@@ -432,8 +432,8 @@ async fn batch_and_replay_share_project_day_accounting() {
     assert_eq!(replay_prepared.decision(), Decision::Accepted);
     evaluator.refresh(project, &ch).await.unwrap();
     let (quota, projected) = evaluator.projected(project, &ch).await.unwrap();
-    assert_eq!(quota.max_events_per_day, Some(3));
-    assert_eq!(quota.max_replay_bytes_per_day, Some(cap_shared));
+    assert_eq!(quota.events, Some(3));
+    assert_eq!(quota.replay_bytes_stored, Some(cap_one));
     assert_eq!(
         (projected.events, projected.replay_bytes_stored),
         (1, cap_one)
