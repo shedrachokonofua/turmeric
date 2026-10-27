@@ -380,6 +380,84 @@ async fn attempts_and_receipt_skew_keep_one_logical_identity() {
 }
 
 #[tokio::test]
+async fn request_enrichment_is_not_part_of_the_logical_identity() {
+    let start: DateTime<Utc> = "2026-10-27T12:00:00Z".parse().unwrap();
+    let clock = Arc::new(Time(AtomicI64::new(start.timestamp())));
+    let adapter = Adapter::new(
+        Arc::new(Evaluator::new(Arc::new(events_limited()), clock.clone())),
+        clock.clone(),
+    );
+    let project = Uuid::new_v4();
+    let id = Uuid::new_v4();
+    let chrome = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+    let first = adapter
+        .prepare(
+            project,
+            validated("p", "b", id, "a", start, start, 1),
+            RequestFacts {
+                user_agent: Some(chrome),
+                country: Some("CH"),
+            },
+            start,
+            65536,
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.channels().events.events[0].properties["$browser"], "Chrome");
+    // Another request's User-Agent and geo header are enrichment, not payload:
+    // the retry keeps the first attempt's retained channels.
+    let retry = adapter
+        .prepare(
+            project,
+            validated("p", "b", id, "a", start, start, 2),
+            RequestFacts {
+                user_agent: Some("Mozilla/5.0 (X11; Linux x86_64; rv:120.0) Gecko/20100101 Firefox/120.0"),
+                country: None,
+            },
+            start,
+            65536,
+        )
+        .await
+        .unwrap();
+    assert_eq!(retry.decision(), Decision::Accepted);
+    assert_eq!(retry.channels(), first.channels());
+}
+
+#[tokio::test]
+async fn an_unpublishable_channel_size_refuses_before_reserving() {
+    let start: DateTime<Utc> = "2026-10-27T12:00:00Z".parse().unwrap();
+    let clock = Arc::new(Time(AtomicI64::new(start.timestamp())));
+    let evaluator = Arc::new(Evaluator::new(Arc::new(events_limited()), clock.clone()));
+    let adapter = Adapter::new(evaluator.clone(), clock.clone());
+    let project = Uuid::new_v4();
+    let id = Uuid::new_v4();
+    assert!(
+        adapter
+            .prepare(
+                project,
+                validated("p", "too-big", id, "a", start, start, 1),
+                RequestFacts::default(),
+                start,
+                1
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(evaluator.projected(project, "p").await.unwrap().1.events, 0);
+    let admitted = adapter
+        .prepare(
+            project,
+            validated("p", "fits", id, "a", start, start, 1),
+            RequestFacts::default(),
+            start,
+            65536,
+        )
+        .await
+        .unwrap();
+    assert_eq!(admitted.decision(), Decision::Accepted);
+}
+
+#[tokio::test]
 async fn retained_record_identity_keeps_its_day_through_day_plus_two() {
     let start: DateTime<Utc> = "2026-10-27T00:30:00Z".parse().unwrap();
     let clock = Arc::new(Time(AtomicI64::new(start.timestamp())));
