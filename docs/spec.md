@@ -274,6 +274,29 @@ a deployment cannot configure a static project, signing key or origin list.
 4. Split each accepted batch into non-empty channels and publish to NATS JetStream `TURMERIC_INGEST` with `Nats-Msg-Id` = `<batch_id>:<channel>`. **Acknowledge the browser only after every channel's R3 `PubAck`.** A failed publish returns 503; retries deduplicate channels that already landed. Each serialized channel must fit NATS's message cap or the whole request is refused with 413 before publishing.
 5. Over quota: return 429, and degrade in the order replay → network bodies → console → events, each recorded as an ingestion warning.
 
+Warning infrastructure is independent of quota evaluation. `turmeric-ingest::warnings`
+provides typed decisions and a response helper: warnings must receive JetStream
+PubAck before a degraded 200 or quota 429 (`quota_exceeded`) is returned. A
+warning submit/PubAck failure returns 503 `unavailable`, never a successful or
+quota response with a silently lost warning. Accepted data's PubAcks must finish
+before the helper is called. Responses retain `ok`/`error` and add an optional
+`warnings` array of stable reasons (`replay_disabled`, `network_bodies_removed`,
+`console_dropped`, `events_rejected`). SDK 200 settlement and 429 retry semantics
+are unchanged. This channel does not itself choose when to degrade.
+
+Each decision publishes on `turmeric.ingest.<project_id>.warnings`, covered by
+the existing stream's `turmeric.ingest.*.*` subject, with stable message ID
+`<project_id>:<batch_uuid>:warnings:<channel>:<reason>`. The durable
+`ch-writer-warnings` consumer validates the project/subject, channel/reason pair
+and strict payload shape, then inserts into `ingestion_warnings` using the
+existing stream-generation/sequence dedupe token. Invalid records terminate;
+database/ClickHouse outages retry. The table stores only project ID, timestamp,
+bounded channel/reason, batch UUID and project-retention expiry: no payload,
+body, URL, user, session or free-form metadata. Ingest never writes it directly.
+`turmeric.ingest.warnings` counts PubAck-confirmed warning attempts with
+`project` and bounded `reason` labels; retries may increment telemetry while
+JetStream and ClickHouse dedupe the durable record.
+
 ### NATS JetStream (Turmeric's own cluster)
 
 - Subchart of the Turmeric Helm chart; 3 replicas; file store on a PVC sized for the retention window.

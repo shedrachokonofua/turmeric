@@ -440,6 +440,46 @@
         "paste"
       ]
     },
+    "IngestResponse": {
+      "title": "IngestResponse",
+      "description": "Existing success/error bodies remain valid: warnings are optional and additive.",
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "ok": {
+              "type": "boolean"
+            },
+            "warnings": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/WarningReason"
+              }
+            }
+          },
+          "required": [
+            "ok"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "error": {
+              "type": "string"
+            },
+            "warnings": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/WarningReason"
+              }
+            }
+          },
+          "required": [
+            "error"
+          ]
+        }
+      ]
+    },
     "Initiator": {
       "type": "string",
       "enum": [
@@ -911,6 +951,15 @@
         "value",
         "attribution",
         "loaf_scripts"
+      ]
+    },
+    "WarningReason": {
+      "type": "string",
+      "enum": [
+        "replay_disabled",
+        "network_bodies_removed",
+        "console_dropped",
+        "events_rejected"
       ]
     }
   }

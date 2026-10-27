@@ -71,6 +71,30 @@ async function setup(answers: Answer[], gzip: boolean) {
   return { outbox, transport, ...net, ...retry };
 }
 
+test("degraded acceptance settles once; quota rejection retries the same batch", async () => {
+  const outbox = await openOutbox(new IDBFactory());
+  const retry = capturedRetries();
+  const bodies: Batch[] = [];
+  let status = 429;
+  const transport = createTransport({
+    ingestUrl: INGEST, token: TOKEN, outbox, gzip: false,
+    schedule: retry.schedule,
+    fetch: async (_url, init) => {
+      bodies.push(JSON.parse(init.body as string));
+      return Response.json(status === 429
+        ? { error: "quota_exceeded", warnings: ["events_rejected"] }
+        : { ok: true, warnings: ["network_bodies_removed", "console_dropped"] }, { status });
+    },
+  });
+  await transport.send(makeBatch("quota"));
+  expect((await outbox.pending()).map(batch => [batch.batch_id, batch.attempt])).toEqual([["quota", 2]]);
+  status = 200;
+  await retry.retries[0]!.run();
+  expect(await outbox.pending()).toEqual([]);
+  expect(bodies.map(batch => batch.batch_id)).toEqual(["quota", "quota"]);
+  expect(retry.retries).toHaveLength(1);
+});
+
 describe("delivery request", () => {
   test("posts the batch to the ingest path with the token and no credentials", async () => {
     const { transport, calls } = await setup([200], false);

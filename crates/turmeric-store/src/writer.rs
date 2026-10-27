@@ -81,6 +81,7 @@ pub async fn run(
             SubjectKind::Errors,
             SubjectKind::Vitals,
             SubjectKind::ReplayIndex,
+            SubjectKind::Warnings,
         ]
         .into_iter()
         .map(|channel| {
@@ -257,6 +258,16 @@ pub async fn store(
         Some("replay_index") => {
             let (batch, retention) = decode!(IngestedReplayIndex);
             crate::capture::insert_replay(client, &batch, &token, retention.retention_days).await
+        }
+        Some("warnings") => {
+            let (warning, retention) = decode!(turmeric_protocol::warnings::IngestionWarning);
+            if !warning.valid()
+                || message.subject.as_str()
+                    != ingest_subject(&warning.project_id, SubjectKind::Warnings)
+            {
+                return Ok(Disposition::Term);
+            }
+            crate::warnings::insert(client, &warning, &token, retention.retention_days).await
         }
         _ => return Ok(Disposition::Term),
     };

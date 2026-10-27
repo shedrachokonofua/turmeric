@@ -8,6 +8,7 @@ export const OUTPUT_PATH = fileURLToPath(new URL("../src/wire.gen.ts", import.me
 export async function generateWireTypes(): Promise<string> {
   const schema = JSON.parse(await readFile(SCHEMA_PATH, "utf8"));
   return compile(schema, "Batch", {
+    unreachableDefinitions: true,
     bannerComment: "/* Generated from spec/wire.schema.json by scripts/wire-gen.ts. Do not edit. */",
   });
 }

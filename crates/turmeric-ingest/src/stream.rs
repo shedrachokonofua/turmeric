@@ -110,6 +110,7 @@ mod tests {
             SubjectKind::Errors,
             SubjectKind::Vitals,
             SubjectKind::ReplayIndex,
+            SubjectKind::Warnings,
         ] {
             let published = ingest_subject("dev", kind);
             let published_parts: Vec<_> = published.split('.').collect();

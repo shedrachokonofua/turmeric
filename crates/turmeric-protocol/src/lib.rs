@@ -11,6 +11,7 @@ pub mod redact;
 pub mod replay_assets;
 pub mod replay_crypto;
 pub mod replay_index;
+pub mod warnings;
 pub mod wire;
 
 /// JetStream stream that carries accepted batches from ingest to the workers.
@@ -26,6 +27,7 @@ pub enum SubjectKind {
     Errors,
     Vitals,
     ReplayIndex,
+    Warnings,
 }
 
 impl SubjectKind {
@@ -36,6 +38,7 @@ impl SubjectKind {
             Self::Errors => "errors",
             Self::Vitals => "vitals",
             Self::ReplayIndex => "replay_index",
+            Self::Warnings => "warnings",
         }
     }
 }

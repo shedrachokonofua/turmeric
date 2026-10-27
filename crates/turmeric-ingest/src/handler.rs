@@ -689,7 +689,7 @@ fn reject(
     response
 }
 
-fn finish(
+pub(crate) fn finish(
     state: &AppState,
     origins: &[String],
     origin: Option<&HeaderValue>,
@@ -722,7 +722,11 @@ fn finish(
 /// Every response to an allowed origin carries `Access-Control-Allow-Origin`,
 /// 4xx and 5xx included. Without it a cross-origin `fetch` sees a network
 /// error instead of the status, and the SDK retries a rejected batch forever.
-fn allow_origin(origins: &[String], origin: Option<&HeaderValue>, response: &mut Response) {
+pub(crate) fn allow_origin(
+    origins: &[String],
+    origin: Option<&HeaderValue>,
+    response: &mut Response,
+) {
     let Some(origin) = origin else { return };
     let Ok(text) = origin.to_str() else { return };
     if origins.iter().any(|allowed| allowed == text) {
