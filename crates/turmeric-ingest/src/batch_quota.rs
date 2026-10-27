@@ -51,6 +51,19 @@ pub struct Adapter {
 }
 
 impl Adapter {
+    /// Serial publication with per-channel outcomes. Mark before submitting so
+    /// cancellation conservatively retains usage, including a lost PubAck.
+    pub async fn publish(&self, project: Uuid, batch: &Prepared, js: &async_nats::jetstream::Context, max_payload: usize) -> Result<()> {
+        ensure!(self.publishable(project, batch).await, "batch is not publishable");
+        for message in batch.outbound(max_payload)? {
+            self.finish(project, batch, message.kind, Outcome::Ambiguous).await?;
+            let mut headers = async_nats::HeaderMap::new();
+            headers.insert(async_nats::header::NATS_MESSAGE_ID, message.msg_id.as_str());
+            js.publish_with_headers(turmeric_protocol::ingest_subject(&batch.channels.project_id, message.kind), headers, message.payload.into()).await?.await?;
+            self.finish(project, batch, message.kind, Outcome::Published).await?;
+        }
+        Ok(())
+    }
     pub fn new(evaluator: Arc<Evaluator>, clock: Arc<dyn Clock>) -> Self {
         Self { evaluator, clock, projects: Mutex::new(HashMap::new()) }
     }
