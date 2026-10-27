@@ -707,7 +707,18 @@ inflate it.
 
 | Turmeric repo provides | Aether owns |
 |---|---|
-| Image (by digest), Helm chart (Turmeric + CNPG + NATS subchart), `schema/001_initial.sql`, Caddy module (module path or a source tarball pinned by SHA), Cloudflare helper, Grafana dashboards for Turmeric operations | `tofu/home/kubernetes/turmeric.tf` (namespace contract, `helm_release`, CiliumNetworkPolicies, HTTPRoute), the schema copy as `monitoring_stack/clickhouse/21-turmeric-schema.sql` with its checksum, ClickHouse writer/worker roles, the `--with` line in the home Caddy build, the `t.shdr.ch` site block and AppSec exemption, OpenBao secrets (HMAC keys, ClickHouse, RGW, NATS), the Keycloak client, the Turmeric provider configuration |
+| Image (by digest), Helm chart (Turmeric + NATS subchart), `schema/001_initial.sql`, Caddy module (module path or a source tarball pinned by SHA), Cloudflare helper, Grafana dashboards for Turmeric operations | `tofu/home/kubernetes/turmeric.tf` (namespace contract, `helm_release`, CiliumNetworkPolicies, HTTPRoute), the CNPG `Cluster` and its connection secret, the schema copy as `monitoring_stack/clickhouse/21-turmeric-schema.sql` with its checksum, ClickHouse writer/worker roles, the `--with` line in the home Caddy build, the `t.shdr.ch` site block and AppSec exemption, OpenBao secrets (HMAC keys, ClickHouse, RGW, NATS), the Keycloak client, the Turmeric provider configuration |
+
+The chart renders no `Secret`, `Cluster` or other PostgreSQL resource and has
+no CNPG subchart. Its required `control.existingSecret` holds the key
+`TURMERIC_DATABASE_URL`, a `postgres://` URL for database `turmeric` on the
+aether-owned CNPG Cluster's read-write service
+(`turmeric-db-rw.<namespace>.svc.cluster.local:5432`); every runtime role
+receives that key as its environment. `objectStorage.existingSecret` follows
+the same rule for RGW credentials. Project identity, signing keys and edge
+credentials come from Postgres, never from the chart's ConfigMap.
+`deploy/dev/seed.sh` (also `task dev:seed`) applies migrations and seeds the
+dev org, project and credentials; a second run is a no-op.
 
 ## 20. Repository layout
 

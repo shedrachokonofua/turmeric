@@ -8,32 +8,7 @@
 {{- end -}}
 
 {{- define "turmeric.config" -}}
-[project]
-id = {{ .Values.config.project.id | toJson }}
-allowed_origins = {{ .Values.config.project.allowedOrigins | toJson }}
-retention_days = {{ .Values.config.project.retentionDays }}
-token_ttl_secs = {{ .Values.config.project.tokenTtlSecs }}
-edge_config_max_age_secs = {{ .Values.config.project.edgeConfigMaxAgeSecs }}
-
-[project.consent]
-mode = {{ .Values.config.project.consent.mode | toJson }}
-
-[project.remote_config]
-version = {{ .Values.config.project.remoteConfig.version }}
-sample_rate = {{ printf "%.6f" (float64 .Values.config.project.remoteConfig.sampleRate) }}
-flush_interval_ms = {{ .Values.config.project.remoteConfig.flushIntervalMs }}
-autocapture = {{ .Values.config.project.remoteConfig.autocapture }}
-canvas = {{ .Values.config.project.remoteConfig.canvas }}
-console = {{ .Values.config.project.remoteConfig.console }}
-errors = {{ .Values.config.project.remoteConfig.errors }}
-frustration = {{ .Values.config.project.remoteConfig.frustration }}
-mask_all_text = {{ .Values.config.project.remoteConfig.maskAllText }}
-navigation = {{ .Values.config.project.remoteConfig.navigation }}
-network = {{ .Values.config.project.remoteConfig.network }}
-network_bodies = {{ .Values.config.project.remoteConfig.networkBodies }}
-profiling = {{ .Values.config.project.remoteConfig.profiling }}
-replay = {{ .Values.config.project.remoteConfig.replay }}
-vitals = {{ .Values.config.project.remoteConfig.vitals }}
+[control]
 
 [nats]
 url = {{ default (printf "nats://%s-nats:4222" .Release.Name) .Values.turmeric.nats.url | toJson }}
@@ -67,12 +42,19 @@ listen = "0.0.0.0:8082"
   args: ["--config", "/etc/turmeric/turmeric.toml", {{ .role | quote }}]
   env:
   {{- $keys := .root.Values.secrets.keys }}
-  {{- range $env, $key := dict "TURMERIC_API_TOKEN" $keys.apiToken "TURMERIC_SIGNING_KEYS" $keys.signingKeys "TURMERIC_ACTIVE_KID" $keys.activeKid "TURMERIC_EDGE_CREDENTIALS" $keys.edgeCredentials "TURMERIC_CLICKHOUSE_PASSWORD" $keys.clickhousePassword "TURMERIC_REPLAY_KEKS" $keys.replayKeks "TURMERIC_REPLAY_ACTIVE_KID" $keys.replayActiveKid }}
+  {{- range $env, $key := dict "TURMERIC_CLICKHOUSE_PASSWORD" $keys.clickhousePassword "TURMERIC_REPLAY_KEKS" $keys.replayKeks "TURMERIC_REPLAY_ACTIVE_KID" $keys.replayActiveKid }}
     - name: {{ $env }}
       valueFrom:
         secretKeyRef:
           name: {{ required "secrets.name is required" $.root.Values.secrets.name | quote }}
           key: {{ $key | quote }}
+  {{- end }}
+  {{- with required "control.existingSecret is required" .root.Values.control.existingSecret }}
+    - name: TURMERIC_DATABASE_URL
+      valueFrom:
+        secretKeyRef:
+          name: {{ . | quote }}
+          key: "TURMERIC_DATABASE_URL"
   {{- end }}
   {{- with required "objectStorage.existingSecret is required" .root.Values.objectStorage.existingSecret }}
     - name: TURMERIC_S3_ACCESS_KEY_ID

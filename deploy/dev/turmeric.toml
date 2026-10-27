@@ -1,35 +1,8 @@
-[project]
-id = "dev"
-allowed_origins = ["http://127.0.0.1:4173", "http://localhost:4173"]
-api_token = "dev-api-token"
-retention_days = 365
-active_kid = "k1"
-edge_credentials = ["dev-edge-credential-0001"]
-token_ttl_secs = 3600
-edge_config_max_age_secs = 60
-
-[project.consent]
-mode = "opt_in"
-
-[project.remote_config]
-version = 1
-sample_rate = 1.0
-flush_interval_ms = 3000
-autocapture = true
-canvas = false
-console = true
-errors = true
-frustration = true
-mask_all_text = false
-navigation = true
-network = true
-network_bodies = true
-profiling = false
-replay = true
-vitals = true
-
-[project.signing_keys]
-k1 = "AUqmfKqmjjmvOBRJ5fhvLMtS5kgBJjHVSbOXXPycSsA"
+# The dev stack's configuration. Identity (orgs, projects, signing keys and
+# edge credentials) lives in Postgres; TURMERIC_DATABASE_URL supplies the
+# required connection (Taskfile.yml). No project table, token or key belongs
+# here.
+[control]
 
 [nats]
 url = "nats://127.0.0.1:4222"

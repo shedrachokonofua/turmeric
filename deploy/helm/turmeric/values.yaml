@@ -6,6 +6,14 @@ telemetry:
   # roles log JSON to stderr only (spec §18).
   otlpEndpoint: ""
 
+# Postgres control plane (spec §8.3). Aether owns the CNPG Cluster and its
+# credentials (spec §19); the chart only consumes them. `existingSecret` must
+# hold the key `TURMERIC_DATABASE_URL` with a postgres:// URL for database
+# `turmeric`, for example the Cluster's read-write service
+# `turmeric-db-rw.<namespace>.svc.cluster.local:5432`.
+control:
+  existingSecret: ""
+
 # S3-compatible object storage (Ceph RGW in production) for replay chunks,
 # content-addressed assets and sourcemaps (spec §8.2). Credentials live in an
 # aether-owned secret, never in this chart: `existingSecret` holds the keys
@@ -16,13 +24,11 @@ objectStorage:
   region: us-east-1
   pathStyle: true
   existingSecret: ""
+# Runtime secrets owned by aether: the ClickHouse writer/worker password and
+# the replay KEKs. Project identity and edge credentials live in Postgres.
 secrets:
   name: ""
   keys:
-    apiToken: api-token
-    signingKeys: signing-keys
-    activeKid: active-kid
-    edgeCredentials: edge-credentials
     clickhousePassword: clickhouse-password
     replayKeks: replay-keks
     replayActiveKid: replay-active-kid
@@ -31,30 +37,6 @@ config:
     maxRawBytes: 524288
     maxDecompressedBytes: 8388608
     assetMinBytes: 256
-  project:
-    id: turmeric
-    allowedOrigins: []
-    retentionDays: 365
-    tokenTtlSecs: 3600
-    edgeConfigMaxAgeSecs: 60
-    consent:
-      mode: opt_in
-    remoteConfig:
-      version: 1
-      sampleRate: 1.0
-      flushIntervalMs: 3000
-      autocapture: true
-      canvas: false
-      console: true
-      errors: true
-      frustration: true
-      maskAllText: false
-      navigation: true
-      network: true
-      networkBodies: true
-      profiling: false
-      replay: true
-      vitals: true
   clickhouse:
     url: ""
     user: default
