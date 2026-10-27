@@ -426,6 +426,20 @@ Control plane: orgs, projects, members, roles, API tokens (hashed), signing keys
 
 The M4 control schema adds migration targets in Postgres itself: `turmeric migrate` applies the embedded `turmeric-control` migrations before the ClickHouse schema, recording version and SHA-256 checksum under an advisory lock. `turmeric bootstrap` creates the first org, project, signing key and edge credential. `GET /api/v1/edge/config` selects a project with the additive `X-Turmeric-Project` header and authenticates its credential against the database.
 
+Every runtime role (`api`, `ingest`, `worker`, `migrate`) requires `[control]`
+and a Postgres URL, supplied as `control.database_url` or
+`TURMERIC_DATABASE_URL`. Missing control configuration or an unreachable
+database fails startup before serving or consuming. There is no static
+project, API token, edge credential or signing-key configuration fallback.
+API authentication resolves hashed database tokens and member roles; edge
+authentication resolves database project-scoped credentials.
+`turmeric token mint --project` accepts a database project UUID or unambiguous
+slug, validates its stored origins, and signs with its stored key. The token
+always carries that project's `ch_project_id`, never its UUID or selector.
+Worker retention is required database state; `[retention] network_days` is
+only a creation default copied into `project_settings`, not a writer fallback.
+
+
 Definitions are authoritative in Postgres (`003_definitions.sql`), with stable UUIDs and project/kind/name keys. `GET /api/v1/projects/{project UUID}/definitions/{kind}` lists active definitions; `GET`, `PUT`, and `DELETE` on `/{name}` read, replace, and tombstone a definition. Kinds are `virtual-events`, `property-rules`, `lookup-tables`, and `endpoint-patterns`; endpoint patterns use the pattern as the URL-encoded name. Reads require `definition:read` and viewer; writes require `definition:write` and member. Project resolution conceals tenant and token-pin mismatches. PUT accepts `{ "definition": { ... }, "rows": { "key": <JSON value> } }`; rows default to empty and are only allowed for lookup tables. Definitions must be JSON objects; semantic expansion belongs to M5. Responses include `id`, `project_id`, `kind`, `name`, `definition`, `rows`, `version`, and `updated_at`; PUT returns 200 and DELETE 204 (404 when already absent). Every successful replacement, deletion, and recreation advances the retained version; audit rows commit in the same transaction and contain only kind/version, never definition content or lookup values.
 
 ClickHouse migration `006_definitions.sql` creates versioned mirror tables, including `lookup_rows`. Mirror workers must retain deleted rows, select the latest version before filtering tombstones, and use Postgres as the source of truth. Project-row locking serializes mutation commits; timestamps advance monotonically within each project. Poll each project in a fresh READ COMMITTED snapshot with an inclusive timestamp boundary and version deduplication (not a transaction-start timestamp or a cross-project timestamp cursor). Lookup row removals retain their keys and the parent mutation version; the parent timestamp is their polling watermark. Mirroring and query expansion are separate work.

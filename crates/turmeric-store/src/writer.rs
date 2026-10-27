@@ -203,17 +203,17 @@ pub async fn store(
             match serde_json::from_slice::<$ty>(&message.payload) {
                 Ok(batch) => {
                     let retention = match settings.projects.resolve(&batch.project_id).await {
-                            Ok(Some(retention)) => retention,
-                            Ok(None) => {
-                                settings.metrics.record_worker_resolution_error("unknown_project");
-                                tracing::error!(sequence, project = %batch.project_id, "ch-writer: unknown project, dead-lettering batch");
-                                return Ok(Disposition::Term);
-                            }
-                            Err(_) => {
-                                settings.metrics.record_worker_resolution_error("database");
-                                tracing::error!(sequence, project = %batch.project_id, "ch-writer: project lookup failed, retrying batch");
-                                return Ok(Disposition::Nak(nak_delay(info.delivered)));
-                            }
+                        Ok(Some(retention)) => retention,
+                        Ok(None) => {
+                            settings.metrics.record_worker_resolution_error("unknown_project");
+                            tracing::error!(sequence, project = %batch.project_id, "ch-writer: unknown project, dead-lettering batch");
+                            return Ok(Disposition::Term);
+                        }
+                        Err(_) => {
+                            settings.metrics.record_worker_resolution_error("database");
+                            tracing::error!(sequence, project = %batch.project_id, "ch-writer: project lookup failed, retrying batch");
+                            return Ok(Disposition::Nak(nak_delay(info.delivered)));
+                        }
                     };
                     (batch, retention)
                 },

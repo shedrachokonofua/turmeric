@@ -740,9 +740,7 @@ async fn the_writer_stores_a_published_batch_end_to_end() {
     let consumer_name = format!("e2e-{project}");
     let settings = WriterSettings {
         consumer_name: consumer_name.clone(),
-        network_days: 30,
-        retention_days: RETENTION_DAYS,
-        projects: None,
+        projects: project_retention(&project).await,
         metrics: metrics.clone(),
         object_storage: None,
         symbolicator: test_symbolicator(),
@@ -793,9 +791,7 @@ async fn capture_channels_redeliver_once_and_aggregate_one_session() {
     let created = stream.cached_info().created.unix_timestamp_nanos();
     let settings = WriterSettings {
         consumer_name: format!("capture-{project}"),
-        network_days: 30,
-        retention_days: 365,
-        projects: None,
+        projects: project_retention(&project).await,
         metrics: turmeric_telemetry::Metrics::in_memory(),
         object_storage: None,
         symbolicator: test_symbolicator(),
@@ -949,9 +945,7 @@ async fn an_unparseable_network_url_does_not_block_or_retry_its_batch() {
     let created = stream.cached_info().created.unix_timestamp_nanos();
     let settings = WriterSettings {
         consumer_name: format!("network-url-{project}"),
-        network_days: 30,
-        retention_days: RETENTION_DAYS,
-        projects: None,
+        projects: project_retention(&project).await,
         metrics: turmeric_telemetry::Metrics::in_memory(),
         object_storage: None,
         symbolicator: test_symbolicator(),
