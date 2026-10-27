@@ -248,7 +248,7 @@ async fn batch_adapter_real_settings_evidence_and_nats() {
     assert!(network.request_body.is_none() && network.response_body.is_none());
     assert_eq!(network.url, "https://q.test/api");
     assert_eq!(network.request_headers.get("content-type").unwrap(), "application/json");
-    assert!(!network.request_headers.contains_key("authorization"));
+    assert_eq!(network.request_headers.get("authorization").unwrap(), "[REDACTED:header]");
     assert_eq!(first.channels().errors.records.len(), 1);
     assert_eq!(first.channels().errors.records[0].kind, "exception");
     adapter.publish(project, &first, &js, 65536).await.unwrap();
