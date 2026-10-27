@@ -35,6 +35,7 @@ async fn project_retention(project: &str) -> std::sync::Arc<RetentionCache> {
             "test",
             &Actor::Platform,
         )
+        .await
         .expect("creates org");
     control
         .create_project(
