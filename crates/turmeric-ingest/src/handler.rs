@@ -546,7 +546,6 @@ async fn replay_inner(
     finish(state, origins, origin.as_ref(), StatusCode::OK)
 }
 
-
 fn reject_chunk(
     state: &AppState,
     origins: &[String],

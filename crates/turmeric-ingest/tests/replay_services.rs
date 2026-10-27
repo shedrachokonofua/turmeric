@@ -446,81 +446,276 @@ async fn duplicate_retry_shared_asset_and_shred_are_durable() {
         .unwrap();
 }
 
+struct ReplayClock(std::sync::atomic::AtomicI64);
+impl turmeric_ingest::quota::Clock for ReplayClock {
+    fn now(&self) -> chrono::DateTime<chrono::Utc> {
+        chrono::DateTime::from_timestamp(self.0.load(std::sync::atomic::Ordering::SeqCst), 0).unwrap()
+    }
+}
+
 #[tokio::test]
 async fn quota_adapter_storage_ownership_and_index_failure() {
     use turmeric_control::{Actor, Control, NewProject, ProjectSettings};
     use turmeric_ingest::{quota::*, replay_quota::Adapter};
     let _stream = STREAM.lock().await;
-    let Some((storage, js, clickhouse)) = services().await else { return };
-    let control = Control::connect(&required("TURMERIC_DATABASE_URL").unwrap()).await.unwrap();
+    let Some((storage, js, clickhouse)) = services().await else {
+        return;
+    };
+    let control = Control::connect(&required("TURMERIC_DATABASE_URL").unwrap())
+        .await
+        .unwrap();
     control.migrate().await.unwrap();
     let suffix = Uuid::new_v4().simple().to_string();
-    let org = control.create_org(&suffix, "Replay quota", &Actor::Platform).await.unwrap();
-    let created = control.create_project(NewProject {
-        org_id: org.id, slug: "quota".into(), name: "Quota".into(),
-        ch_project_id: format!("quota-{suffix}"), origins: vec![ORIGIN.into()],
-        settings: ProjectSettings::default(),
-    }, &Actor::Platform).await.unwrap();
+    let org = control
+        .create_org(&suffix, "Replay quota", &Actor::Platform)
+        .await
+        .unwrap();
+    let created = control
+        .create_project(
+            NewProject {
+                org_id: org.id,
+                slug: "quota".into(),
+                name: "Quota".into(),
+                ch_project_id: format!("quota-{suffix}"),
+                origins: vec![ORIGIN.into()],
+                settings: ProjectSettings::default(),
+            },
+            &Actor::Platform,
+        )
+        .await
+        .unwrap();
     let project = created.project.id;
     let ch = created.project.ch_project_id;
-    let evaluator = Arc::new(Evaluator::new(Arc::new(DatabaseSource { control, clickhouse: clickhouse.clone() }), Arc::new(UtcClock)));
+    let clock = Arc::new(ReplayClock(std::sync::atomic::AtomicI64::new(chrono::Utc::now().timestamp())));
+    let evaluator = Arc::new(Evaluator::new(
+        Arc::new(DatabaseSource {
+            control: control.clone(),
+            clickhouse: clickhouse.clone(),
+        }),
+        clock.clone(),
+    ));
     let adapter = Adapter::new(evaluator.clone());
-    let identity = turmeric_ingest::pipeline::ProjectIdentity { project_id: ch.clone(), allowed_origins: vec![ORIGIN.into()] };
-    let limits = Limits { max_raw_bytes: 4096, max_decompressed_bytes: 4096, max_events_per_batch: 500, max_json_depth: 32 };
-    let replay_limits = ReplayLimits { max_raw_bytes: 4096, max_decompressed_bytes: 4096, asset_min_bytes: 256 };
+    let identity = turmeric_ingest::pipeline::ProjectIdentity {
+        project_id: ch.clone(),
+        allowed_origins: vec![ORIGIN.into()],
+    };
+    let limits = Limits {
+        max_raw_bytes: 4096,
+        max_decompressed_bytes: 4096,
+        max_events_per_batch: 500,
+        max_json_depth: 32,
+    };
+    let replay_limits = ReplayLimits {
+        max_raw_bytes: 4096,
+        max_decompressed_bytes: 4096,
+        asset_min_bytes: 256,
+    };
     let keys = |kid: &str| (kid == "k1").then(|| SIGNING_KEY.to_vec());
     let accept = |session: &str, id, css: &str| {
         let body = chunk(session, id, css);
-        turmeric_ingest::replay::accept(&limits, &identity, &replay_limits, &keys,
-            turmeric_ingest::replay::ChunkRequest { token: &token(&ch, session), origin: ORIGIN, body: body.as_bytes(), gzipped: false, received_at: chrono::Utc::now() }).unwrap()
+        turmeric_ingest::replay::accept(
+            &limits,
+            &identity,
+            &replay_limits,
+            &keys,
+            turmeric_ingest::replay::ChunkRequest {
+                token: &token(&ch, session),
+                origin: ORIGIN,
+                body: body.as_bytes(),
+                gzipped: false,
+                received_at: chrono::Utc::now(),
+            },
+        )
+        .unwrap()
     };
     let css = "q".repeat(300);
     let first = accept("quota-first", Uuid::new_v4(), &css);
     let second = accept("quota-second", Uuid::new_v4(), &css);
     // Both reserve before either conditional asset write: only the winner owns it.
-    let (a, b) = tokio::join!(adapter.prepare(project, first.clone(), &storage), adapter.prepare(project, second.clone(), &storage));
+    let (a, b) = tokio::join!(
+        adapter.prepare(project, first.clone(), &storage),
+        adapter.prepare(project, second.clone(), &storage)
+    );
     let (a, b) = (a.unwrap(), b.unwrap());
     assert_eq!(a.decision(), Decision::Accepted);
     let upper = first.plaintext.len() as u64 + second.plaintext.len() as u64 + 56 + 600;
-    assert_eq!(evaluator.projected(project, &ch).await.unwrap().1.replay_bytes_stored, upper);
-    let active = Kek { kid: "rk1".into(), key: KEK_KEY };
+    assert_eq!(
+        evaluator
+            .projected(project, &ch)
+            .await
+            .unwrap()
+            .1
+            .replay_bytes_stored,
+        upper
+    );
+    control.patch_project(project, turmeric_control::ProjectPatch {
+        settings: Some(ProjectSettings { max_replay_bytes_per_day: Some(0), ..ProjectSettings::default() }),
+        ..turmeric_control::ProjectPatch::default()
+    }, &Actor::Platform).await.unwrap();
+    clock.0.fetch_add(86400, std::sync::atomic::Ordering::SeqCst);
+    evaluator.refresh(project, &ch).await.unwrap();
+    let mut moved = first.clone();
+    moved.received_at += chrono::Duration::days(1);
+    let retained = adapter.prepare(project, moved, &storage).await.unwrap();
+    assert_eq!(retained.decision(), Decision::Accepted);
+    assert_eq!(retained.chunk().first_ts, first.first_ts);
+    let rejected_input = accept("quota-rejected", Uuid::new_v4(), "");
+    let rejected = adapter.prepare(project, rejected_input.clone(), &storage).await.unwrap();
+    assert_eq!(rejected.decision(), Decision::Rejected);
+    control.patch_project(project, turmeric_control::ProjectPatch {
+        settings: Some(ProjectSettings::default()), ..turmeric_control::ProjectPatch::default()
+    }, &Actor::Platform).await.unwrap();
+    clock.0.fetch_sub(86400, std::sync::atomic::Ordering::SeqCst);
+    evaluator.refresh(project, &ch).await.unwrap();
+    assert_eq!(adapter.prepare(project, rejected_input, &storage).await.unwrap().decision(), Decision::Rejected);
+    let active = Kek {
+        kid: "rk1".into(),
+        key: KEK_KEY,
+    };
     // A real storage success followed by a rejected oversized index must retain usage.
-    assert!(adapter.store_and_publish(project, &a, &storage, &active, &lookup(), &js, 1).await.is_err());
+    assert!(
+        adapter
+            .store_and_publish(project, &a, &storage, &active, &lookup(), &js, 1)
+            .await
+            .is_err()
+    );
     assert!(adapter.cancel(project, &a).await.is_err());
-    adapter.store_and_publish(project, &b, &storage, &active, &lookup(), &js, 65536).await.unwrap();
+    adapter
+        .store_and_publish(project, &b, &storage, &active, &lookup(), &js, 65536)
+        .await
+        .unwrap();
     consume_index(&js, &clickhouse, &ch).await;
-    adapter.store_and_publish(project, &a, &storage, &active, &lookup(), &js, 65536).await.unwrap();
+    adapter
+        .store_and_publish(project, &a, &storage, &active, &lookup(), &js, 65536)
+        .await
+        .unwrap();
     let exact = upper - 300;
-    assert_eq!(evaluator.projected(project, &ch).await.unwrap().1.replay_bytes_stored, exact);
+    assert_eq!(
+        evaluator
+            .projected(project, &ch)
+            .await
+            .unwrap()
+            .1
+            .replay_bytes_stored,
+        exact
+    );
     consume_index(&js, &clickhouse, &ch).await;
     evaluator.refresh(project, &ch).await.unwrap();
-    assert_eq!(evaluator.projected(project, &ch).await.unwrap().1.replay_bytes_stored, exact);
-    let retry = adapter.prepare(project, first.clone(), &storage).await.unwrap();
+    assert_eq!(
+        evaluator
+            .projected(project, &ch)
+            .await
+            .unwrap()
+            .1
+            .replay_bytes_stored,
+        exact
+    );
+    let retry = adapter
+        .prepare(project, first.clone(), &storage)
+        .await
+        .unwrap();
     assert_eq!(retry.chunk().first_ts, first.first_ts);
     let mut conflict = first.clone();
     conflict.plaintext.push(b' ');
-    assert!(adapter.prepare(project, conflict.clone(), &storage).await.is_err());
+    assert!(
+        adapter
+            .prepare(project, conflict.clone(), &storage)
+            .await
+            .is_err()
+    );
     // A fresh process must also refuse a durable key with another logical payload.
     let fresh = Adapter::new(evaluator.clone());
     conflict.chunk_id = first.chunk_id;
     assert!(fresh.prepare(project, conflict, &storage).await.is_err());
-    let cancel = adapter.prepare(project, accept("quota-cancel", Uuid::new_v4(), ""), &storage).await.unwrap();
+    let cancel = adapter
+        .prepare(
+            project,
+            accept("quota-cancel", Uuid::new_v4(), ""),
+            &storage,
+        )
+        .await
+        .unwrap();
     adapter.cancel(project, &cancel).await.unwrap();
-    assert!(adapter.store_and_publish(project, &cancel, &storage, &active, &lookup(), &js, 65536).await.is_err());
-    assert_eq!(evaluator.projected(project, &ch).await.unwrap().1.replay_bytes_stored, exact);
+    assert!(
+        adapter
+            .store_and_publish(project, &cancel, &storage, &active, &lookup(), &js, 65536)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        evaluator
+            .projected(project, &ch)
+            .await
+            .unwrap()
+            .1
+            .replay_bytes_stored,
+        exact
+    );
     let partial = accept("quota-partial", Uuid::new_v4(), &"p".repeat(301));
-    let prepared = adapter.prepare(project, partial.clone(), &storage).await.unwrap();
-    let key = replay::chunk_key(&ch, &partial.session_id, partial.seq, &partial.chunk_id.to_string()).unwrap();
+    let prepared = adapter
+        .prepare(project, partial.clone(), &storage)
+        .await
+        .unwrap();
+    let key = replay::chunk_key(
+        &ch,
+        &partial.session_id,
+        partial.seq,
+        &partial.chunk_id.to_string(),
+    )
+    .unwrap();
     let asset = partial.dedupe.assets.values().next().unwrap();
     // The real object store contains the first asset of an interrupted upload.
-    storage.put_if_absent_owned(&asset.key, Bytes::from(asset.bytes.clone()), None, Some(&key)).await.unwrap();
+    storage
+        .put_if_absent_owned(
+            &asset.key,
+            Bytes::from(asset.bytes.clone()),
+            None,
+            Some(&key),
+        )
+        .await
+        .unwrap();
     let offline = storage_from_env("http://127.0.0.1:1".into());
-    assert!(adapter.store_and_publish(project, &prepared, &offline, &active, &lookup(), &js, 65536).await.is_err());
+    assert!(
+        adapter
+            .store_and_publish(project, &prepared, &offline, &active, &lookup(), &js, 65536)
+            .await
+            .is_err()
+    );
     assert!(adapter.cancel(project, &prepared).await.is_err());
-    adapter.store_and_publish(project, &prepared, &storage, &active, &lookup(), &js, 65536).await.unwrap();
+    js.delete_stream(STREAM_NAME).await.unwrap();
+    assert!(adapter.store_and_publish(project, &prepared, &storage, &active, &lookup(), &js, 65536).await.is_err());
+    assert!(adapter.cancel(project, &prepared).await.is_err());
+    let durable = storage.head(&key).await.unwrap();
+    assert_eq!(evaluator.projected(project, &ch).await.unwrap().1.replay_bytes_stored, exact + durable.size + 301);
+    stream::ensure_stream(&js, &StreamSettings {
+        replicas: 1, duplicate_window: Duration::from_secs(86400), max_age: Duration::from_secs(259200),
+    }).await.unwrap();
+    adapter
+        .store_and_publish(project, &prepared, &storage, &active, &lookup(), &js, 65536)
+        .await
+        .unwrap();
     let meta = storage.head(&key).await.unwrap();
-    assert_eq!(evaluator.projected(project, &ch).await.unwrap().1.replay_bytes_stored, exact + meta.size + 301);
+    assert_eq!(
+        evaluator
+            .projected(project, &ch)
+            .await
+            .unwrap()
+            .1
+            .replay_bytes_stored,
+        exact + meta.size + 301
+    );
     // Recover after a chunk PUT whose success was not observed by its caller.
-    adapter.store_and_publish(project, &prepared, &storage, &active, &lookup(), &js, 65536).await.unwrap();
-    assert_eq!(evaluator.projected(project, &ch).await.unwrap().1.replay_bytes_stored, exact + meta.size + 301);
+    adapter
+        .store_and_publish(project, &prepared, &storage, &active, &lookup(), &js, 65536)
+        .await
+        .unwrap();
+    assert_eq!(
+        evaluator
+            .projected(project, &ch)
+            .await
+            .unwrap()
+            .1
+            .replay_bytes_stored,
+        exact + meta.size + 301
+    );
 }

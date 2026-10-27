@@ -574,19 +574,34 @@ impl Evaluator {
         charge: &Charge,
         bytes: u64,
     ) -> Result<()> {
-        ensure!(matches!(charge.identity, Contribution::Replay(_)), "not replay");
+        ensure!(
+            matches!(charge.identity, Contribution::Replay(_)),
+            "not replay"
+        );
         let project = self.project(id, ch_project).await;
         let mut state = project.state.lock().await;
-        state.generation = state.generation.checked_add(1)
+        state.generation = state
+            .generation
+            .checked_add(1)
             .ok_or_else(|| anyhow::anyhow!("generation overflow"))?;
         let generation = state.generation;
-        let reservation = state.reservations.get_mut(&(charge.identity.clone(), charge.day))
+        let reservation = state
+            .reservations
+            .get_mut(&(charge.identity.clone(), charge.day))
             .ok_or_else(|| anyhow::anyhow!("unknown reservation"))?;
-        ensure!(reservation.charge.payload == charge.payload && bytes <= reservation.charge.amount.replay_bytes, "invalid replay settlement");
-        ensure!(reservation.outcome != Some(Outcome::DefiniteFailure), "replay cancelled");
+        ensure!(
+            reservation.charge.payload == charge.payload
+                && bytes <= reservation.charge.amount.replay_bytes,
+            "invalid replay settlement"
+        );
+        ensure!(
+            reservation.outcome != Some(Outcome::DefiniteFailure),
+            "replay cancelled"
+        );
         let reduction = reservation.charge.amount.replay_bytes - bytes;
         reservation.charge.amount.replay_bytes = bytes;
-        reservation.residual.replay_bytes = reservation.residual.replay_bytes.saturating_sub(reduction);
+        reservation.residual.replay_bytes =
+            reservation.residual.replay_bytes.saturating_sub(reduction);
         reservation.generation = generation;
         Ok(())
     }
