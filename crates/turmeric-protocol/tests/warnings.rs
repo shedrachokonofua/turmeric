@@ -1,4 +1,6 @@
-use turmeric_protocol::warnings::{IngestResponse, IngestionWarning, WarningChannel, WarningReason};
+use turmeric_protocol::warnings::{
+    IngestResponse, IngestionWarning, WarningChannel, WarningReason,
+};
 
 #[test]
 fn warning_contract_rejects_payload_metadata_and_cross_channel_decisions() {
@@ -19,11 +21,36 @@ fn warning_contract_rejects_payload_metadata_and_cross_channel_decisions() {
 
 #[test]
 fn response_additions_preserve_old_bodies_and_quota_vocabulary() {
-    assert_eq!(serde_json::from_str::<IngestResponse>(r#"{"ok":true}"#).unwrap(),
-        IngestResponse::Accepted { ok: true, warnings: vec![] });
-    assert_eq!(serde_json::to_value(IngestResponse::Accepted { ok: true, warnings: vec![] }).unwrap(), serde_json::json!({"ok":true}));
-    assert_eq!(serde_json::from_str::<IngestResponse>(r#"{"error":"expired"}"#).unwrap(),
-        IngestResponse::Rejected { error: "expired".into(), warnings: vec![] });
-    assert_eq!(serde_json::from_str::<IngestResponse>(r#"{"error":"quota_exceeded","warnings":["events_rejected"]}"#).unwrap(),
-        IngestResponse::Rejected { error: "quota_exceeded".into(), warnings: vec![WarningReason::EventsRejected] });
+    assert_eq!(
+        serde_json::from_str::<IngestResponse>(r#"{"ok":true}"#).unwrap(),
+        IngestResponse::Accepted {
+            ok: true,
+            warnings: vec![]
+        }
+    );
+    assert_eq!(
+        serde_json::to_value(IngestResponse::Accepted {
+            ok: true,
+            warnings: vec![]
+        })
+        .unwrap(),
+        serde_json::json!({"ok":true})
+    );
+    assert_eq!(
+        serde_json::from_str::<IngestResponse>(r#"{"error":"expired"}"#).unwrap(),
+        IngestResponse::Rejected {
+            error: "expired".into(),
+            warnings: vec![]
+        }
+    );
+    assert_eq!(
+        serde_json::from_str::<IngestResponse>(
+            r#"{"error":"quota_exceeded","warnings":["events_rejected"]}"#
+        )
+        .unwrap(),
+        IngestResponse::Rejected {
+            error: "quota_exceeded".into(),
+            warnings: vec![WarningReason::EventsRejected]
+        }
+    );
 }

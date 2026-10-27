@@ -607,8 +607,12 @@ async fn a_redelivered_stream_message_creates_no_duplicates() {
 
 #[tokio::test]
 async fn durable_warnings_survive_retries_without_payload_or_duplicate_rows() {
-    let Some(client) = clickhouse_client() else { return; };
-    let Some(js) = nats_context().await else { return; };
+    let Some(client) = clickhouse_client() else {
+        return;
+    };
+    let Some(js) = nats_context().await else {
+        return;
+    };
     let _serial = STREAM.lock().await;
     turmeric_store::migrate(&client).await.expect("migrates");
     ensure_stream(&js).await;
@@ -644,10 +648,17 @@ async fn durable_warnings_survive_retries_without_payload_or_duplicate_rows() {
     let labels = [("project", project.as_str()), ("reason", "events_rejected")];
 
     assert!(
-        turmeric_ingest::warnings::emit(&state, &warning).await.is_err(),
+        turmeric_ingest::warnings::emit(&state, &warning)
+            .await
+            .is_err(),
         "a missing NATS connection must fail the decision"
     );
-    assert_eq!(metrics.snapshot().counter("turmeric.ingest.warnings", &labels), 0);
+    assert_eq!(
+        metrics
+            .snapshot()
+            .counter("turmeric.ingest.warnings", &labels),
+        0
+    );
 
     // Two attempts of the same logical decision: telemetry counts both, the
     // stream's message id keeps one message, so the worker stores one row.
@@ -657,7 +668,12 @@ async fn durable_warnings_survive_retries_without_payload_or_duplicate_rows() {
             .await
             .expect("publishes and awaits PubAck");
     }
-    assert_eq!(metrics.snapshot().counter("turmeric.ingest.warnings", &labels), 2);
+    assert_eq!(
+        metrics
+            .snapshot()
+            .counter("turmeric.ingest.warnings", &labels),
+        2
+    );
 
     let stream = js.get_stream(STREAM_NAME).await.expect("stream");
     let created = stream.cached_info().created.unix_timestamp_nanos();
@@ -732,7 +748,10 @@ async fn durable_warnings_survive_retries_without_payload_or_duplicate_rows() {
             .is_err(),
         "the publish retry must not add another stream message"
     );
-    stream.delete_consumer(&name).await.expect("deletes consumer");
+    stream
+        .delete_consumer(&name)
+        .await
+        .expect("deletes consumer");
 }
 
 #[tokio::test]

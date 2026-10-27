@@ -1,11 +1,57 @@
 /* Generated from spec/wire.schema.json by scripts/wire-gen.ts. Do not edit. */
 
+/**
+ * This interface was referenced by `Batch`'s JSON-Schema
+ * via the `definition` "ErrorKind".
+ */
 export type ErrorKind = "exception" | "unhandledrejection" | "console";
+/**
+ * This interface was referenced by `Batch`'s JSON-Schema
+ * via the `definition` "ConsoleLevel".
+ */
 export type ConsoleLevel = "log" | "info" | "warn" | "error" | "debug";
+/**
+ * This interface was referenced by `Batch`'s JSON-Schema
+ * via the `definition` "EventType".
+ */
 export type EventType = "click" | "change" | "submit" | "copy" | "cut" | "paste";
+/**
+ * This interface was referenced by `Batch`'s JSON-Schema
+ * via the `definition` "Initiator".
+ */
 export type Initiator = "fetch" | "xhr" | "resource";
+/**
+ * This interface was referenced by `Batch`'s JSON-Schema
+ * via the `definition` "VitalName".
+ */
 export type VitalName = "lcp" | "inp" | "cls" | "ttfb" | "fcp" | "loaf" | "jank";
+/**
+ * This interface was referenced by `Batch`'s JSON-Schema
+ * via the `definition` "VitalRating".
+ */
 export type VitalRating = "good" | "needs-improvement" | "poor";
+/**
+ * Existing success/error bodies remain valid: warnings are optional and additive.
+ *
+ * This interface was referenced by `Batch`'s JSON-Schema
+ * via the `definition` "IngestResponse".
+ */
+export type IngestResponse =
+  | {
+      ok: boolean;
+      warnings?: WarningReason[];
+      [k: string]: unknown;
+    }
+  | {
+      error: string;
+      warnings?: WarningReason[];
+      [k: string]: unknown;
+    };
+/**
+ * This interface was referenced by `Batch`'s JSON-Schema
+ * via the `definition` "WarningReason".
+ */
+export type WarningReason = "replay_disabled" | "network_bodies_removed" | "console_dropped" | "events_rejected";
 
 export interface Batch {
   /**
@@ -38,6 +84,9 @@ export interface Batch {
 }
 /**
  * One exception, rejection or console call.
+ *
+ * This interface was referenced by `Batch`'s JSON-Schema
+ * via the `definition` "ErrorRecord".
  */
 export interface ErrorRecord {
   /**
@@ -77,6 +126,10 @@ export interface ErrorRecord {
   uuid: string;
   [k: string]: unknown;
 }
+/**
+ * This interface was referenced by `Batch`'s JSON-Schema
+ * via the `definition` "StackFrame".
+ */
 export interface StackFrame {
   column?: number | null;
   function: string;
@@ -84,6 +137,10 @@ export interface StackFrame {
   url: string;
   [k: string]: unknown;
 }
+/**
+ * This interface was referenced by `Batch`'s JSON-Schema
+ * via the `definition` "Event".
+ */
 export interface Event {
   distinct_id: string;
   event: string;
@@ -102,6 +159,9 @@ export interface Event {
 /**
  * Known property keys are named here so the schema documents them. Anything
  * else travels in `extra`.
+ *
+ * This interface was referenced by `Batch`'s JSON-Schema
+ * via the `definition` "EventProperties".
  */
 export interface EventProperties {
   $anon_distinct_id?: string | null;
@@ -145,6 +205,9 @@ export interface EventProperties {
 /**
  * One DOM element in an autocapture path. `elements[0]` is the target; later
  * entries are its ancestors up to `body`.
+ *
+ * This interface was referenced by `Batch`'s JSON-Schema
+ * via the `definition` "Element".
  */
 export interface Element {
   attributes: {
@@ -161,6 +224,9 @@ export interface Element {
 /**
  * One captured request. Resource timing carries no headers or bodies; a
  * fetch or XHR does.
+ *
+ * This interface was referenced by `Batch`'s JSON-Schema
+ * via the `definition` "NetworkRecord".
  */
 export interface NetworkRecord {
   distinct_id: string;
@@ -214,6 +280,9 @@ export interface NetworkRecord {
 /**
  * A captured body, sliced at the SDK's cap. `original_size` is the size
  * before that slice.
+ *
+ * This interface was referenced by `Batch`'s JSON-Schema
+ * via the `definition` "CapturedBody".
  */
 export interface CapturedBody {
   body?: string | null;
@@ -224,6 +293,9 @@ export interface CapturedBody {
 /**
  * Resource-timing phases, in milliseconds. A phase the browser did not
  * report is null.
+ *
+ * This interface was referenced by `Batch`'s JSON-Schema
+ * via the `definition` "ResourceTiming".
  */
 export interface ResourceTiming {
   connect?: number | null;
@@ -233,6 +305,10 @@ export interface ResourceTiming {
   tls?: number | null;
   [k: string]: unknown;
 }
+/**
+ * This interface was referenced by `Batch`'s JSON-Schema
+ * via the `definition` "SdkInfo".
+ */
 export interface SdkInfo {
   name: string;
   version: string;
@@ -240,6 +316,9 @@ export interface SdkInfo {
 }
 /**
  * One web vital, long animation frame or RAF jank sample.
+ *
+ * This interface was referenced by `Batch`'s JSON-Schema
+ * via the `definition` "VitalRecord".
  */
 export interface VitalRecord {
   attribution: VitalAttribution;
@@ -293,6 +372,9 @@ export interface VitalAttribution {
 }
 /**
  * One script invoker on a long animation frame.
+ *
+ * This interface was referenced by `Batch`'s JSON-Schema
+ * via the `definition` "LoafScript".
  */
 export interface LoafScript {
   duration: number;
@@ -302,5 +384,33 @@ export interface LoafScript {
   invoker_type: string;
   source_url: string;
   start: number;
+  [k: string]: unknown;
+}
+/**
+ * web-vitals attribution fields. A field that does not apply to the metric
+ * is null.
+ *
+ * This interface was referenced by `Batch`'s JSON-Schema
+ * via the `definition` "VitalAttribution".
+ */
+export interface VitalAttribution1 {
+  cache_duration?: number | null;
+  connection_duration?: number | null;
+  dns_duration?: number | null;
+  element?: string | null;
+  element_render_delay?: number | null;
+  input_delay?: number | null;
+  interaction_target?: string | null;
+  largest_shift_target?: string | null;
+  largest_shift_value?: number | null;
+  load_state?: string | null;
+  presentation_delay?: number | null;
+  processing_duration?: number | null;
+  request_duration?: number | null;
+  resource_load_delay?: number | null;
+  resource_load_duration?: number | null;
+  resource_url?: string | null;
+  time_to_first_byte?: number | null;
+  waiting_duration?: number | null;
   [k: string]: unknown;
 }

@@ -374,7 +374,10 @@ impl Instruments {
             })
             .build();
         Self {
-            ingest_warnings: meter.u64_counter("turmeric.ingest.warnings").with_unit("{warning}").build(),
+            ingest_warnings: meter
+                .u64_counter("turmeric.ingest.warnings")
+                .with_unit("{warning}")
+                .build(),
             batches_accepted: meter
                 .u64_counter("turmeric.ingest.batches_accepted")
                 .with_unit("{batch}")
@@ -695,9 +698,15 @@ impl Metrics {
 
     /// A privacy-safe warning reached JetStream. Counts attempts, not unique batches.
     pub fn record_ingest_warning(&self, project: &str, reason: &str) {
-        let Some(i) = self.recorder.instruments() else { return; };
-        self.counter("turmeric.ingest.warnings", &i.ingest_warnings, 1,
-            labels(&[("project", project), ("reason", reason)]));
+        let Some(i) = self.recorder.instruments() else {
+            return;
+        };
+        self.counter(
+            "turmeric.ingest.warnings",
+            &i.ingest_warnings,
+            1,
+            labels(&[("project", project), ("reason", reason)]),
+        );
     }
 
     /// Wall time of one ingest request, accepted or rejected.

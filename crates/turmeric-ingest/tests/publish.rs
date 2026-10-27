@@ -168,7 +168,12 @@ async fn warning_responses_wait_for_durable_publication_and_quote_retry_semantic
         failed.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN),
         Some(&origin)
     );
-    assert_eq!(metrics.snapshot().counter("turmeric.ingest.warnings", &labels), 0);
+    assert_eq!(
+        metrics
+            .snapshot()
+            .counter("turmeric.ingest.warnings", &labels),
+        0
+    );
 
     state.jetstream = Some(js);
     for (rejected, status) in [
@@ -208,7 +213,10 @@ async fn warning_responses_wait_for_durable_publication_and_quote_retry_semantic
     let snapshot = metrics.snapshot();
     assert_eq!(snapshot.counter("turmeric.ingest.warnings", &labels), 2);
     assert_eq!(
-        snapshot.counter("turmeric.ingest.batches_rejected", &[("reason", "quota_exceeded")]),
+        snapshot.counter(
+            "turmeric.ingest.batches_rejected",
+            &[("reason", "quota_exceeded")]
+        ),
         1
     );
 }

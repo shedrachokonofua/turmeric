@@ -6,7 +6,12 @@ use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-pub enum WarningChannel { Replay, Network, Console, Events }
+pub enum WarningChannel {
+    Replay,
+    Network,
+    Console,
+    Events,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -36,7 +41,12 @@ impl WarningReason {
 }
 impl WarningChannel {
     pub fn as_str(self) -> &'static str {
-        match self { Self::Replay => "replay", Self::Network => "network", Self::Console => "console", Self::Events => "events" }
+        match self {
+            Self::Replay => "replay",
+            Self::Network => "network",
+            Self::Console => "console",
+            Self::Events => "events",
+        }
     }
 }
 
@@ -55,7 +65,13 @@ impl IngestionWarning {
         crate::valid_project_id(&self.project_id) && self.channel == self.reason.channel()
     }
     pub fn message_id(&self) -> String {
-        format!("{}:{}:warnings:{}:{}", self.project_id, self.batch_id, self.channel.as_str(), self.reason.as_str())
+        format!(
+            "{}:{}:warnings:{}:{}",
+            self.project_id,
+            self.batch_id,
+            self.channel.as_str(),
+            self.reason.as_str()
+        )
     }
 }
 
@@ -63,8 +79,16 @@ impl IngestionWarning {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum IngestResponse {
-    Accepted { ok: bool, #[serde(default, skip_serializing_if = "Vec::is_empty")] warnings: Vec<WarningReason> },
-    Rejected { error: String, #[serde(default, skip_serializing_if = "Vec::is_empty")] warnings: Vec<WarningReason> },
+    Accepted {
+        ok: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        warnings: Vec<WarningReason>,
+    },
+    Rejected {
+        error: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        warnings: Vec<WarningReason>,
+    },
 }
 /// Stable error for HTTP 429. HTTP 503 remains `unavailable` on warning publish failure.
 pub const QUOTA_EXCEEDED: &str = "quota_exceeded";

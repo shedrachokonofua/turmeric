@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use schemars::schema_for;
+use schemars::{Schema, schema_for};
 use turmeric_protocol::wire::Batch;
 
 fn schema_path() -> PathBuf {
@@ -10,18 +10,31 @@ fn schema_path() -> PathBuf {
     ))
 }
 
+/// The wire schema is the batch schema plus the ingest response vocabulary the
+/// SDK must tolerate. Both halves are schemars output, so serialization goes
+/// through `Schema` once to keep schemars' canonical keyword order.
 fn generated() -> String {
-    let mut schema = serde_json::to_value(schema_for!(Batch)).expect("batch schema");
-    let response = serde_json::to_value(schema_for!(turmeric_protocol::warnings::IngestResponse)).expect("response schema");
-    let defs = schema["$defs"].as_object_mut().expect("definitions");
-    if let Some(response_defs) = response.get("$defs").and_then(|v| v.as_object()) {
-        defs.extend(response_defs.clone());
+    let mut schema = schema_for!(Batch)
+        .to_value()
+        .as_object()
+        .expect("batch schema is an object")
+        .clone();
+    let mut response = schema_for!(turmeric_protocol::warnings::IngestResponse)
+        .to_value()
+        .as_object()
+        .expect("response schema is an object")
+        .clone();
+    let defs = schema
+        .get_mut("$defs")
+        .and_then(serde_json::Value::as_object_mut)
+        .expect("batch definitions");
+    response.remove("$schema");
+    let response_defs = response.remove("$defs");
+    if let Some(response_defs) = response_defs.and_then(|v| v.as_object().cloned()) {
+        defs.extend(response_defs);
     }
-    let mut response = response;
-    response.as_object_mut().unwrap().remove("$defs");
-    response.as_object_mut().unwrap().remove("$schema");
-    defs.insert("IngestResponse".into(), response);
-    let mut text = serde_json::to_string_pretty(&schema).expect("schema serializes");
+    defs.insert("IngestResponse".into(), serde_json::Value::Object(response));
+    let mut text = serde_json::to_string_pretty(&Schema::from(schema)).expect("schema serializes");
     text.push('\n');
     text
 }

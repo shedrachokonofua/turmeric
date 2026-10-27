@@ -262,7 +262,8 @@ pub async fn store(
         Some("warnings") => {
             let (warning, retention) = decode!(turmeric_protocol::warnings::IngestionWarning);
             if !warning.valid()
-                || message.subject.as_str() != ingest_subject(&warning.project_id, SubjectKind::Warnings)
+                || message.subject.as_str()
+                    != ingest_subject(&warning.project_id, SubjectKind::Warnings)
             {
                 return Ok(Disposition::Term);
             }
