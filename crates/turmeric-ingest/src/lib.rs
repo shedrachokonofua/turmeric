@@ -8,3 +8,6 @@ pub mod replay;
 pub mod sdk_asset;
 pub mod serve;
 pub mod stream;
+
+#[cfg(test)]
+mod test_support;

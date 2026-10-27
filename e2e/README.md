@@ -38,13 +38,15 @@ event/network routing and exact retention offsets through each project's CH
 read-only credentials. It then PUTs a virtual-event definition after the worker
 is live and observes the scheduled mirror within 65 seconds, including foreign
 user exclusion. It does not expand virtual-event semantics (M5). CI runs it
-before the static Playwright suite; the static fixture stays unchanged until
-M4-08. Focused `project_services` and store `dedup` tests cover key lifecycle and
+before the Playwright suite; that suite bootstraps its own database project
+(`e2e/project.ts`) and renders Caddy's project UUID and credential from it.
+Focused `project_services` and store `dedup` tests cover key lifecycle and
 retention cache refresh.
 
 ## Service requirements and environment variables
 
 The e2e suite tests against real backing services and an edge proxy:
+- `TURMERIC_DATABASE_URL`: Postgres URL carrying the migration and control tables.
 - `TURMERIC_NATS_URL`: NATS JetStream URL (e.g. `nats://127.0.0.1:4222`).
 - `TURMERIC_CLICKHOUSE_URL`: ClickHouse HTTP endpoint (e.g. `http://127.0.0.1:8123`).
 - `TURMERIC_CADDY_BIN`: Absolute path to a Caddy executable built with the local `edge/caddy` module. Defaults to `$PWD/.caddy/caddy` in `Taskfile.yml`.

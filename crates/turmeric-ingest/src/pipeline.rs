@@ -17,16 +17,23 @@ use turmeric_token::{Claims, TokenError};
 
 use crate::normalize::{self, RequestFacts};
 
-/// The caps and the project identity a batch is checked against. Built once
-/// from `Config` at startup, so `accept` never reads deployment state.
+/// The caps every batch is checked against. Built once from `Config` at
+/// startup, so `accept` never reads deployment state.
 #[derive(Debug, Clone)]
 pub struct Limits {
-    pub project_id: String,
-    pub allowed_origins: Vec<String>,
     pub max_raw_bytes: usize,
     pub max_decompressed_bytes: usize,
     pub max_events_per_batch: usize,
     pub max_json_depth: usize,
+}
+
+/// One project's database identity: the `ch_project_id` tokens carry and the
+/// origins its edge serves. Resolved per request from the control plane; no
+/// deployment config supplies it.
+#[derive(Debug, Clone)]
+pub struct ProjectIdentity {
+    pub project_id: String,
+    pub allowed_origins: Vec<String>,
 }
 
 /// Why a batch was refused. The variant decides the HTTP status and the body.
@@ -100,6 +107,7 @@ pub struct Request<'a> {
 /// Every channel is capped and session-bound the same way events are.
 pub fn accept(
     limits: &Limits,
+    project: &ProjectIdentity,
     keys: &KeyLookup,
     request: Request<'_>,
 ) -> Result<normalize::Channels, Rejection> {
@@ -115,7 +123,7 @@ pub fn accept(
     if body.len() > limits.max_raw_bytes {
         return Err(Rejection::BodyTooLarge);
     }
-    if !limits
+    if !project
         .allowed_origins
         .iter()
         .any(|allowed| allowed == origin)
@@ -124,7 +132,7 @@ pub fn accept(
     }
     let claims =
         turmeric_token::verify(token, keys, now_unix, Some(origin)).map_err(Rejection::Token)?;
-    if claims.project != limits.project_id {
+    if claims.project != project.project_id {
         return Err(Rejection::TokenProjectMismatch);
     }
     let json = if gzipped {
@@ -324,8 +332,6 @@ mod tests {
 
     fn limits() -> Limits {
         Limits {
-            project_id: "dev".into(),
-            allowed_origins: vec![ORIGIN.into()],
             max_raw_bytes: 524_288,
             max_decompressed_bytes: 4_194_304,
             max_events_per_batch: 500,
@@ -410,6 +416,10 @@ mod tests {
     ) -> Result<normalize::Channels, Rejection> {
         accept(
             limits,
+            &ProjectIdentity {
+                project_id: "dev".into(),
+                allowed_origins: vec![ORIGIN.into(), "http://localhost:4173".into()],
+            },
             &keys,
             Request {
                 token: token_text,
@@ -441,9 +451,7 @@ mod tests {
     fn a_token_minted_for_another_origin_is_401_origin_mismatch() {
         let body = batch_json(1);
         let other = "http://localhost:4173";
-        let mut allowed = limits();
-        allowed.allowed_origins.push(other.into());
-        let err = run(other, &token(ORIGIN, "dev"), &body, false, &allowed);
+        let err = run(other, &token(ORIGIN, "dev"), &body, false, &limits());
         assert_eq!(err, Err(Rejection::Token(TokenError::OriginMismatch)));
         assert_eq!(Rejection::Token(TokenError::OriginMismatch).status(), 401);
         assert_eq!(

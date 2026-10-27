@@ -7,7 +7,7 @@ use axum::http::{Request, StatusCode, header};
 use chrono::Utc;
 use serde_json::{Value, json};
 use tower::ServiceExt as _;
-use turmeric_api::{AppState, EdgeSettings, router};
+use turmeric_api::{AppState, router};
 use turmeric_control::{
     Actor, AuditFilter, Control, NewApiToken, NewProject, Project, Role, Scope,
 };
@@ -48,14 +48,9 @@ fn test_app(
     objects: Option<Storage>,
 ) -> axum::Router {
     router(AppState {
-        project_id: "static".into(),
-        api_token: "static-token".into(),
+        control,
+        sdk: None,
         clickhouse,
-        edge: EdgeSettings {
-            control: Some(control),
-            ..EdgeSettings::default()
-        }
-        .into(),
         metrics: turmeric_telemetry::Metrics::in_memory(),
         objects,
         kek_lookup: None,

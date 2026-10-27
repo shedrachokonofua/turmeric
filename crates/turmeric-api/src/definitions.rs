@@ -27,10 +27,7 @@ pub fn routes() -> Router<AppState> {
         )
 }
 fn db(s: &AppState) -> &Control {
-    s.edge
-        .control
-        .as_ref()
-        .expect("control routes require control")
+    &s.control
 }
 fn params<T>(p: Result<Path<T>, PathRejection>) -> Result<T, Problem> {
     p.map(|Path(v)| v)

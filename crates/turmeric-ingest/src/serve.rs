@@ -2,7 +2,6 @@
 //! shutdown signal. Takes plain values rather than the deployment config, so
 //! the binary owns config parsing and this crate owns the running service.
 
-use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -21,9 +20,9 @@ pub struct ServeSettings {
     pub stream: StreamSettings,
     pub limits: Limits,
     pub body_timeout: Duration,
-    /// Verified-key lookup by token `kid`. `None` means the kid is unknown.
-    pub keys: BTreeMap<String, Vec<u8>>,
-    pub projects: Option<Arc<turmeric_control::ProjectCache>>,
+    /// The control-plane cache. Required: every request resolves its project
+    /// and signing keys from the database.
+    pub projects: Arc<turmeric_control::ProjectCache>,
     /// Object storage and the replay KEKs. `None` keeps the chunk route
     /// answering 503, which is how a deployment without replay runs.
     pub objects: Option<turmeric_objects::Storage>,
@@ -50,7 +49,6 @@ pub async fn serve(
     let max_raw_bytes = settings.limits.max_raw_bytes;
     let state = AppState {
         limits: Arc::new(settings.limits),
-        keys: Arc::new(move |kid: &str| settings.keys.get(kid).cloned()),
         projects: settings.projects,
         jetstream: Some(js),
         body_timeout: settings.body_timeout,

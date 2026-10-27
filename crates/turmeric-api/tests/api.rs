@@ -5,6 +5,9 @@
 //! `TURMERIC_REQUIRE_SERVICES=1` they panic instead, so CI cannot pass by
 //! skipping.
 
+#[path = "support.rs"]
+mod support;
+
 use std::collections::BTreeSet;
 
 use axum::body::{Body, to_bytes};
@@ -12,11 +15,9 @@ use axum::http::{Request, StatusCode, header};
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use tower::ServiceExt as _;
-use turmeric_api::{AppState, router};
+use turmeric_api::router;
 use turmeric_protocol::ingested::{IngestedBatch, IngestedEvent};
 use uuid::Uuid;
-
-const TOKEN: &str = "integration-api-token";
 
 fn clickhouse_url() -> Option<String> {
     match std::env::var("TURMERIC_CLICKHOUSE_URL") {
@@ -37,20 +38,15 @@ fn unique_project(label: &str) -> String {
 
 /// Builds the app for `project`, backed by the server at `url`. Migration runs
 /// through the store so the schema under test is the one the worker writes.
-async fn app_for(url: &str, project: &str) -> axum::Router {
+async fn app_for(url: &str, project: &str) -> (axum::Router, String) {
     let client = turmeric_store::client(url, "default", "");
     turmeric_store::migrate(&client)
         .await
         .expect("migrates the schema");
-    router(AppState {
-        project_id: project.into(),
-        api_token: TOKEN.into(),
-        clickhouse: client,
-        edge: turmeric_api::EdgeSettings::default().into(),
-        metrics: turmeric_telemetry::Metrics::in_memory(),
-        objects: None,
-        kek_lookup: None,
-    })
+    let (state, token, _) = support::project_state(project, client, None, None)
+        .await
+        .expect("database configured");
+    (router(state), token)
 }
 
 /// One batch of `count` events, with event `i` at `base + i` seconds so the
@@ -100,13 +96,13 @@ async fn insert(url: &str, batch: &IngestedBatch) {
         .expect("inserts the batch");
 }
 
-async fn get(app: &axum::Router, uri: &str) -> (StatusCode, Value) {
+async fn get(app: &axum::Router, token: &str, uri: &str) -> (StatusCode, Value) {
     let response = app
         .clone()
         .oneshot(
             Request::builder()
                 .uri(uri)
-                .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
                 .body(Body::empty())
                 .expect("request"),
         )
@@ -130,7 +126,7 @@ fn uuids(page: &Value) -> Vec<String> {
 }
 
 /// Walks every page with `limit`, returning each page's uuids in order.
-async fn walk(app: &axum::Router, base_query: &str, limit: usize) -> Vec<Vec<String>> {
+async fn walk(app: &axum::Router, token: &str, base_query: &str, limit: usize) -> Vec<Vec<String>> {
     let mut pages = Vec::new();
     let mut cursor: Option<String> = None;
     loop {
@@ -138,7 +134,7 @@ async fn walk(app: &axum::Router, base_query: &str, limit: usize) -> Vec<Vec<Str
         if let Some(cursor) = &cursor {
             uri.push_str(&format!("&cursor={cursor}"));
         }
-        let (status, page) = get(app, &uri).await;
+        let (status, page) = get(app, token, &uri).await;
         assert_eq!(status, StatusCode::OK, "{page}");
         pages.push(uuids(&page));
         match page["next_cursor"].as_str() {
@@ -152,11 +148,11 @@ async fn walk(app: &axum::Router, base_query: &str, limit: usize) -> Vec<Vec<Str
 async fn paging_visits_every_event_once_newest_first() {
     let Some(url) = clickhouse_url() else { return };
     let project = unique_project("paging");
-    let app = app_for(&url, &project).await;
+    let (app, token) = app_for(&url, &project).await;
     let base: DateTime<Utc> = "2026-10-20T12:00:00.000Z".parse().expect("time");
     insert(&url, &batch(&project, base, 23, &["s1"], &["$pageview"])).await;
 
-    let pages = walk(&app, "", 5).await;
+    let pages = walk(&app, &token, "", 5).await;
     let all: Vec<String> = pages.iter().flatten().cloned().collect();
     let unique: BTreeSet<&String> = all.iter().collect();
 
@@ -169,7 +165,7 @@ async fn paging_visits_every_event_once_newest_first() {
 async fn session_filter_returns_only_that_session() {
     let Some(url) = clickhouse_url() else { return };
     let project = unique_project("session");
-    let app = app_for(&url, &project).await;
+    let (app, token) = app_for(&url, &project).await;
     let base: DateTime<Utc> = "2026-10-20T12:00:00.000Z".parse().expect("time");
     insert(
         &url,
@@ -177,7 +173,7 @@ async fn session_filter_returns_only_that_session() {
     )
     .await;
 
-    let (status, page) = get(&app, "/api/v1/events?limit=500&session_id=alpha").await;
+    let (status, page) = get(&app, &token, "/api/v1/events?limit=500&session_id=alpha").await;
     assert_eq!(status, StatusCode::OK, "{page}");
     let events = page["events"].as_array().expect("events");
     assert_eq!(events.len(), 10);
@@ -188,7 +184,7 @@ async fn session_filter_returns_only_that_session() {
 async fn event_filter_returns_only_that_event_name() {
     let Some(url) = clickhouse_url() else { return };
     let project = unique_project("named");
-    let app = app_for(&url, &project).await;
+    let (app, token) = app_for(&url, &project).await;
     let base: DateTime<Utc> = "2026-10-20T12:00:00.000Z".parse().expect("time");
     insert(
         &url,
@@ -196,7 +192,7 @@ async fn event_filter_returns_only_that_event_name() {
     )
     .await;
 
-    let (status, page) = get(&app, "/api/v1/events?limit=500&event=signup").await;
+    let (status, page) = get(&app, &token, "/api/v1/events?limit=500&event=signup").await;
     assert_eq!(status, StatusCode::OK, "{page}");
     let events = page["events"].as_array().expect("events");
     assert_eq!(events.len(), 6);
@@ -207,11 +203,11 @@ async fn event_filter_returns_only_that_event_name() {
 async fn events_are_returned_with_parsed_properties() {
     let Some(url) = clickhouse_url() else { return };
     let project = unique_project("shape");
-    let app = app_for(&url, &project).await;
+    let (app, token) = app_for(&url, &project).await;
     let base: DateTime<Utc> = "2026-10-20T12:00:00.000Z".parse().expect("time");
     insert(&url, &batch(&project, base, 1, &["s1"], &["$pageview"])).await;
 
-    let (status, page) = get(&app, "/api/v1/events").await;
+    let (status, page) = get(&app, &token, "/api/v1/events").await;
     assert_eq!(status, StatusCode::OK, "{page}");
     let event = &page["events"][0];
     assert!(
@@ -225,12 +221,13 @@ async fn events_are_returned_with_parsed_properties() {
 async fn counts_bucket_each_event_per_hour_in_utc() {
     let Some(url) = clickhouse_url() else { return };
     let project = unique_project("counts");
-    let app = app_for(&url, &project).await;
+    let (app, token) = app_for(&url, &project).await;
     let base: DateTime<Utc> = "2026-10-20T12:00:00.000Z".parse().expect("time");
     insert(&url, &batch(&project, base, 4, &["s1"], &["$pageview"])).await;
 
     let (status, body) = get(
         &app,
+        &token,
         "/api/v1/events/counts?interval=hour&from=2026-10-20T00:00:00Z&to=2026-10-21T00:00:00Z",
     )
     .await;
@@ -250,16 +247,17 @@ async fn rows_of_another_project_are_never_returned() {
     let Some(url) = clickhouse_url() else { return };
     let mine = unique_project("mine");
     let theirs = unique_project("theirs");
-    let app = app_for(&url, &mine).await;
+    let (app, token) = app_for(&url, &mine).await;
     let base: DateTime<Utc> = "2026-10-20T12:00:00.000Z".parse().expect("time");
     insert(&url, &batch(&theirs, base, 7, &["s1"], &["$pageview"])).await;
     insert(&url, &batch(&mine, base, 3, &["s1"], &["$pageview"])).await;
 
-    let (_, page) = get(&app, "/api/v1/events?limit=500").await;
+    let (_, page) = get(&app, &token, "/api/v1/events?limit=500").await;
     assert_eq!(page["events"].as_array().expect("events").len(), 3);
 
     let (_, counts) = get(
         &app,
+        &token,
         "/api/v1/events/counts?from=2026-10-20T00:00:00Z&to=2026-10-21T00:00:00Z",
     )
     .await;

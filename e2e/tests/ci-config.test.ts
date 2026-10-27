@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { YAML, TOML } from "bun";
+import { PROJECT } from "../project";
 
 const read = (path: string) => readFileSync(new URL(path, import.meta.url), "utf8");
 const ci = YAML.parse(read("../../.gitlab-ci.yml")) as Record<string, any>;
@@ -142,12 +143,12 @@ test("CI image installs pinned node and matching Chromium after Bun", () => {
 });
 
 
-test("e2e config specifies 20s token TTL, edge credential, and opt_in consent", () => {
+test("e2e stack bootstraps project identity from the database", () => {
   const config = TOML.parse(read("../turmeric.e2e.toml")) as Record<string, any>;
-  expect(config.project.token_ttl_secs).toBe(20);
-  expect(config.project.edge_credentials).toEqual(["e2e-edge-credential-0001"]);
-  expect(config.project.consent.mode).toBe("opt_in");
-  expect(config.project.allowed_origins).toContain("http://127.0.0.1:4174");
+  expect(config.project).toBeUndefined();
+  expect(config.control).toBeDefined();
+  expect(PROJECT.tokenTtlSecs).toBe(20);
+  expect(PROJECT.origins).toContain("http://127.0.0.1:4174");
   expect(config.object_storage).toEqual({
     endpoint: "http://127.0.0.1:9002",
     bucket: "turmeric-dev",

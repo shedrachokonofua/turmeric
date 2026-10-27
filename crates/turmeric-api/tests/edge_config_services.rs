@@ -11,7 +11,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::json;
 use tower::ServiceExt as _;
 use turmeric_api::edge::PROJECT_HEADER;
-use turmeric_api::{AppState, EdgeSettings, router};
+use turmeric_api::{AppState, router};
 use turmeric_control::{Control, NewProject, ProjectSettings};
 use turmeric_token::remote_config;
 use uuid::Uuid;
@@ -30,14 +30,9 @@ fn database_url() -> Option<String> {
 
 fn app(control: Control) -> Router {
     router(AppState {
-        project_id: "static-dev".into(),
-        api_token: API_TOKEN.into(),
+        control,
+        sdk: None,
         clickhouse: clickhouse::Client::default().with_url("http://127.0.0.1:1"),
-        edge: EdgeSettings {
-            control: Some(control),
-            ..EdgeSettings::default()
-        }
-        .into(),
         metrics: turmeric_telemetry::Metrics::in_memory(),
         objects: None,
         kek_lookup: None,

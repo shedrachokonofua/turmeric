@@ -219,11 +219,14 @@ The API reads a session without handing the tenant a bucket credential or a
 presigned URL. Restoration happens in the API process.
 
 `GET /api/v1/projects/{project}/sessions/{session_id}/replay` requires the
-project bearer token. The path project must be the token's project; any other
-project is `403`. The handler lists `turmeric.replay_index` for that session
-ordered by `seq`, decrypts each chunk with `turmeric_store::replay::load_chunk`
-and re-inlines every asset that chunk's `asset_refs` name. The body is
-`application/x-ndjson`, one rrweb event per line, written one chunk at a time.
+project bearer token. The path project must resolve inside the token's org and
+equal a pinned token's project; a missing role or scope is `403` and a tenant
+or pin mismatch is `404`. The handler lists `turmeric.replay_index` for that
+session ordered by `seq`, decrypts each chunk with
+`turmeric_store::replay::load_chunk` and re-inlines every asset that chunk's
+`asset_refs` name. The body is `application/x-ndjson`, one rrweb event per
+line, written one chunk at a time.
+
 The unwrapped DEK is dropped at the end of the chunk and is not cached.
 
 A missing sequence, from `0` through the highest stored `seq`, is listed in

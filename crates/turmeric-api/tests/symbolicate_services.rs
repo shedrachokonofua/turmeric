@@ -3,6 +3,9 @@
 //! Skips unless MinIO, NATS and ClickHouse are configured. `TURMERIC_REQUIRE_SERVICES=1`
 //! turns a missing service into a failure.
 
+#[path = "support.rs"]
+mod support;
+
 use std::time::Duration;
 
 use async_nats::jetstream;
@@ -12,7 +15,7 @@ use chrono::Utc;
 use futures_util::StreamExt as _;
 use serde::Deserialize;
 use tower::ServiceExt as _;
-use turmeric_api::{AppState, EdgeSettings, router};
+use turmeric_api::router;
 use turmeric_objects::{Storage, StorageConfig};
 use turmeric_protocol::{
     STREAM_NAME,
@@ -74,15 +77,15 @@ async fn uploaded_map_symbolicates_the_inserted_error_row() {
 
     let project = format!("sym-{}", Uuid::new_v4().simple());
     let release = "rel-a";
-    let app = router(AppState {
-        project_id: project.clone().into(),
-        api_token: "token".into(),
-        clickhouse: clickhouse::Client::default(),
-        edge: EdgeSettings::default().into(),
-        metrics: turmeric_telemetry::Metrics::in_memory(),
-        objects: Some(storage.clone()),
-        kek_lookup: None,
-    });
+    let (state, token, _) = support::project_state(
+        &project,
+        clickhouse::Client::default(),
+        Some(storage.clone()),
+        None,
+    )
+    .await
+    .expect("database configured");
+    let app = router(state.clone());
     let path =
         format!("/api/v1/projects/{project}/releases/{release}/sourcemaps/assets%2Fapp.js.map");
     let uploaded = app
@@ -91,7 +94,7 @@ async fn uploaded_map_symbolicates_the_inserted_error_row() {
             Request::builder()
                 .method("PUT")
                 .uri(&path)
-                .header(header::AUTHORIZATION, "Bearer token")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
                 .body(Body::from(MAP))
                 .unwrap(),
         )
@@ -100,25 +103,17 @@ async fn uploaded_map_symbolicates_the_inserted_error_row() {
     assert_eq!(uploaded.status(), StatusCode::NO_CONTENT);
     let broken =
         format!("/api/v1/projects/{project}/releases/{release}/sourcemaps/assets%2Fbroken.js.map");
-    let invalid = router(AppState {
-        project_id: project.clone().into(),
-        api_token: "token".into(),
-        clickhouse: clickhouse::Client::default(),
-        edge: EdgeSettings::default().into(),
-        metrics: turmeric_telemetry::Metrics::in_memory(),
-        objects: Some(storage.clone()),
-        kek_lookup: None,
-    })
-    .oneshot(
-        Request::builder()
-            .method("PUT")
-            .uri(broken)
-            .header(header::AUTHORIZATION, "Bearer token")
-            .body(Body::from("not a sourcemap"))
-            .unwrap(),
-    )
-    .await
-    .unwrap();
+    let invalid = router(state.clone())
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(broken)
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::from("not a sourcemap"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
     assert_eq!(invalid.status(), StatusCode::NO_CONTENT);
 
     let column = (JS.find("checkout").unwrap() + 1) as u32;
@@ -304,7 +299,7 @@ async fn uploaded_map_symbolicates_the_inserted_error_row() {
                 Request::builder()
                     .method(method)
                     .uri(&path)
-                    .header(header::AUTHORIZATION, "Bearer token")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
                     .body(Body::from(body))
                     .unwrap(),
             )

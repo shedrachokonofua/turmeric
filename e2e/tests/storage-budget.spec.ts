@@ -4,6 +4,7 @@ import { randomUUID, createHash } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import { gunzipSync } from "node:zlib";
 import budgets from "../budgets.json" with { type: "json" };
+import { PROJECT } from "../project";
 import { setTimeout as delay } from "node:timers/promises";
 import { resolve } from "node:path";
 
@@ -12,7 +13,7 @@ interface TableSize { rows: number; compressedBytes: number; uncompressedBytes: 
 
 const edge = "http://127.0.0.1:4174";
 const api = "http://127.0.0.1:8082/api/v1/projects/e2e/sessions";
-const headers = { Authorization: "Bearer e2e-api-token" };
+const headers = { Authorization: `Bearer ${process.env.TURMERIC_E2E_API_TOKEN!}` };
 test.skip(process.env.TURMERIC_E2E_SKIP === "1" || process.env.TURMERIC_E2E_EDGE_SKIP === "1", "real services and Caddy required");
 async function sql<T = Record<string, number>>(query: string): Promise<T[]> {
   const response = await fetch(process.env.TURMERIC_CLICKHOUSE_URL!, { method: "POST", body: `${query} FORMAT JSONEachRow` });
@@ -124,7 +125,7 @@ test("real-service storage per 1000 sessions and one-copy shared assets", async 
     const objectBefore = objects("replay/e2e/");
     for (const chunk of chunks.values()) {
       const binary = process.env.TURMERIC_BIN ?? resolve("..", process.env.CARGO_TARGET_DIR ?? "target", "debug/turmeric");
-      const token = execFileSync(binary, ["--config", "turmeric.e2e.toml", "token", "mint", "--origin", edge, "--session-id", chunk.session], { encoding: "utf8" }).trim();
+      const token = execFileSync(binary, ["--config", "turmeric.e2e.toml", "token", "mint", "--project", PROJECT.slug, "--origin", edge, "--session-id", chunk.session], { encoding: "utf8" }).trim();
       const url = new URL(chunk.url);
       url.searchParams.set("t", token);
       const response = await fetch(url, { method: "POST", headers: { Origin: edge, Cookie: "stub_auth=1", "Content-Type": "application/json" }, body: new Uint8Array(chunk.body) });

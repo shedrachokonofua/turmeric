@@ -22,18 +22,19 @@ use turmeric_protocol::ingest_subject;
 use turmeric_telemetry::Metrics;
 
 use crate::normalize::RequestFacts;
-use crate::pipeline::{self, KeyLookup, Limits, Rejection};
+use crate::pipeline::{self, KeyLookup, Limits, ProjectIdentity, Rejection};
 use crate::sdk_asset;
 
 pub use crate::sdk_asset::{SdkAsset, asset_response};
 
-/// Shared by every request: the verified-keys lookup, the caps, and the
-/// connection that publishes accepted batches.
+/// Shared by every request: the project cache, the caps, and the connection
+/// that publishes accepted batches.
 #[derive(Clone)]
 pub struct AppState {
     pub limits: Arc<Limits>,
-    pub keys: Arc<KeyLookup>,
-    pub projects: Option<Arc<turmeric_control::ProjectCache>>,
+    /// The required control-plane cache. Every request authenticates against a
+    /// project resolved here; there is no deployment-configured fallback.
+    pub projects: Arc<turmeric_control::ProjectCache>,
     /// `None` when the role has not connected yet. Acceptance rules run
     /// without it; a batch that passes them is refused as unavailable rather
     /// than published, which is how the rejection-metric test drives the
@@ -112,7 +113,11 @@ async fn preflight(
     };
     let origin = request.headers().get(header::ORIGIN).cloned();
     let mut response = StatusCode::NO_CONTENT.into_response();
-    allow_origin(&state, origin.as_ref(), &mut response);
+    allow_origin(
+        &state.project.allowed_origins,
+        origin.as_ref(),
+        &mut response,
+    );
     let headers = response.headers_mut();
     headers.insert(
         header::ACCESS_CONTROL_ALLOW_METHODS,
@@ -125,33 +130,44 @@ async fn preflight(
     response
 }
 
+/// What one request needs after its token names a project: that project's
+/// database identity and the key ring of the resolved project.
+pub struct Resolved {
+    pub project: ProjectIdentity,
+    pub keys: Arc<KeyLookup>,
+}
+
 /// Claims route the lookup only. Authenticate before applying project origins
 /// or allowing any downstream code to consume the resolved project identity.
 async fn project_state(
     state: &AppState,
     query: &IngestQuery,
     origin: Option<HeaderValue>,
-) -> Result<AppState, Box<Response>> {
-    let Some(cache) = &state.projects else {
-        return Ok(state.clone());
-    };
+) -> Result<Resolved, Box<Response>> {
     let origin = origin.as_ref();
+    // Unauthenticated routing hints must not disclose project existence or
+    // origins through response bodies, status codes, or CORS headers.
     let denied = || {
         Box::new(reject(
             state,
+            &[],
             None,
             Rejection::Token(turmeric_token::TokenError::BadSignature),
         ))
     };
     let token = query.t.as_deref().unwrap_or_default();
     let claims = turmeric_token::unverified_claims(token).map_err(|_| denied())?;
-    let project = cache
+    let project = state
+        .projects
         .resolve(&claims.project)
         .await
-        .map_err(|_| Box::new(finish(state, None, StatusCode::SERVICE_UNAVAILABLE)))?
+        .map_err(|_| Box::new(finish(state, &[], None, StatusCode::SERVICE_UNAVAILABLE)))?
         .ok_or_else(denied)?;
-    let origins = project.origins.clone();
-    let keys: Arc<KeyLookup> = Arc::new(move |kid| project.keys.get(kid).cloned());
+    let origins = &project.origins;
+    let keys: Arc<KeyLookup> = Arc::new({
+        let project = project.clone();
+        move |kid: &str| project.keys.get(kid).cloned()
+    });
     turmeric_token::verify(
         token,
         &*keys,
@@ -159,18 +175,17 @@ async fn project_state(
         origin.and_then(|o| o.to_str().ok()),
     )
     .map_err(|error| match error {
-        turmeric_token::TokenError::UnknownKid | turmeric_token::TokenError::BadSignature => {
-            denied()
-        }
-        other => Box::new(reject(state, None, Rejection::Token(other))),
+        turmeric_token::TokenError::Malformed
+        | turmeric_token::TokenError::UnknownKid
+        | turmeric_token::TokenError::BadSignature => denied(),
+        other => Box::new(reject(state, origins, origin, Rejection::Token(other))),
     })?;
-    let mut limits = (*state.limits).clone();
-    limits.project_id = claims.project;
-    limits.allowed_origins = origins;
-    Ok(AppState {
-        limits: Arc::new(limits),
+    Ok(Resolved {
+        project: ProjectIdentity {
+            project_id: claims.project,
+            allowed_origins: project.origins.clone(),
+        },
         keys,
-        ..state.clone()
     })
 }
 
@@ -187,15 +202,21 @@ async fn ingest(
     )
     .await
     {
-        Ok(resolved) => ingest_inner(&resolved, &query, request).await,
+        Ok(resolved) => ingest_inner(&state, &resolved, &query, request).await,
         Err(response) => *response,
     };
     state.metrics.record_ingest_request(started.elapsed());
     response
 }
 
-async fn ingest_inner(state: &AppState, query: &IngestQuery, request: Request) -> Response {
+async fn ingest_inner(
+    state: &AppState,
+    resolved: &Resolved,
+    query: &IngestQuery,
+    request: Request,
+) -> Response {
     let origin = request.headers().get(header::ORIGIN).cloned();
+    let origins = &resolved.project.allowed_origins;
     let user_agent = header_text(&request, header::USER_AGENT);
     let country = header_text_named(&request, "cf-ipcountry");
     let received_at = chrono::Utc::now();
@@ -203,7 +224,7 @@ async fn ingest_inner(state: &AppState, query: &IngestQuery, request: Request) -
 
     let body = match read_body(request.into_body(), state).await {
         Ok(bytes) => bytes,
-        Err(status) => return finish(state, origin.as_ref(), status),
+        Err(status) => return finish(state, origins, origin.as_ref(), status),
     };
 
     let token = query.t.as_deref().unwrap_or_default();
@@ -217,7 +238,8 @@ async fn ingest_inner(state: &AppState, query: &IngestQuery, request: Request) -
     };
     let batch = match pipeline::accept(
         &state.limits,
-        &*state.keys,
+        &resolved.project,
+        &*resolved.keys,
         pipeline::Request {
             token,
             origin: origin_text,
@@ -228,17 +250,22 @@ async fn ingest_inner(state: &AppState, query: &IngestQuery, request: Request) -
         },
     ) {
         Ok(batch) => batch,
-        Err(rejection) => return reject(state, origin.as_ref(), rejection),
+        Err(rejection) => return reject(state, origins, origin.as_ref(), rejection),
     };
 
     let messages = match pipeline::outbound(&batch, state.max_payload) {
         Ok(messages) => messages,
-        Err(rejection) => return reject(state, origin.as_ref(), rejection),
+        Err(rejection) => return reject(state, origins, origin.as_ref(), rejection),
     };
     let events = u64::try_from(batch.events.events.len()).unwrap_or(u64::MAX);
     let Some(jetstream) = &state.jetstream else {
         tracing::warn!("ingest: no NATS connection");
-        return finish(state, origin.as_ref(), StatusCode::SERVICE_UNAVAILABLE);
+        return finish(
+            state,
+            origins,
+            origin.as_ref(),
+            StatusCode::SERVICE_UNAVAILABLE,
+        );
     };
 
     // All-or-nothing: every channel is submitted before any PubAck is waited
@@ -261,7 +288,12 @@ async fn ingest_inner(state: &AppState, query: &IngestQuery, request: Request) -
                     .metrics
                     .record_nats_publish("submit", submit_started.elapsed());
                 tracing::warn!(error = %err, "ingest: NATS publish failed");
-                return finish(state, origin.as_ref(), StatusCode::SERVICE_UNAVAILABLE);
+                return finish(
+                    state,
+                    origins,
+                    origin.as_ref(),
+                    StatusCode::SERVICE_UNAVAILABLE,
+                );
             }
         }
     }
@@ -276,7 +308,12 @@ async fn ingest_inner(state: &AppState, query: &IngestQuery, request: Request) -
                 .metrics
                 .record_nats_publish("puback", puback_started.elapsed());
             tracing::warn!(error = %err, "ingest: NATS PubAck failed");
-            return finish(state, origin.as_ref(), StatusCode::SERVICE_UNAVAILABLE);
+            return finish(
+                state,
+                origins,
+                origin.as_ref(),
+                StatusCode::SERVICE_UNAVAILABLE,
+            );
         }
     }
     state
@@ -284,7 +321,7 @@ async fn ingest_inner(state: &AppState, query: &IngestQuery, request: Request) -
         .record_nats_publish("puback", puback_started.elapsed());
     state.metrics.record_batch_accepted(events);
     tracing::debug!(events, channels = channel_count, "ingest: batch accepted");
-    finish(state, origin.as_ref(), StatusCode::OK)
+    finish(state, origins, origin.as_ref(), StatusCode::OK)
 }
 
 async fn replay_chunk(
@@ -300,15 +337,21 @@ async fn replay_chunk(
     )
     .await
     {
-        Ok(resolved) => replay_inner(&resolved, &query, request).await,
+        Ok(resolved) => replay_inner(&state, &resolved, &query, request).await,
         Err(response) => *response,
     };
     state.metrics.record_ingest_request(started.elapsed());
     response
 }
 
-async fn replay_inner(state: &AppState, query: &IngestQuery, request: Request) -> Response {
+async fn replay_inner(
+    state: &AppState,
+    resolved: &Resolved,
+    query: &IngestQuery,
+    request: Request,
+) -> Response {
     let origin = request.headers().get(header::ORIGIN).cloned();
+    let origins = &resolved.project.allowed_origins;
     let received_at = chrono::Utc::now();
     let gzipped = query.c.as_deref() == Some("gzip");
     let cap = state
@@ -317,11 +360,16 @@ async fn replay_inner(state: &AppState, query: &IngestQuery, request: Request) -
         .map_or(state.max_raw_bytes, |r| r.limits.max_raw_bytes);
     let body = match read_body_capped(request.into_body(), cap, state.body_timeout).await {
         Ok(bytes) => bytes,
-        Err(status) => return finish(state, origin.as_ref(), status),
+        Err(status) => return finish(state, origins, origin.as_ref(), status),
     };
     let (Some(objects), Some(replay)) = (&state.objects, &state.replay) else {
         tracing::warn!("ingest: replay is not configured");
-        return finish(state, origin.as_ref(), StatusCode::SERVICE_UNAVAILABLE);
+        return finish(
+            state,
+            origins,
+            origin.as_ref(),
+            StatusCode::SERVICE_UNAVAILABLE,
+        );
     };
     let token = query.t.as_deref().unwrap_or_default();
     let origin_text = origin
@@ -330,8 +378,9 @@ async fn replay_inner(state: &AppState, query: &IngestQuery, request: Request) -
         .unwrap_or_default();
     let chunk = match crate::replay::accept(
         &state.limits,
+        &resolved.project,
         &replay.limits,
-        &*state.keys,
+        &*resolved.keys,
         crate::replay::ChunkRequest {
             token,
             origin: origin_text,
@@ -341,7 +390,7 @@ async fn replay_inner(state: &AppState, query: &IngestQuery, request: Request) -
         },
     ) {
         Ok(chunk) => chunk,
-        Err(rejection) => return reject_chunk(state, origin.as_ref(), rejection),
+        Err(rejection) => return reject_chunk(state, origins, origin.as_ref(), rejection),
     };
     let session = match turmeric_store::replay::open_session(
         objects,
@@ -355,15 +404,25 @@ async fn replay_inner(state: &AppState, query: &IngestQuery, request: Request) -
         Ok(session) => session,
         Err(error) => {
             tracing::warn!(error = %error, "ingest: replay session key failed");
-            return finish(state, origin.as_ref(), StatusCode::SERVICE_UNAVAILABLE);
+            return finish(
+                state,
+                origins,
+                origin.as_ref(),
+                StatusCode::SERVICE_UNAVAILABLE,
+            );
         }
     };
     let session = match crate::replay::session_open(session) {
         Ok(session) => session,
-        Err(rejection) => return reject_chunk(state, origin.as_ref(), rejection),
+        Err(rejection) => return reject_chunk(state, origins, origin.as_ref(), rejection),
     };
     let turmeric_store::replay::SessionKey::Open { dek, key_ref } = session else {
-        return finish(state, origin.as_ref(), StatusCode::INTERNAL_SERVER_ERROR);
+        return finish(
+            state,
+            origins,
+            origin.as_ref(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+        );
     };
     let object_key = match turmeric_objects::keys::replay_key(
         &chunk.project_id,
@@ -375,6 +434,7 @@ async fn replay_inner(state: &AppState, query: &IngestQuery, request: Request) -
             tracing::warn!(error = %error, "ingest: replay object key rejected");
             return reject_chunk(
                 state,
+                origins,
                 origin.as_ref(),
                 crate::replay::ChunkRejection::Malformed,
             );
@@ -384,7 +444,12 @@ async fn replay_inner(state: &AppState, query: &IngestQuery, request: Request) -
         Ok(stored) => stored,
         Err(error) => {
             tracing::warn!(error = %error, "ingest: replay store failed");
-            return finish(state, origin.as_ref(), StatusCode::SERVICE_UNAVAILABLE);
+            return finish(
+                state,
+                origins,
+                origin.as_ref(),
+                StatusCode::SERVICE_UNAVAILABLE,
+            );
         }
     };
     // Count durable storage even when index publication subsequently fails.
@@ -402,19 +467,30 @@ async fn replay_inner(state: &AppState, query: &IngestQuery, request: Request) -
         Ok(payload) => payload,
         Err(error) => {
             tracing::warn!(error = %error, "ingest: replay index failed to serialize");
-            return finish(state, origin.as_ref(), StatusCode::INTERNAL_SERVER_ERROR);
+            return finish(
+                state,
+                origins,
+                origin.as_ref(),
+                StatusCode::INTERNAL_SERVER_ERROR,
+            );
         }
     };
     if payload.len() > state.max_payload {
         return reject_chunk(
             state,
+            origins,
             origin.as_ref(),
             crate::replay::ChunkRejection::Batch(Rejection::PayloadTooLarge),
         );
     }
     let Some(jetstream) = &state.jetstream else {
         tracing::warn!("ingest: no NATS connection");
-        return finish(state, origin.as_ref(), StatusCode::SERVICE_UNAVAILABLE);
+        return finish(
+            state,
+            origins,
+            origin.as_ref(),
+            StatusCode::SERVICE_UNAVAILABLE,
+        );
     };
     let mut headers = async_nats::header::HeaderMap::new();
     headers.insert(NATS_MESSAGE_ID, chunk.chunk_id.to_string().as_str());
@@ -433,7 +509,12 @@ async fn replay_inner(state: &AppState, query: &IngestQuery, request: Request) -
                 .metrics
                 .record_nats_publish("submit", submit_started.elapsed());
             tracing::warn!(error = %error, "ingest: replay index publish failed");
-            return finish(state, origin.as_ref(), StatusCode::SERVICE_UNAVAILABLE);
+            return finish(
+                state,
+                origins,
+                origin.as_ref(),
+                StatusCode::SERVICE_UNAVAILABLE,
+            );
         }
     };
     state
@@ -445,13 +526,18 @@ async fn replay_inner(state: &AppState, query: &IngestQuery, request: Request) -
             .metrics
             .record_nats_publish("puback", puback_started.elapsed());
         tracing::warn!(error = %error, "ingest: replay index PubAck failed");
-        return finish(state, origin.as_ref(), StatusCode::SERVICE_UNAVAILABLE);
+        return finish(
+            state,
+            origins,
+            origin.as_ref(),
+            StatusCode::SERVICE_UNAVAILABLE,
+        );
     }
     state
         .metrics
         .record_nats_publish("puback", puback_started.elapsed());
     tracing::debug!(seq = chunk.seq, "ingest: replay chunk accepted");
-    finish(state, origin.as_ref(), StatusCode::OK)
+    finish(state, origins, origin.as_ref(), StatusCode::OK)
 }
 
 struct StoredChunk {
@@ -518,6 +604,7 @@ async fn store_chunk(
 
 fn reject_chunk(
     state: &AppState,
+    origins: &[String],
     origin: Option<&HeaderValue>,
     rejection: crate::replay::ChunkRejection,
 ) -> Response {
@@ -533,7 +620,7 @@ fn reject_chunk(
         axum::Json(json!({ "error": rejection.error_key() })),
     )
         .into_response();
-    allow_origin(state, origin, &mut response);
+    allow_origin(origins, origin, &mut response);
     response
 }
 
@@ -564,7 +651,12 @@ fn is_length_limit(err: &axum::Error) -> bool {
     false
 }
 
-fn reject(state: &AppState, origin: Option<&HeaderValue>, rejection: Rejection) -> Response {
+fn reject(
+    state: &AppState,
+    origins: &[String],
+    origin: Option<&HeaderValue>,
+    rejection: Rejection,
+) -> Response {
     state.metrics.record_batch_rejected(rejection.error_key());
     tracing::debug!(
         reason = rejection.error_key(),
@@ -577,11 +669,16 @@ fn reject(state: &AppState, origin: Option<&HeaderValue>, rejection: Rejection) 
         axum::Json(json!({ "error": rejection.error_key() })),
     )
         .into_response();
-    allow_origin(state, origin, &mut response);
+    allow_origin(origins, origin, &mut response);
     response
 }
 
-fn finish(state: &AppState, origin: Option<&HeaderValue>, status: StatusCode) -> Response {
+fn finish(
+    state: &AppState,
+    origins: &[String],
+    origin: Option<&HeaderValue>,
+    status: StatusCode,
+) -> Response {
     // Body-read failures never reach `reject`, but they are rejections: the
     // SDK sees the same `error` key, so the reason counter has to see it too.
     // Post-accept failures (unavailable, internal) are not rejections.
@@ -602,22 +699,17 @@ fn finish(state: &AppState, origin: Option<&HeaderValue>, status: StatusCode) ->
         state.metrics.record_batch_rejected(reason);
     }
     let mut response = (status, axum::Json(body)).into_response();
-    allow_origin(state, origin, &mut response);
+    allow_origin(origins, origin, &mut response);
     response
 }
 
 /// Every response to an allowed origin carries `Access-Control-Allow-Origin`,
 /// 4xx and 5xx included. Without it a cross-origin `fetch` sees a network
 /// error instead of the status, and the SDK retries a rejected batch forever.
-fn allow_origin(state: &AppState, origin: Option<&HeaderValue>, response: &mut Response) {
+fn allow_origin(origins: &[String], origin: Option<&HeaderValue>, response: &mut Response) {
     let Some(origin) = origin else { return };
     let Ok(text) = origin.to_str() else { return };
-    if state
-        .limits
-        .allowed_origins
-        .iter()
-        .any(|allowed| allowed == text)
-    {
+    if origins.iter().any(|allowed| allowed == text) {
         response
             .headers_mut()
             .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin.clone());
@@ -649,9 +741,23 @@ mod tests {
 
     const ORIGIN: &str = "http://127.0.0.1:4173";
     const KEY: &[u8] = &[7u8; 32];
+    static PROJECT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
-    fn keys(kid: &str) -> Option<Vec<u8>> {
-        (kid == "k1").then(|| KEY.to_vec())
+    fn token() -> String {
+        let now = chrono::Utc::now().timestamp();
+        let project = PROJECT.get().expect("project fixture initialized").clone();
+        turmeric_token::mint(
+            &turmeric_token::Claims {
+                kid: "k1".into(),
+                project,
+                origin: ORIGIN.into(),
+                session_id: "s1".into(),
+                user: None,
+                iat: now,
+                exp: now + 3600,
+            },
+            KEY,
+        )
     }
 
     async fn state() -> Option<AppState> {
@@ -664,17 +770,22 @@ mod tests {
         };
         let client = async_nats::connect(url).await.expect("connects to NATS");
         let max_payload = client.server_info().max_payload;
+        static PROJECTS: tokio::sync::OnceCell<
+            Option<(Arc<turmeric_control::ProjectCache>, String)>,
+        > = tokio::sync::OnceCell::const_new();
+        let (projects, project) = PROJECTS
+            .get_or_init(|| crate::test_support::projects(ORIGIN, KEY))
+            .await
+            .clone()?;
+        let _ = PROJECT.set(project);
         Some(AppState {
             limits: Arc::new(Limits {
-                project_id: "dev".into(),
-                allowed_origins: vec![ORIGIN.into()],
                 max_raw_bytes: 524_288,
                 max_decompressed_bytes: 4_194_304,
                 max_events_per_batch: 500,
                 max_json_depth: 32,
             }),
-            keys: Arc::new(keys),
-            projects: None,
+            projects,
             jetstream: Some(async_nats::jetstream::new(client)),
             body_timeout: Duration::from_secs(10),
             max_raw_bytes: 524_288,
@@ -699,7 +810,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_401_carries_the_origin_so_the_sdk_sees_the_status() {
+    async fn an_unauthenticated_401_grants_no_origin() {
         let Some(state) = state().await else {
             eprintln!("skipping: TURMERIC_NATS_URL not set");
             return;
@@ -710,9 +821,11 @@ mod tests {
             .await
             .expect("responds");
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-        assert_eq!(
-            response.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN),
-            Some(&HeaderValue::from_static(ORIGIN)),
+        assert!(
+            response
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .is_none()
         );
     }
 
@@ -737,7 +850,7 @@ mod tests {
         let app = router(state);
         let oversized = "x".repeat(cap + 1);
         let response = app
-            .oneshot(post_with(Some(ORIGIN), &oversized, "not-a-token"))
+            .oneshot(post_with(Some(ORIGIN), &oversized, &token()))
             .await
             .expect("responds");
         assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
@@ -770,7 +883,7 @@ mod tests {
         };
         let request = HttpRequest::builder()
             .method("OPTIONS")
-            .uri("/_turmeric/e")
+            .uri(format!("/_turmeric/e?t={}", token()))
             .header("origin", ORIGIN)
             .body(Body::empty())
             .expect("request builds");
@@ -790,7 +903,7 @@ mod tests {
         };
         let request = HttpRequest::builder()
             .method("OPTIONS")
-            .uri("/_turmeric/e")
+            .uri(format!("/_turmeric/e?t={}", token()))
             .header("origin", "https://evil.test")
             .body(Body::empty())
             .expect("request builds");
@@ -804,7 +917,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_missing_token_from_a_disallowed_origin_is_403_not_401() {
+    async fn a_missing_token_is_401_without_trusting_the_origin() {
         let Some(state) = state().await else {
             eprintln!("skipping: TURMERIC_NATS_URL not set");
             return;
@@ -817,33 +930,17 @@ mod tests {
             .body(Body::from("{}"))
             .expect("request builds");
         let response = app.oneshot(request).await.expect("responds");
-        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]
     async fn a_rejected_request_records_the_rejection_reason_and_latency() {
-        // Rejection is decided before any publish, so this runs with no
-        // NATS server. A connected context would only matter past accept.
-        let metrics = Metrics::in_memory();
-        let state = AppState {
-            limits: Arc::new(Limits {
-                project_id: "dev".into(),
-                allowed_origins: vec![ORIGIN.into()],
-                max_raw_bytes: 524_288,
-                max_decompressed_bytes: 4_194_304,
-                max_events_per_batch: 500,
-                max_json_depth: 32,
-            }),
-            keys: Arc::new(keys),
-            projects: None,
-            jetstream: None,
-            body_timeout: Duration::from_secs(10),
-            max_raw_bytes: 524_288,
-            max_payload: 1024 * 1024,
-            metrics: metrics.clone(),
-            objects: None,
-            replay: None,
+        let Some(mut state) = state().await else {
+            return;
         };
+        let metrics = Metrics::in_memory();
+        state.metrics = metrics.clone();
+        state.jetstream = None;
         let app = router(state);
         let response = app
             .oneshot(post_with(Some(ORIGIN), "{}", "not-a-token"))
@@ -854,7 +951,7 @@ mod tests {
         assert_eq!(
             snapshot.counter(
                 "turmeric.ingest.batches_rejected",
-                &[("reason", "malformed")]
+                &[("reason", "bad_signature")]
             ),
             1
         );
@@ -867,35 +964,25 @@ mod tests {
         );
     }
 
-    fn metrics_state(max_raw_bytes: usize, body_timeout: Duration) -> (AppState, Metrics) {
-        let metrics = Metrics::in_memory();
-        let state = AppState {
-            limits: Arc::new(Limits {
-                project_id: "dev".into(),
-                allowed_origins: vec![ORIGIN.into()],
-                max_raw_bytes,
-                max_decompressed_bytes: 4_194_304,
-                max_events_per_batch: 500,
-                max_json_depth: 32,
-            }),
-            keys: Arc::new(keys),
-            projects: None,
-            jetstream: None,
-            body_timeout,
-            max_raw_bytes,
-            max_payload: 1024 * 1024,
-            metrics: metrics.clone(),
-            objects: None,
-            replay: None,
-        };
-        (state, metrics)
+    async fn metrics_state(
+        max_raw_bytes: usize,
+        body_timeout: Duration,
+    ) -> Option<(AppState, Metrics)> {
+        let mut state = state().await?;
+        state.max_raw_bytes = max_raw_bytes;
+        state.body_timeout = body_timeout;
+        state.jetstream = None;
+        let metrics = state.metrics.clone();
+        Some((state, metrics))
     }
 
     #[tokio::test]
     async fn a_body_the_reader_refuses_records_the_rejection_reason() {
-        let (state, metrics) = metrics_state(1, Duration::from_secs(10));
+        let Some((state, metrics)) = metrics_state(1, Duration::from_secs(10)).await else {
+            return;
+        };
         let response = router(state)
-            .oneshot(post_with(Some(ORIGIN), "xx", "not-a-token"))
+            .oneshot(post_with(Some(ORIGIN), "xx", &token()))
             .await
             .expect("responds");
         assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
@@ -907,13 +994,15 @@ mod tests {
             1
         );
 
-        let (state, metrics) = metrics_state(524_288, Duration::from_secs(10));
+        let Some((state, metrics)) = metrics_state(524_288, Duration::from_secs(10)).await else {
+            return;
+        };
         let broken = futures_util::stream::once(async {
             Err::<&str, std::io::Error>(std::io::Error::other("closed"))
         });
         let request = HttpRequest::builder()
             .method("POST")
-            .uri("/_turmeric/e?t=not-a-token")
+            .uri(format!("/_turmeric/e?t={}", token()))
             .header("origin", ORIGIN)
             .body(Body::from_stream(broken))
             .expect("request builds");
@@ -927,11 +1016,13 @@ mod tests {
             1
         );
 
-        let (state, metrics) = metrics_state(524_288, Duration::from_millis(20));
+        let Some((state, metrics)) = metrics_state(524_288, Duration::from_millis(20)).await else {
+            return;
+        };
         let stalled = futures_util::stream::pending::<Result<&str, std::io::Error>>();
         let request = HttpRequest::builder()
             .method("POST")
-            .uri("/_turmeric/e?t=not-a-token")
+            .uri(format!("/_turmeric/e?t={}", token()))
             .header("origin", ORIGIN)
             .body(Body::from_stream(stalled))
             .expect("request builds");
@@ -954,10 +1045,10 @@ mod tests {
         };
         let app = router(state);
         let response = app
-            .oneshot(post_with(Some("https://evil.test"), "{}", "x"))
+            .oneshot(post_with(Some("https://evil.test"), "{}", &token()))
             .await
             .expect("responds");
-        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
         assert!(
             response
                 .headers()
