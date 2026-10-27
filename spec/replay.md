@@ -219,6 +219,9 @@ counters. `bytes_raw` is the before number; `bytes_stored` is the after number,
 including newly written asset bytes. Dedupe savings are `bytes_deduped` and do
 not inflate `bytes_stored`.
 
+Replay index messages written before the accounting field existed count their
+ciphertext bytes only; their historical asset attribution is unavailable.
+
 ## Read path
 
 The API reads a session without handing the tenant a bucket credential or a

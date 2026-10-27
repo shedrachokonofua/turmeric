@@ -195,10 +195,14 @@ fn replay_row<'a>(
         session_id: &r.session_id,
         seq: r.seq,
         object_key: &r.object_key,
-        first_ts: r.first_ts,
-        last_ts: r.last_ts,
+        // Messages queued before `bytes_stored` existed carry no asset
+        // attribution; count their ciphertext rather than dropping them.
         bytes: r.bytes,
-        bytes_stored: r.bytes_stored,
+        bytes_stored: if r.bytes_stored == 0 {
+            r.bytes
+        } else {
+            r.bytes_stored
+        },
         raw_bytes: r.raw_bytes,
         asset_refs: &r.asset_refs,
         key_ref: &r.key_ref,
@@ -413,5 +417,18 @@ mod tests {
         assert_eq!((row.seq, row.bytes, row.raw_bytes), (7, 100, 500));
         assert_eq!(row.asset_refs, ["assets/hash"]);
         assert_eq!(row.key_ref, "keys/session");
+    }
+
+    #[test]
+    fn old_replay_index_messages_fall_back_to_ciphertext_bytes() {
+        let mut value = fixture("replay_index");
+        value["records"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("bytes_stored");
+        let batch: IngestedReplayIndex = serde_json::from_value(value).unwrap();
+        assert_eq!(batch.records[0].bytes_stored, 0);
+        let row = replay_row(&batch, &batch.records[0], 365).unwrap();
+        assert_eq!(row.bytes_stored, row.bytes);
     }
 }
