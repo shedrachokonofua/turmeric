@@ -466,9 +466,12 @@ bound: another chunk can win its conditional creation. After successful storage,
 settle downward to ciphertext plus assets whose metadata names this chunk.
 Only proven foreign ownership releases that difference. Retries recover these
 amounts with HEAD, not the current request's newly written byte count.
-Fresh adapters sharing the evaluator may recover a reduced charge only when it
-exactly matches that contribution's retained reservation; arbitrary replay charge
-changes remain conflicts. The original accepted decision survives settlement.
+Fresh adapters sharing the evaluator may lower a replay charge on retry, down
+to the amount HEAD proves, even before storage settles: another chunk may have
+won the shared asset meanwhile. A retry can never exceed its retained
+reservation or original request, so growth and changed payloads stay conflicts.
+The reservation keeps the pre-storage upper bound until storage settles exact
+ownership, and the original accepted decision survives that settlement.
 
 `store_and_publish` serializes attempts for each retained chunk and marks the
 reservation ambiguous before session creation or object writes. Partial asset

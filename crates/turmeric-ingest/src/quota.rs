@@ -145,6 +145,19 @@ impl Charge {
                     } == other.amount))
     }
 
+    /// A replay upper bound covers assets that were absent before storage.
+    /// A retry that finds one owned elsewhere may lower the amount; growth or
+    /// any other counter change is still a conflict.
+    fn replay_recovery_of(&self, other: &Self) -> bool {
+        matches!(self.identity, Contribution::Replay(_))
+            && self.same_record(other)
+            && self.amount.replay_bytes <= other.amount.replay_bytes
+            && Counters {
+                replay_bytes: other.amount.replay_bytes,
+                ..self.amount
+            } == other.amount
+    }
+
     pub fn at(
         identity: Contribution,
         payload: Fingerprint,
@@ -434,21 +447,16 @@ impl Evaluator {
                     known.payload == payload,
                     "request payload conflicts with its admitted payload"
                 );
-                // Storage may have reduced a replay's upper bound since admission.
-                // Only the exact retained reservation authorizes a changed amount.
-                let settled_replay = |charge: &Charge| {
-                    matches!(charge.identity, Contribution::Replay(_))
-                        && state
-                            .reservations
-                            .get(&(charge.identity.clone(), charge.day))
-                            .is_some_and(|reservation| reservation.charge == *charge)
-                };
+                // A retry recomputes replay bytes from HEAD: a shared asset
+                // won by another chunk shrinks a charge that storage has not
+                // settled yet. Growth stays a conflict, and the reservation
+                // keeps the upper bound until storage settles exact ownership.
                 ensure!(
                     charges.iter().all(|charge| known
                         .charges
                         .iter()
                         .any(|original| charge.projection_of(original)
-                            || (charge.same_record(original) && settled_replay(charge)))),
+                            || charge.replay_recovery_of(original))),
                     "a retry must not add or change logical contributions"
                 );
                 if let Some((_, decision)) = known
@@ -465,10 +473,11 @@ impl Evaluator {
                 {
                     ensure!(
                         accepted.len() == charges.len()
-                            && charges
-                                .iter()
-                                .all(|charge| accepted.iter().any(|old| charge.same_record(old)
-                                    && (charge.amount == old.amount || settled_replay(charge)))),
+                            && charges.iter().all(|charge| accepted.iter().any(|old| {
+                                charge.same_record(old)
+                                    && (charge.amount == old.amount
+                                        || charge.replay_recovery_of(old))
+                            })),
                         "accepted request retried with different contributions"
                     );
                 }
@@ -482,7 +491,9 @@ impl Evaluator {
                     .filter(|known| known.charge.identity == charge.identity)
                 {
                     ensure!(
-                        known.charge.same_record(charge) && known.charge.amount == charge.amount,
+                        known.charge.same_record(charge)
+                            && (known.charge.amount == charge.amount
+                                || charge.replay_recovery_of(&known.charge)),
                         "contribution payload conflicts with its reservation"
                     );
                 }
