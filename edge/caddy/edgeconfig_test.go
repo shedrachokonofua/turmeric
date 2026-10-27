@@ -23,7 +23,7 @@ func edgeConfigDocument(t *testing.T, kid string) map[string]any {
 	return map[string]any{"v": 1, "project": "project", "signing_key": map[string]any{"kid": kid, "key": base64.RawURLEncoding.EncodeToString(key)}, "allowed_origins": []string{"https://example.com"}, "token_ttl_secs": 60, "consent": map[string]any{"mode": "opt_in"}, "sdk": map[string]any{"path": "/_turmeric/s/0123456789abcdef.js", "integrity": "sha384-" + strings.Repeat("A", 64)}, "remote_config": signed, "max_age_secs": 10}
 }
 
-const testProjectID = "56926871-0a0c-4b6f-bbad-714aacb38e21"
+const testProjectID = "8c7c1e2a-5b3d-4f6e-9a0b-1c2d3e4f5a6b"
 
 func newTestEdgeCache(t *testing.T, server *httptest.Server, now func() time.Time) *EdgeConfigCache {
 	t.Helper()

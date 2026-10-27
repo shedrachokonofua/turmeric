@@ -113,7 +113,7 @@ http://example.com {
     turmeric {
         api http://127.0.0.1:8082
         credential edge-credential-secret
-        project 56926871-0a0c-4b6f-bbad-714aacb38e21
+        project 8c7c1e2a-5b3d-4f6e-9a0b-1c2d3e4f5a6b
         ingest http://127.0.0.1:8081
         identity_headers X-Auth-Request-User X-Auth-Request-Email
     }

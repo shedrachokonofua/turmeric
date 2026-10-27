@@ -204,7 +204,7 @@ func TestHandlerServeHTTPPassThrough(t *testing.T) {
 }
 
 func TestConfiguredProjectAuthenticatesConfigFetch(t *testing.T) {
-	const project = "56926871-0a0c-4b6f-bbad-714aacb38e21"
+	const project = "8c7c1e2a-5b3d-4f6e-9a0b-1c2d3e4f5a6b"
 	t.Setenv("TURMERIC_TEST_PROJECT", project)
 	doc := edgeConfigDocument(t, "db-key")
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

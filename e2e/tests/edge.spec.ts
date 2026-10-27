@@ -2,7 +2,7 @@ import { test, expect, type Page, type BrowserContext, type Request as Playwrigh
 import { createHash } from "node:crypto";
 import type { Turmeric, TurmericOptions } from "../../sdk/browser/src/index";
 
-test.skip(process.env.TURMERIC_E2E_SKIP === "1", "TURMERIC_NATS_URL/TURMERIC_CLICKHOUSE_URL/TURMERIC_S3_ENDPOINT not set");
+test.skip(process.env.TURMERIC_E2E_SKIP === "1", "real services unavailable");
 test.skip(process.env.TURMERIC_E2E_EDGE_SKIP === "1", "TURMERIC_CADDY_BIN is not an existing executable");
 
 const GATED = "http://127.0.0.1:4174";

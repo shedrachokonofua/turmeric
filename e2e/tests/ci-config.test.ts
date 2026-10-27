@@ -118,7 +118,7 @@ test("Go and caddy-build check jobs use the just-rebuilt CI image", () => {
   expect(build.script).toEqual([
     'xcaddy build "$(cd edge/caddy && go list -m -f \'{{.Version}}\' github.com/caddyserver/caddy/v2)" --with gitlab.home.shdr.ch/so/turmeric/edge/caddy=$CI_PROJECT_DIR/edge/caddy --output /tmp/caddy',
     '/tmp/caddy list-modules | awk \'$0 == "http.handlers.turmeric" { found=1 } END { exit !found }\'',
-    '/tmp/caddy adapt --config edge/caddy/testdata/Caddyfile.e2e --adapter caddyfile',
+    'TURMERIC_E2E_PROJECT_ID=00000000-0000-0000-0000-000000000000 TURMERIC_E2E_EDGE_CREDENTIAL=ci-adapt /tmp/caddy adapt --config edge/caddy/testdata/Caddyfile.e2e --adapter caddyfile',
   ]);
 });
 
@@ -155,6 +155,17 @@ test("e2e stack bootstraps project identity from the database", () => {
     region: "us-east-1",
     path_style: true,
   });
+});
+
+test("Caddy e2e sites take the bootstrapped identity from the harness environment", () => {
+  const caddyfile = read("../../edge/caddy/testdata/Caddyfile.e2e");
+  expect(caddyfile.match(/project \{\$TURMERIC_E2E_PROJECT_ID\}/g)).toHaveLength(3);
+  expect(caddyfile.match(/credential \{\$TURMERIC_E2E_EDGE_CREDENTIAL\}/g)).toHaveLength(3);
+  expect(caddyfile).not.toMatch(/\bproject [0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/);
+  expect(caddyfile).toContain("http://127.0.0.1:4174");
+  expect(caddyfile).toContain("http://127.0.0.1:4176");
+  expect(caddyfile).toContain("http://127.0.0.1:4175");
+  expect(caddyfile).toContain("api http://127.0.0.1:1");
 });
 
 

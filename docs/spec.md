@@ -439,6 +439,13 @@ always carries that project's `ch_project_id`, never its UUID or selector.
 Worker retention is required database state; `[retention] network_days` is
 only a creation default copied into `project_settings`, not a writer fallback.
 
+The Playwright e2e harness and the runtime budget bootstrap their own Postgres
+orgs and projects through the bootstrap CLI and control HTTP routes. The e2e
+harness keeps `ch_project_id=e2e` so existing ClickHouse queries remain valid,
+and passes the bootstrapped project UUID and edge credential to all three
+Caddy e2e sites through `TURMERIC_E2E_PROJECT_ID` and
+`TURMERIC_E2E_EDGE_CREDENTIAL`; the Caddyfile carries no static project,
+token, signing key or credential.
 
 Definitions are authoritative in Postgres (`003_definitions.sql`), with stable UUIDs and project/kind/name keys. `GET /api/v1/projects/{project UUID}/definitions/{kind}` lists active definitions; `GET`, `PUT`, and `DELETE` on `/{name}` read, replace, and tombstone a definition. Kinds are `virtual-events`, `property-rules`, `lookup-tables`, and `endpoint-patterns`; endpoint patterns use the pattern as the URL-encoded name. Reads require `definition:read` and viewer; writes require `definition:write` and member. Project resolution conceals tenant and token-pin mismatches. PUT accepts `{ "definition": { ... }, "rows": { "key": <JSON value> } }`; rows default to empty and are only allowed for lookup tables. Definitions must be JSON objects; semantic expansion belongs to M5. Responses include `id`, `project_id`, `kind`, `name`, `definition`, `rows`, `version`, and `updated_at`; PUT returns 200 and DELETE 204 (404 when already absent). Every successful replacement, deletion, and recreation advances the retained version; audit rows commit in the same transaction and contain only kind/version, never definition content or lookup values.
 
@@ -468,6 +475,16 @@ The worker writes each complete serialized row before ending the insert, includi
   - Workers: fair scheduling across projects.
 - Within a tenant: property-level access (hidden columns return NULL in SQL and MCP) and data views.
 - Platform: usage metering, spike detection, hard caps per tenant.
+
+M4 implements the database-backed tenancy surface described above: orgs,
+members and roles, scoped API tokens, service accounts, project
+origins/settings, definitions, audit, database edge credentials, per-project
+ClickHouse users and project-prefixed object storage. The ingest route derives
+the project from the token only. OIDC login/config consumption is not
+implemented; it waits for the M6 UI. SCIM is not implemented and needs a real
+IdP. Quotas, usage metering, spike detection and hard caps remain future work.
+The query-compiler guard, property-level access, data views, scanners, LLM
+policy and fair worker scheduling land with their milestones.
 
 `turmeric bootstrap clickhouse-sync` applies the ClickHouse schema and provisions
 every Postgres project through `turmeric-chaccess`. Run after `turmeric migrate`
@@ -727,13 +744,14 @@ turmeric/
 ├── Cargo.toml · rust-toolchain.toml · flake.nix · Taskfile.yml · .gitlab-ci.yml · Dockerfile
 ├── spec/            # openapi.json · insight.schema.json · wire.schema.json · token.md · token-vectors.json · repro-bundle.schema.json
 ├── schema/001_initial.sql
-├── crates/          # turmeric-{protocol,token,ingest,store,identity,derive,symbolicate,scanners,query,api,control,authz,chaccess,mcp,telemetry}
+├── crates/          # built: turmeric-{protocol,token,ingest,store,objects,symbolicate,api,control,chaccess,telemetry}
+│                    # planned: turmeric-{identity,derive,scanners,query,authz,mcp}
 ├── bins/turmeric/
 ├── sdk/browser/
 ├── ui/
 ├── edge/{caddy,cloudflare}/
-├── terraform-provider-turmeric/
-├── deploy/{helm/turmeric,grafana,dev}/
+├── terraform-provider-turmeric/   # planned (M7)
+├── deploy/{helm/turmeric,ci,acceptance,dev}/   # Grafana dashboards planned
 ├── e2e/
 └── docs/{spec.md,decisions.md,research/}
 ```
