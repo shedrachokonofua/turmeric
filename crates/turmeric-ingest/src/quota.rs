@@ -420,7 +420,12 @@ impl Evaluator {
         loop {
             let mut state = project.state.lock().await;
             let now = self.clock.now();
-            state.prune(now, &HashSet::new());
+            state.requests.retain(|_, request| now.signed_duration_since(request.seen_at) < RETENTION);
+            if let Some(cutoff) = now.date_naive().checked_sub_days(Days::new(2)) {
+                state.reservations.retain(|identity, reservation| {
+                    matches!(identity.0, Contribution::Replay(_)) || reservation.charge.day >= cutoff
+                });
+            }
             if let Some(known) = state.requests.get(&request) {
                 ensure!(
                     known.payload == payload,
