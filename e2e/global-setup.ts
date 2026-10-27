@@ -144,20 +144,26 @@ function ensureProject(binary: string, config: string) {
 // Issues the platform token, applies the edge contract the static config used
 // to carry, and renders Caddy's project UUID and credential from the database.
 async function bootstrapApi(config: string, binary: string, template: string, caddyfile: string): Promise<string> {
-  const created = cli(binary, config, "bootstrap", "api-token", "create", "--org", PROJECT.slug, "--actor", "platform", "--scopes", ALL_SCOPES, "--role", "owner");
-  const token = /^token=(.+)$/m.exec(created)?.[1];
-  if (token === undefined) throw new Error("bootstrap api-token create printed no token");
-  const orgs = await api(token, "GET", "/api/v1/orgs", 200) as Array<{ id: string; slug: string }>;
+  const adminCreated = cli(binary, config, "bootstrap", "api-token", "create", "--org", PROJECT.slug, "--actor", "platform", "--scopes", ALL_SCOPES, "--role", "owner");
+  const admin = /^token=(.+)$/m.exec(adminCreated)?.[1];
+  if (admin === undefined) throw new Error("bootstrap api-token create printed no token");
+  const orgs = await api(admin, "GET", "/api/v1/orgs", 200) as Array<{ id: string; slug: string }>;
   const org = orgs.find(candidate => candidate.slug === PROJECT.slug);
   if (org === undefined) throw new Error(`organization ${PROJECT.slug} is missing`);
-  const projects = await api(token, "GET", `/api/v1/orgs/${org.id}/projects`, 200) as Array<{ id: string; slug: string }>;
+  const projects = await api(admin, "GET", `/api/v1/orgs/${org.id}/projects`, 200) as Array<{ id: string; slug: string }>;
   const project = projects.find(candidate => candidate.slug === PROJECT.slug);
   if (project === undefined) throw new Error(`project ${PROJECT.slug} is missing`);
-  await api(token, "PATCH", `/api/v1/projects/${project.id}`, 204, { settings: { token_ttl_secs: PROJECT.tokenTtlSecs } });
-  const credential = await api(token, "POST", `/api/v1/projects/${project.id}/edge-credentials`, 201, { name: "e2e" }) as { secret: string };
+  // Reading events needs a project-pinned token; the org-wide admin token only
+  // bootstraps the row and its edge contract.
+  const pinnedCreated = cli(binary, config, "bootstrap", "api-token", "create", "--org", PROJECT.slug, "--actor", "platform", "--scopes", ALL_SCOPES, "--role", "owner", "--project", project.id);
+  const token = /^token=(.+)$/m.exec(pinnedCreated)?.[1];
+  if (token === undefined) throw new Error("bootstrap api-token create printed no token");
+  await api(admin, "PATCH", `/api/v1/projects/${project.id}`, 204, { settings: { token_ttl_secs: PROJECT.tokenTtlSecs } });
+  const credential = await api(admin, "POST", `/api/v1/projects/${project.id}/edge-credentials`, 201, { name: "e2e" }) as { secret: string };
   writeFileSync(caddyfile, readFileSync(template, "utf8")
     .replaceAll("e2e-edge-credential-0001", credential.secret)
     .replaceAll("56926871-0a0c-4b6f-bbad-714aacb38e21", project.id));
+  console.log("[e2e] admin", admin.slice(0, 8), "pinned", token.slice(0, 8), "project", project.id);
   process.env.TURMERIC_E2E_API_TOKEN = token;
   return token;
 }
