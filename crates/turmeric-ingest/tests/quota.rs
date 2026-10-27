@@ -375,7 +375,9 @@ async fn limits_rollover_and_late_record_days() {
         .await
         .unwrap();
     assert_eq!(quota.events, Some(3));
-    assert_eq!(projected.events, 5);
+    assert_eq!(projected.events,
+        5
+    );
 
     // NULL is unlimited, picked up by the next refresh.
     fixture.set_quota(None).await;
@@ -662,7 +664,9 @@ async fn body_removal_keeps_network_record_and_rejection_history() {
         Decision::Rejected
     );
     assert_eq!(
-        f.admit(id.clone(), b"network", vec![stripped.clone()]).await.unwrap(),
+        f.admit(id.clone(), b"network", vec![stripped.clone()])
+            .await
+            .unwrap(),
         Decision::Accepted
     );
     assert!(
@@ -674,12 +678,15 @@ async fn body_removal_keeps_network_record_and_rejection_history() {
         f.admit(id, b"network", vec![full]).await.unwrap(),
         Decision::Rejected
     );
-    assert_eq!(f.evaluator
+    assert_eq!(
+        f.evaluator
             .projected(f.project, "p")
             .await
             .unwrap()
             .1
-            .network_body_bytes, 0);
+            .network_body_bytes,
+        0
+    );
 }
 
 #[tokio::test]
@@ -708,7 +715,9 @@ async fn moved_retry_keeps_independent_day_reservations() {
             .await
             .unwrap()
             .1
-            .events, 1);
+            .events,
+        1
+    );
     assert!(
         f.evaluator
             .publishable(f.project, "p", &moved.identity, moved.day)
