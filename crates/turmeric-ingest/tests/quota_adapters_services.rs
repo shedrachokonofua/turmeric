@@ -117,15 +117,8 @@ fn token(project: &str, session: &str, at: DateTime<Utc>) -> String {
     )
 }
 
-fn chunk_body(
-    session: &str,
-    id: Uuid,
-    first_ts: DateTime<Utc>,
-    stylesheet: &str,
-) -> String {
-    let stamp = first_ts
-        .format("%Y-%m-%dT%H:%M:%S%.3fZ")
-        .to_string();
+fn chunk_body(session: &str, id: Uuid, first_ts: DateTime<Utc>, stylesheet: &str) -> String {
+    let stamp = first_ts.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
     json!({
         "session_id": session, "seq": 0, "chunk_id": id,
         "first_ts": stamp, "last_ts": stamp, "sent_at": stamp,
@@ -323,15 +316,7 @@ async fn store_replay(
     js: &jetstream::Context,
 ) {
     adapter
-        .store_and_publish(
-            project,
-            prepared,
-            storage,
-            &kex.0,
-            &kex.1,
-            js,
-            1024 * 1024,
-        )
+        .store_and_publish(project, prepared, storage, &kex.0, &kex.1, js, 1024 * 1024)
         .await
         .expect("replay stores and publishes");
 }
@@ -363,8 +348,14 @@ async fn batch_and_replay_share_project_day_accounting() {
         .create_org(&suffix, "Adapters", &Actor::Platform)
         .await
         .expect("org created");
-    let (project, ch) =
-        create_project(&control, org.id, &suffix, "adapters", ProjectSettings::default()).await;
+    let (project, ch) = create_project(
+        &control,
+        org.id,
+        &suffix,
+        "adapters",
+        ProjectSettings::default(),
+    )
+    .await;
     let start = Utc::now()
         .date_naive()
         .and_hms_opt(12, 0, 0)
@@ -481,12 +472,7 @@ async fn batch_and_replay_share_project_day_accounting() {
             .is_err()
     );
     let changed = accepted(&ch, &first, chunk_one.chunk_id, start, start, "changed");
-    assert!(
-        replay
-            .prepare(project, changed, &storage)
-            .await
-            .is_err()
-    );
+    assert!(replay.prepare(project, changed, &storage).await.is_err());
     assert_eq!(
         ReplayAdapter::new(evaluator.clone())
             .prepare(project, chunk_two.clone(), &storage)
@@ -687,15 +673,7 @@ async fn batch_and_replay_share_project_day_accounting() {
     // Real MinIO storage, real index publication and the real writer retire
     // both replay residuals at their settled ciphertext-plus-owned-assets
     // amounts.
-    store_replay(
-        &replay,
-        project,
-        &replay_prepared,
-        &storage,
-        kek(),
-        &js,
-    )
-    .await;
+    store_replay(&replay, project, &replay_prepared, &storage, kek(), &js).await;
     store_replay(&replay, project, &replay_three, &storage, kek(), &js).await;
     consume_index(&js, &clickhouse, &ch).await;
     consume_index(&js, &clickhouse, &ch).await;
@@ -731,14 +709,14 @@ async fn batch_and_replay_share_project_day_accounting() {
 
     // Unrelated durable usage, including an anonymous replay row, grows totals
     // without retiring residuals or changing decisions.
-    insert_event(&clickhouse, &ch, Uuid::new_v4(), start + ChronoDuration::hours(1)).await;
-    insert_anonymous_replay_usage(
+    insert_event(
         &clickhouse,
         &ch,
-        &day_stamp(start.date_naive()),
-        777,
+        Uuid::new_v4(),
+        start + ChronoDuration::hours(1),
     )
     .await;
+    insert_anonymous_replay_usage(&clickhouse, &ch, &day_stamp(start.date_naive()), 777).await;
     evaluator.refresh(project, &ch).await.unwrap();
     let (_, projected) = evaluator.projected(project, &ch).await.unwrap();
     assert_eq!(
@@ -806,14 +784,8 @@ async fn replay_first_ts_attributes_its_own_utc_day() {
         .and_hms_opt(12, 0, 0)
         .unwrap()
         .and_utc();
-    let (project, ch) = create_project(
-        &control,
-        org.id,
-        &suffix,
-        "day",
-        ProjectSettings::default(),
-    )
-    .await;
+    let (project, ch) =
+        create_project(&control, org.id, &suffix, "day", ProjectSettings::default()).await;
     let clock = Arc::new(batch::Time(std::sync::atomic::AtomicI64::new(
         start.timestamp(),
     )));
@@ -838,22 +810,8 @@ async fn replay_first_ts_attributes_its_own_utc_day() {
         start,
         &"a".repeat(300),
     );
-    let chunk_two = accepted(
-        &ch,
-        &session("old"),
-        Uuid::new_v4(),
-        old_second,
-        start,
-        "",
-    );
-    let chunk_three = accepted(
-        &ch,
-        &session("old"),
-        Uuid::new_v4(),
-        old_second,
-        start,
-        "",
-    );
+    let chunk_two = accepted(&ch, &session("old"), Uuid::new_v4(), old_second, start, "");
+    let chunk_three = accepted(&ch, &session("old"), Uuid::new_v4(), old_second, start, "");
     let cap_one = chunk_one.plaintext.len() as u64 + 28 + 300;
     let cap_two = chunk_two.plaintext.len() as u64 + 28;
     patch(
@@ -921,7 +879,7 @@ async fn replay_first_ts_attributes_its_own_utc_day() {
         "old-day residuals must stay off today's projection"
     );
     println!(
-        "quota adapters: replay first_ts={} charges day {old_day}, outside the read window; today stays 0; exact old-day cap after evidence retirement"
-        , old_first.to_rfc3339()
+        "quota adapters: replay first_ts={} charges day {old_day}, outside the read window; today stays 0; exact old-day cap after evidence retirement",
+        old_first.to_rfc3339()
     );
 }
