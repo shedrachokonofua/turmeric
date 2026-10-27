@@ -103,8 +103,8 @@ pub enum RequestId {
     Replay(Uuid),
 }
 
-/// SHA-256 of the stable logical payload: the retained records after
-/// redaction, before encryption or re-serialization of volatile fields.
+/// SHA-256 of stable logical input after redaction, before body stripping,
+/// attempt-dependent timestamp correction, encryption or serialization.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Fingerprint([u8; 32]);
 
@@ -126,6 +126,25 @@ pub struct Charge {
 }
 
 impl Charge {
+    /// Remove bodies while retaining the network record and logical fingerprint.
+    pub fn without_network_bodies(mut self) -> Self {
+        self.amount.network_bytes = 0;
+        self
+    }
+
+    fn same_record(&self, other: &Self) -> bool {
+        self.identity == other.identity && self.payload == other.payload
+    }
+
+    fn projection_of(&self, other: &Self) -> bool {
+        self.same_record(other)
+            && (self.amount == other.amount
+                || (matches!(self.identity, Contribution::Network(_))
+                    && self.amount.network_bytes == 0
+                    && Counters { network_bytes: other.amount.network_bytes, ..self.amount }
+                        == other.amount))
+    }
+
     pub fn at(
         identity: Contribution,
         payload: Fingerprint,
@@ -229,7 +248,7 @@ struct Reservation {
 struct Request {
     payload: Fingerprint,
     charges: Vec<Charge>,
-    decision: Decision,
+    decisions: Vec<(Vec<Charge>, Decision)>,
     seen_at: DateTime<Utc>,
 }
 
@@ -238,7 +257,7 @@ struct State {
     quota: Quota,
     loaded: Option<DateTime<Utc>>,
     baseline: HashMap<NaiveDate, Counters>,
-    reservations: HashMap<Contribution, Reservation>,
+    reservations: HashMap<(Contribution, NaiveDate), Reservation>,
     requests: HashMap<RequestId, Request>,
     generation: u64,
 }
@@ -333,7 +352,7 @@ impl Evaluator {
             let candidates = frozen
                 .iter()
                 .filter(|frozen| frozen.day == day)
-                .map(|frozen| frozen.key.clone())
+                .map(|frozen| frozen.key.0.clone())
                 .collect::<Vec<_>>();
             let end = day
                 .succ_opt()
@@ -364,7 +383,7 @@ impl Evaluator {
                 let visible = evidence
                     .visible
                     .iter()
-                    .filter(|visible| visible.day == day && visible.contribution == frozen.key)
+                    .filter(|visible| visible.day == day && visible.contribution == frozen.key.0)
                     .map(|visible| Counters::from_usage(&visible.usage))
                     .try_fold(Counters::default(), |total, amount| total.add(amount));
                 let Ok(visible) = visible else {
@@ -405,29 +424,24 @@ impl Evaluator {
                     known.payload == payload,
                     "request payload conflicts with its admitted payload"
                 );
-                match known.decision {
-                    Decision::Accepted => {
-                        ensure!(
-                            known.charges == charges,
-                            "accepted request retried with different contributions"
-                        );
-                        return Ok(Decision::Accepted);
-                    }
-                    Decision::Rejected => {
-                        let known = known.charges.iter().collect::<HashSet<_>>();
-                        ensure!(
-                            charges.iter().all(|charge| known.contains(charge)),
-                            "a degraded retry must not add or change contributions"
-                        );
-                    }
+                ensure!(charges.iter().all(|charge| known.charges.iter().any(|original| charge.projection_of(original))),
+                    "a retry must not add or change logical contributions");
+                if let Some((_, decision)) = known.decisions.iter().find(|(variant, _)| *variant == charges) {
+                    return Ok(*decision);
+                }
+                if let Some((accepted, _)) = known.decisions.iter().find(|(_, decision)| *decision == Decision::Accepted) {
+                    ensure!(accepted.len() == charges.len()
+                        && charges.iter().all(|charge| accepted.iter().any(|old|
+                            charge.same_record(old) && charge.amount == old.amount)),
+                        "accepted request retried with different contributions");
                 }
             }
             let mut seen = HashSet::new();
             for charge in &charges {
                 ensure!(seen.insert(&charge.identity), "duplicate contribution");
-                if let Some(known) = state.reservations.get(&charge.identity) {
+                for known in state.reservations.values().filter(|known| known.charge.identity == charge.identity) {
                     ensure!(
-                        known.charge == *charge,
+                        known.charge.same_record(charge) && known.charge.amount == charge.amount,
                         "contribution payload conflicts with its reservation"
                     );
                 }
@@ -460,7 +474,7 @@ impl Evaluator {
             }
             let mut affected = HashSet::new();
             for charge in &charges {
-                if !state.reservations.contains_key(&charge.identity) {
+                if !state.reservations.contains_key(&(charge.identity.clone(), charge.day)) {
                     let total = totals.entry(charge.day).or_default();
                     *total = total.add(charge.amount)?;
                     affected.insert(charge.day);
@@ -479,7 +493,7 @@ impl Evaluator {
             };
             if decision == Decision::Accepted {
                 for charge in &charges {
-                    if state.reservations.contains_key(&charge.identity) {
+                    if state.reservations.contains_key(&(charge.identity.clone(), charge.day)) {
                         continue;
                     }
                     state.generation = state
@@ -488,7 +502,7 @@ impl Evaluator {
                         .ok_or_else(|| anyhow::anyhow!("generation overflow"))?;
                     let generation = state.generation;
                     state.reservations.insert(
-                        charge.identity.clone(),
+                        (charge.identity.clone(), charge.day),
                         Reservation {
                             charge: charge.clone(),
                             residual: charge.amount,
@@ -498,15 +512,16 @@ impl Evaluator {
                     );
                 }
             }
-            state.requests.insert(
-                request,
-                Request {
+            if let Some(known) = state.requests.get_mut(&request) {
+                known.decisions.push((charges, decision));
+            } else {
+                state.requests.insert(request, Request {
                     payload,
+                    decisions: vec![(charges.clone(), decision)],
                     charges,
-                    decision,
                     seen_at: now,
-                },
-            );
+                });
+            }
             return Ok(decision);
         }
     }
@@ -519,13 +534,14 @@ impl Evaluator {
         id: Uuid,
         ch_project: &str,
         identity: &Contribution,
+        day: NaiveDate,
         outcome: Outcome,
     ) -> Result<()> {
         let project = self.project(id, ch_project).await;
         let mut state = project.state.lock().await;
         let reservation = state
             .reservations
-            .get_mut(identity)
+            .get_mut(&(identity.clone(), day))
             .ok_or_else(|| anyhow::anyhow!("unknown reservation"))?;
         match (reservation.outcome, outcome) {
             (Some(Outcome::DefiniteFailure), Outcome::DefiniteFailure) => return Ok(()),
@@ -546,14 +562,14 @@ impl Evaluator {
 
     /// Whether a retry may publish this identity. A stable `Accepted` decision
     /// is not enough: a definite failure is terminal for the identity.
-    pub async fn publishable(&self, id: Uuid, ch_project: &str, identity: &Contribution) -> bool {
+    pub async fn publishable(&self, id: Uuid, ch_project: &str, identity: &Contribution, day: NaiveDate) -> bool {
         let project = self.project(id, ch_project).await;
         project
             .state
             .lock()
             .await
             .reservations
-            .get(identity)
+            .get(&(identity.clone(), day))
             .is_some_and(|reservation| reservation.outcome != Some(Outcome::DefiniteFailure))
     }
 
@@ -589,7 +605,7 @@ impl Evaluator {
 }
 
 struct Frozen {
-    key: Contribution,
+    key: (Contribution, NaiveDate),
     day: NaiveDate,
     generation: u64,
 }
@@ -610,7 +626,7 @@ impl State {
         self.requests.retain(|_, request| !expired(request.seen_at));
         if let Some(cutoff) = now.date_naive().checked_sub_days(Days::new(2)) {
             self.reservations.retain(|identity, reservation| {
-                matches!(identity, Contribution::Replay(_)) || reservation.charge.day >= cutoff
+                matches!(identity.0, Contribution::Replay(_)) || reservation.charge.day >= cutoff
             });
         }
         // A day stays cached while a retained request or reservation still

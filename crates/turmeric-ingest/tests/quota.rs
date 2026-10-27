@@ -423,43 +423,43 @@ async fn partial_publication_and_terminal_failures() {
     );
     fixture
         .evaluator
-        .finish(fixture.project, "p", &a.identity, Outcome::Ambiguous)
+        .finish(fixture.project, "p", &a.identity, a.day, Outcome::Ambiguous)
         .await
         .unwrap();
     assert!(
         fixture
             .evaluator
-            .finish(fixture.project, "p", &a.identity, Outcome::DefiniteFailure)
+            .finish(fixture.project, "p", &a.identity, a.day, Outcome::DefiniteFailure)
             .await
             .is_err(),
         "an attempted publish cannot become a definite failure"
     );
     fixture
         .evaluator
-        .finish(fixture.project, "p", &b.identity, Outcome::DefiniteFailure)
+        .finish(fixture.project, "p", &b.identity, b.day, Outcome::DefiniteFailure)
         .await
         .unwrap();
     fixture
         .evaluator
-        .finish(fixture.project, "p", &b.identity, Outcome::DefiniteFailure)
+        .finish(fixture.project, "p", &b.identity, b.day, Outcome::DefiniteFailure)
         .await
         .unwrap();
     assert!(
         !fixture
             .evaluator
-            .publishable(fixture.project, "p", &b.identity)
+            .publishable(fixture.project, "p", &b.identity, b.day)
             .await
     );
     assert!(
         fixture
             .evaluator
-            .publishable(fixture.project, "p", &a.identity)
+            .publishable(fixture.project, "p", &a.identity, a.day)
             .await
     );
     assert!(
         fixture
             .evaluator
-            .finish(fixture.project, "p", &b.identity, Outcome::Published)
+            .finish(fixture.project, "p", &b.identity, b.day, Outcome::Published)
             .await
             .is_err()
     );
@@ -470,6 +470,7 @@ async fn partial_publication_and_terminal_failures() {
                 fixture.project,
                 "p",
                 &Contribution::Event(Uuid::new_v4()),
+                a.day,
                 Outcome::Published
             )
             .await
@@ -504,7 +505,7 @@ async fn partial_publication_and_terminal_failures() {
     assert!(
         !fixture
             .evaluator
-            .publishable(fixture.project, "p", &b.identity)
+            .publishable(fixture.project, "p", &b.identity, b.day)
             .await
     );
 }
@@ -558,6 +559,7 @@ async fn rejected_requests_may_degrade_but_never_grow() {
             fixture.project,
             "p",
             &filler.identity,
+            filler.day,
             Outcome::DefiniteFailure,
         )
         .await
@@ -612,4 +614,51 @@ async fn retention_bounds_memory_and_is_the_documented_retry_scope() {
         fixture.admit(request, b"a", vec![a]).await.unwrap(),
         Decision::Rejected
     );
+}
+
+#[tokio::test]
+async fn rejected_variant_stays_rejected_after_capacity_changes() {
+    let f = fixture(DAY, Some(1));
+    let a = events(&f, 1);
+    let b = events(&f, 1);
+    let id = request();
+    assert_eq!(f.admit(request(), b"a", vec![a.clone()]).await.unwrap(), Decision::Accepted);
+    assert_eq!(f.admit(id.clone(), b"b", vec![b.clone()]).await.unwrap(), Decision::Rejected);
+    f.evaluator.finish(f.project, "p", &a.identity, a.day, Outcome::DefiniteFailure).await.unwrap();
+    f.set_quota(Some(100)).await;
+    f.refresh().await;
+    assert_eq!(f.admit(id, b"b", vec![b]).await.unwrap(), Decision::Rejected);
+}
+
+#[tokio::test]
+async fn body_removal_keeps_network_record_and_rejection_history() {
+    let f = fixture(DAY, None);
+    f.data.content.lock().await.quota.network_body_bytes = Some(10);
+    let full = Charge::at(Contribution::Network(Uuid::new_v4()), Fingerprint::of(b"logical-network"), f.clock.now(), Counters { network_bytes: 100, ..Counters::default() });
+    let stripped = full.clone().without_network_bodies();
+    let id = request();
+    assert_eq!(f.admit(id.clone(), b"network", vec![full.clone()]).await.unwrap(), Decision::Rejected);
+    assert_eq!(f.admit(id.clone(), b"network", vec![stripped.clone()]).await.unwrap(), Decision::Accepted);
+    assert!(f.evaluator.publishable(f.project, "p", &stripped.identity, stripped.day).await);
+    assert_eq!(f.admit(id, b"network", vec![full]).await.unwrap(), Decision::Rejected);
+    assert_eq!(f.evaluator.projected(f.project, "p").await.unwrap().1.network_body_bytes, 0);
+}
+
+#[tokio::test]
+async fn moved_retry_keeps_independent_day_reservations() {
+    let f = fixture(DAY, Some(1));
+    let old = events(&f, 1);
+    let id = request();
+    assert_eq!(f.admit(id.clone(), b"record", vec![old.clone()]).await.unwrap(), Decision::Accepted);
+    f.clock.advance(Duration::days(1));
+    let mut moved = old.clone();
+    moved.day = f.clock.now().date_naive();
+    assert_eq!(f.admit(id.clone(), b"record", vec![moved.clone()]).await.unwrap(), Decision::Accepted);
+    f.evaluator.finish(f.project, "p", &old.identity, old.day, Outcome::DefiniteFailure).await.unwrap();
+    f.refresh().await;
+    assert_eq!(f.evaluator.projected(f.project, "p").await.unwrap().1.events, 1);
+    assert!(f.evaluator.publishable(f.project, "p", &moved.identity, moved.day).await);
+    assert!(!f.evaluator.publishable(f.project, "p", &old.identity, old.day).await);
+    assert_eq!(f.admit(id, b"record", vec![moved]).await.unwrap(), Decision::Accepted);
+    assert_eq!(f.admit(request(), b"other", vec![events(&f, 1)]).await.unwrap(), Decision::Rejected);
 }

@@ -208,7 +208,7 @@ async fn quota_evaluator_uses_durable_evidence_and_settings() {
     event(&clickhouse, &ch_project, event_id(&a), clock.now()).await;
     harness
         .evaluator
-        .finish(id, &ch_project, &a.identity, Outcome::Published)
+        .finish(id, &ch_project, &a.identity, a.day, Outcome::Published)
         .await
         .unwrap();
     harness.refresh().await;
@@ -224,7 +224,7 @@ async fn quota_evaluator_uses_durable_evidence_and_settings() {
         event(&clickhouse, &ch_project, event_id(reserved), clock.now()).await;
         harness
             .evaluator
-            .finish(id, &ch_project, &reserved.identity, Outcome::Published)
+            .finish(id, &ch_project, &reserved.identity, reserved.day, Outcome::Published)
             .await
             .unwrap();
     }
@@ -272,7 +272,7 @@ async fn quota_evaluator_uses_durable_evidence_and_settings() {
     assert!(
         harness
             .evaluator
-            .publishable(id, &ch_project, &g.identity)
+            .publishable(id, &ch_project, &g.identity, g.day)
             .await
     );
     assert_eq!(
@@ -282,7 +282,7 @@ async fn quota_evaluator_uses_durable_evidence_and_settings() {
     event(&clickhouse, &ch_project, event_id(&g), clock.now()).await;
     harness
         .evaluator
-        .finish(id, &ch_project, &g.identity, Outcome::Published)
+        .finish(id, &ch_project, &g.identity, g.day, Outcome::Published)
         .await
         .unwrap();
     harness.refresh().await;
