@@ -346,9 +346,9 @@ not distributed strict-limit enforcement or spike detection.
 
 One ingest process owns one `quota::Evaluator`, shared by
 `batch_quota::Adapter` and `replay_quota::Adapter`. These are service-usable
-preparation/publication APIs, not just ledger helpers. HTTP quota responses,
-degradation and warning integration remain separate (item 110); the existing
-HTTP handlers do not yet enforce these admission decisions.
+preparation/publication APIs, not just ledger helpers. Batch preparation chooses
+ordered network-body, console and final event degradation. HTTP quota responses
+and warning integration remain separate; HTTP handlers do not enforce it yet.
 
 Authentication precedes admission reads: batch preparation takes
 `pipeline::Validated`; replay preparation takes `replay::accept` output.
@@ -376,6 +376,17 @@ Batch lifecycle:
   and decision for 48 hours after first preparation. Identical logical retries
   return them unchanged, including rejections after a limit increase or release.
   Changed logical payload under a retained batch ID is a conflict.
+- Batch preparation removes exhausted network request/response bodies at the
+  validated pre-normalization seam, preserving headers and metadata. A rejected
+  body-bearing variant retries body-free, then without console-kind errors;
+  other errors and channels remain. Final rejection blocks every data channel.
+  The existing evaluator owns every variant decision and reservation. Prepared
+  exposes read-only typed warning reasons, batch ID and receipt time; retries
+  retain these alongside their payload. Bodies are excluded before fingerprint
+  normalization; body-byte measurement uses the redacted stored byte length.
+  Repacked admitted network identities keep their evaluator reservation amount
+  and body-free projection if previously degraded; only new identities lose
+  bodies when existing reservations exhaust the quota.
 - SHA-256 fingerprints cover redacted normalized records, excluding delivery
   attempt, raw/corrected timestamps, request enrichment and network bodies.
   Fingerprinting validates without the receipt-dependent age horizon; only
@@ -431,8 +442,8 @@ Adapters instead preserve their retained timestamps as described above.
 
 Evaluator request-variant decisions last 48 hours. An exact rejected variant
 stays rejected; the core can evaluate a distinct subset or body-free network
-projection. Once accepted, variants cannot add contributions. Adapters retain
-their complete prepared decisions rather than automatically choosing degradation.
+projection. Once accepted, variants cannot add contributions. Batch adapters
+retain the final ordered projection and its reasons; replay behavior is unchanged.
 Batch reservations survive through charge day + 2; replay reservations survive
 for the evaluator's lifetime. State is in memory: restart loses local decisions,
 fingerprints and residuals. Object metadata recovers replay ownership, not a

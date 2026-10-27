@@ -561,9 +561,13 @@ async fn network_body_projection_and_redaction_keep_one_identity() {
         )
         .await
         .unwrap();
-    assert_eq!(full.decision(), Decision::Rejected);
-    // Body stripping and a different redacted secret leave the logical record
-    // unchanged: the same identity, now within the zero-byte limit.
+    assert_eq!(full.decision(), Decision::Accepted);
+    assert_eq!(
+        full.reasons(),
+        &[turmeric_protocol::warnings::WarningReason::NetworkBodiesRemoved]
+    );
+    assert!(full.channels().network.records[0].request_body.is_none());
+    // Body-free repacking and a different redacted secret keep one identity.
     let stripped = adapter
         .prepare(
             project,
@@ -819,5 +823,74 @@ async fn retained_retry_survives_normalization_horizon() {
                 .is_err()
         );
         clock.0.store(now.timestamp(), Ordering::SeqCst);
+    }
+}
+
+#[tokio::test]
+async fn repacked_network_at_exact_cap_reuses_reservation() {
+    let now: DateTime<Utc> = "2026-10-27T12:00:00Z".parse().unwrap();
+    let clock = Arc::new(Time(AtomicI64::new(now.timestamp())));
+    let evaluator = Arc::new(Evaluator::new(
+        Arc::new(Data(Quota {
+            network_body_bytes: Some(5),
+            ..Quota::default()
+        })),
+        clock.clone(),
+    ));
+    let adapter = Adapter::new(evaluator.clone(), clock);
+    let project = Uuid::new_v4();
+    let id = Uuid::new_v4();
+    for (name, mixed) in [("first", false), ("repacked", false), ("mixed", true)] {
+        let mut records = vec![network(id, now, "https://q.test/api", Some("hello"))];
+        if mixed {
+            records.push(network(
+                Uuid::new_v4(),
+                now,
+                "https://q.test/new",
+                Some("world"),
+            ));
+        }
+        let prepared = adapter
+            .prepare(
+                project,
+                validated_json("p", "s", now, batch(name, now, 1, vec![], records, vec![])),
+                RequestFacts::default(),
+                now,
+                65536,
+            )
+            .await
+            .unwrap();
+        assert_eq!(prepared.decision(), Decision::Accepted);
+        assert_eq!(
+            prepared.channels().network.records[0]
+                .request_body
+                .as_ref()
+                .unwrap()
+                .body
+                .as_deref(),
+            Some("hello")
+        );
+        if mixed {
+            assert!(
+                prepared.channels().network.records[1]
+                    .request_body
+                    .is_none()
+            );
+            assert_eq!(
+                prepared.reasons(),
+                &[turmeric_protocol::warnings::WarningReason::NetworkBodiesRemoved]
+            );
+        } else {
+            assert!(prepared.reasons().is_empty());
+        }
+        assert_eq!(
+            evaluator
+                .projected(project, "p")
+                .await
+                .unwrap()
+                .1
+                .network_body_bytes,
+            5
+        );
     }
 }

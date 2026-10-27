@@ -682,6 +682,25 @@ impl Evaluator {
             .is_some_and(|reservation| reservation.outcome != Some(Outcome::DefiniteFailure))
     }
 
+    /// Reuse an existing network charge when repacking an admitted identity.
+    /// Projection must not change or release a possibly published reservation.
+    pub(crate) async fn retained_charge(
+        &self,
+        id: Uuid,
+        ch_project: &str,
+        charge: &Charge,
+    ) -> Option<Charge> {
+        let project = self.project(id, ch_project).await;
+        project
+            .state
+            .lock()
+            .await
+            .reservations
+            .get(&(charge.identity.clone(), charge.day))
+            .filter(|reservation| reservation.charge.same_record(charge))
+            .map(|reservation| reservation.charge.clone())
+    }
+
     /// Today's limits and the day's projected usage: durable totals plus every
     /// retained residual. The caller orders degradation from this (§8.1).
     pub async fn projected(&self, id: Uuid, ch_project: &str) -> Result<(Quota, Usage)> {
