@@ -45,8 +45,10 @@ pub struct Usage {
 }
 
 /// Project-scoped totals for quota evaluation or operational reporting.
-/// Sessions belong to the UTC day of their earliest observed timestamp across
-/// all channels. Late records may move that day; merge before date filtering.
+/// Channel counters come from `usage_daily`; exact session counts come from
+/// `usage_session_daily`, which merges the `sessions` aggregate. Sessions
+/// belong to the UTC day of their earliest observed timestamp across all
+/// channels. Late records may move that day; merge before date filtering.
 pub async fn read(client: &Client, project: &str, range: DayRange) -> Result<Usage> {
     ensure!(range.start < range.end, "usage range must be nonempty");
     let start = range.start.to_string();
