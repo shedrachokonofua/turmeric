@@ -460,9 +460,8 @@ fn run_worker(config: &Config) -> Result<()> {
                     turmeric_telemetry::metrics(),
                 ),
             ));
-            let projects = std::sync::Arc::new(turmeric_control::RetentionCache::new(
-                control.clone(),
-            ));
+            let projects =
+                std::sync::Arc::new(turmeric_control::RetentionCache::new(control.clone()));
             let (stop, mut stopped) = tokio::sync::watch::channel(false);
             let mirror = tokio::spawn(turmeric_store::definitions::run(
                 control,
