@@ -169,11 +169,10 @@ pub fn validated_wire(
     batch_id: &str,
     id: Uuid,
     name: &str,
-    wire_ts: DateTime<Utc>,
-    sent: DateTime<Utc>,
-    received: DateTime<Utc>,
+    times: [DateTime<Utc>; 3],
     attempt: u32,
 ) -> pipeline::Validated {
+    let [wire_ts, sent, received] = times;
     validated_json(
         project,
         "s",
@@ -368,7 +367,7 @@ async fn attempts_and_receipt_skew_keep_one_logical_identity() {
     let retry = adapter
         .prepare(
             project,
-            validated_wire("p", "b", id, "a", start, sent, sent, 7),
+            validated_wire("p", "b", id, "a", [start, sent, sent], 7),
             RequestFacts::default(),
             sent,
             65536,
