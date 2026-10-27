@@ -839,7 +839,8 @@ async fn capture_channels_redeliver_once_and_aggregate_one_session() {
         if channel == "network" {
             // Both retained body strings count, in UTF-8 bytes: the fixture's
             // response body is 10 bytes and this request body is 6.
-            payload["records"][0]["request_body"] = json!({"body": "ééé"});
+            payload["records"][0]["request_body"] =
+                json!({"body": "ééé", "truncated": false, "original_size": 6});
         }
         js.publish(
             format!("turmeric.ingest.{project}.{channel}"),
@@ -858,7 +859,8 @@ async fn capture_channels_redeliver_once_and_aggregate_one_session() {
             writer::store(&client, &settings, created, &message)
                 .await
                 .unwrap(),
-            writer::Disposition::Ack
+            writer::Disposition::Ack,
+            "{channel}"
         );
         message
             .ack_with(jetstream::AckKind::Nak(None))
