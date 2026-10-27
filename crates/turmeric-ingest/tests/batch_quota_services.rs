@@ -215,25 +215,50 @@ async fn batch_adapter_real_settings_evidence_and_nats() {
     assert_eq!(retry.channels(), accepted.channels());
     // Exercise ordered projections through the production database source and
     // publication path, not a separately constructed evaluator variant.
-    control.patch_project(project, ProjectPatch {
-        settings: Some(ProjectSettings {
-            max_network_body_bytes_per_day: Some(0),
-            max_console_records_per_day: Some(0),
-            ..ProjectSettings::default()
-        }), ..ProjectPatch::default()
-    }, &Actor::Platform).await.unwrap();
+    control
+        .patch_project(
+            project,
+            ProjectPatch {
+                settings: Some(ProjectSettings {
+                    max_network_body_bytes_per_day: Some(0),
+                    max_console_records_per_day: Some(0),
+                    ..ProjectSettings::default()
+                }),
+                ..ProjectPatch::default()
+            },
+            &Actor::Platform,
+        )
+        .await
+        .unwrap();
     evaluator.refresh(project, &ch).await.unwrap();
-    let mut net = batch::network(Uuid::new_v4(), now, "https://q.test/api", Some("secret@example.test"));
-    net["request_headers"] = serde_json::json!({"content-type": "application/json", "authorization": "secret"});
+    let mut net = batch::network(
+        Uuid::new_v4(),
+        now,
+        "https://q.test/api",
+        Some("secret@example.test"),
+    );
+    net["request_headers"] =
+        serde_json::json!({"content-type": "application/json", "authorization": "secret"});
     net["response_body"] = net["request_body"].clone();
     let mut exception = batch::error(Uuid::new_v4(), now);
     exception["kind"] = Value::String("exception".into());
-    let degraded_body = batch::batch(&format!("degraded-{suffix}"), now, 1,
-        vec![batch::event(Uuid::new_v4(), now, "kept")], vec![net],
-        vec![batch::error(Uuid::new_v4(), now), exception]);
-    let prepare = || adapter.prepare(project,
-        batch::validated_json(&ch, "s", now, degraded_body.clone()),
-        RequestFacts::default(), now, 65536);
+    let degraded_body = batch::batch(
+        &format!("degraded-{suffix}"),
+        now,
+        1,
+        vec![batch::event(Uuid::new_v4(), now, "kept")],
+        vec![net],
+        vec![batch::error(Uuid::new_v4(), now), exception],
+    );
+    let prepare = || {
+        adapter.prepare(
+            project,
+            batch::validated_json(&ch, "s", now, degraded_body.clone()),
+            RequestFacts::default(),
+            now,
+            65536,
+        )
+    };
     let (first, concurrent) = tokio::join!(prepare(), prepare());
     let first = first.unwrap();
     let concurrent = concurrent.unwrap();
@@ -242,20 +267,39 @@ async fn batch_adapter_real_settings_evidence_and_nats() {
     assert_eq!(first.decision(), Decision::Accepted);
     assert_eq!(first.channels(), concurrent.channels());
     assert_eq!(first.reasons(), concurrent.reasons());
-    assert_eq!(first.batch_id(), degraded_body["batch_id"].as_str().unwrap());
+    assert_eq!(
+        first.batch_id(),
+        degraded_body["batch_id"].as_str().unwrap()
+    );
     assert_eq!(first.received_at(), now);
     let network = &first.channels().network.records[0];
     assert!(network.request_body.is_none() && network.response_body.is_none());
     assert_eq!(network.url, "https://q.test/api");
-    assert_eq!(network.request_headers.get("content-type").unwrap(), "application/json");
-    assert_eq!(network.request_headers.get("authorization").unwrap(), "[REDACTED:header]");
+    assert_eq!(
+        network.request_headers.get("content-type").unwrap(),
+        "application/json"
+    );
+    assert_eq!(
+        network.request_headers.get("authorization").unwrap(),
+        "[REDACTED:header]"
+    );
     assert_eq!(first.channels().errors.records.len(), 1);
     assert_eq!(first.channels().errors.records[0].kind, "exception");
     adapter.publish(project, &first, &js, 65536).await.unwrap();
-    control.patch_project(project, ProjectPatch {
-        settings: Some(ProjectSettings { max_events_per_day: Some(0), ..ProjectSettings::default() }),
-        ..ProjectPatch::default()
-    }, &Actor::Platform).await.unwrap();
+    control
+        .patch_project(
+            project,
+            ProjectPatch {
+                settings: Some(ProjectSettings {
+                    max_events_per_day: Some(0),
+                    ..ProjectSettings::default()
+                }),
+                ..ProjectPatch::default()
+            },
+            &Actor::Platform,
+        )
+        .await
+        .unwrap();
     evaluator.refresh(project, &ch).await.unwrap();
     let retained = prepare().await.unwrap();
     assert_eq!(retained.channels(), first.channels());
@@ -263,13 +307,30 @@ async fn batch_adapter_real_settings_evidence_and_nats() {
     let mut rejected_body = degraded_body.clone();
     rejected_body["batch_id"] = Value::String(format!("final-{suffix}"));
     rejected_body["events"][0]["uuid"] = Value::String(Uuid::new_v4().to_string());
-    rejected_body["network"] = serde_json::json!([]);
-    rejected_body["errors"] = serde_json::json!([]);
-    let final_rejection = adapter.prepare(project, batch::validated_json(&ch, "s", now, rejected_body),
-        RequestFacts::default(), now, 65536).await.unwrap();
-    assert_eq!(final_rejection.reasons(), &[EventsRejected]);
+    rejected_body["network"][0]["uuid"] = Value::String(Uuid::new_v4().to_string());
+    rejected_body["errors"][0]["uuid"] = Value::String(Uuid::new_v4().to_string());
+    rejected_body["errors"][1]["uuid"] = Value::String(Uuid::new_v4().to_string());
+    let final_rejection = adapter
+        .prepare(
+            project,
+            batch::validated_json(&ch, "s", now, rejected_body),
+            RequestFacts::default(),
+            now,
+            65536,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        final_rejection.reasons(),
+        &[NetworkBodiesRemoved, ConsoleDropped, EventsRejected]
+    );
     assert!(!adapter.publishable(project, &final_rejection).await);
-    assert!(adapter.outbound(project, &final_rejection, 65536).await.is_err());
+    assert!(
+        adapter
+            .outbound(project, &final_rejection, 65536)
+            .await
+            .is_err()
+    );
     // Both PATCHes are audited with the project mutation.
     let audit = control
         .list_audit(&AuditFilter {

@@ -111,7 +111,7 @@ impl Adapter {
     }
 
     /// Call only with pipeline-validated input. `prepare` never reads usage
-    /// before authentication; admission is the first database access.
+    /// before authentication; projection/admission use the shared evaluator.
     ///
     /// The first normalized payload is retained so a transport retry cannot
     /// move its day or gain new contributions. A retry with the same logical
