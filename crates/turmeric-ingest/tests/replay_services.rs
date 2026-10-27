@@ -488,10 +488,10 @@ async fn quota_adapter_storage_ownership_and_index_failure() {
     assert!(adapter.store_and_publish(project, &a, &storage, &active, &lookup(), &js, 1).await.is_err());
     assert!(adapter.cancel(project, &a).await.is_err());
     adapter.store_and_publish(project, &b, &storage, &active, &lookup(), &js, 65536).await.unwrap();
+    consume_index(&js, &clickhouse, &ch).await;
     adapter.store_and_publish(project, &a, &storage, &active, &lookup(), &js, 65536).await.unwrap();
     let exact = upper - 300;
     assert_eq!(evaluator.projected(project, &ch).await.unwrap().1.replay_bytes_stored, exact);
-    consume_index(&js, &clickhouse, &ch).await;
     consume_index(&js, &clickhouse, &ch).await;
     evaluator.refresh(project, &ch).await.unwrap();
     assert_eq!(evaluator.projected(project, &ch).await.unwrap().1.replay_bytes_stored, exact);
@@ -508,4 +508,19 @@ async fn quota_adapter_storage_ownership_and_index_failure() {
     adapter.cancel(project, &cancel).await.unwrap();
     assert!(adapter.store_and_publish(project, &cancel, &storage, &active, &lookup(), &js, 65536).await.is_err());
     assert_eq!(evaluator.projected(project, &ch).await.unwrap().1.replay_bytes_stored, exact);
+    let partial = accept("quota-partial", Uuid::new_v4(), &"p".repeat(301));
+    let prepared = adapter.prepare(project, partial.clone(), &storage).await.unwrap();
+    let key = replay::chunk_key(&ch, &partial.session_id, partial.seq, &partial.chunk_id.to_string()).unwrap();
+    let asset = partial.dedupe.assets.values().next().unwrap();
+    // The real object store contains the first asset of an interrupted upload.
+    storage.put_if_absent_owned(&asset.key, Bytes::from(asset.bytes.clone()), None, Some(&key)).await.unwrap();
+    let offline = storage_from_env("http://127.0.0.1:1".into());
+    assert!(adapter.store_and_publish(project, &prepared, &offline, &active, &lookup(), &js, 65536).await.is_err());
+    assert!(adapter.cancel(project, &prepared).await.is_err());
+    adapter.store_and_publish(project, &prepared, &storage, &active, &lookup(), &js, 65536).await.unwrap();
+    let meta = storage.head(&key).await.unwrap();
+    assert_eq!(evaluator.projected(project, &ch).await.unwrap().1.replay_bytes_stored, exact + meta.size + 301);
+    // Recover after a chunk PUT whose success was not observed by its caller.
+    adapter.store_and_publish(project, &prepared, &storage, &active, &lookup(), &js, 65536).await.unwrap();
+    assert_eq!(evaluator.projected(project, &ch).await.unwrap().1.replay_bytes_stored, exact + meta.size + 301);
 }
