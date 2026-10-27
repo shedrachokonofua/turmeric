@@ -1,6 +1,5 @@
 -- Identity and counters share one row and one snapshot; source TTL cannot erase evidence.
-ALTER TABLE turmeric.usage_daily ADD COLUMN IF NOT EXISTS contribution String DEFAULT '';
-ALTER TABLE turmeric.usage_daily MODIFY ORDER BY (project_id, day, contribution);
+ALTER TABLE turmeric.usage_daily ADD COLUMN IF NOT EXISTS contribution String, MODIFY ORDER BY (project_id, day, contribution);
 
 DROP VIEW IF EXISTS turmeric.usage_events_mv;
 DROP VIEW IF EXISTS turmeric.usage_network_mv;
