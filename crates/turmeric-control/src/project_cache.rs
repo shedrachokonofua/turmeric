@@ -1,7 +1,7 @@
 //! Bounded data-plane snapshots. Cache hits never read Postgres.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use uuid::Uuid;
