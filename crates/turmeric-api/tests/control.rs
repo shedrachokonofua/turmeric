@@ -124,6 +124,38 @@ async fn resource_lifecycle_and_isolation() {
     assert_eq!(status, StatusCode::CREATED);
     let id = project["project"]["id"].as_str().unwrap();
     let project_path = format!("/api/v1/projects/{id}");
+    assert_eq!(project["settings"]["timezone"], "UTC");
+    let timezone_patch = json!({"settings":{"timezone":"Europe/Berlin"}});
+    assert_eq!(
+        send(&a, "PATCH", &project_path, &token, timezone_patch.clone()).await.0,
+        StatusCode::NO_CONTENT
+    );
+    let (status, read) = send(&a, "GET", &project_path, &token, Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(read["settings"]["timezone"], "Europe/Berlin");
+    let cache = turmeric_control::ProjectCache::new(c.clone());
+    let cached = cache.resolve(&format!("http-{suffix}")).await.unwrap().unwrap();
+    assert_eq!(cached.timezone, "Europe/Berlin");
+    let audit = c.list_audit(&turmeric_control::AuditFilter {
+        project: Some(Uuid::parse_str(id).unwrap()),
+        ..Default::default()
+    }).await.unwrap();
+    assert!(audit.iter().any(|row| row.action == "project.update"
+        && row.details["timezone"] == "Europe/Berlin"));
+    let invalid_zone = json!({"settings":{"timezone":"Mars/Olympus"}});
+    let (status, problem) = send(&a, "PATCH", &project_path, &token, invalid_zone.clone()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(problem["status"], 400);
+    assert!(problem["detail"].as_str().unwrap().contains("timezone"));
+    let (_, read) = send(&a, "GET", &project_path, &token, Value::Null).await;
+    assert_eq!(read["settings"]["timezone"], "Europe/Berlin");
+    let (status, _) = send(&a, "POST", &format!("{base}/projects"), &token,
+        json!({"slug":"invalid-zone","name":"Invalid","ch_project_id":format!("invalid-{suffix}"),"settings":{"timezone":"Mars/Olympus"}})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, created) = send(&a, "POST", &format!("{base}/projects"), &token,
+        json!({"slug":"berlin","name":"Berlin","ch_project_id":format!("berlin-{suffix}"),"settings":{"timezone":"Europe/Berlin"}})).await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(created["settings"]["timezone"], "Europe/Berlin");
     let first_kid = project["signing_key"]["kid"].clone();
     assert!(project["signing_key"].get("key_bytes").is_none());
     let (status, credential) = send(
@@ -306,6 +338,10 @@ async fn resource_lifecycle_and_isolation() {
             .0,
         StatusCode::OK
     );
+    assert_eq!(send(&a, "PATCH", &project_path, plaintext, timezone_patch.clone()).await.0,
+        StatusCode::FORBIDDEN);
+    assert_eq!(send(&a, "PATCH", &format!("/api/v1/projects/{}", foreign.project.id), plaintext, timezone_patch).await.0,
+        StatusCode::NOT_FOUND);
     let (_, listing) = send(
         &a,
         "GET",

@@ -267,7 +267,7 @@ pub enum AuditDetails {
     OrgCreated,
     OrgUpdated,
     ProjectCreated,
-    ProjectUpdated,
+    ProjectUpdated { timezone: Option<String> },
     SigningKeyAdded,
     SigningKeyRotated,
     SigningKeyRevoked,
@@ -293,7 +293,7 @@ impl AuditDetails {
             Self::OrgCreated => "org.create",
             Self::OrgUpdated => "org.update",
             Self::ProjectCreated => "project.create",
-            Self::ProjectUpdated => "project.update",
+            Self::ProjectUpdated { .. } => "project.update",
             Self::SigningKeyAdded => "signing_key.add",
             Self::SigningKeyRotated => "signing_key.rotate",
             Self::SigningKeyRevoked => "signing_key.revoke",
@@ -315,7 +315,7 @@ impl AuditDetails {
             Self::ServiceAccountCreated | Self::ServiceAccountDisabled { .. } => "service_account",
             Self::TokenCreated | Self::TokenRevoked => "api_token",
             Self::OrgCreated | Self::OrgUpdated => "org",
-            Self::ProjectCreated | Self::ProjectUpdated => "project",
+            Self::ProjectCreated | Self::ProjectUpdated { .. } => "project",
             Self::SigningKeyAdded | Self::SigningKeyRotated | Self::SigningKeyRevoked => {
                 "signing_key"
             }
@@ -332,6 +332,7 @@ impl AuditDetails {
                 json!({ "role": role.as_str() })
             }
             Self::ServiceAccountDisabled { disabled } => json!({ "disabled": disabled }),
+            Self::ProjectUpdated { timezone: Some(timezone) } => json!({ "timezone": timezone }),
             Self::DefinitionStored { kind, version }
             | Self::DefinitionDeleted { kind, version } => {
                 json!({"kind": kind.as_str(), "version": version})

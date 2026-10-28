@@ -886,6 +886,13 @@ PATCH accepts `slug`, `name`, `origins`, `settings` and/or `remote_config`;
 origins and settings replace their documents, omitted fields remain unchanged.
 Settings documents default omitted keys; remote-config version is server-owned.
 Top-level `remote_config` overrides the settings document's remote config.
+`settings.timezone` is an IANA timezone name validated against chrono-tz, default
+`UTC` for new and migrated projects. Creation and audited PATCH accept it in
+the settings document (for example `{"settings":{"timezone":"Europe/Berlin"}}`);
+GET exposes it in `settings`, and the bounded project cache includes it for
+query bucketing. Unknown zones return a 400 RFC 9457 problem response. The
+`project.update` audit details record the supplied timezone. This setting does
+not change quota or usage days, which remain UTC (§7).
 
 Token issuance accepts `actor: {type, id}` (`member`, `service_account`, or
 platform with id `bootstrap`), `scopes`, `min_role`, optional `project` and
