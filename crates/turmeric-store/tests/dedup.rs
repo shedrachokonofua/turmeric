@@ -1766,9 +1766,10 @@ async fn normalized_identified_events_preserve_sdk_aliases_and_person_ids() {
         assert_eq!(resolved.value, expected, "resolution for {id}");
     }
     assert_eq!(
-        metrics
-            .snapshot()
-            .counter("turmeric.identity.rejected", &[("reason", "already_person")]),
+        metrics.snapshot().counter(
+            "turmeric.identity.rejected",
+            &[("reason", "already_person")]
+        ),
         2
     );
     stream.delete_consumer(&project).await.unwrap();
