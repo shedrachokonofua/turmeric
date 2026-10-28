@@ -1668,33 +1668,62 @@ async fn normalized_identified_events_preserve_sdk_aliases_and_person_ids() {
         let claims = serde_json::from_value(json!({
             "kid": "k1", "project": project, "origin": "https://test.local",
             "session_id": "s", "user": user, "iat": now.timestamp(), "exp": now.timestamp() + 3600
-        })).unwrap();
+        }))
+        .unwrap();
         let wire = serde_json::from_value(json!({
             "batch_id": Uuid::new_v4().to_string(), "sent_at": now.to_rfc3339(), "attempt": 0,
             "sdk": {"name": "turmeric-browser", "version": "0.1.0"},
             "events": [{"uuid": Uuid::new_v4(), "event": event, "distinct_id": id,
                 "session_id": "s", "ts": now.to_rfc3339(), "properties": properties}]
-        })).unwrap();
-        let normalized = turmeric_ingest::normalize::normalize_batch(
-            wire, &claims, Default::default(), now
-        ).unwrap();
-        js.publish(subject.clone(), serde_json::to_vec(&normalized.events).unwrap().into())
-            .await.unwrap().await.unwrap();
+        }))
+        .unwrap();
+        let normalized =
+            turmeric_ingest::normalize::normalize_batch(wire, &claims, Default::default(), now)
+                .unwrap();
+        js.publish(
+            subject.clone(),
+            serde_json::to_vec(&normalized.events).unwrap().into(),
+        )
+        .await
+        .unwrap()
+        .await
+        .unwrap();
         let message = messages.next().await.unwrap().unwrap();
-        assert_eq!(writer::store(&client, &settings, created, &message).await.unwrap(), writer::Disposition::Ack);
+        assert_eq!(
+            writer::store(&client, &settings, created, &message)
+                .await
+                .unwrap(),
+            writer::Disposition::Ack
+        );
         message.ack().await.unwrap();
     }
-    client.query("SYSTEM RELOAD DICTIONARY turmeric.person_identity").execute().await.unwrap();
+    client
+        .query("SYSTEM RELOAD DICTIONARY turmeric.person_identity")
+        .execute()
+        .await
+        .unwrap();
     #[derive(clickhouse::Row, Deserialize)]
-    struct Person { value: String }
+    struct Person {
+        value: String,
+    }
     for (id, expected) in [
-        ("anon-1", "alice"), ("alice", "alice"), ("standalone", "standalone"),
-        ("self-only", "self-only"), ("edge-anon", "carol"), ("sdk-anon", "carol"),
+        ("anon-1", "alice"),
+        ("alice", "alice"),
+        ("standalone", "standalone"),
+        ("self-only", "self-only"),
+        ("edge-anon", "carol"),
+        ("sdk-anon", "carol"),
     ] {
         let resolved = client.query("SELECT dictGetOrDefault('turmeric.person_identity', 'person_id', tuple(?, ?), ?) AS value")
             .bind(&project).bind(id).bind(id).fetch_one::<Person>().await.unwrap();
         assert_eq!(resolved.value, expected, "resolution for {id}");
     }
-    assert_eq!(metrics.snapshot().counter("turmeric.identity.rejected", &[("reason", "already_person")]), 2);
+    assert_eq!(
+        metrics.snapshot().counter(
+            "turmeric.identity.rejected",
+            &[("reason", "already_person")]
+        ),
+        2
+    );
     stream.delete_consumer(&project).await.unwrap();
 }
