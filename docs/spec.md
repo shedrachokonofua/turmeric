@@ -1283,3 +1283,75 @@ material CPU tick quantization (main run measured 0.1 ingest CPU-seconds).
 This evidence closes the M3 gate on main. §22 unverified items and query
 budgets remain open for later milestones; no cap was raised and no target was
 rebaselined to produce these rows.
+
+### M4 composed acceptance evidence
+
+Sandbox measurements on `cc6f31f3590a062bda97d2fcacc8130f50c8e2b5`
+(2026-10-28): all 40 Chromium scenarios passed against real
+Postgres/NATS/ClickHouse/MinIO/Caddy, including project B browser injection,
+event placement, scoped events/replay API reads, direct read-only user
+isolation, signing-key rotation/retention/revocation, quota 429 plus durable
+warning, unaffected project A ingest, and the session pageview aggregate.
+B's replay read consumes the complete stream and requires a full snapshot
+without missing sequences. M4 has no sessions listing/detail API; its
+session-scoped read is replay. The aggregate is checked directly in ClickHouse.
+This does not expand the isolation claim in §22: filtered system.columns and
+INFORMATION_SCHEMA metadata for granted turmeric tables remains visible;
+outside-database dictionary denial is evidence from item 90, not a new browser
+assertion here.
+
+The sandbox goal acceptance components passed at this head: Rust
+fmt/clippy/workspace tests with required real services, SDK typecheck/529
+tests/build/wire/size, UI check/22 tests/build, Go format/vet/tests, Helm
+render/lint, and all 13 e2e CI-config tests. Harness TypeScript also passed.
+Rust service tests used a fresh single-node JetStream on port 4422 after a
+run against the reused sandbox stream failed five HTTP quota row-count
+assertions; no runtime code or test assertions were changed to obtain a pass.
+These are sandbox results, not a claim that the M4 main-pipeline gate has
+closed. The merge-request pipeline remains the gate.
+
+Two unchanged storage benchmark executions, ten sessions each, normalization
+×100 (first focused run, then full suite):
+
+| Measured bytes | Run `9065ad51…` | Run `3224b4f5…` |
+|---|---:|---:|
+| Replay raw upload JSON | 92,551 | 92,550 |
+| Replay ciphertext plus newly stored assets | 50,658 | 50,833 |
+| Existing extracted asset bytes avoided | 35,379 | 36,486 |
+| Events ClickHouse disk bytes | 6,711 | 6,820 |
+| Network ClickHouse disk bytes | 7,774 | 7,761 |
+
+Per 1,000 sessions in the second run: raw 9,255,000; stored 5,083,300;
+avoided 3,648,600; events 682,000; network 776,100. Both runs prove one copy
+of each of three shared assets across ten sessions and zero raw/stored/avoided
+counter deltas on retry. The M3 sandbox comparison is raw 92,552; stored
+50,675; avoided 35,379; events 6,719; network 7,677 bytes. Variation in
+payload encoding and ClickHouse parts remains workload-dependent; the storage
+target stays `null`, and historical baselines are unchanged.
+
+Two unchanged release runtime benchmark executions with Postgres connected
+to all roles; 200 batches × 100 events, concurrency 4, four warmup batches,
+ten warmed-idle samples per role:
+
+| Run | Mode | Ingest / worker / API RSS MiB | Events/s | Events/ingest CPU-second | p99 ms |
+|---|---|---|---:|---:|---:|
+| M4 sandbox 1 | OTLP off | 47.40 / 20.50 / 8.66 | 5,523 | 8,658 | 150.47 |
+| M4 sandbox 1 | OTLP on | 50.95 / 23.48 / 11.89 | 5,465 | 8,850 | 176.14 |
+| M4 sandbox 2 | OTLP off | 47.32 / 21.04 / 8.78 | 6,514 | 9,950 | 113.98 |
+| M4 sandbox 2 | OTLP on | 51.09 / 23.42 / 11.49 | 4,620 | 8,264 | 244.43 |
+
+Environment: Linux 6.18.35, AMD Ryzen 7 3700X, four logical CPUs, cgroup
+CPU quota three cores; three local file-backed R3 nodes share host/storage.
+All RSS values remain below 100 MiB and p99 below 250 ms, without raised caps.
+Compared with the M3 sandbox off/on rows (11.40/15.28 MiB ingest,
+6.20/9.19 MiB API, 47.38/39.96 ms p99), these runs measure the database-backed
+M4 path, not an attribution of the entire difference to Postgres. The
+throughput floor remains `null`; this closed-loop, non-saturating shared-host
+workload does not establish capacity. Ingest CPU time was 2.31/2.26 seconds
+in run 1 and 2.01/2.42 in run 2 (off/on).
+Both runs exported no telemetry when disabled and real role metrics plus
+worker traces when enabled (203 hits/one miss, then 202 hits/two misses).
+Both proved current R3 peers, channel-specific `Nats-Msg-Id`, and readable
+acknowledged messages after leader SIGKILL and a new election. The SDK graph
+remains the M3 final graph above, with unchanged caps and measured bytes.
+
