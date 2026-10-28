@@ -48,7 +48,6 @@ impl ProjectCache {
         self.control.clone()
     }
 
-
     pub async fn resolve(&self, project: &str) -> Result<Option<Arc<ProjectVerification>>> {
         // Serialize misses to bound database concurrency even for attacker-chosen
         // lookup inputs. Neither tokens nor lookup inputs are logged.
