@@ -1,7 +1,7 @@
 //! Semantic failures of an insight spec, shaped so an API can return them as
 //! RFC 9457 problem details without this crate depending on HTTP.
 
-use schemars::Schema;
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -14,6 +14,8 @@ pub enum InsightError {
     Version { found: u32, expected: u32 },
     #[error("absolute date range ends at {until}, which is not after {since}")]
     DateOrder { since: String, until: String },
+    #[error("absolute date {value:?} is not an RFC 3339 instant")]
+    InvalidInstant { value: String },
     #[error("relative date range of {count} {unit} is empty")]
     EmptyRange { count: u32, unit: String },
     #[error(
@@ -38,8 +40,14 @@ pub enum InsightError {
     RetentionBrackets { unit: String },
     #[error("a path needs a start point going forward or an end point going in reverse")]
     PathAnchor,
-    #[error("path cleaning rule {index} alias {alias:?} uses group {group}, which the pattern does not define")]
-    PathAliasGroup { index: usize, alias: String, group: u32 },
+    #[error(
+        "path cleaning rule {index} alias {alias:?} uses group {group}, which the pattern does not define"
+    )]
+    PathAliasGroup {
+        index: usize,
+        alias: String,
+        group: u32,
+    },
     #[error("sampling factor must be between 0 (exclusive) and 1 (inclusive), found {factor}")]
     SamplingFactor { factor: String },
     #[error("top-N limit must be at least 1, found {limit}")]
@@ -61,6 +69,7 @@ impl InsightError {
             Self::Json(_) => "invalid-json",
             Self::Version { .. } => "unsupported-version",
             Self::DateOrder { .. } => "date-order",
+            Self::InvalidInstant { .. } => "invalid-instant",
             Self::EmptyRange { .. } => "empty-range",
             Self::IntervalTooFine { .. } => "interval-too-fine",
             Self::UnknownSeries { .. } => "unknown-series",
@@ -81,9 +90,13 @@ impl InsightError {
         match self {
             Self::Json(_) => vec!["/"],
             Self::Version { .. } => vec!["/version"],
-            Self::DateOrder { .. } | Self::EmptyRange { .. } => vec!["/date_range"],
+            Self::DateOrder { .. } | Self::EmptyRange { .. } | Self::InvalidInstant { .. } => {
+                vec!["/date_range"]
+            }
             Self::IntervalTooFine { .. } => vec!["/interval", "/date_range"],
-            Self::UnknownSeries { .. } | Self::FormulaWithoutSeries { .. } | Self::FormulaSyntax { .. } => {
+            Self::UnknownSeries { .. }
+            | Self::FormulaWithoutSeries { .. }
+            | Self::FormulaSyntax { .. } => {
                 vec!["/insight/formula"]
             }
             Self::FunnelSteps { .. } => vec!["/insight/steps"],
@@ -105,7 +118,7 @@ impl InsightError {
 /// RFC 9457 problem details for one [`InsightError`]. `type` is a URN, not
 /// `about:blank`, so a client can branch on the semantic rule that failed.
 /// Status is 400: the document was understood and refused.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct InsightProblem {
     pub r#type: String,
     pub title: &'static str,
@@ -116,7 +129,7 @@ pub struct InsightProblem {
     pub errors: Vec<ProblemPointer>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ProblemPointer {
     pub pointer: String,
     pub detail: String,
@@ -155,10 +168,4 @@ impl InsightProblem {
             "errors": self.errors,
         })
     }
-}
-
-/// Schema of [`InsightProblem`], folded into the generated insight schema so
-/// the error contract travels with the spec.
-pub fn problem_schema() -> Schema {
-    schemars::schema_for!(InsightProblem)
 }

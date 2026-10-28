@@ -3,12 +3,13 @@
 //! brackets, the path anchor and its cleaning aliases, sampling, the top-N
 //! limit, and filter operators against the value type.
 
+use crate::INSIGHT_VERSION;
+use crate::Insight;
 use crate::error::InsightError;
 use crate::insight::{
-    DateRange, FilterOperator, FilterValue, Insight, InsightKind, Interval, PathCleaning,
-    PathDirection, PropertyFilter, RangeUnit, RetentionUnit,
+    DateRange, FilterOperator, FilterValue, InsightKind, Interval, PathCleaning, PathDirection,
+    PropertyFilter, RangeUnit, RetentionUnit,
 };
-use crate::INSIGHT_VERSION;
 
 /// Most buckets one chart may ask for. A minute interval across a year is a
 /// refusal, not a query.
@@ -90,10 +91,17 @@ fn format_factor(factor: f64) -> String {
 
 fn check_range(range: &DateRange) -> Result<(), InsightError> {
     match range {
-        DateRange::Absolute { since, until } if until <= since => Err(InsightError::DateOrder {
-            since: since.to_rfc3339(),
-            until: until.to_rfc3339(),
-        }),
+        DateRange::Absolute { since, until } => {
+            let since_at = parse_instant(since)?;
+            let until_at = parse_instant(until)?;
+            if until_at <= since_at {
+                return Err(InsightError::DateOrder {
+                    since: since.clone(),
+                    until: until.clone(),
+                });
+            }
+            Ok(())
+        }
         DateRange::Relative { count, unit } if *count == 0 => Err(InsightError::EmptyRange {
             count: *count,
             unit: range_unit(*unit).to_owned(),
@@ -106,7 +114,9 @@ fn check_interval(interval: Interval, range: &DateRange) -> Result<(), InsightEr
     let buckets = match range {
         DateRange::Relative { count, unit } => relative_buckets(*count, *unit, interval),
         DateRange::Absolute { since, until } => {
-            let seconds = (*until - *since).num_seconds().max(0) as u64;
+            let seconds = (parse_instant(until)? - parse_instant(since)?)
+                .num_seconds()
+                .max(0) as u64;
             absolute_buckets(seconds, interval)
         }
     };
@@ -156,13 +166,13 @@ fn check_filter(filter: &PropertyFilter) -> Result<(), InsightError> {
         }
         return Err(InsightError::FilterOperator {
             operator: op.as_str().to_owned(),
-            type_name: "presence",
+            type_name: "presence".to_owned(),
         });
     }
     if filter.values.is_empty() {
         return Err(InsightError::FilterOperator {
             operator: op.as_str().to_owned(),
-            type_name: "empty",
+            type_name: "empty".to_owned(),
         });
     }
     for value in &filter.values {
@@ -330,9 +340,17 @@ fn capturing_groups(pattern: &str) -> u32 {
 
 fn backreferences(alias: &str) -> impl Iterator<Item = u32> + '_ {
     let bytes = alias.as_bytes();
-    (0..bytes.len().saturating_sub(1)).filter_map(move |i| {
-        (bytes[i] == b'\\' && bytes[i + 1].is_ascii_digit()).then(|| u32::from(bytes[i + 1] - b'0'))
-    })
+    (0..bytes.len().saturating_sub(1))
+        .filter(move |&i| bytes[i] == b'\\' && bytes[i + 1].is_ascii_digit())
+        .map(|i| u32::from(bytes[i + 1] - b'0'))
+}
+
+fn parse_instant(value: &str) -> Result<chrono::DateTime<chrono::Utc>, InsightError> {
+    chrono::DateTime::parse_from_rfc3339(value)
+        .map(|instant| instant.with_timezone(&chrono::Utc))
+        .map_err(|_| InsightError::InvalidInstant {
+            value: value.to_owned(),
+        })
 }
 
 fn range_unit(unit: RangeUnit) -> &'static str {

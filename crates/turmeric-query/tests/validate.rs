@@ -1,9 +1,9 @@
 use turmeric_query::{
-    Aggregation, BotHandling, Breakdown, DateRange, Duration, DurationUnit, Exclusion, FilterOperator,
-    FilterSource, FilterValue, FunnelOrder, FunnelStep, Funnels, Insight, InsightError, InsightKind,
-    InsightProblem, Interval, Lifecycle, Math, OtherBucket, PathCleaning, PathDirection, PathPoint,
-    Paths, PropertyFilter, RangeUnit, Retention, RetentionEvent, RetentionUnit, Sampling, Series,
-    Stickiness, TopLimit, Trends, TrendsDisplay, INSIGHT_VERSION,
+    Aggregation, BotHandling, Breakdown, DateRange, Duration, DurationUnit, Exclusion,
+    FilterOperator, FilterSource, FilterValue, FunnelOrder, FunnelStep, Funnels, INSIGHT_VERSION,
+    Insight, InsightError, InsightKind, InsightProblem, Interval, Lifecycle, Math, OtherBucket,
+    PathCleaning, PathDirection, PathPoint, Paths, PropertyFilter, RangeUnit, Retention,
+    RetentionEvent, RetentionUnit, Sampling, Series, Stickiness, TopLimit, Trends, TrendsDisplay,
 };
 
 fn base(kind: InsightKind) -> Insight {
@@ -75,14 +75,14 @@ fn version_must_be_the_contract_version() {
 fn absolute_range_must_move_forward_and_relative_range_must_be_nonempty() {
     let mut insight = trends(None, 1);
     insight.date_range = DateRange::Absolute {
-        since: "2026-10-02T00:00:00Z".parse().unwrap(),
-        until: "2026-10-01T00:00:00Z".parse().unwrap(),
+        since: "2026-10-02T00:00:00Z".into(),
+        until: "2026-10-01T00:00:00Z".into(),
     };
     assert_eq!(problem_code(&insight), "date-order");
 
     insight.date_range = DateRange::Absolute {
-        since: "2026-10-01T00:00:00Z".parse().unwrap(),
-        until: "2026-10-01T00:00:00Z".parse().unwrap(),
+        since: "2026-10-01T00:00:00Z".into(),
+        until: "2026-10-01T00:00:00Z".into(),
     };
     assert_eq!(problem_code(&insight), "date-order");
 
@@ -111,18 +111,15 @@ fn interval_finer_than_the_range_cap_is_rejected() {
 
     insight.interval = Interval::Hour;
     insight.date_range = DateRange::Absolute {
-        since: "2026-01-01T00:00:00Z".parse().unwrap(),
-        until: "2026-03-01T00:00:00Z".parse().unwrap(),
+        since: "2026-01-01T00:00:00Z".into(),
+        until: "2026-03-01T00:00:00Z".into(),
     };
     assert_eq!(problem_code(&insight), "interval-too-fine");
 }
 
 #[test]
 fn formula_must_name_existing_series_and_parse() {
-    assert_eq!(
-        problem_code(&trends(Some("A + C"), 2)),
-        "unknown-series"
-    );
+    assert_eq!(problem_code(&trends(Some("A + C"), 2)), "unknown-series");
     assert_eq!(
         problem_code(&trends(Some("1 + 2"), 2)),
         "formula-without-series"
@@ -215,7 +212,9 @@ fn paths_need_an_anchor_and_honest_cleaning_aliases() {
     let mut insight = base(InsightKind::Paths(Paths {
         direction: PathDirection::Forward,
         start: None,
-        end: Some(PathPoint::Url { path: "/done".into() }),
+        end: Some(PathPoint::Url {
+            path: "/done".into(),
+        }),
         cleaning: Vec::new(),
         endpoint_patterns: Vec::new(),
         max_steps: 5,

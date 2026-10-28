@@ -1,6 +1,5 @@
 //! Serde types of insight spec v1. Field docs are the schema descriptions.
 
-use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -10,8 +9,10 @@ use serde::{Deserialize, Serialize};
 pub enum DateRange {
     /// `[since, until)`.
     Absolute {
-        since: DateTime<Utc>,
-        until: DateTime<Utc>,
+        /// RFC 3339 instant, inclusive.
+        since: String,
+        /// RFC 3339 instant, exclusive.
+        until: String,
     },
     /// The `count` most recent `unit`s, ending now. `1 day` is today so far
     /// only when the unit is calendar-aligned by the compiler; the spec just
@@ -29,7 +30,9 @@ pub enum RangeUnit {
 }
 
 /// Bucket width. Ordered finest to coarsest.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum Interval {
     Minute,
@@ -138,7 +141,7 @@ pub enum FilterValue {
     Number(f64),
     Bool(bool),
     /// RFC 3339 instant.
-    DateTime(DateTime<Utc>),
+    DateTime(String),
 }
 
 impl FilterValue {
@@ -166,7 +169,7 @@ pub enum BotHandling {
 }
 
 impl BotHandling {
-    pub fn is_include(self) -> bool {
+    pub fn is_include(&self) -> bool {
         matches!(self, Self::Include)
     }
 }
@@ -467,10 +470,16 @@ pub enum PathDirection {
 #[serde(tag = "source", rename_all = "snake_case")]
 pub enum PathPoint {
     /// A pageview whose `$pathname` equals `path`.
-    Url { path: String },
-    Event { name: String },
+    Url {
+        path: String,
+    },
+    Event {
+        name: String,
+    },
     /// A saved endpoint pattern, by its definition name.
-    Endpoint { pattern: String },
+    Endpoint {
+        pattern: String,
+    },
 }
 
 /// One cleaning rule: replace the matched span of a path or URL with `alias`.
@@ -512,4 +521,3 @@ pub struct Lifecycle {
     pub event: RetentionEvent,
     pub aggregation: Aggregation,
 }
-
