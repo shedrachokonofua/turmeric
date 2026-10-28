@@ -44,6 +44,14 @@ before the Playwright suite; that suite bootstraps its own database project
 template carries no static project or credential, and no secret is written to
 the retained logs.
 
+`control-plane.spec.ts` adds project B on Caddy port 4177. Setup selects the
+latest ClickHouse credentials by the two fixture project IDs, ignoring projects
+left by the preceding data-path and quota scenarios. Rotation polls `/rotate`
+through the advertised edge cache TTL; quota admission reloads the browser with
+the current key after the ingest settings cache expires, then asserts HTTP 429
+and its persisted warning. The composed test allows five minutes for these
+real cache lifetimes.
+
 Focused `project_services` and store `dedup` tests cover key lifecycle and
 retention cache refresh.
 
@@ -102,6 +110,15 @@ mkdir -p .caddy && xcaddy build "$(cd edge/caddy && go list -m -f '{{.Version}}'
 - **Missing services**: If any of `TURMERIC_DATABASE_URL`, `TURMERIC_NATS_URL`, `TURMERIC_CLICKHOUSE_URL`, `TURMERIC_S3_ENDPOINT`, `TURMERIC_S3_ACCESS_KEY_ID` or `TURMERIC_S3_SECRET_ACCESS_KEY` is unset, global-setup skips server launch and sets `TURMERIC_E2E_SKIP=1`. If `TURMERIC_REQUIRE_SERVICES=1`, global-setup throws immediately.
 - **Missing Caddy**: If `TURMERIC_CADDY_BIN` is unset or does not point to an existing executable, global-setup sets `TURMERIC_E2E_EDGE_SKIP=1` and `tests/edge.spec.ts` is skipped while `tests/flow.spec.ts` can still run. If `TURMERIC_REQUIRE_SERVICES=1`, global-setup throws immediately.
 - `tests/edge.spec.ts` skips when either `TURMERIC_E2E_SKIP=1` or `TURMERIC_E2E_EDGE_SKIP=1` is set.
+
+`tests/control-plane.spec.ts` drives a second project through
+`http://127.0.0.1:4177`. Global setup bootstraps that project (its own org,
+signing key, edge credential and pinned API token) and `bootstrap
+clickhouse-sync` provisions `turmeric_ro_<ch_project_id>` for both projects.
+Only the latest returned read-only passwords are kept, in the worker process,
+never in a checked-in artifact or the retained logs. The 4177 site block in
+`edge/caddy/testdata/Caddyfile.e2e` carries that project's own directive UUID
+and credential; 4174, 4176 and 4175 keep the first project's.
 
 `e2e/tsconfig.json` includes `fixture/**/*.js`, so `bunx tsc --noEmit -p .` typechecks every harness script under `fixture/`. `fixture/plain/` is HTML only and must contain no turmeric code; a helper JS file added there is covered by that include and must stay free of turmeric as well.
 
