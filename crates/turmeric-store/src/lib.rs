@@ -3,6 +3,7 @@
 
 pub mod capture;
 pub mod definitions;
+pub mod identity;
 pub mod insert;
 pub mod migrate;
 pub mod replay;

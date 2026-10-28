@@ -314,6 +314,15 @@ pub async fn ensure_project_with_limits(
         admin.query(&statement).execute().await?;
     }
     assign_quota(admin).await?;
+    // Dictionary lookups bypass row policies. Partial revokes on the shared
+    // wildcard role deny every identity dictionary; only its owner gets SELECT.
+    let dictionary = ident(&format!("person_identity_{}", project.ch_project_id));
+    admin.query(&format!(
+        "CREATE DICTIONARY IF NOT EXISTS {DATABASE}.{dictionary} (distinct_id String, person_id String, project_id String) PRIMARY KEY distinct_id SOURCE(CLICKHOUSE(QUERY {})) LIFETIME(MIN 1 MAX 5) LAYOUT(COMPLEX_KEY_HASHED())",
+        literal(&format!("SELECT distinct_id, person_id, project_id FROM turmeric.person_distinct_id FINAL WHERE project_id = {} AND expire_at > now()", literal(&project.ch_project_id)))
+    )).execute().await?;
+    admin.query(&format!("REVOKE SELECT ON {DATABASE}.person_identity FROM {ROLE}")).execute().await?;
+    admin.query(&format!("REVOKE SELECT ON {DATABASE}.{dictionary} FROM {ROLE}")).execute().await?;
     let policy = policy_name(&project.ch_project_id);
     for table in turmeric_tables(admin).await? {
         // The policy restricts SELECT only; writes are refused by the
@@ -344,6 +353,7 @@ pub async fn ensure_project_with_limits(
         .query(&format!("GRANT {ROLE} TO {sql_user}"))
         .execute()
         .await?;
+    admin.query(&format!("GRANT SELECT ON {DATABASE}.{dictionary} TO {sql_user}")).execute().await?;
     tracing::info!(
         event = "chaccess.project.ensured",
         user = %user,
