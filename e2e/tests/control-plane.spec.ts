@@ -125,16 +125,21 @@ test("second project is isolated from browser through Caddy, ingest, worker and 
     const newKid = (await rotated.json()).kid as string;
     expect(newKid).not.toBe(oldKid);
 
+    let edgeMaxAgeSecs = 0;
     await expect(async () => {
       const edge = await (await fetch(`${API}/api/v1/edge/config`, {
         headers: { Authorization: `Bearer ${credentialB}`, "X-Turmeric-Project": projectB },
       })).json();
       expect(edge.signing_key.kid).toBe(newKid);
+      edgeMaxAgeSecs = edge.max_age_secs;
     }).toPass({ timeout: 15_000 });
     const fresh = await context.newPage();
-    await fresh.goto(`${SITE_B}/plain?rotated=${newKid}`);
-    const claims = JSON.parse(atob(JSON.parse((await fresh.locator("#turmeric-config").textContent())!).token.split(".")[1].replace(/-/g, "+").replace(/_/g, "/")));
-    expect(claims.kid).toBe(newKid);
+    await expect(async () => {
+      const response = await fresh.goto(`${SITE_B}/rotate?rotated=${newKid}`);
+      expect(response?.status()).toBe(200);
+      const claims = JSON.parse(atob(JSON.parse((await fresh.locator("#turmeric-config").textContent())!).token.split(".")[1].replace(/-/g, "+").replace(/_/g, "/")));
+      expect(claims.kid).toBe(newKid);
+    }).toPass({ timeout: edgeMaxAgeSecs * 1000 + 15_000 });
     await fresh.close();
 
     const retained = mint(session, oldKid);
