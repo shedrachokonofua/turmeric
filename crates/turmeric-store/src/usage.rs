@@ -75,6 +75,94 @@ pub async fn read(client: &Client, project: &str, range: DayRange) -> Result<Usa
         .fetch_one::<Usage>()
         .await?)
 }
+/// One UTC day's channel counters plus its exact session count.
+///
+/// Days with no channel rows and no sessions are omitted. `sessions` comes
+/// from `usage_session_daily`, never from the physical `usage_daily.sessions`
+/// column, which stays zero.
+#[derive(Debug, Clone, PartialEq, Eq, clickhouse::Row, serde::Deserialize, serde::Serialize)]
+pub struct DailyUsage {
+    pub day: NaiveDate,
+    pub events: u64,
+    pub network_records: u64,
+    pub network_body_bytes: u64,
+    pub errors: u64,
+    pub console_records: u64,
+    pub vitals: u64,
+    pub replay_bytes_stored: u64,
+    pub sessions: u64,
+}
+
+#[derive(clickhouse::Row, serde::Deserialize)]
+struct DailyUsageRow {
+    #[serde(rename = "day_text")]
+    day: String,
+    events: u64,
+    network_records: u64,
+    network_body_bytes: u64,
+    errors: u64,
+    console_records: u64,
+    vitals: u64,
+    replay_bytes_stored: u64,
+    sessions: u64,
+}
+
+/// Per-day rows for operational reporting over the same half-open UTC range
+/// as [`read`]. Channel counters are summed from `usage_daily`; sessions are
+/// the merged earliest-day counts from `usage_session_daily`. A late event can
+/// move a session off a day that still has channel counters. No OPTIMIZE is
+/// required: both sources are summed or merged at read time.
+pub async fn read_daily(
+    client: &Client,
+    project: &str,
+    range: DayRange,
+) -> Result<Vec<DailyUsage>> {
+    ensure!(range.start < range.end, "usage range must be nonempty");
+    let start = range.start.to_string();
+    let end = range.end.to_string();
+    let rows = client
+        .query(
+            "SELECT toString(day) AS day_text, sum(events) AS events, \
+         sum(network_records) AS network_records, \
+         sum(network_body_bytes) AS network_body_bytes, sum(errors) AS errors, \
+         sum(console_records) AS console_records, sum(vitals) AS vitals, \
+         sum(replay_bytes_stored) AS replay_bytes_stored, sum(sessions) AS sessions \
+         FROM (\
+         SELECT day, events, network_records, network_body_bytes, errors, \
+         console_records, vitals, replay_bytes_stored, toUInt64(0) AS sessions \
+         FROM turmeric.usage_daily \
+         WHERE project_id = ? AND day >= toDate(?) AND day < toDate(?) \
+         UNION ALL \
+         SELECT day, toUInt64(0), toUInt64(0), toUInt64(0), toUInt64(0), \
+         toUInt64(0), toUInt64(0), toUInt64(0), sessions \
+         FROM turmeric.usage_session_daily \
+         WHERE project_id = ? AND day >= toDate(?) AND day < toDate(?)) \
+         GROUP BY day ORDER BY day",
+        )
+        .bind(project)
+        .bind(&start)
+        .bind(&end)
+        .bind(project)
+        .bind(&start)
+        .bind(&end)
+        .fetch_all::<DailyUsageRow>()
+        .await?;
+    rows.into_iter()
+        .map(|row| {
+            Ok(DailyUsage {
+                day: row.day.parse()?,
+                events: row.events,
+                network_records: row.network_records,
+                network_body_bytes: row.network_body_bytes,
+                errors: row.errors,
+                console_records: row.console_records,
+                vitals: row.vitals,
+                replay_bytes_stored: row.replay_bytes_stored,
+                sessions: row.sessions,
+            })
+        })
+        .collect()
+}
 
 /// Stable, project-scoped identity of one accepted record, not a batch or attempt.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

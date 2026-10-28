@@ -126,6 +126,7 @@ pub fn routes() -> Router<AppState> {
             "/api/v1/projects/{project}/edge-credentials/{id}",
             delete(revoke_credential),
         )
+        .route("/api/v1/projects/{project}/usage", get(usage))
         .route("/api/v1/orgs/{org}/audit", get(audit))
         .method_not_allowed_fallback(|| async {
             Problem {
@@ -583,6 +584,72 @@ async fn update_project(
         .await?;
     Ok(empty())
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UsageQuery {
+    from: String,
+    to: String,
+}
+/// `GET /api/v1/projects/{database UUID}/usage?from&to`.
+///
+/// `from` is inclusive and `to` is exclusive, both UTC calendar dates
+/// (`YYYY-MM-DD`). The range must be nonempty. Each returned day sums channel
+/// counters from `usage_daily` and exact sessions from `usage_session_daily`.
+/// Replay is `bytes_stored` (ciphertext plus assets first created by that
+/// chunk). Days with neither channel usage nor sessions are omitted.
+async fn usage(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    param: Params<Uuid>,
+    search: Search<UsageQuery>,
+) -> ApiResult {
+    let id = path(param)?;
+    let project = db(&s)
+        .resolve_project(id, &p, Role::Viewer, Scope::MeteringRead)
+        .await?;
+    let q = query(search)?;
+    let range = usage_range(&q.from, &q.to)?;
+    let days = turmeric_store::usage::read_daily(&s.clickhouse, &project.ch_project_id, range)
+        .await
+        .map_err(|err| {
+            tracing::error!(error = %err, "api: usage query failed");
+            Problem::internal()
+        })?;
+    Ok(ok(json!({
+        "from": range.start.to_string(),
+        "to": range.end.to_string(),
+        "days": days.into_iter().map(|day| json!({
+            "day": day.day.to_string(),
+            "events": day.events,
+            "network_records": day.network_records,
+            "network_body_bytes": day.network_body_bytes,
+            "errors": day.errors,
+            "console_records": day.console_records,
+            "vitals": day.vitals,
+            "replay_bytes_stored": day.replay_bytes_stored,
+            "sessions": day.sessions,
+        })).collect::<Vec<_>>(),
+    })))
+}
+fn usage_range(from: &str, to: &str) -> Result<turmeric_store::usage::DayRange, Problem> {
+    let start = parse_usage_day("from", from)?;
+    let end = parse_usage_day("to", to)?;
+    if start >= end {
+        return Err(Problem::bad_request("from must be before to"));
+    }
+    Ok(turmeric_store::usage::DayRange { start, end })
+}
+fn parse_usage_day(name: &str, raw: &str) -> Result<chrono::NaiveDate, Problem> {
+    let invalid = || Problem::bad_request(format!("{name} must be a UTC date YYYY-MM-DD"));
+    if raw.len() != 10
+        || raw.as_bytes().get(4) != Some(&b'-')
+        || raw.as_bytes().get(7) != Some(&b'-')
+    {
+        return Err(invalid());
+    }
+    chrono::NaiveDate::parse_from_str(raw, "%Y-%m-%d").map_err(|_| invalid())
+}
+
 async fn keys(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,
