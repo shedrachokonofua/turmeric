@@ -396,7 +396,7 @@ async fn per_project_users_see_only_their_own_rows() {
         .unwrap();
     admin
         .query(&format!(
-            "GRANT dictGet ON turmeric.person_identity TO {}",
+            "GRANT dictGet ON turmeric.person_identity TO `{}`",
             turmeric_chaccess::user_name(&a_id).unwrap()
         ))
         .execute()
