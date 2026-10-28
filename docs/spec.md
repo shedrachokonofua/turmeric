@@ -654,15 +654,17 @@ publication retries to recover the same accounting without charging shared
 assets twice. Key envelopes are excluded. Existing rows default to ciphertext
 bytes; historical asset attribution cannot be reconstructed.
 
-`turmeric_store::usage::read` is the shared project/date-range read for quota
-evaluation and reporting. Ranges are half-open UTC calendar days; trailing N
-days includes today's partial UTC day and the preceding N-1 days, not a rolling
-N*24-hour window. Channel dates use ts (replay first_ts). Sessions use the day
-of minMerge(start), grouped by project/session across all channels before date
-filtering. Late arrivals can move a session to an earlier day. The ordinary
-`usage_session_daily` view supplies these exact counts; the physical
-`usage_daily.sessions` column stays zero rather than counting aggregate input
-blocks. Session usage follows session retention; channel counters persist.
+`turmeric_store::usage::read` is the shared project/date-range total for quota
+evaluation. `turmeric_store::usage::read_daily` is the same half-open range
+grouped by UTC day for reporting. Ranges are half-open UTC calendar days;
+trailing N days includes today's partial UTC day and the preceding N-1 days,
+not a rolling N*24-hour window. Channel dates use ts (replay first_ts).
+Sessions use the day of minMerge(start), grouped by project/session across
+all channels before date filtering. Late arrivals can move a session to an
+earlier day. The ordinary `usage_session_daily` view supplies these exact
+counts; the physical `usage_daily.sessions` column stays zero rather than
+counting aggregate input blocks. Session usage follows session retention;
+channel counters persist. Neither read requires OPTIMIZE.
 
 `Quota::from(&ProjectSettings)` maps the four `max_*_per_day` settings and
 `exceeded` reports every daily limit the recorded usage has reached, in the
@@ -736,8 +738,9 @@ origins/settings, definitions, audit, database edge credentials, per-project
 ClickHouse users and project-prefixed object storage. The ingest route derives
 the project from the token only. OIDC login/config consumption is not
 implemented; it waits for the M6 UI. SCIM is not implemented and needs a real
-IdP. Usage storage and the quota evaluator are implemented (M4-09a); quota
-enforcement at ingest, spike detection and hard caps remain future work.
+IdP. Usage storage, the quota evaluator and ingest enforcement are implemented
+(M4-09). Spike detection remains future work. Hard caps are the four
+`max_*_per_day` settings enforced at ingest.
 The query-compiler guard, property-level access, data views, scanners, LLM
 policy and fair worker scheduling land with their milestones.
 
@@ -803,6 +806,7 @@ All paths below are relative to `/api/v1`; identifiers are UUIDs except member
 | `/projects/{project}/signing-keys/{kid}/revoke` | POST remove inactive key |
 | `/projects/{project}/edge-credentials` | GET metadata; POST `name` |
 | `/projects/{project}/edge-credentials/{id}` | DELETE revoke immediately |
+| `/projects/{project}/usage` | GET daily usage (`metering:read`) |
 | `/orgs/{org}/audit` | GET JSON array or `format=ocsf` JSONL |
 
 Lists are JSON arrays; creates return 201, updates and revocations return 204
@@ -843,6 +847,31 @@ sourcemap put/delete commit their audit rows in the mutation's transaction; a
 failed external mutation leaves no audit row. There is no static bearer
 fallback.
 
+`GET /projects/{project}/usage` reads that project's ClickHouse usage. `{project}`
+is the database UUID, resolved with viewer and `metering:read` through the same
+`resolve_project` path as other project routes (cross-tenant and pin mismatches
+are 404, missing scope is 403). Query `from` and `to` are required UTC calendar
+dates `YYYY-MM-DD`. The range is half-open: `from` inclusive, `to` exclusive,
+and `from` must be before `to`. Timestamps, date-times and inverted or equal
+bounds are 400. The body is `{from, to, days}`. Each day object has `day`,
+`events`, `network_records`, `network_body_bytes`, `errors`, `console_records`,
+`vitals`, `replay_bytes_stored` and `sessions`. Days with no channel counters
+and no sessions are omitted, in ascending UTC day order. Channel counters are
+sums of `usage_daily` (correct before or after merges). `sessions` is the exact
+count from `usage_session_daily`: a session belongs to the UTC day of its
+earliest observed timestamp, so a late event can move it off a later day.
+`usage_daily.sessions` is not returned. `replay_bytes_stored` is ciphertext
+plus assets first stored for that chunk, not wire `bytes`. ClickHouse failures
+map to the same RFC 9457 internal problem as other reads.
+
+Quota limits stay on the existing project document. `PATCH /projects/{project}`
+with `projects:write` replaces `settings`, including all four
+`max_events_per_day`, `max_replay_bytes_per_day`,
+`max_network_body_bytes_per_day` and `max_console_records_per_day` fields.
+`null` is unlimited; a negative value is 400. The patch and its secret-free
+`project.update` audit row commit in the same transaction. There is no
+parallel quota route.
+
 `deploy/acceptance/api.sh` is the full HTTP acceptance for this surface:
 bootstrap, org/project/member/edge-credential creation, edge-config and signing
 rotation, the two-org isolation matrix, viewer 403, revoked 401, replay
@@ -861,6 +890,17 @@ worker within the 60-second poll interval (plus five seconds scheduling/query
 allowance), visible to A and absent for B. The CI e2e job runs this before the
 unchanged static browser suite; key rotation/revocation and cache refresh remain
 covered by `project_services`, retention refresh by the store `dedup` suite.
+
+`TURMERIC_REQUIRE_SERVICES=1 bun run e2e/quota-path.ts` is the original quota
+acceptance against those same three processes plus `[object_storage]` and a
+fixture replay KEK. One project is capped at ten events, one replay byte, four
+network body bytes and zero console records. Ten events land; the eleventh is
+429 with `events_rejected` and exactly ten event rows. Network bodies are
+stripped, console records are dropped while exceptions remain, and replay over
+its own cap stores nothing. Each warning is on the HTTP response and in
+`ingestion_warnings`. An event on the previous UTC day is still accepted.
+`GET /projects/{id}/usage` returns those exact daily sums after OPTIMIZE,
+including the session on its earliest day.
 
 Control resource library prerequisites:
 - Org/project creation and PATCH, signing-key changes and edge-credential

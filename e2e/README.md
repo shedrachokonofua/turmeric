@@ -47,6 +47,34 @@ the retained logs.
 Focused `project_services` and store `dedup` tests cover key lifecycle and
 retention cache refresh.
 
+### Quota and metering acceptance
+
+From the repository root, after building `turmeric`, run:
+
+```bash
+TURMERIC_REQUIRE_SERVICES=1 bun run e2e/quota-path.ts
+```
+
+It requires the data-path services plus `TURMERIC_S3_ENDPOINT`,
+`TURMERIC_S3_BUCKET`, `TURMERIC_S3_REGION`, `TURMERIC_S3_ACCESS_KEY_ID` and
+`TURMERIC_S3_SECRET_ACCESS_KEY`. A fixture-only replay KEK is set when the
+environment does not already provide one. The script starts API, ingest and
+worker on 18084/18083 with `[object_storage]`, then stops them. Logs remain in
+`e2e/logs/quota-path-*.log`.
+
+One project is capped at ten events, one replay byte, four network body bytes
+and zero console records. Ten events land; the eleventh returns 429
+`quota_exceeded` with `events_rejected` and leaves exactly ten event rows. A
+larger network body is stored without its body and warns
+`network_bodies_removed`. A console record is dropped while the exception
+stays, warning `console_dropped`. Replay over its cap returns 429
+`replay_disabled` and stores no chunk. Each warning is on the HTTP response
+and in the ClickHouse `ingestion_warnings` row. Process metrics are not
+scraped here. An event dated on the
+previous UTC day is accepted. `GET /api/v1/projects/{id}/usage` then returns
+those exact daily sums, including the session on its earliest day and zero
+replay bytes. CI runs this after `e2e/data-path.ts`.
+
 ## Service requirements and environment variables
 
 The e2e suite tests against real backing services and an edge proxy:
