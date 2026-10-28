@@ -446,10 +446,20 @@ impl Evaluator {
                 .requests
                 .retain(|_, request| now.signed_duration_since(request.seen_at) < RETENTION);
             if let Some(cutoff) = now.date_naive().checked_sub_days(Days::new(2)) {
-                state.reservations.retain(|identity, reservation| {
-                    matches!(identity.0, Contribution::Replay(_))
-                        || reservation.charge.day >= cutoff
-                });
+                let removed = state
+                    .reservations
+                    .extract_if(|identity, reservation| {
+                        !(matches!(identity.0, Contribution::Replay(_))
+                            || reservation.charge.day >= cutoff)
+                    })
+                    .collect::<Vec<_>>();
+                for (_, reservation) in removed {
+                    state.retotal(
+                        reservation.charge.day,
+                        reservation.residual,
+                        Counters::default(),
+                    );
+                }
             }
             if let Some(known) = state.requests.get(&request) {
                 ensure!(
@@ -872,12 +882,10 @@ impl State {
     }
 
     fn retotal(&mut self, day: NaiveDate, previous: Counters, next: Counters) {
-        let Some(total) = self.reserved.get_mut(&day) else {
-            if next != Counters::default() {
-                self.reserved.insert(day, next);
-            }
+        if previous == next {
             return;
-        };
+        }
+        let total = self.reserved.entry(day).or_default();
         let subtract = |total: &mut u64, previous: u64, next: u64| {
             *total = total.saturating_sub(previous).saturating_add(next);
         };
