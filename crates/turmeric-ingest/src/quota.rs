@@ -271,6 +271,9 @@ struct State {
     loaded: Option<DateTime<Utc>>,
     baseline: HashMap<NaiveDate, Counters>,
     reservations: HashMap<(Contribution, NaiveDate), Reservation>,
+    /// Sum of `reservations[*].residual`, maintained at every residual change
+    /// so admission does not scan the retained set.
+    reserved: HashMap<NaiveDate, Counters>,
     requests: HashMap<RequestId, Request>,
     generation: u64,
 }
@@ -402,11 +405,13 @@ impl Evaluator {
                 let Ok(visible) = visible else {
                     continue;
                 };
-                reservation.residual = if reservation.outcome == Some(Outcome::DefiniteFailure) {
+                let residual = if reservation.outcome == Some(Outcome::DefiniteFailure) {
                     Counters::default()
                 } else {
                     reservation.charge.amount.residual(visible)
                 };
+                state.retotal(frozen.key.1, reservation.residual, residual);
+                reservation.residual = residual;
             }
         }
         state.quota = quota;
@@ -520,9 +525,9 @@ impl Evaluator {
                 continue;
             }
             let mut totals = state.baseline.clone();
-            for reservation in state.reservations.values() {
-                let total = totals.entry(reservation.charge.day).or_default();
-                *total = total.add(reservation.residual)?;
+            for (day, residual) in &state.reserved {
+                let total = totals.entry(*day).or_default();
+                *total = total.add(*residual)?;
             }
             let mut affected = HashSet::new();
             for charge in &charges {
@@ -568,6 +573,7 @@ impl Evaluator {
                             generation,
                         },
                     );
+                    state.retotal(charge.day, Counters::default(), charge.amount);
                 }
             }
             if let Some(known) = state.requests.get_mut(&request) {
@@ -622,8 +628,10 @@ impl Evaluator {
         );
         let reduction = reservation.charge.amount.replay_bytes - bytes;
         reservation.charge.amount.replay_bytes = bytes;
+        let previous = reservation.residual;
         reservation.residual.replay_bytes =
             reservation.residual.replay_bytes.saturating_sub(reduction);
+        state.retotal(charge.day, previous, reservation.residual);
         reservation.generation = generation;
         Ok(())
     }
@@ -699,10 +707,12 @@ impl Evaluator {
             if reservation.outcome == Some(Outcome::DefiniteFailure) {
                 continue;
             }
+            let previous = reservation.residual;
             reservation.outcome = Some(outcome);
             if outcome == Outcome::DefiniteFailure {
                 reservation.residual = Counters::default();
             }
+            state.retotal(*day, previous, reservation.residual);
         }
         Ok(())
     }
@@ -775,10 +785,8 @@ impl Evaluator {
         }
         let day = self.clock.now().date_naive();
         let mut total = state.baseline.get(&day).copied().unwrap_or_default();
-        for reservation in state.reservations.values() {
-            if reservation.charge.day == day {
-                total = total.add(reservation.residual)?;
-            }
+        if let Some(residual) = state.reserved.get(&day) {
+            total = total.add(*residual)?;
         }
         Ok((
             state.quota,
@@ -814,9 +822,20 @@ impl State {
         let expired = |seen_at: DateTime<Utc>| now.signed_duration_since(seen_at) >= RETENTION;
         self.requests.retain(|_, request| !expired(request.seen_at));
         if let Some(cutoff) = now.date_naive().checked_sub_days(Days::new(2)) {
-            self.reservations.retain(|identity, reservation| {
-                matches!(identity.0, Contribution::Replay(_)) || reservation.charge.day >= cutoff
-            });
+            let removed = self
+                .reservations
+                .extract_if(|identity, reservation| {
+                    !(matches!(identity.0, Contribution::Replay(_))
+                        || reservation.charge.day >= cutoff)
+                })
+                .collect::<Vec<_>>();
+            for (_, reservation) in removed {
+                self.retotal(
+                    reservation.charge.day,
+                    reservation.residual,
+                    Counters::default(),
+                );
+            }
         }
         // A day stays cached while a retained request or reservation still
         // refers to it, so an old replay day is read once, not per admission.
@@ -834,6 +853,33 @@ impl State {
         if let Some(cutoff) = now.date_naive().checked_sub_days(Days::new(2)) {
             self.baseline
                 .retain(|day, _| *day >= cutoff || referenced.contains(day));
+        }
+    }
+
+    fn retotal(&mut self, day: NaiveDate, previous: Counters, next: Counters) {
+        let Some(total) = self.reserved.get_mut(&day) else {
+            if next != Counters::default() {
+                self.reserved.insert(day, next);
+            }
+            return;
+        };
+        let subtract = |total: &mut u64, previous: u64, next: u64| {
+            *total = total.saturating_sub(previous).saturating_add(next);
+        };
+        subtract(&mut total.events, previous.events, next.events);
+        subtract(
+            &mut total.replay_bytes,
+            previous.replay_bytes,
+            next.replay_bytes,
+        );
+        subtract(
+            &mut total.network_bytes,
+            previous.network_bytes,
+            next.network_bytes,
+        );
+        subtract(&mut total.console, previous.console, next.console);
+        if *total == Counters::default() {
+            self.reserved.remove(&day);
         }
     }
 }
