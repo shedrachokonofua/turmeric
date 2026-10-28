@@ -13,7 +13,7 @@ use axum::{
     body::Body,
     http::{Request, StatusCode, header},
 };
-use chrono::{DateTime, TimeZone, Utc};
+use chrono::{DateTime, Utc};
 use http_body_util::BodyExt as _;
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
@@ -54,9 +54,10 @@ struct World {
     project_id: Uuid,
     ch_project: String,
     clickhouse: clickhouse::Client,
-    control: Control,
+    // Held so the control connection and JetStream context outlive the test.
+    _control: Control,
     metrics: turmeric_telemetry::Metrics,
-    js: async_nats::jetstream::Context,
+    _js: async_nats::jetstream::Context,
     evaluator: Arc<Evaluator>,
     quota: Arc<Adapter>,
     _writer: oneshot::Sender<()>,
@@ -184,9 +185,9 @@ async fn world(settings: ProjectSettings) -> Option<World> {
         project_id: created.project.id,
         ch_project: created.project.ch_project_id,
         clickhouse,
-        control,
+        _control: control,
         metrics,
-        js,
+        _js: js,
         evaluator,
         quota,
         _writer: stop,
@@ -219,7 +220,8 @@ fn state(
     }
 }
 
-fn token(project: &str, at: DateTime<Utc>) -> String {
+fn token(project: &str) -> String {
+    let now = Utc::now().timestamp();
     turmeric_token::mint(
         &turmeric_token::Claims {
             kid: "k1".into(),
@@ -227,8 +229,8 @@ fn token(project: &str, at: DateTime<Utc>) -> String {
             origin: ORIGIN.into(),
             session_id: "s".into(),
             user: None,
-            iat: at.timestamp() - 10,
-            exp: at.timestamp() + 3600,
+            iat: now - 10,
+            exp: now + 3600,
         },
         KEY,
     )
@@ -272,13 +274,13 @@ fn batch(id: &str, sent: DateTime<Utc>, events: Vec<Value>, network: Vec<Value>,
     .to_string()
 }
 
-async fn post(app: &axum::Router, project: &str, at: DateTime<Utc>, body: String) -> (StatusCode, Value) {
+async fn post(app: &axum::Router, project: &str, body: String) -> (StatusCode, Value) {
     let response = app
         .clone()
         .oneshot(
             Request::builder()
                 .method("POST")
-                .uri(format!("/_turmeric/e?t={}", token(project, at)))
+                .uri(format!("/_turmeric/e?t={}", token(project)))
                 .header(header::ORIGIN, ORIGIN)
                 .header(header::CONTENT_TYPE, "text/plain")
                 .body(Body::from(body))
@@ -315,7 +317,7 @@ async fn patch_cap(world: &World, cap: i64) {
         )
         .await
         .expect("patch response");
-    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
     tokio::time::sleep(Duration::from_millis(80)).await;
 }
 
@@ -380,7 +382,6 @@ async fn http_day_cap_rejects_the_eleventh_event_without_publication() {
     let (status, body) = post(
         &world.ingest,
         &world.ch_project,
-        at,
         batch(&first_id.to_string(), at, first, vec![], vec![]),
     )
     .await;
@@ -392,7 +393,6 @@ async fn http_day_cap_rejects_the_eleventh_event_without_publication() {
     let (status, body) = post(
         &world.ingest,
         &world.ch_project,
-        at,
         batch(
             &second_id.to_string(),
             at,
@@ -430,7 +430,6 @@ async fn http_network_cap_keeps_metadata_and_drops_bodies() {
     let (status, body) = post(
         &world.ingest,
         &world.ch_project,
-        at,
         batch(
             &batch_id.to_string(),
             at,
@@ -483,7 +482,6 @@ async fn http_console_cap_keeps_non_console_errors() {
     let (status, body) = post(
         &world.ingest,
         &world.ch_project,
-        at,
         batch(
             &batch_id.to_string(),
             at,
@@ -536,7 +534,6 @@ async fn http_settings_patch_and_concurrent_requests_share_one_cap() {
             post(
                 &app,
                 &project,
-                at,
                 batch(
                     &Uuid::new_v4().to_string(),
                     at,
@@ -573,30 +570,32 @@ async fn http_rollover_charges_the_record_day_not_receipt_day() {
     else {
         return;
     };
-    let yesterday = Utc.with_ymd_and_hms(2026, 10, 26, 23, 30, 0).unwrap();
-    let today = Utc.with_ymd_and_hms(2026, 10, 27, 0, 30, 0).unwrap();
-    let (status, _) = post(
+    let now = Utc::now();
+    let noon = now.date_naive().and_hms_opt(12, 0, 0).unwrap().and_utc();
+    let receipt = if now >= noon { now } else { noon };
+    // sent_at stays at receipt so skew correction preserves the client day.
+    // 24h earlier is inside the 25h horizon and on the previous UTC day.
+    let yesterday = receipt - chrono::Duration::hours(24);
+    let (status, body) = post(
         &world.ingest,
         &world.ch_project,
-        today,
         batch(
             &Uuid::new_v4().to_string(),
-            yesterday,
+            receipt,
             vec![event(Uuid::new_v4(), yesterday)],
             vec![],
             vec![],
         ),
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(status, StatusCode::OK, "{body}");
     let (status, body) = post(
         &world.ingest,
         &world.ch_project,
-        today,
         batch(
             &Uuid::new_v4().to_string(),
-            today,
-            vec![event(Uuid::new_v4(), today)],
+            receipt,
+            vec![event(Uuid::new_v4(), receipt)],
             vec![],
             vec![],
         ),
@@ -639,7 +638,7 @@ async fn http_publish_failure_retries_without_double_charge() {
         },
         &|kid: &str| (kid == "k1").then(|| KEY.to_vec()),
         pipeline::Request {
-            token: &token(&world.ch_project, at),
+            token: &token(&world.ch_project),
             origin: ORIGIN,
             body: body.as_bytes(),
             gzipped: false,
@@ -700,13 +699,12 @@ async fn http_publish_failure_retries_without_double_charge() {
     server.kill().ok();
     server.wait().ok();
     let _ = std::fs::remove_dir_all(directory);
-    let (status, response) = post(&world.ingest, &world.ch_project, at, body).await;
+    let (status, response) = post(&world.ingest, &world.ch_project, body).await;
     assert_eq!(status, StatusCode::OK, "{response}");
     assert_eq!(wait_count(&world, "events", 1).await, 1);
     let (status, response) = post(
         &world.ingest,
         &world.ch_project,
-        at,
         batch(
             &Uuid::new_v4().to_string(),
             at,
@@ -751,7 +749,7 @@ async fn http_partial_publication_keeps_the_reservation() {
         },
         &|kid: &str| (kid == "k1").then(|| KEY.to_vec()),
         pipeline::Request {
-            token: &token(&world.ch_project, at),
+            token: &token(&world.ch_project),
             origin: ORIGIN,
             body: body.as_bytes(),
             gzipped: false,
@@ -799,12 +797,11 @@ async fn http_partial_publication_keeps_the_reservation() {
             .publishable(world.project_id, &prepared)
             .await
     );
-    let (status, response) = post(&world.ingest, &world.ch_project, at, body).await;
+    let (status, response) = post(&world.ingest, &world.ch_project, body).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{response}");
     let (status, response) = post(
         &world.ingest,
         &world.ch_project,
-        at,
         batch(
             &Uuid::new_v4().to_string(),
             at,
@@ -833,7 +830,6 @@ async fn http_malformed_batch_is_rejected_before_quota() {
     let (status, body) = post(
         &world.ingest,
         &world.ch_project,
-        at,
         "{".into(),
     )
     .await;
@@ -842,7 +838,6 @@ async fn http_malformed_batch_is_rejected_before_quota() {
     let (status, body) = post(
         &world.ingest,
         &world.ch_project,
-        at,
         batch(
             &Uuid::new_v4().to_string(),
             at,
