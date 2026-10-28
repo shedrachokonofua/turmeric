@@ -1,0 +1,40 @@
+{
+  "version": 1,
+  "date_range": { "type": "relative", "count": 30, "unit": "day" },
+  "interval": "day",
+  "filters": [
+    {
+      "source": "event",
+      "key": "$pathname",
+      "operator": "contains",
+      "values": [{ "type": "string", "value": "/checkout" }]
+    },
+    {
+      "source": "person",
+      "key": "plan",
+      "operator": "is",
+      "values": [{ "type": "string", "value": "pro" }]
+    }
+  ],
+  "filter_test_accounts": true,
+  "bots": "exclude",
+  "sampling": { "factor": 0.5 },
+  "limit": { "n": 10, "other": "other" },
+  "insight": {
+    "kind": "trends",
+    "series": [
+      { "source": "event", "name": "$pageview", "math": { "type": "unique_persons" } },
+      { "source": "virtual_event", "name": "activated", "math": { "type": "total" } },
+      {
+        "source": "action",
+        "name": "purchase",
+        "math": { "type": "sum", "key": "revenue" }
+      }
+    ],
+    "formula": "(B / A) * 100",
+    "breakdown": { "by": "cohort", "name": "activated" },
+    "compare_previous": true,
+    "cumulative": true,
+    "display": "line"
+  }
+}

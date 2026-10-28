@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "date_range": { "type": "relative", "count": 7, "unit": "day" },
+  "interval": "day",
+  "limit": { "n": 20, "other": "other" },
+  "insight": {
+    "kind": "paths",
+    "direction": "forward",
+    "start": { "source": "url", "path": "/" },
+    "cleaning": [
+      { "pattern": "/user/([^/]+)", "alias": "/user/:id" },
+      { "pattern": "/order/([^/]+)/item/([^/]+)", "alias": "/order/:id/item/:id" }
+    ],
+    "endpoint_patterns": ["checkout-api"],
+    "max_steps": 6
+  }
+}

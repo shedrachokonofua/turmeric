@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "date_range": { "type": "relative", "count": 4, "unit": "week" },
+  "interval": "week",
+  "bots": "exclude",
+  "insight": {
+    "kind": "stickiness",
+    "event": { "source": "virtual_event", "name": "used-product" },
+    "aggregation": { "by": "person" }
+  }
+}

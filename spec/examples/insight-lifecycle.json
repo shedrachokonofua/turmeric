@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "date_range": { "type": "relative", "count": 12, "unit": "week" },
+  "interval": "week",
+  "filters": [
+    {
+      "source": "event",
+      "key": "released_at",
+      "operator": "gte",
+      "values": [{ "type": "date_time", "value": "2026-01-01T00:00:00Z" }]
+    }
+  ],
+  "insight": {
+    "kind": "lifecycle",
+    "event": { "source": "event", "name": "$pageview" },
+    "aggregation": { "by": "person" }
+  }
+}

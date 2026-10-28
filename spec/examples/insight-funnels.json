@@ -1,0 +1,35 @@
+{
+  "version": 1,
+  "date_range": {
+    "type": "absolute",
+    "since": "2026-09-01T00:00:00Z",
+    "until": "2026-10-01T00:00:00Z"
+  },
+  "interval": "week",
+  "filters": [
+    {
+      "source": "group",
+      "group_type": "company",
+      "key": "seats",
+      "operator": "gte",
+      "values": [{ "type": "number", "value": 5 }]
+    }
+  ],
+  "bots": "only",
+  "insight": {
+    "kind": "funnels",
+    "steps": [
+      { "source": "event", "name": "signup_started" },
+      { "source": "virtual_event", "name": "signup_completed" },
+      { "source": "action", "name": "invite_sent" }
+    ],
+    "order": "strict",
+    "conversion_window": { "count": 14, "unit": "day" },
+    "exclusions": [
+      { "step": { "source": "event", "name": "signup_abandoned" }, "after_step": 1 }
+    ],
+    "hold_constant": { "source": "event", "key": "account_id" },
+    "breakdown": { "by": "person", "key": "plan" },
+    "time_to_convert": true
+  }
+}
