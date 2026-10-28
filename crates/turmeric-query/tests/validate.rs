@@ -130,19 +130,8 @@ fn formula_must_name_existing_series_and_parse() {
     turmeric_query::validate(&trends(Some("(A + B) / 2"), 2)).unwrap();
     turmeric_query::validate(&trends(Some("A"), 1)).unwrap();
     for formula in [
-        "A B",
-        "A + * B",
-        "A + ()",
-        "A + 1..2",
-        "",
-        "()",
-        "A( B)",
-        "A + .",
-        "A + 1.",
-        "A + 1 2",
-        "A + 1e2",
-        "A + )B(",
-        "A / / B",
+        "A B", "A + * B", "A + ()", "A + 1..2", "", "()", "A( B)", "A + .", "A + 1.", "A + 1 2",
+        "A + 1e2", "A + )B(", "A / / B",
     ] {
         assert_eq!(
             problem_code(&trends(Some(formula), 2)),
