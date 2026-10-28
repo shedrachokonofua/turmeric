@@ -69,7 +69,7 @@ async function problem(request: APIRequestContext, token: string, path: string):
 }
 
 test("second project is isolated from browser through Caddy, ingest, worker and API", async ({ browser, request }) => {
-  test.setTimeout(180_000);
+  test.setTimeout(300_000);
   const beforeA = Number((await clickhouse(`SELECT count() n FROM turmeric.events WHERE project_id='${PROJECT.slug}'`))[0]?.n ?? 0);
   const context = await browser.newContext();
   let session = "";
@@ -163,10 +163,15 @@ test("second project is isolated from browser through Caddy, ingest, worker and 
       data: { settings: detail.settings },
     });
     expect(patched.status()).toBe(204);
+    await delay(INGEST_CACHE_TTL_MS + 5_000);
 
     const projectA = Number((await clickhouse(`SELECT count() n FROM turmeric.events WHERE project_id='${PROJECT.slug}'`))[0]?.n ?? 0);
+    const rejected = page.waitForResponse(response => response.url().startsWith(`${SITE_B}/_turmeric/e?`) && response.status() === 429);
+    await page.goto(`${SITE_B}/`);
+    await page.waitForFunction(() => window.turmeric?.instance !== undefined);
     await page.locator("#buy-button").click();
     await page.evaluate(() => window.turmeric.instance!.flush());
+    expect((await rejected).status()).toBe(429);
     await expect(async () => {
       const warnings = await clickhouse(`SELECT reason FROM turmeric.ingestion_warnings WHERE project_id='${chB}' AND reason='events_rejected'`);
       expect(warnings.length).toBeGreaterThan(0);
