@@ -332,7 +332,9 @@ impl AuditDetails {
                 json!({ "role": role.as_str() })
             }
             Self::ServiceAccountDisabled { disabled } => json!({ "disabled": disabled }),
-            Self::ProjectUpdated { timezone: Some(timezone) } => json!({ "timezone": timezone }),
+            Self::ProjectUpdated {
+                timezone: Some(timezone),
+            } => json!({ "timezone": timezone }),
             Self::DefinitionStored { kind, version }
             | Self::DefinitionDeleted { kind, version } => {
                 json!({"kind": kind.as_str(), "version": version})
