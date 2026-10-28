@@ -4,7 +4,7 @@
 //!
 //! - the shared settings profile `turmeric_ro` (read-only, bounded),
 //! - the shared quota `turmeric_ro` (bounded reads per hour),
-//! - the shared role `turmeric_ro` (`SELECT` on `turmeric.*` only), and
+//! - the shared role `turmeric_ro` (explicit non-dictionary SELECT grants), and
 //! - a per-project user `turmeric_ro_<ch_project_id>` bound to that profile,
 //!   quota and role, plus a `FOR SELECT` row policy
 //!   `USING project_id = '<ch_project_id>'` on every `turmeric.*` table.
@@ -39,12 +39,11 @@
 //!
 //! Users are created without a `HOST` clause (any host) because the reader's
 //! address is a deployment property aether owns; network policy in aether is
-//! the restriction layer. The role grants `SELECT` on `turmeric.*`, which in
-//! ClickHouse also covers dictionaries in the `turmeric` database
-//! (`dictGet*` requires `SELECT` on the dictionary); there is no grant on any
-//! other database's dictionaries, and no table-function source grant
-//! (`remote`, `url`, `file`, `s3`, `postgresql`, …) is ever made — the
-//! isolation suite asserts their absence in `system.grants`.
+//! the restriction layer. Dictionary lookups bypass row policies, so the shared
+//! role gets explicit SELECT grants only on non-dictionary tables. Each user
+//! gets SELECT on its own project-filtered identity dictionary, never the global
+//! dictionary or another project's dictionary. No table-function source grants
+//! (`remote`, `url`, `file`, `s3`, `postgresql`, ...) are made.
 
 use base64::Engine as _;
 use base64::prelude::BASE64_URL_SAFE_NO_PAD;
@@ -56,7 +55,7 @@ use turmeric_control::Project;
 pub const PROFILE: &str = "turmeric_ro";
 /// Quota shared by every per-project user.
 pub const QUOTA: &str = "turmeric_ro";
-/// Role shared by every per-project user: `SELECT` on `turmeric.*` only.
+/// Role shared by every per-project user: explicit non-dictionary SELECT.
 pub const ROLE: &str = "turmeric_ro";
 /// The ClickHouse database every turmeric table lives in.
 pub const DATABASE: &str = "turmeric";
@@ -230,9 +229,16 @@ async fn ensure_shared(admin: &Client, limits: Limits) -> Result<()> {
         format!("CREATE QUOTA IF NOT EXISTS {QUOTA} {quota_limits}"),
         format!("ALTER QUOTA {QUOTA} {quota_limits}"),
         format!("CREATE ROLE IF NOT EXISTS {ROLE}"),
-        format!("GRANT SELECT ON {DATABASE}.* TO {ROLE}"),
+        format!("REVOKE SELECT ON {DATABASE}.* FROM {ROLE}"),
     ] {
         admin.query(&statement).execute().await?;
+    }
+    // Explicit table grants keep newly added dictionaries fail-closed, including
+    // while a project is being provisioned. Dictionaries bypass row policies.
+    let tables = admin.query("SELECT name FROM system.tables WHERE database = ? AND engine != 'Dictionary'")
+        .bind(DATABASE).fetch_all::<TableName>().await?;
+    for table in tables {
+        admin.query(&format!("GRANT SELECT ON {DATABASE}.{} TO {ROLE}", ident(&table.name))).execute().await?;
     }
     // Source grants would let the role read outside `turmeric.*` through a
     // table function regardless of row policies. They are never granted; the
@@ -405,6 +411,7 @@ pub async fn deprovision(admin: &Client, project: &Project) -> Result<()> {
             .execute()
             .await?;
     }
+    admin.query(&format!("DROP DICTIONARY IF EXISTS {DATABASE}.{}", ident(&format!("person_identity_{}", project.ch_project_id)))).execute().await?;
     // A dropped user otherwise stays named in the quota's grantee list.
     assign_quota(admin).await?;
     tracing::info!(

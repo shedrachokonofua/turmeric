@@ -358,6 +358,17 @@ async fn per_project_users_see_only_their_own_rows() {
     let a_client = as_user(&url, &creds_a2);
     let b_client = as_user(&url, &creds_b);
     let empty_client = as_user(&url, &creds_empty);
+    for (id, person) in [(&a_id, "alice"), (&b_id, "bob")] {
+        admin.query("INSERT INTO turmeric.person_distinct_id (project_id, distinct_id, person_id, version, expire_at) VALUES (?, 'shared', ?, 1, now() + INTERVAL 1 DAY)")
+            .bind(id).bind(person).execute().await.unwrap();
+        admin.query(&format!("SYSTEM RELOAD DICTIONARY turmeric.`person_identity_{id}`")).execute().await.unwrap();
+    }
+    let own = turmeric_store::identity::resolution_sql(&a_id, "'shared'").unwrap();
+    assert_eq!(a_client.query(&format!("SELECT {own} AS value")).fetch_one::<DictionaryValue>().await.unwrap().value, "alice");
+    let other = turmeric_store::identity::resolution_sql(&b_id, "'shared'").unwrap();
+    assert!(a_client.query(&format!("SELECT {other} AS value")).fetch_one::<DictionaryValue>().await.is_err());
+    assert!(a_client.query(&format!("SELECT dictGetOrDefault('turmeric.person_identity', 'person_id', tuple('{b_id}', 'shared'), 'shared') AS value")).fetch_one::<DictionaryValue>().await.is_err());
+    assert_eq!(count(&a_client, &format!("SELECT count() AS rows FROM turmeric.person_distinct_id WHERE project_id = '{b_id}'")).await, 0);
     assert_eq!(
         count(
             &a_client,

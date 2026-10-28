@@ -731,6 +731,44 @@ The worker writes each complete serialized row before ending the insert, includi
 - An anonymous ID is minted per device. `identify` (or identity from the edge) records the mapping; resolution happens at read time through the dictionary.
 - Guards: reject placeholder IDs (`null`, `undefined`, `""`, `0`, `guest`); cap merges per person; refuse to alias an ID that is already a person.
 - Groups: `$groups` on each event, one per type, up to a fixed number of group types; group properties are snapshotted.
+
+#### Read-time identity implementation
+
+Migration 010 stores `(project_id, distinct_id) -> person_id` in
+`person_distinct_id`, with a self mapping for each identified person. Mapping
+expiry follows the identifying event's timestamp plus project event retention;
+expired rows are excluded even before TTL cleanup. `$identify` uses
+`$anon_distinct_id`; edge normalization preserves the overwritten payload ID in
+the internal `$edge_anon_distinct_id` property (client values are removed).
+There is currently no project anonymous-mode setting. Events explicitly carrying
+`$process_person_profile: false` skip all person processing; ordinary anonymous
+events without an identify or authenticated edge link create no mappings.
+
+Workers serialize mapping checks and writes across processes with a Postgres
+transaction advisory lock keyed by project. Guards read current `FINAL` rows,
+never the eventually refreshed dictionary. Placeholder comparisons are trimmed
+and case-insensitive. `turmeric_store::identity::MAX_ALIASES` caps a person at
+100 anonymous aliases, excluding its self mapping. Existing aliases cannot move,
+person IDs cannot become aliases, and an alias cannot become a person. Rejected
+attempts increment `turmeric.identity.rejected{reason}` with bounded reasons
+`placeholder`, `already_person`, `already_aliased`, `merge_cap`; delivery retries
+may increment these counters again. Stored events remain unchanged.
+
+The admin-only `person_identity` dictionary uses `COMPLEX_KEY_HASHED` with a
+two-string project/ID key. Tenant dictionaries `person_identity_<project>` filter
+their source query to exactly one project and use a one-string tuple key.
+Both use `LIFETIME(MIN 1 MAX 5)` (seconds); identity and expiry are therefore
+eventually visible, not read-your-writes. The compiler helper `resolution_sql`
+returns `dictGetOrDefault` with the original ID as the missing-key fallback.
+Its ID argument is a compiler-owned SQL expression, never untrusted raw SQL.
+
+Dictionary lookups bypass row policies (§10/§22). `turmeric-chaccess` grants
+shared SELECT explicitly on non-dictionary tables, not `turmeric.*`, and grants
+each user only its own project-filtered dictionary. Row policies additionally
+protect direct mapping-table reads. The isolation service test asserts that A
+cannot read B's dictionary or the admin dictionary, even with a known key.
+Re-run project provisioning after migration, as for every new protected table.
+
 - Erasure API: delete a person's events (off-peak lightweight deletes) and replays (destroy the keys), with status tracking.
 
 ## 10. Tenancy and access
