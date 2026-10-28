@@ -213,7 +213,7 @@ fn state(
     evaluator: Arc<Evaluator>,
 ) -> AppState {
     let replay = objects.is_some().then(|| turmeric_ingest::handler::ReplayState {
-        limits: pipeline::ReplayLimits {
+        limits: turmeric_ingest::replay::ReplayLimits {
             max_raw_bytes: 64 * 1024,
             max_decompressed_bytes: 256 * 1024,
             asset_min_bytes: 1024,
@@ -925,16 +925,19 @@ async fn post_replay(app: &axum::Router, project: &str, body: String) -> (Status
 
 fn storage() -> Option<turmeric_objects::Storage> {
     let endpoint = required("TURMERIC_S3_ENDPOINT")?;
-    Some(turmeric_objects::Storage::new(
-        &turmeric_objects::StorageConfig {
+    Some(
+        turmeric_objects::Storage::new(&turmeric_objects::StorageConfig {
             endpoint,
             bucket: std::env::var("TURMERIC_S3_BUCKET").unwrap_or_else(|_| "turmeric-ci".into()),
             region: std::env::var("TURMERIC_S3_REGION").unwrap_or_else(|_| "us-east-1".into()),
-            access_key_id: std::env::var("TURMERIC_S3_ACCESS_KEY_ID").unwrap_or_else(|_| "turmeric".into()),
+            path_style: true,
+            access_key_id: std::env::var("TURMERIC_S3_ACCESS_KEY_ID")
+                .unwrap_or_else(|_| "minio".into()),
             secret_access_key: std::env::var("TURMERIC_S3_SECRET_ACCESS_KEY")
-                .unwrap_or_else(|_| "turmeric-secret".into()),
-        },
-    ))
+                .unwrap_or_else(|_| "minio-secret".into()),
+        })
+        .expect("object storage client"),
+    )
 }
 
 /// Events, network bodies, console and replay degrade together on one project.
