@@ -740,6 +740,10 @@ expiry follows the identifying event's timestamp plus project event retention;
 expired rows are excluded even before TTL cleanup. `$identify` uses
 `$anon_distinct_id`; edge normalization preserves the overwritten payload ID in
 the internal `$edge_anon_distinct_id` property (client values are removed).
+SDK and edge aliases are processed independently when both occur on one event.
+Authenticated events and `$identify` establish a self mapping even without an
+alias, with an equal alias, or when an alias is rejected; subsequent attempts
+to use that person ID as an anonymous alias are refused.
 There is currently no project anonymous-mode setting. Events explicitly carrying
 `$process_person_profile: false` skip all person processing; ordinary anonymous
 events without an identify or authenticated edge link create no mappings.

@@ -65,26 +65,21 @@ pub(crate) async fn process(
         {
             continue;
         }
-        let anon = if batch.token_user.is_some() {
-            event
-                .properties
-                .get("$edge_anon_distinct_id")
-                .and_then(serde_json::Value::as_str)
-        } else if event.event == "$identify" {
-            event
-                .properties
-                .get("$anon_distinct_id")
-                .and_then(serde_json::Value::as_str)
-        } else {
-            None
-        };
-        let Some(anon) = anon else { continue };
-        let person = &event.distinct_id;
-        if placeholder(anon) || placeholder(person) {
-            metrics.record_identity_rejected("placeholder");
+        if batch.token_user.is_none() && event.event != "$identify" {
             continue;
         }
-        if anon == person {
+        let person = event.distinct_id.as_str();
+        let edge_anon = batch.token_user.as_ref().and_then(|_| {
+            event.properties.get("$edge_anon_distinct_id").and_then(serde_json::Value::as_str)
+        });
+        let sdk_anon = (event.event == "$identify").then(|| {
+            event.properties.get("$anon_distinct_id").and_then(serde_json::Value::as_str)
+        }).flatten();
+        // Establish the identified ID even without an alias or when an alias is rejected.
+        // SDK and edge aliases can both be present and must be guarded independently.
+        for anon in std::iter::once(person).chain(edge_anon).chain(sdk_anon.filter(|id| Some(*id) != edge_anon)) {
+        if placeholder(anon) || placeholder(person) {
+            metrics.record_identity_rejected("placeholder");
             continue;
         }
         let mut tx = pool.begin().await?;
@@ -97,17 +92,17 @@ pub(crate) async fn process(
         let mappings = client.query("SELECT distinct_id, person_id FROM turmeric.person_distinct_id FINAL WHERE project_id = ? AND expire_at > now() AND (distinct_id IN (?, ?) OR person_id = ?)")
             .bind(&batch.project_id).bind(anon).bind(person).bind(person).fetch_all::<Mapping>().await?;
         let existing = mappings.iter().find(|row| row.distinct_id == anon);
-        let target = mappings.iter().find(|row| row.distinct_id == *person);
-        let reason = if existing.is_some_and(|row| row.person_id == row.distinct_id)
-            || target.is_some_and(|row| row.person_id != *person)
+        let target = mappings.iter().find(|row| row.distinct_id == person);
+        let reason = if (anon != person && existing.is_some_and(|row| row.person_id == row.distinct_id))
+            || target.is_some_and(|row| row.person_id != person)
         {
             Some("already_person")
-        } else if existing.is_some_and(|row| row.person_id != *person) {
+        } else if existing.is_some_and(|row| row.person_id != person) {
             Some("already_aliased")
-        } else if existing.is_none()
+        } else if anon != person && existing.is_none()
             && mappings
                 .iter()
-                .filter(|row| row.person_id == *person && row.distinct_id != *person)
+                .filter(|row| row.person_id == person && row.distinct_id != person)
                 .count() as u64
                 >= MAX_ALIASES
         {
@@ -127,7 +122,7 @@ pub(crate) async fn process(
         let mut insert = client
             .insert_unescaped::<Row<'_>>("turmeric.person_distinct_id")
             .await?;
-        for id in [person.as_str(), anon] {
+        for id in std::iter::once(person).chain((anon != person).then_some(anon)) {
             insert
                 .write(&Row {
                     project_id: &batch.project_id,
@@ -140,6 +135,7 @@ pub(crate) async fn process(
         }
         insert.end().await?;
         tx.commit().await?;
+        }
     }
     Ok(())
 }

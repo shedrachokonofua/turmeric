@@ -1627,3 +1627,73 @@ async fn identity_links_are_guarded_and_project_scoped() {
         stream.delete_consumer(&project).await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn normalized_identified_events_preserve_sdk_aliases_and_person_ids() {
+    let (Some(client), Some(js)) = (clickhouse_client(), nats_context().await) else {
+        return;
+    };
+    let _serial = STREAM.lock().await;
+    turmeric_store::migrate(&client).await.unwrap();
+    ensure_stream(&js).await;
+    let project = unique_project("normalized-identity");
+    let metrics = turmeric_telemetry::Metrics::in_memory();
+    let settings = WriterSettings {
+        consumer_name: project.clone(),
+        projects: project_retention(&project).await,
+        metrics: metrics.clone(),
+        object_storage: None,
+        symbolicator: test_symbolicator(),
+    };
+    let stream = js.get_stream(STREAM_NAME).await.unwrap();
+    let created = stream.cached_info().created.unix_timestamp_nanos();
+    let subject = ingest_subject(&project, SubjectKind::Events);
+    let consumer = stream.create_consumer(jetstream::consumer::pull::Config {
+        durable_name: Some(project.clone()),
+        filter_subject: subject.clone(),
+        ack_policy: jetstream::consumer::AckPolicy::Explicit,
+        ..Default::default()
+    }).await.unwrap();
+    let mut messages = consumer.messages().await.unwrap();
+    for (user, event, id, properties) in [
+        (None, "click", "anon-1", json!({})),
+        (Some("alice"), "$identify", "alice", json!({"$anon_distinct_id": "anon-1"})),
+        (Some("standalone"), "click", "standalone", json!({})),
+        (None, "$identify", "bob", json!({"$anon_distinct_id": "standalone"})),
+        (None, "$identify", "self-only", json!({"$anon_distinct_id": "self-only"})),
+        (None, "$identify", "bob", json!({"$anon_distinct_id": "self-only"})),
+        (Some("carol"), "$identify", "edge-anon", json!({"$anon_distinct_id": "sdk-anon"})),
+    ] {
+        let now = Utc::now();
+        let claims = serde_json::from_value(json!({
+            "kid": "k1", "project": project, "origin": "https://test.local",
+            "session_id": "s", "user": user, "iat": now.timestamp(), "exp": now.timestamp() + 3600
+        })).unwrap();
+        let wire = serde_json::from_value(json!({
+            "batch_id": Uuid::new_v4().to_string(), "sent_at": now.to_rfc3339(), "attempt": 0,
+            "events": [{"uuid": Uuid::new_v4(), "event": event, "distinct_id": id,
+                "session_id": "s", "ts": now.to_rfc3339(), "properties": properties}]
+        })).unwrap();
+        let normalized = turmeric_ingest::normalize::normalize_batch(
+            wire, &claims, Default::default(), now
+        ).unwrap();
+        js.publish(subject.clone(), serde_json::to_vec(&normalized.events).unwrap().into())
+            .await.unwrap().await.unwrap();
+        let message = messages.next().await.unwrap().unwrap();
+        assert_eq!(writer::store(&client, &settings, created, &message).await.unwrap(), writer::Disposition::Ack);
+        message.ack().await.unwrap();
+    }
+    client.query("SYSTEM RELOAD DICTIONARY turmeric.person_identity").execute().await.unwrap();
+    #[derive(clickhouse::Row, Deserialize)]
+    struct Person { value: String }
+    for (id, expected) in [
+        ("anon-1", "alice"), ("alice", "alice"), ("standalone", "standalone"),
+        ("self-only", "self-only"), ("edge-anon", "carol"), ("sdk-anon", "carol"),
+    ] {
+        let resolved = client.query("SELECT dictGetOrDefault('turmeric.person_identity', 'person_id', tuple(?, ?), ?) AS value")
+            .bind(&project).bind(id).bind(id).fetch_one::<Person>().await.unwrap();
+        assert_eq!(resolved.value, expected, "resolution for {id}");
+    }
+    assert_eq!(metrics.snapshot().counter("turmeric.identity.rejected", &[("reason", "already_person")]), 2);
+    stream.delete_consumer(&project).await.unwrap();
+}
