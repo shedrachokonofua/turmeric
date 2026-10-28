@@ -1015,7 +1015,11 @@ async fn http_replay_cap_rejects_while_events_still_accept() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["warnings"], json!(["network_bodies_removed"]), "{body}");
+    assert_eq!(
+        body["warnings"],
+        json!(["network_bodies_removed"]),
+        "{body}"
+    );
     assert_eq!(wait_count(&world, "network", 1).await, 1);
     let stored: String = world
         .clickhouse
