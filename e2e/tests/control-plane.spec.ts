@@ -77,7 +77,7 @@ test("second project is isolated from browser through Caddy, ingest, worker and 
   try {
     await context.addCookies([
       { name: "stub_auth", value: "1", url: SITE_B },
-      { name: "turmeric_consent", value: "analytics", url: SITE_B },
+      { name: "turmeric_consent", value: "analytics,replay", url: SITE_B },
     ]);
     page = await context.newPage();
     await page.goto(`${SITE_B}/`);
@@ -100,6 +100,16 @@ test("second project is isolated from browser through Caddy, ingest, worker and 
     const own = await request.get(`${API}${bEvents}`, { headers: { Authorization: `Bearer ${tokenB}` } });
     expect(own.status()).toBe(200);
     expect((await own.json()).events.map((event: { event: string }) => event.event)).toEqual(expect.arrayContaining(["$pageview", "$autocapture"]));
+    await expect(async () => {
+      const replay = await request.get(`${API}${bReplay}`, { headers: { Authorization: `Bearer ${tokenB}` } });
+      expect(replay.status()).toBe(200);
+      expect(replay.headers()["content-type"]).toContain("application/x-ndjson");
+      expect(replay.headers()["x-replay-gaps"]).toBeUndefined();
+      const body = await replay.text();
+      expect(body.endsWith("\n")).toBe(true);
+      const records = body.trimEnd().split("\n").map(line => JSON.parse(line));
+      expect(records.some(record => record.type === 2)).toBe(true);
+    }).toPass({ timeout: POLL_MS });
 
     expect((await clickhouse(`SELECT event FROM turmeric.events WHERE session_id='${session}'`, roB)).map(row => row.event))
       .toEqual(expect.arrayContaining(["$pageview", "$autocapture"]));
