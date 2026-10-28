@@ -68,6 +68,7 @@ func TestAdaptE2ECaddyfile(t *testing.T) {
 	}
 
 	t.Setenv("TURMERIC_E2E_PROJECT_ID", testProjectID)
+	t.Setenv("TURMERIC_E2E_EDGE_CREDENTIAL", "test-credential")
 	t.Setenv("TURMERIC_E2E_PROJECT_B_ID", testProjectBID)
 	t.Setenv("TURMERIC_E2E_PROJECT_B_EDGE_CREDENTIAL", "test-credential-b")
 
