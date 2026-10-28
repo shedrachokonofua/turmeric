@@ -2,6 +2,7 @@ import { test, expect, type APIRequestContext, type Page } from "@playwright/tes
 import { execFileSync } from "node:child_process";
 import { resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import type { Turmeric, TurmericOptions } from "../../sdk/browser/src/index";
 import { PROJECT } from "../project";
 
 // M4 composed acceptance: a browser session on the second Caddy site, through
@@ -180,6 +181,7 @@ test("second project is isolated from browser through Caddy, ingest, worker and 
 
 declare global {
   interface Window {
-    turmeric?: { instance?: { getSessionId(): string; flush(): Promise<void> } };
+    turmeric: ((options: TurmericOptions) => Promise<Turmeric>) & { instance?: Turmeric };
   }
 }
+
