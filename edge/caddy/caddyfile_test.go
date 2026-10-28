@@ -68,7 +68,8 @@ func TestAdaptE2ECaddyfile(t *testing.T) {
 	}
 
 	t.Setenv("TURMERIC_E2E_PROJECT_ID", testProjectID)
-	t.Setenv("TURMERIC_E2E_EDGE_CREDENTIAL", "test-credential")
+	t.Setenv("TURMERIC_E2E_PROJECT_B_ID", testProjectBID)
+	t.Setenv("TURMERIC_E2E_PROJECT_B_EDGE_CREDENTIAL", "test-credential-b")
 
 	adapter := caddyconfig.GetAdapter("caddyfile")
 	if adapter == nil {
@@ -96,7 +97,7 @@ func TestAdaptE2ECaddyfile(t *testing.T) {
 
 	servers := root.Apps.HTTP.Servers
 
-	var srv4174, srv4175, srv4176 serverConfig
+	var srv4174, srv4175, srv4176, srv4177 serverConfig
 	for _, srv := range servers {
 		for _, l := range srv.Listen {
 			if l == ":4174" {
@@ -105,6 +106,8 @@ func TestAdaptE2ECaddyfile(t *testing.T) {
 				srv4175 = srv
 			} else if l == ":4176" {
 				srv4176 = srv
+			} else if l == ":4177" {
+				srv4177 = srv
 			}
 		}
 	}
@@ -115,7 +118,9 @@ func TestAdaptE2ECaddyfile(t *testing.T) {
 	if len(srv4175.Listen) == 0 {
 		t.Fatal("server for port 4175 not found")
 	}
-
+	if len(srv4177.Listen) == 0 {
+		t.Fatal("server for port 4177 not found")
+	}
 	// Verify srv4174 middleware order: forward_auth's reverse_proxy -> turmeric -> final upstream reverse_proxy
 	handlers4174, err := extractHandlers(srv4174)
 	if err != nil {
@@ -166,6 +171,21 @@ func TestAdaptE2ECaddyfile(t *testing.T) {
 	}
 	if handlers4175[1].Handler != "reverse_proxy" || len(handlers4175[1].Upstreams) == 0 || handlers4175[1].Upstreams[0].Dial != "127.0.0.1:4180" {
 		t.Fatalf("expected second handler in 4175 to be reverse_proxy dialing 127.0.0.1:4180, got %+v", handlers4175[1])
+	}
+
+	// 4177 is a distinct project: same chain, different directive UUID and credential.
+	handlers4177, err := extractHandlers(srv4177)
+	if err != nil {
+		t.Fatalf("extracting handlers for 4177: %v", err)
+	}
+	if len(handlers4177) < 3 || handlers4177[1].Handler != "turmeric" {
+		t.Fatalf("expected the 4174 chain on 4177, got %+v", handlers4177)
+	}
+	if handlers4177[1].Project != testProjectBID || handlers4177[1].Credential != "test-credential-b" {
+		t.Fatalf("4177 did not use project B's identity: %+v", handlers4177[1])
+	}
+	if handlers4177[1].Project == handlers4174[1].Project || handlers4177[1].Credential == handlers4174[1].Credential {
+		t.Fatalf("4177 reused project A's identity: %+v", handlers4177[1])
 	}
 }
 

@@ -697,11 +697,25 @@ only a creation default copied into `project_settings`, not a writer fallback.
 
 The Playwright e2e harness and the runtime budget bootstrap their own Postgres
 orgs and projects through the bootstrap CLI and control HTTP routes. The e2e
-harness keeps `ch_project_id=e2e` so existing ClickHouse queries remain valid,
-and passes the bootstrapped project UUID and edge credential to all three
-Caddy e2e sites through `TURMERIC_E2E_PROJECT_ID` and
-`TURMERIC_E2E_EDGE_CREDENTIAL`; the Caddyfile carries no static project,
-token, signing key or credential.
+harness keeps `ch_project_id=e2e` for the first project so existing ClickHouse
+queries remain valid, and passes its project UUID and edge credential to the
+4174, 4176 and 4175 Caddy sites through `TURMERIC_E2E_PROJECT_ID` and
+`TURMERIC_E2E_EDGE_CREDENTIAL`. A second org and project
+(`ch_project_id=e2e-b`, origin `http://127.0.0.1:4177`) is bootstrapped the
+same way, with its own signing key, edge credential and pinned API token, and
+reaches Caddy only through `TURMERIC_E2E_PROJECT_B_ID` and
+`TURMERIC_E2E_PROJECT_B_EDGE_CREDENTIAL`. The Caddyfile carries no static
+project, token, signing key or credential. `turmeric bootstrap clickhouse-sync`
+provisions `turmeric_ro_<ch_project_id>` for every project; the harness keeps
+only the latest returned passwords in the worker process.
+
+Implemented in M4: orgs, members and the four roles, hashed API tokens,
+signing keys with rotation and explicit revocation, database edge credentials,
+per-project settings (retention, quotas, token TTL), the audit log, daily
+usage, and the ClickHouse read-only users. Still ahead, each named with the
+milestone that owns it: OIDC login (M6), SCIM (M6), property-level access and
+data views (M5), fair worker scheduling (M5), async query jobs (M5), and
+scanners, scouts, insights, dashboards, cohorts and the LLM policy (M6–M8).
 
 Definitions are authoritative in Postgres (`003_definitions.sql`), with stable UUIDs and project/kind/name keys. `GET /api/v1/projects/{project UUID}/definitions/{kind}` lists active definitions; `GET`, `PUT`, and `DELETE` on `/{name}` read, replace, and tombstone a definition. Kinds are `virtual-events`, `property-rules`, `lookup-tables`, and `endpoint-patterns`; endpoint patterns use the pattern as the URL-encoded name. Reads require `definition:read` and viewer; writes require `definition:write` and member. Project resolution conceals tenant and token-pin mismatches. PUT accepts `{ "definition": { ... }, "rows": { "key": <JSON value> } }`; rows default to empty and are only allowed for lookup tables. Definitions must be JSON objects; semantic expansion belongs to M5. Responses include `id`, `project_id`, `kind`, `name`, `definition`, `rows`, `version`, and `updated_at`; PUT returns 200 and DELETE 204 (404 when already absent). Every successful replacement, deletion, and recreation advances the retained version; audit rows commit in the same transaction and contain only kind/version, never definition content or lookup values.
 
@@ -733,16 +747,23 @@ The worker writes each complete serialized row before ending the insert, includi
 - Platform: usage metering, spike detection, hard caps per tenant.
 
 M4 implements the database-backed tenancy surface described above: orgs,
-members and roles, scoped API tokens, service accounts, project
-origins/settings, definitions, audit, database edge credentials, per-project
-ClickHouse users and project-prefixed object storage. The ingest route derives
-the project from the token only. OIDC login/config consumption is not
-implemented; it waits for the M6 UI. SCIM is not implemented and needs a real
-IdP. Usage storage, the quota evaluator and ingest enforcement are implemented
-(M4-09). Spike detection remains future work. Hard caps are the four
-`max_*_per_day` settings enforced at ingest.
-The query-compiler guard, property-level access, data views, scanners, LLM
-policy and fair worker scheduling land with their milestones.
+members and the four roles, project-pinned and org-wide hashed API tokens,
+service accounts, project origins and settings, definitions, audit, database
+edge credentials, per-project ClickHouse users and project-prefixed object
+storage. The ingest route derives the project from the token only. The
+composed proof is `e2e/tests/control-plane.spec.ts`: a browser on the second
+Caddy site lands only under that project, the other project's token reads 404,
+each read-only user sees only its own rows, rotation keeps the previous key
+until it is explicitly revoked, and one project's exhausted event cap returns
+429 with an `events_rejected` warning while the other project still ingests.
+OIDC login is not implemented and waits for the M6 UI. SCIM is not implemented
+and needs a real IdP (M6). Usage storage, the quota evaluator and ingest
+enforcement are implemented (M4-09). Spike detection remains future work. Hard
+caps are the four `max_*_per_day` settings enforced at ingest. The
+query-compiler guard, property-level access and data views (M5), scanners and
+the LLM policy (M6–M8), fair worker scheduling (M5) and async query jobs (M5)
+land with their milestones.
+
 
 `turmeric bootstrap clickhouse-sync` applies the ClickHouse schema and provisions
 every Postgres project through `turmeric-chaccess`. Run after `turmeric migrate`

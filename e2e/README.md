@@ -103,6 +103,15 @@ mkdir -p .caddy && xcaddy build "$(cd edge/caddy && go list -m -f '{{.Version}}'
 - **Missing Caddy**: If `TURMERIC_CADDY_BIN` is unset or does not point to an existing executable, global-setup sets `TURMERIC_E2E_EDGE_SKIP=1` and `tests/edge.spec.ts` is skipped while `tests/flow.spec.ts` can still run. If `TURMERIC_REQUIRE_SERVICES=1`, global-setup throws immediately.
 - `tests/edge.spec.ts` skips when either `TURMERIC_E2E_SKIP=1` or `TURMERIC_E2E_EDGE_SKIP=1` is set.
 
+`tests/control-plane.spec.ts` drives a second project through
+`http://127.0.0.1:4177`. Global setup bootstraps that project (its own org,
+signing key, edge credential and pinned API token) and `bootstrap
+clickhouse-sync` provisions `turmeric_ro_<ch_project_id>` for both projects.
+Only the latest returned read-only passwords are kept, in the worker process,
+never in a checked-in artifact or the retained logs. The 4177 site block in
+`edge/caddy/testdata/Caddyfile.e2e` carries that project's own directive UUID
+and credential; 4174, 4176 and 4175 keep the first project's.
+
 `e2e/tsconfig.json` includes `fixture/**/*.js`, so `bunx tsc --noEmit -p .` typechecks every harness script under `fixture/`. `fixture/plain/` is HTML only and must contain no turmeric code; a helper JS file added there is covered by that include and must stay free of turmeric as well.
 
 The CI e2e job typechecks the full harness before running the pipeline contract

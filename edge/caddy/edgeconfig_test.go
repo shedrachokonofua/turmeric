@@ -24,6 +24,7 @@ func edgeConfigDocument(t *testing.T, kid string) map[string]any {
 }
 
 const testProjectID = "8c7c1e2a-5b3d-4f6e-9a0b-1c2d3e4f5a6b"
+const testProjectBID = "1b2c3d4e-5f60-4718-92a3-b4c5d6e7f809"
 
 func newTestEdgeCache(t *testing.T, server *httptest.Server, now func() time.Time) *EdgeConfigCache {
 	t.Helper()
