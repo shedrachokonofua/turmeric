@@ -55,8 +55,11 @@ pub struct AppState {
     pub replay: Option<ReplayState>,
     /// Process-scoped batch admission. `None` in tests that are not proving
     /// quotas; production always installs the one evaluator shared by the
-    /// process. Replay does not use it.
+    /// process.
     pub quota: Option<Arc<crate::batch_quota::Adapter>>,
+    /// Replay admission on that same evaluator. `None` only in tests that do
+    /// not exercise the chunk route; production always installs it.
+    pub replay_quota: Option<Arc<crate::replay_quota::Adapter>>,
 }
 
 /// What the chunk route needs beyond the batch route: the caps, the active KEK
@@ -450,7 +453,9 @@ async fn replay_inner(
         Ok(bytes) => bytes,
         Err(status) => return finish(state, origins, origin.as_ref(), status),
     };
-    let (Some(objects), Some(replay)) = (&state.objects, &state.replay) else {
+    let (Some(objects), Some(replay), Some(adapter)) =
+        (&state.objects, &state.replay, &state.replay_quota)
+    else {
         tracing::warn!("ingest: replay is not configured");
         return finish(
             state,
@@ -480,18 +485,10 @@ async fn replay_inner(
         Ok(chunk) => chunk,
         Err(rejection) => return reject_chunk(state, origins, origin.as_ref(), rejection),
     };
-    let session = match turmeric_store::replay::open_session(
-        objects,
-        &chunk.project_id,
-        &chunk.session_id,
-        &replay.active,
-        &replay.lookup,
-    )
-    .await
-    {
-        Ok(session) => session,
+    let prepared = match adapter.prepare(resolved.project_id, chunk, objects).await {
+        Ok(prepared) => prepared,
         Err(error) => {
-            tracing::warn!(error = %error, "ingest: replay session key failed");
+            tracing::warn!(error = %error, "ingest: replay admission failed");
             return finish(
                 state,
                 origins,
@@ -500,109 +497,60 @@ async fn replay_inner(
             );
         }
     };
-    let session = match crate::replay::session_open(session) {
-        Ok(session) => session,
-        Err(rejection) => return reject_chunk(state, origins, origin.as_ref(), rejection),
-    };
-    let turmeric_store::replay::SessionKey::Open { dek, key_ref } = session else {
-        return finish(
-            state,
-            origins,
-            origin.as_ref(),
-            StatusCode::INTERNAL_SERVER_ERROR,
-        );
-    };
-    let object_key = match turmeric_objects::keys::replay_key(
-        &chunk.project_id,
-        &chunk.session_id,
-        &crate::replay::chunk_name(&chunk),
-    ) {
-        Ok(key) => key,
-        Err(error) => {
-            tracing::warn!(error = %error, "ingest: replay object key rejected");
-            return reject_chunk(
-                state,
-                origins,
-                origin.as_ref(),
-                crate::replay::ChunkRejection::Malformed,
-            );
-        }
-    };
-    let stored = match crate::replay_quota::store_chunk(objects, &chunk, &object_key, &dek).await {
-        Ok(stored) => stored,
-        Err(error) => {
-            tracing::warn!(error = %error, "ingest: replay store failed");
-            return finish(
-                state,
-                origins,
-                origin.as_ref(),
-                StatusCode::SERVICE_UNAVAILABLE,
-            );
-        }
-    };
-    // Count durable storage even when index publication subsequently fails.
-    state.metrics.record_replay_chunk(
-        if stored.chunk_written {
-            chunk.raw_bytes
-        } else {
-            0
-        },
-        stored.written,
-        stored.deduped,
-    );
-    let message = crate::replay::index_message(
-        &chunk,
-        &object_key,
-        &key_ref,
-        stored.bytes,
-        stored.accounted,
-    );
-    let payload = match serde_json::to_vec(&message) {
-        Ok(payload) => payload,
-        Err(error) => {
-            tracing::warn!(error = %error, "ingest: replay index failed to serialize");
-            return finish(
-                state,
-                origins,
-                origin.as_ref(),
-                StatusCode::INTERNAL_SERVER_ERROR,
-            );
-        }
-    };
-    if payload.len() > state.max_payload {
-        return reject_chunk(
-            state,
-            origins,
-            origin.as_ref(),
-            crate::replay::ChunkRejection::Batch(Rejection::PayloadTooLarge),
-        );
+    let chunk = prepared.chunk().clone();
+    if prepared.decision() != crate::quota::Decision::Accepted {
+        let warnings = vec![crate::warnings::decision(
+            chunk.project_id.clone(),
+            chunk.chunk_id,
+            chunk.received_at,
+            turmeric_protocol::warnings::WarningReason::ReplayDisabled,
+        )];
+        return crate::warnings::respond(state, origins, origin.as_ref(), &warnings, true).await;
     }
     let Some(jetstream) = &state.jetstream else {
-        tracing::warn!("ingest: no NATS connection");
-        return finish(
-            state,
-            origins,
-            origin.as_ref(),
-            StatusCode::SERVICE_UNAVAILABLE,
-        );
+        // Admission already reserved. Store so a later connected retry recovers
+        // the same objects; there is no index publication to confirm.
+        return store_without_publication(state, resolved, objects, replay, &prepared, origins, origin.as_ref()).await;
     };
-    let mut headers = async_nats::header::HeaderMap::new();
-    headers.insert(NATS_MESSAGE_ID, chunk.chunk_id.to_string().as_str());
-    let subject = ingest_subject(
-        &chunk.project_id,
-        turmeric_protocol::SubjectKind::ReplayIndex,
-    );
-    let submit_started = Instant::now();
-    let pending = match jetstream
-        .publish_with_headers(subject, headers, Bytes::from(payload))
+    let stored = match adapter
+        .store_and_publish(
+            resolved.project_id,
+            &prepared,
+            objects,
+            &replay.active,
+            &replay.lookup,
+            jetstream,
+            state.max_payload,
+        )
         .await
     {
-        Ok(pending) => pending,
+        Ok(stored) => stored,
         Err(error) => {
-            state
-                .metrics
-                .record_nats_publish("submit", submit_started.elapsed());
-            tracing::warn!(error = %error, "ingest: replay index publish failed");
+            if let Some(proven) = error.downcast_ref::<crate::replay_quota::Proven>() {
+                state.metrics.record_replay_chunk(
+                    proven.stored.raw,
+                    proven.stored.written,
+                    proven.stored.deduped,
+                );
+            }
+            let message = error.to_string();
+            if message == "session shredded" {
+                return reject_chunk(
+                    state,
+                    origins,
+                    origin.as_ref(),
+                    crate::replay::ChunkRejection::Shredded,
+                );
+            }
+            if message == "replay index too large" {
+                return reject_chunk(
+                    state,
+                    origins,
+                    origin.as_ref(),
+                    crate::replay::ChunkRejection::Batch(Rejection::PayloadTooLarge),
+                );
+            }
+            tracing::warn!(error = %message, "ingest: replay store failed");
             return finish(
                 state,
                 origins,
@@ -613,25 +561,54 @@ async fn replay_inner(
     };
     state
         .metrics
-        .record_nats_publish("submit", submit_started.elapsed());
-    let puback_started = Instant::now();
-    if let Err(error) = pending.await {
-        state
-            .metrics
-            .record_nats_publish("puback", puback_started.elapsed());
-        tracing::warn!(error = %error, "ingest: replay index PubAck failed");
-        return finish(
-            state,
-            origins,
-            origin.as_ref(),
-            StatusCode::SERVICE_UNAVAILABLE,
-        );
-    }
-    state
-        .metrics
-        .record_nats_publish("puback", puback_started.elapsed());
+        .record_replay_chunk(stored.raw, stored.written, stored.deduped);
     tracing::debug!(seq = chunk.seq, "ingest: replay chunk accepted");
     finish(state, origins, origin.as_ref(), StatusCode::OK)
+}
+
+async fn store_without_publication(
+    state: &AppState,
+    resolved: &Resolved,
+    objects: &turmeric_objects::Storage,
+    replay: &ReplayState,
+    prepared: &crate::replay_quota::Prepared,
+    origins: &[String],
+    origin: Option<&HeaderValue>,
+) -> Response {
+    let Some(adapter) = &state.replay_quota else {
+        return finish(state, origins, origin, StatusCode::SERVICE_UNAVAILABLE);
+    };
+    match adapter
+        .store(
+            resolved.project_id,
+            prepared,
+            objects,
+            &replay.active,
+            &replay.lookup,
+        )
+        .await
+    {
+        Ok(stored) => {
+            state
+                .metrics
+                .record_replay_chunk(stored.raw, stored.written, stored.deduped);
+            tracing::warn!("ingest: no NATS connection");
+            finish(state, origins, origin, StatusCode::SERVICE_UNAVAILABLE)
+        }
+        Err(error) => {
+            let message = error.to_string();
+            if message == "session shredded" {
+                return reject_chunk(
+                    state,
+                    origins,
+                    origin,
+                    crate::replay::ChunkRejection::Shredded,
+                );
+            }
+            tracing::warn!(error = %message, "ingest: replay store failed");
+            finish(state, origins, origin, StatusCode::SERVICE_UNAVAILABLE)
+        }
+    }
 }
 
 fn reject_chunk(
@@ -830,6 +807,7 @@ mod tests {
             objects: None,
             replay: None,
             quota: None,
+            replay_quota: None,
         })
     }
 

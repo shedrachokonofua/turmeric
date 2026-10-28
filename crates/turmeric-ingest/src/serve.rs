@@ -57,7 +57,11 @@ pub async fn serve(
         }),
         clock.clone(),
     ));
-    let quota = Arc::new(crate::batch_quota::Adapter::new(evaluator, clock));
+    let quota = Arc::new(crate::batch_quota::Adapter::new(
+        evaluator.clone(),
+        clock,
+    ));
+    let replay_quota = Arc::new(crate::replay_quota::Adapter::new(evaluator));
     let state = AppState {
         limits: Arc::new(settings.limits),
         projects: settings.projects,
@@ -69,6 +73,7 @@ pub async fn serve(
         objects: settings.objects,
         replay: settings.replay,
         quota: Some(quota),
+        replay_quota: Some(replay_quota),
     };
     let listener = tokio::net::TcpListener::bind(settings.listen)
         .await

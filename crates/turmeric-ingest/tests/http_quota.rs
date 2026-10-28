@@ -64,6 +64,13 @@ struct World {
 }
 
 async fn world(settings: ProjectSettings) -> Option<World> {
+    world_with(settings, None).await
+}
+
+async fn world_with(
+    settings: ProjectSettings,
+    objects: Option<turmeric_objects::Storage>,
+) -> Option<World> {
     let (Some(database), Some(nats), Some(clickhouse_url)) = (
         required("TURMERIC_DATABASE_URL"),
         required("TURMERIC_NATS_URL"),
@@ -169,6 +176,8 @@ async fn world(settings: ProjectSettings) -> Option<World> {
         1024 * 1024,
         metrics.clone(),
         quota.clone(),
+        objects,
+        evaluator.clone(),
     ));
     let api = turmeric_api::router(turmeric_api::AppState {
         control: control.clone(),
@@ -200,7 +209,21 @@ fn state(
     max_payload: usize,
     metrics: turmeric_telemetry::Metrics,
     quota: Arc<Adapter>,
+    objects: Option<turmeric_objects::Storage>,
+    evaluator: Arc<Evaluator>,
 ) -> AppState {
+    let replay = objects.is_some().then(|| turmeric_ingest::handler::ReplayState {
+        limits: pipeline::ReplayLimits {
+            max_raw_bytes: 64 * 1024,
+            max_decompressed_bytes: 256 * 1024,
+            asset_min_bytes: 1024,
+        },
+        active: turmeric_protocol::replay_crypto::Kek {
+            kid: "rk1".into(),
+            key: [9u8; 32],
+        },
+        lookup: Arc::new(|kid: &str| (kid == "rk1").then_some([9u8; 32])),
+    });
     AppState {
         limits: Arc::new(Limits {
             max_raw_bytes: 524_288,
@@ -214,9 +237,12 @@ fn state(
         max_raw_bytes: 524_288,
         max_payload,
         metrics,
-        objects: None,
-        replay: None,
+        objects,
+        replay,
         quota: Some(quota),
+        replay_quota: Some(Arc::new(turmeric_ingest::replay_quota::Adapter::new(
+            evaluator,
+        ))),
     }
 }
 
@@ -858,4 +884,179 @@ async fn http_malformed_batch_is_rejected_before_quota() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+fn replay_chunk(session: &str, id: Uuid, sent: DateTime<Utc>) -> String {
+    let stamp = sent.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+    json!({
+        "session_id": session, "seq": 0, "chunk_id": id, "first_ts": stamp,
+        "last_ts": stamp, "sent_at": stamp,
+        "events": [{"type": 2, "data": {"source": 1}}]
+    })
+    .to_string()
+}
+
+async fn post_replay(app: &axum::Router, project: &str, body: String) -> (StatusCode, Value) {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/_turmeric/r?t={}", token(project)))
+                .header(header::ORIGIN, ORIGIN)
+                .header(header::CONTENT_TYPE, "text/plain")
+                .body(Body::from(body))
+                .expect("replay request"),
+        )
+        .await
+        .expect("replay response");
+    let status = response.status();
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("replay body")
+        .to_bytes();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+fn storage() -> Option<turmeric_objects::Storage> {
+    let endpoint = required("TURMERIC_S3_ENDPOINT")?;
+    Some(turmeric_objects::Storage::new(
+        &turmeric_objects::StorageConfig {
+            endpoint,
+            bucket: std::env::var("TURMERIC_S3_BUCKET").unwrap_or_else(|_| "turmeric-ci".into()),
+            region: std::env::var("TURMERIC_S3_REGION").unwrap_or_else(|_| "us-east-1".into()),
+            access_key_id: std::env::var("TURMERIC_S3_ACCESS_KEY_ID").unwrap_or_else(|_| "turmeric".into()),
+            secret_access_key: std::env::var("TURMERIC_S3_SECRET_ACCESS_KEY")
+                .unwrap_or_else(|_| "turmeric-secret".into()),
+        },
+    ))
+}
+
+/// Events, network bodies, console and replay degrade together on one project.
+/// Replay rejection stores nothing and does not consume the event cap.
+#[tokio::test]
+async fn http_replay_cap_rejects_while_events_still_accept() {
+    let Some(objects) = storage() else {
+        eprintln!("skipping: replay object storage is not configured");
+        return;
+    };
+    let Some(world) = world_with(
+        ProjectSettings {
+            max_events_per_day: Some(1),
+            max_network_body_bytes_per_day: Some(1),
+            max_console_records_per_day: Some(1),
+            max_replay_bytes_per_day: Some(1),
+            ..ProjectSettings::default()
+        },
+        Some(objects),
+    )
+    .await
+    else {
+        return;
+    };
+    let at = Utc::now();
+    let batch_id = Uuid::new_v4();
+    let network_id = Uuid::new_v4();
+    let (status, body) = post(
+        &world.ingest,
+        &world.ch_project,
+        batch(
+            &batch_id.to_string(),
+            at,
+            vec![event(Uuid::new_v4(), at), event(Uuid::new_v4(), at)],
+            vec![network(network_id, at, "abcdef")],
+            vec![
+                error_record(Uuid::new_v4(), at, "console"),
+                error_record(Uuid::new_v4(), at, "exception"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    assert_eq!(body["error"], "quota_exceeded", "{body}");
+    assert_eq!(body["warnings"], json!(["events_rejected"]), "{body}");
+    assert_eq!(
+        warning_rows(&world, &batch_id.to_string(), "events_rejected").await,
+        1
+    );
+    let accepted = Uuid::new_v4();
+    let (status, body) = post(
+        &world.ingest,
+        &world.ch_project,
+        batch(
+            &accepted.to_string(),
+            at,
+            vec![event(Uuid::new_v4(), at)],
+            vec![network(network_id, at, "abcdef")],
+            vec![
+                error_record(Uuid::new_v4(), at, "console"),
+                error_record(Uuid::new_v4(), at, "exception"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let mut warnings = body["warnings"]
+        .as_array()
+        .expect("warnings")
+        .iter()
+        .map(|value| value.as_str().expect("reason"))
+        .collect::<Vec<_>>();
+    warnings.sort_unstable();
+    assert_eq!(
+        warnings,
+        ["console_dropped", "network_bodies_removed"],
+        "{body}"
+    );
+    assert_eq!(wait_count(&world, "events", 1).await, 1);
+    assert_eq!(wait_count(&world, "network", 1).await, 1);
+    assert_eq!(wait_count(&world, "errors", 1).await, 1);
+    let stored: String = world
+        .clickhouse
+        .query("SELECT request_body FROM turmeric.network WHERE project_id = ? AND uuid = ?")
+        .bind(&world.ch_project)
+        .bind(network_id)
+        .fetch_one()
+        .await
+        .expect("stripped body");
+    assert_eq!(stored, "null");
+    let console: u64 = world
+        .clickhouse
+        .query("SELECT count() FROM turmeric.errors WHERE project_id = ? AND kind = 'console'")
+        .bind(&world.ch_project)
+        .fetch_one()
+        .await
+        .expect("console rows");
+    assert_eq!(console, 0);
+    let chunk = Uuid::new_v4();
+    let (status, body) = post_replay(
+        &world.ingest,
+        &world.ch_project,
+        replay_chunk("s", chunk, at),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    assert_eq!(body["error"], "quota_exceeded", "{body}");
+    assert_eq!(body["warnings"], json!(["replay_disabled"]), "{body}");
+    assert_eq!(
+        warning_rows(&world, &chunk.to_string(), "replay_disabled").await,
+        1
+    );
+    assert_eq!(
+        world.metrics.snapshot().counter(
+            "turmeric.ingest.warnings",
+            &[
+                ("project", world.ch_project.as_str()),
+                ("reason", "replay_disabled"),
+            ],
+        ),
+        1
+    );
+    assert_eq!(count(&world, "replay_index").await, 0);
+    assert_eq!(count(&world, "events").await, 1);
 }

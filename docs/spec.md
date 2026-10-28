@@ -353,8 +353,15 @@ with `pipeline::validate`, then the shared `batch_quota::Adapter`, publishes
 accepted channels, and answers every degraded or rejected outcome with
 `warnings::respond` (429 and zero data publication on event rejection; 503
 when a warning or publication cannot be confirmed). Replay stays on its own
-adapter. One ingest process owns the evaluator wired to Postgres and
-ClickHouse at startup.
+adapter and the same evaluator. `POST /_turmeric/r` authenticates, then calls
+`replay::accept` and `replay_quota::Adapter::prepare` before any session open
+or object write. A rejected chunk publishes `replay_disabled` and returns 429
+`quota_exceeded` with no chunk or asset write. An accepted chunk stores and
+publishes through `store_and_publish`; a missing JetStream connection stores
+through `store` after the reservation is ambiguous, returns 503, and a later
+connected retry publishes the same objects. Event admission is a separate
+dimension: a replay rejection does not change it. One ingest process owns the
+evaluator wired to Postgres and ClickHouse at startup.
 
 Authentication precedes admission reads: batch preparation takes
 `pipeline::Validated`; replay preparation takes `replay::accept` output.
@@ -422,7 +429,9 @@ Replay lifecycle:
 - `store_and_publish` serializes retries per retained chunk and marks ambiguity
   before session creation or object writes. Partial asset writes, interrupted
   chunk writes, storage errors and index submit/PubAck failures retain possible
-  usage. Cancellation releases only an unattempted reservation and is terminal.
+  usage. `store` is the same storage path when no index can be published; it
+  also marks ambiguity first and leaves publication to a later connected retry.
+  Cancellation releases only an unattempted reservation and is terminal.
 - Successful storage settles downward to ciphertext plus owned assets; only
   proven foreign ownership releases the shared-asset difference. Retries use
   recovered sizes, not newly written bytes. Fresh adapters sharing the evaluator

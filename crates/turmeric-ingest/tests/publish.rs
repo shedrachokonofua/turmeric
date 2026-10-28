@@ -131,6 +131,7 @@ async fn harness_state() -> Option<(
         objects: None,
         replay: None,
         quota: None,
+        replay_quota: None,
     };
     Some((state, js, metrics, project))
 }

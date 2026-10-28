@@ -639,6 +639,7 @@ async fn durable_warnings_survive_retries_without_payload_or_duplicate_rows() {
         objects: None,
         replay: None,
         quota: None,
+        replay_quota: None,
     };
     let warning = turmeric_ingest::warnings::decision(
         project.clone(),
