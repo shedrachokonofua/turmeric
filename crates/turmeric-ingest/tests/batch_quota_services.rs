@@ -641,8 +641,7 @@ async fn batch_adapter_multichannel_publication_and_partial_outcomes() {
             )
             .await
             .unwrap();
-        // Events land. Network has no stream, so its submit is refused and
-        // errors are never sent.
+        // Events land, network has no stream and fails, errors are never sent.
         assert!(
             adapter
                 .publish(project, &partial, &failing, 65536)
@@ -678,7 +677,7 @@ async fn batch_adapter_multichannel_publication_and_partial_outcomes() {
                 .await
                 .is_err()
         );
-        // The later channel was never submitted, so it is proven unattempted.
+        // The later channel is proven unattempted by serial publication.
         adapter
             .finish(
                 project,
