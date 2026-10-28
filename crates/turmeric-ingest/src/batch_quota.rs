@@ -390,12 +390,11 @@ impl Adapter {
         Ok(prepared)
     }
 
-    /// Serial publication with per-channel outcomes. Each non-empty channel is
-    /// marked `Ambiguous` before submitting, so cancellation or a lost PubAck
-    /// conservatively retains its usage, and `Published` after its PubAck.
-    /// The next channel is submitted only after this PubAck, so a failure
-    /// leaves every later channel proven unattempted. A definite failure is
-    /// terminal and rejects the whole retry.
+    /// Each non-empty channel is marked `Ambiguous` only after its submit is
+    /// accepted, so a refused submit leaves every later channel unattempted.
+    /// Accepted submits stay outstanding together and their PubAcks are awaited
+    /// in submit order. Cancellation or a lost PubAck therefore retains that
+    /// channel. A definite failure is terminal and rejects the whole retry.
     pub async fn publish(
         &self,
         project: Uuid,
@@ -403,19 +402,24 @@ impl Adapter {
         js: &async_nats::jetstream::Context,
         max_payload: usize,
     ) -> Result<()> {
+        let mut pending = Vec::new();
         for message in self.outbound(project, batch, max_payload).await? {
-            self.finish(project, batch, message.kind, Outcome::Ambiguous)
-                .await?;
             let mut headers = async_nats::HeaderMap::new();
             headers.insert(async_nats::header::NATS_MESSAGE_ID, message.msg_id.as_str());
-            js.publish_with_headers(
-                turmeric_protocol::ingest_subject(&batch.channels.project_id, message.kind),
-                headers,
-                message.payload.into(),
-            )
-            .await?
-            .await?;
-            self.finish(project, batch, message.kind, Outcome::Published)
+            let submitted = js
+                .publish_with_headers(
+                    turmeric_protocol::ingest_subject(&batch.channels.project_id, message.kind),
+                    headers,
+                    message.payload.into(),
+                )
+                .await?;
+            self.finish(project, batch, message.kind, Outcome::Ambiguous)
+                .await?;
+            pending.push((message.kind, submitted));
+        }
+        for (kind, ack) in pending {
+            ack.await?;
+            self.finish(project, batch, kind, Outcome::Published)
                 .await?;
         }
         Ok(())
