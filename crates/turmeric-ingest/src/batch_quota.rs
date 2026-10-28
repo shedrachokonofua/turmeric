@@ -393,7 +393,10 @@ impl Adapter {
     /// Serial publication with per-channel outcomes. Each non-empty channel is
     /// marked `Ambiguous` before submitting, so cancellation or a lost PubAck
     /// conservatively retains its usage, and `Published` after its PubAck.
-    /// A definite failure is terminal and rejects the whole retry.
+    /// The next channel is submitted only after this PubAck: a missing stream
+    /// is reported on the acknowledgement, so only this order leaves every
+    /// later channel proven unattempted. A definite failure is terminal and
+    /// rejects the whole retry.
     pub async fn publish(
         &self,
         project: Uuid,
@@ -447,26 +450,13 @@ impl Adapter {
         outcome: Outcome,
     ) -> Result<()> {
         ensure!(batch.decision == Decision::Accepted, "batch was rejected");
-        for charge in batch.charges.iter().filter(|charge| {
-            matches!(
-                (&charge.identity, channel),
-                (Contribution::Event(_), SubjectKind::Events)
-                    | (Contribution::Network(_), SubjectKind::Network)
-                    | (Contribution::Error(_), SubjectKind::Errors)
-                    | (Contribution::Vital(_), SubjectKind::Vitals)
-            )
-        }) {
-            self.evaluator
-                .finish(
-                    project,
-                    &batch.channels.project_id,
-                    &charge.identity,
-                    charge.day,
-                    outcome,
-                )
-                .await?;
+        let identities = channel_identities(batch, channel);
+        if identities.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        self.evaluator
+            .finish_channel(project, &batch.channels.project_id, &identities, outcome)
+            .await
     }
 
     /// A retained acceptance cannot revive terminal, definitely unpublished
@@ -475,22 +465,32 @@ impl Adapter {
         if batch.decision != Decision::Accepted {
             return false;
         }
-        for charge in &batch.charges {
-            if !self
-                .evaluator
-                .publishable(
-                    project,
-                    &batch.channels.project_id,
-                    &charge.identity,
-                    charge.day,
-                )
-                .await
-            {
-                return false;
-            }
-        }
-        true
+        let identities: Vec<_> = batch
+            .charges
+            .iter()
+            .map(|charge| (charge.identity.clone(), charge.day))
+            .collect();
+        self.evaluator
+            .channel_publishable(project, &batch.channels.project_id, &identities)
+            .await
     }
+}
+
+fn channel_identities(batch: &Prepared, channel: SubjectKind) -> Vec<(Contribution, NaiveDate)> {
+    batch
+        .charges
+        .iter()
+        .filter(|charge| {
+            matches!(
+                (&charge.identity, channel),
+                (Contribution::Event(_), SubjectKind::Events)
+                    | (Contribution::Network(_), SubjectKind::Network)
+                    | (Contribution::Error(_), SubjectKind::Errors)
+                    | (Contribution::Vital(_), SubjectKind::Vitals)
+            )
+        })
+        .map(|charge| (charge.identity.clone(), charge.day))
+        .collect()
 }
 
 /// Normalize redaction and payload validation without attempt-dependent age

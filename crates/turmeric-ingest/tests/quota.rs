@@ -723,6 +723,66 @@ async fn retention_bounds_memory_and_is_the_documented_retry_scope() {
 }
 
 #[tokio::test]
+async fn pruned_batch_residual_releases_a_day_replay_still_uses() {
+    let fixture = fixture(DAY, Some(1));
+    fixture.data.content.lock().await.quota.replay_bytes_stored = Some(100);
+    let batch = events(&fixture, 1);
+    let old_day = "2026-10-27T12:00:00Z".parse().unwrap();
+    let replay = Charge::at(
+        Contribution::Replay("project/session/old".into()),
+        Fingerprint::of(b"old-chunk"),
+        old_day,
+        Counters {
+            replay_bytes: 100,
+            ..Counters::default()
+        },
+    );
+    assert_eq!(
+        fixture
+            .admit(request(), b"batch", vec![batch])
+            .await
+            .unwrap(),
+        Decision::Accepted
+    );
+    assert_eq!(
+        fixture
+            .admit(request(), b"replay", vec![replay])
+            .await
+            .unwrap(),
+        Decision::Accepted
+    );
+    // Noon on charge-day+3: the batch reservation is past day+2, the replay is not.
+    fixture.clock.advance(Duration::hours(73));
+    let mut fresh = events(&fixture, 1);
+    fresh.day = old_day.date_naive();
+    assert_eq!(
+        fixture
+            .admit(request(), b"fresh", vec![fresh])
+            .await
+            .unwrap(),
+        Decision::Accepted,
+        "a dropped batch reservation must not keep consuming its day"
+    );
+    let another = Charge::at(
+        Contribution::Replay("project/session/new".into()),
+        Fingerprint::of(b"new-chunk"),
+        old_day,
+        Counters {
+            replay_bytes: 1,
+            ..Counters::default()
+        },
+    );
+    assert_eq!(
+        fixture
+            .admit(request(), b"another", vec![another])
+            .await
+            .unwrap(),
+        Decision::Rejected,
+        "a replay reservation on that day still consumes the cap"
+    );
+}
+
+#[tokio::test]
 async fn rejected_variant_stays_rejected_after_capacity_changes() {
     let f = fixture(DAY, Some(1));
     let a = events(&f, 1);

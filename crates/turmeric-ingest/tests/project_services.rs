@@ -86,6 +86,7 @@ async fn project_keys_origins_and_ttl() {
         metrics: turmeric_telemetry::Metrics::in_memory(),
         objects: None,
         replay: None,
+        quota: None,
     });
     let now = chrono::Utc::now().timestamp();
     let mut claims = Claims {
