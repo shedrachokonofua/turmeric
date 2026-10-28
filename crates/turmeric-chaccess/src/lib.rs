@@ -39,10 +39,12 @@
 //!
 //! Users are created without a `HOST` clause (any host) because the reader's
 //! address is a deployment property aether owns; network policy in aether is
-//! the restriction layer. Dictionary lookups bypass row policies, so the shared
-//! role gets explicit SELECT grants only on non-dictionary tables. Each user
-//! gets SELECT on its own project-filtered identity dictionary, never the global
-//! dictionary or another project's dictionary. No table-function source grants
+//! the restriction layer. ClickHouse 26.6 executes a `SOURCE(CLICKHOUSE(...))`
+//! dictionary as the calling user and ignores row policies inside `dictGet`.
+//! The shared role therefore has no SELECT on `person_distinct_id`: a tenant
+//! dictionary's source query would otherwise return every project's mappings.
+//! Each user gets `dictGet` only on its own project-filtered dictionary, never
+//! the global dictionary or another project's. No table-function source grants
 //! (`remote`, `url`, `file`, `s3`, `postgresql`, ...) are made.
 
 use base64::Engine as _;
@@ -233,10 +235,15 @@ async fn ensure_shared(admin: &Client, limits: Limits) -> Result<()> {
     ] {
         admin.query(&statement).execute().await?;
     }
-    // Explicit table grants keep newly added dictionaries fail-closed, including
-    // while a project is being provisioned. Dictionaries bypass row policies.
+    // Explicit table grants keep newly added dictionaries fail-closed. Exclude
+    // `person_distinct_id`: ClickHouse 26.6 runs a CLICKHOUSE-source dictionary
+    // as the calling user and does not apply row policies to `dictGet`, so a
+    // shared SELECT on the source table lets one tenant resolve another's IDs.
     let tables = admin
-        .query("SELECT name FROM system.tables WHERE database = ? AND engine != 'Dictionary'")
+        .query(
+            "SELECT name FROM system.tables \
+             WHERE database = ? AND engine != 'Dictionary' AND name != 'person_distinct_id'",
+        )
         .bind(DATABASE)
         .fetch_all::<TableName>()
         .await?;
@@ -249,6 +256,12 @@ async fn ensure_shared(admin: &Client, limits: Limits) -> Result<()> {
             .execute()
             .await?;
     }
+    admin
+        .query(&format!(
+            "REVOKE SELECT ON {DATABASE}.person_distinct_id FROM {ROLE}"
+        ))
+        .execute()
+        .await?;
     // Source grants would let the role read outside `turmeric.*` through a
     // table function regardless of row policies. They are never granted; the
     // revokes make a hand-added grant visible as drift this call removes.

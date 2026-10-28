@@ -766,12 +766,17 @@ eventually visible, not read-your-writes. The compiler helper `resolution_sql`
 returns `dictGetOrDefault` with the original ID as the missing-key fallback.
 Its ID argument is a compiler-owned SQL expression, never untrusted raw SQL.
 
-Dictionary lookups bypass row policies (§10/§22). `turmeric-chaccess` grants
-shared SELECT explicitly on non-dictionary tables, not `turmeric.*`, and grants
-each user only its own project-filtered dictionary. Row policies additionally
-protect direct mapping-table reads. The isolation service test asserts that A
-cannot read B's dictionary or the admin dictionary, even with a known key.
-Re-run project provisioning after migration, as for every new protected table.
+Dictionary lookups bypass row policies (§10/§22), and ClickHouse 26.6 executes
+a `SOURCE(CLICKHOUSE(...))` dictionary as the calling user. Filtering the
+source query is therefore not enough while the caller can `SELECT` the source
+table: `dictGet` ignores a row policy and returns every row the query can see.
+`turmeric-chaccess` grants shared SELECT explicitly on non-dictionary tables
+except `person_distinct_id`, never `turmeric.*`, and grants each user `dictGet`
+only on its own project-filtered dictionary. A tenant resolves its own
+mappings and cannot read the mapping table or another project's dictionary.
+The isolation service test grants `dictGet` on the admin dictionary, reloads
+it, and asserts a known foreign key stays unresolved. Re-run project
+provisioning after migration, as for every new protected table.
 
 - Erasure API: delete a person's events (off-peak lightweight deletes) and replays (destroy the keys), with status tracking.
 
@@ -820,7 +825,8 @@ memory, one billion scanned rows, ten million result rows and overflow=throw.
 The hourly quota bounds read_rows (ten billion), read_bytes (100 GB) and
 query_selects (10,000). Aether tunes the constants in `turmeric-chaccess`, or
 applies overrides after sync (the next sync reasserts constants). Only SELECT
-on `turmeric.*` is granted; source privileges are explicitly revoked. Base
+on enumerated `turmeric` tables is granted, never `person_distinct_id` or
+`turmeric.*`; source privileges are explicitly revoked. Base
 tables are enumerated at every provision; synchronize before exposing newly
 created tables to tenant SQL. Views rely on their underlying tables' policies.
 

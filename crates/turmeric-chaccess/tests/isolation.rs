@@ -387,8 +387,40 @@ async fn per_project_users_see_only_their_own_rows() {
             .await
             .is_err()
     );
-    assert!(a_client.query(&format!("SELECT dictGetOrDefault('turmeric.person_identity', 'person_id', tuple('{b_id}', 'shared'), 'shared') AS value")).fetch_one::<DictionaryValue>().await.is_err());
-    assert_eq!(count(&a_client, &format!("SELECT count() AS rows FROM turmeric.person_distinct_id WHERE project_id = '{b_id}'")).await, 0);
+    // dictGet ignores row policies and runs a CLICKHOUSE source as the caller.
+    // Granting the admin dictionary must still leave B's known key unresolved.
+    admin
+        .query("SYSTEM RELOAD DICTIONARY turmeric.person_identity")
+        .execute()
+        .await
+        .unwrap();
+    admin
+        .query(&format!(
+            "GRANT dictGet ON turmeric.person_identity TO {}",
+            turmeric_chaccess::user_name(&a_id).unwrap()
+        ))
+        .execute()
+        .await
+        .unwrap();
+    assert_eq!(
+        a_client
+            .query(&format!(
+                "SELECT dictGetOrDefault('turmeric.person_identity', 'person_id', tuple('{b_id}', 'shared'), 'MISSING') AS value"
+            ))
+            .fetch_one::<DictionaryValue>()
+            .await
+            .unwrap()
+            .value,
+        "MISSING"
+    );
+    assert_eq!(
+        count(
+            &a_client,
+            &format!("SELECT count() AS rows FROM turmeric.person_distinct_id WHERE project_id = '{b_id}'")
+        )
+        .await,
+        0
+    );
     assert_eq!(
         count(
             &a_client,
@@ -644,17 +676,19 @@ async fn per_project_users_see_only_their_own_rows() {
         expect_err(&a_client, sql, what).await;
     }
 
-    // Grants audit: no system.*, no grant options, no source grants.
+    // Grants audit: no system.*, no grant options, no source grants, and no
+    // SELECT on the identity source table (dictGet runs that source as the caller).
     #[derive(Debug, clickhouse::Row, Deserialize)]
     struct GrantRow {
         access_type: String,
         database: Option<String>,
+        table: Option<String>,
         is_partial_revoke: u8,
         grant_option: u8,
     }
     let grants: Vec<GrantRow> = admin
         .query(
-            "SELECT toString(access_type) AS access_type, database, is_partial_revoke, grant_option \
+            "SELECT toString(access_type) AS access_type, database, table, is_partial_revoke, grant_option \
              FROM system.grants WHERE role_name = 'turmeric_ro'",
         )
         .fetch_all()
@@ -663,8 +697,16 @@ async fn per_project_users_see_only_their_own_rows() {
     assert!(
         grants.iter().any(|g| g.access_type == "SELECT"
             && g.database.as_deref() == Some("turmeric")
+            && g.table.as_deref() == Some("events")
             && g.is_partial_revoke == 0),
-        "role must hold SELECT on turmeric.*: {grants:?}"
+        "role must hold SELECT on turmeric.events: {grants:?}"
+    );
+    assert!(
+        !grants.iter().any(|g| g.access_type == "SELECT"
+            && g.database.as_deref() == Some("turmeric")
+            && g.table.as_deref() == Some("person_distinct_id")
+            && g.is_partial_revoke == 0),
+        "role must not SELECT person_distinct_id: {grants:?}"
     );
     for g in &grants {
         assert_eq!(g.grant_option, 0, "no grant option may be held: {g:?}");
