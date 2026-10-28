@@ -265,7 +265,13 @@ fn error_record(id: Uuid, ts: DateTime<Utc>, kind: &str) -> Value {
     })
 }
 
-fn batch(id: &str, sent: DateTime<Utc>, events: Vec<Value>, network: Vec<Value>, errors: Vec<Value>) -> String {
+fn batch(
+    id: &str,
+    sent: DateTime<Utc>,
+    events: Vec<Value>,
+    network: Vec<Value>,
+    errors: Vec<Value>,
+) -> String {
     json!({
         "batch_id": id, "sent_at": sent.to_rfc3339(), "attempt": 1,
         "sdk": {"name": "turmeric-js", "version": "0.1.0"},
@@ -289,7 +295,12 @@ async fn post(app: &axum::Router, project: &str, body: String) -> (StatusCode, V
         .await
         .expect("response");
     let status = response.status();
-    let bytes = response.into_body().collect().await.expect("body").to_bytes();
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("body")
+        .to_bytes();
     (
         status,
         serde_json::from_slice(&bytes).unwrap_or(Value::Null),
@@ -310,9 +321,7 @@ async fn patch_cap(world: &World, cap: i64) {
                 .uri(format!("/api/v1/projects/{}", world.project_id))
                 .header(header::AUTHORIZATION, format!("Bearer {}", world.token))
                 .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(
-                    json!({"settings": settings}).to_string(),
-                ))
+                .body(Body::from(json!({"settings": settings}).to_string()))
                 .expect("patch"),
         )
         .await
@@ -791,12 +800,7 @@ async fn http_partial_publication_keeps_the_reservation() {
         )
         .await
         .expect("unattempted errors");
-    assert!(
-        !world
-            .quota
-            .publishable(world.project_id, &prepared)
-            .await
-    );
+    assert!(!world.quota.publishable(world.project_id, &prepared).await);
     let (status, response) = post(&world.ingest, &world.ch_project, body).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{response}");
     let (status, response) = post(
@@ -813,7 +817,9 @@ async fn http_partial_publication_keeps_the_reservation() {
     .await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{response}");
     assert_eq!(count(&world, "events").await, 0);
-    let _ = world.evaluator.projected(world.project_id, &world.ch_project);
+    let _ = world
+        .evaluator
+        .projected(world.project_id, &world.ch_project);
 }
 
 #[tokio::test]
@@ -827,12 +833,7 @@ async fn http_malformed_batch_is_rejected_before_quota() {
         return;
     };
     let at = Utc::now();
-    let (status, body) = post(
-        &world.ingest,
-        &world.ch_project,
-        "{".into(),
-    )
-    .await;
+    let (status, body) = post(&world.ingest, &world.ch_project, "{".into()).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert!(body.get("warnings").is_none(), "{body}");
     let (status, body) = post(

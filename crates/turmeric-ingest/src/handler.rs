@@ -253,8 +253,7 @@ async fn ingest_inner(
     if state.quota.is_some() {
         return admit(state, resolved, origins, origin.as_ref(), facts, request).await;
     }
-    let batch = match pipeline::accept(&state.limits, &resolved.project, &*resolved.keys, request)
-    {
+    let batch = match pipeline::accept(&state.limits, &resolved.project, &*resolved.keys, request) {
         Ok(batch) => batch,
         Err(rejection) => return reject(state, origins, origin.as_ref(), rejection),
     };
@@ -272,15 +271,11 @@ async fn admit(
     request: pipeline::Request<'_>,
 ) -> Response {
     let received_at = request.received_at;
-    let validated = match pipeline::validate(
-        &state.limits,
-        &resolved.project,
-        &*resolved.keys,
-        request,
-    ) {
-        Ok(validated) => validated,
-        Err(rejection) => return reject(state, origins, origin, rejection),
-    };
+    let validated =
+        match pipeline::validate(&state.limits, &resolved.project, &*resolved.keys, request) {
+            Ok(validated) => validated,
+            Err(rejection) => return reject(state, origins, origin, rejection),
+        };
     let Some(adapter) = &state.quota else {
         return finish(state, origins, origin, StatusCode::SERVICE_UNAVAILABLE);
     };
@@ -312,12 +307,7 @@ async fn admit(
     if accepted {
         let started = Instant::now();
         if let Err(error) = adapter
-            .publish(
-                resolved.project_id,
-                &prepared,
-                jetstream,
-                state.max_payload,
-            )
+            .publish(resolved.project_id, &prepared, jetstream, state.max_payload)
             .await
         {
             // The adapter already marked every submitted channel Ambiguous and
