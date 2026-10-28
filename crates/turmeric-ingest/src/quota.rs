@@ -663,6 +663,67 @@ impl Evaluator {
         Ok(())
     }
 
+    /// Same transition rules as [`Self::finish`], applied to every identity of
+    /// one channel while the project lock is held once. A rejected transition
+    /// changes none of them.
+    pub async fn finish_channel(
+        &self,
+        id: Uuid,
+        ch_project: &str,
+        identities: &[(Contribution, NaiveDate)],
+        outcome: Outcome,
+    ) -> Result<()> {
+        let project = self.project(id, ch_project).await;
+        let mut state = project.state.lock().await;
+        for (identity, day) in identities {
+            let reservation = state
+                .reservations
+                .get(&(identity.clone(), *day))
+                .ok_or_else(|| anyhow::anyhow!("unknown reservation"))?;
+            match (reservation.outcome, outcome) {
+                (Some(Outcome::DefiniteFailure), Outcome::DefiniteFailure) => {}
+                (Some(Outcome::DefiniteFailure), _) => {
+                    bail!("a definite failure cannot become a publication")
+                }
+                (Some(_), Outcome::DefiniteFailure) => {
+                    bail!("a publication attempt cannot become a definite failure")
+                }
+                _ => {}
+            }
+        }
+        for (identity, day) in identities {
+            let reservation = state
+                .reservations
+                .get_mut(&(identity.clone(), *day))
+                .ok_or_else(|| anyhow::anyhow!("unknown reservation"))?;
+            if reservation.outcome == Some(Outcome::DefiniteFailure) {
+                continue;
+            }
+            reservation.outcome = Some(outcome);
+            if outcome == Outcome::DefiniteFailure {
+                reservation.residual = Counters::default();
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether every identity may still be published. One lock for the channel.
+    pub async fn channel_publishable(
+        &self,
+        id: Uuid,
+        ch_project: &str,
+        identities: &[(Contribution, NaiveDate)],
+    ) -> bool {
+        let project = self.project(id, ch_project).await;
+        let state = project.state.lock().await;
+        identities.iter().all(|(identity, day)| {
+            state
+                .reservations
+                .get(&(identity.clone(), *day))
+                .is_some_and(|reservation| reservation.outcome != Some(Outcome::DefiniteFailure))
+        })
+    }
+
     /// Whether a retry may publish this identity. A stable `Accepted` decision
     /// is not enough: a definite failure is terminal for the identity.
     pub async fn publishable(
