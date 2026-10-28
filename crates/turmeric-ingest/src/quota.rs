@@ -405,14 +405,16 @@ impl Evaluator {
                 let Ok(visible) = visible else {
                     continue;
                 };
-                let previous = reservation.residual;
-                reservation.residual = if reservation.outcome == Some(Outcome::DefiniteFailure) {
-                    Counters::default()
-                } else {
-                    reservation.charge.amount.residual(visible)
+                let (previous, next) = {
+                    let previous = reservation.residual;
+                    reservation.residual = if reservation.outcome == Some(Outcome::DefiniteFailure)
+                    {
+                        Counters::default()
+                    } else {
+                        reservation.charge.amount.residual(visible)
+                    };
+                    (previous, reservation.residual)
                 };
-                let next = reservation.residual;
-                drop(reservation);
                 state.retotal(frozen.key.1, previous, next);
             }
         }
@@ -630,12 +632,13 @@ impl Evaluator {
         );
         let reduction = reservation.charge.amount.replay_bytes - bytes;
         reservation.charge.amount.replay_bytes = bytes;
-        let previous = reservation.residual;
-        reservation.residual.replay_bytes =
-            reservation.residual.replay_bytes.saturating_sub(reduction);
-        let next = reservation.residual;
-        reservation.generation = generation;
-        drop(reservation);
+        let (previous, next) = {
+            let previous = reservation.residual;
+            reservation.residual.replay_bytes =
+                reservation.residual.replay_bytes.saturating_sub(reduction);
+            reservation.generation = generation;
+            (previous, reservation.residual)
+        };
         state.retotal(charge.day, previous, next);
         Ok(())
     }
@@ -668,10 +671,15 @@ impl Evaluator {
             }
             _ => {}
         }
-        reservation.outcome = Some(outcome);
-        if outcome == Outcome::DefiniteFailure {
-            reservation.residual = Counters::default();
-        }
+        let (previous, next) = {
+            let previous = reservation.residual;
+            reservation.outcome = Some(outcome);
+            if outcome == Outcome::DefiniteFailure {
+                reservation.residual = Counters::default();
+            }
+            (previous, reservation.residual)
+        };
+        state.retotal(day, previous, next);
         Ok(())
     }
 
@@ -711,13 +719,14 @@ impl Evaluator {
             if reservation.outcome == Some(Outcome::DefiniteFailure) {
                 continue;
             }
-            let previous = reservation.residual;
-            reservation.outcome = Some(outcome);
-            if outcome == Outcome::DefiniteFailure {
-                reservation.residual = Counters::default();
-            }
-            let next = reservation.residual;
-            drop(reservation);
+            let (previous, next) = {
+                let previous = reservation.residual;
+                reservation.outcome = Some(outcome);
+                if outcome == Outcome::DefiniteFailure {
+                    reservation.residual = Counters::default();
+                }
+                (previous, reservation.residual)
+            };
             state.retotal(*day, previous, next);
         }
         Ok(())
