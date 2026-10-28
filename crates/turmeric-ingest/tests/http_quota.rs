@@ -819,7 +819,8 @@ async fn http_partial_publication_keeps_the_reservation() {
     assert_eq!(count(&world, "events").await, 0);
     let _ = world
         .evaluator
-        .projected(world.project_id, &world.ch_project);
+        .projected(world.project_id, &world.ch_project)
+        .await;
 }
 
 #[tokio::test]
