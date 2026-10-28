@@ -954,7 +954,7 @@ async fn http_replay_cap_rejects_while_events_still_accept() {
         ProjectSettings {
             max_events_per_day: Some(1),
             max_network_body_bytes_per_day: Some(1),
-            max_console_records_per_day: Some(1),
+            max_console_records_per_day: Some(0),
             max_replay_bytes_per_day: Some(1),
             ..ProjectSettings::default()
         },
