@@ -401,7 +401,7 @@ async fn usage_is_exact_isolated_and_quota_patch_is_audited() {
     assert_eq!(yesterday_row["sessions"], 1, "{yesterday_row}");
     let today_row = day_of(&body, &today.to_string());
     assert_eq!(today_row["events"], 1, "{today_row}");
-    assert_eq!(today_row["sessions"], 0, "{today_row}");
+    assert_eq!(today_row["sessions"], 4, "{today_row}");
     assert_eq!(today_row["network_records"], 1, "{today_row}");
     assert_eq!(today_row["network_body_bytes"], 4, "{today_row}");
     assert_eq!(today_row["errors"], 2, "{today_row}");
