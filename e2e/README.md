@@ -44,6 +44,14 @@ before the Playwright suite; that suite bootstraps its own database project
 template carries no static project or credential, and no secret is written to
 the retained logs.
 
+`control-plane.spec.ts` adds project B on Caddy port 4177. Setup selects the
+latest ClickHouse credentials by the two fixture project IDs, ignoring projects
+left by the preceding data-path and quota scenarios. Rotation polls `/rotate`
+through the advertised edge cache TTL; quota admission reloads the browser with
+the current key after the ingest settings cache expires, then asserts HTTP 429
+and its persisted warning. The composed test allows five minutes for these
+real cache lifetimes.
+
 Focused `project_services` and store `dedup` tests cover key lifecycle and
 retention cache refresh.
 
