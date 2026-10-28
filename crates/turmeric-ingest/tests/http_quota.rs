@@ -965,32 +965,24 @@ async fn http_replay_cap_rejects_while_events_still_accept() {
         return;
     };
     let at = Utc::now();
-    let batch_id = Uuid::new_v4();
-    let network_id = Uuid::new_v4();
+    let rejected = Uuid::new_v4();
     let (status, body) = post(
         &world.ingest,
         &world.ch_project,
         batch(
-            &batch_id.to_string(),
+            &rejected.to_string(),
             at,
             vec![event(Uuid::new_v4(), at), event(Uuid::new_v4(), at)],
-            vec![network(network_id, at, "abcdef")],
-            vec![
-                error_record(Uuid::new_v4(), at, "console"),
-                error_record(Uuid::new_v4(), at, "exception"),
-            ],
+            vec![],
+            vec![],
         ),
     )
     .await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
     assert_eq!(body["error"], "quota_exceeded", "{body}");
+    assert_eq!(body["warnings"], json!(["events_rejected"]), "{body}");
     assert_eq!(
-        body["warnings"],
-        json!(["network_bodies_removed", "console_dropped", "events_rejected"]),
-        "{body}"
-    );
-    assert_eq!(
-        warning_rows(&world, &batch_id.to_string(), "events_rejected").await,
+        warning_rows(&world, &rejected.to_string(), "events_rejected").await,
         1
     );
     let accepted = Uuid::new_v4();
@@ -1001,30 +993,30 @@ async fn http_replay_cap_rejects_while_events_still_accept() {
             &accepted.to_string(),
             at,
             vec![event(Uuid::new_v4(), at)],
-            vec![network(network_id, at, "abcdef")],
-            vec![
-                error_record(Uuid::new_v4(), at, "console"),
-                error_record(Uuid::new_v4(), at, "exception"),
-            ],
+            vec![],
+            vec![],
         ),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let mut warnings = body["warnings"]
-        .as_array()
-        .expect("warnings")
-        .iter()
-        .map(|value| value.as_str().expect("reason"))
-        .collect::<Vec<_>>();
-    warnings.sort_unstable();
-    assert_eq!(
-        warnings,
-        ["console_dropped", "network_bodies_removed"],
-        "{body}"
-    );
     assert_eq!(wait_count(&world, "events", 1).await, 1);
+    let network_batch = Uuid::new_v4();
+    let network_id = Uuid::new_v4();
+    let (status, body) = post(
+        &world.ingest,
+        &world.ch_project,
+        batch(
+            &network_batch.to_string(),
+            at,
+            vec![],
+            vec![network(network_id, at, "abcdef")],
+            vec![],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["warnings"], json!(["network_bodies_removed"]), "{body}");
     assert_eq!(wait_count(&world, "network", 1).await, 1);
-    assert_eq!(wait_count(&world, "errors", 1).await, 1);
     let stored: String = world
         .clickhouse
         .query("SELECT request_body FROM turmeric.network WHERE project_id = ? AND uuid = ?")
@@ -1034,6 +1026,25 @@ async fn http_replay_cap_rejects_while_events_still_accept() {
         .await
         .expect("stripped body");
     assert_eq!(stored, "null");
+    let console_batch = Uuid::new_v4();
+    let (status, body) = post(
+        &world.ingest,
+        &world.ch_project,
+        batch(
+            &console_batch.to_string(),
+            at,
+            vec![],
+            vec![],
+            vec![
+                error_record(Uuid::new_v4(), at, "console"),
+                error_record(Uuid::new_v4(), at, "exception"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["warnings"], json!(["console_dropped"]), "{body}");
+    assert_eq!(wait_count(&world, "errors", 1).await, 1);
     let console: u64 = world
         .clickhouse
         .query("SELECT count() FROM turmeric.errors WHERE project_id = ? AND kind = 'console'")
