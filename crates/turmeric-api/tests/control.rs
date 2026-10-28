@@ -159,10 +159,10 @@ async fn resource_lifecycle_and_isolation() {
     let (_, read) = send(&a, "GET", &project_path, &token, Value::Null).await;
     assert_eq!(read["settings"]["timezone"], "Europe/Berlin");
     let (status, _) = send(&a, "POST", &format!("{base}/projects"), &token,
-        json!({"slug":"invalid-zone","name":"Invalid","ch_project_id":format!("invalid-{suffix}"),"settings":{"timezone":"Mars/Olympus"}})).await;
+        json!({"slug":"invalid-zone","name":"Invalid","ch_project_id":format!("invalid-{suffix}"),"origins":["https://example.test"],"settings":{"timezone":"Mars/Olympus"}})).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     let (status, created) = send(&a, "POST", &format!("{base}/projects"), &token,
-        json!({"slug":"berlin","name":"Berlin","ch_project_id":format!("berlin-{suffix}"),"settings":{"timezone":"Europe/Berlin"}})).await;
+        json!({"slug":"berlin","name":"Berlin","ch_project_id":format!("berlin-{suffix}"),"origins":["https://example.test"],"settings":{"timezone":"Europe/Berlin"}})).await;
     assert_eq!(status, StatusCode::CREATED);
     assert_eq!(created["settings"]["timezone"], "Europe/Berlin");
     let first_kid = project["signing_key"]["kid"].clone();
