@@ -358,6 +358,71 @@ async fn per_project_users_see_only_their_own_rows() {
     let a_client = as_user(&url, &creds_a2);
     let b_client = as_user(&url, &creds_b);
     let empty_client = as_user(&url, &creds_empty);
+    for (id, person) in [(&a_id, "alice"), (&b_id, "bob")] {
+        admin.query("INSERT INTO turmeric.person_distinct_id (project_id, distinct_id, person_id, version, expire_at) VALUES (?, 'shared', ?, 1, now() + INTERVAL 1 DAY)")
+            .bind(id).bind(person).execute().await.unwrap();
+        if id == &b_id {
+            admin.query("INSERT INTO turmeric.person_distinct_id (project_id, distinct_id, person_id, version, expire_at) VALUES (?, 'foreign-only', ?, 1, now() + INTERVAL 1 DAY)")
+                .bind(id).bind(person).execute().await.unwrap();
+        }
+        admin
+            .query(&format!(
+                "SYSTEM RELOAD DICTIONARY turmeric.`person_identity_{id}`"
+            ))
+            .execute()
+            .await
+            .unwrap();
+    }
+    let own = turmeric_store::identity::resolution_sql(&a_id, "'shared'").unwrap();
+    assert_eq!(
+        a_client
+            .query(&format!("SELECT {own} AS value"))
+            .fetch_one::<DictionaryValue>()
+            .await
+            .unwrap()
+            .value,
+        "alice"
+    );
+    let other = turmeric_store::identity::resolution_sql(&b_id, "'shared'").unwrap();
+    assert!(
+        a_client
+            .query(&format!("SELECT {other} AS value"))
+            .fetch_one::<DictionaryValue>()
+            .await
+            .is_err()
+    );
+    // A known B-only key must not exist in A's filtered dictionary, even after
+    // the administrator has populated both dictionary caches.
+    let foreign = turmeric_store::identity::resolution_sql(&a_id, "'foreign-only'").unwrap();
+    assert_eq!(
+        a_client
+            .query(&format!("SELECT {foreign} AS value"))
+            .fetch_one::<DictionaryValue>()
+            .await
+            .unwrap()
+            .value,
+        "foreign-only"
+    );
+    admin
+        .query("SYSTEM RELOAD DICTIONARY turmeric.person_identity")
+        .execute()
+        .await
+        .unwrap();
+    let denied = a_client
+        .query(&format!("SELECT dictGetOrDefault('turmeric.person_identity', 'person_id', tuple('{b_id}', 'shared'), 'MISSING') AS value"))
+        .fetch_one::<DictionaryValue>()
+        .await
+        .expect_err("global dictionary must remain inaccessible");
+    assert!(
+        matches!(&denied, clickhouse::error::Error::BadResponse(message) if message.contains("ACCESS_DENIED")),
+        "expected authorization denial, got {denied}"
+    );
+    expect_fetch_err(
+        &a_client,
+        "SELECT count() AS rows FROM turmeric.person_distinct_id",
+        "identity source table",
+    )
+    .await;
     assert_eq!(
         count(
             &a_client,
@@ -613,17 +678,19 @@ async fn per_project_users_see_only_their_own_rows() {
         expect_err(&a_client, sql, what).await;
     }
 
-    // Grants audit: no system.*, no grant options, no source grants.
+    // Grants audit: no system.*, no grant options, no source grants, and no
+    // SELECT on the identity source table (dictGet runs that source as the caller).
     #[derive(Debug, clickhouse::Row, Deserialize)]
     struct GrantRow {
         access_type: String,
         database: Option<String>,
+        table: Option<String>,
         is_partial_revoke: u8,
         grant_option: u8,
     }
     let grants: Vec<GrantRow> = admin
         .query(
-            "SELECT toString(access_type) AS access_type, database, is_partial_revoke, grant_option \
+            "SELECT toString(access_type) AS access_type, database, table, is_partial_revoke, grant_option \
              FROM system.grants WHERE role_name = 'turmeric_ro'",
         )
         .fetch_all()
@@ -632,8 +699,16 @@ async fn per_project_users_see_only_their_own_rows() {
     assert!(
         grants.iter().any(|g| g.access_type == "SELECT"
             && g.database.as_deref() == Some("turmeric")
+            && g.table.as_deref() == Some("events")
             && g.is_partial_revoke == 0),
-        "role must hold SELECT on turmeric.*: {grants:?}"
+        "role must hold SELECT on turmeric.events: {grants:?}"
+    );
+    assert!(
+        !grants.iter().any(|g| g.access_type == "SELECT"
+            && g.database.as_deref() == Some("turmeric")
+            && g.table.as_deref() == Some("person_distinct_id")
+            && g.is_partial_revoke == 0),
+        "role must not SELECT person_distinct_id: {grants:?}"
     );
     for g in &grants {
         assert_eq!(g.grant_option, 0, "no grant option may be held: {g:?}");

@@ -4,7 +4,7 @@
 //!
 //! - the shared settings profile `turmeric_ro` (read-only, bounded),
 //! - the shared quota `turmeric_ro` (bounded reads per hour),
-//! - the shared role `turmeric_ro` (`SELECT` on `turmeric.*` only), and
+//! - the shared role `turmeric_ro` (explicit non-dictionary SELECT grants), and
 //! - a per-project user `turmeric_ro_<ch_project_id>` bound to that profile,
 //!   quota and role, plus a `FOR SELECT` row policy
 //!   `USING project_id = '<ch_project_id>'` on every `turmeric.*` table.
@@ -39,12 +39,12 @@
 //!
 //! Users are created without a `HOST` clause (any host) because the reader's
 //! address is a deployment property aether owns; network policy in aether is
-//! the restriction layer. The role grants `SELECT` on `turmeric.*`, which in
-//! ClickHouse also covers dictionaries in the `turmeric` database
-//! (`dictGet*` requires `SELECT` on the dictionary); there is no grant on any
-//! other database's dictionaries, and no table-function source grant
-//! (`remote`, `url`, `file`, `s3`, `postgresql`, …) is ever made — the
-//! isolation suite asserts their absence in `system.grants`.
+//! the restriction layer. Dictionary lookups bypass source-table row policies;
+//! SELECT on a CLICKHOUSE dictionary's source can authorize lookups in 26.6.
+//! The shared role therefore has no SELECT on `person_distinct_id`. Each user
+//! gets SELECT and `dictGet` only on its own project-filtered dictionary, never
+//! the global dictionary or another project's. No table-function source grants
+//! (`remote`, `url`, `file`, `s3`, `postgresql`, ...) are made.
 
 use base64::Engine as _;
 use base64::prelude::BASE64_URL_SAFE_NO_PAD;
@@ -56,7 +56,7 @@ use turmeric_control::Project;
 pub const PROFILE: &str = "turmeric_ro";
 /// Quota shared by every per-project user.
 pub const QUOTA: &str = "turmeric_ro";
-/// Role shared by every per-project user: `SELECT` on `turmeric.*` only.
+/// Role shared by every per-project user: explicit non-dictionary SELECT.
 pub const ROLE: &str = "turmeric_ro";
 /// The ClickHouse database every turmeric table lives in.
 pub const DATABASE: &str = "turmeric";
@@ -230,10 +230,36 @@ async fn ensure_shared(admin: &Client, limits: Limits) -> Result<()> {
         format!("CREATE QUOTA IF NOT EXISTS {QUOTA} {quota_limits}"),
         format!("ALTER QUOTA {QUOTA} {quota_limits}"),
         format!("CREATE ROLE IF NOT EXISTS {ROLE}"),
-        format!("GRANT SELECT ON {DATABASE}.* TO {ROLE}"),
+        format!("REVOKE SELECT ON {DATABASE}.* FROM {ROLE}"),
     ] {
         admin.query(&statement).execute().await?;
     }
+    // Source SELECT can authorize dictGet in ClickHouse 26.6, bypassing source
+    // row policies. Only explicit grants on project-filtered dictionaries are
+    // safe; deny both dictionary tables and their shared identity source.
+    let tables = admin
+        .query(
+            "SELECT name FROM system.tables \
+             WHERE database = ? AND engine != 'Dictionary' AND name != 'person_distinct_id'",
+        )
+        .bind(DATABASE)
+        .fetch_all::<TableName>()
+        .await?;
+    for table in tables {
+        admin
+            .query(&format!(
+                "GRANT SELECT ON {DATABASE}.{} TO {ROLE}",
+                ident(&table.name)
+            ))
+            .execute()
+            .await?;
+    }
+    admin
+        .query(&format!(
+            "REVOKE SELECT ON {DATABASE}.person_distinct_id FROM {ROLE}"
+        ))
+        .execute()
+        .await?;
     // Source grants would let the role read outside `turmeric.*` through a
     // table function regardless of row policies. They are never granted; the
     // revokes make a hand-added grant visible as drift this call removes.
@@ -314,6 +340,25 @@ pub async fn ensure_project_with_limits(
         admin.query(&statement).execute().await?;
     }
     assign_quota(admin).await?;
+    // Dictionary lookups bypass row policies. Partial revokes on the shared
+    // wildcard role deny every identity dictionary; only its owner gets SELECT.
+    let dictionary = ident(&format!("person_identity_{}", project.ch_project_id));
+    admin.query(&format!(
+        "CREATE DICTIONARY IF NOT EXISTS {DATABASE}.{dictionary} (distinct_id String, person_id String, project_id String) PRIMARY KEY distinct_id SOURCE(CLICKHOUSE(QUERY {})) LIFETIME(MIN 1 MAX 5) LAYOUT(COMPLEX_KEY_HASHED())",
+        literal(&format!("SELECT distinct_id, person_id, project_id FROM turmeric.person_distinct_id FINAL WHERE project_id = {} AND expire_at > now()", literal(&project.ch_project_id)))
+    )).execute().await?;
+    admin
+        .query(&format!(
+            "REVOKE SELECT, dictGet ON {DATABASE}.person_identity FROM {ROLE}"
+        ))
+        .execute()
+        .await?;
+    admin
+        .query(&format!(
+            "REVOKE SELECT, dictGet ON {DATABASE}.{dictionary} FROM {ROLE}"
+        ))
+        .execute()
+        .await?;
     let policy = policy_name(&project.ch_project_id);
     for table in turmeric_tables(admin).await? {
         // The policy restricts SELECT only; writes are refused by the
@@ -342,6 +387,12 @@ pub async fn ensure_project_with_limits(
     // Do not expose a newly created user until every policy is installed.
     admin
         .query(&format!("GRANT {ROLE} TO {sql_user}"))
+        .execute()
+        .await?;
+    admin
+        .query(&format!(
+            "GRANT SELECT, dictGet ON {DATABASE}.{dictionary} TO {sql_user}"
+        ))
         .execute()
         .await?;
     tracing::info!(
@@ -395,6 +446,13 @@ pub async fn deprovision(admin: &Client, project: &Project) -> Result<()> {
             .execute()
             .await?;
     }
+    admin
+        .query(&format!(
+            "DROP DICTIONARY IF EXISTS {DATABASE}.{}",
+            ident(&format!("person_identity_{}", project.ch_project_id))
+        ))
+        .execute()
+        .await?;
     // A dropped user otherwise stays named in the quota's grantee list.
     assign_quota(admin).await?;
     tracing::info!(

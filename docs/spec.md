@@ -731,6 +731,53 @@ The worker writes each complete serialized row before ending the insert, includi
 - An anonymous ID is minted per device. `identify` (or identity from the edge) records the mapping; resolution happens at read time through the dictionary.
 - Guards: reject placeholder IDs (`null`, `undefined`, `""`, `0`, `guest`); cap merges per person; refuse to alias an ID that is already a person.
 - Groups: `$groups` on each event, one per type, up to a fixed number of group types; group properties are snapshotted.
+
+#### Read-time identity implementation
+
+Migration 010 stores `(project_id, distinct_id) -> person_id` in
+`person_distinct_id`, with a self mapping for each identified person. Mapping
+expiry follows the identifying event's timestamp plus project event retention;
+expired rows are excluded even before TTL cleanup. `$identify` uses
+`$anon_distinct_id`; edge normalization preserves the overwritten payload ID in
+the internal `$edge_anon_distinct_id` property (client values are removed).
+SDK and edge aliases are processed independently when both occur on one event.
+Authenticated events and `$identify` establish a self mapping even without an
+alias, with an equal alias, or when an alias is rejected; subsequent attempts
+to use that person ID as an anonymous alias are refused.
+There is currently no project anonymous-mode setting. Events explicitly carrying
+`$process_person_profile: false` skip all person processing; ordinary anonymous
+events without an identify or authenticated edge link create no mappings.
+
+Workers serialize mapping checks and writes across processes with a Postgres
+transaction advisory lock keyed by project. Guards read current `FINAL` rows,
+never the eventually refreshed dictionary. Placeholder comparisons are trimmed
+and case-insensitive. `turmeric_store::identity::MAX_ALIASES` caps a person at
+100 anonymous aliases, excluding its self mapping. Existing aliases cannot move,
+person IDs cannot become aliases, and an alias cannot become a person. Rejected
+attempts increment `turmeric.identity.rejected{reason}` with bounded reasons
+`placeholder`, `already_person`, `already_aliased`, `merge_cap`; delivery retries
+may increment these counters again. Stored events remain unchanged.
+
+The admin-only `person_identity` dictionary uses `COMPLEX_KEY_HASHED` with a
+two-string project/ID key. Tenant dictionaries `person_identity_<project>` filter
+their source query to exactly one project and use a one-string tuple key.
+Both use `LIFETIME(MIN 1 MAX 5)` (seconds); identity and expiry are therefore
+eventually visible, not read-your-writes. The compiler helper `resolution_sql`
+returns `dictGetOrDefault` with the original ID as the missing-key fallback.
+Its ID argument is a compiler-owned SQL expression, never untrusted raw SQL.
+
+Dictionary lookups bypass row policies (§10/§22). On ClickHouse 26.6,
+SELECT on a CLICKHOUSE dictionary's source can authorize dictionary lookups;
+source-table row policies do not filter the dictionary's shared cache.
+`turmeric-chaccess` excludes `person_distinct_id` from shared SELECT grants
+and grants SELECT and `dictGet` only on the user's project-filtered dictionary.
+The global dictionary must remain admin-only: explicitly granting `dictGet`
+on it exposes all cached projects regardless of source-table privileges.
+The isolation service test populates both projects' caches, checks A resolves
+its own ID but not a known B-only ID, and checks authorization denies the
+global dictionary, B's dictionary and the source table. Re-run project
+provisioning after migration, as for every new protected table.
+
 - Erasure API: delete a person's events (off-peak lightweight deletes) and replays (destroy the keys), with status tracking.
 
 ## 10. Tenancy and access
@@ -778,7 +825,8 @@ memory, one billion scanned rows, ten million result rows and overflow=throw.
 The hourly quota bounds read_rows (ten billion), read_bytes (100 GB) and
 query_selects (10,000). Aether tunes the constants in `turmeric-chaccess`, or
 applies overrides after sync (the next sync reasserts constants). Only SELECT
-on `turmeric.*` is granted; source privileges are explicitly revoked. Base
+on enumerated `turmeric` tables is granted, never `person_distinct_id` or
+`turmeric.*`; source privileges are explicitly revoked. Base
 tables are enumerated at every provision; synchronize before exposing newly
 created tables to tenant SQL. Views rely on their underlying tables' policies.
 

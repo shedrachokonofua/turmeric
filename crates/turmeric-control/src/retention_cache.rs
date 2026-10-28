@@ -31,6 +31,10 @@ impl RetentionCache {
             entries: Mutex::new(HashMap::new()),
         }
     }
+    /// Shared database for cross-worker project identity serialization.
+    pub fn pool(&self) -> &sqlx::PgPool {
+        self.control.pool()
+    }
 
     pub async fn resolve(&self, project: &str) -> Result<Option<Retention>> {
         // Serialize misses and bound both positive and negative entries, as ingest does.

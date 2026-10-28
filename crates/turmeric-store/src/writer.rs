@@ -230,7 +230,19 @@ pub async fn store(
     let result = match message.subject.rsplit('.').next() {
         Some("events") => {
             let (batch, retention) = decode!(IngestedBatch);
-            insert_batch(client, &batch, &token, retention.retention_days).await
+            match insert_batch(client, &batch, &token, retention.retention_days).await {
+                Ok(()) => {
+                    crate::identity::process(
+                        client,
+                        settings.projects.pool(),
+                        &batch,
+                        retention.retention_days,
+                        &settings.metrics,
+                    )
+                    .await
+                }
+                Err(err) => Err(err),
+            }
         }
         Some("network") => {
             let (batch, retention) = decode!(IngestedNetwork);
