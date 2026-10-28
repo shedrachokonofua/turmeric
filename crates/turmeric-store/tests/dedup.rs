@@ -1671,6 +1671,7 @@ async fn normalized_identified_events_preserve_sdk_aliases_and_person_ids() {
         })).unwrap();
         let wire = serde_json::from_value(json!({
             "batch_id": Uuid::new_v4().to_string(), "sent_at": now.to_rfc3339(), "attempt": 0,
+            "sdk": {"name": "turmeric-browser", "version": "0.1.0"},
             "events": [{"uuid": Uuid::new_v4(), "event": event, "distinct_id": id,
                 "session_id": "s", "ts": now.to_rfc3339(), "properties": properties}]
         })).unwrap();
