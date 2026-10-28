@@ -44,9 +44,13 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 # initdb and postgres refuse to run as root. When GitLab runs the image as
-# root, deploy/ci/postgres.sh drops to this user; the Cicada sandbox runs as
-# uid 10001 and starts the server directly.
-RUN useradd --system --uid 999 --user-group --home-dir /nonexistent --shell /bin/sh postgres
+# root, deploy/ci/postgres.sh drops to the postgres user; the Cicada sandbox
+# runs as uid 10001 (the `sandbox` identity below) and starts the server
+# directly. Postgres looks that effective uid up in passwd and will not
+# initdb without the entry; the sandbox cannot write /etc/passwd.
+RUN useradd --system --uid 999 --user-group --home-dir /nonexistent --shell /bin/sh postgres \
+    && useradd --uid 10001 --user-group --home-dir /workspace/home --no-create-home --shell /bin/sh sandbox \
+    && getent passwd 10001
 
 COPY --from=docker.io/library/nats:2.11-alpine@sha256:e4bf19f15fd3218814a4e3c9e0064e1334bd8aa20d5984b9f1a0afd084f8cc00 \
     /usr/local/bin/nats-server /usr/local/bin/nats-server
