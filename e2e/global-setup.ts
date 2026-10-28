@@ -237,7 +237,10 @@ function syncClickHouseUsers(binary: string, config: string) {
       if (match?.[1] === undefined || match[1] === "") throw new Error(`clickhouse-sync printed no ${name}`);
       return match[1];
     };
-    const suffix = field("ch_project_id") === PROJECT.chProjectId ? "A" : "B";
+    const chProjectId = field("ch_project_id");
+    const suffix = chProjectId === PROJECT.chProjectId ? "A"
+      : chProjectId === process.env.TURMERIC_E2E_PROJECT_B_CH ? "B" : undefined;
+    if (suffix === undefined) continue;
     process.env[`TURMERIC_E2E_CH_USER_${suffix}`] = field("clickhouse_user");
     process.env[`TURMERIC_E2E_CH_PASSWORD_${suffix}`] = field("clickhouse_password");
   }
