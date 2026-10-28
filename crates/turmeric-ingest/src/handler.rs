@@ -510,7 +510,16 @@ async fn replay_inner(
     let Some(jetstream) = &state.jetstream else {
         // Admission already reserved. Store so a later connected retry recovers
         // the same objects; there is no index publication to confirm.
-        return store_without_publication(state, resolved, objects, replay, &prepared, origins, origin.as_ref()).await;
+        return store_without_publication(
+            state,
+            resolved,
+            objects,
+            replay,
+            &prepared,
+            origins,
+            origin.as_ref(),
+        )
+        .await;
     };
     let stored = match adapter
         .store_and_publish(

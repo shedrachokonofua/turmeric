@@ -57,10 +57,7 @@ pub async fn serve(
         }),
         clock.clone(),
     ));
-    let quota = Arc::new(crate::batch_quota::Adapter::new(
-        evaluator.clone(),
-        clock,
-    ));
+    let quota = Arc::new(crate::batch_quota::Adapter::new(evaluator.clone(), clock));
     let replay_quota = Arc::new(crate::replay_quota::Adapter::new(evaluator));
     let state = AppState {
         limits: Arc::new(settings.limits),

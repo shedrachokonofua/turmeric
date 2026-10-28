@@ -212,18 +212,20 @@ fn state(
     objects: Option<turmeric_objects::Storage>,
     evaluator: Arc<Evaluator>,
 ) -> AppState {
-    let replay = objects.is_some().then(|| turmeric_ingest::handler::ReplayState {
-        limits: turmeric_ingest::replay::ReplayLimits {
-            max_raw_bytes: 64 * 1024,
-            max_decompressed_bytes: 256 * 1024,
-            asset_min_bytes: 1024,
-        },
-        active: turmeric_protocol::replay_crypto::Kek {
-            kid: "rk1".into(),
-            key: [9u8; 32],
-        },
-        lookup: Arc::new(|kid: &str| (kid == "rk1").then_some([9u8; 32])),
-    });
+    let replay = objects
+        .is_some()
+        .then(|| turmeric_ingest::handler::ReplayState {
+            limits: turmeric_ingest::replay::ReplayLimits {
+                max_raw_bytes: 64 * 1024,
+                max_decompressed_bytes: 256 * 1024,
+                asset_min_bytes: 1024,
+            },
+            active: turmeric_protocol::replay_crypto::Kek {
+                kid: "rk1".into(),
+                key: [9u8; 32],
+            },
+            lookup: Arc::new(|kid: &str| (kid == "rk1").then_some([9u8; 32])),
+        });
     AppState {
         limits: Arc::new(Limits {
             max_raw_bytes: 524_288,
@@ -982,7 +984,11 @@ async fn http_replay_cap_rejects_while_events_still_accept() {
     .await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
     assert_eq!(body["error"], "quota_exceeded", "{body}");
-    assert_eq!(body["warnings"], json!(["events_rejected"]), "{body}");
+    assert_eq!(
+        body["warnings"],
+        json!(["network_bodies_removed", "console_dropped", "events_rejected"]),
+        "{body}"
+    );
     assert_eq!(
         warning_rows(&world, &batch_id.to_string(), "events_rejected").await,
         1

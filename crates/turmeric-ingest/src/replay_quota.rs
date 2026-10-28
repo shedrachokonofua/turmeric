@@ -275,7 +275,11 @@ impl Adapter {
             )
             .await?;
         let proven = Stored {
-            raw: if stored.chunk_written { chunk.raw_bytes } else { 0 },
+            raw: if stored.chunk_written {
+                chunk.raw_bytes
+            } else {
+                0
+            },
             written: stored.written,
             deduped: stored.deduped,
             accounted: stored.accounted,
