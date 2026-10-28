@@ -766,16 +766,16 @@ eventually visible, not read-your-writes. The compiler helper `resolution_sql`
 returns `dictGetOrDefault` with the original ID as the missing-key fallback.
 Its ID argument is a compiler-owned SQL expression, never untrusted raw SQL.
 
-Dictionary lookups bypass row policies (§10/§22), and ClickHouse 26.6 executes
-a `SOURCE(CLICKHOUSE(...))` dictionary as the calling user. Filtering the
-source query is therefore not enough while the caller can `SELECT` the source
-table: `dictGet` ignores a row policy and returns every row the query can see.
-`turmeric-chaccess` grants shared SELECT explicitly on non-dictionary tables
-except `person_distinct_id`, never `turmeric.*`, and grants each user `dictGet`
-only on its own project-filtered dictionary. A tenant resolves its own
-mappings and cannot read the mapping table or another project's dictionary.
-The isolation service test grants `dictGet` on the admin dictionary, reloads
-it, and asserts a known foreign key stays unresolved. Re-run project
+Dictionary lookups bypass row policies (§10/§22). On ClickHouse 26.6,
+SELECT on a CLICKHOUSE dictionary's source can authorize dictionary lookups;
+source-table row policies do not filter the dictionary's shared cache.
+`turmeric-chaccess` excludes `person_distinct_id` from shared SELECT grants
+and grants SELECT and `dictGet` only on the user's project-filtered dictionary.
+The global dictionary must remain admin-only: explicitly granting `dictGet`
+on it exposes all cached projects regardless of source-table privileges.
+The isolation service test populates both projects' caches, checks A resolves
+its own ID but not a known B-only ID, and checks authorization denies the
+global dictionary, B's dictionary and the source table. Re-run project
 provisioning after migration, as for every new protected table.
 
 - Erasure API: delete a person's events (off-peak lightweight deletes) and replays (destroy the keys), with status tracking.

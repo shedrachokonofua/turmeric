@@ -361,6 +361,10 @@ async fn per_project_users_see_only_their_own_rows() {
     for (id, person) in [(&a_id, "alice"), (&b_id, "bob")] {
         admin.query("INSERT INTO turmeric.person_distinct_id (project_id, distinct_id, person_id, version, expire_at) VALUES (?, 'shared', ?, 1, now() + INTERVAL 1 DAY)")
             .bind(id).bind(person).execute().await.unwrap();
+        if id == &b_id {
+            admin.query("INSERT INTO turmeric.person_distinct_id (project_id, distinct_id, person_id, version, expire_at) VALUES (?, 'foreign-only', ?, 1, now() + INTERVAL 1 DAY)")
+                .bind(id).bind(person).execute().await.unwrap();
+        }
         admin
             .query(&format!(
                 "SYSTEM RELOAD DICTIONARY turmeric.`person_identity_{id}`"
@@ -387,40 +391,38 @@ async fn per_project_users_see_only_their_own_rows() {
             .await
             .is_err()
     );
-    // dictGet ignores row policies and runs a CLICKHOUSE source as the caller.
-    // Granting the admin dictionary must still leave B's known key unresolved.
+    // A known B-only key must not exist in A's filtered dictionary, even after
+    // the administrator has populated both dictionary caches.
+    let foreign = turmeric_store::identity::resolution_sql(&a_id, "'foreign-only'").unwrap();
+    assert_eq!(
+        a_client
+            .query(&format!("SELECT {foreign} AS value"))
+            .fetch_one::<DictionaryValue>()
+            .await
+            .unwrap()
+            .value,
+        "foreign-only"
+    );
     admin
         .query("SYSTEM RELOAD DICTIONARY turmeric.person_identity")
         .execute()
         .await
         .unwrap();
-    admin
-        .query(&format!(
-            "GRANT dictGet ON turmeric.person_identity TO `{}`",
-            turmeric_chaccess::user_name(&a_id).unwrap()
-        ))
-        .execute()
+    let denied = a_client
+        .query(&format!("SELECT dictGetOrDefault('turmeric.person_identity', 'person_id', tuple('{b_id}', 'shared'), 'MISSING') AS value"))
+        .fetch_one::<DictionaryValue>()
         .await
-        .unwrap();
-    assert_eq!(
-        a_client
-            .query(&format!(
-                "SELECT dictGetOrDefault('turmeric.person_identity', 'person_id', tuple('{b_id}', 'shared'), 'MISSING') AS value"
-            ))
-            .fetch_one::<DictionaryValue>()
-            .await
-            .unwrap()
-            .value,
-        "MISSING"
+        .expect_err("global dictionary must remain inaccessible");
+    assert!(
+        matches!(&denied, clickhouse::error::Error::BadResponse(message) if message.contains("ACCESS_DENIED")),
+        "expected authorization denial, got {denied}"
     );
-    assert_eq!(
-        count(
-            &a_client,
-            &format!("SELECT count() AS rows FROM turmeric.person_distinct_id WHERE project_id = '{b_id}'")
-        )
-        .await,
-        0
-    );
+    expect_fetch_err(
+        &a_client,
+        "SELECT count() AS rows FROM turmeric.person_distinct_id",
+        "identity source table",
+    )
+    .await;
     assert_eq!(
         count(
             &a_client,

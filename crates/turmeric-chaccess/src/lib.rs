@@ -39,11 +39,10 @@
 //!
 //! Users are created without a `HOST` clause (any host) because the reader's
 //! address is a deployment property aether owns; network policy in aether is
-//! the restriction layer. ClickHouse 26.6 executes a `SOURCE(CLICKHOUSE(...))`
-//! dictionary as the calling user and ignores row policies inside `dictGet`.
-//! The shared role therefore has no SELECT on `person_distinct_id`: a tenant
-//! dictionary's source query would otherwise return every project's mappings.
-//! Each user gets `dictGet` only on its own project-filtered dictionary, never
+//! the restriction layer. Dictionary lookups bypass source-table row policies;
+//! SELECT on a CLICKHOUSE dictionary's source can authorize lookups in 26.6.
+//! The shared role therefore has no SELECT on `person_distinct_id`. Each user
+//! gets SELECT and `dictGet` only on its own project-filtered dictionary, never
 //! the global dictionary or another project's. No table-function source grants
 //! (`remote`, `url`, `file`, `s3`, `postgresql`, ...) are made.
 
@@ -235,10 +234,9 @@ async fn ensure_shared(admin: &Client, limits: Limits) -> Result<()> {
     ] {
         admin.query(&statement).execute().await?;
     }
-    // Explicit table grants keep newly added dictionaries fail-closed. Exclude
-    // `person_distinct_id`: ClickHouse 26.6 runs a CLICKHOUSE-source dictionary
-    // as the calling user and does not apply row policies to `dictGet`, so a
-    // shared SELECT on the source table lets one tenant resolve another's IDs.
+    // Source SELECT can authorize dictGet in ClickHouse 26.6, bypassing source
+    // row policies. Only explicit grants on project-filtered dictionaries are
+    // safe; deny both dictionary tables and their shared identity source.
     let tables = admin
         .query(
             "SELECT name FROM system.tables \
