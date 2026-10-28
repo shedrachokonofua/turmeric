@@ -38,6 +38,9 @@ test("CI image and services provide pinned Postgres 17", () => {
   expect(docker).toContain("&& initdb --version");
   expect(docker).toContain("/usr/share/postgresql /usr/share/postgresql");
   expect(docker).toContain("&& test -f /usr/share/postgresql/17/postgresql.conf.sample");
+  expect(docker).toContain("--uid 10001 --user-group --home-dir /workspace/home --no-create-home --shell /bin/sh sandbox");
+  expect(docker).toContain("&& getent passwd 10001");
+
   expect(docker).toContain("/usr/lib/postgresql/17/bin:/usr/local/go/bin:$PATH");
 
   expect(ci[".services"].variables.TURMERIC_DATABASE_URL).toBe("postgres://turmeric@127.0.0.1:5432/turmeric");
