@@ -87,6 +87,7 @@ async fn project_keys_origins_and_ttl() {
         objects: None,
         replay: None,
         quota: None,
+        replay_quota: None,
     });
     let now = chrono::Utc::now().timestamp();
     let mut claims = Claims {

@@ -37,6 +37,16 @@ impl Prepared {
     }
 }
 
+/// Bytes this request proved. `written` and `deduped` are zero when storage
+/// failed before `store_chunk` returned; `accounted` is the settled reservation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stored {
+    pub raw: u64,
+    pub written: u64,
+    pub deduped: u64,
+    pub accounted: u64,
+}
+
 type Requests = HashMap<(Uuid, Uuid), Prepared>;
 
 pub struct Adapter {
@@ -164,8 +174,71 @@ impl Adapter {
         lookup: &KekLookup,
         js: &async_nats::jetstream::Context,
         max_payload: usize,
-    ) -> Result<()> {
+    ) -> Result<Stored> {
         let _operation = prepared.operation.lock().await;
+        let (proven, message) = self
+            .store_locked(project, prepared, objects, active, lookup)
+            .await?;
+        let payload = serde_json::to_vec(&message)?;
+        let published = if payload.len() > max_payload {
+            Err(anyhow::anyhow!("replay index too large"))
+        } else {
+            let mut headers = async_nats::HeaderMap::new();
+            headers.insert(
+                async_nats::header::NATS_MESSAGE_ID,
+                prepared.chunk.chunk_id.to_string().as_str(),
+            );
+            match js
+                .publish_with_headers(
+                    turmeric_protocol::ingest_subject(
+                        &prepared.chunk.project_id,
+                        turmeric_protocol::SubjectKind::ReplayIndex,
+                    ),
+                    headers,
+                    payload.into(),
+                )
+                .await
+            {
+                Ok(ack) => ack.await.map(|_| ()).map_err(anyhow::Error::from),
+                Err(error) => Err(error.into()),
+            }
+        };
+        if let Err(error) = published {
+            return Err(Proven {
+                stored: proven,
+                source: error,
+            }
+            .into());
+        }
+        self.outcome(project, prepared, Outcome::Published).await?;
+        Ok(proven)
+    }
+
+    /// Storage after admission when no index can be published. Marks ambiguity
+    /// before the first write and settles proven ownership. Cancellation is no
+    /// longer possible; a later connected retry publishes the retained chunk.
+    pub async fn store(
+        &self,
+        project: Uuid,
+        prepared: &Prepared,
+        objects: &Storage,
+        active: &Kek,
+        lookup: &KekLookup,
+    ) -> Result<Stored> {
+        let _operation = prepared.operation.lock().await;
+        self.store_locked(project, prepared, objects, active, lookup)
+            .await
+            .map(|(stored, _)| stored)
+    }
+
+    async fn store_locked(
+        &self,
+        project: Uuid,
+        prepared: &Prepared,
+        objects: &Storage,
+        active: &Kek,
+        lookup: &KekLookup,
+    ) -> Result<(Stored, turmeric_protocol::replay_index::IngestedReplayIndex)> {
         ensure!(
             prepared.decision == Decision::Accepted
                 && self
@@ -201,6 +274,16 @@ impl Adapter {
                 stored.accounted,
             )
             .await?;
+        let proven = Stored {
+            raw: if stored.chunk_written {
+                chunk.raw_bytes
+            } else {
+                0
+            },
+            written: stored.written,
+            deduped: stored.deduped,
+            accounted: stored.accounted,
+        };
         let message = crate::replay::index_message(
             chunk,
             &prepared.object_key,
@@ -208,24 +291,25 @@ impl Adapter {
             stored.bytes,
             stored.accounted,
         );
-        let payload = serde_json::to_vec(&message)?;
-        ensure!(payload.len() <= max_payload, "replay index too large");
-        let mut headers = async_nats::HeaderMap::new();
-        headers.insert(
-            async_nats::header::NATS_MESSAGE_ID,
-            chunk.chunk_id.to_string().as_str(),
-        );
-        js.publish_with_headers(
-            turmeric_protocol::ingest_subject(
-                &chunk.project_id,
-                turmeric_protocol::SubjectKind::ReplayIndex,
-            ),
-            headers,
-            payload.into(),
-        )
-        .await?
-        .await?;
-        self.outcome(project, prepared, Outcome::Published).await
+        Ok((proven, message))
+    }
+}
+
+/// Storage already settled. The index was not confirmed, so the caller still
+/// records the proven bytes and answers 503.
+#[derive(Debug)]
+pub struct Proven {
+    pub stored: Stored,
+    source: anyhow::Error,
+}
+impl std::fmt::Display for Proven {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.source)
+    }
+}
+impl std::error::Error for Proven {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.source.as_ref())
     }
 }
 

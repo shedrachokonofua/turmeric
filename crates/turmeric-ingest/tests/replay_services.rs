@@ -44,6 +44,33 @@ fn required(name: &str) -> Option<String> {
     }
 }
 
+struct Unlimited;
+impl turmeric_ingest::quota::Source for Unlimited {
+    fn settings(
+        &self,
+        _project: Uuid,
+    ) -> turmeric_ingest::quota::ReadFuture<'_, turmeric_store::usage::Quota> {
+        Box::pin(async {
+            Ok(turmeric_store::usage::Quota::from(
+                &turmeric_control::ProjectSettings::default(),
+            ))
+        })
+    }
+    fn evidence<'a>(
+        &'a self,
+        _ch_project: &'a str,
+        _range: turmeric_store::usage::DayRange,
+        _candidates: &'a [turmeric_store::usage::Contribution],
+    ) -> turmeric_ingest::quota::ReadFuture<'a, turmeric_store::usage::Evidence> {
+        Box::pin(async {
+            Ok(turmeric_store::usage::Evidence {
+                usage: turmeric_store::usage::Usage::default(),
+                visible: Vec::new(),
+            })
+        })
+    }
+}
+
 fn token(project: &str, session: &str) -> String {
     let now = chrono::Utc::now().timestamp();
     turmeric_token::mint(
@@ -154,6 +181,12 @@ async fn router(
             lookup: Arc::new(|kid: &str| (kid == "rk1").then_some(KEK_KEY)),
         }),
         quota: None,
+        replay_quota: Some(Arc::new(turmeric_ingest::replay_quota::Adapter::new(
+            Arc::new(turmeric_ingest::quota::Evaluator::new(
+                Arc::new(Unlimited),
+                Arc::new(turmeric_ingest::quota::UtcClock),
+            )),
+        ))),
     };
     let app = handler::router(state.clone());
     let unavailable = handler::router(AppState {
