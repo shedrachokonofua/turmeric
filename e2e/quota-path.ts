@@ -188,6 +188,7 @@ try {
   const networkBody = await post(`${ingest}/_turmeric/e?t=${token}`, origin, {
     batch_id: networkBatch, sent_at: sent, attempt: 1,
     sdk: { name: "turmeric-js", version: "0.1.0" },
+    events: [],
     network: [{
       ...record(at(receipt)), uuid: networkId, method: "POST", url: `${origin}/orders`,
       status: 201, initiator: "fetch", start: 0, duration: 1, timing: {},
@@ -205,9 +206,10 @@ try {
   const consoleBody = await post(`${ingest}/_turmeric/e?t=${token}`, origin, {
     batch_id: consoleBatch, sent_at: sent, attempt: 1,
     sdk: { name: "turmeric-js", version: "0.1.0" },
+    events: [],
     errors: [
-      { ...record(at(receipt)), kind: "console", level: "error", count: 1, message: "console", type: "Error", stack: [], url: `${origin}/app.js`, release: "1" },
-      { ...record(at(receipt)), kind: "exception", level: "error", count: 1, message: "exception", type: "Error", stack: [], url: `${origin}/app.js`, release: "1" },
+      { ...record(at(receipt)), kind: "console", level: "error", count: 1, message: "console", type: "Error", stack: [], args: [], url: `${origin}/app.js`, release: "1" },
+      { ...record(at(receipt)), kind: "exception", level: "error", count: 1, message: "exception", type: "Error", stack: [], args: [], url: `${origin}/app.js`, release: "1" },
     ],
   }, 200);
   assert.deepEqual(consoleBody.warnings, ["console_dropped"]);

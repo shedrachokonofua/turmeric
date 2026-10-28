@@ -164,7 +164,6 @@ pub async fn read_daily(
         .collect()
 }
 
-
 /// Stable, project-scoped identity of one accepted record, not a batch or attempt.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Contribution {

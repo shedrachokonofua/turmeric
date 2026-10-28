@@ -388,9 +388,7 @@ async fn usage_is_exact_isolated_and_quota_patch_is_audited() {
         .expect("events token")
         .plaintext;
     let app = router(state);
-    let path = format!(
-        "/api/v1/projects/{project_id}/usage?from={yesterday}&to={tomorrow}"
-    );
+    let path = format!("/api/v1/projects/{project_id}/usage?from={yesterday}&to={tomorrow}");
     let (status, body) = get(&app, &metering, &path).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["from"], yesterday.to_string());

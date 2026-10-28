@@ -641,7 +641,9 @@ fn usage_range(from: &str, to: &str) -> Result<turmeric_store::usage::DayRange, 
 }
 fn parse_usage_day(name: &str, raw: &str) -> Result<chrono::NaiveDate, Problem> {
     let invalid = || Problem::bad_request(format!("{name} must be a UTC date YYYY-MM-DD"));
-    if raw.len() != 10 || raw.as_bytes().get(4) != Some(&b'-') || raw.as_bytes().get(7) != Some(&b'-')
+    if raw.len() != 10
+        || raw.as_bytes().get(4) != Some(&b'-')
+        || raw.as_bytes().get(7) != Some(&b'-')
     {
         return Err(invalid());
     }
