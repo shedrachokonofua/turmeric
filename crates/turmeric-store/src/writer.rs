@@ -231,7 +231,16 @@ pub async fn store(
         Some("events") => {
             let (batch, retention) = decode!(IngestedBatch);
             match insert_batch(client, &batch, &token, retention.retention_days).await {
-                Ok(()) => crate::identity::process(client, settings.projects.pool(), &batch, retention.retention_days, &settings.metrics).await,
+                Ok(()) => {
+                    crate::identity::process(
+                        client,
+                        settings.projects.pool(),
+                        &batch,
+                        retention.retention_days,
+                        &settings.metrics,
+                    )
+                    .await
+                }
                 Err(err) => Err(err),
             }
         }

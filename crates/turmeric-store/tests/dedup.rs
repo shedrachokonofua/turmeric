@@ -1490,7 +1490,9 @@ async fn frustration_scores_merge_across_blocks_and_rank_sessions() {
 
 #[tokio::test]
 async fn identity_links_are_guarded_and_project_scoped() {
-    let (Some(client), Some(js)) = (clickhouse_client(), nats_context().await) else { return; };
+    let (Some(client), Some(js)) = (clickhouse_client(), nats_context().await) else {
+        return;
+    };
     let _serial = STREAM.lock().await;
     turmeric_store::migrate(&client).await.unwrap();
     turmeric_store::migrate(&client).await.unwrap();
@@ -1501,14 +1503,22 @@ async fn identity_links_are_guarded_and_project_scoped() {
         let project = unique_project(label);
         let metrics = turmeric_telemetry::Metrics::in_memory();
         let settings = WriterSettings {
-            consumer_name: project.clone(), projects: project_retention(&project).await,
-            metrics: metrics.clone(), object_storage: None, symbolicator: test_symbolicator(),
+            consumer_name: project.clone(),
+            projects: project_retention(&project).await,
+            metrics: metrics.clone(),
+            object_storage: None,
+            symbolicator: test_symbolicator(),
         };
         let subject = ingest_subject(&project, SubjectKind::Events);
-        let consumer = stream.create_consumer(jetstream::consumer::pull::Config {
-            durable_name: Some(project.clone()), filter_subject: subject.clone(),
-            ack_policy: jetstream::consumer::AckPolicy::Explicit, ..Default::default()
-        }).await.unwrap();
+        let consumer = stream
+            .create_consumer(jetstream::consumer::pull::Config {
+                durable_name: Some(project.clone()),
+                filter_subject: subject.clone(),
+                ack_policy: jetstream::consumer::AckPolicy::Explicit,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
         let mut messages = consumer.messages().await.unwrap();
         let mut payload = batch(&project, &project, 1);
         payload.events[0].ts = Utc::now();
@@ -1521,40 +1531,98 @@ async fn identity_links_are_guarded_and_project_scoped() {
             event.uuid = Uuid::new_v4();
             event.event = "$identify".into();
             event.distinct_id = person.into();
-            event.properties.insert("$anon_distinct_id".into(), json!(if i == 0 { "shared-anon".into() } else { format!("anon-{i}") }));
+            event.properties.insert(
+                "$anon_distinct_id".into(),
+                json!(if i == 0 {
+                    "shared-anon".into()
+                } else {
+                    format!("anon-{i}")
+                }),
+            );
             events.push(event);
         }
-        for (alias, target, anonymous) in [("GUEST", person, false), (person, "other", false), ("ignored", person, true)] {
+        for (alias, target, anonymous) in [
+            ("GUEST", person, false),
+            (person, "other", false),
+            ("ignored", person, true),
+        ] {
             let mut event = payload.events[0].clone();
-            event.uuid = Uuid::new_v4(); event.event = "$identify".into(); event.distinct_id = target.into();
-            event.properties.insert("$anon_distinct_id".into(), json!(alias));
-            if anonymous { event.properties.insert("$process_person_profile".into(), json!(false)); }
+            event.uuid = Uuid::new_v4();
+            event.event = "$identify".into();
+            event.distinct_id = target.into();
+            event
+                .properties
+                .insert("$anon_distinct_id".into(), json!(alias));
+            if anonymous {
+                event
+                    .properties
+                    .insert("$process_person_profile".into(), json!(false));
+            }
             events.push(event);
         }
         payload.events = events;
-        js.publish(subject.clone(), serde_json::to_vec(&payload).unwrap().into()).await.unwrap().await.unwrap();
+        js.publish(
+            subject.clone(),
+            serde_json::to_vec(&payload).unwrap().into(),
+        )
+        .await
+        .unwrap()
+        .await
+        .unwrap();
         let message = messages.next().await.unwrap().unwrap();
-        assert_eq!(writer::store(&client, &settings, created, &message).await.unwrap(), writer::Disposition::Ack);
+        assert_eq!(
+            writer::store(&client, &settings, created, &message)
+                .await
+                .unwrap(),
+            writer::Disposition::Ack
+        );
         message.ack().await.unwrap();
         payload.events.truncate(1);
         payload.token_user = Some(person.into());
         payload.events[0].distinct_id = person.into();
         // Existing alias: edge delivery must be idempotent even at the cap.
-        payload.events[0].properties.insert("$edge_anon_distinct_id".into(), json!("shared-anon"));
-        js.publish(subject, serde_json::to_vec(&payload).unwrap().into()).await.unwrap().await.unwrap();
+        payload.events[0]
+            .properties
+            .insert("$edge_anon_distinct_id".into(), json!("shared-anon"));
+        js.publish(subject, serde_json::to_vec(&payload).unwrap().into())
+            .await
+            .unwrap()
+            .await
+            .unwrap();
         let message = messages.next().await.unwrap().unwrap();
-        assert_eq!(writer::store(&client, &settings, created, &message).await.unwrap(), writer::Disposition::Ack);
+        assert_eq!(
+            writer::store(&client, &settings, created, &message)
+                .await
+                .unwrap(),
+            writer::Disposition::Ack
+        );
         message.ack().await.unwrap();
-        client.query("SYSTEM RELOAD DICTIONARY turmeric.person_identity").execute().await.unwrap();
+        client
+            .query("SYSTEM RELOAD DICTIONARY turmeric.person_identity")
+            .execute()
+            .await
+            .unwrap();
         #[derive(clickhouse::Row, Deserialize)]
-        struct Person { value: String }
-        for (id, expected) in [("shared-anon", person), (person, person), ("ignored", "ignored"), ("anon-100", "anon-100")] {
+        struct Person {
+            value: String,
+        }
+        for (id, expected) in [
+            ("shared-anon", person),
+            (person, person),
+            ("ignored", "ignored"),
+            ("anon-100", "anon-100"),
+        ] {
             let resolved = client.query("SELECT dictGetOrDefault('turmeric.person_identity', 'person_id', tuple(?, ?), ?) AS value")
                 .bind(&project).bind(id).bind(id).fetch_one::<Person>().await.unwrap();
             assert_eq!(resolved.value, expected);
         }
         for reason in ["placeholder", "already_person", "merge_cap"] {
-            assert_eq!(metrics.snapshot().counter("turmeric.identity.rejected", &[("reason", reason)]), 1);
+            assert_eq!(
+                metrics
+                    .snapshot()
+                    .counter("turmeric.identity.rejected", &[("reason", reason)]),
+                1
+            );
         }
         stream.delete_consumer(&project).await.unwrap();
     }

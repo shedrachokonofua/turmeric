@@ -253,8 +253,15 @@ fn normalize_event(event: Event, ctx: &EventContext<'_>) -> Option<IngestedEvent
     // Preserve the payload identity before the authenticated edge user wins.
     // Never accept a client-supplied value for this internal property.
     props.extra.remove("$edge_anon_distinct_id");
-    if ctx.claims.user.as_ref().is_some_and(|user| user != &event.distinct_id) {
-        props.extra.insert("$edge_anon_distinct_id".into(), json!(event.distinct_id));
+    if ctx
+        .claims
+        .user
+        .as_ref()
+        .is_some_and(|user| user != &event.distinct_id)
+    {
+        props
+            .extra
+            .insert("$edge_anon_distinct_id".into(), json!(event.distinct_id));
     }
 
     Some(IngestedEvent {

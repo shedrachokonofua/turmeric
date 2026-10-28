@@ -235,10 +235,19 @@ async fn ensure_shared(admin: &Client, limits: Limits) -> Result<()> {
     }
     // Explicit table grants keep newly added dictionaries fail-closed, including
     // while a project is being provisioned. Dictionaries bypass row policies.
-    let tables = admin.query("SELECT name FROM system.tables WHERE database = ? AND engine != 'Dictionary'")
-        .bind(DATABASE).fetch_all::<TableName>().await?;
+    let tables = admin
+        .query("SELECT name FROM system.tables WHERE database = ? AND engine != 'Dictionary'")
+        .bind(DATABASE)
+        .fetch_all::<TableName>()
+        .await?;
     for table in tables {
-        admin.query(&format!("GRANT SELECT ON {DATABASE}.{} TO {ROLE}", ident(&table.name))).execute().await?;
+        admin
+            .query(&format!(
+                "GRANT SELECT ON {DATABASE}.{} TO {ROLE}",
+                ident(&table.name)
+            ))
+            .execute()
+            .await?;
     }
     // Source grants would let the role read outside `turmeric.*` through a
     // table function regardless of row policies. They are never granted; the
@@ -327,8 +336,18 @@ pub async fn ensure_project_with_limits(
         "CREATE DICTIONARY IF NOT EXISTS {DATABASE}.{dictionary} (distinct_id String, person_id String, project_id String) PRIMARY KEY distinct_id SOURCE(CLICKHOUSE(QUERY {})) LIFETIME(MIN 1 MAX 5) LAYOUT(COMPLEX_KEY_HASHED())",
         literal(&format!("SELECT distinct_id, person_id, project_id FROM turmeric.person_distinct_id FINAL WHERE project_id = {} AND expire_at > now()", literal(&project.ch_project_id)))
     )).execute().await?;
-    admin.query(&format!("REVOKE SELECT, dictGet ON {DATABASE}.person_identity FROM {ROLE}")).execute().await?;
-    admin.query(&format!("REVOKE SELECT, dictGet ON {DATABASE}.{dictionary} FROM {ROLE}")).execute().await?;
+    admin
+        .query(&format!(
+            "REVOKE SELECT, dictGet ON {DATABASE}.person_identity FROM {ROLE}"
+        ))
+        .execute()
+        .await?;
+    admin
+        .query(&format!(
+            "REVOKE SELECT, dictGet ON {DATABASE}.{dictionary} FROM {ROLE}"
+        ))
+        .execute()
+        .await?;
     let policy = policy_name(&project.ch_project_id);
     for table in turmeric_tables(admin).await? {
         // The policy restricts SELECT only; writes are refused by the
@@ -359,7 +378,12 @@ pub async fn ensure_project_with_limits(
         .query(&format!("GRANT {ROLE} TO {sql_user}"))
         .execute()
         .await?;
-    admin.query(&format!("GRANT SELECT, dictGet ON {DATABASE}.{dictionary} TO {sql_user}")).execute().await?;
+    admin
+        .query(&format!(
+            "GRANT SELECT, dictGet ON {DATABASE}.{dictionary} TO {sql_user}"
+        ))
+        .execute()
+        .await?;
     tracing::info!(
         event = "chaccess.project.ensured",
         user = %user,
@@ -411,7 +435,13 @@ pub async fn deprovision(admin: &Client, project: &Project) -> Result<()> {
             .execute()
             .await?;
     }
-    admin.query(&format!("DROP DICTIONARY IF EXISTS {DATABASE}.{}", ident(&format!("person_identity_{}", project.ch_project_id)))).execute().await?;
+    admin
+        .query(&format!(
+            "DROP DICTIONARY IF EXISTS {DATABASE}.{}",
+            ident(&format!("person_identity_{}", project.ch_project_id))
+        ))
+        .execute()
+        .await?;
     // A dropped user otherwise stays named in the quota's grantee list.
     assign_quota(admin).await?;
     tracing::info!(

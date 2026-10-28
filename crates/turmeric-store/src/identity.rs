@@ -13,13 +13,24 @@ pub const MAX_ALIASES: u64 = 100;
 /// Compiler inputs are SQL expressions, not literals. Tenant execution must use
 /// its project-filtered dictionary; project identifiers are validated here.
 pub fn resolution_sql(project: &str, distinct_id_sql: &str) -> Result<String> {
-    anyhow::ensure!(!project.is_empty() && project.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-'), "invalid project identifier");
-    Ok(format!("dictGetOrDefault('turmeric.person_identity_{project}', 'person_id', tuple({distinct_id_sql}), {distinct_id_sql})"))
+    anyhow::ensure!(
+        !project.is_empty()
+            && project
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-'),
+        "invalid project identifier"
+    );
+    Ok(format!(
+        "dictGetOrDefault('turmeric.person_identity_{project}', 'person_id', tuple({distinct_id_sql}), {distinct_id_sql})"
+    ))
 }
 
 fn placeholder(id: &str) -> bool {
     let id = id.trim();
-    id.is_empty() || ["null", "undefined", "0", "guest"].iter().any(|bad| id.eq_ignore_ascii_case(bad))
+    id.is_empty()
+        || ["null", "undefined", "0", "guest"]
+            .iter()
+            .any(|bad| id.eq_ignore_ascii_case(bad))
 }
 
 #[derive(clickhouse::Row, Deserialize)]
@@ -38,15 +49,32 @@ struct Row<'a> {
     expire_at: chrono::DateTime<Utc>,
 }
 
-pub(crate) async fn process(client: &Client, pool: &sqlx::PgPool, batch: &IngestedBatch, retention_days: u32, metrics: &Metrics) -> Result<()> {
+pub(crate) async fn process(
+    client: &Client,
+    pool: &sqlx::PgPool,
+    batch: &IngestedBatch,
+    retention_days: u32,
+    metrics: &Metrics,
+) -> Result<()> {
     for event in &batch.events {
-        if event.properties.get("$process_person_profile").and_then(serde_json::Value::as_bool) == Some(false) {
+        if event
+            .properties
+            .get("$process_person_profile")
+            .and_then(serde_json::Value::as_bool)
+            == Some(false)
+        {
             continue;
         }
         let anon = if batch.token_user.is_some() {
-            event.properties.get("$edge_anon_distinct_id").and_then(serde_json::Value::as_str)
+            event
+                .properties
+                .get("$edge_anon_distinct_id")
+                .and_then(serde_json::Value::as_str)
         } else if event.event == "$identify" {
-            event.properties.get("$anon_distinct_id").and_then(serde_json::Value::as_str)
+            event
+                .properties
+                .get("$anon_distinct_id")
+                .and_then(serde_json::Value::as_str)
         } else {
             None
         };
@@ -56,32 +84,59 @@ pub(crate) async fn process(client: &Client, pool: &sqlx::PgPool, batch: &Ingest
             metrics.record_identity_rejected("placeholder");
             continue;
         }
-        if anon == person { continue; }
+        if anon == person {
+            continue;
+        }
         let mut tx = pool.begin().await?;
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 127))")
-            .bind(&batch.project_id).execute(&mut *tx).await?;
+            .bind(&batch.project_id)
+            .execute(&mut *tx)
+            .await?;
         // Fresh FINAL reads under the lock include every prior committed insert,
         // including redelivery after a crash between ClickHouse and Postgres.
         let mappings = client.query("SELECT distinct_id, person_id FROM turmeric.person_distinct_id FINAL WHERE project_id = ? AND expire_at > now() AND (distinct_id IN (?, ?) OR person_id = ?)")
             .bind(&batch.project_id).bind(anon).bind(person).bind(person).fetch_all::<Mapping>().await?;
         let existing = mappings.iter().find(|row| row.distinct_id == anon);
         let target = mappings.iter().find(|row| row.distinct_id == *person);
-        let reason = if existing.is_some_and(|row| row.person_id == row.distinct_id) || target.is_some_and(|row| row.person_id != *person) {
+        let reason = if existing.is_some_and(|row| row.person_id == row.distinct_id)
+            || target.is_some_and(|row| row.person_id != *person)
+        {
             Some("already_person")
         } else if existing.is_some_and(|row| row.person_id != *person) {
             Some("already_aliased")
-        } else if existing.is_none() && mappings.iter().filter(|row| row.person_id == *person && row.distinct_id != *person).count() as u64 >= MAX_ALIASES {
+        } else if existing.is_none()
+            && mappings
+                .iter()
+                .filter(|row| row.person_id == *person && row.distinct_id != *person)
+                .count() as u64
+                >= MAX_ALIASES
+        {
             Some("merge_cap")
-        } else { None };
+        } else {
+            None
+        };
         if let Some(reason) = reason {
             metrics.record_identity_rejected(reason);
             continue;
         }
-        let expire_at = event.ts.checked_add_signed(TimeDelta::days(i64::from(retention_days))).context("identity expiry out of range")?;
+        let expire_at = event
+            .ts
+            .checked_add_signed(TimeDelta::days(i64::from(retention_days)))
+            .context("identity expiry out of range")?;
         let version = u64::try_from(Utc::now().timestamp_micros())?;
-        let mut insert = client.insert_unescaped::<Row<'_>>("turmeric.person_distinct_id").await?;
+        let mut insert = client
+            .insert_unescaped::<Row<'_>>("turmeric.person_distinct_id")
+            .await?;
         for id in [person.as_str(), anon] {
-            insert.write(&Row { project_id: &batch.project_id, distinct_id: id, person_id: person, version, expire_at }).await?;
+            insert
+                .write(&Row {
+                    project_id: &batch.project_id,
+                    distinct_id: id,
+                    person_id: person,
+                    version,
+                    expire_at,
+                })
+                .await?;
         }
         insert.end().await?;
         tx.commit().await?;

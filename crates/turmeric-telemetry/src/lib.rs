@@ -411,7 +411,10 @@ impl Instruments {
                 .u64_counter("turmeric.ch_writer.resolution_errors")
                 .with_unit("{error}")
                 .build(),
-            identity_rejected: meter.u64_counter("turmeric.identity.rejected").with_unit("{mapping}").build(),
+            identity_rejected: meter
+                .u64_counter("turmeric.identity.rejected")
+                .with_unit("{mapping}")
+                .build(),
             replay_bytes_raw: meter
                 .u64_counter("turmeric.replay.bytes_raw")
                 .with_unit("By")
@@ -782,8 +785,15 @@ impl Metrics {
 
     /// A mapping refused by a bounded identity guard reason.
     pub fn record_identity_rejected(&self, reason: &str) {
-        let Some(instruments) = self.recorder.instruments() else { return; };
-        self.counter("turmeric.identity.rejected", &instruments.identity_rejected, 1, labels(&[("reason", reason)]));
+        let Some(instruments) = self.recorder.instruments() else {
+            return;
+        };
+        self.counter(
+            "turmeric.identity.rejected",
+            &instruments.identity_rejected,
+            1,
+            labels(&[("reason", reason)]),
+        );
     }
 
     /// One fail-closed retention decision; `reason` is bounded to known lookup outcomes.
