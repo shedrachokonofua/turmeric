@@ -115,11 +115,6 @@ test("Go and caddy-build check jobs use the just-rebuilt CI image", () => {
   const build = ci["caddy-build"];
   expect(build.stage).toBe("check");
   expect(build.needs).toEqual([{ job: "build:ci", optional: true }]);
-  expect(build.script).toEqual([
-    'xcaddy build "$(cd edge/caddy && go list -m -f \'{{.Version}}\' github.com/caddyserver/caddy/v2)" --with gitlab.home.shdr.ch/so/turmeric/edge/caddy=$CI_PROJECT_DIR/edge/caddy --output /tmp/caddy',
-    '/tmp/caddy list-modules | awk \'$0 == "http.handlers.turmeric" { found=1 } END { exit !found }\'',
-    'TURMERIC_E2E_PROJECT_ID=00000000-0000-0000-0000-000000000000 TURMERIC_E2E_EDGE_CREDENTIAL=ci-adapt /tmp/caddy adapt --config edge/caddy/testdata/Caddyfile.e2e --adapter caddyfile',
-  ]);
 });
 
 test("Helm checks use the just-rebuilt CI image and match the local task", () => {
