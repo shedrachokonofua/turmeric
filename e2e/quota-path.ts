@@ -241,7 +241,7 @@ try {
   await until(async () => await rows("events") === 11, 30000, "previous day event");
 
   await admin("OPTIMIZE TABLE turmeric.usage_daily FINAL");
-  await admin("OPTIMIZE TABLE turmeric.usage_session_daily FINAL");
+  // usage_session_daily is a view: it merges at read time and cannot be optimized.
   const usage = await http("GET", `/api/v1/projects/${id}/usage?from=${yesterday}&to=${tomorrow}`, platform, 200);
   assert.equal(usage.from, yesterday);
   assert.equal(usage.to, tomorrow);
