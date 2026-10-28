@@ -355,17 +355,25 @@ async fn wait_count(world: &World, table: &str, expected: u64) -> u64 {
 }
 
 async fn warning_rows(world: &World, batch: &str, reason: &str) -> u64 {
-    world
-        .clickhouse
-        .query(
-            "SELECT count() FROM turmeric.ingestion_warnings WHERE project_id = ? AND batch_id = ? AND reason = ?",
-        )
-        .bind(&world.ch_project)
-        .bind(Uuid::parse_str(batch).expect("batch uuid"))
-        .bind(reason)
-        .fetch_one()
-        .await
-        .expect("warning rows")
+    let mut seen = 0;
+    for _ in 0..50 {
+        seen = world
+            .clickhouse
+            .query(
+                "SELECT count() FROM turmeric.ingestion_warnings WHERE project_id = ? AND batch_id = ? AND reason = ?",
+            )
+            .bind(&world.ch_project)
+            .bind(Uuid::parse_str(batch).expect("batch uuid"))
+            .bind(reason)
+            .fetch_one()
+            .await
+            .expect("warning rows");
+        if seen > 0 {
+            return seen;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    seen
 }
 
 fn warning_metric(world: &World, reason: &str) -> u64 {
