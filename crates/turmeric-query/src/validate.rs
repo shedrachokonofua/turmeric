@@ -197,75 +197,84 @@ fn operator_allows(op: FilterOperator, value: &FilterValue) -> bool {
     }
 }
 
-/// Series letters are `A`, `B`, … in order. A formula is those letters with
-/// `+ - * / ( )`, decimal numbers and whitespace. It must name at least one
-/// series that exists.
+/// Parse arithmetic syntax without evaluating it. Each token must be valid in
+/// operand or operator position; parentheses contain a complete expression.
 fn check_formula(formula: &str, series: usize) -> Result<(), InsightError> {
-    let mut saw_series = false;
+    let syntax = || InsightError::FormulaSyntax {
+        formula: formula.to_owned(),
+    };
     let bytes = formula.as_bytes();
     let mut i = 0;
+    let mut depth = 0usize;
+    let mut operand = true;
+    let mut saw_series = false;
     while i < bytes.len() {
         let c = bytes[i];
-        if c.is_ascii_whitespace() || matches!(c, b'+' | b'-' | b'*' | b'/' | b'(' | b')' | b'.') {
+        if c.is_ascii_whitespace() {
             i += 1;
             continue;
         }
-        if c.is_ascii_digit() {
-            i += 1;
-            continue;
-        }
-        if c.is_ascii_uppercase() {
-            let index = usize::from(c - b'A');
-            if index >= series {
-                return Err(InsightError::UnknownSeries {
-                    formula: formula.to_owned(),
-                    letter: c as char,
-                });
+        if operand {
+            match c {
+                b'+' | b'-' => i += 1, // Unary sign still requires an operand.
+                b'(' => {
+                    depth += 1;
+                    i += 1;
+                }
+                b'A'..=b'Z' => {
+                    if usize::from(c - b'A') >= series {
+                        return Err(InsightError::UnknownSeries {
+                            formula: formula.to_owned(),
+                            letter: c as char,
+                        });
+                    }
+                    saw_series = true;
+                    operand = false;
+                    i += 1;
+                }
+                b'0'..=b'9' | b'.' => {
+                    // Decimal literal: digits, optionally followed by a dot
+                    // and digits; a leading dot requires following digits.
+                    while i < bytes.len() && bytes[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                    if bytes.get(i) == Some(&b'.') {
+                        i += 1;
+                        let fraction = i;
+                        while i < bytes.len() && bytes[i].is_ascii_digit() {
+                            i += 1;
+                        }
+                        if i == fraction {
+                            return Err(syntax());
+                        }
+                    }
+                    operand = false;
+                }
+                _ => return Err(syntax()),
             }
-            saw_series = true;
-            i += 1;
-            continue;
+        } else {
+            match c {
+                b'+' | b'-' | b'*' | b'/' => {
+                    operand = true;
+                    i += 1;
+                }
+                b')' if depth > 0 => {
+                    depth -= 1;
+                    i += 1;
+                }
+                _ => return Err(syntax()),
+            }
         }
-        return Err(InsightError::FormulaSyntax {
-            formula: formula.to_owned(),
-        });
+    }
+    if operand || depth != 0 {
+        return Err(syntax());
     }
     if !saw_series {
         return Err(InsightError::FormulaWithoutSeries {
             formula: formula.to_owned(),
         });
     }
-    if !parentheses_balance(formula) || ends_with_operator(bytes) {
-        return Err(InsightError::FormulaSyntax {
-            formula: formula.to_owned(),
-        });
-    }
     Ok(())
-}
-
-fn parentheses_balance(formula: &str) -> bool {
-    let mut depth = 0i32;
-    for c in formula.chars() {
-        match c {
-            '(' => depth += 1,
-            ')' => {
-                depth -= 1;
-                if depth < 0 {
-                    return false;
-                }
-            }
-            _ => {}
-        }
-    }
-    depth == 0
-}
-
-fn ends_with_operator(bytes: &[u8]) -> bool {
-    bytes
-        .iter()
-        .rev()
-        .find(|byte| !byte.is_ascii_whitespace())
-        .is_none_or(|byte| matches!(byte, b'+' | b'-' | b'*' | b'/' | b'(' | b'.'))
 }
 
 fn check_brackets(brackets: &[u32], unit: RetentionUnit) -> Result<(), InsightError> {
