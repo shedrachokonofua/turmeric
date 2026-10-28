@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "date_range": { "type": "relative", "count": 8, "unit": "week" },
+  "interval": "week",
+  "filter_test_accounts": true,
+  "insight": {
+    "kind": "retention",
+    "start": { "source": "event", "name": "signup" },
+    "returning": { "source": "action", "name": "any-active" },
+    "brackets": [1, 2, 4, 8],
+    "unit": "week",
+    "aggregation": { "by": "group", "group_type": "company" }
+  }
+}

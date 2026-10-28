@@ -946,8 +946,9 @@ Control resource library prerequisites:
 
 ## 11. Query compiler and API
 
-- **Insight spec** (`spec/insight.schema.json`, versioned): the contract for every chart type. The UI edits specs, OpenTofu stores them, MCP agents fill them in, alerts and scouts evaluate them.
-- **`turmeric-query`** compiles a spec to ClickHouse SQL. It adds the project guard, resolves identity via `dictGet`, expands virtual events, property rules and lookup tables, applies the bot taxonomy, buckets in the project's timezone, uses `windowFunnel` / `retention` / `sequenceMatch`, applies top-N with "other", substitutes materialized columns, and applies opt-in sampling with extrapolation (labelled in the UI).
+- **Insight spec** (`spec/insight.schema.json`, versioned): the contract for every chart type. The UI edits specs, OpenTofu stores them, MCP agents fill them in, alerts and scouts evaluate them. v1 lives in `turmeric-query` as a tagged `insight.kind` of `trends`, `funnels`, `retention`, `paths`, `stickiness` or `lifecycle` (the §12 chart kinds; correlation and the other rows are not this document). Common fields are `version` (1), `date_range` (`absolute` or `relative`), `interval`, typed `filters` (operator plus typed values; the values are data and are never SQL), `filter_test_accounts`, `bots` (`include`, `exclude`, `only`), optional `sampling.factor` in `(0, 1]`, and optional top-N `limit` whose remainder bucket is the literal `other`. `validate` rejects a document that cannot mean a query: unknown version, a range that does not move forward or is empty, an interval finer than 1000 buckets, a formula that names a missing series letter or is not arithmetic over the series, a funnel with fewer than two steps or an exclusion outside them, retention brackets that are not strictly ascending, a path with no anchor for its direction, and a path-cleaning alias whose `\1`..`\9` names a group the pattern does not define. Failures are [`InsightError`](../crates/turmeric-query/src/error.rs), mapped to an RFC 9457 problem (`urn:turmeric:insight:<code>`, status 400) whose schema is `$defs/InsightProblem` in the same file. `spec/examples/insight-*.json` is one valid document per kind. The schema is generated from the types and fails CI when stale (`UPDATE_SPEC=1 cargo test -p turmeric-query insight_schema_is_current` rewrites it). This crate does not compile SQL.
+  Trend formulas accept series letters (`A` through `Z`), decimal literals (`12`, `1.25`, `.25`), binary `+ - * /`, unary signs and nonempty parenthesized expressions. Whitespace separates tokens; implicit multiplication, exponent notation and trailing decimal points are not accepted. Validation checks complete operand/operator syntax without evaluating the expression.
+- **`turmeric-query`** compiles a spec to ClickHouse SQL. It adds the project guard, resolves identity via `dictGet`, expands virtual events, property rules and lookup tables, applies the bot taxonomy, buckets in the project's timezone, uses `windowFunnel` / `retention` / `sequenceMatch`, applies top-N with "other", substitutes materialized columns, and applies opt-in sampling with extrapolation (labelled in the UI). Compilation is not part of the spec contract above.
 - **Execution**: async jobs that can be cancelled (`KILL QUERY`); results cached by spec hash, project and data watermark (ClickHouse query cache plus in-process); per-tenant concurrency and scan limits.
 - **API rules for IaC**: every UI action is an API resource; stable IDs plus slugs; idempotent `PUT`; `If-Match` ETags; import by ID; write-only secrets; `managed_by` (resources owned by IaC are read-only in the UI); OpenAPI generated with `utoipa` into `spec/openapi.json`; RFC 9457 errors.
 - **Raw SQL** (editor, Grafana datasource): runs as the tenant's ClickHouse user.
@@ -1060,8 +1061,8 @@ turmeric/
 ├── Cargo.toml · rust-toolchain.toml · flake.nix · Taskfile.yml · .gitlab-ci.yml · Dockerfile
 ├── spec/            # openapi.json · insight.schema.json · wire.schema.json · token.md · token-vectors.json · repro-bundle.schema.json
 ├── schema/001_initial.sql
-├── crates/          # built: turmeric-{protocol,token,ingest,store,objects,symbolicate,api,control,chaccess,telemetry}
-│                    # planned: turmeric-{identity,derive,scanners,query,authz,mcp}
+├── crates/          # built: turmeric-{protocol,token,ingest,store,objects,symbolicate,api,control,chaccess,telemetry,query}
+│                    # planned: turmeric-{identity,derive,scanners,authz,mcp}
 ├── bins/turmeric/
 ├── sdk/browser/
 ├── ui/

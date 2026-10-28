@@ -3615,6 +3615,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "turmeric-query"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "schemars",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "turmeric-store"
 version = "0.1.0"
 dependencies = [

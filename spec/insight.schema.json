@@ -1,0 +1,1280 @@
+{
+  "$id": "https://turmeric.dev/spec/insight.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Insight",
+  "description": "One insight: common query fields plus exactly one chart kind.",
+  "type": "object",
+  "properties": {
+    "bots": {
+      "description": "How identified bot traffic is treated. Absent means include it.",
+      "$ref": "#/$defs/BotHandling"
+    },
+    "date_range": {
+      "description": "Absolute or relative window the chart covers.",
+      "$ref": "#/$defs/DateRange"
+    },
+    "filter_test_accounts": {
+      "description": "Drop events from accounts the project marks as internal or test.",
+      "type": "boolean"
+    },
+    "filters": {
+      "description": "Property predicates applied to every event the chart reads. Values are\ndata, never SQL.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/PropertyFilter"
+      }
+    },
+    "insight": {
+      "description": "The chart. Exactly one kind.",
+      "$ref": "#/$defs/InsightKind"
+    },
+    "interval": {
+      "description": "Bucket width for time series. Retention and lifecycle use it as the\ncohort interval; stickiness uses it as the day-or-week the user must\nreturn on.",
+      "$ref": "#/$defs/Interval"
+    },
+    "limit": {
+      "description": "Keep the N largest breakdown or path buckets and fold the rest into\n`other`. Absent means no limit.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/TopLimit"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "sampling": {
+      "description": "Opt-in sampling. Absent means the chart reads every row.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Sampling"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "version": {
+      "description": "Spec version. v1 is [`INSIGHT_VERSION`].",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "version",
+    "date_range",
+    "interval",
+    "insight"
+  ],
+  "$defs": {
+    "Aggregation": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "by": {
+              "type": "string",
+              "const": "person"
+            }
+          },
+          "required": [
+            "by"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "by": {
+              "type": "string",
+              "const": "group"
+            },
+            "group_type": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "by",
+            "group_type"
+          ]
+        }
+      ]
+    },
+    "BotHandling": {
+      "description": "Identified bot traffic.",
+      "oneOf": [
+        {
+          "description": "Keep every event.",
+          "type": "string",
+          "const": "include"
+        },
+        {
+          "description": "Drop events the bot taxonomy classifies as automated.",
+          "type": "string",
+          "const": "exclude"
+        },
+        {
+          "description": "Keep only those events.",
+          "type": "string",
+          "const": "only"
+        }
+      ]
+    },
+    "Breakdown": {
+      "oneOf": [
+        {
+          "description": "An event property.",
+          "type": "object",
+          "properties": {
+            "by": {
+              "type": "string",
+              "const": "event"
+            },
+            "key": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "by",
+            "key"
+          ]
+        },
+        {
+          "description": "A person property.",
+          "type": "object",
+          "properties": {
+            "by": {
+              "type": "string",
+              "const": "person"
+            },
+            "key": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "by",
+            "key"
+          ]
+        },
+        {
+          "description": "A group property of `group_type`.",
+          "type": "object",
+          "properties": {
+            "by": {
+              "type": "string",
+              "const": "group"
+            },
+            "group_type": {
+              "type": "string"
+            },
+            "key": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "by",
+            "group_type",
+            "key"
+          ]
+        },
+        {
+          "description": "Membership of a cohort. The cohort itself is a later milestone; the\nspec names it so the contract has a place for it.",
+          "type": "object",
+          "properties": {
+            "by": {
+              "type": "string",
+              "const": "cohort"
+            },
+            "name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "by",
+            "name"
+          ]
+        }
+      ]
+    },
+    "DateRange": {
+      "description": "Absolute instants, or a window ending now.",
+      "oneOf": [
+        {
+          "description": "`[since, until)`.",
+          "type": "object",
+          "properties": {
+            "since": {
+              "description": "RFC 3339 instant, inclusive.",
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "absolute"
+            },
+            "until": {
+              "description": "RFC 3339 instant, exclusive.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "since",
+            "until"
+          ]
+        },
+        {
+          "description": "The `count` most recent `unit`s, ending now. `1 day` is today so far\nonly when the unit is calendar-aligned by the compiler; the spec just\nrecords the window.",
+          "type": "object",
+          "properties": {
+            "count": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "relative"
+            },
+            "unit": {
+              "$ref": "#/$defs/RangeUnit"
+            }
+          },
+          "required": [
+            "type",
+            "count",
+            "unit"
+          ]
+        }
+      ]
+    },
+    "Duration": {
+      "type": "object",
+      "properties": {
+        "count": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "unit": {
+          "$ref": "#/$defs/DurationUnit"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "count",
+        "unit"
+      ]
+    },
+    "DurationUnit": {
+      "type": "string",
+      "enum": [
+        "minute",
+        "hour",
+        "day",
+        "week",
+        "month"
+      ]
+    },
+    "Exclusion": {
+      "type": "object",
+      "properties": {
+        "after_step": {
+          "description": "1-based index of the funnel step after which this event excludes.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "step": {
+          "$ref": "#/$defs/FunnelStep"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "step",
+        "after_step"
+      ]
+    },
+    "FilterOperator": {
+      "type": "string",
+      "enum": [
+        "is",
+        "is_not",
+        "contains",
+        "not_contains",
+        "regex",
+        "not_regex",
+        "gt",
+        "gte",
+        "lt",
+        "lte",
+        "is_set",
+        "is_not_set"
+      ]
+    },
+    "FilterSource": {
+      "type": "string",
+      "enum": [
+        "event",
+        "person",
+        "group"
+      ]
+    },
+    "FilterValue": {
+      "description": "One typed filter datum. The tag is the type the operator is checked against.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "string"
+            },
+            "value": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "value"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "number"
+            },
+            "value": {
+              "type": "number",
+              "format": "double"
+            }
+          },
+          "required": [
+            "type",
+            "value"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "bool"
+            },
+            "value": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "type",
+            "value"
+          ]
+        },
+        {
+          "description": "RFC 3339 instant.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "date_time"
+            },
+            "value": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "value"
+          ]
+        }
+      ]
+    },
+    "FunnelOrder": {
+      "description": "`Ordered` requires the step sequence and allows other events between steps.\n`Unordered` ignores order. `Strict` requires the sequence with nothing else\nbetween steps.",
+      "type": "string",
+      "enum": [
+        "ordered",
+        "unordered",
+        "strict"
+      ]
+    },
+    "FunnelStep": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "source": {
+              "type": "string",
+              "const": "event"
+            }
+          },
+          "required": [
+            "source",
+            "name"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "source": {
+              "type": "string",
+              "const": "virtual_event"
+            }
+          },
+          "required": [
+            "source",
+            "name"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "source": {
+              "type": "string",
+              "const": "action"
+            }
+          },
+          "required": [
+            "source",
+            "name"
+          ]
+        }
+      ]
+    },
+    "InsightKind": {
+      "description": "What the chart computes.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "breakdown": {
+              "description": "At most one breakdown. Absent means a single series per math.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Breakdown"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "compare_previous": {
+              "description": "Also compute the immediately previous window of the same length.",
+              "type": "boolean"
+            },
+            "cumulative": {
+              "description": "Running total within the range, per series and breakdown bucket.",
+              "type": "boolean"
+            },
+            "display": {
+              "$ref": "#/$defs/TrendsDisplay"
+            },
+            "formula": {
+              "description": "Arithmetic over the series letters. Absent means each series is plotted\non its own.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "type": "string",
+              "const": "trends"
+            },
+            "series": {
+              "description": "Series in letter order: index 0 is `A`.",
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/Series"
+              }
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "series",
+            "display"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "breakdown": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Breakdown"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "conversion_window": {
+              "description": "How long a person has to finish the funnel after entering it.",
+              "$ref": "#/$defs/Duration"
+            },
+            "exclusions": {
+              "description": "Steps that disqualify a conversion when seen inside the window.\n`step` is the 1-based funnel step *after* which the exclusion applies,\nthrough the next step.",
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/Exclusion"
+              }
+            },
+            "hold_constant": {
+              "description": "A property that must hold the same value across every step.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/PropertyRef"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "kind": {
+              "type": "string",
+              "const": "funnels"
+            },
+            "order": {
+              "$ref": "#/$defs/FunnelOrder"
+            },
+            "steps": {
+              "description": "Ordered step list. At least two steps.",
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/FunnelStep"
+              }
+            },
+            "time_to_convert": {
+              "description": "Also return the distribution of time between the first and last step.",
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "steps",
+            "order",
+            "conversion_window"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "aggregation": {
+              "description": "Count persons, or distinct groups of `group_type`.",
+              "$ref": "#/$defs/Aggregation"
+            },
+            "brackets": {
+              "description": "Cohort brackets, in `unit`, strictly ascending and starting at the\nfirst return. Empty means one bracket per interval across the range\n(the compiler decides how many; the spec records \"default\").",
+              "type": "array",
+              "items": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0
+              }
+            },
+            "kind": {
+              "type": "string",
+              "const": "retention"
+            },
+            "returning": {
+              "$ref": "#/$defs/RetentionEvent"
+            },
+            "start": {
+              "$ref": "#/$defs/RetentionEvent"
+            },
+            "unit": {
+              "$ref": "#/$defs/RetentionUnit"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "start",
+            "returning",
+            "unit",
+            "aggregation"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "cleaning": {
+              "description": "Cleaning rules, applied in order to page paths and endpoint URLs.",
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/PathCleaning"
+              }
+            },
+            "direction": {
+              "$ref": "#/$defs/PathDirection"
+            },
+            "end": {
+              "description": "Where a reverse path ends. Required when `direction` is `reverse`.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/PathPoint"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "endpoint_patterns": {
+              "description": "Saved endpoint-pattern names that collapse matching URLs to one node.",
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "kind": {
+              "type": "string",
+              "const": "paths"
+            },
+            "max_steps": {
+              "description": "How many steps to follow from the anchor.",
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "start": {
+              "description": "Where a forward path begins. Required when `direction` is `forward`.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/PathPoint"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "direction",
+            "max_steps"
+          ]
+        },
+        {
+          "description": "How many distinct intervals inside the range a person did the event,\nbucketed (1 of N, 2 of N, …).",
+          "type": "object",
+          "properties": {
+            "aggregation": {
+              "description": "Count persons, or distinct groups of `group_type`.",
+              "$ref": "#/$defs/Aggregation"
+            },
+            "event": {
+              "$ref": "#/$defs/RetentionEvent"
+            },
+            "kind": {
+              "type": "string",
+              "const": "stickiness"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "event",
+            "aggregation"
+          ]
+        },
+        {
+          "description": "Exactly one state per actor per interval: `new` (first ever), `returning`\n(also seen in the previous interval), `resurrecting` (seen before, absent\nin the previous interval), `dormant` (seen in the previous interval, absent\nnow).",
+          "type": "object",
+          "properties": {
+            "aggregation": {
+              "$ref": "#/$defs/Aggregation"
+            },
+            "event": {
+              "$ref": "#/$defs/RetentionEvent"
+            },
+            "kind": {
+              "type": "string",
+              "const": "lifecycle"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "event",
+            "aggregation"
+          ]
+        }
+      ]
+    },
+    "InsightProblem": {
+      "title": "InsightProblem",
+      "description": "RFC 9457 problem details for one [`InsightError`]. `type` is a URN, not\n`about:blank`, so a client can branch on the semantic rule that failed.\nStatus is 400: the document was understood and refused.",
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "detail": {
+          "type": "string"
+        },
+        "errors": {
+          "description": "JSON pointers into the insight document.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ProblemPointer"
+          }
+        },
+        "status": {
+          "type": "integer",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        },
+        "title": {
+          "type": "string"
+        },
+        "type": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "title",
+        "status",
+        "detail",
+        "code",
+        "errors"
+      ]
+    },
+    "Interval": {
+      "description": "Bucket width. Ordered finest to coarsest.",
+      "type": "string",
+      "enum": [
+        "minute",
+        "hour",
+        "day",
+        "week",
+        "month"
+      ]
+    },
+    "Math": {
+      "description": "Aggregation of one series.",
+      "oneOf": [
+        {
+          "description": "Count of matching events.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "total"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Distinct resolved persons.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "unique_persons"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Distinct sessions.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "unique_sessions"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Sum of numeric property `key`.",
+          "type": "object",
+          "properties": {
+            "key": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "sum"
+            }
+          },
+          "required": [
+            "type",
+            "key"
+          ]
+        },
+        {
+          "description": "Average of numeric property `key`.",
+          "type": "object",
+          "properties": {
+            "key": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "avg"
+            }
+          },
+          "required": [
+            "type",
+            "key"
+          ]
+        },
+        {
+          "description": "Min of numeric property `key`.",
+          "type": "object",
+          "properties": {
+            "key": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "min"
+            }
+          },
+          "required": [
+            "type",
+            "key"
+          ]
+        },
+        {
+          "description": "Max of numeric property `key`.",
+          "type": "object",
+          "properties": {
+            "key": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "max"
+            }
+          },
+          "required": [
+            "type",
+            "key"
+          ]
+        },
+        {
+          "description": "Median of numeric property `key`.",
+          "type": "object",
+          "properties": {
+            "key": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "median"
+            }
+          },
+          "required": [
+            "type",
+            "key"
+          ]
+        },
+        {
+          "description": "Percentile `p` (1..=100) of numeric property `key`.",
+          "type": "object",
+          "properties": {
+            "key": {
+              "type": "string"
+            },
+            "p": {
+              "type": "integer",
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "percentile"
+            }
+          },
+          "required": [
+            "type",
+            "key",
+            "p"
+          ]
+        },
+        {
+          "description": "Distinct values of property `key`.",
+          "type": "object",
+          "properties": {
+            "key": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "unique_property"
+            }
+          },
+          "required": [
+            "type",
+            "key"
+          ]
+        }
+      ]
+    },
+    "OtherBucket": {
+      "description": "The only legal label for the folded remainder, so a spec cannot rename it.",
+      "type": "string",
+      "enum": [
+        "other"
+      ]
+    },
+    "PathCleaning": {
+      "description": "One cleaning rule: replace the matched span of a path or URL with `alias`.\n`alias` may contain `\\1`..`\\9`, which must name a group the pattern defines.",
+      "type": "object",
+      "properties": {
+        "alias": {
+          "description": "Replacement for the matched span only.",
+          "type": "string"
+        },
+        "pattern": {
+          "description": "Rust regex, matched against the path or URL.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "pattern",
+        "alias"
+      ]
+    },
+    "PathDirection": {
+      "type": "string",
+      "enum": [
+        "forward",
+        "reverse"
+      ]
+    },
+    "PathPoint": {
+      "oneOf": [
+        {
+          "description": "A pageview whose `$pathname` equals `path`.",
+          "type": "object",
+          "properties": {
+            "path": {
+              "type": "string"
+            },
+            "source": {
+              "type": "string",
+              "const": "url"
+            }
+          },
+          "required": [
+            "source",
+            "path"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "source": {
+              "type": "string",
+              "const": "event"
+            }
+          },
+          "required": [
+            "source",
+            "name"
+          ]
+        },
+        {
+          "description": "A saved endpoint pattern, by its definition name.",
+          "type": "object",
+          "properties": {
+            "pattern": {
+              "type": "string"
+            },
+            "source": {
+              "type": "string",
+              "const": "endpoint"
+            }
+          },
+          "required": [
+            "source",
+            "pattern"
+          ]
+        }
+      ]
+    },
+    "ProblemPointer": {
+      "type": "object",
+      "properties": {
+        "detail": {
+          "type": "string"
+        },
+        "pointer": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "pointer",
+        "detail"
+      ]
+    },
+    "PropertyFilter": {
+      "description": "A typed comparison. The operator must be legal for the value's type;\n[`crate::validate`] rejects the rest. `values` holds the comparison data\nand is never interpreted as SQL.",
+      "type": "object",
+      "properties": {
+        "group_type": {
+          "description": "Group type key, required when `source` is `group` and otherwise absent.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "key": {
+          "description": "Property key. A leading `$` is a reserved property (`$browser`, `$pathname`).",
+          "type": "string"
+        },
+        "operator": {
+          "$ref": "#/$defs/FilterOperator"
+        },
+        "source": {
+          "description": "`event` reads the event payload, `person` the resolved person, `group`\na group property of `group_type`.",
+          "$ref": "#/$defs/FilterSource"
+        },
+        "values": {
+          "description": "Comparison data. Empty for `is_set` / `is_not_set`.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/FilterValue"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "source",
+        "key",
+        "operator"
+      ]
+    },
+    "PropertyRef": {
+      "description": "A property named without an operator, used where the chart holds a value\nconstant or breaks down by it.",
+      "type": "object",
+      "properties": {
+        "group_type": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "key": {
+          "type": "string"
+        },
+        "source": {
+          "$ref": "#/$defs/FilterSource"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "source",
+        "key"
+      ]
+    },
+    "RangeUnit": {
+      "type": "string",
+      "enum": [
+        "hour",
+        "day",
+        "week",
+        "month"
+      ]
+    },
+    "RetentionEvent": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "source": {
+              "type": "string",
+              "const": "event"
+            }
+          },
+          "required": [
+            "source",
+            "name"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "source": {
+              "type": "string",
+              "const": "virtual_event"
+            }
+          },
+          "required": [
+            "source",
+            "name"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "source": {
+              "type": "string",
+              "const": "action"
+            }
+          },
+          "required": [
+            "source",
+            "name"
+          ]
+        }
+      ]
+    },
+    "RetentionUnit": {
+      "type": "string",
+      "enum": [
+        "day",
+        "week",
+        "month"
+      ]
+    },
+    "Sampling": {
+      "description": "Opt-in sampling. `factor` is the fraction of rows read, in `(0, 1]`.\nThe compiler extrapolates and the UI labels the result; this spec only\nrecords the request.",
+      "type": "object",
+      "properties": {
+        "factor": {
+          "description": "Fraction of rows read. `1` reads everything; values below `1` opt in.",
+          "type": "number",
+          "format": "double"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "factor"
+      ]
+    },
+    "Series": {
+      "oneOf": [
+        {
+          "description": "A captured event name.",
+          "type": "object",
+          "properties": {
+            "math": {
+              "$ref": "#/$defs/Math"
+            },
+            "name": {
+              "type": "string"
+            },
+            "source": {
+              "type": "string",
+              "const": "event"
+            }
+          },
+          "required": [
+            "source",
+            "name",
+            "math"
+          ]
+        },
+        {
+          "description": "A saved virtual event, referenced by its definition name.",
+          "type": "object",
+          "properties": {
+            "math": {
+              "$ref": "#/$defs/Math"
+            },
+            "name": {
+              "type": "string"
+            },
+            "source": {
+              "type": "string",
+              "const": "virtual_event"
+            }
+          },
+          "required": [
+            "source",
+            "name",
+            "math"
+          ]
+        },
+        {
+          "description": "A saved action (a retroactive predicate over autocapture), by name.",
+          "type": "object",
+          "properties": {
+            "math": {
+              "$ref": "#/$defs/Math"
+            },
+            "name": {
+              "type": "string"
+            },
+            "source": {
+              "type": "string",
+              "const": "action"
+            }
+          },
+          "required": [
+            "source",
+            "name",
+            "math"
+          ]
+        }
+      ]
+    },
+    "TopLimit": {
+      "description": "Keep the `n` largest buckets. Everything else is one bucket named `other`.",
+      "type": "object",
+      "properties": {
+        "n": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 1
+        },
+        "other": {
+          "description": "Bucket label for the folded remainder. Always the literal `other`.",
+          "$ref": "#/$defs/OtherBucket"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "n",
+        "other"
+      ]
+    },
+    "TrendsDisplay": {
+      "type": "string",
+      "enum": [
+        "number",
+        "bar",
+        "line"
+      ]
+    }
+  }
+}

@@ -1,0 +1,72 @@
+//! Insight spec v1 (spec §11, §12).
+//!
+//! The versioned document the UI edits, OpenTofu stores, MCP fills in, and
+//! alerts and scouts evaluate. `spec/insight.schema.json` is generated from
+//! these types; `cargo test -p turmeric-query insight_schema_is_current`
+//! fails when the checked-in schema drifts, and `UPDATE_SPEC=1` rewrites it.
+//!
+//! Values in filters are data. This crate never interpolates them into SQL;
+//! compiling a spec to ClickHouse SQL is a later item (M5-04).
+
+mod error;
+mod insight;
+mod validate;
+
+pub use error::{InsightError, InsightProblem};
+pub use insight::*;
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+/// Current insight spec version. A document with any other `version` is rejected.
+pub const INSIGHT_VERSION: u32 = 1;
+
+/// One insight: common query fields plus exactly one chart kind.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Insight {
+    /// Spec version. v1 is [`INSIGHT_VERSION`].
+    pub version: u32,
+    /// Absolute or relative window the chart covers.
+    pub date_range: DateRange,
+    /// Bucket width for time series. Retention and lifecycle use it as the
+    /// cohort interval; stickiness uses it as the day-or-week the user must
+    /// return on.
+    pub interval: Interval,
+    /// Property predicates applied to every event the chart reads. Values are
+    /// data, never SQL.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub filters: Vec<PropertyFilter>,
+    /// Drop events from accounts the project marks as internal or test.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub filter_test_accounts: bool,
+    /// How identified bot traffic is treated. Absent means include it.
+    #[serde(default, skip_serializing_if = "BotHandling::is_include")]
+    pub bots: BotHandling,
+    /// Opt-in sampling. Absent means the chart reads every row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampling: Option<Sampling>,
+    /// Keep the N largest breakdown or path buckets and fold the rest into
+    /// `other`. Absent means no limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<TopLimit>,
+    /// The chart. Exactly one kind.
+    pub insight: InsightKind,
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
+}
+
+/// Semantic check. Deserialization accepts any well-typed document; this
+/// rejects documents whose fields cannot mean a query.
+pub fn validate(insight: &Insight) -> Result<(), InsightError> {
+    validate::validate(insight)
+}
+
+/// Deserialize and [`validate`].
+pub fn parse(bytes: &[u8]) -> Result<Insight, InsightError> {
+    let insight: Insight = serde_json::from_slice(bytes)?;
+    validate(&insight)?;
+    Ok(insight)
+}
