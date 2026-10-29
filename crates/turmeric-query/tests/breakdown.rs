@@ -83,6 +83,7 @@ fn golden_breakdown_sources_and_bound_ranking() {
         context("project-a"),
     )
     .unwrap();
+
     assert_eq!(
         compiled.sql(),
         include_str!("golden/breakdown-person-top.sql").trim_end()

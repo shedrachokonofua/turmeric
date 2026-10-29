@@ -220,7 +220,6 @@ impl CompiledTrends {
                 });
             }
             return Ok(TrendsResult { series });
-
         }
         let rows = query.fetch_all::<Row>().await?;
         if let Some(formula) = &self.formula {
@@ -250,7 +249,6 @@ impl CompiledTrends {
             return Ok(TrendsResult {
                 series: vec![result],
             });
-
         }
         let mut series: Vec<_> = self
             .labels
@@ -279,7 +277,6 @@ impl CompiledTrends {
         Ok(TrendsResult { series })
     }
 }
-
 
 // Table names and all expressions are private compiler-owned tokens. There is
 // deliberately no raw SQL source constructor: subqueries and future joins must
@@ -521,7 +518,9 @@ pub fn compile(
         parameters.push((format!("event_{index}"), Parameter::String(name.clone())));
         labels.push(name.clone());
         for (window, since, until) in &windows {
-            let bucket = format!("toUnixTimestamp64Milli(toDateTime64(toStartOfInterval(ts, INTERVAL 1 {interval}, {{timezone:String}}), 3))");
+            let bucket = format!(
+                "toUnixTimestamp64Milli(toDateTime64(toStartOfInterval(ts, INTERVAL 1 {interval}, {{timezone:String}}), 3))"
+            );
             if let Some(breakdown) = &trends.breakdown {
                 queries.push(
                     BreakdownQuery {

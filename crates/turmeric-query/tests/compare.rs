@@ -60,10 +60,11 @@ fn golden_previous_window_and_cumulative_sql() {
         "previous_since".into(),
         Parameter::Int64(instant("2026-03-27T00:00:00Z"))
     )));
-    assert!(compiled.parameters().contains(&(
-        "span".into(),
-        Parameter::Int64(2 * 24 * 60 * 60 * 1000)
-    )));
+    assert!(
+        compiled
+            .parameters()
+            .contains(&("span".into(), Parameter::Int64(2 * 24 * 60 * 60 * 1000)))
+    );
     assert!(!compiled.sql().contains("visit"));
 
     let cumulative = compile(
@@ -171,14 +172,49 @@ async fn real_previous_and_cumulative_alignment() {
         (&a, "2026-03-27 00:30:00", json!({"plan":"a","n":1}), "old"),
         (&a, "2026-03-28 12:00:00", json!({"plan":"b","n":2}), "kept"),
         (&a, "2026-03-29 00:30:00", json!({"plan":"a","n":4}), "kept"),
-        (&a, "2026-03-29 22:30:00", json!({"plan":"a","n":"no"}), "kept"),
+        (
+            &a,
+            "2026-03-29 22:30:00",
+            json!({"plan":"a","n":"no"}),
+            "kept",
+        ),
         (&a, "2026-03-30 01:00:00", json!({"plan":"b","n":8}), "kept"),
-        (&a, "2026-10-24 00:30:00", json!({"plan":"fall","n":1}), "kept"),
-        (&a, "2026-10-24 23:30:00", json!({"plan":"fall","n":1}), "kept"),
-        (&a, "2026-10-25 00:30:00", json!({"plan":"fall","n":1}), "kept"),
-        (&a, "2026-10-25 23:30:00", json!({"plan":"fall","n":1}), "kept"),
-        (&a, "2026-10-26 00:30:00", json!({"plan":"fall","n":1}), "kept"),
-        (&b, "2026-03-29 00:30:00", json!({"plan":"foreign","n":999}), "foreign"),
+        (
+            &a,
+            "2026-10-24 00:30:00",
+            json!({"plan":"fall","n":1}),
+            "kept",
+        ),
+        (
+            &a,
+            "2026-10-24 23:30:00",
+            json!({"plan":"fall","n":1}),
+            "kept",
+        ),
+        (
+            &a,
+            "2026-10-25 00:30:00",
+            json!({"plan":"fall","n":1}),
+            "kept",
+        ),
+        (
+            &a,
+            "2026-10-25 23:30:00",
+            json!({"plan":"fall","n":1}),
+            "kept",
+        ),
+        (
+            &a,
+            "2026-10-26 00:30:00",
+            json!({"plan":"fall","n":1}),
+            "kept",
+        ),
+        (
+            &b,
+            "2026-03-29 00:30:00",
+            json!({"plan":"foreign","n":999}),
+            "foreign",
+        ),
     ];
     for (project_id, ts, properties, person) in rows {
         admin
@@ -206,7 +242,10 @@ async fn real_previous_and_cumulative_alignment() {
     // neither aligns.
     assert_eq!(
         compared.series[0].buckets,
-        vec![bucket("2026-03-28T23:00:00Z", 1.0), bucket("2026-03-29T22:00:00Z", 2.0)]
+        vec![
+            bucket("2026-03-28T23:00:00Z", 1.0),
+            bucket("2026-03-29T22:00:00Z", 2.0)
+        ]
     );
 
     let cumulative = run(json!({"cumulative": true}), "Europe/Berlin")
@@ -216,7 +255,10 @@ async fn real_previous_and_cumulative_alignment() {
     assert_eq!(cumulative.series[0].previous, None);
     assert_eq!(
         cumulative.series[0].buckets,
-        vec![bucket("2026-03-28T23:00:00Z", 1.0), bucket("2026-03-29T22:00:00Z", 3.0)]
+        vec![
+            bucket("2026-03-28T23:00:00Z", 1.0),
+            bucket("2026-03-29T22:00:00Z", 3.0)
+        ]
     );
 
     let both = run(
@@ -256,12 +298,7 @@ async fn real_previous_and_cumulative_alignment() {
     let plan_a = broken
         .series
         .iter()
-        .find(|series| {
-            series.breakdown
-                == Some(BreakdownDimension::Value {
-                    value: json!("a"),
-                })
-        })
+        .find(|series| series.breakdown == Some(BreakdownDimension::Value { value: json!("a") }))
         .unwrap();
     // Only visit exists, so each side of the formula is count/2. The previous
     // window's buckets shift before the current window and are omitted.
@@ -288,12 +325,7 @@ async fn real_previous_and_cumulative_alignment() {
     let head = ranked
         .series
         .iter()
-        .find(|series| {
-            series.breakdown
-                == Some(BreakdownDimension::Value {
-                    value: json!("a"),
-                })
-        })
+        .find(|series| series.breakdown == Some(BreakdownDimension::Value { value: json!("a") }))
         .unwrap();
     let other = ranked
         .series
@@ -368,7 +400,6 @@ async fn real_previous_and_cumulative_alignment() {
             > 24 * 60 * 60 * 1000
     );
     assert_eq!(fall.series[0].previous, Some(Vec::new()));
-
 
     // An absolute window shifts by its exact duration, not by calendar days.
     // The current five-hour window has events at 22:30 and 01:00. The previous
@@ -472,8 +503,7 @@ async fn real_previous_and_cumulative_alignment() {
         ])
     );
     assert!(
-        fall_relative.series[0].buckets[1].start_ms
-            - fall_relative.series[0].buckets[0].start_ms
+        fall_relative.series[0].buckets[1].start_ms - fall_relative.series[0].buckets[0].start_ms
             > 24 * 60 * 60 * 1000
     );
 

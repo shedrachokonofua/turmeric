@@ -45,11 +45,12 @@ impl BreakdownQuery<'_> {
             let n = bind(parameters, Parameter::UInt32(limit.n));
             // Ranking uses the series math over this window. Fold original
             // rows, not aggregates: non-additive math must be recomputed.
-            // The raw scan is named once so ranking does not read the table again.
-            format!("if(raw_dimension IN (SELECT raw_dimension FROM rows GROUP BY raw_dimension ORDER BY {aggregation} DESC NULLS LAST, raw_dimension ASC LIMIT {n}), raw_dimension, 'o')")
+            // ClickHouse cannot see the outer `rows` alias from this IN
+            // subquery, so the guarded scan is repeated here.
+            format!("if(raw_dimension IN (SELECT raw_dimension FROM ({raw}) GROUP BY raw_dimension ORDER BY {aggregation} DESC NULLS LAST, raw_dimension ASC LIMIT {n}), raw_dimension, 'o')")
         } else {
             "raw_dimension".to_owned()
         };
-        format!("SELECT toUInt32({index}) AS series, toUInt8({window}) AS window, {bucket} AS bucket, ifNull(toJSONString({aggregation}), 'null') AS value, dimension FROM (SELECT *, {dimension} AS dimension FROM ({raw}) AS rows) GROUP BY bucket, dimension")
+        format!("SELECT toUInt32({index}) AS series, toUInt8({window}) AS window, {bucket} AS bucket, ifNull(toJSONString({aggregation}), 'null') AS value, dimension FROM (SELECT *, {dimension} AS dimension FROM ({raw})) GROUP BY bucket, dimension")
     }
 }
