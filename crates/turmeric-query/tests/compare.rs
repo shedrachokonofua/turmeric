@@ -466,8 +466,8 @@ async fn real_previous_and_cumulative_alignment() {
     );
     assert_eq!(spring_relative.series[0].previous, Some(Vec::new()));
 
-    // After fall-back, this selected window is 25 hours long. Neither previous
-    // local-midnight bucket shifts onto the observed current local midnight.
+    // The 25-hour exposure starts at Oct 25 23:00Z. The previous local day
+    // starts at Oct 24 22:00Z and shifts exactly 25 hours onto that bucket.
     let mut fall_relative = document(json!({"compare_previous": true, "cumulative": true}));
     fall_relative.date_range = DateRange::Relative {
         count: 2,
@@ -489,7 +489,7 @@ async fn real_previous_and_cumulative_alignment() {
         fall_relative.series[0].buckets,
         vec![bucket("2026-10-25T23:00:00Z", 2.0)]
     );
-    assert_eq!(fall_relative.series[0].previous, Some(Vec::new()));
+    assert_eq!(fall_relative.series[0].previous, Some(vec![bucket("2026-10-25T23:00:00Z", 2.0)]));
     assert_eq!(
         fall_relative.series[0].buckets[0].start_ms,
         instant("2026-10-25T23:00:00Z")
