@@ -18,7 +18,7 @@ impl BreakdownQuery<'_> {
             crate::Breakdown::Event { key } => ("properties", key, String::new()),
             crate::Breakdown::Person { key } => {
                 let snapshots = Source::events().render();
-                ("breakdown_properties", key, format!(" LEFT JOIN (SELECT {identity} AS breakdown_person, argMax(person_properties, tuple(ts, uuid)) AS breakdown_properties FROM {snapshots} WHERE person_properties != '{{}}' GROUP BY breakdown_person) AS snapshots ON {identity} = snapshots.breakdown_person"))
+                ("breakdown_properties", key, format!(" AS breakdown_events LEFT JOIN (SELECT {identity} AS breakdown_person, argMax(person_properties, tuple(ts, uuid)) AS breakdown_properties FROM {snapshots} WHERE person_properties != '{{}}' GROUP BY breakdown_person) AS snapshots ON {identity} = snapshots.breakdown_person"))
             }
             _ => unreachable!(),
         };

@@ -138,7 +138,9 @@ impl CompiledTrends {
                             .map_err(|e| clickhouse::error::Error::Custom(e.to_string()))?,
                     },
                 };
-                if series.last().is_none_or(|s| s.index != row.series as usize || s.breakdown.as_ref() != Some(&dimension)) {
+                if series.last().is_none_or(|s| {
+                    s.index != row.series as usize || s.breakdown.as_ref() != Some(&dimension)
+                }) {
                     let label = match &dimension {
                         BreakdownDimension::Missing => "(missing)".to_owned(),
                         BreakdownDimension::Other => "other".to_owned(),
@@ -269,7 +271,10 @@ pub fn compile(
         }
     }
     if let Some(breakdown) = &trends.breakdown {
-        if !matches!(breakdown, crate::Breakdown::Event { .. } | crate::Breakdown::Person { .. }) {
+        if !matches!(
+            breakdown,
+            crate::Breakdown::Event { .. } | crate::Breakdown::Person { .. }
+        ) {
             return Err(unsupported("group/cohort breakdowns"));
         }
     } else if insight.limit.is_some() {
@@ -369,7 +374,21 @@ pub fn compile(
         parameters.push((format!("event_{index}"), Parameter::String(name.clone())));
         labels.push(name.clone());
         if let Some(breakdown) = &trends.breakdown {
-            queries.push(BreakdownQuery { breakdown, limit: insight.limit.as_ref(), index, aggregation: &aggregation, source: &source, identity: &identity, since: &since, until: &until, filters: &filters, interval: &interval }.render(&mut parameters));
+            queries.push(
+                BreakdownQuery {
+                    breakdown,
+                    limit: insight.limit.as_ref(),
+                    index,
+                    aggregation: &aggregation,
+                    source: &source,
+                    identity: &identity,
+                    since: &since,
+                    until: &until,
+                    filters: &filters,
+                    interval: &interval,
+                }
+                .render(&mut parameters),
+            );
         } else {
             queries.push(format!("SELECT toUInt32({index}) AS series, toUnixTimestamp64Milli(toDateTime64(toStartOfInterval(ts, INTERVAL 1 {interval}, {{timezone:String}}), 3)) AS bucket, ifNull(toJSONString({aggregation}), 'null') AS value\nFROM {source}\nWHERE event = {{event_{index}:String}} AND ts >= {since} AND ts < {until}{filters}\nGROUP BY bucket"));
         }
@@ -377,9 +396,17 @@ pub fn compile(
     Ok(CompiledTrends {
         sql: format!(
             "SELECT series, bucket, value{} FROM (\n{}\n) ORDER BY series, {}bucket",
-            if trends.breakdown.is_some() { ", dimension" } else { "" },
+            if trends.breakdown.is_some() {
+                ", dimension"
+            } else {
+                ""
+            },
             queries.join("\nUNION ALL\n"),
-            if trends.breakdown.is_some() { "dimension, " } else { "" }
+            if trends.breakdown.is_some() {
+                "dimension, "
+            } else {
+                ""
+            }
         ),
         parameters,
         labels,
