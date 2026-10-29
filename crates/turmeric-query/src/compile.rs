@@ -9,33 +9,38 @@ use serde::{Deserialize, Serialize};
 use crate::resolve::{Definitions, References};
 use crate::source::Source;
 use crate::{
-    FilterOperator, FilterSource, FilterValue, Insight, InsightError, InsightKind, Math,
-    PropertyFilter, Series, Trends,
+    DateRange, DurationUnit, FilterOperator, FilterSource, FilterValue, FunnelOrder, FunnelStep,
+    Funnels, Insight, InsightError, InsightKind, Math, PropertyFilter, Series, Trends,
 };
 
 /// Immutable per-kind compiler product. Each variant owns its SQL and decoder.
 #[derive(Debug)]
 pub enum Compiled {
     Trends(CompiledTrends),
+    Funnels(CompiledFunnels),
 }
 
-/// Per-kind execution result. Trends retains its existing JSON representation.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Per-kind execution result. The wire shape has no envelope or kind tag:
+/// Trends returns `series`, Funnels returns `steps`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum QueryResult {
     Trends(TrendsResult),
+    Funnels(FunnelsResult),
 }
 
 impl Compiled {
     pub fn sql(&self) -> &str {
         match self {
             Self::Trends(compiled) => compiled.sql(),
+            Self::Funnels(compiled) => compiled.sql(),
         }
     }
 
     pub fn parameters(&self) -> &[(String, Parameter)] {
         match self {
             Self::Trends(compiled) => compiled.parameters(),
+            Self::Funnels(compiled) => compiled.parameters(),
         }
     }
 
@@ -46,6 +51,7 @@ impl Compiled {
     ) -> Result<QueryResult, clickhouse::error::Error> {
         match self {
             Self::Trends(compiled) => compiled.execute(reader).await.map(QueryResult::Trends),
+            Self::Funnels(compiled) => compiled.execute(reader).await.map(QueryResult::Funnels),
         }
     }
 }
@@ -286,6 +292,7 @@ impl CompiledTrends {
 
 include!("compile_properties.rs");
 include!("compile_breakdown.rs");
+include!("compile_funnels.rs");
 #[path = "compile_formula.rs"]
 mod compile_formula;
 #[path = "derived.rs"]
@@ -327,7 +334,10 @@ pub fn compile_with(
             compile_trends(insight, trends, context, identity, definitions, &plan)
                 .map(Compiled::Trends)
         }
-        _ => Err(unsupported("non-Trends insights")),
+        InsightKind::Funnels(funnels) => {
+            compile_funnels(insight, funnels, context, identity).map(Compiled::Funnels)
+        }
+        _ => Err(unsupported("non-Trends, non-Funnels insights")),
     }
 }
 

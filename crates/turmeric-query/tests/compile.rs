@@ -187,7 +187,7 @@ async fn real_clickhouse_trends_identity_isolation_dst_and_transport() {
     .collect();
     let compiled = compile(&input, context(&a)).unwrap();
     let output = compiled.execute(&reader).await.unwrap();
-    let turmeric_query::QueryResult::Trends(before) = &output;
+    let turmeric_query::QueryResult::Trends(before) = &output else { panic!("expected Trends") };
     assert_eq!(
         serde_json::to_value(&output).unwrap(),
         serde_json::to_value(before).unwrap()
@@ -240,7 +240,7 @@ async fn real_clickhouse_trends_identity_isolation_dst_and_transport() {
     let after = compiled
         .execute(&reader)
         .await
-        .map(|turmeric_query::QueryResult::Trends(result)| result)
+        .map(|result| match result { turmeric_query::QueryResult::Trends(result) => result, _ => panic!("expected Trends") })
         .unwrap();
     assert_eq!(
         after.series[2]
@@ -262,7 +262,7 @@ async fn real_clickhouse_trends_identity_isolation_dst_and_transport() {
         .unwrap()
         .execute(&reader)
         .await
-        .map(|turmeric_query::QueryResult::Trends(result)| result)
+        .map(|result| match result { turmeric_query::QueryResult::Trends(result) => result, _ => panic!("expected Trends") })
         .unwrap();
     assert!(isolated.series.iter().all(|s| s.buckets.is_empty()));
     for (kind, expected) in [
@@ -285,7 +285,7 @@ async fn real_clickhouse_trends_identity_isolation_dst_and_transport() {
             .unwrap()
             .execute(&reader)
             .await
-            .map(|turmeric_query::QueryResult::Trends(result)| result)
+            .map(|result| match result { turmeric_query::QueryResult::Trends(result) => result, _ => panic!("expected Trends") })
             .unwrap();
         assert_eq!(
             result.series[0].buckets[0].value.as_ref().unwrap().as_f64(),
@@ -338,7 +338,7 @@ async fn real_clickhouse_trends_identity_isolation_dst_and_transport() {
             .unwrap()
             .execute(&reader)
             .await
-            .map(|turmeric_query::QueryResult::Trends(result)| result)
+            .map(|result| match result { turmeric_query::QueryResult::Trends(result) => result, _ => panic!("expected Trends") })
             .unwrap();
         let total: u64 = result.series[0]
             .buckets
@@ -359,7 +359,7 @@ async fn real_clickhouse_trends_identity_isolation_dst_and_transport() {
             .unwrap()
             .execute(&reader)
             .await
-            .map(|turmeric_query::QueryResult::Trends(result)| result)
+            .map(|result| match result { turmeric_query::QueryResult::Trends(result) => result, _ => panic!("expected Trends") })
             .unwrap();
         assert_eq!(result.series[0].buckets.len(), 2);
         for bucket in &result.series[0].buckets {
@@ -440,7 +440,7 @@ async fn real_clickhouse_trends_identity_isolation_dst_and_transport() {
         let result = compiled
             .execute(&reader)
             .await
-            .map(|turmeric_query::QueryResult::Trends(result)| result)
+            .map(|result| match result { turmeric_query::QueryResult::Trends(result) => result, _ => panic!("expected Trends") })
             .unwrap();
         let total: u64 = result.series[0]
             .buckets
@@ -452,7 +452,7 @@ async fn real_clickhouse_trends_identity_isolation_dst_and_transport() {
         let result = compiled
             .execute(&admin)
             .await
-            .map(|turmeric_query::QueryResult::Trends(result)| result)
+            .map(|result| match result { turmeric_query::QueryResult::Trends(result) => result, _ => panic!("expected Trends") })
             .unwrap();
         let total: u64 = result.series[0]
             .buckets
@@ -470,7 +470,7 @@ async fn real_clickhouse_trends_identity_isolation_dst_and_transport() {
         let result = compiled
             .execute(&admin)
             .await
-            .map(|turmeric_query::QueryResult::Trends(result)| result)
+            .map(|result| match result { turmeric_query::QueryResult::Trends(result) => result, _ => panic!("expected Trends") })
             .unwrap();
         let total: u64 = result.series[0]
             .buckets
@@ -485,7 +485,7 @@ async fn real_clickhouse_trends_identity_isolation_dst_and_transport() {
             .unwrap()
             .execute(&reader)
             .await
-            .map(|turmeric_query::QueryResult::Trends(result)| result)
+            .map(|result| match result { turmeric_query::QueryResult::Trends(result) => result, _ => panic!("expected Trends") })
             .unwrap();
         assert_eq!(result.series[0].buckets[0].value, Some(1.into()));
     }

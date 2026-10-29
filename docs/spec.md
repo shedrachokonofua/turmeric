@@ -1022,7 +1022,8 @@ Property-rule and lookup-table names are derived event-property names, reference
   boundary revalidates the document and dispatches by insight kind. Currently
   `Compiled::Trends(CompiledTrends)` supports event Trends counts, exact unique
   persons/sessions, numeric sum/avg/min/max/median/percentile and exact unique
-  property values. Other kinds, including Funnels, remain explicitly Unsupported.
+  property values, and `Compiled::Funnels(CompiledFunnels)` supports event-step
+  Funnels. Other kinds remain explicitly Unsupported.
   Context validation, typed parameter binding and absolute/relative date-window
   expressions are shared; each compiled kind owns its SQL and result decoder.
   Unsupported features return `InsightError::Unsupported`, never partial
@@ -1133,6 +1134,49 @@ Property-rule and lookup-table names are derived event-property names, reference
   checks transformation order. Golden SQL and the unguarded-source negative test
   complement those consumer-visible results. With the required service URLs set,
   run `TURMERIC_REQUIRE_SERVICES=1 cargo test -p turmeric-query` to prohibit skips.
+- **Funnels**: compile event steps only; `VirtualEvent` and `Action` steps remain
+  explicit Unsupported until definition expansion exists. Steps group by the
+  identity dictionary's resolved person, and the input rows are ordered by
+  `(whole event second, uuid)` so equal timestamps resolve deterministically.
+  `ordered` and `strict` use ClickHouse `windowFunnel`, whose input must reach
+  the aggregate as one ordered stream: those modes execute with `max_threads`
+  set to 1 and group per person. `ordered` allows unrelated events between
+  steps and ignores repeated entries: the first occurrence of step 1 opens the
+  attempt and later occurrences do not restart it. `strict` requires nothing
+  between steps, so any other event, including a repeat of the current step or
+  a repeat of step 1, breaks the attempt; consecutive equal-step rows do not
+  advance it. `unordered` ignores order and matches every step as often as it
+  occurs inside one window: every occurrence of any step is a candidate start,
+  and a person reaches the largest prefix of steps that fits one window. Steps
+  are compared at whole epoch seconds (sub-second precision is truncated), so
+  same-second steps satisfy each other in every mode. `windowFunnel`'s window
+  includes its upper bound; the compiler passes one second less and the
+  unordered matcher uses an exclusive bound, so the documented window is
+  half-open: `[entry, entry + W)` with `W = count × unit`. Units are elapsed
+  seconds (minute/hour/day/week); `month` is an explicit Unsupported
+  calendar-arithmetic error, as is a zero-length window. Concretely, a 1-minute
+  window converts a step at `entry + 59s` and not one at `entry + 60s`.
+  The result is `QueryResult::Funnels(FunnelsResult)`, serialized without an
+  envelope or kind tag as `{"steps": [...]}`. Each entry of `steps` has the
+  zero-based input step `index`, the original event `label`, `persons` that
+  reached every step up to it, `conversion_rate` relative to the entry step
+  (`persons / entry persons`, null when nobody entered) and `drop_off` from
+  the previous step (zero for the entry step). Steps nobody reached are
+  present with zero persons. With zero entrants every count is zero, every
+  rate is null and every drop-off is zero; an empty result set is therefore
+  indistinguishable from a funnel that matched nothing, and the decoder emits
+  all zero steps instead of omitting them. Persons without any event in the
+  range do not enter. Exclusions, `hold_constant`, `breakdown`,
+  `time_to_convert`, top-N limits, sampling, bot filtering, test-account
+  filtering, group filters, and definition steps are explicit Unsupported
+  errors rather than ignored options. Funnel SQL reuses the Trends filters,
+  person snapshots, guarded sources and typed named parameters; no event name
+  or filter value enters SQL text. Real-service acceptance lives in
+  `crates/turmeric-query/tests/funnels.rs`, covering all order modes on one
+  fixture, the exact window boundary, identity merge after a dictionary
+  reload, project isolation, zero entrants, and hostile event names and filter
+  values.
+
 - **Execution**: async jobs that can be cancelled (`KILL QUERY`); results cached by spec hash, project and data watermark (ClickHouse query cache plus in-process); per-tenant concurrency and scan limits.
 - **API rules for IaC**: every UI action is an API resource; stable IDs plus slugs; idempotent `PUT`; `If-Match` ETags; import by ID; write-only secrets; `managed_by` (resources owned by IaC are read-only in the UI); OpenAPI generated with `utoipa` into `spec/openapi.json`; RFC 9457 errors.
 - **Raw SQL** (editor, Grafana datasource): runs as the tenant's ClickHouse user.
