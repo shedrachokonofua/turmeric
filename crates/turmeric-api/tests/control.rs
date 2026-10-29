@@ -53,6 +53,16 @@ async fn send(
         serde_json::from_slice(&bytes).unwrap_or(Value::Null),
     )
 }
+
+fn definition(kind: &str, value: &str) -> Value {
+    match kind {
+        "virtual-events" => json!({"matchers":[{"event":value,"filters":[]}]}),
+        "property-rules" => json!({"expression":{"op":"lower","value":{"op":"literal","value":{"type":"string","value":value}}}}),
+        "lookup-tables" => json!({"source":{"source":"event","key":value},"value_type":"string"}),
+        "endpoint-patterns" => json!({}),
+        _ => unreachable!(),
+    }
+}
 #[tokio::test]
 async fn resource_lifecycle_and_isolation() {
     let url = match std::env::var("TURMERIC_DATABASE_URL") {
@@ -563,8 +573,17 @@ async fn definitions_crud() {
                 StatusCode::BAD_REQUEST
             );
         }
+        let invalid_documents = match kind {
+            "virtual-events" => vec![json!({"matchers":[]}), json!({"matchers":[{"event":"click","filters":[{"source":"event","key":"x","operator":"contains","values":[{"type":"number","value":1}]}]}]})],
+            "property-rules" => vec![json!({"expression":{"op":"sql","sql":"SELECT 1"}}), json!({"expression":{"op":"lower","value":{"op":"literal","value":{"type":"number","value":1}}}})],
+            "lookup-tables" => vec![json!({"source":{"source":"event","key":"derived:missing"},"value_type":"string"})],
+            _ => vec![json!({"sql":"SELECT 1"})],
+        };
+        for invalid in invalid_documents.into_iter().chain([json!({"sql":"SELECT 1"})]) {
+            assert_eq!(send(&a, "PUT", &path, &token, json!({"definition":invalid})).await.0, StatusCode::BAD_REQUEST);
+        }
         let rows = if kind == "lookup-tables" {
-            json!({"key":{"label":"value"},"removed":42})
+            json!({"key":{"type":"string","value":"value"},"removed":{"type":"string","value":"removed"}})
         } else {
             assert_eq!(
                 send(
@@ -585,7 +604,7 @@ async fn definitions_crud() {
             "PUT",
             &path,
             &token,
-            json!({"definition":{"filter":"test"},"rows":rows}),
+            json!({"definition":definition(kind, "test"),"rows":rows}),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
@@ -617,7 +636,7 @@ async fn definitions_crud() {
             "PUT",
             &path,
             &token,
-            json!({"definition":{"filter":"updated"}}),
+            json!({"definition":definition(kind, "updated")}),
         )
         .await;
         assert_eq!(second["version"], 2);
@@ -634,7 +653,7 @@ async fn definitions_crud() {
             send(&a, "DELETE", &path, &token, Value::Null).await.0,
             StatusCode::NOT_FOUND
         );
-        let (_, again) = send(&a, "PUT", &path, &token, json!({"definition":{}})).await;
+        let (_, again) = send(&a, "PUT", &path, &token, json!({"definition":definition(kind, "test")})).await;
         assert_eq!(again["id"], first["id"]);
         assert_eq!(again["version"], 4);
         let audits: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE resource_id = $1 AND action IN ('definition.put', 'definition.delete')").bind(Uuid::parse_str(first["id"].as_str().unwrap()).unwrap()).fetch_one(c.pool()).await.unwrap();
@@ -723,9 +742,9 @@ async fn http_definition_mirror_and_row_policies() {
         let payload = format!("/search?q=??fields{}", "x".repeat(300_000));
         for (version, method) in [(1, "PUT"), (2, "PUT"), (3, "DELETE"), (4, "PUT")] {
             let rows = if kind == "lookup-tables" && version == 1 {
-                json!({"removed": 1, "kept": payload})
+                json!({"removed": {"type":"string","value":"removed"}, "kept": {"type":"string","value":payload}})
             } else if kind == "lookup-tables" {
-                json!({"kept": payload})
+                json!({"kept": {"type":"string","value":payload}})
             } else {
                 json!({})
             };
@@ -734,7 +753,7 @@ async fn http_definition_mirror_and_row_policies() {
                 method,
                 &path,
                 &token,
-                json!({"definition":{"revision":version, "url":payload}, "rows":rows}),
+                json!({"definition":definition(kind, &payload), "rows":rows}),
             )
             .await;
             assert_eq!(
@@ -788,7 +807,7 @@ async fn http_definition_mirror_and_row_policies() {
                     .unwrap();
                 assert_eq!(
                     serde_json::from_str::<Value>(&document).unwrap(),
-                    json!({"revision": version, "url": payload})
+                    definition(kind, &payload)
                 );
             }
             if kind == "lookup-tables" && method != "DELETE" {
@@ -796,7 +815,7 @@ async fn http_definition_mirror_and_row_policies() {
                     .bind(&projects[0].ch_project_id).fetch_one::<String>().await.unwrap();
                 assert_eq!(
                     serde_json::from_str::<Value>(&value).unwrap(),
-                    json!(payload)
+                    json!({"type":"string","value":payload})
                 );
             }
             if kind == "lookup-tables" {
@@ -860,7 +879,7 @@ async fn http_definition_mirror_and_row_policies() {
             "PUT",
             &retry_path,
             &token,
-            json!({"definition":{"revision":revision}}),
+            json!({"definition":definition("virtual-events", &revision.to_string())}),
         )
         .await;
         assert_eq!(status, StatusCode::OK);

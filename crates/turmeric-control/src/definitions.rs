@@ -175,3 +175,4 @@ fn definition_row(row: sqlx::postgres::PgRow, kind: DefinitionKind) -> Result<De
         updated_at: row.get("updated_at"),
     })
 }
+

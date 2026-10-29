@@ -73,6 +73,7 @@ async fn put(
         .resolve_project(project, &p, Role::Member, Scope::DefinitionWrite)
         .await?;
     let Json(input) = input.map_err(|e| Problem::bad_request(e.body_text()))?;
+    validate_document(kind, &input.definition, &input.rows).map_err(Problem::bad_request)?;
     Ok(Json(
         db(&s)
             .put_definition(project, kind, &name, input.definition, input.rows, &p.actor)
@@ -93,4 +94,20 @@ async fn remove(
         .delete_definition(project, kind, &name, &p.actor)
         .await?;
     Ok(StatusCode::NO_CONTENT.into_response())
+}
+fn validate_document(
+    kind: DefinitionKind,
+    document: &Value,
+    rows: &BTreeMap<String, Value>,
+) -> std::result::Result<(), String> {
+    use turmeric_query::{EndpointPattern, LookupTable, PropertyRule, VirtualEvent};
+    fn parse<T: serde::de::DeserializeOwned>(value: &Value) -> std::result::Result<T, String> {
+        serde_json::from_value(value.clone()).map_err(|e| e.to_string())
+    }
+    match kind {
+        DefinitionKind::VirtualEvents => parse::<VirtualEvent>(document)?.validate(),
+        DefinitionKind::PropertyRules => parse::<PropertyRule>(document)?.expression.validate().map(|_| ()),
+        DefinitionKind::LookupTables => parse::<LookupTable>(document)?.validate(rows),
+        DefinitionKind::EndpointPatterns => parse::<EndpointPattern>(document).map(|_| ()),
+    }
 }

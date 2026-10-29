@@ -20,6 +20,7 @@
 
 mod compile;
 mod compile_common;
+mod definition;
 mod error;
 mod formula;
 mod insight;
@@ -32,6 +33,7 @@ pub use compile::{
 pub use compile_common::{CompileContext, Parameter};
 pub use error::{InsightError, InsightProblem};
 pub use insight::*;
+pub use definition::*;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
