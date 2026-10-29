@@ -261,7 +261,12 @@ async fn real_breakdown_reaggregation_and_person_identity() {
         .execute(&reader)
         .await
         .unwrap();
-    assert_eq!(unique.series[0].breakdown, Some(BreakdownDimension::Value { value: json!("other") }));
+    assert_eq!(
+        unique.series[0].breakdown,
+        Some(BreakdownDimension::Value {
+            value: json!("other")
+        })
+    );
     assert_eq!(unique.series[0].buckets[0].value, Some(2.into()));
     assert_eq!(unique.series[1].breakdown, Some(BreakdownDimension::Other));
     assert_eq!(unique.series[1].buckets[0].value, Some(4.into()));

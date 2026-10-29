@@ -383,11 +383,28 @@ async fn real_previous_and_cumulative_alignment() {
         .await
         .unwrap();
     assert_eq!(integrated.series.len(), 2);
-    let head = integrated.series.iter().find(|series| series.breakdown == Some(BreakdownDimension::Value { value: json!("a") })).unwrap();
-    let other = integrated.series.iter().find(|series| series.breakdown == Some(BreakdownDimension::Other)).unwrap();
+    let head = integrated
+        .series
+        .iter()
+        .find(|series| series.breakdown == Some(BreakdownDimension::Value { value: json!("a") }))
+        .unwrap();
+    let other = integrated
+        .series
+        .iter()
+        .find(|series| series.breakdown == Some(BreakdownDimension::Other))
+        .unwrap();
     assert_eq!(head.label, "A / 2");
-    assert_eq!(head.buckets, vec![bucket("2026-03-28T23:00:00Z", 0.5), bucket("2026-03-29T22:00:00Z", 1.0)]);
-    assert_eq!(head.previous, Some(vec![bucket("2026-03-28T23:00:00Z", 0.5)]));
+    assert_eq!(
+        head.buckets,
+        vec![
+            bucket("2026-03-28T23:00:00Z", 0.5),
+            bucket("2026-03-29T22:00:00Z", 1.0)
+        ]
+    );
+    assert_eq!(
+        head.previous,
+        Some(vec![bucket("2026-03-28T23:00:00Z", 0.5)])
+    );
     assert_eq!(other.buckets, vec![bucket("2026-03-29T22:00:00Z", 0.5)]);
     assert_eq!(other.previous, Some(vec![]));
 
