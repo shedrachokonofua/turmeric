@@ -409,18 +409,26 @@ pub fn compile(
             let until_ms = millis(until)?;
             parameters.push(("since".to_owned(), Parameter::Int64(since_ms)));
             parameters.push(("until".to_owned(), Parameter::Int64(until_ms)));
-            let span = until_ms.saturating_sub(since_ms);
-            parameters.push(("span".to_owned(), Parameter::Int64(span)));
-            parameters.push((
-                "previous_since".to_owned(),
-                Parameter::Int64(since_ms.saturating_sub(span)),
-            ));
+            let (previous_since, shift) = if trends.compare_previous {
+                let span = until_ms.saturating_sub(since_ms);
+                parameters.push(("span".to_owned(), Parameter::Int64(span)));
+                parameters.push((
+                    "previous_since".to_owned(),
+                    Parameter::Int64(since_ms.saturating_sub(span)),
+                ));
+                (
+                    "fromUnixTimestamp64Milli({previous_since:Int64})".to_owned(),
+                    "bucket + {span:Int64}".to_owned(),
+                )
+            } else {
+                (String::new(), String::new())
+            };
             (
                 "fromUnixTimestamp64Milli({since:Int64})".to_owned(),
                 "fromUnixTimestamp64Milli({until:Int64})".to_owned(),
-                "fromUnixTimestamp64Milli({previous_since:Int64})".to_owned(),
+                previous_since,
                 "fromUnixTimestamp64Milli({since:Int64})".to_owned(),
-                "bucket + {span:Int64}".to_owned(),
+                shift,
             )
         }
         DateRange::Relative { count, unit } => {
@@ -435,7 +443,9 @@ pub fn compile(
                 Parameter::Int64(context.now.timestamp_millis()),
             ));
             parameters.push(("offset".to_owned(), Parameter::UInt32(count - 1)));
-            parameters.push(("length".to_owned(), Parameter::UInt32(*count)));
+            if trends.compare_previous {
+                parameters.push(("length".to_owned(), Parameter::UInt32(*count)));
+            }
             let current = format!(
                 "toStartOfInterval(toTimeZone(fromUnixTimestamp64Milli({{now:Int64}}), {{timezone:String}}), INTERVAL 1 {unit}, {{timezone:String}}) - INTERVAL {{offset:UInt32}} {unit}"
             );
