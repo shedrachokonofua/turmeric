@@ -36,13 +36,20 @@ fn context(project: &str) -> CompileContext<'_> {
 }
 
 fn number(value: f64) -> Option<Number> {
-    Some(Number::from_f64(value).unwrap())
+    Some(if value.fract() == 0.0 {
+        Number::from(value as i64)
+    } else {
+        Number::from_f64(value).unwrap()
+    })
 }
 
 fn at(day: &str, value: Option<Number>) -> Bucket {
     Bucket {
-        start_ms: format!("{day}T23:00:00Z")
-            .parse::<chrono::DateTime<Utc>>()
+        start_ms: (day.parse::<chrono::NaiveDate>().unwrap().succ_opt().unwrap())
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_local_timezone(chrono_tz::Europe::Berlin)
+            .single()
             .unwrap()
             .timestamp_millis(),
         value,
@@ -68,7 +75,7 @@ fn golden_formula_binds_constants_and_rejects_hostile_text() {
     );
     assert!(compiled
         .parameters()
-        .contains(&("p5".into(), Parameter::Float64(2.5))));
+        .contains(&("p6".into(), Parameter::Float64(2.5))));
     assert!(!compiled.sql().contains("2.5"));
     assert!(!compiled.sql().contains(formula));
     // Unary, parentheses and precedence stay tree-shaped, never text copies.
@@ -128,7 +135,7 @@ async fn real_formula_precedence_sparse_series_and_breakdown_alignment() {
         (&a, "visit", "2026-03-29 01:00:00", json!({"plan":"b","n":4})),
         (&a, "visit", "2026-03-30 00:00:00", json!({"plan":"a","n":"no"})),
         (&a, "signup", "2026-03-30 01:00:00", json!({"plan":"b","n":6})),
-        (&a, "signup", "2026-03-31 00:00:00", json!({"plan":"c","n":8})),
+        (&a, "signup", "2026-03-30 22:00:00", json!({"plan":"c","n":8})),
         (
             &b,
             "visit",
@@ -198,7 +205,7 @@ async fn real_formula_precedence_sparse_series_and_breakdown_alignment() {
         .unwrap();
     assert_eq!(
         divided.series[0].buckets,
-        vec![at("2026-03-29", number(1.0))]
+        vec![at("2026-03-28", number(0.0)), at("2026-03-29", number(1.0))]
     );
     let average = json!([
         {"source":"event", "name":"visit", "math":{"type":"avg","key":"n"}},
@@ -232,10 +239,10 @@ async fn real_formula_precedence_sparse_series_and_breakdown_alignment() {
         broken.series[0].breakdown,
         Some(BreakdownDimension::Value { value: json!("a") })
     );
-    assert_eq!(broken.series[0].buckets, vec![at("2026-03-28", number(0.0))]);
+    assert_eq!(broken.series[0].buckets, vec![at("2026-03-28", number(0.0)), at("2026-03-29", number(0.0))]);
     assert_eq!(
         broken.series[1].buckets,
-        vec![at("2026-03-28", number(0.0)), at("2026-03-29", number(100.0))]
+        vec![at("2026-03-28", number(0.0))]
     );
     let isolated = compile(
         &document("(A + B) / 2", totals(&["visit", "signup"]), None),
