@@ -16,6 +16,7 @@ stages:
   - prepare
   - check
   - test
+  - budget
   - images
 
 variables:
@@ -243,8 +244,11 @@ e2e:
       - e2e/benchmark-results
 
 runtime-budget:
-  stage: test
+  stage: budget
   extends: [.cargo-job, .services]
+  # Measure after the parallel build/service tests, not alongside their load.
+  # Clear .cargo-job's needs so stage ordering actually applies.
+  needs: null
   script:
     - (cd sdk/browser && bun install --frozen-lockfile && bun run build)
     - (cd ui && bun install --frozen-lockfile && bun run build)
