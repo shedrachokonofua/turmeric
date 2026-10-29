@@ -322,7 +322,7 @@ impl Control {
             "SELECT retention_days, network_retention_days, token_ttl_secs,
                     edge_config_max_age_secs, consent_mode, remote_config_version,
                     remote_config, max_events_per_day, max_replay_bytes_per_day,
-                    max_network_body_bytes_per_day, max_console_records_per_day
+                    max_network_body_bytes_per_day, max_console_records_per_day, timezone
              FROM project_settings WHERE project_id = $1",
         )
         .bind(project_id)
@@ -740,6 +740,8 @@ pub struct ProjectDetails {
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ProjectSettings {
+    /// IANA timezone used for query buckets; quota and usage days remain UTC.
+    pub timezone: String,
     pub retention_days: u32,
     pub network_retention_days: u32,
     pub token_ttl_secs: u32,
@@ -758,6 +760,7 @@ pub struct ProjectSettings {
 impl Default for ProjectSettings {
     fn default() -> Self {
         Self {
+            timezone: "UTC".to_owned(),
             retention_days: 30,
             network_retention_days: 30,
             token_ttl_secs: 3600,
@@ -775,6 +778,9 @@ impl Default for ProjectSettings {
 
 impl ProjectSettings {
     pub fn validate(&self) -> Result<()> {
+        self.timezone
+            .parse::<chrono_tz::Tz>()
+            .map_err(|_| invalid("project settings timezone must be a known IANA timezone"))?;
         if self.retention_days < 1 {
             return Err(invalid(
                 "project settings retention_days must be at least 1",
@@ -1012,8 +1018,8 @@ async fn insert_settings(
              project_id, retention_days, network_retention_days, token_ttl_secs,
              edge_config_max_age_secs, consent_mode, remote_config_version,
              remote_config, max_events_per_day, max_replay_bytes_per_day,
-             max_network_body_bytes_per_day, max_console_records_per_day
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+             max_network_body_bytes_per_day, max_console_records_per_day, timezone
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
     )
     .bind(project_id)
     .bind(settings.retention_days as i32)
@@ -1027,6 +1033,7 @@ async fn insert_settings(
     .bind(settings.max_replay_bytes_per_day)
     .bind(settings.max_network_body_bytes_per_day)
     .bind(settings.max_console_records_per_day)
+    .bind(&settings.timezone)
     .execute(&mut **transaction)
     .await?;
     Ok(())
@@ -1034,6 +1041,7 @@ async fn insert_settings(
 
 fn settings_from_row(row: &sqlx::postgres::PgRow) -> Result<ProjectSettings> {
     Ok(ProjectSettings {
+        timezone: row.get("timezone"),
         retention_days: u32_from(row, "retention_days")?,
         network_retention_days: u32_from(row, "network_retention_days")?,
         token_ttl_secs: u32_from(row, "token_ttl_secs")?,

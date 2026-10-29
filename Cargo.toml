@@ -29,6 +29,7 @@ axum = "0.8.9"
 base64 = "0.23.1"
 bytes = "1.12.1"
 chrono = { version = "0.4.45", features = ["serde"] }
+chrono-tz = "0.10.4"
 clickhouse = { version = "0.15.3", features = ["chrono", "uuid"] }
 clap = { version = "4.6.7", features = ["derive", "env"] }
 flate2 = "1.1.10"

@@ -143,6 +143,10 @@ impl Control {
             return Err(invalid("project.name must not be empty"));
         }
         let origins = patch.origins.as_deref().map(validate_origins).transpose()?;
+        let timezone = patch
+            .settings
+            .as_ref()
+            .map(|settings| settings.timezone.clone());
         let mut tx = self.pool.begin().await?;
         let org = project_org(&mut tx, id).await?;
         sqlx::query("UPDATE projects SET slug = COALESCE($2, slug), name = COALESCE($3, name) WHERE id = $1")
@@ -187,7 +191,7 @@ impl Control {
                 project: Some(id),
                 actor: actor.clone(),
                 resource_id: id,
-                details: AuditDetails::ProjectUpdated,
+                details: AuditDetails::ProjectUpdated { timezone },
             },
         )
         .await?;

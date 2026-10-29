@@ -13,6 +13,7 @@ pub struct ProjectVerification {
     /// Database project id. Quota admission keys reservations by this id,
     /// never by the token's ClickHouse project string.
     pub id: Uuid,
+    pub timezone: String,
     pub origins: Vec<String>,
     pub keys: BTreeMap<String, Vec<u8>>,
 }
@@ -62,6 +63,7 @@ impl ProjectCache {
             None => None,
             Some(id) => Some(Arc::new(ProjectVerification {
                 id,
+                timezone: self.control.settings(id).await?.timezone,
                 origins: self.control.origins(id).await?,
                 keys: self
                     .control
