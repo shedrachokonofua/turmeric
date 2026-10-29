@@ -587,9 +587,10 @@ pub fn compile(
     let aligned = if trends.compare_previous {
         // Shift the previous window onto current bucket instants, then keep a
         // previous bucket only when that instant exists in the current window.
-        // The inner query is read twice; each physical leaf stays guarded.
+        // The shifted value is a separate column so ClickHouse's alias
+        // substitution in WHERE cannot re-expand it through `bucket`.
         format!(
-            "SELECT series, window, if(window = 0, bucket, {shift}) AS bucket, value{dimension} FROM (\n{values}\n) WHERE window = 0 OR (series, if(window = 0, bucket, {shift}){dimension}) IN (SELECT series, bucket{dimension} FROM (\n{values}\n) WHERE window = 0)"
+            "SELECT series, window, aligned AS bucket, value{dimension} FROM (SELECT series, window, bucket, if(window = 0, bucket, {shift}) AS aligned, value{dimension} FROM (\n{values}\n)) WHERE window = 0 OR (series, aligned{dimension}) IN (SELECT series, bucket{dimension} FROM (\n{values}\n) WHERE window = 0)"
         )
     } else {
         values
