@@ -356,17 +356,42 @@ async fn real_clickhouse_trends_identity_isolation_dst_and_transport() {
     for (key, operator, values, expected) in [
         ("plan", "is", json!([{"type":"string","value":"paid"}]), 3),
         ("plan", "is", json!([{"type":"string","value":"old"}]), 0),
-        ("plan", "is_not", json!([{"type":"string","value":"old"},{"type":"string","value":"paid"}]), 0),
-        ("plan", "contains", json!([{"type":"string","value":"ai"}]), 3),
-        ("plan", "not_contains", json!([{"type":"string","value":"ai"}]), 0),
+        (
+            "plan",
+            "is_not",
+            json!([{"type":"string","value":"old"},{"type":"string","value":"paid"}]),
+            0,
+        ),
+        (
+            "plan",
+            "contains",
+            json!([{"type":"string","value":"ai"}]),
+            3,
+        ),
+        (
+            "plan",
+            "not_contains",
+            json!([{"type":"string","value":"ai"}]),
+            0,
+        ),
         ("plan", "regex", json!([{"type":"string","value":"^pa"}]), 3),
-        ("plan", "not_regex", json!([{"type":"string","value":"^pa"}]), 0),
+        (
+            "plan",
+            "not_regex",
+            json!([{"type":"string","value":"^pa"}]),
+            0,
+        ),
         ("score", "gt", json!([{"type":"number","value":7}]), 3),
         ("score", "gte", json!([{"type":"number","value":8}]), 3),
         ("score", "lt", json!([{"type":"number","value":8}]), 0),
         ("score", "lte", json!([{"type":"number","value":8}]), 3),
         ("flag", "is", json!([{"type":"bool","value":true}]), 3),
-        ("when", "gte", json!([{"type":"date_time","value":"2026-03-30T00:00:00Z"}]), 3),
+        (
+            "when",
+            "gte",
+            json!([{"type":"date_time","value":"2026-03-30T00:00:00Z"}]),
+            3,
+        ),
         ("plan", "is_set", json!([]), 3),
         ("nullable", "is_set", json!([]), 0),
         ("nullable", "is_not_set", json!([]), 3),
@@ -374,20 +399,40 @@ async fn real_clickhouse_trends_identity_isolation_dst_and_transport() {
         ("foreign_only", "is_set", json!([]), 0),
         ("score", "is", json!([{"type":"string","value":"8"}]), 0),
         ("flag", "is", json!([{"type":"number","value":1}]), 0),
-        ("plan", "lt", json!([{"type":"date_time","value":"2026-03-30T00:00:00Z"}]), 0),
+        (
+            "plan",
+            "lt",
+            json!([{"type":"date_time","value":"2026-03-30T00:00:00Z"}]),
+            0,
+        ),
     ] {
         let mut document = serde_json::to_value(insight(event)).unwrap();
-        document["filters"] = json!([{"source":"person","key":key,"operator":operator,"values":values}]);
+        document["filters"] =
+            json!([{"source":"person","key":key,"operator":operator,"values":values}]);
         let input: Insight = serde_json::from_value(document).unwrap();
         let compiled = compile(&input, context(&a)).unwrap();
         assert_eq!(compiled.sql().matches("FROM turmeric.events").count(), 2);
-        assert_eq!(compiled.sql().matches("WHERE project_id = {project:String}").count(), 2);
+        assert_eq!(
+            compiled
+                .sql()
+                .matches("WHERE project_id = {project:String}")
+                .count(),
+            2
+        );
         let result = compiled.execute(&reader).await.unwrap();
-        let total: u64 = result.series[0].buckets.iter().map(|b| b.value.as_ref().unwrap().as_u64().unwrap()).sum();
+        let total: u64 = result.series[0]
+            .buckets
+            .iter()
+            .map(|b| b.value.as_ref().unwrap().as_u64().unwrap())
+            .sum();
         assert_eq!(total, expected, "person {key} {operator}");
         // The nested profile source is guarded even without tenant row policies.
         let result = compiled.execute(&admin).await.unwrap();
-        let total: u64 = result.series[0].buckets.iter().map(|b| b.value.as_ref().unwrap().as_u64().unwrap()).sum();
+        let total: u64 = result.series[0]
+            .buckets
+            .iter()
+            .map(|b| b.value.as_ref().unwrap().as_u64().unwrap())
+            .sum();
         assert_eq!(total, expected, "admin person {key} {operator}");
     }
     for source in ["event", "person"] {
@@ -397,12 +442,20 @@ async fn real_clickhouse_trends_identity_isolation_dst_and_transport() {
         let compiled = compile(&input, context(&a)).unwrap();
         assert!(!compiled.sql().contains(hostile));
         let result = compiled.execute(&admin).await.unwrap();
-        let total: u64 = result.series[0].buckets.iter().map(|b| b.value.as_ref().unwrap().as_u64().unwrap()).sum();
+        let total: u64 = result.series[0]
+            .buckets
+            .iter()
+            .map(|b| b.value.as_ref().unwrap().as_u64().unwrap())
+            .sum();
         assert_eq!(total, 3, "injected {source} property");
         document["filters"] = json!([]);
         document["insight"]["series"][0]["math"] = json!({"type":"unique_property","key":hostile});
         let input: Insight = serde_json::from_value(document).unwrap();
-        let result = compile(&input, context(&a)).unwrap().execute(&reader).await.unwrap();
+        let result = compile(&input, context(&a))
+            .unwrap()
+            .execute(&reader)
+            .await
+            .unwrap();
         assert_eq!(result.series[0].buckets[0].value, Some(1.into()));
     }
     turmeric_chaccess::deprovision(&admin, &project)

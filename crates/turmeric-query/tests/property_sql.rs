@@ -31,20 +31,54 @@ fn aggregate_sql_goldens() {
 #[test]
 fn predicate_sql_goldens() {
     for (operator, value, comparison) in [
-        ("is", json!({"type":"string","value":"x"}), "JSONExtractString(properties, {p4:String}) = {p5:String}"),
-        ("contains", json!({"type":"string","value":"x"}), "position(JSONExtractString(properties, {p4:String}), {p5:String}) > 0"),
-        ("regex", json!({"type":"string","value":"x"}), "match(JSONExtractString(properties, {p4:String}), {p5:String})"),
-        ("is", json!({"type":"bool","value":true}), "JSONExtractBool(properties, {p4:String}) = {p5:Bool}"),
-        ("gte", json!({"type":"date_time","value":"2026-03-30T00:00:00Z"}), "parseDateTime64BestEffortOrNull(JSONExtractString(properties, {p4:String}), 3, 'UTC') >= fromUnixTimestamp64Milli({p5:Int64})"),
+        (
+            "is",
+            json!({"type":"string","value":"x"}),
+            "JSONExtractString(properties, {p4:String}) = {p5:String}",
+        ),
+        (
+            "contains",
+            json!({"type":"string","value":"x"}),
+            "position(JSONExtractString(properties, {p4:String}), {p5:String}) > 0",
+        ),
+        (
+            "regex",
+            json!({"type":"string","value":"x"}),
+            "match(JSONExtractString(properties, {p4:String}), {p5:String})",
+        ),
+        (
+            "is",
+            json!({"type":"bool","value":true}),
+            "JSONExtractBool(properties, {p4:String}) = {p5:Bool}",
+        ),
+        (
+            "gte",
+            json!({"type":"date_time","value":"2026-03-30T00:00:00Z"}),
+            "parseDateTime64BestEffortOrNull(JSONExtractString(properties, {p4:String}), 3, 'UTC') >= fromUnixTimestamp64Milli({p5:Int64})",
+        ),
     ] {
         let input: Insight = serde_json::from_value(json!({
             "version":1,"date_range":{"type":"absolute","since":"2026-03-28T00:00:00Z","until":"2026-03-31T00:00:00Z"},
             "filters":[{"source":"event","key":"k","operator":operator,"values":[value]}],
             "interval":"day","insight":{"kind":"trends","series":[{"source":"event","name":"visit","math":{"type":"total"}}],"display":"line"}
         })).unwrap();
-        let compiled = compile(&input, CompileContext { project_id:"a", timezone:"UTC", now:Utc::now() }).unwrap();
-        let guard = if value["type"] == "bool" { "Bool" } else { "String" };
-        let expected = format!(" AND ((JSONHas(properties, {{p4:String}}) AND JSONType(properties, {{p4:String}}) != 'Null') AND (ifNull((JSONType(properties, {{p4:String}}) = '{guard}') AND ({comparison}), 0)))");
+        let compiled = compile(
+            &input,
+            CompileContext {
+                project_id: "a",
+                timezone: "UTC",
+                now: Utc::now(),
+            },
+        )
+        .unwrap();
+        let guard = if value["type"] == "bool" {
+            "Bool"
+        } else {
+            "String"
+        };
+        let expected = format!(
+            " AND ((JSONHas(properties, {{p4:String}}) AND JSONType(properties, {{p4:String}}) != 'Null') AND (ifNull((JSONType(properties, {{p4:String}}) = '{guard}') AND ({comparison}), 0)))"
+        );
         assert!(compiled.sql().contains(&expected), "{}", compiled.sql());
     }
 }
