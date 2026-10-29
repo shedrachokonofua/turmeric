@@ -84,20 +84,14 @@ fn golden_previous_window_and_cumulative_sql() {
     };
     let relative = compile(&relative, context("project-a", "Europe/Berlin")).unwrap();
     let current = "toStartOfInterval(toTimeZone(fromUnixTimestamp64Milli({now:Int64}), {timezone:String}), INTERVAL 1 DAY, {timezone:String}) - INTERVAL {offset:UInt32} DAY";
+    let span = format!("({{now:Int64}} - toUnixTimestamp64Milli(toDateTime64({current}, 3)))");
     assert!(relative.sql().contains(&format!(
-        "ts >= {current} - INTERVAL {{length:UInt32}} DAY AND ts < {current}"
+        "ts >= fromUnixTimestamp64Milli(toUnixTimestamp64Milli(toDateTime64({current}, 3)) - {span}) AND ts < {current}"
     )));
-    assert!(relative.sql().contains(
-        "toUnixTimestamp64Milli(toDateTime64(toDateTime(bucket / 1000, {timezone:String}) + INTERVAL {length:UInt32} DAY, 3))"
-    ));
+    assert!(relative.sql().contains(&format!("bucket + {span}")));
     assert!(relative.sql().contains(
         "sum(JSONExtract(value, 'Nullable(Float64)')) OVER (PARTITION BY series, window ORDER BY bucket"
     ));
-    assert!(
-        relative
-            .parameters()
-            .contains(&("length".into(), Parameter::UInt32(2)))
-    );
     assert!(
         relative
             .parameters()
@@ -216,6 +210,9 @@ async fn real_previous_and_cumulative_alignment() {
             json!({"plan":"foreign","n":999}),
             "foreign",
         ),
+        (&a, "2026-04-01 11:00:00", json!({}), "kept"),
+        (&a, "2026-04-01 18:00:00", json!({}), "kept"),
+        (&a, "2026-04-02 06:00:00", json!({}), "kept"),
     ];
     for (project_id, ts, properties, person) in rows {
         admin
@@ -443,11 +440,9 @@ async fn real_previous_and_cumulative_alignment() {
     );
     assert_eq!(exact.series[0].previous, Some(Vec::new()));
 
-    // A relative window counts calendar units in the project timezone. The
-    // current window is [Mar 30 00:00, Mar 31 02:00) local and only Mar 30
-    // contains events. The previous Mar 28 local bucket shifts onto it
-    // despite the spring-shortened civil length; the Mar 29 previous bucket
-    // shifts into Mar 31, which has no current bucket.
+    // Relative starts remain local midnight, but the comparison uses the
+    // actual 26-hour exposure, not two complete calendar days. Shifting the
+    // previous local bucket starts by 26 hours misses the current midnight.
     let mut spring_relative = document(json!({"compare_previous": true, "cumulative": true}));
     spring_relative.date_range = DateRange::Relative {
         count: 2,
@@ -469,18 +464,10 @@ async fn real_previous_and_cumulative_alignment() {
         spring_relative.series[0].buckets,
         vec![bucket("2026-03-29T22:00:00Z", 2.0)]
     );
-    // The Mar 28 local bucket shifts onto the only current bucket with its
-    // window-local running total of one; the later previous bucket lands past
-    // the current range.
-    assert_eq!(
-        spring_relative.series[0].previous,
-        Some(vec![bucket("2026-03-29T22:00:00Z", 1.0)])
-    );
+    assert_eq!(spring_relative.series[0].previous, Some(Vec::new()));
 
-    // The current window is [Oct 26 00:00, Oct 27 01:00) local, the 25-hour
-    // Oct 25 having passed. Calendar alignment shifts the previous Oct 24
-    // local bucket across the fall-back onto the Oct 26 current bucket; the
-    // previous Oct 25 bucket shifts into Oct 27, which has no current bucket.
+    // After fall-back, this selected window is 25 hours long. Neither previous
+    // local-midnight bucket shifts onto the observed current local midnight.
     let mut fall_relative = document(json!({"compare_previous": true, "cumulative": true}));
     fall_relative.date_range = DateRange::Relative {
         count: 2,
@@ -502,14 +489,24 @@ async fn real_previous_and_cumulative_alignment() {
         fall_relative.series[0].buckets,
         vec![bucket("2026-10-25T23:00:00Z", 2.0)]
     );
-    assert_eq!(
-        fall_relative.series[0].previous,
-        Some(vec![bucket("2026-10-25T23:00:00Z", 1.0)])
-    );
+    assert_eq!(fall_relative.series[0].previous, Some(Vec::new()));
     assert_eq!(
         fall_relative.series[0].buckets[0].start_ms,
         instant("2026-10-25T23:00:00Z")
     );
+
+    // Noon, UTC: [Apr 2 00:00, 12:00) compares with [Apr 1 12:00, Apr 2 00:00).
+    // The 11:00 event is excluded; the 18:00 event aligns onto current 06:00.
+    let mut partial = document(json!({"compare_previous": true}));
+    partial.interval = turmeric_query::Interval::Hour;
+    partial.date_range = DateRange::Relative { count: 1, unit: RangeUnit::Day };
+    let partial = compile(&partial, CompileContext {
+        project_id: &a,
+        timezone: "UTC",
+        now: "2026-04-02T12:00:00Z".parse().unwrap(),
+    }).unwrap().execute(&reader).await.unwrap();
+    assert_eq!(partial.series[0].buckets, vec![bucket("2026-04-02T06:00:00Z", 1.0)]);
+    assert_eq!(partial.series[0].previous, Some(vec![bucket("2026-04-02T06:00:00Z", 1.0)]));
 
     let isolated = compile(
         &document(json!({"compare_previous": true, "cumulative": true})),

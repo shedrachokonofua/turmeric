@@ -390,8 +390,8 @@ pub fn compile(
         ),
     ];
     // The selected window and, when requested, the immediately preceding
-    // window of the same length. Relative length is N calendar units in the
-    // project timezone; absolute length is the exact `[since, until)` duration.
+    // window of the same elapsed length. Relative starts retain project-timezone
+    // calendar semantics; comparison duration is measured from that start to now.
     // Both windows are half-open and adjacent.
     let (since, until, previous_since, previous_until, shift) = match &insight.date_range {
         DateRange::Absolute { since, until } => {
@@ -440,20 +440,18 @@ pub fn compile(
                 Parameter::Int64(context.now.timestamp_millis()),
             ));
             parameters.push(("offset".to_owned(), Parameter::UInt32(count - 1)));
-            if trends.compare_previous {
-                parameters.push(("length".to_owned(), Parameter::UInt32(*count)));
-            }
             let current = format!(
                 "toStartOfInterval(toTimeZone(fromUnixTimestamp64Milli({{now:Int64}}), {{timezone:String}}), INTERVAL 1 {unit}, {{timezone:String}}) - INTERVAL {{offset:UInt32}} {unit}"
+            );
+            let span = format!(
+                "({{now:Int64}} - toUnixTimestamp64Milli(toDateTime64({current}, 3)))"
             );
             (
                 current.clone(),
                 "fromUnixTimestamp64Milli({now:Int64})".to_owned(),
-                format!("{current} - INTERVAL {{length:UInt32}} {unit}"),
+                format!("fromUnixTimestamp64Milli(toUnixTimestamp64Milli(toDateTime64({current}, 3)) - {span})"),
                 current,
-                format!(
-                    "toUnixTimestamp64Milli(toDateTime64(toDateTime(bucket / 1000, {{timezone:String}}) + INTERVAL {{length:UInt32}} {unit}, 3))"
-                ),
+                format!("bucket + {span}"),
             )
         }
     };

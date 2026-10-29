@@ -1057,13 +1057,13 @@ Control resource library prerequisites:
   `compare_previous` adds `previous` to each series: the same aggregation,
   formula and running total over the immediately preceding window of equal
   length. Without it, `previous` is omitted. The previous window is half-open
-  and adjacent. A relative window of N units starts N calendar units before
-  the current window's local start and ends at that start; calendar arithmetic
-  uses the project timezone, so DST changes the civil length but not the unit
-  count. An absolute window uses the exact `[since, until)` duration: its
-  previous bounds are `[since - duration, since)`, independent of timezone and
-  of calendar buckets. Each previous bucket is then shifted forward by that
-  same length (N calendar units, or the exact duration) and kept only when the
+  and adjacent. For both absolute and relative ranges, duration is the exact
+  elapsed time from the selected start to the selected end (captured `now` for
+  relative ranges). Previous bounds are `[start - duration, start)`. Relative
+  starts still use the project-timezone calendar rule, including partial current
+  units and DST; the previous window must not substitute N complete units for
+  that exposure. Bucket boundaries remain project-timezone calendar boundaries.
+  Each previous bucket is shifted forward by the exact duration and kept only when the
   shifted instant equals a current bucket of the same series and breakdown.
   A previous-only bucket, and a previous bucket shifted onto a missing current
   bucket, are omitted. Current buckets stay at their own instants and are not
