@@ -65,13 +65,17 @@ pub enum BreakdownDimension {
 pub struct SeriesResult {
     /// Stable zero-based position in the input series list.
     pub index: usize,
-    /// Original event name, never derived from SQL text.
+    /// Original event name, or the original formula text.
     pub label: String,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub breakdown: Option<BreakdownDimension>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub breakdown_label: Option<String>,
+    /// Selected window. With `compare_previous`, `previous` is the aligned
+    /// immediately preceding window; absent comparison omits it.
     pub buckets: Vec<Bucket>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub previous: Option<Vec<Bucket>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,7 +87,7 @@ pub struct TrendsResult {
 /// except a formula's outer alignment, which fills absent count-like series
 /// with zero and keeps undefined numeric aggregates null. Values retain integer
 /// counts and fractional math; undefined math, including division by zero, is
-/// null.
+/// null. Comparison and cumulative transforms run after that alignment.
 #[derive(Debug)]
 pub struct CompiledTrends {
     sql: String,
@@ -92,11 +96,14 @@ pub struct CompiledTrends {
     breakdown: bool,
     /// Original formula text when the result is one computed series.
     formula: Option<String>,
+    compare_previous: bool,
+    cumulative: bool,
 }
 
 #[derive(clickhouse::Row, Deserialize)]
 struct Row {
     series: u32,
+    window: u8,
     bucket: i64,
     value: String,
 }
@@ -104,6 +111,7 @@ struct Row {
 #[derive(clickhouse::Row, Deserialize)]
 struct BreakdownRow {
     series: u32,
+    window: u8,
     bucket: i64,
     value: String,
     dimension: String,
@@ -128,6 +136,15 @@ impl CompiledTrends {
     /// an absent avg, min, max or quantile stays null. Null propagates, and a
     /// bucket whose formula is null is omitted. A breakdown dimension that is
     /// null in every bucket is omitted.
+    ///
+    /// `compare_previous` repeats that result for the immediately preceding
+    /// equal-length window. Alignment shifts each previous bucket forward by
+    /// the window length (calendar units in the project timezone, or the exact
+    /// absolute duration). A previous bucket whose shifted instant is not a
+    /// current bucket is omitted, including a sparse current side. `cumulative`
+    /// is applied before that alignment: each window's running total restarts
+    /// at every series and breakdown, a null stays null, and later buckets
+    /// continue the total across omitted gaps.
     pub async fn execute(
         &self,
         reader: &clickhouse::Client,
@@ -150,7 +167,8 @@ impl CompiledTrends {
             for row in rows {
                 let value = parse_value(&row.value)?;
                 // A formula null in every bucket of a dimension is an absent
-                // category, not a plotted series.
+                // category, not a plotted series. Comparison keeps a dimension
+                // that is defined in either window.
                 if self.formula.is_some() && value.is_none() {
                     continue;
                 }
@@ -186,14 +204,22 @@ impl CompiledTrends {
                         breakdown: Some(dimension),
                         breakdown_label: Some(label),
                         buckets: Vec::new(),
+                        previous: self.compare_previous.then(Vec::new),
                     });
                 }
-                series.last_mut().unwrap().buckets.push(Bucket {
+                let target = series.last_mut().unwrap();
+                let buckets = if row.window == 0 {
+                    &mut target.buckets
+                } else {
+                    target.previous.as_mut().unwrap()
+                };
+                buckets.push(Bucket {
                     start_ms: row.bucket,
                     value,
                 });
             }
             return Ok(TrendsResult { series });
+
         }
         let rows = query.fetch_all::<Row>().await?;
         if let Some(formula) = &self.formula {
@@ -203,13 +229,19 @@ impl CompiledTrends {
                 breakdown: None,
                 breakdown_label: None,
                 buckets: Vec::new(),
+                previous: self.compare_previous.then(Vec::new),
             };
             for row in rows {
                 let value = parse_value(&row.value)?;
                 if value.is_none() {
                     continue;
                 }
-                result.buckets.push(Bucket {
+                let buckets = if row.window == 0 {
+                    &mut result.buckets
+                } else {
+                    result.previous.as_mut().unwrap()
+                };
+                buckets.push(Bucket {
                     start_ms: row.bucket,
                     value,
                 });
@@ -217,6 +249,7 @@ impl CompiledTrends {
             return Ok(TrendsResult {
                 series: vec![result],
             });
+
         }
         let mut series: Vec<_> = self
             .labels
@@ -228,10 +261,16 @@ impl CompiledTrends {
                 breakdown: None,
                 breakdown_label: None,
                 buckets: Vec::new(),
+                previous: self.compare_previous.then(Vec::new),
             })
             .collect();
         for row in rows {
-            series[row.series as usize].buckets.push(Bucket {
+            let buckets = if row.window == 0 {
+                &mut series[row.series as usize].buckets
+            } else {
+                series[row.series as usize].previous.as_mut().unwrap()
+            };
+            buckets.push(Bucket {
                 start_ms: row.bucket,
                 value: parse_value(&row.value)?,
             });
@@ -239,6 +278,7 @@ impl CompiledTrends {
         Ok(TrendsResult { series })
     }
 }
+
 
 // Table names and all expressions are private compiler-owned tokens. There is
 // deliberately no raw SQL source constructor: subqueries and future joins must
@@ -318,8 +358,6 @@ pub fn compile(
         (insight.filter_test_accounts, "test account filtering"),
         (!insight.bots.is_include(), "bot filtering"),
         (insight.sampling.is_some(), "sampling"),
-        (trends.compare_previous, "previous period comparison"),
-        (trends.cumulative, "cumulative series"),
     ] {
         if present {
             return Err(unsupported(name));
@@ -353,7 +391,11 @@ pub fn compile(
             Parameter::String(context.timezone.to_owned()),
         ),
     ];
-    let (since, until) = match &insight.date_range {
+    // The selected window and, when requested, the immediately preceding
+    // window of the same length. Relative length is N calendar units in the
+    // project timezone; absolute length is the exact `[since, until)` duration.
+    // Both windows are half-open and adjacent.
+    let (since, until, previous_since, previous_until, shift) = match &insight.date_range {
         DateRange::Absolute { since, until } => {
             let millis = |value: &str| {
                 DateTime::parse_from_rfc3339(value)
@@ -362,11 +404,22 @@ pub fn compile(
                         value: value.to_owned(),
                     })
             };
-            parameters.push(("since".to_owned(), Parameter::Int64(millis(since)?)));
-            parameters.push(("until".to_owned(), Parameter::Int64(millis(until)?)));
+            let since_ms = millis(since)?;
+            let until_ms = millis(until)?;
+            parameters.push(("since".to_owned(), Parameter::Int64(since_ms)));
+            parameters.push(("until".to_owned(), Parameter::Int64(until_ms)));
+            let span = until_ms.saturating_sub(since_ms);
+            parameters.push(("span".to_owned(), Parameter::Int64(span)));
+            parameters.push((
+                "previous_since".to_owned(),
+                Parameter::Int64(since_ms.saturating_sub(span)),
+            ));
             (
                 "fromUnixTimestamp64Milli({since:Int64})".to_owned(),
                 "fromUnixTimestamp64Milli({until:Int64})".to_owned(),
+                "fromUnixTimestamp64Milli({previous_since:Int64})".to_owned(),
+                "fromUnixTimestamp64Milli({since:Int64})".to_owned(),
+                "bucket + {span:Int64}".to_owned(),
             )
         }
         DateRange::Relative { count, unit } => {
@@ -381,18 +434,33 @@ pub fn compile(
                 Parameter::Int64(context.now.timestamp_millis()),
             ));
             parameters.push(("offset".to_owned(), Parameter::UInt32(count - 1)));
+            parameters.push(("length".to_owned(), Parameter::UInt32(*count)));
+            let current = format!(
+                "toStartOfInterval(toTimeZone(fromUnixTimestamp64Milli({{now:Int64}}), {{timezone:String}}), INTERVAL 1 {unit}, {{timezone:String}}) - INTERVAL {{offset:UInt32}} {unit}"
+            );
             (
-                format!(
-                    "toStartOfInterval(toTimeZone(fromUnixTimestamp64Milli({{now:Int64}}), {{timezone:String}}), INTERVAL 1 {unit}, {{timezone:String}}) - INTERVAL {{offset:UInt32}} {unit}"
-                ),
+                current.clone(),
                 "fromUnixTimestamp64Milli({now:Int64})".to_owned(),
+                format!("{current} - INTERVAL {{length:UInt32}} {unit}"),
+                current,
+                format!(
+                    "toUnixTimestamp64Milli(toDateTime64(toDateTime(bucket / 1000, {{timezone:String}}) + INTERVAL {{length:UInt32}} {unit}, 3))"
+                ),
             )
         }
     };
     let interval = insight.interval.as_str().to_ascii_uppercase();
+    let windows = if trends.compare_previous {
+        vec![
+            (0_u8, since.as_str(), until.as_str()),
+            (1, previous_since.as_str(), previous_until.as_str()),
+        ]
+    } else {
+        vec![(0, since.as_str(), until.as_str())]
+    };
     let source = Source::events().render();
     let filters = predicates(&insight.filters, &identity, &mut parameters)?;
-    let mut queries = Vec::with_capacity(trends.series.len());
+    let mut queries = Vec::with_capacity(trends.series.len() * windows.len());
     let mut zero_fill = Vec::with_capacity(trends.series.len());
     let mut labels = Vec::with_capacity(trends.series.len());
     for (index, series) in trends.series.iter().enumerate() {
@@ -441,29 +509,46 @@ pub fn compile(
         zero_fill.push(fills_zero);
         parameters.push((format!("event_{index}"), Parameter::String(name.clone())));
         labels.push(name.clone());
-        if let Some(breakdown) = &trends.breakdown {
-            queries.push(
-                BreakdownQuery {
-                    breakdown,
-                    limit: insight.limit.as_ref(),
-                    index,
-                    aggregation: &aggregation,
-                    source: &source,
-                    identity: &identity,
-                    since: &since,
-                    until: &until,
-                    filters: &filters,
-                    interval: &interval,
-                }
-                .render(&mut parameters),
-            );
-        } else {
-            queries.push(format!("SELECT toUInt32({index}) AS series, toUnixTimestamp64Milli(toDateTime64(toStartOfInterval(ts, INTERVAL 1 {interval}, {{timezone:String}}), 3)) AS bucket, ifNull(toJSONString({aggregation}), 'null') AS value\nFROM {source}\nWHERE event = {{event_{index}:String}} AND ts >= {since} AND ts < {until}{filters}\nGROUP BY bucket"));
+        for (window, since, until) in &windows {
+            let bucket = format!("toUnixTimestamp64Milli(toDateTime64(toStartOfInterval(ts, INTERVAL 1 {interval}, {{timezone:String}}), 3))");
+            if let Some(breakdown) = &trends.breakdown {
+                queries.push(
+                    BreakdownQuery {
+                        breakdown,
+                        limit: insight.limit.as_ref(),
+                        index,
+                        window: *window,
+                        aggregation: &aggregation,
+                        source: &source,
+                        identity: &identity,
+                        since,
+                        until,
+                        filters: &filters,
+                        interval: &interval,
+                        bucket: &bucket,
+                    }
+                    .render(&mut parameters),
+                );
+            } else {
+                queries.push(format!("SELECT toUInt32({index}) AS series, toUInt8({window}) AS window, {bucket} AS bucket, ifNull(toJSONString({aggregation}), 'null') AS value\nFROM {source}\nWHERE event = {{event_{index}:String}} AND ts >= {since} AND ts < {until}{filters}\nGROUP BY bucket"));
+            }
         }
     }
     let breakdown = trends.breakdown.is_some();
     let union = queries.join("\nUNION ALL\n");
-    let sql = if let Some(formula) = &formula {
+    let dimension = if breakdown { ", dimension" } else { "" };
+    let partition = format!(
+        "series{}window",
+        if breakdown { ", dimension, " } else { ", " }
+    );
+    let order = format!(
+        "series, {}window, bucket",
+        if breakdown { "dimension, " } else { "" }
+    );
+    // Formula alignment happens inside each window. Cumulative then totals
+    // those values before a previous bucket is shifted onto the current
+    // timeline, so a gap inside one window still carries the running total.
+    let base = if let Some(formula) = &formula {
         let expression = compile_formula::render(formula, &mut parameters);
         let columns = (0..trends.series.len())
             .map(|index| {
@@ -476,24 +561,41 @@ pub fn compile(
             })
             .collect::<Vec<_>>()
             .join(", ");
-        let dimension = if breakdown { ", dimension" } else { "" };
-        let order = if breakdown { "dimension, " } else { "" };
         format!(
-            "SELECT toUInt32(0) AS series, bucket, ifNull(toJSONString(({expression})), 'null') AS value{dimension} FROM (SELECT * FROM (SELECT bucket{dimension}, {columns} FROM (\n{union}\n) GROUP BY bucket{dimension})) ORDER BY {order}bucket"
+            "SELECT toUInt32(0) AS series, window, bucket, ifNull(toJSONString(({expression})), 'null') AS value{dimension} FROM (SELECT window, bucket{dimension}, {columns} FROM (\n{union}\n) GROUP BY window, bucket{dimension})"
         )
     } else {
-        format!(
-            "SELECT series, bucket, value{} FROM (\n{union}\n) ORDER BY series, {}bucket",
-            if breakdown { ", dimension" } else { "" },
-            if breakdown { "dimension, " } else { "" },
-        )
+        union
     };
+    // Null stays null and the following number resumes from the last total.
+    let values = if trends.cumulative {
+        format!(
+            "SELECT series, window, bucket, if(JSONExtract(value, 'Nullable(Float64)') IS NULL, value, ifNull(toJSONString(sum(JSONExtract(value, 'Nullable(Float64)')) OVER (PARTITION BY {partition} ORDER BY bucket ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)), 'null')) AS value{dimension} FROM (\n{base}\n)"
+        )
+    } else {
+        base
+    };
+    let aligned = if trends.compare_previous {
+        // Shift the previous window onto current bucket instants, then keep a
+        // previous bucket only when that instant exists in the current window.
+        // The inner query is read twice; each physical leaf stays guarded.
+        format!(
+            "SELECT series, window, if(window = 0, bucket, {shift}) AS bucket, value{dimension} FROM (\n{values}\n) WHERE window = 0 OR (series, if(window = 0, bucket, {shift}){dimension}) IN (SELECT series, bucket{dimension} FROM (\n{values}\n) WHERE window = 0)"
+        )
+    } else {
+        values
+    };
+    let sql = format!(
+        "SELECT series, window, bucket, value{dimension} FROM (\n{aligned}\n) ORDER BY {order}"
+    );
     Ok(CompiledTrends {
         sql,
         parameters,
         labels,
         breakdown,
         formula: trends.formula.clone().filter(|_| formula.is_some()),
+        compare_previous: trends.compare_previous,
+        cumulative: trends.cumulative,
     })
 }
 

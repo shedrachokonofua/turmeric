@@ -1033,6 +1033,11 @@ Control resource library prerequisites:
   bound Float64 constants, unary signs and binary `+ - * /`. `*` and `/` bind
   tighter than `+` and `-`, and both associate left to right. Parentheses and
   unary signs accepted by validation compile unchanged.
+  Transformations apply in a fixed order. Each input series is aggregated per
+  window first. A formula then aligns inside each window independently: the
+  union of that window's buckets, and with a breakdown the union of its
+  dimensions. `cumulative` then replaces each window's values with a running
+  total. `compare_previous` aligns last.
   Formula alignment is the union of buckets, and with a breakdown the union of
   dimensions, ordered as the breakdown contract orders dimensions and then by
   ascending bucket. A bucket present for any input series is present for the
@@ -1040,9 +1045,31 @@ Control resource library prerequisites:
   or quantile stays null, and null propagates through every operator. Division
   by zero or by null is null, not infinity and not a query error. A bucket
   whose formula is null is omitted. A breakdown dimension that is null in
-  every aligned bucket is omitted, so disjoint categories across event series
-  do not invent empty series. Different events with disjoint buckets still
-  align: the missing count side is zero.
+  every aligned bucket of both windows is omitted, so disjoint categories
+  across event series do not invent empty series. Different events with
+  disjoint buckets still align: the missing count side is zero.
+  A running total restarts for every output series, breakdown dimension and
+  window. It sums the values of that window in ascending bucket order,
+  including buckets that later alignment drops. Null stays null and does not
+  add; the next number continues from the last defined total, so a gap does
+  not reset the total. Integer inputs remain JSON integers until a fractional
+  value appears.
+  `compare_previous` adds `previous` to each series: the same aggregation,
+  formula and running total over the immediately preceding window of equal
+  length. Without it, `previous` is omitted. The previous window is half-open
+  and adjacent. A relative window of N units starts N calendar units before
+  the current window's local start and ends at that start; calendar arithmetic
+  uses the project timezone, so DST changes the civil length but not the unit
+  count. An absolute window uses the exact `[since, until)` duration: its
+  previous bounds are `[since - duration, since)`, independent of timezone and
+  of calendar buckets. Each previous bucket is then shifted forward by that
+  same length (N calendar units, or the exact duration) and kept only when the
+  shifted instant equals a current bucket of the same series and breakdown.
+  A previous-only bucket, and a previous bucket shifted onto a missing current
+  bucket, are omitted. Current buckets stay at their own instants and are not
+  dropped because the previous side is empty. Alignment happens after the
+  running total, so omitting an unaligned bucket does not change the totals of
+  the buckets that remain.
   Event and person property breakdowns return one series per observed dimension,
   retaining the input series index and event label. A formula keeps one series
   per aligned dimension and the formula label. Each has `breakdown` tagged
@@ -1052,16 +1079,17 @@ Control resource library prerequisites:
   property `other` has label `"other"` and is never the folded remainder.
   Without a breakdown these fields are omitted. Dimensions sort missing first,
   then synthetic other, then lexicographically by raw JSON bytes; buckets within
-  each dimension ascend by UTC instant. Person breakdowns use the same latest
-  identity-resolved nonempty snapshots as person filters; absent snapshots are
-  missing. Top-N is per input series across the complete selected window, ranked
-  by that series' math descending (undefined last), ties by dimension bytes.
-  The UInt32 limit and property keys are bound parameters. Remaining raw rows
-  fold into synthetic other before bucket aggregation: distincts, averages and
-  quantiles are recomputed, not summed from group aggregates. No remainder is
-  emitted when every dimension is retained. A formula then aligns those folded
-  series. A limit without a breakdown, group and cohort breakdowns, comparison
-  and cumulative remain unsupported.
+  each dimension ascend by UTC instant, current window before previous. Person
+  breakdowns use the same latest identity-resolved nonempty snapshots as person
+  filters; absent snapshots are missing. Top-N is per input series and per
+  window across that window, ranked by that series' math descending (undefined
+  last), ties by dimension bytes. The UInt32 limit and property keys are bound
+  parameters. Remaining raw rows fold into synthetic other before bucket
+  aggregation: distincts, averages and quantiles are recomputed, not summed
+  from group aggregates. No remainder is emitted when every dimension is
+  retained. A formula then aligns those folded series inside the window.
+  A limit without a breakdown, and group and cohort breakdowns, remain
+  unsupported.
   Event filters read `properties`; person filters read the latest nonempty
   `person_properties` snapshot by `(ts, uuid)` across guarded events grouped by
   resolved identity, independent of the chart window. There is no separate

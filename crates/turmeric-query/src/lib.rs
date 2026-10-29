@@ -12,6 +12,9 @@
 //! counts remain JSON numbers, and undefined numeric aggregates, null
 //! propagation and division by zero remain JSON null. A formula aligns the
 //! union of buckets and breakdown dimensions; omitted counts and sums are zero.
+//! Comparison and cumulative transforms then apply to those output series:
+//! the previous window is an equal-length period before the selected one, and
+//! a running total restarts per series, breakdown and window.
 //! Person predicates use the latest nonempty event profile per resolved identity;
 //! both outer events and nested profile reads carry the structural project guard.
 
