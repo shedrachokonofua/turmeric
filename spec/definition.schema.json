@@ -1,17 +1,367 @@
 {
-  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://turmeric.dev/spec/definition.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Definition PUT request",
-  "description": "PUT /api/v1/projects/{project UUID}/definitions/{virtual-events|property-rules|lookup-tables|endpoint-patterns}/{name}. Endpoint patterns use the URL-encoded pattern as name. Rows are permitted only for lookup tables. Semantic compilation is not performed by CRUD.",
+  "description": "PUT /api/v1/projects/{project UUID}/definitions/{virtual-events|property-rules|lookup-tables|endpoint-patterns}/{name}. The URL kind selects the alternative: endpoint patterns use the URL-encoded pattern as name and accept an empty document. Documents are closed typed data: unknown fields, including SQL, are rejected, and rows are only allowed for lookup tables. The API also enforces semantic rules (filter operator against value type, expression types, raw-only sources) and returns an RFC 9457 problem for invalid input.",
   "type": "object",
-  "additionalProperties": false,
-  "required": ["definition"],
   "properties": {
-    "definition": { "type": "object" },
+    "definition": {
+      "$ref": "#/$defs/DefinitionDocument"
+    },
     "rows": {
+      "description": "Only lookup tables accept rows. Omission replaces rows with an empty map.",
       "type": "object",
-      "description": "Replacement lookup rows keyed by lookup key; omitted means empty. Values may be any JSON value.",
-      "additionalProperties": true
+      "additionalProperties": {
+        "$ref": "#/$defs/FilterValue"
+      },
+      "default": {}
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "definition"
+  ],
+  "$defs": {
+    "DefinitionDocument": {
+      "description": "Exactly one definition document. The API kind selects the variant; the\ndeserializer dispatches on the variant's required field so a bad document\nnames the offending field rather than \"no variant matched\".",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/VirtualEvent"
+        },
+        {
+          "$ref": "#/$defs/PropertyRule"
+        },
+        {
+          "$ref": "#/$defs/LookupTable"
+        },
+        {
+          "$ref": "#/$defs/EndpointPattern"
+        }
+      ]
+    },
+    "EndpointPattern": {
+      "description": "Endpoint patterns are defined entirely by their name (the URL-encoded\npattern); the document carries no options.",
+      "type": "object",
+      "additionalProperties": false
+    },
+    "EventMatcher": {
+      "type": "object",
+      "properties": {
+        "event": {
+          "type": "string"
+        },
+        "filters": {
+          "description": "An empty list matches every occurrence of `event`.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/PropertyFilter"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "event"
+      ]
+    },
+    "Expression": {
+      "description": "A closed expression grammar. There is no cast, function-call or SQL node;\nmissing or mistyped source values are null, and null propagates.",
+      "oneOf": [
+        {
+          "description": "A constant carrying its own type.",
+          "type": "object",
+          "properties": {
+            "op": {
+              "type": "string",
+              "const": "literal"
+            },
+            "value": {
+              "$ref": "#/$defs/FilterValue"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "op",
+            "value"
+          ]
+        },
+        {
+          "description": "A raw property read, declared with the type it yields.",
+          "type": "object",
+          "properties": {
+            "op": {
+              "type": "string",
+              "const": "property"
+            },
+            "property": {
+              "$ref": "#/$defs/SourceProperty"
+            },
+            "value_type": {
+              "$ref": "#/$defs/ValueType"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "op",
+            "property",
+            "value_type"
+          ]
+        },
+        {
+          "description": "Lowercases a string; another type or null yields null.",
+          "type": "object",
+          "properties": {
+            "op": {
+              "type": "string",
+              "const": "lower"
+            },
+            "value": {
+              "$ref": "#/$defs/Expression"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "op",
+            "value"
+          ]
+        },
+        {
+          "description": "Adds two numbers; another type or null yields null.",
+          "type": "object",
+          "properties": {
+            "left": {
+              "$ref": "#/$defs/Expression"
+            },
+            "op": {
+              "type": "string",
+              "const": "add"
+            },
+            "right": {
+              "$ref": "#/$defs/Expression"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "op",
+            "left",
+            "right"
+          ]
+        }
+      ]
+    },
+    "FilterOperator": {
+      "type": "string",
+      "enum": [
+        "is",
+        "is_not",
+        "contains",
+        "not_contains",
+        "regex",
+        "not_regex",
+        "gt",
+        "gte",
+        "lt",
+        "lte",
+        "is_set",
+        "is_not_set"
+      ]
+    },
+    "FilterSource": {
+      "type": "string",
+      "enum": [
+        "event",
+        "person",
+        "group"
+      ]
+    },
+    "FilterValue": {
+      "description": "One typed filter datum. The tag is the type the operator is checked against.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "string"
+            },
+            "value": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "value"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "number"
+            },
+            "value": {
+              "type": "number",
+              "format": "double"
+            }
+          },
+          "required": [
+            "type",
+            "value"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "bool"
+            },
+            "value": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "type",
+            "value"
+          ]
+        },
+        {
+          "description": "RFC 3339 instant.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "date_time"
+            },
+            "value": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "value"
+          ]
+        }
+      ]
+    },
+    "LookupTable": {
+      "description": "A derived event property resolved through `lookup_rows`: exact string keys\nin, the declared type out. Missing, null and non-string sources, and\nmissing rows, yield null.",
+      "type": "object",
+      "properties": {
+        "source": {
+          "$ref": "#/$defs/SourceProperty"
+        },
+        "value_type": {
+          "$ref": "#/$defs/ValueType"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "source",
+        "value_type"
+      ]
+    },
+    "PropertyFilter": {
+      "description": "A typed comparison. The operator must be legal for the value's type;\n[`crate::validate`] rejects the rest. `values` holds the comparison data\nand is never interpreted as SQL.",
+      "type": "object",
+      "properties": {
+        "group_type": {
+          "description": "Group type key, required when `source` is `group` and otherwise absent.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "key": {
+          "description": "Property key. A leading `$` is a reserved property (`$browser`, `$pathname`).",
+          "type": "string"
+        },
+        "operator": {
+          "$ref": "#/$defs/FilterOperator"
+        },
+        "source": {
+          "description": "`event` reads the event payload, `person` the resolved person, `group`\na group property of `group_type`.",
+          "$ref": "#/$defs/FilterSource"
+        },
+        "values": {
+          "description": "Comparison data. Empty for `is_set` / `is_not_set`.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/FilterValue"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "source",
+        "key",
+        "operator"
+      ]
+    },
+    "PropertyRule": {
+      "description": "A derived event property. The definition name is the property name.",
+      "type": "object",
+      "properties": {
+        "expression": {
+          "$ref": "#/$defs/Expression"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "expression"
+      ]
+    },
+    "SourceProperty": {
+      "description": "A raw property read. `derived:<name>` references are not sources: rules\nand matchers read raw properties only, so derived dependencies cannot\nform cycles.",
+      "type": "object",
+      "properties": {
+        "group_type": {
+          "description": "Group type key, required only when `source` is `group`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "key": {
+          "description": "Raw property key. A leading `$` is a reserved property.",
+          "type": "string"
+        },
+        "source": {
+          "description": "`event` reads the event payload, `person` the resolved person, `group`\na group property of `group_type`.",
+          "$ref": "#/$defs/FilterSource"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "source",
+        "key"
+      ]
+    },
+    "ValueType": {
+      "type": "string",
+      "enum": [
+        "string",
+        "number",
+        "bool",
+        "date_time"
+      ]
+    },
+    "VirtualEvent": {
+      "description": "OR of matchers; each matcher ANDs a raw event name with its filters.",
+      "type": "object",
+      "properties": {
+        "matchers": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/EventMatcher"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "matchers"
+      ]
     }
   }
 }
