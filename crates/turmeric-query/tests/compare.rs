@@ -18,7 +18,7 @@ fn document(flags: serde_json::Value) -> Insight {
     serde_json::from_value(value).unwrap()
 }
 
-fn context(project: &str, timezone: &str) -> CompileContext<'_> {
+fn context<'a>(project: &'a str, timezone: &'a str) -> CompileContext<'a> {
     CompileContext {
         project_id: project,
         timezone,
@@ -89,9 +89,19 @@ fn golden_previous_window_and_cumulative_sql() {
     assert!(relative.sql().contains(
         "toUnixTimestamp64Milli(toDateTime64(toDateTime(bucket / 1000, {timezone:String}) + INTERVAL {length:UInt32} DAY, 3))"
     ));
-    assert!(relative.sql().contains("sum(JSONExtract(value, 'Nullable(Float64)')) OVER (PARTITION BY series, window ORDER BY bucket"));
-    assert!(relative.parameters().contains(&("length".into(), Parameter::UInt32(2))));
-    assert!(relative.parameters().contains(&("offset".into(), Parameter::UInt32(1))));
+    assert!(relative.sql().contains(
+        "sum(JSONExtract(value, 'Nullable(Float64)')) OVER (PARTITION BY series, window ORDER BY bucket"
+    ));
+    assert!(
+        relative
+            .parameters()
+            .contains(&("length".into(), Parameter::UInt32(2)))
+    );
+    assert!(
+        relative
+            .parameters()
+            .contains(&("offset".into(), Parameter::UInt32(1)))
+    );
 }
 
 #[test]
@@ -101,7 +111,9 @@ fn every_physical_source_in_previous_ranking_and_person_branches_is_guarded() {
     let turmeric_query::InsightKind::Trends(trends) = &mut input.insight else {
         unreachable!()
     };
-    trends.breakdown = Some(turmeric_query::Breakdown::Person { key: hostile.into() });
+    trends.breakdown = Some(turmeric_query::Breakdown::Person {
+        key: hostile.into(),
+    });
     input.limit = Some(turmeric_query::TopLimit {
         n: 1,
         other: turmeric_query::OtherBucket::Other,
@@ -118,7 +130,12 @@ fn every_physical_source_in_previous_ranking_and_person_branches_is_guarded() {
             .count()
     );
     assert!(!compiled.sql().contains(hostile));
-    assert!(compiled.parameters().iter().any(|(_, value)| value == &Parameter::String(hostile.into())));
+    assert!(
+        compiled
+            .parameters()
+            .iter()
+            .any(|(_, value)| value == &Parameter::String(hostile.into()))
+    );
 }
 
 #[tokio::test]
@@ -183,7 +200,10 @@ async fn real_previous_and_cumulative_alignment() {
         .await
         .unwrap();
     assert_eq!(compared.series[0].label, "visit");
-    assert_eq!(compared.series[0].previous, Some(vec![bucket("2026-03-29T23:00:00Z", 1.0)]));
+    assert_eq!(
+        compared.series[0].previous,
+        Some(vec![bucket("2026-03-29T23:00:00Z", 1.0)])
+    );
     // Mar 27 is the first previous day and has no current counterpart.
     assert_eq!(
         compared.series[0].buckets,
@@ -200,16 +220,25 @@ async fn real_previous_and_cumulative_alignment() {
         vec![bucket("2026-03-28T23:00:00Z", 1.0), bucket("2026-03-29T22:00:00Z", 3.0)]
     );
 
-    let both = run(json!({"compare_previous": true, "cumulative": true}), "Europe/Berlin")
-        .execute(&reader)
-        .await
-        .unwrap();
+    let both = run(
+        json!({"compare_previous": true, "cumulative": true}),
+        "Europe/Berlin",
+    )
+    .execute(&reader)
+    .await
+    .unwrap();
     // Previous raw values are 1 then 2. Alignment drops the first, but its
     // contribution remains in the shifted second bucket.
-    assert_eq!(both.series[0].previous, Some(vec![bucket("2026-03-29T23:00:00Z", 3.0)]));
+    assert_eq!(
+        both.series[0].previous,
+        Some(vec![bucket("2026-03-29T23:00:00Z", 3.0)])
+    );
     assert_eq!(
         both.series[0].buckets,
-        vec![bucket("2026-03-28T23:00:00Z", 1.0), bucket("2026-03-29T22:00:00Z", 3.0)]
+        vec![
+            bucket("2026-03-28T23:00:00Z", 1.0),
+            bucket("2026-03-29T22:00:00Z", 3.0),
+        ]
     );
 
     let broken = run(
@@ -222,22 +251,79 @@ async fn real_previous_and_cumulative_alignment() {
     .execute(&reader)
     .await
     .unwrap();
-    assert!(broken.series.iter().all(|series| series.label == "(A + B) / 2" && series.index == 0));
-    let plan_a = broken.series.iter().find(|series| series.breakdown == Some(BreakdownDimension::Value { value: json!("a") })).unwrap();
+    assert!(
+        broken
+            .series
+            .iter()
+            .all(|series| series.label == "(A + B) / 2" && series.index == 0)
+    );
+    let plan_a = broken
+        .series
+        .iter()
+        .find(|series| {
+            series.breakdown
+                == Some(BreakdownDimension::Value {
+                    value: json!("a"),
+                })
+        })
+        .unwrap();
     // Only visit exists, so each side of the formula is count/2. The omitted
     // Mar 27 value still carries into the aligned previous total.
-    assert_eq!(plan_a.buckets, vec![bucket("2026-03-28T23:00:00Z", 0.5), bucket("2026-03-29T22:00:00Z", 1.0)]);
-    assert_eq!(plan_a.previous, Some(vec![bucket("2026-03-29T23:00:00Z", 0.5)]));
+    assert_eq!(
+        plan_a.buckets,
+        vec![
+            bucket("2026-03-28T23:00:00Z", 0.5),
+            bucket("2026-03-29T22:00:00Z", 1.0)
+        ]
+    );
+    assert_eq!(
+        plan_a.previous,
+        Some(vec![bucket("2026-03-29T23:00:00Z", 0.5)])
+    );
 
-    let mut ranked = document(json!({"compare_previous": true, "breakdown": {"by":"event","key":"plan"}}));
-    ranked.limit = Some(turmeric_query::TopLimit { n: 1, other: turmeric_query::OtherBucket::Other });
-    let ranked = compile(&ranked, context(&a, "Europe/Berlin")).unwrap().execute(&reader).await.unwrap();
-    let head = ranked.series.iter().find(|series| series.breakdown == Some(BreakdownDimension::Value { value: json!("a") })).unwrap();
-    let other = ranked.series.iter().find(|series| series.breakdown == Some(BreakdownDimension::Other)).unwrap();
+    let mut ranked =
+        document(json!({"compare_previous": true, "breakdown": {"by":"event","key":"plan"}}));
+    ranked.limit = Some(turmeric_query::TopLimit {
+        n: 1,
+        other: turmeric_query::OtherBucket::Other,
+    });
+    let ranked = compile(&ranked, context(&a, "Europe/Berlin"))
+        .unwrap()
+        .execute(&reader)
+        .await
+        .unwrap();
+    let head = ranked
+        .series
+        .iter()
+        .find(|series| {
+            series.breakdown
+                == Some(BreakdownDimension::Value {
+                    value: json!("a"),
+                })
+        })
+        .unwrap();
+    let other = ranked
+        .series
+        .iter()
+        .find(|series| series.breakdown == Some(BreakdownDimension::Other))
+        .unwrap();
     // Plan `a` has two current events and plan `b` one, so top-1 keeps `a`
     // and folds the current `b` row into `other`.
-    assert_eq!(head.buckets.iter().map(|bucket| bucket.value.as_ref().unwrap().as_u64().unwrap()).sum::<u64>(), 2);
-    assert_eq!(other.buckets.iter().map(|bucket| bucket.value.as_ref().unwrap().as_u64().unwrap()).sum::<u64>(), 1);
+    assert_eq!(
+        head.buckets
+            .iter()
+            .map(|bucket| bucket.value.as_ref().unwrap().as_u64().unwrap())
+            .sum::<u64>(),
+        2
+    );
+    assert_eq!(
+        other
+            .buckets
+            .iter()
+            .map(|bucket| bucket.value.as_ref().unwrap().as_u64().unwrap())
+            .sum::<u64>(),
+        1
+    );
 
     // Spring forward is Mar 29 in Berlin: the previous local day is shorter
     // than 24 hours. Calendar alignment still maps it onto the current local
@@ -247,11 +333,21 @@ async fn real_previous_and_cumulative_alignment() {
         since: "2026-03-29T00:00:00Z".into(),
         until: "2026-03-30T00:00:00Z".into(),
     };
-    let spring = compile(&spring, context(&a, "Europe/Berlin")).unwrap().execute(&reader).await.unwrap();
+    let spring = compile(&spring, context(&a, "Europe/Berlin"))
+        .unwrap()
+        .execute(&reader)
+        .await
+        .unwrap();
     assert_eq!(spring.series[0].buckets.len(), 1);
     assert_eq!(spring.series[0].previous.as_ref().unwrap().len(), 1);
-    assert_eq!(spring.series[0].previous.as_ref().unwrap()[0].start_ms, spring.series[0].buckets[0].start_ms);
-    assert_ne!(spring.series[0].buckets[0].start_ms, instant("2026-03-29T00:00:00Z"));
+    assert_eq!(
+        spring.series[0].previous.as_ref().unwrap()[0].start_ms,
+        spring.series[0].buckets[0].start_ms
+    );
+    assert_ne!(
+        spring.series[0].buckets[0].start_ms,
+        instant("2026-03-29T00:00:00Z")
+    );
 
     // Fall back is Oct 25 in Berlin: the current local day is longer than 24
     // hours and contains two UTC events. Both stay in its one bucket, and the
@@ -261,12 +357,25 @@ async fn real_previous_and_cumulative_alignment() {
         since: "2026-10-25T00:00:00Z".into(),
         until: "2026-10-27T00:00:00Z".into(),
     };
-    let fall = compile(&fall, context(&a, "Europe/Berlin")).unwrap().execute(&reader).await.unwrap();
+    let fall = compile(&fall, context(&a, "Europe/Berlin"))
+        .unwrap()
+        .execute(&reader)
+        .await
+        .unwrap();
     assert_eq!(fall.series[0].buckets.len(), 2);
     assert_eq!(fall.series[0].buckets[0].value, Some(2.into()));
     assert_eq!(fall.series[0].buckets[1].value, Some(3.into()));
-    assert!(fall.series[0].buckets[1].start_ms - fall.series[0].buckets[0].start_ms > 24 * 60 * 60 * 1000);
-    assert_eq!(fall.series[0].previous, Some(vec![Bucket { start_ms: fall.series[0].buckets[0].start_ms, value: Some(2.into()) }]));
+    assert!(
+        fall.series[0].buckets[1].start_ms - fall.series[0].buckets[0].start_ms
+            > 24 * 60 * 60 * 1000
+    );
+    assert_eq!(
+        fall.series[0].previous,
+        Some(vec![Bucket {
+            start_ms: fall.series[0].buckets[0].start_ms,
+            value: Some(2.into())
+        }])
+    );
 
     // An absolute window shifts by its exact duration, not by calendar days.
     // The current five-hour window has events at 22:30 and 01:00. The previous
@@ -278,15 +387,39 @@ async fn real_previous_and_cumulative_alignment() {
         since: "2026-03-29T22:00:00Z".into(),
         until: "2026-03-30T03:00:00Z".into(),
     };
-    let exact = compile(&exact, context(&a, "Europe/Berlin")).unwrap().execute(&reader).await.unwrap();
-    assert_eq!(exact.series[0].buckets, vec![bucket("2026-03-29T22:00:00Z", 1.0), bucket("2026-03-30T01:00:00Z", 1.0)]);
-    assert_eq!(exact.series[0].previous, Some(vec![bucket("2026-03-30T01:00:00Z", 1.0)]));
-
-    let isolated = compile(&document(json!({"compare_previous": true, "cumulative": true})), context(&b, "Europe/Berlin"))
+    let exact = compile(&exact, context(&a, "Europe/Berlin"))
         .unwrap()
         .execute(&reader)
         .await
         .unwrap();
-    assert!(isolated.series.iter().all(|series| series.buckets.is_empty() && series.previous.as_ref().is_some_and(Vec::is_empty)));
-    turmeric_chaccess::deprovision(&admin, &project).await.unwrap();
+    assert_eq!(
+        exact.series[0].buckets,
+        vec![
+            bucket("2026-03-29T22:00:00Z", 1.0),
+            bucket("2026-03-30T01:00:00Z", 1.0)
+        ]
+    );
+    assert_eq!(
+        exact.series[0].previous,
+        Some(vec![bucket("2026-03-30T01:00:00Z", 1.0)])
+    );
+
+    let isolated = compile(
+        &document(json!({"compare_previous": true, "cumulative": true})),
+        context(&b, "Europe/Berlin"),
+    )
+    .unwrap()
+    .execute(&reader)
+    .await
+    .unwrap();
+    assert!(
+        isolated
+            .series
+            .iter()
+            .all(|series| series.buckets.is_empty()
+                && series.previous.as_ref().is_some_and(Vec::is_empty))
+    );
+    turmeric_chaccess::deprovision(&admin, &project)
+        .await
+        .unwrap();
 }

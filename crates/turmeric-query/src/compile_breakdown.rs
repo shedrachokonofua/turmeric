@@ -9,7 +9,6 @@ struct BreakdownQuery<'a> {
     since: &'a str,
     until: &'a str,
     filters: &'a str,
-    interval: &'a str,
     bucket: &'a str,
 }
 
@@ -26,7 +25,6 @@ impl BreakdownQuery<'_> {
             since,
             until,
             filters,
-            interval: _,
             bucket,
         } = self;
         let (json, key, join) = match breakdown {

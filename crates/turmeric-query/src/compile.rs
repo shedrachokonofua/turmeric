@@ -98,7 +98,6 @@ pub struct CompiledTrends {
     /// Original formula text when the result is one computed series.
     formula: Option<String>,
     compare_previous: bool,
-    cumulative: bool,
 }
 
 #[derive(clickhouse::Row, Deserialize)]
@@ -147,7 +146,6 @@ impl CompiledTrends {
     /// previous bucket whose shifted instant is not a current bucket of the
     /// same series and breakdown. That omission does not change totals already
     /// accumulated. Without `compare_previous`, `previous` is absent.
-
     pub async fn execute(
         &self,
         reader: &clickhouse::Client,
@@ -527,7 +525,6 @@ pub fn compile(
                         since,
                         until,
                         filters: &filters,
-                        interval: &interval,
                         bucket: &bucket,
                     }
                     .render(&mut parameters),
@@ -598,7 +595,6 @@ pub fn compile(
         breakdown,
         formula: trends.formula.clone().filter(|_| formula.is_some()),
         compare_previous: trends.compare_previous,
-        cumulative: trends.cumulative,
     })
 }
 
