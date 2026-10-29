@@ -477,7 +477,6 @@ async fn real_previous_and_cumulative_alignment() {
         Some(vec![bucket("2026-03-29T22:00:00Z", 1.0)])
     );
 
-
     // The current window is [Oct 26 00:00, Oct 27 01:00) local, the 25-hour
     // Oct 25 having passed. Calendar alignment shifts the previous Oct 24
     // local bucket across the fall-back onto the Oct 26 current bucket; the
