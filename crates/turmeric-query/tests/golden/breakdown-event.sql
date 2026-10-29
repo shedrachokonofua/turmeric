@@ -1,0 +1,3 @@
+SELECT series, bucket, value, dimension FROM (
+SELECT toUInt32(0) AS series, toUnixTimestamp64Milli(toDateTime64(toStartOfInterval(ts, INTERVAL 1 DAY, {timezone:String}), 3)) AS bucket, ifNull(toJSONString(count()), 'null') AS value, dimension FROM (SELECT *, raw_dimension AS dimension FROM (SELECT *, if(JSONHas(properties, {p5:String}), concat('v', JSONExtractRaw(properties, {p5:String})), 'm') AS raw_dimension FROM (SELECT * FROM turmeric.events WHERE project_id = {project:String}) WHERE event = {event_0:String} AND ts >= fromUnixTimestamp64Milli({since:Int64}) AND ts < fromUnixTimestamp64Milli({until:Int64}))) GROUP BY bucket, dimension
+) ORDER BY series, dimension, bucket

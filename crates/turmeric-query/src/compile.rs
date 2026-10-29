@@ -51,12 +51,26 @@ pub struct Bucket {
     pub value: Option<serde_json::Number>,
 }
 
+/// A typed property value, or the synthetic folded remainder. Missing and JSON
+/// null are separate dimensions; JSON values retain their original type.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum BreakdownDimension {
+    Missing,
+    Value { value: serde_json::Value },
+    Other,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SeriesResult {
     /// Stable zero-based position in the input series list.
     pub index: usize,
     /// Original event name, never derived from SQL text.
     pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub breakdown: Option<BreakdownDimension>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub breakdown_label: Option<String>,
     pub buckets: Vec<Bucket>,
 }
 
@@ -72,6 +86,7 @@ pub struct CompiledTrends {
     sql: String,
     parameters: Vec<(String, Parameter)>,
     labels: Vec<String>,
+    breakdown: bool,
 }
 
 #[derive(clickhouse::Row, Deserialize)]
@@ -79,6 +94,14 @@ struct Row {
     series: u32,
     bucket: i64,
     value: String,
+}
+
+#[derive(clickhouse::Row, Deserialize)]
+struct BreakdownRow {
+    series: u32,
+    bucket: i64,
+    value: String,
+    dimension: String,
 }
 
 impl CompiledTrends {
@@ -103,6 +126,42 @@ impl CompiledTrends {
         for (name, value) in &self.parameters {
             query = query.with_setting(format!("param_{name}"), value.transport());
         }
+        if self.breakdown {
+            let rows = query.fetch_all::<BreakdownRow>().await?;
+            let mut series: Vec<SeriesResult> = Vec::new();
+            for row in rows {
+                let dimension = match row.dimension.as_str() {
+                    "m" => BreakdownDimension::Missing,
+                    "o" => BreakdownDimension::Other,
+                    value => BreakdownDimension::Value {
+                        value: serde_json::from_str(&value[1..])
+                            .map_err(|e| clickhouse::error::Error::Custom(e.to_string()))?,
+                    },
+                };
+                if series.last().is_none_or(|s| {
+                    s.index != row.series as usize || s.breakdown.as_ref() != Some(&dimension)
+                }) {
+                    let label = match &dimension {
+                        BreakdownDimension::Missing => "(missing)".to_owned(),
+                        BreakdownDimension::Other => "other".to_owned(),
+                        BreakdownDimension::Value { value } => value.to_string(),
+                    };
+                    series.push(SeriesResult {
+                        index: row.series as usize,
+                        label: self.labels[row.series as usize].clone(),
+                        breakdown: Some(dimension),
+                        breakdown_label: Some(label),
+                        buckets: Vec::new(),
+                    });
+                }
+                series.last_mut().unwrap().buckets.push(Bucket {
+                    start_ms: row.bucket,
+                    value: serde_json::from_str(&row.value)
+                        .map_err(|e| clickhouse::error::Error::Custom(e.to_string()))?,
+                });
+            }
+            return Ok(TrendsResult { series });
+        }
         let rows = query.fetch_all::<Row>().await?;
         let mut series: Vec<_> = self
             .labels
@@ -111,6 +170,8 @@ impl CompiledTrends {
             .map(|(index, label)| SeriesResult {
                 index,
                 label: label.clone(),
+                breakdown: None,
+                breakdown_label: None,
                 buckets: Vec::new(),
             })
             .collect();
@@ -162,6 +223,7 @@ impl Source {
 }
 
 include!("compile_properties.rs");
+include!("compile_breakdown.rs");
 
 fn unsupported(feature: &str) -> InsightError {
     InsightError::Unsupported {
@@ -200,15 +262,23 @@ pub fn compile(
         (insight.filter_test_accounts, "test account filtering"),
         (!insight.bots.is_include(), "bot filtering"),
         (insight.sampling.is_some(), "sampling"),
-        (insight.limit.is_some(), "top-N"),
         (trends.formula.is_some(), "formulas"),
-        (trends.breakdown.is_some(), "breakdowns"),
         (trends.compare_previous, "previous period comparison"),
         (trends.cumulative, "cumulative series"),
     ] {
         if present {
             return Err(unsupported(name));
         }
+    }
+    if let Some(breakdown) = &trends.breakdown {
+        if !matches!(
+            breakdown,
+            crate::Breakdown::Event { .. } | crate::Breakdown::Person { .. }
+        ) {
+            return Err(unsupported("group/cohort breakdowns"));
+        }
+    } else if insight.limit.is_some() {
+        return Err(unsupported("top-N without breakdown"));
     }
     if trends.series.is_empty() || trends.series.len() > 26 {
         return Err(unsupported("series count outside 1..=26"));
@@ -303,15 +373,44 @@ pub fn compile(
         };
         parameters.push((format!("event_{index}"), Parameter::String(name.clone())));
         labels.push(name.clone());
-        queries.push(format!("SELECT toUInt32({index}) AS series, toUnixTimestamp64Milli(toDateTime64(toStartOfInterval(ts, INTERVAL 1 {interval}, {{timezone:String}}), 3)) AS bucket, ifNull(toJSONString({aggregation}), 'null') AS value\nFROM {source}\nWHERE event = {{event_{index}:String}} AND ts >= {since} AND ts < {until}{filters}\nGROUP BY bucket"));
+        if let Some(breakdown) = &trends.breakdown {
+            queries.push(
+                BreakdownQuery {
+                    breakdown,
+                    limit: insight.limit.as_ref(),
+                    index,
+                    aggregation: &aggregation,
+                    source: &source,
+                    identity: &identity,
+                    since: &since,
+                    until: &until,
+                    filters: &filters,
+                    interval: &interval,
+                }
+                .render(&mut parameters),
+            );
+        } else {
+            queries.push(format!("SELECT toUInt32({index}) AS series, toUnixTimestamp64Milli(toDateTime64(toStartOfInterval(ts, INTERVAL 1 {interval}, {{timezone:String}}), 3)) AS bucket, ifNull(toJSONString({aggregation}), 'null') AS value\nFROM {source}\nWHERE event = {{event_{index}:String}} AND ts >= {since} AND ts < {until}{filters}\nGROUP BY bucket"));
+        }
     }
     Ok(CompiledTrends {
         sql: format!(
-            "SELECT series, bucket, value FROM (\n{}\n) ORDER BY series, bucket",
-            queries.join("\nUNION ALL\n")
+            "SELECT series, bucket, value{} FROM (\n{}\n) ORDER BY series, {}bucket",
+            if trends.breakdown.is_some() {
+                ", dimension"
+            } else {
+                ""
+            },
+            queries.join("\nUNION ALL\n"),
+            if trends.breakdown.is_some() {
+                "dimension, "
+            } else {
+                ""
+            }
         ),
         parameters,
         labels,
+        breakdown: trends.breakdown.is_some(),
     })
 }
 

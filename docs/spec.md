@@ -1027,6 +1027,23 @@ Control resource library prerequisites:
   interpolation. Unique property counts exclude missing/null and retain JSON
   type distinctions. Property keys, comparison values and percentile levels
   are named parameters, not SQL fragments.
+  Event and person property breakdowns return one series per observed dimension,
+  retaining the input series index and event label. Each has `breakdown` tagged
+  by `kind`: `missing`, `value` (with the original JSON `value`, including null),
+  or synthetic `other`. `breakdown_label` is `(missing)`, the JSON serialization
+  of the property value, or literal `other`, respectively. Thus the string
+  property `other` has label `"other"` and is never the folded remainder.
+  Without a breakdown these fields are omitted. Dimensions sort missing first,
+  then synthetic other, then lexicographically by raw JSON bytes; buckets within
+  each dimension ascend by UTC instant. Person breakdowns use the same latest
+  identity-resolved nonempty snapshots as person filters; absent snapshots are
+  missing. Top-N is per input series across the complete selected window, ranked
+  by that series' math descending (undefined last), ties by dimension bytes.
+  The UInt32 limit and property keys are bound parameters. Remaining raw rows
+  fold into synthetic other before bucket aggregation: distincts, averages and
+  quantiles are recomputed, not summed from group aggregates. No remainder is
+  emitted when every dimension is retained. A limit without a breakdown, group
+  and cohort breakdowns, formulas, comparison and cumulative remain unsupported.
   Event filters read `properties`; person filters read the latest nonempty
   `person_properties` snapshot by `(ts, uuid)` across guarded events grouped by
   resolved identity, independent of the chart window. There is no separate
