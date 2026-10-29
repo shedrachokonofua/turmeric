@@ -107,6 +107,7 @@ async fn real_clickhouse_trends_identity_isolation_dst_and_transport() {
         #[derive(clickhouse::Row, serde::Serialize)]
         struct Seed<'a> {
             project_id: &'a str,
+            #[serde(with = "clickhouse::serde::uuid")]
             uuid: uuid::Uuid,
             event: &'a str,
             distinct_id: &'a str,
