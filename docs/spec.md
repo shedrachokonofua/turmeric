@@ -1004,6 +1004,25 @@ Control resource library prerequisites:
 - **Insight spec** (`spec/insight.schema.json`, versioned): the contract for every chart type. The UI edits specs, OpenTofu stores them, MCP agents fill them in, alerts and scouts evaluate them. v1 lives in `turmeric-query` as a tagged `insight.kind` of `trends`, `funnels`, `retention`, `paths`, `stickiness` or `lifecycle` (the §12 chart kinds; correlation and the other rows are not this document). Common fields are `version` (1), `date_range` (`absolute` or `relative`), `interval`, typed `filters` (operator plus typed values; the values are data and are never SQL), `filter_test_accounts`, `bots` (`include`, `exclude`, `only`), optional `sampling.factor` in `(0, 1]`, and optional top-N `limit` whose remainder bucket is the literal `other`. `validate` rejects a document that cannot mean a query: unknown version, a range that does not move forward or is empty, an interval finer than 1000 buckets, a formula that names a missing series letter or is not arithmetic over the series, a funnel with fewer than two steps or an exclusion outside them, retention brackets that are not strictly ascending, a path with no anchor for its direction, and a path-cleaning alias whose `\1`..`\9` names a group the pattern does not define. Failures are [`InsightError`](../crates/turmeric-query/src/error.rs), mapped to an RFC 9457 problem (`urn:turmeric:insight:<code>`, status 400) whose schema is `$defs/InsightProblem` in the same file. `spec/examples/insight-*.json` is one valid document per kind. The schema is generated from the types and fails CI when stale (`UPDATE_SPEC=1 cargo test -p turmeric-query insight_schema_is_current` rewrites it). This crate does not compile SQL.
   Trend formulas accept series letters (`A` through `Z`), decimal literals (`12`, `1.25`, `.25`), binary `+ - * /`, unary signs and nonempty parenthesized expressions. Whitespace separates tokens; implicit multiplication, exponent notation and trailing decimal points are not accepted. Validation checks complete operand/operator syntax without evaluating the expression.
 - **`turmeric-query`** compiles a spec to ClickHouse SQL. It adds the project guard, resolves identity via `dictGet`, expands virtual events, property rules and lookup tables, applies the bot taxonomy, buckets in the project's timezone, uses `windowFunnel` / `retention` / `sequenceMatch`, applies top-N with "other", substitutes materialized columns, and applies opt-in sampling with extrapolation (labelled in the UI). Compilation is not part of the spec contract above.
+  The initial public `compile(&Insight, CompileContext)` boundary revalidates the
+  document and supports event Trends total, exact unique persons (through
+  `turmeric_store::identity::resolution_sql`) and exact unique sessions. Other
+  features return `InsightError::Unsupported` / `InsightProblem`, never partial
+  results. Context carries the authenticated `ch_project_id`, stored IANA
+  timezone and one deterministic UTC clock instant; it is not document input.
+  Every table leaf is a project-guarded structural source, including nested
+  sources. All values use typed named HTTP query parameters. Only compiler
+  expressions and the validated identity dictionary name enter SQL text.
+  Absolute RFC3339 bounds are `[since, until)` instants at millisecond precision.
+  Relative N-unit windows start at the current local calendar unit boundary
+  minus N-1 units and end at the supplied clock instant (Monday-start weeks).
+  Buckets use `toStartOfInterval` in the project timezone, preserving DST days.
+  `CompiledTrends::execute` takes the existing authenticated project's reader
+  client; it does not provision credentials, cache, or create async jobs.
+  `TrendsResult` returns input-ordered series with zero-based index, original
+  event label and ordered `{start_ms, value}` buckets (UTC epoch milliseconds,
+  exact UInt64 counts). Empty buckets are omitted; display is presentation-only.
+  Row policies and reader resource limits remain mandatory defense in depth.
 - **Execution**: async jobs that can be cancelled (`KILL QUERY`); results cached by spec hash, project and data watermark (ClickHouse query cache plus in-process); per-tenant concurrency and scan limits.
 - **API rules for IaC**: every UI action is an API resource; stable IDs plus slugs; idempotent `PUT`; `If-Match` ETags; import by ID; write-only secrets; `managed_by` (resources owned by IaC are read-only in the UI); OpenAPI generated with `utoipa` into `spec/openapi.json`; RFC 9457 errors.
 - **Raw SQL** (editor, Grafana datasource): runs as the tenant's ClickHouse user.
