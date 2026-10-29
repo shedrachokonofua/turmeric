@@ -186,7 +186,12 @@ async fn real_clickhouse_trends_identity_isolation_dst_and_transport() {
     })
     .collect();
     let compiled = compile(&input, context(&a)).unwrap();
-    let before = compiled.execute(&reader).await.map(|turmeric_query::QueryResult::Trends(result)| result).unwrap();
+    let output = compiled.execute(&reader).await.unwrap();
+    let turmeric_query::QueryResult::Trends(before) = &output;
+    assert_eq!(
+        serde_json::to_value(&output).unwrap(),
+        serde_json::to_value(before).unwrap()
+    );
     let starts: Vec<_> = ["2026-03-28T23:00:00Z", "2026-03-29T22:00:00Z"]
         .into_iter()
         .map(|v| {
