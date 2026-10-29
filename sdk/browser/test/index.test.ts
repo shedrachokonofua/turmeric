@@ -54,9 +54,9 @@ async function instance(overrides: Partial<TurmericOptions> = {}) {
   return { turmeric, sent };
 }
 
-async function waitFor(condition: () => boolean, timeoutMs = 2000): Promise<void> {
+async function waitFor(condition: () => boolean | Promise<boolean>, timeoutMs = 2000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
-  while (!condition()) {
+  while (!(await condition())) {
     if (Date.now() > deadline) {
       throw new Error("condition not met before timeout");
     }
@@ -621,7 +621,7 @@ test("expired static tokens persist unload batches without sending credentials",
   });
   turmeric.capture("expired");
   handlers.get("pagehide")!();
-  await new Promise((resolve) => setTimeout(resolve, 20));
+  await waitFor(async () => (await outbox.scoped(JSON.stringify([INGEST, "p"])).pending()).length === 1);
   expect(await outbox.scoped(JSON.stringify([INGEST, "p"])).pending()).toHaveLength(1);
   expect(sends).toBe(0);
 });
