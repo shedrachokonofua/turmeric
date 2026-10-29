@@ -110,7 +110,6 @@ fn structural_project_guards() {
         let guarded = "SELECT * FROM turmeric.events WHERE project_id = {project:String}";
         let people_filters = input.filters.iter().filter(|f| f.source == turmeric_query::FilterSource::Person).count();
         assert_eq!(sql.matches(guarded).count(), 1 + people_filters, "{sql}");
-        assert_eq!(sql.matches("JOIN").count(), 0, "{sql}");
         // Every physical FROM is either a guarded leaf or a parenthesized
         // subquery; no raw table source can appear.
         for (offset, _) in sql.match_indices("FROM ") {

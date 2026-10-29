@@ -8,8 +8,6 @@ pub struct CompiledFunnels {
     sql: String,
     parameters: Vec<(String, Parameter)>,
     labels: Vec<String>,
-    /// Ordered and strict depend on the chronological row stream.
-    sequential: bool,
 }
 
 /// Per-step funnel counts, overall conversion and the loss from the previous
@@ -49,18 +47,12 @@ impl CompiledFunnels {
         &self.parameters
     }
 
-    /// Run with the existing reader client. `windowFunnel` is order-sensitive,
-    /// so ordered and strict execute single-threaded: the explicit per-person
-    /// chronological order must reach the aggregate as one stream. Everything
-    /// else is typed named parameters; no user value enters SQL text.
+    /// Execute using the authenticated project reader and bound parameters.
     async fn execute(
         &self,
         reader: &clickhouse::Client,
     ) -> Result<FunnelsResult, clickhouse::error::Error> {
         let mut query = reader.query(&self.sql);
-        if self.sequential {
-            query = query.with_setting("max_threads", "1");
-        }
         for (name, value) in &self.parameters {
             query = query.with_setting(format!("param_{name}"), value.transport());
         }
@@ -183,7 +175,7 @@ fn compile_funnels(
         FunnelOrder::Ordered | FunnelOrder::Strict => {
             let mode = match funnels.order {
                 FunnelOrder::Ordered => "",
-                FunnelOrder::Strict => ", 'strict'",
+                FunnelOrder::Strict => ", 'strict_order'",
                 FunnelOrder::Unordered => unreachable!(),
             };
             let conditions = conditions.join(", ");
@@ -244,6 +236,5 @@ fn compile_funnels(
         sql,
         parameters,
         labels,
-        sequential,
     })
 }
