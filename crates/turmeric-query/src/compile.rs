@@ -79,14 +79,19 @@ pub struct TrendsResult {
     pub series: Vec<SeriesResult>,
 }
 
-/// An immutable compiler product. Missing buckets are omitted, not zero-filled.
-/// Values retain integer counts and fractional math; undefined math is null.
+/// An immutable compiler product. Missing buckets are omitted, not zero-filled,
+/// except a formula's outer alignment, which fills absent count-like series
+/// with zero and keeps undefined numeric aggregates null. Values retain integer
+/// counts and fractional math; undefined math, including division by zero, is
+/// null.
 #[derive(Debug)]
 pub struct CompiledTrends {
     sql: String,
     parameters: Vec<(String, Parameter)>,
     labels: Vec<String>,
     breakdown: bool,
+    /// Original formula text when the result is one computed series.
+    formula: Option<String>,
 }
 
 #[derive(clickhouse::Row, Deserialize)]
@@ -115,6 +120,14 @@ impl CompiledTrends {
     /// Run with the existing reader client (tenant row policy and resource limits
     /// remain defense in depth). Parameters use HTTP `param_*` options, never
     /// client-side positional substitution. No caching or background job is used.
+    ///
+    /// A formula returns one series at index 0, labelled with the original
+    /// formula text. Buckets are the union of the input buckets; with a
+    /// breakdown, dimensions are the union of observed dimensions, ordered as
+    /// the breakdown contract orders them. An absent count or sum is zero and
+    /// an absent avg, min, max or quantile stays null. Null propagates, and a
+    /// bucket whose formula is null is omitted. A breakdown dimension that is
+    /// null in every bucket is omitted.
     pub async fn execute(
         &self,
         reader: &clickhouse::Client,
@@ -126,20 +139,35 @@ impl CompiledTrends {
         for (name, value) in &self.parameters {
             query = query.with_setting(format!("param_{name}"), value.transport());
         }
+        let parse_value = |raw: &str| -> Result<Option<serde_json::Number>, clickhouse::error::Error> {
+            serde_json::from_str(raw).map_err(|e| clickhouse::error::Error::Custom(e.to_string()))
+        };
         if self.breakdown {
             let rows = query.fetch_all::<BreakdownRow>().await?;
             let mut series: Vec<SeriesResult> = Vec::new();
             for row in rows {
+                let value = parse_value(&row.value)?;
+                // A formula null in every bucket of a dimension is an absent
+                // category, not a plotted series.
+                if self.formula.is_some() && value.is_none() {
+                    continue;
+                }
                 let dimension = match row.dimension.as_str() {
                     "m" => BreakdownDimension::Missing,
                     "o" => BreakdownDimension::Other,
-                    value => BreakdownDimension::Value {
-                        value: serde_json::from_str(&value[1..])
-                            .map_err(|e| clickhouse::error::Error::Custom(e.to_string()))?,
+                    raw => BreakdownDimension::Value {
+                        value: serde_json::from_str(&raw[1..]).map_err(|e| {
+                            clickhouse::error::Error::Custom(e.to_string())
+                        })?,
                     },
                 };
+                let index = if self.formula.is_some() {
+                    0
+                } else {
+                    row.series as usize
+                };
                 if series.last().is_none_or(|s| {
-                    s.index != row.series as usize || s.breakdown.as_ref() != Some(&dimension)
+                    s.index != index || s.breakdown.as_ref() != Some(&dimension)
                 }) {
                     let label = match &dimension {
                         BreakdownDimension::Missing => "(missing)".to_owned(),
@@ -147,8 +175,12 @@ impl CompiledTrends {
                         BreakdownDimension::Value { value } => value.to_string(),
                     };
                     series.push(SeriesResult {
-                        index: row.series as usize,
-                        label: self.labels[row.series as usize].clone(),
+                        index,
+                        label: if let Some(formula) = &self.formula {
+                            formula.clone()
+                        } else {
+                            self.labels[row.series as usize].clone()
+                        },
                         breakdown: Some(dimension),
                         breakdown_label: Some(label),
                         buckets: Vec::new(),
@@ -156,13 +188,34 @@ impl CompiledTrends {
                 }
                 series.last_mut().unwrap().buckets.push(Bucket {
                     start_ms: row.bucket,
-                    value: serde_json::from_str(&row.value)
-                        .map_err(|e| clickhouse::error::Error::Custom(e.to_string()))?,
+                    value,
                 });
             }
             return Ok(TrendsResult { series });
         }
         let rows = query.fetch_all::<Row>().await?;
+        if let Some(formula) = &self.formula {
+            let mut result = SeriesResult {
+                index: 0,
+                label: formula.clone(),
+                breakdown: None,
+                breakdown_label: None,
+                buckets: Vec::new(),
+            };
+            for row in rows {
+                let value = parse_value(&row.value)?;
+                if value.is_none() {
+                    continue;
+                }
+                result.buckets.push(Bucket {
+                    start_ms: row.bucket,
+                    value,
+                });
+            }
+            return Ok(TrendsResult {
+                series: vec![result],
+            });
+        }
         let mut series: Vec<_> = self
             .labels
             .iter()
@@ -178,8 +231,7 @@ impl CompiledTrends {
         for row in rows {
             series[row.series as usize].buckets.push(Bucket {
                 start_ms: row.bucket,
-                value: serde_json::from_str(&row.value)
-                    .map_err(|e| clickhouse::error::Error::Custom(e.to_string()))?,
+                value: parse_value(&row.value)?,
             });
         }
         Ok(TrendsResult { series })
@@ -223,7 +275,7 @@ impl Source {
 }
 
 include!("compile_properties.rs");
-include!("compile_breakdown.rs");
+include!("compile_formula.rs");
 
 fn unsupported(feature: &str) -> InsightError {
     InsightError::Unsupported {
@@ -262,7 +314,6 @@ pub fn compile(
         (insight.filter_test_accounts, "test account filtering"),
         (!insight.bots.is_include(), "bot filtering"),
         (insight.sampling.is_some(), "sampling"),
-        (trends.formula.is_some(), "formulas"),
         (trends.compare_previous, "previous period comparison"),
         (trends.cumulative, "cumulative series"),
     ] {
@@ -270,6 +321,11 @@ pub fn compile(
             return Err(unsupported(name));
         }
     }
+    let formula = trends
+        .formula
+        .as_deref()
+        .map(|formula| crate::formula::parse(formula, trends.series.len()))
+        .transpose()?;
     if let Some(breakdown) = &trends.breakdown {
         if !matches!(
             breakdown,
@@ -333,44 +389,51 @@ pub fn compile(
     let source = Source::events().render();
     let filters = predicates(&insight.filters, &identity, &mut parameters)?;
     let mut queries = Vec::with_capacity(trends.series.len());
-    let mut labels = Vec::with_capacity(trends.series.len());
+    let mut zero_fill = Vec::with_capacity(trends.series.len());
     for (index, series) in trends.series.iter().enumerate() {
         let Series::Event { name, math } = series else {
             return Err(unsupported("definition expansion"));
         };
-        let aggregation = match math {
-            Math::Total => "count()".to_owned(),
-            Math::UniquePersons => format!("uniqExact({identity})"),
-            Math::UniqueSessions => "uniqExact(session_id)".to_owned(),
+        let (aggregation, fills_zero) = match math {
+            Math::Total => ("count()".to_owned(), true),
+            Math::UniquePersons => (format!("uniqExact({identity})"), true),
+            Math::UniqueSessions => ("uniqExact(session_id)".to_owned(), true),
             Math::UniqueProperty { key } => {
                 let key = bind(&mut parameters, Parameter::String(key.clone()));
-                format!(
-                    "uniqExactIf(JSONExtractRaw(properties, {key}), JSONHas(properties, {key}) AND JSONType(properties, {key}) != 'Null')"
+                (
+                    format!(
+                        "uniqExactIf(JSONExtractRaw(properties, {key}), JSONHas(properties, {key}) AND JSONType(properties, {key}) != 'Null')"
+                    ),
+                    true,
                 )
             }
             math => {
-                let (key, function) = match math {
-                    Math::Sum { key } => (key, "sum".to_owned()),
-                    Math::Avg { key } => (key, "avgOrNull".to_owned()),
-                    Math::Min { key } => (key, "minOrNull".to_owned()),
-                    Math::Max { key } => (key, "maxOrNull".to_owned()),
-                    Math::Median { key } => (key, "quantileExactInclusiveOrNull(0.5)".to_owned()),
+                let (key, function, fills_zero) = match math {
+                    Math::Sum { key } => (key, "sum".to_owned(), true),
+                    Math::Avg { key } => (key, "avgOrNull".to_owned(), false),
+                    Math::Min { key } => (key, "minOrNull".to_owned(), false),
+                    Math::Max { key } => (key, "maxOrNull".to_owned(), false),
+                    Math::Median { key } => {
+                        (key, "quantileExactInclusiveOrNull(0.5)".to_owned(), false)
+                    }
                     Math::Percentile { key, p } => {
                         let p = bind(&mut parameters, Parameter::Float64(f64::from(*p) / 100.0));
-                        (key, format!("quantileExactInclusiveOrNull({p})"))
+                        (key, format!("quantileExactInclusiveOrNull({p})"), false)
                     }
                     _ => unreachable!(),
                 };
                 let key = bind(&mut parameters, Parameter::String(key.clone()));
                 let number = numeric("properties", &key);
                 let aggregate = format!("{function}({number})");
-                if matches!(math, Math::Sum { .. }) {
+                let aggregation = if matches!(math, Math::Sum { .. }) {
                     format!("ifNull({aggregate}, 0)")
                 } else {
                     aggregate
-                }
+                };
+                (aggregation, fills_zero)
             }
         };
+        zero_fill.push(fills_zero);
         parameters.push((format!("event_{index}"), Parameter::String(name.clone())));
         labels.push(name.clone());
         if let Some(breakdown) = &trends.breakdown {
@@ -393,24 +456,38 @@ pub fn compile(
             queries.push(format!("SELECT toUInt32({index}) AS series, toUnixTimestamp64Milli(toDateTime64(toStartOfInterval(ts, INTERVAL 1 {interval}, {{timezone:String}}), 3)) AS bucket, ifNull(toJSONString({aggregation}), 'null') AS value\nFROM {source}\nWHERE event = {{event_{index}:String}} AND ts >= {since} AND ts < {until}{filters}\nGROUP BY bucket"));
         }
     }
+    let breakdown = trends.breakdown.is_some();
+    let union = queries.join("\nUNION ALL\n");
+    let sql = if let Some(formula) = &formula {
+        let expression = compile_formula::render(formula, &mut parameters);
+        let columns = (0..trends.series.len())
+            .map(|index| {
+                let absent = if zero_fill[index] { "0" } else { "NULL" };
+                format!(
+                    "anyIf(JSONExtract(value, 'Nullable(Float64)'), series = {index}) AS present_{index}, if(countIf(series = {index}) = 0, {absent}, present_{index}) AS s{index}"
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let dimension = if breakdown { ", dimension" } else { "" };
+        format!(
+            "SELECT toUInt32(0) AS series, bucket, ifNull(toJSONString(({expression})), 'null') AS value{dimension} FROM (SELECT bucket{dimension}, {columns} FROM (\n{union}\n) GROUP BY bucket{dimension}) ORDER BY {order}bucket",
+            dimension = dimension,
+            order = if breakdown { "dimension, " } else { "" },
+        )
+    } else {
+        format!(
+            "SELECT series, bucket, value{} FROM (\n{union}\n) ORDER BY series, {}bucket",
+            if breakdown { ", dimension" } else { "" },
+            if breakdown { "dimension, " } else { "" },
+        )
+    };
     Ok(CompiledTrends {
-        sql: format!(
-            "SELECT series, bucket, value{} FROM (\n{}\n) ORDER BY series, {}bucket",
-            if trends.breakdown.is_some() {
-                ", dimension"
-            } else {
-                ""
-            },
-            queries.join("\nUNION ALL\n"),
-            if trends.breakdown.is_some() {
-                "dimension, "
-            } else {
-                ""
-            }
-        ),
+        sql,
         parameters,
         labels,
-        breakdown: trends.breakdown.is_some(),
+        breakdown,
+        formula: trends.formula.clone().filter(|_| formula.is_some()),
     })
 }
 

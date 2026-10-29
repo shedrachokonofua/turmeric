@@ -197,84 +197,9 @@ fn operator_allows(op: FilterOperator, value: &FilterValue) -> bool {
     }
 }
 
-/// Parse arithmetic syntax without evaluating it. Each token must be valid in
-/// operand or operator position; parentheses contain a complete expression.
+/// The shared grammar in [`crate::formula`] is the only formula syntax.
 fn check_formula(formula: &str, series: usize) -> Result<(), InsightError> {
-    let syntax = || InsightError::FormulaSyntax {
-        formula: formula.to_owned(),
-    };
-    let bytes = formula.as_bytes();
-    let mut i = 0;
-    let mut depth = 0usize;
-    let mut operand = true;
-    let mut saw_series = false;
-    while i < bytes.len() {
-        let c = bytes[i];
-        if c.is_ascii_whitespace() {
-            i += 1;
-            continue;
-        }
-        if operand {
-            match c {
-                b'+' | b'-' => i += 1, // Unary sign still requires an operand.
-                b'(' => {
-                    depth += 1;
-                    i += 1;
-                }
-                b'A'..=b'Z' => {
-                    if usize::from(c - b'A') >= series {
-                        return Err(InsightError::UnknownSeries {
-                            formula: formula.to_owned(),
-                            letter: c as char,
-                        });
-                    }
-                    saw_series = true;
-                    operand = false;
-                    i += 1;
-                }
-                b'0'..=b'9' | b'.' => {
-                    // Decimal literal: digits, optionally followed by a dot
-                    // and digits; a leading dot requires following digits.
-                    while i < bytes.len() && bytes[i].is_ascii_digit() {
-                        i += 1;
-                    }
-                    if bytes.get(i) == Some(&b'.') {
-                        i += 1;
-                        let fraction = i;
-                        while i < bytes.len() && bytes[i].is_ascii_digit() {
-                            i += 1;
-                        }
-                        if i == fraction {
-                            return Err(syntax());
-                        }
-                    }
-                    operand = false;
-                }
-                _ => return Err(syntax()),
-            }
-        } else {
-            match c {
-                b'+' | b'-' | b'*' | b'/' => {
-                    operand = true;
-                    i += 1;
-                }
-                b')' if depth > 0 => {
-                    depth -= 1;
-                    i += 1;
-                }
-                _ => return Err(syntax()),
-            }
-        }
-    }
-    if operand || depth != 0 {
-        return Err(syntax());
-    }
-    if !saw_series {
-        return Err(InsightError::FormulaWithoutSeries {
-            formula: formula.to_owned(),
-        });
-    }
-    Ok(())
+    crate::formula::parse(formula, series).map(|_| ())
 }
 
 fn check_brackets(brackets: &[u32], unit: RetentionUnit) -> Result<(), InsightError> {

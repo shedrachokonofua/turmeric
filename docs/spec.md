@@ -1021,14 +1021,31 @@ Control resource library prerequisites:
   client; it does not provision credentials, cache, or create async jobs.
   `TrendsResult` returns input-ordered series with zero-based index, original
   event label and ascending `{start_ms, value}` buckets (UTC epoch milliseconds).
-  Values are JSON numbers (integer counts or fractional math); undefined math
-  is null. Numeric math excludes missing, null and nonnumeric JSON values;
-  sum explicitly coalesces an all-null aggregate to zero. Median and percentiles use exact inclusive
-  interpolation. Unique property counts exclude missing/null and retain JSON
-  type distinctions. Property keys, comparison values and percentile levels
-  are named parameters, not SQL fragments.
+  A formula replaces those series with one series at index 0 whose label is the
+  original formula text. Values are JSON numbers (integer counts or fractional
+  math); undefined math is null. Numeric math excludes missing, null and
+  nonnumeric JSON values; sum explicitly coalesces an all-null aggregate to
+  zero. Median and percentiles use exact inclusive interpolation. Unique
+  property counts exclude missing/null and retain JSON type distinctions.
+  Property keys, comparison values, percentile levels and formula constants
+  are named parameters, not SQL fragments. Formula text never enters SQL: the
+  compiler parses the validation grammar into a tree of series references,
+  bound Float64 constants, unary signs and binary `+ - * /`. `*` and `/` bind
+  tighter than `+` and `-`, and both associate left to right. Parentheses and
+  unary signs accepted by validation compile unchanged.
+  Formula alignment is the union of buckets, and with a breakdown the union of
+  dimensions, ordered as the breakdown contract orders dimensions and then by
+  ascending bucket. A bucket present for any input series is present for the
+  formula. An omitted count, unique or sum is zero; an omitted avg, min, max
+  or quantile stays null, and null propagates through every operator. Division
+  by zero or by null is null, not infinity and not a query error. A bucket
+  whose formula is null is omitted. A breakdown dimension that is null in
+  every aligned bucket is omitted, so disjoint categories across event series
+  do not invent empty series. Different events with disjoint buckets still
+  align: the missing count side is zero.
   Event and person property breakdowns return one series per observed dimension,
-  retaining the input series index and event label. Each has `breakdown` tagged
+  retaining the input series index and event label. A formula keeps one series
+  per aligned dimension and the formula label. Each has `breakdown` tagged
   by `kind`: `missing`, `value` (with the original JSON `value`, including null),
   or synthetic `other`. `breakdown_label` is `(missing)`, the JSON serialization
   of the property value, or literal `other`, respectively. Thus the string
@@ -1042,8 +1059,9 @@ Control resource library prerequisites:
   The UInt32 limit and property keys are bound parameters. Remaining raw rows
   fold into synthetic other before bucket aggregation: distincts, averages and
   quantiles are recomputed, not summed from group aggregates. No remainder is
-  emitted when every dimension is retained. A limit without a breakdown, group
-  and cohort breakdowns, formulas, comparison and cumulative remain unsupported.
+  emitted when every dimension is retained. A formula then aligns those folded
+  series. A limit without a breakdown, group and cohort breakdowns, comparison
+  and cumulative remain unsupported.
   Event filters read `properties`; person filters read the latest nonempty
   `person_properties` snapshot by `(ts, uuid)` across guarded events grouped by
   resolved identity, independent of the chart window. There is no separate
