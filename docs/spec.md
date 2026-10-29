@@ -1020,8 +1020,9 @@ Control resource library prerequisites:
   `CompiledTrends::execute` takes the existing authenticated project's reader
   client; it does not provision credentials, cache, or create async jobs.
   `TrendsResult` returns input-ordered series with zero-based index, original
-  event label and ordered `{start_ms, value}` buckets (UTC epoch milliseconds,
-  exact UInt64 counts). Empty buckets are omitted; display is presentation-only.
+  event label and ascending `{start_ms, value}` buckets (UTC epoch milliseconds,
+  exact UInt64 counts). An outer query orders the entire series union, not just
+  its last branch. Empty buckets are omitted; display is presentation-only.
   Row policies and reader resource limits remain mandatory defense in depth.
 - **Execution**: async jobs that can be cancelled (`KILL QUERY`); results cached by spec hash, project and data watermark (ClickHouse query cache plus in-process); per-tenant concurrency and scan limits.
 - **API rules for IaC**: every UI action is an API resource; stable IDs plus slugs; idempotent `PUT`; `If-Match` ETags; import by ID; write-only secrets; `managed_by` (resources owned by IaC are read-only in the UI); OpenAPI generated with `utoipa` into `spec/openapi.json`; RFC 9457 errors.
