@@ -70,6 +70,19 @@ fn golden_formula_binds_constants_and_rejects_hostile_text() {
         ),
         Err(InsightError::FormulaSyntax { .. })
     ));
+    for hostile in [
+        "(".repeat(100_000),
+        format!("{}A", "-".repeat(100_000)),
+        vec!["A"; 100_000].join("+"),
+    ] {
+        assert!(matches!(
+            compile(
+                &document(&hostile, totals(&["visit"]), None),
+                context("project-a")
+            ),
+            Err(InsightError::FormulaSyntax { .. })
+        ));
+    }
     let formula = "(A + B) / 2.5";
     let compiled = compile(
         &document(formula, totals(&["visit", "signup"]), None),

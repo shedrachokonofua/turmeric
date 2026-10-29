@@ -130,6 +130,19 @@ fn formula_must_name_existing_series_and_parse() {
     turmeric_query::validate(&trends(Some("(A + B) / 2"), 2)).unwrap();
     turmeric_query::validate(&trends(Some("A"), 1)).unwrap();
     for formula in [
+        "(".repeat(100_000),
+        format!("{}A", "-".repeat(100_000)),
+        vec!["A"; 100_000].join("+"),
+    ] {
+        let head: String = formula.chars().take(20).collect();
+        assert_eq!(
+            problem_code(&trends(Some(&formula), 2)),
+            "formula-syntax",
+            "{head}"
+        );
+    }
+    turmeric_query::validate(&trends(Some(&vec!["A"; 100].join("+")), 1)).unwrap();
+    for formula in [
         "A B", "A + * B", "A + ()", "A + 1..2", "", "()", "A( B)", "A + .", "A + 1.", "A + 1 2",
         "A + 1e2", "A + )B(", "A / / B",
     ] {

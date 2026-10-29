@@ -3,7 +3,8 @@
 //! unary signs, and nonempty parenthesized expressions. Whitespace separates
 //! tokens. Implicit multiplication, exponent notation and trailing decimal
 //! points are rejected. The tree is the only SQL source; formula text is never
-//! interpolated.
+//! interpolated. Depth is capped so hostile nesting is a syntax error, never a
+//! stack overflow.
 
 use crate::error::InsightError;
 
@@ -23,6 +24,10 @@ pub(crate) enum Formula {
     },
 }
 
+/// Deepest parser nesting and formula tree accepted. Bounds the parser's own
+/// recursion and the recursive drop and SQL walk of every accepted tree.
+const MAX_DEPTH: usize = 128;
+
 /// Parse `formula` against the first `series` letters.
 pub(crate) fn parse(formula: &str, series: usize) -> Result<Formula, InsightError> {
     let mut parser = Parser {
@@ -32,7 +37,7 @@ pub(crate) fn parse(formula: &str, series: usize) -> Result<Formula, InsightErro
         i: 0,
         saw_series: false,
     };
-    let expr = parser.expression(0)?;
+    let (expr, _) = parser.expression(0, 0)?;
     parser.skip();
     if parser.i != parser.bytes.len() {
         return Err(parser.syntax());
@@ -66,9 +71,16 @@ impl Parser<'_> {
         }
     }
 
-    fn expression(&mut self, min_power: u8) -> Result<Formula, InsightError> {
+    fn expression(
+        &mut self,
+        min_power: u8,
+        depth: usize,
+    ) -> Result<(Formula, usize), InsightError> {
+        if depth > MAX_DEPTH {
+            return Err(self.syntax());
+        }
         self.skip();
-        let mut left = self.unary()?;
+        let (mut left, mut left_depth) = self.unary(depth)?;
         loop {
             self.skip();
             let Some(op) = self.bytes.get(self.i).copied() else {
@@ -82,37 +94,53 @@ impl Parser<'_> {
                 break;
             }
             self.i += 1;
-            let right = self.expression(power + 1)?;
+            let (right, right_depth) = self.expression(power + 1, depth + 1)?;
+            let node_depth = 1 + left_depth.max(right_depth);
+            if node_depth > MAX_DEPTH {
+                return Err(self.syntax());
+            }
+            left_depth = node_depth;
             left = Formula::Binary {
                 op: op as char,
                 left: Box::new(left),
                 right: Box::new(right),
             };
         }
-        Ok(left)
+        Ok((left, left_depth))
     }
 
-    fn unary(&mut self) -> Result<Formula, InsightError> {
+    fn unary(&mut self, depth: usize) -> Result<(Formula, usize), InsightError> {
+        if depth > MAX_DEPTH {
+            return Err(self.syntax());
+        }
         self.skip();
         let c = *self.bytes.get(self.i).ok_or_else(|| self.syntax())?;
         if matches!(c, b'+' | b'-') {
             self.i += 1;
-            return Ok(Formula::Unary {
-                op: c as char,
-                expr: Box::new(self.unary()?),
-            });
+            let (expr, expr_depth) = self.unary(depth + 1)?;
+            let node_depth = 1 + expr_depth;
+            if node_depth > MAX_DEPTH {
+                return Err(self.syntax());
+            }
+            return Ok((
+                Formula::Unary {
+                    op: c as char,
+                    expr: Box::new(expr),
+                },
+                node_depth,
+            ));
         }
         if c == b'(' {
             self.i += 1;
-            let inner = self.expression(0)?;
+            let (inner, inner_depth) = self.expression(0, depth + 1)?;
             self.skip();
             if self.bytes.get(self.i) != Some(&b')') {
                 return Err(self.syntax());
             }
             self.i += 1;
-            return Ok(inner);
+            return Ok((inner, inner_depth));
         }
-        self.atom()
+        Ok((self.atom()?, 1))
     }
 
     fn atom(&mut self) -> Result<Formula, InsightError> {
