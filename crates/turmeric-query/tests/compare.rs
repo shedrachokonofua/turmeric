@@ -237,10 +237,13 @@ async fn real_previous_and_cumulative_alignment() {
         .await
         .unwrap();
     assert_eq!(compared.series[0].label, "visit");
-    assert_eq!(compared.series[0].previous, Some(Vec::new()));
-    // Mar 27 and Mar 28 both fall before the current window. Shifting them by
-    // the exact two-day duration lands before the first current bucket, so
-    // neither aligns.
+    // Shifting the previous local days by the exact two-day duration moves the
+    // Mar 27 local bucket onto the first current bucket; the Mar 28 local
+    // bucket lands after the current range, so it is dropped.
+    assert_eq!(
+        compared.series[0].previous,
+        Some(vec![bucket("2026-03-28T23:00:00Z", 1.0)])
+    );
     assert_eq!(
         compared.series[0].buckets,
         vec![
@@ -452,9 +455,12 @@ async fn real_previous_and_cumulative_alignment() {
         spring_relative.series[0].buckets,
         vec![bucket("2026-03-29T22:00:00Z", 2.0)]
     );
+    // The Mar 28 local bucket shifts onto the only current bucket with its
+    // window-local running total of one; the later previous bucket lands past
+    // the current range.
     assert_eq!(
         spring_relative.series[0].previous,
-        Some(vec![bucket("2026-03-29T22:00:00Z", 2.0)])
+        Some(vec![bucket("2026-03-29T22:00:00Z", 1.0)])
     );
 
 
