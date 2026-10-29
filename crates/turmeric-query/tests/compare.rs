@@ -364,6 +364,32 @@ async fn real_previous_and_cumulative_alignment() {
         Some(vec![bucket("2026-03-28T23:00:00Z", 1.0)])
     );
     assert!(other.previous.as_ref().unwrap().is_empty());
+    // Keep ranking, formula, running totals and comparison in one execution:
+    // ranking sees raw current aggregates, formula halves them, then each
+    // dimension accumulates independently before previous-window alignment.
+    let mut integrated = document(json!({
+        "compare_previous": true,
+        "cumulative": true,
+        "formula": "A / 2",
+        "breakdown": {"by":"event", "key":"plan"}
+    }));
+    integrated.limit = Some(turmeric_query::TopLimit {
+        n: 1,
+        other: turmeric_query::OtherBucket::Other,
+    });
+    let integrated = compile(&integrated, context(&a, "Europe/Berlin"))
+        .unwrap()
+        .execute(&reader)
+        .await
+        .unwrap();
+    assert_eq!(integrated.series.len(), 2);
+    let head = integrated.series.iter().find(|series| series.breakdown == Some(BreakdownDimension::Value { value: json!("a") })).unwrap();
+    let other = integrated.series.iter().find(|series| series.breakdown == Some(BreakdownDimension::Other)).unwrap();
+    assert_eq!(head.label, "A / 2");
+    assert_eq!(head.buckets, vec![bucket("2026-03-28T23:00:00Z", 0.5), bucket("2026-03-29T22:00:00Z", 1.0)]);
+    assert_eq!(head.previous, Some(vec![bucket("2026-03-28T23:00:00Z", 0.5)]));
+    assert_eq!(other.buckets, vec![bucket("2026-03-29T22:00:00Z", 0.5)]);
+    assert_eq!(other.previous, Some(vec![]));
 
     // Spring forward is Mar 29 in Berlin. An absolute window shifts by its
     // exact duration, so the previous Mar 28 local bucket lands on the first
