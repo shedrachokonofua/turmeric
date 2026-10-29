@@ -139,9 +139,11 @@ impl CompiledTrends {
         for (name, value) in &self.parameters {
             query = query.with_setting(format!("param_{name}"), value.transport());
         }
-        let parse_value = |raw: &str| -> Result<Option<serde_json::Number>, clickhouse::error::Error> {
-            serde_json::from_str(raw).map_err(|e| clickhouse::error::Error::Custom(e.to_string()))
-        };
+        let parse_value =
+            |raw: &str| -> Result<Option<serde_json::Number>, clickhouse::error::Error> {
+                serde_json::from_str(raw)
+                    .map_err(|e| clickhouse::error::Error::Custom(e.to_string()))
+            };
         if self.breakdown {
             let rows = query.fetch_all::<BreakdownRow>().await?;
             let mut series: Vec<SeriesResult> = Vec::new();
@@ -156,9 +158,8 @@ impl CompiledTrends {
                     "m" => BreakdownDimension::Missing,
                     "o" => BreakdownDimension::Other,
                     raw => BreakdownDimension::Value {
-                        value: serde_json::from_str(&raw[1..]).map_err(|e| {
-                            clickhouse::error::Error::Custom(e.to_string())
-                        })?,
+                        value: serde_json::from_str(&raw[1..])
+                            .map_err(|e| clickhouse::error::Error::Custom(e.to_string()))?,
                     },
                 };
                 let index = if self.formula.is_some() {
@@ -166,9 +167,10 @@ impl CompiledTrends {
                 } else {
                     row.series as usize
                 };
-                if series.last().is_none_or(|s| {
-                    s.index != index || s.breakdown.as_ref() != Some(&dimension)
-                }) {
+                if series
+                    .last()
+                    .is_none_or(|s| s.index != index || s.breakdown.as_ref() != Some(&dimension))
+                {
                     let label = match &dimension {
                         BreakdownDimension::Missing => "(missing)".to_owned(),
                         BreakdownDimension::Other => "other".to_owned(),
@@ -468,12 +470,9 @@ pub fn compile(
                 let absent = if zero_fill[index] { "0" } else { "NULL" };
                 // Repeat the aggregate. A named alias would be substituted
                 // back into this SELECT by ClickHouse and could recurse.
-                let present = format!(
-                    "anyIf(JSONExtract(value, 'Nullable(Float64)'), series = {index})"
-                );
-                format!(
-                    "if(countIf(series = {index}) = 0, {absent}, {present}) AS s{index}"
-                )
+                let present =
+                    format!("anyIf(JSONExtract(value, 'Nullable(Float64)'), series = {index})");
+                format!("if(countIf(series = {index}) = 0, {absent}, {present}) AS s{index}")
             })
             .collect::<Vec<_>>()
             .join(", ");

@@ -12,7 +12,10 @@ pub(crate) enum Formula {
     Series(usize),
     /// Original decimal text. Compilation binds it; it is not SQL text.
     Number(String),
-    Unary { op: char, expr: Box<Formula> },
+    Unary {
+        op: char,
+        expr: Box<Formula>,
+    },
     Binary {
         op: char,
         left: Box<Formula>,

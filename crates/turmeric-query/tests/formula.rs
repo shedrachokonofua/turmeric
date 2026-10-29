@@ -45,13 +45,17 @@ fn number(value: f64) -> Option<Number> {
 
 fn at(day: &str, value: Option<Number>) -> Bucket {
     Bucket {
-        start_ms: (day.parse::<chrono::NaiveDate>().unwrap().succ_opt().unwrap())
-            .and_hms_opt(0, 0, 0)
+        start_ms: (day
+            .parse::<chrono::NaiveDate>()
             .unwrap()
-            .and_local_timezone(chrono_tz::Europe::Berlin)
-            .single()
-            .unwrap()
-            .timestamp_millis(),
+            .succ_opt()
+            .unwrap())
+        .and_hms_opt(0, 0, 0)
+        .unwrap()
+        .and_local_timezone(chrono_tz::Europe::Berlin)
+        .single()
+        .unwrap()
+        .timestamp_millis(),
         value,
     }
 }
@@ -60,7 +64,10 @@ fn at(day: &str, value: Option<Number>) -> Bucket {
 fn golden_formula_binds_constants_and_rejects_hostile_text() {
     let hostile = "A + 1; DROP TABLE events -- {p0:String}";
     assert!(matches!(
-        compile(&document(hostile, totals(&["visit"]), None), context("project-a")),
+        compile(
+            &document(hostile, totals(&["visit"]), None),
+            context("project-a")
+        ),
         Err(InsightError::FormulaSyntax { .. })
     ));
     let formula = "(A + B) / 2.5";
@@ -73,9 +80,11 @@ fn golden_formula_binds_constants_and_rejects_hostile_text() {
         compiled.sql(),
         include_str!("golden/formula.sql").trim_end()
     );
-    assert!(compiled
-        .parameters()
-        .contains(&("p6".into(), Parameter::Float64(2.5))));
+    assert!(
+        compiled
+            .parameters()
+            .contains(&("p6".into(), Parameter::Float64(2.5)))
+    );
     assert!(!compiled.sql().contains("2.5"));
     assert!(!compiled.sql().contains(formula));
     // Unary, parentheses and precedence stay tree-shaped, never text copies.
@@ -131,11 +140,36 @@ async fn real_formula_precedence_sparse_series_and_breakdown_alignment() {
     // visit: day1 plan=a n=2, day1 plan=b n=4, day2 plan=a n=null (nonnumeric).
     // signup: day2 plan=b n=6, day3 plan=c n=8. Project B never contributes.
     let rows = [
-        (&a, "visit", "2026-03-29 00:00:00", json!({"plan":"a","n":2})),
-        (&a, "visit", "2026-03-29 01:00:00", json!({"plan":"b","n":4})),
-        (&a, "visit", "2026-03-30 00:00:00", json!({"plan":"a","n":"no"})),
-        (&a, "signup", "2026-03-30 01:00:00", json!({"plan":"b","n":6})),
-        (&a, "signup", "2026-03-30 22:00:00", json!({"plan":"c","n":8})),
+        (
+            &a,
+            "visit",
+            "2026-03-29 00:00:00",
+            json!({"plan":"a","n":2}),
+        ),
+        (
+            &a,
+            "visit",
+            "2026-03-29 01:00:00",
+            json!({"plan":"b","n":4}),
+        ),
+        (
+            &a,
+            "visit",
+            "2026-03-30 00:00:00",
+            json!({"plan":"a","n":"no"}),
+        ),
+        (
+            &a,
+            "signup",
+            "2026-03-30 01:00:00",
+            json!({"plan":"b","n":6}),
+        ),
+        (
+            &a,
+            "signup",
+            "2026-03-30 22:00:00",
+            json!({"plan":"c","n":8}),
+        ),
         (
             &b,
             "visit",
@@ -155,10 +189,7 @@ async fn real_formula_precedence_sparse_series_and_breakdown_alignment() {
             .unwrap();
     }
     let run = |formula: &str, series: serde_json::Value, breakdown: Option<&str>| {
-        compile(
-            &document(formula, series, breakdown),
-            context(&a),
-        )
+        compile(&document(formula, series, breakdown), context(&a))
     };
     let result = run("(A + B) / 2", totals(&["visit", "signup"]), None)
         .unwrap()
@@ -172,7 +203,11 @@ async fn real_formula_precedence_sparse_series_and_breakdown_alignment() {
     // Day1: (2 + 0) / 2 = 1. Day2: (1 + 1) / 2 = 1. Day3: (0 + 1) / 2 = 0.5.
     assert_eq!(
         result.series[0].buckets,
-        vec![at("2026-03-28", number(1.0)), at("2026-03-29", number(1.0)), at("2026-03-30", number(0.5))]
+        vec![
+            at("2026-03-28", number(1.0)),
+            at("2026-03-29", number(1.0)),
+            at("2026-03-30", number(0.5))
+        ]
     );
     // Multiplication precedes addition: 2*0 + 1 = 1, not (2+0)*1.
     let precedence = run("A * B + 1", totals(&["visit", "signup"]), None)
@@ -195,7 +230,10 @@ async fn real_formula_precedence_sparse_series_and_breakdown_alignment() {
         .unwrap();
     assert_eq!(
         unary.series[0].buckets,
-        vec![at("2026-03-28", number(-1.5)), at("2026-03-29", number(-0.5))]
+        vec![
+            at("2026-03-28", number(-1.5)),
+            at("2026-03-29", number(-0.5))
+        ]
     );
     // Division by zero and by an undefined average are omitted, not errors.
     let divided = run("A / B", totals(&["signup", "visit"]), None)
@@ -227,7 +265,12 @@ async fn real_formula_precedence_sparse_series_and_breakdown_alignment() {
         .execute(&reader)
         .await
         .unwrap();
-    assert!(broken.series.iter().all(|series| series.label == "(B / A) * 100"));
+    assert!(
+        broken
+            .series
+            .iter()
+            .all(|series| series.label == "(B / A) * 100")
+    );
     let labels: Vec<_> = broken
         .series
         .iter()
@@ -239,7 +282,10 @@ async fn real_formula_precedence_sparse_series_and_breakdown_alignment() {
         broken.series[0].breakdown,
         Some(BreakdownDimension::Value { value: json!("a") })
     );
-    assert_eq!(broken.series[0].buckets, vec![at("2026-03-28", number(0.0)), at("2026-03-29", number(0.0))]);
+    assert_eq!(
+        broken.series[0].buckets,
+        vec![at("2026-03-28", number(0.0)), at("2026-03-29", number(0.0))]
+    );
     assert_eq!(
         broken.series[1].buckets,
         vec![at("2026-03-28", number(0.0))]
@@ -252,7 +298,12 @@ async fn real_formula_precedence_sparse_series_and_breakdown_alignment() {
     .execute(&reader)
     .await
     .unwrap();
-    assert!(isolated.series.iter().all(|series: &SeriesResult| series.buckets.is_empty()));
+    assert!(
+        isolated
+            .series
+            .iter()
+            .all(|series: &SeriesResult| series.buckets.is_empty())
+    );
     let zero = run("A / 0", totals(&["visit"]), None)
         .unwrap()
         .execute(&reader)
@@ -262,5 +313,4 @@ async fn real_formula_precedence_sparse_series_and_breakdown_alignment() {
     turmeric_chaccess::deprovision(&admin, &project)
         .await
         .unwrap();
-
 }
