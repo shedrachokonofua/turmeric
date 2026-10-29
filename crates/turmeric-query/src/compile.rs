@@ -141,8 +141,8 @@ impl CompiledTrends {
     /// `cumulative` then replaces each window's values with a running total.
     /// It restarts for every output series, breakdown and window, retains null,
     /// and continues across omitted gaps. `compare_previous` aligns last: it
-    /// shifts each previous bucket forward by the window length (calendar units
-    /// in the project timezone, or the exact absolute duration) and omits a
+    /// shifts each previous bucket forward by the selected elapsed duration
+    /// (including partial relative units and DST) and omits a
     /// previous bucket whose shifted instant is not a current bucket of the
     /// same series and breakdown. That omission does not change totals already
     /// accumulated. Without `compare_previous`, `previous` is absent.
@@ -443,9 +443,8 @@ pub fn compile(
             let current = format!(
                 "toStartOfInterval(toTimeZone(fromUnixTimestamp64Milli({{now:Int64}}), {{timezone:String}}), INTERVAL 1 {unit}, {{timezone:String}}) - INTERVAL {{offset:UInt32}} {unit}"
             );
-            let span = format!(
-                "({{now:Int64}} - toUnixTimestamp64Milli(toDateTime64({current}, 3)))"
-            );
+            let span =
+                format!("({{now:Int64}} - toUnixTimestamp64Milli(toDateTime64({current}, 3)))");
             (
                 current.clone(),
                 "fromUnixTimestamp64Milli({now:Int64})".to_owned(),

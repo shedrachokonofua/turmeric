@@ -489,7 +489,10 @@ async fn real_previous_and_cumulative_alignment() {
         fall_relative.series[0].buckets,
         vec![bucket("2026-10-25T23:00:00Z", 2.0)]
     );
-    assert_eq!(fall_relative.series[0].previous, Some(vec![bucket("2026-10-25T23:00:00Z", 2.0)]));
+    assert_eq!(
+        fall_relative.series[0].previous,
+        Some(vec![bucket("2026-10-25T23:00:00Z", 2.0)])
+    );
     assert_eq!(
         fall_relative.series[0].buckets[0].start_ms,
         instant("2026-10-25T23:00:00Z")
@@ -499,14 +502,30 @@ async fn real_previous_and_cumulative_alignment() {
     // The 11:00 event is excluded; the 18:00 event aligns onto current 06:00.
     let mut partial = document(json!({"compare_previous": true}));
     partial.interval = turmeric_query::Interval::Hour;
-    partial.date_range = DateRange::Relative { count: 1, unit: RangeUnit::Day };
-    let partial = compile(&partial, CompileContext {
-        project_id: &a,
-        timezone: "UTC",
-        now: "2026-04-02T12:00:00Z".parse().unwrap(),
-    }).unwrap().execute(&reader).await.unwrap();
-    assert_eq!(partial.series[0].buckets, vec![bucket("2026-04-02T06:00:00Z", 1.0)]);
-    assert_eq!(partial.series[0].previous, Some(vec![bucket("2026-04-02T06:00:00Z", 1.0)]));
+    partial.date_range = DateRange::Relative {
+        count: 1,
+        unit: RangeUnit::Day,
+    };
+    let partial = compile(
+        &partial,
+        CompileContext {
+            project_id: &a,
+            timezone: "UTC",
+            now: "2026-04-02T12:00:00Z".parse().unwrap(),
+        },
+    )
+    .unwrap()
+    .execute(&reader)
+    .await
+    .unwrap();
+    assert_eq!(
+        partial.series[0].buckets,
+        vec![bucket("2026-04-02T06:00:00Z", 1.0)]
+    );
+    assert_eq!(
+        partial.series[0].previous,
+        Some(vec![bucket("2026-04-02T06:00:00Z", 1.0)])
+    );
 
     let isolated = compile(
         &document(json!({"compare_previous": true, "cumulative": true})),
