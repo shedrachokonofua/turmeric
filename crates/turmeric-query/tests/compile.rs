@@ -116,7 +116,10 @@ async fn real_clickhouse_trends_identity_isolation_dst_and_transport() {
             #[serde(with = "clickhouse::serde::chrono::datetime")]
             expire_at: chrono::DateTime<Utc>,
         }
-        let mut insert = admin.insert::<Seed<'_>>("turmeric.events").await.unwrap();
+        let mut insert = admin
+            .insert_unescaped::<Seed<'_>>("turmeric.events")
+            .await
+            .unwrap();
         insert
             .write(&Seed {
                 project_id,
