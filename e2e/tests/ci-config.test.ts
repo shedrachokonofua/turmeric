@@ -186,7 +186,11 @@ test("CI e2e job configures Caddy binary and inherits service environment variab
 test("runtime budgets retain real-service evidence independently of storage e2e", () => {
   const job = ci["runtime-budget"];
   expect(job.extends).toEqual([".cargo-job", ".services"]);
-  expect(job.stage).toBe("test");
+  // An explicit DAG bypass would let the benchmark overlap earlier stages.
+  expect(job.needs).toBeNull();
+  for (const name of ["e2e", "rust-test", "clippy", "build", "sdk", "ui"]) {
+    expect(ci.stages.indexOf(job.stage)).toBeGreaterThan(ci.stages.indexOf(ci[name].stage));
+  }
   expect(job.artifacts.when).toBe("always");
   expect(job.artifacts.paths).toContain("e2e/benchmark-results/runtime");
   expect(job.script).toContain("cargo build --release --locked -p turmeric");
