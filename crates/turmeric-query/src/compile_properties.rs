@@ -1,16 +1,4 @@
-fn bind(parameters: &mut Vec<(String, Parameter)>, value: Parameter) -> String {
-    let name = format!("p{}", parameters.len());
-    let ty = match &value {
-        Parameter::String(_) => "String",
-        Parameter::Int64(_) => "Int64",
-        Parameter::UInt32(_) => "UInt32",
-        Parameter::Float64(_) => "Float64",
-        Parameter::Bool(_) => "Bool",
-    };
-    let placeholder = format!("{{{name}:{ty}}}");
-    parameters.push((name, value));
-    placeholder
-}
+use chrono::DateTime;
 
 fn numeric(json: &str, key: &str) -> String {
     format!("if(toString(JSONType({json}, {key})) IN ('Int64', 'UInt64', 'Float64'), JSONExtract({json}, {key}, 'Nullable(Float64)'), NULL)")

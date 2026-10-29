@@ -7,7 +7,7 @@
 //!
 //! Values in filters are data. The compiler binds all user values, including
 //! formula constants, as typed ClickHouse named parameters; formula text is
-//! parsed and never interpolated. See [`compile`] and [`CompiledTrends::execute`].
+//! parsed and never interpolated. See [`compile`] and [`Compiled::execute`].
 //! Aggregate transport disables ClickHouse's JSON UInt64 quoting per execution:
 //! counts remain JSON numbers, and undefined numeric aggregates, null
 //! propagation and division by zero remain JSON null. A formula aligns the
@@ -19,15 +19,17 @@
 //! both outer events and nested profile reads carry the structural project guard.
 
 mod compile;
+mod compile_common;
 mod error;
 mod formula;
 mod insight;
 mod validate;
 
 pub use compile::{
-    BreakdownDimension, Bucket, CompileContext, CompiledTrends, Parameter, SeriesResult,
-    TrendsResult, compile,
+    BreakdownDimension, Bucket, Compiled, CompiledTrends, QueryResult, SeriesResult, TrendsResult,
+    compile,
 };
+pub use compile_common::{CompileContext, Parameter};
 pub use error::{InsightError, InsightProblem};
 pub use insight::*;
 

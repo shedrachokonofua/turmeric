@@ -232,6 +232,7 @@ async fn real_previous_and_cumulative_alignment() {
     let compared = run(json!({"compare_previous": true}), "Europe/Berlin")
         .execute(&reader)
         .await
+        .map(|turmeric_query::QueryResult::Trends(result)| result)
         .unwrap();
     assert_eq!(compared.series[0].label, "visit");
     // Shifting the previous local days by the exact two-day duration moves the
@@ -252,6 +253,7 @@ async fn real_previous_and_cumulative_alignment() {
     let cumulative = run(json!({"cumulative": true}), "Europe/Berlin")
         .execute(&reader)
         .await
+        .map(|turmeric_query::QueryResult::Trends(result)| result)
         .unwrap();
     assert_eq!(cumulative.series[0].previous, None);
     assert_eq!(
@@ -268,6 +270,7 @@ async fn real_previous_and_cumulative_alignment() {
     )
     .execute(&reader)
     .await
+    .map(|turmeric_query::QueryResult::Trends(result)| result)
     .unwrap();
     // Previous running totals are 1 then 2. The first shifted instant lands on
     // the first current bucket and carries 1; the second lands past the range.
@@ -292,6 +295,7 @@ async fn real_previous_and_cumulative_alignment() {
     )
     .execute(&reader)
     .await
+    .map(|turmeric_query::QueryResult::Trends(result)| result)
     .unwrap();
     assert!(
         broken
@@ -329,6 +333,7 @@ async fn real_previous_and_cumulative_alignment() {
         .unwrap()
         .execute(&reader)
         .await
+        .map(|turmeric_query::QueryResult::Trends(result)| result)
         .unwrap();
     let head = ranked
         .series
@@ -381,6 +386,7 @@ async fn real_previous_and_cumulative_alignment() {
         .unwrap()
         .execute(&reader)
         .await
+        .map(|turmeric_query::QueryResult::Trends(result)| result)
         .unwrap();
     assert_eq!(integrated.series.len(), 2);
     let head = integrated
@@ -420,6 +426,7 @@ async fn real_previous_and_cumulative_alignment() {
         .unwrap()
         .execute(&reader)
         .await
+        .map(|turmeric_query::QueryResult::Trends(result)| result)
         .unwrap();
     assert_eq!(
         spring.series[0].buckets,
@@ -450,6 +457,7 @@ async fn real_previous_and_cumulative_alignment() {
         .unwrap()
         .execute(&reader)
         .await
+        .map(|turmeric_query::QueryResult::Trends(result)| result)
         .unwrap();
     assert_eq!(fall.series[0].buckets.len(), 2);
     assert_eq!(fall.series[0].buckets[0].value, Some(1.into()));
@@ -473,6 +481,7 @@ async fn real_previous_and_cumulative_alignment() {
         .unwrap()
         .execute(&reader)
         .await
+        .map(|turmeric_query::QueryResult::Trends(result)| result)
         .unwrap();
     assert_eq!(
         exact.series[0].buckets,
@@ -502,6 +511,7 @@ async fn real_previous_and_cumulative_alignment() {
     .unwrap()
     .execute(&reader)
     .await
+    .map(|turmeric_query::QueryResult::Trends(result)| result)
     .unwrap();
     assert_eq!(
         spring_relative.series[0].buckets,
@@ -527,6 +537,7 @@ async fn real_previous_and_cumulative_alignment() {
     .unwrap()
     .execute(&reader)
     .await
+    .map(|turmeric_query::QueryResult::Trends(result)| result)
     .unwrap();
     assert_eq!(
         fall_relative.series[0].buckets,
@@ -560,6 +571,7 @@ async fn real_previous_and_cumulative_alignment() {
     .unwrap()
     .execute(&reader)
     .await
+    .map(|turmeric_query::QueryResult::Trends(result)| result)
     .unwrap();
     assert_eq!(
         partial.series[0].buckets,
@@ -577,6 +589,7 @@ async fn real_previous_and_cumulative_alignment() {
     .unwrap()
     .execute(&reader)
     .await
+    .map(|turmeric_query::QueryResult::Trends(result)| result)
     .unwrap();
     assert!(
         isolated
