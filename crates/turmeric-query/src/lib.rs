@@ -9,11 +9,13 @@
 //! ClickHouse named parameters; see [`compile`] and [`CompiledTrends::execute`].
 
 mod compile;
-pub use compile::{Bucket, CompileContext, CompiledTrends, Parameter, SeriesResult, TrendsResult, compile};
 mod error;
 mod insight;
 mod validate;
 
+pub use compile::{
+    Bucket, CompileContext, CompiledTrends, Parameter, SeriesResult, TrendsResult, compile,
+};
 pub use error::{InsightError, InsightProblem};
 pub use insight::*;
 
