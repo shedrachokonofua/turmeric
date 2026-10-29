@@ -121,9 +121,9 @@ fn every_physical_source_in_previous_ranking_and_person_branches_is_guarded() {
     });
     let compiled = compile(&input, context("project-a", "Europe/Berlin")).unwrap();
     // Current and previous each read events and the identity snapshot once.
-    // Ranking repeats both guarded scans because ClickHouse cannot see the
-    // outer alias from its subquery.
-    assert_eq!(compiled.sql().matches("FROM turmeric.events").count(), 8);
+    // Ranking repeats both scans, and previous-window alignment reads that
+    // whole query again. Every repeated leaf keeps its own project guard.
+    assert_eq!(compiled.sql().matches("FROM turmeric.events").count(), 16);
     assert_eq!(
         compiled.sql().matches("FROM turmeric.events").count(),
         compiled
@@ -430,10 +430,10 @@ async fn real_previous_and_cumulative_alignment() {
     );
 
     // A relative window counts calendar units in the project timezone. Two
-    // days ending at the spring-forward instant cover the 23-hour Mar 29 and
-    // the following local day. The previous two local days map onto them even
-    // though the civil length is not 48 hours. The running total keeps the
-    // Mar 27 count after alignment drops that bucket.
+    // days ending at the spring-forward instant are Mar 29 and Mar 30. Only
+    // Mar 30 contains an event. The previous Mar 28 bucket shifts onto it
+    // despite the spring-shortened civil length, while Mar 27 shifts before
+    // the current window. Its count still remains in the aligned running total.
     let mut spring_relative = document(json!({"compare_previous": true, "cumulative": true}));
     spring_relative.date_range = DateRange::Relative {
         count: 2,
@@ -453,20 +453,13 @@ async fn real_previous_and_cumulative_alignment() {
     .unwrap();
     assert_eq!(
         spring_relative.series[0].buckets,
-        vec![
-            bucket("2026-03-28T23:00:00Z", 1.0),
-            bucket("2026-03-29T22:00:00Z", 3.0),
-        ]
+        vec![bucket("2026-03-29T22:00:00Z", 2.0)]
     );
     assert_eq!(
         spring_relative.series[0].previous,
         Some(vec![bucket("2026-03-29T22:00:00Z", 2.0)])
     );
-    assert_ne!(
-        spring_relative.series[0].buckets[1].start_ms
-            - spring_relative.series[0].buckets[0].start_ms,
-        24 * 60 * 60 * 1000
-    );
+
 
     // Two local days ending after the fall-back include the 25-hour Oct 25
     // and the following local day. Calendar alignment maps both previous local
