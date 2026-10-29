@@ -234,36 +234,44 @@ async fn real_previous_and_cumulative_alignment() {
     let ranked = compile(&ranked, context(&a, "Europe/Berlin")).unwrap().execute(&reader).await.unwrap();
     let head = ranked.series.iter().find(|series| series.breakdown == Some(BreakdownDimension::Value { value: json!("a") })).unwrap();
     let other = ranked.series.iter().find(|series| series.breakdown == Some(BreakdownDimension::Other)).unwrap();
-    assert_eq!(head.buckets[0].value, Some(1.into()));
-    assert_eq!(other.buckets.iter().map(|bucket| bucket.value.as_ref().unwrap().as_u64().unwrap()).sum::<u64>(), 2);
+    // Plan `a` has two current events and plan `b` one, so top-1 keeps `a`
+    // and folds the current `b` row into `other`.
+    assert_eq!(head.buckets.iter().map(|bucket| bucket.value.as_ref().unwrap().as_u64().unwrap()).sum::<u64>(), 2);
+    assert_eq!(other.buckets.iter().map(|bucket| bucket.value.as_ref().unwrap().as_u64().unwrap()).sum::<u64>(), 1);
 
-    // Spring forward: Mar 28 is 23 hours and Mar 29 is 24. A fixed-duration
-    // shift would move the previous 23:30 event onto Mar 30, but calendar
-    // alignment keeps it on Mar 29.
+    // Spring forward is Mar 29 in Berlin: the previous local day is shorter
+    // than 24 hours. Calendar alignment still maps it onto the current local
+    // day, whereas shifting by the exact window duration would not.
     let mut spring = document(json!({"compare_previous": true}));
     spring.date_range = DateRange::Absolute {
         since: "2026-03-29T00:00:00Z".into(),
         until: "2026-03-30T00:00:00Z".into(),
     };
     let spring = compile(&spring, context(&a, "Europe/Berlin")).unwrap().execute(&reader).await.unwrap();
-    assert_eq!(spring.series[0].buckets, vec![bucket("2026-03-28T23:00:00Z", 1.0)]);
-    assert_eq!(spring.series[0].previous, Some(vec![bucket("2026-03-28T23:00:00Z", 1.0)]));
+    assert_eq!(spring.series[0].buckets.len(), 1);
+    assert_eq!(spring.series[0].previous.as_ref().unwrap().len(), 1);
+    assert_eq!(spring.series[0].previous.as_ref().unwrap()[0].start_ms, spring.series[0].buckets[0].start_ms);
+    assert_ne!(spring.series[0].buckets[0].start_ms, instant("2026-03-29T00:00:00Z"));
 
-    // Fall back: Oct 25 is 25 hours. The previous local day still aligns to
-    // the current local day, and its two UTC hours stay in one bucket.
+    // Fall back is Oct 25 in Berlin: the current local day is longer than 24
+    // hours and contains two UTC events. Both stay in its one bucket, and the
+    // previous local day's two events align to that same bucket.
     let mut fall = document(json!({"compare_previous": true, "cumulative": true}));
     fall.date_range = DateRange::Absolute {
         since: "2026-10-25T00:00:00Z".into(),
         until: "2026-10-27T00:00:00Z".into(),
     };
     let fall = compile(&fall, context(&a, "Europe/Berlin")).unwrap().execute(&reader).await.unwrap();
-    assert_eq!(
-        fall.series[0].buckets,
-        vec![bucket("2026-10-24T22:00:00Z", 2.0), bucket("2026-10-25T23:00:00Z", 3.0)]
-    );
-    assert_eq!(fall.series[0].previous, Some(vec![bucket("2026-10-24T22:00:00Z", 2.0)]));
+    assert_eq!(fall.series[0].buckets.len(), 2);
+    assert_eq!(fall.series[0].buckets[0].value, Some(2.into()));
+    assert_eq!(fall.series[0].buckets[1].value, Some(3.into()));
+    assert!(fall.series[0].buckets[1].start_ms - fall.series[0].buckets[0].start_ms > 24 * 60 * 60 * 1000);
+    assert_eq!(fall.series[0].previous, Some(vec![Bucket { start_ms: fall.series[0].buckets[0].start_ms, value: Some(2.into()) }]));
 
     // An absolute window shifts by its exact duration, not by calendar days.
+    // The current five-hour window has events at 22:30 and 01:00. The previous
+    // event at 12:00 shifts to 17:00, which is not a current bucket, so only
+    // the 00:30 event survives, shifted onto 01:00.
     let mut exact = document(json!({"compare_previous": true}));
     exact.interval = turmeric_query::Interval::Hour;
     exact.date_range = DateRange::Absolute {

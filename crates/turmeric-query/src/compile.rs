@@ -87,7 +87,8 @@ pub struct TrendsResult {
 /// except a formula's outer alignment, which fills absent count-like series
 /// with zero and keeps undefined numeric aggregates null. Values retain integer
 /// counts and fractional math; undefined math, including division by zero, is
-/// null. Comparison and cumulative transforms run after that alignment.
+/// null. A formula aligns inside each window; cumulative totals follow, and
+/// previous-window alignment is last.
 #[derive(Debug)]
 pub struct CompiledTrends {
     sql: String,
@@ -130,21 +131,23 @@ impl CompiledTrends {
     /// client-side positional substitution. No caching or background job is used.
     ///
     /// A formula returns one series at index 0, labelled with the original
-    /// formula text. Buckets are the union of the input buckets; with a
-    /// breakdown, dimensions are the union of observed dimensions, ordered as
-    /// the breakdown contract orders them. An absent count or sum is zero and
-    /// an absent avg, min, max or quantile stays null. Null propagates, and a
-    /// bucket whose formula is null is omitted. A breakdown dimension that is
-    /// null in every bucket is omitted.
+    /// formula text. Each window aligns independently: buckets are the union
+    /// of that window's input buckets, and with a breakdown dimensions are the
+    /// union of its observed dimensions, ordered as the breakdown contract
+    /// orders them. An absent count or sum is zero and an absent avg, min, max
+    /// or quantile stays null. Null propagates, and a bucket whose formula is
+    /// null is omitted. A breakdown dimension that is null in every aligned
+    /// bucket of both windows is omitted.
     ///
-    /// `compare_previous` repeats that result for the immediately preceding
-    /// equal-length window. Alignment shifts each previous bucket forward by
-    /// the window length (calendar units in the project timezone, or the exact
-    /// absolute duration). A previous bucket whose shifted instant is not a
-    /// current bucket is omitted, including a sparse current side. `cumulative`
-    /// is applied before that alignment: each window's running total restarts
-    /// at every series and breakdown, a null stays null, and later buckets
-    /// continue the total across omitted gaps.
+    /// `cumulative` then replaces each window's values with a running total.
+    /// It restarts for every output series, breakdown and window, retains null,
+    /// and continues across omitted gaps. `compare_previous` aligns last: it
+    /// shifts each previous bucket forward by the window length (calendar units
+    /// in the project timezone, or the exact absolute duration) and omits a
+    /// previous bucket whose shifted instant is not a current bucket of the
+    /// same series and breakdown. That omission does not change totals already
+    /// accumulated. Without `compare_previous`, `previous` is absent.
+
     pub async fn execute(
         &self,
         reader: &clickhouse::Client,
