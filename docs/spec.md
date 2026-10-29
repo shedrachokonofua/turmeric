@@ -1102,6 +1102,15 @@ Control resource library prerequisites:
   series remain explicit unsupported errors. An outer query orders the entire
   series union. Empty buckets are omitted; display is presentation-only.
   Row policies and reader resource limits remain mandatory defense in depth.
+  Real-service acceptance lives in `crates/turmeric-query/tests/{compile,breakdown,formula,compare}.rs`:
+  deterministic event fixtures exercise `CompiledTrends::execute` with provisioned
+  project reader credentials, including every math variant, typed event/person
+  filters, identity dictionary reloads, Berlin DST, project isolation and hostile
+  parameter keys/values. Ranking cases check total conservation and recomputation
+  of non-additive math; the combined top-N/formula/cumulative/comparison case
+  checks transformation order. Golden SQL and the unguarded-source negative test
+  complement those consumer-visible results. With the required service URLs set,
+  run `TURMERIC_REQUIRE_SERVICES=1 cargo test -p turmeric-query` to prohibit skips.
 - **Execution**: async jobs that can be cancelled (`KILL QUERY`); results cached by spec hash, project and data watermark (ClickHouse query cache plus in-process); per-tenant concurrency and scan limits.
 - **API rules for IaC**: every UI action is an API resource; stable IDs plus slugs; idempotent `PUT`; `If-Match` ETags; import by ID; write-only secrets; `managed_by` (resources owned by IaC are read-only in the UI); OpenAPI generated with `utoipa` into `spec/openapi.json`; RFC 9457 errors.
 - **Raw SQL** (editor, Grafana datasource): runs as the tenant's ClickHouse user.

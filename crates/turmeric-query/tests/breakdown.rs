@@ -223,6 +223,8 @@ async fn real_breakdown_reaggregation_and_person_identity() {
     for (math, expected) in [
         (json!({"type":"sum","key":"n"}), 50.0),
         (json!({"type":"avg","key":"n"}), 10.0),
+        (json!({"type":"min","key":"n"}), 2.0),
+        (json!({"type":"max","key":"n"}), 30.0),
         (json!({"type":"median","key":"n"}), 6.0),
         (json!({"type":"percentile","key":"n","p":75}), 8.0),
     ] {
@@ -255,6 +257,23 @@ async fn real_breakdown_reaggregation_and_person_identity() {
             .unwrap();
         assert_eq!(other.buckets[0].value, Some(2.into()));
     }
+    let unique = run(
+        "event",
+        json!({"type":"unique_property","key":"n"}),
+        Some(1),
+    )
+    .execute(&reader)
+    .await
+    .unwrap();
+    assert_eq!(unique.series[0].breakdown, Some(BreakdownDimension::Other));
+    assert_eq!(unique.series[0].buckets[0].value, Some(4.into()));
+    assert_eq!(
+        unique.series[1].breakdown,
+        Some(BreakdownDimension::Value {
+            value: json!("other")
+        })
+    );
+    assert_eq!(unique.series[1].buckets[0].value, Some(2.into()));
     let all = run("event", json!({"type":"total"}), None)
         .execute(&reader)
         .await
