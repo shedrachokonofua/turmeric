@@ -272,9 +272,12 @@ async fn real_previous_and_cumulative_alignment() {
     .execute(&reader)
     .await
     .unwrap();
-    // Previous raw values are 1 then 2, but both shifted instants miss every
-    // current bucket. Their contribution therefore does not appear.
-    assert_eq!(both.series[0].previous, Some(Vec::new()));
+    // Previous running totals are 1 then 2. The first shifted instant lands on
+    // the first current bucket and carries 1; the second lands past the range.
+    assert_eq!(
+        both.series[0].previous,
+        Some(vec![bucket("2026-03-28T23:00:00Z", 1.0)])
+    );
     assert_eq!(
         both.series[0].buckets,
         vec![
@@ -304,8 +307,9 @@ async fn real_previous_and_cumulative_alignment() {
         .iter()
         .find(|series| series.breakdown == Some(BreakdownDimension::Value { value: json!("a") }))
         .unwrap();
-    // Only visit exists, so each side of the formula is count/2. The previous
-    // window's buckets shift before the current window and are omitted.
+    // Only visit exists, so each side of the formula is count/2. The Mar 27
+    // local previous bucket shifts onto the first current bucket with its
+    // window-local running total of 0.5.
     assert_eq!(
         plan_a.buckets,
         vec![
@@ -313,7 +317,10 @@ async fn real_previous_and_cumulative_alignment() {
             bucket("2026-03-29T22:00:00Z", 1.0)
         ]
     );
-    assert_eq!(plan_a.previous, Some(Vec::new()));
+    assert_eq!(
+        plan_a.previous,
+        Some(vec![bucket("2026-03-28T23:00:00Z", 0.5)])
+    );
 
     let mut ranked =
         document(json!({"compare_previous": true, "breakdown": {"by":"event","key":"plan"}}));
@@ -337,8 +344,9 @@ async fn real_previous_and_cumulative_alignment() {
         .find(|series| series.breakdown == Some(BreakdownDimension::Other))
         .unwrap();
     // Plan `a` has two current events and plan `b` one, so top-1 keeps `a`
-    // and folds the current `b` row into `other`. Previous buckets do not
-    // land on a current instant.
+    // and folds the current `b` row into `other`. The previous plan `a`
+    // bucket shifts onto the first current bucket; the previous `other`
+    // bucket lands after the current range.
     assert_eq!(
         head.buckets
             .iter()
@@ -354,12 +362,15 @@ async fn real_previous_and_cumulative_alignment() {
             .sum::<u64>(),
         1
     );
-    assert!(head.previous.as_ref().unwrap().is_empty());
+    assert_eq!(
+        head.previous,
+        Some(vec![bucket("2026-03-28T23:00:00Z", 1.0)])
+    );
     assert!(other.previous.as_ref().unwrap().is_empty());
 
-    // Spring forward is Mar 29 in Berlin, but an absolute window shifts by
-    // its exact duration, not by calendar days. The previous local day is
-    // shorter than 24 hours and does not land on a current bucket.
+    // Spring forward is Mar 29 in Berlin. An absolute window shifts by its
+    // exact duration, so the previous Mar 28 local bucket lands on the first
+    // current bucket even though that local day is shorter than 24 hours.
     let mut spring = document(json!({"compare_previous": true}));
     spring.date_range = DateRange::Absolute {
         since: "2026-03-29T00:00:00Z".into(),
@@ -377,15 +388,19 @@ async fn real_previous_and_cumulative_alignment() {
             bucket("2026-03-29T22:00:00Z", 1.0)
         ]
     );
-    assert_eq!(spring.series[0].previous, Some(Vec::new()));
+    assert_eq!(
+        spring.series[0].previous,
+        Some(vec![bucket("2026-03-28T23:00:00Z", 1.0)])
+    );
     assert_ne!(
         spring.series[0].buckets[0].start_ms,
         instant("2026-03-29T00:00:00Z")
     );
 
     // Fall back is Oct 25 in Berlin: the current local day is longer than 24
-    // hours and contains two UTC events. Both stay in its one bucket. The
-    // previous local day is a different exact instant, so it does not align.
+    // hours and contains two UTC events, both in its one bucket. Shifting the
+    // previous buckets by the exact two-day duration misses both current
+    // instants, so no previous value aligns.
     let mut fall = document(json!({"compare_previous": true, "cumulative": true}));
     fall.date_range = DateRange::Absolute {
         since: "2026-10-25T00:00:00Z".into(),
@@ -406,9 +421,8 @@ async fn real_previous_and_cumulative_alignment() {
     assert_eq!(fall.series[0].previous, Some(Vec::new()));
 
     // An absolute window shifts by its exact duration, not by calendar days.
-    // The current five-hour window has events at 22:30 and 01:00. The previous
-    // bucket at 12:00 shifts to 17:00 and the one at 23:30 shifts to 04:30;
-    // neither is a current bucket, so no previous value aligns.
+    // The current five-hour window has events at 22:30 and 01:00; the preceding
+    // five hours contain none, so no previous value aligns.
     let mut exact = document(json!({"compare_previous": true}));
     exact.interval = turmeric_query::Interval::Hour;
     exact.date_range = DateRange::Absolute {
@@ -429,11 +443,11 @@ async fn real_previous_and_cumulative_alignment() {
     );
     assert_eq!(exact.series[0].previous, Some(Vec::new()));
 
-    // A relative window counts calendar units in the project timezone. Two
-    // days ending at the spring-forward instant are Mar 29 and Mar 30. Only
-    // Mar 30 contains an event. The previous Mar 28 bucket shifts onto it
-    // despite the spring-shortened civil length, while Mar 27 shifts before
-    // the current window. Its count still remains in the aligned running total.
+    // A relative window counts calendar units in the project timezone. The
+    // current window is [Mar 30 00:00, Mar 31 02:00) local and only Mar 30
+    // contains events. The previous Mar 28 local bucket shifts onto it
+    // despite the spring-shortened civil length; the Mar 29 previous bucket
+    // shifts into Mar 31, which has no current bucket.
     let mut spring_relative = document(json!({"compare_previous": true, "cumulative": true}));
     spring_relative.date_range = DateRange::Relative {
         count: 2,
@@ -464,10 +478,10 @@ async fn real_previous_and_cumulative_alignment() {
     );
 
 
-    // Two local days ending after the fall-back include the 25-hour Oct 25
-    // and the following local day. Calendar alignment maps both previous local
-    // days onto them, and the running total carries the unaligned Oct 24
-    // count forward.
+    // The current window is [Oct 26 00:00, Oct 27 01:00) local, the 25-hour
+    // Oct 25 having passed. Calendar alignment shifts the previous Oct 24
+    // local bucket across the fall-back onto the Oct 26 current bucket; the
+    // previous Oct 25 bucket shifts into Oct 27, which has no current bucket.
     let mut fall_relative = document(json!({"compare_previous": true, "cumulative": true}));
     fall_relative.date_range = DateRange::Relative {
         count: 2,
@@ -487,21 +501,15 @@ async fn real_previous_and_cumulative_alignment() {
     .unwrap();
     assert_eq!(
         fall_relative.series[0].buckets,
-        vec![
-            bucket("2026-10-24T22:00:00Z", 2.0),
-            bucket("2026-10-25T23:00:00Z", 3.0),
-        ]
+        vec![bucket("2026-10-25T23:00:00Z", 2.0)]
     );
     assert_eq!(
         fall_relative.series[0].previous,
-        Some(vec![
-            bucket("2026-10-24T22:00:00Z", 1.0),
-            bucket("2026-10-25T23:00:00Z", 3.0),
-        ])
+        Some(vec![bucket("2026-10-25T23:00:00Z", 1.0)])
     );
-    assert!(
-        fall_relative.series[0].buckets[1].start_ms - fall_relative.series[0].buckets[0].start_ms
-            > 24 * 60 * 60 * 1000
+    assert_eq!(
+        fall_relative.series[0].buckets[0].start_ms,
+        instant("2026-10-25T23:00:00Z")
     );
 
     let isolated = compile(
