@@ -463,17 +463,21 @@ pub fn compile(
         let columns = (0..trends.series.len())
             .map(|index| {
                 let absent = if zero_fill[index] { "0" } else { "NULL" };
+                // Repeat the aggregate. A named alias would be substituted
+                // back into this SELECT by ClickHouse and could recurse.
+                let present = format!(
+                    "anyIf(JSONExtract(value, 'Nullable(Float64)'), series = {index})"
+                );
                 format!(
-                    "anyIf(JSONExtract(value, 'Nullable(Float64)'), series = {index}) AS present_{index}, if(countIf(series = {index}) = 0, {absent}, present_{index}) AS s{index}"
+                    "if(countIf(series = {index}) = 0, {absent}, {present}) AS s{index}"
                 )
             })
             .collect::<Vec<_>>()
             .join(", ");
         let dimension = if breakdown { ", dimension" } else { "" };
+        let order = if breakdown { "dimension, " } else { "" };
         format!(
-            "SELECT toUInt32(0) AS series, bucket, ifNull(toJSONString(({expression})), 'null') AS value{dimension} FROM (SELECT bucket{dimension}, {columns} FROM (\n{union}\n) GROUP BY bucket{dimension}) ORDER BY {order}bucket",
-            dimension = dimension,
-            order = if breakdown { "dimension, " } else { "" },
+            "SELECT toUInt32(0) AS series, bucket, ifNull(toJSONString(({expression})), 'null') AS value{dimension} FROM (SELECT * FROM (SELECT bucket{dimension}, {columns} FROM (\n{union}\n) GROUP BY bucket{dimension})) ORDER BY {order}bucket"
         )
     } else {
         format!(
