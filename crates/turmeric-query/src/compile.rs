@@ -147,7 +147,7 @@ impl CompiledTrends {
     /// previous bucket whose shifted instant is not a current bucket of the
     /// same series and breakdown. That omission does not change totals already
     /// accumulated. Without `compare_previous`, `previous` is absent.
-    pub async fn execute(
+    async fn execute(
         &self,
         reader: &clickhouse::Client,
     ) -> Result<TrendsResult, clickhouse::error::Error> {
