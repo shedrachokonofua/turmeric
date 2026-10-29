@@ -5,6 +5,7 @@
 //! non-entrants. A second project isolates project-scoped reads, a third proves
 //! anonymous-to-identified merge through the identity dictionary, and a fourth
 //! pins the conversion-window boundary.
+use chrono::{DateTime, Utc};
 use serde_json::json;
 use turmeric_query::{
     CompileContext, FunnelStepResult, FunnelsResult, Insight, InsightError, Parameter, QueryResult,
@@ -163,7 +164,7 @@ fn unsupported_funnel_options_fail_explicitly() {
         let mut document = serde_json::to_value(main_funnel("ordered")).unwrap();
         let mut target = &mut document;
         for key in path.split('.') {
-            target = target.get_mut(key).unwrap();
+            target = &mut target[key];
         }
         *target = value;
         let input: Insight = serde_json::from_value(document).unwrap();

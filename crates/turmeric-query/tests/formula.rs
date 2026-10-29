@@ -208,7 +208,7 @@ async fn real_formula_precedence_sparse_series_and_breakdown_alignment() {
         .unwrap()
         .execute(&reader)
         .await
-        .map(|turmeric_query::QueryResult::Trends(result)| result)
+        .map(|r| match r { turmeric_query::QueryResult::Trends(r) => r, _ => panic!("expected Trends") })
         .unwrap();
     assert_eq!(result.series.len(), 1);
     assert_eq!(result.series[0].index, 0);
@@ -228,7 +228,7 @@ async fn real_formula_precedence_sparse_series_and_breakdown_alignment() {
         .unwrap()
         .execute(&reader)
         .await
-        .map(|turmeric_query::QueryResult::Trends(result)| result)
+        .map(|r| match r { turmeric_query::QueryResult::Trends(r) => r, _ => panic!("expected Trends") })
         .unwrap();
     assert_eq!(
         precedence.series[0]
@@ -242,7 +242,7 @@ async fn real_formula_precedence_sparse_series_and_breakdown_alignment() {
         .unwrap()
         .execute(&reader)
         .await
-        .map(|turmeric_query::QueryResult::Trends(result)| result)
+        .map(|r| match r { turmeric_query::QueryResult::Trends(r) => r, _ => panic!("expected Trends") })
         .unwrap();
     assert_eq!(
         unary.series[0].buckets,
@@ -256,7 +256,7 @@ async fn real_formula_precedence_sparse_series_and_breakdown_alignment() {
         .unwrap()
         .execute(&reader)
         .await
-        .map(|turmeric_query::QueryResult::Trends(result)| result)
+        .map(|r| match r { turmeric_query::QueryResult::Trends(r) => r, _ => panic!("expected Trends") })
         .unwrap();
     assert_eq!(
         divided.series[0].buckets,
@@ -270,7 +270,7 @@ async fn real_formula_precedence_sparse_series_and_breakdown_alignment() {
         .unwrap()
         .execute(&reader)
         .await
-        .map(|turmeric_query::QueryResult::Trends(result)| result)
+        .map(|r| match r { turmeric_query::QueryResult::Trends(r) => r, _ => panic!("expected Trends") })
         .unwrap();
     // Day2 average is null (nonnumeric only), so the sum is omitted.
     assert_eq!(
@@ -282,7 +282,7 @@ async fn real_formula_precedence_sparse_series_and_breakdown_alignment() {
         .unwrap()
         .execute(&reader)
         .await
-        .map(|turmeric_query::QueryResult::Trends(result)| result)
+        .map(|r| match r { turmeric_query::QueryResult::Trends(r) => r, _ => panic!("expected Trends") })
         .unwrap();
     assert!(
         broken
@@ -316,7 +316,7 @@ async fn real_formula_precedence_sparse_series_and_breakdown_alignment() {
     .unwrap()
     .execute(&reader)
     .await
-    .map(|turmeric_query::QueryResult::Trends(result)| result)
+    .map(|r| match r { turmeric_query::QueryResult::Trends(r) => r, _ => panic!("expected Trends") })
     .unwrap();
     assert!(
         isolated
@@ -328,7 +328,7 @@ async fn real_formula_precedence_sparse_series_and_breakdown_alignment() {
         .unwrap()
         .execute(&reader)
         .await
-        .map(|turmeric_query::QueryResult::Trends(result)| result)
+        .map(|r| match r { turmeric_query::QueryResult::Trends(r) => r, _ => panic!("expected Trends") })
         .unwrap();
     assert!(zero.series[0].buckets.is_empty());
     turmeric_chaccess::deprovision(&admin, &project)

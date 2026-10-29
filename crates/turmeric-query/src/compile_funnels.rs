@@ -1,16 +1,6 @@
-//! Event funnel compilation (spec §11). Steps are captured event names; a
-//! person converts when the ordered step sequence fits the conversion window.
-//!
-//! `ordered` and `strict` use ClickHouse `windowFunnel`, whose aggregate
-//! processes rows in arrival order, so the input is ordered per person by
-//! `(funnel second, uuid)` and execution is single-threaded. `unordered`
-//! ignores order and is compiled from per-person step timestamp arrays: every
-//! occurrence of any step is a candidate window start, and the level is the
-//! largest prefix of steps present inside one half-open conversion window.
-//! All modes group by the identity dictionary's resolved person, use the same
-//! guarded source and typed filters as Trends, and count each person once per
-//! reached step.
-use serde::{Deserialize, Serialize};
+// Event funnel compilation. All modes resolve identity and reuse guarded
+// sources and typed filters. Ordered and strict use windowFunnel; unordered
+// matches step timestamp arrays inside one conversion window.
 
 /// An immutable compiled funnel. Missing rows mean no person reached a step.
 #[derive(Debug)]
@@ -40,7 +30,7 @@ pub struct FunnelStepResult {
     pub persons: u64,
     /// `persons / entry persons`; null when no person entered.
     pub conversion_rate: Option<f64>,
-    /// Entry persons minus this step's persons; zero for the entry step.
+    /// Previous step persons minus this step's persons; zero for entry.
     pub drop_off: u64,
 }
 
