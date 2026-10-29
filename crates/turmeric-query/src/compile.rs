@@ -448,7 +448,9 @@ pub fn compile(
             (
                 current.clone(),
                 "fromUnixTimestamp64Milli({now:Int64})".to_owned(),
-                format!("fromUnixTimestamp64Milli(toUnixTimestamp64Milli(toDateTime64({current}, 3)) - {span})"),
+                format!(
+                    "fromUnixTimestamp64Milli(toUnixTimestamp64Milli(toDateTime64({current}, 3)) - {span})"
+                ),
                 current,
                 format!("bucket + {span}"),
             )
