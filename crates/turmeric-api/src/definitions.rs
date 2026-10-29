@@ -63,7 +63,9 @@ async fn put(
         .resolve_project(project, &p, Role::Member, Scope::DefinitionWrite)
         .await?;
     let Json(input) = input.map_err(|error| Problem::bad_request(error.body_text()))?;
-    input.validate(kind.as_str()).map_err(Problem::bad_request)?;
+    input
+        .validate(kind.as_str())
+        .map_err(Problem::bad_request)?;
     let definition =
         serde_json::to_value(&input.definition).expect("definition documents serialize");
     let rows = input

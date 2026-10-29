@@ -31,9 +31,9 @@ pub use compile::{
     compile,
 };
 pub use compile_common::{CompileContext, Parameter};
+pub use definition::*;
 pub use error::{InsightError, InsightProblem};
 pub use insight::*;
-pub use definition::*;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};

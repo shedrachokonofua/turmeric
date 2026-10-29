@@ -75,7 +75,9 @@ impl DefinitionDocument {
 // alternatives from; the manual impl exists only for error quality.
 impl<'de> Deserialize<'de> for DefinitionDocument {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        fn parse<T: serde::de::DeserializeOwned, E: de::Error>(value: serde_json::Value) -> Result<T, E> {
+        fn parse<T: serde::de::DeserializeOwned, E: de::Error>(
+            value: serde_json::Value,
+        ) -> Result<T, E> {
             serde_json::from_value(value).map_err(de::Error::custom)
         }
         let value = serde_json::Value::deserialize(deserializer)?;

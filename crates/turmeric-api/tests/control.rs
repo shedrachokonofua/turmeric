@@ -57,7 +57,9 @@ async fn send(
 fn definition(kind: &str, value: &str) -> Value {
     match kind {
         "virtual-events" => json!({"matchers":[{"event":value,"filters":[]}]}),
-        "property-rules" => json!({"expression":{"op":"lower","value":{"op":"literal","value":{"type":"string","value":value}}}}),
+        "property-rules" => {
+            json!({"expression":{"op":"lower","value":{"op":"literal","value":{"type":"string","value":value}}}})
+        }
         "lookup-tables" => json!({"source":{"source":"event","key":value},"value_type":"string"}),
         "endpoint-patterns" => json!({}),
         _ => unreachable!(),
@@ -574,13 +576,29 @@ async fn definitions_crud() {
             );
         }
         let invalid_documents = match kind {
-            "virtual-events" => vec![json!({"matchers":[]}), json!({"matchers":[{"event":"click","filters":[{"source":"event","key":"x","operator":"contains","values":[{"type":"number","value":1}]}]}]})],
-            "property-rules" => vec![json!({"expression":{"op":"sql","sql":"SELECT 1"}}), json!({"expression":{"op":"lower","value":{"op":"literal","value":{"type":"number","value":1}}}})],
-            "lookup-tables" => vec![json!({"source":{"source":"event","key":"derived:missing"},"value_type":"string"})],
+            "virtual-events" => vec![
+                json!({"matchers":[]}),
+                json!({"matchers":[{"event":"click","filters":[{"source":"event","key":"x","operator":"contains","values":[{"type":"number","value":1}]}]}]}),
+            ],
+            "property-rules" => vec![
+                json!({"expression":{"op":"sql","sql":"SELECT 1"}}),
+                json!({"expression":{"op":"lower","value":{"op":"literal","value":{"type":"number","value":1}}}}),
+            ],
+            "lookup-tables" => vec![
+                json!({"source":{"source":"event","key":"derived:missing"},"value_type":"string"}),
+            ],
             _ => vec![json!({"sql":"SELECT 1"})],
         };
-        for invalid in invalid_documents.into_iter().chain([json!({"sql":"SELECT 1"})]) {
-            assert_eq!(send(&a, "PUT", &path, &token, json!({"definition":invalid})).await.0, StatusCode::BAD_REQUEST);
+        for invalid in invalid_documents
+            .into_iter()
+            .chain([json!({"sql":"SELECT 1"})])
+        {
+            assert_eq!(
+                send(&a, "PUT", &path, &token, json!({"definition":invalid}))
+                    .await
+                    .0,
+                StatusCode::BAD_REQUEST
+            );
         }
         let rows = if kind == "lookup-tables" {
             json!({"key":{"type":"string","value":"value"},"removed":{"type":"string","value":"removed"}})
@@ -653,7 +671,14 @@ async fn definitions_crud() {
             send(&a, "DELETE", &path, &token, Value::Null).await.0,
             StatusCode::NOT_FOUND
         );
-        let (_, again) = send(&a, "PUT", &path, &token, json!({"definition":definition(kind, "test")})).await;
+        let (_, again) = send(
+            &a,
+            "PUT",
+            &path,
+            &token,
+            json!({"definition":definition(kind, "test")}),
+        )
+        .await;
         assert_eq!(again["id"], first["id"]);
         assert_eq!(again["version"], 4);
         let audits: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE resource_id = $1 AND action IN ('definition.put', 'definition.delete')").bind(Uuid::parse_str(first["id"].as_str().unwrap()).unwrap()).fetch_one(c.pool()).await.unwrap();
