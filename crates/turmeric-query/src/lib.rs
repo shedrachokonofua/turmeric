@@ -5,15 +5,19 @@
 //! these types; `cargo test -p turmeric-query insight_schema_is_current`
 //! fails when the checked-in schema drifts, and `UPDATE_SPEC=1` rewrites it.
 //!
-//! Values in filters are data. The compiler binds all user values as typed
-//! ClickHouse named parameters; see [`compile`] and [`CompiledTrends::execute`].
+//! Values in filters are data. The compiler binds all user values, including
+//! formula constants, as typed ClickHouse named parameters; formula text is
+//! parsed and never interpolated. See [`compile`] and [`CompiledTrends::execute`].
 //! Aggregate transport disables ClickHouse's JSON UInt64 quoting per execution:
-//! counts remain JSON numbers, and undefined numeric aggregates remain JSON null.
+//! counts remain JSON numbers, and undefined numeric aggregates, null
+//! propagation and division by zero remain JSON null. A formula aligns the
+//! union of buckets and breakdown dimensions; omitted counts and sums are zero.
 //! Person predicates use the latest nonempty event profile per resolved identity;
 //! both outer events and nested profile reads carry the structural project guard.
 
 mod compile;
 mod error;
+mod formula;
 mod insight;
 mod validate;
 
