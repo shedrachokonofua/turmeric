@@ -22,11 +22,17 @@ fn predicates(filters: &[PropertyFilter], identity: &str, parameters: &mut Vec<(
         if filter.source == FilterSource::Group {
             return Err(unsupported("group property filters"));
         }
-        let predicate = predicate(filter, parameters)?;
+        let mut effective = filter.clone();
+        let missing_person = filter.source == FilterSource::Person && filter.operator == FilterOperator::IsNotSet;
+        if missing_person {
+            effective.operator = FilterOperator::IsSet;
+        }
+        let predicate = predicate(&effective, parameters)?;
         if filter.source == FilterSource::Person {
             // Resolve both sides so anonymous snapshots follow identity merges.
             let source = Source::events().render();
-            result.push_str(&format!(" AND {identity} IN (SELECT person FROM (SELECT {identity} AS person, argMax(person_properties, tuple(ts, uuid)) AS properties FROM {source} WHERE person_properties != '{{}}' GROUP BY person) WHERE {predicate})"));
+            let membership = if missing_person { "NOT IN" } else { "IN" };
+            result.push_str(&format!(" AND {identity} {membership} (SELECT person FROM (SELECT {identity} AS person, argMax(person_properties, tuple(ts, uuid)) AS properties FROM {source} WHERE person_properties != '{{}}' GROUP BY person) WHERE {predicate})"));
         } else {
             result.push_str(&format!(" AND ({predicate})"));
         }

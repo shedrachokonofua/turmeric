@@ -1004,10 +1004,10 @@ Control resource library prerequisites:
 - **Insight spec** (`spec/insight.schema.json`, versioned): the contract for every chart type. The UI edits specs, OpenTofu stores them, MCP agents fill them in, alerts and scouts evaluate them. v1 lives in `turmeric-query` as a tagged `insight.kind` of `trends`, `funnels`, `retention`, `paths`, `stickiness` or `lifecycle` (the §12 chart kinds; correlation and the other rows are not this document). Common fields are `version` (1), `date_range` (`absolute` or `relative`), `interval`, typed `filters` (operator plus typed values; the values are data and are never SQL), `filter_test_accounts`, `bots` (`include`, `exclude`, `only`), optional `sampling.factor` in `(0, 1]`, and optional top-N `limit` whose remainder bucket is the literal `other`. `validate` rejects a document that cannot mean a query: unknown version, a range that does not move forward or is empty, an interval finer than 1000 buckets, a formula that names a missing series letter or is not arithmetic over the series, a funnel with fewer than two steps or an exclusion outside them, retention brackets that are not strictly ascending, a path with no anchor for its direction, and a path-cleaning alias whose `\1`..`\9` names a group the pattern does not define. Failures are [`InsightError`](../crates/turmeric-query/src/error.rs), mapped to an RFC 9457 problem (`urn:turmeric:insight:<code>`, status 400) whose schema is `$defs/InsightProblem` in the same file. `spec/examples/insight-*.json` is one valid document per kind. The schema is generated from the types and fails CI when stale (`UPDATE_SPEC=1 cargo test -p turmeric-query insight_schema_is_current` rewrites it). This crate does not compile SQL.
   Trend formulas accept series letters (`A` through `Z`), decimal literals (`12`, `1.25`, `.25`), binary `+ - * /`, unary signs and nonempty parenthesized expressions. Whitespace separates tokens; implicit multiplication, exponent notation and trailing decimal points are not accepted. Validation checks complete operand/operator syntax without evaluating the expression.
 - **`turmeric-query`** compiles a spec to ClickHouse SQL. It adds the project guard, resolves identity via `dictGet`, expands virtual events, property rules and lookup tables, applies the bot taxonomy, buckets in the project's timezone, uses `windowFunnel` / `retention` / `sequenceMatch`, applies top-N with "other", substitutes materialized columns, and applies opt-in sampling with extrapolation (labelled in the UI). Compilation is not part of the spec contract above.
-  The initial public `compile(&Insight, CompileContext)` boundary revalidates the
-  document and supports event Trends total, exact unique persons (through
-  `turmeric_store::identity::resolution_sql`) and exact unique sessions. Other
-  features return `InsightError::Unsupported` / `InsightProblem`, never partial
+  The public `compile(&Insight, CompileContext)` boundary revalidates the
+  document and supports event Trends counts, exact unique persons/sessions,
+  numeric sum/avg/min/max/median/percentile and exact unique property values.
+  Unsupported features return `InsightError::Unsupported`, never partial
   results. Context carries the authenticated `ch_project_id`, stored IANA
   timezone and one deterministic UTC clock instant; it is not document input.
   Every table leaf is a project-guarded structural source, including nested
@@ -1020,9 +1020,24 @@ Control resource library prerequisites:
   `CompiledTrends::execute` takes the existing authenticated project's reader
   client; it does not provision credentials, cache, or create async jobs.
   `TrendsResult` returns input-ordered series with zero-based index, original
-  event label and ascending `{start_ms, value}` buckets (UTC epoch milliseconds,
-  exact UInt64 counts). An outer query orders the entire series union, not just
-  its last branch. Empty buckets are omitted; display is presentation-only.
+  event label and ascending `{start_ms, value}` buckets (UTC epoch milliseconds).
+  Values are JSON numbers (integer counts or fractional math); undefined math
+  is null. Numeric math excludes missing, null and nonnumeric JSON values;
+  sum of no numeric values is zero. Median and percentiles use exact inclusive
+  interpolation. Unique property counts exclude missing/null and retain JSON
+  type distinctions. Property keys, comparison values and percentile levels
+  are named parameters, not SQL fragments.
+  Event filters read `properties`; person filters read the latest nonempty
+  `person_properties` snapshot by `(ts, uuid)` across guarded events grouped by
+  resolved identity, independent of the chart window. There is no separate
+  profile table yet. People without snapshots match `is_not_set` only.
+  Filters combine with AND; values within a filter combine with OR. Negative
+  operators negate that combined match, excluding missing/null properties.
+  Types do not coerce (numeric strings and booleans are not numbers); date-time
+  comparisons parse RFC3339 strings as UTC instants at millisecond precision.
+  Presence means an existing non-null JSON value. Group filters and definition
+  series remain explicit unsupported errors. An outer query orders the entire
+  series union. Empty buckets are omitted; display is presentation-only.
   Row policies and reader resource limits remain mandatory defense in depth.
 - **Execution**: async jobs that can be cancelled (`KILL QUERY`); results cached by spec hash, project and data watermark (ClickHouse query cache plus in-process); per-tenant concurrency and scan limits.
 - **API rules for IaC**: every UI action is an API resource; stable IDs plus slugs; idempotent `PUT`; `If-Match` ETags; import by ID; write-only secrets; `managed_by` (resources owned by IaC are read-only in the UI); OpenAPI generated with `utoipa` into `spec/openapi.json`; RFC 9457 errors.
