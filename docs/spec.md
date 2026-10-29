@@ -1023,7 +1023,7 @@ Control resource library prerequisites:
   event label and ascending `{start_ms, value}` buckets (UTC epoch milliseconds).
   Values are JSON numbers (integer counts or fractional math); undefined math
   is null. Numeric math excludes missing, null and nonnumeric JSON values;
-  sum uses `sumOrDefault` so no numeric values yields zero. Median and percentiles use exact inclusive
+  sum explicitly coalesces an all-null aggregate to zero. Median and percentiles use exact inclusive
   interpolation. Unique property counts exclude missing/null and retain JSON
   type distinctions. Property keys, comparison values and percentile levels
   are named parameters, not SQL fragments.

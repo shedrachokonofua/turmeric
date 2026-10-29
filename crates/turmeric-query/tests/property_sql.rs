@@ -10,12 +10,14 @@ fn aggregate_sql_goldens() {
         (json!({"type":"unique_persons"}), "uniqExact(dictGetOrDefault('turmeric.person_identity_a', 'person_id', tuple(distinct_id), distinct_id))".to_owned()),
         (json!({"type":"unique_property","key":"n"}), "uniqExactIf(JSONExtractRaw(properties, {p4:String}), JSONHas(properties, {p4:String}) AND JSONType(properties, {p4:String}) != 'Null')".to_owned()),
     ].into_iter().chain([
-        ("sum", "sumOrDefault"), ("avg", "avgOrNull"), ("min", "minOrNull"),
+        ("sum", "sum"), ("avg", "avgOrNull"), ("min", "minOrNull"),
         ("max", "maxOrNull"), ("median", "quantileExactInclusiveOrNull(0.5)"),
         ("percentile", "quantileExactInclusiveOrNull({p4:Float64})"),
     ].into_iter().map(|(kind, function)| {
         let key = if kind == "percentile" { "{p5:String}" } else { "{p4:String}" };
-        (json!({"type":kind,"key":"n","p":75}), format!("{function}(if(toString(JSONType(properties, {key})) IN ('Int64', 'UInt64', 'Float64'), JSONExtract(properties, {key}, 'Nullable(Float64)'), NULL))"))
+        let aggregate = format!("{function}(if(toString(JSONType(properties, {key})) IN ('Int64', 'UInt64', 'Float64'), JSONExtract(properties, {key}, 'Nullable(Float64)'), NULL))");
+        let aggregate = if kind == "sum" { format!("ifNull({aggregate}, 0)") } else { aggregate };
+        (json!({"type":kind,"key":"n","p":75}), aggregate)
     })) {
         let mut math = math;
         if math["type"] != "percentile" { math.as_object_mut().unwrap().remove("p"); }

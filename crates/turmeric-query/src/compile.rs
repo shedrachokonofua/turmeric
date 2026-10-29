@@ -280,7 +280,7 @@ pub fn compile(
             }
             math => {
                 let (key, function) = match math {
-                    Math::Sum { key } => (key, "sumOrDefault".to_owned()),
+                    Math::Sum { key } => (key, "sum".to_owned()),
                     Math::Avg { key } => (key, "avgOrNull".to_owned()),
                     Math::Min { key } => (key, "minOrNull".to_owned()),
                     Math::Max { key } => (key, "maxOrNull".to_owned()),
@@ -293,7 +293,12 @@ pub fn compile(
                 };
                 let key = bind(&mut parameters, Parameter::String(key.clone()));
                 let number = numeric("properties", &key);
-                format!("{function}({number})")
+                let aggregate = format!("{function}({number})");
+                if matches!(math, Math::Sum { .. }) {
+                    format!("ifNull({aggregate}, 0)")
+                } else {
+                    aggregate
+                }
             }
         };
         parameters.push((format!("event_{index}"), Parameter::String(name.clone())));
