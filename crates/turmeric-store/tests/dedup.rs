@@ -880,6 +880,15 @@ async fn the_writer_stores_a_published_batch_end_to_end() {
     let _serial = STREAM.lock().await;
     turmeric_store::migrate(&client).await.expect("migrates");
     ensure_stream(&js).await;
+    // The production writer consumes every project from the start of the stream.
+    // Earlier service tests leave messages (including large identity batches),
+    // so remove their backlog while holding the shared stream lock.
+    js.get_stream(STREAM_NAME)
+        .await
+        .expect("stream")
+        .purge()
+        .await
+        .expect("purges earlier test messages");
     let project = unique_project("e2e");
     let payload = serde_json::to_vec(&batch(&project, "e2e-1", 4)).expect("encodes");
     js.publish(
