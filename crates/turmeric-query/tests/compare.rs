@@ -120,9 +120,10 @@ fn every_physical_source_in_previous_ranking_and_person_branches_is_guarded() {
         other: turmeric_query::OtherBucket::Other,
     });
     let compiled = compile(&input, context("project-a", "Europe/Berlin")).unwrap();
-    // Current and previous each read events once and snapshots once. Ranking
-    // reuses those scans instead of adding another physical source.
-    assert_eq!(compiled.sql().matches("FROM turmeric.events").count(), 4);
+    // Current and previous each read events and the identity snapshot once.
+    // Ranking repeats both guarded scans because ClickHouse cannot see the
+    // outer alias from its subquery.
+    assert_eq!(compiled.sql().matches("FROM turmeric.events").count(), 8);
     assert_eq!(
         compiled.sql().matches("FROM turmeric.events").count(),
         compiled

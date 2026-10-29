@@ -41,12 +41,13 @@ fn golden_breakdown_sources_and_bound_ranking() {
                 .iter()
                 .any(|(_, p)| p == &Parameter::UInt32(u32::MAX))
         );
-        // Each physical table leaf is guarded at its own boundary. Ranking
-        // reuses the named raw scan, so a person breakdown has the event scan
-        // plus one identity-snapshot scan.
+        // Each physical table leaf is guarded at its own boundary. ClickHouse
+        // cannot see the outer scan from the ranking subquery, so that guarded
+        // scan is repeated: an event breakdown reads events twice, and a person
+        // breakdown reads events and the identity snapshot twice each.
         assert_eq!(
             compiled.sql().matches("FROM turmeric.events").count(),
-            if by == "person" { 2 } else { 1 }
+            if by == "person" { 4 } else { 2 }
         );
         assert_eq!(
             compiled.sql().matches("FROM turmeric.events").count(),
