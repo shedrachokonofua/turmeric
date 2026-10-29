@@ -197,7 +197,7 @@ async fn real_breakdown_reaggregation_and_person_identity() {
     let total = run("event", json!({"type":"total"}), Some(1))
         .execute(&reader)
         .await
-        .unwrap();
+        .map(|turmeric_query::QueryResult::Trends(result)| result).unwrap();
     assert_eq!(total.series.len(), 2);
     assert_eq!(
         total
@@ -228,7 +228,7 @@ async fn real_breakdown_reaggregation_and_person_identity() {
         (json!({"type":"median","key":"n"}), 6.0),
         (json!({"type":"percentile","key":"n","p":75}), 8.0),
     ] {
-        let result = run("event", math, Some(1)).execute(&reader).await.unwrap();
+        let result = run("event", math, Some(1)).execute(&reader).await.map(|turmeric_query::QueryResult::Trends(result)| result).unwrap();
         let other = result
             .series
             .iter()
@@ -245,7 +245,7 @@ async fn real_breakdown_reaggregation_and_person_identity() {
         json!({"type":"unique_sessions"}),
         json!({"type":"unique_persons"}),
     ] {
-        let result = run("event", math, Some(1)).execute(&reader).await.unwrap();
+        let result = run("event", math, Some(1)).execute(&reader).await.map(|turmeric_query::QueryResult::Trends(result)| result).unwrap();
         assert_eq!(
             result.series[0].breakdown,
             Some(BreakdownDimension::Missing)
@@ -264,7 +264,7 @@ async fn real_breakdown_reaggregation_and_person_identity() {
     )
     .execute(&reader)
     .await
-    .unwrap();
+    .map(|turmeric_query::QueryResult::Trends(result)| result).unwrap();
     assert_eq!(unique.series[0].breakdown, Some(BreakdownDimension::Other));
     assert_eq!(unique.series[0].buckets[0].value, Some(4.into()));
     assert_eq!(
@@ -277,7 +277,7 @@ async fn real_breakdown_reaggregation_and_person_identity() {
     let all = run("event", json!({"type":"total"}), None)
         .execute(&reader)
         .await
-        .unwrap();
+        .map(|turmeric_query::QueryResult::Trends(result)| result).unwrap();
     assert_eq!(all.series.len(), 5);
     assert!(
         all.series
@@ -303,7 +303,7 @@ async fn real_breakdown_reaggregation_and_person_identity() {
     let person = run("person", json!({"type":"total"}), None)
         .execute(&reader)
         .await
-        .unwrap();
+        .map(|turmeric_query::QueryResult::Trends(result)| result).unwrap();
     assert_eq!(person.series.len(), 2);
     let paid = person
         .series
@@ -319,7 +319,7 @@ async fn real_breakdown_reaggregation_and_person_identity() {
     let person_top = run("person", json!({"type":"total"}), Some(1))
         .execute(&reader)
         .await
-        .unwrap();
+        .map(|turmeric_query::QueryResult::Trends(result)| result).unwrap();
     assert!(person_top.series.iter().any(|s| s.breakdown
         == Some(BreakdownDimension::Value {
             value: json!("free")
@@ -330,14 +330,14 @@ async fn real_breakdown_reaggregation_and_person_identity() {
         run("person", json!({"type":"total"}), Some(1))
             .execute(&admin)
             .await
-            .unwrap()
+            .map(|turmeric_query::QueryResult::Trends(result)| result).unwrap()
     );
     assert_eq!(
         total,
         run("event", json!({"type":"total"}), Some(1))
             .execute(&admin)
             .await
-            .unwrap()
+            .map(|turmeric_query::QueryResult::Trends(result)| result).unwrap()
     );
     let mut ungrouped = input("event", json!({"type":"total"}), None, hostile);
     let turmeric_query::InsightKind::Trends(trends) = &mut ungrouped.insight else {
@@ -348,12 +348,12 @@ async fn real_breakdown_reaggregation_and_person_identity() {
         .unwrap()
         .execute(&reader)
         .await
-        .unwrap();
+        .map(|turmeric_query::QueryResult::Trends(result)| result).unwrap();
     assert_eq!(ungrouped.series[0].buckets[0].value, Some(8.into()));
     let unlimited = run("event", json!({"type":"total"}), Some(u32::MAX))
         .execute(&reader)
         .await
-        .unwrap();
+        .map(|turmeric_query::QueryResult::Trends(result)| result).unwrap();
     assert_eq!(unlimited, all);
     turmeric_chaccess::deprovision(&admin, &project)
         .await

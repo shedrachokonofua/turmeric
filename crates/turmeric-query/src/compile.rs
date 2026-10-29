@@ -1,45 +1,47 @@
 //! Event Trends compilation. SQL text and parameter storage are immutable after
 //! compilation; execution must use the authenticated project's reader client.
-use chrono::{DateTime, Utc};
+use super::compile_common::{CompileContext, DateWindows, Parameter, bind, date_windows};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    DateRange, FilterOperator, FilterSource, FilterValue, Insight, InsightError, InsightKind, Math,
-    PropertyFilter, RangeUnit, Series,
+    FilterOperator, FilterSource, FilterValue, Insight, InsightError, InsightKind, Math,
+    PropertyFilter, Series, Trends,
 };
 
-/// Trusted request context, never taken from the insight document. `project_id`
-/// is the authenticated project's ch_project_id, `timezone` its stored setting.
-/// `now` is captured once by the caller and makes relative windows reproducible.
-pub struct CompileContext<'a> {
-    pub project_id: &'a str,
-    pub timezone: &'a str,
-    pub now: DateTime<Utc>,
+
+/// Immutable per-kind compiler product. Each variant owns its SQL and decoder.
+#[derive(Debug)]
+pub enum Compiled {
+    Trends(CompiledTrends),
 }
 
-/// Typed named parameters. Timestamps are epoch milliseconds, not SQL literals.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Parameter {
-    String(String),
-    Int64(i64),
-    UInt32(u32),
-    Float64(f64),
-    Bool(bool),
+/// Per-kind execution result. Trends retains its existing JSON representation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum QueryResult {
+    Trends(TrendsResult),
 }
 
-impl Parameter {
-    fn transport(&self) -> String {
+impl Compiled {
+    pub fn sql(&self) -> &str {
         match self {
-            Self::String(value) => value
-                .replace('\\', "\\\\")
-                .replace('\t', "\\t")
-                .replace('\n', "\\n")
-                .replace('\r', "\\r")
-                .replace('\0', "\\0"),
-            Self::Int64(value) => value.to_string(),
-            Self::UInt32(value) => value.to_string(),
-            Self::Float64(value) => value.to_string(),
-            Self::Bool(value) => u8::from(*value).to_string(),
+            Self::Trends(compiled) => compiled.sql(),
+        }
+    }
+
+    pub fn parameters(&self) -> &[(String, Parameter)] {
+        match self {
+            Self::Trends(compiled) => compiled.parameters(),
+        }
+    }
+
+    /// Execute with the authenticated project's existing reader client.
+    pub async fn execute(
+        &self,
+        reader: &clickhouse::Client,
+    ) -> Result<QueryResult, clickhouse::error::Error> {
+        match self {
+            Self::Trends(compiled) => compiled.execute(reader).await.map(QueryResult::Trends),
         }
     }
 }
@@ -324,11 +326,6 @@ fn unsupported(feature: &str) -> InsightError {
         feature: feature.to_owned(),
     }
 }
-fn context_error(detail: &str) -> InsightError {
-    InsightError::CompileContext {
-        detail: detail.to_owned(),
-    }
-}
 
 /// Validate even publicly constructed Insights, then compile the supported
 /// event-based Trends subset. Unsupported semantics fail explicitly. Absolute
@@ -338,20 +335,23 @@ fn context_error(detail: &str) -> InsightError {
 pub fn compile(
     insight: &Insight,
     context: CompileContext<'_>,
-) -> Result<CompiledTrends, InsightError> {
+) -> Result<Compiled, InsightError> {
     crate::validate(insight)?;
-    if !(1..=64).contains(&context.project_id.len()) {
-        return Err(context_error("invalid project identifier"));
+    let identity = context.validate()?;
+    match &insight.insight {
+        InsightKind::Trends(trends) => {
+            compile_trends(insight, trends, context, identity).map(Compiled::Trends)
+        }
+        _ => Err(unsupported("non-Trends insights")),
     }
-    let identity = turmeric_store::identity::resolution_sql(context.project_id, "distinct_id")
-        .map_err(|_| context_error("invalid project identifier"))?;
-    context
-        .timezone
-        .parse::<chrono_tz::Tz>()
-        .map_err(|_| context_error("unknown project timezone"))?;
-    let InsightKind::Trends(trends) = &insight.insight else {
-        return Err(unsupported("non-Trends insights"));
-    };
+}
+
+fn compile_trends(
+    insight: &Insight,
+    trends: &Trends,
+    context: CompileContext<'_>,
+    identity: String,
+) -> Result<CompiledTrends, InsightError> {
     for (present, name) in [
         (insight.filter_test_accounts, "test account filtering"),
         (!insight.bots.is_include(), "bot filtering"),
@@ -389,73 +389,8 @@ pub fn compile(
             Parameter::String(context.timezone.to_owned()),
         ),
     ];
-    // The selected window and, when requested, the immediately preceding
-    // window of the same elapsed length. Relative starts retain project-timezone
-    // calendar semantics; comparison duration is measured from that start to now.
-    // Both windows are half-open and adjacent.
-    let (since, until, previous_since, previous_until, shift) = match &insight.date_range {
-        DateRange::Absolute { since, until } => {
-            let millis = |value: &str| {
-                DateTime::parse_from_rfc3339(value)
-                    .map(|v| v.timestamp_millis())
-                    .map_err(|_| InsightError::InvalidInstant {
-                        value: value.to_owned(),
-                    })
-            };
-            let since_ms = millis(since)?;
-            let until_ms = millis(until)?;
-            parameters.push(("since".to_owned(), Parameter::Int64(since_ms)));
-            parameters.push(("until".to_owned(), Parameter::Int64(until_ms)));
-            let (previous_since, shift) = if trends.compare_previous {
-                let span = until_ms.saturating_sub(since_ms);
-                parameters.push(("span".to_owned(), Parameter::Int64(span)));
-                parameters.push((
-                    "previous_since".to_owned(),
-                    Parameter::Int64(since_ms.saturating_sub(span)),
-                ));
-                (
-                    "fromUnixTimestamp64Milli({previous_since:Int64})".to_owned(),
-                    "bucket + {span:Int64}".to_owned(),
-                )
-            } else {
-                (String::new(), String::new())
-            };
-            (
-                "fromUnixTimestamp64Milli({since:Int64})".to_owned(),
-                "fromUnixTimestamp64Milli({until:Int64})".to_owned(),
-                previous_since,
-                "fromUnixTimestamp64Milli({since:Int64})".to_owned(),
-                shift,
-            )
-        }
-        DateRange::Relative { count, unit } => {
-            let unit = match unit {
-                RangeUnit::Hour => "HOUR",
-                RangeUnit::Day => "DAY",
-                RangeUnit::Week => "WEEK",
-                RangeUnit::Month => "MONTH",
-            };
-            parameters.push((
-                "now".to_owned(),
-                Parameter::Int64(context.now.timestamp_millis()),
-            ));
-            parameters.push(("offset".to_owned(), Parameter::UInt32(count - 1)));
-            let current = format!(
-                "toStartOfInterval(toTimeZone(fromUnixTimestamp64Milli({{now:Int64}}), {{timezone:String}}), INTERVAL 1 {unit}, {{timezone:String}}) - INTERVAL {{offset:UInt32}} {unit}"
-            );
-            let span =
-                format!("({{now:Int64}} - toUnixTimestamp64Milli(toDateTime64({current}, 3)))");
-            (
-                current.clone(),
-                "fromUnixTimestamp64Milli({now:Int64})".to_owned(),
-                format!(
-                    "fromUnixTimestamp64Milli(toUnixTimestamp64Milli(toDateTime64({current}, 3)) - {span})"
-                ),
-                current,
-                format!("bucket + {span}"),
-            )
-        }
-    };
+    let DateWindows { since, until, previous_since, previous_until, shift } =
+        date_windows(&insight.date_range, context.now, trends.compare_previous, &mut parameters)?;
     let interval = insight.interval.as_str().to_ascii_uppercase();
     let windows = if trends.compare_previous {
         vec![

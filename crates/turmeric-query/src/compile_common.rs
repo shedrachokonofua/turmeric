@@ -1,0 +1,156 @@
+use chrono::{DateTime, Utc};
+
+use crate::{DateRange, InsightError, RangeUnit};
+
+/// Trusted request context, never taken from the insight document. `project_id`
+/// is the authenticated project's ch_project_id, `timezone` its stored setting.
+/// `now` is captured once by the caller and makes relative windows reproducible.
+pub struct CompileContext<'a> {
+    pub project_id: &'a str,
+    pub timezone: &'a str,
+    pub now: DateTime<Utc>,
+}
+
+/// Typed named parameters. Timestamps are epoch milliseconds, not SQL literals.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Parameter {
+    String(String),
+    Int64(i64),
+    UInt32(u32),
+    Float64(f64),
+    Bool(bool),
+}
+
+impl Parameter {
+    pub(super) fn transport(&self) -> String {
+        match self {
+            Self::String(value) => value
+                .replace('\\', "\\\\")
+                .replace('\t', "\\t")
+                .replace('\n', "\\n")
+                .replace('\r', "\\r")
+                .replace('\0', "\\0"),
+            Self::Int64(value) => value.to_string(),
+            Self::UInt32(value) => value.to_string(),
+            Self::Float64(value) => value.to_string(),
+            Self::Bool(value) => u8::from(*value).to_string(),
+        }
+    }
+}
+fn context_error(detail: &str) -> InsightError {
+    InsightError::CompileContext {
+        detail: detail.to_owned(),
+    }
+}
+pub(super) fn bind(parameters: &mut Vec<(String, Parameter)>, value: Parameter) -> String {
+    let name = format!("p{}", parameters.len());
+    let ty = match &value {
+        Parameter::String(_) => "String",
+        Parameter::Int64(_) => "Int64",
+        Parameter::UInt32(_) => "UInt32",
+        Parameter::Float64(_) => "Float64",
+        Parameter::Bool(_) => "Bool",
+    };
+    let placeholder = format!("{{{name}:{ty}}}");
+    parameters.push((name, value));
+    placeholder
+}
+
+/// SQL expressions for adjacent half-open windows in the project timezone.
+pub(super) struct DateWindows {
+    pub since: String,
+    pub until: String,
+    pub previous_since: String,
+    pub previous_until: String,
+    pub shift: String,
+}
+
+pub(super) fn date_windows(
+    range: &DateRange,
+    now: DateTime<Utc>,
+    compare_previous: bool,
+    parameters: &mut Vec<(String, Parameter)>,
+) -> Result<DateWindows, InsightError> {
+    // The selected window and, when requested, the immediately preceding
+    // window of the same elapsed length. Relative starts retain project-timezone
+    // calendar semantics; comparison duration is measured from that start to now.
+    // Both windows are half-open and adjacent.
+    let (since, until, previous_since, previous_until, shift) = match range {
+        DateRange::Absolute { since, until } => {
+            let millis = |value: &str| {
+                DateTime::parse_from_rfc3339(value)
+                    .map(|v| v.timestamp_millis())
+                    .map_err(|_| InsightError::InvalidInstant {
+                        value: value.to_owned(),
+                    })
+            };
+            let since_ms = millis(since)?;
+            let until_ms = millis(until)?;
+            parameters.push(("since".to_owned(), Parameter::Int64(since_ms)));
+            parameters.push(("until".to_owned(), Parameter::Int64(until_ms)));
+            let (previous_since, shift) = if compare_previous {
+                let span = until_ms.saturating_sub(since_ms);
+                parameters.push(("span".to_owned(), Parameter::Int64(span)));
+                parameters.push((
+                    "previous_since".to_owned(),
+                    Parameter::Int64(since_ms.saturating_sub(span)),
+                ));
+                (
+                    "fromUnixTimestamp64Milli({previous_since:Int64})".to_owned(),
+                    "bucket + {span:Int64}".to_owned(),
+                )
+            } else {
+                (String::new(), String::new())
+            };
+            (
+                "fromUnixTimestamp64Milli({since:Int64})".to_owned(),
+                "fromUnixTimestamp64Milli({until:Int64})".to_owned(),
+                previous_since,
+                "fromUnixTimestamp64Milli({since:Int64})".to_owned(),
+                shift,
+            )
+        }
+        DateRange::Relative { count, unit } => {
+            let unit = match unit {
+                RangeUnit::Hour => "HOUR",
+                RangeUnit::Day => "DAY",
+                RangeUnit::Week => "WEEK",
+                RangeUnit::Month => "MONTH",
+            };
+            parameters.push((
+                "now".to_owned(),
+                Parameter::Int64(now.timestamp_millis()),
+            ));
+            parameters.push(("offset".to_owned(), Parameter::UInt32(count - 1)));
+            let current = format!(
+                "toStartOfInterval(toTimeZone(fromUnixTimestamp64Milli({{now:Int64}}), {{timezone:String}}), INTERVAL 1 {unit}, {{timezone:String}}) - INTERVAL {{offset:UInt32}} {unit}"
+            );
+            let span =
+                format!("({{now:Int64}} - toUnixTimestamp64Milli(toDateTime64({current}, 3)))");
+            (
+                current.clone(),
+                "fromUnixTimestamp64Milli({now:Int64})".to_owned(),
+                format!(
+                    "fromUnixTimestamp64Milli(toUnixTimestamp64Milli(toDateTime64({current}, 3)) - {span})"
+                ),
+                current,
+                format!("bucket + {span}"),
+            )
+        }
+    };
+    Ok(DateWindows { since, until, previous_since, previous_until, shift })
+}
+
+impl CompileContext<'_> {
+    pub(super) fn validate(&self) -> Result<String, InsightError> {
+        if !(1..=64).contains(&self.project_id.len()) {
+            return Err(context_error("invalid project identifier"));
+        }
+        let identity = turmeric_store::identity::resolution_sql(self.project_id, "distinct_id")
+            .map_err(|_| context_error("invalid project identifier"))?;
+        self.timezone
+            .parse::<chrono_tz::Tz>()
+            .map_err(|_| context_error("unknown project timezone"))?;
+        Ok(identity)
+    }
+}
