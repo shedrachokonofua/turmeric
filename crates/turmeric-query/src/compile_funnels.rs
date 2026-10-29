@@ -182,8 +182,16 @@ fn compile_funnels(
             let rows = format!(
                 "SELECT {identity} AS person, toDateTime(ts) AS funnel_ts, uuid, event\nFROM {source}\nWHERE ts >= {since} AND ts < {until}{filters}\nORDER BY person, funnel_ts, uuid"
             );
+            // Native strict_order tolerates a new entry while retaining an
+            // older partial chain. Partition entry attempts so that a repeated
+            // entry cannot bridge noncontiguous steps.
+            let (rows, grouping) = if funnels.order == FunnelOrder::Strict {
+                (format!("SELECT *, sum(event = {{step_0:String}}) OVER (PARTITION BY person ORDER BY funnel_ts, uuid ROWS UNBOUNDED PRECEDING) AS attempt\nFROM (\n{rows}\n)"), "person, attempt")
+            } else {
+                (rows, "person")
+            };
             format!(
-                "SELECT toUInt32(step) AS step, count() AS persons\nFROM (\nSELECT person, windowFunnel({{funnel_window:UInt64}}{mode})(funnel_ts, {conditions}) AS level\nFROM (\n{rows}\n)\nGROUP BY person\n)\nARRAY JOIN range(1, level + 1) AS step\nGROUP BY step\nORDER BY step"
+                "SELECT toUInt32(step) AS step, count() AS persons\nFROM (\nSELECT person, max(level) AS level\nFROM (\nSELECT person, windowFunnel({{funnel_window:UInt64}}{mode})(funnel_ts, {conditions}) AS level\nFROM (\n{rows}\n)\nGROUP BY {grouping}\n)\nGROUP BY person\n)\nARRAY JOIN range(1, level + 1) AS step\nGROUP BY step\nORDER BY step"
             )
         }
         FunnelOrder::Unordered => {
