@@ -145,7 +145,11 @@ async fn real_clickhouse_trends_identity_isolation_dst_and_transport() {
                 client_ts: ts,
                 sent_at: ts,
                 received_at: ts,
-                properties: if person == "anon" { r#"{"n":2,"s":"first","flag":true,"when":"2026-03-29T00:00:00Z"}"# } else { r#"{"n":8,"s":"second","flag":false,"when":"2026-03-30T00:00:00Z"}"# },
+                properties: if person == "anon" {
+                    r#"{"n":2,"s":"first","flag":true,"when":"2026-03-29T00:00:00Z"}"#
+                } else {
+                    r#"{"n":8,"s":"second","flag":false,"when":"2026-03-30T00:00:00Z"}"#
+                },
                 groups: std::collections::BTreeMap::new(),
                 release: "",
                 trace_id: "",
@@ -243,40 +247,101 @@ async fn real_clickhouse_trends_identity_isolation_dst_and_transport() {
         .unwrap();
     assert!(isolated.series.iter().all(|s| s.buckets.is_empty()));
     for (kind, expected) in [
-        ("sum", 10.0), ("avg", 5.0), ("min", 2.0), ("max", 8.0),
-        ("median", 5.0), ("percentile", 6.5), ("unique_property", 2.0),
+        ("sum", 10.0),
+        ("avg", 5.0),
+        ("min", 2.0),
+        ("max", 8.0),
+        ("median", 5.0),
+        ("percentile", 6.5),
+        ("unique_property", 2.0),
     ] {
         let mut document = serde_json::to_value(insight(event)).unwrap();
         document["insight"]["series"][0]["math"] = if kind == "percentile" {
             json!({"type":kind,"key":"n","p":75})
-        } else { json!({"type":kind,"key":"n"}) };
+        } else {
+            json!({"type":kind,"key":"n"})
+        };
         let input: Insight = serde_json::from_value(document).unwrap();
-        let result = compile(&input, context(&a)).unwrap().execute(&reader).await.unwrap();
-        assert_eq!(result.series[0].buckets[0].value.as_ref().unwrap().as_f64(), Some(expected), "{kind}");
+        let result = compile(&input, context(&a))
+            .unwrap()
+            .execute(&reader)
+            .await
+            .unwrap();
+        assert_eq!(
+            result.series[0].buckets[0].value.as_ref().unwrap().as_f64(),
+            Some(expected),
+            "{kind}"
+        );
     }
     for (key, operator, values, expected) in [
-        ("s", "is", json!([{"type":"string","value":"first"},{"type":"string","value":"other"}]), 1),
+        (
+            "s",
+            "is",
+            json!([{"type":"string","value":"first"},{"type":"string","value":"other"}]),
+            1,
+        ),
         ("s", "is_not", json!([{"type":"string","value":"first"}]), 2),
         ("s", "contains", json!([{"type":"string","value":"irs"}]), 1),
-        ("s", "not_contains", json!([{"type":"string","value":"irs"}]), 2),
+        (
+            "s",
+            "not_contains",
+            json!([{"type":"string","value":"irs"}]),
+            2,
+        ),
         ("s", "regex", json!([{"type":"string","value":"^fir"}]), 1),
-        ("s", "not_regex", json!([{"type":"string","value":"^fir"}]), 2),
+        (
+            "s",
+            "not_regex",
+            json!([{"type":"string","value":"^fir"}]),
+            2,
+        ),
         ("n", "gt", json!([{"type":"number","value":2}]), 2),
         ("n", "gte", json!([{"type":"number","value":2}]), 3),
         ("n", "lt", json!([{"type":"number","value":8}]), 1),
         ("n", "lte", json!([{"type":"number","value":8}]), 3),
         ("flag", "is", json!([{"type":"bool","value":true}]), 1),
-        ("when", "lt", json!([{"type":"date_time","value":"2026-03-30T00:00:00Z"}]), 1),
+        (
+            "when",
+            "lt",
+            json!([{"type":"date_time","value":"2026-03-30T00:00:00Z"}]),
+            1,
+        ),
         ("absent", "is_set", json!([]), 0),
         ("absent", "is_not_set", json!([]), 3),
         ("n", "is", json!([{"type":"string","value":"2"}]), 0),
     ] {
         let mut document = serde_json::to_value(insight(event)).unwrap();
-        document["filters"] = json!([{"source":"event","key":key,"operator":operator,"values":values}]);
+        document["filters"] =
+            json!([{"source":"event","key":key,"operator":operator,"values":values}]);
         let input: Insight = serde_json::from_value(document).unwrap();
-        let result = compile(&input, context(&a)).unwrap().execute(&reader).await.unwrap();
-        let total: u64 = result.series[0].buckets.iter().map(|b| b.value.as_ref().unwrap().as_u64().unwrap()).sum();
+        let result = compile(&input, context(&a))
+            .unwrap()
+            .execute(&reader)
+            .await
+            .unwrap();
+        let total: u64 = result.series[0]
+            .buckets
+            .iter()
+            .map(|b| b.value.as_ref().unwrap().as_u64().unwrap())
+            .sum();
         assert_eq!(total, expected, "{key} {operator}");
+    }
+    for kind in ["avg", "min", "max", "median", "percentile"] {
+        let mut document = serde_json::to_value(insight(event)).unwrap();
+        document["insight"]["series"][0]["math"] = if kind == "percentile" {
+            json!({"type":kind,"key":"absent","p":75})
+        } else {
+            json!({"type":kind,"key":"absent"})
+        };
+        let input: Insight = serde_json::from_value(document).unwrap();
+        let result = compile(&input, context(&a))
+            .unwrap()
+            .execute(&reader)
+            .await
+            .unwrap();
+        for bucket in &result.series[0].buckets {
+            assert_eq!(bucket.value, None, "{kind}");
+        }
     }
     turmeric_chaccess::deprovision(&admin, &project)
         .await

@@ -3,7 +3,10 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::{DateRange, FilterOperator, FilterSource, FilterValue, Insight, InsightError, InsightKind, Math, PropertyFilter, RangeUnit, Series};
+use crate::{
+    DateRange, FilterOperator, FilterSource, FilterValue, Insight, InsightError, InsightKind, Math,
+    PropertyFilter, RangeUnit, Series,
+};
 
 /// Trusted request context, never taken from the insight document. `project_id`
 /// is the authenticated project's ch_project_id, `timezone` its stored setting.
@@ -111,7 +114,8 @@ impl CompiledTrends {
         for row in rows {
             series[row.series as usize].buckets.push(Bucket {
                 start_ms: row.bucket,
-                value: serde_json::from_str(&row.value).map_err(|e| clickhouse::error::Error::Custom(e.to_string()))?,
+                value: serde_json::from_str(&row.value)
+                    .map_err(|e| clickhouse::error::Error::Custom(e.to_string()))?,
             });
         }
         Ok(TrendsResult { series })
@@ -267,7 +271,9 @@ pub fn compile(
             Math::UniqueSessions => "uniqExact(session_id)".to_owned(),
             Math::UniqueProperty { key } => {
                 let key = bind(&mut parameters, Parameter::String(key.clone()));
-                format!("uniqExactIf(JSONExtractRaw(properties, {key}), JSONHas(properties, {key}) AND JSONType(properties, {key}) != 'Null')")
+                format!(
+                    "uniqExactIf(JSONExtractRaw(properties, {key}), JSONHas(properties, {key}) AND JSONType(properties, {key}) != 'Null')"
+                )
             }
             math => {
                 let (key, function) = match math {
