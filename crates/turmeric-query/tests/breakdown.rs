@@ -257,19 +257,23 @@ async fn real_breakdown_reaggregation_and_person_identity() {
             .unwrap();
         assert_eq!(other.buckets[0].value, Some(2.into()));
     }
-    let unique = run("event", json!({"type":"unique_property","key":"n"}), Some(1))
-        .execute(&reader)
-        .await
-        .unwrap();
+    let unique = run(
+        "event",
+        json!({"type":"unique_property","key":"n"}),
+        Some(1),
+    )
+    .execute(&reader)
+    .await
+    .unwrap();
+    assert_eq!(unique.series[0].breakdown, Some(BreakdownDimension::Other));
+    assert_eq!(unique.series[0].buckets[0].value, Some(4.into()));
     assert_eq!(
-        unique.series[0].breakdown,
+        unique.series[1].breakdown,
         Some(BreakdownDimension::Value {
             value: json!("other")
         })
     );
-    assert_eq!(unique.series[0].buckets[0].value, Some(2.into()));
-    assert_eq!(unique.series[1].breakdown, Some(BreakdownDimension::Other));
-    assert_eq!(unique.series[1].buckets[0].value, Some(4.into()));
+    assert_eq!(unique.series[1].buckets[0].value, Some(2.into()));
     let all = run("event", json!({"type":"total"}), None)
         .execute(&reader)
         .await
