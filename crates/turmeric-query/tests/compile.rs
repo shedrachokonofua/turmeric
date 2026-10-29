@@ -335,7 +335,7 @@ async fn real_clickhouse_trends_identity_isolation_dst_and_transport() {
             .sum();
         assert_eq!(total, expected, "{key} {operator}");
     }
-    for kind in ["avg", "min", "max", "median", "percentile"] {
+    for kind in ["sum", "avg", "min", "max", "median", "percentile"] {
         let mut document = serde_json::to_value(insight(event)).unwrap();
         document["insight"]["series"][0]["math"] = if kind == "percentile" {
             json!({"type":kind,"key":"absent","p":75})
@@ -348,8 +348,13 @@ async fn real_clickhouse_trends_identity_isolation_dst_and_transport() {
             .execute(&reader)
             .await
             .unwrap();
+        assert_eq!(result.series[0].buckets.len(), 2);
         for bucket in &result.series[0].buckets {
-            assert_eq!(bucket.value, None, "{kind}");
+            if kind == "sum" {
+                assert_eq!(bucket.value.as_ref().and_then(|v| v.as_f64()), Some(0.0));
+            } else {
+                assert_eq!(bucket.value, None, "{kind}");
+            }
         }
     }
     // Latest snapshots follow identity resolution, including the earlier anonymous event.
