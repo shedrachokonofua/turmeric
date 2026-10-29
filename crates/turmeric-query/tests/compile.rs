@@ -237,7 +237,11 @@ async fn real_clickhouse_trends_identity_isolation_dst_and_transport() {
         .execute()
         .await
         .unwrap();
-    let after = compiled.execute(&reader).await.map(|turmeric_query::QueryResult::Trends(result)| result).unwrap();
+    let after = compiled
+        .execute(&reader)
+        .await
+        .map(|turmeric_query::QueryResult::Trends(result)| result)
+        .unwrap();
     assert_eq!(
         after.series[2]
             .buckets
@@ -433,7 +437,11 @@ async fn real_clickhouse_trends_identity_isolation_dst_and_transport() {
                 .count(),
             2
         );
-        let result = compiled.execute(&reader).await.map(|turmeric_query::QueryResult::Trends(result)| result).unwrap();
+        let result = compiled
+            .execute(&reader)
+            .await
+            .map(|turmeric_query::QueryResult::Trends(result)| result)
+            .unwrap();
         let total: u64 = result.series[0]
             .buckets
             .iter()
@@ -441,7 +449,11 @@ async fn real_clickhouse_trends_identity_isolation_dst_and_transport() {
             .sum();
         assert_eq!(total, expected, "person {key} {operator}");
         // The nested profile source is guarded even without tenant row policies.
-        let result = compiled.execute(&admin).await.map(|turmeric_query::QueryResult::Trends(result)| result).unwrap();
+        let result = compiled
+            .execute(&admin)
+            .await
+            .map(|turmeric_query::QueryResult::Trends(result)| result)
+            .unwrap();
         let total: u64 = result.series[0]
             .buckets
             .iter()
@@ -455,7 +467,11 @@ async fn real_clickhouse_trends_identity_isolation_dst_and_transport() {
         let input: Insight = serde_json::from_value(document.clone()).unwrap();
         let compiled = compile(&input, context(&a)).unwrap();
         assert!(!compiled.sql().contains(hostile));
-        let result = compiled.execute(&admin).await.map(|turmeric_query::QueryResult::Trends(result)| result).unwrap();
+        let result = compiled
+            .execute(&admin)
+            .await
+            .map(|turmeric_query::QueryResult::Trends(result)| result)
+            .unwrap();
         let total: u64 = result.series[0]
             .buckets
             .iter()

@@ -8,7 +8,6 @@ use crate::{
     PropertyFilter, Series, Trends,
 };
 
-
 /// Immutable per-kind compiler product. Each variant owns its SQL and decoder.
 #[derive(Debug)]
 pub enum Compiled {
@@ -332,10 +331,7 @@ fn unsupported(feature: &str) -> InsightError {
 /// bounds are instants; relative count N begins at the local calendar start of
 /// the current unit minus N-1 units, ending at `now` (weeks start Monday).
 /// `toStartOfInterval` performs calendar arithmetic in the project's timezone.
-pub fn compile(
-    insight: &Insight,
-    context: CompileContext<'_>,
-) -> Result<Compiled, InsightError> {
+pub fn compile(insight: &Insight, context: CompileContext<'_>) -> Result<Compiled, InsightError> {
     crate::validate(insight)?;
     let identity = context.validate()?;
     match &insight.insight {

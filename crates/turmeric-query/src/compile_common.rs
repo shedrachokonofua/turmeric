@@ -117,10 +117,7 @@ pub(super) fn date_windows(
                 RangeUnit::Week => "WEEK",
                 RangeUnit::Month => "MONTH",
             };
-            parameters.push((
-                "now".to_owned(),
-                Parameter::Int64(now.timestamp_millis()),
-            ));
+            parameters.push(("now".to_owned(), Parameter::Int64(now.timestamp_millis())));
             parameters.push(("offset".to_owned(), Parameter::UInt32(count - 1)));
             let current = format!(
                 "toStartOfInterval(toTimeZone(fromUnixTimestamp64Milli({{now:Int64}}), {{timezone:String}}), INTERVAL 1 {unit}, {{timezone:String}}) - INTERVAL {{offset:UInt32}} {unit}"

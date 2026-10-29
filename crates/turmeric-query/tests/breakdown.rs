@@ -229,7 +229,11 @@ async fn real_breakdown_reaggregation_and_person_identity() {
         (json!({"type":"median","key":"n"}), 6.0),
         (json!({"type":"percentile","key":"n","p":75}), 8.0),
     ] {
-        let result = run("event", math, Some(1)).execute(&reader).await.map(|turmeric_query::QueryResult::Trends(result)| result).unwrap();
+        let result = run("event", math, Some(1))
+            .execute(&reader)
+            .await
+            .map(|turmeric_query::QueryResult::Trends(result)| result)
+            .unwrap();
         let other = result
             .series
             .iter()
@@ -246,7 +250,11 @@ async fn real_breakdown_reaggregation_and_person_identity() {
         json!({"type":"unique_sessions"}),
         json!({"type":"unique_persons"}),
     ] {
-        let result = run("event", math, Some(1)).execute(&reader).await.map(|turmeric_query::QueryResult::Trends(result)| result).unwrap();
+        let result = run("event", math, Some(1))
+            .execute(&reader)
+            .await
+            .map(|turmeric_query::QueryResult::Trends(result)| result)
+            .unwrap();
         assert_eq!(
             result.series[0].breakdown,
             Some(BreakdownDimension::Missing)
