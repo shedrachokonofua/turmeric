@@ -54,11 +54,10 @@ fn golden_breakdown_sources_and_bound_ranking() {
                 .matches("WHERE project_id = {project:String}")
                 .count()
         );
-        assert!(
-            compiled
-                .sql()
-                .contains("ORDER BY count() DESC NULLS LAST, raw_dimension ASC LIMIT {p6:UInt32}")
-        );
+        assert!(compiled.sql().contains(&format!(
+            "ORDER BY count() DESC NULLS LAST, raw_dimension ASC LIMIT {{p{}:UInt32}}",
+            if by == "person" { 6 } else { 5 }
+        )));
         if by == "person" {
             assert!(
                 compiled
