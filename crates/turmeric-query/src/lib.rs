@@ -26,8 +26,8 @@ mod insight;
 mod validate;
 
 pub use compile::{
-    BreakdownDimension, Bucket, Compiled, CompiledTrends, QueryResult, SeriesResult,
-    TrendsResult, compile,
+    BreakdownDimension, Bucket, Compiled, CompiledTrends, QueryResult, SeriesResult, TrendsResult,
+    compile,
 };
 pub use compile_common::{CompileContext, Parameter};
 pub use error::{InsightError, InsightProblem};

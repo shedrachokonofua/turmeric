@@ -389,8 +389,18 @@ fn compile_trends(
             Parameter::String(context.timezone.to_owned()),
         ),
     ];
-    let DateWindows { since, until, previous_since, previous_until, shift } =
-        date_windows(&insight.date_range, context.now, trends.compare_previous, &mut parameters)?;
+    let DateWindows {
+        since,
+        until,
+        previous_since,
+        previous_until,
+        shift,
+    } = date_windows(
+        &insight.date_range,
+        context.now,
+        trends.compare_previous,
+        &mut parameters,
+    )?;
     let interval = insight.interval.as_str().to_ascii_uppercase();
     let windows = if trends.compare_previous {
         vec![

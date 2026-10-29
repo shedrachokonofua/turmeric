@@ -138,7 +138,13 @@ pub(super) fn date_windows(
             )
         }
     };
-    Ok(DateWindows { since, until, previous_since, previous_until, shift })
+    Ok(DateWindows {
+        since,
+        until,
+        previous_since,
+        previous_until,
+        shift,
+    })
 }
 
 impl CompileContext<'_> {

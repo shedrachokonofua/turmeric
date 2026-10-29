@@ -258,7 +258,8 @@ async fn real_clickhouse_trends_identity_isolation_dst_and_transport() {
         .unwrap()
         .execute(&reader)
         .await
-        .map(|turmeric_query::QueryResult::Trends(result)| result).unwrap();
+        .map(|turmeric_query::QueryResult::Trends(result)| result)
+        .unwrap();
     assert!(isolated.series.iter().all(|s| s.buckets.is_empty()));
     for (kind, expected) in [
         ("sum", 10.0),
@@ -280,7 +281,8 @@ async fn real_clickhouse_trends_identity_isolation_dst_and_transport() {
             .unwrap()
             .execute(&reader)
             .await
-            .map(|turmeric_query::QueryResult::Trends(result)| result).unwrap();
+            .map(|turmeric_query::QueryResult::Trends(result)| result)
+            .unwrap();
         assert_eq!(
             result.series[0].buckets[0].value.as_ref().unwrap().as_f64(),
             Some(expected),
@@ -332,7 +334,8 @@ async fn real_clickhouse_trends_identity_isolation_dst_and_transport() {
             .unwrap()
             .execute(&reader)
             .await
-            .map(|turmeric_query::QueryResult::Trends(result)| result).unwrap();
+            .map(|turmeric_query::QueryResult::Trends(result)| result)
+            .unwrap();
         let total: u64 = result.series[0]
             .buckets
             .iter()
@@ -352,7 +355,8 @@ async fn real_clickhouse_trends_identity_isolation_dst_and_transport() {
             .unwrap()
             .execute(&reader)
             .await
-            .map(|turmeric_query::QueryResult::Trends(result)| result).unwrap();
+            .map(|turmeric_query::QueryResult::Trends(result)| result)
+            .unwrap();
         assert_eq!(result.series[0].buckets.len(), 2);
         for bucket in &result.series[0].buckets {
             if kind == "sum" {
@@ -465,7 +469,8 @@ async fn real_clickhouse_trends_identity_isolation_dst_and_transport() {
             .unwrap()
             .execute(&reader)
             .await
-            .map(|turmeric_query::QueryResult::Trends(result)| result).unwrap();
+            .map(|turmeric_query::QueryResult::Trends(result)| result)
+            .unwrap();
         assert_eq!(result.series[0].buckets[0].value, Some(1.into()));
     }
     turmeric_chaccess::deprovision(&admin, &project)
