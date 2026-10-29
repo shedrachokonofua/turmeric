@@ -97,6 +97,7 @@ async fn real_clickhouse_trends_identity_isolation_dst_and_transport() {
     let reader = turmeric_store::client(&url, &credentials.user, &credentials.password);
     // Event text must survive HTTP named-parameter transport unchanged.
     let event = "visit' ? ?? ?fields\n\t\\";
+    let hostile = "key'\\{p0:String} OR 1=1 --";
     for (project_id, person, session, ts) in [
         (&a, "anon", "s1", "2026-03-28 23:30:00"),
         (&a, "identified", "s1", "2026-03-29 01:30:00"),
@@ -120,7 +121,8 @@ async fn real_clickhouse_trends_identity_isolation_dst_and_transport() {
             sent_at: chrono::DateTime<Utc>,
             #[serde(with = "clickhouse::serde::chrono::datetime64::millis")]
             received_at: chrono::DateTime<Utc>,
-            properties: &'a str,
+            properties: String,
+            person_properties: String,
             groups: std::collections::BTreeMap<String, String>,
             release: &'a str,
             trace_id: &'a str,
@@ -146,9 +148,16 @@ async fn real_clickhouse_trends_identity_isolation_dst_and_transport() {
                 sent_at: ts,
                 received_at: ts,
                 properties: if person == "anon" {
-                    r#"{"n":2,"s":"first","flag":true,"when":"2026-03-29T00:00:00Z"}"#
+                    json!({"n":2,"s":"first","flag":true,"when":"2026-03-29T00:00:00Z", (hostile):hostile}).to_string()
                 } else {
-                    r#"{"n":8,"s":"second","flag":false,"when":"2026-03-30T00:00:00Z"}"#
+                    json!({"n":8,"s":"second","flag":false,"when":"2026-03-30T00:00:00Z", (hostile):hostile}).to_string()
+                },
+                person_properties: if person == "anon" {
+                    json!({"plan":"old", "nullable":null}).to_string()
+                } else if project_id == &b {
+                    json!({"plan":"foreign", "foreign_only":true}).to_string()
+                } else {
+                    json!({"plan":"paid", "score":8, "flag":true, "when":"2026-03-30T00:00:00Z", "nullable":null, (hostile):hostile}).to_string()
                 },
                 groups: std::collections::BTreeMap::new(),
                 release: "",
@@ -342,6 +351,59 @@ async fn real_clickhouse_trends_identity_isolation_dst_and_transport() {
         for bucket in &result.series[0].buckets {
             assert_eq!(bucket.value, None, "{kind}");
         }
+    }
+    // Latest snapshots follow identity resolution, including the earlier anonymous event.
+    for (key, operator, values, expected) in [
+        ("plan", "is", json!([{"type":"string","value":"paid"}]), 3),
+        ("plan", "is", json!([{"type":"string","value":"old"}]), 0),
+        ("plan", "is_not", json!([{"type":"string","value":"old"},{"type":"string","value":"paid"}]), 0),
+        ("plan", "contains", json!([{"type":"string","value":"ai"}]), 3),
+        ("plan", "not_contains", json!([{"type":"string","value":"ai"}]), 0),
+        ("plan", "regex", json!([{"type":"string","value":"^pa"}]), 3),
+        ("plan", "not_regex", json!([{"type":"string","value":"^pa"}]), 0),
+        ("score", "gt", json!([{"type":"number","value":7}]), 3),
+        ("score", "gte", json!([{"type":"number","value":8}]), 3),
+        ("score", "lt", json!([{"type":"number","value":8}]), 0),
+        ("score", "lte", json!([{"type":"number","value":8}]), 3),
+        ("flag", "is", json!([{"type":"bool","value":true}]), 3),
+        ("when", "gte", json!([{"type":"date_time","value":"2026-03-30T00:00:00Z"}]), 3),
+        ("plan", "is_set", json!([]), 3),
+        ("nullable", "is_set", json!([]), 0),
+        ("nullable", "is_not_set", json!([]), 3),
+        ("absent", "is_not_set", json!([]), 3),
+        ("foreign_only", "is_set", json!([]), 0),
+        ("score", "is", json!([{"type":"string","value":"8"}]), 0),
+        ("flag", "is", json!([{"type":"number","value":1}]), 0),
+        ("plan", "lt", json!([{"type":"date_time","value":"2026-03-30T00:00:00Z"}]), 0),
+    ] {
+        let mut document = serde_json::to_value(insight(event)).unwrap();
+        document["filters"] = json!([{"source":"person","key":key,"operator":operator,"values":values}]);
+        let input: Insight = serde_json::from_value(document).unwrap();
+        let compiled = compile(&input, context(&a)).unwrap();
+        assert_eq!(compiled.sql().matches("FROM turmeric.events").count(), 2);
+        assert_eq!(compiled.sql().matches("WHERE project_id = {project:String}").count(), 2);
+        let result = compiled.execute(&reader).await.unwrap();
+        let total: u64 = result.series[0].buckets.iter().map(|b| b.value.as_ref().unwrap().as_u64().unwrap()).sum();
+        assert_eq!(total, expected, "person {key} {operator}");
+        // The nested profile source is guarded even without tenant row policies.
+        let result = compiled.execute(&admin).await.unwrap();
+        let total: u64 = result.series[0].buckets.iter().map(|b| b.value.as_ref().unwrap().as_u64().unwrap()).sum();
+        assert_eq!(total, expected, "admin person {key} {operator}");
+    }
+    for source in ["event", "person"] {
+        let mut document = serde_json::to_value(insight(event)).unwrap();
+        document["filters"] = json!([{"source":source,"key":hostile,"operator":"is","values":[{"type":"string","value":hostile}]}]);
+        let input: Insight = serde_json::from_value(document.clone()).unwrap();
+        let compiled = compile(&input, context(&a)).unwrap();
+        assert!(!compiled.sql().contains(hostile));
+        let result = compiled.execute(&admin).await.unwrap();
+        let total: u64 = result.series[0].buckets.iter().map(|b| b.value.as_ref().unwrap().as_u64().unwrap()).sum();
+        assert_eq!(total, 3, "injected {source} property");
+        document["filters"] = json!([]);
+        document["insight"]["series"][0]["math"] = json!({"type":"unique_property","key":hostile});
+        let input: Insight = serde_json::from_value(document).unwrap();
+        let result = compile(&input, context(&a)).unwrap().execute(&reader).await.unwrap();
+        assert_eq!(result.series[0].buckets[0].value, Some(1.into()));
     }
     turmeric_chaccess::deprovision(&admin, &project)
         .await

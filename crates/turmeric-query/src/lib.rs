@@ -7,6 +7,10 @@
 //!
 //! Values in filters are data. The compiler binds all user values as typed
 //! ClickHouse named parameters; see [`compile`] and [`CompiledTrends::execute`].
+//! Aggregate transport disables ClickHouse's JSON UInt64 quoting per execution:
+//! counts remain JSON numbers, and undefined numeric aggregates remain JSON null.
+//! Person predicates use the latest nonempty event profile per resolved identity;
+//! both outer events and nested profile reads carry the structural project guard.
 
 mod compile;
 mod error;
