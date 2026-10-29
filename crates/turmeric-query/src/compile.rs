@@ -266,7 +266,10 @@ pub fn compile(
         queries.push(format!("SELECT toUInt32({index}) AS series, toUnixTimestamp64Milli(toDateTime64(toStartOfInterval(ts, INTERVAL 1 {interval}, {{timezone:String}}), 3)) AS bucket, {aggregation} AS value\nFROM {source}\nWHERE event = {{event_{index}:String}} AND ts >= {since} AND ts < {until}\nGROUP BY bucket"));
     }
     Ok(CompiledTrends {
-        sql: format!("{}\nORDER BY series, bucket", queries.join("\nUNION ALL\n")),
+        sql: format!(
+            "SELECT series, bucket, value FROM (\n{}\n) ORDER BY series, bucket",
+            queries.join("\nUNION ALL\n")
+        ),
         parameters,
         labels,
     })
