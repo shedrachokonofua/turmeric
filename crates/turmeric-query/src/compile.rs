@@ -275,7 +275,9 @@ impl Source {
 }
 
 include!("compile_properties.rs");
-include!("compile_formula.rs");
+include!("compile_breakdown.rs");
+#[path = "compile_formula.rs"]
+mod compile_formula;
 
 fn unsupported(feature: &str) -> InsightError {
     InsightError::Unsupported {
@@ -390,6 +392,7 @@ pub fn compile(
     let filters = predicates(&insight.filters, &identity, &mut parameters)?;
     let mut queries = Vec::with_capacity(trends.series.len());
     let mut zero_fill = Vec::with_capacity(trends.series.len());
+    let mut labels = Vec::with_capacity(trends.series.len());
     for (index, series) in trends.series.iter().enumerate() {
         let Series::Event { name, math } = series else {
             return Err(unsupported("definition expansion"));

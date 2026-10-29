@@ -18,7 +18,7 @@ pub(super) fn render(formula: &Formula, parameters: &mut Vec<(String, Parameter)
                 let parameter = bind(parameters, Parameter::Float64(value));
                 format!("toFloat64({parameter})")
             }
-            Formula::Unary { op, expr } => format!("{op}({walk(expr, parameters)})"),
+            Formula::Unary { op, expr } => format!("{op}({})", walk(expr, parameters)),
             Formula::Binary { op, left, right } => {
                 let left = walk(left, parameters);
                 let right = walk(right, parameters);
