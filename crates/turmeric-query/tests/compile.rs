@@ -113,6 +113,18 @@ async fn real_clickhouse_trends_identity_isolation_dst_and_transport() {
             session_id: &'a str,
             #[serde(with = "clickhouse::serde::chrono::datetime64::millis")]
             ts: chrono::DateTime<Utc>,
+            #[serde(with = "clickhouse::serde::chrono::datetime64::millis")]
+            client_ts: chrono::DateTime<Utc>,
+            #[serde(with = "clickhouse::serde::chrono::datetime64::millis")]
+            sent_at: chrono::DateTime<Utc>,
+            #[serde(with = "clickhouse::serde::chrono::datetime64::millis")]
+            received_at: chrono::DateTime<Utc>,
+            properties: &'a str,
+            groups: std::collections::BTreeMap<String, String>,
+            release: &'a str,
+            trace_id: &'a str,
+            span_id: &'a str,
+            batch_id: &'a str,
             #[serde(with = "clickhouse::serde::chrono::datetime")]
             expire_at: chrono::DateTime<Utc>,
         }
@@ -120,6 +132,7 @@ async fn real_clickhouse_trends_identity_isolation_dst_and_transport() {
             .insert_unescaped::<Seed<'_>>("turmeric.events")
             .await
             .unwrap();
+        let ts = format!("{}Z", ts.replace(' ', "T")).parse().unwrap();
         insert
             .write(&Seed {
                 project_id,
@@ -127,7 +140,16 @@ async fn real_clickhouse_trends_identity_isolation_dst_and_transport() {
                 event,
                 distinct_id: person,
                 session_id: session,
-                ts: format!("{}Z", ts.replace(' ', "T")).parse().unwrap(),
+                ts,
+                client_ts: ts,
+                sent_at: ts,
+                received_at: ts,
+                properties: "{}",
+                groups: std::collections::BTreeMap::new(),
+                release: "",
+                trace_id: "",
+                span_id: "",
+                batch_id: "",
                 expire_at: "2099-01-01T00:00:00Z".parse().unwrap(),
             })
             .await
