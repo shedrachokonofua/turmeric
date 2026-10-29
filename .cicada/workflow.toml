@@ -3,7 +3,9 @@
 
 [repo]
 default_branch = "main"
-max_writers = 1
+# Two writers: each holds ~4 CPU (a 3-CPU ci_exec sandbox + a 1-CPU agent
+# pod); the cluster's amd64 nodes fit two, not three.
+max_writers = 2
 
 # ci_exec runs commands in the image this repository's own pipeline built
 # for the commit under test: deploy/ci published as
