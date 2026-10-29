@@ -68,6 +68,7 @@ fn unknown_fields_including_sql_are_rejected() {
         json!({"definition": {"source": {"source": "event", "key": "x"}, "value_type": "string", "sql": "SELECT 1"}}),
         json!({"definition": {}, "sql": "SELECT 1"}),
         json!({"definition": {"matchers": "click"}}),
+        rule(json!({"op":"literal","value":{"type":"string","value":"x","sql":"SELECT 1"}})),
     ] {
         assert!(serde_json::from_value::<DefinitionInput>(document).is_err());
     }

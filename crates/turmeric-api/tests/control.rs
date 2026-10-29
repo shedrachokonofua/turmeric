@@ -583,6 +583,7 @@ async fn definitions_crud() {
             "property-rules" => vec![
                 json!({"expression":{"op":"sql","sql":"SELECT 1"}}),
                 json!({"expression":{"op":"lower","value":{"op":"literal","value":{"type":"number","value":1}}}}),
+                json!({"expression":{"op":"literal","value":{"type":"string","value":"x","sql":"SELECT 1"}}}),
             ],
             "lookup-tables" => vec![
                 json!({"source":{"source":"event","key":"derived:missing"},"value_type":"string"}),
