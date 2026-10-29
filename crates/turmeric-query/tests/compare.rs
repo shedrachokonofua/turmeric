@@ -404,8 +404,8 @@ async fn real_previous_and_cumulative_alignment() {
 
     // An absolute window shifts by its exact duration, not by calendar days.
     // The current five-hour window has events at 22:30 and 01:00. The previous
-    // event at 12:00 shifts to 17:00, which is not a current bucket, so only
-    // the 00:30 event survives, shifted onto 01:00.
+    // bucket at 12:00 shifts to 17:00 and the one at 23:30 shifts to 04:30;
+    // neither is a current bucket, so no previous value aligns.
     let mut exact = document(json!({"compare_previous": true}));
     exact.interval = turmeric_query::Interval::Hour;
     exact.date_range = DateRange::Absolute {
@@ -424,10 +424,7 @@ async fn real_previous_and_cumulative_alignment() {
             bucket("2026-03-30T01:00:00Z", 1.0)
         ]
     );
-    assert_eq!(
-        exact.series[0].previous,
-        Some(vec![bucket("2026-03-30T01:00:00Z", 1.0)])
-    );
+    assert_eq!(exact.series[0].previous, Some(Vec::new()));
 
     // A relative window counts calendar units in the project timezone. Two
     // days ending at the spring-forward instant are Mar 29 and Mar 30. Only
