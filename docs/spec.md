@@ -1136,20 +1136,19 @@ Property-rule and lookup-table names are derived event-property names, reference
   run `TURMERIC_REQUIRE_SERVICES=1 cargo test -p turmeric-query` to prohibit skips.
 - **Funnels**: compile event steps only; `VirtualEvent` and `Action` steps remain
   explicit Unsupported until definition expansion exists. Steps group by the
-  identity dictionary's resolved person, and the input rows are ordered by
-  `(whole event second, uuid)` so equal timestamps resolve deterministically.
-  `ordered` and `strict` use ClickHouse `windowFunnel`, whose input must reach
-  the aggregate as one ordered stream: those modes execute with `max_threads`
-  set to 1 and group per person. `ordered` allows unrelated events between
-  steps and ignores repeated entries: the first occurrence of step 1 opens the
-  attempt and later occurrences do not restart it. `strict` requires nothing
-  between steps, so any other event, including a repeat of the current step or
-  a repeat of step 1, breaks the attempt; consecutive equal-step rows do not
-  advance it. `unordered` ignores order and matches every step as often as it
-  occurs inside one window: every occurrence of any step is a candidate start,
-  and a person reaches the largest prefix of steps that fits one window. Steps
-  are compared at whole epoch seconds (sub-second precision is truncated), so
-  same-second steps satisfy each other in every mode. `windowFunnel`'s window
+  identity dictionary's resolved person. `ordered` uses default `windowFunnel`
+  mode, allowing intervening events and repeated steps. Each entry can start
+  an attempt and the farthest reached level wins per person. `strict` uses
+  `strict_order`, partitioned at every entry event so a repeated entry cannot
+  bridge an older partial sequence. Unrelated events break a strict chain;
+  repeated entries start new attempts. Input sorts by whole event second and
+  UUID; native windowFunnel sorts equal-second conditions by step index, so
+  same-second steps can convert without increasing timestamps. Neither mode
+  changes reader settings. `unordered` ignores order: each step occurrence is
+  a candidate window start, and a person reaches the largest prefix with all
+  steps present in one window. It uses per-person timestamp arrays because
+  windowFunnel has no unordered mode. Repeated step definitions can share an
+  occurrence. All modes truncate fractional seconds. `windowFunnel`'s window
   includes its upper bound; the compiler passes one second less and the
   unordered matcher uses an exclusive bound, so the documented window is
   half-open: `[entry, entry + W)` with `W = count × unit`. Units are elapsed
