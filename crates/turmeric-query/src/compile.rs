@@ -3,7 +3,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::{DateRange, Insight, InsightError, InsightKind, Math, RangeUnit, Series};
+use crate::{DateRange, FilterOperator, FilterSource, FilterValue, Insight, InsightError, InsightKind, Math, PropertyFilter, RangeUnit, Series};
 
 /// Trusted request context, never taken from the insight document. `project_id`
 /// is the authenticated project's ch_project_id, `timezone` its stored setting.
@@ -15,11 +15,13 @@ pub struct CompileContext<'a> {
 }
 
 /// Typed named parameters. Timestamps are epoch milliseconds, not SQL literals.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Parameter {
     String(String),
     Int64(i64),
     UInt32(u32),
+    Float64(f64),
+    Bool(bool),
 }
 
 impl Parameter {
@@ -33,6 +35,8 @@ impl Parameter {
                 .replace('\0', "\\0"),
             Self::Int64(value) => value.to_string(),
             Self::UInt32(value) => value.to_string(),
+            Self::Float64(value) => value.to_string(),
+            Self::Bool(value) => u8::from(*value).to_string(),
         }
     }
 }
@@ -41,7 +45,7 @@ impl Parameter {
 pub struct Bucket {
     /// UTC epoch milliseconds of the timezone-aligned bucket start.
     pub start_ms: i64,
-    pub value: u64,
+    pub value: Option<serde_json::Number>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,7 +63,7 @@ pub struct TrendsResult {
 }
 
 /// An immutable compiler product. Missing buckets are omitted, not zero-filled.
-/// Values are exact UInt64 counts. Each series is ordered by bucket start.
+/// Values retain integer counts and fractional math; undefined math is null.
 #[derive(Debug)]
 pub struct CompiledTrends {
     sql: String,
@@ -71,7 +75,7 @@ pub struct CompiledTrends {
 struct Row {
     series: u32,
     bucket: i64,
-    value: u64,
+    value: String,
 }
 
 impl CompiledTrends {
@@ -107,7 +111,7 @@ impl CompiledTrends {
         for row in rows {
             series[row.series as usize].buckets.push(Bucket {
                 start_ms: row.bucket,
-                value: row.value,
+                value: serde_json::from_str(&row.value).map_err(|e| clickhouse::error::Error::Custom(e.to_string()))?,
             });
         }
         Ok(TrendsResult { series })
@@ -150,6 +154,8 @@ impl Source {
     }
 }
 
+include!("compile_properties.rs");
+
 fn unsupported(feature: &str) -> InsightError {
     InsightError::Unsupported {
         feature: feature.to_owned(),
@@ -184,7 +190,6 @@ pub fn compile(
         return Err(unsupported("non-Trends insights"));
     };
     for (present, name) in [
-        (!insight.filters.is_empty(), "filters"),
         (insight.filter_test_accounts, "test account filtering"),
         (!insight.bots.is_include(), "bot filtering"),
         (insight.sampling.is_some(), "sampling"),
@@ -249,6 +254,7 @@ pub fn compile(
     };
     let interval = insight.interval.as_str().to_ascii_uppercase();
     let source = Source::events().render();
+    let filters = predicates(&insight.filters, &identity, &mut parameters)?;
     let mut queries = Vec::with_capacity(trends.series.len());
     let mut labels = Vec::with_capacity(trends.series.len());
     for (index, series) in trends.series.iter().enumerate() {
@@ -259,11 +265,31 @@ pub fn compile(
             Math::Total => "count()".to_owned(),
             Math::UniquePersons => format!("uniqExact({identity})"),
             Math::UniqueSessions => "uniqExact(session_id)".to_owned(),
-            _ => return Err(unsupported("property aggregation")),
+            Math::UniqueProperty { key } => {
+                let key = bind(&mut parameters, Parameter::String(key.clone()));
+                format!("uniqExactIf(JSONExtractRaw(properties, {key}), JSONHas(properties, {key}) AND JSONType(properties, {key}) != 'Null')")
+            }
+            math => {
+                let (key, function) = match math {
+                    Math::Sum { key } => (key, "sum".to_owned()),
+                    Math::Avg { key } => (key, "avgOrNull".to_owned()),
+                    Math::Min { key } => (key, "minOrNull".to_owned()),
+                    Math::Max { key } => (key, "maxOrNull".to_owned()),
+                    Math::Median { key } => (key, "quantileExactInclusiveOrNull(0.5)".to_owned()),
+                    Math::Percentile { key, p } => {
+                        let p = bind(&mut parameters, Parameter::Float64(f64::from(*p) / 100.0));
+                        (key, format!("quantileExactInclusiveOrNull({p})"))
+                    }
+                    _ => unreachable!(),
+                };
+                let key = bind(&mut parameters, Parameter::String(key.clone()));
+                let number = numeric("properties", &key);
+                format!("{function}({number})")
+            }
         };
         parameters.push((format!("event_{index}"), Parameter::String(name.clone())));
         labels.push(name.clone());
-        queries.push(format!("SELECT toUInt32({index}) AS series, toUnixTimestamp64Milli(toDateTime64(toStartOfInterval(ts, INTERVAL 1 {interval}, {{timezone:String}}), 3)) AS bucket, {aggregation} AS value\nFROM {source}\nWHERE event = {{event_{index}:String}} AND ts >= {since} AND ts < {until}\nGROUP BY bucket"));
+        queries.push(format!("SELECT toUInt32({index}) AS series, toUnixTimestamp64Milli(toDateTime64(toStartOfInterval(ts, INTERVAL 1 {interval}, {{timezone:String}}), 3)) AS bucket, toJSONString({aggregation}) AS value\nFROM {source}\nWHERE event = {{event_{index}:String}} AND ts >= {since} AND ts < {until}{filters}\nGROUP BY bucket"));
     }
     Ok(CompiledTrends {
         sql: format!(

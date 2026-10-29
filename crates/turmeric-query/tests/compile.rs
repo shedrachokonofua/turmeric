@@ -24,7 +24,7 @@ fn golden_base_and_injection_boundary() {
     let compiled = compile(&insight(event), context("project-a")).unwrap();
     assert_eq!(
         compiled.sql(),
-        "SELECT series, bucket, value FROM (\nSELECT toUInt32(0) AS series, toUnixTimestamp64Milli(toDateTime64(toStartOfInterval(ts, INTERVAL 1 DAY, {timezone:String}), 3)) AS bucket, count() AS value\nFROM (SELECT * FROM turmeric.events WHERE project_id = {project:String})\nWHERE event = {event_0:String} AND ts >= fromUnixTimestamp64Milli({since:Int64}) AND ts < fromUnixTimestamp64Milli({until:Int64})\nGROUP BY bucket\n) ORDER BY series, bucket"
+        "SELECT series, bucket, value FROM (\nSELECT toUInt32(0) AS series, toUnixTimestamp64Milli(toDateTime64(toStartOfInterval(ts, INTERVAL 1 DAY, {timezone:String}), 3)) AS bucket, toJSONString(count()) AS value\nFROM (SELECT * FROM turmeric.events WHERE project_id = {project:String})\nWHERE event = {event_0:String} AND ts >= fromUnixTimestamp64Milli({since:Int64}) AND ts < fromUnixTimestamp64Milli({until:Int64})\nGROUP BY bucket\n) ORDER BY series, bucket"
     );
     assert_eq!(
         compiled.parameters().last().unwrap(),
@@ -187,11 +187,11 @@ async fn real_clickhouse_trends_identity_isolation_dst_and_transport() {
         vec![
             turmeric_query::Bucket {
                 start_ms: starts[0],
-                value: 2
+                value: Some(2.into())
             },
             turmeric_query::Bucket {
                 start_ms: starts[1],
-                value: 1
+                value: Some(1.into())
             }
         ]
     );
@@ -199,17 +199,17 @@ async fn real_clickhouse_trends_identity_isolation_dst_and_transport() {
         before.series[1]
             .buckets
             .iter()
-            .map(|b| b.value)
+            .map(|b| b.value.clone())
             .collect::<Vec<_>>(),
-        [1, 1]
+        [Some(1.into()), Some(1.into())]
     );
     assert_eq!(
         before.series[2]
             .buckets
             .iter()
-            .map(|b| b.value)
+            .map(|b| b.value.clone())
             .collect::<Vec<_>>(),
-        [2, 1]
+        [Some(2.into()), Some(1.into())]
     );
     admin.query("INSERT INTO turmeric.person_distinct_id (project_id, distinct_id, person_id, version, expire_at) VALUES (?, 'anon', 'identified', 1, now() + INTERVAL 1 DAY)").bind(&a).execute().await.unwrap();
     admin
@@ -224,9 +224,9 @@ async fn real_clickhouse_trends_identity_isolation_dst_and_transport() {
         after.series[2]
             .buckets
             .iter()
-            .map(|b| b.value)
+            .map(|b| b.value.clone())
             .collect::<Vec<_>>(),
-        [1, 1]
+        [Some(1.into()), Some(1.into())]
     );
     // Even a mismatched authenticated reader cannot read the other project.
     let turmeric_query::InsightKind::Trends(trends) = &mut input.insight else {
