@@ -99,7 +99,7 @@ impl CompiledTrends {
         // toJSONString must preserve UInt64 aggregates as JSON numbers, not strings.
         let mut query = reader
             .query(&self.sql)
-            .with_setting("output_format_json_quote_64bit_integers", 0);
+            .with_setting("output_format_json_quote_64bit_integers", "0");
         for (name, value) in &self.parameters {
             query = query.with_setting(format!("param_{name}"), value.transport());
         }
