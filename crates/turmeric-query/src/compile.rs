@@ -280,7 +280,7 @@ pub fn compile(
             }
             math => {
                 let (key, function) = match math {
-                    Math::Sum { key } => (key, "sum".to_owned()),
+                    Math::Sum { key } => (key, "sumOrDefault".to_owned()),
                     Math::Avg { key } => (key, "avgOrNull".to_owned()),
                     Math::Min { key } => (key, "minOrNull".to_owned()),
                     Math::Max { key } => (key, "maxOrNull".to_owned()),

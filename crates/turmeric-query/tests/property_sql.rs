@@ -10,7 +10,7 @@ fn aggregate_sql_goldens() {
         (json!({"type":"unique_persons"}), "uniqExact(dictGetOrDefault('turmeric.person_identity_a', 'person_id', tuple(distinct_id), distinct_id))".to_owned()),
         (json!({"type":"unique_property","key":"n"}), "uniqExactIf(JSONExtractRaw(properties, {p4:String}), JSONHas(properties, {p4:String}) AND JSONType(properties, {p4:String}) != 'Null')".to_owned()),
     ].into_iter().chain([
-        ("sum", "sum"), ("avg", "avgOrNull"), ("min", "minOrNull"),
+        ("sum", "sumOrDefault"), ("avg", "avgOrNull"), ("min", "minOrNull"),
         ("max", "maxOrNull"), ("median", "quantileExactInclusiveOrNull(0.5)"),
         ("percentile", "quantileExactInclusiveOrNull({p4:Float64})"),
     ].into_iter().map(|(kind, function)| {
