@@ -5,9 +5,11 @@
 //! these types; `cargo test -p turmeric-query insight_schema_is_current`
 //! fails when the checked-in schema drifts, and `UPDATE_SPEC=1` rewrites it.
 //!
-//! Values in filters are data. This crate never interpolates them into SQL;
-//! compiling a spec to ClickHouse SQL is a later item (M5-04).
+//! Values in filters are data. The compiler binds all user values as typed
+//! ClickHouse named parameters; see [`compile`] and [`CompiledTrends::execute`].
 
+mod compile;
+pub use compile::{Bucket, CompileContext, CompiledTrends, Parameter, SeriesResult, TrendsResult, compile};
 mod error;
 mod insight;
 mod validate;
