@@ -1,0 +1,290 @@
+//! Event Trends compilation. SQL text and parameter storage are immutable after
+//! compilation; execution must use the authenticated project's reader client.
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+use crate::{DateRange, Insight, InsightError, InsightKind, Math, RangeUnit, Series};
+
+/// Trusted request context, never taken from the insight document. `project_id`
+/// is the authenticated project's ch_project_id, `timezone` its stored setting.
+/// `now` is captured once by the caller and makes relative windows reproducible.
+pub struct CompileContext<'a> {
+    pub project_id: &'a str,
+    pub timezone: &'a str,
+    pub now: DateTime<Utc>,
+}
+
+/// Typed named parameters. Timestamps are epoch milliseconds, not SQL literals.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Parameter {
+    String(String),
+    Int64(i64),
+    UInt32(u32),
+}
+
+impl Parameter {
+    fn transport(&self) -> String {
+        match self {
+            Self::String(value) => value
+                .replace('\\', "\\\\")
+                .replace('\t', "\\t")
+                .replace('\n', "\\n")
+                .replace('\r', "\\r")
+                .replace('\0', "\\0"),
+            Self::Int64(value) => value.to_string(),
+            Self::UInt32(value) => value.to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Bucket {
+    /// UTC epoch milliseconds of the timezone-aligned bucket start.
+    pub start_ms: i64,
+    pub value: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SeriesResult {
+    /// Stable zero-based position in the input series list.
+    pub index: usize,
+    /// Original event name, never derived from SQL text.
+    pub label: String,
+    pub buckets: Vec<Bucket>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrendsResult {
+    pub series: Vec<SeriesResult>,
+}
+
+/// An immutable compiler product. Missing buckets are omitted, not zero-filled.
+/// Values are exact UInt64 counts. Each series is ordered by bucket start.
+#[derive(Debug)]
+pub struct CompiledTrends {
+    sql: String,
+    parameters: Vec<(String, Parameter)>,
+    labels: Vec<String>,
+}
+
+#[derive(clickhouse::Row, Deserialize)]
+struct Row {
+    series: u32,
+    bucket: i64,
+    value: u64,
+}
+
+impl CompiledTrends {
+    pub fn sql(&self) -> &str {
+        &self.sql
+    }
+    pub fn parameters(&self) -> &[(String, Parameter)] {
+        &self.parameters
+    }
+
+    /// Run with the existing reader client (tenant row policy and resource limits
+    /// remain defense in depth). Parameters use HTTP `param_*` options, never
+    /// client-side positional substitution. No caching or background job is used.
+    pub async fn execute(
+        &self,
+        reader: &clickhouse::Client,
+    ) -> Result<TrendsResult, clickhouse::error::Error> {
+        let mut query = reader.query(&self.sql);
+        for (name, value) in &self.parameters {
+            query = query.with_setting(format!("param_{name}"), value.transport());
+        }
+        let rows = query.fetch_all::<Row>().await?;
+        let mut series: Vec<_> = self
+            .labels
+            .iter()
+            .enumerate()
+            .map(|(index, label)| SeriesResult {
+                index,
+                label: label.clone(),
+                buckets: Vec::new(),
+            })
+            .collect();
+        for row in rows {
+            series[row.series as usize].buckets.push(Bucket {
+                start_ms: row.bucket,
+                value: row.value,
+            });
+        }
+        Ok(TrendsResult { series })
+    }
+}
+
+// Table names and all expressions are private compiler-owned tokens. There is
+// deliberately no raw SQL source constructor: subqueries and future joins must
+// compose Sources, preserving the guard on each leaf, not on the outer query.
+#[derive(Clone, Copy)]
+enum Table {
+    Events,
+}
+enum Source {
+    Table { table: Table, project_guard: bool },
+    Subquery(Box<Source>),
+}
+impl Source {
+    fn events() -> Self {
+        Self::Subquery(Box::new(Self::Table {
+            table: Table::Events,
+            project_guard: true,
+        }))
+    }
+    fn guarded(&self) -> bool {
+        match self {
+            Self::Table { project_guard, .. } => *project_guard,
+            Self::Subquery(source) => source.guarded(),
+        }
+    }
+    fn render(&self) -> String {
+        assert!(self.guarded(), "unguarded table source");
+        match self {
+            Self::Table {
+                table: Table::Events,
+                ..
+            } => "SELECT * FROM turmeric.events WHERE project_id = {project:String}".to_owned(),
+            Self::Subquery(source) => format!("({})", source.render()),
+        }
+    }
+}
+
+fn unsupported(feature: &str) -> InsightError {
+    InsightError::Unsupported {
+        feature: feature.to_owned(),
+    }
+}
+fn context_error(detail: &str) -> InsightError {
+    InsightError::CompileContext {
+        detail: detail.to_owned(),
+    }
+}
+
+/// Validate even publicly constructed Insights, then compile the supported
+/// event-based Trends subset. Unsupported semantics fail explicitly. Absolute
+/// bounds are instants; relative count N begins at the local calendar start of
+/// the current unit minus N-1 units, ending at `now` (weeks start Monday).
+/// `toStartOfInterval` performs calendar arithmetic in the project's timezone.
+pub fn compile(
+    insight: &Insight,
+    context: CompileContext<'_>,
+) -> Result<CompiledTrends, InsightError> {
+    crate::validate(insight)?;
+    if !(1..=64).contains(&context.project_id.len()) {
+        return Err(context_error("invalid project identifier"));
+    }
+    let identity = turmeric_store::identity::resolution_sql(context.project_id, "distinct_id")
+        .map_err(|_| context_error("invalid project identifier"))?;
+    context
+        .timezone
+        .parse::<chrono_tz::Tz>()
+        .map_err(|_| context_error("unknown project timezone"))?;
+    let InsightKind::Trends(trends) = &insight.insight else {
+        return Err(unsupported("non-Trends insights"));
+    };
+    for (present, name) in [
+        (!insight.filters.is_empty(), "filters"),
+        (insight.filter_test_accounts, "test account filtering"),
+        (!insight.bots.is_include(), "bot filtering"),
+        (insight.sampling.is_some(), "sampling"),
+        (insight.limit.is_some(), "top-N"),
+        (trends.formula.is_some(), "formulas"),
+        (trends.breakdown.is_some(), "breakdowns"),
+        (trends.compare_previous, "previous period comparison"),
+        (trends.cumulative, "cumulative series"),
+    ] {
+        if present {
+            return Err(unsupported(name));
+        }
+    }
+    if trends.series.is_empty() || trends.series.len() > 26 {
+        return Err(unsupported("series count outside 1..=26"));
+    }
+    let mut parameters = vec![
+        (
+            "project".to_owned(),
+            Parameter::String(context.project_id.to_owned()),
+        ),
+        (
+            "timezone".to_owned(),
+            Parameter::String(context.timezone.to_owned()),
+        ),
+    ];
+    let (since, until) = match &insight.date_range {
+        DateRange::Absolute { since, until } => {
+            let millis = |value: &str| {
+                DateTime::parse_from_rfc3339(value)
+                    .map(|v| v.timestamp_millis())
+                    .map_err(|_| InsightError::InvalidInstant {
+                        value: value.to_owned(),
+                    })
+            };
+            parameters.push(("since".to_owned(), Parameter::Int64(millis(since)?)));
+            parameters.push(("until".to_owned(), Parameter::Int64(millis(until)?)));
+            (
+                "fromUnixTimestamp64Milli({since:Int64})".to_owned(),
+                "fromUnixTimestamp64Milli({until:Int64})".to_owned(),
+            )
+        }
+        DateRange::Relative { count, unit } => {
+            let unit = match unit {
+                RangeUnit::Hour => "HOUR",
+                RangeUnit::Day => "DAY",
+                RangeUnit::Week => "WEEK",
+                RangeUnit::Month => "MONTH",
+            };
+            parameters.push((
+                "now".to_owned(),
+                Parameter::Int64(context.now.timestamp_millis()),
+            ));
+            parameters.push(("offset".to_owned(), Parameter::UInt32(count - 1)));
+            (
+                format!(
+                    "toStartOfInterval(toTimeZone(fromUnixTimestamp64Milli({{now:Int64}}), {{timezone:String}}), INTERVAL 1 {unit}, {{timezone:String}}) - INTERVAL {{offset:UInt32}} {unit}"
+                ),
+                "fromUnixTimestamp64Milli({now:Int64})".to_owned(),
+            )
+        }
+    };
+    let interval = insight.interval.as_str().to_ascii_uppercase();
+    let source = Source::events().render();
+    let mut queries = Vec::with_capacity(trends.series.len());
+    let mut labels = Vec::with_capacity(trends.series.len());
+    for (index, series) in trends.series.iter().enumerate() {
+        let Series::Event { name, math } = series else {
+            return Err(unsupported("definition expansion"));
+        };
+        let aggregation = match math {
+            Math::Total => "count()".to_owned(),
+            Math::UniquePersons => format!("uniqExact({identity})"),
+            Math::UniqueSessions => "uniqExact(session_id)".to_owned(),
+            _ => return Err(unsupported("property aggregation")),
+        };
+        parameters.push((format!("event_{index}"), Parameter::String(name.clone())));
+        labels.push(name.clone());
+        queries.push(format!("SELECT toUInt32({index}) AS series, toUnixTimestamp64Milli(toDateTime64(toStartOfInterval(ts, INTERVAL 1 {interval}, {{timezone:String}}), 3)) AS bucket, {aggregation} AS value\nFROM {source}\nWHERE event = {{event_{index}:String}} AND ts >= {since} AND ts < {until}\nGROUP BY bucket"));
+    }
+    Ok(CompiledTrends {
+        sql: format!(
+            "SELECT series, bucket, value FROM (\n{}\n) ORDER BY series, bucket",
+            queries.join("\nUNION ALL\n")
+        ),
+        parameters,
+        labels,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    #[should_panic(expected = "unguarded table source")]
+    fn rejects_nested_unguarded_source() {
+        Source::Subquery(Box::new(Source::Table {
+            table: Table::Events,
+            project_guard: false,
+        }))
+        .render();
+    }
+}

@@ -1,0 +1,248 @@
+use chrono::Utc;
+use serde_json::json;
+use turmeric_query::{CompileContext, DateRange, Insight, InsightError, Parameter, compile};
+
+fn insight(event: &str) -> Insight {
+    serde_json::from_value(json!({
+        "version": 1,
+        "date_range": {"type":"absolute", "since":"2026-03-28T00:00:00Z", "until":"2026-03-31T00:00:00Z"},
+        "interval":"day",
+        "insight":{"kind":"trends", "series":[{"source":"event", "name":event, "math":{"type":"total"}}], "display":"line"}
+    })).unwrap()
+}
+fn context(project_id: &str) -> CompileContext<'_> {
+    CompileContext {
+        project_id,
+        timezone: "Europe/Berlin",
+        now: "2026-03-30T10:00:00Z".parse().unwrap(),
+    }
+}
+
+#[test]
+fn golden_base_and_injection_boundary() {
+    let event = "x' OR 1=1 -- ? ?? ?fields\n\t\\";
+    let compiled = compile(&insight(event), context("project-a")).unwrap();
+    assert_eq!(
+        compiled.sql(),
+        "SELECT series, bucket, value FROM (\nSELECT toUInt32(0) AS series, toUnixTimestamp64Milli(toDateTime64(toStartOfInterval(ts, INTERVAL 1 DAY, {timezone:String}), 3)) AS bucket, count() AS value\nFROM (SELECT * FROM turmeric.events WHERE project_id = {project:String})\nWHERE event = {event_0:String} AND ts >= fromUnixTimestamp64Milli({since:Int64}) AND ts < fromUnixTimestamp64Milli({until:Int64})\nGROUP BY bucket\n) ORDER BY series, bucket"
+    );
+    assert_eq!(
+        compiled.parameters().last().unwrap(),
+        &("event_0".into(), Parameter::String(event.into()))
+    );
+    assert!(matches!(
+        compile(&insight(event), context("x'; DROP TABLE events --")),
+        Err(InsightError::CompileContext { .. })
+    ));
+    let mut invalid = insight(event);
+    invalid.version = 99;
+    assert!(matches!(
+        compile(&invalid, context("a")),
+        Err(InsightError::Version { .. })
+    ));
+}
+
+#[test]
+fn golden_identity_and_calendar_window() {
+    let mut input = insight("visit");
+    input.date_range = DateRange::Relative {
+        count: 2,
+        unit: turmeric_query::RangeUnit::Day,
+    };
+    let turmeric_query::InsightKind::Trends(trends) = &mut input.insight else {
+        unreachable!()
+    };
+    trends.series = vec![turmeric_query::Series::Event {
+        name: "visit".into(),
+        math: turmeric_query::Math::UniquePersons,
+    }];
+    let compiled = compile(&input, context("project-a")).unwrap();
+    assert!(compiled.sql().contains("uniqExact(dictGetOrDefault('turmeric.person_identity_project-a', 'person_id', tuple(distinct_id), distinct_id))"));
+    assert!(compiled.sql().contains("ts >= toStartOfInterval(toTimeZone(fromUnixTimestamp64Milli({now:Int64}), {timezone:String}), INTERVAL 1 DAY, {timezone:String}) - INTERVAL {offset:UInt32} DAY AND ts < fromUnixTimestamp64Milli({now:Int64})"));
+    assert!(
+        compiled
+            .parameters()
+            .contains(&("offset".into(), Parameter::UInt32(1)))
+    );
+    assert!(compiled.parameters().contains(&(
+        "now".into(),
+        Parameter::Int64(context("a").now.timestamp_millis())
+    )));
+}
+
+#[tokio::test]
+async fn real_clickhouse_trends_identity_isolation_dst_and_transport() {
+    let url = match std::env::var("TURMERIC_CLICKHOUSE_URL") {
+        Ok(url) => url,
+        Err(_) if std::env::var("TURMERIC_REQUIRE_SERVICES").as_deref() == Ok("1") => {
+            panic!("ClickHouse required")
+        }
+        Err(_) => return,
+    };
+    let admin = turmeric_store::client(&url, "default", "");
+    turmeric_store::migrate(&admin).await.unwrap();
+    let a = format!("query-{}", uuid::Uuid::new_v4().simple());
+    let b = format!("query-{}", uuid::Uuid::new_v4().simple());
+    let project = turmeric_control::Project {
+        id: uuid::Uuid::new_v4(),
+        org_id: uuid::Uuid::new_v4(),
+        slug: a.clone(),
+        name: a.clone(),
+        ch_project_id: a.clone(),
+        created_at: Utc::now(),
+    };
+    let credentials = turmeric_chaccess::ensure_project(&admin, &project)
+        .await
+        .unwrap();
+    let reader = turmeric_store::client(&url, &credentials.user, &credentials.password);
+    // Event text must survive HTTP named-parameter transport unchanged.
+    let event = "visit' ? ?? ?fields\n\t\\";
+    for (project_id, person, session, ts) in [
+        (&a, "anon", "s1", "2026-03-28 23:30:00"),
+        (&a, "identified", "s1", "2026-03-29 01:30:00"),
+        (&a, "identified", "s2", "2026-03-29 22:30:00"),
+        (&b, "other", "s3", "2026-03-29 01:30:00"),
+    ] {
+        // Use the typed insert API so event data never enters query text.
+        #[derive(clickhouse::Row, serde::Serialize)]
+        struct Seed<'a> {
+            project_id: &'a str,
+            #[serde(with = "clickhouse::serde::uuid")]
+            uuid: uuid::Uuid,
+            event: &'a str,
+            distinct_id: &'a str,
+            session_id: &'a str,
+            #[serde(with = "clickhouse::serde::chrono::datetime64::millis")]
+            ts: chrono::DateTime<Utc>,
+            #[serde(with = "clickhouse::serde::chrono::datetime64::millis")]
+            client_ts: chrono::DateTime<Utc>,
+            #[serde(with = "clickhouse::serde::chrono::datetime64::millis")]
+            sent_at: chrono::DateTime<Utc>,
+            #[serde(with = "clickhouse::serde::chrono::datetime64::millis")]
+            received_at: chrono::DateTime<Utc>,
+            properties: &'a str,
+            groups: std::collections::BTreeMap<String, String>,
+            release: &'a str,
+            trace_id: &'a str,
+            span_id: &'a str,
+            batch_id: &'a str,
+            #[serde(with = "clickhouse::serde::chrono::datetime")]
+            expire_at: chrono::DateTime<Utc>,
+        }
+        let mut insert = admin
+            .insert_unescaped::<Seed<'_>>("turmeric.events")
+            .await
+            .unwrap();
+        let ts = format!("{}Z", ts.replace(' ', "T")).parse().unwrap();
+        insert
+            .write(&Seed {
+                project_id,
+                uuid: uuid::Uuid::new_v4(),
+                event,
+                distinct_id: person,
+                session_id: session,
+                ts,
+                client_ts: ts,
+                sent_at: ts,
+                received_at: ts,
+                properties: "{}",
+                groups: std::collections::BTreeMap::new(),
+                release: "",
+                trace_id: "",
+                span_id: "",
+                batch_id: "",
+                expire_at: "2099-01-01T00:00:00Z".parse().unwrap(),
+            })
+            .await
+            .unwrap();
+        insert.end().await.unwrap();
+    }
+    let mut input = insight(event);
+    let turmeric_query::InsightKind::Trends(trends) = &mut input.insight else {
+        unreachable!()
+    };
+    trends.series = [
+        turmeric_query::Math::Total,
+        turmeric_query::Math::UniqueSessions,
+        turmeric_query::Math::UniquePersons,
+    ]
+    .into_iter()
+    .map(|math| turmeric_query::Series::Event {
+        name: event.into(),
+        math,
+    })
+    .collect();
+    let compiled = compile(&input, context(&a)).unwrap();
+    let before = compiled.execute(&reader).await.unwrap();
+    let starts: Vec<_> = ["2026-03-28T23:00:00Z", "2026-03-29T22:00:00Z"]
+        .into_iter()
+        .map(|v| {
+            v.parse::<chrono::DateTime<Utc>>()
+                .unwrap()
+                .timestamp_millis()
+        })
+        .collect();
+    assert_eq!(
+        before.series[0].buckets,
+        vec![
+            turmeric_query::Bucket {
+                start_ms: starts[0],
+                value: 2
+            },
+            turmeric_query::Bucket {
+                start_ms: starts[1],
+                value: 1
+            }
+        ]
+    );
+    assert_eq!(
+        before.series[1]
+            .buckets
+            .iter()
+            .map(|b| b.value)
+            .collect::<Vec<_>>(),
+        [1, 1]
+    );
+    assert_eq!(
+        before.series[2]
+            .buckets
+            .iter()
+            .map(|b| b.value)
+            .collect::<Vec<_>>(),
+        [2, 1]
+    );
+    admin.query("INSERT INTO turmeric.person_distinct_id (project_id, distinct_id, person_id, version, expire_at) VALUES (?, 'anon', 'identified', 1, now() + INTERVAL 1 DAY)").bind(&a).execute().await.unwrap();
+    admin
+        .query(&format!(
+            "SYSTEM RELOAD DICTIONARY turmeric.`person_identity_{a}`"
+        ))
+        .execute()
+        .await
+        .unwrap();
+    let after = compiled.execute(&reader).await.unwrap();
+    assert_eq!(
+        after.series[2]
+            .buckets
+            .iter()
+            .map(|b| b.value)
+            .collect::<Vec<_>>(),
+        [1, 1]
+    );
+    // Even a mismatched authenticated reader cannot read the other project.
+    let turmeric_query::InsightKind::Trends(trends) = &mut input.insight else {
+        unreachable!()
+    };
+    trends.series = vec![turmeric_query::Series::Event {
+        name: event.into(),
+        math: turmeric_query::Math::Total,
+    }];
+    let isolated = compile(&input, context(&b))
+        .unwrap()
+        .execute(&reader)
+        .await
+        .unwrap();
+    assert!(isolated.series.iter().all(|s| s.buckets.is_empty()));
+    turmeric_chaccess::deprovision(&admin, &project)
+        .await
+        .unwrap();
+}

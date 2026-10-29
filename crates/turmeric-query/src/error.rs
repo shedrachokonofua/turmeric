@@ -8,6 +8,10 @@ use serde_json::json;
 /// Why a well-typed insight spec is not a valid query.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum InsightError {
+    #[error("compiler does not support {feature}")]
+    Unsupported { feature: String },
+    #[error("invalid compiler context: {detail}")]
+    CompileContext { detail: String },
     #[error("insight JSON is not the spec: {0}")]
     Json(String),
     #[error("unsupported insight version {found}; this contract is version {expected}")]
@@ -67,6 +71,8 @@ impl InsightError {
     pub fn code(&self) -> &'static str {
         match self {
             Self::Json(_) => "invalid-json",
+            Self::Unsupported { .. } => "unsupported-feature",
+            Self::CompileContext { .. } => "invalid-compile-context",
             Self::Version { .. } => "unsupported-version",
             Self::DateOrder { .. } => "date-order",
             Self::InvalidInstant { .. } => "invalid-instant",
@@ -89,6 +95,7 @@ impl InsightError {
     fn pointers(&self) -> Vec<&str> {
         match self {
             Self::Json(_) => vec!["/"],
+            Self::Unsupported { .. } | Self::CompileContext { .. } => vec!["/"],
             Self::Version { .. } => vec!["/version"],
             Self::DateOrder { .. } | Self::EmptyRange { .. } | Self::InvalidInstant { .. } => {
                 vec!["/date_range"]

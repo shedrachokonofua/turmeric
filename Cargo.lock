@@ -3654,10 +3654,17 @@ name = "turmeric-query"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "chrono-tz",
+ "clickhouse",
  "schemars",
  "serde",
  "serde_json",
  "thiserror",
+ "tokio",
+ "turmeric-chaccess",
+ "turmeric-control",
+ "turmeric-store",
+ "uuid",
 ]
 
 [[package]]
