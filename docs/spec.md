@@ -1307,6 +1307,9 @@ This benchmark does not close overall M3 acceptance.
 ClickHouse/MinIO and an isolated three-process, file-backed JetStream R3 cluster.
 The `runtime-budget` CI job retains JSON, role/node logs, configuration and
 JetStream stores under `e2e/benchmark-results/runtime` on success and failure.
+It runs in a separate stage after check/test jobs, with the inherited DAG
+`needs` cleared, so parallel e2e and compilation do not compete with its latency
+measurement. This does not isolate it from other pipelines or host workloads.
 The storage benchmark and its single-node service setup remain unchanged.
 
 The centralized workload is 200 batches of 100 synthetic events plus one mapped
