@@ -42,7 +42,9 @@ pub(crate) enum Table {
     },
     /// Live rows of one lookup table, latest version per key. `name` is a
     /// bound placeholder.
-    LookupRows { name: String },
+    LookupRows {
+        name: String,
+    },
 }
 
 pub(crate) enum Source {

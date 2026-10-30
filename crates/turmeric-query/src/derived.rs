@@ -189,7 +189,9 @@ fn property(
         FilterSource::Event => "properties",
         FilterSource::Person => PERSON_JSON,
         FilterSource::Group => {
-            return Err(super::unsupported("group properties in derived expressions"));
+            return Err(super::unsupported(
+                "group properties in derived expressions",
+            ));
         }
     };
     let key = bind(parameters, Parameter::String(source.key.clone()));
@@ -198,9 +200,9 @@ fn property(
             "if(JSONType({json}, {key}) = 'String', JSONExtractString({json}, {key}), NULL)"
         ),
         ValueType::Number => numeric(json, &key),
-        ValueType::Bool => format!(
-            "if(JSONType({json}, {key}) = 'Bool', JSONExtractBool({json}, {key}), NULL)"
-        ),
+        ValueType::Bool => {
+            format!("if(JSONType({json}, {key}) = 'Bool', JSONExtractBool({json}, {key}), NULL)")
+        }
         ValueType::DateTime => format!(
             "if(JSONType({json}, {key}) = 'String' AND parseDateTime64BestEffortOrNull(JSONExtractString({json}, {key}), 3, 'UTC') IS NOT NULL, JSONExtractString({json}, {key}), NULL)"
         ),

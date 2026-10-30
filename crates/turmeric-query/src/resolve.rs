@@ -183,16 +183,15 @@ impl References {
 
 /// The derived property name a key refers to, if any. Derived properties are
 /// event properties: a person or group position cannot reference one.
-pub(crate) fn derived_name(
-    source: FilterSource,
-    key: &str,
-) -> Result<Option<&str>, InsightError> {
+pub(crate) fn derived_name(source: FilterSource, key: &str) -> Result<Option<&str>, InsightError> {
     let Some(name) = key.strip_prefix(DERIVED_PREFIX) else {
         return Ok(None);
     };
     if source != FilterSource::Event {
         return Err(InsightError::DerivedReference {
-            detail: format!("`{key}` is a derived event property; person and group positions cannot reference it"),
+            detail: format!(
+                "`{key}` is a derived event property; person and group positions cannot reference it"
+            ),
         });
     }
     if name.is_empty() {
@@ -220,7 +219,10 @@ pub fn mirror_reads(references: &References, project_id: &str) -> Vec<MirrorRead
         if names.is_empty() {
             return;
         }
-        let mut parameters = vec![("project".to_owned(), Parameter::String(project_id.to_owned()))];
+        let mut parameters = vec![(
+            "project".to_owned(),
+            Parameter::String(project_id.to_owned()),
+        )];
         let mut placeholders = Vec::with_capacity(names.len());
         for (index, name) in names.iter().enumerate() {
             placeholders.push(format!("{{n{index}:String}}"));
@@ -267,14 +269,18 @@ pub(crate) fn definitions_from_rows(
     for name in &references.virtual_events {
         let row = find(&rows.virtual_events, name);
         let row = live("virtual event", name, row.into_iter().collect())?;
-        definitions = definitions.with(name.clone(), parse(MirrorTable::VirtualEvents, name, row)?)?;
+        definitions =
+            definitions.with(name.clone(), parse(MirrorTable::VirtualEvents, name, row)?)?;
     }
     for name in &references.derived {
         let candidates = [
             (MirrorTable::PropertyRules, find(&rows.rules, name)),
             (MirrorTable::LookupTables, find(&rows.lookups, name)),
         ];
-        let any = candidates.iter().filter_map(|(_, row)| *row).collect::<Vec<_>>();
+        let any = candidates
+            .iter()
+            .filter_map(|(_, row)| *row)
+            .collect::<Vec<_>>();
         live("derived property", name, any)?;
         for (table, row) in candidates {
             if let Some(row) = row.filter(|row| row.deleted == 0) {
