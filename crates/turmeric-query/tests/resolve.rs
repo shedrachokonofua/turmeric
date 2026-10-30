@@ -187,18 +187,99 @@ async fn definitions_resolve_retroactively_per_project() {
     // Project A: five visits and two clicks.
     let gold = json!({"tier":"GOLD"});
     let none = json!({});
-    event(&admin, &a.id, "visit", "u1", 1, json!({"plan":"PRO","n":1,"region":"de"}), gold.clone()).await;
-    event(&admin, &a.id, "visit", "u2", 2, json!({"plan":"free","n":2,"region":"fr"}), none.clone()).await;
-    event(&admin, &a.id, "visit", "u3", 3, json!({"plan":"Pro","n":3,"region":"zz"}), none.clone()).await;
-    event(&admin, &a.id, "visit", "u4", 4, json!({"n":4}), none.clone()).await;
-    event(&admin, &a.id, "visit", "u5", 5, json!({"plan":"free","n":5,"region":HOSTILE_KEY}), none.clone()).await;
-    event(&admin, &a.id, "click", "u1", 6, json!({"path":"/buy/1"}), gold).await;
-    event(&admin, &a.id, "click", "u2", 7, json!({"path":"/home"}), none.clone()).await;
+    event(
+        &admin,
+        &a.id,
+        "visit",
+        "u1",
+        1,
+        json!({"plan":"PRO","n":1,"region":"de"}),
+        gold.clone(),
+    )
+    .await;
+    event(
+        &admin,
+        &a.id,
+        "visit",
+        "u2",
+        2,
+        json!({"plan":"free","n":2,"region":"fr"}),
+        none.clone(),
+    )
+    .await;
+    event(
+        &admin,
+        &a.id,
+        "visit",
+        "u3",
+        3,
+        json!({"plan":"Pro","n":3,"region":"zz"}),
+        none.clone(),
+    )
+    .await;
+    event(
+        &admin,
+        &a.id,
+        "visit",
+        "u4",
+        4,
+        json!({"n":4}),
+        none.clone(),
+    )
+    .await;
+    event(
+        &admin,
+        &a.id,
+        "visit",
+        "u5",
+        5,
+        json!({"plan":"free","n":5,"region":HOSTILE_KEY}),
+        none.clone(),
+    )
+    .await;
+    event(
+        &admin,
+        &a.id,
+        "click",
+        "u1",
+        6,
+        json!({"path":"/buy/1"}),
+        gold,
+    )
+    .await;
+    event(
+        &admin,
+        &a.id,
+        "click",
+        "u2",
+        7,
+        json!({"path":"/home"}),
+        none.clone(),
+    )
+    .await;
     // Project B reuses every name with different meaning and larger numbers.
     for second in 1..=3 {
-        event(&admin, &b.id, "visit", &format!("b{second}"), second, json!({"plan":"PRO","tier":"VIP","n":1000,"region":"de"}), none.clone()).await;
+        event(
+            &admin,
+            &b.id,
+            "visit",
+            &format!("b{second}"),
+            second,
+            json!({"plan":"PRO","tier":"VIP","n":1000,"region":"de"}),
+            none.clone(),
+        )
+        .await;
     }
-    event(&admin, &b.id, "click", "b1", 4, json!({"path":"/buy/1"}), none.clone()).await;
+    event(
+        &admin,
+        &b.id,
+        "click",
+        "b1",
+        4,
+        json!({"path":"/buy/1"}),
+        none.clone(),
+    )
+    .await;
 
     let ve = "virtual_events";
     let pr = "property_rules";
@@ -210,19 +291,109 @@ async fn definitions_resolve_retroactively_per_project() {
     ]});
     definition(&admin, ve, &a.id, "free_or_click", free_or_click, 1, false).await;
     definition(&admin, ve, &a.id, "buy_action", json!({"matchers":[matcher("click", json!([{"source":"event","key":"path","operator":"contains","values":[{"type":"string","value":"/buy"}]}]))]}), 1, false).await;
-    definition(&admin, ve, &a.id, "removed_event", json!({"matchers":[matcher("visit", json!([]))]}), 1, false).await;
-    definition(&admin, ve, &a.id, "removed_event", json!({"matchers":[matcher("visit", json!([]))]}), 2, true).await;
-    definition(&admin, ve, &b.id, "free_or_click", json!({"matchers":[matcher("visit", json!([]))]}), 1, false).await;
-    definition(&admin, ve, &b.id, "b_only", json!({"matchers":[matcher("click", json!([]))]}), 1, false).await;
+    definition(
+        &admin,
+        ve,
+        &a.id,
+        "removed_event",
+        json!({"matchers":[matcher("visit", json!([]))]}),
+        1,
+        false,
+    )
+    .await;
+    definition(
+        &admin,
+        ve,
+        &a.id,
+        "removed_event",
+        json!({"matchers":[matcher("visit", json!([]))]}),
+        2,
+        true,
+    )
+    .await;
+    definition(
+        &admin,
+        ve,
+        &b.id,
+        "free_or_click",
+        json!({"matchers":[matcher("visit", json!([]))]}),
+        1,
+        false,
+    )
+    .await;
+    definition(
+        &admin,
+        ve,
+        &b.id,
+        "b_only",
+        json!({"matchers":[matcher("click", json!([]))]}),
+        1,
+        false,
+    )
+    .await;
     // Property rules.
     let lower = |source: &str, key: &str| json!({"expression":{"op":"lower","value":property(source, key, "string")}});
-    definition(&admin, pr, &a.id, "plan_lc", lower("event", "plan"), 1, false).await;
-    definition(&admin, pr, &a.id, "tier_lc", lower("person", "tier"), 1, false).await;
+    definition(
+        &admin,
+        pr,
+        &a.id,
+        "plan_lc",
+        lower("event", "plan"),
+        1,
+        false,
+    )
+    .await;
+    definition(
+        &admin,
+        pr,
+        &a.id,
+        "tier_lc",
+        lower("person", "tier"),
+        1,
+        false,
+    )
+    .await;
     definition(&admin, pr, &a.id, "n_plus", json!({"expression":{"op":"add","left":property("event", "n", "number"),"right":{"op":"literal","value":{"type":"number","value":10}}}}), 1, false).await;
-    definition(&admin, pr, &a.id, "gone_rule", lower("event", "plan"), 1, false).await;
-    definition(&admin, pr, &a.id, "gone_rule", lower("event", "plan"), 2, true).await;
-    definition(&admin, pr, &b.id, "plan_lc", lower("event", "tier"), 1, false).await;
-    definition(&admin, pr, &b.id, "b_only", lower("event", "tier"), 1, false).await;
+    definition(
+        &admin,
+        pr,
+        &a.id,
+        "gone_rule",
+        lower("event", "plan"),
+        1,
+        false,
+    )
+    .await;
+    definition(
+        &admin,
+        pr,
+        &a.id,
+        "gone_rule",
+        lower("event", "plan"),
+        2,
+        true,
+    )
+    .await;
+    definition(
+        &admin,
+        pr,
+        &b.id,
+        "plan_lc",
+        lower("event", "tier"),
+        1,
+        false,
+    )
+    .await;
+    definition(
+        &admin,
+        pr,
+        &b.id,
+        "b_only",
+        lower("event", "tier"),
+        1,
+        false,
+    )
+    .await;
     // Lookup tables: zz was live then tombstoned; the hostile key maps to a
     // hostile value.
     let region = json!({"source":{"source":"event","key":"region"},"value_type":"string"});
@@ -231,47 +402,171 @@ async fn definitions_resolve_retroactively_per_project() {
     lookup_row(&admin, &a.id, "region_name", "fr", "France", 1, false).await;
     lookup_row(&admin, &a.id, "region_name", "zz", "Zedland", 1, false).await;
     lookup_row(&admin, &a.id, "region_name", "zz", "Zedland", 2, true).await;
-    lookup_row(&admin, &a.id, "region_name", HOSTILE_KEY, HOSTILE_VALUE, 1, false).await;
+    lookup_row(
+        &admin,
+        &a.id,
+        "region_name",
+        HOSTILE_KEY,
+        HOSTILE_VALUE,
+        1,
+        false,
+    )
+    .await;
     definition(&admin, lt, &b.id, "region_name", region, 1, false).await;
     lookup_row(&admin, &b.id, "region_name", "de", "Deutschland", 1, false).await;
     // A foreign row under A's table name never leaks into A.
     lookup_row(&admin, &b.id, "region_name", "fr", "Frankreich", 1, false).await;
 
     // Virtual events and actions as series.
-    let series = |kind: &str, name: &str, math: Value| json!([{"source":kind,"name":name,"math":math}]);
+    let series =
+        |kind: &str, name: &str, math: Value| json!([{"source":kind,"name":name,"math":math}]);
     let total = json!({"type":"total"});
-    let virtual_total = run(&a, &insight(series("virtual_event", "free_or_click", total.clone()), json!([]), Value::Null)).await.unwrap();
-    assert_eq!(scalar(&virtual_total), 4.0, "free visits u2,u5 plus two clicks");
-    let action_total = run(&a, &insight(series("action", "buy_action", total.clone()), json!([]), Value::Null)).await.unwrap();
+    let virtual_total = run(
+        &a,
+        &insight(
+            series("virtual_event", "free_or_click", total.clone()),
+            json!([]),
+            Value::Null,
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        scalar(&virtual_total),
+        4.0,
+        "free visits u2,u5 plus two clicks"
+    );
+    let action_total = run(
+        &a,
+        &insight(
+            series("action", "buy_action", total.clone()),
+            json!([]),
+            Value::Null,
+        ),
+    )
+    .await
+    .unwrap();
     assert_eq!(scalar(&action_total), 1.0);
-    let b_total = run(&b, &insight(series("virtual_event", "free_or_click", total.clone()), json!([]), Value::Null)).await.unwrap();
-    assert_eq!(scalar(&b_total), 3.0, "project B's same-named virtual event is its own");
+    let b_total = run(
+        &b,
+        &insight(
+            series("virtual_event", "free_or_click", total.clone()),
+            json!([]),
+            Value::Null,
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        scalar(&b_total),
+        3.0,
+        "project B's same-named virtual event is its own"
+    );
     // Virtual events honor insight filters and unique math.
-    let filtered = run(&a, &insight(series("virtual_event", "free_or_click", json!({"type":"unique_persons"})), json!([is("path", "/buy/1")]), Value::Null)).await.unwrap();
+    let filtered = run(
+        &a,
+        &insight(
+            series(
+                "virtual_event",
+                "free_or_click",
+                json!({"type":"unique_persons"}),
+            ),
+            json!([is("path", "/buy/1")]),
+            Value::Null,
+        ),
+    )
+    .await
+    .unwrap();
     assert_eq!(scalar(&filtered), 1.0);
 
     // Derived properties in filters (rule, lookup, person-sourced rule).
     let visits = |math: Value| event_series("visit", math);
-    let pro = run(&a, &insight(visits(total.clone()), json!([is("derived:plan_lc", "pro")]), Value::Null)).await.unwrap();
+    let pro = run(
+        &a,
+        &insight(
+            visits(total.clone()),
+            json!([is("derived:plan_lc", "pro")]),
+            Value::Null,
+        ),
+    )
+    .await
+    .unwrap();
     assert_eq!(scalar(&pro), 2.0, "PRO and Pro lowercase to pro");
-    let germany = run(&a, &insight(visits(total.clone()), json!([is("derived:region_name", "Germany")]), Value::Null)).await.unwrap();
+    let germany = run(
+        &a,
+        &insight(
+            visits(total.clone()),
+            json!([is("derived:region_name", "Germany")]),
+            Value::Null,
+        ),
+    )
+    .await
+    .unwrap();
     assert_eq!(scalar(&germany), 1.0);
-    let gold = run(&a, &insight(visits(total.clone()), json!([is("derived:tier_lc", "gold")]), Value::Null)).await.unwrap();
+    let gold = run(
+        &a,
+        &insight(
+            visits(total.clone()),
+            json!([is("derived:tier_lc", "gold")]),
+            Value::Null,
+        ),
+    )
+    .await
+    .unwrap();
     assert_eq!(scalar(&gold), 1.0, "person property feeds a derived rule");
-    let not_set = run(&a, &insight(visits(total.clone()), json!([{"source":"event","key":"derived:plan_lc","operator":"is_not_set","values":[]}]), Value::Null)).await.unwrap();
-    assert_eq!(scalar(&not_set), 1.0, "a null derived value reads as absent");
+    let not_set = run(
+        &a,
+        &insight(
+            visits(total.clone()),
+            json!([{"source":"event","key":"derived:plan_lc","operator":"is_not_set","values":[]}]),
+            Value::Null,
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        scalar(&not_set),
+        1.0,
+        "a null derived value reads as absent"
+    );
     // Person and event property filters still mean what they meant.
     let person = run(&a, &insight(visits(total.clone()), json!([{"source":"person","key":"tier","operator":"is","values":[{"type":"string","value":"GOLD"}]}, is("derived:plan_lc", "pro")]), Value::Null)).await.unwrap();
     assert_eq!(scalar(&person), 1.0);
 
     // Breakdowns.
     let breakdown = |key: &str| json!({"by":"event","key":key});
-    let plans = run(&a, &insight(visits(total.clone()), json!([]), breakdown("derived:plan_lc"))).await.unwrap();
-    assert_eq!(by_dimension(&plans), expect(&[("<missing>", 1.0), ("free", 2.0), ("pro", 2.0)]));
-    let regions = run(&a, &insight(visits(total.clone()), json!([]), breakdown("derived:region_name"))).await.unwrap();
+    let plans = run(
+        &a,
+        &insight(
+            visits(total.clone()),
+            json!([]),
+            breakdown("derived:plan_lc"),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        by_dimension(&plans),
+        expect(&[("<missing>", 1.0), ("free", 2.0), ("pro", 2.0)])
+    );
+    let regions = run(
+        &a,
+        &insight(
+            visits(total.clone()),
+            json!([]),
+            breakdown("derived:region_name"),
+        ),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         by_dimension(&regions),
-        expect(&[("<missing>", 2.0), ("France", 1.0), ("Germany", 1.0), (HOSTILE_VALUE, 1.0)]),
+        expect(&[
+            ("<missing>", 2.0),
+            ("France", 1.0),
+            ("Germany", 1.0),
+            (HOSTILE_VALUE, 1.0)
+        ]),
         "deleted zz row and unmatched events are missing; hostile value is data"
     );
 
@@ -281,23 +576,74 @@ async fn definitions_resolve_retroactively_per_project() {
         (json!({"type":"avg","key":"derived:n_plus"}), 13.0),
         (json!({"type":"min","key":"derived:n_plus"}), 11.0),
         (json!({"type":"max","key":"derived:n_plus"}), 15.0),
-        (json!({"type":"unique_property","key":"derived:n_plus"}), 5.0),
-        (json!({"type":"unique_property","key":"derived:plan_lc"}), 2.0),
+        (
+            json!({"type":"unique_property","key":"derived:n_plus"}),
+            5.0,
+        ),
+        (
+            json!({"type":"unique_property","key":"derived:plan_lc"}),
+            2.0,
+        ),
     ] {
-        let result = run(&a, &insight(visits(math.clone()), json!([]), Value::Null)).await.unwrap();
+        let result = run(&a, &insight(visits(math.clone()), json!([]), Value::Null))
+            .await
+            .unwrap();
         assert_eq!(scalar(&result), expected, "{math}");
     }
     // Derived math under a derived breakdown and a derived filter at once.
-    let combined = run(&a, &insight(visits(json!({"type":"sum","key":"derived:n_plus"})), json!([is("derived:plan_lc", "free")]), breakdown("derived:region_name"))).await.unwrap();
-    assert_eq!(by_dimension(&combined), expect(&[("France", 12.0), (HOSTILE_VALUE, 15.0)]));
+    let combined = run(
+        &a,
+        &insight(
+            visits(json!({"type":"sum","key":"derived:n_plus"})),
+            json!([is("derived:plan_lc", "free")]),
+            breakdown("derived:region_name"),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        by_dimension(&combined),
+        expect(&[("France", 12.0), (HOSTILE_VALUE, 15.0)])
+    );
 
     // Same names in project B resolve to B's definitions and B's rows.
-    let b_plans = run(&b, &insight(visits(total.clone()), json!([]), breakdown("derived:plan_lc"))).await.unwrap();
+    let b_plans = run(
+        &b,
+        &insight(
+            visits(total.clone()),
+            json!([]),
+            breakdown("derived:plan_lc"),
+        ),
+    )
+    .await
+    .unwrap();
     assert_eq!(by_dimension(&b_plans), expect(&[("vip", 3.0)]));
-    let b_regions = run(&b, &insight(visits(total.clone()), json!([]), breakdown("derived:region_name"))).await.unwrap();
+    let b_regions = run(
+        &b,
+        &insight(
+            visits(total.clone()),
+            json!([]),
+            breakdown("derived:region_name"),
+        ),
+    )
+    .await
+    .unwrap();
     assert_eq!(by_dimension(&b_regions), expect(&[("Deutschland", 3.0)]));
-    let a_again = run(&a, &insight(visits(total.clone()), json!([]), breakdown("derived:plan_lc"))).await.unwrap();
-    assert_eq!(by_dimension(&a_again), by_dimension(&plans), "B changed nothing in A");
+    let a_again = run(
+        &a,
+        &insight(
+            visits(total.clone()),
+            json!([]),
+            breakdown("derived:plan_lc"),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        by_dimension(&a_again),
+        by_dimension(&plans),
+        "B changed nothing in A"
+    );
 
     // Typed errors; definitions that exist only in B are unknown to A.
     let error = |result: Result<TrendsResult, ResolveError>| match result.unwrap_err() {
@@ -334,14 +680,41 @@ async fn definitions_resolve_retroactively_per_project() {
         InsightError::DerivedReference { .. }
     ));
     // A name live as both a rule and a lookup is ambiguous, never guessed.
-    definition(&admin, pr, &a.id, "region_name", lower("event", "region"), 1, false).await;
+    definition(
+        &admin,
+        pr,
+        &a.id,
+        "region_name",
+        lower("event", "region"),
+        1,
+        false,
+    )
+    .await;
     assert!(matches!(
         error(run(&a, &insight(visits(total.clone()), json!([]), breakdown("derived:region_name"))).await),
         InsightError::AmbiguousDefinition { name } if name == "region_name"
     ));
     // A name deleted as a rule but live as a lookup resolves to the lookup.
-    definition(&admin, pr, &a.id, "region_name", lower("event", "region"), 2, true).await;
-    let resolved = run(&a, &insight(visits(total.clone()), json!([is("derived:region_name", "France")]), Value::Null)).await.unwrap();
+    definition(
+        &admin,
+        pr,
+        &a.id,
+        "region_name",
+        lower("event", "region"),
+        2,
+        true,
+    )
+    .await;
+    let resolved = run(
+        &a,
+        &insight(
+            visits(total.clone()),
+            json!([is("derived:region_name", "France")]),
+            Value::Null,
+        ),
+    )
+    .await
+    .unwrap();
     assert_eq!(scalar(&resolved), 1.0);
 
     // Hostile definition names and filter values are bound data.
@@ -350,21 +723,89 @@ async fn definitions_resolve_retroactively_per_project() {
         error(run(&a, &insight(series("virtual_event", hostile_name, total.clone()), json!([]), Value::Null)).await),
         InsightError::UnknownDefinition { name, .. } if name == hostile_name
     ));
-    definition(&admin, ve, &a.id, hostile_name, json!({"matchers":[matcher(HOSTILE_KEY, json!([is(HOSTILE_KEY, HOSTILE_VALUE)]))]}), 1, false).await;
-    event(&admin, &a.id, HOSTILE_KEY, "u9", 9, json!({HOSTILE_KEY: HOSTILE_VALUE}), none.clone()).await;
-    let hostile = run(&a, &insight(series("virtual_event", hostile_name, total.clone()), json!([]), Value::Null)).await.unwrap();
+    definition(
+        &admin,
+        ve,
+        &a.id,
+        hostile_name,
+        json!({"matchers":[matcher(HOSTILE_KEY, json!([is(HOSTILE_KEY, HOSTILE_VALUE)]))]}),
+        1,
+        false,
+    )
+    .await;
+    event(
+        &admin,
+        &a.id,
+        HOSTILE_KEY,
+        "u9",
+        9,
+        json!({HOSTILE_KEY: HOSTILE_VALUE}),
+        none.clone(),
+    )
+    .await;
+    let hostile = run(
+        &a,
+        &insight(
+            series("virtual_event", hostile_name, total.clone()),
+            json!([]),
+            Value::Null,
+        ),
+    )
+    .await
+    .unwrap();
     assert_eq!(scalar(&hostile), 1.0);
-    let hostile_filter = insight(visits(total.clone()), json!([is("derived:plan_lc", HOSTILE_VALUE)]), Value::Null);
+    let hostile_filter = insight(
+        visits(total.clone()),
+        json!([is("derived:plan_lc", HOSTILE_VALUE)]),
+        Value::Null,
+    );
     assert_eq!(scalar(&run(&a, &hostile_filter).await.unwrap()), 0.0);
 
     // Retroactive: a new definition version changes what already-ingested
     // events mean, and a tombstone takes it away.
-    definition(&admin, ve, &a.id, "buy_action", json!({"matchers":[matcher("click", json!([]))]}), 2, false).await;
-    let widened = run(&a, &insight(series("action", "buy_action", total.clone()), json!([]), Value::Null)).await.unwrap();
+    definition(
+        &admin,
+        ve,
+        &a.id,
+        "buy_action",
+        json!({"matchers":[matcher("click", json!([]))]}),
+        2,
+        false,
+    )
+    .await;
+    let widened = run(
+        &a,
+        &insight(
+            series("action", "buy_action", total.clone()),
+            json!([]),
+            Value::Null,
+        ),
+    )
+    .await
+    .unwrap();
     assert_eq!(scalar(&widened), 2.0);
-    definition(&admin, ve, &a.id, "buy_action", json!({"matchers":[matcher("click", json!([]))]}), 3, true).await;
+    definition(
+        &admin,
+        ve,
+        &a.id,
+        "buy_action",
+        json!({"matchers":[matcher("click", json!([]))]}),
+        3,
+        true,
+    )
+    .await;
     assert!(matches!(
-        error(run(&a, &insight(series("action", "buy_action", total.clone()), json!([]), Value::Null)).await),
+        error(
+            run(
+                &a,
+                &insight(
+                    series("action", "buy_action", total.clone()),
+                    json!([]),
+                    Value::Null
+                )
+            )
+            .await
+        ),
         InsightError::DeletedDefinition { .. }
     ));
 }
@@ -384,7 +825,10 @@ fn every_mirror_and_event_read_is_project_guarded() {
     let references = References::of_insight(&everything).unwrap();
     let reads = mirror_reads(&references, "project-a");
     let tables = reads.iter().map(|read| read.table).collect::<Vec<_>>();
-    assert_eq!(tables, ["virtual_events", "property_rules", "lookup_tables"]);
+    assert_eq!(
+        tables,
+        ["virtual_events", "property_rules", "lookup_tables"]
+    );
     for read in &reads {
         assert!(read.sql.contains("FINAL"), "{}", read.sql);
         assert!(
@@ -396,7 +840,10 @@ fn every_mirror_and_event_read_is_project_guarded() {
         assert!(!read.sql.contains("project-a"), "project is bound");
         assert!(read.parameters.iter().any(|(name, value)| name == "project"
             && value == &turmeric_query::Parameter::String("project-a".into())));
-        assert!(!read.sql.contains("deleted = 0"), "tombstones must be visible to classify");
+        assert!(
+            !read.sql.contains("deleted = 0"),
+            "tombstones must be visible to classify"
+        );
     }
 
     // Compile with every definition kind live and inspect each physical read.
@@ -413,18 +860,28 @@ fn every_mirror_and_event_read_is_project_guarded() {
         .unwrap()
         .with(
             "rule",
-            serde_json::from_value(json!({"expression":{"op":"lower","value":property("person", "tier", "string")}})).unwrap(),
+            serde_json::from_value(
+                json!({"expression":{"op":"lower","value":property("person", "tier", "string")}}),
+            )
+            .unwrap(),
         )
         .unwrap()
         .with(
             "lookup",
-            serde_json::from_value(json!({"source":{"source":"event","key":"region"},"value_type":"string"})).unwrap(),
+            serde_json::from_value(
+                json!({"source":{"source":"event","key":"region"},"value_type":"string"}),
+            )
+            .unwrap(),
         )
         .unwrap();
-    let compiled = turmeric_query::compile_with(&everything, context("project-a"), &definitions).unwrap();
+    let compiled =
+        turmeric_query::compile_with(&everything, context("project-a"), &definitions).unwrap();
     let sql = compiled.sql();
     let reads = sql.split("FROM turmeric.").skip(1).collect::<Vec<_>>();
-    assert!(reads.len() >= 5, "events, person snapshot, lookup rows, breakdown scans: {sql}");
+    assert!(
+        reads.len() >= 5,
+        "events, person snapshot, lookup rows, breakdown scans: {sql}"
+    );
     for read in &reads {
         let table = read.split_whitespace().next().unwrap();
         assert!(matches!(table, "events" | "lookup_rows"), "{table}");
@@ -434,10 +891,24 @@ fn every_mirror_and_event_read_is_project_guarded() {
             "unguarded read of {table}: {read}"
         );
     }
-    assert!(reads.iter().any(|read| read.starts_with("lookup_rows FINAL WHERE project_id = {project:String}")));
-    assert!(sql.contains("deleted = 0"), "lookup tombstones are excluded");
+    assert!(
+        reads
+            .iter()
+            .any(|read| read.starts_with("lookup_rows FINAL WHERE project_id = {project:String}"))
+    );
+    assert!(
+        sql.contains("deleted = 0"),
+        "lookup tombstones are excluded"
+    );
     // Definition names, keys and values are bound, never text.
-    for needle in ["derived:rule", "derived:lookup", "tier", "region", "visit", "click"] {
+    for needle in [
+        "derived:rule",
+        "derived:lookup",
+        "tier",
+        "region",
+        "visit",
+        "click",
+    ] {
         assert!(!sql.contains(needle), "{needle} leaked into SQL: {sql}");
     }
 
