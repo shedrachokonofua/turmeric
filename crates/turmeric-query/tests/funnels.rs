@@ -108,7 +108,11 @@ fn structural_project_guards() {
         let compiled = compile(&input, context("project-a")).unwrap();
         let sql = compiled.sql();
         let guarded = "SELECT * FROM turmeric.events WHERE project_id = {project:String}";
-        let people_filters = input.filters.iter().filter(|f| f.source == turmeric_query::FilterSource::Person).count();
+        let people_filters = input
+            .filters
+            .iter()
+            .filter(|f| f.source == turmeric_query::FilterSource::Person)
+            .count();
         assert_eq!(sql.matches(guarded).count(), 1 + people_filters, "{sql}");
         // Every physical FROM is either a guarded leaf or a parenthesized
         // subquery; no raw table source can appear.
@@ -150,13 +154,21 @@ fn unsupported_funnel_options_fail_explicitly() {
             json!({"by": "event", "key": "k"}),
             "funnel breakdowns",
         ),
-        ("insight.time_to_convert", json!(true), "funnel time to convert"),
+        (
+            "insight.time_to_convert",
+            json!(true),
+            "funnel time to convert",
+        ),
         (
             "limit",
             json!({"n": 3, "other": "other"}),
             "top-N for funnels",
         ),
-        ("filter_test_accounts", json!(true), "test account filtering"),
+        (
+            "filter_test_accounts",
+            json!(true),
+            "test account filtering",
+        ),
         ("bots", json!("exclude"), "bot filtering"),
         ("sampling", json!({"factor": 0.5}), "sampling"),
     ] {
@@ -246,8 +258,7 @@ struct Seed {
 }
 
 fn at(offset: i64) -> DateTime<Utc> {
-    "2026-05-01T00:00:00Z".parse::<DateTime<Utc>>().unwrap()
-        + chrono::Duration::seconds(offset)
+    "2026-05-01T00:00:00Z".parse::<DateTime<Utc>>().unwrap() + chrono::Duration::seconds(offset)
 }
 
 fn event(project: &str, person: &str, uuid: u128, name: &str, offset: i64) -> Seed {
@@ -283,7 +294,11 @@ async fn seed(admin: &clickhouse::Client, rows: &[Seed]) {
     insert.end().await.unwrap();
 }
 
-async fn provision(admin: &clickhouse::Client, url: &str, prefix: &str) -> (String, clickhouse::Client) {
+async fn provision(
+    admin: &clickhouse::Client,
+    url: &str,
+    prefix: &str,
+) -> (String, clickhouse::Client) {
     let id = format!("{prefix}-{}", uuid::Uuid::new_v4().simple());
     let project = turmeric_control::Project {
         id: uuid::Uuid::new_v4(),
@@ -293,7 +308,9 @@ async fn provision(admin: &clickhouse::Client, url: &str, prefix: &str) -> (Stri
         ch_project_id: id.clone(),
         created_at: Utc::now(),
     };
-    let credentials = turmeric_chaccess::ensure_project(admin, &project).await.unwrap();
+    let credentials = turmeric_chaccess::ensure_project(admin, &project)
+        .await
+        .unwrap();
     let reader = turmeric_store::client(url, &credentials.user, &credentials.password);
     (id, reader)
 }
