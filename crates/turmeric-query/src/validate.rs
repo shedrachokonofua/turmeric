@@ -158,7 +158,7 @@ fn absolute_buckets(seconds: u64, interval: Interval) -> u64 {
     seconds.div_ceil(size).max(1)
 }
 
-fn check_filter(filter: &PropertyFilter) -> Result<(), InsightError> {
+pub(crate) fn check_filter(filter: &PropertyFilter) -> Result<(), InsightError> {
     let op = filter.operator;
     if op.is_presence() {
         if filter.values.is_empty() {

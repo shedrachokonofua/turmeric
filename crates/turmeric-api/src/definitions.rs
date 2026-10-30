@@ -1,6 +1,4 @@
 //! Definition CRUD shares the API's Principal middleware and Problem mapping.
-use std::collections::BTreeMap;
-
 use axum::{
     Extension, Json, Router,
     extract::{
@@ -11,9 +9,8 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use serde::Deserialize;
-use serde_json::Value;
 use turmeric_control::{Control, DefinitionKind, Principal, Role, Scope};
+use turmeric_query::DefinitionInput;
 use uuid::Uuid;
 
 use crate::{AppState, Problem};
@@ -32,13 +29,6 @@ fn db(s: &AppState) -> &Control {
 fn params<T>(p: Result<Path<T>, PathRejection>) -> Result<T, Problem> {
     p.map(|Path(v)| v)
         .map_err(|e| Problem::bad_request(e.body_text()))
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Input {
-    definition: Value,
-    #[serde(default)]
-    rows: BTreeMap<String, Value>,
 }
 async fn list(
     State(s): State<AppState>,
@@ -66,16 +56,31 @@ async fn put(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,
     path: Result<Path<(Uuid, DefinitionKind, String)>, PathRejection>,
-    input: Result<Json<Input>, JsonRejection>,
+    input: Result<Json<DefinitionInput>, JsonRejection>,
 ) -> Result<Response, Problem> {
     let (project, kind, name) = params(path)?;
     db(&s)
         .resolve_project(project, &p, Role::Member, Scope::DefinitionWrite)
         .await?;
-    let Json(input) = input.map_err(|e| Problem::bad_request(e.body_text()))?;
+    let Json(input) = input.map_err(|error| Problem::bad_request(error.body_text()))?;
+    input
+        .validate(kind.as_str())
+        .map_err(Problem::bad_request)?;
+    let definition =
+        serde_json::to_value(&input.definition).expect("definition documents serialize");
+    let rows = input
+        .rows
+        .into_iter()
+        .map(|(key, value)| {
+            (
+                key,
+                serde_json::to_value(value).expect("filter values serialize"),
+            )
+        })
+        .collect();
     Ok(Json(
         db(&s)
-            .put_definition(project, kind, &name, input.definition, input.rows, &p.actor)
+            .put_definition(project, kind, &name, definition, rows, &p.actor)
             .await?,
     )
     .into_response())

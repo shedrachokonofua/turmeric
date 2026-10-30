@@ -135,7 +135,12 @@ impl FilterOperator {
 
 /// One typed filter datum. The tag is the type the operator is checked against.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "type", content = "value", rename_all = "snake_case")]
+#[serde(
+    tag = "type",
+    content = "value",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
 pub enum FilterValue {
     String(String),
     Number(f64),

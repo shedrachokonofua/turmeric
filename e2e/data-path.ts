@@ -156,7 +156,7 @@ try {
     }
   }
   const name = `virtual-${suffix}`;
-  const definition = { event: "acceptance" };
+  const definition = { matchers: [{ event: "acceptance", filters: [] }] };
   await http("PUT", `/api/v1/projects/${a.id}/definitions/virtual-events/${name}`, platform, 200, { definition, rows: {} });
   // Mutation occurs after the worker is live: exercise its scheduled poll, not startup backfill.
   await until(async () => (await query(a, `SELECT name FROM turmeric.virtual_events FINAL WHERE name = '${name}' AND deleted = 0`)).length === 1,

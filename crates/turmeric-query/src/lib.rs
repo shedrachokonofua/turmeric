@@ -20,6 +20,7 @@
 
 mod compile;
 mod compile_common;
+mod definition;
 mod error;
 mod formula;
 mod insight;
@@ -30,6 +31,7 @@ pub use compile::{
     compile,
 };
 pub use compile_common::{CompileContext, Parameter};
+pub use definition::*;
 pub use error::{InsightError, InsightProblem};
 pub use insight::*;
 
