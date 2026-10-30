@@ -60,10 +60,7 @@ impl DerivedPlan {
         for name in &references.derived {
             let derived = match (definitions.rule(name), definitions.lookup(name)) {
                 (Some(_), Some(_)) => {
-                    return Err(InsightError::AmbiguousDefinition {
-                        kind: "derived property".into(),
-                        name: name.clone(),
-                    });
+                    return Err(InsightError::AmbiguousDefinition { name: name.clone() });
                 }
                 (Some(rule), None) => Derived::Rule(rule.clone()),
                 (None, Some(table)) => Derived::Lookup(table.clone()),
