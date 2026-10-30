@@ -17,6 +17,12 @@
 //! a running total restarts per series, breakdown and window.
 //! Person predicates use the latest nonempty event profile per resolved identity;
 //! both outer events and nested profile reads carry the structural project guard.
+//!
+//! Virtual events, actions and derived properties (property rules and lookup
+//! tables) resolve retroactively at query time from the ClickHouse definition
+//! mirrors; see [`resolve`] and [`compile_with`]. Mirrors are eventually
+//! consistent: a definition write is visible to queries after the mirror
+//! worker's next poll, never read-your-writes.
 
 mod compile;
 mod compile_common;
@@ -24,16 +30,21 @@ mod definition;
 mod error;
 mod formula;
 mod insight;
+mod resolve;
+mod source;
 mod validate;
 
 pub use compile::{
     BreakdownDimension, Bucket, Compiled, CompiledTrends, QueryResult, SeriesResult, TrendsResult,
-    compile,
+    compile, compile_with,
 };
 pub use compile_common::{CompileContext, Parameter};
 pub use definition::*;
 pub use error::{InsightError, InsightProblem};
 pub use insight::*;
+pub use resolve::{
+    Definitions, MirrorRead, References, ResolveError, compile_resolved, mirror_reads, resolve,
+};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};

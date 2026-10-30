@@ -1,8 +1,13 @@
-//! Event Trends compilation. SQL text and parameter storage are immutable after
+//! Insight compilation. SQL text and parameter storage are immutable after
 //! compilation; execution must use the authenticated project's reader client.
+//! Definitions (virtual events, actions, property rules, lookup tables) are
+//! resolved by [`crate::resolve`] and expanded here by [`compile_with`], the
+//! single expansion path every insight kind shares.
 use super::compile_common::{CompileContext, DateWindows, Parameter, bind, date_windows};
 use serde::{Deserialize, Serialize};
 
+use crate::resolve::{Definitions, References};
+use crate::source::Source;
 use crate::{
     FilterOperator, FilterSource, FilterValue, Insight, InsightError, InsightKind, Math,
     PropertyFilter, Series, Trends,
@@ -279,46 +284,12 @@ impl CompiledTrends {
     }
 }
 
-// Table names and all expressions are private compiler-owned tokens. There is
-// deliberately no raw SQL source constructor: subqueries and future joins must
-// compose Sources, preserving the guard on each leaf, not on the outer query.
-#[derive(Clone, Copy)]
-enum Table {
-    Events,
-}
-enum Source {
-    Table { table: Table, project_guard: bool },
-    Subquery(Box<Source>),
-}
-impl Source {
-    fn events() -> Self {
-        Self::Subquery(Box::new(Self::Table {
-            table: Table::Events,
-            project_guard: true,
-        }))
-    }
-    fn guarded(&self) -> bool {
-        match self {
-            Self::Table { project_guard, .. } => *project_guard,
-            Self::Subquery(source) => source.guarded(),
-        }
-    }
-    fn render(&self) -> String {
-        assert!(self.guarded(), "unguarded table source");
-        match self {
-            Self::Table {
-                table: Table::Events,
-                ..
-            } => "SELECT * FROM turmeric.events WHERE project_id = {project:String}".to_owned(),
-            Self::Subquery(source) => format!("({})", source.render()),
-        }
-    }
-}
-
 include!("compile_properties.rs");
 include!("compile_breakdown.rs");
 #[path = "compile_formula.rs"]
 mod compile_formula;
+#[path = "derived.rs"]
+mod derived;
 
 fn unsupported(feature: &str) -> InsightError {
     InsightError::Unsupported {
@@ -326,17 +297,35 @@ fn unsupported(feature: &str) -> InsightError {
     }
 }
 
-/// Validate even publicly constructed Insights, then compile the supported
-/// event-based Trends subset. Unsupported semantics fail explicitly. Absolute
-/// bounds are instants; relative count N begins at the local calendar start of
-/// the current unit minus N-1 units, ending at `now` (weeks start Monday).
-/// `toStartOfInterval` performs calendar arithmetic in the project's timezone.
+/// Compile without project definitions: any virtual event, action or derived
+/// property reference is an unknown-definition error. Callers holding a
+/// project's reader client use [`crate::compile_resolved`].
 pub fn compile(insight: &Insight, context: CompileContext<'_>) -> Result<Compiled, InsightError> {
+    compile_with(insight, context, Definitions::none())
+}
+
+/// Validate even publicly constructed Insights, then compile the supported
+/// event-based Trends subset against already-resolved `definitions`.
+/// Unsupported semantics fail explicitly. Absolute bounds are instants;
+/// relative count N begins at the local calendar start of the current unit
+/// minus N-1 units, ending at `now` (weeks start Monday). `toStartOfInterval`
+/// performs calendar arithmetic in the project's timezone.
+///
+/// Expansion is compiler-owned: only closed expression grammar reaches SQL
+/// text and every name, key and value is a bound parameter.
+pub fn compile_with(
+    insight: &Insight,
+    context: CompileContext<'_>,
+    definitions: &Definitions,
+) -> Result<Compiled, InsightError> {
     crate::validate(insight)?;
     let identity = context.validate()?;
+    let references = References::of_insight(insight)?;
+    let plan = derived::DerivedPlan::build(&references, definitions)?;
     match &insight.insight {
         InsightKind::Trends(trends) => {
-            compile_trends(insight, trends, context, identity).map(Compiled::Trends)
+            compile_trends(insight, trends, context, identity, definitions, &plan)
+                .map(Compiled::Trends)
         }
         _ => Err(unsupported("non-Trends insights")),
     }
@@ -347,6 +336,8 @@ fn compile_trends(
     trends: &Trends,
     context: CompileContext<'_>,
     identity: String,
+    definitions: &Definitions,
+    plan: &derived::DerivedPlan,
 ) -> Result<CompiledTrends, InsightError> {
     for (present, name) in [
         (insight.filter_test_accounts, "test account filtering"),
@@ -406,24 +397,28 @@ fn compile_trends(
     } else {
         vec![(0, since.as_str(), until.as_str())]
     };
-    let source = Source::events().render();
+    let source = plan.source(&identity, &mut parameters)?;
     let filters = predicates(&insight.filters, &identity, &mut parameters)?;
     let mut queries = Vec::with_capacity(trends.series.len() * windows.len());
     let mut zero_fill = Vec::with_capacity(trends.series.len());
     let mut labels = Vec::with_capacity(trends.series.len());
     for (index, series) in trends.series.iter().enumerate() {
-        let Series::Event { name, math } = series else {
-            return Err(unsupported("definition expansion"));
+        let (name, math, is_virtual) = match series {
+            Series::Event { name, math } => (name, math, false),
+            Series::VirtualEvent { name, math } | Series::Action { name, math } => {
+                (name, math, true)
+            }
         };
         let (aggregation, fills_zero) = match math {
             Math::Total => ("count()".to_owned(), true),
             Math::UniquePersons => (format!("uniqExact({identity})"), true),
             Math::UniqueSessions => ("uniqExact(session_id)".to_owned(), true),
             Math::UniqueProperty { key } => {
-                let key = bind(&mut parameters, Parameter::String(key.clone()));
+                let (json, property) = property_ref(FilterSource::Event, key)?;
+                let key = bind(&mut parameters, Parameter::String(property.to_owned()));
                 (
                     format!(
-                        "uniqExactIf(JSONExtractRaw(properties, {key}), JSONHas(properties, {key}) AND JSONType(properties, {key}) != 'Null')"
+                        "uniqExactIf(JSONExtractRaw({json}, {key}), JSONHas({json}, {key}) AND JSONType({json}, {key}) != 'Null')"
                     ),
                     true,
                 )
@@ -443,8 +438,9 @@ fn compile_trends(
                     }
                     _ => unreachable!(),
                 };
-                let key = bind(&mut parameters, Parameter::String(key.clone()));
-                let number = numeric("properties", &key);
+                let (json, property) = property_ref(FilterSource::Event, key)?;
+                let key = bind(&mut parameters, Parameter::String(property.to_owned()));
+                let number = numeric(json, &key);
                 let aggregate = format!("{function}({number})");
                 let aggregation = if matches!(math, Math::Sum { .. }) {
                     format!("ifNull({aggregate}, 0)")
@@ -455,7 +451,12 @@ fn compile_trends(
             }
         };
         zero_fill.push(fills_zero);
-        parameters.push((format!("event_{index}"), Parameter::String(name.clone())));
+        let event_predicate = if is_virtual {
+            derived::matcher_predicate(name, definitions, &identity, &mut parameters)?
+        } else {
+            parameters.push((format!("event_{index}"), Parameter::String(name.clone())));
+            format!("event = {{event_{index}:String}}")
+        };
         labels.push(name.clone());
         for (window, since, until) in &windows {
             let bucket = format!(
@@ -465,6 +466,7 @@ fn compile_trends(
                 queries.push(
                     BreakdownQuery {
                         breakdown,
+                        event_predicate: &event_predicate,
                         limit: insight.limit.as_ref(),
                         index,
                         window: *window,
@@ -476,10 +478,10 @@ fn compile_trends(
                         filters: &filters,
                         bucket: &bucket,
                     }
-                    .render(&mut parameters),
+                    .render(&mut parameters)?,
                 );
             } else {
-                queries.push(format!("SELECT toUInt32({index}) AS series, toUInt8({window}) AS window, {bucket} AS bucket, ifNull(toJSONString({aggregation}), 'null') AS value\nFROM {source}\nWHERE event = {{event_{index}:String}} AND ts >= {since} AND ts < {until}{filters}\nGROUP BY bucket"));
+                queries.push(format!("SELECT toUInt32({index}) AS series, toUInt8({window}) AS window, {bucket} AS bucket, ifNull(toJSONString({aggregation}), 'null') AS value\nFROM {source}\nWHERE {event_predicate} AND ts >= {since} AND ts < {until}{filters}\nGROUP BY bucket"));
             }
         }
     }
@@ -546,18 +548,4 @@ fn compile_trends(
         formula: trends.formula.clone().filter(|_| formula.is_some()),
         compare_previous: trends.compare_previous,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    #[should_panic(expected = "unguarded table source")]
-    fn rejects_nested_unguarded_source() {
-        Source::Subquery(Box::new(Source::Table {
-            table: Table::Events,
-            project_guard: false,
-        }))
-        .render();
-    }
 }

@@ -1,0 +1,377 @@
+//! Project-scoped definition resolution (spec §8.3, §11).
+//!
+//! Virtual events, actions, property rules and lookup tables are resolved
+//! retroactively at query time from the ClickHouse definition mirrors. This
+//! module is the one shared convention every insight kind uses:
+//!
+//! 1. [`References::of_insight`] lists the definitions an insight names. A new
+//!    kind extends it by calling the same `filters` / `series` / `breakdown`
+//!    walkers; nothing else collects references.
+//! 2. [`resolve`] reads exactly those definitions through guarded mirror
+//!    sources (`FINAL`, tombstones classified, `project_id` guard) and returns
+//!    [`Definitions`]. Unknown, deleted and invalid definitions are typed
+//!    [`InsightError`]s.
+//! 3. [`crate::compile_with`] expands them. Only compiler-owned expressions
+//!    enter SQL text; names, keys and values are bound parameters.
+//!
+//! Mirror reads are eventually consistent, not read-your-writes.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::Deserialize;
+
+use crate::compile_common::{CompileContext, Parameter};
+use crate::source::{MirrorTable, Source};
+use crate::{
+    Breakdown, Compiled, DefinitionDocument, FilterSource, Insight, InsightError, InsightKind,
+    LookupTable, Math, PropertyFilter, PropertyRule, Series, VirtualEvent, compile_with,
+};
+
+/// The prefix that selects a derived property in event-source keys.
+pub(crate) const DERIVED_PREFIX: &str = "derived:";
+
+/// The live definitions one compilation expands. Entries are validated
+/// documents; absence means the definition is not available to the insight.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Definitions {
+    virtual_events: BTreeMap<String, VirtualEvent>,
+    rules: BTreeMap<String, PropertyRule>,
+    lookups: BTreeMap<String, LookupTable>,
+}
+
+impl Definitions {
+    /// No definitions: every reference is an unknown-definition error.
+    pub fn none() -> &'static Self {
+        static NONE: Definitions = Definitions {
+            virtual_events: BTreeMap::new(),
+            rules: BTreeMap::new(),
+            lookups: BTreeMap::new(),
+        };
+        &NONE
+    }
+
+    /// Add one validated document under its name. A document that fails its
+    /// own validation or is an endpoint pattern (never query input) is an
+    /// invalid-definition error.
+    pub fn with(
+        mut self,
+        name: impl Into<String>,
+        document: DefinitionDocument,
+    ) -> Result<Self, InsightError> {
+        let name = name.into();
+        document
+            .validate()
+            .map_err(|detail| invalid(document.kind(), &name, detail))?;
+        match document {
+            DefinitionDocument::VirtualEvent(document) => {
+                self.virtual_events.insert(name, document);
+            }
+            DefinitionDocument::PropertyRule(document) => {
+                self.rules.insert(name, document);
+            }
+            DefinitionDocument::LookupTable(document) => {
+                self.lookups.insert(name, document);
+            }
+            DefinitionDocument::EndpointPattern(_) => {
+                return Err(invalid(
+                    "endpoint-patterns",
+                    &name,
+                    "endpoint patterns are not query definitions".into(),
+                ));
+            }
+        }
+        Ok(self)
+    }
+
+    pub(crate) fn virtual_event(&self, name: &str) -> Option<&VirtualEvent> {
+        self.virtual_events.get(name)
+    }
+
+    pub(crate) fn rule(&self, name: &str) -> Option<&PropertyRule> {
+        self.rules.get(name)
+    }
+
+    pub(crate) fn lookup(&self, name: &str) -> Option<&LookupTable> {
+        self.lookups.get(name)
+    }
+}
+
+fn invalid(kind: &str, name: &str, detail: String) -> InsightError {
+    InsightError::InvalidDefinition {
+        kind: kind.to_owned(),
+        name: name.to_owned(),
+        detail,
+    }
+}
+
+/// The definition names an insight refers to, in deterministic order.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct References {
+    /// Virtual events and actions (an action is a UI alias for a virtual event).
+    pub virtual_events: BTreeSet<String>,
+    /// `derived:<name>` property names, prefix stripped exactly once.
+    pub derived: BTreeSet<String>,
+}
+
+impl References {
+    /// Every definition the insight names. Kinds the compiler does not yet
+    /// support add their own series/step walkers here.
+    pub fn of_insight(insight: &Insight) -> Result<Self, InsightError> {
+        let mut references = Self::default();
+        references.filters(&insight.filters)?;
+        if let InsightKind::Trends(trends) = &insight.insight {
+            for series in &trends.series {
+                references.series(series)?;
+            }
+            if let Some(breakdown) = &trends.breakdown {
+                references.breakdown(breakdown)?;
+            }
+        }
+        Ok(references)
+    }
+
+    pub fn filters(&mut self, filters: &[PropertyFilter]) -> Result<(), InsightError> {
+        for filter in filters {
+            self.property(filter.source, &filter.key)?;
+        }
+        Ok(())
+    }
+
+    pub fn series(&mut self, series: &Series) -> Result<(), InsightError> {
+        match series {
+            Series::Event { math, .. } => self.math(math),
+            Series::VirtualEvent { name, math } | Series::Action { name, math } => {
+                self.virtual_events.insert(name.clone());
+                self.math(math)
+            }
+        }
+    }
+
+    pub fn breakdown(&mut self, breakdown: &Breakdown) -> Result<(), InsightError> {
+        match breakdown {
+            Breakdown::Event { key } => self.property(FilterSource::Event, key),
+            Breakdown::Person { key } => self.property(FilterSource::Person, key),
+            Breakdown::Group { key, .. } => self.property(FilterSource::Group, key),
+            Breakdown::Cohort { .. } => Ok(()),
+        }
+    }
+
+    fn math(&mut self, math: &Math) -> Result<(), InsightError> {
+        match math {
+            Math::Total | Math::UniquePersons | Math::UniqueSessions => Ok(()),
+            Math::Sum { key }
+            | Math::Avg { key }
+            | Math::Min { key }
+            | Math::Max { key }
+            | Math::Median { key }
+            | Math::Percentile { key, .. }
+            | Math::UniqueProperty { key } => self.property(FilterSource::Event, key),
+        }
+    }
+
+    fn property(&mut self, source: FilterSource, key: &str) -> Result<(), InsightError> {
+        if let Some(name) = derived_name(source, key)? {
+            self.derived.insert(name.to_owned());
+        }
+        Ok(())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.virtual_events.is_empty() && self.derived.is_empty()
+    }
+}
+
+/// The derived property name a key refers to, if any. Derived properties are
+/// event properties: a person or group position cannot reference one.
+pub(crate) fn derived_name(
+    source: FilterSource,
+    key: &str,
+) -> Result<Option<&str>, InsightError> {
+    let Some(name) = key.strip_prefix(DERIVED_PREFIX) else {
+        return Ok(None);
+    };
+    if source != FilterSource::Event {
+        return Err(InsightError::DerivedReference {
+            detail: format!("`{key}` is a derived event property; person and group positions cannot reference it"),
+        });
+    }
+    if name.is_empty() {
+        return Err(InsightError::DerivedReference {
+            detail: "`derived:` must be followed by a definition name".into(),
+        });
+    }
+    Ok(Some(name))
+}
+
+/// One guarded mirror read: SQL plus the typed parameters it binds. Built
+/// before any I/O so tests can inspect every read's guard.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MirrorRead {
+    pub table: &'static str,
+    pub sql: String,
+    pub parameters: Vec<(String, Parameter)>,
+}
+
+/// The mirror reads resolving `references` needs, for an authenticated
+/// `project_id` (the ch_project_id from the compile context).
+pub fn mirror_reads(references: &References, project_id: &str) -> Vec<MirrorRead> {
+    let mut reads = Vec::new();
+    let mut read = |table: MirrorTable, names: &BTreeSet<String>| {
+        if names.is_empty() {
+            return;
+        }
+        let mut parameters = vec![("project".to_owned(), Parameter::String(project_id.to_owned()))];
+        let mut placeholders = Vec::with_capacity(names.len());
+        for (index, name) in names.iter().enumerate() {
+            placeholders.push(format!("{{n{index}:String}}"));
+            parameters.push((format!("n{index}"), Parameter::String(name.clone())));
+        }
+        reads.push(MirrorRead {
+            table: table.table(),
+            sql: Source::mirror(table, placeholders).render(),
+            parameters,
+        });
+    };
+    read(MirrorTable::VirtualEvents, &references.virtual_events);
+    read(MirrorTable::PropertyRules, &references.derived);
+    read(MirrorTable::LookupTables, &references.derived);
+    reads
+}
+
+#[derive(clickhouse::Row, Deserialize, Debug, Clone)]
+pub(crate) struct MirrorRow {
+    pub name: String,
+    pub definition: String,
+    pub deleted: u8,
+}
+
+/// Rows returned by [`mirror_reads`], per table.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct MirrorRows {
+    pub virtual_events: Vec<MirrorRow>,
+    pub rules: Vec<MirrorRow>,
+    pub lookups: Vec<MirrorRow>,
+}
+
+/// Classify mirror rows into [`Definitions`]. A reference with no row is
+/// unknown, one whose latest version is a tombstone is deleted, and a stored
+/// document that is not valid for its kind is invalid. A derived name live as
+/// both a rule and a lookup is kept in both so compilation rejects it as
+/// ambiguous; a name live in one and deleted in the other resolves to the
+/// live one.
+pub(crate) fn definitions_from_rows(
+    references: &References,
+    rows: &MirrorRows,
+) -> Result<Definitions, InsightError> {
+    let mut definitions = Definitions::default();
+    for name in &references.virtual_events {
+        let row = find(&rows.virtual_events, name);
+        let row = live("virtual event", name, row.into_iter().collect())?;
+        definitions = definitions.with(name.clone(), parse(MirrorTable::VirtualEvents, name, row)?)?;
+    }
+    for name in &references.derived {
+        let candidates = [
+            (MirrorTable::PropertyRules, find(&rows.rules, name)),
+            (MirrorTable::LookupTables, find(&rows.lookups, name)),
+        ];
+        let any = candidates.iter().filter_map(|(_, row)| *row).collect::<Vec<_>>();
+        live("derived property", name, any)?;
+        for (table, row) in candidates {
+            if let Some(row) = row.filter(|row| row.deleted == 0) {
+                definitions = definitions.with(name.clone(), parse(table, name, row)?)?;
+            }
+        }
+    }
+    Ok(definitions)
+}
+
+fn find<'a>(rows: &'a [MirrorRow], name: &str) -> Option<&'a MirrorRow> {
+    rows.iter().find(|row| row.name == name)
+}
+
+/// The live row among `rows`, or the typed reason there is none.
+fn live<'a>(
+    kind: &str,
+    name: &str,
+    rows: Vec<&'a MirrorRow>,
+) -> Result<&'a MirrorRow, InsightError> {
+    if let Some(row) = rows.iter().find(|row| row.deleted == 0) {
+        return Ok(row);
+    }
+    let (kind, name) = (kind.to_owned(), name.to_owned());
+    Err(if rows.is_empty() {
+        InsightError::UnknownDefinition { kind, name }
+    } else {
+        InsightError::DeletedDefinition { kind, name }
+    })
+}
+
+fn parse(
+    table: MirrorTable,
+    name: &str,
+    row: &MirrorRow,
+) -> Result<DefinitionDocument, InsightError> {
+    let document: DefinitionDocument = serde_json::from_str(&row.definition)
+        .map_err(|error| invalid(table.kind(), name, error.to_string()))?;
+    if document.kind() != table.kind() {
+        return Err(invalid(
+            table.kind(),
+            name,
+            format!("stored document is a {} document", document.kind()),
+        ));
+    }
+    Ok(document)
+}
+
+/// Resolution or execution failure.
+#[derive(Debug, thiserror::Error)]
+pub enum ResolveError {
+    #[error(transparent)]
+    Insight(#[from] InsightError),
+    #[error("definition mirror read failed: {0}")]
+    ClickHouse(#[from] clickhouse::error::Error),
+}
+
+async fn fetch(
+    reader: &clickhouse::Client,
+    read: &MirrorRead,
+) -> Result<Vec<MirrorRow>, clickhouse::error::Error> {
+    let mut query = reader.query(&read.sql);
+    for (name, value) in &read.parameters {
+        query = query.with_setting(format!("param_{name}"), value.transport());
+    }
+    query.fetch_all::<MirrorRow>().await
+}
+
+/// Read the definitions `insight` names for the authenticated project, using
+/// that project's reader client (tenant row policy stays defense in depth).
+pub async fn resolve(
+    reader: &clickhouse::Client,
+    context: &CompileContext<'_>,
+    insight: &Insight,
+) -> Result<Definitions, ResolveError> {
+    crate::validate(insight)?;
+    context.validate()?;
+    let references = References::of_insight(insight)?;
+    let mut rows = MirrorRows::default();
+    for read in mirror_reads(&references, context.project_id) {
+        let fetched = fetch(reader, &read).await?;
+        match read.table {
+            "virtual_events" => rows.virtual_events = fetched,
+            "property_rules" => rows.rules = fetched,
+            _ => rows.lookups = fetched,
+        }
+    }
+    Ok(definitions_from_rows(&references, &rows)?)
+}
+
+/// [`resolve`] then [`compile_with`]: the entry point for callers holding a
+/// reader client.
+pub async fn compile_resolved(
+    reader: &clickhouse::Client,
+    insight: &Insight,
+    context: CompileContext<'_>,
+) -> Result<Compiled, ResolveError> {
+    let definitions = resolve(reader, &context, insight).await?;
+    Ok(compile_with(insight, context, &definitions)?)
+}

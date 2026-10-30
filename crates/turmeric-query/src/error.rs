@@ -58,6 +58,22 @@ pub enum InsightError {
     TopLimit { limit: u32 },
     #[error("filter operator {operator} is not valid for a {type_name} value")]
     FilterOperator { operator: String, type_name: String },
+    #[error("{kind} {name:?} is not defined in this project")]
+    UnknownDefinition { kind: String, name: String },
+    #[error("{kind} {name:?} was deleted from this project")]
+    DeletedDefinition { kind: String, name: String },
+    #[error(
+        "derived property {name:?} is defined by both a property rule and a lookup table; delete one"
+    )]
+    AmbiguousDefinition { name: String },
+    #[error("{kind} {name:?} cannot be expanded: {detail}")]
+    InvalidDefinition {
+        kind: String,
+        name: String,
+        detail: String,
+    },
+    #[error("derived reference misuse: {detail}")]
+    DerivedReference { detail: String },
 }
 
 impl From<serde_json::Error> for InsightError {
@@ -89,6 +105,11 @@ impl InsightError {
             Self::SamplingFactor { .. } => "sampling-factor",
             Self::TopLimit { .. } => "top-limit",
             Self::FilterOperator { .. } => "filter-operator",
+            Self::UnknownDefinition { .. } => "unknown-definition",
+            Self::DeletedDefinition { .. } => "deleted-definition",
+            Self::AmbiguousDefinition { .. } => "ambiguous-definition",
+            Self::InvalidDefinition { .. } => "invalid-definition",
+            Self::DerivedReference { .. } => "invalid-derived-reference",
         }
     }
 
@@ -118,6 +139,11 @@ impl InsightError {
             Self::SamplingFactor { .. } => vec!["/sampling/factor"],
             Self::TopLimit { .. } => vec!["/limit"],
             Self::FilterOperator { .. } => vec!["/filters"],
+            Self::UnknownDefinition { .. }
+            | Self::DeletedDefinition { .. }
+            | Self::AmbiguousDefinition { .. }
+            | Self::InvalidDefinition { .. }
+            | Self::DerivedReference { .. } => vec!["/insight"],
         }
     }
 }

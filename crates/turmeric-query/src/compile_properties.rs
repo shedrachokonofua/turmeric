@@ -28,9 +28,19 @@ fn predicates(filters: &[PropertyFilter], identity: &str, parameters: &mut Vec<(
     Ok(result)
 }
 
+/// The JSON column and key a property key reads. `derived:<name>` selects the
+/// derived column with the prefix stripped once; only event properties may.
+fn property_ref(source: FilterSource, key: &str) -> Result<(&'static str, &str), InsightError> {
+    Ok(match crate::resolve::derived_name(source, key)? {
+        Some(name) => ("derived_properties", name),
+        None => ("properties", key),
+    })
+}
+
 fn predicate(filter: &PropertyFilter, parameters: &mut Vec<(String, Parameter)>) -> Result<String, InsightError> {
-    let key = bind(parameters, Parameter::String(filter.key.clone()));
-    let present = format!("JSONHas(properties, {key}) AND JSONType(properties, {key}) != 'Null'");
+    let (json, name) = property_ref(filter.source, &filter.key)?;
+    let key = bind(parameters, Parameter::String(name.to_owned()));
+    let present = format!("JSONHas({json}, {key}) AND JSONType({json}, {key}) != 'Null'");
     if filter.operator.is_presence() {
         return Ok(if filter.operator == FilterOperator::IsSet { present } else { format!("NOT ({present})") });
     }
@@ -39,17 +49,17 @@ fn predicate(filter: &PropertyFilter, parameters: &mut Vec<(String, Parameter)>)
     for value in &filter.values {
         let (expression, datum, guard) = match value {
             FilterValue::String(value) => (
-                format!("JSONExtractString(properties, {key})"), Parameter::String(value.clone()),
-                format!("JSONType(properties, {key}) = 'String'")),
+                format!("JSONExtractString({json}, {key})"), Parameter::String(value.clone()),
+                format!("JSONType({json}, {key}) = 'String'")),
             FilterValue::Number(value) => (
-                numeric("properties", &key), Parameter::Float64(*value), "1".to_owned()),
+                numeric(json, &key), Parameter::Float64(*value), "1".to_owned()),
             FilterValue::Bool(value) => (
-                format!("JSONExtractBool(properties, {key})"), Parameter::Bool(*value),
-                format!("JSONType(properties, {key}) = 'Bool'")),
+                format!("JSONExtractBool({json}, {key})"), Parameter::Bool(*value),
+                format!("JSONType({json}, {key}) = 'Bool'")),
             FilterValue::DateTime(value) => (
-                format!("parseDateTime64BestEffortOrNull(JSONExtractString(properties, {key}), 3, 'UTC')"),
+                format!("parseDateTime64BestEffortOrNull(JSONExtractString({json}, {key}), 3, 'UTC')"),
                 Parameter::Int64(DateTime::parse_from_rfc3339(value).map_err(|_| InsightError::InvalidInstant { value: value.clone() })?.timestamp_millis()),
-                format!("JSONType(properties, {key}) = 'String'")),
+                format!("JSONType({json}, {key}) = 'String'")),
         };
         let mut parameter = bind(parameters, datum);
         if matches!(value, FilterValue::DateTime(_)) {

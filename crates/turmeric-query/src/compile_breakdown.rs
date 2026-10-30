@@ -1,5 +1,6 @@
 struct BreakdownQuery<'a> {
     breakdown: &'a crate::Breakdown,
+    event_predicate: &'a str,
     limit: Option<&'a crate::TopLimit>,
     index: usize,
     window: u8,
@@ -13,9 +14,10 @@ struct BreakdownQuery<'a> {
 }
 
 impl BreakdownQuery<'_> {
-    fn render(&self, parameters: &mut Vec<(String, Parameter)>) -> String {
+    fn render(&self, parameters: &mut Vec<(String, Parameter)>) -> Result<String, InsightError> {
         let Self {
             breakdown,
+            event_predicate,
             limit,
             index,
             window,
@@ -28,19 +30,24 @@ impl BreakdownQuery<'_> {
             bucket,
         } = self;
         let (json, key, join) = match breakdown {
-            crate::Breakdown::Event { key } => ("properties", key, String::new()),
+            crate::Breakdown::Event { key } => {
+                let (json, key) = property_ref(FilterSource::Event, key)?;
+                (json, key, String::new())
+            }
             crate::Breakdown::Person { key } => {
+                // A `derived:` key is an error here: derived properties are event properties.
+                let (_, key) = property_ref(FilterSource::Person, key)?;
                 let snapshots = Source::events().render();
                 ("breakdown_properties", key, format!(" AS breakdown_events LEFT JOIN (SELECT {identity} AS breakdown_person, argMax(person_properties, tuple(ts, uuid)) AS breakdown_properties FROM {snapshots} WHERE person_properties != '{{}}' GROUP BY breakdown_person) AS snapshots ON {identity} = snapshots.breakdown_person"))
             }
             _ => unreachable!(),
         };
-        let key = bind(parameters, Parameter::String(key.clone()));
+        let key = bind(parameters, Parameter::String(key.to_owned()));
         // Prefixes distinguish absent keys, JSON values (including null), and
         // the synthetic remainder without reserving a user property value.
         // Ranking reads the same window as the grouped rows, so top-N is
         // computed independently for the current and previous periods.
-        let raw = format!("SELECT *, if(JSONHas({json}, {key}), concat('v', JSONExtractRaw({json}, {key})), 'm') AS raw_dimension FROM {source}{join} WHERE event = {{event_{index}:String}} AND ts >= {since} AND ts < {until}{filters}");
+        let raw = format!("SELECT *, if(JSONHas({json}, {key}), concat('v', JSONExtractRaw({json}, {key})), 'm') AS raw_dimension FROM {source}{join} WHERE {event_predicate} AND ts >= {since} AND ts < {until}{filters}");
         let dimension = if let Some(limit) = limit {
             let n = bind(parameters, Parameter::UInt32(limit.n));
             // Ranking uses the series math over this window. Fold original
@@ -51,6 +58,6 @@ impl BreakdownQuery<'_> {
         } else {
             "raw_dimension".to_owned()
         };
-        format!("SELECT toUInt32({index}) AS series, toUInt8({window}) AS window, {bucket} AS bucket, ifNull(toJSONString({aggregation}), 'null') AS value, dimension FROM (SELECT *, {dimension} AS dimension FROM ({raw})) GROUP BY bucket, dimension")
+        Ok(format!("SELECT toUInt32({index}) AS series, toUInt8({window}) AS window, {bucket} AS bucket, ifNull(toJSONString({aggregation}), 'null') AS value, dimension FROM (SELECT *, {dimension} AS dimension FROM ({raw})) GROUP BY bucket, dimension"))
     }
 }
