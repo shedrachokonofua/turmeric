@@ -139,7 +139,14 @@ impl References {
 
     pub fn series(&mut self, series: &Series) -> Result<(), InsightError> {
         match series {
-            Series::Event { math, .. } => self.math(math),
+            Series::Event { name, math } => {
+                // `virtual:` is reserved for virtual events; as a raw event
+                // name it would silently count nothing.
+                if name.starts_with("virtual:") {
+                    return Err(InsightError::ReservedEventName { name: name.clone() });
+                }
+                self.math(math)
+            }
             Series::VirtualEvent { name, math } | Series::Action { name, math } => {
                 self.virtual_events.insert(name.clone());
                 self.math(math)

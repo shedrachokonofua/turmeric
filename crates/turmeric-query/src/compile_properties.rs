@@ -1,7 +1,7 @@
 use chrono::DateTime;
 
 fn numeric(json: &str, key: &str) -> String {
-    format!("if(toString(JSONType({json}, {key})) IN ('Int64', 'UInt64', 'Float64'), JSONExtract({json}, {key}, 'Nullable(Float64)'), NULL)")
+    format!("if(toString(JSONType({json}, {key})) IN ('Int64', 'UInt64', 'Double'), JSONExtract({json}, {key}, 'Nullable(Float64)'), NULL)")
 }
 
 fn predicates(filters: &[PropertyFilter], identity: &str, parameters: &mut Vec<(String, Parameter)>) -> Result<String, InsightError> {

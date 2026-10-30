@@ -918,3 +918,110 @@ fn every_mirror_and_event_read_is_project_guarded() {
         InsightError::UnknownDefinition { .. }
     ));
 }
+
+/// Number lookup rows reach ClickHouse the way the store mirror writes them
+/// (`serde_json` prints an f64 as `49.0`), and ClickHouse types such a JSON
+/// number as `Double`; fractional rule results and raw properties read back
+/// too.
+#[tokio::test]
+async fn numeric_lookup_rows_and_fractional_values_resolve() {
+    let url = match std::env::var("TURMERIC_CLICKHOUSE_URL") {
+        Ok(url) => url,
+        Err(_) if std::env::var("TURMERIC_REQUIRE_SERVICES").as_deref() == Ok("1") => {
+            panic!("ClickHouse required")
+        }
+        Err(_) => return,
+    };
+    let admin = turmeric_store::client(&url, "default", "");
+    turmeric_store::migrate(&admin).await.unwrap();
+    let a = project(&admin, &url).await;
+    let none = json!({});
+    for (second, (region, n)) in [("de", 10), ("fr", 20), ("xx", 30)].into_iter().enumerate() {
+        event(
+            &admin,
+            &a.id,
+            "visit",
+            &format!("u{second}"),
+            second as u32 + 1,
+            json!({"region":region,"n":n,"m":1.5}),
+            none.clone(),
+        )
+        .await;
+    }
+    definition(
+        &admin,
+        "lookup_tables",
+        &a.id,
+        "rank",
+        json!({"source":{"source":"event","key":"region"},"value_type":"number"}),
+        1,
+        false,
+    )
+    .await;
+    for (key, value) in [("de", 49.0), ("fr", 2.5)] {
+        let stored = json!({"type":"number","value":value}).to_string();
+        if value == 49.0 {
+            assert!(stored.contains("49.0"), "{stored}");
+        }
+        admin.query("INSERT INTO turmeric.lookup_rows (project_id, name, key, value, version, deleted) VALUES (?, 'rank', ?, ?, 1, 0)")
+            .bind(&a.id).bind(key).bind(stored).execute().await.unwrap();
+    }
+    definition(
+        &admin,
+        "property_rules",
+        &a.id,
+        "half",
+        json!({"expression":{"op":"add","left":property("event", "n", "number"),"right":{"op":"literal","value":{"type":"number","value":0.5}}}}),
+        1,
+        false,
+    )
+    .await;
+    let sum = |key: &str, math: &str| {
+        insight(
+            event_series("visit", json!({"type":math,"key":key})),
+            json!([]),
+            Value::Null,
+        )
+    };
+    let value = |result: Result<TrendsResult, ResolveError>| scalar(&result.unwrap());
+    assert_eq!(
+        value(run(&a, &sum("derived:rank", "sum")).await),
+        51.5,
+        "unmatched xx is null"
+    );
+    assert_eq!(value(run(&a, &sum("derived:rank", "avg")).await), 25.75);
+    assert_eq!(value(run(&a, &sum("derived:rank", "max")).await), 49.0);
+    assert_eq!(value(run(&a, &sum("derived:half", "sum")).await), 61.5);
+    assert_eq!(value(run(&a, &sum("m", "sum")).await), 4.5);
+    let filtered = insight(
+        event_series("visit", json!({"type":"total"})),
+        json!([{"source":"event","key":"derived:rank","operator":"is","values":[{"type":"number","value":49}]}]),
+        Value::Null,
+    );
+    assert_eq!(value(run(&a, &filtered).await), 1.0);
+    let breakdown = insight(
+        event_series("visit", json!({"type":"total"})),
+        json!([]),
+        json!({"by":"event","key":"derived:rank"}),
+    );
+    let result = run(&a, &breakdown).await.unwrap();
+    assert_eq!(result.series.len(), 3, "49, 2.5 and missing: {result:?}");
+}
+
+/// `virtual:` is reserved; a raw event series cannot silently count nothing.
+#[test]
+fn virtual_prefixed_raw_event_series_is_a_typed_error() {
+    let reserved = insight(
+        event_series("virtual:signup", json!({"type":"total"})),
+        json!([]),
+        Value::Null,
+    );
+    assert!(matches!(
+        References::of_insight(&reserved).unwrap_err(),
+        InsightError::ReservedEventName { name } if name == "virtual:signup"
+    ));
+    assert!(matches!(
+        compile(&reserved, context("project-a")).unwrap_err(),
+        InsightError::ReservedEventName { .. }
+    ));
+}

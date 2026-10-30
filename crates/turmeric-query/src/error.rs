@@ -74,6 +74,10 @@ pub enum InsightError {
     },
     #[error("derived reference misuse: {detail}")]
     DerivedReference { detail: String },
+    #[error(
+        "event name {name:?} uses the reserved `virtual:` prefix; use a virtual_event or action series"
+    )]
+    ReservedEventName { name: String },
 }
 
 impl From<serde_json::Error> for InsightError {
@@ -110,6 +114,7 @@ impl InsightError {
             Self::AmbiguousDefinition { .. } => "ambiguous-definition",
             Self::InvalidDefinition { .. } => "invalid-definition",
             Self::DerivedReference { .. } => "invalid-derived-reference",
+            Self::ReservedEventName { .. } => "reserved-event-name",
         }
     }
 
@@ -143,7 +148,8 @@ impl InsightError {
             | Self::DeletedDefinition { .. }
             | Self::AmbiguousDefinition { .. }
             | Self::InvalidDefinition { .. }
-            | Self::DerivedReference { .. } => vec!["/insight"],
+            | Self::DerivedReference { .. }
+            | Self::ReservedEventName { .. } => vec!["/insight"],
         }
     }
 }
