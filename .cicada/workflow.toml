@@ -29,7 +29,7 @@ budget_usd = 10
 
 [roles.writer]
 harness = "omp"
-model = "moira/strong"
+model = "moira/balanced"
 effort = "high"
 budget_usd = 20
 
