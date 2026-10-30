@@ -33,19 +33,9 @@ model = "moira/strong"
 effort = "high"
 budget_usd = 20
 
-# Each lens is the daimyo agent `lens-<name>` in daimyo project `turmeric`
-# (org cicada).
-[[lenses]]
-name = "turmeric-review"
-model = "moira/strong"
-
-# Security, spec-independent: trust boundaries checked against the attack
-# classes in .cicada/security-audit/ (prompt: .cicada/prompts/
-# lens-turmeric-security.md). Added after a whole-codebase review found
-# unauthenticated memory and lock exhaustion that per-change review passed.
-[[lenses]]
-name = "turmeric-security"
-model = "moira/frontier"
+# Review: Cicada's default lenses (spec, diff, security, performance,
+# integration; Cicada decision 66). Add [[lenses]] here only to override one
+# by name or to add a repository-specific lens.
 
 # Long builds run through ci_exec, whose declared timeout counts as busy, so
 # silence means a stuck writer.
