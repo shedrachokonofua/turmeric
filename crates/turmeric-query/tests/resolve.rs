@@ -502,11 +502,20 @@ async fn definitions_resolve_retroactively_per_project() {
         "filters": [is("derived:plan_lc", "pro")],
         "insight": {"kind":"funnels", "steps":[{"source":"event","name":"visit"},{"source":"event","name":"click"}], "order":"ordered", "conversion_window":{"count":1,"unit":"minute"}}
     })).unwrap();
-    let compiled = compile_resolved(&a.reader, &funnel, context(&a.id)).await.unwrap();
+    let compiled = compile_resolved(&a.reader, &funnel, context(&a.id))
+        .await
+        .unwrap();
     let QueryResult::Funnels(result) = compiled.execute(&a.reader).await.unwrap() else {
         panic!("expected funnels result");
     };
-    assert_eq!(result.steps.iter().map(|step| step.persons).collect::<Vec<_>>(), [2, 0]);
+    assert_eq!(
+        result
+            .steps
+            .iter()
+            .map(|step| step.persons)
+            .collect::<Vec<_>>(),
+        [2, 0]
+    );
     let germany = run(
         &a,
         &insight(
