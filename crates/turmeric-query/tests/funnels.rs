@@ -472,7 +472,14 @@ async fn real_clickhouse_funnels_modes_window_identity_merge_isolation() {
     assert_eq!(persons(&edge_unordered), [4, 2], "unordered boundary");
     let heavy = insight(&["A", "B", "C"], "unordered", 1, "minute", SINCE, UNTIL);
     assert_eq!(persons(&run(&heavy, &edge, &reader_edge).await), [4, 2, 1]);
-    let repeated = insight(&["A", "B", "C", "A"], "unordered", 1, "minute", SINCE, UNTIL);
+    let repeated = insight(
+        &["A", "B", "C", "A"],
+        "unordered",
+        1,
+        "minute",
+        SINCE,
+        UNTIL,
+    );
     assert_eq!(persons(&run(&repeated, &a, &reader_a).await), [8, 7, 4, 4]);
 
     // Zero entrants: the same project outside any event's range.
