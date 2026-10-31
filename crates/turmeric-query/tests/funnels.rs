@@ -195,15 +195,19 @@ fn unsupported_funnel_options_fail_explicitly() {
         unsupported(&insight(&["A", "B"], "ordered", 0, "minute", SINCE, UNTIL)),
         "zero-length conversion window"
     );
-    for steps in [
-        &["A", "B", "A", "C"][..],
-        &["A", "B", "C", "B"],
-        &["A", "B", "B"],
-    ] {
-        assert_eq!(
-            unsupported(&insight(steps, "strict", 1, "minute", SINCE, UNTIL)),
-            "strict funnels with repeated steps"
-        );
+    for order in ["ordered", "strict"] {
+        for steps in [
+            &["A", "A"][..],
+            &["A", "B", "B"],
+            &["A", "B", "A"],
+            &["A", "B", "A", "C"],
+            &["A", "B", "C", "B"],
+        ] {
+            assert_eq!(
+                unsupported(&insight(steps, order, 1, "minute", SINCE, UNTIL)),
+                "ordered or strict funnels with repeated steps"
+            );
+        }
     }
 }
 
@@ -399,9 +403,10 @@ async fn real_clickhouse_funnels_modes_window_identity_merge_isolation() {
     rows.push(event(&a, "p_b_only", 80, "B", 800));
     // Hostile step names and filter values survive parameter transport.
     let hostile_name = "h' OR 1=1 -- ?fields\n\t\\";
+    let hostile_next = "h' OR 1=1 -- next\n\t\\";
     let hostile_value = "v' OR 1=1 -- ?fields\n\t\\";
-    for (index, offset) in [(91_u128, 900_i64), (92, 901)] {
-        let mut row = event(&a, "hostile", index, hostile_name, offset);
+    for (index, offset, name) in [(91_u128, 900_i64, hostile_name), (92, 901, hostile_next)] {
+        let mut row = event(&a, "hostile", index, name, offset);
         row.properties = json!({"k": hostile_value, "plan": "paid"}).to_string();
         row.person_properties = json!({"plan": "paid"}).to_string();
         rows.push(row);
@@ -520,7 +525,7 @@ async fn real_clickhouse_funnels_modes_window_identity_merge_isolation() {
 
     // Hostile event names, event-property values and person filters stay data.
     let hostile = insight(
-        &[hostile_name, hostile_name],
+        &[hostile_name, hostile_next],
         "ordered",
         1,
         "minute",
@@ -535,8 +540,9 @@ async fn real_clickhouse_funnels_modes_window_identity_merge_isolation() {
     let hostile: Insight = serde_json::from_value(document).unwrap();
     let compiled = compile(&hostile, context(&a)).unwrap();
     assert!(!compiled.sql().contains(hostile_name));
+    assert!(!compiled.sql().contains(hostile_next));
     assert!(!compiled.sql().contains(hostile_value));
-    for value in [hostile_name, hostile_value] {
+    for value in [hostile_name, hostile_next, hostile_value] {
         assert!(
             compiled
                 .parameters()
