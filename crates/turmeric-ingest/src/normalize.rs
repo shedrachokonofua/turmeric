@@ -22,7 +22,7 @@ use woothee::parser::Parser;
 /// Events dated further back than this from receipt are dropped. It matches
 /// the SDK outbox's 24 h retention plus slack for clock error: an older event
 /// would be stored in a partition whose expiry has already passed.
-const TS_HORIZON_SECS: i64 = 25 * 3600;
+pub const TS_HORIZON_SECS: i64 = 25 * 3600;
 
 /// Client clocks are corrected by `received_at - sent_at`. The result is the
 /// batch's skew: positive when the client clock runs ahead of ingest.

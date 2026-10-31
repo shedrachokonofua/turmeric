@@ -17,7 +17,11 @@ use turmeric_protocol::replay_index::{IngestedReplayIndex, ReplayChunk};
 use turmeric_store::replay::{self, SessionKey};
 use uuid::Uuid;
 
+use crate::normalize::{self, TS_HORIZON_SECS};
 use crate::pipeline::{self, KeyLookup, Limits, ProjectIdentity, Rejection};
+
+/// Maximum age of a session (spec/edge.md). A chunk spanning longer is malformed.
+pub const SESSION_MAX_AGE_SECS: i64 = 24 * 3600;
 
 /// Replay byte caps; JSON depth and body timeout use the batch settings.
 #[derive(Debug, Clone)]
@@ -149,7 +153,15 @@ pub fn accept(
     {
         return Err(ChunkRejection::Malformed);
     }
-    let _ = chunk.sent_at;
+    let skew_ms = normalize::batch_skew_ms(received_at, chunk.sent_at);
+    let horizon = chrono::Duration::seconds(TS_HORIZON_SECS);
+    let first_ts = normalize::corrected_ts(chunk.first_ts, skew_ms, received_at, horizon)
+        .ok_or(ChunkRejection::Malformed)?;
+    let last_ts = normalize::corrected_ts(chunk.last_ts, skew_ms, received_at, horizon)
+        .ok_or(ChunkRejection::Malformed)?;
+    if last_ts - first_ts > chrono::Duration::seconds(SESSION_MAX_AGE_SECS) {
+        return Err(ChunkRejection::Malformed);
+    }
     let dedupe = replay_assets::dedupe(&project.project_id, &chunk.events, replay.asset_min_bytes);
     let plaintext = serde_json::to_vec(&dedupe.events).map_err(|_| ChunkRejection::Malformed)?;
     Ok(AcceptedChunk {
@@ -158,8 +170,8 @@ pub fn accept(
         seq: chunk.seq,
         chunk_id: chunk.chunk_id,
         raw_bytes: u64::try_from(json.len()).unwrap_or(u64::MAX),
-        first_ts: chunk.first_ts,
-        last_ts: chunk.last_ts,
+        first_ts,
+        last_ts,
         received_at,
         dedupe,
         plaintext,
@@ -446,5 +458,59 @@ mod tests {
             chunk_name(&accepted),
             format!("00000003-{}", accepted.chunk_id)
         );
+    }
+
+    #[test]
+    fn replay_timestamps_are_skew_corrected_and_bounded() {
+        let received_at = Utc.timestamp_opt(NOW, 0).unwrap();
+        let stamp_fn = |ts: DateTime<Utc>| ts.to_rfc3339();
+
+        let run_with = |first: DateTime<Utc>, last: DateTime<Utc>, sent: DateTime<Utc>| {
+            let raw = serde_json::json!({
+                "session_id": "s1",
+                "seq": 1,
+                "chunk_id": "0f0d4a7e-6b1a-4e0e-9a55-2a5c8b1d9e11",
+                "first_ts": stamp_fn(first),
+                "last_ts": stamp_fn(last),
+                "sent_at": stamp_fn(sent),
+                "events": [{"type": 2}],
+            });
+            let body = serde_json::to_vec(&raw).unwrap();
+            accept(
+                &limits(),
+                &ProjectIdentity {
+                    project_id: "dev".into(),
+                    allowed_origins: vec![ORIGIN.into()],
+                },
+                &replay_limits(),
+                &keys,
+                ChunkRequest {
+                    token: &token("s1"),
+                    origin: ORIGIN,
+                    body: &body,
+                    gzipped: false,
+                    received_at,
+                },
+            )
+        };
+
+        // first_ts 30 days in the past -> ChunkRejection::Malformed
+        let past_30d = received_at - chrono::Duration::days(30);
+        let err = run_with(past_30d, received_at, received_at).unwrap_err();
+        assert_eq!(err, ChunkRejection::Malformed);
+
+        // last_ts in 2100 -> clamped to received_at
+        let year_2100 = Utc.with_ymd_and_hms(2100, 1, 1, 0, 0, 0).unwrap();
+        let accepted = run_with(received_at, year_2100, received_at).unwrap();
+        assert_eq!(accepted.last_ts, received_at);
+        assert_eq!(accepted.first_ts, received_at);
+
+        // sent_at 10 s ahead -> both timestamps shifted by -10 s
+        let sent_ahead = received_at + chrono::Duration::seconds(10);
+        let t1 = received_at - chrono::Duration::seconds(50);
+        let t2 = received_at - chrono::Duration::seconds(20);
+        let accepted_skew = run_with(t1, t2, sent_ahead).unwrap();
+        assert_eq!(accepted_skew.first_ts, t1 - chrono::Duration::seconds(10));
+        assert_eq!(accepted_skew.last_ts, t2 - chrono::Duration::seconds(10));
     }
 }

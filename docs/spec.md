@@ -448,9 +448,10 @@ Attribution and retention:
 
 Reservations and evidence are keyed by contribution and UTC charge day from
 retained batch `ts` or replay `first_ts`, never receipt time. Midnight resets
-the day being projected, not outstanding old-day usage. Replay accepts arbitrary
-`first_ts`: admission reads that day even outside the usual three-day batch
-window, and refresh continues reading days with retained reservations. At the
+the day being projected, not outstanding old-day usage. Replay `first_ts` is
+skew-corrected and clamped to `received_at` within the batch horizon
+[`received_at - 25 h`, `received_at`]: admission reads and charges that corrected
+UTC day, and refresh continues reading days with retained reservations. At the
 core API, a changed charge day reserves on the new day without cancelling a
 possibly published old-day attempt. Each day has independent evidence/outcomes.
 Adapters instead preserve their retained timestamps as described above.

@@ -55,8 +55,8 @@ One JSON object, gzip when `c=gzip`:
 | `session_id` | string | Session this chunk belongs to. Must equal the token claim. |
 | `seq` | integer | Monotonic per session, SDK-assigned, starting at 0. Stored as `UInt64`. |
 | `chunk_id` | string | UUID the SDK reuses on every retry of this chunk. |
-| `first_ts` | string | RFC 3339 UTC with milliseconds. Timestamp of the first event. |
-| `last_ts` | string | RFC 3339 UTC with milliseconds. Timestamp of the last event. `last_ts >= first_ts`. |
+| `first_ts` | string | RFC 3339 UTC with milliseconds. Timestamp of the first event. Skew-corrected and clamped to `received_at`; must fall within the batch horizon (`received_at - 25 h` to `received_at`). |
+| `last_ts` | string | RFC 3339 UTC with milliseconds. Timestamp of the last event. Skew-corrected and clamped to `received_at`; `last_ts >= first_ts` and `last_ts - first_ts` must not exceed 24 hours. |
 | `sent_at` | string | RFC 3339 UTC with milliseconds, client clock at send time. |
 | `events` | array | rrweb events, in order. Non-empty. |
 
