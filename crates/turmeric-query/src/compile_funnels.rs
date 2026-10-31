@@ -122,8 +122,13 @@ fn compile_funnels(
         };
         labels.push(name.clone());
     }
-    if funnels.order == FunnelOrder::Strict && labels[1..].contains(&labels[0]) {
-        return Err(unsupported("strict funnels repeating the entry event"));
+    if funnels.order == FunnelOrder::Strict
+        && labels
+            .iter()
+            .enumerate()
+            .any(|(index, label)| labels[..index].contains(label))
+    {
+        return Err(unsupported("strict funnels with repeated steps"));
     }
     // Elapsed-time units, not project-timezone calendar arithmetic.
     let unit_seconds = match funnels.conversion_window.unit {

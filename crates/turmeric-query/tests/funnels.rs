@@ -195,17 +195,16 @@ fn unsupported_funnel_options_fail_explicitly() {
         unsupported(&insight(&["A", "B"], "ordered", 0, "minute", SINCE, UNTIL)),
         "zero-length conversion window"
     );
-    assert_eq!(
-        unsupported(&insight(
-            &["A", "B", "A", "C"],
-            "strict",
-            1,
-            "minute",
-            SINCE,
-            UNTIL
-        )),
-        "strict funnels repeating the entry event"
-    );
+    for steps in [
+        &["A", "B", "A", "C"][..],
+        &["A", "B", "C", "B"],
+        &["A", "B", "B"],
+    ] {
+        assert_eq!(
+            unsupported(&insight(steps, "strict", 1, "minute", SINCE, UNTIL)),
+            "strict funnels with repeated steps"
+        );
+    }
 }
 
 #[test]

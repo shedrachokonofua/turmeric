@@ -1140,10 +1140,11 @@ Property-rule and lookup-table names are derived event-property names, reference
   mode, allowing intervening events and repeated steps. Each entry can start
   an attempt and the farthest reached level wins per person. `strict` uses
   `strict_order`, partitioned at every entry event so a repeated entry cannot
-  bridge an older partial sequence. Strict funnels that reuse the entry event
-  as a later step return Unsupported; partitioning cannot distinguish those
-  steps from retries. Unrelated events break a strict chain; repeated entries
-  start new attempts. Input sorts by whole event second and UUID; native
+  bridge an older partial sequence. Strict funnels with repeated event names
+  return Unsupported: partitioning confuses repeated entries with retries,
+  and native `strict_order` can stop prematurely on other repeated steps.
+  Unrelated events break a strict chain; repeated entries start new attempts.
+  Input sorts by whole event second and UUID; native
   windowFunnel sorts equal-second conditions by step index, so same-second
   steps can convert without increasing timestamps. Neither mode changes reader
   settings. `unordered` ignores order: a person reaches the largest prefix
