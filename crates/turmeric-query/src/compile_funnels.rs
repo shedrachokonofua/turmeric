@@ -97,6 +97,7 @@ fn compile_funnels(
     funnels: &Funnels,
     context: CompileContext<'_>,
     identity: String,
+    plan: &derived::DerivedPlan,
 ) -> Result<CompiledFunnels, InsightError> {
     for (present, name) in [
         (insight.filter_test_accounts, "test account filtering"),
@@ -167,7 +168,7 @@ fn compile_funnels(
         })
         .collect::<Vec<_>>();
     let filters = predicates(&insight.filters, &identity, &mut parameters)?;
-    let source = Source::events().render();
+    let source = plan.source(&identity, &mut parameters)?;
     let sequential = matches!(funnels.order, FunnelOrder::Ordered | FunnelOrder::Strict);
     // windowFunnel's window includes its upper bound, so pass one second less
     // to make the documented half-open [entry, entry + W) exact at the
