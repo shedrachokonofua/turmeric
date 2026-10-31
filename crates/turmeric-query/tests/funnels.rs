@@ -352,6 +352,7 @@ async fn real_clickhouse_funnels_modes_window_identity_merge_isolation() {
     let (b, reader_b) = provision(&admin, &url, "funnel-b").await;
     let (m, reader_m) = provision(&admin, &url, "funnel-m").await;
     let (edge, reader_edge) = provision(&admin, &url, "funnel-edge").await;
+    let (strict_project, strict_reader) = provision(&admin, &url, "funnel-strict").await;
 
     let mut rows = Vec::new();
     // p_all: unrelated events between ordered steps; only ordered counts all 3.
@@ -434,6 +435,18 @@ async fn real_clickhouse_funnels_modes_window_identity_merge_isolation() {
         event(&edge, "outside", 124, "A", 0),
         event(&edge, "outside", 125, "B", 61),
     ]);
+    // Repeating an already reached intermediate step interrupts the chain.
+    rows.extend([
+        event(&strict_project, "clean", 200, "A", 0),
+        event(&strict_project, "clean", 201, "B", 1),
+        event(&strict_project, "clean", 202, "C", 2),
+        event(&strict_project, "clean", 203, "D", 3),
+        event(&strict_project, "backtrack", 210, "A", 0),
+        event(&strict_project, "backtrack", 211, "B", 1),
+        event(&strict_project, "backtrack", 212, "C", 2),
+        event(&strict_project, "backtrack", 213, "B", 3),
+        event(&strict_project, "backtrack", 214, "D", 4),
+    ]);
     // A large identity must not produce one copy of all timestamps per event.
     for index in 0..20_000_u128 {
         rows.push(event(
@@ -462,6 +475,11 @@ async fn real_clickhouse_funnels_modes_window_identity_merge_isolation() {
 
     let strict = run(&main_funnel("strict"), &a, &reader_a).await;
     assert_eq!(persons(&strict), [8, 5, 1], "strict");
+    let four_steps = insight(&["A", "B", "C", "D"], "strict", 1, "minute", SINCE, UNTIL);
+    let strict_backtrack = run(&four_steps, &strict_project, &strict_reader).await;
+    assert_eq!(persons(&strict_backtrack), [2, 2, 2, 1]);
+    assert_eq!(strict_backtrack.steps[3].conversion_rate, Some(0.5));
+    assert_eq!(strict_backtrack.steps[3].drop_off, 1);
 
     let unordered = run(&main_funnel("unordered"), &a, &reader_a).await;
     assert_eq!(persons(&unordered), [8, 7, 4], "unordered");

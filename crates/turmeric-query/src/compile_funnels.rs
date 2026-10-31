@@ -183,7 +183,7 @@ fn compile_funnels(
         FunnelOrder::Ordered | FunnelOrder::Strict => {
             let mode = match funnels.order {
                 FunnelOrder::Ordered => "",
-                FunnelOrder::Strict => ", 'strict_order'",
+                FunnelOrder::Strict => ", 'strict_order', 'strict_deduplication'",
                 FunnelOrder::Unordered => unreachable!(),
             };
             let conditions = conditions.join(", ");

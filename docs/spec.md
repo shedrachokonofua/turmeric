@@ -1139,8 +1139,9 @@ Property-rule and lookup-table names are derived event-property names, reference
   identity dictionary's resolved person. `ordered` uses default `windowFunnel`
   mode, allowing intervening events and repeated occurrences. Each entry can
   start an attempt and the farthest reached level wins per person. `strict`
-  uses `strict_order`, partitioned at every entry event so a repeated entry
-  cannot bridge an older partial sequence. Ordered and strict funnels with
+  uses `strict_order` and `strict_deduplication`, partitioned at every entry
+  event so a repeated entry cannot bridge an older partial sequence. Repeated
+  non-entry steps interrupt the chain. Ordered and strict funnels with
   repeated event names return Unsupported: native `windowFunnel` can match
   one occurrence to multiple ordered steps or stop strict sequences early,
   and strict partitioning confuses repeated entry steps with retries.

@@ -2,7 +2,7 @@ SELECT toUInt32(step) AS step, count() AS persons
 FROM (
 SELECT person, max(level) AS level
 FROM (
-SELECT person, windowFunnel({funnel_window:UInt64}, 'strict_order')(funnel_ts, event = {step_0:String}, event = {step_1:String}, event = {step_2:String}) AS level
+SELECT person, windowFunnel({funnel_window:UInt64}, 'strict_order', 'strict_deduplication')(funnel_ts, event = {step_0:String}, event = {step_1:String}, event = {step_2:String}) AS level
 FROM (
 SELECT *, sum(event = {step_0:String}) OVER (PARTITION BY person ORDER BY funnel_ts, uuid ROWS UNBOUNDED PRECEDING) AS attempt
 FROM (
