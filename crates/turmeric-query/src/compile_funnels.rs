@@ -122,6 +122,9 @@ fn compile_funnels(
         };
         labels.push(name.clone());
     }
+    if funnels.order == FunnelOrder::Strict && labels[1..].contains(&labels[0]) {
+        return Err(unsupported("strict funnels repeating the entry event"));
+    }
     // Elapsed-time units, not project-timezone calendar arithmetic.
     let unit_seconds = match funnels.conversion_window.unit {
         DurationUnit::Minute => 60,
@@ -195,48 +198,31 @@ fn compile_funnels(
             )
         }
         FunnelOrder::Unordered => {
-            let count = labels.len();
             let rows = format!(
-                "SELECT {identity} AS person, toUnixTimestamp(toDateTime(ts)) AS step_ts, event\nFROM {source}\nWHERE ts >= {since} AND ts < {until}{filters}"
+                "SELECT {identity} AS person, toUInt64(toUnixTimestamp(toDateTime(ts))) AS step_ts, event\nFROM {source}\nWHERE ts >= {since} AND ts < {until}{filters} AND ({})",
+                conditions.join(" OR ")
             );
-            let arrays = conditions
+            // The latest occurrence of each step at every event is enough to
+            // decide whether a window ending there contains a step prefix.
+            let latest = conditions
                 .iter()
                 .enumerate()
                 .map(|(index, condition)| {
-                    format!("arraySort(groupArrayIf(step_ts, {condition})) AS t{index}")
+                    format!("maxIf(step_ts + 1, {condition}) OVER (PARTITION BY person ORDER BY step_ts ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS t{index}")
                 })
                 .collect::<Vec<_>>()
                 .join(", ");
-            let timestamps = (0..count)
-                .map(|index| format!("t{index}"))
-                .collect::<Vec<_>>();
-            let timestamps = timestamps.join(", ");
-            // Alias the step arrays in a wrapper so arrayConcat reads columns,
-            // never recursively substituted aliases of its own SELECT.
-            let grouped = format!(
-                "SELECT person, {arrays}\nFROM (\n{rows}\n)\nGROUP BY person"
-            );
-            let grouped = format!(
-                "SELECT person, {timestamps}, arrayConcat({timestamps}) AS candidates\nFROM (\n{grouped}\n)"
-            );
-            let checks = (0..count)
+            let checks = (0..labels.len())
                 .map(|index| {
-                    format!(
-                        "arrayExists(x -> x >= candidate AND x < candidate + {{funnel_window:UInt64}}, t{index}) AS b{index}"
-                    )
+                    format!("(t{index} > 0 AND t{index} + {{funnel_window:UInt64}} > step_ts + 1)")
                 })
-                .collect::<Vec<_>>()
-                .join(", ");
-            let expanded = format!(
-                "SELECT person, candidate, {timestamps}, {checks}\nFROM (\n{grouped}\n)\nARRAY JOIN candidates AS candidate"
-            );
-            let mut level = format!("b{}", count - 1);
-            for index in (1..count - 1).rev() {
-                level = format!("if(b{index} = 0, 0, 1 + {level})");
+                .collect::<Vec<_>>();
+            let mut level = "0".to_owned();
+            for check in checks.iter().rev() {
+                level = format!("if({check}, 1 + {level}, 0)");
             }
-            let level = format!("if(b0 = 0, 0, 1 + {level})");
             format!(
-                "SELECT toUInt32(step) AS step, count() AS persons\nFROM (\nSELECT person, toUInt8(max({level})) AS level\nFROM (\n{expanded}\n)\nGROUP BY person\n)\nARRAY JOIN range(1, level + 1) AS step\nGROUP BY step\nORDER BY step"
+                "SELECT toUInt32(step) AS step, count() AS persons\nFROM (\nSELECT person, toUInt8(max({level})) AS level\nFROM (\nSELECT person, step_ts, {latest}\nFROM (\n{rows}\n)\n)\nGROUP BY person\n)\nARRAY JOIN range(1, level + 1) AS step\nGROUP BY step\nORDER BY step"
             )
         }
     };

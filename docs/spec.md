@@ -1140,15 +1140,16 @@ Property-rule and lookup-table names are derived event-property names, reference
   mode, allowing intervening events and repeated steps. Each entry can start
   an attempt and the farthest reached level wins per person. `strict` uses
   `strict_order`, partitioned at every entry event so a repeated entry cannot
-  bridge an older partial sequence. Unrelated events break a strict chain;
-  repeated entries start new attempts. Input sorts by whole event second and
-  UUID; native windowFunnel sorts equal-second conditions by step index, so
-  same-second steps can convert without increasing timestamps. Neither mode
-  changes reader settings. `unordered` ignores order: each step occurrence is
-  a candidate window start, and a person reaches the largest prefix with all
-  steps present in one window. It uses per-person timestamp arrays because
-  windowFunnel has no unordered mode. Repeated step definitions can share an
-  occurrence. All modes truncate fractional seconds. `windowFunnel`'s window
+  bridge an older partial sequence. Strict funnels that reuse the entry event
+  as a later step return Unsupported; partitioning cannot distinguish those
+  steps from retries. Unrelated events break a strict chain; repeated entries
+  start new attempts. Input sorts by whole event second and UUID; native
+  windowFunnel sorts equal-second conditions by step index, so same-second
+  steps can convert without increasing timestamps. Neither mode changes reader
+  settings. `unordered` ignores order: a person reaches the largest prefix
+  whose steps occur within one window. Per-person running latest timestamps
+  determine the prefix at each event without expanding timestamp arrays.
+  Repeated step definitions can share an occurrence. All modes truncate fractional seconds. `windowFunnel`'s window
   includes its upper bound; the compiler passes one second less and the
   unordered matcher uses an exclusive bound, so the documented window is
   half-open: `[entry, entry + W)` with `W = count × unit`. Units are elapsed

@@ -195,6 +195,10 @@ fn unsupported_funnel_options_fail_explicitly() {
         unsupported(&insight(&["A", "B"], "ordered", 0, "minute", SINCE, UNTIL)),
         "zero-length conversion window"
     );
+    assert_eq!(
+        unsupported(&insight(&["A", "B", "A", "C"], "strict", 1, "minute", SINCE, UNTIL)),
+        "strict funnels repeating the entry event"
+    );
 }
 
 #[test]
@@ -419,6 +423,10 @@ async fn real_clickhouse_funnels_modes_window_identity_merge_isolation() {
         event(&edge, "outside", 124, "A", 0),
         event(&edge, "outside", 125, "B", 61),
     ]);
+    // A large identity must not produce one copy of all timestamps per event.
+    for index in 0..20_000_u128 {
+        rows.push(event(&edge, "heavy", 10_000 + index, if index % 2 == 0 { "A" } else { "B" }, 1_000 + (index % 60) as i64));
+    }
     seed(&admin, &rows).await;
 
     let ordered = run(&main_funnel("ordered"), &a, &reader_a).await;
@@ -441,10 +449,10 @@ async fn real_clickhouse_funnels_modes_window_identity_merge_isolation() {
     // mode; 59 seconds is inside.
     let boundary = insight(&["A", "B"], "ordered", 1, "minute", SINCE, UNTIL);
     let edge_ordered = run(&boundary, &edge, &reader_edge).await;
-    assert_eq!(persons(&edge_ordered), [3, 1], "ordered boundary");
+    assert_eq!(persons(&edge_ordered), [4, 2], "ordered boundary");
     let boundary = insight(&["A", "B"], "unordered", 1, "minute", SINCE, UNTIL);
     let edge_unordered = run(&boundary, &edge, &reader_edge).await;
-    assert_eq!(persons(&edge_unordered), [3, 1], "unordered boundary");
+    assert_eq!(persons(&edge_unordered), [4, 2], "unordered boundary");
 
     // Zero entrants: the same project outside any event's range.
     let empty = insight(
