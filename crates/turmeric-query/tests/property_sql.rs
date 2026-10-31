@@ -15,7 +15,7 @@ fn aggregate_sql_goldens() {
         ("percentile", "quantileExactInclusiveOrNull({p4:Float64})"),
     ].into_iter().map(|(kind, function)| {
         let key = if kind == "percentile" { "{p5:String}" } else { "{p4:String}" };
-        let aggregate = format!("{function}(if(toString(JSONType(properties, {key})) IN ('Int64', 'UInt64', 'Float64'), JSONExtract(properties, {key}, 'Nullable(Float64)'), NULL))");
+        let aggregate = format!("{function}(if(toString(JSONType(properties, {key})) IN ('Int64', 'UInt64', 'Double'), JSONExtract(properties, {key}, 'Nullable(Float64)'), NULL))");
         let aggregate = if kind == "sum" { format!("ifNull({aggregate}, 0)") } else { aggregate };
         (json!({"type":kind,"key":"n","p":75}), aggregate)
     })) {

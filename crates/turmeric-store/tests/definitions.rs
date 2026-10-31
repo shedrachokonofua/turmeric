@@ -26,7 +26,7 @@ async fn definition_mirrors_replace_and_tombstone() {
     for (table, key, extra) in [
         ("virtual_events", "name", ", definition"),
         ("property_rules", "name", ", definition"),
-        ("lookup_tables", "name", ""),
+        ("lookup_tables", "name", ", definition"),
         ("endpoint_patterns", "pattern", ""),
         ("lookup_rows", "name, key", ", value"),
     ] {

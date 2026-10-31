@@ -81,7 +81,7 @@ async fn insert(client: &Client, row: &MirrorDefinition) -> Result<()> {
         "version": row.version, "deleted": u8::from(row.deleted),
         "updated_at": row.updated_at.format("%Y-%m-%d %H:%M:%S%.6f").to_string(),
     });
-    if matches!(table, "virtual_events" | "property_rules") {
+    if matches!(table, "virtual_events" | "property_rules" | "lookup_tables") {
         value["definition"] = json!(row.definition.to_string());
     }
     insert_rows(
