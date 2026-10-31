@@ -6,17 +6,20 @@
 //! fails when the checked-in schema drifts, and `UPDATE_SPEC=1` rewrites it.
 //!
 //! Values in filters are data. The compiler binds all user values, including
-//! formula constants, as typed ClickHouse named parameters; formula text is
-//! parsed and never interpolated. See [`compile`] and [`Compiled::execute`].
-//! Aggregate transport disables ClickHouse's JSON UInt64 quoting per execution:
-//! counts remain JSON numbers, and undefined numeric aggregates, null
-//! propagation and division by zero remain JSON null. A formula aligns the
-//! union of buckets and breakdown dimensions; omitted counts and sums are zero.
-//! Comparison and cumulative transforms then apply to those output series:
-//! the previous window is an equal-length period before the selected one, and
-//! a running total restarts per series, breakdown and window.
-//! Person predicates use the latest nonempty event profile per resolved identity;
-//! both outer events and nested profile reads carry the structural project guard.
+//! formula constants and funnel step names, as typed ClickHouse named
+//! parameters; formula text is parsed and never interpolated. See [`compile`]
+//! and [`Compiled::execute`]. Aggregate transport disables ClickHouse's JSON
+//! UInt64 quoting per execution: counts remain JSON numbers, and undefined
+//! numeric aggregates, null propagation and division by zero remain JSON null.
+//! A formula aligns the union of buckets and breakdown dimensions; omitted
+//! counts and sums are zero. Comparison and cumulative transforms then apply
+//! to those output series: the previous window is an equal-length period before
+//! the selected one, and a running total restarts per series, breakdown and
+//! window. Funnels group by resolved identity, compare events at whole seconds,
+//! and use `windowFunnel` for ordered and strict modes; unordered steps are
+//! matched inside one half-open conversion window. Person predicates use the
+//! latest nonempty event profile per resolved identity; both outer events and
+//! nested profile reads carry the structural project guard.
 //!
 //! Virtual events, actions and derived properties (property rules and lookup
 //! tables) resolve retroactively at query time from the ClickHouse definition
@@ -35,8 +38,8 @@ mod source;
 mod validate;
 
 pub use compile::{
-    BreakdownDimension, Bucket, Compiled, CompiledTrends, QueryResult, SeriesResult, TrendsResult,
-    compile, compile_with,
+    BreakdownDimension, Bucket, Compiled, CompiledFunnels, CompiledTrends, FunnelStepResult,
+    FunnelsResult, QueryResult, SeriesResult, TrendsResult, compile, compile_with,
 };
 pub use compile_common::{CompileContext, Parameter};
 pub use definition::*;

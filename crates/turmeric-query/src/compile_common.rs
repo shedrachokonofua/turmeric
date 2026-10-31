@@ -17,6 +17,7 @@ pub enum Parameter {
     String(String),
     Int64(i64),
     UInt32(u32),
+    UInt64(u64),
     Float64(f64),
     Bool(bool),
 }
@@ -32,6 +33,7 @@ impl Parameter {
                 .replace('\0', "\\0"),
             Self::Int64(value) => value.to_string(),
             Self::UInt32(value) => value.to_string(),
+            Self::UInt64(value) => value.to_string(),
             Self::Float64(value) => value.to_string(),
             Self::Bool(value) => u8::from(*value).to_string(),
         }
@@ -48,6 +50,7 @@ pub(super) fn bind(parameters: &mut Vec<(String, Parameter)>, value: Parameter) 
         Parameter::String(_) => "String",
         Parameter::Int64(_) => "Int64",
         Parameter::UInt32(_) => "UInt32",
+        Parameter::UInt64(_) => "UInt64",
         Parameter::Float64(_) => "Float64",
         Parameter::Bool(_) => "Bool",
     };

@@ -197,7 +197,10 @@ async fn real_breakdown_reaggregation_and_person_identity() {
     let total = run("event", json!({"type":"total"}), Some(1))
         .execute(&reader)
         .await
-        .map(|turmeric_query::QueryResult::Trends(result)| result)
+        .map(|r| match r {
+            turmeric_query::QueryResult::Trends(r) => r,
+            _ => panic!("expected Trends"),
+        })
         .unwrap();
     assert_eq!(total.series.len(), 2);
     assert_eq!(
@@ -232,7 +235,10 @@ async fn real_breakdown_reaggregation_and_person_identity() {
         let result = run("event", math, Some(1))
             .execute(&reader)
             .await
-            .map(|turmeric_query::QueryResult::Trends(result)| result)
+            .map(|r| match r {
+                turmeric_query::QueryResult::Trends(r) => r,
+                _ => panic!("expected Trends"),
+            })
             .unwrap();
         let other = result
             .series
@@ -253,7 +259,10 @@ async fn real_breakdown_reaggregation_and_person_identity() {
         let result = run("event", math, Some(1))
             .execute(&reader)
             .await
-            .map(|turmeric_query::QueryResult::Trends(result)| result)
+            .map(|r| match r {
+                turmeric_query::QueryResult::Trends(r) => r,
+                _ => panic!("expected Trends"),
+            })
             .unwrap();
         assert_eq!(
             result.series[0].breakdown,
@@ -273,7 +282,10 @@ async fn real_breakdown_reaggregation_and_person_identity() {
     )
     .execute(&reader)
     .await
-    .map(|turmeric_query::QueryResult::Trends(result)| result)
+    .map(|r| match r {
+        turmeric_query::QueryResult::Trends(r) => r,
+        _ => panic!("expected Trends"),
+    })
     .unwrap();
     assert_eq!(unique.series[0].breakdown, Some(BreakdownDimension::Other));
     assert_eq!(unique.series[0].buckets[0].value, Some(4.into()));
@@ -287,7 +299,10 @@ async fn real_breakdown_reaggregation_and_person_identity() {
     let all = run("event", json!({"type":"total"}), None)
         .execute(&reader)
         .await
-        .map(|turmeric_query::QueryResult::Trends(result)| result)
+        .map(|r| match r {
+            turmeric_query::QueryResult::Trends(r) => r,
+            _ => panic!("expected Trends"),
+        })
         .unwrap();
     assert_eq!(all.series.len(), 5);
     assert!(
@@ -314,7 +329,10 @@ async fn real_breakdown_reaggregation_and_person_identity() {
     let person = run("person", json!({"type":"total"}), None)
         .execute(&reader)
         .await
-        .map(|turmeric_query::QueryResult::Trends(result)| result)
+        .map(|r| match r {
+            turmeric_query::QueryResult::Trends(r) => r,
+            _ => panic!("expected Trends"),
+        })
         .unwrap();
     assert_eq!(person.series.len(), 2);
     let paid = person
@@ -331,7 +349,10 @@ async fn real_breakdown_reaggregation_and_person_identity() {
     let person_top = run("person", json!({"type":"total"}), Some(1))
         .execute(&reader)
         .await
-        .map(|turmeric_query::QueryResult::Trends(result)| result)
+        .map(|r| match r {
+            turmeric_query::QueryResult::Trends(r) => r,
+            _ => panic!("expected Trends"),
+        })
         .unwrap();
     assert!(person_top.series.iter().any(|s| s.breakdown
         == Some(BreakdownDimension::Value {
@@ -343,7 +364,10 @@ async fn real_breakdown_reaggregation_and_person_identity() {
         run("person", json!({"type":"total"}), Some(1))
             .execute(&admin)
             .await
-            .map(|turmeric_query::QueryResult::Trends(result)| result)
+            .map(|r| match r {
+                turmeric_query::QueryResult::Trends(r) => r,
+                _ => panic!("expected Trends"),
+            })
             .unwrap()
     );
     assert_eq!(
@@ -351,7 +375,10 @@ async fn real_breakdown_reaggregation_and_person_identity() {
         run("event", json!({"type":"total"}), Some(1))
             .execute(&admin)
             .await
-            .map(|turmeric_query::QueryResult::Trends(result)| result)
+            .map(|r| match r {
+                turmeric_query::QueryResult::Trends(r) => r,
+                _ => panic!("expected Trends"),
+            })
             .unwrap()
     );
     let mut ungrouped = input("event", json!({"type":"total"}), None, hostile);
@@ -363,13 +390,19 @@ async fn real_breakdown_reaggregation_and_person_identity() {
         .unwrap()
         .execute(&reader)
         .await
-        .map(|turmeric_query::QueryResult::Trends(result)| result)
+        .map(|r| match r {
+            turmeric_query::QueryResult::Trends(r) => r,
+            _ => panic!("expected Trends"),
+        })
         .unwrap();
     assert_eq!(ungrouped.series[0].buckets[0].value, Some(8.into()));
     let unlimited = run("event", json!({"type":"total"}), Some(u32::MAX))
         .execute(&reader)
         .await
-        .map(|turmeric_query::QueryResult::Trends(result)| result)
+        .map(|r| match r {
+            turmeric_query::QueryResult::Trends(r) => r,
+            _ => panic!("expected Trends"),
+        })
         .unwrap();
     assert_eq!(unlimited, all);
     turmeric_chaccess::deprovision(&admin, &project)
