@@ -71,14 +71,19 @@ async fn project_keys_origins_and_ttl() {
         .unwrap();
     let b = &projects[1];
     let ttl = Duration::from_millis(100);
-    let app = router(AppState {
+    // Keep snapshot assertions independent of short TTLs under loaded CI; use
+    // a separate short-lived cache to exercise expiry after mutations.
+    let state = AppState {
         limits: Arc::new(Limits {
             max_raw_bytes: 4096,
             max_decompressed_bytes: 4096,
             max_events_per_batch: 500,
             max_json_depth: 32,
         }),
-        projects: Arc::new(ProjectCache::with_ttl(c.clone(), ttl)),
+        projects: Arc::new(ProjectCache::with_ttl(
+            c.clone(),
+            Duration::from_secs(3600),
+        )),
         body_timeout: Duration::from_secs(1),
         jetstream: Some(async_nats::jetstream::new(nats)),
         max_raw_bytes: 4096,
@@ -88,6 +93,11 @@ async fn project_keys_origins_and_ttl() {
         replay: None,
         quota: None,
         replay_quota: None,
+    };
+    let app = router(state.clone());
+    let expiring_app = router(AppState {
+        projects: Arc::new(ProjectCache::with_ttl(c.clone(), ttl)),
+        ..state
     });
     let now = chrono::Utc::now().timestamp();
     let mut claims = Claims {
@@ -102,6 +112,10 @@ async fn project_keys_origins_and_ttl() {
     // An authenticated empty batch is accepted without publishing a channel.
     let valid = mint(&claims, &b.signing_key.key_bytes);
     assert_eq!(post(&app, &valid, "https://b.test").await.0, StatusCode::OK);
+    assert_eq!(
+        post(&expiring_app, &valid, "https://b.test").await.0,
+        StatusCode::OK
+    );
     let bad_signature = post(&app, &mint(&claims, &[7; 32]), "https://b.test").await;
     assert_eq!(bad_signature.0, StatusCode::UNAUTHORIZED);
     assert_eq!(bad_signature.2, None);
@@ -153,10 +167,13 @@ async fn project_keys_origins_and_ttl() {
     assert_eq!(post(&app, &rotated, "https://b.test").await, bad_signature);
     tokio::time::sleep(ttl + ttl).await;
     assert_eq!(
-        post(&app, &rotated, "https://b.test").await.0,
+        post(&expiring_app, &rotated, "https://b.test").await.0,
         StatusCode::OK
     );
-    assert_eq!(post(&app, &valid, "https://b.test").await.0, StatusCode::OK);
+    assert_eq!(
+        post(&expiring_app, &valid, "https://b.test").await.0,
+        StatusCode::OK
+    );
     c.revoke_signing_key(b.project.id, &b.signing_key.kid, &actor)
         .await
         .unwrap();
@@ -172,14 +189,19 @@ async fn project_keys_origins_and_ttl() {
     .await
     .unwrap();
     tokio::time::sleep(ttl + ttl).await;
-    assert_eq!(post(&app, &valid, "https://b.test").await, bad_signature);
     assert_eq!(
-        post(&app, &rotated, "https://b.test").await.0,
+        post(&expiring_app, &valid, "https://b.test").await,
+        bad_signature
+    );
+    assert_eq!(
+        post(&expiring_app, &rotated, "https://b.test").await.0,
         StatusCode::FORBIDDEN
     );
-    let cache = ProjectCache::with_ttl(c.clone(), ttl);
+    let cache = ProjectCache::with_ttl(c.clone(), Duration::from_secs(3600));
+    let expiring_cache = ProjectCache::with_ttl(c.clone(), ttl);
     let missing = format!("new-{suffix}");
     assert!(cache.resolve(&missing).await.unwrap().is_none());
+    assert!(expiring_cache.resolve(&missing).await.unwrap().is_none());
     c.create_project(
         NewProject {
             org_id: org.id,
@@ -195,5 +217,5 @@ async fn project_keys_origins_and_ttl() {
     .unwrap();
     assert!(cache.resolve(&missing).await.unwrap().is_none());
     tokio::time::sleep(ttl + ttl).await;
-    assert!(cache.resolve(&missing).await.unwrap().is_some());
+    assert!(expiring_cache.resolve(&missing).await.unwrap().is_some());
 }
