@@ -24,6 +24,7 @@ const DEFAULT_MAX_RAW_BYTES: usize = 524_288;
 const DEFAULT_MAX_DECOMPRESSED_BYTES: usize = 4_194_304;
 const DEFAULT_MAX_EVENTS_PER_BATCH: usize = 500;
 const DEFAULT_MAX_JSON_DEPTH: usize = 32;
+const DEFAULT_BODY_TIMEOUT_MS: u64 = 10_000;
 const DEFAULT_QUOTA_RETENTION_BYTES: usize = 64 * 1024 * 1024;
 const CLICKHOUSE_URL_ENV: &str = "TURMERIC_CLICKHOUSE_URL";
 const DEFAULT_CLICKHOUSE_URL: &str = "http://127.0.0.1:8123";
@@ -300,6 +301,7 @@ struct RawIngest {
     max_decompressed_bytes: Option<usize>,
     max_events_per_batch: Option<usize>,
     max_json_depth: Option<usize>,
+    body_timeout_ms: Option<u64>,
     quota_retention_bytes: Option<usize>,
 }
 
