@@ -319,8 +319,8 @@ fn fingerprint(chunk: &AcceptedChunk) -> Result<Fingerprint> {
         &chunk.session_id,
         chunk.seq,
         chunk.chunk_id,
-        chunk.first_ts,
-        chunk.last_ts,
+        chunk.logical_first_ts,
+        chunk.logical_last_ts,
         &chunk.plaintext,
     ))?))
 }
