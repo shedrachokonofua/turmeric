@@ -253,6 +253,7 @@ impl ProjectCache {
             return Ok(Started::Flight(flight.clone()));
         }
         let key = project.to_owned();
+        let lookup_key = key.clone();
         let cache = self.clone();
         // The task may start on another worker before this caller registers
         // its flight, so it waits for that registration before touching the
@@ -268,9 +269,9 @@ impl ProjectCache {
             // is never wedged and the permit is never leaked.
             let _cleanup = InflightGuard {
                 cache: &cache,
-                project: &key,
+                project: &lookup_key,
             };
-            cache.load(&key).await
+            cache.load(&lookup_key).await
         })
         .map(joined as fn(std::result::Result<Lookup, tokio::task::JoinError>) -> Lookup)
         .shared();
