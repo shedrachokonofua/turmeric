@@ -265,14 +265,10 @@ impl Adapter {
             &mut channels.network.records,
             Network,
             |record: &turmeric_protocol::ingested::IngestedNetworkRecord| Counters {
-                network_bytes: bodies.get(&record.uuid).map_or(0, |(request, response)| {
-                    [request, response]
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|body| body.body.as_ref())
-                        .map(|body| body.len() as u64)
-                        .sum()
-                }),
+                network_bytes: bodies
+                    .get(&record.uuid)
+                    .map(|(request, response)| body_bytes(request.as_ref(), response.as_ref()))
+                    .unwrap_or(0),
                 ..Counters::default()
             }
         );
@@ -406,6 +402,11 @@ impl Adapter {
         if decision == Decision::Rejected {
             reasons.push(WarningReason::EventsRejected);
         }
+        // The final projection is what would be published, so it is the one
+        // that must fit the NATS cap. Checking earlier would refuse a body
+        // the quota strips before publication.
+        pipeline::outbound(&channels, max_payload)
+            .map_err(|error| anyhow::anyhow!("{}", error.error_key()))?;
         let prepared = Prepared {
             channels,
             decision,
