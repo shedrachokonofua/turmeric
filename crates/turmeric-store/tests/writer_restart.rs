@@ -257,12 +257,13 @@ async fn the_writer_survives_a_nats_restart_and_drains_the_backlog() {
     .await
     .expect("creates the ingest stream");
 
+    let consumer_name = format!("ch-writer-restart-{}", Uuid::new_v4().simple());
     let (stop, mut stopped) = tokio::sync::watch::channel(false);
     let worker = tokio::spawn(writer::run(
         js.clone(),
         client.clone(),
         WriterSettings {
-            consumer_name: format!("ch-writer-restart-{}", Uuid::new_v4().simple()),
+            consumer_name: consumer_name.clone(),
             projects,
             metrics: turmeric_telemetry::Metrics::in_memory(),
             object_storage: None,
@@ -284,6 +285,29 @@ async fn the_writer_survives_a_nats_restart_and_drains_the_backlog() {
     .expect("publishes")
     .await
     .expect("acked");
+
+    // The events consumer is the one without a channel suffix. A batch that
+    // fails every delivery is bounded here, not by a server default.
+    let stream_handle = js
+        .get_stream(turmeric_protocol::STREAM_NAME)
+        .await
+        .expect("the ingest stream exists");
+    let consumer = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            match stream_handle
+                .get_consumer::<async_nats::jetstream::consumer::pull::Config>(&consumer_name)
+                .await
+            {
+                Ok(consumer) => return consumer,
+                Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+            }
+        }
+    })
+    .await
+    .expect("the writer creates its consumer");
+    let config = &consumer.cached_info().config;
+    assert_eq!(config.max_deliver, writer::MAX_DELIVER);
+    assert_eq!(config.max_ack_pending, writer::MAX_ACK_PENDING);
     tokio::time::timeout(Duration::from_secs(60), async {
         loop {
             if stored_events(&client, &project).await >= 1 {
