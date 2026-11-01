@@ -16,6 +16,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use turmeric_protocol::replay_assets::{self, DedupeOutcome};
 use turmeric_protocol::replay_index::{IngestedReplayIndex, ReplayChunk};
+use turmeric_store::replay::{self, SessionKey};
 use uuid::Uuid;
 
 use crate::normalize::{self, TS_HORIZON_SECS};
@@ -46,7 +47,7 @@ pub struct ChunkRequest<'a> {
 /// First corrected timestamps for a chunk identity. The SDK restamps `sent_at`
 /// on every send, so a later correction would move the charge day and the
 /// fingerprint. A retry keeps this record.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct RetainedTimes {
     first_ts: DateTime<Utc>,
     last_ts: DateTime<Utc>,
