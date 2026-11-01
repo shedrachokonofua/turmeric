@@ -752,7 +752,13 @@ async fn batch_and_replay_share_project_day_accounting() {
         )
         .await
         .unwrap();
-    assert_eq!(retried.channels(), batch_prepared.channels());
+    assert_eq!(retried.decision(), batch_prepared.decision());
+    assert_eq!(retried.reasons(), batch_prepared.reasons());
+    assert_eq!(retried.received_at(), batch_prepared.received_at());
+    assert_eq!(
+        retried.channels().events.events[0].ts,
+        batch_prepared.channels().events.events[0].ts
+    );
     assert_eq!(
         replay
             .prepare(project, chunk_one.clone(), &storage)

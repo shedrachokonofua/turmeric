@@ -147,6 +147,7 @@ impl Adapter {
                 received_at,
                 max_payload,
                 retained,
+                now,
             );
         }
         let (limits, usage) = self.evaluator.projected(project, &ch_project).await?;
@@ -415,8 +416,8 @@ impl Adapter {
         received_at: DateTime<Utc>,
         max_payload: usize,
         retained: BatchRetained,
+        now: DateTime<Utc>,
     ) -> Result<Prepared> {
-        let now = self.clock.now();
         let by_identity: HashMap<_, _> = retained
             .charges
             .iter()
