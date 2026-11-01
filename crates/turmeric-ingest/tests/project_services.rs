@@ -3,7 +3,10 @@ use axum::{
     body::{Body, to_bytes},
     http::{Request, StatusCode, header},
 };
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tower::ServiceExt;
 use turmeric_control::{Actor, Control, NewProject, ProjectCache, ProjectPatch, ProjectSettings};
 use turmeric_ingest::{
@@ -31,6 +34,52 @@ async fn post(
         to_bytes(response.into_body(), 4096).await.unwrap().to_vec(),
         cors,
     )
+}
+
+/// A fresh database on the `TURMERIC_DATABASE_URL` server: the exclusive lock
+/// on `projects` in the tests below would stall every other control/ingest
+/// test that shares the CI database.
+async fn isolated_database() -> Option<(Control, sqlx::PgPool, String)> {
+    let url = match std::env::var("TURMERIC_DATABASE_URL") {
+        Ok(url) => url,
+        Err(_) => {
+            assert!(std::env::var_os("TURMERIC_REQUIRE_SERVICES").is_none());
+            return None;
+        }
+    };
+    let database = format!("turmeric_cache_{}", Uuid::new_v4().simple());
+    let admin = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&url)
+        .await
+        .unwrap();
+    sqlx::query(&format!("CREATE DATABASE \"{database}\""))
+        .execute(&admin)
+        .await
+        .expect("create the isolated database");
+    let mut isolated = url::Url::parse(&url).expect("parse TURMERIC_DATABASE_URL");
+    isolated.set_path(&format!("/{database}"));
+    let control = Control::connect(isolated.as_str()).await.unwrap();
+    control.migrate().await.unwrap();
+    Some((control, admin, database))
+}
+
+async fn blocked_lookups(admin: &sqlx::PgPool, database: &str) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM pg_stat_activity \
+         WHERE datname = $1 AND wait_event_type = 'Lock'",
+    )
+    .bind(database)
+    .fetch_one(admin)
+    .await
+    .unwrap()
+}
+
+async fn drop_database(admin: &sqlx::PgPool, database: &str) {
+    sqlx::query(&format!("DROP DATABASE \"{database}\" WITH (FORCE)"))
+        .execute(admin)
+        .await
+        .expect("drop the isolated database");
 }
 
 #[tokio::test]
@@ -215,4 +264,171 @@ async fn project_keys_origins_and_ttl() {
     assert!(cache.resolve(&missing).await.unwrap().is_none());
     tokio::time::sleep(ttl + ttl).await;
     assert!(expiring_cache.resolve(&missing).await.unwrap().is_some());
+}
+
+/// Runs against its own database: the exclusive lock on `projects` would stall
+/// every other control/ingest test that shares the CI database.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cache_hit_is_not_blocked_by_a_slow_miss() {
+    let Some((c, admin, database)) = isolated_database().await else {
+        return;
+    };
+    let suffix = Uuid::new_v4().simple().to_string();
+    let actor = Actor::Platform;
+    let org = c
+        .create_org(&format!("org-{suffix}"), "Test", &actor)
+        .await
+        .unwrap();
+    let warm = c
+        .create_project(
+            NewProject {
+                org_id: org.id,
+                slug: "warm".into(),
+                name: "Warm".into(),
+                ch_project_id: format!("ch-{suffix}"),
+                origins: vec!["https://warm.test".into()],
+                settings: ProjectSettings::default(),
+            },
+            &actor,
+        )
+        .await
+        .unwrap();
+    let cache = Arc::new(ProjectCache::new(c.clone()));
+    assert!(
+        cache
+            .resolve(&warm.project.ch_project_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    // Hold every other `projects` reader behind an exclusive table lock.
+    let mut lock = c.pool().acquire().await.unwrap();
+    sqlx::query("BEGIN").execute(&mut *lock).await.unwrap();
+    sqlx::query("LOCK TABLE projects IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    let slow = tokio::spawn({
+        let cache = cache.clone();
+        async move { cache.resolve("unknown-x").await }
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if blocked_lookups(&admin, &database).await > 0 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the miss never reached the lock");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let hit = tokio::time::timeout(
+        Duration::from_millis(100),
+        cache.resolve(&warm.project.ch_project_id),
+    )
+    .await
+    .expect("a cache hit waited behind a slow miss")
+    .unwrap();
+    assert!(hit.is_some());
+
+    sqlx::query("ROLLBACK").execute(&mut *lock).await.unwrap();
+    drop(lock);
+    assert!(slow.await.unwrap().unwrap().is_none());
+    drop_database(&admin, &database).await;
+}
+
+/// One project's concurrent misses issue one query, not one per caller.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_misses_for_one_project_share_one_lookup() {
+    let Some((c, admin, database)) = isolated_database().await else {
+        return;
+    };
+    let cache = Arc::new(ProjectCache::new(c.clone()));
+    let mut lock = c.pool().acquire().await.unwrap();
+    sqlx::query("BEGIN").execute(&mut *lock).await.unwrap();
+    sqlx::query("LOCK TABLE projects IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    let mut lookups = Vec::new();
+    for _ in 0..8 {
+        let cache = cache.clone();
+        lookups.push(tokio::spawn(
+            async move { cache.resolve("shared-key").await },
+        ));
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if blocked_lookups(&admin, &database).await > 0 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the miss never reached the lock");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let blocked = blocked_lookups(&admin, &database).await;
+    assert_eq!(
+        blocked, 1,
+        "concurrent misses for one project left {blocked} queries waiting"
+    );
+    sqlx::query("ROLLBACK").execute(&mut *lock).await.unwrap();
+    drop(lock);
+    for lookup in lookups {
+        assert!(lookup.await.unwrap().unwrap().is_none());
+    }
+    drop_database(&admin, &database).await;
+}
+
+/// Cancelling the request that started a lookup must not start a second one:
+/// a bodiless request dropped by its client cannot split the flight.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelling_the_starting_caller_keeps_one_lookup() {
+    let Some((c, admin, database)) = isolated_database().await else {
+        return;
+    };
+    let cache = Arc::new(ProjectCache::new(c.clone()));
+    let mut lock = c.pool().acquire().await.unwrap();
+    sqlx::query("BEGIN").execute(&mut *lock).await.unwrap();
+    sqlx::query("LOCK TABLE projects IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+
+    let starter = tokio::spawn({
+        let cache = cache.clone();
+        async move { cache.resolve("cancelled-key").await }
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if blocked_lookups(&admin, &database).await > 0 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the miss never reached the lock");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let waiter = tokio::spawn({
+        let cache = cache.clone();
+        async move { cache.resolve("cancelled-key").await }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // The client that started the lookup disconnects. Its waiter, and a third
+    // caller arriving after the cancellation, must join the same lookup.
+    starter.abort();
+    let late = tokio::spawn({
+        let cache = cache.clone();
+        async move { cache.resolve("cancelled-key").await }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let blocked = blocked_lookups(&admin, &database).await;
+    assert_eq!(
+        blocked, 1,
+        "a cancelled starter left {blocked} lookups for one project"
+    );
+
+    sqlx::query("ROLLBACK").execute(&mut *lock).await.unwrap();
+    drop(lock);
+    assert!(waiter.await.unwrap().unwrap().is_none());
+    assert!(late.await.unwrap().unwrap().is_none());
+    drop_database(&admin, &database).await;
 }

@@ -38,4 +38,5 @@ futures-util.workspace = true
 tower = { workspace = true, features = ["util"] }
 turmeric-symbolicate.workspace = true
 turmeric-api.workspace = true
+sqlx.workspace = true
 uuid = { workspace = true, features = ["v4"] }
