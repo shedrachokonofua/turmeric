@@ -301,9 +301,7 @@ async fn a_retry_on_a_fresh_replica_matches_its_stored_object() {
     let now = chrono::Utc::now();
     let first_ts = now - Duration::from_secs(30);
     let last_ts = first_ts + Duration::from_secs(2);
-    let first = first_ts
-        .format("%Y-%m-%dT%H:%M:%S%.3fZ")
-        .to_string();
+    let first = first_ts.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
     let last = last_ts.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
     let id = Uuid::new_v4();
     let body_at = |sent: chrono::DateTime<chrono::Utc>| {
