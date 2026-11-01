@@ -337,6 +337,8 @@ impl Adapter {
                 charge.amount.network_bytes = 0;
             }
         }
+        let traced: u64 = charges.iter().map(|charge| charge.amount.network_bytes).sum();
+        eprintln!("admitted network bytes {traced}");
         if stripped {
             reasons.push(WarningReason::NetworkBodiesRemoved);
         }
