@@ -148,8 +148,7 @@ impl Retention {
 
     /// Lower the byte bound and evict until the retained entries fit. Tests
     /// use it to drop metadata the evaluator's reservations still account for.
-    #[cfg(test)]
-    pub(crate) fn shrink(&self, capacity: usize, now: DateTime<Utc>) {
+    pub fn shrink(&self, capacity: usize, now: DateTime<Utc>) {
         let mut state = self.lock();
         state.sweep(now);
         while state.bytes > capacity {
