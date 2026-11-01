@@ -327,6 +327,13 @@ impl Adapter {
                 charge.amount.network_bytes = 0;
             }
         }
+        if stripped {
+            reasons.push(WarningReason::NetworkBodiesRemoved);
+        }
+        // The projection that will be admitted is the one that would be
+        // published, so it must fit the NATS cap before any reservation.
+        pipeline::outbound(&channels, max_payload)
+            .map_err(|error| anyhow::anyhow!("{}", error.error_key()))?;
         let mut decision = self
             .evaluator
             .admit(
@@ -397,11 +404,6 @@ impl Adapter {
         if decision == Decision::Rejected {
             reasons.push(WarningReason::EventsRejected);
         }
-        // The final projection is what would be published, so it is the one
-        // that must fit the NATS cap. Checking earlier would refuse a body
-        // the quota strips before publication.
-        pipeline::outbound(&channels, max_payload)
-            .map_err(|error| anyhow::anyhow!("{}", error.error_key()))?;
         let prepared = Prepared {
             channels,
             decision,
