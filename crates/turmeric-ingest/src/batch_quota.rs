@@ -297,15 +297,15 @@ impl Adapter {
         let mut stripped = false;
         for record in &mut channels.network.records {
             let reserved = reserved_network.get(&record.uuid).cloned();
+            let offered = bodies
+                .get(&record.uuid)
+                .map(|(request, response)| body_bytes(request.as_ref(), response.as_ref()))
+                .unwrap_or(0);
             eprintln!(
                 "body decision offered={offered} exhausted={exhausted} reserved={} bodies={}",
                 reserved.is_some(),
                 bodies.len()
             );
-            let offered = bodies
-                .get(&record.uuid)
-                .map(|(request, response)| body_bytes(request.as_ref(), response.as_ref()))
-                .unwrap_or(0);
             let covered = reserved
                 .as_ref()
                 .is_some_and(|charge| offered <= charge.amount.network_bytes);
