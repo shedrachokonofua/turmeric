@@ -230,9 +230,9 @@ impl Adapter {
                         // The record's metadata is gone but its reservation
                         // survives. Keep the reserved day and amount; the
                         // retry is not a new admission.
-                        record.ts = reserved.retained_ts.unwrap_or_else(|| {
-                            reserved.day.and_time(NaiveTime::MIN).and_utc()
-                        });
+                        record.ts = reserved
+                            .retained_ts
+                            .unwrap_or_else(|| reserved.day.and_time(NaiveTime::MIN).and_utc());
                         if let Contribution::Network(id) = &identity {
                             reserved_network.insert(*id, reserved.clone());
                         }
