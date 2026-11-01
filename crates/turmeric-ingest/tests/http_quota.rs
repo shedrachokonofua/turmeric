@@ -824,7 +824,7 @@ async fn http_evicted_batch_retry_stores_one_row() {
     // the stream's duplicate window keeps the original stored row.
     let (status, response) = post(&world.ingest, &world.ch_project, body).await;
     assert_eq!(status, StatusCode::OK, "{response}");
-    let mut rows = 0;
+    let mut rows: u64 = 0;
     for _ in 0..50 {
         rows = world
             .clickhouse

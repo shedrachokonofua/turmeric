@@ -888,9 +888,22 @@ async fn retained_retry_survives_normalization_horizon() {
             retry.channels().network.records[0].ts,
             first.channels().network.records[0].ts
         );
+        // A rejected variant has already dropped its console record, so both
+        // sides are empty there and both carry the exception otherwise.
         assert_eq!(
-            retry.channels().errors.records[0].ts,
-            first.channels().errors.records[0].ts
+            retry.channels()
+                .errors
+                .records
+                .iter()
+                .map(|record| (record.uuid, record.ts))
+                .collect::<Vec<_>>(),
+            first
+                .channels()
+                .errors
+                .records
+                .iter()
+                .map(|record| (record.uuid, record.ts))
+                .collect::<Vec<_>>()
         );
         body["events"][0]["event"] = json!("changed");
         assert!(
