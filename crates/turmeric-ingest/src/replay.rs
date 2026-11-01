@@ -541,11 +541,15 @@ mod tests {
         let received_at = Utc.timestamp_opt(NOW, 0).unwrap();
         let stamp_fn = |ts: DateTime<Utc>| ts.to_rfc3339();
 
-        let run_with = |first: DateTime<Utc>, last: DateTime<Utc>, sent: DateTime<Utc>| {
+        let run_with = |id: &str,
+                        first: DateTime<Utc>,
+                        last: DateTime<Utc>,
+                        sent: DateTime<Utc>,
+                        at: DateTime<Utc>| {
             let raw = serde_json::json!({
                 "session_id": "s1",
                 "seq": 1,
-                "chunk_id": "0f0d4a7e-6b1a-4e0e-9a55-2a5c8b1d9e11",
+                "chunk_id": id,
                 "first_ts": stamp_fn(first),
                 "last_ts": stamp_fn(last),
                 "sent_at": stamp_fn(sent),
@@ -565,19 +569,33 @@ mod tests {
                     origin: ORIGIN,
                     body: &body,
                     gzipped: false,
-                    received_at,
+                    received_at: at,
                 },
             )
         };
 
         // first_ts 30 days in the past -> ChunkRejection::Malformed
         let past_30d = received_at - chrono::Duration::days(30);
-        let err = run_with(past_30d, received_at, received_at).unwrap_err();
+        let err = run_with(
+            "0f0d4a7e-6b1a-4e0e-9a55-2a5c8b1d9e01",
+            past_30d,
+            received_at,
+            received_at,
+            received_at,
+        )
+        .unwrap_err();
         assert_eq!(err, ChunkRejection::Malformed);
 
         // last_ts in 2100 -> clamped to received_at
         let year_2100 = Utc.with_ymd_and_hms(2100, 1, 1, 0, 0, 0).unwrap();
-        let accepted = run_with(received_at, year_2100, received_at).unwrap();
+        let accepted = run_with(
+            "0f0d4a7e-6b1a-4e0e-9a55-2a5c8b1d9e02",
+            received_at,
+            year_2100,
+            received_at,
+            received_at,
+        )
+        .unwrap();
         assert_eq!(accepted.last_ts, received_at);
         assert_eq!(accepted.first_ts, received_at);
 
@@ -585,12 +603,26 @@ mod tests {
         let sent_ahead = received_at + chrono::Duration::seconds(10);
         let t1 = received_at - chrono::Duration::seconds(50);
         let t2 = received_at - chrono::Duration::seconds(20);
-        let accepted_skew = run_with(t1, t2, sent_ahead).unwrap();
+        let accepted_skew = run_with(
+            "0f0d4a7e-6b1a-4e0e-9a55-2a5c8b1d9e03",
+            t1,
+            t2,
+            sent_ahead,
+            received_at,
+        )
+        .unwrap();
         assert_eq!(accepted_skew.first_ts, t1 - chrono::Duration::seconds(10));
         assert_eq!(accepted_skew.last_ts, t2 - chrono::Duration::seconds(10));
         // A later send restamps sent_at. The first correction is retained.
         let later = received_at + chrono::Duration::hours(30);
-        let retained = run_with(t1, t2, later).unwrap();
+        let retained = run_with(
+            "0f0d4a7e-6b1a-4e0e-9a55-2a5c8b1d9e03",
+            t1,
+            t2,
+            later,
+            later,
+        )
+        .unwrap();
         assert_eq!(retained.first_ts, accepted_skew.first_ts);
         assert_eq!(retained.last_ts, accepted_skew.last_ts);
         assert_eq!(retained.received_at, received_at);
