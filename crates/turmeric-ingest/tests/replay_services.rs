@@ -146,15 +146,13 @@ async fn services() -> Option<(Storage, jetstream::Context, Client)> {
 #[path = "../src/test_support.rs"]
 mod test_support;
 
-async fn router(
+fn state(
+    projects: Arc<turmeric_control::ProjectCache>,
     storage: Storage,
-    js: jetstream::Context,
+    js: Option<jetstream::Context>,
     metrics: turmeric_telemetry::Metrics,
-) -> (axum::Router, axum::Router, String) {
-    let (projects, project) = test_support::projects(ORIGIN, SIGNING_KEY)
-        .await
-        .expect("database configured");
-    let state = AppState {
+) -> AppState {
+    AppState {
         limits: Arc::new(Limits {
             max_raw_bytes: 512,
             max_decompressed_bytes: 4096,
@@ -162,7 +160,7 @@ async fn router(
             max_json_depth: 32,
         }),
         projects,
-        jetstream: Some(js),
+        jetstream: js,
         body_timeout: Duration::from_secs(10),
         max_raw_bytes: 512,
         max_payload: 1024 * 1024,
@@ -187,7 +185,18 @@ async fn router(
                 Arc::new(turmeric_ingest::quota::UtcClock),
             )),
         ))),
-    };
+    }
+}
+
+async fn router(
+    storage: Storage,
+    js: jetstream::Context,
+    metrics: turmeric_telemetry::Metrics,
+) -> (axum::Router, axum::Router, String) {
+    let (projects, project) = test_support::projects(ORIGIN, SIGNING_KEY)
+        .await
+        .expect("database configured");
+    let state = state(projects, storage, Some(js), metrics);
     let app = handler::router(state.clone());
     let unavailable = handler::router(AppState {
         jetstream: None,
@@ -274,6 +283,62 @@ async fn consume_index(js: &jetstream::Context, clickhouse: &Client, project: &s
 
 fn lookup() -> turmeric_store::replay::KekLookup {
     Arc::new(|kid: &str| (kid == "rk1").then_some(KEK_KEY))
+}
+
+/// A retry after a lost response can land on another replica that never saw the
+/// chunk. The SDK restamps `sent_at`, so each attempt corrects the clocks
+/// differently; the durable fingerprint must still match the stored object.
+#[tokio::test]
+async fn a_retry_on_a_fresh_replica_matches_its_stored_object() {
+    let _stream = STREAM.lock().await;
+    let Some((storage, js, _clickhouse)) = services().await else {
+        return;
+    };
+    let (projects, project) = test_support::projects(ORIGIN, SIGNING_KEY)
+        .await
+        .expect("database configured");
+    let session = format!("s-{}", &Uuid::new_v4().simple().to_string()[..16]);
+    let now = chrono::Utc::now();
+    let first_ts = now - Duration::from_secs(30);
+    let last_ts = first_ts + Duration::from_secs(2);
+    let first = first_ts
+        .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+        .to_string();
+    let last = last_ts.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+    let id = Uuid::new_v4();
+    let body_at = |sent: chrono::DateTime<chrono::Utc>| {
+        json!({
+            "session_id": session, "seq": 0, "chunk_id": id, "first_ts": first,
+            "last_ts": last, "sent_at": sent.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string(),
+            "events": [{"type": 2, "data": {"_cssText": "a".repeat(300)}}]
+        })
+        .to_string()
+    };
+    let metrics = turmeric_telemetry::Metrics::in_memory();
+    // The first attempt stores the chunk, then loses the index publish.
+    let first_attempt = state(projects.clone(), storage.clone(), None, metrics.clone());
+    assert_eq!(
+        post(
+            &handler::router(first_attempt),
+            &token(&project, &session),
+            body_at(first_ts + Duration::from_secs(1))
+        )
+        .await
+        .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    // A different replica recomputes the correction from its own delivery clock.
+    let retry = state(projects, storage, Some(js), metrics);
+    assert_eq!(
+        post(
+            &handler::router(retry),
+            &token(&project, &session),
+            body_at(chrono::Utc::now())
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
 }
 
 #[tokio::test]
