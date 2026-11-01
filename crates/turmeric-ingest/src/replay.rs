@@ -59,22 +59,12 @@ static RETAINED_TIMES: LazyLock<Mutex<HashMap<(String, Uuid), RetainedTimes>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// First corrected timestamps and sealed events of this chunk, if retained.
-fn retained_chunk_times(
-    project_id: &str,
-    chunk_id: Uuid,
-) -> Option<(DateTime<Utc>, DateTime<Utc>, DateTime<Utc>, Vec<u8>)> {
+fn retained_chunk_times(project_id: &str, chunk_id: Uuid) -> Option<RetainedTimes> {
     RETAINED_TIMES
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .get(&(project_id.to_owned(), chunk_id))
-        .map(|times| {
-            (
-                times.first_ts,
-                times.last_ts,
-                times.received_at,
-                times.plaintext.clone(),
-            )
-        })
+        .cloned()
 }
 
 fn remember_times(project_id: &str, chunk_id: Uuid, times: RetainedTimes) {
@@ -200,19 +190,13 @@ pub fn accept(
     let dedupe = replay_assets::dedupe(&project.project_id, &chunk.events, replay.asset_min_bytes);
     let plaintext = serde_json::to_vec(&dedupe.events).map_err(|_| ChunkRejection::Malformed)?;
     let known = retained_chunk_times(&claims.project, chunk.chunk_id);
-    let (first_ts, last_ts, received_at) = if let Some((
-        retained_first,
-        retained_last,
-        retained_received,
-        retained_plaintext,
-    )) = known
-    {
+    let (first_ts, last_ts, received_at) = if let Some(retained) = known {
         // The SDK refreshes `sent_at` on every send of a retained chunk. The
         // first correction stays when the events still match: a later skew
         // must not move its charge day or reject it past the horizon. A
         // changed payload is corrected again, so prepare still conflicts.
-        if retained_plaintext == plaintext {
-            (retained_first, retained_last, retained_received)
+        if retained.plaintext == plaintext {
+            (retained.first_ts, retained.last_ts, retained.received_at)
         } else {
             let first_ts = normalize::corrected_ts(chunk.first_ts, skew_ms, received_at, horizon)
                 .ok_or(ChunkRejection::Malformed)?;
@@ -556,6 +540,18 @@ mod tests {
                 "events": [{"type": 2}],
             });
             let body = serde_json::to_vec(&raw).unwrap();
+            let minted = turmeric_token::mint(
+                &turmeric_token::Claims {
+                    kid: "k1".into(),
+                    project: "dev".into(),
+                    origin: ORIGIN.into(),
+                    session_id: "s1".into(),
+                    user: None,
+                    iat: at.timestamp() - 10,
+                    exp: at.timestamp() + 3600,
+                },
+                KEY,
+            );
             accept(
                 &limits(),
                 &ProjectIdentity {
@@ -565,7 +561,7 @@ mod tests {
                 &replay_limits(),
                 &keys,
                 ChunkRequest {
-                    token: &token("s1"),
+                    token: &minted,
                     origin: ORIGIN,
                     body: &body,
                     gzipped: false,
@@ -615,14 +611,8 @@ mod tests {
         assert_eq!(accepted_skew.last_ts, t2 - chrono::Duration::seconds(10));
         // A later send restamps sent_at. The first correction is retained.
         let later = received_at + chrono::Duration::hours(30);
-        let retained = run_with(
-            "0f0d4a7e-6b1a-4e0e-9a55-2a5c8b1d9e03",
-            t1,
-            t2,
-            later,
-            later,
-        )
-        .unwrap();
+        let retained =
+            run_with("0f0d4a7e-6b1a-4e0e-9a55-2a5c8b1d9e03", t1, t2, later, later).unwrap();
         assert_eq!(retained.first_ts, accepted_skew.first_ts);
         assert_eq!(retained.last_ts, accepted_skew.last_ts);
         assert_eq!(retained.received_at, received_at);
