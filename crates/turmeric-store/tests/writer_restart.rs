@@ -51,9 +51,18 @@ struct NatsServer {
 
 impl NatsServer {
     fn start(directory: &std::path::Path) -> Option<Self> {
+        Self::start_on(directory, free_port(), free_port())
+    }
+
+    /// Restarts on the same client and monitoring ports: the writer's NATS
+    /// client only reconnects to the address it was given.
+    fn restart(&self, directory: &std::path::Path) -> Self {
+        Self::start_on(directory, self.port, self.monitor)
+            .expect("nats-server restarts after its first start")
+    }
+
+    fn start_on(directory: &std::path::Path, port: u16, monitor: u16) -> Option<Self> {
         std::fs::create_dir_all(directory).expect("creates the NATS store directory");
-        let port = free_port();
-        let monitor = free_port();
         let child = match Command::new("nats-server")
             .args([
                 "-js",
@@ -92,22 +101,25 @@ impl NatsServer {
     /// worker's first `get_stream` cannot race the server's own startup.
     fn wait_ready(&self) {
         for _ in 0..240 {
-            if std::net::TcpStream::connect(("127.0.0.1", self.monitor)).is_ok() {
-                if let Ok(mut stream) = std::net::TcpStream::connect(("127.0.0.1", self.monitor)) {
-                    use std::io::{Read as _, Write as _};
-                    let _ = stream.write_all(
-                        b"GET /healthz?js-enabled-only=true HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-                    );
-                    let mut body = String::new();
-                    let _ = stream.read_to_string(&mut body);
-                    if body.starts_with("HTTP/1.1 200") {
-                        return;
-                    }
-                }
+            if self.probes_jetstream() {
+                return;
             }
             std::thread::sleep(Duration::from_millis(125));
         }
         panic!("nats-server did not become ready on port {}", self.port);
+    }
+
+    fn probes_jetstream(&self) -> bool {
+        use std::io::{Read as _, Write as _};
+        let Ok(mut stream) = std::net::TcpStream::connect(("127.0.0.1", self.monitor)) else {
+            return false;
+        };
+        let _ = stream.write_all(
+            b"GET /healthz?js-enabled-only=true HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        let mut body = String::new();
+        let _ = stream.read_to_string(&mut body);
+        body.starts_with("HTTP/1.1 200")
     }
 
     fn url(&self) -> String {
@@ -283,14 +295,18 @@ async fn the_writer_survives_a_nats_restart_and_drains_the_backlog() {
     .await
     .expect("the first batch is stored");
 
+    let port = server.port;
     server.kill();
     tokio::time::sleep(Duration::from_millis(250)).await;
     assert!(
         !worker.is_finished(),
         "a killed NATS server must not stop the writer"
     );
-    let restarted = NatsServer::start(&directory).expect("restarts nats-server");
-    server = restarted;
+    server = server.restart(&directory);
+    assert_eq!(
+        server.port, port,
+        "the restart must listen where the writer's client reconnects"
+    );
 
     js.publish(
         subject,
@@ -323,5 +339,6 @@ async fn the_writer_survives_a_nats_restart_and_drains_the_backlog() {
         .expect("the writer stops on shutdown")
         .expect("the writer task does not panic")
         .expect("the writer returns without an error");
+    drop(server);
     let _ = std::fs::remove_dir_all(directory);
 }
