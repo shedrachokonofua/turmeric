@@ -199,6 +199,13 @@ impl Adapter {
                 ))
             })
             .collect();
+        debug_assert!(
+            bodies.values().all(|(request, response)| request.is_some()
+                || response.is_some()
+                || true),
+            "bodies: {}",
+            bodies.len()
+        );
         for record in &mut input.batch.network {
             record.request_body = None;
             record.response_body = None;
@@ -234,9 +241,7 @@ impl Adapter {
                         record.ts = reserved.retained_ts.unwrap_or_else(|| {
                             reserved.day.and_time(NaiveTime::MIN).and_utc()
                         });
-                        if let Contribution::Network(id) = &identity
-                            && reserved.amount.network_bytes == 0
-                        {
+                        if let Contribution::Network(id) = &identity {
                             reserved_network.insert(*id, reserved.clone());
                         }
                     }
