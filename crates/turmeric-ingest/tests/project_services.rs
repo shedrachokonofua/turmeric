@@ -36,6 +36,48 @@ async fn post(
     )
 }
 
+/// A fresh database on the `TURMERIC_DATABASE_URL` server: the exclusive lock
+/// on `projects` in the tests below would stall every other control/ingest
+/// test that shares the CI database.
+async fn isolated_database() -> Option<(Control, sqlx::PgPool, String)> {
+    let url = match std::env::var("TURMERIC_DATABASE_URL") {
+        Ok(url) => url,
+        Err(_) => {
+            assert!(std::env::var_os("TURMERIC_REQUIRE_SERVICES").is_none());
+            return None;
+        }
+    };
+    let database = format!("turmeric_cache_{}", Uuid::new_v4().simple());
+    let admin = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::query(&format!("CREATE DATABASE \"{database}\""))
+        .execute(&admin)
+        .await
+        .expect("create the isolated database");
+    let mut isolated = url::Url::parse(&url).expect("parse TURMERIC_DATABASE_URL");
+    isolated.set_path(&format!("/{database}"));
+    let control = Control::connect(isolated.as_str()).await.unwrap();
+    control.migrate().await.unwrap();
+    Some((control, admin, database))
+}
+
+async fn blocked_lookups(admin: &sqlx::PgPool, database: &str) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM pg_stat_activity \
+         WHERE datname = $1 AND wait_event_type = 'Lock'",
+    )
+    .bind(database)
+    .fetch_one(admin)
+    .await
+    .unwrap()
+}
+
+async fn drop_database(admin: &sqlx::PgPool, database: &str) {
+    sqlx::query(&format!("DROP DATABASE \"{database}\" WITH (FORCE)"))
+        .execute(admin)
+        .await
+        .expect("drop the isolated database");
+}
+
 #[tokio::test]
 async fn project_keys_origins_and_ttl() {
     let url = match std::env::var("TURMERIC_DATABASE_URL") {
@@ -219,29 +261,15 @@ async fn project_keys_origins_and_ttl() {
     tokio::time::sleep(ttl + ttl).await;
     assert!(expiring_cache.resolve(&missing).await.unwrap().is_some());
 }
+
 /// Runs against its own database: the exclusive lock on `projects` would stall
 /// every other control/ingest test that shares the CI database.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cache_hit_is_not_blocked_by_a_slow_miss() {
-    let url = match std::env::var("TURMERIC_DATABASE_URL") {
-        Ok(url) => url,
-        Err(_) => {
-            assert!(std::env::var_os("TURMERIC_REQUIRE_SERVICES").is_none());
-            return;
-        }
+    let Some((c, admin, database)) = isolated_database().await else {
+        return;
     };
     let suffix = Uuid::new_v4().simple().to_string();
-    let database = format!("turmeric_project_cache_{suffix}");
-    let admin = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::query(&format!("CREATE DATABASE \"{database}\""))
-        .execute(&admin)
-        .await
-        .expect("create the isolated database");
-    let mut isolated = url::Url::parse(&url).expect("parse TURMERIC_DATABASE_URL");
-    isolated.set_path(&format!("/{database}"));
-
-    let c = Control::connect(isolated.as_str()).await.unwrap();
-    c.migrate().await.unwrap();
     let actor = Actor::Platform;
     let org = c
         .create_org(&format!("org-{suffix}"), "Test", &actor)
@@ -283,15 +311,7 @@ async fn cache_hit_is_not_blocked_by_a_slow_miss() {
     });
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        let blocked: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM pg_stat_activity \
-             WHERE datname = $1 AND wait_event_type = 'Lock'",
-        )
-        .bind(&database)
-        .fetch_one(&admin)
-        .await
-        .unwrap();
-        if blocked > 0 {
+        if blocked_lookups(&admin, &database).await > 0 {
             break;
         }
         assert!(Instant::now() < deadline, "the miss never reached the lock");
@@ -316,8 +336,47 @@ async fn cache_hit_is_not_blocked_by_a_slow_miss() {
     sqlx::query("ROLLBACK").execute(&mut *lock).await.unwrap();
     drop(lock);
     assert!(slow.await.unwrap().unwrap().is_none());
-    sqlx::query(&format!("DROP DATABASE \"{database}\" WITH (FORCE)"))
-        .execute(&admin)
+    drop_database(&admin, &database).await;
+}
+
+/// One project's concurrent misses issue one query, not one per caller.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_misses_for_one_project_share_one_lookup() {
+    let Some((c, admin, database)) = isolated_database().await else {
+        return;
+    };
+    let cache = Arc::new(ProjectCache::new(c.clone()));
+    let mut lock = c.pool().acquire().await.unwrap();
+    sqlx::query("BEGIN").execute(&mut *lock).await.unwrap();
+    sqlx::query("LOCK TABLE projects IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
         .await
-        .expect("drop the isolated database");
+        .unwrap();
+    let mut lookups = Vec::new();
+    for _ in 0..8 {
+        let cache = cache.clone();
+        lookups.push(tokio::spawn(async move {
+            cache.resolve("shared-key").await
+        }));
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if blocked_lookups(&admin, &database).await > 0 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the miss never reached the lock");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let blocked = blocked_lookups(&admin, &database).await;
+    assert_eq!(
+        blocked, 1,
+        "concurrent misses for one project issued {blocked} queries"
+    );
+    sqlx::query("ROLLBACK").execute(&mut *lock).await.unwrap();
+    drop(lock);
+    for lookup in lookups {
+        assert!(lookup.await.unwrap().unwrap().is_none());
+    }
+    drop_database(&admin, &database).await;
 }
