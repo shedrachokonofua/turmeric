@@ -890,7 +890,8 @@ async fn replay_first_ts_attributes_its_own_utc_day() {
         "old-day residuals must stay off today's projection"
     );
     println!(
-        "quota adapters: replay first_ts={} charges day {old_day}, outside the read window; today stays 0; exact old-day cap after evidence retirement",
-        old_first.to_rfc3339()
+        "quota adapters: replay first_ts={} charges day {}, inside the 25 h horizon; today stays 0; exact old-day cap after evidence retirement",
+        old_first.to_rfc3339(),
+        old_first.date_naive()
     );
 }
