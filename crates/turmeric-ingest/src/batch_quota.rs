@@ -335,6 +335,11 @@ impl Adapter {
         if stripped {
             reasons.push(WarningReason::NetworkBodiesRemoved);
         }
+        let traced: u64 = charges
+            .iter()
+            .map(|charge| charge.amount.network_bytes)
+            .sum();
+        assert!(traced < u64::MAX, "admitted network bytes {traced}");
         let mut decision = self
             .evaluator
             .admit(
