@@ -555,7 +555,7 @@ These are local cached accounting guarantees, not distributed strict limits.
 - Stream `TURMERIC_INGEST`: subjects `turmeric.ingest.<project_id>.{events,network,errors,vitals,replay_index}`, limits retention (~72 h, by age and bytes), dedupe window ≥ the SDK retry horizon.
 - Derived subjects `turmeric.derived.<project_id>.*` (`session_closed`, `release_deployed`, …).
 - Consumers:
-  - `ch-writer`: durable pull; ClickHouse insert with `insert_deduplication_token` = the batch's stream sequence range; `non_replicated_deduplication_window` set on the tables.
+  - `ch-writer`: durable pull; ClickHouse insert with `insert_deduplication_token` = the batch's stream sequence range; `non_replicated_deduplication_window` set on the tables. `max_deliver` is 20 and `max_ack_pending` is set explicitly (2000). A batch whose insert still fails on its 20th delivery is dead-lettered: the writer logs it at error, increments `turmeric.worker.dead_lettered{channel}` and answers `Term`, so one poison batch cannot hold the channel's ack-pending budget or redeliver forever. A transport error on `messages.next()` or `ack_with` (a NATS restart, a dropped subscription) is retried inside the channel with backoff and a recreated message stream; the channel exits only on shutdown or when the consumer is deleted. A deleted consumer therefore never takes the other channels down with it.
   - triggers: session close, scanner eligibility, release guard.
   - live tail: event debugger.
 - One NATS account for Turmeric services only; credentials from OpenBao; a CiliumNetworkPolicy restricts 4222 to Turmeric pods.

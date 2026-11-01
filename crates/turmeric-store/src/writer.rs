@@ -1,7 +1,12 @@
 //! Drives the durable `ch-writer` consumer. Each JetStream message is one SDK
 //! batch: it is inserted under a dedup token derived from its stream sequence,
-//! acked once the insert lands, naked with backoff when it fails, and
-//! terminated when its payload can never decode.
+//! acked once the insert lands, naked with backoff while it fails, and
+//! terminated when its payload can never decode or when it has used its whole
+//! redelivery budget (spec §7, "dead-letter").
+//!
+//! A channel survives transport failures. A NATS restart ends the message
+//! stream; the channel logs it, backs off and recreates the stream instead of
+//! returning, so one broken lane cannot stall the other five.
 
 use std::time::{Duration, Instant};
 
@@ -27,6 +32,17 @@ const ACK_WAIT: Duration = Duration::from_secs(30);
 /// every insert and grow with ingest rate.
 const LAG_POLL: Duration = Duration::from_secs(5);
 const MAX_NAK_DELAY: Duration = Duration::from_secs(60);
+/// Deliveries one batch may take before it is dead-lettered. The consumer's
+/// `max_deliver` uses the same value, so the final attempt is settled by
+/// [`disposition`] — after that JetStream would drop the message silently.
+pub const MAX_DELIVER: i64 = 20;
+/// Deliveries the server may leave outstanding to one consumer. Above the
+/// server default of 1000 so a burst of NAK-delayed batches cannot stop the
+/// consumer from fetching new messages for every project on the channel.
+pub const MAX_ACK_PENDING: i64 = 2000;
+/// Pause before recreating a message stream after a transport error. Short: a
+/// restarted server is the usual cause and the backlog is waiting behind it.
+const RETRY_DELAY: Duration = Duration::from_secs(1);
 
 #[derive(Clone)]
 pub struct WriterSettings {
@@ -119,6 +135,8 @@ async fn run_channel(
         filter_subject: ingest_subject("*", channel),
         ack_policy: AckPolicy::Explicit,
         ack_wait: ACK_WAIT,
+        max_deliver: MAX_DELIVER,
+        max_ack_pending: MAX_ACK_PENDING,
         ..Default::default()
     };
     let mut consumer = match stream.create_consumer(config.clone()).await {
@@ -137,26 +155,84 @@ async fn run_channel(
     // keeps a slow insert from bunching missed ticks into a burst.
     let mut lag_poll = tokio::time::interval(LAG_POLL);
     lag_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut messages = consumer
-        .messages()
-        .await
-        .context("starting the consumer's message stream")?;
     tokio::pin!(shutdown);
+    // Recreate the stream rather than returning: a transport error (a NATS
+    // restart, a dropped subscription) is not this channel's failure, and
+    // returning would cancel every other channel through `try_join_all`.
     loop {
-        let next = tokio::select! {
+        let mut messages = match consumer.messages().await {
+            Ok(messages) => messages,
+            Err(err) => {
+                tracing::warn!(
+                    consumer = %settings.consumer_name,
+                    error = %err,
+                    "ch-writer: message stream failed to start, retrying"
+                );
+                tokio::select! {
+                    biased;
+                    () = &mut shutdown => return Ok(()),
+                    () = tokio::time::sleep(RETRY_DELAY) => continue,
+                }
+            }
+        };
+        loop {
+            let next = tokio::select! {
+                biased;
+                () = &mut shutdown => return Ok(()),
+                _ = lag_poll.tick() => {
+                    record_lag(&mut consumer, &settings).await;
+                    continue;
+                }
+                next = messages.next() => next,
+            };
+            let Some(delivered) = next else {
+                tracing::warn!(
+                    consumer = %settings.consumer_name,
+                    "ch-writer: message stream ended, recreating it"
+                );
+                break;
+            };
+            let message = match delivered {
+                Ok(message) => message,
+                Err(err) if consumer_is_gone(&err) => {
+                    return Err(anyhow!(
+                        "consumer {} no longer exists: {err}",
+                        settings.consumer_name
+                    ));
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        consumer = %settings.consumer_name,
+                        error = %err,
+                        "ch-writer: receiving from the consumer failed, retrying"
+                    );
+                    break;
+                }
+            };
+            if let Err(err) = deliver(&client, &settings, created_nanos, &message).await {
+                tracing::warn!(
+                    consumer = %settings.consumer_name,
+                    error = %format!("{err:#}"),
+                    "ch-writer: settling a batch failed, retrying"
+                );
+                break;
+            }
+        }
+        tokio::select! {
             biased;
             () = &mut shutdown => return Ok(()),
-            _ = lag_poll.tick() => {
-                record_lag(&mut consumer, &settings).await;
-                continue;
-            }
-            next = messages.next() => next,
-        };
-        let message = next
-            .ok_or_else(|| anyhow!("consumer {} stopped delivering", settings.consumer_name))?
-            .context("receiving from the consumer")?;
-        deliver(&client, &settings, created_nanos, &message).await?;
+            () = tokio::time::sleep(RETRY_DELAY) => {}
+        }
     }
+}
+
+/// The consumer is gone for good: an operator deleted it, or the stream it
+/// lived on went away. Recreating the stream would only spin.
+fn consumer_is_gone(err: &pull::MessagesError) -> bool {
+    matches!(
+        err.kind(),
+        pull::MessagesErrorKind::ConsumerDeleted | pull::MessagesErrorKind::NoResponders
+    )
 }
 
 async fn record_lag(consumer: &mut PullConsumer, settings: &WriterSettings) {
@@ -187,6 +263,41 @@ pub async fn deliver(
         .map_err(|err| anyhow!("settling a delivered batch: {err}"))
 }
 
+/// Settles one delivery from its insert result and delivery count. A batch
+/// that has spent its whole redelivery budget is dead-lettered on the spot:
+/// JetStream will not redeliver it, so leaving the settlement to the server
+/// would drop it without a log line or the `dead_lettered` counter.
+pub fn disposition(
+    result: &Result<()>,
+    delivered: i64,
+    channel: &str,
+    token: &str,
+    metrics: &Metrics,
+) -> Disposition {
+    match result {
+        Ok(()) => Disposition::Ack,
+        Err(err) if delivered >= MAX_DELIVER => {
+            metrics.record_worker_dead_lettered(channel);
+            tracing::error!(
+                token = %token,
+                channel,
+                error = %format!("{err:#}"),
+                "ch-writer: batch failed every delivery, dead-lettering"
+            );
+            Disposition::Term
+        }
+        Err(err) => {
+            tracing::warn!(
+                token = %token,
+                channel,
+                error = %format!("{err:#}"),
+                "ch-writer: batch not written, retrying"
+            );
+            Disposition::Nak(nak_delay(delivered))
+        }
+    }
+}
+
 /// Inserts the batch in `message` and reports how the delivery should be
 /// settled. It does not settle the message: [`deliver`] does that.
 pub async fn store(
@@ -199,6 +310,8 @@ pub async fn store(
         .info()
         .map_err(|err| anyhow!("reading the message metadata: {err}"))?;
     let sequence = info.stream_sequence;
+    let token = dedup_token(created_nanos, sequence, sequence);
+    let channel = message.subject.rsplit('.').next().unwrap_or("unknown");
     macro_rules! decode {
         ($ty:ty) => {
             match serde_json::from_slice::<$ty>(&message.payload) {
@@ -210,10 +323,15 @@ pub async fn store(
                             tracing::error!(sequence, project = %batch.project_id, "ch-writer: unknown project, dead-lettering batch");
                             return Ok(Disposition::Term);
                         }
-                        Err(_) => {
+                        Err(err) => {
                             settings.metrics.record_worker_resolution_error("database");
-                            tracing::error!(sequence, project = %batch.project_id, "ch-writer: project lookup failed, retrying batch");
-                            return Ok(Disposition::Nak(nak_delay(info.delivered)));
+                            return Ok(disposition(
+                                &Err(anyhow!("project lookup failed: {err}")),
+                                info.delivered,
+                                channel,
+                                &token,
+                                &settings.metrics,
+                            ));
                         }
                     };
                     (batch, retention)
@@ -225,7 +343,6 @@ pub async fn store(
             }
         };
     }
-    let token = dedup_token(created_nanos, sequence, sequence);
     let insert_started = Instant::now();
     let result = match message.subject.rsplit('.').next() {
         Some("events") => {
@@ -286,13 +403,13 @@ pub async fn store(
     settings
         .metrics
         .record_clickhouse_insert(insert_started.elapsed(), result.is_err());
-    match result {
-        Ok(()) => Ok(Disposition::Ack),
-        Err(err) => {
-            tracing::warn!(token = %token, error = %format!("{err:#}"), "ch-writer: batch not written, retrying");
-            Ok(Disposition::Nak(nak_delay(info.delivered)))
-        }
-    }
+    Ok(disposition(
+        &result,
+        info.delivered,
+        channel,
+        &token,
+        &settings.metrics,
+    ))
 }
 
 /// Backoff for the nth delivery: 1 s, then doubling, capped at 60 s.
@@ -328,5 +445,44 @@ mod tests {
     fn nak_delay_treats_an_out_of_range_delivery_count_as_the_nearest_bound() {
         assert_eq!(nak_delay(0), Duration::from_secs(1));
         assert_eq!(nak_delay(i64::MAX), Duration::from_secs(60));
+    }
+
+    #[test]
+    fn store_terminates_after_max_deliver() {
+        let metrics = Metrics::in_memory();
+        let rejected = Err(anyhow!("ClickHouse rejected the batch"));
+
+        assert_eq!(
+            disposition(&rejected, 1, "events", "token", &metrics),
+            Disposition::Nak(nak_delay(1)),
+            "the first failure must be retried"
+        );
+        assert_eq!(
+            disposition(&rejected, MAX_DELIVER - 1, "events", "token", &metrics),
+            Disposition::Nak(nak_delay(MAX_DELIVER - 1)),
+            "the last retry before the budget is still a NAK"
+        );
+        assert_eq!(
+            metrics
+                .snapshot()
+                .counter("turmeric.worker.dead_lettered", &[("channel", "events")]),
+            0
+        );
+        assert_eq!(
+            disposition(&rejected, MAX_DELIVER, "events", "token", &metrics),
+            Disposition::Term,
+            "the batch is dead-lettered once the budget is spent"
+        );
+        assert_eq!(
+            metrics
+                .snapshot()
+                .counter("turmeric.worker.dead_lettered", &[("channel", "events")]),
+            1
+        );
+        assert_eq!(
+            disposition(&Ok(()), MAX_DELIVER, "events", "token", &metrics),
+            Disposition::Ack,
+            "a batch stored on the last attempt is acknowledged, not dead-lettered"
+        );
     }
 }
