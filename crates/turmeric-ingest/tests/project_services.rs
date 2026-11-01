@@ -48,7 +48,11 @@ async fn isolated_database() -> Option<(Control, sqlx::PgPool, String)> {
         }
     };
     let database = format!("turmeric_cache_{}", Uuid::new_v4().simple());
-    let admin = sqlx::PgPool::connect(&url).await.unwrap();
+    let admin = sqlx::PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&url)
+        .await
+        .unwrap();
     sqlx::query(&format!("CREATE DATABASE \"{database}\""))
         .execute(&admin)
         .await
