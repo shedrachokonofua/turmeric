@@ -1,5 +1,5 @@
 //! Batch preparation, admission and publication. One adapter per ingest
-//! process, sharing its evaluator with the replay path.
+//! process, sharing its evaluator and retention budget with the replay path.
 //!
 //! The adapter is the service-usable API that endpoint wiring (a dependent
 //! item) calls: `prepare` turns already-authenticated input into retained
@@ -13,6 +13,11 @@
 //! timestamps, request enrichment and network bodies removed. A transport
 //! retry, a moved receipt time, a changed User-Agent or quota body stripping
 //! therefore keep one identity, while a changed record payload conflicts.
+//!
+//! Retention keeps only that fingerprint, the decision, the ordered charges,
+//! the warning reasons and the retained timestamps, inside the process-wide
+//! [`Retention`] budget. A matching retry re-normalizes its own body against
+//! that projection; the normalized channels and payload are never retained.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -35,10 +40,12 @@ use crate::{
     quota::{
         Charge, Clock, Counters, Decision, Evaluator, Fingerprint, Outcome, RETENTION, RequestId,
     },
+    retention::{BatchRetained, Entry, Key, RecordRetained, Retained, Retention},
 };
 
-/// One admitted batch. The first normalized payload is retained for every
-/// retry of the batch, so callers may not alter it after admission.
+/// One admitted batch. Its channels are the first preparation's normalized
+/// payload, or a matching retry's re-normalization under the retained
+/// projection, so callers may not alter them after admission.
 #[derive(Clone)]
 pub struct Prepared {
     channels: Channels,
@@ -70,42 +77,29 @@ impl Prepared {
     }
 }
 
-/// The first logical payload and charge day of one retained contribution
-/// identity. `expires` is aligned with the evaluator's reservation retention.
-struct RetainedRecord {
-    payload: Fingerprint,
-    ts: DateTime<Utc>,
-    expires: DateTime<Utc>,
-}
-
-struct Retained {
-    fingerprint: Fingerprint,
-    prepared: Prepared,
-    expires: DateTime<Utc>,
-}
-
-#[derive(Default)]
-struct State {
-    requests: HashMap<String, Retained>,
-    records: HashMap<Contribution, RetainedRecord>,
-}
-
-type Projects = HashMap<(Uuid, String), Arc<Mutex<State>>>;
-
 /// Serializes preparation within each project, including concurrent first
-/// retries. State is process-local: request decisions expire 48 hours after
-/// first preparation, record identities after their charge day + 2.
+/// retries. Retention is process-wide and byte-bounded: a request decision
+/// expires 48 hours after first preparation, a record identity at charge day
+/// + 3, and either may be evicted earlier by byte pressure.
 pub struct Adapter {
     evaluator: Arc<Evaluator>,
     clock: Arc<dyn Clock>,
-    projects: Mutex<Projects>,
+    retention: Arc<Retention>,
+    /// One preparation lock per project. The evaluator serializes admission;
+    /// this keeps a first preparation and its retained insertion one step.
+    projects: Mutex<HashMap<(Uuid, String), Arc<Mutex<()>>>>,
 }
 
 impl Adapter {
-    pub fn new(evaluator: Arc<Evaluator>, clock: Arc<dyn Clock>) -> Self {
+    pub fn new(
+        evaluator: Arc<Evaluator>,
+        clock: Arc<dyn Clock>,
+        retention: Arc<Retention>,
+    ) -> Self {
         Self {
             evaluator,
             clock,
+            retention,
             projects: Mutex::new(HashMap::new()),
         }
     }
@@ -113,10 +107,13 @@ impl Adapter {
     /// Call only with pipeline-validated input. `prepare` never reads usage
     /// before authentication; projection/admission use the shared evaluator.
     ///
-    /// The first normalized payload is retained so a transport retry cannot
-    /// move its day or gain new contributions. A retry with the same logical
-    /// fingerprint returns that payload and decision unchanged; a changed
-    /// logical payload is a conflict.
+    /// The first preparation retains its decision and ordered projection. A
+    /// retry with the same logical fingerprint re-normalizes its own body
+    /// under that projection and returns the retained decision, charges,
+    /// record timestamps and reasons; a changed logical payload is a
+    /// conflict. Once the retained request is gone, the retry is a new
+    /// admission, still answered by the evaluator's own retained decisions
+    /// and accounting reservations.
     pub async fn prepare(
         &self,
         project: Uuid,
@@ -128,20 +125,29 @@ impl Adapter {
         let ch_project = input.claims.project.clone();
         let batch_id = input.batch.batch_id.clone();
         let fingerprint = logical_fingerprint(&input.batch, &input.claims)?;
-        let state = self
+        let prepare = self
             .projects
             .lock()
             .await
             .entry((project, ch_project.clone()))
             .or_default()
             .clone();
-        let mut state = state.lock().await;
+        let _prepare = prepare.lock().await;
         let now = self.clock.now();
-        state.requests.retain(|_, known| known.expires > now);
-        state.records.retain(|_, known| known.expires > now);
-        if let Some(known) = state.requests.get(&batch_id) {
-            ensure!(known.fingerprint == fingerprint, "batch payload conflict");
-            return Ok(known.prepared.clone());
+        if let Some(retained) = self
+            .retention
+            .batch(&Key::batch(project, &ch_project, &batch_id), now)
+        {
+            ensure!(retained.fingerprint == fingerprint, "batch payload conflict");
+            return self.retained_retry(
+                project,
+                &ch_project,
+                input,
+                facts,
+                received_at,
+                max_payload,
+                retained,
+            );
         }
         let (limits, usage) = self.evaluator.projected(project, &ch_project).await?;
         let mut reserved_network = HashMap::new();
@@ -150,7 +156,10 @@ impl Adapter {
                 continue;
             };
             let identity = Contribution::Network(uuid);
-            if let Some(known) = state.records.get(&identity) {
+            if let Some(known) = self
+                .retention
+                .record(&Key::record(project, &ch_project, identity.clone()), now)
+            {
                 let charge = Charge::at(identity, known.payload, known.ts, Counters::default());
                 if let Some(charge) = self
                     .evaluator
@@ -202,26 +211,16 @@ impl Adapter {
             .iter()
             .filter_map(|record| {
                 let id = Uuid::parse_str(&record.uuid).ok()?;
-                let body = |body: &turmeric_protocol::wire::CapturedBody| {
-                    turmeric_protocol::ingested::IngestedBody {
-                        body: body
-                            .body
-                            .as_deref()
-                            .map(turmeric_protocol::redact::redact_text),
-                        truncated: body.truncated,
-                        original_size: body.original_size,
-                    }
-                };
                 Some((
                     id,
                     (
-                        record.request_body.as_ref().map(body),
-                        record.response_body.as_ref().map(body),
+                        record.request_body.as_ref().map(redacted_body),
+                        record.response_body.as_ref().map(redacted_body),
                     ),
                 ))
             })
             .collect();
-        let mut charges = Vec::new();
+        let mut charges: Vec<Charge> = Vec::new();
         let mut records = Vec::new();
         let mut seen = HashSet::new();
         macro_rules! collect {
@@ -230,24 +229,33 @@ impl Adapter {
                     let identity = Contribution::$variant(record.uuid);
                     ensure!(seen.insert(identity.clone()), "duplicate contribution");
                     let payload = record_fingerprint(&*record)?;
-                    if let Some(known) = state.records.get(&identity) {
+                    let key = Key::record(project, &ch_project, identity.clone());
+                    let known = self.retention.record(&key, now);
+                    if let Some(known) = &known {
                         ensure!(known.payload == payload, "record payload conflict");
                         record.ts = known.ts;
                     }
                     let amount = ($amount)(&*record);
-                    charges.push(Charge::at(identity.clone(), payload, record.ts, amount));
-                    let expires = state.records.get(&identity).map_or_else(
-                        || identity_expiry(record.ts.date_naive()),
+                    charges.push(Charge::at(
+                        identity.clone(),
+                        payload,
+                        record.ts,
+                        amount,
+                    ));
+                    let ts = record.ts;
+                    let expires = known.map_or_else(
+                        || identity_expiry(ts.date_naive()),
                         |known| known.expires,
                     );
-                    records.push((
-                        identity,
-                        RetainedRecord {
+                    records.push(Entry {
+                        key,
+                        value: Retained::Record(RecordRetained {
                             payload,
-                            ts: record.ts,
+                            ts,
                             expires,
-                        },
-                    ));
+                        }),
+                        expires,
+                    });
                 }
             };
         }
@@ -378,16 +386,148 @@ impl Adapter {
             reasons,
             received_at,
         };
-        state.records.extend(records);
-        state.requests.insert(
-            batch_id,
-            Retained {
+        records.push(Entry {
+            key: Key::batch(project, &ch_project, &batch_id),
+            value: Retained::Batch(BatchRetained {
                 fingerprint,
-                prepared: prepared.clone(),
-                expires: now + RETENTION,
-            },
-        );
+                decision,
+                charges: prepared.charges.clone(),
+                reasons: prepared.reasons.clone(),
+                received_at,
+            }),
+            expires: now + RETENTION,
+        });
+        self.retention.retain(records, now);
         Ok(prepared)
+    }
+
+    /// Answer a matching retry from retained metadata. The body is normalized
+    /// again so its attempt, enrichment and bodies come from this delivery,
+    /// while the retained projection (dropped records, stripped bodies),
+    /// charges, days, record timestamps and decision stay unchanged.
+    #[allow(clippy::too_many_arguments)]
+    fn retained_retry(
+        &self,
+        project: Uuid,
+        ch_project: &str,
+        input: Validated,
+        facts: RequestFacts<'_>,
+        received_at: DateTime<Utc>,
+        max_payload: usize,
+        retained: BatchRetained,
+    ) -> Result<Prepared> {
+        let now = self.clock.now();
+        let by_identity: HashMap<_, _> = retained
+            .charges
+            .iter()
+            .map(|charge| (charge.identity.clone(), charge.clone()))
+            .collect();
+        ensure!(
+            by_identity.len() == retained.charges.len(),
+            "duplicate retained charge"
+        );
+        let mut input = input;
+        let mut bodies = HashMap::new();
+        for record in &input.batch.network {
+            let Ok(uuid) = Uuid::parse_str(&record.uuid) else {
+                continue;
+            };
+            if by_identity
+                .get(&Contribution::Network(uuid))
+                .is_none_or(|charge| charge.amount.network_bytes == 0)
+            {
+                continue;
+            }
+            bodies.insert(
+                uuid,
+                (
+                    record.request_body.as_ref().map(redacted_body),
+                    record.response_body.as_ref().map(redacted_body),
+                ),
+            );
+        }
+        for record in &mut input.batch.network {
+            record.request_body = None;
+            record.response_body = None;
+        }
+        let mut channels = input
+            .normalize_retained(facts, received_at)
+            .map_err(|error| anyhow::anyhow!("{}", error.error_key()))?;
+        let mut kept = 0usize;
+        channels.events.events.retain_mut(|record| {
+            let identity = Contribution::Event(record.uuid);
+            let Some(charge) = by_identity.get(&identity) else {
+                return false;
+            };
+            record.ts = self.retained_ts(project, ch_project, charge, record.ts, now);
+            kept += 1;
+            true
+        });
+        channels.network.records.retain_mut(|record| {
+            let identity = Contribution::Network(record.uuid);
+            let Some(charge) = by_identity.get(&identity) else {
+                return false;
+            };
+            record.ts = self.retained_ts(project, ch_project, charge, record.ts, now);
+            if let Some((request, response)) = bodies.get(&record.uuid) {
+                record.request_body = request.clone();
+                record.response_body = response.clone();
+            }
+            kept += 1;
+            true
+        });
+        channels.errors.records.retain_mut(|record| {
+            let identity = Contribution::Error(record.uuid);
+            let Some(charge) = by_identity.get(&identity) else {
+                return false;
+            };
+            record.ts = self.retained_ts(project, ch_project, charge, record.ts, now);
+            kept += 1;
+            true
+        });
+        channels.vitals.records.retain_mut(|record| {
+            let identity = Contribution::Vital(record.uuid);
+            let Some(charge) = by_identity.get(&identity) else {
+                return false;
+            };
+            record.ts = self.retained_ts(project, ch_project, charge, record.ts, now);
+            kept += 1;
+            true
+        });
+        ensure!(kept == by_identity.len(), "retained batch cannot be rebuilt");
+        pipeline::outbound(&channels, max_payload)
+            .map_err(|error| anyhow::anyhow!("{}", error.error_key()))?;
+        Ok(Prepared {
+            channels,
+            decision: retained.decision,
+            charges: retained.charges,
+            reasons: retained.reasons,
+            received_at: retained.received_at,
+        })
+    }
+
+    /// A record's retained timestamp while its record entry is retained.
+    /// Without it, the retained charge day still governs: a re-normalized
+    /// retry may not move a charge to another day.
+    fn retained_ts(
+        &self,
+        project: Uuid,
+        ch_project: &str,
+        charge: &Charge,
+        ts: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> DateTime<Utc> {
+        if let Some(known) = self.retention.record(
+            &Key::record(project, ch_project, charge.identity.clone()),
+            now,
+        ) {
+            return known.ts;
+        }
+        if ts.date_naive() == charge.day {
+            ts
+        } else {
+            charge.day.and_time(ts.time()).and_utc()
+        }
     }
 
     /// Serial publication with per-channel outcomes. Each non-empty channel is
@@ -491,6 +631,20 @@ fn channel_identities(batch: &Prepared, channel: SubjectKind) -> Vec<(Contributi
         })
         .map(|charge| (charge.identity.clone(), charge.day))
         .collect()
+}
+
+/// The floor redaction a captured network body takes before publication.
+fn redacted_body(
+    body: &turmeric_protocol::wire::CapturedBody,
+) -> turmeric_protocol::ingested::IngestedBody {
+    turmeric_protocol::ingested::IngestedBody {
+        body: body
+            .body
+            .as_deref()
+            .map(turmeric_protocol::redact::redact_text),
+        truncated: body.truncated,
+        original_size: body.original_size,
+    }
 }
 
 /// Normalize redaction and payload validation without attempt-dependent age

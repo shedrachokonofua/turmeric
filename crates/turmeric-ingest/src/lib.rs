@@ -8,6 +8,7 @@ pub mod pipeline;
 pub mod quota;
 pub mod replay;
 pub mod replay_quota;
+pub mod retention;
 pub mod sdk_asset;
 pub mod serve;
 pub mod stream;

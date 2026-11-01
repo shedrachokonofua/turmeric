@@ -60,6 +60,7 @@ struct World {
     _js: async_nats::jetstream::Context,
     evaluator: Arc<Evaluator>,
     quota: Arc<Adapter>,
+    retention: Arc<turmeric_ingest::retention::Retention>,
     _writer: oneshot::Sender<()>,
 }
 
@@ -70,6 +71,14 @@ async fn world(settings: ProjectSettings) -> Option<World> {
 async fn world_with(
     settings: ProjectSettings,
     objects: Option<turmeric_objects::Storage>,
+) -> Option<World> {
+    world_with_capacity(settings, objects, 64 * 1024 * 1024).await
+}
+
+async fn world_with_capacity(
+    settings: ProjectSettings,
+    objects: Option<turmeric_objects::Storage>,
+    quota_retention_bytes: usize,
 ) -> Option<World> {
     let (Some(database), Some(nats), Some(clickhouse_url)) = (
         required("TURMERIC_DATABASE_URL"),
@@ -169,7 +178,11 @@ async fn world_with(
         }),
         clock.clone(),
     ));
-    let quota = Arc::new(Adapter::new(evaluator.clone(), clock));
+    let retention = Arc::new(turmeric_ingest::retention::Retention::new(
+        quota_retention_bytes,
+        metrics.clone(),
+    ));
+    let quota = Arc::new(Adapter::new(evaluator.clone(), clock, retention.clone()));
     let ingest = handler::router(state(
         &projects,
         Some(js.clone()),
@@ -199,6 +212,7 @@ async fn world_with(
         _js: js,
         evaluator,
         quota,
+        retention,
         _writer: stop,
     })
 }

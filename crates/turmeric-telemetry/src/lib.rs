@@ -45,6 +45,7 @@
 //! | `turmeric.ingest.warnings` | counter | `project`, `reason` | ingest: warning PubAck received (request attempts, including retries) |
 //! | `turmeric.ingest.request_duration` | histogram (s) | — | ingest: `POST /_turmeric/e` handling |
 //! | `turmeric.nats.publish_duration` | histogram (s) | `stage` = `submit`/`puback` | ingest: NATS publish + `PubAck` waits |
+//! | `turmeric.ingest.quota_retained_bytes` | gauge | — | ingest: accounted bytes in the process-wide quota retention budget |
 //! | `turmeric.ch_writer.consumer_lag` | gauge | `consumer` | worker: pending (`num_pending`) polled from consumer info |
 //! | `turmeric.clickhouse.insert_duration` | histogram (s) | — | worker: one `insert_batch` call |
 //! | `turmeric.clickhouse.insert_errors` | counter | — | worker: failed `insert_batch` calls |
@@ -56,6 +57,7 @@
 //! counts and label sets after driving the real code path.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -342,9 +344,11 @@ struct Instruments {
     http_request_duration: Histogram<f64>,
     symbolication_cache: Counter<u64>,
     symbolication_duration: Histogram<f64>,
-    /// The gauge handle; the meter provider owns the callback registration.
+    /// The gauge handles; the meter provider owns their callbacks.
     _consumer_lag: ObservableGauge<u64>,
     lag: Arc<Mutex<BTreeMap<String, u64>>>,
+    _quota_retained: ObservableGauge<u64>,
+    quota_retained: Arc<AtomicU64>,
     snapshot: Arc<Mutex<SnapshotData>>,
 }
 
@@ -372,6 +376,15 @@ impl Instruments {
                         );
                     }
                 }
+            })
+            .build();
+        let quota_retained = Arc::new(AtomicU64::new(0));
+        let callback_retained = Arc::clone(&quota_retained);
+        let quota_gauge = meter
+            .u64_observable_gauge("turmeric.ingest.quota_retained_bytes")
+            .with_unit("By")
+            .with_callback(move |observer| {
+                observer.observe(callback_retained.load(Ordering::Relaxed), &[]);
             })
             .build();
         Self {
@@ -438,6 +451,8 @@ impl Instruments {
                 .build(),
             _consumer_lag: consumer_lag,
             lag,
+            _quota_retained: quota_gauge,
+            quota_retained,
             snapshot: Arc::new(Mutex::new(SnapshotData::default())),
         }
     }
@@ -760,6 +775,21 @@ impl Metrics {
             ),
             pending,
         );
+    }
+
+    /// Accounted bytes currently held by the process-wide quota retention
+    /// budget. A gauge: each call replaces the previous value.
+    pub fn record_quota_retained_bytes(&self, bytes: u64) {
+        let Some(instruments) = self.recorder.instruments() else {
+            return;
+        };
+        instruments.quota_retained.store(bytes, Ordering::Relaxed);
+        let mut data = instruments
+            .snapshot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        data.gauges
+            .insert(("turmeric.ingest.quota_retained_bytes".to_owned(), Vec::new()), bytes);
     }
 
     /// One ClickHouse insert attempt: its duration, and whether it failed.

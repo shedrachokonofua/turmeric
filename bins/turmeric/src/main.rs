@@ -611,6 +611,7 @@ fn ingest_settings(
         objects,
         replay,
         clickhouse: clickhouse_client(config),
+        quota_retention_bytes: ingest.quota_retention_bytes,
     })
 }
 

@@ -114,6 +114,34 @@ pub fn normalize_batch(
     facts: RequestFacts<'_>,
     received_at: DateTime<Utc>,
 ) -> Result<Channels, NormalizeError> {
+    normalize(
+        batch,
+        claims,
+        facts,
+        received_at,
+        Some(Duration::seconds(TS_HORIZON_SECS)),
+    )
+}
+
+/// Re-normalizes a matching retry of an already-admitted batch. The age
+/// horizon does not apply: the retained decision and record timestamps keep
+/// the batch valid past it, and the caller re-applies them afterwards.
+pub(crate) fn normalize_retained_batch(
+    batch: Batch,
+    claims: &Claims,
+    facts: RequestFacts<'_>,
+    received_at: DateTime<Utc>,
+) -> Result<Channels, NormalizeError> {
+    normalize(batch, claims, facts, received_at, None)
+}
+
+fn normalize(
+    batch: Batch,
+    claims: &Claims,
+    facts: RequestFacts<'_>,
+    received_at: DateTime<Utc>,
+    horizon: Option<Duration>,
+) -> Result<Channels, NormalizeError> {
     if batch.batch_id.is_empty() {
         return Err(NormalizeError::EmptyBatchId);
     }
@@ -128,6 +156,7 @@ pub fn normalize_batch(
         attempt: batch.attempt,
         skew_ms,
         received_at,
+        horizon,
         request_props: &request_props,
     };
     let events = batch
@@ -224,6 +253,9 @@ struct EventContext<'a> {
     attempt: u32,
     skew_ms: i64,
     received_at: DateTime<Utc>,
+    /// `None` re-normalizes a retained retry, whose records may have aged
+    /// past the first-delivery horizon.
+    horizon: Option<Duration>,
     request_props: &'a Map<String, Value>,
 }
 
@@ -233,12 +265,7 @@ fn normalize_event(event: Event, ctx: &EventContext<'_>) -> Option<IngestedEvent
     let uuid = Uuid::parse_str(&event.uuid).ok()?;
     let name = normalize_event_name(&event.event)?;
     let client_ts = parse_time(&event.ts)?;
-    let ts = corrected_ts(
-        client_ts,
-        ctx.skew_ms,
-        ctx.received_at,
-        Duration::seconds(TS_HORIZON_SECS),
-    )?;
+    let ts = ctx.ts(client_ts)?;
 
     let mut props = event.properties;
     let groups = props.groups.take().unwrap_or_default();
@@ -281,13 +308,22 @@ fn normalize_event(event: Event, ctx: &EventContext<'_>) -> Option<IngestedEvent
 
 fn record_ts(raw: &str, ctx: &EventContext<'_>) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
     let client_ts = parse_time(raw)?;
-    let ts = corrected_ts(
-        client_ts,
-        ctx.skew_ms,
-        ctx.received_at,
-        Duration::seconds(TS_HORIZON_SECS),
-    )?;
+    let ts = ctx.ts(client_ts)?;
     Some((client_ts, ts))
+}
+
+impl EventContext<'_> {
+    /// Skew-corrects a client timestamp and drops it when the first-delivery
+    /// horizon excludes it. A retained retry has no horizon: its records are
+    /// valid while their retained decision and timestamp are.
+    fn ts(&self, client_ts: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        match self.horizon {
+            Some(horizon) => corrected_ts(client_ts, self.skew_ms, self.received_at, horizon),
+            None => Some(
+                (client_ts + Duration::milliseconds(self.skew_ms)).min(self.received_at),
+            ),
+        }
+    }
 }
 
 fn enum_name<T: serde::Serialize>(value: T) -> String {

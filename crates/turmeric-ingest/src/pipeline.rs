@@ -149,6 +149,17 @@ impl Validated {
     ) -> Result<normalize::Channels, Rejection> {
         normalize_checked(self.batch, &self.claims, facts, received_at)
     }
+
+    /// Re-normalizes a matching retry without the first-delivery age horizon;
+    /// the adapter applies the retained decision and timestamps.
+    pub(crate) fn normalize_retained(
+        self,
+        facts: RequestFacts<'_>,
+        received_at: DateTime<Utc>,
+    ) -> Result<normalize::Channels, Rejection> {
+        normalize::normalize_retained_batch(self.batch, &self.claims, facts, received_at)
+            .map_err(|_| Rejection::Malformed)
+    }
 }
 
 /// Performs every pre-normalization check in the same order as [`accept`].

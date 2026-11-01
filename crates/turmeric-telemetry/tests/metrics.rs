@@ -124,6 +124,25 @@ fn consumer_lag_gauge_keeps_the_latest_pending_per_consumer() {
 }
 
 #[test]
+fn quota_retained_bytes_gauge_reports_the_latest_value() {
+    let metrics = Metrics::in_memory();
+    metrics.record_quota_retained_bytes(1024);
+    assert_eq!(
+        metrics
+            .snapshot()
+            .gauge("turmeric.ingest.quota_retained_bytes", &[]),
+        1024
+    );
+    metrics.record_quota_retained_bytes(7);
+    assert_eq!(
+        metrics
+            .snapshot()
+            .gauge("turmeric.ingest.quota_retained_bytes", &[]),
+        7
+    );
+}
+
+#[test]
 fn http_requests_are_separated_by_route_and_status_not_raw_path() {
     let metrics = Metrics::in_memory();
     metrics.record_http_request("/api/v1/events", 200, Duration::from_millis(10));

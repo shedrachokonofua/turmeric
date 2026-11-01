@@ -383,7 +383,14 @@ async fn batch_and_replay_share_project_day_accounting() {
         }),
         clock.clone(),
     ));
-    let batches = Arc::new(BatchAdapter::new(evaluator.clone(), clock.clone()));
+    let batches = Arc::new(BatchAdapter::new(
+        evaluator.clone(),
+        clock.clone(),
+        Arc::new(turmeric_ingest::retention::Retention::new(
+            64 * 1024 * 1024,
+            turmeric_telemetry::Metrics::in_memory(),
+        )),
+    ));
     let replay = Arc::new(ReplayAdapter::new(evaluator.clone()));
 
     // Sizes are exact before storage: an upper bound reserves ciphertext plus
