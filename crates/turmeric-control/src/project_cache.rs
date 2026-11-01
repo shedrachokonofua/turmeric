@@ -160,7 +160,7 @@ impl ProjectCache {
         // Concurrent misses for this project share one lookup; `get_or_init`
         // re-runs it for the waiters if the initiating task is cancelled.
         let result = cell.get_or_init(|| self.lookup(project, &cell)).await;
-        Ok(result.clone())
+        result.clone()
     }
 
     async fn lookup(&self, project: &str, cell: &Arc<LookupCell>) -> Lookup {
