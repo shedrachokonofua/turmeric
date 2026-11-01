@@ -299,17 +299,18 @@ async fn cache_hit_is_not_blocked_by_a_slow_miss() {
     }
 
     let started = Instant::now();
+    let hit = tokio::time::timeout(
+        Duration::from_millis(100),
+        cache.resolve(&warm.project.ch_project_id),
+    )
+    .await
+    .expect("a cache hit waited behind a slow miss")
+    .unwrap();
+    assert!(hit.is_some());
     assert!(
-        cache
-            .resolve(&warm.project.ch_project_id)
-            .await
-            .unwrap()
-            .is_some()
-    );
-    let elapsed = started.elapsed();
-    assert!(
-        elapsed < Duration::from_millis(100),
-        "a cache hit waited {elapsed:?} behind a slow miss"
+        started.elapsed() < Duration::from_millis(100),
+        "a cache hit took {:?}",
+        started.elapsed()
     );
 
     sqlx::query("ROLLBACK").execute(&mut *lock).await.unwrap();
