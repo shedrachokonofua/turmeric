@@ -341,6 +341,7 @@ struct Instruments {
     clickhouse_insert_duration: Histogram<f64>,
     clickhouse_insert_errors: Counter<u64>,
     worker_resolution_errors: Counter<u64>,
+    identity_rejected: Counter<u64>,
     worker_dead_lettered: Counter<u64>,
     http_request_duration: Histogram<f64>,
     symbolication_cache: Counter<u64>,
