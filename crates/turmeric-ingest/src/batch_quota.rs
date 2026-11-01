@@ -167,8 +167,7 @@ impl Adapter {
                 .retention
                 .record(&Key::record(project, &ch_project, identity.clone()), now)
             {
-                let charge =
-                    Charge::at(identity, known.payload, known.ts, Counters::default());
+                let charge = Charge::at(identity, known.payload, known.ts, Counters::default());
                 if let Some(charge) = self
                     .evaluator
                     .retained_charge(project, &ch_project, &charge)
