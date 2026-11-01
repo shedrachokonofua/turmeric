@@ -387,8 +387,8 @@ mod tests {
             ],
             at(0),
         );
-        assert!(retention.record(&record_key(1), at(1)).is_some());
         assert!(retention.record(&record_key(2), at(1)).is_some());
+        assert!(retention.record(&record_key(1), at(1)).is_some());
         retention.retain(vec![record(3, 3, at(1), at(100))], at(1));
         // `1` was touched after `2`, so `2` is the least recently used.
         assert!(retention.record(&record_key(1), at(2)).is_some());

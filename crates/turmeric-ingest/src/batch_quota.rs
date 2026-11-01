@@ -730,3 +730,124 @@ fn identity_expiry(day: NaiveDate) -> DateTime<Utc> {
             day.and_time(NaiveTime::MIN).and_utc()
         })
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    use serde_json::json;
+    use turmeric_telemetry::Metrics;
+
+    use super::*;
+    use crate::quota::{ReadFuture, Source};
+    use turmeric_store::usage::{DayRange, Evidence, Quota, Usage};
+
+    struct Time(AtomicI64);
+    impl Clock for Time {
+        fn now(&self) -> DateTime<Utc> {
+            DateTime::from_timestamp(self.0.load(Ordering::SeqCst), 0).unwrap()
+        }
+    }
+
+    struct Unlimited;
+    impl Source for Unlimited {
+        fn settings(&self, _: Uuid) -> ReadFuture<'_, Quota> {
+            Box::pin(async { Ok(Quota::default()) })
+        }
+
+        fn evidence<'a>(
+            &'a self,
+            _: &'a str,
+            _: DayRange,
+            _: &'a [Contribution],
+        ) -> ReadFuture<'a, Evidence> {
+            Box::pin(async {
+                Ok(Evidence {
+                    usage: Usage::default(),
+                    visible: vec![],
+                })
+            })
+        }
+    }
+
+    fn validated(at: DateTime<Utc>, body: &Value) -> Validated {
+        let body = serde_json::to_vec(body).unwrap();
+        let token = turmeric_token::mint(
+            &Claims {
+                kid: "k".into(),
+                project: "p".into(),
+                origin: "https://q.test".into(),
+                session_id: "s".into(),
+                user: None,
+                iat: at.timestamp() - 1,
+                exp: at.timestamp() + 3600,
+            },
+            &[7; 32],
+        );
+        pipeline::validate(
+            &pipeline::Limits {
+                max_raw_bytes: 65536,
+                max_decompressed_bytes: 65536,
+                max_events_per_batch: 500,
+                max_json_depth: 32,
+            },
+            &pipeline::ProjectIdentity {
+                project_id: "p".into(),
+                allowed_origins: vec!["https://q.test".into()],
+            },
+            &|_| Some(vec![7; 32]),
+            pipeline::Request {
+                token: &token,
+                origin: "https://q.test",
+                body: &body,
+                gzipped: false,
+                facts: RequestFacts::default(),
+                received_at: at,
+            },
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn retained_metadata_holds_no_plaintext() {
+        let at: DateTime<Utc> = "2026-10-27T12:00:00Z".parse().unwrap();
+        let clock = Arc::new(Time(AtomicI64::new(at.timestamp())));
+        let evaluator = Arc::new(Evaluator::new(Arc::new(Unlimited), clock.clone()));
+        let retention = Arc::new(Retention::new(1 << 20, Metrics::in_memory()));
+        let adapter = Adapter::new(evaluator, clock, retention.clone());
+        let marker = "plaintext-marker-4a8ff1";
+        let body = json!({
+            "batch_id": "b", "sent_at": at.to_rfc3339(), "attempt": 1,
+            "sdk": {"name": "test", "version": "1"},
+            "events": [{
+                "uuid": Uuid::new_v4(), "event": marker, "ts": at.to_rfc3339(),
+                "distinct_id": "a", "session_id": "s",
+                "properties": {"secret": marker}
+            }],
+            "network": [{
+                "uuid": Uuid::new_v4(), "ts": at.to_rfc3339(), "session_id": "s",
+                "distinct_id": "a", "method": "POST", "url": "https://q.test/api",
+                "status": 200, "initiator": "fetch", "start": 0.0, "duration": 1.0,
+                "timing": {"dns": null, "connect": null, "tls": null,
+                           "request": null, "response": null},
+                "request_headers": {}, "response_headers": {},
+                "request_body": {"body": marker, "truncated": false, "original_size": 19},
+                "response_body": null, "trace_id": null, "span_id": null, "error": null
+            }]
+        });
+        let prepared = adapter
+            .prepare(
+                Uuid::new_v4(),
+                validated(at, &body),
+                RequestFacts::default(),
+                at,
+                65536,
+            )
+            .await
+            .unwrap();
+        assert_eq!(prepared.decision(), Decision::Accepted);
+        assert!(retention.retained_bytes() > 0);
+        let dump = retention.debug_entries().join("\n");
+        assert!(!dump.contains(marker), "retained payload escaped: {dump}");
+    }
+}

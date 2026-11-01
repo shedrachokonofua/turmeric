@@ -414,7 +414,10 @@ async fn attempts_and_receipt_skew_keep_one_logical_identity() {
         retry.channels().events.events[0].properties["$delivery_attempt"],
         json!(7)
     );
-    assert_eq!(retry.channels().events.events[0].ts, start);
+    assert_eq!(
+        retry.channels().events.events[0].ts,
+        first.channels().events.events[0].ts
+    );
 }
 
 #[tokio::test]
@@ -973,4 +976,275 @@ async fn repacked_network_at_exact_cap_reuses_reservation() {
             5
         );
     }
+}
+
+#[tokio::test]
+async fn matching_retries_reapply_the_retained_degraded_projection() {
+    let start: DateTime<Utc> = "2026-10-27T12:00:00Z".parse().unwrap();
+    let clock = Arc::new(Time(AtomicI64::new(start.timestamp())));
+    let evaluator = Arc::new(Evaluator::new(
+        Arc::new(Data(Quota {
+            network_body_bytes: Some(0),
+            console_records: Some(0),
+            ..Quota::default()
+        })),
+        clock.clone(),
+    ));
+    let adapter = Adapter::new(
+        evaluator,
+        clock.clone(),
+        retention(DEFAULT_RETENTION),
+    );
+    let project = Uuid::new_v4();
+    let event_id = Uuid::new_v4();
+    let network_id = Uuid::new_v4();
+    let console_id = Uuid::new_v4();
+    let exception_id = Uuid::new_v4();
+    let mut exception = error(exception_id, start);
+    exception["kind"] = json!("exception");
+    let degraded = |attempt: u32| {
+        validated_json(
+            "p",
+            "s",
+            start,
+            batch(
+                "degraded",
+                start,
+                attempt,
+                vec![event(event_id, start, "a")],
+                vec![network(
+                    network_id,
+                    start,
+                    "https://q.test/api",
+                    Some("hello"),
+                )],
+                vec![error(console_id, start), exception.clone()],
+            ),
+        )
+    };
+    let first = adapter
+        .prepare(project, degraded(1), RequestFacts::default(), start, 65536)
+        .await
+        .unwrap();
+    use turmeric_protocol::warnings::WarningReason::*;
+    assert_eq!(first.decision(), Decision::Accepted);
+    assert_eq!(first.reasons(), &[NetworkBodiesRemoved, ConsoleDropped]);
+    assert!(
+        first.channels().network.records[0]
+            .request_body
+            .is_none()
+    );
+    assert_eq!(first.channels().errors.records.len(), 1);
+    assert_eq!(first.channels().errors.records[0].uuid, exception_id);
+    // The retry carries bodies and the console record again. Re-normalizing
+    // must re-apply the retained projection: those records and bodies stay
+    // out, the retained timestamp and reasons stay.
+    clock.0.fetch_add(120, Ordering::SeqCst);
+    let now = clock.now();
+    let retry = adapter
+        .prepare(project, degraded(2), RequestFacts::default(), now, 65536)
+        .await
+        .unwrap();
+    assert_eq!(retry.decision(), first.decision());
+    assert_eq!(retry.reasons(), first.reasons());
+    assert_eq!(retry.received_at(), first.received_at());
+    assert!(
+        retry.channels().network.records[0]
+            .request_body
+            .is_none()
+    );
+    assert_eq!(retry.channels().errors.records.len(), 1);
+    assert_eq!(retry.channels().errors.records[0].uuid, exception_id);
+    assert_eq!(
+        retry.channels().network.records[0].ts,
+        first.channels().network.records[0].ts
+    );
+}
+
+#[tokio::test]
+async fn a_request_decision_expires_at_48_hours() {
+    let start: DateTime<Utc> = "2026-10-27T12:00:00Z".parse().unwrap();
+    let clock = Arc::new(Time(AtomicI64::new(start.timestamp())));
+    let evaluator = Arc::new(Evaluator::new(Arc::new(events_limited()), clock.clone()));
+    let retention = retention(DEFAULT_RETENTION);
+    let adapter = Adapter::new(evaluator, clock.clone(), retention.clone());
+    let project = Uuid::new_v4();
+    let id = Uuid::new_v4();
+    let first = adapter
+        .prepare(
+            project,
+            validated("p", "b", id, "a", start, start, 1),
+            RequestFacts::default(),
+            start,
+            65536,
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.decision(), Decision::Accepted);
+    // One second before the boundary the retained projection still refuses a
+    // batch that adds a logical contribution.
+    clock
+        .0
+        .fetch_add(48 * 3600 - 1, Ordering::SeqCst);
+    let last = clock.now();
+    assert!(
+        adapter
+            .prepare(
+                project,
+                validated_json(
+                    "p",
+                    "s",
+                    last,
+                    batch(
+                        "b",
+                        last,
+                        2,
+                        vec![event(id, start, "a"), event(Uuid::new_v4(), last, "b")],
+                        vec![],
+                        vec![],
+                    ),
+                ),
+                RequestFacts::default(),
+                last,
+                65536
+            )
+            .await
+            .is_err()
+    );
+    clock.0.fetch_add(1, Ordering::SeqCst);
+    let after = clock.now();
+    assert!(retention.batch(&turmeric_ingest::retention::Key::batch(project, "p", "b"), after).is_none());
+    // Both the adapter's request decision and the evaluator's request
+    // retention are gone: the same batch id is a new admission.
+    let fresh = adapter
+        .prepare(
+            project,
+            validated_json(
+                "p",
+                "s",
+                after,
+                batch(
+                    "b",
+                    after,
+                    2,
+                    vec![event(id, after, "a"), event(Uuid::new_v4(), after, "b")],
+                    vec![],
+                    vec![],
+                ),
+            ),
+            RequestFacts::default(),
+            after,
+            65536,
+        )
+        .await
+        .unwrap();
+    assert_eq!(fresh.decision(), Decision::Accepted);
+    assert_eq!(fresh.channels().events.events.len(), 2);
+}
+
+#[tokio::test]
+async fn byte_eviction_makes_a_matching_retry_a_new_admission() {
+    let start: DateTime<Utc> = "2026-10-27T12:00:00Z".parse().unwrap();
+    let clock = Arc::new(Time(AtomicI64::new(start.timestamp())));
+    let evaluator = Arc::new(Evaluator::new(Arc::new(events_limited()), clock.clone()));
+    let retention = retention(4096);
+    let adapter = Adapter::new(evaluator.clone(), clock.clone(), retention.clone());
+    let project = Uuid::new_v4();
+    let id = Uuid::new_v4();
+    let first = adapter
+        .prepare(
+            project,
+            validated("p", "b", id, "a", start, start, 1),
+            RequestFacts::default(),
+            start,
+            65536,
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.decision(), Decision::Accepted);
+    let key = turmeric_ingest::retention::Key::batch(project, "p", "b");
+    assert!(retention.batch(&key, start).is_some());
+    for n in 0..8 {
+        adapter
+            .prepare(
+                project,
+                validated(
+                    "p",
+                    &format!("other-{n}"),
+                    Uuid::new_v4(),
+                    "a",
+                    start,
+                    start,
+                    1,
+                ),
+                RequestFacts::default(),
+                start,
+                65536,
+            )
+            .await
+            .unwrap();
+    }
+    assert!(
+        retention.batch(&key, start).is_none(),
+        "byte pressure evicts the first request"
+    );
+    assert!(retention.retained_bytes() <= retention.capacity());
+    // The retry is a new admission, answered by the evaluator's retained
+    // request decision: one logical record keeps one charge.
+    let retry = adapter
+        .prepare(
+            project,
+            validated("p", "b", id, "a", start, start, 2),
+            RequestFacts::default(),
+            start,
+            65536,
+        )
+        .await
+        .unwrap();
+    assert_eq!(retry.decision(), Decision::Accepted);
+    assert_eq!(evaluator.projected(project, "p").await.unwrap().1.events, 1);
+}
+
+#[tokio::test]
+async fn ten_thousand_large_batches_stay_within_the_byte_budget() {
+    let start: DateTime<Utc> = "2026-10-27T12:00:00Z".parse().unwrap();
+    let clock = Arc::new(Time(AtomicI64::new(start.timestamp())));
+    let evaluator = Arc::new(Evaluator::new(Arc::new(events_limited()), clock.clone()));
+    let capacity = 128 * 1024;
+    let retention = retention(capacity);
+    let adapter = Adapter::new(evaluator, clock.clone(), retention.clone());
+    let project = Uuid::new_v4();
+    let padding = "p".repeat(60_000);
+    for n in 0..10_000 {
+        let at = clock.now();
+        let body = batch(
+            &format!("large-{n}"),
+            at,
+            1,
+            vec![json!({
+                "uuid": Uuid::new_v4(), "event": "a", "ts": at.to_rfc3339(),
+                "distinct_id": "a", "session_id": "s",
+                "properties": {"padding": padding}
+            })],
+            vec![],
+            vec![],
+        );
+        adapter
+            .prepare(
+                project,
+                validated_json("p", "s", at, body),
+                RequestFacts::default(),
+                at,
+                65536,
+            )
+            .await
+            .unwrap();
+        assert!(
+            retention.retained_bytes() <= capacity,
+            "iteration {n}: retained {} bytes",
+            retention.retained_bytes()
+        );
+        clock.0.fetch_add(1, Ordering::SeqCst);
+    }
+    assert!(retention.retained_bytes() <= capacity);
 }

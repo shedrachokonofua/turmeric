@@ -776,6 +776,81 @@ async fn http_publish_failure_retries_without_double_charge() {
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{response}");
 }
 
+
+#[tokio::test]
+async fn http_evicted_batch_retry_stores_one_row() {
+    let Some(world) = world_with_capacity(
+        ProjectSettings {
+            max_events_per_day: Some(32),
+            ..ProjectSettings::default()
+        },
+        None,
+        4096,
+    )
+    .await
+    else {
+        return;
+    };
+    let at = Utc::now().date_naive().and_hms_opt(12, 0, 0).unwrap().and_utc();
+    let id = Uuid::new_v4();
+    let batch_id = Uuid::new_v4();
+    let body = batch(&batch_id.to_string(), at, vec![event(id, at)], vec![], vec![]);
+    let (status, response) = post(&world.ingest, &world.ch_project, body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    let key = turmeric_ingest::retention::Key::batch(
+        world.project_id,
+        &world.ch_project,
+        &batch_id.to_string(),
+    );
+    assert!(world.retention.batch(&key, Utc::now()).is_some());
+    // Distinct batches push the first request out of the byte budget.
+    for _ in 0..8 {
+        let (status, response) = post(
+            &world.ingest,
+            &world.ch_project,
+            batch(
+                &Uuid::new_v4().to_string(),
+                at,
+                vec![event(Uuid::new_v4(), at)],
+                vec![],
+                vec![],
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+    }
+    assert!(world.retention.batch(&key, Utc::now()).is_none());
+    // The retry is a new admission; its channel message id is unchanged, so
+    // the stream's duplicate window keeps the original stored row.
+    let (status, response) = post(&world.ingest, &world.ch_project, body).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    let mut rows = 0;
+    for _ in 0..50 {
+        rows = world
+            .clickhouse
+            .query("SELECT count() FROM turmeric.events WHERE project_id = ? AND uuid = ?")
+            .bind(&world.ch_project)
+            .bind(id)
+            .fetch_one()
+            .await
+            .expect("event rows");
+        if rows > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(rows, 1);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let rows: u64 = world
+        .clickhouse
+        .query("SELECT count() FROM turmeric.events WHERE project_id = ? AND uuid = ?")
+        .bind(&world.ch_project)
+        .bind(id)
+        .fetch_one()
+        .await
+        .expect("event rows");
+    assert_eq!(rows, 1);
+}
 #[tokio::test]
 async fn http_partial_publication_keeps_the_reservation() {
     let Some(world) = world(ProjectSettings {
