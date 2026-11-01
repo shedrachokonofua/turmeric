@@ -1293,7 +1293,11 @@ async fn a_retained_retry_cannot_grow_its_network_body_charge() {
         })),
         clock.clone(),
     ));
-    let adapter = Adapter::new(evaluator.clone(), clock.clone(), retention(DEFAULT_RETENTION));
+    let adapter = Adapter::new(
+        evaluator.clone(),
+        clock.clone(),
+        retention(DEFAULT_RETENTION),
+    );
     let project = Uuid::new_v4();
     let id = Uuid::new_v4();
     let first = adapter
@@ -1347,7 +1351,12 @@ async fn a_retained_retry_cannot_grow_its_network_body_charge() {
                     later,
                     2,
                     vec![],
-                    vec![network(id, start, "https://q.test/api", Some(&"b".repeat(50_000)))],
+                    vec![network(
+                        id,
+                        start,
+                        "https://q.test/api",
+                        Some(&"b".repeat(50_000)),
+                    )],
                     vec![],
                 ),
             ),
@@ -1420,7 +1429,13 @@ async fn evicted_record_metadata_keeps_the_reserved_network_charge() {
     assert_eq!(retention.retained_bytes(), 0);
     // The record key is gone: the adapter must still honour the reservation.
     let retry = adapter
-        .prepare(project, body("repacked"), RequestFacts::default(), start, 65536)
+        .prepare(
+            project,
+            body("repacked"),
+            RequestFacts::default(),
+            start,
+            65536,
+        )
         .await
         .unwrap();
     assert_eq!(retry.decision(), Decision::Accepted);
@@ -1454,7 +1469,12 @@ async fn evicted_record_metadata_keeps_the_reserved_network_charge() {
                     start,
                     1,
                     vec![],
-                    vec![network(Uuid::new_v4(), start, "https://q.test/new", Some("world"))],
+                    vec![network(
+                        Uuid::new_v4(),
+                        start,
+                        "https://q.test/new",
+                        Some("world"),
+                    )],
                     vec![],
                 ),
             ),

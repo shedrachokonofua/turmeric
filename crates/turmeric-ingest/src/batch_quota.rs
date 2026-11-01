@@ -505,8 +505,7 @@ impl Adapter {
             // bytes the quota never reserved. The first attempt's body, or
             // none, stays.
             if charge.amount.network_bytes > 0
-                && measured.get(&record.uuid).copied().unwrap_or(0)
-                    <= charge.amount.network_bytes
+                && measured.get(&record.uuid).copied().unwrap_or(0) <= charge.amount.network_bytes
                 && let Some((request, response)) = bodies.get(&record.uuid)
             {
                 record.request_body = request.clone();
