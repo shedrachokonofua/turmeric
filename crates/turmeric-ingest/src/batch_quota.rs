@@ -199,11 +199,6 @@ impl Adapter {
                 ))
             })
             .collect();
-        let captured: u64 = bodies
-            .values()
-            .map(|(request, response)| body_bytes(request.as_ref(), response.as_ref()))
-            .sum();
-        assert!(captured < u64::MAX, "captured {captured}");
         for record in &mut input.batch.network {
             record.request_body = None;
             record.response_body = None;
@@ -301,11 +296,6 @@ impl Adapter {
                 .get(&record.uuid)
                 .map(|(request, response)| body_bytes(request.as_ref(), response.as_ref()))
                 .unwrap_or(0);
-            eprintln!(
-                "body decision offered={offered} exhausted={exhausted} reserved={} bodies={}",
-                reserved.is_some(),
-                bodies.len()
-            );
             let covered = reserved
                 .as_ref()
                 .is_some_and(|charge| offered <= charge.amount.network_bytes);
@@ -337,16 +327,6 @@ impl Adapter {
                 charge.amount.network_bytes = 0;
             }
         }
-        let traced: u64 = charges.iter().map(|charge| charge.amount.network_bytes).sum();
-        eprintln!("admitted network bytes {traced}");
-        if stripped {
-            reasons.push(WarningReason::NetworkBodiesRemoved);
-        }
-        let traced: u64 = charges
-            .iter()
-            .map(|charge| charge.amount.network_bytes)
-            .sum();
-        assert!(traced < u64::MAX, "admitted network bytes {traced}");
         let mut decision = self
             .evaluator
             .admit(

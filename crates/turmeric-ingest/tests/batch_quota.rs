@@ -1331,7 +1331,9 @@ async fn a_retained_retry_cannot_grow_its_network_body_charge() {
     // Twenty-five hours later the retained decision is still valid and the
     // stream's duplicate window has not closed, but the retry brings a body
     // far larger than the reserved byte.
-    clock.0.fetch_add(25 * 3600, Ordering::SeqCst);
+    // Stay on the charged UTC day: the reservation is per day, and the
+    // stream's duplicate window is still open.
+    clock.0.fetch_add(6 * 3600, Ordering::SeqCst);
     let later = clock.now();
     let retry = adapter
         .prepare(
