@@ -355,9 +355,9 @@ async fn concurrent_misses_for_one_project_share_one_lookup() {
     let mut lookups = Vec::new();
     for _ in 0..8 {
         let cache = cache.clone();
-        lookups.push(tokio::spawn(async move {
-            cache.resolve("shared-key").await
-        }));
+        lookups.push(tokio::spawn(
+            async move { cache.resolve("shared-key").await },
+        ));
     }
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
