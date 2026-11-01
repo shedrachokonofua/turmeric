@@ -665,7 +665,13 @@ fn channel_identities(batch: &Prepared, channel: SubjectKind) -> Vec<(Contributi
 fn apply_projection(
     channels: &mut Channels,
     by_identity: &HashMap<Contribution, Charge>,
-    bodies: &HashMap<Uuid, (Option<turmeric_protocol::ingested::IngestedBody>, Option<turmeric_protocol::ingested::IngestedBody>)>,
+    bodies: &HashMap<
+        Uuid,
+        (
+            Option<turmeric_protocol::ingested::IngestedBody>,
+            Option<turmeric_protocol::ingested::IngestedBody>,
+        ),
+    >,
     measured: &HashMap<Uuid, u64>,
 ) -> usize {
     let mut kept = keep_retained(

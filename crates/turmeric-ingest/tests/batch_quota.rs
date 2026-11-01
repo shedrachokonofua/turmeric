@@ -1769,7 +1769,13 @@ async fn a_changed_network_payload_after_eviction_is_a_conflict() {
         )
     };
     let first = adapter
-        .prepare(project, body("b", "https://q.test/api"), RequestFacts::default(), start, 65536)
+        .prepare(
+            project,
+            body("b", "https://q.test/api"),
+            RequestFacts::default(),
+            start,
+            65536,
+        )
         .await
         .unwrap();
     assert_eq!(first.decision(), Decision::Accepted);
