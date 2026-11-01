@@ -271,6 +271,11 @@ struct State {
     loaded: Option<DateTime<Utc>>,
     baseline: HashMap<NaiveDate, Counters>,
     reservations: HashMap<(Contribution, NaiveDate), Reservation>,
+    /// Every day each identity holds a reservation on. Admission checks an
+    /// incoming identity against its own reservations only; scanning the flat
+    /// map instead made the check cost grow with the retained workload, so a
+    /// 200-batch burst spent seconds of ingest CPU on the last batches.
+    reservation_days: HashMap<Contribution, Vec<NaiveDate>>,
     /// Sum of `reservations[*].residual`, maintained at every residual change
     /// so admission does not scan the retained set.
     reserved: HashMap<NaiveDate, Counters>,
@@ -453,7 +458,8 @@ impl Evaluator {
                             || reservation.charge.day >= cutoff)
                     })
                     .collect::<Vec<_>>();
-                for (_, reservation) in removed {
+                for (key, reservation) in removed {
+                    state.forget_reservation(&key);
                     state.retotal(
                         reservation.charge.day,
                         reservation.residual,
@@ -504,11 +510,14 @@ impl Evaluator {
             let mut seen = HashSet::new();
             for charge in &charges {
                 ensure!(seen.insert(&charge.identity), "duplicate contribution");
-                for known in state
-                    .reservations
-                    .values()
-                    .filter(|known| known.charge.identity == charge.identity)
-                {
+                let Some(days) = state.reservation_days.get(&charge.identity) else {
+                    continue;
+                };
+                for day in days {
+                    let known = state
+                        .reservations
+                        .get(&(charge.identity.clone(), *day))
+                        .ok_or_else(|| anyhow::anyhow!("reservation index out of sync"))?;
                     ensure!(
                         known.charge.same_record(charge)
                             && (known.charge.amount == charge.amount
@@ -578,6 +587,10 @@ impl Evaluator {
                         .checked_add(1)
                         .ok_or_else(|| anyhow::anyhow!("generation overflow"))?;
                     let generation = state.generation;
+                    state.reservation_days
+                        .entry(charge.identity.clone())
+                        .or_default()
+                        .push(charge.day);
                     state.reservations.insert(
                         (charge.identity.clone(), charge.day),
                         Reservation {
@@ -833,6 +846,21 @@ struct Frozen {
 }
 
 impl State {
+    /// Keeps [`State::reservation_days`] exact whenever a reservation is
+    /// dropped. Removing an identity's last day removes the identity.
+    fn forget_reservation(&mut self, key: &(Contribution, NaiveDate)) {
+        let empty = match self.reservation_days.get_mut(&key.0) {
+            Some(days) => {
+                days.retain(|day| *day != key.1);
+                days.is_empty()
+            }
+            None => false,
+        };
+        if empty {
+            self.reservation_days.remove(&key.0);
+        }
+    }
+
     fn is_fresh(&self, now: DateTime<Utc>) -> bool {
         self.loaded
             .is_some_and(|loaded| now >= loaded && now.signed_duration_since(loaded) < CACHE_TTL)
@@ -855,7 +883,8 @@ impl State {
                         || reservation.charge.day >= cutoff)
                 })
                 .collect::<Vec<_>>();
-            for (_, reservation) in removed {
+            for (key, reservation) in removed {
+                self.forget_reservation(&key);
                 self.retotal(
                     reservation.charge.day,
                     reservation.residual,
