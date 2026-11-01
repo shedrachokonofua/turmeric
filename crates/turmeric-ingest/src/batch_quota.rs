@@ -199,13 +199,11 @@ impl Adapter {
                 ))
             })
             .collect();
-        debug_assert!(
-            bodies.values().all(|(request, response)| request.is_some()
-                || response.is_some()
-                || true),
-            "bodies: {}",
-            bodies.len()
-        );
+        let captured: u64 = bodies
+            .values()
+            .map(|(request, response)| body_bytes(request.as_ref(), response.as_ref()))
+            .sum();
+        assert!(captured < u64::MAX, "captured {captured}");
         for record in &mut input.batch.network {
             record.request_body = None;
             record.response_body = None;
