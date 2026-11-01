@@ -258,12 +258,17 @@ from 12,299 to 14,646 bytes (+2,347 bytes).
 
 Ingest uses the unverified token `project` (the control plane's
 `ch_project_id`) only to resolve a project; MAC verification uses only that
-project's key ring. Origins and keys share a bounded, per-process cache entry
-with a 60-second TTL, including negative entries for unknown projects. Negative
-entries live in a separate bounded map, so unauthenticated junk lookups cannot
-evict a cached project; concurrent misses for one project share a single-flight
-lookup, and concurrent database misses are bounded. A miss that cannot start
-within a short timeout returns 503 without delaying cache hits. Rotation
+project's key ring. Project ids outside `^[a-z0-9_-]{1,64}$` cannot name a
+row and are answered without a lookup. Origins and keys share a bounded,
+per-process cache entry with a 60-second TTL, including negative entries for
+unknown projects. Negative entries live in a separate bounded map, so
+unauthenticated junk lookups cannot evict a cached project; concurrent misses
+for one project share a single-flight lookup that runs to completion even when
+the request that started it disconnects, and concurrent database misses are
+bounded. The cache lock is taken only for constant-time reads and writes, never
+across a database round trip, so a stalled lookup cannot delay a cache hit. A
+miss that cannot start within a short timeout returns 503 without delaying
+cache hits. Rotation
 retains previous keys; explicit revocation deletes an inactive key. New keys,
 revocations, origin edits and newly created projects propagate within 60 seconds
 plus the next lookup's database latency; expired entries are not served on a

@@ -378,3 +378,57 @@ async fn concurrent_misses_for_one_project_share_one_lookup() {
     }
     drop_database(&admin, &database).await;
 }
+
+/// Cancelling the request that started a lookup must not start a second one:
+/// a bodiless request dropped by its client cannot split the flight.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelling_the_starting_caller_keeps_one_lookup() {
+    let Some((c, admin, database)) = isolated_database().await else {
+        return;
+    };
+    let cache = Arc::new(ProjectCache::new(c.clone()));
+    let mut lock = c.pool().acquire().await.unwrap();
+    sqlx::query("BEGIN").execute(&mut *lock).await.unwrap();
+    sqlx::query("LOCK TABLE projects IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+
+    let starter = tokio::spawn({
+        let cache = cache.clone();
+        async move { cache.resolve("cancelled-key").await }
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if blocked_lookups(&admin, &database).await > 0 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the miss never reached the lock");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let waiter = tokio::spawn({
+        let cache = cache.clone();
+        async move { cache.resolve("cancelled-key").await }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // The client that started the lookup disconnects. Its waiter, and a third
+    // caller arriving after the cancellation, must join the same lookup.
+    starter.abort();
+    let late = tokio::spawn({
+        let cache = cache.clone();
+        async move { cache.resolve("cancelled-key").await }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let blocked = blocked_lookups(&admin, &database).await;
+    assert_eq!(
+        blocked, 1,
+        "a cancelled starter left {blocked} lookups for one project"
+    );
+
+    sqlx::query("ROLLBACK").execute(&mut *lock).await.unwrap();
+    drop(lock);
+    assert!(waiter.await.unwrap().unwrap().is_none());
+    assert!(late.await.unwrap().unwrap().is_none());
+    drop_database(&admin, &database).await;
+}
