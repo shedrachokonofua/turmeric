@@ -120,6 +120,10 @@ pub struct Charge {
     pub identity: Contribution,
     pub payload: Fingerprint,
     pub day: NaiveDate,
+    /// The retained record time the day came from. Batch retries keep it when
+    /// their record metadata has expired or been evicted; replay charges do
+    /// not need it.
+    pub retained_ts: Option<DateTime<Utc>>,
     pub amount: Counters,
 }
 
@@ -168,6 +172,7 @@ impl Charge {
             identity,
             payload,
             day: retained_ts.date_naive(),
+            retained_ts: Some(retained_ts),
             amount,
         }
     }
@@ -809,6 +814,25 @@ impl Evaluator {
             .get(&(charge.identity.clone(), charge.day))
             .filter(|reservation| reservation.charge.same_record(charge))
             .map(|reservation| reservation.charge.clone())
+    }
+
+    /// The reservation a retry must keep when its retained record metadata is
+    /// gone. The day is the evaluator's own index, not a caller guess: a
+    /// record retained on day D is still reserved there on day D+2.
+    pub(crate) async fn retained_reservation(
+        &self,
+        id: Uuid,
+        ch_project: &str,
+        identity: &Contribution,
+        payload: Fingerprint,
+    ) -> Option<Charge> {
+        let project = self.project(id, ch_project).await;
+        let state = project.state.lock().await;
+        let days = state.reservation_days.get(identity)?;
+        days.iter().find_map(|day| {
+            let reservation = state.reservations.get(&(identity.clone(), *day))?;
+            (reservation.charge.payload == payload).then(|| reservation.charge.clone())
+        })
     }
 
     /// Today's limits and the day's projected usage: durable totals plus every

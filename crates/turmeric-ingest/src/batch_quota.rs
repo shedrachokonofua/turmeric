@@ -167,7 +167,8 @@ impl Adapter {
                 .retention
                 .record(&Key::record(project, &ch_project, identity.clone()), now)
             {
-                let charge = Charge::at(identity, known.payload, known.ts, Counters::default());
+                let charge =
+                    Charge::at(identity, known.payload, known.ts, Counters::default());
                 if let Some(charge) = self
                     .evaluator
                     .retained_charge(project, &ch_project, &charge)
@@ -177,41 +178,12 @@ impl Adapter {
                 }
             }
         }
-        let remove_bodies = limits
+        let exhausted = limits
             .network_body_bytes
-            .is_some_and(|limit| usage.network_body_bytes >= limit)
-            && input.batch.network.iter().any(|record| {
-                !Uuid::parse_str(&record.uuid).is_ok_and(|id| reserved_network.contains_key(&id))
-                    && (record.request_body.is_some() || record.response_body.is_some())
-            });
+            .is_some_and(|limit| usage.network_body_bytes >= limit);
         let mut reasons = Vec::new();
-        if remove_bodies {
-            reasons.push(WarningReason::NetworkBodiesRemoved);
-        }
         let mut input = input;
-        if remove_bodies
-            || reserved_network
-                .values()
-                .any(|charge| charge.amount.network_bytes == 0)
-        {
-            for record in &mut input.batch.network {
-                let retained = Uuid::parse_str(&record.uuid)
-                    .ok()
-                    .and_then(|id| reserved_network.get(&id));
-                if retained.is_some_and(|charge| charge.amount.network_bytes == 0)
-                    || (remove_bodies && retained.is_none())
-                {
-                    record.request_body = None;
-                    record.response_body = None;
-                }
-            }
-        }
-        // Decide projections on metadata-only normalized input. Bodies are
-        // measured separately, never passed through normalization when removed.
-        let mut channels = input
-            .project(false, true)
-            .normalize(facts, received_at)
-            .map_err(|error| anyhow::anyhow!("{}", error.error_key()))?;
+        // Bodies are measured separately, never passed through normalization.
         let bodies: HashMap<_, _> = input
             .batch
             .network
@@ -227,6 +199,16 @@ impl Adapter {
                 ))
             })
             .collect();
+        for record in &mut input.batch.network {
+            record.request_body = None;
+            record.response_body = None;
+        }
+        // Decide projections on metadata-only normalized input. Bodies are
+        // measured separately, never passed through normalization when removed.
+        let mut channels = input
+            .project(false, true)
+            .normalize(facts, received_at)
+            .map_err(|error| anyhow::anyhow!("{}", error.error_key()))?;
         let mut charges: Vec<Charge> = Vec::new();
         let mut records = Vec::new();
         let mut seen = HashSet::new();
@@ -241,6 +223,22 @@ impl Adapter {
                     if let Some(known) = &known {
                         ensure!(known.payload == payload, "record payload conflict");
                         record.ts = known.ts;
+                    } else if let Some(reserved) = self
+                        .evaluator
+                        .retained_reservation(project, &ch_project, &identity, payload)
+                        .await
+                    {
+                        // The record's metadata is gone but its reservation
+                        // survives. Keep the reserved day and amount; the
+                        // retry is not a new admission.
+                        record.ts = reserved.retained_ts.unwrap_or_else(|| {
+                            reserved.day.and_time(NaiveTime::MIN).and_utc()
+                        });
+                        if let Contribution::Network(id) = &identity
+                            && reserved.amount.network_bytes == 0
+                        {
+                            reserved_network.insert(*id, reserved.clone());
+                        }
                     }
                     let amount = ($amount)(&*record);
                     charges.push(Charge::at(identity.clone(), payload, record.ts, amount));
@@ -293,21 +291,50 @@ impl Adapter {
         collect!(&mut channels.vitals.records, Vital, |_| {
             Counters::default()
         });
+        // A body is published only when the charge that will be admitted
+        // covers it. An exhausted day strips new identities; a surviving
+        // reservation keeps its own amount, so an evicted record's retry
+        // cannot change it.
+        let mut stripped = false;
         for record in &mut channels.network.records {
-            if let Some((request, response)) = bodies.get(&record.uuid) {
+            let reserved = reserved_network.get(&record.uuid).cloned();
+            let offered = bodies
+                .get(&record.uuid)
+                .map(|(request, response)| body_bytes(request.as_ref(), response.as_ref()))
+                .unwrap_or(0);
+            let covered = reserved
+                .as_ref()
+                .is_some_and(|charge| offered <= charge.amount.network_bytes);
+            let publish = if reserved.is_some() {
+                covered
+            } else {
+                !exhausted && offered > 0
+            };
+            if offered > 0 && !publish {
+                stripped = true;
+            }
+            if publish && let Some((request, response)) = bodies.get(&record.uuid) {
                 record.request_body = request.clone();
                 record.response_body = response.clone();
             }
-        }
-        // Refuse before reserving when the batch cannot be published whole.
-        pipeline::outbound(&channels, max_payload)
-            .map_err(|error| anyhow::anyhow!("{}", error.error_key()))?;
-        for charge in &mut charges {
-            if let Contribution::Network(id) = &charge.identity
-                && let Some(retained) = reserved_network.get(id)
+            if let Some(reserved) = reserved {
+                reserved_network.insert(record.uuid, reserved.clone());
+                if let Some(charge) = charges
+                    .iter_mut()
+                    .find(|charge| charge.identity == Contribution::Network(record.uuid))
+                {
+                    *charge = reserved;
+                }
+            } else if !publish
+                && let Some(charge) = charges
+                    .iter_mut()
+                    .find(|charge| charge.identity == Contribution::Network(record.uuid))
             {
-                *charge = retained.clone();
+                charge.amount.network_bytes = 0;
             }
+        }
+        if stripped {
+            reasons.push(WarningReason::NetworkBodiesRemoved);
         }
         let mut decision = self
             .evaluator
@@ -446,6 +473,12 @@ impl Adapter {
                 ),
             );
         }
+        let measured: HashMap<_, _> = bodies
+            .iter()
+            .map(|(uuid, (request, response))| {
+                (*uuid, body_bytes(request.as_ref(), response.as_ref()))
+            })
+            .collect();
         for record in &mut input.batch.network {
             record.request_body = None;
             record.response_body = None;
@@ -459,7 +492,7 @@ impl Adapter {
             let Some(charge) = by_identity.get(&identity) else {
                 return false;
             };
-            record.ts = self.retained_ts(project, ch_project, charge, record.ts, now);
+            record.ts = self.retained_ts(project, ch_project, charge, now);
             kept += 1;
             true
         });
@@ -468,8 +501,16 @@ impl Adapter {
             let Some(charge) = by_identity.get(&identity) else {
                 return false;
             };
-            record.ts = self.retained_ts(project, ch_project, charge, record.ts, now);
-            if let Some((request, response)) = bodies.get(&record.uuid) {
+            record.ts = self.retained_ts(project, ch_project, charge, now);
+            // A retry may not grow the retained body charge: the retained
+            // decision is not re-admitted, so a larger body would publish
+            // bytes the quota never reserved. The first attempt's body, or
+            // none, stays.
+            if charge.amount.network_bytes > 0
+                && measured.get(&record.uuid).copied().unwrap_or(0)
+                    <= charge.amount.network_bytes
+                && let Some((request, response)) = bodies.get(&record.uuid)
+            {
                 record.request_body = request.clone();
                 record.response_body = response.clone();
             }
@@ -481,7 +522,7 @@ impl Adapter {
             let Some(charge) = by_identity.get(&identity) else {
                 return false;
             };
-            record.ts = self.retained_ts(project, ch_project, charge, record.ts, now);
+            record.ts = self.retained_ts(project, ch_project, charge, now);
             kept += 1;
             true
         });
@@ -490,7 +531,7 @@ impl Adapter {
             let Some(charge) = by_identity.get(&identity) else {
                 return false;
             };
-            record.ts = self.retained_ts(project, ch_project, charge, record.ts, now);
+            record.ts = self.retained_ts(project, ch_project, charge, now);
             kept += 1;
             true
         });
@@ -509,15 +550,14 @@ impl Adapter {
         })
     }
 
-    /// A record's retained timestamp while its record entry is retained.
-    /// Without it, the retained charge day still governs: a re-normalized
-    /// retry may not move a charge to another day.
+    /// The first attempt's record time. The charge carries it, so a matching
+    /// retry keeps it after the record's own metadata expires or is evicted;
+    /// the still-resident record entry wins when both are present.
     fn retained_ts(
         &self,
         project: Uuid,
         ch_project: &str,
         charge: &Charge,
-        ts: DateTime<Utc>,
         now: DateTime<Utc>,
     ) -> DateTime<Utc> {
         if let Some(known) = self.retention.record(
@@ -526,11 +566,9 @@ impl Adapter {
         ) {
             return known.ts;
         }
-        if ts.date_naive() == charge.day {
-            ts
-        } else {
-            charge.day.and_time(ts.time()).and_utc()
-        }
+        charge
+            .retained_ts
+            .unwrap_or_else(|| charge.day.and_time(NaiveTime::MIN).and_utc())
     }
 
     /// Serial publication with per-channel outcomes. Each non-empty channel is
@@ -648,6 +686,19 @@ fn redacted_body(
         truncated: body.truncated,
         original_size: body.original_size,
     }
+}
+
+/// Redacted stored bytes of one record's request and response bodies.
+fn body_bytes(
+    request: Option<&turmeric_protocol::ingested::IngestedBody>,
+    response: Option<&turmeric_protocol::ingested::IngestedBody>,
+) -> u64 {
+    [request, response]
+        .into_iter()
+        .flatten()
+        .filter_map(|body| body.body.as_ref())
+        .map(|body| body.len() as u64)
+        .sum()
 }
 
 /// Normalize redaction and payload validation without attempt-dependent age

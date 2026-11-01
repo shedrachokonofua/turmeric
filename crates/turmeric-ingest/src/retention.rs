@@ -146,6 +146,23 @@ impl Retention {
         self.capacity
     }
 
+    /// Lower the byte bound and evict until the retained entries fit. Tests
+    /// use it to drop metadata the evaluator's reservations still account for.
+    #[cfg(test)]
+    pub(crate) fn shrink(&self, capacity: usize, now: DateTime<Utc>) {
+        let mut state = self.lock();
+        state.sweep(now);
+        while state.bytes > capacity {
+            let Some((_, oldest)) = state.lru.pop_first() else {
+                break;
+            };
+            state.remove(&oldest);
+        }
+        let bytes = state.bytes;
+        drop(state);
+        self.report(bytes);
+    }
+
     /// Accounted bytes of every retained entry, expired or not. Expired
     /// entries are still resident until the next lookup or insertion sweeps
     /// them, so counting them keeps the gauge honest about held memory.

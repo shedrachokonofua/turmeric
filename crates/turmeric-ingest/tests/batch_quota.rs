@@ -1281,3 +1281,228 @@ async fn the_adapter_updates_the_retained_bytes_gauge() {
     assert_eq!(gauge, retention.retained_bytes() as u64);
     assert!(gauge > 0);
 }
+
+#[tokio::test]
+async fn a_retained_retry_cannot_grow_its_network_body_charge() {
+    let start: DateTime<Utc> = "2026-10-27T12:00:00Z".parse().unwrap();
+    let clock = Arc::new(Time(AtomicI64::new(start.timestamp())));
+    let evaluator = Arc::new(Evaluator::new(
+        Arc::new(Data(Quota {
+            network_body_bytes: Some(1),
+            ..Quota::default()
+        })),
+        clock.clone(),
+    ));
+    let adapter = Adapter::new(evaluator.clone(), clock.clone(), retention(DEFAULT_RETENTION));
+    let project = Uuid::new_v4();
+    let id = Uuid::new_v4();
+    let first = adapter
+        .prepare(
+            project,
+            validated_json(
+                "p",
+                "s",
+                start,
+                batch(
+                    "b",
+                    start,
+                    1,
+                    vec![],
+                    vec![network(id, start, "https://q.test/api", Some("a"))],
+                    vec![],
+                ),
+            ),
+            RequestFacts::default(),
+            start,
+            65536,
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.decision(), Decision::Accepted);
+    assert_eq!(
+        evaluator
+            .projected(project, "p")
+            .await
+            .unwrap()
+            .1
+            .network_body_bytes,
+        1
+    );
+    // Twenty-five hours later the retained decision is still valid and the
+    // stream's duplicate window has not closed, but the retry brings a body
+    // far larger than the reserved byte.
+    clock.0.fetch_add(25 * 3600, Ordering::SeqCst);
+    let later = clock.now();
+    let retry = adapter
+        .prepare(
+            project,
+            validated_json(
+                "p",
+                "s",
+                later,
+                batch(
+                    "b",
+                    later,
+                    2,
+                    vec![],
+                    vec![network(id, start, "https://q.test/api", Some(&"b".repeat(50_000)))],
+                    vec![],
+                ),
+            ),
+            RequestFacts::default(),
+            later,
+            65536,
+        )
+        .await
+        .unwrap();
+    assert_eq!(retry.decision(), Decision::Accepted);
+    assert!(retry.channels().network.records[0].request_body.is_none());
+    assert_eq!(
+        evaluator
+            .projected(project, "p")
+            .await
+            .unwrap()
+            .1
+            .network_body_bytes,
+        1
+    );
+}
+
+#[tokio::test]
+async fn evicted_record_metadata_keeps_the_reserved_network_charge() {
+    let start: DateTime<Utc> = "2026-10-27T12:00:00Z".parse().unwrap();
+    let clock = Arc::new(Time(AtomicI64::new(start.timestamp())));
+    let evaluator = Arc::new(Evaluator::new(
+        Arc::new(Data(Quota {
+            network_body_bytes: Some(5),
+            ..Quota::default()
+        })),
+        clock.clone(),
+    ));
+    // Room for the first record's metadata, not the second's.
+    let retention = retention(1 << 20);
+    let adapter = Adapter::new(evaluator.clone(), clock.clone(), retention.clone());
+    let project = Uuid::new_v4();
+    let id = Uuid::new_v4();
+    let body = |batch_id: &str| {
+        validated_json(
+            "p",
+            "s",
+            start,
+            batch(
+                batch_id,
+                start,
+                1,
+                vec![],
+                vec![network(id, start, "https://q.test/api", Some("hello"))],
+                vec![],
+            ),
+        )
+    };
+    let first = adapter
+        .prepare(project, body("b"), RequestFacts::default(), start, 65536)
+        .await
+        .unwrap();
+    assert_eq!(first.decision(), Decision::Accepted);
+    assert_eq!(
+        first.channels().network.records[0]
+            .request_body
+            .as_ref()
+            .unwrap()
+            .body
+            .as_deref(),
+        Some("hello")
+    );
+    // Evict the retained metadata while the evaluator's reservation survives.
+    retention.shrink(0, start);
+    assert_eq!(retention.retained_bytes(), 0);
+    // The record key is gone: the adapter must still honour the reservation.
+    let retry = adapter
+        .prepare(project, body("repacked"), RequestFacts::default(), start, 65536)
+        .await
+        .unwrap();
+    assert_eq!(retry.decision(), Decision::Accepted);
+    assert_eq!(
+        retry.channels().network.records[0]
+            .request_body
+            .as_ref()
+            .unwrap()
+            .body
+            .as_deref(),
+        Some("hello")
+    );
+    assert_eq!(
+        evaluator
+            .projected(project, "p")
+            .await
+            .unwrap()
+            .1
+            .network_body_bytes,
+        5
+    );
+    let fresh = adapter
+        .prepare(
+            project,
+            validated_json(
+                "p",
+                "s",
+                start,
+                batch(
+                    "fresh",
+                    start,
+                    1,
+                    vec![],
+                    vec![network(Uuid::new_v4(), start, "https://q.test/new", Some("world"))],
+                    vec![],
+                ),
+            ),
+            RequestFacts::default(),
+            start,
+            65536,
+        )
+        .await
+        .unwrap();
+    assert!(fresh.channels().network.records[0].request_body.is_none());
+    assert_eq!(
+        fresh.reasons(),
+        &[turmeric_protocol::warnings::WarningReason::NetworkBodiesRemoved]
+    );
+}
+
+#[tokio::test]
+async fn a_retained_batch_keeps_record_timestamps_after_record_expiry() {
+    let received: DateTime<Utc> = "2026-10-27T00:30:00Z".parse().unwrap();
+    let record_ts: DateTime<Utc> = "2026-10-25T23:45:00Z".parse().unwrap();
+    let clock = Arc::new(Time(AtomicI64::new(received.timestamp())));
+    let evaluator = Arc::new(Evaluator::new(Arc::new(events_limited()), clock.clone()));
+    let adapter = Adapter::new(evaluator, clock.clone(), retention(DEFAULT_RETENTION));
+    let project = Uuid::new_v4();
+    let id = Uuid::new_v4();
+    let first = adapter
+        .prepare(
+            project,
+            validated_wire("p", "b", id, "a", [record_ts, received, received], 1),
+            RequestFacts::default(),
+            received,
+            65536,
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.channels().events.events[0].ts, record_ts);
+    // The record's metadata expires at charge day + 3; the batch decision
+    // lives 48 hours. Retry in the gap between them.
+    let retry_at: DateTime<Utc> = "2026-10-29T00:01:00Z".parse().unwrap();
+    clock.0.store(retry_at.timestamp(), Ordering::SeqCst);
+    let retry = adapter
+        .prepare(
+            project,
+            validated_wire("p", "b", id, "a", [record_ts, retry_at, retry_at], 2),
+            RequestFacts::default(),
+            retry_at,
+            65536,
+        )
+        .await
+        .unwrap();
+    assert_eq!(retry.decision(), first.decision());
+    assert_eq!(retry.channels().events.events[0].ts, record_ts);
+}
