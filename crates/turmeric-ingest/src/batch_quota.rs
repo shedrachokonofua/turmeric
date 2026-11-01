@@ -23,7 +23,7 @@
 //! is admitted again, so byte pressure never turns it into a conflict.
 
 use std::{
-    collections::{HashMap, HashSet, hash_map::Entry},
+    collections::{HashMap, HashSet},
     sync::Arc,
 };
 
@@ -174,7 +174,7 @@ impl Adapter {
                     .retained_variant(project, &ch_project, &request, fingerprint)
                     .await
                 {
-                    Some((charges, decision)) => {
+                    Some((charges, _)) => {
                         // Eviction is a new admission of the projection the
                         // first attempt was decided on. Admitting it again
                         // adds no variant, and keeps the retry from being
@@ -732,14 +732,16 @@ fn keep_retained<T>(
             continue;
         };
         let exact = charge.retained_ts == Some(ts(record));
-        match admitted.entry(id) {
-            Entry::Vacant(slot) => {
-                slot.insert((index, exact));
+        match admitted.get_mut(&id) {
+            None => {
+                admitted.insert(id, (index, exact));
             }
-            Entry::Occupied(mut slot) if exact && !slot.get().1 => {
-                slot.insert((index, exact));
+            Some((_, true)) => {}
+            Some(slot) => {
+                if exact {
+                    *slot = (index, true);
+                }
             }
-            Entry::Occupied(_) => {}
         }
     }
     let keep: HashSet<usize> = admitted.into_values().map(|(index, _)| index).collect();
