@@ -587,7 +587,8 @@ impl Evaluator {
                         .checked_add(1)
                         .ok_or_else(|| anyhow::anyhow!("generation overflow"))?;
                     let generation = state.generation;
-                    state.reservation_days
+                    state
+                        .reservation_days
                         .entry(charge.identity.clone())
                         .or_default()
                         .push(charge.day);
