@@ -420,8 +420,8 @@ Replay lifecycle:
 
 - The adapter retains the first authenticated chunk and decision for its
   process lifetime, including rejected chunks. Fingerprints include the logical
-  chunk payload and `first_ts`/`last_ts`, but not receipt time. Changed payload
-  under the same chunk identity conflicts.
+  chunk payload and the client's `first_ts`/`last_ts`, but not receipt time.
+  Changed payload under the same chunk identity conflicts.
 - Before writes, HEAD recovers the exact ciphertext size and assets whose
   accounting-owner metadata names this chunk. Reserve ciphertext (plaintext
   length + 28 when absent), owned assets, and every absent asset. This is an
