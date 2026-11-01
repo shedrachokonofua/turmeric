@@ -1135,7 +1135,11 @@ async fn http_replay_cap_rejects_second_chunk_sharing_utc_day() {
 
     let chunk1_id = Uuid::new_v4();
     let body1 = chunk_body(chunk1_id, first_ts_1, first_ts_1, now);
-    assert!(body1.len() >= 800, "chunk is {len} bytes", len = body1.len());
+    assert!(
+        body1.len() >= 800,
+        "chunk is {len} bytes",
+        len = body1.len()
+    );
 
     let (status1, res1) = post_replay(&world.ingest, &world.ch_project, body1).await;
     assert_eq!(status1, StatusCode::OK, "{res1}");
