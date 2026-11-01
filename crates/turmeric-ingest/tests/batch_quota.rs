@@ -13,7 +13,7 @@ use turmeric_ingest::{
     retention::Retention,
 };
 use turmeric_protocol::SubjectKind;
-use turmeric_store::usage::{DayRange, Evidence, Quota, Usage};
+use turmeric_store::usage::{Contribution, DayRange, Evidence, Quota, Usage};
 use uuid::Uuid;
 
 /// The default `[ingest] quota_retention_bytes`, isolated per test.
