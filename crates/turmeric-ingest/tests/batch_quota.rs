@@ -1256,3 +1256,28 @@ async fn ten_thousand_large_batches_stay_within_the_byte_budget() {
     }
     assert!(retention.retained_bytes() <= capacity);
 }
+
+#[tokio::test]
+async fn the_adapter_updates_the_retained_bytes_gauge() {
+    let start: DateTime<Utc> = "2026-10-27T12:00:00Z".parse().unwrap();
+    let clock = Arc::new(Time(AtomicI64::new(start.timestamp())));
+    let evaluator = Arc::new(Evaluator::new(Arc::new(events_limited()), clock.clone()));
+    let metrics = turmeric_telemetry::Metrics::in_memory();
+    let retention = Arc::new(Retention::new(1 << 20, metrics.clone()));
+    let adapter = Adapter::new(evaluator, clock, retention.clone());
+    adapter
+        .prepare(
+            Uuid::new_v4(),
+            validated("p", "b", Uuid::new_v4(), "a", start, start, 1),
+            RequestFacts::default(),
+            start,
+            65536,
+        )
+        .await
+        .unwrap();
+    let gauge = metrics
+        .snapshot()
+        .gauge("turmeric.ingest.quota_retained_bytes", &[]);
+    assert_eq!(gauge, retention.retained_bytes() as u64);
+    assert!(gauge > 0);
+}

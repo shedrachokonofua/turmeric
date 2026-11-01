@@ -35,6 +35,7 @@ pub struct ServeSettings {
 }
 
 /// Connects, ensures the stream, and serves until `shutdown` resolves.
+///
 /// `max_payload` is read after connecting, because the client only learns the
 /// server's limit from the INFO handshake.
 pub async fn serve(
