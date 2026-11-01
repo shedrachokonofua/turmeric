@@ -400,8 +400,10 @@ Batch lifecycle:
   are never retained. Identical logical retries re-normalize the incoming body
   and return the retained decision, ordered charges, charge days, record
   timestamps and reasons unchanged, including rejections after a limit
-  increase or release. Their attempt, request enrichment and bodies come from
-  the retry. Changed logical payload under a retained batch ID is a conflict.
+  increase or release. Their attempt and request enrichment come from the
+  retry; a network body is republished only when its redacted byte length fits
+  the retained charge, so a retry cannot grow a reserved body. Changed logical
+  payload under a retained batch ID is a conflict.
 - Batch request and per-record retention share one process-wide, byte-accounted
   budget configured by `[ingest] quota_retention_bytes` (default 64 MiB, at
   least 1). Request decisions expire 48 hours after first preparation; record
