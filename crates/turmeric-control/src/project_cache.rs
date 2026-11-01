@@ -33,8 +33,18 @@ const PERMIT_TIMEOUT: Duration = Duration::from_millis(500);
 type Lookup = Result<Option<Arc<ProjectVerification>>>;
 /// One shared lookup per project: the handle of a task spawned on the runtime.
 /// Dropping a caller — a client disconnect — neither aborts the query nor
-/// unregisters the flight while another caller still needs it.
-type Flight = futures_util::future::Shared<tokio::task::JoinHandle<Lookup>>;
+/// unregisters the flight while another caller still needs it. A task that
+/// panics yields `Error::Unavailable`, which every waiter can clone.
+type Flight = futures_util::future::Shared<
+    futures_util::future::Map<
+        tokio::task::JoinHandle<Lookup>,
+        fn(std::result::Result<Lookup, tokio::task::JoinError>) -> Lookup,
+    >,
+>;
+
+fn joined(result: std::result::Result<Lookup, tokio::task::JoinError>) -> Lookup {
+    result.unwrap_or_else(|_| Err(Error::Unavailable))
+}
 
 /// A capacity-bounded map with a fixed TTL. Insertion order and expiry order
 /// are the same sequence, so a queue of keys evicts and expires the oldest
@@ -219,10 +229,7 @@ impl ProjectCache {
         };
         // The flight is a `Shared` handle: dropping it leaves the spawned task
         // running and registered for the next caller.
-        match flight.await {
-            Ok(result) => result,
-            Err(_) => Err(Error::Unavailable),
-        }
+        flight.await
     }
 
     /// Takes a miss permit and registers the flight that will hold it. A
@@ -265,6 +272,7 @@ impl ProjectCache {
             };
             cache.load(&key).await
         })
+        .map(joined)
         .shared();
         state.inflight.insert(key, flight.clone());
         drop(state);
