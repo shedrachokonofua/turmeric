@@ -6,7 +6,9 @@
 //! out, and what remains is sealed under the session DEK. The caller stores
 //! the objects and publishes the index; this module decides what those are.
 
+use std::collections::HashMap;
 use std::io::Read;
+use std::sync::{LazyLock, Mutex};
 
 use chrono::{DateTime, Utc};
 use flate2::read::GzDecoder;
@@ -14,7 +16,6 @@ use serde::Deserialize;
 use serde_json::Value;
 use turmeric_protocol::replay_assets::{self, DedupeOutcome};
 use turmeric_protocol::replay_index::{IngestedReplayIndex, ReplayChunk};
-use turmeric_store::replay::{self, SessionKey};
 use uuid::Uuid;
 
 use crate::normalize::{self, TS_HORIZON_SECS};
@@ -42,7 +43,46 @@ pub struct ChunkRequest<'a> {
     pub received_at: DateTime<Utc>,
 }
 
-/// The chunk after every check, ready to store and publish.
+/// First corrected timestamps for a chunk identity. The SDK restamps `sent_at`
+/// on every send, so a later correction would move the charge day and the
+/// fingerprint. A retry keeps this record.
+#[derive(Clone, Copy)]
+struct RetainedTimes {
+    first_ts: DateTime<Utc>,
+    last_ts: DateTime<Utc>,
+    received_at: DateTime<Utc>,
+    plaintext: Vec<u8>,
+}
+
+static RETAINED_TIMES: LazyLock<Mutex<HashMap<(String, Uuid), RetainedTimes>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// First corrected timestamps and sealed events of this chunk, if retained.
+fn retained_chunk_times(
+    project_id: &str,
+    chunk_id: Uuid,
+) -> Option<(DateTime<Utc>, DateTime<Utc>, DateTime<Utc>, Vec<u8>)> {
+    RETAINED_TIMES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&(project_id.to_owned(), chunk_id))
+        .map(|times| {
+            (
+                times.first_ts,
+                times.last_ts,
+                times.received_at,
+                times.plaintext.clone(),
+            )
+        })
+}
+
+fn remember_times(project_id: &str, chunk_id: Uuid, times: RetainedTimes) {
+    RETAINED_TIMES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .entry((project_id.to_owned(), chunk_id))
+        .or_insert(times);
+}
 #[derive(Debug, Clone)]
 pub struct AcceptedChunk {
     pub project_id: String,
@@ -156,15 +196,49 @@ pub fn accept(
     }
     let skew_ms = normalize::batch_skew_ms(received_at, chunk.sent_at);
     let horizon = chrono::Duration::seconds(TS_HORIZON_SECS);
-    let first_ts = normalize::corrected_ts(chunk.first_ts, skew_ms, received_at, horizon)
-        .ok_or(ChunkRejection::Malformed)?;
-    let last_ts = normalize::corrected_ts(chunk.last_ts, skew_ms, received_at, horizon)
-        .ok_or(ChunkRejection::Malformed)?;
+    let dedupe = replay_assets::dedupe(&project.project_id, &chunk.events, replay.asset_min_bytes);
+    let plaintext = serde_json::to_vec(&dedupe.events).map_err(|_| ChunkRejection::Malformed)?;
+    let known = retained_chunk_times(&claims.project, chunk.chunk_id);
+    let (first_ts, last_ts, received_at) = if let Some((
+        retained_first,
+        retained_last,
+        retained_received,
+        retained_plaintext,
+    )) = known
+    {
+        // The SDK refreshes `sent_at` on every send of a retained chunk. The
+        // first correction stays when the events still match: a later skew
+        // must not move its charge day or reject it past the horizon. A
+        // changed payload is corrected again, so prepare still conflicts.
+        if retained_plaintext == plaintext {
+            (retained_first, retained_last, retained_received)
+        } else {
+            let first_ts = normalize::corrected_ts(chunk.first_ts, skew_ms, received_at, horizon)
+                .ok_or(ChunkRejection::Malformed)?;
+            let last_ts = normalize::corrected_ts(chunk.last_ts, skew_ms, received_at, horizon)
+                .ok_or(ChunkRejection::Malformed)?;
+            (first_ts, last_ts, received_at)
+        }
+    } else {
+        let first_ts = normalize::corrected_ts(chunk.first_ts, skew_ms, received_at, horizon)
+            .ok_or(ChunkRejection::Malformed)?;
+        let last_ts = normalize::corrected_ts(chunk.last_ts, skew_ms, received_at, horizon)
+            .ok_or(ChunkRejection::Malformed)?;
+        remember_times(
+            &claims.project,
+            chunk.chunk_id,
+            RetainedTimes {
+                first_ts,
+                last_ts,
+                received_at,
+                plaintext: plaintext.clone(),
+            },
+        );
+        (first_ts, last_ts, received_at)
+    };
     if last_ts < first_ts || last_ts - first_ts > chrono::Duration::seconds(SESSION_MAX_AGE_SECS) {
         return Err(ChunkRejection::Malformed);
     }
-    let dedupe = replay_assets::dedupe(&project.project_id, &chunk.events, replay.asset_min_bytes);
-    let plaintext = serde_json::to_vec(&dedupe.events).map_err(|_| ChunkRejection::Malformed)?;
     Ok(AcceptedChunk {
         project_id: claims.project,
         session_id: chunk.session_id,
@@ -513,5 +587,11 @@ mod tests {
         let accepted_skew = run_with(t1, t2, sent_ahead).unwrap();
         assert_eq!(accepted_skew.first_ts, t1 - chrono::Duration::seconds(10));
         assert_eq!(accepted_skew.last_ts, t2 - chrono::Duration::seconds(10));
+        // A later send restamps sent_at. The first correction is retained.
+        let later = received_at + chrono::Duration::hours(30);
+        let retained = run_with(t1, t2, later).unwrap();
+        assert_eq!(retained.first_ts, accepted_skew.first_ts);
+        assert_eq!(retained.last_ts, accepted_skew.last_ts);
+        assert_eq!(retained.received_at, received_at);
     }
 }

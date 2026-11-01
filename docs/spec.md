@@ -451,7 +451,9 @@ retained batch `ts` or replay `first_ts`, never receipt time. Midnight resets
 the day being projected, not outstanding old-day usage. Replay `first_ts` is
 skew-corrected and clamped to `received_at` within the batch horizon
 [`received_at - 25 h`, `received_at`]: admission reads and charges that corrected
-UTC day, and refresh continues reading days with retained reservations. At the
+UTC day, and refresh continues reading days with retained reservations. A retry
+of the same chunk and events keeps that first correction, including after the
+horizon, because the SDK restamps `sent_at` on every send. At the
 core API, a changed charge day reserves on the new day without cancelling a
 possibly published old-day attempt. Each day has independent evidence/outcomes.
 Adapters instead preserve their retained timestamps as described above.
