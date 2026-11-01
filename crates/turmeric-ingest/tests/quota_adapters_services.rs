@@ -3,8 +3,9 @@
 //! One project and one UTC day carry batch and replay charges at the same
 //! time. The two adapters share one evaluator, so retries, settings changes and
 //! durable evidence must reconcile both dimensions together. A second project
-//! proves that a replay chunk's `first_ts` attributes usage and reservation to
-//! its own UTC day, including a day outside the three-day late-record window.
+//! proves that a replay chunk's corrected `first_ts` attributes usage and
+//! reservation to its own UTC day. That day can be the previous UTC day when
+//! it still sits inside the 25 h horizon; today's projection stays empty.
 //! Tests skip without service environment variables and panic when
 //! `TURMERIC_REQUIRE_SERVICES=1`.
 
@@ -117,11 +118,17 @@ fn token(project: &str, session: &str, at: DateTime<Utc>) -> String {
     )
 }
 
-fn chunk_body(session: &str, id: Uuid, first_ts: DateTime<Utc>, stylesheet: &str) -> String {
-    let stamp = first_ts.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+fn chunk_body(
+    session: &str,
+    id: Uuid,
+    first_ts: DateTime<Utc>,
+    sent_at: DateTime<Utc>,
+    stylesheet: &str,
+) -> String {
+    let stamp = |ts: DateTime<Utc>| ts.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
     json!({
         "session_id": session, "seq": 0, "chunk_id": id,
-        "first_ts": stamp, "last_ts": stamp, "sent_at": stamp,
+        "first_ts": stamp(first_ts), "last_ts": stamp(first_ts), "sent_at": stamp(sent_at),
         "events": [{"type": 2, "data": {"_cssText": stylesheet}}]
     })
     .to_string()
@@ -136,7 +143,9 @@ fn accepted(
     received_at: DateTime<Utc>,
     stylesheet: &str,
 ) -> AcceptedChunk {
-    let body = chunk_body(session, id, first_ts, stylesheet);
+    // sent_at is the receipt clock, so skew is zero and first_ts is kept
+    // (still clamped to the 25 h horizon).
+    let body = chunk_body(session, id, first_ts, received_at, stylesheet);
     replay::accept(
         &Limits {
             max_raw_bytes: 4096,
@@ -768,9 +777,11 @@ async fn batch_and_replay_share_project_day_accounting() {
     );
 }
 
-/// A replay chunk's `first_ts`, not its receipt time, selects the UTC day.
-/// The day is five days old, outside the three-day evidence window, and the
-/// exact cap arithmetic proves the refresh read and retired it there.
+/// A replay chunk's corrected `first_ts`, not its receipt time, selects the
+/// UTC day. Receipt is noon; `first_ts` is 24 h earlier, inside the 25 h
+/// horizon and on the previous UTC day. That day is inside the three-day read
+/// window but is not today, so today's projection stays empty. The exact cap
+/// arithmetic proves the refresh read and retired that previous day.
 #[tokio::test]
 async fn replay_first_ts_attributes_its_own_utc_day() {
     let _services = SERVICES.lock().await;
@@ -803,7 +814,10 @@ async fn replay_first_ts_attributes_its_own_utc_day() {
     ));
     let replay = ReplayAdapter::new(evaluator.clone());
 
-    let old_day = start.date_naive() - ChronoDuration::days(5);
+    // 24 h before noon is yesterday noon: inside the 25 h horizon, and not
+    // today's charge day. sent_at is the receipt clock, so skew is zero and
+    // the corrected first_ts stays on that previous day.
+    let old_day = start.date_naive() - ChronoDuration::days(1);
     let old_first = old_day.and_hms_opt(12, 0, 0).unwrap().and_utc();
     let old_second = old_first + ChronoDuration::hours(1);
     let session = |name: &str| format!("{name}-{}", &Uuid::new_v4().simple().to_string()[..16]);
@@ -884,7 +898,7 @@ async fn replay_first_ts_attributes_its_own_utc_day() {
         "old-day residuals must stay off today's projection"
     );
     println!(
-        "quota adapters: replay first_ts={} charges day {old_day}, outside the read window; today stays 0; exact old-day cap after evidence retirement",
+        "quota adapters: replay first_ts={} charges day {old_day}, inside the 25 h horizon and off today; today stays 0; exact old-day cap after evidence retirement",
         old_first.to_rfc3339()
     );
 }

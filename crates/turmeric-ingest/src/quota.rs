@@ -842,7 +842,8 @@ impl State {
     /// [`RETENTION`], twice the SDK's outbox lifetime. A batch contribution
     /// identity is kept for the day it charges plus two, past the 25 h ts
     /// horizon in which any batch carrying that record can still be admitted.
-    /// Replay accepts any `first_ts`, so replay identities are never dropped.
+    /// Replay `first_ts` is clamped to that same horizon, but a retained replay
+    /// reservation still outlives it, so replay identities are never dropped.
     fn prune(&mut self, now: DateTime<Utc>, loaded: &HashSet<NaiveDate>) {
         let expired = |seen_at: DateTime<Utc>| now.signed_duration_since(seen_at) >= RETENTION;
         self.requests.retain(|_, request| !expired(request.seen_at));

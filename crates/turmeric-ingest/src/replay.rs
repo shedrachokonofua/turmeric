@@ -20,8 +20,9 @@ use uuid::Uuid;
 use crate::normalize::{self, TS_HORIZON_SECS};
 use crate::pipeline::{self, KeyLookup, Limits, ProjectIdentity, Rejection};
 
-/// Maximum age of a session (spec/edge.md). A chunk spanning longer is malformed.
-pub const SESSION_MAX_AGE_SECS: i64 = 24 * 3600;
+/// Session maximum age (`spec/edge.md`). A corrected span longer than this is
+/// malformed even when both ends sit inside the 25 h horizon.
+const SESSION_MAX_AGE_SECS: i64 = 24 * 3600;
 
 /// Replay byte caps; JSON depth and body timeout use the batch settings.
 #[derive(Debug, Clone)]
@@ -159,7 +160,7 @@ pub fn accept(
         .ok_or(ChunkRejection::Malformed)?;
     let last_ts = normalize::corrected_ts(chunk.last_ts, skew_ms, received_at, horizon)
         .ok_or(ChunkRejection::Malformed)?;
-    if last_ts - first_ts > chrono::Duration::seconds(SESSION_MAX_AGE_SECS) {
+    if last_ts < first_ts || last_ts - first_ts > chrono::Duration::seconds(SESSION_MAX_AGE_SECS) {
         return Err(ChunkRejection::Malformed);
     }
     let dedupe = replay_assets::dedupe(&project.project_id, &chunk.events, replay.asset_min_bytes);
