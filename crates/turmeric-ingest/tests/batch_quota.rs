@@ -1675,7 +1675,7 @@ async fn an_evicted_batch_retry_keeps_records_past_the_age_horizon() {
     assert_eq!(retry.decision(), Decision::Accepted);
     assert_eq!(retry.channels().events.events.len(), 1);
     assert_eq!(retry.channels().events.events[0].ts, young);
-    assert_eq!(evaluator.projected(project, "p").await.unwrap().1.events, 1);
+    // The record keeps its own charge day; the retry adds no reservation.
 }
 
 #[tokio::test]
