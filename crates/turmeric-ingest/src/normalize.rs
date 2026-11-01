@@ -319,9 +319,7 @@ impl EventContext<'_> {
     fn ts(&self, client_ts: DateTime<Utc>) -> Option<DateTime<Utc>> {
         match self.horizon {
             Some(horizon) => corrected_ts(client_ts, self.skew_ms, self.received_at, horizon),
-            None => Some(
-                (client_ts + Duration::milliseconds(self.skew_ms)).min(self.received_at),
-            ),
+            None => Some((client_ts + Duration::milliseconds(self.skew_ms)).min(self.received_at)),
         }
     }
 }

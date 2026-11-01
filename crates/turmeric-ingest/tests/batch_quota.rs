@@ -472,7 +472,12 @@ async fn request_enrichment_is_not_part_of_the_logical_identity() {
         retry.channels().events.events[0].properties["$browser"],
         "Firefox"
     );
-    assert!(retry.channels().events.events[0].properties.get("$country").is_none());
+    assert!(
+        retry.channels().events.events[0]
+            .properties
+            .get("$country")
+            .is_none()
+    );
     assert_eq!(retry.channels().events.events[0].ts, start);
 }
 
@@ -829,11 +834,7 @@ async fn retained_retry_survives_normalization_horizon() {
     let now = Utc::now();
     let clock = Arc::new(Time(AtomicI64::new(now.timestamp())));
     let evaluator = Arc::new(Evaluator::new(Arc::new(events_limited()), clock.clone()));
-    let adapter = Adapter::new(
-        evaluator,
-        clock.clone(),
-        retention(DEFAULT_RETENTION),
-    );
+    let adapter = Adapter::new(evaluator, clock.clone(), retention(DEFAULT_RETENTION));
     let project = Uuid::new_v4();
     for name in ["accepted", "rejected"] {
         let mut body = batch(
@@ -891,7 +892,8 @@ async fn retained_retry_survives_normalization_horizon() {
         // A rejected variant has already dropped its console record, so both
         // sides are empty there and both carry the exception otherwise.
         assert_eq!(
-            retry.channels()
+            retry
+                .channels()
                 .errors
                 .records
                 .iter()
@@ -1003,11 +1005,7 @@ async fn matching_retries_reapply_the_retained_degraded_projection() {
         })),
         clock.clone(),
     ));
-    let adapter = Adapter::new(
-        evaluator,
-        clock.clone(),
-        retention(DEFAULT_RETENTION),
-    );
+    let adapter = Adapter::new(evaluator, clock.clone(), retention(DEFAULT_RETENTION));
     let project = Uuid::new_v4();
     let event_id = Uuid::new_v4();
     let network_id = Uuid::new_v4();
@@ -1042,11 +1040,7 @@ async fn matching_retries_reapply_the_retained_degraded_projection() {
     use turmeric_protocol::warnings::WarningReason::*;
     assert_eq!(first.decision(), Decision::Accepted);
     assert_eq!(first.reasons(), &[NetworkBodiesRemoved, ConsoleDropped]);
-    assert!(
-        first.channels().network.records[0]
-            .request_body
-            .is_none()
-    );
+    assert!(first.channels().network.records[0].request_body.is_none());
     assert_eq!(first.channels().errors.records.len(), 1);
     assert_eq!(first.channels().errors.records[0].uuid, exception_id);
     // The retry carries bodies and the console record again. Re-normalizing
@@ -1061,11 +1055,7 @@ async fn matching_retries_reapply_the_retained_degraded_projection() {
     assert_eq!(retry.decision(), first.decision());
     assert_eq!(retry.reasons(), first.reasons());
     assert_eq!(retry.received_at(), first.received_at());
-    assert!(
-        retry.channels().network.records[0]
-            .request_body
-            .is_none()
-    );
+    assert!(retry.channels().network.records[0].request_body.is_none());
     assert_eq!(retry.channels().errors.records.len(), 1);
     assert_eq!(retry.channels().errors.records[0].uuid, exception_id);
     assert_eq!(
@@ -1096,9 +1086,7 @@ async fn a_request_decision_expires_at_48_hours() {
     assert_eq!(first.decision(), Decision::Accepted);
     // One second before the boundary the retained projection still refuses a
     // batch that adds a logical contribution.
-    clock
-        .0
-        .fetch_add(48 * 3600 - 1, Ordering::SeqCst);
+    clock.0.fetch_add(48 * 3600 - 1, Ordering::SeqCst);
     let last = clock.now();
     assert!(
         adapter
@@ -1126,7 +1114,14 @@ async fn a_request_decision_expires_at_48_hours() {
     );
     clock.0.fetch_add(1, Ordering::SeqCst);
     let after = clock.now();
-    assert!(retention.batch(&turmeric_ingest::retention::Key::batch(project, "p", "b"), after).is_none());
+    assert!(
+        retention
+            .batch(
+                &turmeric_ingest::retention::Key::batch(project, "p", "b"),
+                after
+            )
+            .is_none()
+    );
     // Both the adapter's request decision and the evaluator's request
     // retention are gone: the same batch id is a new admission.
     let fresh = adapter

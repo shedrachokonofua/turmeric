@@ -776,7 +776,6 @@ async fn http_publish_failure_retries_without_double_charge() {
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{response}");
 }
 
-
 #[tokio::test]
 async fn http_evicted_batch_retry_stores_one_row() {
     let Some(world) = world_with_capacity(
@@ -791,10 +790,20 @@ async fn http_evicted_batch_retry_stores_one_row() {
     else {
         return;
     };
-    let at = Utc::now().date_naive().and_hms_opt(12, 0, 0).unwrap().and_utc();
+    let at = Utc::now()
+        .date_naive()
+        .and_hms_opt(12, 0, 0)
+        .unwrap()
+        .and_utc();
     let id = Uuid::new_v4();
     let batch_id = Uuid::new_v4();
-    let body = batch(&batch_id.to_string(), at, vec![event(id, at)], vec![], vec![]);
+    let body = batch(
+        &batch_id.to_string(),
+        at,
+        vec![event(id, at)],
+        vec![],
+        vec![],
+    );
     let (status, response) = post(&world.ingest, &world.ch_project, body.clone()).await;
     assert_eq!(status, StatusCode::OK, "{response}");
     let key = turmeric_ingest::retention::Key::batch(

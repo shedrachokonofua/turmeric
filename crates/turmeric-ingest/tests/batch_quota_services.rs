@@ -553,11 +553,7 @@ async fn batch_adapter_multichannel_publication_and_partial_outcomes() {
         }),
         clock.clone(),
     ));
-    let adapter = Adapter::new(
-        evaluator,
-        clock,
-        batch::retention(batch::DEFAULT_RETENTION),
-    );
+    let adapter = Adapter::new(evaluator, clock, batch::retention(batch::DEFAULT_RETENTION));
     let channels = |batch_id: &str| {
         batch::validated_json(
             &ch,

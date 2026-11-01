@@ -141,7 +141,10 @@ impl Adapter {
             .retention
             .batch(&Key::batch(project, &ch_project, &batch_id), now)
         {
-            ensure!(retained.fingerprint == fingerprint, "batch payload conflict");
+            ensure!(
+                retained.fingerprint == fingerprint,
+                "batch payload conflict"
+            );
             return self.retained_retry(
                 project,
                 &ch_project,
@@ -240,17 +243,10 @@ impl Adapter {
                         record.ts = known.ts;
                     }
                     let amount = ($amount)(&*record);
-                    charges.push(Charge::at(
-                        identity.clone(),
-                        payload,
-                        record.ts,
-                        amount,
-                    ));
+                    charges.push(Charge::at(identity.clone(), payload, record.ts, amount));
                     let ts = record.ts;
-                    let expires = known.map_or_else(
-                        || identity_expiry(ts.date_naive()),
-                        |known| known.expires,
-                    );
+                    let expires = known
+                        .map_or_else(|| identity_expiry(ts.date_naive()), |known| known.expires);
                     records.push(Entry {
                         key,
                         value: Retained::Record(RecordRetained {
@@ -498,7 +494,10 @@ impl Adapter {
             kept += 1;
             true
         });
-        ensure!(kept == by_identity.len(), "retained batch cannot be rebuilt");
+        ensure!(
+            kept == by_identity.len(),
+            "retained batch cannot be rebuilt"
+        );
         pipeline::outbound(&channels, max_payload)
             .map_err(|error| anyhow::anyhow!("{}", error.error_key()))?;
         Ok(Prepared {

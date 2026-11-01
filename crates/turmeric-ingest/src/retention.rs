@@ -381,10 +381,7 @@ mod tests {
         };
         let retention = Retention::new(2 * sample, Metrics::in_memory());
         retention.retain(
-            vec![
-                record(1, 1, at(0), at(100)),
-                record(2, 2, at(0), at(100)),
-            ],
+            vec![record(1, 1, at(0), at(100)), record(2, 2, at(0), at(100))],
             at(0),
         );
         assert!(retention.record(&record_key(2), at(1)).is_some());
@@ -425,7 +422,12 @@ mod tests {
         );
         assert!(retention.retained_bytes() > 0);
         assert_eq!(gauge(&metrics), retention.retained_bytes() as u64);
-        assert!(retention.debug_entries().join("\n").contains("BatchRetained"));
+        assert!(
+            retention
+                .debug_entries()
+                .join("\n")
+                .contains("BatchRetained")
+        );
     }
 
     #[test]
@@ -441,5 +443,3 @@ mod tests {
         assert_eq!(gauge(&metrics), 0);
     }
 }
-
-

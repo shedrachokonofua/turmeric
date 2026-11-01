@@ -788,8 +788,13 @@ impl Metrics {
             .snapshot
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        data.gauges
-            .insert(("turmeric.ingest.quota_retained_bytes".to_owned(), Vec::new()), bytes);
+        data.gauges.insert(
+            (
+                "turmeric.ingest.quota_retained_bytes".to_owned(),
+                Vec::new(),
+            ),
+            bytes,
+        );
     }
 
     /// One ClickHouse insert attempt: its duration, and whether it failed.
