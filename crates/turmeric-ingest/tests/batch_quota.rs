@@ -1795,3 +1795,48 @@ async fn a_changed_network_payload_after_eviction_is_a_conflict() {
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn a_retained_retry_drops_the_age_filtered_duplicate() {
+    let start: DateTime<Utc> = "2026-10-27T12:00:00Z".parse().unwrap();
+    let stale = start - Duration::hours(26);
+    let clock = Arc::new(Time(AtomicI64::new(start.timestamp())));
+    let evaluator = Arc::new(Evaluator::new(Arc::new(events_limited()), clock.clone()));
+    let adapter = Adapter::new(evaluator, clock.clone(), retention(DEFAULT_RETENTION));
+    let project = Uuid::new_v4();
+    let id = Uuid::new_v4();
+    let body = |sent: DateTime<Utc>| {
+        validated_json(
+            "p",
+            "s",
+            sent,
+            batch(
+                "dup",
+                sent,
+                1,
+                vec![event(id, start, "a"), event(id, stale, "a")],
+                vec![],
+                vec![],
+            ),
+        )
+    };
+    let first = adapter
+        .prepare(project, body(start), RequestFacts::default(), start, 65536)
+        .await
+        .unwrap();
+    // The 26 h old duplicate is dropped by the first-delivery horizon.
+    assert_eq!(first.decision(), Decision::Accepted);
+    assert_eq!(first.channels().events.events.len(), 1);
+    assert_eq!(first.channels().events.events[0].ts, start);
+    // The retry re-normalizes without the horizon: the projection still names
+    // one record, so the duplicate must not be resurrected.
+    clock.0.fetch_add(60, Ordering::SeqCst);
+    let now = clock.now();
+    let retry = adapter
+        .prepare(project, body(now), RequestFacts::default(), now, 65536)
+        .await
+        .unwrap();
+    assert_eq!(retry.decision(), Decision::Accepted);
+    assert_eq!(retry.channels().events.events.len(), 1);
+    assert_eq!(retry.channels().events.events[0].ts, start);
+}

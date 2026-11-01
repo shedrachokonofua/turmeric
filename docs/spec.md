@@ -408,10 +408,16 @@ Batch lifecycle:
   budget configured by `[ingest] quota_retention_bytes` (default 64 MiB, at
   least 1). Request decisions expire 48 hours after first preparation; record
   identities expire at charge day + 3. Expiry and least-recently-used eviction
-  keep the accounted bytes within the budget. Eviction is a new admission: the
-  retry re-normalizes and is admitted again, while the evaluator's own
-  48-hour request decisions and accounting reservations are never released.
-  The budget reports its accounted bytes as
+  keep the accounted bytes within the budget. Eviction is a new admission of
+  the same projection: the retry re-normalizes its body and is admitted again
+  with the charge set the evaluator still retains for that request, so an
+  evicted retry inside the evaluator's 48-hour decision window keeps its
+  records, charge days, timestamps and decision instead of conflicting with
+  them. The adapter's own retained entry, including its exact warning reasons,
+  is not re-inserted; the warnings are re-derived from the recovered charge
+  set. The evaluator's request decisions and accounting reservations are never
+  released, and after their window the retry is a plain new admission. The
+  budget reports its accounted bytes as
   `turmeric.ingest.quota_retained_bytes`.
 - Batch preparation removes exhausted network request/response bodies at the
   validated pre-normalization seam, preserving headers and metadata. A rejected
@@ -433,9 +439,15 @@ Batch lifecycle:
   URLs, conflict; changing attempt, receipt skew or User-Agent does not.
 - Record fingerprints and first retained `ts` survive through charge day + 2
   (expire at UTC midnight starting day + 3) while their entry remains in the
-  quota budget. Repacked records within that window retain their original day,
-  including across midnight. After expiry or eviction, normalization and
-  durable usage govern a new admission.
+  quota budget. Repacked records within that window retain their original day
+  and timestamp, including across midnight and after another batch replaced
+  the record entry. A surviving evaluator reservation carries the same
+  timestamp, so it is recovered after expiry or eviction as long as the
+  reservation survives. A retry charge is the logical contribution — identity,
+  payload, day and amount — and its record timestamp is delivery bookkeeping,
+  so receipt skew can never make an unchanged contribution conflict.
+  After expiry or eviction, normalization and durable usage govern a new
+  admission.
 - Each non-empty channel must fit the NATS cap before reservation. Publication
   marks its contributions `Ambiguous` before submit and `Published` after
   PubAck. Channel outcomes are independent: partial publication and lost PubAck
