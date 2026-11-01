@@ -3,7 +3,10 @@ use axum::{
     body::{Body, to_bytes},
     http::{Request, StatusCode, header},
 };
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tower::ServiceExt;
 use turmeric_control::{Actor, Control, NewProject, ProjectCache, ProjectPatch, ProjectSettings};
 use turmeric_ingest::{
@@ -215,4 +218,105 @@ async fn project_keys_origins_and_ttl() {
     assert!(cache.resolve(&missing).await.unwrap().is_none());
     tokio::time::sleep(ttl + ttl).await;
     assert!(expiring_cache.resolve(&missing).await.unwrap().is_some());
+}
+/// Runs against its own database: the exclusive lock on `projects` would stall
+/// every other control/ingest test that shares the CI database.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cache_hit_is_not_blocked_by_a_slow_miss() {
+    let url = match std::env::var("TURMERIC_DATABASE_URL") {
+        Ok(url) => url,
+        Err(_) => {
+            assert!(std::env::var_os("TURMERIC_REQUIRE_SERVICES").is_none());
+            return;
+        }
+    };
+    let suffix = Uuid::new_v4().simple().to_string();
+    let database = format!("turmeric_project_cache_{suffix}");
+    let admin = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::query(&format!("CREATE DATABASE \"{database}\""))
+        .execute(&admin)
+        .await
+        .expect("create the isolated database");
+    let mut isolated = url::Url::parse(&url).expect("parse TURMERIC_DATABASE_URL");
+    isolated.set_path(&format!("/{database}"));
+
+    let c = Control::connect(isolated.as_str()).await.unwrap();
+    c.migrate().await.unwrap();
+    let actor = Actor::Platform;
+    let org = c
+        .create_org(&format!("org-{suffix}"), "Test", &actor)
+        .await
+        .unwrap();
+    let warm = c
+        .create_project(
+            NewProject {
+                org_id: org.id,
+                slug: "warm".into(),
+                name: "Warm".into(),
+                ch_project_id: format!("ch-{suffix}"),
+                origins: vec!["https://warm.test".into()],
+                settings: ProjectSettings::default(),
+            },
+            &actor,
+        )
+        .await
+        .unwrap();
+    let cache = Arc::new(ProjectCache::new(c.clone()));
+    assert!(
+        cache
+            .resolve(&warm.project.ch_project_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    // Hold every other `projects` reader behind an exclusive table lock.
+    let mut lock = c.pool().acquire().await.unwrap();
+    sqlx::query("BEGIN").execute(&mut *lock).await.unwrap();
+    sqlx::query("LOCK TABLE projects IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    let slow = tokio::spawn({
+        let cache = cache.clone();
+        async move { cache.resolve("unknown-x").await }
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let blocked: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity \
+             WHERE datname = $1 AND wait_event_type = 'Lock'",
+        )
+        .bind(&database)
+        .fetch_one(&admin)
+        .await
+        .unwrap();
+        if blocked > 0 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the miss never reached the lock");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let started = Instant::now();
+    assert!(
+        cache
+            .resolve(&warm.project.ch_project_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(100),
+        "a cache hit waited {elapsed:?} behind a slow miss"
+    );
+
+    sqlx::query("ROLLBACK").execute(&mut *lock).await.unwrap();
+    drop(lock);
+    assert!(slow.await.unwrap().unwrap().is_none());
+    sqlx::query(&format!("DROP DATABASE \"{database}\" WITH (FORCE)"))
+        .execute(&admin)
+        .await
+        .expect("drop the isolated database");
 }

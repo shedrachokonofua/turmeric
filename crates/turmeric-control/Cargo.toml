@@ -17,7 +17,7 @@ sqlx.workspace = true
 subtle.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
-tokio = { workspace = true, features = ["sync"] }
+tokio = { workspace = true, features = ["sync", "time"] }
 url.workspace = true
 uuid = { workspace = true, features = ["v4"] }
 

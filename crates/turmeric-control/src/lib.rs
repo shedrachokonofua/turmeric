@@ -6,6 +6,7 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
+use std::sync::Arc;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -68,10 +69,10 @@ pub fn default_remote_config() -> Value {
     })
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum Error {
     #[error("database: {0}")]
-    Database(#[from] sqlx::Error),
+    Database(Arc<sqlx::Error>),
     #[error("{0} not found")]
     NotFound(&'static str),
     #[error("{0}")]
@@ -80,6 +81,14 @@ pub enum Error {
     Invalid(String),
     #[error("unauthorized")]
     Unauthorized,
+    #[error("unavailable")]
+    Unavailable,
+}
+
+impl From<sqlx::Error> for Error {
+    fn from(error: sqlx::Error) -> Self {
+        Self::Database(Arc::new(error))
+    }
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -912,7 +921,7 @@ fn conflict(error: sqlx::Error) -> Error {
     {
         return Error::Conflict(database.message().to_owned());
     }
-    Error::Database(error)
+    error.into()
 }
 
 fn validate_slug(value: &str, field: &str) -> Result<()> {

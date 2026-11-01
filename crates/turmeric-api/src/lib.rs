@@ -212,6 +212,14 @@ impl Problem {
         }
     }
 
+    pub fn unavailable() -> Self {
+        Self {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            title: "Service Unavailable",
+            detail: "the control plane is unavailable".into(),
+        }
+    }
+
     pub fn status_code(&self) -> StatusCode {
         self.status
     }

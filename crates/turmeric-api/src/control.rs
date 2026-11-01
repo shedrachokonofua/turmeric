@@ -59,6 +59,7 @@ impl From<Error> for Problem {
                 title: "Conflict",
                 detail,
             },
+            Error::Unavailable => Self::unavailable(),
             Error::Database(_) => Self::internal(),
         }
     }
