@@ -420,8 +420,8 @@ Replay lifecycle:
 
 - The adapter retains the first authenticated chunk and decision for its
   process lifetime, including rejected chunks. Fingerprints include the logical
-  chunk payload and `first_ts`/`last_ts`, but not receipt time. Changed payload
-  under the same chunk identity conflicts.
+  chunk payload and the client's `first_ts`/`last_ts`, but not receipt time.
+  Changed payload under the same chunk identity conflicts.
 - Before writes, HEAD recovers the exact ciphertext size and assets whose
   accounting-owner metadata names this chunk. Reserve ciphertext (plaintext
   length + 28 when absent), owned assets, and every absent asset. This is an
@@ -448,9 +448,13 @@ Attribution and retention:
 
 Reservations and evidence are keyed by contribution and UTC charge day from
 retained batch `ts` or replay `first_ts`, never receipt time. Midnight resets
-the day being projected, not outstanding old-day usage. Replay accepts arbitrary
-`first_ts`: admission reads that day even outside the usual three-day batch
-window, and refresh continues reading days with retained reservations. At the
+the day being projected, not outstanding old-day usage. Replay `first_ts` is
+skew-corrected and clamped to `received_at` within the batch horizon
+[`received_at - 25 h`, `received_at`]: admission reads and charges that corrected
+UTC day, and refresh continues reading days with retained reservations. A retry
+repeats the client's `first_ts` and `last_ts`, so the fingerprint stays stable
+across attempts even though `sent_at` is restamped and each attempt is
+corrected from its own delivery clock. At the
 core API, a changed charge day reserves on the new day without cancelling a
 possibly published old-day attempt. Each day has independent evidence/outcomes.
 Adapters instead preserve their retained timestamps as described above.

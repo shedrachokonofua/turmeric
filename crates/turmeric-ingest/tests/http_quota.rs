@@ -1084,3 +1084,69 @@ async fn http_replay_cap_rejects_while_events_still_accept() {
     assert_eq!(count(&world, "replay_index").await, 0);
     assert_eq!(count(&world, "events").await, 1);
 }
+
+/// Two ~800-byte chunks with distinct past `first_ts` values on the receipt
+/// UTC day share one day's budget. With `max_replay_bytes_per_day = 1000` the
+/// second is 429. Both stamps stay inside the 25 h horizon, so skew correction
+/// (`sent_at` = receipt) preserves them and cannot charge a different day.
+#[tokio::test]
+async fn http_replay_cap_rejects_second_chunk_sharing_utc_day() {
+    let Some(objects) = storage() else {
+        eprintln!("skipping: replay object storage is not configured");
+        return;
+    };
+    let Some(world) = world_with(
+        ProjectSettings {
+            max_replay_bytes_per_day: Some(1000),
+            ..ProjectSettings::default()
+        },
+        Some(objects),
+    )
+    .await
+    else {
+        return;
+    };
+
+    // Receipt is the server clock. Stamps sit after today's UTC midnight and
+    // no later than receipt, so a run just after midnight still charges today.
+    let now = Utc::now();
+    let today_midnight = now.date_naive().and_hms_opt(0, 0, 0).unwrap().and_utc();
+    let earliest = (now - chrono::Duration::hours(1)).max(today_midnight);
+    let first_ts_1 = earliest + (now - earliest) / 3;
+    let first_ts_2 = earliest + (now - earliest) * 2 / 3;
+    assert_ne!(first_ts_1, first_ts_2);
+    assert!(first_ts_1 >= today_midnight && first_ts_2 <= now);
+
+    // Chunks around 800 bytes each
+    let chunk_body =
+        |id: Uuid, first_ts: DateTime<Utc>, last_ts: DateTime<Utc>, sent_at: DateTime<Utc>| {
+            let stamp_fn = |ts: DateTime<Utc>| ts.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+            json!({
+                "session_id": "s",
+                "seq": 0,
+                "chunk_id": id,
+                "first_ts": stamp_fn(first_ts),
+                "last_ts": stamp_fn(last_ts),
+                "sent_at": stamp_fn(sent_at),
+                "events": [{"type": 2, "data": {"source": 1, "payload": "x".repeat(700)}}]
+            })
+            .to_string()
+        };
+
+    let chunk1_id = Uuid::new_v4();
+    let body1 = chunk_body(chunk1_id, first_ts_1, first_ts_1, now);
+    assert!(
+        body1.len() >= 800,
+        "chunk is {len} bytes",
+        len = body1.len()
+    );
+
+    let (status1, res1) = post_replay(&world.ingest, &world.ch_project, body1).await;
+    assert_eq!(status1, StatusCode::OK, "{res1}");
+
+    let chunk2_id = Uuid::new_v4();
+    let body2 = chunk_body(chunk2_id, first_ts_2, first_ts_2, now);
+    let (status2, res2) = post_replay(&world.ingest, &world.ch_project, body2).await;
+    assert_eq!(status2, StatusCode::TOO_MANY_REQUESTS, "{res2}");
+    assert_eq!(res2["error"], "quota_exceeded", "{res2}");
+}
