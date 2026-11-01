@@ -272,7 +272,7 @@ impl ProjectCache {
             };
             cache.load(&key).await
         })
-        .map(joined)
+        .map(joined as fn(std::result::Result<Lookup, tokio::task::JoinError>) -> Lookup)
         .shared();
         state.inflight.insert(key, flight.clone());
         drop(state);
