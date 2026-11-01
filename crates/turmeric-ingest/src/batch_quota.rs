@@ -77,6 +77,9 @@ impl Prepared {
     }
 }
 
+/// One preparation lock per `(project, ch_project)`.
+type Projects = HashMap<(Uuid, String), Arc<Mutex<()>>>;
+
 /// Serializes preparation within each project, including concurrent first
 /// retries. Retention is process-wide and byte-bounded: a request decision
 /// expires 48 hours after first preparation, a record identity at charge day
@@ -87,7 +90,7 @@ pub struct Adapter {
     retention: Arc<Retention>,
     /// One preparation lock per project. The evaluator serializes admission;
     /// this keeps a first preparation and its retained insertion one step.
-    projects: Mutex<HashMap<(Uuid, String), Arc<Mutex<()>>>>,
+    projects: Mutex<Projects>,
 }
 
 impl Adapter {
