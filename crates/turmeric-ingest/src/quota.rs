@@ -115,16 +115,43 @@ impl Fingerprint {
 /// One contribution's quota charge on the UTC day its retained timestamp
 /// belongs to. `day` must come from the retained record time (or a replay
 /// chunk's `first_ts`), never from the receipt time.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+///
+/// A charge's identity is the logical contribution: identity, payload, day
+/// and amount. `retained_ts` is the record time that produced `day`, kept so
+/// a matching retry republishes the record with its first attempt's
+/// timestamp; it moves with the delivery's receipt skew, so it is outside
+/// equality and hashing. The evaluator matches a retry against the charge
+/// variants it decided, and a retry can only reproduce the logical charge.
+#[derive(Debug, Clone)]
 pub struct Charge {
     pub identity: Contribution,
     pub payload: Fingerprint,
     pub day: NaiveDate,
-    /// The retained record time the day came from. Batch retries keep it when
+    /// The retained record time `day` came from. Batch retries keep it when
     /// their record metadata has expired or been evicted; replay charges do
-    /// not need it.
+    /// not need it. Never part of the logical charge.
     pub retained_ts: Option<DateTime<Utc>>,
     pub amount: Counters,
+}
+
+impl PartialEq for Charge {
+    fn eq(&self, other: &Self) -> bool {
+        self.identity == other.identity
+            && self.payload == other.payload
+            && self.day == other.day
+            && self.amount == other.amount
+    }
+}
+
+impl Eq for Charge {}
+
+impl std::hash::Hash for Charge {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.identity.hash(state);
+        self.payload.hash(state);
+        self.day.hash(state);
+        self.amount.hash(state);
+    }
 }
 
 impl Charge {
@@ -797,25 +824,6 @@ impl Evaluator {
             .is_some_and(|reservation| reservation.outcome != Some(Outcome::DefiniteFailure))
     }
 
-    /// Reuse an existing network charge when repacking an admitted identity.
-    /// Projection must not change or release a possibly published reservation.
-    pub(crate) async fn retained_charge(
-        &self,
-        id: Uuid,
-        ch_project: &str,
-        charge: &Charge,
-    ) -> Option<Charge> {
-        let project = self.project(id, ch_project).await;
-        project
-            .state
-            .lock()
-            .await
-            .reservations
-            .get(&(charge.identity.clone(), charge.day))
-            .filter(|reservation| reservation.charge.same_record(charge))
-            .map(|reservation| reservation.charge.clone())
-    }
-
     /// The reservation a retry must keep when its retained record metadata is
     /// gone. The day is the evaluator's own index, not a caller guess: a
     /// record retained on day D is still reserved there on day D+2.
@@ -833,6 +841,29 @@ impl Evaluator {
             let reservation = state.reservations.get(&(identity.clone(), *day))?;
             (reservation.charge.payload == payload).then(|| reservation.charge.clone())
         })
+    }
+
+    /// The last charge variant this request was decided on, while the
+    /// evaluator still retains the request and its logical payload. A batch
+    /// retry whose retained projection was evicted rebuilds that projection
+    /// from this decision before it is admitted again.
+    pub(crate) async fn retained_variant(
+        &self,
+        id: Uuid,
+        ch_project: &str,
+        request: &RequestId,
+        payload: Fingerprint,
+    ) -> Option<(Vec<Charge>, Decision)> {
+        let project = self.project(id, ch_project).await;
+        let mut state = project.state.lock().await;
+        let now = self.clock.now();
+        state
+            .requests
+            .retain(|_, known| now.signed_duration_since(known.seen_at) < RETENTION);
+        let known = state.requests.get(request)?;
+        (known.payload == payload)
+            .then(|| known.decisions.last().cloned())
+            .flatten()
     }
 
     /// Today's limits and the day's projected usage: durable totals plus every

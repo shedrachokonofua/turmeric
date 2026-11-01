@@ -18,9 +18,12 @@
 //! the warning reasons and the retained timestamps, inside the process-wide
 //! [`Retention`] budget. A matching retry re-normalizes its own body against
 //! that projection; the normalized channels and payload are never retained.
+//! Eviction drops the adapter's copy only: while the evaluator still retains
+//! the request's decision, the retry rebuilds the same projection from it and
+//! is admitted again, so byte pressure never turns it into a conflict.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, hash_map::Entry},
     sync::Arc,
 };
 
@@ -93,6 +96,18 @@ pub struct Adapter {
     projects: Mutex<Projects>,
 }
 
+/// The charges and decision a matching retry rebuilds its projection from.
+enum Projection {
+    /// The adapter's retained entry: exact reasons and receipt time.
+    Retained(BatchRetained),
+    /// The evaluator's last decision for this request, recovered after the
+    /// retained entry was evicted. Reasons are re-derived from the projection.
+    Recovered {
+        charges: Vec<Charge>,
+        decision: Decision,
+    },
+}
+
 impl Adapter {
     pub fn new(
         evaluator: Arc<Evaluator>,
@@ -114,9 +129,13 @@ impl Adapter {
     /// retry with the same logical fingerprint re-normalizes its own body
     /// under that projection and returns the retained decision, charges,
     /// record timestamps and reasons; a changed logical payload is a
-    /// conflict. Once the retained request is gone, the retry is a new
-    /// admission, still answered by the evaluator's own retained decisions
-    /// and accounting reservations.
+    /// conflict.
+    ///
+    /// Eviction ends the adapter's copy, not the projection: while the
+    /// evaluator still retains this request's decision (its own 48 h window),
+    /// the retry is admitted again with the charge set that decision named,
+    /// so byte pressure cannot turn an admitted batch into a conflict. Once
+    /// that decision is gone too, the retry is a plain new admission.
     pub async fn prepare(
         &self,
         project: Uuid,
@@ -137,46 +156,78 @@ impl Adapter {
             .clone();
         let _prepare = prepare.lock().await;
         let now = self.clock.now();
-        if let Some(retained) = self
+        let projection = match self
             .retention
             .batch(&Key::batch(project, &ch_project, &batch_id), now)
         {
-            ensure!(
-                retained.fingerprint == fingerprint,
-                "batch payload conflict"
-            );
-            return self.retained_retry(
-                project,
-                &ch_project,
-                input,
-                facts,
-                received_at,
-                max_payload,
-                retained,
-                now,
-            );
-        }
-        let (limits, usage) = self.evaluator.projected(project, &ch_project).await?;
-        let mut reserved_network = HashMap::new();
-        for record in &input.batch.network {
-            let Ok(uuid) = Uuid::parse_str(&record.uuid) else {
-                continue;
-            };
-            let identity = Contribution::Network(uuid);
-            if let Some(known) = self
-                .retention
-                .record(&Key::record(project, &ch_project, identity.clone()), now)
-            {
-                let charge = Charge::at(identity, known.payload, known.ts, Counters::default());
-                if let Some(charge) = self
+            Some(retained) => {
+                ensure!(
+                    retained.fingerprint == fingerprint,
+                    "batch payload conflict"
+                );
+                Projection::Retained(retained)
+            }
+            None => {
+                let request = RequestId::Batch(batch_id.clone());
+                match self
                     .evaluator
-                    .retained_charge(project, &ch_project, &charge)
+                    .retained_variant(project, &ch_project, &request, fingerprint)
                     .await
                 {
-                    reserved_network.insert(uuid, charge);
+                    Some((charges, decision)) => {
+                        // Eviction is a new admission of the projection the
+                        // first attempt was decided on. Admitting it again
+                        // adds no variant, and keeps the retry from being
+                        // re-decided against a half-recovered projection.
+                        let decision = self
+                            .evaluator
+                            .admit(project, &ch_project, request, fingerprint, charges.clone())
+                            .await?;
+                        Projection::Recovered { charges, decision }
+                    }
+                    None => {
+                        return self
+                            .admit_new(
+                                project,
+                                &ch_project,
+                                input,
+                                facts,
+                                received_at,
+                                max_payload,
+                                fingerprint,
+                                batch_id,
+                                now,
+                            )
+                            .await;
+                    }
                 }
             }
-        }
+        };
+        self.rebuild(input, facts, received_at, max_payload, projection)
+    }
+
+    /// A first preparation, or a retry whose retained projection and
+    /// evaluator decision are both gone: normalize under the first-delivery
+    /// horizon, order the projection from the day's limits, and admit it.
+    #[allow(clippy::too_many_arguments)]
+    async fn admit_new(
+        &self,
+        project: Uuid,
+        ch_project: &str,
+        input: Validated,
+        facts: RequestFacts<'_>,
+        received_at: DateTime<Utc>,
+        max_payload: usize,
+        fingerprint: Fingerprint,
+        batch_id: String,
+        now: DateTime<Utc>,
+    ) -> Result<Prepared> {
+        let (limits, usage) = self.evaluator.projected(project, ch_project).await?;
+        // A surviving reservation is the first attempt's charge for a logical
+        // record, and it outlives both the record metadata and the retained
+        // batch projection. `collect!` looks it up with this attempt's own
+        // fingerprint, so a changed record can never reuse it.
+        let mut reserved_network = HashMap::new();
         let exhausted = limits
             .network_body_bytes
             .is_some_and(|limit| usage.network_body_bytes >= limit);
@@ -217,24 +268,24 @@ impl Adapter {
                     let identity = Contribution::$variant(record.uuid);
                     ensure!(seen.insert(identity.clone()), "duplicate contribution");
                     let payload = record_fingerprint(&*record)?;
-                    let key = Key::record(project, &ch_project, identity.clone());
+                    let key = Key::record(project, ch_project, identity.clone());
                     let known = self.retention.record(&key, now);
                     if let Some(known) = &known {
                         ensure!(known.payload == payload, "record payload conflict");
                         record.ts = known.ts;
-                    } else if let Some(reserved) = self
+                    }
+                    if let Some(reserved) = self
                         .evaluator
-                        .retained_reservation(project, &ch_project, &identity, payload)
+                        .retained_reservation(project, ch_project, &identity, payload)
                         .await
                     {
-                        // The record's metadata is gone but its reservation
-                        // survives. Keep the reserved day and amount; the
-                        // retry is not a new admission.
+                        // Keep the reserved day and amount: the record was
+                        // already charged, so a retry must not charge it again.
                         record.ts = reserved
                             .retained_ts
                             .unwrap_or_else(|| reserved.day.and_time(NaiveTime::MIN).and_utc());
                         if let Contribution::Network(id) = &identity {
-                            reserved_network.insert(*id, reserved.clone());
+                            reserved_network.insert(*id, reserved);
                         }
                     }
                     let amount = ($amount)(&*record);
@@ -337,7 +388,7 @@ impl Adapter {
             .evaluator
             .admit(
                 project,
-                &ch_project,
+                ch_project,
                 RequestId::Batch(batch_id.clone()),
                 fingerprint,
                 charges.clone(),
@@ -362,7 +413,7 @@ impl Adapter {
                 .evaluator
                 .admit(
                     project,
-                    &ch_project,
+                    ch_project,
                     RequestId::Batch(batch_id.clone()),
                     fingerprint,
                     charges.clone(),
@@ -393,7 +444,7 @@ impl Adapter {
                 .evaluator
                 .admit(
                     project,
-                    &ch_project,
+                    ch_project,
                     RequestId::Batch(batch_id.clone()),
                     fingerprint,
                     charges.clone(),
@@ -411,7 +462,7 @@ impl Adapter {
             received_at,
         };
         records.push(Entry {
-            key: Key::batch(project, &ch_project, &batch_id),
+            key: Key::batch(project, ch_project, &batch_id),
             value: Retained::Batch(BatchRetained {
                 fingerprint,
                 decision,
@@ -425,29 +476,33 @@ impl Adapter {
         Ok(prepared)
     }
 
-    /// Answer a matching retry from retained metadata. The body is normalized
-    /// again so its attempt, enrichment and bodies come from this delivery,
-    /// while the retained projection (dropped records, stripped bodies),
-    /// charges, days, record timestamps and decision stay unchanged.
-    #[allow(clippy::too_many_arguments)]
-    fn retained_retry(
+    /// Answer a matching retry from a retained projection. The body is
+    /// normalized again so its attempt, enrichment and bodies come from this
+    /// delivery, while the projection (dropped records, stripped bodies),
+    /// charges, days, record timestamps and decision stay as first admitted.
+    fn rebuild(
         &self,
-        project: Uuid,
-        ch_project: &str,
         input: Validated,
         facts: RequestFacts<'_>,
         received_at: DateTime<Utc>,
         max_payload: usize,
-        retained: BatchRetained,
-        now: DateTime<Utc>,
+        projection: Projection,
     ) -> Result<Prepared> {
-        let by_identity: HashMap<_, _> = retained
-            .charges
+        let (charges, decision, reasons, received_at) = match projection {
+            Projection::Retained(retained) => (
+                retained.charges,
+                retained.decision,
+                Some(retained.reasons),
+                retained.received_at,
+            ),
+            Projection::Recovered { charges, decision } => (charges, decision, None, received_at),
+        };
+        let by_identity: HashMap<_, _> = charges
             .iter()
             .map(|charge| (charge.identity.clone(), charge.clone()))
             .collect();
         ensure!(
-            by_identity.len() == retained.charges.len(),
+            by_identity.len() == charges.len(),
             "duplicate retained charge"
         );
         let mut input = input;
@@ -456,12 +511,6 @@ impl Adapter {
             let Ok(uuid) = Uuid::parse_str(&record.uuid) else {
                 continue;
             };
-            if by_identity
-                .get(&Contribution::Network(uuid))
-                .is_none_or(|charge| charge.amount.network_bytes == 0)
-            {
-                continue;
-            }
             bodies.insert(
                 uuid,
                 (
@@ -483,54 +532,11 @@ impl Adapter {
         let mut channels = input
             .normalize_retained(facts, received_at)
             .map_err(|error| anyhow::anyhow!("{}", error.error_key()))?;
-        let mut kept = 0usize;
-        channels.events.events.retain_mut(|record| {
-            let identity = Contribution::Event(record.uuid);
-            let Some(charge) = by_identity.get(&identity) else {
-                return false;
-            };
-            record.ts = self.retained_ts(project, ch_project, charge, now);
-            kept += 1;
-            true
-        });
-        channels.network.records.retain_mut(|record| {
-            let identity = Contribution::Network(record.uuid);
-            let Some(charge) = by_identity.get(&identity) else {
-                return false;
-            };
-            record.ts = self.retained_ts(project, ch_project, charge, now);
-            // A retry may not grow the retained body charge: the retained
-            // decision is not re-admitted, so a larger body would publish
-            // bytes the quota never reserved. The first attempt's body, or
-            // none, stays.
-            if charge.amount.network_bytes > 0
-                && measured.get(&record.uuid).copied().unwrap_or(0) <= charge.amount.network_bytes
-                && let Some((request, response)) = bodies.get(&record.uuid)
-            {
-                record.request_body = request.clone();
-                record.response_body = response.clone();
-            }
-            kept += 1;
-            true
-        });
-        channels.errors.records.retain_mut(|record| {
-            let identity = Contribution::Error(record.uuid);
-            let Some(charge) = by_identity.get(&identity) else {
-                return false;
-            };
-            record.ts = self.retained_ts(project, ch_project, charge, now);
-            kept += 1;
-            true
-        });
-        channels.vitals.records.retain_mut(|record| {
-            let identity = Contribution::Vital(record.uuid);
-            let Some(charge) = by_identity.get(&identity) else {
-                return false;
-            };
-            record.ts = self.retained_ts(project, ch_project, charge, now);
-            kept += 1;
-            true
-        });
+        // Only the adapter's own entry carries the first attempt's reasons.
+        // A recovered projection re-derives them from what it drops.
+        let reasons =
+            reasons.unwrap_or_else(|| recovered_reasons(&channels, &charges, &measured, decision));
+        let kept = apply_projection(&mut channels, &by_identity, &bodies, &measured);
         ensure!(
             kept == by_identity.len(),
             "retained batch cannot be rebuilt"
@@ -539,32 +545,11 @@ impl Adapter {
             .map_err(|error| anyhow::anyhow!("{}", error.error_key()))?;
         Ok(Prepared {
             channels,
-            decision: retained.decision,
-            charges: retained.charges,
-            reasons: retained.reasons,
-            received_at: retained.received_at,
+            decision,
+            charges,
+            reasons,
+            received_at,
         })
-    }
-
-    /// The first attempt's record time. The charge carries it, so a matching
-    /// retry keeps it after the record's own metadata expires or is evicted;
-    /// the still-resident record entry wins when both are present.
-    fn retained_ts(
-        &self,
-        project: Uuid,
-        ch_project: &str,
-        charge: &Charge,
-        now: DateTime<Utc>,
-    ) -> DateTime<Utc> {
-        if let Some(known) = self.retention.record(
-            &Key::record(project, ch_project, charge.identity.clone()),
-            now,
-        ) {
-            return known.ts;
-        }
-        charge
-            .retained_ts
-            .unwrap_or_else(|| charge.day.and_time(NaiveTime::MIN).and_utc())
     }
 
     /// Serial publication with per-channel outcomes. Each non-empty channel is
@@ -668,6 +653,148 @@ fn channel_identities(batch: &Prepared, channel: SubjectKind) -> Vec<(Contributi
         })
         .map(|charge| (charge.identity.clone(), charge.day))
         .collect()
+}
+
+/// Apply a retained projection to freshly normalized channels.
+///
+/// The projection's charge identities decide which records were admitted:
+/// records the first attempt dropped (an exhausted console quota, the age
+/// horizon) are dropped again, and each retained identity keeps one record.
+/// Two records can share an identity and fingerprint but not a timestamp;
+/// the one dated at the retained time is the admitted one.
+fn apply_projection(
+    channels: &mut Channels,
+    by_identity: &HashMap<Contribution, Charge>,
+    bodies: &HashMap<Uuid, (Option<turmeric_protocol::ingested::IngestedBody>, Option<turmeric_protocol::ingested::IngestedBody>)>,
+    measured: &HashMap<Uuid, u64>,
+) -> usize {
+    let mut kept = keep_retained(
+        &mut channels.events.events,
+        by_identity,
+        |record| Contribution::Event(record.uuid),
+        |record| record.ts,
+    );
+    for record in &mut channels.events.events {
+        record.ts = retained_ts(&by_identity[&Contribution::Event(record.uuid)]);
+    }
+    kept += keep_retained(
+        &mut channels.network.records,
+        by_identity,
+        |record| Contribution::Network(record.uuid),
+        |record| record.ts,
+    );
+    for record in &mut channels.network.records {
+        let charge = &by_identity[&Contribution::Network(record.uuid)];
+        record.ts = retained_ts(charge);
+        // A retry may not grow the retained body charge: the retained
+        // decision is not re-decided, so a larger body would publish bytes
+        // the quota never reserved. The first attempt's body, or none, stays.
+        if charge.amount.network_bytes > 0
+            && measured.get(&record.uuid).copied().unwrap_or(0) <= charge.amount.network_bytes
+            && let Some((request, response)) = bodies.get(&record.uuid)
+        {
+            record.request_body = request.clone();
+            record.response_body = response.clone();
+        }
+    }
+    kept += keep_retained(
+        &mut channels.errors.records,
+        by_identity,
+        |record| Contribution::Error(record.uuid),
+        |record| record.ts,
+    );
+    for record in &mut channels.errors.records {
+        record.ts = retained_ts(&by_identity[&Contribution::Error(record.uuid)]);
+    }
+    kept += keep_retained(
+        &mut channels.vitals.records,
+        by_identity,
+        |record| Contribution::Vital(record.uuid),
+        |record| record.ts,
+    );
+    for record in &mut channels.vitals.records {
+        record.ts = retained_ts(&by_identity[&Contribution::Vital(record.uuid)]);
+    }
+    kept
+}
+
+/// Keep at most one record per retained charge and drop the rest.
+fn keep_retained<T>(
+    records: &mut Vec<T>,
+    by_identity: &HashMap<Contribution, Charge>,
+    identity: impl Fn(&T) -> Contribution,
+    ts: impl Fn(&T) -> DateTime<Utc>,
+) -> usize {
+    let mut admitted: HashMap<Contribution, (usize, bool)> = HashMap::new();
+    for (index, record) in records.iter().enumerate() {
+        let id = identity(record);
+        let Some(charge) = by_identity.get(&id) else {
+            continue;
+        };
+        let exact = charge.retained_ts == Some(ts(record));
+        match admitted.entry(id) {
+            Entry::Vacant(slot) => {
+                slot.insert((index, exact));
+            }
+            Entry::Occupied(mut slot) if exact && !slot.get().1 => {
+                slot.insert((index, exact));
+            }
+            Entry::Occupied(_) => {}
+        }
+    }
+    let keep: HashSet<usize> = admitted.into_values().map(|(index, _)| index).collect();
+    let mut index = 0;
+    records.retain(|_| {
+        let kept = keep.contains(&index);
+        index += 1;
+        kept
+    });
+    keep.len()
+}
+
+/// The first attempt's record time. The charge carries it, so a matching
+/// retry keeps it after the record's own metadata expires, another batch
+/// replaces the entry, or the metadata is evicted.
+fn retained_ts(charge: &Charge) -> DateTime<Utc> {
+    charge
+        .retained_ts
+        .unwrap_or_else(|| charge.day.and_time(NaiveTime::MIN).and_utc())
+}
+
+/// Warnings for a projection recovered from the evaluator, which no longer
+/// holds the adapter's retained reasons: the records and bodies the first
+/// attempt dropped.
+fn recovered_reasons(
+    channels: &Channels,
+    charges: &[Charge],
+    measured: &HashMap<Uuid, u64>,
+    decision: Decision,
+) -> Vec<WarningReason> {
+    let reserved: HashMap<&Contribution, u64> = charges
+        .iter()
+        .map(|charge| (&charge.identity, charge.amount.network_bytes))
+        .collect();
+    let mut reasons = Vec::new();
+    let withheld = channels.network.records.iter().any(|record| {
+        let offered = measured.get(&record.uuid).copied().unwrap_or(0);
+        offered > 0
+            && reserved
+                .get(&Contribution::Network(record.uuid))
+                .is_some_and(|bytes| offered > *bytes)
+    });
+    if withheld {
+        reasons.push(WarningReason::NetworkBodiesRemoved);
+    }
+    let dropped_console = channels.errors.records.iter().any(|record| {
+        record.kind == "console" && !reserved.contains_key(&Contribution::Error(record.uuid))
+    });
+    if dropped_console {
+        reasons.push(WarningReason::ConsoleDropped);
+    }
+    if decision == Decision::Rejected {
+        reasons.push(WarningReason::EventsRejected);
+    }
+    reasons
 }
 
 /// The floor redaction a captured network body takes before publication.

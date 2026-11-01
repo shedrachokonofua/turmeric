@@ -829,8 +829,9 @@ async fn http_evicted_batch_retry_stores_one_row() {
         assert_eq!(status, StatusCode::OK, "{response}");
     }
     assert!(world.retention.batch(&key, Utc::now()).is_none());
-    // The retry is a new admission; its channel message id is unchanged, so
-    // the stream's duplicate window keeps the original stored row.
+    // The retry is admitted again with the projection the evaluator still
+    // names; its channel message id is unchanged, so the stream's duplicate
+    // window keeps the original stored row.
     let (status, response) = post(&world.ingest, &world.ch_project, body).await;
     assert_eq!(status, StatusCode::OK, "{response}");
     let mut rows: u64 = 0;
