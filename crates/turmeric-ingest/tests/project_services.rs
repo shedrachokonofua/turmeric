@@ -318,7 +318,6 @@ async fn cache_hit_is_not_blocked_by_a_slow_miss() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
-    let started = Instant::now();
     let hit = tokio::time::timeout(
         Duration::from_millis(100),
         cache.resolve(&warm.project.ch_project_id),
@@ -327,11 +326,6 @@ async fn cache_hit_is_not_blocked_by_a_slow_miss() {
     .expect("a cache hit waited behind a slow miss")
     .unwrap();
     assert!(hit.is_some());
-    assert!(
-        started.elapsed() < Duration::from_millis(100),
-        "a cache hit took {:?}",
-        started.elapsed()
-    );
 
     sqlx::query("ROLLBACK").execute(&mut *lock).await.unwrap();
     drop(lock);
@@ -371,7 +365,7 @@ async fn concurrent_misses_for_one_project_share_one_lookup() {
     let blocked = blocked_lookups(&admin, &database).await;
     assert_eq!(
         blocked, 1,
-        "concurrent misses for one project issued {blocked} queries"
+        "concurrent misses for one project left {blocked} queries waiting"
     );
     sqlx::query("ROLLBACK").execute(&mut *lock).await.unwrap();
     drop(lock);
