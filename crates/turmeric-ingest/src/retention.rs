@@ -482,10 +482,13 @@ fn replay_session_of(key: &Key, value: &Retained) -> Option<String> {
 /// the charge is not a chunk under that shape, so a malformed identity is
 /// never indexed and a shred cannot match it by accident.
 fn replay_session(replay: &ReplayRetained) -> Option<String> {
-    let object = replay.charges.iter().find_map(|charge| match &charge.identity {
-        Contribution::Replay(object) => Some(object.as_str()),
-        _ => None,
-    })?;
+    let object = replay
+        .charges
+        .iter()
+        .find_map(|charge| match &charge.identity {
+            Contribution::Replay(object) => Some(object.as_str()),
+            _ => None,
+        })?;
     let mut parts = object.split('/');
     if parts.next()? != "replay" {
         return None;
@@ -661,7 +664,9 @@ mod tests {
                 fingerprint,
                 decision: Decision::Accepted,
                 charges: vec![Charge::at(
-                    Contribution::Replay(format!("replay/{project_key}/{session}/00000000-{chunk}")),
+                    Contribution::Replay(format!(
+                        "replay/{project_key}/{session}/00000000-{chunk}"
+                    )),
                     fingerprint,
                     at(5),
                     Counters::default(),
@@ -684,7 +689,13 @@ mod tests {
         let (kept, kept_entry) = replay_entry(3, "session-b", "p");
         let (other_project, other_entry) = replay_entry(4, "session-a", "q");
         retention.retain(
-            vec![gone_entry, also_entry, kept_entry, other_entry, record(9, 1, at(0), at(100))],
+            vec![
+                gone_entry,
+                also_entry,
+                kept_entry,
+                other_entry,
+                record(9, 1, at(0), at(100)),
+            ],
             at(0),
         );
         let before = retention.retained_bytes();

@@ -232,7 +232,6 @@ impl Adapter {
         operation
     }
 
-
     /// A first admission, or a retry whose retained entry expired or was
     /// evicted. HEAD proves durable ownership; the evaluator keeps a changed
     /// payload a conflict and never releases an outstanding reservation.

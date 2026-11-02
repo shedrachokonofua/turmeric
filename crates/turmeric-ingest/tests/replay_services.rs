@@ -1102,7 +1102,7 @@ async fn concurrent_publication_after_eviction_is_serialized() {
 #[tokio::test]
 async fn shred_evicts_retained_replay_on_every_ingest_replica() {
     let _stream = STREAM.lock().await;
-    let Some((storage, js, _clickhouse)) = services().await else {
+    let Some((storage, _js, _clickhouse)) = services().await else {
         return;
     };
     let nats_url = std::env::var("TURMERIC_NATS_URL").expect("nats");
@@ -1148,8 +1148,7 @@ async fn shred_evicts_retained_replay_on_every_ingest_replica() {
     let project = created.project.id;
     let session = format!("sess-{suffix}");
     let other = format!("other-{suffix}");
-    let clock: Arc<dyn turmeric_ingest::quota::Clock> =
-        Arc::new(turmeric_ingest::quota::UtcClock);
+    let clock: Arc<dyn turmeric_ingest::quota::Clock> = Arc::new(turmeric_ingest::quota::UtcClock);
     let evaluator = Arc::new(turmeric_ingest::quota::Evaluator::new(
         Arc::new(Unlimited),
         clock.clone(),
@@ -1268,12 +1267,12 @@ async fn shred_evicts_retained_replay_on_every_ingest_replica() {
         nats: Some(api_nats),
     });
     let racing = Uuid::new_v4();
+    let racing_chunk = accept(&session, racing);
     let adapter_race = adapter_a.clone();
     let storage_race = storage.clone();
-    let session_race = session.clone();
     let upload = tokio::spawn(async move {
         adapter_race
-            .prepare(project, accept(&session_race, racing), &storage_race)
+            .prepare(project, racing_chunk, &storage_race)
             .await
             .unwrap();
     });
