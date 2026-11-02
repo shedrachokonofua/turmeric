@@ -35,7 +35,7 @@ use turmeric_store::usage::Contribution;
 use turmeric_telemetry::Metrics;
 use uuid::Uuid;
 
-use crate::quota::{Charge, Decision, Fingerprint};
+use crate::quota::{Charge, Counters, Decision, Fingerprint};
 
 /// The identity of one retained entry. Project and ClickHouse project are
 /// part of the key, so one process-wide budget serves every tenant.
@@ -508,5 +508,38 @@ mod tests {
         // The sweep on lookup drops the entry and lowers the gauge.
         assert!(retention.record(&record_key(0), at(10)).is_none());
         assert_eq!(gauge(&metrics), 0);
+    }
+
+    #[test]
+    fn a_retained_replay_is_one_variant_and_reports_its_bytes() {
+        let retention = Retention::new(1 << 20, Metrics::in_memory());
+        let key = Key::replay(project(), "p", Uuid::from_u128(9));
+        let fingerprint = Fingerprint::of(b"logical");
+        retention.retain(
+            vec![Entry {
+                key: key.clone(),
+                value: Retained::Replay(ReplayRetained {
+                    fingerprint,
+                    decision: Decision::Accepted,
+                    charges: vec![Charge::at(
+                        Contribution::Replay("replay/k".into()),
+                        fingerprint,
+                        at(5),
+                        Counters::default(),
+                    )],
+                    first_ts: at(5),
+                    last_ts: at(6),
+                    received_at: at(7),
+                }),
+                expires: at(100),
+            }],
+            at(0),
+        );
+        let replay = retention.replay(&key, at(1)).expect("retained replay");
+        assert_eq!(replay.first_ts, at(5));
+        assert_eq!(replay.received_at, at(7));
+        assert!(retention.batch(&key, at(1)).is_none());
+        assert!(retention.record(&key, at(1)).is_none());
+        assert!(retention.retained_bytes() > 0);
     }
 }

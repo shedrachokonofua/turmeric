@@ -1,10 +1,6 @@
-use std::{
-    future::Future,
-    pin::Pin,
-    sync::{
-        Arc,
-        atomic::{AtomicI64, Ordering},
-    },
+use std::sync::{
+    Arc,
+    atomic::{AtomicI64, Ordering},
 };
 
 use chrono::{DateTime, Duration, Utc};
@@ -15,10 +11,9 @@ use turmeric_ingest::{
     pipeline::{self, Limits, ProjectIdentity},
     quota::*,
     replay::AcceptedChunk,
-    replay_quota::{Adapter as ReplayAdapter, Head},
+    replay_quota::{Adapter as ReplayAdapter, Head, HeadFuture},
     retention::Retention,
 };
-use turmeric_objects::ObjectMeta;
 use turmeric_protocol::SubjectKind;
 use turmeric_store::usage::{Contribution, DayRange, Evidence, Quota, Usage};
 use uuid::Uuid;
@@ -2142,11 +2137,7 @@ async fn a_retained_retry_keeps_the_admitted_network_body() {
 struct Absent;
 
 impl Head for Absent {
-    fn head<'a>(
-        &'a self,
-        key: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Result<ObjectMeta, turmeric_objects::Error>> + Send + 'a>>
-    {
+    fn head<'a>(&'a self, key: &'a str) -> HeadFuture<'a> {
         Box::pin(async move {
             Err(turmeric_objects::Error::NotFound {
                 target: key.to_owned(),

@@ -152,8 +152,7 @@ fn state(
     js: Option<jetstream::Context>,
     metrics: turmeric_telemetry::Metrics,
 ) -> AppState {
-    let clock: Arc<dyn turmeric_ingest::quota::Clock> =
-        Arc::new(turmeric_ingest::quota::UtcClock);
+    let clock: Arc<dyn turmeric_ingest::quota::Clock> = Arc::new(turmeric_ingest::quota::UtcClock);
     let retention = Arc::new(turmeric_ingest::retention::Retention::new(
         64 * 1024 * 1024,
         metrics.clone(),
@@ -987,5 +986,128 @@ async fn quota_adapter_storage_ownership_and_index_failure() {
             .1
             .replay_bytes_stored,
         total
+    );
+}
+
+/// Two matching retries publish concurrently while the retained entry is
+/// evicted between their admissions: publication stays serialized per chunk,
+/// exactly one durable write happens, and both settle the same accounted
+/// bytes.
+#[tokio::test]
+async fn concurrent_publication_after_eviction_is_serialized() {
+    use turmeric_ingest::{quota::Evaluator, replay_quota::Adapter, retention::Retention};
+    let _stream = STREAM.lock().await;
+    let Some((storage, js, _clickhouse)) = services().await else {
+        return;
+    };
+    let ch = format!("replay-serial-{}", Uuid::new_v4().simple());
+    let session = format!("s-{}", &Uuid::new_v4().simple().to_string()[..16]);
+    let clock = Arc::new(ReplayClock(std::sync::atomic::AtomicI64::new(
+        chrono::Utc::now().timestamp(),
+    )));
+    let metrics = turmeric_telemetry::Metrics::in_memory();
+    let retention = Arc::new(Retention::new(1 << 20, metrics.clone()));
+    let adapter = Adapter::new(
+        Arc::new(Evaluator::new(Arc::new(Unlimited), clock.clone())),
+        clock.clone(),
+        retention.clone(),
+    );
+    let project = Uuid::new_v4();
+    let identity = turmeric_ingest::pipeline::ProjectIdentity {
+        project_id: ch.clone(),
+        allowed_origins: vec![ORIGIN.into()],
+    };
+    let limits = Limits {
+        max_raw_bytes: 4096,
+        max_decompressed_bytes: 4096,
+        max_events_per_batch: 500,
+        max_json_depth: 32,
+    };
+    let replay_limits = ReplayLimits {
+        max_raw_bytes: 4096,
+        max_decompressed_bytes: 4096,
+        asset_min_bytes: 256,
+    };
+    let id = Uuid::new_v4();
+    let css = "z".repeat(300);
+    // The SDK restamps `sent_at` on a retry, so each attempt corrects its own
+    // clocks; the logical pair and payload stay identical.
+    let accepted = |sent: String| {
+        turmeric_ingest::replay::accept(
+            &limits,
+            &identity,
+            &replay_limits,
+            &|kid: &str| (kid == "k1").then(|| SIGNING_KEY.to_vec()),
+            turmeric_ingest::replay::ChunkRequest {
+                token: &token(&ch, &session),
+                origin: ORIGIN,
+                body: json!({
+                    "session_id": session, "seq": 0, "chunk_id": id,
+                    "first_ts": sent, "last_ts": sent, "sent_at": sent,
+                    "events": [{"type": 2, "data": {"_cssText": css}}]
+                })
+                .to_string()
+                .as_bytes(),
+                gzipped: false,
+                received_at: chrono::Utc::now(),
+            },
+        )
+        .expect("chunk accepted")
+    };
+    let stamp = |offset: i64| {
+        (chrono::Utc::now() + chrono::Duration::seconds(offset))
+            .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+            .to_string()
+    };
+    let first = adapter
+        .prepare(project, accepted(stamp(0)), &storage)
+        .await
+        .unwrap();
+    // The retained admission is evicted between the two admissions; the
+    // publication lock is not, because the first Prepared still holds it.
+    retention.shrink(0, clock.now());
+    let retry = adapter
+        .prepare(project, accepted(stamp(1)), &storage)
+        .await
+        .unwrap();
+    let active = Kek {
+        kid: "rk1".into(),
+        key: KEK_KEY,
+    };
+    let publish = |prepared: turmeric_ingest::replay_quota::Prepared| {
+        let adapter = adapter.clone();
+        let storage = storage.clone();
+        let js = js.clone();
+        let active = active.clone();
+        async move {
+            adapter
+                .store_and_publish(
+                    project,
+                    &prepared,
+                    &storage,
+                    &active,
+                    &lookup(),
+                    &js,
+                    65536,
+                )
+                .await
+        }
+    };
+    let (a, b) = tokio::join!(publish(first), publish(retry));
+    let (a, b) = (a.unwrap(), b.unwrap());
+    assert_eq!(a.accounted, b.accounted);
+    assert_eq!(a.written.max(b.written), a.written + b.written);
+    assert!(a.written + b.written > 0, "one request wrote the chunk");
+    let key = replay::chunk_key(&ch, &session, 0, &id.to_string()).unwrap();
+    let meta = storage.head(&key).await.unwrap();
+    assert_eq!(a.accounted, meta.size + css.len() as u64);
+    assert_eq!(
+        storage
+            .list(&format!("assets/{ch}/"))
+            .await
+            .unwrap()
+            .len(),
+        1,
+        "one asset written once"
     );
 }

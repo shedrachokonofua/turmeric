@@ -71,9 +71,7 @@ pub async fn serve(
         retention.clone(),
     ));
     let replay_quota = Arc::new(crate::replay_quota::Adapter::new(
-        evaluator,
-        clock,
-        retention,
+        evaluator, clock, retention,
     ));
     let state = AppState {
         limits: Arc::new(settings.limits),

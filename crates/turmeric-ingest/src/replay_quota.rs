@@ -32,26 +32,24 @@ use uuid::Uuid;
 
 use crate::{
     quota::{
-        Charge, Clock, Counters, Decision, Evaluator, Fingerprint, Outcome, RequestId, RETENTION,
+        Charge, Clock, Counters, Decision, Evaluator, Fingerprint, Outcome, RETENTION, RequestId,
     },
     replay::AcceptedChunk,
     retention::{Entry, Key, ReplayRetained, Retained, Retention},
 };
 
+/// One HEAD read, object safe like [`crate::quota::ReadFuture`].
+pub type HeadFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<ObjectMeta, turmeric_objects::Error>> + Send + 'a>>;
+
 /// The HEAD reads replay admission needs before any conditional write.
 /// Production passes [`Storage`]; tests answer absent keys without S3.
 pub trait Head: Send + Sync {
-    fn head<'a>(
-        &'a self,
-        key: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Result<ObjectMeta, turmeric_objects::Error>> + Send + 'a>>;
+    fn head<'a>(&'a self, key: &'a str) -> HeadFuture<'a>;
 }
 
 impl Head for Storage {
-    fn head<'a>(
-        &'a self,
-        key: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Result<ObjectMeta, turmeric_objects::Error>> + Send + 'a>> {
+    fn head<'a>(&'a self, key: &'a str) -> HeadFuture<'a> {
         Box::pin(async move { Storage::head(self, key).await })
     }
 }
@@ -597,11 +595,7 @@ mod tests {
     struct Absent;
 
     impl Head for Absent {
-        fn head<'a>(
-            &'a self,
-            key: &'a str,
-        ) -> Pin<Box<dyn Future<Output = Result<ObjectMeta, turmeric_objects::Error>> + Send + 'a>>
-        {
+        fn head<'a>(&'a self, key: &'a str) -> HeadFuture<'a> {
             Box::pin(async move {
                 Err(turmeric_objects::Error::NotFound {
                     target: key.to_owned(),
@@ -613,11 +607,7 @@ mod tests {
     struct Present(ObjectMeta);
 
     impl Head for Present {
-        fn head<'a>(
-            &'a self,
-            _: &'a str,
-        ) -> Pin<Box<dyn Future<Output = Result<ObjectMeta, turmeric_objects::Error>> + Send + 'a>>
-        {
+        fn head<'a>(&'a self, _: &'a str) -> HeadFuture<'a> {
             let meta = self.0.clone();
             Box::pin(async move { Ok(meta) })
         }
@@ -669,7 +659,11 @@ mod tests {
         let id = Uuid::new_v4();
         let logical = at(1_000);
         let first = adapter
-            .prepare(project, chunk(id, logical, logical, at(1_001), "a"), &Absent)
+            .prepare(
+                project,
+                chunk(id, logical, logical, at(1_001), "a"),
+                &Absent,
+            )
             .await
             .unwrap();
         assert_eq!(first.decision(), Decision::Accepted);
@@ -708,12 +702,20 @@ mod tests {
         let id = Uuid::new_v4();
         let logical = at(1_000);
         adapter
-            .prepare(project, chunk(id, logical, logical, at(1_001), "a"), &Absent)
+            .prepare(
+                project,
+                chunk(id, logical, logical, at(1_001), "a"),
+                &Absent,
+            )
             .await
             .unwrap();
         assert!(
             adapter
-                .prepare(project, chunk(id, logical, logical, at(1_002), "b"), &Absent)
+                .prepare(
+                    project,
+                    chunk(id, logical, logical, at(1_002), "b"),
+                    &Absent
+                )
                 .await
                 .is_err()
         );
@@ -721,7 +723,11 @@ mod tests {
         // still names the admitted payload.
         retention.shrink(0, at(1_002));
         let error = adapter
-            .prepare(project, chunk(id, logical, logical, at(1_003), "b"), &Absent)
+            .prepare(
+                project,
+                chunk(id, logical, logical, at(1_003), "b"),
+                &Absent,
+            )
             .await
             .unwrap_err();
         assert!(
@@ -743,11 +749,17 @@ mod tests {
             accounting_owner: Some(format!("{owner:?}")),
         });
         let error = adapter
-            .prepare(project, chunk(id, logical, logical, at(1_001), "a"), &present)
+            .prepare(
+                project,
+                chunk(id, logical, logical, at(1_001), "a"),
+                &present,
+            )
             .await
             .unwrap_err();
         assert!(
-            error.to_string().contains("durable replay payload conflict"),
+            error
+                .to_string()
+                .contains("durable replay payload conflict"),
             "{error}"
         );
     }
@@ -759,7 +771,11 @@ mod tests {
         let id = Uuid::new_v4();
         let logical = at(1_000);
         adapter
-            .prepare(project, chunk(id, logical, logical, at(1_001), "a"), &Absent)
+            .prepare(
+                project,
+                chunk(id, logical, logical, at(1_001), "a"),
+                &Absent,
+            )
             .await
             .unwrap();
         clock.0.fetch_add(RETENTION.num_seconds(), Ordering::SeqCst);
@@ -767,11 +783,18 @@ mod tests {
         assert!(retention.replay(&key, clock.now()).is_none());
         let retry_at = logical + chrono::Duration::hours(1);
         let retry = adapter
-            .prepare(project, chunk(id, logical, retry_at, at(1_001), "a"), &Absent)
+            .prepare(
+                project,
+                chunk(id, logical, retry_at, at(1_001), "a"),
+                &Absent,
+            )
             .await
             .unwrap();
         assert_eq!(retry.chunk().first_ts, retry_at, "a new admission");
-        assert_eq!(retention.replay(&key, clock.now()).unwrap().first_ts, retry_at);
+        assert_eq!(
+            retention.replay(&key, clock.now()).unwrap().first_ts,
+            retry_at
+        );
     }
 
     #[tokio::test]
@@ -781,7 +804,11 @@ mod tests {
         let id = Uuid::new_v4();
         let logical = at(1_000);
         adapter
-            .prepare(project, chunk(id, logical, logical, at(1_001), "a"), &Absent)
+            .prepare(
+                project,
+                chunk(id, logical, logical, at(1_001), "a"),
+                &Absent,
+            )
             .await
             .unwrap();
         let key = Key::replay(project, "p", id);
@@ -790,7 +817,11 @@ mod tests {
         assert!(retention.replay(&key, at(1_001)).is_none());
         let retry_at = logical + chrono::Duration::hours(1);
         let retry = adapter
-            .prepare(project, chunk(id, logical, retry_at, at(1_001), "a"), &Absent)
+            .prepare(
+                project,
+                chunk(id, logical, retry_at, at(1_001), "a"),
+                &Absent,
+            )
             .await
             .unwrap();
         assert_eq!(retry.chunk().first_ts, retry_at, "a new admission");
@@ -809,12 +840,20 @@ mod tests {
         let id = Uuid::new_v4();
         let logical = at(1_000);
         let first = adapter
-            .prepare(project, chunk(id, logical, logical, at(1_001), "a"), &Absent)
+            .prepare(
+                project,
+                chunk(id, logical, logical, at(1_001), "a"),
+                &Absent,
+            )
             .await
             .unwrap();
         clock.0.fetch_add(1, Ordering::SeqCst);
         let retry = adapter
-            .prepare(project, chunk(id, logical, logical, at(1_001), "a"), &Absent)
+            .prepare(
+                project,
+                chunk(id, logical, logical, at(1_001), "a"),
+                &Absent,
+            )
             .await
             .unwrap();
         assert!(
@@ -825,7 +864,11 @@ mod tests {
         // Prepared still holds it, and the next admission reuses it.
         retention.shrink(0, clock.now());
         let after = adapter
-            .prepare(project, chunk(id, logical, logical, at(1_001), "a"), &Absent)
+            .prepare(
+                project,
+                chunk(id, logical, logical, at(1_001), "a"),
+                &Absent,
+            )
             .await
             .unwrap();
         assert!(Arc::ptr_eq(&first.operation, &after.operation));
@@ -834,7 +877,11 @@ mod tests {
         assert_eq!(old.strong_count(), 0);
         // Once every Prepared has dropped, the next admission starts fresh.
         let fresh = adapter
-            .prepare(project, chunk(id, logical, logical, at(1_001), "a"), &Absent)
+            .prepare(
+                project,
+                chunk(id, logical, logical, at(1_001), "a"),
+                &Absent,
+            )
             .await
             .unwrap();
         assert!(!std::ptr::eq(old.as_ptr(), Arc::as_ptr(&fresh.operation)));
