@@ -1036,6 +1036,12 @@ async fn concurrent_publication_after_eviction_is_serialized() {
     let css = "z".repeat(300);
     // The SDK restamps `sent_at` on a retry, so each attempt corrects its own
     // clocks; the logical pair and payload stay identical.
+    let stamp = |offset: i64| {
+        (chrono::Utc::now() + chrono::Duration::seconds(offset))
+            .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+            .to_string()
+    };
+    let logical = stamp(0);
     let accepted = |sent: String| {
         turmeric_ingest::replay::accept(
             &limits,
@@ -1047,7 +1053,7 @@ async fn concurrent_publication_after_eviction_is_serialized() {
                 origin: ORIGIN,
                 body: json!({
                     "session_id": session, "seq": 0, "chunk_id": id,
-                    "first_ts": sent, "last_ts": sent, "sent_at": sent,
+                    "first_ts": logical, "last_ts": logical, "sent_at": sent,
                     "events": [{"type": 2, "data": {"_cssText": css}}]
                 })
                 .to_string()
@@ -1057,11 +1063,6 @@ async fn concurrent_publication_after_eviction_is_serialized() {
             },
         )
         .expect("chunk accepted")
-    };
-    let stamp = |offset: i64| {
-        (chrono::Utc::now() + chrono::Duration::seconds(offset))
-            .format("%Y-%m-%dT%H:%M:%S%.3fZ")
-            .to_string()
     };
     let first = adapter
         .prepare(project, accepted(stamp(0)), &storage)
