@@ -170,8 +170,16 @@ impl Adapter {
                 ensure!(retained.fingerprint == payload, "replay payload conflict");
                 Prepared::retained(chunk, retained, operation.clone())?
             } else {
-                self.admit_new(project, key, chunk, payload, objects, now, operation.clone())
-                    .await?
+                self.admit_new(
+                    project,
+                    key,
+                    chunk,
+                    payload,
+                    objects,
+                    now,
+                    operation.clone(),
+                )
+                .await?
             }
         };
         Ok(prepared)
