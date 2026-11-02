@@ -2146,9 +2146,15 @@ impl Head for Absent {
     }
 }
 
-fn replay_chunk(id: Uuid, session: &str, at: DateTime<Utc>, plaintext: Vec<u8>) -> AcceptedChunk {
+fn replay_chunk(
+    ch: &str,
+    id: Uuid,
+    session: &str,
+    at: DateTime<Utc>,
+    plaintext: Vec<u8>,
+) -> AcceptedChunk {
     AcceptedChunk {
-        project_id: "p".into(),
+        project_id: ch.into(),
         session_id: session.into(),
         seq: 0,
         chunk_id: id,
@@ -2183,10 +2189,15 @@ async fn retained_state_is_byte_bounded() {
     let retention = retention(capacity);
     let batches = Adapter::new(evaluator.clone(), clock.clone(), retention.clone());
     let replay = ReplayAdapter::new(evaluator, clock.clone(), retention.clone());
-    let project = Uuid::new_v4();
+    // Rotate a bounded set of projects so the evaluator's per-project state
+    // stays small; the retention and its byte bound remain process-wide.
+    let projects = (0..64)
+        .map(|n| (Uuid::new_v4(), format!("p-{n}")))
+        .collect::<Vec<_>>();
     let marker = "retained-plaintext-marker-91bd";
     let padding = "p".repeat(60_000);
     for n in 0..10_000 {
+        let (project, ch) = &projects[n % projects.len()];
         let at = clock.now();
         let body = batch(
             &format!("large-{n}"),
@@ -2202,8 +2213,8 @@ async fn retained_state_is_byte_bounded() {
         );
         batches
             .prepare(
-                project,
-                validated_json("p", "s", at, body),
+                *project,
+                validated_json(ch, "s", at, body),
                 RequestFacts::default(),
                 at,
                 65536,
@@ -2214,8 +2225,8 @@ async fn retained_state_is_byte_bounded() {
         plaintext[..marker.len()].copy_from_slice(marker.as_bytes());
         let prepared = replay
             .prepare(
-                project,
-                replay_chunk(Uuid::new_v4(), &format!("s-{n}"), at, plaintext),
+                *project,
+                replay_chunk(ch, Uuid::new_v4(), &format!("s-{n}"), at, plaintext),
                 &Absent,
             )
             .await
