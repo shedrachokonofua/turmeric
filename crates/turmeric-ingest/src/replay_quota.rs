@@ -132,13 +132,6 @@ pub struct Adapter {
     /// the next preparation once no `Prepared` uses it, so the map is bounded
     /// by in-flight chunks and a lock outlives the retained entry's eviction.
     operations: StdMutex<Operations>,
-    /// Sessions whose shred notice already arrived, as one
-    /// [`Key::Shredded`] marker entry in the process-wide [`Retention`]
-    /// budget. Checked again after an admission inserts, so a chunk that
-    /// raced the notice is not retained. Ids only, never plaintext. The
-    /// marker is byte-accounted and gauged like any entry and expires with
-    /// the retention window, so notices cannot grow state outside the budget;
-    /// a down replica never sees one and expires its entries instead.
 }
 impl Adapter {
     pub fn new(

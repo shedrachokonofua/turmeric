@@ -394,51 +394,46 @@ async fn replay_restores_chunks_authorizes_assets_and_fails_closed() {
     );
 }
 
-/// A NATS server that completes the handshake and then never answers another
-/// PING. A `flush` against it waits for a reconnect that never comes, which
-/// is what the API sees while NATS is down.
-async fn wedged_nats() -> String {
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind");
+/// A NATS server that completes the handshake and then closes the
+/// connection. The client spends the rest of the test reconnecting, which is
+/// what the API sees while NATS is down: `publish` queues, and a `flush`
+/// waits for a reconnect that never comes.
+fn vanishing_nats() -> String {
+    use std::io::{Read as _, Write as _};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
     let url = format!("nats://{}", listener.local_addr().unwrap());
-    tokio::spawn(async move {
-        let (socket, _) = listener.accept().await.expect("accept");
-        let (mut read, mut write) = socket.into_split();
-        write
+    let _server = std::thread::spawn(move || {
+        let Ok((mut socket, _)) = listener.accept() else {
+            return;
+        };
+        socket
             .write_all(
                 b"INFO {\"server_id\":\"fake\",\"server_name\":\"fake\",\"version\":\"2.10.0\",\
                  \"proto\":1,\"host\":\"127.0.0.1\",\"port\":1,\"headers\":false,\
                  \"max_payload\":1048576,\"jetstream\":false,\"client_id\":1,\
                  \"client_ip\":\"127.0.0.1\"}\r\n",
             )
-            .await
             .expect("info");
         let mut buf = [0u8; 4096];
-        let mut ponged = false;
         loop {
-            let n = match read.read(&mut buf).await {
+            let n = match socket.read(&mut buf) {
+                Ok(0) | Err(_) => return,
                 Ok(n) => n,
-                Err(_) => break,
             };
-            if n == 0 {
-                break;
-            }
-            // Answer only the handshake PING; later ones (the notice flush)
-            // hang, as they would against a disconnected server.
-            if !ponged && String::from_utf8_lossy(&buf[..n]).contains("PING") {
-                write.write_all(b"PONG\r\n").await.expect("pong");
-                ponged = true;
+            // Complete the handshake, then drop the socket: the client is
+            // disconnected from here on.
+            if String::from_utf8_lossy(&buf[..n]).contains("PING") {
+                let _ = socket.write_all(b"PONG\r\n");
+                return;
             }
         }
     });
     url
 }
 
-/// `DELETE …/replay` against a wedged NATS: the tombstone and key delete
-/// still commit, the audit row is committed before the publish, and the
-/// bounded notice returns instead of hanging the route.
+/// `DELETE …/replay` against a disconnected NATS: the tombstone and key
+/// delete still commit, the audit row is committed before the publish, and
+/// the bounded notice returns instead of hanging the route.
 #[tokio::test]
 async fn shred_commits_and_returns_bounded_when_nats_never_answers() {
     let (Some(endpoint), Some(database)) = (
@@ -448,7 +443,19 @@ async fn shred_commits_and_returns_bounded_when_nats_never_answers() {
         eprintln!("skipping: object storage is not configured");
         return;
     };
-    let nats = async_nats::connect(&wedged_nats().await).await.expect("connect");
+    let nats = async_nats::connect(&vanishing_nats()).await.expect("connect");
+    // Wait until the client noticed the server closed: a flush on a live
+    // connection completes at once, on a disconnected one it never does.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let probe = tokio::time::timeout(std::time::Duration::from_millis(250), nats.flush())
+            .await;
+        if probe.is_err() {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "the client stayed connected");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
     let project = format!("wedge-{}", Uuid::new_v4().simple());
     let Some((mut state, token, project_id)) = support::project_state(
         &project,
@@ -474,14 +481,8 @@ async fn shred_commits_and_returns_bounded_when_nats_never_answers() {
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
     // The flush hung and the notice bound cut it: not faster than the bound
     // (that would mean the flush never hung), not unbounded either.
-    assert!(
-        elapsed.as_secs_f64() >= 2.0,
-        "returned in {elapsed:?} without a hung flush"
-    );
-    assert!(
-        elapsed < std::time::Duration::from_secs(10),
-        "hung for {elapsed:?}"
-    );
+    assert!(elapsed.as_secs_f64() >= 2.0, "returned in {elapsed:?} without a hung flush");
+    assert!(elapsed < std::time::Duration::from_secs(10), "hung for {elapsed:?}");
     // The audit row committed although the notice never went out.
     let pool = sqlx::PgPool::connect(&database).await.expect("pool");
     let rows: i64 = sqlx::query_scalar(
