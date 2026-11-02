@@ -482,7 +482,8 @@ async fn a_recreated_stream_is_stored_under_its_own_generation() {
         .await
         .expect("recreates the ingest stream");
     assert_eq!(
-        replacement.cached_info().state.last_sequence, 0,
+        replacement.cached_info().state.last_sequence,
+        0,
         "the replacement stream must start its sequences over"
     );
 
@@ -496,7 +497,7 @@ async fn a_recreated_stream_is_stored_under_its_own_generation() {
     .expect("publishes into the new stream")
     .await
     .expect("acked");
-    let drained = tokio::time::timeout(Duration::from_secs(60), async {
+    tokio::time::timeout(Duration::from_secs(60), async {
         loop {
             if stored_events(&client, &project).await >= 2 {
                 return;
@@ -504,23 +505,8 @@ async fn a_recreated_stream_is_stored_under_its_own_generation() {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     })
-    .await;
-    if drained.is_err() {
-        let info = js
-            .get_stream(turmeric_protocol::STREAM_NAME)
-            .await
-            .expect("replacement stream")
-            .info()
-            .await
-            .expect("replacement info")
-            .clone();
-        panic!(
-            "the new generation is stored, not suppressed by the old token (writer finished: {}, messages: {}, consumers: {})",
-            worker.is_finished(),
-            info.state.messages,
-            info.state.consumer_count
-        );
-    }
+    .await
+    .expect("the new generation is stored, not suppressed by the old token");
     assert!(
         !worker.is_finished(),
         "recreating the stream must not stop the writer"
