@@ -441,6 +441,12 @@ fn accounted(key: &Key, value: &Retained) -> usize {
         }
         Key::Replay { ch_project, .. } => ch_project.capacity(),
     };
+    // A shred index holds one more copy of a replay key, plus the session id
+    // it was built from. Unindexed entries (batch, record, a replay charge
+    // that is not a chunk key) add nothing.
+    let session_index = replay_session_of(key, value)
+        .map(|session| size_of::<Key>() + key_heap + session.capacity())
+        .unwrap_or(0);
     let value_heap = match value {
         Retained::Batch(batch) => {
             batch.charges.capacity() * size_of::<Charge>()
@@ -459,7 +465,17 @@ fn accounted(key: &Key, value: &Retained) -> usize {
                     .sum::<usize>()
         }
     };
-    size_of::<Slot>() + 3 * (size_of::<Key>() + key_heap) + value_heap
+    size_of::<Slot>() + 3 * (size_of::<Key>() + key_heap) + value_heap + session_index
+}
+
+fn replay_session_of(key: &Key, value: &Retained) -> Option<String> {
+    let Retained::Replay(replay) = value else {
+        return None;
+    };
+    let Key::Replay { .. } = key else {
+        return None;
+    };
+    replay_session(replay)
 }
 
 /// `replay/{project}/{session}/…` from a retained chunk charge. `None` when
