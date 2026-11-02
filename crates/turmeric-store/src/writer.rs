@@ -256,11 +256,12 @@ fn generation_consumer(base: &str, created_nanos: i128) -> String {
 }
 
 /// Binds to the stream that exists now, and checks the bind landed on the
-/// generation it was computed for. `get_stream` and `create_consumer` are both
-/// addressed by name, so a stream deleted and recreated between the info read
-/// and the create would otherwise hand back the replacement's consumer under
-/// the generation just read. The check reads the creation time again and
-/// retries while the two disagree.
+/// generation it was computed for. `get_stream`, `consumer_info` and
+/// `create_consumer` are all addressed by name, so a stream deleted and
+/// recreated anywhere between the info read and the create would otherwise
+/// hand back the replacement's consumer under the generation just read. The
+/// creation time is read again after the consumer is settled and the bind
+/// retries while the two disagree, whichever consumer it bound.
 async fn bind(js: &jetstream::Context, config: &pull::Config, base: &str) -> Result<Generation> {
     loop {
         let mut stream = js
@@ -276,20 +277,23 @@ async fn bind(js: &jetstream::Context, config: &pull::Config, base: &str) -> Res
             .context("reading the ingest stream info")?
             .created
             .unix_timestamp_nanos();
-        if consumer_exists(&stream, base).await? {
+        let (name, consumer) = if consumer_exists(&stream, base).await? {
             let mut config = config.clone();
             config.durable_name = Some(base.to_owned());
-            let consumer = ensure_consumer(&stream, &config, None).await?;
-            return Ok(Generation {
-                created_nanos,
-                consumer,
-            });
-        }
-        let name = generation_consumer(base, created_nanos);
-        let mut config = config.clone();
-        config.durable_name = Some(name.clone());
-        config.description = Some(generation_description(created_nanos));
-        let consumer = ensure_consumer(&stream, &config, Some(created_nanos)).await?;
+            (
+                base.to_owned(),
+                ensure_consumer(&stream, &config, None).await?,
+            )
+        } else {
+            let name = generation_consumer(base, created_nanos);
+            let mut config = config.clone();
+            config.durable_name = Some(name.clone());
+            config.description = Some(generation_description(created_nanos));
+            (
+                name.clone(),
+                ensure_consumer(&stream, &config, Some(created_nanos)).await?,
+            )
+        };
         let now = stream
             .info()
             .await
@@ -304,7 +308,9 @@ async fn bind(js: &jetstream::Context, config: &pull::Config, base: &str) -> Res
         }
         // The stream was replaced between the read and the create. Drop the
         // consumer that landed on the replacement and bind again; its
-        // deliveries were never taken, so nothing is lost.
+        // deliveries were never taken, so nothing is lost. The replacement is
+        // a fresh stream, so the consumer holds no progress for it, and the
+        // one for the replaced generation is already gone with that stream.
         stream.delete_consumer(&name).await.ok();
     }
 }
