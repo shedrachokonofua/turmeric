@@ -125,12 +125,7 @@ async fn run_channel(
     channel: SubjectKind,
     shutdown: impl Future<Output = ()>,
 ) -> Result<()> {
-    let mut stream = js
-        .get_stream(STREAM_NAME)
-        .await
-        .context("looking up the ingest stream")?;
     let config = pull::Config {
-        durable_name: Some(settings.consumer_name.clone()),
         filter_subject: ingest_subject("*", channel),
         ack_policy: AckPolicy::Explicit,
         ack_wait: ACK_WAIT,
@@ -138,20 +133,25 @@ async fn run_channel(
         max_ack_pending: MAX_ACK_PENDING,
         ..Default::default()
     };
-    let mut consumer = ensure_consumer(&stream, &config, &settings.consumer_name).await?;
+    // The generation is fixed before the pull opens. A delivery taken from it
+    // keeps this creation time and this consumer name for its whole
+    // insert-and-settle, however long that takes and however the stream is
+    // replaced underneath: the ack subject names the consumer, so a
+    // replacement generation (its own consumer, its own name) cannot be
+    // settled by an ack this one still owes, and its dedup tokens stay its own.
+    let mut generation = bind(&js, &config, &settings.consumer_name).await?;
     // One API call per poll, not per batch. `interval`'s first tick is
     // immediate, so lag is recorded as soon as the consumer exists; Delay
     // keeps a slow insert from bunching missed ticks into a burst.
     let mut lag_poll = tokio::time::interval(LAG_POLL);
     lag_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     tokio::pin!(shutdown);
-    // The stream and its durable consumer are both re-resolved after a
-    // transport error. A stream deleted and recreated under the same name
-    // resets its sequences and replaces the consumer; the handle this loop
-    // started with is addressed by name, so it would otherwise keep pulling
-    // (and deduplicating) against the generation it was opened on.
+    // A transport error rebinds. The stream and its consumer are addressed by
+    // name, and a stream deleted and recreated under TURMERIC_INGEST resets
+    // its sequences and replaces the consumer; the handle this loop opened
+    // would otherwise keep pulling against the generation it was opened on.
     loop {
-        let mut messages = match consumer.messages().await {
+        let mut messages = match generation.consumer.messages().await {
             Ok(messages) => messages,
             Err(err) => {
                 tracing::warn!(
@@ -171,7 +171,7 @@ async fn run_channel(
                 biased;
                 () = &mut shutdown => return Ok(()),
                 _ = lag_poll.tick() => {
-                    record_lag(&mut consumer, &settings).await;
+                    record_lag(&mut generation.consumer, &settings).await;
                     continue;
                 }
                 next = messages.next() => next,
@@ -191,10 +191,9 @@ async fn run_channel(
                     // until shutdown — a stream that is merely deleted and not
                     // yet replaced must not end the channel.
                     loop {
-                        match rebind(&js, &config, &settings.consumer_name).await {
-                            Ok((new_stream, new_consumer)) => {
-                                stream = new_stream;
-                                consumer = new_consumer;
+                        match bind(&js, &config, &settings.consumer_name).await {
+                            Ok(bound) => {
+                                generation = bound;
                                 break;
                             }
                             Err(rebind_err) => {
@@ -222,18 +221,8 @@ async fn run_channel(
                     break;
                 }
             };
-            let created_nanos = match stream_generation(&stream).await {
-                Ok(created_nanos) => created_nanos,
-                Err(err) => {
-                    tracing::warn!(
-                        consumer = %settings.consumer_name,
-                        error = %format!("{err:#}"),
-                        "ch-writer: reading the stream generation failed, retrying"
-                    );
-                    break;
-                }
-            };
-            if let Err(err) = deliver(&client, &settings, created_nanos, &message).await {
+            if let Err(err) = deliver(&client, &settings, generation.created_nanos, &message).await
+            {
                 tracing::warn!(
                     consumer = %settings.consumer_name,
                     error = %format!("{err:#}"),
@@ -250,58 +239,73 @@ async fn run_channel(
     }
 }
 
-/// Looks the stream up again and makes sure this channel's durable consumer
-/// exists on it. Used after the previous handle reported the consumer gone,
-/// which is also what a stream recreated under the same name looks like.
-async fn rebind(
-    js: &jetstream::Context,
-    config: &pull::Config,
-    consumer_name: &str,
-) -> Result<(jetstream::stream::Stream, PullConsumer)> {
-    let stream = js
+/// One stream generation: the creation time its dedup tokens use, and the
+/// durable consumer whose name carries that time. Both are fixed before the
+/// pull opens, so every delivery the pull buffers belongs to this generation
+/// and is settled against it.
+struct Generation {
+    created_nanos: i128,
+    consumer: PullConsumer,
+}
+
+/// Binds `base` to the stream that exists now. The consumer is named
+/// `{base}-{creation nanos}`, so two generations of a stream that keeps the
+/// name `TURMERIC_INGEST` never share a consumer: an ack still in flight from
+/// the old one is addressed to a consumer the replacement does not have, and
+/// cannot settle the replacement's message at the same sequence.
+async fn bind(js: &jetstream::Context, config: &pull::Config, base: &str) -> Result<Generation> {
+    let mut stream = js
         .get_stream(STREAM_NAME)
         .await
-        .context("looking up the ingest stream again")?;
-    let consumer = ensure_consumer(&stream, config, consumer_name).await?;
-    Ok((stream, consumer))
+        .context("looking up the ingest stream")?;
+    // Ask the server rather than trusting the handle's cache: a recreated
+    // stream answers `get_stream` by name, and only this call says which
+    // generation that name points at now.
+    let info = stream
+        .info()
+        .await
+        .context("reading the ingest stream info")?;
+    let created_nanos = info.created.unix_timestamp_nanos();
+    let mut config = config.clone();
+    config.durable_name = Some(generation_consumer(base, created_nanos));
+    let consumer = ensure_consumer(&stream, &config).await?;
+    Ok(Generation {
+        created_nanos,
+        consumer,
+    })
+}
+
+/// The durable name for one stream generation. The creation time is unique per
+/// generation and contains only digits and a leading minus, which a consumer
+/// name allows; a dot, star or whitespace would not.
+fn generation_consumer(base: &str, created_nanos: i128) -> String {
+    format!("{base}-{created_nanos}")
 }
 
 /// Creates the durable consumer, or updates it when the name is already taken.
 async fn ensure_consumer(
     stream: &jetstream::stream::Stream,
     config: &pull::Config,
-    consumer_name: &str,
 ) -> Result<PullConsumer> {
+    let name = config.durable_name.clone().unwrap_or_default();
     match stream.create_consumer(config.clone()).await {
         Ok(consumer) => Ok(consumer),
         Err(err) if is_consumer_exists(&err) => stream
             .update_consumer(config.clone())
             .await
-            .with_context(|| format!("updating consumer {consumer_name}")),
-        Err(err) => Err(err).with_context(|| format!("creating consumer {consumer_name}")),
+            .with_context(|| format!("updating consumer {name}")),
+        Err(err) => Err(err).with_context(|| format!("creating consumer {name}")),
     }
 }
 
-/// The pull reported that nothing answers for this consumer. That is not
-/// fatal by itself: [`rebind`] asks again, and only a consumer that is still
-/// gone ends the channel.
+/// The pull reported that nothing answers for this consumer. That is not fatal
+/// by itself: [`bind`] asks again, and only a stream that never comes back
+/// keeps the channel waiting.
 fn consumer_is_gone(err: &pull::MessagesError) -> bool {
     matches!(
         err.kind(),
         pull::MessagesErrorKind::ConsumerDeleted | pull::MessagesErrorKind::NoResponders
     )
-}
-
-/// The stream's creation time, in unix nanoseconds. [`Stream::get_info`] asks
-/// the server, so a stream recreated under the same name reports its new
-/// generation rather than the handle's cached one.
-async fn stream_generation(stream: &jetstream::stream::Stream) -> Result<i128> {
-    Ok(stream
-        .get_info()
-        .await
-        .context("reading the ingest stream info")?
-        .created
-        .unix_timestamp_nanos())
 }
 
 async fn record_lag(consumer: &mut PullConsumer, settings: &WriterSettings) {
@@ -502,6 +506,21 @@ mod tests {
     #[test]
     fn dedup_token_differs_when_the_stream_is_recreated() {
         assert_ne!(dedup_token(1, 7, 7), dedup_token(2, 7, 7));
+    }
+
+    #[test]
+    fn each_stream_generation_gets_its_own_consumer_name() {
+        let first = generation_consumer("ch-writer", 1_700_000_000_000_000_000);
+        let recreated = generation_consumer("ch-writer", 1_700_000_000_000_000_001);
+        assert_eq!(first, "ch-writer-1700000000000000000");
+        assert_ne!(
+            first, recreated,
+            "a recreated stream must not share the consumer its acks are addressed to"
+        );
+        assert!(
+            !recreated.contains(['.', '*', '>', ' ']),
+            "the name has to be a legal JetStream consumer name"
+        );
     }
 
     #[test]
