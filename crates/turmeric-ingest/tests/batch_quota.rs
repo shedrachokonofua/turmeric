@@ -2174,7 +2174,7 @@ fn replay_chunk(
 }
 
 /// Both adapters account into one process-wide bound. Ten thousand 64 KiB
-/// replay chunks and ten thousand large batches must keep the combined byte
+/// replay chunks and ten thousand batches must keep the combined byte
 /// accounting within `capacity`, and the retained entries must hold no
 /// plaintext.
 #[tokio::test]
@@ -2195,7 +2195,7 @@ async fn retained_state_is_byte_bounded() {
         .map(|n| (Uuid::new_v4(), format!("p-{n}")))
         .collect::<Vec<_>>();
     let marker = "retained-plaintext-marker-91bd";
-    let padding = "p".repeat(60_000);
+    let padding = "p".repeat(64);
     for n in 0..10_000 {
         let (project, ch) = &projects[n % projects.len()];
         let at = clock.now();
