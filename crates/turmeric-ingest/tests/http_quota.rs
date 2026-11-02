@@ -223,6 +223,7 @@ async fn world_with_capacity(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn state(
     projects: &Arc<ProjectCache>,
     jetstream: Option<async_nats::jetstream::Context>,
