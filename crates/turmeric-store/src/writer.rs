@@ -291,51 +291,22 @@ async fn bind(js: &jetstream::Context, config: &pull::Config, base: &str) -> Res
     })
 }
 
-/// Where a consumer created for this generation should start. The previous
-/// generation's consumer, and a consumer from before generations were named,
-/// hold the ack floor; the first sequence after it is the first message not
-/// yet stored. `None` when there is no earlier consumer, so the new one
-/// delivers everything the stream still has.
+/// Where a consumer created for this generation should start. Only the
+/// un-suffixed consumer from before generations were named can supply a
+/// floor: recreating a stream deletes its consumers, so an earlier
+/// generation's consumer never coexists with this one, and a sibling
+/// channel's consumer (`ch-writer-network-…` for base `ch-writer`) holds a
+/// floor for different messages. `None` when there is no such consumer, so
+/// the new one delivers everything the stream still has.
 async fn resume_sequence(
     stream: &jetstream::stream::Stream,
     base: &str,
     name: &str,
 ) -> Result<Option<u64>> {
-    let mut best: Option<u64> = None;
-    for candidate in [base.to_owned()]
-        .into_iter()
-        .chain(earlier_generations(stream, base, name).await?)
-    {
-        if candidate == name {
-            continue;
-        }
-        let Some(floor) = ack_floor(stream, &candidate).await? else {
-            continue;
-        };
-        best = Some(best.map_or(floor, |so_far| so_far.max(floor)));
+    if base == name {
+        return Ok(None);
     }
-    Ok(best.map(|floor| floor.saturating_add(1)))
-}
-
-/// Consumers named `{base}-{generation}` other than `name`: the generations
-/// bound before this one.
-async fn earlier_generations(
-    stream: &jetstream::stream::Stream,
-    base: &str,
-    name: &str,
-) -> Result<Vec<String>> {
-    let prefix = format!("{base}-");
-    use futures_util::StreamExt as _;
-    let names = stream
-        .consumer_names()
-        .filter_map(|candidate| async move { candidate.ok() })
-        .filter(|candidate| {
-            let keep = candidate.starts_with(&prefix) && candidate != name;
-            async move { keep }
-        })
-        .collect()
-        .await;
-    Ok(names)
+    Ok(ack_floor(stream, base).await?.map(|floor| floor.saturating_add(1)))
 }
 
 /// The stream sequence the consumer has acknowledged up to. `Ok(None)` when
@@ -363,8 +334,15 @@ async fn ensure_consumer(
     let name = config.durable_name.clone().unwrap_or_default();
     match stream.create_consumer(config.clone()).await {
         Ok(consumer) => Ok(consumer),
-        Err(err) if is_consumer_exists(&err) => match generation_of(stream, &name).await? {
-            Some(recorded) if recorded == created_nanos => update(stream, config, &name).await,
+        Err(err) if is_consumer_exists(&err) => match claim_of(stream, &name).await? {
+            Some(info) if generation_in(&info) == Some(created_nanos) => {
+                let mut config = config.clone();
+                // The server rejects a deliver-policy change on update, so
+                // keep whatever the consumer was created with; the resume
+                // sequence only ever applies to a fresh create.
+                config.deliver_policy = info.config.deliver_policy;
+                update(stream, &config, &name).await
+            }
             // No recorded generation, or another one. This name is derived
             // from the creation time, so a nameless consumer here is not one
             // this writer owned before the claim.
@@ -396,23 +374,28 @@ async fn update(
         .with_context(|| format!("updating consumer {name}"))
 }
 
-/// The generation a consumer was claimed for, read from its description.
-/// `Ok(None)` when it has none or when the consumer is gone. A failed lookup
-/// is an error, so the caller retries instead of deleting.
-async fn generation_of(stream: &jetstream::stream::Stream, name: &str) -> Result<Option<i128>> {
+/// The consumer's server-side info. `Ok(None)` when it is gone. A failed
+/// lookup is an error, so the caller retries instead of deleting.
+async fn claim_of(
+    stream: &jetstream::stream::Stream,
+    name: &str,
+) -> Result<Option<async_nats::jetstream::consumer::Info>> {
     use async_nats::jetstream::context::ConsumerInfoErrorKind;
 
-    let info = match stream.consumer_info(name).await {
-        Ok(info) => info,
-        Err(err) if err.kind() == ConsumerInfoErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(anyhow!("reading consumer {name}: {err}")),
-    };
-    Ok(info
-        .config
+    match stream.consumer_info(name).await {
+        Ok(info) => Ok(Some(info)),
+        Err(err) if err.kind() == ConsumerInfoErrorKind::NotFound => Ok(None),
+        Err(err) => Err(anyhow!("reading consumer {name}: {err}")),
+    }
+}
+
+/// The generation a consumer was claimed for, read from its description.
+fn generation_in(info: &async_nats::jetstream::consumer::Info) -> Option<i128> {
+    info.config
         .description
         .as_deref()
         .and_then(|description| description.strip_prefix("generation:"))
-        .and_then(|nanos| nanos.parse().ok()))
+        .and_then(|nanos| nanos.parse().ok())
 }
 
 async fn record_lag(consumer: &mut PullConsumer, settings: &WriterSettings) {
