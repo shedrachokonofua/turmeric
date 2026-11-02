@@ -843,10 +843,12 @@ impl Evaluator {
         })
     }
 
-    /// The last charge variant this request was decided on, while the
-    /// evaluator still retains the request and its logical payload. A batch
-    /// retry whose retained projection was evicted rebuilds that projection
-    /// from this decision before it is admitted again.
+    /// The charge variant a retry must rebuild after its adapter entry was
+    /// evicted, while the evaluator still retains the request and its logical
+    /// payload. That is the accepted variant when one was decided, so a
+    /// cancelled degradation cannot leave an intermediate rejection as the
+    /// batch's decision. A request that was only ever rejected keeps its last
+    /// rejection.
     pub(crate) async fn retained_variant(
         &self,
         id: Uuid,
@@ -861,9 +863,15 @@ impl Evaluator {
             .requests
             .retain(|_, known| now.signed_duration_since(known.seen_at) < RETENTION);
         let known = state.requests.get(request)?;
-        (known.payload == payload)
-            .then(|| known.decisions.last().cloned())
-            .flatten()
+        (known.payload == payload).then(|| {
+            known
+                .decisions
+                .iter()
+                .rev()
+                .find(|(_, decision)| *decision == Decision::Accepted)
+                .or_else(|| known.decisions.last())
+                .cloned()
+        })?
     }
 
     /// Today's limits and the day's projected usage: durable totals plus every

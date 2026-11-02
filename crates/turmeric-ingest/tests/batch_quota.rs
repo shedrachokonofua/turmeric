@@ -1915,3 +1915,120 @@ async fn a_retained_retry_keeps_the_admitted_console_count() {
         1
     );
 }
+
+#[tokio::test]
+async fn an_evicted_rejected_batch_stays_rejected_after_the_quota_rises() {
+    let start: DateTime<Utc> = "2026-10-27T12:00:00Z".parse().unwrap();
+    let clock = Arc::new(Time(AtomicI64::new(start.timestamp())));
+    let evaluator = Arc::new(Evaluator::new(
+        Arc::new(Data(Quota {
+            events: Some(0),
+            ..Quota::default()
+        })),
+        clock.clone(),
+    ));
+    let retention = retention(DEFAULT_RETENTION);
+    let adapter = Adapter::new(evaluator, clock.clone(), retention.clone());
+    let project = Uuid::new_v4();
+    let id = Uuid::new_v4();
+    let body = |sent: DateTime<Utc>| {
+        validated_json(
+            "p",
+            "s",
+            sent,
+            batch(
+                "rejected",
+                sent,
+                1,
+                vec![event(id, sent, "a")],
+                vec![],
+                vec![],
+            ),
+        )
+    };
+    let first = adapter
+        .prepare(project, body(start), RequestFacts::default(), start, 65536)
+        .await
+        .unwrap();
+    assert_eq!(first.decision(), Decision::Rejected);
+    retention.shrink(0, start);
+
+    clock.0.fetch_add(120, Ordering::SeqCst);
+    let now = clock.now();
+    let retry = adapter
+        .prepare(project, body(now), RequestFacts::default(), now, 65536)
+        .await
+        .unwrap();
+    assert_eq!(retry.decision(), Decision::Rejected);
+    assert_eq!(retry.channels().events.events.len(), 1);
+}
+
+#[tokio::test]
+async fn a_retained_retry_keeps_the_admitted_network_body() {
+    let start: DateTime<Utc> = "2026-10-27T12:00:00Z".parse().unwrap();
+    let stale = start - Duration::hours(26);
+    let clock = Arc::new(Time(AtomicI64::new(start.timestamp())));
+    let evaluator = Arc::new(Evaluator::new(Arc::new(events_limited()), clock.clone()));
+    let adapter = Adapter::new(evaluator, clock.clone(), retention(DEFAULT_RETENTION));
+    let project = Uuid::new_v4();
+    let id = Uuid::new_v4();
+    let body = |sent: DateTime<Utc>, stale_body: &str| {
+        validated_json(
+            "p",
+            "s",
+            sent,
+            batch(
+                "body-dup",
+                sent,
+                1,
+                vec![],
+                vec![
+                    network(id, start, "https://q.test/api", Some("live")),
+                    network(id, stale, "https://q.test/api", Some(stale_body)),
+                ],
+                vec![],
+            ),
+        )
+    };
+    let first = adapter
+        .prepare(
+            project,
+            body(start, "stale"),
+            RequestFacts::default(),
+            start,
+            65536,
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.decision(), Decision::Accepted);
+    assert_eq!(first.channels().network.records.len(), 1);
+    assert_eq!(
+        first.channels().network.records[0]
+            .request_body
+            .as_ref()
+            .and_then(|body| body.body.as_deref()),
+        Some("live")
+    );
+    clock.0.fetch_add(120, Ordering::SeqCst);
+    let now = clock.now();
+    let retry = adapter
+        .prepare(
+            project,
+            body(now, "other"),
+            RequestFacts::default(),
+            now,
+            65536,
+        )
+        .await
+        .unwrap();
+    assert_eq!(retry.decision(), Decision::Accepted);
+    assert_eq!(retry.channels().network.records.len(), 1);
+    assert_eq!(retry.channels().network.records[0].ts, start);
+    assert_eq!(
+        retry.channels().network.records[0]
+            .request_body
+            .as_ref()
+            .and_then(|body| body.body.as_deref()),
+        Some("live")
+    );
+}

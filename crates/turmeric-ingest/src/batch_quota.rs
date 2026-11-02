@@ -174,15 +174,13 @@ impl Adapter {
                     .retained_variant(project, &ch_project, &request, fingerprint)
                     .await
                 {
-                    Some((charges, _)) => {
-                        // Eviction is a new admission of the projection the
-                        // first attempt was decided on. Admitting it again
-                        // adds no variant, and keeps the retry from being
-                        // re-decided against a half-recovered projection.
-                        let decision = self
-                            .evaluator
-                            .admit(project, &ch_project, request, fingerprint, charges.clone())
-                            .await?;
+                    Some((charges, decision)) => {
+                        // Eviction recovers the variant the evaluator already
+                        // decided. Admitting it again would re-decide a
+                        // rejected variant against the current quota and prune
+                        // a reservation whose charge day has passed the
+                        // two-day cutoff, so the decision and its reservation
+                        // stay as stored.
                         Projection::Recovered { charges, decision }
                     }
                     None => {
@@ -234,21 +232,22 @@ impl Adapter {
         let mut reasons = Vec::new();
         let mut input = input;
         // Bodies are measured separately, never passed through normalization.
-        let bodies: HashMap<_, _> = input
-            .batch
-            .network
-            .iter()
-            .filter_map(|record| {
-                let id = Uuid::parse_str(&record.uuid).ok()?;
-                Some((
-                    id,
-                    (
-                        record.request_body.as_ref().map(redacted_body),
-                        record.response_body.as_ref().map(redacted_body),
-                    ),
-                ))
-            })
-            .collect();
+        let mut bodies = HashMap::new();
+        for record in &input.batch.network {
+            let Ok(uuid) = Uuid::parse_str(&record.uuid) else {
+                continue;
+            };
+            let Ok(client_ts) = DateTime::parse_from_rfc3339(&record.ts) else {
+                continue;
+            };
+            bodies.insert(
+                (uuid, client_ts.with_timezone(&Utc)),
+                (
+                    record.request_body.as_ref().map(redacted_body),
+                    record.response_body.as_ref().map(redacted_body),
+                ),
+            );
+        }
         for record in &mut input.batch.network {
             record.request_body = None;
             record.response_body = None;
@@ -314,7 +313,7 @@ impl Adapter {
             Network,
             |record: &turmeric_protocol::ingested::IngestedNetworkRecord| Counters {
                 network_bytes: bodies
-                    .get(&record.uuid)
+                    .get(&(record.uuid, record.client_ts))
                     .map(|(request, response)| body_bytes(request.as_ref(), response.as_ref()))
                     .unwrap_or(0),
                 ..Counters::default()
@@ -343,7 +342,7 @@ impl Adapter {
         for record in &mut channels.network.records {
             let reserved = reserved_network.get(&record.uuid).cloned();
             let offered = bodies
-                .get(&record.uuid)
+                .get(&(record.uuid, record.client_ts))
                 .map(|(request, response)| body_bytes(request.as_ref(), response.as_ref()))
                 .unwrap_or(0);
             let covered = reserved
@@ -357,7 +356,9 @@ impl Adapter {
             if offered > 0 && !publish {
                 stripped = true;
             }
-            if publish && let Some((request, response)) = bodies.get(&record.uuid) {
+            if publish
+                && let Some((request, response)) = bodies.get(&(record.uuid, record.client_ts))
+            {
                 record.request_body = request.clone();
                 record.response_body = response.clone();
             }
@@ -511,8 +512,11 @@ impl Adapter {
             let Ok(uuid) = Uuid::parse_str(&record.uuid) else {
                 continue;
             };
+            let Ok(client_ts) = DateTime::parse_from_rfc3339(&record.ts) else {
+                continue;
+            };
             bodies.insert(
-                uuid,
+                (uuid, client_ts.with_timezone(&Utc)),
                 (
                     record.request_body.as_ref().map(redacted_body),
                     record.response_body.as_ref().map(redacted_body),
@@ -521,8 +525,8 @@ impl Adapter {
         }
         let measured: HashMap<_, _> = bodies
             .iter()
-            .map(|(uuid, (request, response))| {
-                (*uuid, body_bytes(request.as_ref(), response.as_ref()))
+            .map(|(key, (request, response))| {
+                (*key, body_bytes(request.as_ref(), response.as_ref()))
             })
             .collect();
         for record in &mut input.batch.network {
@@ -655,6 +659,16 @@ fn channel_identities(batch: &Prepared, channel: SubjectKind) -> Vec<(Contributi
         .collect()
 }
 
+/// A retry's captured bodies, keyed by the raw record: its UUID and the
+/// client timestamp, which receipt skew does not change.
+type CapturedBodies = HashMap<
+    (Uuid, DateTime<Utc>),
+    (
+        Option<turmeric_protocol::ingested::IngestedBody>,
+        Option<turmeric_protocol::ingested::IngestedBody>,
+    ),
+>;
+
 /// Apply a retained projection to freshly normalized channels.
 ///
 /// The projection's charge identities decide which records were admitted:
@@ -665,14 +679,8 @@ fn channel_identities(batch: &Prepared, channel: SubjectKind) -> Vec<(Contributi
 fn apply_projection(
     channels: &mut Channels,
     by_identity: &HashMap<Contribution, Charge>,
-    bodies: &HashMap<
-        Uuid,
-        (
-            Option<turmeric_protocol::ingested::IngestedBody>,
-            Option<turmeric_protocol::ingested::IngestedBody>,
-        ),
-    >,
-    measured: &HashMap<Uuid, u64>,
+    bodies: &CapturedBodies,
+    measured: &HashMap<(Uuid, DateTime<Utc>), u64>,
 ) -> Result<usize> {
     let mut kept = keep_retained(
         &mut channels.events.events,
@@ -696,10 +704,16 @@ fn apply_projection(
         record.ts = retained_ts(charge);
         // A retry may not grow the retained body charge: the retained
         // decision is not re-decided, so a larger body would publish bytes
-        // the quota never reserved. The first attempt's body, or none, stays.
+        // the quota never reserved. The body is the admitted record's own:
+        // a duplicate that shares its UUID but not its payload cannot donate
+        // one, and the first attempt's body, or none, stays.
         if charge.amount.network_bytes > 0
-            && measured.get(&record.uuid).copied().unwrap_or(0) <= charge.amount.network_bytes
-            && let Some((request, response)) = bodies.get(&record.uuid)
+            && measured
+                .get(&(record.uuid, record.client_ts))
+                .copied()
+                .unwrap_or(0)
+                <= charge.amount.network_bytes
+            && let Some((request, response)) = bodies.get(&(record.uuid, record.client_ts))
         {
             record.request_body = request.clone();
             record.response_body = response.clone();
@@ -787,7 +801,7 @@ fn retained_ts(charge: &Charge) -> DateTime<Utc> {
 fn recovered_reasons(
     channels: &Channels,
     charges: &[Charge],
-    measured: &HashMap<Uuid, u64>,
+    measured: &HashMap<(Uuid, DateTime<Utc>), u64>,
     decision: Decision,
 ) -> Vec<WarningReason> {
     let reserved: HashMap<&Contribution, u64> = charges
@@ -796,11 +810,18 @@ fn recovered_reasons(
         .collect();
     let mut reasons = Vec::new();
     let withheld = channels.network.records.iter().any(|record| {
-        let offered = measured.get(&record.uuid).copied().unwrap_or(0);
-        offered > 0
-            && reserved
-                .get(&Contribution::Network(record.uuid))
-                .is_some_and(|bytes| offered > *bytes)
+        let Some(bytes) = reserved.get(&Contribution::Network(record.uuid)) else {
+            return false;
+        };
+        // A recovered charge of zero bytes is a body the first attempt
+        // removed. The rebuilt record no longer carries it, so the warning
+        // comes from this delivery still offering one for that raw record.
+        measured
+            .get(&(record.uuid, record.client_ts))
+            .copied()
+            .unwrap_or(0)
+            > 0
+            && *bytes == 0
     });
     if withheld {
         reasons.push(WarningReason::NetworkBodiesRemoved);

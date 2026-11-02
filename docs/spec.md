@@ -408,17 +408,17 @@ Batch lifecycle:
   budget configured by `[ingest] quota_retention_bytes` (default 64 MiB, at
   least 1). Request decisions expire 48 hours after first preparation; record
   identities expire at charge day + 3. Expiry and least-recently-used eviction
-  keep the accounted bytes within the budget. Eviction is a new admission of
-  the same projection: the retry re-normalizes its body and is admitted again
-  with the charge set the evaluator still retains for that request, so an
-  evicted retry inside the evaluator's 48-hour decision window keeps its
-  records, charge days, timestamps and decision instead of conflicting with
-  them. The adapter's own retained entry, including its exact warning reasons,
-  is not re-inserted; the warnings are re-derived from the recovered charge
-  set. The evaluator's request decisions and accounting reservations are never
-  released, and after their window the retry is a plain new admission. The
-  budget reports its accounted bytes as
-  `turmeric.ingest.quota_retained_bytes`.
+  keep the accounted bytes within the budget. Eviction rebuilds the projection
+  the evaluator already decided for that request: the accepted variant when one
+  was decided, otherwise the last rejection. The retry re-normalizes its body
+  and keeps that decision, its records, charge days and timestamps. It is not
+  admitted again, so a rejected variant is not re-decided against a changed
+  quota and a reservation is not pruned by the recovery. The adapter's own
+  retained entry, including its exact warning reasons, is not re-inserted; the
+  warnings are re-derived from the recovered charge set. The evaluator's
+  request decisions and accounting reservations are never released, and after
+  their window the retry is a plain new admission. The budget reports its
+  accounted bytes as `turmeric.ingest.quota_retained_bytes`.
 - Batch preparation removes exhausted network request/response bodies at the
   validated pre-normalization seam, preserving headers and metadata. A rejected
   body-bearing variant retries body-free, then without console-kind errors;
