@@ -407,7 +407,8 @@ Batch lifecycle:
 - Batch request, per-record and replay retention share one process-wide,
   byte-accounted budget configured by `[ingest] quota_retention_bytes`
   (default 64 MiB, at least 1). Request decisions and replay entries expire 48
-  hours after first preparation; record identities expire at charge day + 3.
+  hours after first preparation (the first admission for replay); record
+  identities expire at charge day + 3.
   Expiry and least-recently-used eviction keep the accounted bytes within the
   budget. Eviction rebuilds the projection the evaluator already decided for
   that batch request: the accepted variant when one was decided, or the last
