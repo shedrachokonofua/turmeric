@@ -306,7 +306,9 @@ async fn resume_sequence(
     if base == name {
         return Ok(None);
     }
-    Ok(ack_floor(stream, base).await?.map(|floor| floor.saturating_add(1)))
+    Ok(ack_floor(stream, base)
+        .await?
+        .map(|floor| floor.saturating_add(1)))
 }
 
 /// The stream sequence the consumer has acknowledged up to. `Ok(None)` when
