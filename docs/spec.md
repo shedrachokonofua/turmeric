@@ -394,18 +394,44 @@ after reconciliation. A refresh replaces totals rather than accumulating them.
 
 Batch lifecycle:
 
-- Preparation serializes per project and retains the first normalized channels
-  and decision for 48 hours after first preparation. Identical logical retries
-  return them unchanged, including rejections after a limit increase or release.
-  Changed logical payload under a retained batch ID is a conflict.
+- Preparation serializes per project. It retains, for 48 hours after first
+  preparation, only the logical fingerprint, decision, ordered charges,
+  warning reasons and retained timestamps; the normalized channels and payload
+  are never retained. Identical logical retries re-normalize the incoming body
+  and return the retained decision, ordered charges, charge days, record
+  timestamps and reasons unchanged, including rejections after a limit
+  increase or release. Their attempt and request enrichment come from the
+  retry; a network body is republished only when its redacted byte length fits
+  the retained charge, so a retry cannot grow a reserved body. Changed logical
+  payload under a retained batch ID is a conflict.
+- Batch request and per-record retention share one process-wide, byte-accounted
+  budget configured by `[ingest] quota_retention_bytes` (default 64 MiB, at
+  least 1). Request decisions expire 48 hours after first preparation; record
+  identities expire at charge day + 3. Expiry and least-recently-used eviction
+  keep the accounted bytes within the budget. Eviction rebuilds the projection
+  the evaluator already decided for that request: the accepted variant when one
+  was decided, or the last rejection when that variant has no network body and
+  no console record left to drop. An earlier rejection is an unfinished
+  preparation, and the retry resumes the degradation ladder; the evaluator's
+  per-variant decisions make a resumed step repeat its stored result. A
+  finished retry re-normalizes its body and keeps that decision, its records,
+  charge days and timestamps. It is not admitted again, so a final rejected
+  variant is not re-decided against a changed quota and a reservation is not
+  pruned by the recovery. The adapter's own
+  retained entry, including its exact warning reasons, is not re-inserted; the
+  warnings are re-derived from the recovered charge set. The evaluator's
+  request decisions and accounting reservations are never released, and after
+  their window the retry is a plain new admission. The budget reports its
+  accounted bytes as `turmeric.ingest.quota_retained_bytes`.
 - Batch preparation removes exhausted network request/response bodies at the
   validated pre-normalization seam, preserving headers and metadata. A rejected
   body-bearing variant retries body-free, then without console-kind errors;
   other errors and channels remain. Final rejection blocks every data channel.
   The existing evaluator owns every variant decision and reservation. Prepared
-  exposes read-only typed warning reasons, batch ID and receipt time; retries
-  retain these alongside their payload. Bodies are excluded before fingerprint
-  normalization; body-byte measurement uses the redacted stored byte length.
+  exposes read-only typed warning reasons, batch ID and receipt time; those
+  retained values survive a matching retry. Bodies are excluded before
+  fingerprint normalization; body-byte measurement uses the redacted stored
+  byte length.
   Repacked admitted network identities keep their evaluator reservation amount
   and body-free projection if previously degraded; only new identities lose
   bodies when existing reservations exhaust the quota.
@@ -416,9 +442,21 @@ Batch lifecycle:
   their records age past 25 hours. Changed record payloads, including redacted
   URLs, conflict; changing attempt, receipt skew or User-Agent does not.
 - Record fingerprints and first retained `ts` survive through charge day + 2
-  (expire at UTC midnight starting day + 3). Repacked records within that
-  window retain their original day, including across midnight. After expiry,
-  normalization and durable usage govern a new admission.
+  (expire at UTC midnight starting day + 3) while their entry remains in the
+  quota budget. Repacked records within that window retain their original day
+  and timestamp, including across midnight and after another batch replaced
+  the record entry. A surviving evaluator reservation carries the same
+  timestamp, so it is recovered after expiry or eviction as long as the
+  reservation survives. A retry charge is the logical contribution — identity,
+  payload, day and amount — and its record timestamp is delivery bookkeeping,
+  so receipt skew can never make an unchanged contribution conflict.
+  A retry that repeats one identity keeps the copy whose payload matches the
+  retained charge. Receipt skew moves every timestamp, so a copy that only
+  shares the identity (an age-filtered duplicate with a different console
+  count, for instance) cannot replace the admitted record or publish under
+  its smaller charge.
+  After expiry or eviction, normalization and durable usage govern a new
+  admission.
 - Each non-empty channel must fit the NATS cap before reservation. Publication
   marks its contributions `Ambiguous` before submit and `Published` after
   PubAck. Channel outcomes are independent: partial publication and lost PubAck
@@ -471,11 +509,13 @@ Adapters instead preserve their retained timestamps as described above.
 Evaluator request-variant decisions last 48 hours. An exact rejected variant
 stays rejected; the core can evaluate a distinct subset or body-free network
 projection. Once accepted, variants cannot add contributions. Batch adapters
-retain the final ordered projection and its reasons; replay behavior is unchanged.
-Batch reservations survive through charge day + 2; replay reservations survive
-for the evaluator's lifetime. State is in memory: restart loses local decisions,
-fingerprints and residuals. Object metadata recovers replay ownership, not a
-distributed admission decision. Durable usage remains metered after restart.
+retain the final ordered projection, its reasons and its timestamps inside the
+byte budget; replay behavior is unchanged. Evicting that retention never
+releases an evaluator reservation. Batch reservations survive through charge
+day + 2; replay reservations survive for the evaluator's lifetime. State is in
+memory: restart loses local decisions, fingerprints and residuals. Object
+metadata recovers replay ownership, not a distributed admission decision.
+Durable usage remains metered after restart.
 
 Exact scope of bounds, per dimension and UTC day:
 
@@ -1280,6 +1320,10 @@ Replay records `turmeric.replay.bytes_raw`, `turmeric.replay.bytes_stored` and
 `turmeric.replay.bytes_deduped` (spec/replay.md). `bytes_stored` includes newly
 written chunk ciphertext and asset bytes; dedupe savings and retries do not
 inflate it.
+
+Ingest reports `turmeric.ingest.quota_retained_bytes`, the accounted bytes its
+process-wide quota budget currently retains; the `[ingest]
+quota_retention_bytes` bound applies to the same accounting.
 
 ## 19. Deployment on aether (argos/daimyo pattern)
 

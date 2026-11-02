@@ -75,7 +75,11 @@ async fn batch_adapter_real_settings_evidence_and_nats() {
         }),
         clock.clone(),
     ));
-    let adapter = Arc::new(Adapter::new(evaluator.clone(), clock.clone()));
+    let adapter = Arc::new(Adapter::new(
+        evaluator.clone(),
+        clock.clone(),
+        batch::retention(batch::DEFAULT_RETENTION),
+    ));
     let settings = ProjectSettings {
         max_events_per_day: Some(1),
         ..ProjectSettings::default()
@@ -212,7 +216,13 @@ async fn batch_adapter_real_settings_evidence_and_nats() {
         )
         .await
         .unwrap();
-    assert_eq!(retry.channels(), accepted.channels());
+    assert_eq!(retry.decision(), accepted.decision());
+    assert_eq!(retry.reasons(), accepted.reasons());
+    assert_eq!(retry.received_at(), accepted.received_at());
+    assert_eq!(
+        retry.channels().events.events[0].ts,
+        accepted.channels().events.events[0].ts
+    );
     // Exercise ordered projections through the production database source and
     // publication path, not a separately constructed evaluator variant.
     control
@@ -543,7 +553,7 @@ async fn batch_adapter_multichannel_publication_and_partial_outcomes() {
         }),
         clock.clone(),
     ));
-    let adapter = Adapter::new(evaluator, clock);
+    let adapter = Adapter::new(evaluator, clock, batch::retention(batch::DEFAULT_RETENTION));
     let channels = |batch_id: &str| {
         batch::validated_json(
             &ch,
@@ -804,7 +814,11 @@ async fn batch_adapter_utc_reset_keeps_late_records_on_their_day() {
         }),
         clock.clone(),
     ));
-    let adapter = Adapter::new(evaluator.clone(), clock.clone());
+    let adapter = Adapter::new(
+        evaluator.clone(),
+        clock.clone(),
+        batch::retention(batch::DEFAULT_RETENTION),
+    );
     let id = Uuid::new_v4();
     let late = adapter
         .prepare(

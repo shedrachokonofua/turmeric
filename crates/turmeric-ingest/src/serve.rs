@@ -29,6 +29,9 @@ pub struct ServeSettings {
     /// ClickHouse evidence for the process-scoped batch evaluator. The
     /// control connection comes from `projects`.
     pub clickhouse: clickhouse::Client,
+    /// Byte bound for the process-wide retained quota decisions
+    /// (`[ingest] quota_retention_bytes`).
+    pub quota_retention_bytes: usize,
 }
 
 /// Connects, ensures the stream, and serves until `shutdown` resolves.
@@ -57,7 +60,16 @@ pub async fn serve(
         }),
         clock.clone(),
     ));
-    let quota = Arc::new(crate::batch_quota::Adapter::new(evaluator.clone(), clock));
+    let metrics = turmeric_telemetry::metrics();
+    let retention = Arc::new(crate::retention::Retention::new(
+        settings.quota_retention_bytes,
+        metrics.clone(),
+    ));
+    let quota = Arc::new(crate::batch_quota::Adapter::new(
+        evaluator.clone(),
+        clock,
+        retention.clone(),
+    ));
     let replay_quota = Arc::new(crate::replay_quota::Adapter::new(evaluator));
     let state = AppState {
         limits: Arc::new(settings.limits),
@@ -66,7 +78,7 @@ pub async fn serve(
         body_timeout: settings.body_timeout,
         max_raw_bytes,
         max_payload,
-        metrics: turmeric_telemetry::metrics(),
+        metrics,
         objects: settings.objects,
         replay: settings.replay,
         quota: Some(quota),

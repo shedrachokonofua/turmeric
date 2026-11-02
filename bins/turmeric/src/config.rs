@@ -25,6 +25,7 @@ const DEFAULT_MAX_DECOMPRESSED_BYTES: usize = 4_194_304;
 const DEFAULT_MAX_EVENTS_PER_BATCH: usize = 500;
 const DEFAULT_MAX_JSON_DEPTH: usize = 32;
 const DEFAULT_BODY_TIMEOUT_MS: u64 = 10_000;
+const DEFAULT_QUOTA_RETENTION_BYTES: usize = 64 * 1024 * 1024;
 const CLICKHOUSE_URL_ENV: &str = "TURMERIC_CLICKHOUSE_URL";
 const DEFAULT_CLICKHOUSE_URL: &str = "http://127.0.0.1:8123";
 const DEFAULT_CLICKHOUSE_USER: &str = "default";
@@ -135,6 +136,10 @@ pub struct IngestConfig {
     pub max_decompressed_bytes: usize,
     pub max_events_per_batch: usize,
     pub max_json_depth: usize,
+    /// Accounted bytes of retained quota decisions the ingest process may
+    /// hold. Request decisions expire after 48 hours; record identities at
+    /// charge day + 3; byte pressure evicts the least recently used sooner.
+    pub quota_retention_bytes: usize,
     pub body_timeout_ms: u64,
 }
 
@@ -297,6 +302,7 @@ struct RawIngest {
     max_events_per_batch: Option<usize>,
     max_json_depth: Option<usize>,
     body_timeout_ms: Option<u64>,
+    quota_retention_bytes: Option<usize>,
 }
 
 impl Config {
@@ -570,6 +576,9 @@ impl IngestConfig {
                 .max_events_per_batch
                 .unwrap_or(DEFAULT_MAX_EVENTS_PER_BATCH),
             max_json_depth: raw.max_json_depth.unwrap_or(DEFAULT_MAX_JSON_DEPTH),
+            quota_retention_bytes: raw
+                .quota_retention_bytes
+                .unwrap_or(DEFAULT_QUOTA_RETENTION_BYTES),
             body_timeout_ms: raw.body_timeout_ms.unwrap_or(DEFAULT_BODY_TIMEOUT_MS),
         };
         let positive = [
@@ -583,6 +592,10 @@ impl IngestConfig {
                 config.max_events_per_batch as u64,
             ),
             ("ingest.max_json_depth", config.max_json_depth as u64),
+            (
+                "ingest.quota_retention_bytes",
+                config.quota_retention_bytes as u64,
+            ),
             ("ingest.body_timeout_ms", config.body_timeout_ms),
         ];
         for (name, value) in positive {
@@ -706,6 +719,7 @@ mod tests {
         for table in [
             "[retention]\nnetwork_days = 0",
             "[ingest]\nmax_raw_bytes = 0",
+            "[ingest]\nquota_retention_bytes = 0",
         ] {
             let text = format!("[control]\ndatabase_url = 'postgres://localhost/db'\n{table}");
             assert!(Config::load_with_env(&text, &|_| None).is_err());

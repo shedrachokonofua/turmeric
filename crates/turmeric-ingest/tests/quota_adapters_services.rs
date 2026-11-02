@@ -383,7 +383,14 @@ async fn batch_and_replay_share_project_day_accounting() {
         }),
         clock.clone(),
     ));
-    let batches = Arc::new(BatchAdapter::new(evaluator.clone(), clock.clone()));
+    let batches = Arc::new(BatchAdapter::new(
+        evaluator.clone(),
+        clock.clone(),
+        Arc::new(turmeric_ingest::retention::Retention::new(
+            64 * 1024 * 1024,
+            turmeric_telemetry::Metrics::in_memory(),
+        )),
+    ));
     let replay = Arc::new(ReplayAdapter::new(evaluator.clone()));
 
     // Sizes are exact before storage: an upper bound reserves ciphertext plus
@@ -745,7 +752,13 @@ async fn batch_and_replay_share_project_day_accounting() {
         )
         .await
         .unwrap();
-    assert_eq!(retried.channels(), batch_prepared.channels());
+    assert_eq!(retried.decision(), batch_prepared.decision());
+    assert_eq!(retried.reasons(), batch_prepared.reasons());
+    assert_eq!(retried.received_at(), batch_prepared.received_at());
+    assert_eq!(
+        retried.channels().events.events[0].ts,
+        batch_prepared.channels().events.events[0].ts
+    );
     assert_eq!(
         replay
             .prepare(project, chunk_one.clone(), &storage)
