@@ -286,17 +286,24 @@ async fn the_writer_survives_a_nats_restart_and_drains_the_backlog() {
     .await
     .expect("acked");
 
-    // The events consumer is the one without a channel suffix. Its description
-    // records the stream generation, and a batch that fails every delivery is
-    // bounded here, not by a server default.
-    let stream_handle = js
+    // The events consumer carries the stream generation in its name, so an
+    // ack owed to an earlier generation cannot settle this one's messages. A
+    // batch that fails every delivery is bounded here, not by a server default.
+    let mut stream_handle = js
         .get_stream(turmeric_protocol::STREAM_NAME)
         .await
         .expect("the ingest stream exists");
+    let created_nanos = stream_handle
+        .info()
+        .await
+        .expect("reads the stream generation")
+        .created
+        .unix_timestamp_nanos();
+    let durable = format!("{consumer_name}-{created_nanos}");
     let consumer = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             match stream_handle
-                .get_consumer::<async_nats::jetstream::consumer::pull::Config>(&consumer_name)
+                .get_consumer::<async_nats::jetstream::consumer::pull::Config>(&durable)
                 .await
             {
                 Ok(consumer) => return consumer,
@@ -309,13 +316,6 @@ async fn the_writer_survives_a_nats_restart_and_drains_the_backlog() {
     let config = &consumer.cached_info().config;
     assert_eq!(config.max_deliver, writer::MAX_DELIVER);
     assert_eq!(config.max_ack_pending, writer::MAX_ACK_PENDING);
-    assert!(
-        config
-            .description
-            .as_deref()
-            .is_some_and(|description| description.starts_with("generation:")),
-        "the consumer records the stream generation it was claimed for"
-    );
     tokio::time::timeout(Duration::from_secs(60), async {
         loop {
             if stored_events(&client, &project).await >= 1 {

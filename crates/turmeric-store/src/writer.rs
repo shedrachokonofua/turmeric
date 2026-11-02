@@ -244,20 +244,24 @@ struct Generation {
 }
 
 /// The consumer description that records which stream generation it consumes.
-/// A description is not part of the ack subject, so it can change; the durable
-/// name cannot, because a restart must update the consumer it already owns.
 fn generation_description(created_nanos: i128) -> String {
     format!("generation:{created_nanos}")
 }
 
-/// Binds `name` to the stream that exists now. The consumer keeps that name —
-/// so a restarted writer converges the one it already owns — and its
-/// description records the generation. A consumer whose description names
-/// another generation is deleted before this one is created: it is what a
-/// stream recreated under `TURMERIC_INGEST` leaves behind, and removing it
-/// retires the ack subject an in-flight delivery from that generation would
-/// still settle on.
-async fn bind(js: &jetstream::Context, config: &pull::Config, name: &str) -> Result<Generation> {
+/// The durable name for one stream generation. The creation time is unique
+/// per generation and contains only digits and a leading minus, which a
+/// consumer name allows.
+fn generation_consumer(base: &str, created_nanos: i128) -> String {
+    format!("{base}-{created_nanos}")
+}
+
+/// Binds to the stream that exists now. Each generation gets its own durable
+/// consumer, named with the creation time: the ack subject carries the
+/// consumer name, so an ack still in flight from the previous generation is
+/// addressed to a consumer this one does not have and cannot settle its
+/// message. The new consumer resumes at the previous one's ack floor, so
+/// changing the name does not replay the stream's retained backlog.
+async fn bind(js: &jetstream::Context, config: &pull::Config, base: &str) -> Result<Generation> {
     let mut stream = js
         .get_stream(STREAM_NAME)
         .await
@@ -270,9 +274,16 @@ async fn bind(js: &jetstream::Context, config: &pull::Config, name: &str) -> Res
         .await
         .context("reading the ingest stream info")?;
     let created_nanos = info.created.unix_timestamp_nanos();
+    let name = generation_consumer(base, created_nanos);
+    let resume_at = resume_sequence(&stream, base, &name).await?;
     let mut config = config.clone();
-    config.durable_name = Some(name.to_owned());
+    config.durable_name = Some(name);
     config.description = Some(generation_description(created_nanos));
+    if let Some(sequence) = resume_at {
+        config.deliver_policy = async_nats::jetstream::consumer::DeliverPolicy::ByStartSequence {
+            start_sequence: sequence,
+        };
+    }
     let consumer = ensure_consumer(&stream, &config, created_nanos).await?;
     Ok(Generation {
         created_nanos,
@@ -280,14 +291,70 @@ async fn bind(js: &jetstream::Context, config: &pull::Config, name: &str) -> Res
     })
 }
 
+/// Where a consumer created for this generation should start. The previous
+/// generation's consumer, and a consumer from before generations were named,
+/// hold the ack floor; the first sequence after it is the first message not
+/// yet stored. `None` when there is no earlier consumer, so the new one
+/// delivers everything the stream still has.
+async fn resume_sequence(
+    stream: &jetstream::stream::Stream,
+    base: &str,
+    name: &str,
+) -> Result<Option<u64>> {
+    let mut best: Option<u64> = None;
+    for candidate in [base.to_owned()]
+        .into_iter()
+        .chain(earlier_generations(stream, base, name).await?)
+    {
+        if candidate == name {
+            continue;
+        }
+        let Some(floor) = ack_floor(stream, &candidate).await? else {
+            continue;
+        };
+        best = Some(best.map_or(floor, |so_far| so_far.max(floor)));
+    }
+    Ok(best.map(|floor| floor.saturating_add(1)))
+}
+
+/// Consumers named `{base}-{generation}` other than `name`: the generations
+/// bound before this one.
+async fn earlier_generations(
+    stream: &jetstream::stream::Stream,
+    base: &str,
+    name: &str,
+) -> Result<Vec<String>> {
+    let prefix = format!("{base}-");
+    use futures_util::StreamExt as _;
+    let names = stream
+        .consumer_names()
+        .filter_map(|candidate| async move { candidate.ok() })
+        .filter(|candidate| {
+            let keep = candidate.starts_with(&prefix) && candidate != name;
+            async move { keep }
+        })
+        .collect()
+        .await;
+    Ok(names)
+}
+
+/// The stream sequence the consumer has acknowledged up to. `Ok(None)` when
+/// the consumer does not exist; a failed lookup is an error.
+async fn ack_floor(stream: &jetstream::stream::Stream, name: &str) -> Result<Option<u64>> {
+    use async_nats::jetstream::context::ConsumerInfoErrorKind;
+
+    match stream.consumer_info(name).await {
+        Ok(info) => Ok(Some(info.ack_floor.stream_sequence)),
+        Err(err) if err.kind() == ConsumerInfoErrorKind::NotFound => Ok(None),
+        Err(err) => Err(anyhow!("reading consumer {name}: {err}")),
+    }
+}
+
 /// Creates the durable consumer, or converges one this generation already
-/// owns. A consumer with no recorded generation is the one a writer from
-/// before this claim owned: it is updated, never deleted, because deleting it
-/// would drop its ack floor and replay the stream's retained backlog. Only a
-/// consumer recorded for a *different* generation is deleted and recreated,
-/// which retires the ack subject an in-flight delivery from that generation
-/// would still settle on. A lookup that fails is returned, not treated as
-/// "the wrong generation": a timeout must retry, not destroy the consumer.
+/// owns. A consumer recorded for a different generation — which a stream
+/// recreated under the same name can leave behind under this name — is
+/// deleted and recreated, so its ack subject changes hands. A lookup that
+/// fails is returned: a timeout must retry, not destroy the consumer.
 async fn ensure_consumer(
     stream: &jetstream::stream::Stream,
     config: &pull::Config,
@@ -297,11 +364,11 @@ async fn ensure_consumer(
     match stream.create_consumer(config.clone()).await {
         Ok(consumer) => Ok(consumer),
         Err(err) if is_consumer_exists(&err) => match generation_of(stream, &name).await? {
-            // This generation, or a consumer that predates the claim: converge
-            // it. The description is part of the update, so the claim sticks.
-            None => update(stream, config, &name).await,
             Some(recorded) if recorded == created_nanos => update(stream, config, &name).await,
-            Some(_) => {
+            // No recorded generation, or another one. This name is derived
+            // from the creation time, so a nameless consumer here is not one
+            // this writer owned before the claim.
+            _ => {
                 stream.delete_consumer(&name).await.with_context(|| {
                     format!("removing consumer {name} from another stream generation")
                 })?;
@@ -317,8 +384,7 @@ async fn ensure_consumer(
     }
 }
 
-/// Converges an existing consumer onto this generation's config. The
-/// description is part of the update, so the claim sticks.
+/// Converges an existing consumer onto this generation's config.
 async fn update(
     stream: &jetstream::stream::Stream,
     config: &pull::Config,
@@ -331,18 +397,14 @@ async fn update(
 }
 
 /// The generation a consumer was claimed for, read from its description.
-/// `Ok(None)` when it has none — a consumer from before the claim — or when
-/// the consumer is gone. A failed lookup is an error, so the caller retries
-/// instead of deleting.
+/// `Ok(None)` when it has none or when the consumer is gone. A failed lookup
+/// is an error, so the caller retries instead of deleting.
 async fn generation_of(stream: &jetstream::stream::Stream, name: &str) -> Result<Option<i128>> {
     use async_nats::jetstream::context::ConsumerInfoErrorKind;
 
-    let info = match stream.get_consumer::<pull::Config>(name).await {
-        Ok(consumer) => match consumer.get_info().await {
-            Ok(info) => info,
-            Err(err) if err.kind() == ConsumerInfoErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(anyhow!("reading consumer {name}: {err}")),
-        },
+    let info = match stream.consumer_info(name).await {
+        Ok(info) => info,
+        Err(err) if err.kind() == ConsumerInfoErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(anyhow!("reading consumer {name}: {err}")),
     };
     Ok(info
@@ -561,6 +623,17 @@ mod tests {
         assert_ne!(
             first, recreated,
             "a recreated stream must not match the generation its consumer records"
+        );
+    }
+
+    #[test]
+    fn each_stream_generation_gets_its_own_consumer_name() {
+        let first = generation_consumer("ch-writer", 1_700_000_000_000_000_000);
+        let recreated = generation_consumer("ch-writer", 1_700_000_000_000_000_001);
+        assert_eq!(first, "ch-writer-1700000000000000000");
+        assert_ne!(
+            first, recreated,
+            "a recreated stream must not share the consumer its acks are addressed to"
         );
     }
 
