@@ -162,15 +162,19 @@ impl Adapter {
         let now = self.clock.now();
         let key = Key::replay(project, &chunk.project_id, chunk.chunk_id);
         let operation = self.operation(&key);
-        // One admission per chunk at a time, so concurrent first retries share
-        // the first retained decision instead of overwriting each other.
-        let _operation = operation.lock().await;
-        if let Some(retained) = self.retention.replay(&key, now) {
-            ensure!(retained.fingerprint == payload, "replay payload conflict");
-            return Prepared::retained(chunk, retained, operation);
-        }
-        self.admit_new(project, key, chunk, payload, objects, now, operation)
-            .await
+        let prepared = {
+            // One admission per chunk at a time, so concurrent first retries
+            // share the first retained decision instead of overwriting it.
+            let _operation = operation.lock().await;
+            if let Some(retained) = self.retention.replay(&key, now) {
+                ensure!(retained.fingerprint == payload, "replay payload conflict");
+                Prepared::retained(chunk, retained, operation.clone())?
+            } else {
+                self.admit_new(project, key, chunk, payload, objects, now, operation.clone())
+                    .await?
+            }
+        };
+        Ok(prepared)
     }
 
     /// The publication lock for `key`. The map only holds weak references, so

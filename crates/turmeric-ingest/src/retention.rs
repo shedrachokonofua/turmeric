@@ -35,7 +35,7 @@ use turmeric_store::usage::Contribution;
 use turmeric_telemetry::Metrics;
 use uuid::Uuid;
 
-use crate::quota::{Charge, Counters, Decision, Fingerprint};
+use crate::quota::{Charge, Decision, Fingerprint};
 
 /// The identity of one retained entry. Project and ClickHouse project are
 /// part of the key, so one process-wide budget serves every tenant.
@@ -393,6 +393,8 @@ fn accounted(key: &Key, value: &Retained) -> usize {
 
 #[cfg(test)]
 mod tests {
+    use crate::quota::Counters;
+
     use std::sync::Arc;
 
     use super::*;
