@@ -49,6 +49,7 @@
 //! | `turmeric.ch_writer.consumer_lag` | gauge | `consumer` | worker: pending (`num_pending`) polled from consumer info |
 //! | `turmeric.clickhouse.insert_duration` | histogram (s) | — | worker: one `insert_batch` call |
 //! | `turmeric.clickhouse.insert_errors` | counter | — | worker: failed `insert_batch` calls |
+//! | `turmeric.worker.dead_lettered` | counter | `channel` | worker: batches that failed every delivery and were terminated |
 //! | `turmeric.http.request_duration` | histogram (s) | `route`, `status` | api: every HTTP request, route template not raw path |
 //!
 //! Tests record against [`Snapshot`] instead of an exporter: build
@@ -341,6 +342,7 @@ struct Instruments {
     clickhouse_insert_errors: Counter<u64>,
     worker_resolution_errors: Counter<u64>,
     identity_rejected: Counter<u64>,
+    worker_dead_lettered: Counter<u64>,
     http_request_duration: Histogram<f64>,
     symbolication_cache: Counter<u64>,
     symbolication_duration: Histogram<f64>,
@@ -423,6 +425,10 @@ impl Instruments {
             worker_resolution_errors: meter
                 .u64_counter("turmeric.ch_writer.resolution_errors")
                 .with_unit("{error}")
+                .build(),
+            worker_dead_lettered: meter
+                .u64_counter("turmeric.worker.dead_lettered")
+                .with_unit("{batch}")
                 .build(),
             identity_rejected: meter
                 .u64_counter("turmeric.identity.rejected")
@@ -841,6 +847,20 @@ impl Metrics {
             &instruments.worker_resolution_errors,
             1,
             labels(&[("reason", reason)]),
+        );
+    }
+
+    /// One batch the worker dead-lettered after exhausting its redelivery
+    /// budget. `channel` is the ingest channel (`events`, `network`, ...).
+    pub fn record_worker_dead_lettered(&self, channel: &str) {
+        let Some(instruments) = self.recorder.instruments() else {
+            return;
+        };
+        self.counter(
+            "turmeric.worker.dead_lettered",
+            &instruments.worker_dead_lettered,
+            1,
+            labels(&[("channel", channel)]),
         );
     }
 

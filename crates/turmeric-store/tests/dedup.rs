@@ -845,6 +845,8 @@ async fn starting_the_writer_updates_an_existing_consumer_to_its_settings() {
     let writer = tokio::spawn(writer::run(js.clone(), client, settings, async move {
         let _ = stopped.await;
     }));
+    // The writer keeps consuming the bare consumer while it exists, and
+    // converges its filter onto the channel subject.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     let expected = ingest_subject("*", SubjectKind::Events);
     let filter = loop {

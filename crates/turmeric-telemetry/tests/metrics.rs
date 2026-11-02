@@ -143,6 +143,28 @@ fn quota_retained_bytes_gauge_reports_the_latest_value() {
 }
 
 #[test]
+fn dead_lettered_batches_are_counted_per_channel() {
+    let metrics = Metrics::in_memory();
+    metrics.record_worker_dead_lettered("events");
+    metrics.record_worker_dead_lettered("events");
+    metrics.record_worker_dead_lettered("network");
+
+    let snapshot = metrics.snapshot();
+    assert_eq!(
+        snapshot.counter("turmeric.worker.dead_lettered", &[("channel", "events")]),
+        2
+    );
+    assert_eq!(
+        snapshot.counter("turmeric.worker.dead_lettered", &[("channel", "network")]),
+        1
+    );
+    assert_eq!(
+        snapshot.counter("turmeric.worker.dead_lettered", &[("channel", "vitals")]),
+        0
+    );
+}
+
+#[test]
 fn http_requests_are_separated_by_route_and_status_not_raw_path() {
     let metrics = Metrics::in_memory();
     metrics.record_http_request("/api/v1/events", 200, Duration::from_millis(10));

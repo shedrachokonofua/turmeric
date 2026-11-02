@@ -1,7 +1,12 @@
 //! Drives the durable `ch-writer` consumer. Each JetStream message is one SDK
 //! batch: it is inserted under a dedup token derived from its stream sequence,
-//! acked once the insert lands, naked with backoff when it fails, and
-//! terminated when its payload can never decode.
+//! acked once the insert lands, naked with backoff while it fails, and
+//! terminated when its payload can never decode or when it has used its whole
+//! redelivery budget (spec §7, "dead-letter").
+//!
+//! A channel survives transport failures. A NATS restart ends the message
+//! stream; the channel logs it, backs off and recreates the stream instead of
+//! returning, so one broken lane cannot stall the other five.
 
 use std::time::{Duration, Instant};
 
@@ -27,6 +32,17 @@ const ACK_WAIT: Duration = Duration::from_secs(30);
 /// every insert and grow with ingest rate.
 const LAG_POLL: Duration = Duration::from_secs(5);
 const MAX_NAK_DELAY: Duration = Duration::from_secs(60);
+/// Deliveries one batch may take before it is dead-lettered. The consumer's
+/// `max_deliver` uses the same value, so the final attempt is settled by
+/// [`disposition`] — after that JetStream would drop the message silently.
+pub const MAX_DELIVER: i64 = 20;
+/// Deliveries the server may leave outstanding to one consumer. Above the
+/// server default of 1000 so a burst of NAK-delayed batches cannot stop the
+/// consumer from fetching new messages for every project on the channel.
+pub const MAX_ACK_PENDING: i64 = 2000;
+/// Pause before recreating a message stream after a transport error. Short: a
+/// restarted server is the usual cause and the backlog is waiting behind it.
+const RETRY_DELAY: Duration = Duration::from_secs(1);
 
 #[derive(Clone)]
 pub struct WriterSettings {
@@ -109,54 +125,277 @@ async fn run_channel(
     channel: SubjectKind,
     shutdown: impl Future<Output = ()>,
 ) -> Result<()> {
-    let stream = js
-        .get_stream(STREAM_NAME)
-        .await
-        .context("looking up the ingest stream")?;
-    let created_nanos = stream.cached_info().created.unix_timestamp_nanos();
     let config = pull::Config {
-        durable_name: Some(settings.consumer_name.clone()),
         filter_subject: ingest_subject("*", channel),
         ack_policy: AckPolicy::Explicit,
         ack_wait: ACK_WAIT,
+        max_deliver: MAX_DELIVER,
+        max_ack_pending: MAX_ACK_PENDING,
         ..Default::default()
     };
-    let mut consumer = match stream.create_consumer(config.clone()).await {
-        Ok(consumer) => consumer,
-        Err(err) if is_consumer_exists(&err) => stream
-            .update_consumer(config)
-            .await
-            .with_context(|| format!("updating consumer {}", settings.consumer_name))?,
-        Err(err) => {
-            return Err(err)
-                .with_context(|| format!("creating consumer {}", settings.consumer_name));
-        }
-    };
+    // The generation is fixed before the pull opens, and the consumer is
+    // claimed for it. A delivery this pull buffers keeps that creation time
+    // for its whole insert-and-settle. Any transport error rebinds rather than
+    // reusing it: the pull is addressed by name, so after a gap it can come
+    // back serving a stream recreated underneath.
+    let mut generation = bind(&js, &config, &settings.consumer_name).await?;
     // One API call per poll, not per batch. `interval`'s first tick is
     // immediate, so lag is recorded as soon as the consumer exists; Delay
     // keeps a slow insert from bunching missed ticks into a burst.
     let mut lag_poll = tokio::time::interval(LAG_POLL);
     lag_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut messages = consumer
-        .messages()
-        .await
-        .context("starting the consumer's message stream")?;
     tokio::pin!(shutdown);
+    // Every gap rebinds, not only a deleted consumer. A heartbeat miss or a
+    // dropped subscription is long enough for the stream to be replaced, and
+    // the pull that resumes is addressed by name, so it would deliver the new
+    // generation under this one's token.
     loop {
-        let next = tokio::select! {
+        let mut messages = match generation.consumer.messages().await {
+            Ok(messages) => messages,
+            Err(err) => {
+                tracing::warn!(
+                    consumer = %settings.consumer_name,
+                    error = %err,
+                    "ch-writer: message stream failed to start, retrying"
+                );
+                tokio::select! {
+                    biased;
+                    () = &mut shutdown => return Ok(()),
+                    () = tokio::time::sleep(RETRY_DELAY) => continue,
+                }
+            }
+        };
+        loop {
+            let next = tokio::select! {
+                biased;
+                () = &mut shutdown => return Ok(()),
+                _ = lag_poll.tick() => {
+                    record_lag(&mut generation.consumer, &settings).await;
+                    continue;
+                }
+                next = messages.next() => next,
+            };
+            let Some(delivered) = next else {
+                tracing::warn!(
+                    consumer = %settings.consumer_name,
+                    "ch-writer: message stream ended, recreating it"
+                );
+                break;
+            };
+            let message = match delivered {
+                Ok(message) => message,
+                Err(err) => {
+                    tracing::warn!(
+                        consumer = %settings.consumer_name,
+                        error = %err,
+                        "ch-writer: receiving from the consumer failed, rebinding"
+                    );
+                    // The name can come back: a recreated stream has a new
+                    // consumer of the same name. Keep asking until it does, or
+                    // until shutdown — a stream that is merely deleted and not
+                    // yet replaced must not end the channel.
+                    loop {
+                        match bind(&js, &config, &settings.consumer_name).await {
+                            Ok(bound) => {
+                                generation = bound;
+                                break;
+                            }
+                            Err(rebind_err) => {
+                                tracing::warn!(
+                                    consumer = %settings.consumer_name,
+                                    error = %format!("{rebind_err:#}"),
+                                    "ch-writer: waiting to rebind"
+                                );
+                                tokio::select! {
+                                    biased;
+                                    () = &mut shutdown => return Ok(()),
+                                    () = tokio::time::sleep(RETRY_DELAY) => {}
+                                }
+                            }
+                        }
+                    }
+                    break;
+                }
+            };
+            if let Err(err) = deliver(&client, &settings, generation.created_nanos, &message).await
+            {
+                tracing::warn!(
+                    consumer = %settings.consumer_name,
+                    error = %format!("{err:#}"),
+                    "ch-writer: settling a batch failed, retrying"
+                );
+                break;
+            }
+        }
+        tokio::select! {
             biased;
             () = &mut shutdown => return Ok(()),
-            _ = lag_poll.tick() => {
-                record_lag(&mut consumer, &settings).await;
-                continue;
-            }
-            next = messages.next() => next,
-        };
-        let message = next
-            .ok_or_else(|| anyhow!("consumer {} stopped delivering", settings.consumer_name))?
-            .context("receiving from the consumer")?;
-        deliver(&client, &settings, created_nanos, &message).await?;
+            () = tokio::time::sleep(RETRY_DELAY) => {}
+        }
     }
+}
+
+/// One stream generation: the creation time its dedup tokens use and the
+/// durable consumer claimed for it. Both are fixed before the pull opens, so
+/// every delivery the pull buffers belongs to this generation.
+struct Generation {
+    created_nanos: i128,
+    consumer: PullConsumer,
+}
+
+/// The consumer description that records which stream generation it consumes.
+fn generation_description(created_nanos: i128) -> String {
+    format!("generation:{created_nanos}")
+}
+
+/// The durable name for one stream generation. The creation time is unique
+/// per generation and contains only digits and a leading minus, which a
+/// consumer name allows.
+fn generation_consumer(base: &str, created_nanos: i128) -> String {
+    format!("{base}-{created_nanos}")
+}
+
+/// Binds to the stream that exists now, and checks the bind landed on the
+/// generation it was computed for. `get_stream`, `consumer_info` and
+/// `create_consumer` are all addressed by name, so a stream deleted and
+/// recreated anywhere between the info read and the create would otherwise
+/// hand back the replacement's consumer under the generation just read. The
+/// creation time is read again after the consumer is settled and the bind
+/// retries while the two disagree, whichever consumer it bound.
+async fn bind(js: &jetstream::Context, config: &pull::Config, base: &str) -> Result<Generation> {
+    loop {
+        let mut stream = js
+            .get_stream(STREAM_NAME)
+            .await
+            .context("looking up the ingest stream")?;
+        // Ask the server rather than trusting the handle's cache: a recreated
+        // stream answers `get_stream` by name, and only this call says which
+        // generation that name points at now.
+        let created_nanos = stream
+            .info()
+            .await
+            .context("reading the ingest stream info")?
+            .created
+            .unix_timestamp_nanos();
+        let (name, consumer) = if consumer_exists(&stream, base).await? {
+            let mut config = config.clone();
+            config.durable_name = Some(base.to_owned());
+            (
+                base.to_owned(),
+                ensure_consumer(&stream, &config, None).await?,
+            )
+        } else {
+            let name = generation_consumer(base, created_nanos);
+            let mut config = config.clone();
+            config.durable_name = Some(name.clone());
+            config.description = Some(generation_description(created_nanos));
+            (
+                name.clone(),
+                ensure_consumer(&stream, &config, Some(created_nanos)).await?,
+            )
+        };
+        let now = stream
+            .info()
+            .await
+            .context("confirming the ingest stream generation")?
+            .created
+            .unix_timestamp_nanos();
+        if now == created_nanos {
+            return Ok(Generation {
+                created_nanos,
+                consumer,
+            });
+        }
+        // The stream was replaced between the read and the create. Drop the
+        // consumer that landed on the replacement and bind again; its
+        // deliveries were never taken, so nothing is lost. The replacement is
+        // a fresh stream, so the consumer holds no progress for it, and the
+        // one for the replaced generation is already gone with that stream.
+        stream.delete_consumer(&name).await.ok();
+    }
+}
+
+/// Whether a durable consumer of this name exists. A failed lookup is an
+/// error, so the caller retries instead of assuming it is gone.
+async fn consumer_exists(stream: &jetstream::stream::Stream, name: &str) -> Result<bool> {
+    use async_nats::jetstream::context::ConsumerInfoErrorKind;
+
+    match stream.consumer_info(name).await {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == ConsumerInfoErrorKind::NotFound => Ok(false),
+        Err(err) => Err(anyhow!("reading consumer {name}: {err}")),
+    }
+}
+
+/// Creates the durable consumer, or converges one that already exists.
+/// `created_nanos` is `None` for the un-suffixed consumer from before
+/// generations were named: it is always updated, never recreated, because it
+/// holds the per-message progress. A generation-named consumer recorded for a
+/// different generation is deleted and recreated, so its ack subject changes
+/// hands. A lookup that fails is returned: a timeout must retry, not destroy
+/// the consumer.
+async fn ensure_consumer(
+    stream: &jetstream::stream::Stream,
+    config: &pull::Config,
+    created_nanos: Option<i128>,
+) -> Result<PullConsumer> {
+    let name = config.durable_name.clone().unwrap_or_default();
+    match stream.create_consumer(config.clone()).await {
+        Ok(consumer) => Ok(consumer),
+        Err(err) if is_consumer_exists(&err) => match claim_of(stream, &name).await? {
+            Some(info) if created_nanos.is_none() || generation_in(&info) == created_nanos => {
+                update(stream, config, &name).await
+            }
+            _ => {
+                stream.delete_consumer(&name).await.with_context(|| {
+                    format!("removing consumer {name} from another stream generation")
+                })?;
+                stream
+                    .create_consumer(config.clone())
+                    .await
+                    .with_context(|| {
+                        format!("recreating consumer {name} for this stream generation")
+                    })
+            }
+        },
+        Err(err) => Err(err).with_context(|| format!("creating consumer {name}")),
+    }
+}
+
+/// Converges an existing consumer onto this generation's config.
+async fn update(
+    stream: &jetstream::stream::Stream,
+    config: &pull::Config,
+    name: &str,
+) -> Result<PullConsumer> {
+    stream
+        .update_consumer(config.clone())
+        .await
+        .with_context(|| format!("updating consumer {name}"))
+}
+
+/// The consumer's server-side info. `Ok(None)` when it is gone. A failed
+/// lookup is an error, so the caller retries instead of deleting.
+async fn claim_of(
+    stream: &jetstream::stream::Stream,
+    name: &str,
+) -> Result<Option<async_nats::jetstream::consumer::Info>> {
+    use async_nats::jetstream::context::ConsumerInfoErrorKind;
+
+    match stream.consumer_info(name).await {
+        Ok(info) => Ok(Some(info)),
+        Err(err) if err.kind() == ConsumerInfoErrorKind::NotFound => Ok(None),
+        Err(err) => Err(anyhow!("reading consumer {name}: {err}")),
+    }
+}
+
+/// The generation a consumer was claimed for, read from its description.
+fn generation_in(info: &async_nats::jetstream::consumer::Info) -> Option<i128> {
+    info.config
+        .description
+        .as_deref()
+        .and_then(|description| description.strip_prefix("generation:"))
+        .and_then(|nanos| nanos.parse().ok())
 }
 
 async fn record_lag(consumer: &mut PullConsumer, settings: &WriterSettings) {
@@ -187,6 +426,41 @@ pub async fn deliver(
         .map_err(|err| anyhow!("settling a delivered batch: {err}"))
 }
 
+/// Settles one delivery from its insert result and delivery count. A batch
+/// that has spent its whole redelivery budget is dead-lettered on the spot:
+/// JetStream will not redeliver it, so leaving the settlement to the server
+/// would drop it without a log line or the `dead_lettered` counter.
+pub fn disposition(
+    result: &Result<()>,
+    delivered: i64,
+    channel: &str,
+    token: &str,
+    metrics: &Metrics,
+) -> Disposition {
+    match result {
+        Ok(()) => Disposition::Ack,
+        Err(err) if delivered >= MAX_DELIVER => {
+            metrics.record_worker_dead_lettered(channel);
+            tracing::error!(
+                token = %token,
+                channel,
+                error = %format!("{err:#}"),
+                "ch-writer: batch failed every delivery, dead-lettering"
+            );
+            Disposition::Term
+        }
+        Err(err) => {
+            tracing::warn!(
+                token = %token,
+                channel,
+                error = %format!("{err:#}"),
+                "ch-writer: batch not written, retrying"
+            );
+            Disposition::Nak(nak_delay(delivered))
+        }
+    }
+}
+
 /// Inserts the batch in `message` and reports how the delivery should be
 /// settled. It does not settle the message: [`deliver`] does that.
 pub async fn store(
@@ -199,6 +473,8 @@ pub async fn store(
         .info()
         .map_err(|err| anyhow!("reading the message metadata: {err}"))?;
     let sequence = info.stream_sequence;
+    let token = dedup_token(created_nanos, sequence, sequence);
+    let channel = message.subject.rsplit('.').next().unwrap_or("unknown");
     macro_rules! decode {
         ($ty:ty) => {
             match serde_json::from_slice::<$ty>(&message.payload) {
@@ -210,10 +486,15 @@ pub async fn store(
                             tracing::error!(sequence, project = %batch.project_id, "ch-writer: unknown project, dead-lettering batch");
                             return Ok(Disposition::Term);
                         }
-                        Err(_) => {
+                        Err(err) => {
                             settings.metrics.record_worker_resolution_error("database");
-                            tracing::error!(sequence, project = %batch.project_id, "ch-writer: project lookup failed, retrying batch");
-                            return Ok(Disposition::Nak(nak_delay(info.delivered)));
+                            return Ok(disposition(
+                                &Err(anyhow!("project lookup failed: {err}")),
+                                info.delivered,
+                                channel,
+                                &token,
+                                &settings.metrics,
+                            ));
                         }
                     };
                     (batch, retention)
@@ -225,7 +506,6 @@ pub async fn store(
             }
         };
     }
-    let token = dedup_token(created_nanos, sequence, sequence);
     let insert_started = Instant::now();
     let result = match message.subject.rsplit('.').next() {
         Some("events") => {
@@ -286,13 +566,13 @@ pub async fn store(
     settings
         .metrics
         .record_clickhouse_insert(insert_started.elapsed(), result.is_err());
-    match result {
-        Ok(()) => Ok(Disposition::Ack),
-        Err(err) => {
-            tracing::warn!(token = %token, error = %format!("{err:#}"), "ch-writer: batch not written, retrying");
-            Ok(Disposition::Nak(nak_delay(info.delivered)))
-        }
-    }
+    Ok(disposition(
+        &result,
+        info.delivered,
+        channel,
+        &token,
+        &settings.metrics,
+    ))
 }
 
 /// Backoff for the nth delivery: 1 s, then doubling, capped at 60 s.
@@ -319,6 +599,28 @@ mod tests {
     }
 
     #[test]
+    fn a_consumer_records_the_generation_it_was_claimed_for() {
+        let first = generation_description(1_700_000_000_000_000_000);
+        let recreated = generation_description(1_700_000_000_000_000_001);
+        assert_eq!(first, "generation:1700000000000000000");
+        assert_ne!(
+            first, recreated,
+            "a recreated stream must not match the generation its consumer records"
+        );
+    }
+
+    #[test]
+    fn each_stream_generation_gets_its_own_consumer_name() {
+        let first = generation_consumer("ch-writer", 1_700_000_000_000_000_000);
+        let recreated = generation_consumer("ch-writer", 1_700_000_000_000_000_001);
+        assert_eq!(first, "ch-writer-1700000000000000000");
+        assert_ne!(
+            first, recreated,
+            "a recreated stream must not share the consumer its acks are addressed to"
+        );
+    }
+
+    #[test]
     fn nak_delay_doubles_then_caps_at_a_minute() {
         let delays: Vec<u64> = (1..=8).map(|n| nak_delay(n).as_secs()).collect();
         assert_eq!(delays, [1, 2, 4, 8, 16, 32, 60, 60]);
@@ -328,5 +630,44 @@ mod tests {
     fn nak_delay_treats_an_out_of_range_delivery_count_as_the_nearest_bound() {
         assert_eq!(nak_delay(0), Duration::from_secs(1));
         assert_eq!(nak_delay(i64::MAX), Duration::from_secs(60));
+    }
+
+    #[test]
+    fn store_terminates_after_max_deliver() {
+        let metrics = Metrics::in_memory();
+        let rejected = Err(anyhow!("ClickHouse rejected the batch"));
+
+        assert_eq!(
+            disposition(&rejected, 1, "events", "token", &metrics),
+            Disposition::Nak(nak_delay(1)),
+            "the first failure must be retried"
+        );
+        assert_eq!(
+            disposition(&rejected, MAX_DELIVER - 1, "events", "token", &metrics),
+            Disposition::Nak(nak_delay(MAX_DELIVER - 1)),
+            "the last retry before the budget is still a NAK"
+        );
+        assert_eq!(
+            metrics
+                .snapshot()
+                .counter("turmeric.worker.dead_lettered", &[("channel", "events")]),
+            0
+        );
+        assert_eq!(
+            disposition(&rejected, MAX_DELIVER, "events", "token", &metrics),
+            Disposition::Term,
+            "the batch is dead-lettered once the budget is spent"
+        );
+        assert_eq!(
+            metrics
+                .snapshot()
+                .counter("turmeric.worker.dead_lettered", &[("channel", "events")]),
+            1
+        );
+        assert_eq!(
+            disposition(&Ok(()), MAX_DELIVER, "events", "token", &metrics),
+            Disposition::Ack,
+            "a batch stored on the last attempt is acknowledged, not dead-lettered"
+        );
     }
 }

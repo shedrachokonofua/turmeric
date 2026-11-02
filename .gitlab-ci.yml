@@ -253,6 +253,11 @@ runtime-budget:
     - (cd sdk/browser && bun install --frozen-lockfile && bun run build)
     - (cd ui && bun install --frozen-lockfile && bun run build)
     - cargo build --release --locked -p turmeric
+    # Ingest latency is fsync-bound here (three file-backed JetStream
+    # replicas), so start the measurement on a settled disk. The builds above
+    # dirty gigabytes of page cache; letting their writeback land inside the
+    # burst charges it to ingest.
+    - sync
     - cd e2e && bun install --frozen-lockfile && bun run runtime-budget.ts
   artifacts:
     when: always
