@@ -995,7 +995,11 @@ async fn quota_adapter_storage_ownership_and_index_failure() {
 /// bytes.
 #[tokio::test]
 async fn concurrent_publication_after_eviction_is_serialized() {
-    use turmeric_ingest::{quota::Evaluator, replay_quota::Adapter, retention::Retention};
+    use turmeric_ingest::{
+        quota::{Clock, Evaluator},
+        replay_quota::Adapter,
+        retention::Retention,
+    };
     let _stream = STREAM.lock().await;
     let Some((storage, js, _clickhouse)) = services().await else {
         return;
@@ -1007,11 +1011,11 @@ async fn concurrent_publication_after_eviction_is_serialized() {
     )));
     let metrics = turmeric_telemetry::Metrics::in_memory();
     let retention = Arc::new(Retention::new(1 << 20, metrics.clone()));
-    let adapter = Adapter::new(
+    let adapter = Arc::new(Adapter::new(
         Arc::new(Evaluator::new(Arc::new(Unlimited), clock.clone())),
         clock.clone(),
         retention.clone(),
-    );
+    ));
     let project = Uuid::new_v4();
     let identity = turmeric_ingest::pipeline::ProjectIdentity {
         project_id: ch.clone(),
