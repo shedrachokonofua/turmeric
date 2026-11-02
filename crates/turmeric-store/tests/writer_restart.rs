@@ -366,3 +366,172 @@ async fn the_writer_survives_a_nats_restart_and_drains_the_backlog() {
     drop(server);
     let _ = std::fs::remove_dir_all(directory);
 }
+
+/// A stream deleted and recreated under the same name resets its sequences.
+/// The writer keeps its consumer handle across that gap and must read the new
+/// stream's creation time before inserting: the previous generation's sequence
+/// 1 is already stored, and reusing its dedup token would make ClickHouse drop
+/// the new batch while the writer acks it.
+#[tokio::test]
+async fn a_recreated_stream_is_stored_under_its_own_generation() {
+    let Some(clickhouse_url) = required("TURMERIC_CLICKHOUSE_URL") else {
+        return;
+    };
+    let Some(database_url) = required("TURMERIC_DATABASE_URL") else {
+        return;
+    };
+    let directory = std::env::temp_dir().join(format!("turmeric-nats-{}", Uuid::new_v4().simple()));
+    let Some(server) = NatsServer::start(&directory) else {
+        return;
+    };
+
+    let client = turmeric_store::client(&clickhouse_url, "default", "");
+    turmeric_store::migrate(&client).await.expect("migrates");
+
+    let control = Control::connect(&database_url)
+        .await
+        .expect("connects control");
+    control.migrate().await.expect("migrates control");
+    let project = format!("regen-{}", Uuid::new_v4().simple());
+    let org = control
+        .create_org(
+            &format!("org-{}", Uuid::new_v4().simple()),
+            "test",
+            &Actor::Platform,
+        )
+        .await
+        .expect("creates org");
+    control
+        .create_project(
+            NewProject {
+                org_id: org.id,
+                slug: project.clone(),
+                name: "test".into(),
+                ch_project_id: project.clone(),
+                origins: vec!["https://app.test".into()],
+                settings: ProjectSettings {
+                    retention_days: RETENTION_DAYS,
+                    ..Default::default()
+                },
+            },
+            &Actor::Platform,
+        )
+        .await
+        .expect("creates project");
+    let projects = std::sync::Arc::new(RetentionCache::new(control));
+
+    let nats = async_nats::connect(server.url())
+        .await
+        .expect("connects to the private NATS");
+    let js = async_nats::jetstream::new(nats);
+    let settings = StreamSettings {
+        replicas: 1,
+        duplicate_window: Duration::from_secs(86_400),
+        max_age: Duration::from_secs(259_200),
+    };
+    stream::ensure_stream(&js, &settings)
+        .await
+        .expect("creates the ingest stream");
+
+    let (stop, mut stopped) = tokio::sync::watch::channel(false);
+    let worker = tokio::spawn(writer::run(
+        js.clone(),
+        client.clone(),
+        WriterSettings {
+            consumer_name: format!("ch-writer-regen-{}", Uuid::new_v4().simple()),
+            projects,
+            metrics: turmeric_telemetry::Metrics::in_memory(),
+            object_storage: None,
+            symbolicator: test_symbolicator(),
+        },
+        async move {
+            let _ = stopped.changed().await;
+        },
+    ));
+
+    let subject = ingest_subject(&project, SubjectKind::Events);
+    js.publish(
+        subject.clone(),
+        serde_json::to_vec(&batch(&project, "generation-a"))
+            .expect("encodes")
+            .into(),
+    )
+    .await
+    .expect("publishes")
+    .await
+    .expect("acked");
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            if stored_events(&client, &project).await >= 1 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the first generation is stored");
+
+    // The writer is idle and polling. Deleting the stream removes its durable
+    // consumers and resets sequences; the writer must rebind the same names on
+    // the replacement and store the new generation under its own token.
+    js.delete_stream(turmeric_protocol::STREAM_NAME)
+        .await
+        .expect("deletes the ingest stream");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let replacement = stream::ensure_stream(&js, &settings)
+        .await
+        .expect("recreates the ingest stream");
+    assert_eq!(
+        replacement.cached_info().state.last_sequence, 0,
+        "the replacement stream must start its sequences over"
+    );
+
+    js.publish(
+        subject,
+        serde_json::to_vec(&batch(&project, "generation-b"))
+            .expect("encodes")
+            .into(),
+    )
+    .await
+    .expect("publishes into the new stream")
+    .await
+    .expect("acked");
+    let drained = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            if stored_events(&client, &project).await >= 2 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    if drained.is_err() {
+        let info = js
+            .get_stream(turmeric_protocol::STREAM_NAME)
+            .await
+            .expect("replacement stream")
+            .info()
+            .await
+            .expect("replacement info")
+            .clone();
+        panic!(
+            "the new generation is stored, not suppressed by the old token (writer finished: {}, messages: {}, consumers: {})",
+            worker.is_finished(),
+            info.state.messages,
+            info.state.consumer_count
+        );
+    }
+    assert!(
+        !worker.is_finished(),
+        "recreating the stream must not stop the writer"
+    );
+
+    let _ = stop.send(true);
+    tokio::time::timeout(Duration::from_secs(30), worker)
+        .await
+        .expect("the writer stops on shutdown")
+        .expect("the writer task does not panic")
+        .expect("the writer returns without an error");
+    drop(server);
+    let _ = std::fs::remove_dir_all(directory);
+}
