@@ -1199,7 +1199,7 @@ async fn shred_evicts_retained_replay_on_every_ingest_replica() {
         max_json_depth: 32,
     };
     let identity = turmeric_ingest::pipeline::ProjectIdentity {
-        ch_project_id: ch.clone(),
+        project_id: ch.clone(),
         allowed_origins: vec![ORIGIN.into()],
     };
     let replay_limits = ReplayLimits {

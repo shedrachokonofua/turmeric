@@ -2,6 +2,7 @@
 //! shutdown signal. Takes plain values rather than the deployment config, so
 //! the binary owns config parsing and this crate owns the running service.
 
+use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
