@@ -2232,7 +2232,11 @@ async fn retained_state_is_byte_bounded() {
             .await
             .unwrap();
         assert_eq!(prepared.decision(), Decision::Accepted);
-        clock.0.fetch_add(1, Ordering::SeqCst);
+        // Advance slowly enough that every project's settings cache stays
+        // fresh: the test measures retention pressure, not evaluator refresh.
+        if n % 256 == 255 {
+            clock.0.fetch_add(1, Ordering::SeqCst);
+        }
         assert!(
             retention.retained_bytes() <= capacity,
             "iteration {n}: retained {} bytes",
