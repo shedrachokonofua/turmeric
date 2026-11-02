@@ -286,24 +286,17 @@ async fn the_writer_survives_a_nats_restart_and_drains_the_backlog() {
     .await
     .expect("acked");
 
-    // The events consumer carries the stream generation in its name, so an
-    // ack owed to an earlier generation cannot settle this one's messages. A
-    // batch that fails every delivery is bounded here, not by a server default.
-    let mut stream_handle = js
+    // The events consumer keeps the bare name while it exists, and carries
+    // the generation in its name once that one is gone. A batch that fails
+    // every delivery is bounded here, not by a server default.
+    let stream_handle = js
         .get_stream(turmeric_protocol::STREAM_NAME)
         .await
         .expect("the ingest stream exists");
-    let created_nanos = stream_handle
-        .info()
-        .await
-        .expect("reads the stream generation")
-        .created
-        .unix_timestamp_nanos();
-    let durable = format!("{consumer_name}-{created_nanos}");
     let consumer = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             match stream_handle
-                .get_consumer::<async_nats::jetstream::consumer::pull::Config>(&durable)
+                .get_consumer::<async_nats::jetstream::consumer::pull::Config>(&consumer_name)
                 .await
             {
                 Ok(consumer) => return consumer,

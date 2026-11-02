@@ -217,26 +217,6 @@ async fn run_channel(
                     break;
                 }
             };
-            // A consumer created for this generation delivers the whole stream,
-            // so it re-offers everything the un-suffixed consumer had already
-            // stored. Those are acknowledged here, before an insert: the floor
-            // is a prefix, so nothing above it was stored and nothing at or
-            // below it still needs to be.
-            if generation.settled.is_some_and(|settled| {
-                message
-                    .info()
-                    .is_ok_and(|info| info.stream_sequence <= settled)
-            }) {
-                if let Err(err) = message.ack().await {
-                    tracing::warn!(
-                        consumer = %settings.consumer_name,
-                        error = %err,
-                        "ch-writer: acknowledging an already-stored batch failed, retrying"
-                    );
-                    break;
-                }
-                continue;
-            }
             if let Err(err) = deliver(&client, &settings, generation.created_nanos, &message).await
             {
                 tracing::warn!(
@@ -255,16 +235,12 @@ async fn run_channel(
     }
 }
 
-/// One stream generation: the creation time its dedup tokens use, the durable
-/// consumer claimed for it, and how far the consumer this writer owned before
-/// generations were named had acknowledged. A delivery at or below that floor
-/// was already stored, so it is acknowledged without another insert. Both the
-/// time and the consumer are fixed before the pull opens, so every delivery
-/// the pull buffers belongs to this generation.
+/// One stream generation: the creation time its dedup tokens use and the
+/// durable consumer claimed for it. Both are fixed before the pull opens, so
+/// every delivery the pull buffers belongs to this generation.
 struct Generation {
     created_nanos: i128,
     consumer: PullConsumer,
-    settled: Option<u64>,
 }
 
 /// The consumer description that records which stream generation it consumes.
@@ -300,11 +276,20 @@ async fn bind(js: &jetstream::Context, config: &pull::Config, base: &str) -> Res
             .context("reading the ingest stream info")?
             .created
             .unix_timestamp_nanos();
+        if consumer_exists(&stream, base).await? {
+            let mut config = config.clone();
+            config.durable_name = Some(base.to_owned());
+            let consumer = ensure_consumer(&stream, &config, None).await?;
+            return Ok(Generation {
+                created_nanos,
+                consumer,
+            });
+        }
         let name = generation_consumer(base, created_nanos);
         let mut config = config.clone();
         config.durable_name = Some(name.clone());
         config.description = Some(generation_description(created_nanos));
-        let consumer = ensure_consumer(&stream, &config, created_nanos).await?;
+        let consumer = ensure_consumer(&stream, &config, Some(created_nanos)).await?;
         let now = stream
             .info()
             .await
@@ -312,14 +297,9 @@ async fn bind(js: &jetstream::Context, config: &pull::Config, base: &str) -> Res
             .created
             .unix_timestamp_nanos();
         if now == created_nanos {
-            // The un-suffixed consumer is the one this writer owned before
-            // generations were named. Its progress decides which of the new
-            // consumer's first deliveries were already stored.
-            let settled = ack_floor(&stream, base).await?;
             return Ok(Generation {
                 created_nanos,
                 consumer,
-                settled,
             });
         }
         // The stream was replaced between the read and the create. Drop the
@@ -329,38 +309,37 @@ async fn bind(js: &jetstream::Context, config: &pull::Config, base: &str) -> Res
     }
 }
 
-/// The stream sequence the named consumer has acknowledged up to, when it
-/// exists. `Ok(None)` when it does not; a failed lookup is an error.
-async fn ack_floor(stream: &jetstream::stream::Stream, name: &str) -> Result<Option<u64>> {
+/// Whether a durable consumer of this name exists. A failed lookup is an
+/// error, so the caller retries instead of assuming it is gone.
+async fn consumer_exists(stream: &jetstream::stream::Stream, name: &str) -> Result<bool> {
     use async_nats::jetstream::context::ConsumerInfoErrorKind;
 
     match stream.consumer_info(name).await {
-        Ok(info) => Ok(Some(info.ack_floor.stream_sequence)),
-        Err(err) if err.kind() == ConsumerInfoErrorKind::NotFound => Ok(None),
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == ConsumerInfoErrorKind::NotFound => Ok(false),
         Err(err) => Err(anyhow!("reading consumer {name}: {err}")),
     }
 }
 
-/// Creates the durable consumer, or converges one this generation already
-/// owns. A consumer recorded for a different generation — which a stream
-/// recreated under the same name can leave behind under this name — is
-/// deleted and recreated, so its ack subject changes hands. A lookup that
-/// fails is returned: a timeout must retry, not destroy the consumer.
+/// Creates the durable consumer, or converges one that already exists.
+/// `created_nanos` is `None` for the un-suffixed consumer from before
+/// generations were named: it is always updated, never recreated, because it
+/// holds the per-message progress. A generation-named consumer recorded for a
+/// different generation is deleted and recreated, so its ack subject changes
+/// hands. A lookup that fails is returned: a timeout must retry, not destroy
+/// the consumer.
 async fn ensure_consumer(
     stream: &jetstream::stream::Stream,
     config: &pull::Config,
-    created_nanos: i128,
+    created_nanos: Option<i128>,
 ) -> Result<PullConsumer> {
     let name = config.durable_name.clone().unwrap_or_default();
     match stream.create_consumer(config.clone()).await {
         Ok(consumer) => Ok(consumer),
         Err(err) if is_consumer_exists(&err) => match claim_of(stream, &name).await? {
-            Some(info) if generation_in(&info) == Some(created_nanos) => {
+            Some(info) if created_nanos.is_none() || generation_in(&info) == created_nanos => {
                 update(stream, config, &name).await
             }
-            // No recorded generation, or another one. This name is derived
-            // from the creation time, so a nameless consumer here is not one
-            // this writer owned before the claim.
             _ => {
                 stream.delete_consumer(&name).await.with_context(|| {
                     format!("removing consumer {name} from another stream generation")

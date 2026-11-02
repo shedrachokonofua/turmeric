@@ -818,7 +818,7 @@ async fn starting_the_writer_updates_an_existing_consumer_to_its_settings() {
     ensure_stream(&js).await;
     let project = unique_project("converge");
     let consumer_name = format!("converge-{project}");
-    let mut stream = js.get_stream(STREAM_NAME).await.expect("stream");
+    let stream = js.get_stream(STREAM_NAME).await.expect("stream");
     stream
         .create_consumer(jetstream::consumer::pull::Config {
             durable_name: Some(consumer_name.clone()),
@@ -845,24 +845,19 @@ async fn starting_the_writer_updates_an_existing_consumer_to_its_settings() {
     let writer = tokio::spawn(writer::run(js.clone(), client, settings, async move {
         let _ = stopped.await;
     }));
-    // The consumer is named for the stream generation, so an ack owed to an
-    // earlier one cannot settle this one's messages. A consumer that already
-    // exists under the bare name holds the ack floor the new one resumes from.
-    let created_nanos = stream
-        .info()
-        .await
-        .expect("reads the stream generation")
-        .created
-        .unix_timestamp_nanos();
-    let durable = format!("{consumer_name}-{created_nanos}");
+    // The writer keeps consuming the bare consumer while it exists, and
+    // converges its filter onto the channel subject.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     let expected = ingest_subject("*", SubjectKind::Events);
     let filter = loop {
         let filter = stream
-            .get_consumer::<jetstream::consumer::pull::Config>(&durable)
+            .get_consumer::<jetstream::consumer::pull::Config>(&consumer_name)
             .await
-            .map(|consumer| consumer.cached_info().config.filter_subject.clone())
-            .unwrap_or_default();
+            .expect("consumer exists")
+            .cached_info()
+            .config
+            .filter_subject
+            .clone();
         if filter == expected || tokio::time::Instant::now() >= deadline {
             break filter;
         }
