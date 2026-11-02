@@ -1081,15 +1081,7 @@ async fn concurrent_publication_after_eviction_is_serialized() {
         let active = active.clone();
         async move {
             adapter
-                .store_and_publish(
-                    project,
-                    &prepared,
-                    &storage,
-                    &active,
-                    &lookup(),
-                    &js,
-                    65536,
-                )
+                .store_and_publish(project, &prepared, &storage, &active, &lookup(), &js, 65536)
                 .await
         }
     };
@@ -1102,11 +1094,7 @@ async fn concurrent_publication_after_eviction_is_serialized() {
     let meta = storage.head(&key).await.unwrap();
     assert_eq!(a.accounted, meta.size + css.len() as u64);
     assert_eq!(
-        storage
-            .list(&format!("assets/{ch}/"))
-            .await
-            .unwrap()
-            .len(),
+        storage.list(&format!("assets/{ch}/")).await.unwrap().len(),
         1,
         "one asset written once"
     );
