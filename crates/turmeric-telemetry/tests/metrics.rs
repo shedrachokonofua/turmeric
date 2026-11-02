@@ -139,6 +139,10 @@ fn quota_retained_bytes_gauge_reports_the_latest_value() {
             .snapshot()
             .gauge("turmeric.ingest.quota_retained_bytes", &[]),
         7
+    );
+}
+
+#[test]
 fn dead_lettered_batches_are_counted_per_channel() {
     let metrics = Metrics::in_memory();
     metrics.record_worker_dead_lettered("events");
