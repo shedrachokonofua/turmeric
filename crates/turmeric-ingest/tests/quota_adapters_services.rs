@@ -72,6 +72,15 @@ fn storage_from_env(endpoint: String) -> Storage {
     .expect("object storage client")
 }
 
+/// A fresh process-local retention budget for one adapter pair. Fresh adapters
+/// in these tests model another replica, so each gets its own.
+fn replay_retention() -> Arc<turmeric_ingest::retention::Retention> {
+    Arc::new(turmeric_ingest::retention::Retention::new(
+        64 * 1024 * 1024,
+        turmeric_telemetry::Metrics::in_memory(),
+    ))
+}
+
 async fn services() -> Option<(Storage, jetstream::Context, Client, String)> {
     let (Some(endpoint), Some(nats), Some(clickhouse), Some(database)) = (
         required("TURMERIC_S3_ENDPOINT"),
@@ -383,15 +392,17 @@ async fn batch_and_replay_share_project_day_accounting() {
         }),
         clock.clone(),
     ));
+    let retention = replay_retention();
     let batches = Arc::new(BatchAdapter::new(
         evaluator.clone(),
         clock.clone(),
-        Arc::new(turmeric_ingest::retention::Retention::new(
-            64 * 1024 * 1024,
-            turmeric_telemetry::Metrics::in_memory(),
-        )),
+        retention.clone(),
     ));
-    let replay = Arc::new(ReplayAdapter::new(evaluator.clone()));
+    let replay = Arc::new(ReplayAdapter::new(
+        evaluator.clone(),
+        clock.clone(),
+        retention,
+    ));
 
     // Sizes are exact before storage: an upper bound reserves ciphertext plus
     // every absent asset, so a shared stylesheet is charged once per chunk
@@ -493,7 +504,7 @@ async fn batch_and_replay_share_project_day_accounting() {
     let changed = accepted(&ch, &first, chunk_one.chunk_id, start, start, "changed");
     assert!(replay.prepare(project, changed, &storage).await.is_err());
     assert_eq!(
-        ReplayAdapter::new(evaluator.clone())
+        ReplayAdapter::new(evaluator.clone(), clock.clone(), replay_retention())
             .prepare(project, chunk_two.clone(), &storage)
             .await
             .unwrap()
@@ -707,14 +718,14 @@ async fn batch_and_replay_share_project_day_accounting() {
     // A fresh adapter recovers the owned ciphertext and asset from metadata,
     // not from its own writes, and cannot exceed the retained reservation. The
     // duplicate index publication is deduplicated by its message id.
-    let recovered = ReplayAdapter::new(evaluator.clone())
+    let recovered = ReplayAdapter::new(evaluator.clone(), clock.clone(), replay_retention())
         .prepare(project, chunk_one.clone(), &storage)
         .await
         .unwrap();
     assert_eq!(recovered.decision(), Decision::Accepted);
     assert_eq!(recovered.chunk().first_ts, start);
     store_replay(
-        &ReplayAdapter::new(evaluator.clone()),
+        &ReplayAdapter::new(evaluator.clone(), clock.clone(), replay_retention()),
         project,
         &recovered,
         &storage,
@@ -821,7 +832,7 @@ async fn replay_first_ts_attributes_its_own_utc_day() {
         }),
         clock.clone(),
     ));
-    let replay = ReplayAdapter::new(evaluator.clone());
+    let replay = ReplayAdapter::new(evaluator.clone(), clock.clone(), replay_retention());
 
     let old_first = start - ChronoDuration::hours(20);
     let old_second = old_first + ChronoDuration::hours(1);

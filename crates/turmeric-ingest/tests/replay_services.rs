@@ -152,6 +152,12 @@ fn state(
     js: Option<jetstream::Context>,
     metrics: turmeric_telemetry::Metrics,
 ) -> AppState {
+    let clock: Arc<dyn turmeric_ingest::quota::Clock> =
+        Arc::new(turmeric_ingest::quota::UtcClock);
+    let retention = Arc::new(turmeric_ingest::retention::Retention::new(
+        64 * 1024 * 1024,
+        metrics.clone(),
+    ));
     AppState {
         limits: Arc::new(Limits {
             max_raw_bytes: 512,
@@ -182,8 +188,10 @@ fn state(
         replay_quota: Some(Arc::new(turmeric_ingest::replay_quota::Adapter::new(
             Arc::new(turmeric_ingest::quota::Evaluator::new(
                 Arc::new(Unlimited),
-                Arc::new(turmeric_ingest::quota::UtcClock),
+                clock.clone(),
             )),
+            clock,
+            retention,
         ))),
     }
 }
@@ -594,7 +602,13 @@ async fn quota_adapter_storage_ownership_and_index_failure() {
         }),
         clock.clone(),
     ));
-    let adapter = Adapter::new(evaluator.clone());
+    let retention = || {
+        Arc::new(turmeric_ingest::retention::Retention::new(
+            64 * 1024 * 1024,
+            turmeric_telemetry::Metrics::in_memory(),
+        ))
+    };
+    let adapter = Adapter::new(evaluator.clone(), clock.clone(), retention());
     let identity = turmeric_ingest::pipeline::ProjectIdentity {
         project_id: ch.clone(),
         allowed_origins: vec![ORIGIN.into()],
@@ -732,7 +746,7 @@ async fn quota_adapter_storage_ownership_and_index_failure() {
         exact
     );
     consume_index(&js, &clickhouse, &ch).await;
-    let fresh_retry = Adapter::new(evaluator.clone());
+    let fresh_retry = Adapter::new(evaluator.clone(), clock.clone(), retention());
     let recovered = fresh_retry
         .prepare(project, second.clone(), &storage)
         .await
@@ -775,7 +789,7 @@ async fn quota_adapter_storage_ownership_and_index_failure() {
             .is_err()
     );
     // A fresh process must also refuse a durable key with another logical payload.
-    let fresh = Adapter::new(evaluator.clone());
+    let fresh = Adapter::new(evaluator.clone(), clock.clone(), retention());
     conflict.chunk_id = first.chunk_id;
     assert!(fresh.prepare(project, conflict, &storage).await.is_err());
     let cancel = adapter
@@ -825,7 +839,7 @@ async fn quota_adapter_storage_ownership_and_index_failure() {
         )
         .await
         .unwrap();
-    let recovering = Adapter::new(evaluator.clone());
+    let recovering = Adapter::new(evaluator.clone(), clock.clone(), retention());
     let recovered = recovering
         .prepare(project, partial.clone(), &storage)
         .await
@@ -937,7 +951,7 @@ async fn quota_adapter_storage_ownership_and_index_failure() {
             .replay_bytes_stored,
         settled + winner_bytes + loser_bytes + 280
     );
-    let recovered = Adapter::new(evaluator.clone());
+    let recovered = Adapter::new(evaluator.clone(), clock.clone(), retention());
     let loser = recovered
         .prepare(project, loser_input.clone(), &storage)
         .await
@@ -958,7 +972,7 @@ async fn quota_adapter_storage_ownership_and_index_failure() {
         total
     );
     assert_eq!(
-        Adapter::new(evaluator.clone())
+        Adapter::new(evaluator.clone(), clock.clone(), retention())
             .prepare(project, loser_input, &storage)
             .await
             .unwrap()

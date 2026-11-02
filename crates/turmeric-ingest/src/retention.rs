@@ -3,15 +3,16 @@
 //! Admission answers a matching retry from metadata, never from the accepted
 //! payload: a batch keeps its logical fingerprint, decision, ordered charges,
 //! warning reasons and retained timestamps; a record identity keeps its
-//! payload fingerprint and retained timestamp. A retry re-normalizes its own
-//! body against that metadata, so the original channels, bodies and plaintext
-//! are not retained.
+//! payload fingerprint and retained timestamp; a replay chunk keeps its logical
+//! fingerprint, decision, ordered charges and first-admission timestamps. A
+//! retry re-normalizes its own body against that metadata, so the original
+//! channels, bodies, plaintext, parsed events and assets are not retained.
 //!
-//! One [`Retention`] belongs to the process and is shared by the quota
-//! adapters ([`crate::batch_quota`] today; the replay adapter joins it with
-//! its own key and value variants). Entries are byte-accounted: inserting
-//! evicts the least recently used entries until the configured bound holds.
-//! Each entry also expires at its own instant (request decisions after
+//! One [`Retention`] belongs to the process and is shared by the batch and
+//! replay quota adapters, so both account against one byte bound. Entries are
+//! byte-accounted: inserting evicts the least recently used entries until the
+//! configured bound holds. Each entry also expires at its own instant (request
+//! decisions and replay entries after
 //! [`RETENTION`](crate::quota::RETENTION), record identities at charge day +
 //! 3), and expiry is swept from an ordered index, so neither the sweep nor an
 //! admission scans every retained entry.
@@ -52,6 +53,12 @@ pub enum Key {
         ch_project: String,
         identity: Contribution,
     },
+    /// One replay chunk's retained admission.
+    Replay {
+        project: Uuid,
+        ch_project: String,
+        chunk: Uuid,
+    },
 }
 
 impl Key {
@@ -68,6 +75,14 @@ impl Key {
             project,
             ch_project: ch_project.to_owned(),
             identity,
+        }
+    }
+
+    pub fn replay(project: Uuid, ch_project: &str, chunk: Uuid) -> Self {
+        Self::Replay {
+            project,
+            ch_project: ch_project.to_owned(),
+            chunk,
         }
     }
 }
@@ -91,12 +106,28 @@ pub struct RecordRetained {
     pub expires: DateTime<Utc>,
 }
 
+/// Everything a matching retry of an admitted replay chunk needs to answer
+/// again. The accepted chunk, its plaintext, parsed events and assets are
+/// deliberately absent; the retry supplies its own accepted input.
+#[derive(Debug, Clone)]
+pub struct ReplayRetained {
+    pub fingerprint: Fingerprint,
+    pub decision: Decision,
+    pub charges: Vec<Charge>,
+    /// Corrected timestamps of the first admission, used for storage, the
+    /// index TTL and the charge day even when a retry's clock correction moves.
+    pub first_ts: DateTime<Utc>,
+    pub last_ts: DateTime<Utc>,
+    pub received_at: DateTime<Utc>,
+}
+
 /// One retained value. Both quota adapters share this type so the process has
 /// one byte bound instead of one per adapter.
 #[derive(Debug, Clone)]
 pub enum Retained {
     Batch(BatchRetained),
     Record(RecordRetained),
+    Replay(ReplayRetained),
 }
 
 /// One entry offered to [`Retention::retain`].
@@ -173,7 +204,7 @@ impl Retention {
     pub fn batch(&self, key: &Key, now: DateTime<Utc>) -> Option<BatchRetained> {
         match self.get(key, now) {
             Some(Retained::Batch(batch)) => Some(batch),
-            Some(Retained::Record(_)) | None => None,
+            Some(Retained::Record(_) | Retained::Replay(_)) | None => None,
         }
     }
 
@@ -181,7 +212,15 @@ impl Retention {
     pub fn record(&self, key: &Key, now: DateTime<Utc>) -> Option<RecordRetained> {
         match self.get(key, now) {
             Some(Retained::Record(record)) => Some(record),
-            Some(Retained::Batch(_)) | None => None,
+            Some(Retained::Batch(_) | Retained::Replay(_)) | None => None,
+        }
+    }
+
+    /// The retained replay admission for `key`, touching it in LRU order.
+    pub fn replay(&self, key: &Key, now: DateTime<Utc>) -> Option<ReplayRetained> {
+        match self.get(key, now) {
+            Some(Retained::Replay(replay)) => Some(replay),
+            Some(Retained::Batch(_) | Retained::Record(_)) | None => None,
         }
     }
 
@@ -224,8 +263,8 @@ impl Retention {
     }
 
     /// Every retained key and value, for tests that prove no payload is kept.
-    #[cfg(test)]
-    pub(crate) fn debug_entries(&self) -> Vec<String> {
+    #[doc(hidden)]
+    pub fn debug_entries(&self) -> Vec<String> {
         self.lock()
             .entries
             .iter()
@@ -329,6 +368,7 @@ fn accounted(key: &Key, value: &Retained) -> usize {
                     _ => 0,
                 }
         }
+        Key::Replay { ch_project, .. } => ch_project.capacity(),
     };
     let value_heap = match value {
         Retained::Batch(batch) => {
@@ -336,6 +376,17 @@ fn accounted(key: &Key, value: &Retained) -> usize {
                 + batch.reasons.capacity() * size_of::<WarningReason>()
         }
         Retained::Record(_) => 0,
+        Retained::Replay(replay) => {
+            replay.charges.capacity() * size_of::<Charge>()
+                + replay
+                    .charges
+                    .iter()
+                    .map(|charge| match &charge.identity {
+                        Contribution::Replay(object) => object.capacity(),
+                        _ => 0,
+                    })
+                    .sum::<usize>()
+        }
     };
     size_of::<Slot>() + 3 * (size_of::<Key>() + key_heap) + value_heap
 }
