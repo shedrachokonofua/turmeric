@@ -12,7 +12,7 @@
 //! decisions still detect a changed payload, and never release an outstanding
 //! reservation.
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     future::Future,
     pin::Pin,
     sync::{Arc, Mutex as StdMutex, Weak},
@@ -132,11 +132,13 @@ pub struct Adapter {
     /// the next preparation once no `Prepared` uses it, so the map is bounded
     /// by in-flight chunks and a lock outlives the retained entry's eviction.
     operations: StdMutex<Operations>,
-    /// Sessions whose shred notice already arrived. Checked again after an
-    /// admission inserts, so a chunk that raced the notice is not retained.
-    /// Ids only; nothing here is plaintext. A down replica never sees the set
-    /// and expires its entries instead.
-    shredded: StdMutex<HashSet<(String, String)>>,
+    /// Sessions whose shred notice already arrived, as one
+    /// [`Key::Shredded`] marker entry in the process-wide [`Retention`]
+    /// budget. Checked again after an admission inserts, so a chunk that
+    /// raced the notice is not retained. Ids only, never plaintext. The
+    /// marker is byte-accounted and gauged like any entry and expires with
+    /// the retention window, so notices cannot grow state outside the budget;
+    /// a down replica never sees one and expires its entries instead.
 }
 impl Adapter {
     pub fn new(
@@ -149,33 +151,32 @@ impl Adapter {
             clock,
             retention,
             operations: StdMutex::new(HashMap::new()),
-            shredded: StdMutex::new(HashSet::new()),
         }
     }
 
-    /// The process-wide budget this adapter retains into. The shred listener
-    /// uses it to drop one session; batch entries in the same budget stay.
-    pub fn retention(&self) -> &Arc<Retention> {
-        &self.retention
-    }
-
     /// Records a shred and drops whatever this process still retains for it.
-    /// Called from the notice listener and again after an admission that
-    /// raced the notice, so a chunk inserted under the chunk lock is not kept.
+    /// Called from the notice listener; the marker it leaves is what a racing
+    /// admission re-checks, so a chunk inserted under the chunk lock is not
+    /// kept either.
     pub fn note_shredded(&self, ch_project: &str, session_id: &str, now: DateTime<Utc>) {
-        self.shredded
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert((ch_project.to_owned(), session_id.to_owned()));
+        // One marker entry per session, inside the byte-accounted budget: a
+        // repeated notice refreshes it, it expires with the retention window,
+        // and pressure evicts it like any other entry.
+        self.retention.retain(
+            vec![Entry {
+                key: Key::shredded(ch_project, session_id),
+                value: Retained::Shredded,
+                expires: now + RETENTION,
+            }],
+            now,
+        );
         self.retention
             .evict_replay_session(ch_project, session_id, now);
     }
 
-    fn session_shredded(&self, ch_project: &str, session_id: &str) -> bool {
-        self.shredded
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .contains(&(ch_project.to_owned(), session_id.to_owned()))
+    fn session_shredded(&self, ch_project: &str, session_id: &str, now: DateTime<Utc>) -> bool {
+        self.retention
+            .shredded(&Key::shredded(ch_project, session_id), now)
     }
 
     /// Input must come from `replay::accept`; authentication precedes all reads.
@@ -321,7 +322,7 @@ impl Adapter {
             }],
             now,
         );
-        if self.session_shredded(&prepared.chunk.project_id, &prepared.chunk.session_id) {
+        if self.session_shredded(&prepared.chunk.project_id, &prepared.chunk.session_id, now) {
             self.retention.evict_replay_session(
                 &prepared.chunk.project_id,
                 &prepared.chunk.session_id,

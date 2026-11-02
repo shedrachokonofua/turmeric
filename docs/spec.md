@@ -487,16 +487,21 @@ Replay lifecycle:
   metadata and the evaluator's retained request decision still keep a changed
   payload a conflict, and neither eviction nor expiry releases an outstanding
   accounting reservation. `DELETE …/replay` runs in the API role and cannot
-  see this budget. After the tombstone and key delete it publishes
-  `turmeric.replay.shred` (core NATS, not the ingest stream) naming the
-  ClickHouse project and session. Each ingest replica subscribes and drops
-  that session's retained replay entries from its own budget, including
-  entries admitted while the notice is in flight, and reports
-  `turmeric.ingest.quota_retained_bytes`. The notice carries no fingerprint,
-  chunk body or key. A replica that misses it keeps the entries until they
-  expire; that is the same admission as an ordinary eviction, and the
-  evaluator's reservation is not released. Batch and record entries are not
-  removed.
+  see this budget. After the tombstone and key delete it commits its audit
+  row, then publishes `turmeric.replay.shred` (core NATS, not the ingest
+  stream) naming the ClickHouse project and session; the publish is bounded
+  by a short timeout, so a disconnected NATS cannot hold the route, its
+  pooled connection or the audit transaction. Each ingest replica subscribes
+  and drops that session's retained replay entries from its own budget,
+  including entries admitted while the notice is in flight, and reports
+  `turmeric.ingest.quota_retained_bytes`. The replica records the shredded
+  session as one marker entry in that same byte-accounted budget — it expires
+  with the retention window and pressure evicts it like any entry, so notices
+  cannot grow state outside the budget — and re-checks it after admitting a
+  chunk. The notice carries no fingerprint, chunk body or key. A replica that
+  misses it keeps the entries until they expire; that is the same admission
+  as an ordinary eviction, and the evaluator's reservation is not released.
+  Batch and record entries are not removed.
 - Before writes, HEAD recovers the exact ciphertext size and assets whose
   accounting-owner metadata names this chunk. Reserve ciphertext (plaintext
   length + 28 when absent), owned assets, and every absent asset. This is an

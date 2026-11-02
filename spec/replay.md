@@ -280,17 +280,23 @@ is `204`. The route does not delete chunk objects or index rows.
 
 Retained replay quota metadata is local to each ingest process, so the API
 cannot drop it in process. After the tombstone and key delete succeed, the
-API publishes one notice on the core-NATS subject `turmeric.replay.shred`.
-The payload is the ClickHouse project id and the session id; it carries no
-fingerprint, chunk body, plaintext or DEK. Every ingest replica subscribes
-and evicts that session's retained replay entries from the shared quota
-budget, then reports `turmeric.ingest.quota_retained_bytes`. Entries for
-other sessions, and batch or record entries, stay. A notice that arrives
-while a chunk of the shredded session is being admitted still drops that
-entry: admission inserts under the chunk lock and the eviction runs again
-after it. A replica that is down keeps its entries until they expire, which
-is the same new admission as any other eviction and does not release the
-evaluator's reservation. A publish failure is logged; the shred itself has
-already made the session unreadable, and the route still commits its audit
-row and returns `204`.
+API commits its audit row and then publishes one notice on the core-NATS
+subject `turmeric.replay.shred`. The audit commit comes first and the publish
+is bounded by a short timeout: a disconnected NATS must not hold the route,
+its pooled connection or the audit transaction's row lock. The payload is the
+ClickHouse project id and the session id; it carries no fingerprint, chunk
+body, plaintext or DEK. Every ingest replica subscribes and evicts that
+session's retained replay entries from the shared quota budget, then reports
+`turmeric.ingest.quota_retained_bytes`. The replica also records the shredded
+session as one marker entry in that same byte-accounted budget; the marker
+expires with the 48-hour retention window and budget pressure evicts it like
+any other entry, so notices cannot grow unbounded or unaccounted state.
+Entries for other sessions, and batch or record entries, stay. A notice that
+arrives while a chunk of the shredded session is being admitted still drops
+that entry: admission inserts under the chunk lock and re-checks the marker
+after it. A replica that is down keeps its entries until they expire, which is
+the same new admission as any other eviction and does not release the
+evaluator's reservation. A publish failure or timeout is logged; the shred
+itself has already made the session unreadable, and the route still returns
+`204` with its audit row committed.
 

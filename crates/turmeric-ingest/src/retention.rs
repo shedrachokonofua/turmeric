@@ -28,6 +28,12 @@
 //! session without reading a payload. Batch and record entries are not in
 //! that index. The index holds the same key the LRU already stores, never
 //! plaintext.
+//!
+//! A shred also leaves one [`Key::Shredded`] marker entry in this same budget,
+//! so an admission that raced the notice is dropped after it inserts. The
+//! marker is byte-accounted and gauged like any entry, expires with the
+//! retention window, and is evicted under budget pressure: notices cannot
+//! grow state outside the budget.
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -66,6 +72,11 @@ pub enum Key {
         ch_project: String,
         chunk: Uuid,
     },
+    /// A shredded session's marker: one notice, one budgeted entry. Ids only.
+    Shredded {
+        ch_project: String,
+        session: String,
+    },
 }
 
 impl Key {
@@ -90,6 +101,13 @@ impl Key {
             project,
             ch_project: ch_project.to_owned(),
             chunk,
+        }
+    }
+
+    pub fn shredded(ch_project: &str, session: &str) -> Self {
+        Self::Shredded {
+            ch_project: ch_project.to_owned(),
+            session: session.to_owned(),
         }
     }
 }
@@ -135,6 +153,9 @@ pub enum Retained {
     Batch(BatchRetained),
     Record(RecordRetained),
     Replay(ReplayRetained),
+    /// The session of one applied shred notice. Ids only, never plaintext;
+    /// the value is empty because the notice carries nothing else.
+    Shredded,
 }
 
 /// One entry offered to [`Retention::retain`].
@@ -237,7 +258,7 @@ impl Retention {
     pub fn batch(&self, key: &Key, now: DateTime<Utc>) -> Option<BatchRetained> {
         match self.get(key, now) {
             Some(Retained::Batch(batch)) => Some(batch),
-            Some(Retained::Record(_) | Retained::Replay(_)) | None => None,
+            Some(Retained::Record(_) | Retained::Replay(_) | Retained::Shredded) | None => None,
         }
     }
 
@@ -245,7 +266,7 @@ impl Retention {
     pub fn record(&self, key: &Key, now: DateTime<Utc>) -> Option<RecordRetained> {
         match self.get(key, now) {
             Some(Retained::Record(record)) => Some(record),
-            Some(Retained::Batch(_) | Retained::Replay(_)) | None => None,
+            Some(Retained::Batch(_) | Retained::Replay(_) | Retained::Shredded) | None => None,
         }
     }
 
@@ -253,8 +274,15 @@ impl Retention {
     pub fn replay(&self, key: &Key, now: DateTime<Utc>) -> Option<ReplayRetained> {
         match self.get(key, now) {
             Some(Retained::Replay(replay)) => Some(replay),
-            Some(Retained::Batch(_) | Retained::Record(_)) | None => None,
+            Some(Retained::Batch(_) | Retained::Record(_) | Retained::Shredded) | None => None,
         }
+    }
+
+    /// Whether the shred marker for `key` is still retained, touching it in
+    /// LRU order. The marker is one budgeted entry: it expires with the
+    /// retention window and pressure evicts it like any other entry.
+    pub fn shredded(&self, key: &Key, now: DateTime<Utc>) -> bool {
+        matches!(self.get(key, now), Some(Retained::Shredded))
     }
 
     /// Insert or replace `entries`, then evict the least recently used
@@ -440,6 +468,7 @@ fn accounted(key: &Key, value: &Retained) -> usize {
                 }
         }
         Key::Replay { ch_project, .. } => ch_project.capacity(),
+        Key::Shredded { ch_project, session } => ch_project.capacity() + session.capacity(),
     };
     // A shred index holds one more copy of a replay key, plus the session id
     // it was built from. Unindexed entries (batch, record, a replay charge
@@ -452,7 +481,7 @@ fn accounted(key: &Key, value: &Retained) -> usize {
             batch.charges.capacity() * size_of::<Charge>()
                 + batch.reasons.capacity() * size_of::<WarningReason>()
         }
-        Retained::Record(_) => 0,
+        Retained::Record(_) | Retained::Shredded => 0,
         Retained::Replay(replay) => {
             replay.charges.capacity() * size_of::<Charge>()
                 + replay
@@ -713,5 +742,88 @@ mod tests {
         retention.evict_replay_session("p", "never", at(1));
         assert_eq!(retention.retained_bytes(), after);
         assert_eq!(gauge(&metrics), after as u64);
+    }
+
+    #[test]
+    fn a_shred_marker_is_one_budgeted_entry_that_expires() {
+        let metrics = Metrics::in_memory();
+        let retention = Retention::new(1 << 20, metrics.clone());
+        let marker = Key::shredded("p", "session-a");
+        let before = retention.retained_bytes();
+        retention.retain(
+            vec![Entry {
+                key: marker.clone(),
+                value: Retained::Shredded,
+                expires: at(100),
+            }],
+            at(1),
+        );
+        let with_marker = retention.retained_bytes();
+        assert!(with_marker > before);
+        assert_eq!(gauge(&metrics), with_marker as u64);
+        assert!(retention.shredded(&marker, at(2)));
+        // A repeated notice refreshes the same entry, not a second one.
+        retention.retain(
+            vec![Entry {
+                key: marker.clone(),
+                value: Retained::Shredded,
+                expires: at(100),
+            }],
+            at(3),
+        );
+        assert_eq!(retention.retained_bytes(), with_marker);
+        // The session's own eviction drops replay entries, not the marker.
+        let (gone, gone_entry) = replay_entry(1, "session-a", "p");
+        retention.retain(vec![gone_entry], at(4));
+        retention.evict_replay_session("p", "session-a", at(5));
+        assert!(retention.replay(&gone, at(5)).is_none());
+        assert!(retention.shredded(&marker, at(5)));
+        // The marker expires with the retention window like any entry.
+        assert!(!retention.shredded(&marker, at(101)));
+        assert!(retention.retained_bytes() < with_marker);
+        assert!(retention.batch(&marker, at(2)).is_none());
+        assert!(retention.replay(&marker, at(2)).is_none());
+    }
+
+    #[test]
+    fn budget_pressure_evicts_shred_markers_like_any_entry() {
+        let probe = Retention::new(usize::MAX, Metrics::in_memory());
+        probe.retain(
+            vec![Entry {
+                key: Key::shredded("p", "session-a"),
+                value: Retained::Shredded,
+                expires: at(100),
+            }],
+            at(0),
+        );
+        // The accounted bytes of exactly one marker.
+        let one_marker = probe.retained_bytes();
+        let metrics = Metrics::in_memory();
+        let retention = Retention::new(one_marker, metrics.clone());
+        let old = Key::shredded("p", "session-a");
+        retention.retain(
+            vec![Entry {
+                key: old.clone(),
+                value: Retained::Shredded,
+                expires: at(100),
+            }],
+            at(1),
+        );
+        assert!(retention.shredded(&old, at(1)));
+        let fresh = Key::shredded("p", "session-b");
+        retention.retain(
+            vec![Entry {
+                key: fresh.clone(),
+                value: Retained::Shredded,
+                expires: at(100),
+            }],
+            at(2),
+        );
+        // The second marker LRU-evicts the first: markers live inside the
+        // byte bound, not outside it.
+        assert!(!retention.shredded(&old, at(3)));
+        assert!(retention.shredded(&fresh, at(3)));
+        assert_eq!(retention.retained_bytes(), one_marker);
+        assert_eq!(gauge(&metrics), one_marker as u64);
     }
 }
