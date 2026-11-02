@@ -1207,10 +1207,13 @@ async fn shred_evicts_retained_replay_on_every_ingest_replica() {
         asset_min_bytes: 1024,
     };
     let css = "x".repeat(1200);
+    // The fingerprint covers the logical chunk and its client timestamps. One
+    // stamp for the whole test keeps a retry on the second replica the same
+    // payload; a per-call `now()` would make it a conflict.
+    let sent = chrono::Utc::now()
+        .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+        .to_string();
     let accept = |session: &str, id: Uuid| {
-        let sent = chrono::Utc::now()
-            .format("%Y-%m-%dT%H:%M:%S%.3fZ")
-            .to_string();
         turmeric_ingest::replay::accept(
             &limits,
             &identity,
