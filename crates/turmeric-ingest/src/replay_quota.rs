@@ -741,7 +741,8 @@ mod tests {
                 &Absent,
             )
             .await
-            .unwrap_err();
+            .err()
+            .expect("payload conflict");
         assert!(
             error.to_string().contains("request payload conflicts"),
             "{error}"
@@ -767,7 +768,8 @@ mod tests {
                 &present,
             )
             .await
-            .unwrap_err();
+            .err()
+            .expect("durable conflict");
         assert!(
             error
                 .to_string()
