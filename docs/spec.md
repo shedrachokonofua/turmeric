@@ -446,6 +446,11 @@ Batch lifecycle:
   reservation survives. A retry charge is the logical contribution — identity,
   payload, day and amount — and its record timestamp is delivery bookkeeping,
   so receipt skew can never make an unchanged contribution conflict.
+  A retry that repeats one identity keeps the copy whose payload matches the
+  retained charge. Receipt skew moves every timestamp, so a copy that only
+  shares the identity (an age-filtered duplicate with a different console
+  count, for instance) cannot replace the admitted record or publish under
+  its smaller charge.
   After expiry or eviction, normalization and durable usage govern a new
   admission.
 - Each non-empty channel must fit the NATS cap before reservation. Publication

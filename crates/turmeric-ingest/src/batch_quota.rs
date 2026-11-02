@@ -536,7 +536,7 @@ impl Adapter {
         // A recovered projection re-derives them from what it drops.
         let reasons =
             reasons.unwrap_or_else(|| recovered_reasons(&channels, &charges, &measured, decision));
-        let kept = apply_projection(&mut channels, &by_identity, &bodies, &measured);
+        let kept = apply_projection(&mut channels, &by_identity, &bodies, &measured)?;
         ensure!(
             kept == by_identity.len(),
             "retained batch cannot be rebuilt"
@@ -673,13 +673,14 @@ fn apply_projection(
         ),
     >,
     measured: &HashMap<Uuid, u64>,
-) -> usize {
+) -> Result<usize> {
     let mut kept = keep_retained(
         &mut channels.events.events,
         by_identity,
         |record| Contribution::Event(record.uuid),
+        record_fingerprint,
         |record| record.ts,
-    );
+    )?;
     for record in &mut channels.events.events {
         record.ts = retained_ts(&by_identity[&Contribution::Event(record.uuid)]);
     }
@@ -687,8 +688,9 @@ fn apply_projection(
         &mut channels.network.records,
         by_identity,
         |record| Contribution::Network(record.uuid),
+        record_fingerprint,
         |record| record.ts,
-    );
+    )?;
     for record in &mut channels.network.records {
         let charge = &by_identity[&Contribution::Network(record.uuid)];
         record.ts = retained_ts(charge);
@@ -707,8 +709,9 @@ fn apply_projection(
         &mut channels.errors.records,
         by_identity,
         |record| Contribution::Error(record.uuid),
+        record_fingerprint,
         |record| record.ts,
-    );
+    )?;
     for record in &mut channels.errors.records {
         record.ts = retained_ts(&by_identity[&Contribution::Error(record.uuid)]);
     }
@@ -716,27 +719,36 @@ fn apply_projection(
         &mut channels.vitals.records,
         by_identity,
         |record| Contribution::Vital(record.uuid),
+        record_fingerprint,
         |record| record.ts,
-    );
+    )?;
     for record in &mut channels.vitals.records {
         record.ts = retained_ts(&by_identity[&Contribution::Vital(record.uuid)]);
     }
-    kept
+    Ok(kept)
 }
 
-/// Keep at most one record per retained charge and drop the rest.
+/// Keep at most one record per retained charge and drop the rest. The
+/// retained charge names the admitted payload, so a duplicate that shares the
+/// identity but not that payload (an age-filtered console record whose count
+/// differs, for instance) cannot replace it. Receipt skew moves every
+/// timestamp, so the timestamp only breaks a tie between payload matches.
 fn keep_retained<T>(
     records: &mut Vec<T>,
     by_identity: &HashMap<Contribution, Charge>,
     identity: impl Fn(&T) -> Contribution,
+    payload: impl Fn(&T) -> Result<Fingerprint>,
     ts: impl Fn(&T) -> DateTime<Utc>,
-) -> usize {
+) -> Result<usize> {
     let mut admitted: HashMap<Contribution, (usize, bool)> = HashMap::new();
     for (index, record) in records.iter().enumerate() {
         let id = identity(record);
         let Some(charge) = by_identity.get(&id) else {
             continue;
         };
+        if payload(record)? != charge.payload {
+            continue;
+        }
         let exact = charge.retained_ts == Some(ts(record));
         match admitted.get_mut(&id) {
             None => {
@@ -757,7 +769,7 @@ fn keep_retained<T>(
         index += 1;
         kept
     });
-    keep.len()
+    Ok(keep.len())
 }
 
 /// The first attempt's record time. The charge carries it, so a matching

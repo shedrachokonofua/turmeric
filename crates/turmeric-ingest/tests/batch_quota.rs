@@ -1840,3 +1840,78 @@ async fn a_retained_retry_drops_the_age_filtered_duplicate() {
     assert_eq!(retry.channels().events.events.len(), 1);
     assert_eq!(retry.channels().events.events[0].ts, start);
 }
+
+#[tokio::test]
+async fn a_retained_retry_keeps_the_admitted_console_count() {
+    let start: DateTime<Utc> = "2026-10-27T12:00:00Z".parse().unwrap();
+    let live = start - Duration::hours(1);
+    let stale = start - Duration::hours(26);
+    let clock = Arc::new(Time(AtomicI64::new(start.timestamp())));
+    let evaluator = Arc::new(Evaluator::new(
+        Arc::new(Data(Quota {
+            console_records: Some(1),
+            ..Quota::default()
+        })),
+        clock.clone(),
+    ));
+    let adapter = Adapter::new(
+        evaluator.clone(),
+        clock.clone(),
+        retention(DEFAULT_RETENTION),
+    );
+    let project = Uuid::new_v4();
+    let id = Uuid::new_v4();
+    let console = |ts: DateTime<Utc>, count: u64| {
+        json!({
+            "uuid": id, "ts": ts.to_rfc3339(), "session_id": "s", "distinct_id": "a",
+            "kind": "console", "level": "log", "count": count, "message": "hello",
+            "type": "", "stack": [], "args": [], "url": "https://q.test/app.js",
+            "release": "1"
+        })
+    };
+    let body = |sent: DateTime<Utc>| {
+        validated_json(
+            "p",
+            "s",
+            sent,
+            batch(
+                "console-dup",
+                sent,
+                1,
+                vec![],
+                vec![],
+                vec![console(stale, 1000), console(live, 1)],
+            ),
+        )
+    };
+    let first = adapter
+        .prepare(project, body(start), RequestFacts::default(), start, 65536)
+        .await
+        .unwrap();
+    // The 26 h record is dropped by the first-delivery horizon, so the
+    // retained charge is the one-count record, not the thousand-count one.
+    assert_eq!(first.decision(), Decision::Accepted);
+    assert_eq!(first.channels().errors.records.len(), 1);
+    assert_eq!(first.channels().errors.records[0].count, 1);
+    // A restamped retry shifts both timestamps off the retained one. The
+    // larger duplicate shares the identity but not the admitted payload.
+    clock.0.fetch_add(120, Ordering::SeqCst);
+    let now = clock.now();
+    let retry = adapter
+        .prepare(project, body(now), RequestFacts::default(), now, 65536)
+        .await
+        .unwrap();
+    assert_eq!(retry.decision(), Decision::Accepted);
+    assert_eq!(retry.channels().errors.records.len(), 1);
+    assert_eq!(retry.channels().errors.records[0].count, 1);
+    assert_eq!(retry.channels().errors.records[0].ts, live);
+    assert_eq!(
+        evaluator
+            .projected(project, "p")
+            .await
+            .unwrap()
+            .1
+            .console_records,
+        1
+    );
+}
