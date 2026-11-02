@@ -175,12 +175,12 @@ impl Adapter {
                     .await
                 {
                     Some((charges, decision)) => {
-                        // Eviction recovers the variant the evaluator already
-                        // decided. Admitting it again would re-decide a
-                        // rejected variant against the current quota and prune
-                        // a reservation whose charge day has passed the
-                        // two-day cutoff, so the decision and its reservation
-                        // stay as stored.
+                        // A finished decision is recovered as stored. Admitting
+                        // it again would re-decide a rejected variant against
+                        // the current quota and prune a reservation whose
+                        // charge day has passed the two-day cutoff. An
+                        // unfinished rejection returns nothing, and the ladder
+                        // resumes below.
                         Projection::Recovered { charges, decision }
                     }
                     None => {

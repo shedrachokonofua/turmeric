@@ -410,10 +410,14 @@ Batch lifecycle:
   identities expire at charge day + 3. Expiry and least-recently-used eviction
   keep the accounted bytes within the budget. Eviction rebuilds the projection
   the evaluator already decided for that request: the accepted variant when one
-  was decided, otherwise the last rejection. The retry re-normalizes its body
-  and keeps that decision, its records, charge days and timestamps. It is not
-  admitted again, so a rejected variant is not re-decided against a changed
-  quota and a reservation is not pruned by the recovery. The adapter's own
+  was decided, or the last rejection when that variant has no network body and
+  no console record left to drop. An earlier rejection is an unfinished
+  preparation, and the retry resumes the degradation ladder; the evaluator's
+  per-variant decisions make a resumed step repeat its stored result. A
+  finished retry re-normalizes its body and keeps that decision, its records,
+  charge days and timestamps. It is not admitted again, so a final rejected
+  variant is not re-decided against a changed quota and a reservation is not
+  pruned by the recovery. The adapter's own
   retained entry, including its exact warning reasons, is not re-inserted; the
   warnings are re-derived from the recovered charge set. The evaluator's
   request decisions and accounting reservations are never released, and after

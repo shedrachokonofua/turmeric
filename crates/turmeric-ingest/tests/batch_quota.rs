@@ -1963,6 +1963,103 @@ async fn an_evicted_rejected_batch_stays_rejected_after_the_quota_rises() {
     assert_eq!(retry.channels().events.events.len(), 1);
 }
 
+struct FailingReload {
+    clock: Arc<Time>,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl Source for FailingReload {
+    fn settings(&self, _: Uuid) -> ReadFuture<'_, Quota> {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        let clock = self.clock.clone();
+        Box::pin(async move {
+            let quota = Quota {
+                events: Some(1),
+                network_body_bytes: Some(1),
+                ..Quota::default()
+            };
+            if call == 0 {
+                // The body-free admission must reload: the cached baseline is
+                // already past its 60 s window.
+                clock.0.fetch_add(61, Ordering::SeqCst);
+                Ok(quota)
+            } else if call == 1 {
+                anyhow::bail!("baseline unavailable")
+            } else {
+                Ok(quota)
+            }
+        })
+    }
+
+    fn evidence<'a>(
+        &'a self,
+        _: &'a str,
+        _: DayRange,
+        _: &'a [turmeric_store::usage::Contribution],
+    ) -> ReadFuture<'a, Evidence> {
+        Box::pin(async {
+            Ok(Evidence {
+                usage: Usage::default(),
+                visible: vec![],
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn an_unfinished_degradation_resumes_on_retry() {
+    let start: DateTime<Utc> = "2026-10-27T12:00:00Z".parse().unwrap();
+    let clock = Arc::new(Time(AtomicI64::new(start.timestamp())));
+    let evaluator = Arc::new(Evaluator::new(
+        Arc::new(FailingReload {
+            clock: clock.clone(),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        }),
+        clock.clone(),
+    ));
+    let adapter = Adapter::new(evaluator, clock.clone(), retention(DEFAULT_RETENTION));
+    let project = Uuid::new_v4();
+    let event_id = Uuid::new_v4();
+    let network_id = Uuid::new_v4();
+    let body = |sent: DateTime<Utc>| {
+        validated_json(
+            "p",
+            "s",
+            sent,
+            batch(
+                "unfinished",
+                sent,
+                1,
+                vec![event(event_id, sent, "a")],
+                vec![network(
+                    network_id,
+                    sent,
+                    "https://q.test/api",
+                    Some("hello"),
+                )],
+                vec![],
+            ),
+        )
+    };
+    // The full variant is rejected and recorded. The body-free admission
+    // reloads and its read fails, before the adapter retains anything.
+    assert!(
+        adapter
+            .prepare(project, body(start), RequestFacts::default(), start, 65536)
+            .await
+            .is_err()
+    );
+    let now = clock.now();
+    let retry = adapter
+        .prepare(project, body(now), RequestFacts::default(), now, 65536)
+        .await
+        .unwrap();
+    assert_eq!(retry.decision(), Decision::Accepted);
+    assert_eq!(retry.channels().events.events.len(), 1);
+    assert_eq!(retry.channels().network.records.len(), 1);
+    assert!(retry.channels().network.records[0].request_body.is_none());
+}
+
 #[tokio::test]
 async fn a_retained_retry_keeps_the_admitted_network_body() {
     let start: DateTime<Utc> = "2026-10-27T12:00:00Z".parse().unwrap();

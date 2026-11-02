@@ -845,10 +845,11 @@ impl Evaluator {
 
     /// The charge variant a retry must rebuild after its adapter entry was
     /// evicted, while the evaluator still retains the request and its logical
-    /// payload. That is the accepted variant when one was decided, so a
-    /// cancelled degradation cannot leave an intermediate rejection as the
-    /// batch's decision. A request that was only ever rejected keeps its last
-    /// rejection.
+    /// payload. That is the accepted variant when one was decided. A rejection
+    /// is final only when its variant has nothing left to drop: no network
+    /// body and no console record, the end of the degradation ladder. An
+    /// earlier rejection is an unfinished preparation, and the retry resumes
+    /// the ladder instead of keeping it.
     pub(crate) async fn retained_variant(
         &self,
         id: Uuid,
@@ -863,15 +864,20 @@ impl Evaluator {
             .requests
             .retain(|_, known| now.signed_duration_since(known.seen_at) < RETENTION);
         let known = state.requests.get(request)?;
-        (known.payload == payload).then(|| {
-            known
-                .decisions
-                .iter()
-                .rev()
-                .find(|(_, decision)| *decision == Decision::Accepted)
-                .or_else(|| known.decisions.last())
-                .cloned()
-        })?
+        if known.payload != payload {
+            return None;
+        }
+        if let Some(accepted) = known
+            .decisions
+            .iter()
+            .rev()
+            .find(|(_, decision)| *decision == Decision::Accepted)
+        {
+            return Some(accepted.clone());
+        }
+        let (charges, decision) = known.decisions.last()?;
+        (*decision == Decision::Rejected && final_rejection(charges))
+            .then(|| (charges.clone(), *decision))
     }
 
     /// Today's limits and the day's projected usage: durable totals plus every
@@ -999,4 +1005,13 @@ impl State {
             self.reserved.remove(&day);
         }
     }
+}
+
+/// A rejection ends the ladder only when the variant has nothing left to
+/// drop. A network body can still be removed, and a console record can still
+/// be removed; either means a later variant was never decided.
+fn final_rejection(charges: &[Charge]) -> bool {
+    charges
+        .iter()
+        .all(|charge| charge.amount.network_bytes == 0 && charge.amount.console == 0)
 }
