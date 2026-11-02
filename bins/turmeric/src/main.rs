@@ -264,6 +264,7 @@ fn run_api(config: &Config) -> Result<()> {
                     .map(|asset| (asset.path.clone(), asset.integrity.clone())),
                 objects: object_storage(config)?,
                 kek_lookup: keks.map(|keks| keks.lookup()),
+                nats_url: config.nats.url.clone(),
             };
             turmeric_api::serve(settings, shutdown_signal()).await
         })

@@ -15,6 +15,7 @@ pub mod replay;
 pub mod replay_assets;
 pub mod replay_crypto;
 pub mod replay_index;
+pub mod replay_shred;
 pub mod usage;
 pub mod warnings;
 pub mod wire;

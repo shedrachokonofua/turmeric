@@ -1094,3 +1094,247 @@ async fn concurrent_publication_after_eviction_is_serialized() {
         "one asset written once"
     );
 }
+
+/// `DELETE …/replay` runs in the API. Two ingest adapters, each with its own
+/// retention budget, subscribe to the shred notice and drop only that
+/// session. A chunk admitted on one replica while the notice is published is
+/// dropped too, and the other session's entry stays.
+#[tokio::test]
+async fn shred_evicts_retained_replay_on_every_ingest_replica() {
+    let _stream = STREAM.lock().await;
+    let Some((storage, js, _clickhouse)) = services().await else {
+        return;
+    };
+    let nats_url = std::env::var("TURMERIC_NATS_URL").expect("nats");
+    let database = std::env::var("TURMERIC_DATABASE_URL").expect("database");
+    let control = turmeric_control::Control::connect(&database)
+        .await
+        .expect("control");
+    control.migrate().await.expect("migrate");
+    let suffix = Uuid::new_v4().simple().to_string();
+    let org = control
+        .create_org(&suffix, "shred", &turmeric_control::Actor::Platform)
+        .await
+        .unwrap();
+    let ch = format!("shred-{suffix}");
+    let created = control
+        .create_project(
+            turmeric_control::NewProject {
+                org_id: org.id,
+                slug: "shred".into(),
+                name: "shred".into(),
+                ch_project_id: ch.clone(),
+                origins: vec![ORIGIN.into()],
+                settings: turmeric_control::ProjectSettings::default(),
+            },
+            &turmeric_control::Actor::Platform,
+        )
+        .await
+        .unwrap();
+    let api_token = control
+        .create_api_token(
+            turmeric_control::NewApiToken {
+                org: org.id,
+                actor: turmeric_control::Actor::Platform,
+                scopes: vec![turmeric_control::Scope::ReplayShred],
+                project: Some(created.project.id),
+                min_role: turmeric_control::Role::Member,
+                expires_at: None,
+            },
+            &turmeric_control::Actor::Platform,
+        )
+        .await
+        .unwrap();
+    let project = created.project.id;
+    let session = format!("sess-{suffix}");
+    let other = format!("other-{suffix}");
+    let clock: Arc<dyn turmeric_ingest::quota::Clock> =
+        Arc::new(turmeric_ingest::quota::UtcClock);
+    let evaluator = Arc::new(turmeric_ingest::quota::Evaluator::new(
+        Arc::new(Unlimited),
+        clock.clone(),
+    ));
+    let metrics_a = turmeric_telemetry::Metrics::in_memory();
+    let metrics_b = turmeric_telemetry::Metrics::in_memory();
+    let retention_a = Arc::new(turmeric_ingest::retention::Retention::new(
+        1 << 20,
+        metrics_a.clone(),
+    ));
+    let retention_b = Arc::new(turmeric_ingest::retention::Retention::new(
+        1 << 20,
+        metrics_b.clone(),
+    ));
+    let adapter_a = Arc::new(turmeric_ingest::replay_quota::Adapter::new(
+        evaluator.clone(),
+        clock.clone(),
+        retention_a.clone(),
+    ));
+    let adapter_b = Arc::new(turmeric_ingest::replay_quota::Adapter::new(
+        evaluator,
+        clock.clone(),
+        retention_b.clone(),
+    ));
+    let (stop_tx, stop_a) = tokio::sync::watch::channel(false);
+    let stop_b = stop_tx.subscribe();
+    let client_a = async_nats::connect(&nats_url).await.unwrap();
+    let client_b = async_nats::connect(&nats_url).await.unwrap();
+    let listen_a = tokio::spawn(turmeric_ingest::replay_shred::listen(
+        client_a,
+        adapter_a.clone(),
+        stop_a,
+    ));
+    let listen_b = tokio::spawn(turmeric_ingest::replay_shred::listen(
+        client_b,
+        adapter_b.clone(),
+        stop_b,
+    ));
+    // Subscriptions are racy against the first publish; a short pause is the
+    // same window production has between process start and the first shred.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let limits = Limits {
+        max_raw_bytes: 64 * 1024,
+        max_decompressed_bytes: 256 * 1024,
+        max_events_per_batch: 500,
+        max_json_depth: 32,
+    };
+    let identity = turmeric_ingest::pipeline::ProjectIdentity {
+        ch_project_id: ch.clone(),
+        allowed_origins: vec![ORIGIN.into()],
+    };
+    let replay_limits = ReplayLimits {
+        max_raw_bytes: 64 * 1024,
+        max_decompressed_bytes: 256 * 1024,
+        asset_min_bytes: 1024,
+    };
+    let css = "x".repeat(1200);
+    let accept = |session: &str, id: Uuid| {
+        let sent = chrono::Utc::now()
+            .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+            .to_string();
+        turmeric_ingest::replay::accept(
+            &limits,
+            &identity,
+            &replay_limits,
+            &|kid: &str| (kid == "k1").then(|| SIGNING_KEY.to_vec()),
+            turmeric_ingest::replay::ChunkRequest {
+                token: &token(&ch, session),
+                origin: ORIGIN,
+                body: json!({
+                    "session_id": session, "seq": 0, "chunk_id": id,
+                    "first_ts": sent, "last_ts": sent, "sent_at": sent,
+                    "events": [{"type": 2, "data": {"_cssText": css}}]
+                })
+                .to_string()
+                .as_bytes(),
+                gzipped: false,
+                received_at: chrono::Utc::now(),
+            },
+        )
+        .expect("chunk accepted")
+    };
+    let chunk_a = Uuid::new_v4();
+    let chunk_b = Uuid::new_v4();
+    let chunk_other = Uuid::new_v4();
+    adapter_a
+        .prepare(project, accept(&session, chunk_a), &storage)
+        .await
+        .unwrap();
+    adapter_b
+        .prepare(project, accept(&session, chunk_b), &storage)
+        .await
+        .unwrap();
+    adapter_a
+        .prepare(project, accept(&other, chunk_other), &storage)
+        .await
+        .unwrap();
+    adapter_b
+        .prepare(project, accept(&other, chunk_other), &storage)
+        .await
+        .unwrap();
+    let before_a = retention_a.retained_bytes();
+    let before_b = retention_b.retained_bytes();
+    assert!(before_a > 0 && before_b > 0);
+
+    let kek = Arc::new(|kid: &str| (kid == "rk1").then_some(KEK_KEY));
+    let api_nats = async_nats::connect(&nats_url).await.unwrap();
+    let api = turmeric_api::router(turmeric_api::AppState {
+        control,
+        sdk: None,
+        clickhouse: turmeric_store::client("http://127.0.0.1:1", "default", ""),
+        metrics: turmeric_telemetry::Metrics::in_memory(),
+        objects: Some(storage.clone()),
+        kek_lookup: Some(kek),
+        nats: Some(api_nats),
+    });
+    let racing = Uuid::new_v4();
+    let adapter_race = adapter_a.clone();
+    let storage_race = storage.clone();
+    let session_race = session.clone();
+    let upload = tokio::spawn(async move {
+        adapter_race
+            .prepare(project, accept(&session_race, racing), &storage_race)
+            .await
+            .unwrap();
+    });
+    tokio::task::yield_now().await;
+
+    let response = api
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/v1/projects/{ch}/sessions/{session}/replay"))
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", api_token.plaintext),
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    upload.await.unwrap();
+
+    let key = |id: Uuid| turmeric_ingest::retention::Key::replay(project, &ch, id);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let gone = retention_a.replay(&key(chunk_a), clock.now()).is_none()
+            && retention_a.replay(&key(racing), clock.now()).is_none()
+            && retention_b.replay(&key(chunk_b), clock.now()).is_none();
+        if gone || tokio::time::Instant::now() > deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(retention_a.replay(&key(chunk_a), clock.now()).is_none());
+    assert!(retention_a.replay(&key(racing), clock.now()).is_none());
+    assert!(retention_b.replay(&key(chunk_b), clock.now()).is_none());
+    assert!(retention_a.replay(&key(chunk_other), clock.now()).is_some());
+    assert!(retention_b.replay(&key(chunk_other), clock.now()).is_some());
+    assert!(retention_a.retained_bytes() < before_a);
+    assert!(retention_b.retained_bytes() < before_b);
+    assert_eq!(
+        metrics_a
+            .snapshot()
+            .gauge("turmeric.ingest.quota_retained_bytes", &[]),
+        retention_a.retained_bytes() as u64
+    );
+    assert_eq!(
+        metrics_b
+            .snapshot()
+            .gauge("turmeric.ingest.quota_retained_bytes", &[]),
+        retention_b.retained_bytes() as u64
+    );
+    let dump = format!(
+        "{:?} {:?}",
+        retention_a.debug_entries(),
+        retention_b.debug_entries()
+    );
+    assert!(!dump.contains(&css), "plaintext survived a shred");
+
+    let _ = stop_tx.send(true);
+    let _ = listen_a.await;
+    let _ = listen_b.await;
+}

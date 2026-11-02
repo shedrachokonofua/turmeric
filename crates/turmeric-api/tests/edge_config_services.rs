@@ -36,6 +36,7 @@ fn app(control: Control) -> Router {
         metrics: turmeric_telemetry::Metrics::in_memory(),
         objects: None,
         kek_lookup: None,
+        nats: None,
     })
 }
 

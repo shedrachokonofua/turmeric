@@ -13,7 +13,10 @@
 //! `GET …/replay/assets/{hash}` serves one content-addressed object only when
 //! this session's index references it. `DELETE …/replay` calls
 //! [`turmeric_objects::replay::shred_session`] (tombstone, then key delete) and
-//! is idempotent. The DEK is unwrapped per request and never cached.
+//! then publishes [`turmeric_protocol::replay_shred::ReplayShredded`] so every
+//! ingest replica drops that session's retained quota metadata. The route is
+//! idempotent. The DEK is unwrapped per request and never cached. The notice
+//! names the session only; plaintext stays out of it.
 
 use std::collections::BTreeSet;
 use std::io;
@@ -182,6 +185,18 @@ pub async fn shred(
             tracing::error!(error = %error, "api: replay shred failed");
             map_replay(&error)
         })?;
+    // Tombstone and key delete already succeeded. A replica that misses the
+    // notice keeps its entries until they expire, the same as an eviction.
+    // Failing the route here would make a retry rewrite the tombstone while
+    // the session is already unreadable, so a publish error is logged and the
+    // delete still commits.
+    if let Some(nats) = &state.nats {
+        if let Err(error) = crate::replay_shred::publish(nats, &project, &session_id).await {
+            tracing::error!(error = %error, "api: replay shred notice failed");
+        }
+    } else {
+        tracing::error!("api: replay shred has no NATS client");
+    }
     crate::access::commit_audit(audit).await?;
     Ok(StatusCode::NO_CONTENT)
 }

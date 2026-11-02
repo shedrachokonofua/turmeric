@@ -12,7 +12,7 @@
 //! decisions still detect a changed payload, and never release an outstanding
 //! reservation.
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     future::Future,
     pin::Pin,
     sync::{Arc, Mutex as StdMutex, Weak},
@@ -132,6 +132,11 @@ pub struct Adapter {
     /// the next preparation once no `Prepared` uses it, so the map is bounded
     /// by in-flight chunks and a lock outlives the retained entry's eviction.
     operations: StdMutex<Operations>,
+    /// Sessions whose shred notice already arrived. Checked again after an
+    /// admission inserts, so a chunk that raced the notice is not retained.
+    /// Ids only; nothing here is plaintext. A down replica never sees the set
+    /// and expires its entries instead.
+    shredded: StdMutex<HashSet<(String, String)>>,
 }
 impl Adapter {
     pub fn new(
@@ -144,7 +149,33 @@ impl Adapter {
             clock,
             retention,
             operations: StdMutex::new(HashMap::new()),
+            shredded: StdMutex::new(HashSet::new()),
         }
+    }
+
+    /// The process-wide budget this adapter retains into. The shred listener
+    /// uses it to drop one session; batch entries in the same budget stay.
+    pub fn retention(&self) -> &Arc<Retention> {
+        &self.retention
+    }
+
+    /// Records a shred and drops whatever this process still retains for it.
+    /// Called from the notice listener and again after an admission that
+    /// raced the notice, so a chunk inserted under the chunk lock is not kept.
+    pub fn note_shredded(&self, ch_project: &str, session_id: &str, now: DateTime<Utc>) {
+        self.shredded
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert((ch_project.to_owned(), session_id.to_owned()));
+        self.retention
+            .evict_replay_session(ch_project, session_id, now);
+    }
+
+    fn session_shredded(&self, ch_project: &str, session_id: &str) -> bool {
+        self.shredded
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(&(ch_project.to_owned(), session_id.to_owned()))
     }
 
     /// Input must come from `replay::accept`; authentication precedes all reads.
@@ -200,6 +231,7 @@ impl Adapter {
         operations.insert(key.clone(), Arc::downgrade(&operation));
         operation
     }
+
 
     /// A first admission, or a retry whose retained entry expired or was
     /// evicted. HEAD proves durable ownership; the evaluator keeps a changed
@@ -290,6 +322,13 @@ impl Adapter {
             }],
             now,
         );
+        if self.session_shredded(&prepared.chunk.project_id, &prepared.chunk.session_id) {
+            self.retention.evict_replay_session(
+                &prepared.chunk.project_id,
+                &prepared.chunk.session_id,
+                now,
+            );
+        }
         Ok(prepared)
     }
 

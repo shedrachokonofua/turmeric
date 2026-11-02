@@ -54,6 +54,7 @@ fn test_app(
         metrics: turmeric_telemetry::Metrics::in_memory(),
         objects,
         kek_lookup: None,
+        nats: None,
     })
 }
 

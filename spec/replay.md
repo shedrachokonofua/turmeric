@@ -278,3 +278,19 @@ without replaying the session; the event stream does not redirect to it.
 tombstone is written first, then the wrapped DEK is deleted. A second delete
 is `204`. The route does not delete chunk objects or index rows.
 
+Retained replay quota metadata is local to each ingest process, so the API
+cannot drop it in process. After the tombstone and key delete succeed, the
+API publishes one notice on the core-NATS subject `turmeric.replay.shred`.
+The payload is the ClickHouse project id and the session id; it carries no
+fingerprint, chunk body, plaintext or DEK. Every ingest replica subscribes
+and evicts that session's retained replay entries from the shared quota
+budget, then reports `turmeric.ingest.quota_retained_bytes`. Entries for
+other sessions, and batch or record entries, stay. A notice that arrives
+while a chunk of the shredded session is being admitted still drops that
+entry: admission inserts under the chunk lock and the eviction runs again
+after it. A replica that is down keeps its entries until they expire, which
+is the same new admission as any other eviction and does not release the
+evaluator's reservation. A publish failure is logged; the shred itself has
+already made the session unreadable, and the route still commits its audit
+row and returns `204`.
+
