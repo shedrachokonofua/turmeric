@@ -1,12 +1,28 @@
 //! Replay admission reserves an upper bound before conditional writes. Only
 //! proven foreign asset ownership reduces it; any attempted write retains usage.
 //! HTTP quota responses remain the endpoint integration's responsibility.
-use std::{collections::HashMap, sync::Arc};
+//!
+//! Retained admission metadata lives in the process-wide byte-accounted
+//! [`Retention`] budget shared with the batch adapter: a chunk keeps only its
+//! logical fingerprint, decision, ordered charges and first-admission
+//! timestamps for [`RETENTION`], never its accepted input, plaintext, parsed
+//! events or assets. A matching retry supplies its own accepted input and
+//! reuses the retained decision, charge day and timestamps. An expired or
+//! evicted entry is a new admission: HEAD metadata and the evaluator's request
+//! decisions still detect a changed payload, and never release an outstanding
+//! reservation.
+use std::{
+    collections::HashMap,
+    future::Future,
+    pin::Pin,
+    sync::{Arc, Mutex as StdMutex, Weak},
+};
 
-use anyhow::{Result, ensure};
+use anyhow::{Result, anyhow, bail, ensure};
 use bytes::Bytes;
+use chrono::{DateTime, Utc};
 use tokio::sync::Mutex;
-use turmeric_objects::Storage;
+use turmeric_objects::{ObjectMeta, Storage};
 use turmeric_protocol::replay_crypto::Kek;
 use turmeric_store::{
     replay::{self, KekLookup, SessionKey},
@@ -15,12 +31,33 @@ use turmeric_store::{
 use uuid::Uuid;
 
 use crate::{
-    quota::{Charge, Counters, Decision, Evaluator, Fingerprint, Outcome, RequestId},
+    quota::{
+        Charge, Clock, Counters, Decision, Evaluator, Fingerprint, Outcome, RETENTION, RequestId,
+    },
     replay::AcceptedChunk,
+    retention::{Entry, Key, ReplayRetained, Retained, Retention},
 };
+
+/// One HEAD read, object safe like [`crate::quota::ReadFuture`].
+pub type HeadFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<ObjectMeta, turmeric_objects::Error>> + Send + 'a>>;
+
+/// The HEAD reads replay admission needs before any conditional write.
+/// Production passes [`Storage`]; tests answer absent keys without S3.
+pub trait Head: Send + Sync {
+    fn head<'a>(&'a self, key: &'a str) -> HeadFuture<'a>;
+}
+
+impl Head for Storage {
+    fn head<'a>(&'a self, key: &'a str) -> HeadFuture<'a> {
+        Box::pin(async move { Storage::head(self, key).await })
+    }
+}
 
 #[derive(Clone)]
 pub struct Prepared {
+    /// This delivery's accepted input, with a matching retry's corrected
+    /// timestamps and receipt time projected from its retained admission.
     chunk: AcceptedChunk,
     charge: Charge,
     decision: Decision,
@@ -35,6 +72,45 @@ impl Prepared {
     pub fn decision(&self) -> Decision {
         self.decision
     }
+
+    /// Answer a matching retry from retained metadata. The charge, decision and
+    /// first-admission timestamps stay; payload, assets and request facts come
+    /// from this delivery's accepted input.
+    fn retained(
+        chunk: AcceptedChunk,
+        retained: ReplayRetained,
+        operation: Arc<Mutex<()>>,
+    ) -> Result<Self> {
+        let mut charges = retained.charges.iter();
+        let charge = charges
+            .next()
+            .cloned()
+            .ok_or_else(|| anyhow!("retained replay has no charge"))?;
+        ensure!(
+            charges.next().is_none(),
+            "retained replay has extra charges"
+        );
+        ensure!(
+            charge.payload == retained.fingerprint,
+            "retained replay fingerprint mismatch"
+        );
+        let object_key = match &charge.identity {
+            Contribution::Replay(object_key) => object_key.clone(),
+            _ => bail!("retained replay charge is not a chunk"),
+        };
+        Ok(Self {
+            chunk: AcceptedChunk {
+                first_ts: retained.first_ts,
+                last_ts: retained.last_ts,
+                received_at: retained.received_at,
+                ..chunk
+            },
+            charge,
+            decision: retained.decision,
+            object_key,
+            operation,
+        })
+    }
 }
 
 /// Bytes this request proved. `written` and `deduped` are zero when storage
@@ -47,37 +123,100 @@ pub struct Stored {
     pub accounted: u64,
 }
 
-type Requests = HashMap<(Uuid, Uuid), Prepared>;
+type Operations = HashMap<Key, Weak<Mutex<()>>>;
 
 pub struct Adapter {
     evaluator: Arc<Evaluator>,
-    requests: Mutex<Requests>,
+    clock: Arc<dyn Clock>,
+    retention: Arc<Retention>,
+    /// Publication locks for chunks with a live [`Prepared`]. This is
+    /// coordination state, not retained metadata: a weak entry disappears on
+    /// the next preparation once no `Prepared` uses it, so the map is bounded
+    /// by in-flight chunks and a lock outlives the retained entry's eviction.
+    operations: StdMutex<Operations>,
 }
 impl Adapter {
-    pub fn new(evaluator: Arc<Evaluator>) -> Self {
+    pub fn new(
+        evaluator: Arc<Evaluator>,
+        clock: Arc<dyn Clock>,
+        retention: Arc<Retention>,
+    ) -> Self {
         Self {
             evaluator,
-            requests: Mutex::new(HashMap::new()),
+            clock,
+            retention,
+            operations: StdMutex::new(HashMap::new()),
         }
     }
 
     /// Input must come from `replay::accept`; authentication precedes all reads.
-    /// Retain the first timestamps and decision, including rejected requests.
+    /// A matching retry keeps the retained decision, ordered charges, charge
+    /// day and timestamps while taking its payload and assets from `chunk`.
     pub async fn prepare(
         &self,
         project: Uuid,
         chunk: AcceptedChunk,
-        objects: &Storage,
+        objects: &impl Head,
     ) -> Result<Prepared> {
         let payload = fingerprint(&chunk)?;
-        let mut requests = self.requests.lock().await;
-        if let Some(known) = requests.get(&(project, chunk.chunk_id)) {
-            ensure!(
-                known.charge.payload == payload && known.chunk.project_id == chunk.project_id,
-                "replay payload conflict"
-            );
-            return Ok(known.clone());
+        let now = self.clock.now();
+        let key = Key::replay(project, &chunk.project_id, chunk.chunk_id);
+        let operation = self.operation(&key);
+        let prepared = {
+            // One admission per chunk at a time, so concurrent first retries
+            // share the first retained decision instead of overwriting it.
+            let _operation = operation.lock().await;
+            if let Some(retained) = self.retention.replay(&key, now) {
+                ensure!(retained.fingerprint == payload, "replay payload conflict");
+                Prepared::retained(chunk, retained, operation.clone())?
+            } else {
+                self.admit_new(
+                    project,
+                    key,
+                    chunk,
+                    payload,
+                    objects,
+                    now,
+                    operation.clone(),
+                )
+                .await?
+            }
+        };
+        Ok(prepared)
+    }
+
+    /// The publication lock for `key`. The map only holds weak references, so
+    /// an entry lives exactly as long as some `Prepared` for that chunk and the
+    /// same lock serializes a retry that arrives after the retained entry was
+    /// evicted.
+    fn operation(&self, key: &Key) -> Arc<Mutex<()>> {
+        let mut operations = self
+            .operations
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        operations.retain(|_, operation| operation.strong_count() > 0);
+        if let Some(operation) = operations.get(key).and_then(Weak::upgrade) {
+            return operation;
         }
+        let operation = Arc::new(Mutex::new(()));
+        operations.insert(key.clone(), Arc::downgrade(&operation));
+        operation
+    }
+
+    /// A first admission, or a retry whose retained entry expired or was
+    /// evicted. HEAD proves durable ownership; the evaluator keeps a changed
+    /// payload a conflict and never releases an outstanding reservation.
+    #[allow(clippy::too_many_arguments)]
+    async fn admit_new(
+        &self,
+        project: Uuid,
+        key: Key,
+        chunk: AcceptedChunk,
+        payload: Fingerprint,
+        objects: &impl Head,
+        now: DateTime<Utc>,
+        operation: Arc<Mutex<()>>,
+    ) -> Result<Prepared> {
         let object_key = replay::chunk_key(
             &chunk.project_id,
             &chunk.session_id,
@@ -133,12 +272,26 @@ impl Adapter {
             charge,
             decision,
             object_key,
-            operation: Arc::new(Mutex::new(())),
+            operation,
         };
         if recovered && decision == Decision::Accepted {
             self.outcome(project, &prepared, Outcome::Ambiguous).await?;
         }
-        requests.insert((project, prepared.chunk.chunk_id), prepared.clone());
+        self.retention.retain(
+            vec![Entry {
+                key,
+                value: Retained::Replay(ReplayRetained {
+                    fingerprint: payload,
+                    decision,
+                    charges: vec![prepared.charge.clone()],
+                    first_ts: prepared.chunk.first_ts,
+                    last_ts: prepared.chunk.last_ts,
+                    received_at: prepared.chunk.received_at,
+                }),
+                expires: now + RETENTION,
+            }],
+            now,
+        );
         Ok(prepared)
     }
 
@@ -409,4 +562,361 @@ pub(crate) async fn store_chunk(
         deduped: if chunk_written == 0 { 0 } else { deduped },
         chunk_written: chunk_written != 0,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    use super::*;
+    use crate::quota::{ReadFuture, Source};
+    use turmeric_store::usage::{DayRange, Evidence, Quota, Usage};
+    use turmeric_telemetry::Metrics;
+
+    struct Time(AtomicI64);
+
+    impl Clock for Time {
+        fn now(&self) -> DateTime<Utc> {
+            DateTime::from_timestamp(self.0.load(Ordering::SeqCst), 0).unwrap()
+        }
+    }
+
+    struct Unlimited;
+
+    impl Source for Unlimited {
+        fn settings(&self, _: Uuid) -> ReadFuture<'_, Quota> {
+            Box::pin(async { Ok(Quota::default()) })
+        }
+
+        fn evidence<'a>(
+            &'a self,
+            _: &'a str,
+            _: DayRange,
+            _: &'a [Contribution],
+        ) -> ReadFuture<'a, Evidence> {
+            Box::pin(async {
+                Ok(Evidence {
+                    usage: Usage::default(),
+                    visible: vec![],
+                })
+            })
+        }
+    }
+
+    /// Every key is absent: the admission upper bound uses plaintext + 28.
+    struct Absent;
+
+    impl Head for Absent {
+        fn head<'a>(&'a self, key: &'a str) -> HeadFuture<'a> {
+            Box::pin(async move {
+                Err(turmeric_objects::Error::NotFound {
+                    target: key.to_owned(),
+                })
+            })
+        }
+    }
+
+    struct Present(ObjectMeta);
+
+    impl Head for Present {
+        fn head<'a>(&'a self, _: &'a str) -> HeadFuture<'a> {
+            let meta = self.0.clone();
+            Box::pin(async move { Ok(meta) })
+        }
+    }
+
+    fn at(seconds: i64) -> DateTime<Utc> {
+        DateTime::from_timestamp(seconds, 0).unwrap()
+    }
+
+    fn chunk(
+        id: Uuid,
+        logical: DateTime<Utc>,
+        corrected: DateTime<Utc>,
+        received_at: DateTime<Utc>,
+        plaintext: &str,
+    ) -> AcceptedChunk {
+        AcceptedChunk {
+            project_id: "p".into(),
+            session_id: "s".into(),
+            seq: 0,
+            chunk_id: id,
+            raw_bytes: plaintext.len() as u64,
+            logical_first_ts: logical,
+            logical_last_ts: logical,
+            first_ts: corrected,
+            last_ts: corrected,
+            received_at,
+            dedupe: turmeric_protocol::replay_assets::DedupeOutcome {
+                events: serde_json::Value::Array(vec![]),
+                assets: Default::default(),
+                extracted_bytes: 0,
+            },
+            plaintext: plaintext.as_bytes().to_vec(),
+        }
+    }
+
+    fn fixture(capacity: usize) -> (Arc<Time>, Arc<Retention>, Adapter) {
+        let clock = Arc::new(Time(AtomicI64::new(at(0).timestamp())));
+        let evaluator = Arc::new(Evaluator::new(Arc::new(Unlimited), clock.clone()));
+        let retention = Arc::new(Retention::new(capacity, Metrics::in_memory()));
+        let adapter = Adapter::new(evaluator, clock.clone(), retention.clone());
+        (clock, retention, adapter)
+    }
+
+    #[tokio::test]
+    async fn matching_retries_keep_the_retained_decision_and_timestamps() {
+        let (clock, retention, adapter) = fixture(1 << 20);
+        let project = Uuid::new_v4();
+        let id = Uuid::new_v4();
+        let logical = at(1_000);
+        let first = adapter
+            .prepare(
+                project,
+                chunk(id, logical, logical, at(1_001), "a"),
+                &Absent,
+            )
+            .await
+            .unwrap();
+        assert_eq!(first.decision(), Decision::Accepted);
+        // A retry restamps sent_at, so its own correction moves by a day. The
+        // logical pair stays, so the retained admission answers it.
+        clock.0.fetch_add(86_400, Ordering::SeqCst);
+        let retry = adapter
+            .prepare(
+                project,
+                chunk(
+                    id,
+                    logical,
+                    logical + chrono::Duration::days(1),
+                    at(1_001 + 86_400),
+                    "a",
+                ),
+                &Absent,
+            )
+            .await
+            .unwrap();
+        assert_eq!(retry.decision(), Decision::Accepted);
+        assert_eq!(retry.chunk().first_ts, first.chunk().first_ts);
+        assert_eq!(retry.chunk().last_ts, first.chunk().last_ts);
+        assert_eq!(retry.chunk().received_at, first.chunk().received_at);
+        assert!(
+            retention
+                .replay(&Key::replay(project, "p", id), clock.now())
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_changed_payload_conflicts_while_retained_and_after_eviction() {
+        let (_, retention, adapter) = fixture(1 << 20);
+        let project = Uuid::new_v4();
+        let id = Uuid::new_v4();
+        let logical = at(1_000);
+        adapter
+            .prepare(
+                project,
+                chunk(id, logical, logical, at(1_001), "a"),
+                &Absent,
+            )
+            .await
+            .unwrap();
+        assert!(
+            adapter
+                .prepare(
+                    project,
+                    chunk(id, logical, logical, at(1_002), "b"),
+                    &Absent
+                )
+                .await
+                .is_err()
+        );
+        // Eviction drops the adapter's copy; the evaluator's request decision
+        // still names the admitted payload.
+        retention.shrink(0, at(1_002));
+        let error = adapter
+            .prepare(
+                project,
+                chunk(id, logical, logical, at(1_003), "b"),
+                &Absent,
+            )
+            .await
+            .err()
+            .expect("payload conflict");
+        assert!(
+            error.to_string().contains("request payload conflicts"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn durable_ownership_conflicts_on_a_changed_payload() {
+        let (_, _, adapter) = fixture(1 << 20);
+        let project = Uuid::new_v4();
+        let id = Uuid::new_v4();
+        let logical = at(1_000);
+        let owner = Fingerprint::of(b"another chunk");
+        let present = Present(ObjectMeta {
+            size: 10,
+            etag: None,
+            accounting_owner: Some(format!("{owner:?}")),
+        });
+        let error = adapter
+            .prepare(
+                project,
+                chunk(id, logical, logical, at(1_001), "a"),
+                &present,
+            )
+            .await
+            .err()
+            .expect("durable conflict");
+        assert!(
+            error
+                .to_string()
+                .contains("durable replay payload conflict"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn entries_expire_and_a_retry_is_admitted_again() {
+        let (clock, retention, adapter) = fixture(1 << 20);
+        let project = Uuid::new_v4();
+        let id = Uuid::new_v4();
+        let logical = at(1_000);
+        adapter
+            .prepare(
+                project,
+                chunk(id, logical, logical, at(1_001), "a"),
+                &Absent,
+            )
+            .await
+            .unwrap();
+        clock.0.fetch_add(RETENTION.num_seconds(), Ordering::SeqCst);
+        let key = Key::replay(project, "p", id);
+        assert!(retention.replay(&key, clock.now()).is_none());
+        let retry_at = logical + chrono::Duration::hours(1);
+        let retry = adapter
+            .prepare(
+                project,
+                chunk(id, logical, retry_at, at(1_001), "a"),
+                &Absent,
+            )
+            .await
+            .unwrap();
+        assert_eq!(retry.chunk().first_ts, retry_at, "a new admission");
+        assert_eq!(
+            retention.replay(&key, clock.now()).unwrap().first_ts,
+            retry_at
+        );
+    }
+
+    #[tokio::test]
+    async fn eviction_makes_a_retry_a_new_admission_without_releasing_the_reservation() {
+        let (_, retention, adapter) = fixture(1 << 20);
+        let project = Uuid::new_v4();
+        let id = Uuid::new_v4();
+        let logical = at(1_000);
+        adapter
+            .prepare(
+                project,
+                chunk(id, logical, logical, at(1_001), "a"),
+                &Absent,
+            )
+            .await
+            .unwrap();
+        let key = Key::replay(project, "p", id);
+        let retained = retention.replay(&key, at(1_001)).unwrap();
+        retention.shrink(0, at(1_001));
+        assert!(retention.replay(&key, at(1_001)).is_none());
+        let retry_at = logical + chrono::Duration::hours(1);
+        let retry = adapter
+            .prepare(
+                project,
+                chunk(id, logical, retry_at, at(1_001), "a"),
+                &Absent,
+            )
+            .await
+            .unwrap();
+        assert_eq!(retry.chunk().first_ts, retry_at, "a new admission");
+        // The first admission's reservation still exists: settlement is legal.
+        adapter
+            .evaluator
+            .settle_replay(project, "p", &retained.charges[0], 0)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn publication_locks_survive_a_matching_retry_and_eviction() {
+        let (clock, retention, adapter) = fixture(1 << 20);
+        let project = Uuid::new_v4();
+        let id = Uuid::new_v4();
+        let logical = at(1_000);
+        let first = adapter
+            .prepare(
+                project,
+                chunk(id, logical, logical, at(1_001), "a"),
+                &Absent,
+            )
+            .await
+            .unwrap();
+        clock.0.fetch_add(1, Ordering::SeqCst);
+        let retry = adapter
+            .prepare(
+                project,
+                chunk(id, logical, logical, at(1_001), "a"),
+                &Absent,
+            )
+            .await
+            .unwrap();
+        assert!(
+            Arc::ptr_eq(&first.operation, &retry.operation),
+            "a matching retry shares the publication lock"
+        );
+        // Eviction ends the retained entry, not an in-flight lock: the first
+        // Prepared still holds it, and the next admission reuses it.
+        retention.shrink(0, clock.now());
+        let after = adapter
+            .prepare(
+                project,
+                chunk(id, logical, logical, at(1_001), "a"),
+                &Absent,
+            )
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&first.operation, &after.operation));
+        let old = Arc::downgrade(&first.operation);
+        drop((first, retry, after));
+        assert_eq!(old.strong_count(), 0);
+        // Once every Prepared has dropped, the next admission starts fresh.
+        let fresh = adapter
+            .prepare(
+                project,
+                chunk(id, logical, logical, at(1_001), "a"),
+                &Absent,
+            )
+            .await
+            .unwrap();
+        assert!(!std::ptr::eq(old.as_ptr(), Arc::as_ptr(&fresh.operation)));
+    }
+
+    #[tokio::test]
+    async fn retained_metadata_holds_no_plaintext() {
+        let (_, retention, adapter) = fixture(1 << 20);
+        let marker = "plaintext-marker-7c31";
+        adapter
+            .prepare(
+                Uuid::new_v4(),
+                chunk(Uuid::new_v4(), at(1_000), at(1_000), at(1_001), marker),
+                &Absent,
+            )
+            .await
+            .unwrap();
+        let dump = retention.debug_entries().join("\n");
+        assert!(dump.contains("ReplayRetained"));
+        assert!(!dump.contains(marker), "retained payload escaped: {dump}");
+        assert!(retention.retained_bytes() > 0);
+        assert!(retention.retained_bytes() < 1 << 20);
+    }
 }

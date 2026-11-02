@@ -10,6 +10,8 @@ use turmeric_ingest::{
     normalize::RequestFacts,
     pipeline::{self, Limits, ProjectIdentity},
     quota::*,
+    replay::AcceptedChunk,
+    replay_quota::{Adapter as ReplayAdapter, Head, HeadFuture},
     retention::Retention,
 };
 use turmeric_protocol::SubjectKind;
@@ -2128,4 +2130,123 @@ async fn a_retained_retry_keeps_the_admitted_network_body() {
             .and_then(|body| body.body.as_deref()),
         Some("live")
     );
+}
+
+/// Admission HEADs against an endpoint with no objects: every key is absent,
+/// so the replay upper bound is plaintext length + 28.
+struct Absent;
+
+impl Head for Absent {
+    fn head<'a>(&'a self, key: &'a str) -> HeadFuture<'a> {
+        Box::pin(async move {
+            Err(turmeric_objects::Error::NotFound {
+                target: key.to_owned(),
+            })
+        })
+    }
+}
+
+fn replay_chunk(
+    ch: &str,
+    id: Uuid,
+    session: &str,
+    at: DateTime<Utc>,
+    plaintext: Vec<u8>,
+) -> AcceptedChunk {
+    AcceptedChunk {
+        project_id: ch.into(),
+        session_id: session.into(),
+        seq: 0,
+        chunk_id: id,
+        raw_bytes: plaintext.len() as u64,
+        logical_first_ts: at,
+        logical_last_ts: at,
+        first_ts: at,
+        last_ts: at,
+        received_at: at,
+        dedupe: turmeric_protocol::replay_assets::DedupeOutcome {
+            events: Value::Array(vec![]),
+            assets: Default::default(),
+            extracted_bytes: 0,
+        },
+        plaintext,
+    }
+}
+
+/// Both adapters account into one process-wide bound. Ten thousand 64 KiB
+/// replay chunks and ten thousand batches must keep the combined byte
+/// accounting within `capacity`, and the retained entries must hold no
+/// plaintext.
+#[tokio::test]
+async fn retained_state_is_byte_bounded() {
+    let start: DateTime<Utc> = "2026-10-27T12:00:00Z".parse().unwrap();
+    let clock = Arc::new(Time(AtomicI64::new(start.timestamp())));
+    let evaluator = Arc::new(Evaluator::new(
+        Arc::new(Data(Quota::default())),
+        clock.clone(),
+    ));
+    let capacity = 1024 * 1024;
+    let retention = retention(capacity);
+    let batches = Adapter::new(evaluator.clone(), clock.clone(), retention.clone());
+    let replay = ReplayAdapter::new(evaluator, clock.clone(), retention.clone());
+    // Rotate a bounded set of projects so the evaluator's per-project state
+    // stays small; the retention and its byte bound remain process-wide.
+    let projects = (0..64)
+        .map(|n| (Uuid::new_v4(), format!("p-{n}")))
+        .collect::<Vec<_>>();
+    let marker = "retained-plaintext-marker-91bd";
+    let padding = "p".repeat(64);
+    for n in 0..10_000 {
+        let (project, ch) = &projects[n % projects.len()];
+        let at = clock.now();
+        let body = batch(
+            &format!("large-{n}"),
+            at,
+            1,
+            vec![json!({
+                "uuid": Uuid::new_v4(), "event": "a", "ts": at.to_rfc3339(),
+                "distinct_id": "a", "session_id": "s",
+                "properties": {"padding": padding}
+            })],
+            vec![],
+            vec![],
+        );
+        batches
+            .prepare(
+                *project,
+                validated_json(ch, "s", at, body),
+                RequestFacts::default(),
+                at,
+                65536,
+            )
+            .await
+            .unwrap();
+        let mut plaintext = vec![b'r'; 64 * 1024];
+        plaintext[..marker.len()].copy_from_slice(marker.as_bytes());
+        let prepared = replay
+            .prepare(
+                *project,
+                replay_chunk(ch, Uuid::new_v4(), &format!("s-{n}"), at, plaintext),
+                &Absent,
+            )
+            .await
+            .unwrap();
+        assert_eq!(prepared.decision(), Decision::Accepted);
+        // Advance slowly enough that every project's settings cache stays
+        // fresh: the test measures retention pressure, not evaluator refresh.
+        if n % 256 == 255 {
+            clock.0.fetch_add(1, Ordering::SeqCst);
+        }
+        assert!(
+            retention.retained_bytes() <= capacity,
+            "iteration {n}: retained {} bytes",
+            retention.retained_bytes()
+        );
+    }
+    assert!(retention.retained_bytes() > 0);
+    assert!(retention.retained_bytes() <= capacity);
+    let dump = retention.debug_entries().join("\n");
+    assert!(dump.contains("BatchRetained"), "the budget is shared");
+    assert!(dump.contains("ReplayRetained"), "the budget is shared");
+    assert!(!dump.contains(marker), "retained payload escaped");
 }

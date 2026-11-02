@@ -137,8 +137,9 @@ pub struct IngestConfig {
     pub max_events_per_batch: usize,
     pub max_json_depth: usize,
     /// Accounted bytes of retained quota decisions the ingest process may
-    /// hold. Request decisions expire after 48 hours; record identities at
-    /// charge day + 3; byte pressure evicts the least recently used sooner.
+    /// hold. Request and replay decisions expire after 48 hours; record
+    /// identities at charge day + 3; byte pressure evicts the least recently
+    /// used sooner.
     pub quota_retention_bytes: usize,
     pub body_timeout_ms: u64,
 }

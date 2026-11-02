@@ -182,7 +182,11 @@ async fn world_with_capacity(
         quota_retention_bytes,
         metrics.clone(),
     ));
-    let quota = Arc::new(Adapter::new(evaluator.clone(), clock, retention.clone()));
+    let quota = Arc::new(Adapter::new(
+        evaluator.clone(),
+        clock.clone(),
+        retention.clone(),
+    ));
     let ingest = handler::router(state(
         &projects,
         Some(js.clone()),
@@ -191,6 +195,8 @@ async fn world_with_capacity(
         quota.clone(),
         objects,
         evaluator.clone(),
+        clock,
+        retention.clone(),
     ));
     let api = turmeric_api::router(turmeric_api::AppState {
         control: control.clone(),
@@ -217,6 +223,7 @@ async fn world_with_capacity(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn state(
     projects: &Arc<ProjectCache>,
     jetstream: Option<async_nats::jetstream::Context>,
@@ -225,6 +232,8 @@ fn state(
     quota: Arc<Adapter>,
     objects: Option<turmeric_objects::Storage>,
     evaluator: Arc<Evaluator>,
+    clock: Arc<dyn turmeric_ingest::quota::Clock>,
+    retention: Arc<turmeric_ingest::retention::Retention>,
 ) -> AppState {
     let replay = objects
         .is_some()
@@ -257,7 +266,7 @@ fn state(
         replay,
         quota: Some(quota),
         replay_quota: Some(Arc::new(turmeric_ingest::replay_quota::Adapter::new(
-            evaluator,
+            evaluator, clock, retention,
         ))),
     }
 }

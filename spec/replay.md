@@ -208,6 +208,15 @@ Each attempt is corrected from its own `sent_at`, which the SDK restamps. The
 fingerprint that detects a conflicting retry covers the client's `first_ts` and
 `last_ts`, so it stays stable even when the correction moves.
 
+Ingest retains only the chunk's logical fingerprint, decision, ordered charges
+and first-admission timestamps, for 48 hours inside the same process-wide byte
+budget as batch quota metadata; the accepted chunk, plaintext, parsed events
+and assets are not retained. A retry re-sends and re-normalizes its own body
+and reuses the retained decision, charge day and timestamps. After that entry
+expires or is evicted, the retry is admitted again: the evaluator's retained
+request decision and durable accounting-owner metadata still reject a changed
+payload, and no accounting reservation is released.
+
 ## Telemetry
 
 Each accepted chunk records (spec §23):
