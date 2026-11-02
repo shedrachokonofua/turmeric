@@ -11,6 +11,8 @@ use std::net::TcpListener;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
+use futures_util::StreamExt as _;
+
 use chrono::{DateTime, Utc};
 use clickhouse::Client;
 use serde_json::json;
@@ -295,13 +297,20 @@ async fn the_writer_survives_a_nats_restart_and_drains_the_backlog() {
         .expect("the ingest stream exists");
     let consumer = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
-            match stream_handle
-                .get_consumer::<async_nats::jetstream::consumer::pull::Config>(&consumer_name)
-                .await
-            {
-                Ok(consumer) => return consumer,
-                Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+            let mut names = stream_handle.consumer_names();
+            while let Some(name) = names.next().await {
+                let Ok(name) = name else { continue };
+                if name != consumer_name && !name.starts_with(&format!("{consumer_name}-")) {
+                    continue;
+                }
+                if let Ok(consumer) = stream_handle
+                    .get_consumer::<async_nats::jetstream::consumer::pull::Config>(&name)
+                    .await
+                {
+                    return consumer;
+                }
             }
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })
     .await
