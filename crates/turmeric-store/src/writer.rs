@@ -134,11 +134,10 @@ async fn run_channel(
         ..Default::default()
     };
     // The generation is fixed before the pull opens, and the consumer is
-    // claimed for it: its description records the creation time, and a
-    // consumer left by another generation is removed first. A delivery this
-    // pull buffers therefore keeps this creation time for its whole
-    // insert-and-settle, and its ack goes to a consumer the replacement
-    // generation does not have.
+    // claimed for it. A delivery this pull buffers keeps that creation time
+    // for its whole insert-and-settle. Any transport error rebinds rather than
+    // reusing it: the pull is addressed by name, so after a gap it can come
+    // back serving a stream recreated underneath.
     let mut generation = bind(&js, &config, &settings.consumer_name).await?;
     // One API call per poll, not per batch. `interval`'s first tick is
     // immediate, so lag is recorded as soon as the consumer exists; Delay
@@ -146,10 +145,10 @@ async fn run_channel(
     let mut lag_poll = tokio::time::interval(LAG_POLL);
     lag_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     tokio::pin!(shutdown);
-    // A transport error rebinds. The stream and its consumer are addressed by
-    // name, and a stream deleted and recreated under TURMERIC_INGEST resets
-    // its sequences and replaces the consumer; the handle this loop opened
-    // would otherwise keep pulling against the generation it was opened on.
+    // Every gap rebinds, not only a deleted consumer. A heartbeat miss or a
+    // dropped subscription is long enough for the stream to be replaced, and
+    // the pull that resumes is addressed by name, so it would deliver the new
+    // generation under this one's token.
     loop {
         let mut messages = match generation.consumer.messages().await {
             Ok(messages) => messages,
@@ -185,7 +184,12 @@ async fn run_channel(
             };
             let message = match delivered {
                 Ok(message) => message,
-                Err(_err) if consumer_is_gone(&_err) => {
+                Err(err) => {
+                    tracing::warn!(
+                        consumer = %settings.consumer_name,
+                        error = %err,
+                        "ch-writer: receiving from the consumer failed, rebinding"
+                    );
                     // The name can come back: a recreated stream has a new
                     // consumer of the same name. Keep asking until it does, or
                     // until shutdown — a stream that is merely deleted and not
@@ -200,7 +204,7 @@ async fn run_channel(
                                 tracing::warn!(
                                     consumer = %settings.consumer_name,
                                     error = %format!("{rebind_err:#}"),
-                                    "ch-writer: consumer gone, waiting to rebind"
+                                    "ch-writer: waiting to rebind"
                                 );
                                 tokio::select! {
                                     biased;
@@ -210,14 +214,6 @@ async fn run_channel(
                             }
                         }
                     }
-                    continue;
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        consumer = %settings.consumer_name,
-                        error = %err,
-                        "ch-writer: receiving from the consumer failed, retrying"
-                    );
                     break;
                 }
             };
@@ -285,9 +281,13 @@ async fn bind(js: &jetstream::Context, config: &pull::Config, name: &str) -> Res
 }
 
 /// Creates the durable consumer, or converges one this generation already
-/// owns. A consumer recorded for another generation is deleted and recreated,
-/// so the name — and the ack subject it implies — changes hands instead of
-/// being shared.
+/// owns. A consumer with no recorded generation is the one a writer from
+/// before this claim owned: it is updated, never deleted, because deleting it
+/// would drop its ack floor and replay the stream's retained backlog. Only a
+/// consumer recorded for a *different* generation is deleted and recreated,
+/// which retires the ack subject an in-flight delivery from that generation
+/// would still settle on. A lookup that fails is returned, not treated as
+/// "the wrong generation": a timeout must retry, not destroy the consumer.
 async fn ensure_consumer(
     stream: &jetstream::stream::Stream,
     config: &pull::Config,
@@ -297,11 +297,11 @@ async fn ensure_consumer(
     match stream.create_consumer(config.clone()).await {
         Ok(consumer) => Ok(consumer),
         Err(err) if is_consumer_exists(&err) => match generation_of(stream, &name).await? {
-            Some(existing) if existing == created_nanos => stream
-                .update_consumer(config.clone())
-                .await
-                .with_context(|| format!("updating consumer {name}")),
-            _ => {
+            // This generation, or a consumer that predates the claim: converge
+            // it. The description is part of the update, so the claim sticks.
+            None => update(stream, config, &name).await,
+            Some(recorded) if recorded == created_nanos => update(stream, config, &name).await,
+            Some(_) => {
                 stream.delete_consumer(&name).await.with_context(|| {
                     format!("removing consumer {name} from another stream generation")
                 })?;
@@ -317,12 +317,33 @@ async fn ensure_consumer(
     }
 }
 
+/// Converges an existing consumer onto this generation's config. The
+/// description is part of the update, so the claim sticks.
+async fn update(
+    stream: &jetstream::stream::Stream,
+    config: &pull::Config,
+    name: &str,
+) -> Result<PullConsumer> {
+    stream
+        .update_consumer(config.clone())
+        .await
+        .with_context(|| format!("updating consumer {name}"))
+}
+
 /// The generation a consumer was claimed for, read from its description.
-/// `None` when the consumer is gone or predates the claim.
+/// `Ok(None)` when it has none — a consumer from before the claim — or when
+/// the consumer is gone. A failed lookup is an error, so the caller retries
+/// instead of deleting.
 async fn generation_of(stream: &jetstream::stream::Stream, name: &str) -> Result<Option<i128>> {
+    use async_nats::jetstream::context::ConsumerInfoErrorKind;
+
     let info = match stream.get_consumer::<pull::Config>(name).await {
-        Ok(consumer) => consumer.cached_info().clone(),
-        Err(_) => return Ok(None),
+        Ok(consumer) => match consumer.get_info().await {
+            Ok(info) => info,
+            Err(err) if err.kind() == ConsumerInfoErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(anyhow!("reading consumer {name}: {err}")),
+        },
+        Err(err) => return Err(anyhow!("reading consumer {name}: {err}")),
     };
     Ok(info
         .config
@@ -330,16 +351,6 @@ async fn generation_of(stream: &jetstream::stream::Stream, name: &str) -> Result
         .as_deref()
         .and_then(|description| description.strip_prefix("generation:"))
         .and_then(|nanos| nanos.parse().ok()))
-}
-
-/// The pull reported that nothing answers for this consumer. That is not fatal
-/// by itself: [`bind`] asks again, and only a stream that never comes back
-/// keeps the channel waiting.
-fn consumer_is_gone(err: &pull::MessagesError) -> bool {
-    matches!(
-        err.kind(),
-        pull::MessagesErrorKind::ConsumerDeleted | pull::MessagesErrorKind::NoResponders
-    )
 }
 
 async fn record_lag(consumer: &mut PullConsumer, settings: &WriterSettings) {
