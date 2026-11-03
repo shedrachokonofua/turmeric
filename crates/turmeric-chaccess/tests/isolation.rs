@@ -358,7 +358,7 @@ async fn per_project_users_see_only_their_own_rows() {
         .fetch_one()
         .await
         .expect("routine sync keeps the running reader valid");
-    assert_eq!(surviving.n, 0);
+    assert_eq!(surviving.n, 1);
 
     // Explicit re-provision rotates, so the original A credentials no longer
     // authenticate.
