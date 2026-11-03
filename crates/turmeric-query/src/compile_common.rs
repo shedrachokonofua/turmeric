@@ -149,9 +149,8 @@ pub(super) fn date_windows(
 
 impl CompileContext<'_> {
     pub(super) fn validate(&self) -> Result<String, InsightError> {
-        let identity =
-            turmeric_protocol::identity::resolution_sql(self.project_id, "distinct_id")
-                .map_err(|_| context_error("invalid project identifier"))?;
+        let identity = turmeric_protocol::identity::resolution_sql(self.project_id, "distinct_id")
+            .map_err(|_| context_error("invalid project identifier"))?;
         self.timezone
             .parse::<chrono_tz::Tz>()
             .map_err(|_| context_error("unknown project timezone"))?;

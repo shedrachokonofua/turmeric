@@ -185,7 +185,8 @@ Erasure is idempotent and storage errors fail closed.
 An in-flight caller can already hold a DEK; erasure cannot revoke process
 memory. Such a caller may finish a ciphertext write, but subsequent opens and
 loads refuse it and cannot create a usable key. The ingest integration must
-map `SessionKey::Shredded` to `410 session_shredded` without publishing an index.
+map `turmeric_protocol::replay::SessionKey::Shredded` to `410 session_shredded`
+without publishing an index.
 Callers must not cache DEKs across requests.
 
 ## Response
@@ -245,7 +246,7 @@ project bearer token. The path project must resolve inside the token's org and
 equal a pinned token's project; a missing role or scope is `403` and a tenant
 or pin mismatch is `404`. The handler lists `turmeric.replay_index` for that
 session ordered by `seq`, decrypts each chunk with
-`turmeric_store::replay::load_chunk` and re-inlines every asset that chunk's
+`turmeric_objects::replay::load_chunk` and re-inlines every asset that chunk's
 `asset_refs` name. The body is `application/x-ndjson`, one rrweb event per
 line, written one chunk at a time.
 
@@ -273,7 +274,7 @@ else, including a hash the session never referenced, is `404`. The body is
 `application/octet-stream`. This route exists so a caller can fetch one asset
 without replaying the session; the event stream does not redirect to it.
 
-`DELETE .../replay` calls `turmeric_store::replay::shred_session`: the
+`DELETE .../replay` calls `turmeric_objects::replay::shred_session`: the
 tombstone is written first, then the wrapped DEK is deleted. A second delete
 is `204`. The route does not delete chunk objects or index rows.
 

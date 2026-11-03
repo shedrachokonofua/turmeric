@@ -23,7 +23,10 @@ mod tests {
             "dictGetOrDefault('turmeric.person_identity_dev', 'person_id', tuple(distinct_id), distinct_id)"
         );
         for invalid in ["", "Has-Upper", "a.b", "a/b", &"a".repeat(65)] {
-            assert!(resolution_sql(invalid, "distinct_id").is_err(), "{invalid:?}");
+            assert!(
+                resolution_sql(invalid, "distinct_id").is_err(),
+                "{invalid:?}"
+            );
         }
     }
 }

@@ -22,13 +22,13 @@ use turmeric_ingest::handler::{self, AppState, ReplayState};
 use turmeric_ingest::pipeline::Limits;
 use turmeric_ingest::replay::ReplayLimits;
 use turmeric_ingest::stream::{self, StreamSettings};
+use turmeric_objects::replay;
 use turmeric_objects::{Storage, StorageConfig};
 use turmeric_protocol::replay::SessionKey;
 use turmeric_protocol::replay_crypto::{DEK_LEN, Kek};
 use turmeric_protocol::usage::{Contribution, DayRange, Evidence, Quota, Usage};
 use turmeric_protocol::{STREAM_NAME, SubjectKind, ingest_subject};
 use turmeric_store::quota::DatabaseSource;
-use turmeric_objects::replay;
 use turmeric_store::writer::{self, WriterSettings};
 use uuid::Uuid;
 
@@ -50,9 +50,7 @@ fn required(name: &str) -> Option<String> {
 struct Unlimited;
 impl turmeric_ingest::quota::Source for Unlimited {
     fn settings(&self, _project: Uuid) -> turmeric_ingest::quota::ReadFuture<'_, Quota> {
-        Box::pin(async {
-            Ok(Quota::from(&turmeric_control::ProjectSettings::default()))
-        })
+        Box::pin(async { Ok(Quota::from(&turmeric_control::ProjectSettings::default())) })
     }
 
     fn evidence<'a>(

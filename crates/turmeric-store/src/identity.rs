@@ -10,7 +10,6 @@ use turmeric_telemetry::Metrics;
 /// Maximum anonymous aliases, excluding the person's self mapping.
 pub const MAX_ALIASES: u64 = 100;
 
-
 fn placeholder(id: &str) -> bool {
     let id = id.trim();
     id.is_empty()
