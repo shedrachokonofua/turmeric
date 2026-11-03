@@ -185,10 +185,14 @@ fn decode_dimension(raw: &str) -> Result<BreakdownDimension, clickhouse::error::
 struct StepQuery {
     predicate: String,
     label: String,
+    /// The semantic step identity, independent of parameter names: an event
+    /// name, or the definition name a virtual event or action resolves.
+    key: String,
 }
 
 struct ExclusionQuery {
     predicate: String,
+    key: String,
     /// Zero-based index of the step the exclusion follows.
     after: usize,
 }
@@ -248,13 +252,14 @@ fn compile_funnels(
     {
         return Err(unsupported("ordered or strict funnels with repeated steps"));
     }
-    // One occurrence must not satisfy two sequential steps. Identical
-    // predicates would, and the repeated matcher owns that shape.
+    // One occurrence must not satisfy two sequential steps. The same event
+    // name, or the same definition behind a virtual event and an action,
+    // would; the repeated matcher owns that shape.
     if steps.iter().enumerate().any(|(index, step)| {
         steps
             .iter()
             .enumerate()
-            .any(|(other, candidate)| other != index && candidate.predicate == step.predicate)
+            .any(|(other, candidate)| other != index && candidate.key == step.key)
     }) {
         return Err(unsupported(
             "funnel steps whose predicates can match one occurrence",
@@ -262,10 +267,7 @@ fn compile_funnels(
     }
     let exclusions = exclusion_queries(funnels, definitions, &identity, &mut parameters)?;
     for exclusion in &exclusions {
-        if steps
-            .iter()
-            .any(|step| step.predicate == exclusion.predicate)
-        {
+        if steps.iter().any(|step| step.key == exclusion.key) {
             return Err(unsupported(
                 "an exclusion whose predicate matches a funnel step",
             ));
@@ -362,10 +364,11 @@ fn exclusion_queries(
         .exclusions
         .iter()
         .map(|exclusion| {
-            let StepQuery { predicate, .. } =
+            let StepQuery { predicate, key, .. } =
                 named_predicate(&exclusion.step, definitions, identity, parameters)?;
             Ok(ExclusionQuery {
                 predicate,
+                key,
                 after: exclusion.after_step.saturating_sub(1) as usize,
             })
         })
@@ -387,11 +390,13 @@ fn named_predicate(
             StepQuery {
                 predicate: format!("event = {bound}"),
                 label: name.clone(),
+                key: format!("event:{name}"),
             }
         }
         FunnelStep::VirtualEvent { name } | FunnelStep::Action { name } => StepQuery {
             predicate: derived::matcher_predicate(name, definitions, identity, parameters)?,
             label: name.clone(),
+            key: format!("definition:{name}"),
         },
     })
 }
