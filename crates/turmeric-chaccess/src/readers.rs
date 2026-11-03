@@ -40,6 +40,7 @@
 //! project's client or the error; it never substitutes the writer client.
 
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::Path;
 
 use clickhouse::Client;
@@ -130,7 +131,7 @@ impl ReaderManifest {
             Error::Readers("project-reader manifest is not readable".into())
         })?;
         let mut bytes = Vec::new();
-        std::io::Read::take(file, (MAX_MANIFEST_BYTES as u64) + 1)
+        file.take((MAX_MANIFEST_BYTES as u64) + 1)
             .read_to_end(&mut bytes)
             .map_err(|_| Error::Readers("project-reader manifest is not readable".into()))?;
         Self::parse(&bytes)
