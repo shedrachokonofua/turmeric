@@ -10,6 +10,8 @@ use turmeric_chaccess::{ReaderFactory, ReaderManifest};
 use turmeric_control::Project;
 use uuid::Uuid;
 
+mod support;
+
 fn clickhouse_url() -> Option<String> {
     match std::env::var("TURMERIC_CLICKHOUSE_URL") {
         Ok(url) => Some(url),
@@ -132,7 +134,10 @@ async fn mounted_readers_isolate_projects_and_fail_closed() {
     let b = format!("rdb-{suffix}");
     let sentinel = format!("sentinel-{suffix}-do-not-leak");
     let admin = turmeric_store::client(&url, "default", "");
-    turmeric_store::migrate(&admin).await.unwrap();
+    let Some(control) = support::migration_control().await else {
+        return;
+    };
+    turmeric_store::migrate(&admin, &control).await.unwrap();
     let cred_a = turmeric_chaccess::ensure_project(&admin, &project(&a))
         .await
         .unwrap();

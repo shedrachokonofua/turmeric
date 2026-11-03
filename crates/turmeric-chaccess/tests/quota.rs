@@ -13,6 +13,8 @@ use turmeric_chaccess::{Credentials, Limits};
 use turmeric_control::Project;
 use uuid::Uuid;
 
+mod support;
+
 fn clickhouse_url() -> Option<String> {
     match std::env::var("TURMERIC_CLICKHOUSE_URL") {
         Ok(url) => Some(url),
@@ -62,7 +64,10 @@ async fn read(client: &Client) -> Result<u64, clickhouse::error::Error> {
 async fn exhausted_project_budget_does_not_fail_another_project() {
     let Some(url) = clickhouse_url() else { return };
     let admin = turmeric_store::client(&url, "default", "");
-    turmeric_store::migrate(&admin)
+    let Some(control) = support::migration_control().await else {
+        return;
+    };
+    turmeric_store::migrate(&admin, &control)
         .await
         .expect("migrate schema");
 

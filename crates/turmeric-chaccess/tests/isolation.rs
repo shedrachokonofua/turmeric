@@ -23,6 +23,8 @@ use turmeric_protocol::ingested::{
 use turmeric_protocol::replay_index::{IngestedReplayIndex, ReplayChunk};
 use uuid::Uuid;
 
+mod support;
+
 const DAYS: u32 = 365;
 
 fn clickhouse_url() -> Option<String> {
@@ -36,24 +38,6 @@ fn clickhouse_url() -> Option<String> {
             None
         }
     }
-}
-
-async fn migration_control() -> Option<turmeric_control::Control> {
-    let url = match std::env::var("TURMERIC_DATABASE_URL") {
-        Ok(url) => url,
-        Err(_) if std::env::var("TURMERIC_REQUIRE_SERVICES").as_deref() == Ok("1") => {
-            panic!("TURMERIC_DATABASE_URL must be set when TURMERIC_REQUIRE_SERVICES=1")
-        }
-        Err(_) => {
-            eprintln!("skipping: TURMERIC_DATABASE_URL not set");
-            return None;
-        }
-    };
-    Some(
-        turmeric_control::Control::connect(&url)
-            .await
-            .expect("connects control"),
-    )
 }
 
 fn project(ch_project_id: &str) -> Project {
@@ -304,7 +288,7 @@ fn as_user(url: &str, credentials: &Credentials) -> Client {
 async fn per_project_users_see_only_their_own_rows() {
     let Some(url) = clickhouse_url() else { return };
     let admin = turmeric_store::client(&url, "default", "");
-    let Some(control) = migration_control().await else {
+    let Some(control) = support::migration_control().await else {
         return;
     };
     turmeric_store::migrate(&admin, &control)
