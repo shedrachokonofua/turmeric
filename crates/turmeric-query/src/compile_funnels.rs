@@ -525,8 +525,10 @@ fn detailed_sql(
     limit: Option<&crate::TopLimit>,
     parameters: &mut Vec<(String, Parameter)>,
 ) -> Result<String, InsightError> {
+    // `properties` stays projected: virtual-event matchers read raw event
+    // properties in later window passes.
     let mut columns = format!(
-        "{identity} AS person, toDateTime(ts) AS funnel_ts, toUInt64(toUnixTimestamp(toDateTime(ts))) AS step_ts, uuid, event"
+        "{identity} AS person, toDateTime(ts) AS funnel_ts, toUInt64(toUnixTimestamp(toDateTime(ts))) AS step_ts, uuid, event, properties"
     );
     if let Some(hold) = held {
         columns.push_str(&format!(", {hold} AS held"));
@@ -779,7 +781,7 @@ fn unordered_rows(
         );
     }
     let scanned = format!(
-        "SELECT person, step_ts, uuid, event{held}{dimension}, {latest}\nFROM (\n{scan}\n) AS s",
+        "SELECT person, step_ts, uuid, event, properties{held}{dimension}, {latest}\nFROM (\n{scan}\n) AS s",
         held = if held { ", held" } else { "" },
         dimension = if event_breakdown { ", raw_dim" } else { "" },
     );
@@ -816,7 +818,7 @@ fn unordered_rows(
         }
     }
     let joined = format!(
-        "SELECT s.person AS person, p.level AS level, s.step_ts AS step_ts, {}\nFROM (\n{levels}\n) AS s\nINNER JOIN (\n{ends}\n) AS p ON s.person = p.person",
+        "SELECT s.person AS person, p.level AS level, s.step_ts AS step_ts, s.properties AS properties, {}\nFROM (\n{levels}\n) AS s\nINNER JOIN (\n{ends}\n) AS p ON s.person = p.person",
         windows.join(", ")
     );
     let with_mask = if exclusions.is_empty() {

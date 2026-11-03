@@ -128,41 +128,41 @@ fn structural_project_guards() {
 
 #[test]
 fn unsupported_funnel_options_fail_explicitly() {
-    let mut document = serde_json::to_value(main_funnel("ordered")).unwrap();
-    document["insight"]["steps"][0] = json!({"source": "virtual_event", "name": "saved"});
-    let input: Insight = serde_json::from_value(document).unwrap();
-    assert_eq!(unsupported(&input), "definition expansion");
-
-    let mut document = serde_json::to_value(main_funnel("ordered")).unwrap();
-    document["insight"]["steps"][1] = json!({"source": "action", "name": "saved"});
-    let input: Insight = serde_json::from_value(document).unwrap();
-    assert_eq!(unsupported(&input), "definition expansion");
+    // Virtual events and actions resolve through the shared definition path.
+    // Without definitions they are unknown, never a silent empty count.
+    for (index, step) in [
+        (0, json!({"source": "virtual_event", "name": "saved"})),
+        (1, json!({"source": "action", "name": "saved"})),
+    ] {
+        let mut document = serde_json::to_value(main_funnel("ordered")).unwrap();
+        document["insight"]["steps"][index] = step;
+        let input: Insight = serde_json::from_value(document).unwrap();
+        assert!(matches!(
+            compile(&input, context("project-a")),
+            Err(InsightError::UnknownDefinition { name, .. }) if name == "saved"
+        ));
+    }
 
     for (path, value, feature) in [
         (
-            "insight.exclusions",
-            json!([{"step": {"source": "event", "name": "X"}, "after_step": 1}]),
-            "funnel exclusion steps",
-        ),
-        (
-            "insight.hold_constant",
-            json!({"source": "event", "key": "k"}),
-            "funnel hold constant",
+            "insight.breakdown",
+            json!({"by": "group", "group_type": "company", "key": "k"}),
+            "group/cohort funnel breakdowns",
         ),
         (
             "insight.breakdown",
-            json!({"by": "event", "key": "k"}),
-            "funnel breakdowns",
+            json!({"by": "cohort", "name": "c"}),
+            "group/cohort funnel breakdowns",
         ),
         (
-            "insight.time_to_convert",
-            json!(true),
-            "funnel time to convert",
+            "insight.hold_constant",
+            json!({"source": "person", "key": "k"}),
+            "hold constant on a person or group property",
         ),
         (
             "limit",
             json!({"n": 3, "other": "other"}),
-            "top-N for funnels",
+            "top-N without breakdown",
         ),
         (
             "filter_test_accounts",
@@ -181,6 +181,16 @@ fn unsupported_funnel_options_fail_explicitly() {
         let input: Insight = serde_json::from_value(document).unwrap();
         assert_eq!(unsupported(&input), feature, "{path}");
     }
+
+    // An exclusion that names a step event would always drop its own gap.
+    let mut document = serde_json::to_value(main_funnel("ordered")).unwrap();
+    document["insight"]["exclusions"] =
+        json!([{"step": {"source": "event", "name": "B"}, "after_step": 1}]);
+    let input: Insight = serde_json::from_value(document).unwrap();
+    assert_eq!(
+        unsupported(&input),
+        "an exclusion whose predicate matches a funnel step"
+    );
 
     let long = vec!["A"; 27];
     assert_eq!(
@@ -209,6 +219,29 @@ fn unsupported_funnel_options_fail_explicitly() {
             );
         }
     }
+}
+
+#[test]
+fn supported_funnel_options_compile_and_bind_keys() {
+    let hostile = "x' OR 1=1 -- ?fields\n\t\\";
+    let mut document = serde_json::to_value(main_funnel("ordered")).unwrap();
+    document["insight"]["exclusions"] = json!([
+        {"step": {"source": "event", "name": "X"}, "after_step": 1}
+    ]);
+    document["insight"]["hold_constant"] = json!({"source": "event", "key": hostile});
+    document["insight"]["breakdown"] = json!({"by": "event", "key": hostile});
+    document["insight"]["time_to_convert"] = json!(true);
+    document["limit"] = json!({"n": 3, "other": "other"});
+    let input: Insight = serde_json::from_value(document).unwrap();
+    let compiled = compile(&input, context("project-a")).unwrap();
+    assert!(!compiled.sql().contains(hostile));
+    assert!(
+        compiled
+            .parameters()
+            .iter()
+            .any(|(_, parameter)| parameter == &Parameter::String(hostile.to_owned()))
+    );
+    assert!(compiled.sql().contains("count() DESC, dimension ASC LIMIT {p"));
 }
 
 #[test]
