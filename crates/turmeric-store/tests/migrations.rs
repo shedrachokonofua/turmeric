@@ -36,7 +36,7 @@ impl PrivateClickHouse {
         ));
         fs::create_dir_all(directory.join("data")).expect("creates the private data directory");
         let log = fs::File::create(directory.join("clickhouse.log")).expect("creates the log");
-        let (tcp_port, http_port, interserver_port) = free_ports();
+        let (tcp_port, http_port, interserver_port, mysql_port, postgresql_port) = free_ports();
         let child = match Command::new("clickhouse")
             .arg("server")
             .arg("--")
@@ -44,6 +44,8 @@ impl PrivateClickHouse {
             .arg(format!("--tcp_port={tcp_port}"))
             .arg(format!("--http_port={http_port}"))
             .arg(format!("--interserver_http_port={interserver_port}"))
+            .arg(format!("--mysql_port={mysql_port}"))
+            .arg(format!("--postgresql_port={postgresql_port}"))
             .arg("--listen_host=127.0.0.1")
             .stdout(Stdio::from(log.try_clone().expect("clones the log")))
             .stderr(Stdio::from(log))
@@ -102,9 +104,9 @@ impl Drop for PrivateClickHouse {
     }
 }
 
-fn free_ports() -> (u16, u16, u16) {
+fn free_ports() -> (u16, u16, u16, u16, u16) {
     let mut ports = Vec::new();
-    while ports.len() < 3 {
+    while ports.len() < 5 {
         let port = TcpListener::bind("127.0.0.1:0")
             .expect("binds an ephemeral port")
             .local_addr()
@@ -114,7 +116,7 @@ fn free_ports() -> (u16, u16, u16) {
             ports.push(port);
         }
     }
-    (ports[0], ports[1], ports[2])
+    (ports[0], ports[1], ports[2], ports[3], ports[4])
 }
 
 fn ready(port: u16) -> bool {
