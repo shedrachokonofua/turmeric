@@ -343,8 +343,11 @@ fn created_view(statement: &str) -> Option<&str> {
 fn view_select(statement: &str) -> Option<&str> {
     let upper = statement.to_ascii_uppercase();
     let after_to = upper.find(" TO ")? + 4;
-    let select = upper[after_to..].find(" AS ")? + after_to + 4;
-    Some(statement[select..].trim())
+    let as_offset = upper[after_to..].find(" AS")?;
+    let after_as = after_to + as_offset + 3;
+    let select = upper[after_as..].trim_start();
+    let start = statement.len().checked_sub(select.len())?;
+    Some(statement[start..].trim())
 }
 
 fn checksum(sql: &str) -> String {
