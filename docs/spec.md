@@ -687,10 +687,11 @@ frame's release. URL-encode API path segments when uploading (the router decodes
 once). Hosts are not part of the key: one project/release must use distinct
 pathnames for distinct bundles across hosts. No arbitrary client URL, source
 URL or `sourceMappingURL` is ever fetched. Symbolication reads only this local
-project/release key with the same 16 MiB input cap; invalid maps remain raw
-frames, not failed event ingestion. SDK frame lines and columns are one-based;
-source-map lookup columns are zero-based (subtract one on lookup, add one on
-output); source-map lines remain one-based.
+project/release key with the same 16 MiB input cap and a **2,000,000 mapping
+cap**; exceeding either is `oversized_map`, decided before tokens are
+flattened. Invalid maps remain raw frames, not failed event ingestion. SDK
+frame lines and columns are one-based; source-map lookup columns are zero-based
+(subtract one on lookup, add one on output); source-map lines remain one-based.
 
 `turmeric-symbolicate` is the algorithm; the errors worker in `turmeric-store`
 owns storage. On a cache miss or expiry it calls `Artifacts::load_map` (bounded
@@ -700,9 +701,11 @@ Thus API replacement/deletion becomes visible to every worker on its first
 lookup after expiry, without API-local invalidation. Failed reloads leave raw
 frames with a reason, never stale originals. Crate docs define the v1 hash and
 one-based coordinates. The parsed-token LRU defaults to 8 MiB of accounted
-retained allocations; oversized entries are used once, not cached. A stored
-build artifact may supply `sourceMappingURL`; only its local project/release
-key is read. Metrics: `turmeric.symbolicate.cache`
+retained allocations: flattened tokens index per-entry interned source and name
+tables copied once from the map, both counted towards the entry, so a token
+costs 24 bytes whatever it names. Oversized entries are used once, not cached.
+A stored build artifact may supply `sourceMappingURL`; only its local
+project/release key is read. Metrics: `turmeric.symbolicate.cache`
 (`result=hit|miss`) and `turmeric.symbolicate.duration` (seconds); no tenant
 or URL labels.
 

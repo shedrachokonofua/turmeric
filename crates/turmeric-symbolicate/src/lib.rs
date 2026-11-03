@@ -17,11 +17,15 @@
 //! then whitespace is collapsed. Output is `v1:` plus lowercase hex digest.
 //!
 //! Cache defaults to 8 MiB, leaving room in the worker's ~100 MiB RSS budget.
-//! It retains flattened parsed tokens, not source contents or the parser's map.
-//! Accounted bytes include entry/key storage and all vector/string capacities.
-//! Oversized entries are used once but never cached; zero disables caching.
-//! Raw input is capped at 16 MiB before parsing. Transient parser allocations
-//! are not part of the retained-cache budget. Only regular v3 maps are supported;
+//! It retains flattened 24-byte tokens, not source contents or the parser's map.
+//! Each token indexes per-entry `Arc<str>` source and name tables copied once
+//! from the map, so a name repeated by tokens costs four bytes, not a string.
+//! Accounted bytes include entry/key storage, all vector capacities and those
+//! interned tables. Oversized entries are used once but never cached; zero
+//! disables caching. Raw input is capped at 16 MiB before parsing and maps over
+//! [`MAX_MAP_TOKENS`] mappings are `OversizedMap` before flattening, which bounds
+//! one parse's flatten cost. Transient parser allocations are not part of the
+//! retained-cache budget. Only regular v3 maps are supported;
 //! indexed and Hermes maps are `InvalidMap` and stay raw. Entries expire 30 seconds
 //! after loading, independently of LRU hits. The next lookup reloads storage;
 //! replacement, deletion and storage failures never reuse an expired map.
@@ -35,7 +39,13 @@
 use regex::Regex;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::{collections::LinkedList, future::Future, mem::size_of, sync::LazyLock, time::Instant};
+use std::{
+    collections::LinkedList,
+    future::Future,
+    mem::size_of,
+    sync::{Arc, LazyLock},
+    time::Instant,
+};
 use turmeric_objects::sourcemap_key;
 use turmeric_protocol::ingested::IngestedStackFrame;
 use turmeric_telemetry::Metrics;
@@ -43,6 +53,9 @@ use url::Url;
 
 /// Hard cap for one map's raw bytes; larger maps stay raw (`OversizedMap`).
 pub const MAX_MAP_BYTES: usize = 16 * 1024 * 1024;
+/// Hard cap for one map's mappings; larger maps stay raw (`OversizedMap`).
+/// It bounds one flatten to `MAX_MAP_TOKENS * 24` bytes of tokens.
+pub const MAX_MAP_TOKENS: usize = 2_000_000;
 /// Default parsed-cache budget, sized to leave room in the worker's RSS target.
 pub const DEFAULT_CACHE_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum age of parsed maps before reloading shared object storage.
@@ -84,7 +97,8 @@ pub enum Reason {
     InvalidMap,
     /// Storage failed. The caller may retry the same record later.
     Unavailable,
-    /// Raw map exceeds `MAX_MAP_BYTES`; it was never parsed or cached.
+    /// Raw map exceeds `MAX_MAP_BYTES` or holds more than `MAX_MAP_TOKENS`
+    /// mappings; it was never flattened or cached.
     OversizedMap,
     /// Frame URL or stored `sourceMappingURL` is not an absolute HTTP(S) URL.
     InvalidUrl,
@@ -133,18 +147,50 @@ pub struct SymbolicatedError {
     pub fingerprint: String,
 }
 
+/// Interned-table index meaning "absent", sourcemap's `!0` sentinel.
+const NO_INDEX: u32 = u32::MAX;
+
+/// One flattened mapping; four fields index the entry's interned tables, so a
+/// token stays 24 bytes whatever its source or function names are.
 struct Token {
     /// One-based generated line; the frame line is compared as-is.
     line: u32,
     /// Zero-based generated column; lookups subtract one from the frame column.
     column: u32,
-    original: Option<Original>,
+    /// One-based original line; meaningful only when `source != NO_INDEX`.
+    src_line: u32,
+    /// One-based original column; meaningful only when `source != NO_INDEX`.
+    src_col: u32,
+    /// Index into `Entry::sources`, or `NO_INDEX` for a token mapping nowhere.
+    source: u32,
+    /// Index into `Entry::names`, or `NO_INDEX` for a token without a name.
+    function: u32,
 }
 struct Entry {
     key: String,
     tokens: Vec<Token>,
+    /// Source paths of the map, interned once for every token that uses them.
+    sources: Vec<Arc<str>>,
+    /// Symbol names of the map, interned once for every token that uses them.
+    names: Vec<Arc<str>>,
     bytes: usize,
     loaded_at: Instant,
+}
+
+impl Entry {
+    /// Original position of `token`, resolving the interned tables; `None` when
+    /// the token maps nowhere.
+    fn original(&self, token: &Token) -> Option<Original> {
+        Some(Original {
+            source: self.sources.get(token.source as usize)?.to_string(),
+            function: self
+                .names
+                .get(token.function as usize)
+                .map(|name| name.to_string()),
+            line: token.src_line,
+            column: token.src_col,
+        })
+    }
 }
 
 /// Borrowed fields from an error record plus its tenant scope.
@@ -285,7 +331,7 @@ impl Symbolicator {
             entry.loaded_at = loaded_at;
             entry
         };
-        let original = lookup(&entry.tokens, line, column - 1);
+        let original = lookup(&entry, line, column - 1);
         if entry.bytes <= self.budget {
             while entry.bytes > self.budget - self.used {
                 let evicted = self.entries.pop_front().expect("budget holds an entry");
@@ -307,55 +353,76 @@ fn http_url(value: &str) -> Result<Url, Reason> {
 
 fn parse(key: String, bytes: &[u8]) -> Result<Entry, Reason> {
     let map = sourcemap::SourceMap::from_slice(bytes).map_err(|_| Reason::InvalidMap)?;
-    let mut tokens: Vec<_> = map
-        .tokens()
-        .filter_map(|t| {
-            Some(Token {
-                line: t.get_dst_line().checked_add(1)?,
-                column: t.get_dst_col(),
-                original: t.get_source().and_then(|source| {
-                    Some(Original {
-                        source: source.to_owned(),
-                        function: t.get_name().map(str::to_owned),
-                        line: t.get_src_line().checked_add(1)?,
-                        column: t.get_src_col().checked_add(1)?,
-                    })
-                }),
-            })
-        })
-        .collect();
+    let count = map.get_token_count() as usize;
+    if count > MAX_MAP_TOKENS {
+        return Err(Reason::OversizedMap);
+    }
+    let sources: Vec<Arc<str>> = map.sources().map(Arc::from).collect();
+    let names: Vec<Arc<str>> = map.names().map(Arc::from).collect();
+    let mut tokens = Vec::with_capacity(count);
+    for token in map.tokens() {
+        let Some(line) = token.get_dst_line().checked_add(1) else {
+            continue;
+        };
+        let mut flattened = Token {
+            line,
+            column: token.get_dst_col(),
+            src_line: 0,
+            src_col: 0,
+            source: NO_INDEX,
+            function: NO_INDEX,
+        };
+        // Unmapped tokens and range endpoints carry sourcemap's `!0` sentinel;
+        // an original position that overflows u32 leaves the token unmapped.
+        if token.get_src_id() != NO_INDEX {
+            if let (Some(src_line), Some(src_col)) = (
+                token.get_src_line().checked_add(1),
+                token.get_src_col().checked_add(1),
+            ) {
+                flattened.source = token.get_src_id();
+                flattened.function = token.get_name_id();
+                flattened.src_line = src_line;
+                flattened.src_col = src_col;
+            }
+        }
+        tokens.push(flattened);
+    }
     tokens.sort_by_key(|t| (t.line, t.column));
     let bytes = size_of::<Entry>()
         + 2 * size_of::<usize>()
         + key.capacity()
         + tokens.capacity() * size_of::<Token>()
-        + tokens
-            .iter()
-            .filter_map(|t| t.original.as_ref())
-            .map(|o| o.source.capacity() + o.function.as_ref().map_or(0, String::capacity))
-            .sum::<usize>();
+        + interned_bytes(&sources, sources.capacity())
+        + interned_bytes(&names, names.capacity());
     Ok(Entry {
         key,
         tokens,
+        sources,
+        names,
         bytes,
         loaded_at: Instant::now(),
     })
 }
 
-fn lookup(tokens: &[Token], line: u32, column: u32) -> Result<Original, Reason> {
+/// Accounted bytes of one interned table: its slots plus each `Arc` header and
+/// text, so a source or name referenced by many tokens is counted once.
+fn interned_bytes(table: &[Arc<str>], capacity: usize) -> usize {
+    capacity * size_of::<Arc<str>>()
+        + table
+            .iter()
+            .map(|value| 2 * size_of::<usize>() + value.len())
+            .sum::<usize>()
+}
+
+fn lookup(entry: &Entry, line: u32, column: u32) -> Result<Original, Reason> {
+    let tokens = &entry.tokens;
     let index = tokens.partition_point(|t| (t.line, t.column) <= (line, column));
-    let token = index
+    index
         .checked_sub(1)
         .and_then(|i| tokens.get(i))
         .filter(|t| t.line == line)
-        .ok_or(Reason::NoMapping)?;
-    let o = token.original.as_ref().ok_or(Reason::NoMapping)?;
-    Ok(Original {
-        source: o.source.clone(),
-        function: o.function.clone(),
-        line: o.line,
-        column: o.column,
-    })
+        .and_then(|t| entry.original(t))
+        .ok_or(Reason::NoMapping)
 }
 
 fn normalize_source(source: &str) -> String {
@@ -409,4 +476,53 @@ fn fingerprint(exception_type: &str, message: &str, frames: &[Frame]) -> String 
         write!(&mut output, "{byte:02x}").expect("string write");
     }
     output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_MAP_BYTES, MAX_MAP_TOKENS, Reason, parse};
+
+    /// A regular v3 map with `count` mappings on generated line 0, one column
+    /// apart, all at the same original position and name. Each segment is
+    /// `[dst col +1, source 0, source line 0, source col 0, name 0]`.
+    fn map_with_tokens(count: usize) -> Vec<u8> {
+        let mut mappings = String::with_capacity(count * 6);
+        for index in 0..count {
+            if index > 0 {
+                mappings.push(',');
+            }
+            mappings.push_str("CAAAA");
+        }
+        format!(
+            r#"{{"version":3,"sources":["src/app.js"],"names":["fn"],"mappings":"{mappings}"}}"#
+        )
+        .into_bytes()
+    }
+
+    #[test]
+    fn parse_rejects_maps_over_token_cap() {
+        let bytes = map_with_tokens(MAX_MAP_TOKENS + 1);
+        assert!(bytes.len() < MAX_MAP_BYTES, "the map fits the raw byte cap");
+        assert_eq!(
+            parse("sourcemaps/p/r/assets/app.js.map".into(), &bytes).err(),
+            Some(Reason::OversizedMap)
+        );
+    }
+
+    #[test]
+    fn parsed_entry_bytes_per_token_is_bounded() {
+        const TOKENS: usize = 100_000;
+        let entry = parse(
+            "sourcemaps/p/r/assets/app.js.map".into(),
+            &map_with_tokens(TOKENS),
+        )
+        .expect("fixture parses");
+        assert_eq!(entry.tokens.len(), TOKENS);
+        assert_eq!((entry.sources.len(), entry.names.len()), (1, 1));
+        assert!(
+            entry.bytes / TOKENS <= 24,
+            "{} accounted bytes for {TOKENS} tokens",
+            entry.bytes
+        );
+    }
 }
