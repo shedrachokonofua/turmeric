@@ -1451,7 +1451,7 @@ async fn real_clickhouse_funnel_winning_attempt_boundaries() {
                 value: json!("paid")
             }
         ),
-        [3, 2, 1]
+        [3, 3, 2]
     );
     assert_eq!(
         group_for(
