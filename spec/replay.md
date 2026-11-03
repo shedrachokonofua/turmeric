@@ -288,9 +288,12 @@ ClickHouse project id and the session id; it carries no fingerprint, chunk
 body, plaintext or DEK. Every ingest replica subscribes and evicts that
 session's retained replay entries from the shared quota budget, then reports
 `turmeric.ingest.quota_retained_bytes`. The replica also counts admissions
-currently preparing per session: ids-only coordination state bounded by
-in-flight chunks, not retained metadata. A notice flags the admissions
-registered at that moment, and each flagged admission drops the session's
+currently preparing per session: ids-only coordination state bounded by the
+live admissions, not retained metadata. A client that disconnects mid-admission
+drops the admission's future, and its registration is released with that drop,
+including any flagged eviction, so a cancelled admission leaves no state. A
+notice flags the admissions registered at that moment, and each flagged
+admission drops the session's
 retained entries after inserting its own. That flag is never in the retention
 budget, so neither the budget nor LRU order can lose the shred; it disappears
 when the last registered admission finishes, and a notice with nothing in

@@ -133,6 +133,40 @@ struct InFlight {
     shredded: bool,
 }
 
+/// One registered admission. Dropping it deregisters the admission, whether
+/// `prepare` returned or its future was dropped mid-flight, and drops the
+/// session's retained entries when a notice flagged it. A cancelled admission
+/// therefore leaves no registry state, so the registry stays bounded by live
+/// admissions.
+struct Admission<'a> {
+    adapter: &'a Adapter,
+    ch_project: String,
+    session: String,
+}
+
+impl<'a> Admission<'a> {
+    fn begin(adapter: &'a Adapter, ch_project: &str, session: &str) -> Self {
+        adapter.begin_admission(ch_project, session);
+        Self {
+            adapter,
+            ch_project: ch_project.to_owned(),
+            session: session.to_owned(),
+        }
+    }
+}
+
+impl Drop for Admission<'_> {
+    fn drop(&mut self) {
+        if self.adapter.finish_admission(&self.ch_project, &self.session) {
+            self.adapter.retention.evict_replay_session(
+                &self.ch_project,
+                &self.session,
+                self.adapter.clock.now(),
+            );
+        }
+    }
+}
+
 pub struct Adapter {
     evaluator: Arc<Evaluator>,
     clock: Arc<dyn Clock>,
@@ -143,11 +177,11 @@ pub struct Adapter {
     /// by in-flight chunks and a lock outlives the retained entry's eviction.
     operations: StdMutex<Operations>,
     /// Admissions currently preparing, per session. Also coordination state,
-    /// bounded by in-flight chunks: an entry exists only while an admission
-    /// is in flight and disappears when the last one finishes, so notices
-    /// cannot accumulate state. A shred sets `shredded` on the sessions
-    /// registered at that moment (see [`Self::note_shredded`]). Ids only,
-    /// never plaintext.
+    /// bounded by live admissions: an entry exists only while an [`Admission`]
+    /// is alive, and its drop removes the entry when the admission finishes or
+    /// its future is cancelled, so notices cannot accumulate state. A shred
+    /// sets `shredded` on the sessions registered at that moment (see
+    /// [`Self::note_shredded`]). Ids only, never plaintext.
     inflight: StdMutex<HashMap<(String, String), InFlight>>,
 }
 impl Adapter {
@@ -200,8 +234,9 @@ impl Adapter {
     }
 
     /// Deregisters one admission and returns whether a notice arrived while
-    /// it was in flight. The caller then drops the session's retained
-    /// entries, including the one this admission just inserted.
+    /// it was in flight. Only [`Admission`]'s drop calls this; on `true` that
+    /// drop evicts the session's retained entries, including the one this
+    /// admission just inserted.
     fn finish_admission(&self, ch_project: &str, session_id: &str) -> bool {
         let mut in_flight = self
             .inflight
@@ -242,16 +277,11 @@ impl Adapter {
     ) -> Result<Prepared> {
         // Registered before any I/O: a notice that arrives while this
         // admission is between its reads and its retained insert flags the
-        // session, and the finish below drops the entry after it lands.
-        let ch_project = chunk.project_id.clone();
-        let session = chunk.session_id.clone();
-        self.begin_admission(&ch_project, &session);
-        let prepared = self.prepare_chunk(project, chunk, objects).await;
-        if self.finish_admission(&ch_project, &session) {
-            self.retention
-                .evict_replay_session(&ch_project, &session, self.clock.now());
-        }
-        prepared
+        // session. The guard deregisters on drop, so a dropped future (client
+        // disconnect) releases the registration and applies the flagged
+        // eviction, exactly as a finished admission does.
+        let _admission = Admission::begin(self, &chunk.project_id, &chunk.session_id);
+        self.prepare_chunk(project, chunk, objects).await
     }
 
     async fn prepare_chunk(

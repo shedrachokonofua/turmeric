@@ -496,8 +496,10 @@ Replay lifecycle:
   including entries admitted while the notice is in flight, and reports
   `turmeric.ingest.quota_retained_bytes`. To catch an admission already
   preparing, each replica counts in-flight admissions per session — ids-only
-  coordination state bounded by in-flight chunks, like the per-chunk
-  publication locks, not retained metadata — and a notice flags the admissions
+  coordination state bounded by live admissions, like the per-chunk publication
+  locks, not retained metadata; a cancelled admission (client disconnect)
+  releases its registration when its future is dropped, including any flagged
+  eviction — and a notice flags the admissions
   registered at that moment. An admission that was flagged drops the
   session's retained entries after inserting its own, so neither the shared
   budget nor LRU order can lose the shred; the flag disappears when the last
