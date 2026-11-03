@@ -75,6 +75,7 @@ impl MigrationLock {
     /// between statements of a migration that runs on another server, so a
     /// severed backend stops the migrator before another one proceeds.
     pub async fn ensure(&mut self) -> Result<()> {
+        let backend = self.backend;
         let connection = self.connection()?;
         // `pg_advisory_lock_held` only accepts a 32-bit key, so ownership of
         // the 64-bit key is read from the lock table for this backend.
@@ -88,7 +89,7 @@ impl MigrationLock {
                   AND granted
             )",
         )
-        .bind(self.backend)
+        .bind(backend)
         .bind(MIGRATION_LOCK)
         .fetch_one(&mut *connection)
         .await?;
