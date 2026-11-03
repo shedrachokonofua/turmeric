@@ -214,3 +214,17 @@ test("Taskfile e2e builds Caddy with local edge module when xcaddy is present", 
   expect(caddyBuildCmd).toContain("edge/caddy");
 });
 
+
+test("system jobs retry runner teardown instead of failing the merge request", () => {
+  // The Kubernetes runner has destroyed the e2e pod mid-job (CNI/pod-sandbox
+  // errors, "container not found"); retry only infrastructure failures, never
+  // a script failure, so a red test still fails the merge request.
+  expect(ci[".on-system"].retry).toEqual({
+    max: 2,
+    when: ["runner_system_failure", "unknown_failure"],
+  });
+  expect(ci.e2e.extends).toContain(".on-system");
+  expect(ci["runtime-budget"].extends).toContain(".on-system");
+  expect(ci.e2e.retry).toBeUndefined();
+  expect(ci["runtime-budget"].retry).toBeUndefined();
+});
