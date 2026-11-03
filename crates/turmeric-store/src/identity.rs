@@ -113,9 +113,9 @@ pub(crate) async fn process(
 ) -> Result<()> {
     let retention = TimeDelta::try_days(i64::from(retention_days))
         .context("project.retention_days is out of range")?;
-    // Walk every attempt in event order: one lock, one FINAL read and one
-    // insert per message. Repeated attempts collapse only when the in-memory
-    // mapping already satisfies the later attempt.
+    // Walk every attempt in event order: one lock, chunked FINAL reads and
+    // one insert per message. Repeated attempts collapse only when the
+    // in-memory mapping already satisfies the later attempt.
     let mut pairs: Vec<Pair<'_>> = Vec::new();
     for event in &batch.events {
         if event
@@ -210,10 +210,7 @@ pub(crate) async fn process(
     // (as before) but stays invisible to the rest of the batch.
     let now = Utc::now();
     for pair in &pairs {
-        let existing = current
-            .get(pair.anon)
-            .copied()
-            .filter(|row| row.expire_at > now);
+        let existing = current.get(pair.anon).copied();
         // An unchanged mapping with enough life left needs no rewrite.
         if let Some(existing) = existing
             && existing.person_id == pair.person
@@ -221,10 +218,7 @@ pub(crate) async fn process(
         {
             continue;
         }
-        let target = current
-            .get(pair.person)
-            .copied()
-            .filter(|row| row.expire_at > now);
+        let target = current.get(pair.person).copied();
         let reason = if (pair.anon != pair.person
             && existing.is_some_and(|row| row.person_id == pair.anon))
             || target.is_some_and(|row| row.person_id != pair.person)
@@ -236,9 +230,7 @@ pub(crate) async fn process(
             && existing.is_none()
             && current
                 .iter()
-                .filter(|(id, row)| {
-                    row.expire_at > now && row.person_id == pair.person && **id != pair.person
-                })
+                .filter(|(id, row)| row.person_id == pair.person && **id != pair.person)
                 .count() as u64
                 >= MAX_ALIASES
         {
@@ -265,7 +257,7 @@ pub(crate) async fn process(
             }
         }
         let self_needed = !matches!(
-            current.get(pair.person).copied().filter(|row| row.expire_at > now),
+            current.get(pair.person).copied(),
             Some(row) if row.person_id == pair.person && row.expire_at >= expire_at
         );
         if self_needed {
