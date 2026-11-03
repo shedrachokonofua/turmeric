@@ -1,6 +1,7 @@
 import { spawn, execFileSync, type ChildProcess } from "node:child_process";
-import { mkdirSync, openSync, closeSync, existsSync, writeFileSync, renameSync } from "node:fs";
-import { resolve, dirname } from "node:path";
+import { mkdirSync, openSync, closeSync, existsSync, writeFileSync, renameSync, mkdtempSync, rmSync } from "node:fs";
+import { join, resolve, dirname } from "node:path";
+import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
@@ -46,6 +47,7 @@ export default async function globalSetup() {
       await exited;
       clearTimeout(timer);
     }));
+    rmSync(readerDir, { recursive: true, force: true });
   };
   const caddyBin = process.env.TURMERIC_CADDY_BIN;
   const caddyAvailable = caddyBin !== undefined && existsSync(caddyBin);
@@ -57,6 +59,10 @@ export default async function globalSetup() {
   } else {
     delete process.env.TURMERIC_E2E_EDGE_SKIP;
   }
+  // Reader passwords stay out of the checkout and the Docker build context:
+  // the manifest lives in a private temp directory that teardown removes after
+  // the API has stopped.
+  const readerDir = mkdtempSync(join(tmpdir(), "turmeric-e2e-readers-"));
   try {
     // Fixture-only KEK, inherited by ingest and API; production keys stay external.
     process.env.TURMERIC_REPLAY_KEKS ??= "e2e=AUqmfKqmjjmvOBRJ5fhvLMtS5kgBJjHVSbOXXPycSsA";
@@ -68,7 +74,7 @@ export default async function globalSetup() {
     // The API starts with an empty, valid manifest and reloads the same path
     // after clickhouse-sync prints the provisioned passwords. This exercises
     // credential replacement without a process restart.
-    const manifest = resolve(dir, "reader-credentials.json");
+    const manifest = join(readerDir, "reader-credentials.json");
     const writeManifest = (body: unknown) => {
       const staging = `${manifest}.staging`;
       writeFileSync(staging, JSON.stringify(body), { mode: 0o600 });

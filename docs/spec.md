@@ -776,10 +776,13 @@ reaches Caddy only through `TURMERIC_E2E_PROJECT_B_ID` and
 `TURMERIC_E2E_PROJECT_B_EDGE_CREDENTIAL`. The Caddyfile carries no static
 project, token, signing key or credential. `turmeric bootstrap clickhouse-sync
 --rotate --project <ch_project_id>` provisions and prints a fresh password for
-each project. The harness starts the API with an empty temporary reader
-manifest, points `TURMERIC_CLICKHOUSE_READERS` at it, then replaces the same
-file with the latest passwords; the running API reloads it before the next
-project read, so mounted credentials reach the event and replay routes (§10).
+each project. The harness starts the API with an empty reader manifest in a
+private temporary directory (directory mode 0700, file mode 0600), points
+`TURMERIC_CLICKHOUSE_READERS` at it, then replaces the file with the latest
+passwords; the running API reloads it before the next project read, so mounted
+credentials reach the event and replay routes (§10). Teardown removes the
+directory after the API stops; no manifest is written under the checkout or the
+Docker build context.
 
 Implemented in M4: orgs, members and the four roles, hashed API tokens,
 signing keys with rotation and explicit revocation, database edge credentials,
@@ -935,8 +938,11 @@ passwords.
 The shared `turmeric_ro` profile sets readonly=1, 120-second execution, 10 GB
 memory, one billion scanned rows, ten million result rows and overflow=throw.
 The hourly quota bounds read_rows (ten billion), read_bytes (100 GB) and
-query_selects (10,000). Aether tunes the constants in `turmeric-chaccess`, or
-applies overrides after sync (the next sync reasserts constants). Only SELECT
+query_selects (100,000). Project reads run as this user, so the live UI's
+polling (events every 2 seconds, counts every 10) costs about 2,160 selects per
+open dashboard per hour; 100,000 admits roughly 46 such dashboards per project
+per hour. Aether tunes the constants in `turmeric-chaccess`, or applies
+overrides after sync (the next sync reasserts constants). Only SELECT
 on enumerated `turmeric` tables is granted, never `person_distinct_id` or
 `turmeric.*`; source privileges are explicitly revoked. Base
 tables are enumerated at every provision; synchronize before exposing newly
@@ -1063,7 +1069,11 @@ parallel quota route.
 `deploy/acceptance/api.sh` is the full HTTP acceptance for this surface:
 bootstrap, org/project/member/edge-credential creation, edge-config and signing
 rotation, the two-org isolation matrix, viewer 403, revoked 401, replay
-`DELETE` 403 versus 204, and audit coverage.
+`DELETE` 403 versus 204, and audit coverage. Each project it creates gets its
+reader provisioned by `clickhouse-sync`; the password is merged into
+`TURMERIC_READERS`, the mounted manifest the API loads, before the first
+project read. The API must already be running with that file present;
+`{"projects":{}}` is valid.
 
 `TURMERIC_REQUIRE_SERVICES=1 bun run e2e/data-path.ts` composes the M4 data
 path against real Postgres, JetStream and ClickHouse. It launches API, ingest

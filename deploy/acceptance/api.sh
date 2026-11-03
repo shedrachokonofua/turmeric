@@ -3,16 +3,23 @@
 #
 # Needs a running `turmeric api` with [control] and object storage, plus the
 # `turmeric` binary configured against the same database (for the platform
-# bootstrap token), curl and node.
+# bootstrap token), curl and node. The API loads one project-reader manifest
+# (`clickhouse.readers`) that must already exist when it starts;
+# `{"projects":{}}` is valid. TURMERIC_READERS names that file. Each project
+# this run creates has its reader provisioned with `bootstrap clickhouse-sync`,
+# and its password is merged into the file before the first project read; the
+# API reloads it. Project reads never use the writer credentials.
 #
 #   TURMERIC_API_URL=http://127.0.0.1:8082 \
 #   TURMERIC_CONFIG=/path/turmeric.toml \
+#   TURMERIC_READERS=/path/readers.json \
 #   TURMERIC_BIN=target/debug/turmeric deploy/acceptance/api.sh
 set -euo pipefail
 
 api=${TURMERIC_API_URL:-http://127.0.0.1:8082}
 bin=${TURMERIC_BIN:-turmeric}
 config=${TURMERIC_CONFIG:-turmeric.toml}
+readers=${TURMERIC_READERS:?set TURMERIC_READERS to the manifest file the API loads}
 suffix="$(date +%s)-$$"
 resp="$(mktemp)"
 trap 'rm -f "$resp"' EXIT
@@ -54,6 +61,32 @@ bootstrap() {
   "$bin" --config "$config" bootstrap "$@"
 }
 
+# Provisions one project's reader and merges its password into the manifest the
+# API loads. `clickhouse-sync` prints a password only for a user it creates, so
+# a project whose reader already existed fails here rather than reusing a
+# password this script never saw.
+publish_reader() {
+  local ch_project=$1 out password
+  out=$(bootstrap clickhouse-sync --project "$ch_project")
+  password=$(printf '%s\n' "$out" | sed -n 's/^clickhouse_password=//p' | tail -n 1)
+  [ -n "$password" ] || fail "clickhouse-sync printed no password for $ch_project"
+  READER_CH_PROJECT=$ch_project READER_PASSWORD=$password node -e '
+    const fs = require("fs");
+    const path = process.argv[1];
+    let document = { projects: {} };
+    try {
+      document = JSON.parse(fs.readFileSync(path, "utf8"));
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+    }
+    document.projects[process.env.READER_CH_PROJECT] = { password: process.env.READER_PASSWORD };
+    const staging = `${path}.${process.pid}.tmp`;
+    fs.writeFileSync(staging, JSON.stringify(document) + "\n", { mode: 0o600 });
+    fs.renameSync(staging, path);
+  ' "$readers"
+  echo "ok reader provisioned for $ch_project"
+}
+
 org_a_slug="acceptance-a-$suffix"
 org_b_slug="acceptance-b-$suffix"
 org_a_id=$(bootstrap org create --slug "$org_a_slug" --name "Acceptance A" |
@@ -77,6 +110,8 @@ expect "create project B" 201 "$(http POST "/api/v1/orgs/$org_b_id/projects" "$p
   "{\"slug\":\"acceptance-b\",\"name\":\"B\",\"ch_project_id\":\"acceptance-b-ch-$suffix\",\"origins\":[\"https://acceptance-b.test\"]}")"
 project_b_id=$(jget project id)
 ch_b=$(jget project ch_project_id)
+publish_reader "$ch_a"
+publish_reader "$ch_b"
 
 expect "add viewer" 201 "$(http POST "/api/v1/orgs/$org_a_id/members" "$platform" \
   '{"user_id":"acceptance-viewer","email":"acceptance-viewer@example.test","role":"viewer"}')"

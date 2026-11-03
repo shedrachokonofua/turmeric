@@ -96,8 +96,11 @@ pub const QUOTA_INTERVAL_SECS: u64 = 3_600;
 pub const QUOTA_MAX_READ_ROWS: u64 = 10_000_000_000;
 /// Maximum `read_bytes` per quota interval.
 pub const QUOTA_MAX_READ_BYTES: u64 = 100_000_000_000;
-/// Maximum `query_selects` per quota interval.
-pub const QUOTA_MAX_QUERY_SELECTS: u64 = 10_000;
+/// Maximum `query_selects` per quota interval. Project reads run as this user,
+/// so they are charged here: the live UI polls events every 2 seconds and
+/// counts every 10, about 2,160 selects per open dashboard per hour. 100,000
+/// admits roughly 46 such dashboards per project per hour.
+pub const QUOTA_MAX_QUERY_SELECTS: u64 = 100_000;
 
 /// A test-only profile/quota variant. Production provisioning always uses the
 /// crate constants; the isolation suite uses a tiny quota to prove ClickHouse

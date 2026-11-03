@@ -11,5 +11,6 @@ dist/
 test-results/
 playwright-report/
 /.caddy/
-deploy/dev/readers.json
+# Dev reader manifest: project passwords and seed.sh's staging copy.
+deploy/dev/readers.json*
 /.gocache/
