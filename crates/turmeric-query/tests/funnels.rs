@@ -907,7 +907,7 @@ async fn real_clickhouse_funnel_breakdown_timing_topn_isolation() {
     assert_eq!(group_for(&groups, &BreakdownDimension::Other), [2, 2, 2]);
 
     // Project isolation: the same breakdown sees only the other project.
-    let isolated = run(&by_event, &iso, &reader_iso).await;
+    let isolated = run(&by_event_input, &iso, &reader_iso).await;
     let groups = grouped(&isolated);
     assert_eq!(groups.len(), 1);
     assert_eq!(
