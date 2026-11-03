@@ -1,4 +1,6 @@
 #![allow(dead_code)] // Each test binary includes this module and uses a subset.
+use turmeric_api::AppState;
+
 
 use turmeric_control::{Actor, Control, NewApiToken, NewProject, ProjectSettings, Role, Scope};
 
