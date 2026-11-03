@@ -1,6 +1,6 @@
 //! Read-time identity. Writes require a cross-process project lock, not dictionary
 //! reads: dictionaries are eventually refreshed and cannot enforce merge guards.
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::{Context as _, Result};
 use chrono::{DateTime, TimeDelta, Timelike, Utc};
@@ -170,9 +170,10 @@ pub(crate) async fn process(
     }
 
     let mut ids: Vec<&str> = Vec::with_capacity(pairs.len() * 2);
+    let mut seen: HashSet<&str> = HashSet::with_capacity(pairs.len() * 2);
     for pair in &pairs {
         for id in [pair.anon, pair.person] {
-            if !ids.contains(&id) {
+            if seen.insert(id) {
                 ids.push(id);
             }
         }
