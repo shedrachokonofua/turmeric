@@ -81,9 +81,7 @@ impl MigrationLock {
         // the 64-bit key is read from the lock table for this backend. The
         // halves are masked, not cast: the high half does not fit in a signed
         // 32-bit integer.
-        let classid = i32::from_ne_bytes(
-            ((MIGRATION_LOCK as u64 >> 32) as u32).to_ne_bytes(),
-        );
+        let classid = i32::from_ne_bytes(((MIGRATION_LOCK as u64 >> 32) as u32).to_ne_bytes());
         let objid = i32::from_ne_bytes((MIGRATION_LOCK as u32).to_ne_bytes());
         let held: bool = sqlx::query_scalar(
             "SELECT EXISTS (
