@@ -298,3 +298,17 @@ pub(crate) async fn process(
     tx.commit().await?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::identity_hash;
+
+    #[test]
+    fn identity_hash_matches_clickhouse_hex() {
+        // ClickHouse `hex(SHA256('abc'))`, uppercase.
+        assert_eq!(
+            identity_hash("abc"),
+            "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD"
+        );
+    }
+}
