@@ -90,6 +90,7 @@ impl MigrationLock {
                   AND pid = $1
                   AND classid = $2
                   AND objid = $3
+                  AND objsubid = 1
                   AND granted
             )",
         )
