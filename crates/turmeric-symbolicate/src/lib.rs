@@ -19,19 +19,22 @@
 //! Cache defaults to 8 MiB, leaving room in the worker's ~100 MiB RSS budget.
 //! It retains flattened 24-byte tokens, not source contents or the parser's map.
 //! Each token indexes per-entry `Arc<str>` source and name tables that hold
-//! only the strings its mappings reference, so a name repeated by tokens costs
-//! four bytes, not a string, and an unreferenced source or name is never copied.
-//! Accounted bytes include entry/key storage, all vector capacities and those
-//! interned tables. A map whose referenced strings exceed the cache budget is
-//! `OversizedMap` before those strings are copied. Oversized token lists are
-//! used once but never cached; zero disables caching. Raw input is capped at
-//! 16 MiB before parsing and maps over [`MAX_MAP_TOKENS`] mappings are
-//! `OversizedMap` before flattening, which bounds one parse's flatten cost.
-//! Transient parser allocations are not part of the retained-cache budget. Only
-//! regular v3 maps are supported;
-//! indexed and Hermes maps are `InvalidMap` and stay raw. Entries expire 30 seconds
-//! after loading, independently of LRU hits. The next lookup reloads storage;
-//! replacement, deletion and storage failures never reuse an expired map.
+//! only the raw strings its mappings reference, so a name repeated by tokens
+//! costs four bytes, not a string, and an unreferenced source or name is never
+//! copied. A map's nonempty `sourceRoot` is retained once and joined onto
+//! referenced sources at lookup, so original paths and fingerprints keep it.
+//! Accounted bytes include entry/key storage, all vector capacities, the root
+//! and those interned tables. A map whose root plus referenced strings exceed
+//! the cache budget is `OversizedMap` before those strings are copied.
+//! Oversized token lists are used once but never cached; zero disables
+//! caching. Raw input is capped at 16 MiB before parsing and maps over
+//! [`MAX_MAP_TOKENS`] mappings are `OversizedMap` before flattening, which
+//! bounds one parse's flatten cost. Transient parser allocations are not part
+//! of the retained-cache budget. Only regular v3 maps are supported;
+//! indexed and Hermes maps are `InvalidMap` and stay raw. Entries expire 30
+//! seconds after loading, independently of LRU hits. The next lookup reloads
+//! storage; replacement, deletion and storage failures never reuse an expired
+//! map.
 //!
 //! The worker preloads bounded artifact bytes asynchronously through
 //! [`Artifacts::load_map`], implements [`Artifacts::map`] over that snapshot,
@@ -101,8 +104,8 @@ pub enum Reason {
     /// Storage failed. The caller may retry the same record later.
     Unavailable,
     /// Raw map exceeds `MAX_MAP_BYTES`, holds more than `MAX_MAP_TOKENS`
-    /// mappings, or its referenced source and name strings exceed the cache
-    /// budget; it was never flattened or cached.
+    /// mappings, or its root plus referenced source and name strings exceed the
+    /// cache budget; it was never flattened or cached.
     OversizedMap,
     /// Frame URL or stored `sourceMappingURL` is not an absolute HTTP(S) URL.
     InvalidUrl,
@@ -176,12 +179,15 @@ struct Token {
 struct Entry {
     key: String,
     tokens: Vec<Token>,
-    /// Source paths referenced by a mapping, interned once. Indices are dense,
-    /// not the map's own source ids.
+    /// Raw source paths referenced by a mapping, interned once. Indices are
+    /// dense, not the map's own source ids.
     sources: Vec<Arc<str>>,
     /// Symbol names referenced by a mapping, interned once. Indices are dense,
     /// not the map's own name ids.
     names: Vec<Arc<str>>,
+    /// The map's nonempty `sourceRoot`, retained once and joined onto
+    /// referenced sources at lookup so original paths keep it.
+    source_root: Option<Arc<str>>,
     bytes: usize,
     loaded_at: Instant,
 }
@@ -191,24 +197,35 @@ impl Entry {
     /// the token maps nowhere.
     fn original(&self, token: &Token) -> Option<Original> {
         let source = self.sources.get(token.source as usize)?;
-        // An empty source is the parser's stand-in for a missing one (`null`
-        // in the sources array). The previous lookup treated that as no mapping.
-        if source.is_empty() {
-            return None;
-        }
-        let function = self.names.get(token.function as usize).and_then(|name| {
-            if name.is_empty() {
-                None
-            } else {
-                Some(name.to_string())
-            }
-        });
         Some(Original {
-            source: source.to_string(),
-            function,
+            source: match &self.source_root {
+                Some(root) => rooted_source(root, source),
+                None => source.to_string(),
+            },
+            function: self
+                .names
+                .get(token.function as usize)
+                .map(|name| name.to_string()),
             line: token.src_line,
             column: token.src_col,
         })
+    }
+}
+
+/// `sourceRoot` semantics of the pinned parser: a relative source joins the
+/// root (one trailing slash removed), while an absolute path or URL keeps
+/// itself. Applying it at lookup keeps original paths and fingerprints
+/// unchanged without copying the root onto every source.
+fn rooted_source(root: &str, source: &str) -> String {
+    let root = root.strip_suffix('/').unwrap_or(root);
+    let absolute = !source.is_empty()
+        && (source.starts_with('/')
+            || source.starts_with("http:")
+            || source.starts_with("https:"));
+    if absolute {
+        source.to_owned()
+    } else {
+        format!("{root}/{source}")
     }
 }
 
@@ -376,17 +393,14 @@ fn parse(key: String, bytes: &[u8]) -> Result<Entry, Reason> {
     if count > MAX_MAP_TOKENS {
         return Err(Reason::OversizedMap);
     }
-    // Embedded sources are never retained, and a nonempty `sourceRoot` makes
-    // the parser keep a second, prefixed copy of every source. Drop both
-    // before walking tokens: `get_source` then borrows the original source
-    // string. Only present contents are cleared; `set_source_contents` copies
-    // a missing slot's stand-in, which would duplicate every absent source.
+    // Embedded sources are never retained. Only present contents are cleared;
+    // `set_source_contents` copies a missing slot's stand-in, which would
+    // duplicate every absent source.
     for index in 0..map.get_source_count() {
         if map.get_source_contents(index).is_some() {
             map.set_source_contents(index, None);
         }
     }
-    map.set_source_root(None::<&str>);
     let mut tokens = Vec::with_capacity(count);
     let mut source_of: Vec<Option<u32>> = Vec::new();
     let mut name_of: Vec<Option<u32>> = Vec::new();
@@ -424,9 +438,23 @@ fn parse(key: String, bytes: &[u8]) -> Result<Entry, Reason> {
     tokens.sort_by_key(|t| (t.line, t.column));
     let source_ids = referenced_ids(&source_of, sources_used);
     let name_ids = referenced_ids(&name_of, names_used);
+    // A nonempty `sourceRoot` makes the parser keep a prefixed copy of every
+    // source, referenced or not. Retain the root once, drop that table, and
+    // join the root onto referenced sources at lookup. A map with no mapped
+    // token keeps no root. The root copy itself is bounded before it is made.
+    let source_root = if source_ids.is_empty() {
+        None
+    } else {
+        let root = map.get_source_root().filter(|root| !root.is_empty());
+        if root.is_some_and(|root| root.len() > DEFAULT_CACHE_BYTES) {
+            return Err(Reason::OversizedMap);
+        }
+        root.map(Arc::<str>::from)
+    };
+    map.set_source_root(None::<&str>);
     // The strings themselves are copied only after this check, and only for ids
     // a mapping referenced. Their lengths are already in the parser's tables.
-    let mut referenced = 0usize;
+    let mut referenced = source_root.as_ref().map_or(0, |root| root.len());
     for index in &source_ids {
         referenced = referenced.saturating_add(map.get_source(*index).unwrap_or("").len());
     }
@@ -436,20 +464,30 @@ fn parse(key: String, bytes: &[u8]) -> Result<Entry, Reason> {
     if referenced > DEFAULT_CACHE_BYTES {
         return Err(Reason::OversizedMap);
     }
-    let sources = intern(&source_ids, |index| map.get_source(index));
-    let names = intern(&name_ids, |index| map.get_name(index));
+    let sources: Vec<Arc<str>> = source_ids
+        .iter()
+        .map(|index| Arc::<str>::from(map.get_source(*index).unwrap_or("")))
+        .collect();
+    let names: Vec<Arc<str>> = name_ids
+        .iter()
+        .map(|index| Arc::<str>::from(map.get_name(*index).unwrap_or("")))
+        .collect();
     drop(map);
     let bytes = size_of::<Entry>()
         + 2 * size_of::<usize>()
         + key.capacity()
         + tokens.capacity() * size_of::<Token>()
         + interned_bytes(&sources, sources.capacity())
-        + interned_bytes(&names, names.capacity());
+        + interned_bytes(&names, names.capacity())
+        + source_root
+            .as_ref()
+            .map_or(0, |root| 2 * size_of::<usize>() + root.len());
     Ok(Entry {
         key,
         tokens,
         sources,
         names,
+        source_root,
         bytes,
         loaded_at: Instant::now(),
     })
@@ -482,15 +520,6 @@ fn referenced_ids(seen: &[Option<u32>], used: u32) -> Vec<u32> {
         }
     }
     ids
-}
-
-/// One `Arc<str>` per dense id, in dense order. A missing id (the parser
-/// rejected it, or it was out of range) becomes an empty string, which lookup
-/// reports as no mapping.
-fn intern<'a>(ids: &[u32], lookup: impl Fn(u32) -> Option<&'a str>) -> Vec<Arc<str>> {
-    ids.iter()
-        .map(|id| Arc::<str>::from(lookup(*id).unwrap_or("")))
-        .collect()
 }
 
 /// Accounted bytes of one interned table: its slots plus each `Arc` header and
@@ -569,7 +598,11 @@ fn fingerprint(exception_type: &str, message: &str, frames: &[Frame]) -> String 
 
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT_CACHE_BYTES, MAX_MAP_BYTES, MAX_MAP_TOKENS, Reason, parse};
+    use std::mem::size_of;
+    use super::{
+        DEFAULT_CACHE_BYTES, Frame, IngestedStackFrame, MAX_MAP_BYTES, MAX_MAP_TOKENS, Reason,
+        Token, fingerprint, parse,
+    };
 
     /// A regular v3 map with `count` mappings on generated line 0, one column
     /// apart, all at the same original position and name. Each segment is
@@ -613,6 +646,13 @@ mod tests {
             "{} accounted bytes for {TOKENS} tokens",
             entry.bytes
         );
+        // The ratio above rounds down, so also bound the non-token share: it is
+        // fixed per-entry storage, not extra per-token cost.
+        assert!(
+            entry.bytes <= TOKENS * size_of::<Token>() + 4096,
+            "{} accounted bytes for {TOKENS} tokens",
+            entry.bytes
+        );
     }
 
     /// `names` holds millions of strings and `mappings` is empty, so no token
@@ -637,6 +677,7 @@ mod tests {
         assert!(entry.tokens.is_empty());
         assert!(entry.names.is_empty());
         assert!(entry.sources.is_empty());
+        assert!(entry.source_root.is_none());
         assert!(
             entry.bytes < 4096,
             "{} bytes retained for no mappings",
@@ -644,8 +685,8 @@ mod tests {
         );
     }
 
-    /// One mapping, one short source, and `sourceRoot` long enough that
-    /// prefixing every source would copy it onto each unused source too.
+    /// One mapping, one short source, and `sourceRoot` long enough that the
+    /// parser's prefixed copy of every source would dominate memory.
     fn map_with_bloated_source_root() -> Vec<u8> {
         let root = "x".repeat(1_048_576);
         let mut sources = String::from(r#""app.js""#);
@@ -668,9 +709,59 @@ mod tests {
         assert_eq!(&*entry.sources[0], "app.js");
         assert!(entry.names.is_empty());
         let original = entry.original(&entry.tokens[0]).expect("mapped");
-        assert_eq!(original.source, "app.js");
+        assert_eq!(original.source, format!("{}/app.js", "x".repeat(1_048_576)));
         assert_eq!((original.line, original.column), (1, 1));
         assert!(original.function.is_none());
+        // The root is retained once, not once per source.
+        assert!(
+            entry.bytes < 1_048_576 + 4096,
+            "{} accounted bytes",
+            entry.bytes
+        );
+    }
+
+    fn map_with_source_root(root: &str) -> Vec<u8> {
+        format!(
+            r#"{{"version":3,"sourceRoot":"{root}","sources":["index.ts"],"names":["render"],"mappings":"AAAAA"}}"#
+        )
+        .into_bytes()
+    }
+
+    #[test]
+    fn parse_keeps_source_root_in_original_paths() {
+        let mut originals = Vec::new();
+        for root in ["src/checkout", "src/receipt/"] {
+            let entry = parse(
+                "sourcemaps/p/r/assets/index.js.map".into(),
+                &map_with_source_root(root),
+            )
+            .expect("parses");
+            let original = entry.original(&entry.tokens[0]).expect("mapped");
+            assert_eq!(original.function.as_deref(), Some("render"));
+            originals.push(original);
+        }
+        let sources: Vec<&str> = originals.iter().map(|o| o.source.as_str()).collect();
+        assert_eq!(sources, ["src/checkout/index.ts", "src/receipt/index.ts"]);
+        // The v1 fingerprint hashes original sources, so the roots keep
+        // otherwise identical errors in distinct groups.
+        let frames: Vec<Frame> = originals
+            .into_iter()
+            .map(|original| Frame {
+                raw: IngestedStackFrame {
+                    url: "https://app.test/assets/index.js".into(),
+                    function: "minified".into(),
+                    line: Some(1),
+                    column: Some(1),
+                },
+                in_app: true,
+                original: Some(original),
+                reason: None,
+            })
+            .collect();
+        assert_ne!(
+            fingerprint("TypeError", "", std::slice::from_ref(&frames[0])),
+            fingerprint("TypeError", "", std::slice::from_ref(&frames[1]))
+        );
     }
 
     #[test]
