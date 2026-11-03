@@ -1882,7 +1882,9 @@ async fn identity_writes_one_part_per_authenticated_batch() {
     payload.token_user = Some("u1".into());
     let mut base = payload.events[0].clone();
     // Fractional seconds exercise the second-precision expire_at column.
-    base.ts = "2026-10-20T12:00:00.123Z".parse().unwrap();
+    base.ts = "2026-10-20T12:00:00.123Z"
+        .parse::<DateTime<Utc>>()
+        .unwrap();
     base.client_ts = base.ts;
     let mut events = Vec::with_capacity(50);
     for i in 0..50 {
@@ -1946,7 +1948,7 @@ async fn identity_writes_one_part_per_authenticated_batch() {
     let first = stored_mapping(&client, &project).await;
     assert_eq!(
         first.expire_at,
-        "2027-10-20T12:00:00Z".parse().unwrap(),
+        "2027-10-20T12:00:00Z".parse::<DateTime<Utc>>().unwrap(),
         "expiry is written at the column's second precision"
     );
 
