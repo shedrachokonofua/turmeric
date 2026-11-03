@@ -965,7 +965,8 @@ invalid document, an unknown project, or a project removed from the file
 fails closed. A malformed replacement also fails closed until repaired; it
 does not fall back to stale credentials. The error text contains no password.
 There is no fallback to the writer client, and query execution does not call
-`ensure_project` or `rotate_password`.
+`ensure_project` or `rotate_password`. A query already running keeps the client
+it was given until it ends; removing the ClickHouse user is `deprovision`'s job.
 
 The API path comes from `clickhouse.readers` or
 `TURMERIC_CLICKHOUSE_READERS`; requests cannot choose another path. Replacing,
@@ -1457,8 +1458,9 @@ credentials come from Postgres, never from the chart's ConfigMap. The API
 role requires `projectReaders.existingSecret` (key `credentials.json`) and
 mounts it; the chart does not render that Secret.
 `deploy/dev/seed.sh` (also `task dev:seed`) applies migrations, seeds the dev
-org, project, credentials and ClickHouse reader, and writes the gitignored
-`deploy/dev/readers.json` manifest the dev API loads. A second run is a no-op
+org, project, credentials and ClickHouse reader, and merges the dev project's
+entry into the gitignored `deploy/dev/readers.json` manifest the dev API loads,
+keeping every other project's entry. A second run is a no-op
 for identity and reader passwords; a running dev API reloads a changed file
 before its next project read.
 

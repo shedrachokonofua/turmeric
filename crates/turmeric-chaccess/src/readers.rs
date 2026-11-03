@@ -31,7 +31,9 @@
 //! project, or removing one therefore takes effect before the next project
 //! read without a process restart. A malformed replacement fails closed until
 //! a valid document is mounted. A project absent from the current file has no
-//! reader: that is the revocation.
+//! reader: that is the revocation. A client already handed to a running query
+//! keeps working until that query ends; dropping the ClickHouse user is
+//! [`crate::deprovision`]'s job.
 //!
 //! Routine `clickhouse-sync` preserves existing passwords, so adding a table
 //! or onboarding a project does not invalidate a running API.
@@ -180,6 +182,11 @@ fn stamp(path: &Path) -> Result<(SystemTime, u64)> {
     Ok((modified, metadata.len()))
 }
 
+/// The error for a poisoned manifest lock. It names no path or password.
+fn unavailable() -> Error {
+    Error::Readers("project-reader manifest is unavailable".into())
+}
+
 /// Builds ClickHouse clients for project readers.
 ///
 /// The URL is the deployment's ClickHouse HTTP endpoint. The user and
@@ -243,38 +250,36 @@ impl ReaderFactory {
         self.len() == 0
     }
 
-    /// Reloads a mounted document when its metadata changed. A failed reload
-    /// leaves the previous document in memory but fails this request closed;
-    /// the next request retries, and a malformed file never silently falls
-    /// back to stale credentials.
-    fn refresh(&self) -> Result<()> {
+    /// Runs `lookup` against the manifest current for this request.
+    ///
+    /// A mounted file is checked by stamp. A changed stamp is reloaded while
+    /// the write lock is held, and `lookup` runs under that same guard. Loads
+    /// and publishes are serialized, so a read started before a replacement
+    /// cannot publish over a newer document, and no request pairs a stamp check
+    /// from one generation with a lookup in another. A failed reload leaves the
+    /// previous document in memory but fails this request closed; the next
+    /// request retries.
+    fn lookup<T>(&self, lookup: impl FnOnce(&ReaderManifest) -> Result<T>) -> Result<T> {
         let Some(path) = &self.path else {
-            return Ok(());
+            let state = self.state.read().map_err(|_| unavailable())?;
+            return lookup(&state.manifest);
         };
-        let stamp = stamp(path)?;
+        let current = stamp(path)?;
         {
-            let state = self
-                .state
-                .read()
-                .map_err(|_| Error::Readers("project-reader manifest is unavailable".into()))?;
-            if state.stamp == Some(stamp) {
-                return Ok(());
+            let state = self.state.read().map_err(|_| unavailable())?;
+            if state.stamp == Some(current) {
+                return lookup(&state.manifest);
             }
         }
-        let manifest = ReaderManifest::load(path)?;
-        let mut state = self
-            .state
-            .write()
-            .map_err(|_| Error::Readers("project-reader manifest is unavailable".into()))?;
-        // Another reader may have refreshed the same file while this one was
-        // loading it. Keep the newer state rather than overwriting it with a
-        // document read from the same stamp.
-        if state.stamp == Some(stamp) {
-            return Ok(());
+        let mut state = self.state.write().map_err(|_| unavailable())?;
+        // Re-stat under the write lock: the stamp must describe the bytes read
+        // below, and another request may already have published this generation.
+        let current = stamp(path)?;
+        if state.stamp != Some(current) {
+            state.manifest = ReaderManifest::load(path)?;
+            state.stamp = Some(current);
         }
-        state.manifest = manifest;
-        state.stamp = Some(stamp);
-        Ok(())
+        lookup(&state.manifest)
     }
 
     /// The client authenticated as `turmeric_ro_<ch_project_id>`.
@@ -282,21 +287,18 @@ impl ReaderFactory {
     /// Missing, revoked (absent), and invalid project ids fail closed. The
     /// error does not contain the password or the file path.
     pub fn reader(&self, ch_project_id: &str) -> Result<Client> {
-        self.refresh()?;
         let user = user_name(ch_project_id)?;
-        let state = self
-            .state
-            .read()
-            .map_err(|_| Error::Readers("project-reader manifest is unavailable".into()))?;
-        let Some(password) = state.manifest.passwords.get(ch_project_id) else {
-            return Err(Error::Readers(
-                "no project-reader credential for this project".into(),
-            ));
-        };
-        Ok(Client::default()
-            .with_url(&self.url)
-            .with_user(user)
-            .with_password(password.as_str()))
+        self.lookup(|manifest| {
+            let Some(password) = manifest.passwords.get(ch_project_id) else {
+                return Err(Error::Readers(
+                    "no project-reader credential for this project".into(),
+                ));
+            };
+            Ok(Client::default()
+                .with_url(&self.url)
+                .with_user(user)
+                .with_password(password.as_str()))
+        })
     }
 }
 
@@ -412,6 +414,41 @@ mod tests {
             document(r#"{"acme-web":{"password":"after-repair"}}"#),
         )
         .unwrap();
+        assert!(factory.reader("acme-web").is_ok());
+    }
+
+    #[test]
+    fn a_removed_project_fails_on_the_next_request_and_a_re_added_one_resumes() {
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        let path = std::env::temp_dir().join(format!(
+            "turmeric-readers-removed-{}.json",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _cleanup = Cleanup(path.clone());
+        let both = document(&format!(
+            r#"{{"acme-web":{{"password":"{SENTINEL}"}},"other-web":{{"password":"other-password"}}}}"#
+        ));
+        std::fs::write(&path, &both).unwrap();
+        let factory = ReaderFactory::mounted("http://127.0.0.1:8123", path.as_path()).unwrap();
+        assert!(factory.reader("acme-web").is_ok());
+
+        std::fs::write(
+            &path,
+            document(r#"{"other-web":{"password":"other-password"}}"#),
+        )
+        .unwrap();
+        let err = factory.reader("acme-web").unwrap_err();
+        let rendered = format!("{err} {err:?}");
+        assert!(!rendered.contains(SENTINEL), "{rendered}");
+        assert!(factory.reader("other-web").is_ok());
+
+        std::fs::write(&path, &both).unwrap();
         assert!(factory.reader("acme-web").is_ok());
     }
 
