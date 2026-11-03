@@ -199,6 +199,55 @@ fn statements(sql: &str) -> impl Iterator<Item = &str> {
         .filter(|statement| !statement.is_empty())
 }
 
+/// SQL with line and block comments removed. Quoted strings are preserved, so
+/// a literal `--` or `/*` is not mistaken for a comment.
+fn strip_comments(sql: &str) -> String {
+    let mut code = String::with_capacity(sql.len());
+    let mut characters = sql.chars().peekable();
+    let mut quote: Option<char> = None;
+    while let Some(character) = characters.next() {
+        if let Some(delimiter) = quote {
+            code.push(character);
+            if character == '\\' {
+                if let Some(escaped) = characters.next() {
+                    code.push(escaped);
+                }
+            } else if character == delimiter {
+                quote = None;
+            }
+            continue;
+        }
+        match character {
+            '\'' | '"' | '`' => {
+                quote = Some(character);
+                code.push(character);
+            }
+            '-' if characters.peek() == Some(&'-') => {
+                characters.next();
+                for character in characters.by_ref() {
+                    if character == '\n' {
+                        code.push('\n');
+                        break;
+                    }
+                }
+            }
+            '/' if characters.peek() == Some(&'*') => {
+                characters.next();
+                let mut previous = '\0';
+                for character in characters.by_ref() {
+                    if previous == '*' && character == '/' {
+                        break;
+                    }
+                    previous = character;
+                }
+                code.push(' ');
+            }
+            _ => code.push(character),
+        }
+    }
+    code
+}
+
 /// Statements sent to ClickHouse for a migration. Legacy migrations replace a
 /// materialized view with `DROP VIEW` + `CREATE MATERIALIZED VIEW`. Replaying
 /// those under concurrent migrators can leave a view missing if a request
@@ -207,7 +256,11 @@ fn statements(sql: &str) -> impl Iterator<Item = &str> {
 /// convergent, so a repeated or delayed statement cannot undo another
 /// migrator's work. Any other destructive statement is rejected.
 fn effective_statements(migration: &Migration) -> Result<Vec<String>> {
-    let raw: Vec<&str> = statements(migration.sql).collect();
+    let raw: Vec<String> = statements(migration.sql)
+        .map(strip_comments)
+        .map(|statement| statement.trim().to_owned())
+        .filter(|statement| !statement.is_empty())
+        .collect();
     let replaced: Vec<&str> = raw
         .iter()
         .filter_map(|statement| dropped_view(statement))
@@ -218,7 +271,7 @@ fn effective_statements(migration: &Migration) -> Result<Vec<String>> {
             continue;
         }
         if let Some(name) = created_view(statement) {
-            effective.push((*statement).to_owned());
+            effective.push(statement.clone());
             if replaced.contains(&name) {
                 let select = view_select(statement).with_context(|| {
                     format!(
@@ -240,7 +293,7 @@ fn effective_statements(migration: &Migration) -> Result<Vec<String>> {
                 migration.name
             );
         }
-        effective.push((*statement).to_owned());
+        effective.push(statement.clone());
     }
     for name in replaced {
         ensure!(
@@ -330,54 +383,12 @@ mod tests {
         assert_ne!(checksum("CREATE A;"), checksum("CREATE A ;"));
     }
 
-    /// SQL with line and block comments removed and whitespace collapsed, so
-    /// the guard sees statements rather than comment prose, comments between
-    /// keywords or line wrapping. Quoted strings are left intact.
+    /// SQL with comments removed and whitespace collapsed, so the guard sees
+    /// statements rather than comment prose, comments between keywords or line
+    /// wrapping.
     fn normalized(sql: &str) -> String {
-        let mut code = String::with_capacity(sql.len());
-        let mut characters = sql.chars().peekable();
-        let mut quote: Option<char> = None;
-        while let Some(character) = characters.next() {
-            if let Some(delimiter) = quote {
-                code.push(character);
-                if character == '\\' {
-                    if let Some(escaped) = characters.next() {
-                        code.push(escaped);
-                    }
-                } else if character == delimiter {
-                    quote = None;
-                }
-                continue;
-            }
-            match character {
-                '\'' | '"' | '`' => {
-                    quote = Some(character);
-                    code.push(character);
-                }
-                '-' if characters.peek() == Some(&'-') => {
-                    characters.next();
-                    for character in characters.by_ref() {
-                        if character == '\n' {
-                            code.push('\n');
-                            break;
-                        }
-                    }
-                }
-                '/' if characters.peek() == Some(&'*') => {
-                    characters.next();
-                    let mut previous = '\0';
-                    for character in characters.by_ref() {
-                        if previous == '*' && character == '/' {
-                            break;
-                        }
-                        previous = character;
-                    }
-                    code.push(' ');
-                }
-                _ => code.push(character),
-            }
-        }
-        code.split_whitespace()
+        strip_comments(sql)
+            .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ")
             .to_ascii_uppercase()
