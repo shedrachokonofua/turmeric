@@ -225,10 +225,7 @@ mod tests {
     #[test]
     fn migrations_after_010_do_not_drop_views() {
         let mut checked = 0;
-        for migration in MIGRATIONS
-            .iter()
-            .filter(|migration| migration.version > 10)
-        {
+        for migration in MIGRATIONS.iter().filter(|migration| migration.version > 10) {
             checked += 1;
             let sql = normalized(migration.sql);
             assert!(

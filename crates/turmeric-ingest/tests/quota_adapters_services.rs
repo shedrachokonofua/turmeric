@@ -107,9 +107,7 @@ async fn services() -> Option<(Storage, jetstream::Context, Client, String)> {
     .await
     .expect("stream exists");
     let clickhouse = turmeric_store::client(&clickhouse, "default", "");
-    let control = Control::connect(&database)
-        .await
-        .expect("connects control");
+    let control = Control::connect(&database).await.expect("connects control");
     turmeric_store::migrate(&clickhouse, &control)
         .await
         .expect("schema migrates");
