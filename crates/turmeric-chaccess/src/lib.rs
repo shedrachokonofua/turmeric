@@ -96,10 +96,11 @@ pub const QUOTA_INTERVAL_SECS: u64 = 3_600;
 pub const QUOTA_MAX_READ_ROWS: u64 = 10_000_000_000;
 /// Maximum `read_bytes` per quota interval.
 pub const QUOTA_MAX_READ_BYTES: u64 = 100_000_000_000;
-/// Maximum `query_selects` per quota interval. Project reads run as this user,
-/// so they are charged here: the live UI polls events every 2 seconds and
-/// counts every 10, about 2,160 selects per open dashboard per hour. 100,000
-/// admits roughly 46 such dashboards per project per hour.
+/// Maximum `query_selects` per quota interval, for each project reader. The
+/// quota is keyed by user name, so the counters are per project. Project reads
+/// run as this user, so they are charged here: the live UI polls events every 2
+/// seconds and counts every 10, about 2,160 selects per open dashboard per
+/// hour. 100,000 admits roughly 46 such dashboards per project per hour.
 pub const QUOTA_MAX_QUERY_SELECTS: u64 = 100_000;
 
 /// A test-only profile/quota variant. Production provisioning always uses the
@@ -247,8 +248,11 @@ async fn ensure_shared(admin: &Client, limits: Limits) -> Result<()> {
          max_result_rows = {MAX_RESULT_ROWS}, \
          result_overflow_mode = 'throw'"
     );
+    // Keyed by user name: each project reader gets its own counters. ClickHouse's
+    // default key is none, which charges every grantee against one shared budget,
+    // so one project's reads would exhaust every other project's.
     let quota_limits = format!(
-        "FOR INTERVAL {QUOTA_INTERVAL_SECS} SECOND \
+        "KEYED BY user_name FOR INTERVAL {QUOTA_INTERVAL_SECS} SECOND \
          MAX read_rows = {}, read_bytes = {}, query_selects = {}",
         limits.quota_max_read_rows, limits.quota_max_read_bytes, limits.quota_max_query_selects,
     );

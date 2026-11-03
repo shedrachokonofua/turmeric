@@ -938,11 +938,15 @@ passwords.
 The shared `turmeric_ro` profile sets readonly=1, 120-second execution, 10 GB
 memory, one billion scanned rows, ten million result rows and overflow=throw.
 The hourly quota bounds read_rows (ten billion), read_bytes (100 GB) and
-query_selects (100,000). Project reads run as this user, so the live UI's
-polling (events every 2 seconds, counts every 10) costs about 2,160 selects per
-open dashboard per hour; 100,000 admits roughly 46 such dashboards per project
-per hour. Aether tunes the constants in `turmeric-chaccess`, or applies
-overrides after sync (the next sync reasserts constants). Only SELECT
+query_selects (100,000) per project reader. The quota is keyed by user name, so
+each project's reader has its own counters: one project's exhausted budget does
+not fail another project's reads. Readers of one project share that project's
+budget, which is the per-tenant hard cap in the platform rules above. Project
+reads run as this user, so the live UI's polling (events every 2 seconds, counts
+every 10) costs about 2,160 selects per open dashboard per hour; 100,000 admits
+roughly 46 such dashboards per project per hour. Aether tunes the constants in
+`turmeric-chaccess`, or applies overrides after sync (the next sync reasserts
+constants and re-keys an existing quota). Only SELECT
 on enumerated `turmeric` tables is granted, never `person_distinct_id` or
 `turmeric.*`; source privileges are explicitly revoked. Base
 tables are enumerated at every provision; synchronize before exposing newly
