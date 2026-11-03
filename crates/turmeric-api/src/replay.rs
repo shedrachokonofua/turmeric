@@ -1,7 +1,7 @@
 //! Authorised session replay (spec §8.2, `spec/replay.md` "Read path").
 //!
 //! `GET …/replay` pages `replay_index` for the session, decrypts each chunk
-//! with [`turmeric_store::replay::load_chunk`], and re-inlines the assets that
+//! with [`turmeric_objects::replay::load_chunk`], and re-inlines the assets that
 //! chunk references before writing one NDJSON event. Assets are restored in
 //! the API process: a tenant never receives a bucket credential or a
 //! presigned URL. Missing runs are listed in `X-Replay-Gaps`, capped at 64
@@ -12,7 +12,7 @@
 //!
 //! `GET …/replay/assets/{hash}` serves one content-addressed object only when
 //! this session's index references it. `DELETE …/replay` calls
-//! [`turmeric_store::replay::shred_session`] (tombstone, then key delete) and
+//! [`turmeric_objects::replay::shred_session`] (tombstone, then key delete) and
 //! is idempotent. The DEK is unwrapped per request and never cached.
 
 use std::collections::BTreeSet;
@@ -32,7 +32,7 @@ use turmeric_control::{AuditDetails, Principal, Role, Scope};
 use turmeric_objects::keys;
 use turmeric_protocol::replay_assets::reinline;
 use turmeric_protocol::replay_crypto::CryptoError;
-use turmeric_store::replay::{self, ReplayError};
+use turmeric_objects::replay::{self, ReplayError};
 
 use crate::{AppState, Problem};
 

@@ -21,7 +21,7 @@ use anyhow::{Result, bail, ensure};
 use chrono::{DateTime, Days, Duration, NaiveDate, Utc};
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, RwLock};
-use turmeric_protocol::usage::{Contribution, DayRange, Evidence, Quota, Usage};
+use turmeric_protocol::usage::{Contribution, DayRange, Quota, Usage};
 pub use turmeric_protocol::usage::{ReadFuture, Source};
 use uuid::Uuid;
 
