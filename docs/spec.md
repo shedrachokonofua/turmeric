@@ -851,17 +851,20 @@ There is currently no project anonymous-mode setting. Events explicitly carrying
 `$process_person_profile: false` skip all person processing; ordinary anonymous
 events without an identify or authenticated edge link create no mappings.
 
-Workers batch mapping work per message: they collect the distinct
-`(anon, person)` pairs with the latest event timestamp, take the project's
-Postgres transaction advisory lock once, read the candidate IDs and every
-alias of their people in one `FINAL` query, evaluate guards in event order
-against those rows plus the pairs already accepted in the batch, and write the
-accepted rows in one insert with
+Workers batch mapping work per message: they take the project's Postgres
+transaction advisory lock once, read the candidate IDs and every alias of
+their people in one `FINAL` query, and evaluate the guards in memory while
+walking the batch's `(anon, person)` attempts in event order. A mapping is
+visible only while its stored expiry is in the future, so an attempt whose
+`ts + retention` is already past can neither block nor pre-empt a later live
+attempt; repeated attempts collapse only when the in-memory mapping already
+satisfies the later attempt. Accepted rows are written in one insert with
 `insert_deduplication_token` = the batch's stream dedup token plus `:identity`
 and `async_insert=0`. A pair whose current row already maps to the target and
-expires no earlier than `ts + retention` is not rewritten, so a redelivery
-writes no mapping rows. Guards read current `FINAL` rows, never the eventually
-refreshed dictionary. Placeholder comparisons are trimmed
+expires no earlier than `ts + retention`, compared at the column's second
+precision, is not rewritten, so a redelivery writes no mapping rows. Guards
+read current `FINAL` rows, never the eventually refreshed dictionary.
+Placeholder comparisons are trimmed
 and case-insensitive. `turmeric_store::identity::MAX_ALIASES` caps a person at
 100 anonymous aliases, excluding its self mapping. Existing aliases cannot move,
 person IDs cannot become aliases, and an alias cannot become a person. Rejected
