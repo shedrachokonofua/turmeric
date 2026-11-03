@@ -769,8 +769,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            config.clickhouse.readers.unwrap(),
-            PathBuf::from("/etc/turmeric/readers/credentials.json")
+            config.clickhouse.readers.as_deref(),
+            Some(Path::new("/etc/turmeric/readers/credentials.json"))
         );
         assert_eq!(config.clickhouse.password, "writer-secret");
         assert!(!format!("{config:?}").contains("writer-secret"));
