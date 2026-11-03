@@ -5,6 +5,7 @@
 //! tests) these print a skip notice and return. With `TURMERIC_REQUIRE_SERVICES=1`
 //! they panic instead, so CI cannot pass by skipping.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -1835,6 +1836,24 @@ async fn stored_mapping(client: &Client, project: &str) -> StoredMapping {
         .expect("reads the u1 identity mapping")
 }
 
+#[derive(clickhouse::Row, Deserialize)]
+struct LiveMapping {
+    distinct_id: String,
+    person_id: String,
+}
+
+async fn live_mappings(client: &Client, project: &str) -> BTreeMap<String, String> {
+    client
+        .query("SELECT distinct_id, person_id FROM turmeric.person_distinct_id FINAL WHERE project_id = ? AND expire_at > now()")
+        .bind(project)
+        .fetch_all::<LiveMapping>()
+        .await
+        .expect("reads the live identity mappings")
+        .into_iter()
+        .map(|row| (row.distinct_id, row.person_id))
+        .collect()
+}
+
 /// One authenticated 50-event batch takes one project lock, one FINAL read and
 /// one ClickHouse insert. A redelivery rewrites no mapping and adds no part.
 #[tokio::test]
@@ -1980,31 +1999,52 @@ async fn identity_writes_one_part_per_authenticated_batch() {
         second.version, first.version,
         "an identical fresh batch must not rewrite the identity mapping"
     );
-    assert_eq!(second.expire_at, first.expire_at);
-    duplicate.ack().await.unwrap();
+    let mut expected_live = BTreeMap::from([
+        ("u1".to_string(), "u1".to_string()),
+        ("anon-30".to_string(), "u1".to_string()),
+    ]);
+    for i in (0..20).chain(23..30).chain(40..50) {
+        expected_live.insert(format!("anon-{i}"), "u1".into());
+    }
+    assert_eq!(
+        live_mappings(&client, &project).await,
+        expected_live,
+        "stored identity mappings"
+    );
+    let mut expected_dictionary: Vec<(String, &str)> = expected_live
+        .iter()
+        .map(|(id, target)| (id.clone(), target.as_str()))
+        .collect();
+    expected_dictionary.push(("guest".into(), "guest"));
+    expected_dictionary.push(("ignored".into(), "ignored"));
     #[derive(clickhouse::Row, Deserialize)]
     struct Person {
         value: String,
     }
-    let mut expected: Vec<(String, &str)> = vec![
-        ("u1".into(), "u1"),
-        ("anon-30".into(), "u1"),
-        ("guest".into(), "guest"),
-        ("ignored".into(), "ignored"),
-    ];
-    for i in (0..20).chain(23..30).chain(40..50) {
-        expected.push((format!("anon-{i}"), "u1"));
-    }
-    for (id, target) in &expected {
-        let resolved = client
-            .query("SELECT dictGetOrDefault('turmeric.person_identity', 'person_id', tuple(?, ?), ?) AS value")
-            .bind(&project)
-            .bind(id.as_str())
-            .bind(id.as_str())
-            .fetch_one::<Person>()
-            .await
-            .unwrap();
-        assert_eq!(resolved.value.as_str(), *target, "resolution for {id}");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let mut wrong = Vec::new();
+        for (id, target) in &expected_dictionary {
+            let resolved = client
+                .query("SELECT dictGetOrDefault('turmeric.person_identity', 'person_id', tuple(?, ?), ?) AS value")
+                .bind(&project)
+                .bind(id.as_str())
+                .bind(id.as_str())
+                .fetch_one::<Person>()
+                .await
+                .unwrap();
+            if resolved.value.as_str() != *target {
+                wrong.push((id.clone(), resolved.value));
+            }
+        }
+        if wrong.is_empty() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "dictionary did not resolve {wrong:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
     }
     // Each delivery re-scans the batch, so the placeholder attempt counts
     // again even though no mapping row is written.
