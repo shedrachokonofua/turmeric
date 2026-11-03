@@ -600,12 +600,16 @@ Schema migrations are embedded in `turmeric-store` and applied in version
 order. `turmeric migrate`, the Helm pre-install/pre-upgrade job and
 `turmeric bootstrap clickhouse-sync` hold the same session-level Postgres
 advisory lock as the control-plane migrations, rechecked before every
-ClickHouse statement, so concurrent migrators cannot interleave DDL and a
-migrator whose database connection dies stops instead of continuing after
-another has taken the lock.
-Every migration after `010_identity.sql` must not contain `DROP VIEW` or
-`DROP TABLE`; the migrator's unit test enforces that rule. Change a `TO`-table
-materialized view with `ALTER TABLE turmeric.<mv> MODIFY QUERY ...`, which is
+ClickHouse statement. Control-plane DDL and its version record commit in one
+Postgres transaction. Every ClickHouse statement the migrator sends is
+idempotent and convergent: legacy migrations that replaced a view with
+`DROP VIEW` + `CREATE MATERIALIZED VIEW` are applied as
+`CREATE ... IF NOT EXISTS` plus `ALTER TABLE ... MODIFY QUERY`. A request
+already in flight when a database connection dies therefore cannot undo a
+migration another migrator completes. Every migration after
+`010_identity.sql` must not contain `DROP VIEW` or `DROP TABLE`; the
+migrator's unit test enforces that rule. Change a `TO`-table materialized view
+with `ALTER TABLE turmeric.<mv> MODIFY QUERY ...`, which is
 atomic for writers and loses no rows inserted while it runs. A migration that
 cannot be atomic — a destructive table change or an online backfill — requires
 pausing writers: scale the `worker` Deployment to zero, wait until its pods

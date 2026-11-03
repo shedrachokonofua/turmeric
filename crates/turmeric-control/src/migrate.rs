@@ -7,7 +7,7 @@
 //! table creation idempotent.
 
 use sha2::{Digest, Sha256};
-use sqlx::{PgPool, Row as _};
+use sqlx::{Connection as _, PgPool, Row as _};
 
 use crate::{Error, Result};
 
@@ -140,41 +140,46 @@ pub(super) async fn lock(pool: &PgPool) -> Result<MigrationLock> {
 
 pub(super) async fn migrate_schema(pool: &PgPool) -> Result<()> {
     let mut lock = lock(pool).await?;
-    let connection = lock.connection()?;
-    sqlx::query(SCHEMA_MIGRATIONS_DDL)
-        .execute(&mut *connection)
-        .await?;
-    let rows = sqlx::query("SELECT version, checksum FROM schema_migrations ORDER BY version")
-        .fetch_all(&mut *connection)
-        .await?;
-    let applied: Vec<(i64, String)> = rows
-        .into_iter()
-        .map(|row| (row.get("version"), row.get("checksum")))
-        .collect();
-    verify_checksums(&applied, MIGRATIONS)?;
-    for migration in MIGRATIONS {
-        if applied
-            .iter()
-            .any(|(version, _)| *version == migration.version)
-        {
-            continue;
-        }
+    {
         let connection = lock.connection()?;
-        sqlx::raw_sql(migration.sql)
-            .execute(&mut *connection)
+        let mut transaction = connection.begin().await?;
+        sqlx::query(SCHEMA_MIGRATIONS_DDL)
+            .execute(&mut *transaction)
             .await?;
-        sqlx::query("INSERT INTO schema_migrations (version, name, checksum) VALUES ($1, $2, $3)")
+        let rows = sqlx::query("SELECT version, checksum FROM schema_migrations ORDER BY version")
+            .fetch_all(&mut *transaction)
+            .await?;
+        let applied: Vec<(i64, String)> = rows
+            .into_iter()
+            .map(|row| (row.get("version"), row.get("checksum")))
+            .collect();
+        verify_checksums(&applied, MIGRATIONS)?;
+        for migration in MIGRATIONS {
+            if applied
+                .iter()
+                .any(|(version, _)| *version == migration.version)
+            {
+                continue;
+            }
+            sqlx::raw_sql(migration.sql)
+                .execute(&mut *transaction)
+                .await?;
+            sqlx::query(
+                "INSERT INTO schema_migrations (version, name, checksum) VALUES ($1, $2, $3)",
+            )
             .bind(migration.version)
             .bind(migration.name)
             .bind(checksum(migration.sql))
-            .execute(&mut *connection)
+            .execute(&mut *transaction)
             .await?;
-        tracing::info!(
-            event = "control.migration.applied",
-            version = migration.version,
-            name = migration.name,
-            "applied control-plane migration"
-        );
+            tracing::info!(
+                event = "control.migration.applied",
+                version = migration.version,
+                name = migration.name,
+                "applied control-plane migration"
+            );
+        }
+        transaction.commit().await?;
     }
     lock.unlock().await?;
     Ok(())
