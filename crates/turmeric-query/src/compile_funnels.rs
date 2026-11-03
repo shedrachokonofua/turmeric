@@ -818,7 +818,7 @@ fn unordered_rows(
         }
     }
     let joined = format!(
-        "SELECT s.person AS person, p.level AS level, s.step_ts AS step_ts, s.properties AS properties, {}\nFROM (\n{levels}\n) AS s\nINNER JOIN (\n{ends}\n) AS p ON s.person = p.person",
+        "SELECT s.person AS person, p.level AS level, s.step_ts AS step_ts, s.event AS event, s.properties AS properties, {}\nFROM (\n{levels}\n) AS s\nINNER JOIN (\n{ends}\n) AS p ON s.person = p.person",
         windows.join(", ")
     );
     let with_mask = if exclusions.is_empty() {
