@@ -220,10 +220,10 @@ pub(crate) async fn process(
                 },
             );
         }
-        let self_needed = match current.get(pair.person).copied() {
-            Some(row) if row.person_id == pair.person && row.expire_at >= expire_at => false,
-            _ => true,
-        };
+        let self_needed = !matches!(
+            current.get(pair.person).copied(),
+            Some(row) if row.person_id == pair.person && row.expire_at >= expire_at
+        );
         if self_needed {
             writes.insert(pair.person, (pair.person, expire_at));
             current.insert(
