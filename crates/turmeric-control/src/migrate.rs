@@ -77,7 +77,7 @@ impl MigrationLock {
         let connection = self.connection()?;
         let held: bool = sqlx::query_scalar("SELECT pg_advisory_lock_held($1)")
             .bind(MIGRATION_LOCK)
-            .fetch_one(&mut **connection)
+            .fetch_one(&mut *connection)
             .await?;
         if !held {
             // The backend is gone. Dropping the detached connection cannot
@@ -119,10 +119,10 @@ pub(super) async fn migrate_schema(pool: &PgPool) -> Result<()> {
     let mut lock = lock(pool).await?;
     let connection = lock.connection()?;
     sqlx::query(SCHEMA_MIGRATIONS_DDL)
-        .execute(&mut **connection)
+        .execute(&mut *connection)
         .await?;
     let rows = sqlx::query("SELECT version, checksum FROM schema_migrations ORDER BY version")
-        .fetch_all(&mut **connection)
+        .fetch_all(&mut *connection)
         .await?;
     let applied: Vec<(i64, String)> = rows
         .into_iter()
@@ -138,13 +138,13 @@ pub(super) async fn migrate_schema(pool: &PgPool) -> Result<()> {
         }
         let connection = lock.connection()?;
         sqlx::raw_sql(migration.sql)
-            .execute(&mut **connection)
+            .execute(&mut *connection)
             .await?;
         sqlx::query("INSERT INTO schema_migrations (version, name, checksum) VALUES ($1, $2, $3)")
             .bind(migration.version)
             .bind(migration.name)
             .bind(checksum(migration.sql))
-            .execute(&mut **connection)
+            .execute(&mut *connection)
             .await?;
         tracing::info!(
             event = "control.migration.applied",
