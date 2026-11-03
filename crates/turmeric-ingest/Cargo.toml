@@ -13,7 +13,6 @@ axum.workspace = true
 base64.workspace = true
 bytes.workspace = true
 chrono.workspace = true
-clickhouse.workspace = true
 flate2.workspace = true
 http-body-util.workspace = true
 rust-embed.workspace = true
@@ -27,7 +26,6 @@ turmeric-control.workspace = true
 turmeric-protocol.workspace = true
 turmeric-telemetry.workspace = true
 turmeric-token.workspace = true
-turmeric-store.workspace = true
 turmeric-objects.workspace = true
 url.workspace = true
 uuid.workspace = true
@@ -39,4 +37,6 @@ tower = { workspace = true, features = ["util"] }
 turmeric-symbolicate.workspace = true
 turmeric-api.workspace = true
 sqlx.workspace = true
+clickhouse.workspace = true
+turmeric-store.workspace = true
 uuid = { workspace = true, features = ["v4"] }

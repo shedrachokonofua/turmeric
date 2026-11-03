@@ -10,20 +10,6 @@ use turmeric_telemetry::Metrics;
 /// Maximum anonymous aliases, excluding the person's self mapping.
 pub const MAX_ALIASES: u64 = 100;
 
-/// Compiler inputs are SQL expressions, not literals. Tenant execution must use
-/// its project-filtered dictionary; project identifiers are validated here.
-pub fn resolution_sql(project: &str, distinct_id_sql: &str) -> Result<String> {
-    anyhow::ensure!(
-        !project.is_empty()
-            && project
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-'),
-        "invalid project identifier"
-    );
-    Ok(format!(
-        "dictGetOrDefault('turmeric.person_identity_{project}', 'person_id', tuple({distinct_id_sql}), {distinct_id_sql})"
-    ))
-}
 
 fn placeholder(id: &str) -> bool {
     let id = id.trim();

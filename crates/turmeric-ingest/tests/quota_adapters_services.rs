@@ -33,10 +33,11 @@ use turmeric_ingest::{
 use turmeric_objects::{Storage, StorageConfig};
 use turmeric_protocol::{
     STREAM_NAME, SubjectKind,
+    replay::KekLookup,
     replay_crypto::{DEK_LEN, Kek},
 };
 use turmeric_store::{
-    replay::KekLookup,
+    quota::DatabaseSource,
     writer::{self, WriterSettings},
 };
 use uuid::Uuid;

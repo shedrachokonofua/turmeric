@@ -33,7 +33,7 @@ use serde_json::Value;
 use tokio::sync::Mutex;
 use turmeric_protocol::warnings::WarningReason;
 use turmeric_protocol::{SubjectKind, wire::Batch};
-use turmeric_store::usage::Contribution;
+use turmeric_protocol::usage::Contribution;
 use turmeric_token::Claims;
 use uuid::Uuid;
 
@@ -958,7 +958,7 @@ mod tests {
 
     use super::*;
     use crate::quota::{ReadFuture, Source};
-    use turmeric_store::usage::{DayRange, Evidence, Quota, Usage};
+    use turmeric_protocol::usage::{DayRange, Evidence, Quota, Usage};
 
     struct Time(AtomicI64);
     impl Clock for Time {

@@ -4,13 +4,18 @@
 //!   from it. Regenerate after changing it with
 //!   `UPDATE_SPEC=1 cargo test -p turmeric-protocol wire_schema_is_current`.
 //! - [`ingested`]: the internal NATS contract between ingest and the worker.
+//! - [`usage`]: quota accounting shared by ingest, the store and the API.
+//! - [`replay`]: the KEK map and session state shared by ingest and the API.
 //! - [`redact`]: the redaction floor applied before any data is stored.
 
+pub mod identity;
 pub mod ingested;
 pub mod redact;
+pub mod replay;
 pub mod replay_assets;
 pub mod replay_crypto;
 pub mod replay_index;
+pub mod usage;
 pub mod warnings;
 pub mod wire;
 

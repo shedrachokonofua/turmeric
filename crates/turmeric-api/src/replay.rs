@@ -543,17 +543,6 @@ fn restore(events: &mut Value, loaded: &[(String, Vec<u8>)]) {
     reinline(events, &lookup);
 }
 
-/// The lookup the API holds. `None` when this deployment stores no replay.
-pub type KekLookup = replay::KekLookup;
-
-/// Builds the lookup from the configured KEK map. Kids that are not 32 bytes
-/// are ignored; config validation already rejected those at startup.
-pub fn kek_lookup(keks: std::sync::Arc<std::collections::BTreeMap<String, Vec<u8>>>) -> KekLookup {
-    std::sync::Arc::new(move |kid: &str| {
-        keks.get(kid).and_then(|key| key.as_slice().try_into().ok())
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

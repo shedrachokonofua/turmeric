@@ -14,8 +14,6 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    future::Future,
-    pin::Pin,
     sync::Arc,
 };
 
@@ -23,8 +21,8 @@ use anyhow::{Result, bail, ensure};
 use chrono::{DateTime, Days, Duration, NaiveDate, Utc};
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, RwLock};
-use turmeric_control::Control;
-use turmeric_store::usage::{self, Contribution, DayRange, Evidence, Quota, Usage};
+use turmeric_protocol::usage::{Contribution, DayRange, Evidence, Quota, Usage};
+pub use turmeric_protocol::usage::{ReadFuture, Source};
 use uuid::Uuid;
 
 /// Settings and usage are reused for at most this long. A refresh slower than
@@ -47,49 +45,6 @@ pub struct UtcClock;
 impl Clock for UtcClock {
     fn now(&self) -> DateTime<Utc> {
         Utc::now()
-    }
-}
-
-/// A future returned by [`Source`], which must stay object safe.
-pub type ReadFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
-
-/// The reads a decision needs. Neither is cached here: the evaluator owns
-/// caching and serialization.
-pub trait Source: Send + Sync {
-    fn settings(&self, project: Uuid) -> ReadFuture<'_, Quota>;
-
-    fn evidence<'a>(
-        &'a self,
-        ch_project: &'a str,
-        range: DayRange,
-        candidates: &'a [Contribution],
-    ) -> ReadFuture<'a, Evidence>;
-}
-
-/// Reads live `project_settings` (NULL means unlimited) and ClickHouse
-/// evidence. This is the production [`Source`].
-pub struct DatabaseSource {
-    pub control: Control,
-    pub clickhouse: clickhouse::Client,
-}
-
-impl Source for DatabaseSource {
-    fn settings(&self, project: Uuid) -> ReadFuture<'_, Quota> {
-        Box::pin(async move { Ok(Quota::from(&self.control.settings(project).await?)) })
-    }
-
-    fn evidence<'a>(
-        &'a self,
-        ch_project: &'a str,
-        range: DayRange,
-        candidates: &'a [Contribution],
-    ) -> ReadFuture<'a, Evidence> {
-        Box::pin(usage::read_evidence(
-            &self.clickhouse,
-            ch_project,
-            range,
-            candidates,
-        ))
     }
 }
 

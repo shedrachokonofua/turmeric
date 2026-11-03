@@ -6,15 +6,14 @@
 //! out, and what remains is sealed under the session DEK. The caller stores
 //! the objects and publishes the index; this module decides what those are.
 
-use std::io::Read;
 
 use chrono::{DateTime, Utc};
-use flate2::read::GzDecoder;
 use serde::Deserialize;
 use serde_json::Value;
 use turmeric_protocol::replay_assets::{self, DedupeOutcome};
 use turmeric_protocol::replay_index::{IngestedReplayIndex, ReplayChunk};
-use turmeric_store::replay::{self, SessionKey};
+use turmeric_protocol::replay::SessionKey;
+use turmeric_store::replay;
 use uuid::Uuid;
 
 use crate::normalize::{self, TS_HORIZON_SECS};
@@ -123,20 +122,10 @@ pub fn accept(
     if body.len() > replay.max_raw_bytes {
         return Err(reject(Rejection::BodyTooLarge));
     }
-    if !project
-        .allowed_origins
-        .iter()
-        .any(|allowed| allowed == origin)
-    {
-        return Err(reject(Rejection::OriginNotAllowed));
-    }
-    let claims = turmeric_token::verify(token, keys, received_at.timestamp(), Some(origin))
-        .map_err(|error| reject(Rejection::Token(error)))?;
-    if claims.project != project.project_id {
-        return Err(reject(Rejection::TokenProjectMismatch));
-    }
+    let claims = pipeline::authenticate(project, keys, token, origin, received_at.timestamp())
+        .map_err(reject)?;
     let json = if gzipped {
-        gunzip(body, replay.max_decompressed_bytes)?
+        pipeline::gunzip_capped(body, replay.max_decompressed_bytes).map_err(reject)?
     } else {
         if body.len() > replay.max_decompressed_bytes {
             return Err(reject(Rejection::BodyTooLarge));
@@ -193,20 +182,6 @@ pub fn accept(
 fn reject(rejection: Rejection) -> ChunkRejection {
     ChunkRejection::Batch(rejection)
 }
-
-fn gunzip(body: &[u8], cap: usize) -> Result<Vec<u8>, ChunkRejection> {
-    let mut out = Vec::new();
-    let limit = u64::try_from(cap).unwrap_or(u64::MAX).saturating_add(1);
-    GzDecoder::new(body)
-        .take(limit)
-        .read_to_end(&mut out)
-        .map_err(|_| reject(Rejection::BadGzip))?;
-    if out.len() > cap {
-        return Err(reject(Rejection::BodyTooLarge));
-    }
-    Ok(out)
-}
-
 /// The index message for one stored chunk. `stored_bytes` is the ciphertext
 /// size; a retry that wrote nothing passes the size of the object already there.
 /// `bytes_stored` adds assets first stored on behalf of this chunk and stays

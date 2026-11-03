@@ -632,13 +632,13 @@ async fn usage(
         })).collect::<Vec<_>>(),
     })))
 }
-fn usage_range(from: &str, to: &str) -> Result<turmeric_store::usage::DayRange, Problem> {
+fn usage_range(from: &str, to: &str) -> Result<turmeric_protocol::usage::DayRange, Problem> {
     let start = parse_usage_day("from", from)?;
     let end = parse_usage_day("to", to)?;
     if start >= end {
         return Err(Problem::bad_request("from must be before to"));
     }
-    Ok(turmeric_store::usage::DayRange { start, end })
+    Ok(turmeric_protocol::usage::DayRange { start, end })
 }
 fn parse_usage_day(name: &str, raw: &str) -> Result<chrono::NaiveDate, Problem> {
     let invalid = || Problem::bad_request(format!("{name} must be a UTC date YYYY-MM-DD"));

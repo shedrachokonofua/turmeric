@@ -1,7 +1,9 @@
 use super::*;
+use std::sync::Arc;
 use std::collections::BTreeMap;
 use tokio::sync::Barrier;
 use turmeric_objects::StorageConfig;
+use turmeric_protocol::replay::seal_chunk;
 use turmeric_protocol::replay_assets::{dedupe, reinline};
 use uuid::Uuid;
 

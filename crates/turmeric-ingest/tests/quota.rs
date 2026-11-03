@@ -7,7 +7,7 @@ use std::sync::{
 };
 use tokio::sync::{Mutex, Notify, Semaphore};
 use turmeric_ingest::quota::*;
-use turmeric_store::usage::{Contribution, DayRange, Evidence, Quota, Usage, VisibleContribution};
+use turmeric_protocol::usage::{Contribution, DayRange, Evidence, Quota, Usage, VisibleContribution};
 use uuid::Uuid;
 
 const DAY: &str = "2026-10-27T12:00:00Z";
