@@ -102,7 +102,7 @@ impl MigrationLock {
 }
 
 pub(super) async fn lock(pool: &PgPool) -> Result<MigrationLock> {
-    let mut pooled = pool.acquire().await?;
+    let pooled = pool.acquire().await?;
     // Detach before taking the lock, so this connection can never return to
     // the pool while it holds it. `detach` consumes the pooled handle.
     let mut connection = pooled.detach();
