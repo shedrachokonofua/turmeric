@@ -69,10 +69,7 @@ fn live_aliases(
     now: DateTime<Utc>,
 ) -> u64 {
     aliases.get(person).map_or(0, |by_id| {
-        by_id
-            .values()
-            .filter(|expiry| **expiry > now)
-            .count() as u64
+        by_id.values().filter(|expiry| **expiry > now).count() as u64
     })
 }
 
