@@ -1910,6 +1910,12 @@ async fn identity_writes_one_part_per_authenticated_batch() {
         after <= before + 1,
         "50 events must add at most one person_distinct_id part: {before} -> {after}"
     );
+    assert_eq!(
+        metrics
+            .snapshot()
+            .counter("turmeric.identity.rejected", &[("reason", "placeholder")]),
+        1
+    );
 
     // Redelivery: the events insert is deduplicated and every mapping already
     // has its target and enough expiry, so identity writes nothing.
@@ -1955,11 +1961,13 @@ async fn identity_writes_one_part_per_authenticated_batch() {
             .unwrap();
         assert_eq!(resolved.value.as_str(), *target, "resolution for {id}");
     }
+    // The redelivery re-scans the batch, so the placeholder attempt counts
+    // again even though no mapping row is written.
     assert_eq!(
         metrics
             .snapshot()
             .counter("turmeric.identity.rejected", &[("reason", "placeholder")]),
-        1,
+        2,
     );
     stream.delete_consumer(&project).await.unwrap();
 }
