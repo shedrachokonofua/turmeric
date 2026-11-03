@@ -462,8 +462,13 @@ fn fast_sql(
             )
         }
         FunnelOrder::Unordered => {
+            let disjunction = steps
+                .iter()
+                .map(|step| step.predicate.as_str())
+                .collect::<Vec<_>>()
+                .join(" OR ");
             let rows = format!(
-                "SELECT {identity} AS person, toUInt64(toUnixTimestamp(toDateTime(ts))) AS step_ts, event\nFROM {source}\nWHERE ts >= {since} AND ts < {until}{filters} AND ({conditions})"
+                "SELECT {identity} AS person, toUInt64(toUnixTimestamp(toDateTime(ts))) AS step_ts, event\nFROM {source}\nWHERE ts >= {since} AND ts < {until}{filters} AND ({disjunction})"
             );
             let latest = steps
                 .iter()
