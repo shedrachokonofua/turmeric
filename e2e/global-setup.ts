@@ -65,6 +65,12 @@ export default async function globalSetup() {
     execFileSync(binary, ["--config", config, "migrate"], { stdio: "inherit", timeout: 60000 });
     ensureProject(binary, config);
     mkdirSync(resolve(dir, "logs"), { recursive: true });
+    // The API starts with an empty, valid manifest and reloads the same path
+    // after clickhouse-sync prints the provisioned passwords. This exercises
+    // credential replacement without a process restart.
+    const manifest = resolve(dir, "reader-credentials.json");
+    writeFileSync(manifest, JSON.stringify({ projects: {} }), { mode: 0o600 });
+    process.env.TURMERIC_CLICKHOUSE_READERS = manifest;
     const roles = ["ingest", "worker", "api"] as const;
     const spawnRole = (role: (typeof roles)[number]) => {
       const fd = openSync(resolve(dir, "logs", `turmeric-${role}.log`), "a");
@@ -86,26 +92,13 @@ export default async function globalSetup() {
     if (passwordA === undefined || passwordB === undefined || chProjectB === undefined) {
       throw new Error("clickhouse-sync did not provision both projects");
     }
-    // The API reads the mounted manifest at start, so replace it after sync and
-    // restart only that process. Passwords stay in this temporary file and env.
-    const manifest = resolve(dir, "reader-credentials.json");
+    // Passwords stay in this temporary file and env; the API reloads it.
     writeFileSync(manifest, JSON.stringify({
       projects: {
         [PROJECT.chProjectId]: { password: passwordA },
         [chProjectB]: { password: passwordB },
       },
     }), { mode: 0o600 });
-    process.env.TURMERIC_CLICKHOUSE_READERS = manifest;
-    const apiChild = children.find(child => child.spawnargs.at(-1) === "api");
-    if (apiChild === undefined) throw new Error("api process is missing");
-    apiChild.removeAllListeners("error");
-    apiChild.removeAllListeners("exit");
-    const exited = Promise.withResolvers<void>();
-    apiChild.once("exit", () => exited.resolve());
-    apiChild.kill("SIGTERM");
-    await exited.promise;
-    spawnRole("api");
-    await waitForHealth(8082, failures);
     process.env.TURMERIC_E2E_TOKEN = execFileSync(binary, ["--config", config, "token", "mint", "--project", PROJECT.slug, "--origin", PROJECT.origins[0]!, "--session-id", randomUUID()], { encoding: "utf8", timeout: 10000 }).trim();
     for (const mode of ["enabled", "failure", "disabled", "cookieless"]) {
       process.env[`TURMERIC_E2E_TOKEN_${mode}`] = execFileSync(binary, ["--config", config, "token", "mint", "--project", PROJECT.slug, "--origin", PROJECT.origins[0]!, "--session-id", randomUUID()], { encoding: "utf8", timeout: 10000 }).trim();

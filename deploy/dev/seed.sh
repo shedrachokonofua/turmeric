@@ -74,9 +74,9 @@ fi
 if [ -n "$password" ]; then
     umask 077
     printf '{"projects":{"%s":{"password":"%s"}}}\n' "$ch_project_id" "$password" > "$manifest"
-    printf 'wrote reader manifest %s; restart the dev API to load it\n' "$manifest"
+    printf 'wrote reader manifest %s; a running API reloads it before the next project read\n' "$manifest"
 else
-    printf 'reader credentials in %s are unchanged; restart a running API if they were replaced\n' "$manifest"
+    printf 'reader credentials in %s are unchanged; a running API keeps using them\n' "$manifest"
 fi
 
 if [ "$seeded" = 1 ]; then

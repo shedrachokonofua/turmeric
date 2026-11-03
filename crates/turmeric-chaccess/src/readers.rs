@@ -25,17 +25,20 @@
 //!
 //! # Ownership and reload
 //!
-//! Aether owns the file (an existing Secret projected to a volume). Turmeric
-//! reads it once when the API role starts. Replacing a password, adding a
-//! project, or removing one takes effect on the next process start; nothing in
-//! query execution re-reads the file, and a request cannot point at another
-//! path. A project absent from the current file has no reader: that is the
-//! revocation.
+//! Aether owns the file (an existing Secret projected to a volume). The API
+//! validates it at startup and again whenever the mounted file's metadata
+//! changes; a query never chooses the path. Replacing a password, adding a
+//! project, or removing one therefore takes effect before the next project
+//! read without a process restart. A malformed replacement fails closed until
+//! a valid document is mounted. A project absent from the current file has no
+//! reader: that is the revocation.
 //!
 //! Routine `clickhouse-sync` preserves existing passwords, so adding a table
 //! or onboarding a project does not invalidate a running API.
-//! `--rotate --project` is the deliberate, bounded cutover: rotate that one
-//! project, publish the new password, then restart the API processes.
+//! `--rotate --project` is the deliberate cutover: ClickHouse applies the new
+//! password immediately, so publish it to the mounted file straight away (the
+//! API's next read uses it). The old password is retired by the same ALTER;
+//! there is no overlap window.
 //!
 //! # Failure
 //!
@@ -46,17 +49,22 @@
 
 use std::collections::BTreeMap;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+use std::time::SystemTime;
 
 use clickhouse::Client;
 use serde::Deserialize;
 
 use crate::{Error, Result, user_name};
 
-/// Maximum raw manifest size, checked before parsing.
+/// Maximum raw manifest size, checked before parsing. This matches the
+/// Kubernetes Secret payload limit; larger deployments must split credentials
+/// outside this single mounted document.
 pub const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
-/// Maximum projects in one manifest.
-pub const MAX_PROJECTS: usize = 256;
+/// Maximum projects in one manifest. Large enough for a 1 MiB document of
+/// ordinary entries (the byte bound remains authoritative for long passwords).
+pub const MAX_PROJECTS: usize = 10_000;
 /// Maximum password length, in bytes.
 pub const MAX_PASSWORD_BYTES: usize = 4096;
 
@@ -159,6 +167,11 @@ impl ReaderManifest {
     }
 }
 
+struct ReaderState {
+    manifest: ReaderManifest,
+    stamp: Option<(SystemTime, u64)>,
+}
+
 /// Builds ClickHouse clients for project readers.
 ///
 /// The URL is the deployment's ClickHouse HTTP endpoint. The user and
@@ -167,14 +180,15 @@ impl ReaderManifest {
 #[derive(Clone)]
 pub struct ReaderFactory {
     url: String,
-    manifest: std::sync::Arc<ReaderManifest>,
+    state: Arc<RwLock<ReaderState>>,
+    path: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for ReaderFactory {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ReaderFactory")
             .field("url", &self.url)
-            .field("projects", &self.manifest.len())
+            .field("projects", &self.len())
             .finish()
     }
 }
@@ -184,8 +198,71 @@ impl ReaderFactory {
     pub fn new(url: impl Into<String>, manifest: ReaderManifest) -> Self {
         Self {
             url: url.into(),
-            manifest: std::sync::Arc::new(manifest),
+            state: Arc::new(RwLock::new(ReaderState {
+                manifest,
+                stamp: None,
+            })),
+            path: None,
         }
+    }
+
+    /// A factory that reloads `path` before a project read when its metadata
+    /// changes. The initial load is fallible, so a bad mount fails startup.
+    pub fn mounted(url: impl Into<String>, path: impl Into<PathBuf>) -> Result<Self> {
+        let path = path.into();
+        // Stamp first: a replacement racing this load leaves the old stamp in
+        // place, so the next reader call reloads instead of serving stale
+        // credentials under a new stamp.
+        let stamp = stamp(&path)?;
+        let manifest = ReaderManifest::load(&path)?;
+        Ok(Self {
+            url: url.into(),
+            state: Arc::new(RwLock::new(ReaderState {
+                manifest,
+                stamp: Some(stamp),
+            })),
+            path: Some(path),
+        })
+    }
+
+    /// The number of projects currently loaded.
+    pub fn len(&self) -> usize {
+        self.state
+            .read()
+            .map_or(0, |state| state.manifest.len())
+    }
+
+    /// Whether the current document carries no projects.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Reloads a mounted document when its metadata changed. A failed reload
+    /// leaves the previous document in memory but fails this request closed;
+    /// the next request retries, and a malformed file never silently falls
+    /// back to stale credentials.
+    fn refresh(&self) -> Result<()> {
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        let stamp = stamp(path)?;
+        {
+            let state = self
+                .state
+                .read()
+                .map_err(|_| Error::Readers("project-reader manifest is unavailable".into()))?;
+            if state.stamp == Some(stamp) {
+                return Ok(());
+            }
+        }
+        let manifest = ReaderManifest::load(path)?;
+        let mut state = self
+            .state
+            .write()
+            .map_err(|_| Error::Readers("project-reader manifest is unavailable".into()))?;
+        state.manifest = manifest;
+        state.stamp = Some(stamp);
+        Ok(())
     }
 
     /// The client authenticated as `turmeric_ro_<ch_project_id>`.
@@ -193,8 +270,13 @@ impl ReaderFactory {
     /// Missing, revoked (absent), and invalid project ids fail closed. The
     /// error does not contain the password or the file path.
     pub fn reader(&self, ch_project_id: &str) -> Result<Client> {
+        self.refresh()?;
         let user = user_name(ch_project_id)?;
-        let Some(password) = self.manifest.passwords.get(ch_project_id) else {
+        let state = self
+            .state
+            .read()
+            .map_err(|_| Error::Readers("project-reader manifest is unavailable".into()))?;
+        let Some(password) = state.manifest.passwords.get(ch_project_id) else {
             return Err(Error::Readers(
                 "no project-reader credential for this project".into(),
             ));
@@ -202,7 +284,7 @@ impl ReaderFactory {
         Ok(Client::default()
             .with_url(&self.url)
             .with_user(user)
-            .with_password(password))
+            .with_password(password.as_str()))
     }
 }
 
@@ -265,6 +347,60 @@ mod tests {
             assert!(!rendered.contains(SENTINEL), "{rendered}");
             assert!(!rendered.contains("default"), "{rendered}");
         }
+    }
+
+    #[test]
+    fn a_manifest_with_257_projects_is_accepted() {
+        let projects = (0..257)
+            .map(|i| format!(r#""p{i}":{{"password":"x"}}"#))
+            .collect::<Vec<_>>()
+            .join(",");
+        let manifest = ReaderManifest::parse(document(&format!("{{{projects}}}")).as_bytes())
+            .expect("an existing deployment above the old 256-project bound must load");
+        assert_eq!(manifest.len(), 257);
+    }
+
+    #[test]
+    fn a_mounted_factory_reloads_and_fails_closed_on_a_bad_document() {
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        let path = std::env::temp_dir().join(format!(
+            "turmeric-readers-{}.json",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _cleanup = Cleanup(path.clone());
+        std::fs::write(
+            &path,
+            document(&format!(r#"{{"acme-web":{{"password":"{SENTINEL}"}}}}"#)),
+        )
+        .unwrap();
+        let factory = ReaderFactory::mounted("http://127.0.0.1:8123", path.as_path()).unwrap();
+        assert!(factory.reader("acme-web").is_ok());
+
+        std::fs::write(
+            &path,
+            document(r#"{"acme-web":{"password":"replacement-password"}}"#),
+        )
+        .unwrap();
+        assert!(factory.reader("acme-web").is_ok());
+
+        std::fs::write(&path, b"not the documented JSON").unwrap();
+        let err = factory.reader("acme-web").unwrap_err();
+        let rendered = format!("{err} {err:?}");
+        assert!(!rendered.contains(SENTINEL), "{rendered}");
+        assert!(!rendered.contains("replacement-password"), "{rendered}");
+
+        std::fs::write(
+            &path,
+            document(r#"{"acme-web":{"password":"after-repair"}}"#),
+        )
+        .unwrap();
+        assert!(factory.reader("acme-web").is_ok());
     }
 
     #[test]

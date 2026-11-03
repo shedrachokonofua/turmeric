@@ -115,11 +115,11 @@ mkdir -p .caddy && xcaddy build "$(cd edge/caddy && go list -m -f '{{.Version}}'
 `http://127.0.0.1:4177`. Global setup bootstraps that project (its own org,
 signing key, edge credential and pinned API token) and `bootstrap
 clickhouse-sync --rotate --project <ch_project_id>` provisions each project's
-`turmeric_ro_<ch_project_id>` in turn. The harness writes the latest returned
-passwords to a temporary
-`credentials.json` (mode 0600), points
-`TURMERIC_CLICKHOUSE_READERS` at it and restarts only the API so the mounted
-manifest is loaded; nothing reaches a checked-in artifact or the retained logs.
+`turmeric_ro_<ch_project_id>` in turn. The harness starts the API with an
+empty temporary `credentials.json` (mode 0600), points
+`TURMERIC_CLICKHOUSE_READERS` at it, then replaces the same file with the
+latest returned passwords; the running API reloads it before the next project
+read. Nothing reaches a checked-in artifact or the retained logs.
 `edge/caddy/testdata/Caddyfile.e2e` carries that project's own directive UUID
 and credential; 4174, 4176 and 4175 keep the first project's.
 

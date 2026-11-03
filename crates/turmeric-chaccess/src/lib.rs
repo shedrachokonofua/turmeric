@@ -94,7 +94,7 @@ pub const QUOTA_MAX_READ_ROWS: u64 = 10_000_000_000;
 /// Maximum `read_bytes` per quota interval.
 pub const QUOTA_MAX_READ_BYTES: u64 = 100_000_000_000;
 /// Maximum `query_selects` per quota interval.
-pub const QUOTA_MAX_QUERY_SELECTS: u64 = 10_000;
+pub const QUOTA_MAX_QUERY_SELECTS: u64 = 100_000;
 
 /// A test-only profile/quota variant. Production provisioning always uses the
 /// crate constants; the isolation suite uses a tiny quota to prove ClickHouse
@@ -361,6 +361,9 @@ pub async fn ensure_project_once(admin: &Client, project: &Project) -> Result<Op
 
 /// Creates (or re-applies) the per-project user and its row policies, with a
 /// freshly generated password. See the crate docs for the password contract.
+/// If provisioning fails after creating a missing user, that new user is
+/// dropped so a retry gets a fresh, returned password; an existing user and
+/// its password are never touched by the rollback.
 pub async fn ensure_project(admin: &Client, project: &Project) -> Result<Credentials> {
     ensure_project_with_limits(admin, project, Limits::default()).await
 }
@@ -396,6 +399,10 @@ async fn ensure_project_impl(
     let created = existing == 0;
     let password = (rotate || created).then(generate_password);
     ensure_shared(admin, limits).await?;
+    // A failure after CREATE USER would leave a user whose generated password
+    // was never returned. Roll that user back so a routine retry provisions it
+    // afresh; an existing user is never dropped.
+    let provisioned: Result<()> = async {
     // `IF NOT EXISTS` does not update an existing definition. A new user is
     // born with its password; an existing user's password is untouched here so
     // a rotation that fails below leaves the previous credential valid.
@@ -476,6 +483,33 @@ async fn ensure_project_impl(
             ))
             .execute()
             .await?;
+    }
+    Ok(())
+    }
+    .await;
+    if let Err(error) = provisioned {
+        if created {
+            if let Err(cleanup) = admin
+                .query(&format!("DROP USER IF EXISTS {sql_user}"))
+                .execute()
+                .await
+            {
+                tracing::warn!(
+                    event = "chaccess.project.rollback_failed",
+                    user = %user,
+                    error = %cleanup,
+                    "failed to roll back a partially created ClickHouse user"
+                );
+            } else if let Err(cleanup) = assign_quota(admin).await {
+                tracing::warn!(
+                    event = "chaccess.project.rollback_failed",
+                    user = %user,
+                    error = %cleanup,
+                    "failed to remove a rolled-back ClickHouse user from the quota"
+                );
+            }
+        }
+        return Err(error);
     }
     tracing::info!(
         event = "chaccess.project.ensured",

@@ -776,9 +776,10 @@ reaches Caddy only through `TURMERIC_E2E_PROJECT_B_ID` and
 `TURMERIC_E2E_PROJECT_B_EDGE_CREDENTIAL`. The Caddyfile carries no static
 project, token, signing key or credential. `turmeric bootstrap clickhouse-sync
 --rotate --project <ch_project_id>` provisions and prints a fresh password for
-each project. The harness writes the latest passwords to a temporary
-reader manifest, points `TURMERIC_CLICKHOUSE_READERS` at it and restarts only
-the API, so mounted reader credentials reach the event and replay routes (§10).
+each project. The harness starts the API with an empty temporary reader
+manifest, points `TURMERIC_CLICKHOUSE_READERS` at it, then replaces the same
+file with the latest passwords; the running API reloads it before the next
+project read, so mounted credentials reach the event and replay routes (§10).
 
 Implemented in M4: orgs, members and the four roles, hashed API tokens,
 signing keys with rotation and explicit revocation, database edge credentials,
@@ -892,13 +893,16 @@ passwords are preserved, so onboarding a project or covering a new table does
 not interrupt running reads; a newly created user's password is printed once.
 Capture it directly into aether's secret store, not application logs or
 Postgres. `--rotate --project <ch_project_id>` replaces exactly one project's
-password; rotation is always per project. Publish that password and restart the
-API processes before the old one is retired;
+password; rotation is always per project. ClickHouse retires the old password
+in the same ALTER; publish the new one to the mounted file immediately (the
+API reloads it before the next project read). Queries in the gap between the
+ALTER and publication fail closed.
 `rotate_password` and `deprovision` are also library operations. Provisioning is
 sequential; concurrent sync processes require external serialization.
 
 Project queries never use that admin connection. Aether stores the printed
-passwords and mounts one JSON file the API reads at start:
+passwords and mounts one JSON file the API validates at start and reloads when
+its metadata changes:
 
 ```json
 {"projects":{"<ch_project_id>":{"password":"<password printed once>"}}}
@@ -908,17 +912,20 @@ passwords and mounts one JSON file the API reads at start:
 ClickHouse user is derived as `turmeric_ro_<ch_project_id>` by `user_name`;
 the file cannot name a user, a URL, a path, or which project a request
 selects. A password is a nonempty string of at most 4096 bytes. The file
-holds at most 256 projects and 1 MiB, the latter checked before parsing.
-`turmeric-chaccess::ReaderManifest` loads it; `ReaderFactory::reader` builds
-that project's client. A missing file, an invalid document, an unknown
-project, or a project removed from the file fails closed. The error text
-contains no password. There is no fallback to the writer client, and query
-execution does not call `ensure_project` or `rotate_password`.
+holds at most 10,000 projects and 1 MiB, the latter checked before parsing
+(the Kubernetes Secret payload limit; deployments above it must split the
+document outside this contract). `turmeric-chaccess::ReaderManifest` loads it;
+`ReaderFactory::reader` builds that project's client. A missing file, an
+invalid document, an unknown project, or a project removed from the file
+fails closed. A malformed replacement also fails closed until repaired; it
+does not fall back to stale credentials. The error text contains no password.
+There is no fallback to the writer client, and query execution does not call
+`ensure_project` or `rotate_password`.
 
-The API reads the file once, from `clickhouse.readers` or
-`TURMERIC_CLICKHOUSE_READERS`. Replacing, adding, or removing a password
-takes effect when the API process starts again; requests cannot choose
-another path. The chart mounts an aether-owned Secret
+The API path comes from `clickhouse.readers` or
+`TURMERIC_CLICKHOUSE_READERS`; requests cannot choose another path. Replacing,
+adding, or removing a password takes effect before that project's next query
+without a process restart. The chart mounts an aether-owned Secret
 (`projectReaders.existingSecret`, key `credentials.json`) at
 `/etc/turmeric/readers/credentials.json` on the API role only. It creates no
 Secret. Ingest, worker, and migrate keep the writer password and do not
@@ -928,7 +935,7 @@ passwords.
 The shared `turmeric_ro` profile sets readonly=1, 120-second execution, 10 GB
 memory, one billion scanned rows, ten million result rows and overflow=throw.
 The hourly quota bounds read_rows (ten billion), read_bytes (100 GB) and
-query_selects (10,000). Aether tunes the constants in `turmeric-chaccess`, or
+query_selects (100,000). Aether tunes the constants in `turmeric-chaccess`, or
 applies overrides after sync (the next sync reasserts constants). Only SELECT
 on enumerated `turmeric` tables is granted, never `person_distinct_id` or
 `turmeric.*`; source privileges are explicitly revoked. Base
@@ -1396,7 +1403,8 @@ mounts it; the chart does not render that Secret.
 `deploy/dev/seed.sh` (also `task dev:seed`) applies migrations, seeds the dev
 org, project, credentials and ClickHouse reader, and writes the gitignored
 `deploy/dev/readers.json` manifest the dev API loads. A second run is a no-op
-for identity and reader passwords; restart the dev API after it changes.
+for identity and reader passwords; a running dev API reloads a changed file
+before its next project read.
 
 ## 20. Repository layout
 

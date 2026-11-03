@@ -146,10 +146,10 @@ async fn mounted_readers_isolate_projects_and_fail_closed() {
         r#"{{"projects":{{"{a}":{{"password":"{}"}},"{b}":{{"password":"{}"}}}}}}"#,
         cred_a.password, cred_b.password
     );
-    let (_dir, path) = write_manifest(&body);
+    let (dir, path) = write_manifest(&body);
     let loaded = ReaderManifest::load(&path).unwrap();
     assert!(!format!("{loaded:?}").contains(&cred_a.password));
-    let factory = ReaderFactory::new(&url, loaded);
+    let factory = ReaderFactory::mounted(&url, path.as_path()).unwrap();
     let reader_a = factory.reader(&a).unwrap();
     let reader_b = factory.reader(&b).unwrap();
     assert_eq!(names(&reader_a).await, vec!["alpha".to_owned()]);
@@ -162,26 +162,33 @@ async fn mounted_readers_isolate_projects_and_fail_closed() {
             .is_err()
     );
 
-    // Replacement drops A. The new factory has no writer to fall back to.
-    let (_kept, kept) = write_manifest(&format!(
-        r#"{{"projects":{{"{b}":{{"password":"{}"}}}}}}"#,
-        cred_b.password
-    ));
-    let replaced = ReaderFactory::new(&url, ReaderManifest::load(&kept).unwrap());
-    let missing = replaced.reader(&a).unwrap_err();
+    // Replacing the one mounted document drops A without a restart. The
+    // factory has no writer to fall back to.
+    std::fs::write(
+        &path,
+        format!(
+            r#"{{"projects":{{"{b}":{{"password":"{}"}}}}}}"#,
+            cred_b.password
+        ),
+    )
+    .unwrap();
+    let missing = factory.reader(&a).unwrap_err();
     let rendered = format!("{missing} {missing:?}");
     assert!(!rendered.contains(&cred_a.password), "{rendered}");
     assert!(!rendered.contains(&sentinel), "{rendered}");
     assert_eq!(
-        names(&replaced.reader(&b).unwrap()).await,
+        names(&factory.reader(&b).unwrap()).await,
         vec!["beta".to_owned()]
     );
 
-    let (_wrong, wrong_path) = write_manifest(&format!(
-        r#"{{"projects":{{"{a}":{{"password":"{sentinel}"}}}}}}"#
-    ));
-    let wrong = ReaderFactory::new(&url, ReaderManifest::load(&wrong_path).unwrap());
-    let failed = wrong
+    // A wrong password is presented to ClickHouse, not retried with the
+    // writer or any other credential.
+    std::fs::write(
+        &path,
+        format!(r#"{{"projects":{{"{a}":{{"password":"{sentinel}"}}}}}}"#),
+    )
+    .unwrap();
+    let failed = factory
         .reader(&a)
         .unwrap()
         .query("SELECT event FROM turmeric.events")
@@ -191,6 +198,13 @@ async fn mounted_readers_isolate_projects_and_fail_closed() {
     let rendered = failed.to_string();
     assert!(!rendered.contains(&sentinel), "{rendered}");
     assert!(!rendered.contains(&cred_a.password), "{rendered}");
+
+    std::fs::remove_file(&path).unwrap();
+    let err = factory.reader(&a).unwrap_err();
+    let rendered = format!("{err} {err:?}");
+    assert!(!rendered.contains(&sentinel), "{rendered}");
+    assert!(!rendered.contains(&cred_a.password), "{rendered}");
+    drop(dir);
 
     let over = " ".repeat(turmeric_chaccess::MAX_MANIFEST_BYTES + 1);
     let (_over, over_path) = write_manifest(&over);
