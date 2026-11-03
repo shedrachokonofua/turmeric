@@ -1837,11 +1837,7 @@ struct StoredMapping {
     expire_at: DateTime<Utc>,
 }
 
-async fn stored_mapping(
-    client: &Client,
-    project: &str,
-    distinct_id: &str,
-) -> StoredMapping {
+async fn stored_mapping(client: &Client, project: &str, distinct_id: &str) -> StoredMapping {
     client
         .query("SELECT version, expire_at FROM turmeric.person_distinct_id FINAL WHERE project_id = ? AND distinct_id = ?")
         .bind(project)
