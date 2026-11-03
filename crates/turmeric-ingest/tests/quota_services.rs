@@ -141,7 +141,9 @@ async fn quota_evaluator_uses_durable_evidence_and_settings() {
     let control = Control::connect(&database_url).await.unwrap();
     control.migrate().await.unwrap();
     let clickhouse = Client::default().with_url(clickhouse_url);
-    turmeric_store::migrate(&clickhouse, &control).await.unwrap();
+    turmeric_store::migrate(&clickhouse, &control)
+        .await
+        .unwrap();
 
     let suffix = Uuid::new_v4().simple().to_string();
     let org = control
