@@ -14,6 +14,11 @@ use turmeric_query::{
 
 const SINCE: &str = "2026-05-01T00:00:00Z";
 const UNTIL: &str = "2026-05-02T00:00:00Z";
+/// Provisioning revokes and regrants the shared read-only role, which the
+/// bootstrap contract serializes (one operator process walking projects).
+/// Real-service tests hold this for their whole body so one test's
+/// provisioning cannot revoke another test's grants mid-query.
+static SERVICES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn context(project_id: &str) -> CompileContext<'_> {
     CompileContext {
@@ -391,6 +396,7 @@ async fn real_clickhouse_funnels_modes_window_identity_merge_isolation() {
         }
         Err(_) => return,
     };
+    let _services = SERVICES.lock().await;
     let admin = turmeric_store::client(&url, "default", "");
     turmeric_store::migrate(&admin).await.unwrap();
     let (a, reader_a) = provision(&admin, &url, "funnel-a").await;
@@ -800,6 +806,7 @@ async fn real_clickhouse_funnel_breakdown_timing_topn_isolation() {
     let Some((url, admin)) = services().await else {
         return;
     };
+    let _services = SERVICES.lock().await;
     let (opt, reader_opt) = provision(&admin, &url, "funnel-opt").await;
     let (iso, reader_iso) = provision(&admin, &url, "funnel-iso").await;
     let free = json!({"plan": "free"});
@@ -1013,6 +1020,7 @@ async fn real_clickhouse_funnel_exclusions_all_modes() {
     let Some((url, admin)) = services().await else {
         return;
     };
+    let _services = SERVICES.lock().await;
     let (project, reader) = provision(&admin, &url, "funnel-excl").await;
     let none = json!({});
     let rows = vec![
@@ -1147,6 +1155,7 @@ async fn real_clickhouse_funnel_hold_constant_typed_values() {
     let Some((url, admin)) = services().await else {
         return;
     };
+    let _services = SERVICES.lock().await;
     let (project, reader) = provision(&admin, &url, "funnel-hold").await;
     let one = json!({"acct": 1});
     let two = json!({"acct": 2});
@@ -1219,6 +1228,7 @@ async fn real_clickhouse_funnel_definitions_and_derived_properties() {
     let Some((url, admin)) = services().await else {
         return;
     };
+    let _services = SERVICES.lock().await;
     let (derived_project, derived_reader) = provision(&admin, &url, "funnel-derived").await;
     let (virtual_project, virtual_reader) = provision(&admin, &url, "funnel-virtual").await;
     let none = json!({});
