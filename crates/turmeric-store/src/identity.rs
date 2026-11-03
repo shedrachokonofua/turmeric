@@ -72,12 +72,11 @@ fn expiry(ts: DateTime<Utc>, retention: TimeDelta) -> Result<DateTime<Utc>> {
 /// instead of raw IDs so a valid batch with long IDs cannot exceed
 /// ClickHouse's query-size limit.
 fn identity_hash(id: &str) -> String {
-    use std::fmt::Write as _;
-
-    let digest = Sha256::digest(id.as_bytes());
-    let mut hash = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        write!(hash, "{byte:02X}").expect("writing to a String cannot fail");
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut hash = String::with_capacity(64);
+    for byte in Sha256::digest(id.as_bytes()) {
+        hash.push(char::from(HEX[usize::from(byte >> 4)]));
+        hash.push(char::from(HEX[usize::from(byte & 15)]));
     }
     hash
 }
