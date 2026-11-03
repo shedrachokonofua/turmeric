@@ -287,7 +287,7 @@ fn run_migrate(config: &Config) -> Result<()> {
                 .await
                 .context("applying the Postgres control-plane schema")?;
             let client = clickhouse_client(config);
-            turmeric_store::migrate(&client)
+            turmeric_store::migrate(&client, &control)
                 .await
                 .context("applying the ClickHouse schema")
         })
@@ -405,7 +405,7 @@ fn run_bootstrap(config: &Config, command: BootstrapCommand) -> Result<()> {
 /// hands the output to aether's secret store (spec §19) rather than a file here.
 async fn clickhouse_sync(config: &Config, control: &Control) -> Result<()> {
     let client = clickhouse_client(config);
-    turmeric_store::migrate(&client)
+    turmeric_store::migrate(&client, control)
         .await
         .context("applying the ClickHouse schema")?;
     let projects = control.all_projects().await.context("listing projects")?;

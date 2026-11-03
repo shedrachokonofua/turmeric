@@ -18,8 +18,10 @@ pub use definitions::*;
 mod edge_credentials;
 pub use edge_credentials::*;
 mod identity;
+
 pub use identity::*;
 mod migrate;
+pub use migrate::MigrationLock;
 mod orgs;
 pub use orgs::*;
 mod project_cache;
@@ -107,6 +109,13 @@ impl Control {
     /// is an error.
     pub async fn migrate(&self) -> Result<()> {
         migrate::migrate_schema(&self.pool).await
+    }
+
+    /// Acquires the session-level advisory lock `migrate` takes, on its own
+    /// connection. The lock is held until `MigrationLock::unlock` or until that
+    /// connection's backend is gone; `MigrationLock::ensure` reports which.
+    pub async fn lock_migrations(&self) -> Result<MigrationLock> {
+        migrate::lock(&self.pool).await
     }
 }
 

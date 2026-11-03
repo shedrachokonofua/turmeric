@@ -1,11 +1,12 @@
 //! Applies `migrations/*.sql` in version order. A version is recorded with
 //! the SHA-256 of its file; an applied version whose file later changed is an
 //! error, mirroring the ClickHouse migrator. `pg_advisory_xact_lock` serializes
-//! concurrent migrators and `IF NOT EXISTS` keeps the migration record table
-//! creation idempotent.
+//! concurrent migrators from every role, including the ClickHouse migrator,
+//! which takes the same lock through `Control::lock_migrations`. `IF NOT EXISTS`
+//! keeps the migration record table creation idempotent.
 
 use sha2::{Digest, Sha256};
-use sqlx::{PgPool, Row as _};
+use sqlx::{PgPool, Postgres, Row as _, Transaction};
 
 use crate::{Error, Result};
 
@@ -38,7 +39,8 @@ const MIGRATIONS: &[Migration] = &[
     },
 ];
 
-// Any constant is fine; this one is arbitrary but fixed.
+// Any constant is fine; this one is arbitrary but fixed. The ClickHouse
+// migrator takes the same lock.
 const MIGRATION_LOCK: i64 = 0x7463_6f6e_7472_6f6c;
 
 const SCHEMA_MIGRATIONS_DDL: &str = "CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -48,47 +50,83 @@ const SCHEMA_MIGRATIONS_DDL: &str = "CREATE TABLE IF NOT EXISTS schema_migration
     applied_at timestamptz NOT NULL DEFAULT now()
 )";
 
-pub(super) async fn migrate_schema(pool: &PgPool) -> Result<()> {
+/// The advisory lock held by every schema migrator. Dropping the transaction
+/// without committing releases it; call sites that run other DDL under it
+/// commit explicitly.
+pub struct MigrationLock<'a> {
+    transaction: Transaction<'a, Postgres>,
+}
+
+impl<'a> MigrationLock<'a> {
+    pub(super) fn transaction(&mut self) -> &mut Transaction<'a, Postgres> {
+        &mut self.transaction
+    }
+
+    /// Releases the lock after the guarded migration succeeded.
+    pub async fn commit(self) -> Result<()> {
+        self.transaction.commit().await?;
+        Ok(())
+    }
+
+    /// Releases the lock without committing; the lock transaction has no
+    /// writes, so this only returns the connection.
+    pub async fn rollback(self) -> Result<()> {
+        self.transaction.rollback().await?;
+        Ok(())
+    }
+}
+
+pub(super) async fn lock(pool: &PgPool) -> Result<MigrationLock<'_>> {
     let mut transaction = pool.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock($1)")
         .bind(MIGRATION_LOCK)
         .execute(&mut *transaction)
         .await?;
-    sqlx::query(SCHEMA_MIGRATIONS_DDL)
-        .execute(&mut *transaction)
-        .await?;
-    let rows = sqlx::query("SELECT version, checksum FROM schema_migrations ORDER BY version")
-        .fetch_all(&mut *transaction)
-        .await?;
-    let applied: Vec<(i64, String)> = rows
-        .into_iter()
-        .map(|row| (row.get("version"), row.get("checksum")))
-        .collect();
-    verify_checksums(&applied, MIGRATIONS)?;
-    for migration in MIGRATIONS {
-        if applied
-            .iter()
-            .any(|(version, _)| *version == migration.version)
-        {
-            continue;
-        }
-        sqlx::raw_sql(migration.sql)
-            .execute(&mut *transaction)
+    Ok(MigrationLock { transaction })
+}
+
+pub(super) async fn migrate_schema(pool: &PgPool) -> Result<()> {
+    let mut lock = lock(pool).await?;
+    {
+        let transaction = lock.transaction();
+        sqlx::query(SCHEMA_MIGRATIONS_DDL)
+            .execute(&mut **transaction)
             .await?;
-        sqlx::query("INSERT INTO schema_migrations (version, name, checksum) VALUES ($1, $2, $3)")
+        let rows = sqlx::query("SELECT version, checksum FROM schema_migrations ORDER BY version")
+            .fetch_all(&mut **transaction)
+            .await?;
+        let applied: Vec<(i64, String)> = rows
+            .into_iter()
+            .map(|row| (row.get("version"), row.get("checksum")))
+            .collect();
+        verify_checksums(&applied, MIGRATIONS)?;
+        for migration in MIGRATIONS {
+            if applied
+                .iter()
+                .any(|(version, _)| *version == migration.version)
+            {
+                continue;
+            }
+            sqlx::raw_sql(migration.sql)
+                .execute(&mut **transaction)
+                .await?;
+            sqlx::query(
+                "INSERT INTO schema_migrations (version, name, checksum) VALUES ($1, $2, $3)",
+            )
             .bind(migration.version)
             .bind(migration.name)
             .bind(checksum(migration.sql))
-            .execute(&mut *transaction)
+            .execute(&mut **transaction)
             .await?;
-        tracing::info!(
-            event = "control.migration.applied",
-            version = migration.version,
-            name = migration.name,
-            "applied control-plane migration"
-        );
+            tracing::info!(
+                event = "control.migration.applied",
+                version = migration.version,
+                name = migration.name,
+                "applied control-plane migration"
+            );
+        }
     }
-    transaction.commit().await?;
+    lock.commit().await?;
     Ok(())
 }
 

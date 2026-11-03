@@ -330,7 +330,8 @@ usage evidence has the same indefinite retention as channel usage. Sessions
 are zero in this API (not a quota dimension); reporting still uses `usage::read`.
 The identity includes no payload, URL, body, user or session; replay keys follow
 the existing object-key contract. Deploy migration 009 with writers paused:
-it replaces materialized views and does not backfill or infer historical IDs.
+it replaces materialized views and does not backfill or infer historical IDs;
+it predates the no-DROP rule in §8.1.
 
 The single table scan groups requested identities by UTC day and all other
 usage anonymously. Totals and visible amounts derive from exactly those same
@@ -594,6 +595,20 @@ These are local cached accounting guarantees, not distributed strict limits.
 | `virtual_events`, `property_rules`, `lookup_tables`, `endpoint_patterns` | Small ReplacingMergeTree | Retroactive definitions, compiled into queries |
 
 Codecs: ZSTD and `LowCardinality`. Retention: per-row `TTL expire_at`, with an optional cold volume via `TTL … TO VOLUME` if one is available.
+
+Schema migrations are embedded in `turmeric-store` and applied in version
+order. `turmeric migrate`, the Helm pre-install/pre-upgrade job and
+`turmeric bootstrap clickhouse-sync` hold the same Postgres advisory lock as
+the control-plane migrations, so concurrent migrators cannot interleave DDL.
+Every migration after `010_identity.sql` must not contain `DROP VIEW` or
+`DROP TABLE`; the migrator's unit test enforces that rule. Change a `TO`-table
+materialized view with `ALTER TABLE turmeric.<mv> MODIFY QUERY ...`, which is
+atomic for writers and loses no rows inserted while it runs. A migration that
+cannot be atomic — a destructive table change or an online backfill — requires
+pausing writers: scale the `worker` Deployment to zero before the upgrade and
+let the new revision restore its configured replicas afterwards. The chart
+README records the exact procedure. `009_usage_evidence.sql` predates the rule;
+it is the last view-replacing migration and still requires writers paused.
 
 Frustration migration `004_frustration.sql` adds per-signal session counters
 and merged weight totals. `session_frustration` exposes scores capped at 100.

@@ -6,6 +6,7 @@
 use anyhow::{Context as _, Result, ensure};
 use clickhouse::Client;
 use sha2::{Digest, Sha256};
+use turmeric_control::Control;
 
 struct Migration {
     version: u32,
@@ -86,10 +87,37 @@ struct Record {
     checksum: String,
 }
 
-/// Applies every migration not yet recorded. Safe to run again, and safe to
-/// run from several callers at once: each statement is `IF NOT EXISTS`, and the
-/// record table is a `ReplacingMergeTree` keyed by version.
-pub async fn migrate(client: &Client) -> Result<()> {
+/// Applies every migration not yet recorded, in version order, while holding
+/// the same Postgres advisory lock as `Control::migrate`, so concurrent
+/// migrators cannot interleave schema changes. Safe to run again and from
+/// several callers at once; a recorded version whose file changed is an error.
+///
+/// A migration with version > 10 must not contain `DROP VIEW` or `DROP TABLE`:
+/// change a `TO`-table materialized view with
+/// `ALTER TABLE turmeric.<mv> MODIFY QUERY ...`, which keeps writers live.
+/// `migrations_after_010_do_not_drop_views` enforces the rule.
+pub async fn migrate(client: &Client, control: &Control) -> Result<()> {
+    let lock = control
+        .lock_migrations()
+        .await
+        .context("acquiring the schema migration lock")?;
+    match apply(client).await {
+        Ok(()) => {
+            lock.commit()
+                .await
+                .context("releasing the schema migration lock")?;
+            Ok(())
+        }
+        Err(error) => {
+            lock.rollback()
+                .await
+                .context("releasing the schema migration lock")?;
+            Err(error)
+        }
+    }
+}
+
+async fn apply(client: &Client) -> Result<()> {
     client
         .query("CREATE DATABASE IF NOT EXISTS turmeric")
         .execute()
@@ -179,5 +207,43 @@ mod tests {
     #[test]
     fn checksum_changes_when_the_file_changes() {
         assert_ne!(checksum("CREATE A;"), checksum("CREATE A ;"));
+    }
+
+    /// SQL with `--` comments removed and runs of whitespace collapsed, so the
+    /// guard below sees statements rather than comment prose or line wrapping.
+    fn normalized(sql: &str) -> String {
+        sql.lines()
+            .map(|line| line.split_once("--").map_or(line, |(code, _)| code))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_uppercase()
+    }
+
+    #[test]
+    fn migrations_after_010_do_not_drop_views() {
+        let mut checked = 0;
+        for migration in MIGRATIONS
+            .iter()
+            .filter(|migration| migration.version > 10)
+        {
+            checked += 1;
+            let sql = normalized(migration.sql);
+            assert!(
+                !sql.contains("DROP VIEW"),
+                "{} contains DROP VIEW; change a TO-table view with \
+                 ALTER TABLE ... MODIFY QUERY instead",
+                migration.name
+            );
+            assert!(
+                !sql.contains("DROP TABLE"),
+                "{} contains DROP TABLE; migrations after 010 must not drop \
+                 tables under live writers",
+                migration.name
+            );
+        }
+        assert!(checked > 0, "expected at least one migration after 010");
     }
 }

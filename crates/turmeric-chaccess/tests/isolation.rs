@@ -3,8 +3,9 @@
 //! `turmeric.*` table, provisioned with `turmeric-chaccess`, and then read
 //! back as each project's own ClickHouse user.
 //!
-//! Skips unless `TURMERIC_CLICKHOUSE_URL` is set; `TURMERIC_REQUIRE_SERVICES=1`
-//! turns a missing service into a failure. One sequential test owns the whole
+//! Skips unless `TURMERIC_CLICKHOUSE_URL` and `TURMERIC_DATABASE_URL` are set;
+//! `TURMERIC_REQUIRE_SERVICES=1` turns a missing service into a failure. One
+//! sequential test owns the whole
 //! suite: the quota variant temporarily shrinks the shared `turmeric_ro`
 //! quota, so no case may run concurrently against it.
 
@@ -35,6 +36,24 @@ fn clickhouse_url() -> Option<String> {
             None
         }
     }
+}
+
+async fn migration_control() -> Option<turmeric_control::Control> {
+    let url = match std::env::var("TURMERIC_DATABASE_URL") {
+        Ok(url) => url,
+        Err(_) if std::env::var("TURMERIC_REQUIRE_SERVICES").as_deref() == Ok("1") => {
+            panic!("TURMERIC_DATABASE_URL must be set when TURMERIC_REQUIRE_SERVICES=1")
+        }
+        Err(_) => {
+            eprintln!("skipping: TURMERIC_DATABASE_URL not set");
+            return None;
+        }
+    };
+    Some(
+        turmeric_control::Control::connect(&url)
+            .await
+            .expect("connects control"),
+    )
 }
 
 fn project(ch_project_id: &str) -> Project {
@@ -285,7 +304,10 @@ fn as_user(url: &str, credentials: &Credentials) -> Client {
 async fn per_project_users_see_only_their_own_rows() {
     let Some(url) = clickhouse_url() else { return };
     let admin = turmeric_store::client(&url, "default", "");
-    turmeric_store::migrate(&admin)
+    let Some(control) = migration_control().await else {
+        return;
+    };
+    turmeric_store::migrate(&admin, &control)
         .await
         .expect("migrate schema");
 

@@ -11,6 +11,9 @@ use turmeric_query::{
     References, ResolveError, TrendsResult, compile, compile_resolved, mirror_reads,
 };
 
+#[path = "support.rs"]
+mod support;
+
 const HOSTILE_KEY: &str = "x'; DROP TABLE a; --";
 const HOSTILE_VALUE: &str = "v'}) OR 1=1 -- \\";
 
@@ -182,7 +185,10 @@ async fn definitions_resolve_retroactively_per_project() {
         Err(_) => return,
     };
     let admin = turmeric_store::client(&url, "default", "");
-    turmeric_store::migrate(&admin).await.unwrap();
+    let Some(control) = support::migration_control().await else {
+        return;
+    };
+    turmeric_store::migrate(&admin, &control).await.unwrap();
     let a = project(&admin, &url).await;
     let b = project(&admin, &url).await;
 
@@ -957,7 +963,10 @@ async fn numeric_lookup_rows_and_fractional_values_resolve() {
         Err(_) => return,
     };
     let admin = turmeric_store::client(&url, "default", "");
-    turmeric_store::migrate(&admin).await.unwrap();
+    let Some(control) = support::migration_control().await else {
+        return;
+    };
+    turmeric_store::migrate(&admin, &control).await.unwrap();
     let a = project(&admin, &url).await;
     let none = json!({});
     for (second, (region, n)) in [("de", 10), ("fr", 20), ("xx", 30)].into_iter().enumerate() {
