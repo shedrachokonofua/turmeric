@@ -38,10 +38,7 @@ impl KekMap {
     /// configuration validation rejects those before this runs.
     pub fn lookup(&self) -> KekLookup {
         let keys = self.keys.clone();
-        Arc::new(move |kid: &str| {
-            keys.get(kid)
-                .and_then(|key| key.as_slice().try_into().ok())
-        })
+        Arc::new(move |kid: &str| keys.get(kid).and_then(|key| key.as_slice().try_into().ok()))
     }
 
     pub fn keys(&self) -> impl Iterator<Item = &String> {

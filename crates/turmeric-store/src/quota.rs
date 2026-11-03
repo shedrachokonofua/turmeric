@@ -2,9 +2,7 @@
 //! plus ClickHouse evidence.
 
 use turmeric_control::Control;
-use turmeric_protocol::usage::{
-    Contribution, DayRange, Evidence, Quota, ReadFuture, Source,
-};
+use turmeric_protocol::usage::{Contribution, DayRange, Evidence, Quota, ReadFuture, Source};
 use uuid::Uuid;
 
 /// Reads live `project_settings` (NULL means unlimited) and ClickHouse

@@ -10,9 +10,9 @@
 //! tombstone exists, so a late upload after shred cannot recreate a usable key.
 //! Deleting the key object alone would not: the next chunk would generate one.
 
-use bytes::Bytes;
 use crate::keys::{self, KeyError};
 use crate::{Error as ObjectError, PutOutcome, Storage};
+use bytes::Bytes;
 use turmeric_protocol::replay::{KekLookup, SessionKey, open_chunk};
 use turmeric_protocol::replay_crypto::{self, CryptoError, DEK_LEN, Kek};
 /// The trailing segment of the wrapped DEK.

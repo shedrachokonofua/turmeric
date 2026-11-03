@@ -1,7 +1,7 @@
 use super::*;
+use crate::StorageConfig;
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use crate::StorageConfig;
 use tokio::sync::Barrier;
 use turmeric_protocol::replay::seal_chunk;
 use turmeric_protocol::replay_assets::{dedupe, reinline};

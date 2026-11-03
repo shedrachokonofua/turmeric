@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 
 use futures_util::FutureExt as _;
 use tokio::sync::Semaphore;
-use uuid::Uuid;
 use turmeric_protocol::valid_project_id;
+use uuid::Uuid;
 
 use crate::{Control, Error, Result};
 

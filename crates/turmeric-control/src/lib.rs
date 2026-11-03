@@ -140,10 +140,7 @@ pub(crate) fn u32_from(row: &sqlx::postgres::PgRow, name: &str) -> Result<u32> {
     u32::try_from(value).map_err(|_| invalid(format!("database column {name} is negative")))
 }
 
-pub(crate) async fn project_org(
-    tx: &mut Transaction<'_, Postgres>,
-    project: Uuid,
-) -> Result<Uuid> {
+pub(crate) async fn project_org(tx: &mut Transaction<'_, Postgres>, project: Uuid) -> Result<Uuid> {
     sqlx::query_scalar("SELECT org_id FROM projects WHERE id = $1 FOR UPDATE")
         .bind(project)
         .fetch_optional(&mut **tx)
