@@ -85,11 +85,7 @@ fn identity_hash(id: &str) -> String {
 /// literals, well below ClickHouse's default 256 KiB `max_query_size`.
 const HASHES_PER_QUERY: usize = 512;
 
-async fn read_mappings(
-    client: &Client,
-    project: &str,
-    hashes: &[String],
-) -> Result<Vec<Mapping>> {
+async fn read_mappings(client: &Client, project: &str, hashes: &[String]) -> Result<Vec<Mapping>> {
     let placeholders = vec!["?"; hashes.len()].join(", ");
     let mut query = client
         .query(&format!(
