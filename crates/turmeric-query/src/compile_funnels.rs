@@ -997,7 +997,7 @@ fn aggregate(
         (None, _) => persons.to_owned(),
     };
     let timing = if funnels.time_to_convert {
-        "avgIf(toFloat64(step_at[step] - entry_ts), step_at[step] > 0) AS average_time, quantileExactInclusiveIf(0.5)(toFloat64(step_at[step] - entry_ts), step_at[step] > 0) AS median_time"
+        "toNullable(avgIf(toFloat64(step_at[step] - entry_ts), step_at[step] > 0)) AS average_time, toNullable(quantileExactInclusiveIf(0.5)(toFloat64(step_at[step] - entry_ts), step_at[step] > 0)) AS median_time"
     } else {
         "CAST(NULL AS Nullable(Float64)) AS average_time, CAST(NULL AS Nullable(Float64)) AS median_time"
     };
