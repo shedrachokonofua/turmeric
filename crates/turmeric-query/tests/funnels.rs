@@ -2183,7 +2183,10 @@ fn presence_filters_prove_only_is_not_set_disjointness() {
     let free = json!({"type": "string", "value": "free"});
     let definitions = definitions(&[
         ("plan_set", presence_filter("checkout", "plan", "is_set")),
-        ("plan_unset", presence_filter("checkout", "plan", "is_not_set")),
+        (
+            "plan_unset",
+            presence_filter("checkout", "plan", "is_not_set"),
+        ),
         ("free", one_filter("checkout", "plan", "is", free.clone())),
         ("not_free", one_filter("checkout", "plan", "is_not", free)),
     ]);
@@ -2256,8 +2259,14 @@ async fn real_clickhouse_funnel_presence_exclusion() {
     ];
     seed(&admin, &rows).await;
     let definitions = definitions(&[
-        ("planned_checkout", presence_filter("checkout", "plan", "is_set")),
-        ("unplanned_checkout", presence_filter("checkout", "plan", "is_not_set")),
+        (
+            "planned_checkout",
+            presence_filter("checkout", "plan", "is_set"),
+        ),
+        (
+            "unplanned_checkout",
+            presence_filter("checkout", "plan", "is_not_set"),
+        ),
     ]);
     let steps = json!([
         {"source": "event", "name": "A"},
