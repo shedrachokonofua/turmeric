@@ -257,11 +257,17 @@ async function ensureProjectB(binary: string, config: string, admin: string): Pr
   return { id: project.id, credential: credential.secret };
 }
 
-// bootstrap clickhouse-sync rotates every project's read-only password and
-// prints each one once. Only the latest pair is kept, in the process env the
-// spec reads; nothing is written to a checked-in artifact or the retained logs.
+// clickhouse-sync --rotate --project replaces one project's read-only
+// password and prints it once. Rotating A and B separately keeps the cutover
+// bounded; only the latest pair is kept, in the process env the spec reads,
+// never in a checked-in artifact or the retained logs. Routine sync preserves
+// passwords; this harness needs known ones for its own ClickHouse checks.
 function syncClickHouseUsers(binary: string, config: string) {
-  const printed = cli(binary, config, "bootstrap", "clickhouse-sync");
+  const chProjectB = process.env.TURMERIC_E2E_PROJECT_B_CH;
+  if (chProjectB === undefined) throw new Error("project B is missing its ch_project_id");
+  const printed = [PROJECT.chProjectId, chProjectB]
+    .map(chProjectId => cli(binary, config, "bootstrap", "clickhouse-sync", "--rotate", "--project", chProjectId))
+    .join("");
   const blocks = printed.split(/(?=^project_id=)/m).filter(block => block.startsWith("project_id="));
   for (const block of blocks) {
     const field = (name: string) => {

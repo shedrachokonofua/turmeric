@@ -11,4 +11,5 @@ dist/
 test-results/
 playwright-report/
 /.caddy/
+deploy/dev/readers.json
 /.gocache/

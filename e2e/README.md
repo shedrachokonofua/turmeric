@@ -114,8 +114,10 @@ mkdir -p .caddy && xcaddy build "$(cd edge/caddy && go list -m -f '{{.Version}}'
 `tests/control-plane.spec.ts` drives a second project through
 `http://127.0.0.1:4177`. Global setup bootstraps that project (its own org,
 signing key, edge credential and pinned API token) and `bootstrap
-`turmeric_ro_<ch_project_id>` for both projects. The harness writes the latest
-returned passwords to a temporary `credentials.json` (mode 0600), points
+clickhouse-sync --rotate --project <ch_project_id>` provisions each project's
+`turmeric_ro_<ch_project_id>` in turn. The harness writes the latest returned
+passwords to a temporary
+`credentials.json` (mode 0600), points
 `TURMERIC_CLICKHOUSE_READERS` at it and restarts only the API so the mounted
 manifest is loaded; nothing reaches a checked-in artifact or the retained logs.
 `edge/caddy/testdata/Caddyfile.e2e` carries that project's own directive UUID

@@ -341,8 +341,27 @@ async fn per_project_users_see_only_their_own_rows() {
         .execute()
         .await
         .expect("new table seed");
-    // Re-provision is idempotent — and rotates the password, so the original
-    // A credentials no longer authenticate.
+    // Routine sync covers a new table without rotating an existing password.
+    assert!(
+        turmeric_chaccess::ensure_project_once(&admin, &a)
+            .await
+            .expect("routine sync A")
+            .is_none(),
+        "an existing user keeps its password"
+    );
+    #[derive(clickhouse::Row, serde::Deserialize)]
+    struct Count {
+        n: u64,
+    }
+    let surviving: Count = as_user(&url, &creds_a)
+        .query("SELECT count() AS n FROM turmeric.events")
+        .fetch_one()
+        .await
+        .expect("routine sync keeps the running reader valid");
+    assert_eq!(surviving.n, 0);
+
+    // Explicit re-provision rotates, so the original A credentials no longer
+    // authenticate.
     let creds_a2 = turmeric_chaccess::ensure_project(&admin, &a)
         .await
         .expect("re-provision A");

@@ -122,8 +122,22 @@ enum BootstrapCommand {
         command: SigningKeyCommand,
     },
     /// Ensure every project's ClickHouse read-only user, row policies, profile
-    /// and quota, printing each password once (spec §10).
-    ClickhouseSync,
+    /// and quota. Existing passwords are preserved; a newly created user's
+    /// password is printed once. `--rotate --project` replaces one project's
+    /// password instead (spec §10).
+    ClickhouseSync {
+        /// Rotate one project's reader password instead of preserving it.
+        /// Requires `--project`, so a cutover is always bounded.
+        #[arg(long)]
+        /// Rotate one project's reader password instead of preserving it.
+        /// Requires `--project`, so a cutover is always bounded.
+        #[arg(long, requires = "project")]
+        rotate: bool,
+        /// The `ch_project_id` to process; with `--rotate`, the only project
+        /// whose password is replaced.
+        #[arg(long, value_name = "CH_PROJECT_ID")]
+        project: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -395,42 +409,76 @@ fn run_bootstrap(config: &Config, command: BootstrapCommand) -> Result<()> {
                     );
                     println!("signing_kid={}", key.kid);
                 }
-                BootstrapCommand::ClickhouseSync => {
-                    clickhouse_sync(config, &control).await?;
+                BootstrapCommand::ClickhouseSync { rotate, project } => {
+                    clickhouse_sync(config, &control, rotate, project.as_deref()).await?;
                 }
             }
             Ok(())
         })
 }
 
-/// Applies the ClickHouse schema, then ensures every project's read-only user,
-/// row policies, profile and quota. The ClickHouse schema runs first so a table
-/// added by a migration is enumerated and covered in the same call. Each
-/// project's password is printed once; re-running rotates it, so the operator
-/// hands the output to aether's secret store (spec §19) rather than a file here.
-async fn clickhouse_sync(config: &Config, control: &Control) -> Result<()> {
+/// Applies the ClickHouse schema, then ensures each selected project's
+/// read-only user, row policies, profile and quota. The ClickHouse schema runs
+/// first so a table added by a migration is enumerated and covered in the same
+/// call.
+///
+/// A routine run preserves every existing password: onboarding a project or
+/// covering a new table prints only the new user's password and leaves running
+/// readers valid. `--rotate --project` prints a fresh password for that one
+/// project instead, so the cutover aether performs is bounded.
+async fn clickhouse_sync(
+    config: &Config,
+    control: &Control,
+    rotate: bool,
+    only: Option<&str>,
+) -> Result<()> {
+    if rotate && only.is_none() {
+        bail!("clickhouse-sync --rotate requires --project <ch_project_id>");
+    }
     let client = clickhouse_client(config);
     turmeric_store::migrate(&client)
         .await
         .context("applying the ClickHouse schema")?;
     let projects = control.all_projects().await.context("listing projects")?;
-    for project in &projects {
-        let credentials = turmeric_chaccess::ensure_project(&client, project)
-            .await
-            .with_context(|| format!("provisioning project {}", project.ch_project_id))?;
+    let selected: Vec<_> = projects
+        .iter()
+        .filter(|project| only.is_none_or(|id| project.ch_project_id == id))
+        .collect();
+    if selected.is_empty() {
+        bail!(
+            "no project matches ch_project_id {:?}",
+            only.unwrap_or_default()
+        );
+    }
+    for project in &selected {
+        let credentials = if rotate {
+            Some(
+                turmeric_chaccess::ensure_project(&client, project)
+                    .await
+                    .with_context(|| {
+                        format!("rotating project {}", project.ch_project_id)
+                    })?,
+            )
+        } else {
+            turmeric_chaccess::ensure_project_once(&client, project)
+                .await
+                .with_context(|| format!("provisioning project {}", project.ch_project_id))?
+        };
         tracing::info!(
             event = "bootstrap.clickhouse.synced",
             project_id = %project.id,
             ch_project_id = %project.ch_project_id,
-            user = %credentials.user,
+            rotated = credentials.is_some(),
             "ensured ClickHouse read-only user"
         );
-        println!("project_id={}", project.id);
-        println!("ch_project_id={}", project.ch_project_id);
-        println!("clickhouse_user={}", credentials.user);
-        println!("clickhouse_password={}", credentials.password);
+        if let Some(credentials) = credentials {
+            println!("project_id={}", project.id);
+            println!("ch_project_id={}", project.ch_project_id);
+            println!("clickhouse_user={}", credentials.user);
+            println!("clickhouse_password={}", credentials.password);
+        }
     }
-    eprintln!("synced {} project(s)", projects.len());
+    eprintln!("synced {} project(s)", selected.len());
     Ok(())
 }
 

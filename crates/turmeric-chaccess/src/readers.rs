@@ -1,10 +1,10 @@
 //! Externally supplied ClickHouse project-reader credentials (spec §10, §11, §19).
 //!
-//! `bootstrap clickhouse-sync` prints each `turmeric_ro_<ch_project_id>`
-//! password once. Aether stores those passwords and mounts them back as one
-//! JSON object. This module loads that object and builds the reader client a
-//! query uses. It does not create users, rotate passwords, or talk to the
-//! writer.
+//! `bootstrap clickhouse-sync` prints a newly created (or explicitly rotated)
+//! `turmeric_ro_<ch_project_id>` password once. Aether stores those passwords
+//! and mounts them back as one JSON object. This module loads that object and
+//! builds the reader client a query uses. It does not create users, rotate
+//! passwords, or talk to the writer.
 //!
 //! # Document
 //!
@@ -31,6 +31,11 @@
 //! query execution re-reads the file, and a request cannot point at another
 //! path. A project absent from the current file has no reader: that is the
 //! revocation.
+//!
+//! Routine `clickhouse-sync` preserves existing passwords, so adding a table
+//! or onboarding a project does not invalidate a running API.
+//! `--rotate --project` is the deliberate, bounded cutover: rotate that one
+//! project, publish the new password, then restart the API processes.
 //!
 //! # Failure
 //!

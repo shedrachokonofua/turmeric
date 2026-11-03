@@ -17,16 +17,22 @@
 //!
 //! # Passwords
 //!
-//! Every `ensure_project` call generates a fresh 32-byte password, applies it
-//! with `CREATE USER IF NOT EXISTS ... IDENTIFIED BY` followed by
-//! `ALTER USER ... IDENTIFIED BY` (the `IF NOT EXISTS` form does not update
-//! an existing user's password), and returns it once in [`Credentials`].
-//! The password is never stored in Postgres and never logged; callers that
-//! only need idempotent re-provisioning drop it. A deployment that needs the
-//! password later calls [`rotate_password`], which returns a new one. This is
-//! the caller hook: the binary's `bootstrap clickhouse-sync` prints each
-//! project's credentials once for aether to place in its own secret store
-//! (spec §19 — this repository ships artifacts only).
+//! [`ensure_project_once`] is the routine path: it creates a missing user,
+//! applies its row policies, profile and quota, and leaves an existing user's
+//! password unchanged. It returns [`Credentials`] only when it created the
+//! user, so a sync that covers a new table or onboards a project does not
+//! invalidate any running reader.
+//!
+//! [`ensure_project`] is the explicit rotation: it generates a fresh 32-byte
+//! password, applies it with `CREATE USER IF NOT EXISTS ... IDENTIFIED BY`
+//! followed by `ALTER USER ... IDENTIFIED BY` (the `IF NOT EXISTS` form does
+//! not update an existing user's password), and returns it once in
+//! [`Credentials`]. [`rotate_password`] changes one existing user's password
+//! without the policy work. The password is never stored in Postgres and
+//! never logged. The binary's `bootstrap clickhouse-sync --rotate --project`
+//! is the deliberate, per-project cutover; it prints that project's credentials
+//! once for aether's secret store (spec §19 — this repository ships artifacts
+//! only).
 //!
 //! # Tuning the caps
 //!
@@ -322,6 +328,21 @@ async fn assign_quota(admin: &Client) -> Result<()> {
     Ok(())
 }
 
+/// Creates the per-project user if it is missing, and re-applies its row
+/// policies, profile and quota.
+///
+/// An existing user keeps its current password: this is the routine
+/// `clickhouse-sync` path, so onboarding a project or covering a new table
+/// does not interrupt any running reader. Credentials are returned only when
+/// the user was created now; `None` means the caller must keep the password it
+/// already holds. Use [`ensure_project`] for an explicit rotation.
+pub async fn ensure_project_once(
+    admin: &Client,
+    project: &Project,
+) -> Result<Option<Credentials>> {
+    ensure_project_impl(admin, project, Limits::default(), false).await
+}
+
 /// Creates (or re-applies) the per-project user and its row policies, with a
 /// freshly generated password. See the crate docs for the password contract.
 pub async fn ensure_project(admin: &Client, project: &Project) -> Result<Credentials> {
@@ -336,23 +357,51 @@ pub async fn ensure_project_with_limits(
     project: &Project,
     limits: Limits,
 ) -> Result<Credentials> {
+    ensure_project_impl(admin, project, limits, true)
+        .await
+        .map(|credentials| credentials.expect("rotation always returns credentials"))
+}
+
+/// `rotate` unconditionally replaces the password; otherwise an existing user
+/// keeps it and no credentials are returned.
+async fn ensure_project_impl(
+    admin: &Client,
+    project: &Project,
+    limits: Limits,
+    rotate: bool,
+) -> Result<Option<Credentials>> {
     let user = user_name(&project.ch_project_id)?;
     let sql_user = ident(&user);
-    let password = generate_password();
+    let existing: u64 = admin
+        .query("SELECT count() FROM system.users WHERE name = ?")
+        .bind(&user)
+        .fetch_one()
+        .await?;
+    let password = (rotate || existing == 0).then(generate_password);
     ensure_shared(admin, limits).await?;
-    for statement in [
+    let mut statements = Vec::with_capacity(2);
+    match &password {
         // `IF NOT EXISTS` does not update an existing definition, so both
         // statements run: the first creates, the second re-applies the
-        // profile binding and password.
-        format!(
+        // profile binding and, on rotation, the password.
+        Some(password) => statements.push(format!(
             "CREATE USER IF NOT EXISTS {sql_user} IDENTIFIED BY {} SETTINGS PROFILE {PROFILE}",
-            literal(&password)
-        ),
-        format!(
+            literal(password)
+        )),
+        None => statements.push(format!(
+            "CREATE USER IF NOT EXISTS {sql_user} SETTINGS PROFILE {PROFILE}"
+        )),
+    }
+    match &password {
+        Some(password) => statements.push(format!(
             "ALTER USER {sql_user} IDENTIFIED BY {} SETTINGS PROFILE {PROFILE}",
-            literal(&password)
-        ),
-    ] {
+            literal(password)
+        )),
+        None => statements.push(format!(
+            "ALTER USER {sql_user} SETTINGS PROFILE {PROFILE}"
+        )),
+    }
+    for statement in statements {
         admin.query(&statement).execute().await?;
     }
     assign_quota(admin).await?;
@@ -415,9 +464,10 @@ pub async fn ensure_project_with_limits(
         event = "chaccess.project.ensured",
         user = %user,
         ch_project_id = %project.ch_project_id,
+        rotated = password.is_some(),
         "ensured ClickHouse read-only user"
     );
-    Ok(Credentials { user, password })
+    Ok(password.map(|password| Credentials { user, password }))
 }
 
 /// Generates and applies a new password for the project's user, returning it

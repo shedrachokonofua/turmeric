@@ -774,11 +774,11 @@ queries remain valid, and passes its project UUID and edge credential to the
 same way, with its own signing key, edge credential and pinned API token, and
 reaches Caddy only through `TURMERIC_E2E_PROJECT_B_ID` and
 `TURMERIC_E2E_PROJECT_B_EDGE_CREDENTIAL`. The Caddyfile carries no static
-project, token, signing key or credential. `turmeric bootstrap clickhouse-sync`
-provisions `turmeric_ro_<ch_project_id>` for every project. The harness writes
-the latest passwords to a temporary reader manifest, points
-`TURMERIC_CLICKHOUSE_READERS` at it and restarts only the API, so mounted
-reader credentials reach the event and replay routes (§10).
+project, token, signing key or credential. `turmeric bootstrap clickhouse-sync
+--rotate --project <ch_project_id>` provisions and prints a fresh password for
+each project. The harness writes the latest passwords to a temporary
+reader manifest, points `TURMERIC_CLICKHOUSE_READERS` at it and restarts only
+the API, so mounted reader credentials reach the event and replay routes (§10).
 
 Implemented in M4: orgs, members and the four roles, hashed API tokens,
 signing keys with rotation and explicit revocation, database edge credentials,
@@ -887,9 +887,13 @@ land with their milestones.
 
 `turmeric bootstrap clickhouse-sync` applies the ClickHouse schema and provisions
 every Postgres project through `turmeric-chaccess`. Run after `turmeric migrate`
-with an admin ClickHouse connection and `[control]` configured. It prints each
-project's user and fresh password to stdout once; capture directly into aether's
-secret store, not application logs or Postgres. Re-running rotates passwords.
+with an admin ClickHouse connection and `[control]` configured. Existing reader
+passwords are preserved, so onboarding a project or covering a new table does
+not interrupt running reads; a newly created user's password is printed once.
+Capture it directly into aether's secret store, not application logs or
+Postgres. `--rotate --project <ch_project_id>` replaces exactly one project's
+password; rotation is always per project. Publish that password and restart the
+API processes before the old one is retired;
 `rotate_password` and `deprovision` are also library operations. Provisioning is
 sequential; concurrent sync processes require external serialization.
 
@@ -1389,8 +1393,10 @@ the same rule for RGW credentials. Project identity, signing keys and edge
 credentials come from Postgres, never from the chart's ConfigMap. The API
 role requires `projectReaders.existingSecret` (key `credentials.json`) and
 mounts it; the chart does not render that Secret.
-`deploy/dev/seed.sh` (also `task dev:seed`) applies migrations and seeds the
-dev org, project and credentials; a second run is a no-op.
+`deploy/dev/seed.sh` (also `task dev:seed`) applies migrations, seeds the dev
+org, project, credentials and ClickHouse reader, and writes the gitignored
+`deploy/dev/readers.json` manifest the dev API loads. A second run is a no-op
+for identity and reader passwords; restart the dev API after it changes.
 
 ## 20. Repository layout
 
