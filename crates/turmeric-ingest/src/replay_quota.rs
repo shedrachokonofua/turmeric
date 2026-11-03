@@ -24,6 +24,7 @@ use chrono::{DateTime, Utc};
 use tokio::sync::Mutex;
 use turmeric_objects::{ObjectMeta, Storage, replay};
 use turmeric_protocol::replay::{KekLookup, SessionKey, seal_chunk};
+use turmeric_protocol::replay_crypto::Kek;
 use turmeric_protocol::usage::Contribution;
 use uuid::Uuid;
 
