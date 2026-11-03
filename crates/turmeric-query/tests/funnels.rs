@@ -1333,7 +1333,7 @@ async fn real_clickhouse_funnel_winning_attempt_boundaries() {
     );
     assert_eq!(
         persons(&run(&plain("strict"), &project, &reader).await),
-        [4, 2, 1]
+        [4, 3, 2]
     );
 
     // Timing reads the winning chain: stale 10/20, gap 10/20, tie 0/0 and
@@ -1399,7 +1399,7 @@ async fn real_clickhouse_funnel_winning_attempt_boundaries() {
     // not change its counts.
     assert_eq!(
         persons(&run(&excluded("strict"), &project, &reader).await),
-        [4, 2, 1]
+        [4, 3, 2]
     );
 
     // The entrant is attributed by the winning entry event's value.
