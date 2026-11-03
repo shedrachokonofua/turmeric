@@ -601,31 +601,43 @@ fn fast_sql(
     until: &str,
     filters: &str,
 ) -> String {
-    let conditions = steps
-        .iter()
-        .map(|step| step.predicate.as_str())
-        .collect::<Vec<_>>()
-        .join(", ");
     match funnels.order {
         FunnelOrder::Ordered | FunnelOrder::Strict => {
             let mode = match funnels.order {
                 FunnelOrder::Strict => ", 'strict_order', 'strict_deduplication'",
                 _ => "",
             };
+            // The plain path uses the same whole-second, step-index, UUID
+            // order as windowFunnel and the option path, so an equal-second
+            // step 2 cannot be seen before step 1.
+            let matches = steps
+                .iter()
+                .enumerate()
+                .map(|(index, step)| format!("({}) AS m{}", step.predicate, index + 1))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let step_idx = (1..=steps.len())
+                .rev()
+                .fold("0".to_owned(), |rest, index| {
+                    format!("if(m{index}, {index}, {rest})")
+                });
             let rows = format!(
-                "SELECT {identity} AS person, toDateTime(ts) AS funnel_ts, uuid, event, properties, distinct_id\nFROM {source}\nWHERE ts >= {since} AND ts < {until}{filters}\nORDER BY person, funnel_ts, uuid"
+                "SELECT {identity} AS person, toDateTime(ts) AS funnel_ts, uuid, {matches}, {step_idx} AS step_idx, event, properties, distinct_id\nFROM {source}\nWHERE ts >= {since} AND ts < {until}{filters}\nORDER BY person, funnel_ts, step_idx, uuid"
             );
             let (rows, grouping) = if funnels.order == FunnelOrder::Strict {
                 (
                     format!(
-                        "SELECT *, sum({entry}) OVER (PARTITION BY person ORDER BY funnel_ts, uuid ROWS UNBOUNDED PRECEDING) AS attempt\nFROM (\n{rows}\n)",
-                        entry = steps[0].predicate
+                        "SELECT *, sum(m1) OVER (PARTITION BY person ORDER BY funnel_ts, step_idx, uuid ROWS UNBOUNDED PRECEDING) AS attempt\nFROM (\n{rows}\n)"
                     ),
                     "person, attempt",
                 )
             } else {
                 (rows, "person")
             };
+            let conditions = (1..=steps.len())
+                .map(|index| format!("m{index}"))
+                .collect::<Vec<_>>()
+                .join(", ");
             format!(
                 "SELECT '' AS dimension, toUInt32(step) AS step, count() AS persons, CAST(NULL AS Nullable(Float64)) AS average_time, CAST(NULL AS Nullable(Float64)) AS median_time\nFROM (\nSELECT person, max(level) AS level\nFROM (\nSELECT person, windowFunnel({{funnel_window:UInt64}}{mode})(funnel_ts, {conditions}) AS level\nFROM (\n{rows}\n)\nGROUP BY {grouping}\n)\nGROUP BY person\n)\nARRAY JOIN range(1, level + 1) AS step\nGROUP BY dimension, step\nORDER BY dimension, step"
             )
@@ -1069,7 +1081,7 @@ fn strict_rows(
     }
     let ranked = format!("SELECT {}\nFROM (\n{winners}\n)", renamed.join(", "));
     PersonRows {
-        sql: format!("SELECT {}\nFROM (\n{ranked}\n)", renamed.join(", ")),
+        sql: format!("SELECT *\nFROM (\n{ranked}\n)"),
         hold_entry: held.then(|| "hold_at[1]".to_owned()),
         dimension: event_breakdown.then(|| "entry_dim".to_owned()),
         mask: (!exclusions.is_empty()).then(|| "excluded_mask".to_owned()),
