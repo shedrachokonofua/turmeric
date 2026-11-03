@@ -73,10 +73,7 @@ pub enum Key {
         chunk: Uuid,
     },
     /// A shredded session's marker: one notice, one budgeted entry. Ids only.
-    Shredded {
-        ch_project: String,
-        session: String,
-    },
+    Shredded { ch_project: String, session: String },
 }
 
 impl Key {
@@ -468,7 +465,10 @@ fn accounted(key: &Key, value: &Retained) -> usize {
                 }
         }
         Key::Replay { ch_project, .. } => ch_project.capacity(),
-        Key::Shredded { ch_project, session } => ch_project.capacity() + session.capacity(),
+        Key::Shredded {
+            ch_project,
+            session,
+        } => ch_project.capacity() + session.capacity(),
     };
     // A shred index holds one more copy of a replay key, plus the session id
     // it was built from. Unindexed entries (batch, record, a replay charge

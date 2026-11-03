@@ -28,7 +28,10 @@ pub async fn publish(client: &Client, project_id: &str, session_id: &str) -> Res
             .publish(replay_shred::SUBJECT.to_owned(), payload.into())
             .await
             .context("publishing the replay shred notice")?;
-        client.flush().await.context("flushing the replay shred notice")
+        client
+            .flush()
+            .await
+            .context("flushing the replay shred notice")
     })
     .await
     .map_err(|_| anyhow!("the replay shred notice timed out after {NOTICE_TIMEOUT:?}"))?

@@ -443,17 +443,21 @@ async fn shred_commits_and_returns_bounded_when_nats_never_answers() {
         eprintln!("skipping: object storage is not configured");
         return;
     };
-    let nats = async_nats::connect(&vanishing_nats()).await.expect("connect");
+    let nats = async_nats::connect(&vanishing_nats())
+        .await
+        .expect("connect");
     // Wait until the client noticed the server closed: a flush on a live
     // connection completes at once, on a disconnected one it never does.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
-        let probe = tokio::time::timeout(std::time::Duration::from_millis(250), nats.flush())
-            .await;
+        let probe = tokio::time::timeout(std::time::Duration::from_millis(250), nats.flush()).await;
         if probe.is_err() {
             break;
         }
-        assert!(std::time::Instant::now() < deadline, "the client stayed connected");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the client stayed connected"
+        );
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     let project = format!("wedge-{}", Uuid::new_v4().simple());
@@ -481,8 +485,14 @@ async fn shred_commits_and_returns_bounded_when_nats_never_answers() {
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
     // The flush hung and the notice bound cut it: not faster than the bound
     // (that would mean the flush never hung), not unbounded either.
-    assert!(elapsed.as_secs_f64() >= 2.0, "returned in {elapsed:?} without a hung flush");
-    assert!(elapsed < std::time::Duration::from_secs(10), "hung for {elapsed:?}");
+    assert!(
+        elapsed.as_secs_f64() >= 2.0,
+        "returned in {elapsed:?} without a hung flush"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(10),
+        "hung for {elapsed:?}"
+    );
     // The audit row committed although the notice never went out.
     let pool = sqlx::PgPool::connect(&database).await.expect("pool");
     let rows: i64 = sqlx::query_scalar(
