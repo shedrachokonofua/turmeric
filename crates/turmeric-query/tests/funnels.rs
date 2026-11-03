@@ -842,7 +842,7 @@ async fn real_clickhouse_funnel_breakdown_timing_topn_isolation() {
 
     // Top-2 event breakdown, remainder folded into `other`; entrant counts
     // conserve at every step.
-    let by_event = funnel_document(
+    let by_event_input = funnel_document(
         event_steps(&["A", "B", "C"]),
         "ordered",
         1,
@@ -855,7 +855,7 @@ async fn real_clickhouse_funnel_breakdown_timing_topn_isolation() {
             "time_to_convert": true,
         }),
     );
-    let by_event = run(&by_event, &opt, &reader_opt).await;
+    let by_event = run(&by_event_input, &opt, &reader_opt).await;
     let groups = grouped(&by_event);
     assert_eq!(
         group_for(&groups, &BreakdownDimension::Value { value: json!("free") }),
