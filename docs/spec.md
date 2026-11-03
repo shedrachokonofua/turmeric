@@ -1091,8 +1091,10 @@ Property-rule and lookup-table names are derived event-property names, reference
   boundary revalidates the document and dispatches by insight kind. Currently
   `Compiled::Trends(CompiledTrends)` supports event Trends counts, exact unique
   persons/sessions, numeric sum/avg/min/max/median/percentile and exact unique
-  property values, and `Compiled::Funnels(CompiledFunnels)` supports event-step
-  Funnels. Other kinds remain explicitly Unsupported.
+  property values, and `Compiled::Funnels(CompiledFunnels)` supports Funnels
+  with event, virtual-event and action steps, exclusions, a held property,
+  event/person breakdowns and conversion timing. Other kinds remain explicitly
+  Unsupported.
   Context validation, typed parameter binding and absolute/relative date-window
   expressions are shared; each compiled kind owns its SQL and result decoder.
   Unsupported features return `InsightError::Unsupported`, never partial
@@ -1203,8 +1205,9 @@ Property-rule and lookup-table names are derived event-property names, reference
   checks transformation order. Golden SQL and the unguarded-source negative test
   complement those consumer-visible results. With the required service URLs set,
   run `TURMERIC_REQUIRE_SERVICES=1 cargo test -p turmeric-query` to prohibit skips.
-- **Funnels**: compile event steps only; `VirtualEvent` and `Action` steps remain
-  explicit Unsupported until definition expansion exists. Steps group by the
+- **Funnels**: steps are event, virtual event or action definitions, resolved
+  and expanded through the shared definition path; derived event properties
+  work in filters, `hold_constant` and event breakdowns. Steps group by the
   identity dictionary's resolved person. `ordered` uses default `windowFunnel`
   mode, allowing intervening events and repeated occurrences. Each entry can
   start an attempt and the farthest reached level wins per person. `strict`
@@ -1213,41 +1216,93 @@ Property-rule and lookup-table names are derived event-property names, reference
   non-entry steps interrupt the chain. Ordered and strict funnels with
   repeated event names return Unsupported: native `windowFunnel` can match
   one occurrence to multiple ordered steps or stop strict sequences early,
-  and strict partitioning confuses repeated entry steps with retries.
+  and strict partitioning confuses repeated entry steps with retries. Two
+  sequential steps naming the same event, or the same definition behind a
+  virtual event and an action, are the same shape and also return Unsupported.
   Unrelated events break a strict chain; repeated entries start new attempts.
-  Input sorts by whole event second and UUID; native
-  windowFunnel sorts equal-second conditions by step index, so same-second
-  steps can convert without increasing timestamps. Neither mode changes reader
-  settings. `unordered` ignores order: a person reaches the largest prefix
-  whose steps occur within one window. Per-person running latest timestamps
-  determine the prefix at each event without expanding timestamp arrays.
-  Repeated step definitions can share an occurrence. All modes truncate fractional seconds. `windowFunnel`'s window
-  includes its upper bound; the compiler passes one second less and the
-  unordered matcher uses an exclusive bound, so the documented window is
-  half-open: `[entry, entry + W)` with `W = count × unit`. Units are elapsed
-  seconds (minute/hour/day/week); `month` is an explicit Unsupported
+  With options, the landed aggregate matcher remains authoritative for the
+  level and a window evaluation only locates the event that advanced each
+  step, so adding an option never changes which persons converted. Input sorts
+  by whole event second and UUID; native windowFunnel sorts equal-second
+  conditions by step index, so same-second steps can convert without
+  increasing timestamps, while a same-second unrelated event interrupts a
+  strict chain. Neither mode changes reader settings. `unordered` ignores
+  order: a person reaches the largest prefix whose steps occur within one
+  window, and per-person running latest timestamps determine the prefix at
+  each event. Repeated unordered step definitions can share an occurrence. All
+  modes truncate fractional seconds. `windowFunnel`'s window includes its
+  upper bound; the compiler passes one second less and the unordered matcher
+  uses an exclusive bound, so the documented window is half-open:
+  `[entry, entry + W)` with `W = count × unit`. Units are elapsed seconds
+  (minute/hour/day/week); `month` is an explicit Unsupported
   calendar-arithmetic error, as is a zero-length window. Concretely, a 1-minute
   window converts a step at `entry + 59s` and not one at `entry + 60s`.
+
+  An exclusion names a step and a 1-based `after_step`: a matching event
+  strictly after the matched timestamp of `after_step` and strictly before
+  that of `after_step + 1`, compared at whole seconds, drops the conversion to
+  `after_step`. It applies only when both steps were reached, so a matching
+  event at either boundary, before the entry, after the last reached step, or
+  outside the gaps changes nothing. Several exclusions on one gap combine with
+  OR and the earliest failing gap wins. An exclusion whose predicate matches a
+  funnel step is an Unsupported error rather than an always-empty funnel.
+
+  `hold_constant` is an event or derived event property. Every matched step of
+  the winning attempt must carry one equal typed JSON value: numbers, strings,
+  booleans and nulls do not coerce, and a missing or JSON-null value never
+  holds. The first step with a different value ends the chain at the previous
+  step; a missing or null value on the entry step means the person did not
+  convert. Person and group property references are Unsupported.
+
+  `breakdown` is an event or person property. The entrant is attributed by the
+  entry event's value for ordered and strict funnels. An unordered funnel is
+  attributed by the earliest matched occurrence in its winning window. A
+  person breakdown reads the latest nonempty `person_properties` snapshot by
+  `(ts, uuid)` per resolved identity, independent of the chart window, exactly
+  as Trends does. Dimensions keep the typed JSON value, distinguish missing
+  from a JSON null, and serialize as `breakdown` plus `breakdown_label`
+  (`(missing)`, `other`, or the rendered value). A top-N `limit` ranks
+  dimensions by entrant persons descending and then by dimension ascending;
+  every other dimension folds into the literal `other`, so per-step persons
+  across dimensions always conserve. Group and cohort breakdowns remain
+  Unsupported.
+
+  `time_to_convert` adds, per step, `average_time_seconds` (mean) and
+  `median_time_seconds` (`quantileExactInclusive(0.5)`; an even count averages
+  the two central observations) of whole elapsed seconds from the winning
+  attempt's entry to that step, over the persons who reached it. The winning
+  attempt is the person's chain for ordered funnels, the farthest level for
+  strict funnels (ties keep the earliest entry), and the earliest event
+  reaching the maximum prefix for unordered funnels, whose matched occurrence
+  of each step is the earliest inside that window. Ordered and strict funnels
+  measure from matched step 1, so their entry step is zero; an unordered
+  funnel measures from its earliest matched occurrence. Unreached steps have
+  null timing.
+
   The result is `QueryResult::Funnels(FunnelsResult)`, serialized without an
   envelope or kind tag as `{"steps": [...]}`. Each entry of `steps` has the
-  zero-based input step `index`, the original event `label`, `persons` that
-  reached every step up to it, `conversion_rate` relative to the entry step
-  (`persons / entry persons`, null when nobody entered) and `drop_off` from
-  the previous step (zero for the entry step). Steps nobody reached are
-  present with zero persons. With zero entrants every count is zero, every
-  rate is null and every drop-off is zero; an empty result set is therefore
-  indistinguishable from a funnel that matched nothing, and the decoder emits
-  all zero steps instead of omitting them. Persons without any event in the
-  range do not enter. Exclusions, `hold_constant`, `breakdown`,
-  `time_to_convert`, top-N limits, sampling, bot filtering, test-account
-  filtering, group filters, and definition steps are explicit Unsupported
+  zero-based input step `index`, the original event or definition `label`,
+  `persons` that reached every step up to it, `conversion_rate` relative to the
+  entry step of the same breakdown (`persons / entry persons`, null when
+  nobody entered) and `drop_off` from the previous step (zero for the entry
+  step). Steps nobody reached are present with zero persons. With zero
+  entrants every count is zero, every rate is null and every drop-off is zero;
+  an empty result set is therefore indistinguishable from a funnel that
+  matched nothing, and the decoder emits all zero steps instead of omitting
+  them. A zero-entry breakdown result omits the breakdown fields, and zero
+  persons leave timing null. Persons without any event in the range do not
+  enter. Sampling, bot filtering, test-account filtering, group filters,
+  group/cohort breakdowns, person/group hold constants, top-N without a
+  breakdown and repeated ordered/strict steps remain explicit Unsupported
   errors rather than ignored options. Funnel SQL reuses the Trends filters,
-  person snapshots, guarded sources and typed named parameters; no event name
-  or filter value enters SQL text. Real-service acceptance lives in
-  `crates/turmeric-query/tests/funnels.rs`, covering all order modes on one
-  fixture, the exact window boundary, identity merge after a dictionary
-  reload, project isolation, zero entrants, and hostile event names and filter
-  values.
+  person snapshots, guarded sources and typed named parameters; no event name,
+  property key, dimension or filter value enters SQL text. Real-service
+  acceptance lives in `crates/turmeric-query/tests/funnels.rs`, covering all
+  order modes, the exact window boundary, exclusions at both gap boundaries,
+  typed and missing held values, event and person top-N with `other`, per-step
+  mean and median timing, virtual-event/action steps with derived properties,
+  identity merge after a dictionary reload, project isolation, zero entrants,
+  guarded physical sources, and hostile event names, keys and filter values.
 
 - **Execution**: async jobs that can be cancelled (`KILL QUERY`); results cached by spec hash, project and data watermark (ClickHouse query cache plus in-process); per-tenant concurrency and scan limits.
 - **API rules for IaC**: every UI action is an API resource; stable IDs plus slugs; idempotent `PUT`; `If-Match` ETags; import by ID; write-only secrets; `managed_by` (resources owned by IaC are read-only in the UI); OpenAPI generated with `utoipa` into `spec/openapi.json`; RFC 9457 errors.

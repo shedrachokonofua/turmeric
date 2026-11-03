@@ -1,8 +1,8 @@
-SELECT toUInt32(step) AS step, count() AS persons
+SELECT '' AS dimension, toUInt32(step) AS step, count() AS persons, CAST(NULL AS Nullable(Float64)) AS average_time, CAST(NULL AS Nullable(Float64)) AS median_time
 FROM (
 SELECT person, max(level) AS level
 FROM (
-SELECT person, windowFunnel({funnel_window:UInt64})(funnel_ts, event = {step_0:String}, event = {step_1:String}, event = {step_2:String}) AS level
+SELECT person, windowFunnel({funnel_window:UInt64})(funnel_ts, event = {p1:String}, event = {p2:String}, event = {p3:String}) AS level
 FROM (
 SELECT dictGetOrDefault('turmeric.person_identity_project-a', 'person_id', tuple(distinct_id), distinct_id) AS person, toDateTime(ts) AS funnel_ts, uuid, event
 FROM (SELECT * FROM turmeric.events WHERE project_id = {project:String})
@@ -14,5 +14,5 @@ GROUP BY person
 GROUP BY person
 )
 ARRAY JOIN range(1, level + 1) AS step
-GROUP BY step
-ORDER BY step
+GROUP BY dimension, step
+ORDER BY dimension, step
