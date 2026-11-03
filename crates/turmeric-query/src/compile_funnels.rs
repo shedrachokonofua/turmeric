@@ -245,9 +245,6 @@ fn decode_dimension(raw: &str) -> Result<BreakdownDimension, clickhouse::error::
 struct StepQuery {
     predicate: String,
     label: String,
-    /// The semantic step identity, independent of parameter names: an event
-    /// name, or the definition name a virtual event or action resolves.
-    key: String,
     /// Event names this step can match, including every matcher of a
     /// virtual event or action. Two sequential steps whose sets intersect can
     /// match one occurrence and are rejected.
@@ -256,7 +253,6 @@ struct StepQuery {
 
 struct ExclusionQuery {
     predicate: String,
-    key: String,
     events: BTreeSet<String>,
     /// Zero-based index of the step the exclusion follows.
     after: usize,
@@ -438,13 +434,11 @@ fn exclusion_queries(
         .map(|exclusion| {
             let StepQuery {
                 predicate,
-                key,
                 events,
                 ..
             } = named_predicate(&exclusion.step, definitions, identity, parameters)?;
             Ok(ExclusionQuery {
                 predicate,
-                key,
                 events,
                 after: exclusion.after_step.saturating_sub(1) as usize,
             })
@@ -467,14 +461,12 @@ fn named_predicate(
             StepQuery {
                 predicate: format!("event = {bound}"),
                 label: name.clone(),
-                key: format!("event:{name}"),
                 events: BTreeSet::from([name.clone()]),
             }
         }
         FunnelStep::VirtualEvent { name } | FunnelStep::Action { name } => StepQuery {
             predicate: derived::matcher_predicate(name, definitions, identity, parameters)?,
             label: name.clone(),
-            key: format!("definition:{name}"),
             events: definition_events(name, definitions)?,
         },
     })

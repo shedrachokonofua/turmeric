@@ -4,7 +4,7 @@ SELECT person, max(level) AS level
 FROM (
 SELECT person, windowFunnel({funnel_window:UInt64})(funnel_ts, event = {p1:String}, event = {p2:String}, event = {p3:String}) AS level
 FROM (
-SELECT dictGetOrDefault('turmeric.person_identity_project-a', 'person_id', tuple(distinct_id), distinct_id) AS person, toDateTime(ts) AS funnel_ts, uuid, event
+SELECT dictGetOrDefault('turmeric.person_identity_project-a', 'person_id', tuple(distinct_id), distinct_id) AS person, toDateTime(ts) AS funnel_ts, uuid, event, properties, distinct_id
 FROM (SELECT * FROM turmeric.events WHERE project_id = {project:String})
 WHERE ts >= fromUnixTimestamp64Milli({since:Int64}) AND ts < fromUnixTimestamp64Milli({until:Int64}) AND ((JSONHas(properties, {p6:String}) AND JSONType(properties, {p6:String}) != 'Null') AND (ifNull((JSONType(properties, {p6:String}) = 'String') AND (JSONExtractString(properties, {p6:String}) = {p7:String}), 0))) AND dictGetOrDefault('turmeric.person_identity_project-a', 'person_id', tuple(distinct_id), distinct_id) IN (SELECT person FROM (SELECT dictGetOrDefault('turmeric.person_identity_project-a', 'person_id', tuple(distinct_id), distinct_id) AS person, argMax(person_properties, tuple(ts, uuid)) AS properties FROM (SELECT * FROM turmeric.events WHERE project_id = {project:String}) WHERE person_properties != '{}' GROUP BY person) WHERE (JSONHas(properties, {p8:String}) AND JSONType(properties, {p8:String}) != 'Null') AND (ifNull((JSONType(properties, {p8:String}) = 'String') AND (JSONExtractString(properties, {p8:String}) = {p9:String}), 0)))
 ORDER BY person, funnel_ts, uuid

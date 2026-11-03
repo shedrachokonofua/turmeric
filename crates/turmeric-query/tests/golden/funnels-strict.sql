@@ -6,7 +6,7 @@ SELECT person, windowFunnel({funnel_window:UInt64}, 'strict_order', 'strict_dedu
 FROM (
 SELECT *, sum(event = {p1:String}) OVER (PARTITION BY person ORDER BY funnel_ts, uuid ROWS UNBOUNDED PRECEDING) AS attempt
 FROM (
-SELECT dictGetOrDefault('turmeric.person_identity_project-a', 'person_id', tuple(distinct_id), distinct_id) AS person, toDateTime(ts) AS funnel_ts, uuid, event
+SELECT dictGetOrDefault('turmeric.person_identity_project-a', 'person_id', tuple(distinct_id), distinct_id) AS person, toDateTime(ts) AS funnel_ts, uuid, event, properties, distinct_id
 FROM (SELECT * FROM turmeric.events WHERE project_id = {project:String})
 WHERE ts >= fromUnixTimestamp64Milli({since:Int64}) AND ts < fromUnixTimestamp64Milli({until:Int64})
 ORDER BY person, funnel_ts, uuid
