@@ -1284,7 +1284,7 @@ async fn real_clickhouse_funnel_winning_attempt_boundaries() {
     );
     assert_eq!(
         persons(&run(&plain("unordered"), &project, &reader).await),
-        [4, 3, 2]
+        [4, 4, 3]
     );
     assert_eq!(
         persons(&run(&plain("strict"), &project, &reader).await),
@@ -1343,10 +1343,12 @@ async fn real_clickhouse_funnel_winning_attempt_boundaries() {
         persons(&run(&excluded("ordered"), &project, &reader).await),
         [4, 3, 2]
     );
-    // Unordered reads the same gaps from its earliest matched occurrences.
+    // Unordered reads the same gaps from its earliest matched occurrences;
+    // the tie-second chain converts because its matched occurrences share one
+    // second inside the window.
     assert_eq!(
         persons(&run(&excluded("unordered"), &project, &reader).await),
-        [4, 2, 1]
+        [4, 3, 2]
     );
     // Strict already stops at every intervening event, so the exclusion does
     // not change its counts.
