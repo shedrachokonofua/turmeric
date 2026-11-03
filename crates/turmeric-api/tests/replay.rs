@@ -116,7 +116,8 @@ async fn replay_restores_chunks_authorizes_assets_and_fails_closed() {
     };
     let storage = storage(endpoint);
     let client = turmeric_store::client(&url, "default", "");
-    turmeric_store::migrate(&client)
+    let control = support::control().await.expect("database configured");
+    turmeric_store::migrate(&client, &control)
         .await
         .expect("migrates the schema");
     let project = format!("read-{}", Uuid::new_v4().simple());

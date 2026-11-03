@@ -40,7 +40,8 @@ fn unique_project(label: &str) -> String {
 /// through the store so the schema under test is the one the worker writes.
 async fn app_for(url: &str, project: &str) -> (axum::Router, String) {
     let client = turmeric_store::client(url, "default", "");
-    turmeric_store::migrate(&client)
+    let control = support::control().await.expect("database configured");
+    turmeric_store::migrate(&client, &control)
         .await
         .expect("migrates the schema");
     let (mut state, token, _) = support::project_state(project, client, None, None)

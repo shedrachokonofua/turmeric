@@ -4,6 +4,9 @@ use turmeric_query::{
     BreakdownDimension, Bucket, CompileContext, DateRange, Insight, Parameter, RangeUnit, compile,
 };
 
+#[path = "support.rs"]
+mod support;
+
 fn document(flags: serde_json::Value) -> Insight {
     let mut value = json!({
         "version": 1,
@@ -144,7 +147,10 @@ async fn real_previous_and_cumulative_alignment() {
         Err(_) => return,
     };
     let admin = turmeric_store::client(&url, "default", "");
-    turmeric_store::migrate(&admin).await.unwrap();
+    let Some(control) = support::migration_control().await else {
+        return;
+    };
+    turmeric_store::migrate(&admin, &control).await.unwrap();
     let a = format!("compare-{}", uuid::Uuid::new_v4().simple());
     let b = format!("compare-{}", uuid::Uuid::new_v4().simple());
     let project = turmeric_control::Project {

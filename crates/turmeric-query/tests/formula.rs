@@ -5,6 +5,9 @@ use turmeric_query::{
     compile,
 };
 
+#[path = "support.rs"]
+mod support;
+
 fn document(formula: &str, series: serde_json::Value, breakdown: Option<&str>) -> Insight {
     let mut value = json!({
         "version": 1,
@@ -128,7 +131,10 @@ async fn real_formula_precedence_sparse_series_and_breakdown_alignment() {
         Err(_) => return,
     };
     let admin = turmeric_store::client(&url, "default", "");
-    turmeric_store::migrate(&admin).await.unwrap();
+    let Some(control) = support::migration_control().await else {
+        return;
+    };
+    turmeric_store::migrate(&admin, &control).await.unwrap();
     let a = format!("formula-{}", uuid::Uuid::new_v4().simple());
     let b = format!("formula-{}", uuid::Uuid::new_v4().simple());
     let project = turmeric_control::Project {

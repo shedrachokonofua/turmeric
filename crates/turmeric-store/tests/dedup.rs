@@ -30,6 +30,9 @@ use turmeric_protocol::{
 use turmeric_store::writer::{self, WriterSettings};
 use uuid::Uuid;
 
+#[path = "support.rs"]
+mod support;
+
 async fn project_retention(project: &str) -> std::sync::Arc<RetentionCache> {
     let url = std::env::var("TURMERIC_DATABASE_URL").expect("database configured");
     let control = Control::connect(&url).await.expect("connects control");
@@ -84,7 +87,7 @@ async fn worker_uses_project_retention_and_dead_letters_unknown_projects() {
         }
     };
     let _serial = STREAM.lock().await;
-    turmeric_store::migrate(&client).await.expect("migrates");
+    migrate(&client).await;
     ensure_stream(&js).await;
     let control = Control::connect(&url).await.expect("connects");
     control.migrate().await.expect("migrates control");
@@ -375,6 +378,17 @@ fn clickhouse_client() -> Option<Client> {
     }
 }
 
+/// Every migration runs under the control-plane advisory lock; the shared
+/// ClickHouse instance is migrated by several test binaries at once.
+async fn migrate(client: &Client) {
+    let control = support::migration_control()
+        .await
+        .expect("TURMERIC_DATABASE_URL is required for ClickHouse migrations");
+    turmeric_store::migrate(client, &control)
+        .await
+        .expect("migrates");
+}
+
 async fn nats_context() -> Option<jetstream::Context> {
     match std::env::var("TURMERIC_NATS_URL") {
         Ok(url) => {
@@ -473,12 +487,8 @@ async fn migrate_twice_succeeds_and_records_each_version_once() {
     let Some(client) = clickhouse_client() else {
         return;
     };
-    turmeric_store::migrate(&client)
-        .await
-        .expect("first migrate");
-    turmeric_store::migrate(&client)
-        .await
-        .expect("second migrate");
+    migrate(&client).await;
+    migrate(&client).await;
     let recorded: Count = client
         .query("SELECT count() AS rows FROM turmeric.schema_migrations FINAL WHERE version = 1")
         .fetch_one()
@@ -492,7 +502,7 @@ async fn inserting_the_same_batch_twice_with_one_token_stores_it_once() {
     let Some(client) = clickhouse_client() else {
         return;
     };
-    turmeric_store::migrate(&client).await.expect("migrates");
+    migrate(&client).await;
     let project = unique_project("twice");
     let batch = batch(&project, "b-1", 3);
     let token = fresh_token();
@@ -511,7 +521,7 @@ async fn a_repeated_token_drops_a_batch_whose_contents_differ() {
     let Some(client) = clickhouse_client() else {
         return;
     };
-    turmeric_store::migrate(&client).await.expect("migrates");
+    migrate(&client).await;
     let project = unique_project("token-only");
     let token = fresh_token();
     turmeric_store::insert_batch(&client, &batch(&project, "t-1", 2), &token, RETENTION_DAYS)
@@ -532,7 +542,7 @@ async fn a_redelivered_stream_message_creates_no_duplicates() {
         return;
     };
     let _serial = STREAM.lock().await;
-    turmeric_store::migrate(&client).await.expect("migrates");
+    migrate(&client).await;
     ensure_stream(&js).await;
     let project = unique_project("redeliver");
     let created_nanos = js
@@ -619,7 +629,7 @@ async fn durable_warnings_survive_retries_without_payload_or_duplicate_rows() {
         return;
     };
     let _serial = STREAM.lock().await;
-    turmeric_store::migrate(&client).await.expect("migrates");
+    migrate(&client).await;
     ensure_stream(&js).await;
     let project = unique_project("warning");
     let database = std::env::var("TURMERIC_DATABASE_URL").expect("database configured");
@@ -777,7 +787,7 @@ async fn an_undecodable_payload_is_terminated_not_redelivered() {
         return;
     };
     let _serial = STREAM.lock().await;
-    turmeric_store::migrate(&client).await.expect("migrates");
+    migrate(&client).await;
     ensure_stream(&js).await;
     let project = unique_project("garbage");
     let subject = ingest_subject(&project, SubjectKind::Events);
@@ -845,7 +855,7 @@ async fn starting_the_writer_updates_an_existing_consumer_to_its_settings() {
     let Some(client) = clickhouse_client() else {
         return;
     };
-    turmeric_store::migrate(&client).await.expect("migrates");
+    migrate(&client).await;
     let settings = WriterSettings {
         consumer_name: consumer_name.clone(),
         projects: project_retention(&project).await,
@@ -892,7 +902,7 @@ async fn the_writer_stores_a_published_batch_end_to_end() {
         return;
     };
     let _serial = STREAM.lock().await;
-    turmeric_store::migrate(&client).await.expect("migrates");
+    migrate(&client).await;
     ensure_stream(&js).await;
     // The production writer consumes every project from the start of the stream.
     // Earlier service tests leave messages (including large identity batches),
@@ -960,7 +970,7 @@ async fn capture_channels_redeliver_once_and_aggregate_one_session() {
         return;
     };
     let _serial = STREAM.lock().await;
-    turmeric_store::migrate(&client).await.unwrap();
+    migrate(&client).await;
     ensure_stream(&js).await;
     let project = unique_project("capture");
     let fixtures: serde_json::Value =
@@ -1247,7 +1257,7 @@ async fn an_unparseable_network_url_does_not_block_or_retry_its_batch() {
         return;
     };
     let _serial = STREAM.lock().await;
-    turmeric_store::migrate(&client).await.unwrap();
+    migrate(&client).await;
     ensure_stream(&js).await;
     let project = unique_project("network-url");
     let fixtures: serde_json::Value =
@@ -1403,7 +1413,7 @@ async fn pageview_events_are_counted_on_the_session_row() {
     let Some(client) = clickhouse_client() else {
         return;
     };
-    turmeric_store::migrate(&client).await.expect("migrates");
+    migrate(&client).await;
     let project = unique_project("pageviews");
     let mut events = batch(&project, "pageviews-1", 6);
     for (i, event) in events.events.iter_mut().enumerate() {
@@ -1441,7 +1451,7 @@ async fn frustration_scores_merge_across_blocks_and_rank_sessions() {
     let Some(client) = clickhouse_client() else {
         return;
     };
-    turmeric_store::migrate(&client).await.unwrap();
+    migrate(&client).await;
     let project = unique_project("frustration");
     for (session, names) in [
         ("calm", vec!["$pageview"]),
@@ -1517,8 +1527,8 @@ async fn identity_links_are_guarded_and_project_scoped() {
         return;
     };
     let _serial = STREAM.lock().await;
-    turmeric_store::migrate(&client).await.unwrap();
-    turmeric_store::migrate(&client).await.unwrap();
+    migrate(&client).await;
+    migrate(&client).await;
     ensure_stream(&js).await;
     let stream = js.get_stream(STREAM_NAME).await.unwrap();
     let created = stream.cached_info().created.unix_timestamp_nanos();
@@ -1657,7 +1667,7 @@ async fn normalized_identified_events_preserve_sdk_aliases_and_person_ids() {
         return;
     };
     let _serial = STREAM.lock().await;
-    turmeric_store::migrate(&client).await.unwrap();
+    migrate(&client).await;
     ensure_stream(&js).await;
     let project = unique_project("normalized-identity");
     let metrics = turmeric_telemetry::Metrics::in_memory();

@@ -183,7 +183,9 @@ async fn events_counts_and_isolation_follow_the_token() {
     let control = Control::connect(&database).await.expect("control");
     control.migrate().await.expect("migrates control");
     let ch = turmeric_store::client(&ch_url, "default", "");
-    turmeric_store::migrate(&ch).await.expect("migrates events");
+    turmeric_store::migrate(&ch, &control)
+        .await
+        .expect("migrates events");
     let suffix = Uuid::new_v4().simple().to_string();
     let org_a = control
         .create_org(&format!("scoped-a-{suffix}"), "A", &Actor::Platform)

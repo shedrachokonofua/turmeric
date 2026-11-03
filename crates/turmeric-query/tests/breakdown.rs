@@ -1,3 +1,6 @@
+#[path = "support.rs"]
+mod support;
+
 use chrono::Utc;
 use serde_json::json;
 use turmeric_query::{BreakdownDimension, CompileContext, Insight, Parameter, compile};
@@ -101,7 +104,10 @@ async fn real_breakdown_reaggregation_and_person_identity() {
         Err(_) => return,
     };
     let admin = turmeric_store::client(&url, "default", "");
-    turmeric_store::migrate(&admin).await.unwrap();
+    let Some(control) = support::migration_control().await else {
+        return;
+    };
+    turmeric_store::migrate(&admin, &control).await.unwrap();
     let a = format!("breakdown-{}", uuid::Uuid::new_v4().simple());
     let b = format!("breakdown-{}", uuid::Uuid::new_v4().simple());
     let project = turmeric_control::Project {

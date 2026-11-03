@@ -94,7 +94,7 @@ async fn world_with_capacity(
     let control = Control::connect(&database).await.expect("postgres");
     control.migrate().await.expect("postgres schema");
     let clickhouse = turmeric_store::client(&clickhouse_url, "default", "");
-    turmeric_store::migrate(&clickhouse)
+    turmeric_store::migrate(&clickhouse, &control)
         .await
         .expect("clickhouse schema");
     let suffix = Uuid::new_v4().simple().to_string();

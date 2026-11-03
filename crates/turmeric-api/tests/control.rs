@@ -707,7 +707,7 @@ async fn http_definition_mirror_and_row_policies() {
     let c = Control::connect(&pg).await.unwrap();
     c.migrate().await.unwrap();
     let admin = clickhouse::Client::default().with_url(&ch);
-    turmeric_store::migrate(&admin).await.unwrap();
+    turmeric_store::migrate(&admin, &c).await.unwrap();
     let suffix = Uuid::new_v4().simple().to_string();
     let org = c
         .create_org(&format!("mirror-{suffix}"), "Mirror", &Actor::Platform)

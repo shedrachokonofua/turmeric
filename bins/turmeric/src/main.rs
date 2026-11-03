@@ -299,7 +299,7 @@ fn run_migrate(config: &Config) -> Result<()> {
                 .await
                 .context("applying the Postgres control-plane schema")?;
             let client = clickhouse_client(config);
-            turmeric_store::migrate(&client)
+            turmeric_store::migrate(&client, &control)
                 .await
                 .context("applying the ClickHouse schema")
         })
@@ -429,7 +429,7 @@ async fn clickhouse_sync(
         bail!("clickhouse-sync --rotate requires --project <ch_project_id>");
     }
     let client = clickhouse_client(config);
-    turmeric_store::migrate(&client)
+    turmeric_store::migrate(&client, control)
         .await
         .context("applying the ClickHouse schema")?;
     let projects = control.all_projects().await.context("listing projects")?;

@@ -1,4 +1,7 @@
 //! Real ClickHouse exercises the combined counter/evidence snapshot.
+
+#[path = "support.rs"]
+mod support;
 use chrono::{Days, Utc};
 use clickhouse::Client;
 use turmeric_protocol::usage::{Contribution, DayRange};
@@ -27,7 +30,10 @@ async fn durable_evidence_tracks_only_included_contributions() {
         }
     };
     let client = Client::default().with_url(url);
-    turmeric_store::migrate(&client).await.unwrap();
+    let Some(control) = support::migration_control().await else {
+        return;
+    };
+    turmeric_store::migrate(&client, &control).await.unwrap();
     let project = format!("evidence-{}", Uuid::new_v4());
     let local = Uuid::new_v4();
     let absent = Uuid::new_v4();

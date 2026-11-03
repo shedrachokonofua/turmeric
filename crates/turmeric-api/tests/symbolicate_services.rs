@@ -63,7 +63,8 @@ async fn uploaded_map_symbolicates_the_inserted_error_row() {
     };
     let storage = storage();
     let client = turmeric_store::client(&clickhouse_url, "default", "");
-    turmeric_store::migrate(&client).await.unwrap();
+    let control = support::control().await.expect("database configured");
+    turmeric_store::migrate(&client, &control).await.unwrap();
     let nats = async_nats::connect(nats).await.unwrap();
     let js = jetstream::new(nats);
     let _ = js

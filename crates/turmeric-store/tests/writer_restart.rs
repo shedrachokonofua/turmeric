@@ -209,13 +209,14 @@ async fn the_writer_survives_a_nats_restart_and_drains_the_backlog() {
         return;
     };
 
-    let client = turmeric_store::client(&clickhouse_url, "default", "");
-    turmeric_store::migrate(&client).await.expect("migrates");
-
     let control = Control::connect(&database_url)
         .await
         .expect("connects control");
     control.migrate().await.expect("migrates control");
+    let client = turmeric_store::client(&clickhouse_url, "default", "");
+    turmeric_store::migrate(&client, &control)
+        .await
+        .expect("migrates");
     let project = format!("restart-{}", Uuid::new_v4().simple());
     let org = control
         .create_org(
@@ -395,13 +396,14 @@ async fn a_recreated_stream_is_stored_under_its_own_generation() {
         return;
     };
 
-    let client = turmeric_store::client(&clickhouse_url, "default", "");
-    turmeric_store::migrate(&client).await.expect("migrates");
-
     let control = Control::connect(&database_url)
         .await
         .expect("connects control");
     control.migrate().await.expect("migrates control");
+    let client = turmeric_store::client(&clickhouse_url, "default", "");
+    turmeric_store::migrate(&client, &control)
+        .await
+        .expect("migrates");
     let project = format!("regen-{}", Uuid::new_v4().simple());
     let org = control
         .create_org(
