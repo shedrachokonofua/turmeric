@@ -28,7 +28,7 @@ use turmeric_protocol::replay_crypto::{DEK_LEN, Kek};
 use turmeric_protocol::usage::{Contribution, DayRange, Evidence, Quota, Usage};
 use turmeric_protocol::{STREAM_NAME, SubjectKind, ingest_subject};
 use turmeric_store::quota::DatabaseSource;
-use turmeric_store::replay;
+use turmeric_objects::replay;
 use turmeric_store::writer::{self, WriterSettings};
 use uuid::Uuid;
 

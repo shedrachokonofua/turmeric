@@ -34,6 +34,7 @@ use rusty_s3::{Bucket, Credentials, UrlStyle};
 use url::Url;
 
 pub mod keys;
+pub mod replay;
 
 pub use keys::{KeyError, KeyKind, asset_key, replay_key, sourcemap_key};
 

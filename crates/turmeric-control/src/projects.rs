@@ -349,6 +349,32 @@ impl Control {
         };
         settings_from_row(&row)
     }
+
+    /// Starts the audit transaction for a project object mutation whose bytes
+    /// live outside Postgres (object storage, ClickHouse). The caller commits
+    /// only after the external mutation succeeded; dropping the guard rolls
+    /// the audit row back.
+    pub async fn begin_project_audit(
+        &self,
+        project_id: Uuid,
+        actor: &Actor,
+        details: AuditDetails,
+    ) -> Result<ProjectAudit<'_>> {
+        let mut tx = self.pool.begin().await?;
+        let org = project_org(&mut tx, project_id).await?;
+        emit(
+            &mut tx,
+            AuditEvent {
+                org,
+                project: Some(project_id),
+                actor: actor.clone(),
+                resource_id: project_id,
+                details,
+            },
+        )
+        .await?;
+        Ok(ProjectAudit { tx })
+    }
 }
 
 pub(crate) fn validate_origins(origins: &[String]) -> Result<Vec<String>> {

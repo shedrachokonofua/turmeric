@@ -18,7 +18,7 @@ use turmeric_protocol::replay_assets;
 use turmeric_protocol::replay_crypto::Kek;
 use turmeric_protocol::replay_index::{IngestedReplayIndex, ReplayChunk};
 use turmeric_protocol::replay::{KekLookup, SessionKey, seal_chunk};
-use turmeric_store::replay;
+use turmeric_objects::replay;
 use uuid::Uuid;
 
 const KEK: [u8; 32] = [9; 32];

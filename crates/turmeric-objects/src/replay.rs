@@ -11,8 +11,8 @@
 //! Deleting the key object alone would not: the next chunk would generate one.
 
 use bytes::Bytes;
-use turmeric_objects::keys::{self, KeyError};
-use turmeric_objects::{Error as ObjectError, PutOutcome, Storage};
+use crate::keys::{self, KeyError};
+use crate::{Error as ObjectError, PutOutcome, Storage};
 use turmeric_protocol::replay::{KekLookup, SessionKey, open_chunk};
 use turmeric_protocol::replay_crypto::{self, CryptoError, DEK_LEN, Kek};
 /// The trailing segment of the wrapped DEK.
