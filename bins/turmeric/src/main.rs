@@ -452,9 +452,7 @@ async fn clickhouse_sync(
             Some(
                 turmeric_chaccess::ensure_project(&client, project)
                     .await
-                    .with_context(|| {
-                        format!("rotating project {}", project.ch_project_id)
-                    })?,
+                    .with_context(|| format!("rotating project {}", project.ch_project_id))?,
             )
         } else {
             turmeric_chaccess::ensure_project_once(&client, project)

@@ -336,10 +336,7 @@ async fn assign_quota(admin: &Client) -> Result<()> {
 /// does not interrupt any running reader. Credentials are returned only when
 /// the user was created now; `None` means the caller must keep the password it
 /// already holds. Use [`ensure_project`] for an explicit rotation.
-pub async fn ensure_project_once(
-    admin: &Client,
-    project: &Project,
-) -> Result<Option<Credentials>> {
+pub async fn ensure_project_once(admin: &Client, project: &Project) -> Result<Option<Credentials>> {
     ensure_project_impl(admin, project, Limits::default(), false).await
 }
 
@@ -397,9 +394,7 @@ async fn ensure_project_impl(
             "ALTER USER {sql_user} IDENTIFIED BY {} SETTINGS PROFILE {PROFILE}",
             literal(password)
         )),
-        None => statements.push(format!(
-            "ALTER USER {sql_user} SETTINGS PROFILE {PROFILE}"
-        )),
+        None => statements.push(format!("ALTER USER {sql_user} SETTINGS PROFILE {PROFILE}")),
     }
     for statement in statements {
         admin.query(&statement).execute().await?;

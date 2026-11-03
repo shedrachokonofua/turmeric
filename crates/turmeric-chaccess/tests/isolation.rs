@@ -350,10 +350,10 @@ async fn per_project_users_see_only_their_own_rows() {
         "an existing user keeps its password"
     );
     #[derive(clickhouse::Row, serde::Deserialize)]
-    struct Count {
+    struct ReaderRows {
         n: u64,
     }
-    let surviving: Count = as_user(&url, &creds_a)
+    let surviving: ReaderRows = as_user(&url, &creds_a)
         .query("SELECT count() AS n FROM turmeric.events")
         .fetch_one()
         .await
