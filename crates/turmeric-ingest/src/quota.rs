@@ -73,6 +73,7 @@ impl Source for Unlimited {
         })
     }
 }
+
 /// The identity a client retries with. Batch ids are SDK-generated UUIDs,
 /// checked to be header-safe at ingest; replay chunk ids are UUIDs.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

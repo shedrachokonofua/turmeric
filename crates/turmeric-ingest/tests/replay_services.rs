@@ -51,7 +51,6 @@ fn required(name: &str) -> Option<String> {
     }
 }
 
-
 fn token(project: &str, session: &str) -> String {
     let now = chrono::Utc::now().timestamp();
     turmeric_token::mint(
