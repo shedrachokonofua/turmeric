@@ -3,7 +3,7 @@
 //! changed is an error: an edited migration would otherwise diverge silently
 //! from the database it claims to describe.
 
-use anyhow::{Context as _, Result, ensure};
+use anyhow::{Context as _, Result, bail, ensure};
 use clickhouse::Client;
 use sha2::{Digest, Sha256};
 use turmeric_control::Control;
@@ -95,7 +95,10 @@ struct Record {
 /// The lock is session-scoped. Ownership is rechecked before every ClickHouse
 /// statement and before each migration is recorded: a backend that dies
 /// releases the lock, and the next statement then fails instead of continuing
-/// after another migrator has taken it.
+/// after another migrator has taken it. Every statement sent to ClickHouse is
+/// also idempotent and convergent (see `effective_statements`), so a request
+/// already in flight when the backend dies cannot corrupt a migration another
+/// migrator completes.
 ///
 /// A migration with version > 10 must not contain `DROP VIEW` or `DROP TABLE`:
 /// change a `TO`-table materialized view with
@@ -161,12 +164,12 @@ async fn apply(client: &Client, lock: &mut turmeric_control::MigrationLock) -> R
             );
             continue;
         }
-        for statement in statements(migration.sql) {
+        for statement in effective_statements(migration)? {
             lock.ensure()
                 .await
                 .context("confirming the schema migration lock")?;
             client
-                .query(statement)
+                .query(&statement)
                 .execute()
                 .await
                 .with_context(|| format!("applying {}: {statement}", migration.name))?;
@@ -194,6 +197,101 @@ fn statements(sql: &str) -> impl Iterator<Item = &str> {
     sql.split(";\n")
         .map(str::trim)
         .filter(|statement| !statement.is_empty())
+}
+
+/// Statements sent to ClickHouse for a migration. Legacy migrations replace a
+/// materialized view with `DROP VIEW` + `CREATE MATERIALIZED VIEW`. Replaying
+/// those under concurrent migrators can leave a view missing if a request
+/// outlives its advisory lock. They are rewritten to `CREATE ... IF NOT
+/// EXISTS` plus `ALTER TABLE ... MODIFY QUERY`, both idempotent and
+/// convergent, so a repeated or delayed statement cannot undo another
+/// migrator's work. Any other destructive statement is rejected.
+fn effective_statements(migration: &Migration) -> Result<Vec<String>> {
+    let raw: Vec<&str> = statements(migration.sql).collect();
+    let replaced: Vec<&str> = raw
+        .iter()
+        .filter_map(|statement| dropped_view(statement))
+        .collect();
+    let mut effective = Vec::with_capacity(raw.len());
+    for statement in raw {
+        if dropped_view(statement).is_some() {
+            continue;
+        }
+        if let Some(name) = created_view(statement) {
+            effective.push(statement.to_owned());
+            if replaced.contains(&name) {
+                let select = view_select(statement).with_context(|| {
+                    format!(
+                        "{} replaces view {name} without a TO-table query",
+                        migration.name
+                    )
+                })?;
+                effective.push(format!("ALTER TABLE {name} MODIFY QUERY {select}"));
+            }
+            continue;
+        }
+        if statement
+            .trim_start()
+            .to_ascii_uppercase()
+            .starts_with("DROP ")
+        {
+            bail!(
+                "{} contains a destructive statement that is not a view replacement: {statement}",
+                migration.name
+            );
+        }
+        effective.push(statement.to_owned());
+    }
+    for name in replaced {
+        ensure!(
+            raw.iter()
+                .any(|statement| created_view(statement) == Some(name)),
+            "{} drops view {name} without recreating it",
+            migration.name
+        );
+    }
+    Ok(effective)
+}
+
+/// The view name in `DROP VIEW [IF EXISTS] [db.]name`, ending at whitespace,
+/// a semicolon or the end of the statement.
+fn dropped_view(statement: &str) -> Option<&str> {
+    let trimmed = statement.trim();
+    let upper = trimmed.to_ascii_uppercase();
+    let mut rest = upper.strip_prefix("DROP VIEW ")?;
+    rest = rest.trim_start();
+    if let Some(after) = rest.strip_prefix("IF EXISTS ") {
+        rest = after;
+    }
+    let offset = trimmed.len().checked_sub(rest.len())?;
+    let end = trimmed[offset..]
+        .find(|character: char| character.is_whitespace() || character == ';')
+        .map_or(trimmed.len(), |index| offset + index);
+    Some(&trimmed[offset..end])
+}
+
+/// The view name in `CREATE MATERIALIZED VIEW [IF NOT EXISTS] [db.]name`.
+fn created_view(statement: &str) -> Option<&str> {
+    let trimmed = statement.trim();
+    let upper = trimmed.to_ascii_uppercase();
+    let mut rest = upper.strip_prefix("CREATE MATERIALIZED VIEW ")?;
+    rest = rest.trim_start();
+    if let Some(after) = rest.strip_prefix("IF NOT EXISTS ") {
+        rest = after;
+    }
+    let offset = trimmed.len().checked_sub(rest.len())?;
+    let end = trimmed[offset..]
+        .find(|character: char| character.is_whitespace() || character == '(')
+        .map_or(trimmed.len(), |index| offset + index);
+    Some(&trimmed[offset..end])
+}
+
+/// The `SELECT` after a materialized view's `TO <table> AS` clause.
+fn view_select(statement: &str) -> Option<&str> {
+    let upper = statement.to_ascii_uppercase();
+    let after_to = upper.find(" TO ")? + 4;
+    let select = upper[after_to..].find(" AS ")? + after_to + 4;
+    Some(statement[select..].trim())
 }
 
 fn checksum(sql: &str) -> String {
@@ -232,17 +330,99 @@ mod tests {
         assert_ne!(checksum("CREATE A;"), checksum("CREATE A ;"));
     }
 
-    /// SQL with `--` comments removed and runs of whitespace collapsed, so the
-    /// guard below sees statements rather than comment prose or line wrapping.
+    /// SQL with line and block comments removed and whitespace collapsed, so
+    /// the guard sees statements rather than comment prose, comments between
+    /// keywords or line wrapping. Quoted strings are left intact.
     fn normalized(sql: &str) -> String {
-        sql.lines()
-            .map(|line| line.split_once("--").map_or(line, |(code, _)| code))
-            .collect::<Vec<_>>()
-            .join("\n")
-            .split_whitespace()
+        let mut code = String::with_capacity(sql.len());
+        let mut characters = sql.chars().peekable();
+        let mut quote: Option<char> = None;
+        while let Some(character) = characters.next() {
+            if let Some(delimiter) = quote {
+                code.push(character);
+                if character == '\\' {
+                    if let Some(escaped) = characters.next() {
+                        code.push(escaped);
+                    }
+                } else if character == delimiter {
+                    quote = None;
+                }
+                continue;
+            }
+            match character {
+                '\'' | '"' | '`' => {
+                    quote = Some(character);
+                    code.push(character);
+                }
+                '-' if characters.peek() == Some(&'-') => {
+                    characters.next();
+                    for character in characters.by_ref() {
+                        if character == '\n' {
+                            code.push('\n');
+                            break;
+                        }
+                    }
+                }
+                '/' if characters.peek() == Some(&'*') => {
+                    characters.next();
+                    let mut previous = '\0';
+                    for character in characters.by_ref() {
+                        if previous == '*' && character == '/' {
+                            break;
+                        }
+                        previous = character;
+                    }
+                    code.push(' ');
+                }
+                _ => code.push(character),
+            }
+        }
+        code.split_whitespace()
             .collect::<Vec<_>>()
             .join(" ")
             .to_ascii_uppercase()
+    }
+
+    #[test]
+    fn normalized_removes_comments_between_keywords() {
+        assert_eq!(normalized("DROP /* obsolete */ VIEW x"), "DROP VIEW X");
+        assert_eq!(normalized("DROP -- obsolete\nVIEW x"), "DROP VIEW X");
+        assert_eq!(
+            normalized("SELECT '-- not a comment' AS x"),
+            "SELECT '-- NOT A COMMENT' AS X"
+        );
+    }
+
+    #[test]
+    fn no_applied_migration_sends_a_destructive_statement() {
+        for migration in MIGRATIONS {
+            for statement in effective_statements(migration).expect("effective statements") {
+                let sql = normalized(&statement);
+                assert!(
+                    !sql.starts_with("DROP "),
+                    "{} sends a destructive statement: {statement}",
+                    migration.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_view_replacements_become_create_and_alter() {
+        let migration = MIGRATIONS
+            .iter()
+            .find(|migration| migration.version == 9)
+            .expect("migration 009");
+        let statements = effective_statements(migration).expect("effective statements");
+        assert!(
+            statements
+                .iter()
+                .all(|statement| !normalized(statement).contains("DROP VIEW"))
+        );
+        assert!(statements.iter().any(|statement| {
+            normalized(statement)
+                .starts_with("ALTER TABLE TURMERIC.USAGE_EVENTS_MV MODIFY QUERY")
+        }));
     }
 
     #[test]
