@@ -4,7 +4,9 @@
 //! order mode, both window boundaries, repeated attempts, equal timestamps and
 //! non-entrants. A second project isolates project-scoped reads, a third proves
 //! anonymous-to-identified merge through the identity dictionary, and a fourth
-//! pins the conversion-window boundary.
+//! pins the conversion-window boundary. Option projects pin exclusion gap
+//! boundaries, typed held values, winning-attempt timing, top-N attribution
+//! and virtual-event/action expansion.
 use chrono::{DateTime, Utc};
 use serde_json::json;
 use turmeric_query::{
