@@ -2094,7 +2094,12 @@ fn long_funnels_stay_linear_with_exclusions() {
     );
 }
 
-fn one_filter(event: &str, key: &str, operator: &str, value: serde_json::Value) -> serde_json::Value {
+fn one_filter(
+    event: &str,
+    key: &str,
+    operator: &str,
+    value: serde_json::Value,
+) -> serde_json::Value {
     json!({"matchers": [{"event": event, "filters": [
         {"source": "event", "key": key, "operator": operator, "values": [value]}
     ]}]})
@@ -2103,11 +2108,36 @@ fn one_filter(event: &str, key: &str, operator: &str, value: serde_json::Value) 
 #[test]
 fn filter_overlap_is_proven_per_value() {
     let definitions = definitions(&[
-        ("high_a", one_filter("A", "score", "gt", json!({"type": "number", "value": 10}))),
-        ("mid_a", one_filter("A", "score", "gte", json!({"type": "number", "value": 10}))),
-        ("low_a", one_filter("A", "score", "lte", json!({"type": "number", "value": 10}))),
-        ("exact_a", one_filter("A", "at", "is", json!({"type": "date_time", "value": "2026-01-01T00:00:00Z"}))),
-        ("offset_a", one_filter("A", "at", "is", json!({"type": "date_time", "value": "2025-12-31T19:00:00-05:00"}))),
+        (
+            "high_a",
+            one_filter("A", "score", "gt", json!({"type": "number", "value": 10})),
+        ),
+        (
+            "mid_a",
+            one_filter("A", "score", "gte", json!({"type": "number", "value": 10})),
+        ),
+        (
+            "low_a",
+            one_filter("A", "score", "lte", json!({"type": "number", "value": 10})),
+        ),
+        (
+            "exact_a",
+            one_filter(
+                "A",
+                "at",
+                "is",
+                json!({"type": "date_time", "value": "2026-01-01T00:00:00Z"}),
+            ),
+        ),
+        (
+            "offset_a",
+            one_filter(
+                "A",
+                "at",
+                "is",
+                json!({"type": "date_time", "value": "2025-12-31T19:00:00-05:00"}),
+            ),
+        ),
     ]);
     let compile_excluding = |entry: &str, exclusion: &str| {
         let input = funnel_document(
@@ -2161,8 +2191,14 @@ async fn real_clickhouse_funnel_disjoint_range_exclusion() {
     ];
     seed(&admin, &rows).await;
     let definitions = definitions(&[
-        ("high_a", one_filter("A", "score", "gt", json!({"type": "number", "value": 10}))),
-        ("low_a", one_filter("A", "score", "lte", json!({"type": "number", "value": 10}))),
+        (
+            "high_a",
+            one_filter("A", "score", "gt", json!({"type": "number", "value": 10})),
+        ),
+        (
+            "low_a",
+            one_filter("A", "score", "lte", json!({"type": "number", "value": 10})),
+        ),
     ]);
     for order in ["ordered", "unordered"] {
         let steps = json!([
@@ -2219,7 +2255,11 @@ async fn real_clickhouse_funnel_hold_large_integers_stay_distinct() {
     for order in ["ordered", "unordered", "strict"] {
         let steps = event_steps(&["A", "B"]);
         let plain = funnel_document(steps.clone(), order, 1, "minute", SINCE, UNTIL, json!({}));
-        assert_eq!(persons(&run(&plain, &project, &reader).await), [2, 2], "{order} plain");
+        assert_eq!(
+            persons(&run(&plain, &project, &reader).await),
+            [2, 2],
+            "{order} plain"
+        );
         let held = funnel_document(
             steps,
             order,
@@ -2229,7 +2269,11 @@ async fn real_clickhouse_funnel_hold_large_integers_stay_distinct() {
             UNTIL,
             json!({"hold_constant": {"source": "event", "key": "acct"}}),
         );
-        assert_eq!(persons(&run(&held, &project, &reader).await), [2, 1], "{order} held");
+        assert_eq!(
+            persons(&run(&held, &project, &reader).await),
+            [2, 1],
+            "{order} held"
+        );
     }
 }
 
@@ -2277,8 +2321,18 @@ async fn real_clickhouse_funnel_breakdown_result_bound() {
         "{error:?}"
     );
     // A top-N limit folds the remainder into `other`, which stays in bounds.
-    let mut limited = unlimited.clone();
-    limited["limit"] = json!({"n": 2, "other": "other"});
+    let limited = funnel_document(
+        event_steps(&steps),
+        "ordered",
+        1,
+        "minute",
+        SINCE,
+        UNTIL,
+        json!({
+            "breakdown": {"by": "event", "key": "plan"},
+            "limit": {"n": 2, "other": "other"},
+        }),
+    );
     let result = run(&limited, &project, &reader).await;
     assert_eq!(result.steps.len(), 30);
     let groups = grouped(&result);

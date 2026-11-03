@@ -56,8 +56,7 @@ pub(crate) fn disjoint(left: &[PropertyFilter], right: &[PropertyFilter]) -> boo
 }
 
 fn pair_disjoint(left: &PropertyFilter, right: &PropertyFilter) -> bool {
-    if left.source != right.source || left.group_type != right.group_type || left.key != right.key
-    {
+    if left.source != right.source || left.group_type != right.group_type || left.key != right.key {
         return false;
     }
     match (left.operator, right.operator) {
@@ -66,9 +65,7 @@ fn pair_disjoint(left: &PropertyFilter, right: &PropertyFilter) -> bool {
         // be present, and an absent property never satisfies it.
         (FilterOperator::IsNotSet, _) | (_, FilterOperator::IsNotSet) => true,
         _ => match (atoms(left), atoms(right)) {
-            (Some(a), Some(b)) => !a
-                .iter()
-                .any(|x| b.iter().any(|y| may_overlap(x, y))),
+            (Some(a), Some(b)) => !a.iter().any(|x| b.iter().any(|y| may_overlap(x, y))),
             (Some(a), None) => {
                 right.operator == FilterOperator::IsNot && covered(&a, &right.values)
             }
@@ -152,17 +149,27 @@ fn within(point: Key, interval: &Interval) -> bool {
         (Key::Text(_), Kind::Instant) => return true,
         _ => return false,
     };
-    interval
-        .lower
-        .is_none_or(|bound| if bound.inclusive { value >= bound.value } else { value > bound.value })
-        && interval
-            .upper
-            .is_none_or(|bound| if bound.inclusive { value <= bound.value } else { value < bound.value })
+    interval.lower.is_none_or(|bound| {
+        if bound.inclusive {
+            value >= bound.value
+        } else {
+            value > bound.value
+        }
+    }) && interval.upper.is_none_or(|bound| {
+        if bound.inclusive {
+            value <= bound.value
+        } else {
+            value < bound.value
+        }
+    })
 }
 
 /// Whether two intervals of one kind share a value.
 fn intersects(a: Interval, b: Interval) -> bool {
-    match (tighter_lower(a.lower, b.lower), tighter_upper(a.upper, b.upper)) {
+    match (
+        tighter_lower(a.lower, b.lower),
+        tighter_upper(a.upper, b.upper),
+    ) {
         (Some(low), Some(high)) => {
             low.value < high.value || (low.value == high.value && low.inclusive && high.inclusive)
         }
@@ -173,11 +180,13 @@ fn intersects(a: Interval, b: Interval) -> bool {
 /// The more restrictive lower bound: the larger value, exclusive on a tie.
 fn tighter_lower(a: Option<Bound>, b: Option<Bound>) -> Option<Bound> {
     match (a, b) {
-        (Some(a), Some(b)) => Some(if a.value > b.value || (a.value == b.value && !a.inclusive) {
-            a
-        } else {
-            b
-        }),
+        (Some(a), Some(b)) => Some(
+            if a.value > b.value || (a.value == b.value && !a.inclusive) {
+                a
+            } else {
+                b
+            },
+        ),
         (bound, None) | (None, bound) => bound,
     }
 }
@@ -185,11 +194,13 @@ fn tighter_lower(a: Option<Bound>, b: Option<Bound>) -> Option<Bound> {
 /// The more restrictive upper bound: the smaller value, exclusive on a tie.
 fn tighter_upper(a: Option<Bound>, b: Option<Bound>) -> Option<Bound> {
     match (a, b) {
-        (Some(a), Some(b)) => Some(if a.value < b.value || (a.value == b.value && !a.inclusive) {
-            a
-        } else {
-            b
-        }),
+        (Some(a), Some(b)) => Some(
+            if a.value < b.value || (a.value == b.value && !a.inclusive) {
+                a
+            } else {
+                b
+            },
+        ),
         (bound, None) | (None, bound) => bound,
     }
 }
