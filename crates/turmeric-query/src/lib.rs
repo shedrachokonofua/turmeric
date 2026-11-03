@@ -15,11 +15,22 @@
 //! counts and sums are zero. Comparison and cumulative transforms then apply
 //! to those output series: the previous window is an equal-length period before
 //! the selected one, and a running total restarts per series, breakdown and
-//! window. Funnels group by resolved identity, compare events at whole seconds,
-//! and use `windowFunnel` for ordered and strict modes; unordered steps are
-//! matched inside one half-open conversion window. Person predicates use the
-//! latest nonempty event profile per resolved identity; both outer events and
-//! nested profile reads carry the structural project guard.
+//! window. Funnels group by resolved identity and compare events at whole
+//! seconds, in windowFunnel's own equal-second step order. Ordered and strict
+//! use `windowFunnel`; unordered matches a step prefix inside one half-open
+//! conversion window. The winning attempt is located from the earliest
+//! completion (ordered), the farthest attempt partition (strict), or the
+//! earliest end of the maximum prefix (unordered), and a stale earlier entry
+//! supplies no entry time, held value, dimension or gap boundary. An exclusion
+//! drops the conversion across the winning gap it sits in. A held event
+//! property must be one typed value on every matched step. Event and person
+//! breakdowns attribute the entrant and fold the remainder into `other`.
+//! `time_to_convert` is the per-step mean and exact inclusive median of whole
+//! seconds from that attempt's entry. Virtual events, actions and derived
+//! properties expand on the shared path. Person predicates use the latest
+//! nonempty event profile
+//! per resolved identity; both outer events and nested profile reads carry
+//! the structural project guard.
 //!
 //! Virtual events, actions and derived properties (property rules and lookup
 //! tables) resolve retroactively at query time from the ClickHouse definition
@@ -31,6 +42,7 @@ mod compile;
 mod compile_common;
 mod definition;
 mod error;
+mod filter_overlap;
 mod formula;
 mod insight;
 mod resolve;
@@ -39,7 +51,7 @@ mod validate;
 
 pub use compile::{
     BreakdownDimension, Bucket, Compiled, CompiledFunnels, CompiledTrends, FunnelStepResult,
-    FunnelsResult, QueryResult, SeriesResult, TrendsResult, compile, compile_with,
+    FunnelTiming, FunnelsResult, QueryResult, SeriesResult, TrendsResult, compile, compile_with,
 };
 pub use compile_common::{CompileContext, Parameter};
 pub use definition::*;

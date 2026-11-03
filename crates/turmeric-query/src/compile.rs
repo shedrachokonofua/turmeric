@@ -312,7 +312,8 @@ pub fn compile(insight: &Insight, context: CompileContext<'_>) -> Result<Compile
 }
 
 /// Validate even publicly constructed Insights, then compile the supported
-/// event-based Trends and Funnels subsets against already-resolved `definitions`.
+/// Trends and Funnels against already-resolved `definitions`, including
+/// event, virtual-event and action funnel steps.
 /// Unsupported semantics fail explicitly. Absolute bounds are instants;
 /// relative count N begins at the local calendar start of the current unit
 /// minus N-1 units, ending at `now` (weeks start Monday). `toStartOfInterval`
@@ -335,7 +336,8 @@ pub fn compile_with(
                 .map(Compiled::Trends)
         }
         InsightKind::Funnels(funnels) => {
-            compile_funnels(insight, funnels, context, identity, &plan).map(Compiled::Funnels)
+            compile_funnels(insight, funnels, context, identity, definitions, &plan)
+                .map(Compiled::Funnels)
         }
         _ => Err(unsupported("non-Trends, non-Funnels insights")),
     }
