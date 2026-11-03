@@ -744,9 +744,9 @@ console → events. A future admission check reads
 `turmeric_protocol::usage::DayRange::today(now)` before admitting data and
 blocks when recorded usage is at or over a limit (`usage >= limit`): equality
 blocks because the cap is already consumed. The evaluator compares counters,
-not the size of the request being admitted, so enforcement must still choose how a
-request that would cross a cap is handled. Limits are per UTC calendar day, not
-a rolling 24 hours; a project with no limit set is unlimited.
+not the size of the request being admitted, so enforcement must still choose
+how a request that would cross a cap is handled. Limits are per UTC calendar
+day, not a rolling 24 hours; a project with no limit set is unlimited.
 
 ### 8.3 Postgres (CNPG, sqlx)
 
