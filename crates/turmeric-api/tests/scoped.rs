@@ -2,7 +2,6 @@
 //! Each test creates its own orgs, projects and object keys. Without the
 //! service URLs these return with a skip notice; `TURMERIC_REQUIRE_SERVICES=1`
 //! makes a missing service fatal.
-#[allow(dead_code)]
 #[path = "support.rs"]
 mod support;
 
