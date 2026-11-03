@@ -20,8 +20,12 @@ use futures_util::TryStreamExt;
 use serde_json::json;
 use tokio::sync::Mutex;
 use tower::ServiceExt;
+use turmeric_ingest::batch_quota::Adapter;
 use turmeric_ingest::handler::{self, AppState};
 use turmeric_ingest::pipeline::Limits;
+use turmeric_ingest::quota::{Clock, Evaluator, Unlimited, UtcClock};
+use turmeric_ingest::replay_quota::Adapter as ReplayAdapter;
+use turmeric_ingest::retention::Retention;
 use turmeric_ingest::stream::{self, StreamSettings};
 
 #[path = "../src/test_support.rs"]
@@ -31,6 +35,24 @@ static STREAM: Mutex<()> = Mutex::const_new(());
 
 const ORIGIN: &str = "http://127.0.0.1:4173";
 const KEY: &[u8] = &[7u8; 32];
+
+/// Batch and replay admission on the real adapters with an unlimited,
+/// in-memory source, so every request runs the production admission path.
+fn unlimited_adapters(
+    metrics: turmeric_telemetry::Metrics,
+) -> (Arc<Adapter>, Arc<ReplayAdapter>) {
+    let clock: Arc<dyn Clock> = Arc::new(UtcClock);
+    let evaluator = Arc::new(Evaluator::new(Arc::new(Unlimited), clock.clone()));
+    let retention = Arc::new(Retention::new(1 << 20, metrics));
+    (
+        Arc::new(Adapter::new(
+            evaluator.clone(),
+            clock.clone(),
+            retention.clone(),
+        )),
+        Arc::new(ReplayAdapter::new(evaluator, clock, retention)),
+    )
+}
 
 fn token(project: &str, now: i64) -> String {
     turmeric_token::mint(
@@ -115,6 +137,7 @@ async fn harness_state() -> Option<(
     .expect("ensure_stream");
     let metrics = turmeric_telemetry::Metrics::in_memory();
     let (projects, project) = test_support::projects(ORIGIN, KEY).await?;
+    let (quota, replay_quota) = unlimited_adapters(metrics.clone());
     let state = AppState {
         limits: Arc::new(Limits {
             max_raw_bytes: 524_288,
@@ -123,26 +146,27 @@ async fn harness_state() -> Option<(
             max_json_depth: 32,
         }),
         projects,
-        jetstream: Some(js.clone()),
+        jetstream: js.clone(),
         body_timeout: Duration::from_secs(10),
         max_raw_bytes: 524_288,
         max_payload: client.server_info().max_payload,
         metrics: metrics.clone(),
         objects: None,
         replay: None,
-        quota: None,
-        replay_quota: None,
+        quota,
+        replay_quota,
     };
     Some((state, js, metrics, project))
 }
 
 /// The response helper is the quota child's only path: a degraded 200 or 429
-/// must follow every warning's durable PubAck, and a publish failure must be a
-/// retryable 503 instead of a response with the warning silently dropped.
+/// must follow every warning's durable PubAck, and a warning the wire cap
+/// refuses must be a retryable 503 instead of a response with the warning
+/// silently dropped.
 #[tokio::test]
 async fn warning_responses_wait_for_durable_publication_and_quote_retry_semantics() {
     let _stream = STREAM.lock().await;
-    let Some((mut state, js, metrics, project)) = harness_state().await else {
+    let Some((mut state, _js, metrics, project)) = harness_state().await else {
         return;
     };
     use turmeric_protocol::warnings::{IngestResponse, WarningReason};
@@ -156,7 +180,8 @@ async fn warning_responses_wait_for_durable_publication_and_quote_retry_semantic
     let origin = HeaderValue::from_static(ORIGIN);
     let labels = [("project", project.as_str()), ("reason", "events_rejected")];
 
-    state.jetstream = None;
+    let max_payload = state.max_payload;
+    state.max_payload = 1;
     let failed = turmeric_ingest::warnings::respond(
         &state,
         &origins,
@@ -177,7 +202,7 @@ async fn warning_responses_wait_for_durable_publication_and_quote_retry_semantic
         0
     );
 
-    state.jetstream = Some(js);
+    state.max_payload = max_payload;
     for (rejected, status) in [
         (true, StatusCode::TOO_MANY_REQUESTS),
         (false, StatusCode::OK),

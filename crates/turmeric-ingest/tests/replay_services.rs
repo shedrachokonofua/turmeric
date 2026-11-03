@@ -18,15 +18,19 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::Mutex;
 use tower::ServiceExt;
+use turmeric_ingest::batch_quota;
 use turmeric_ingest::handler::{self, AppState, ReplayState};
 use turmeric_ingest::pipeline::Limits;
+use turmeric_ingest::quota::{Clock, Evaluator, Unlimited, UtcClock};
 use turmeric_ingest::replay::ReplayLimits;
+use turmeric_ingest::replay_quota::Adapter as ReplayAdapter;
+use turmeric_ingest::retention::Retention;
 use turmeric_ingest::stream::{self, StreamSettings};
 use turmeric_objects::replay;
 use turmeric_objects::{Storage, StorageConfig};
 use turmeric_protocol::replay::SessionKey;
 use turmeric_protocol::replay_crypto::{DEK_LEN, Kek};
-use turmeric_protocol::usage::{Contribution, DayRange, Evidence, Quota, Usage};
+use turmeric_protocol::usage::DayRange;
 use turmeric_protocol::{STREAM_NAME, SubjectKind, ingest_subject};
 use turmeric_store::quota::DatabaseSource;
 use turmeric_store::writer::{self, WriterSettings};
@@ -47,26 +51,7 @@ fn required(name: &str) -> Option<String> {
     }
 }
 
-struct Unlimited;
-impl turmeric_ingest::quota::Source for Unlimited {
-    fn settings(&self, _project: Uuid) -> turmeric_ingest::quota::ReadFuture<'_, Quota> {
-        Box::pin(async { Ok(Quota::from(&turmeric_control::ProjectSettings::default())) })
-    }
 
-    fn evidence<'a>(
-        &'a self,
-        _ch_project: &'a str,
-        _range: DayRange,
-        _candidates: &'a [Contribution],
-    ) -> turmeric_ingest::quota::ReadFuture<'a, Evidence> {
-        Box::pin(async {
-            Ok(Evidence {
-                usage: Usage::default(),
-                visible: Vec::new(),
-            })
-        })
-    }
-}
 
 fn token(project: &str, session: &str) -> String {
     let now = chrono::Utc::now().timestamp();
@@ -146,13 +131,17 @@ mod test_support;
 fn state(
     projects: Arc<turmeric_control::ProjectCache>,
     storage: Storage,
-    js: Option<jetstream::Context>,
+    js: jetstream::Context,
+    max_payload: usize,
     metrics: turmeric_telemetry::Metrics,
 ) -> AppState {
-    let clock: Arc<dyn turmeric_ingest::quota::Clock> = Arc::new(turmeric_ingest::quota::UtcClock);
-    let retention = Arc::new(turmeric_ingest::retention::Retention::new(
-        64 * 1024 * 1024,
-        metrics.clone(),
+    let clock: Arc<dyn Clock> = Arc::new(UtcClock);
+    let evaluator = Arc::new(Evaluator::new(Arc::new(Unlimited), clock.clone()));
+    let retention = Arc::new(Retention::new(64 * 1024 * 1024, metrics.clone()));
+    let quota = Arc::new(batch_quota::Adapter::new(
+        evaluator.clone(),
+        clock.clone(),
+        retention.clone(),
     ));
     AppState {
         limits: Arc::new(Limits {
@@ -165,7 +154,7 @@ fn state(
         jetstream: js,
         body_timeout: Duration::from_secs(10),
         max_raw_bytes: 512,
-        max_payload: 1024 * 1024,
+        max_payload,
         metrics,
         objects: Some(storage),
         replay: Some(ReplayState {
@@ -180,15 +169,8 @@ fn state(
             },
             lookup: Arc::new(|kid: &str| (kid == "rk1").then_some(KEK_KEY)),
         }),
-        quota: None,
-        replay_quota: Some(Arc::new(turmeric_ingest::replay_quota::Adapter::new(
-            Arc::new(turmeric_ingest::quota::Evaluator::new(
-                Arc::new(Unlimited),
-                clock.clone(),
-            )),
-            clock,
-            retention,
-        ))),
+        quota,
+        replay_quota: Arc::new(ReplayAdapter::new(evaluator, clock, retention)),
     }
 }
 
@@ -200,13 +182,15 @@ async fn router(
     let (projects, project) = test_support::projects(ORIGIN, SIGNING_KEY)
         .await
         .expect("database configured");
-    let state = state(projects, storage, Some(js), metrics);
+    let state = state(projects, storage, js, 1024 * 1024, metrics);
     let app = handler::router(state.clone());
-    let unavailable = handler::router(AppState {
-        jetstream: None,
+    // The same adapter and evaluator, but an index this wire cannot carry:
+    // the store succeeds and only the publication fails.
+    let unpublishable = handler::router(AppState {
+        max_payload: 1,
         ..state
     });
-    (app, unavailable, project)
+    (app, unpublishable, project)
 }
 
 async fn post(app: &axum::Router, token: &str, body: String) -> axum::response::Response {
@@ -317,8 +301,9 @@ async fn a_retry_on_a_fresh_replica_matches_its_stored_object() {
         .to_string()
     };
     let metrics = turmeric_telemetry::Metrics::in_memory();
-    // The first attempt stores the chunk, then loses the index publish.
-    let first_attempt = state(projects.clone(), storage.clone(), None, metrics.clone());
+    // The first attempt stores the chunk, then cannot publish its index
+    // because the message exceeds the configured wire cap.
+    let first_attempt = state(projects.clone(), storage.clone(), js.clone(), 1, metrics.clone());
     assert_eq!(
         post(
             &handler::router(first_attempt),
@@ -327,10 +312,10 @@ async fn a_retry_on_a_fresh_replica_matches_its_stored_object() {
         )
         .await
         .status(),
-        StatusCode::SERVICE_UNAVAILABLE
+        StatusCode::PAYLOAD_TOO_LARGE
     );
     // A different replica recomputes the correction from its own delivery clock.
-    let retry = state(projects, storage, Some(js), metrics);
+    let retry = state(projects, storage, js, 1024 * 1024, metrics);
     assert_eq!(
         post(
             &handler::router(retry),
@@ -353,16 +338,16 @@ async fn duplicate_retry_shared_asset_and_shred_are_durable() {
     let second = format!("s-{}", &Uuid::new_v4().simple().to_string()[..16]);
     let stylesheet = "a".repeat(300);
     let metrics = turmeric_telemetry::Metrics::in_memory();
-    let (app, unavailable, project) = router(storage.clone(), js.clone(), metrics.clone()).await;
+    let (app, unpublishable, project) = router(storage.clone(), js.clone(), metrics.clone()).await;
     let id = Uuid::new_v4();
     let body = chunk(&first, id, &stylesheet);
     // Persist objects without publishing an index. The connected retry must
     // recover asset ownership; there is no earlier message for NATS to dedupe.
     assert_eq!(
-        post(&unavailable, &token(&project, &first), body.clone())
+        post(&unpublishable, &token(&project, &first), body.clone())
             .await
             .status(),
-        StatusCode::SERVICE_UNAVAILABLE
+        StatusCode::PAYLOAD_TOO_LARGE
     );
     let key = replay::chunk_key(&project, &first, 0, &id.to_string()).expect("key");
     let assets = storage.list(&format!("assets/{project}/")).await.unwrap();

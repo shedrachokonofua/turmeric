@@ -13,6 +13,3 @@ pub mod sdk_asset;
 pub mod serve;
 pub mod stream;
 pub mod warnings;
-
-#[cfg(test)]
-mod test_support;
