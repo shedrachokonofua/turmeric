@@ -262,7 +262,11 @@ async fn load_index(
         sql.push_str(" AND (seq > ? OR (seq = ? AND object_key > ?))");
     }
     sql.push_str(" ORDER BY seq, object_key LIMIT ?");
-    let mut query = state.project_reader(project)?.query(&sql).bind(project).bind(session_id);
+    let mut query = state
+        .project_reader(project)?
+        .query(&sql)
+        .bind(project)
+        .bind(session_id);
     if let Some((seq, key)) = after {
         query = query.bind(seq).bind(seq).bind(key);
     }

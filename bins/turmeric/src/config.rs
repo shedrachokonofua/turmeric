@@ -564,7 +564,11 @@ impl ApiConfig {
 
 impl ClickhouseConfig {
     fn validate(raw: RawClickhouse) -> Result<Self, ConfigError> {
-        if raw.readers.as_ref().is_some_and(|path| path.as_os_str().is_empty()) {
+        if raw
+            .readers
+            .as_ref()
+            .is_some_and(|path| path.as_os_str().is_empty())
+        {
             return Err(invalid(
                 "clickhouse.readers must be a non-empty file path".into(),
             ));

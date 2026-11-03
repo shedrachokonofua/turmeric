@@ -55,7 +55,7 @@
 
 mod readers;
 pub use readers::{
-    ReaderFactory, ReaderManifest, MAX_MANIFEST_BYTES, MAX_PASSWORD_BYTES, MAX_PROJECTS,
+    MAX_MANIFEST_BYTES, MAX_PASSWORD_BYTES, MAX_PROJECTS, ReaderFactory, ReaderManifest,
 };
 
 use base64::Engine as _;

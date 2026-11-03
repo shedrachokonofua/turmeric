@@ -94,8 +94,9 @@ impl ReaderManifest {
                 bytes.len()
             )));
         }
-        let raw: RawManifest = serde_json::from_slice(bytes)
-            .map_err(|_| Error::Readers("project-reader manifest is not the documented JSON".into()))?;
+        let raw: RawManifest = serde_json::from_slice(bytes).map_err(|_| {
+            Error::Readers("project-reader manifest is not the documented JSON".into())
+        })?;
         if raw.projects.len() > MAX_PROJECTS {
             return Err(Error::Readers(format!(
                 "project-reader manifest has {} projects; the limit is {MAX_PROJECTS}",
@@ -108,9 +109,7 @@ impl ReaderManifest {
             // `turmeric_ro_<id>` never enters the map, and the key text is
             // not repeated when it fails the character rule.
             user_name(&ch_project_id).map_err(|_| {
-                Error::Readers(
-                    "project-reader manifest key is not a ch_project_id".into(),
-                )
+                Error::Readers("project-reader manifest key is not a ch_project_id".into())
             })?;
             if entry.password.is_empty() || entry.password.len() > MAX_PASSWORD_BYTES {
                 return Err(Error::Readers(
@@ -127,9 +126,8 @@ impl ReaderManifest {
     /// The size bound is applied to the read, so an oversized file is never
     /// parsed. The path is an operator setting, never a request field.
     pub fn load(path: &Path) -> Result<Self> {
-        let file = std::fs::File::open(path).map_err(|_| {
-            Error::Readers("project-reader manifest is not readable".into())
-        })?;
+        let file = std::fs::File::open(path)
+            .map_err(|_| Error::Readers("project-reader manifest is not readable".into()))?;
         let mut bytes = Vec::new();
         file.take((MAX_MANIFEST_BYTES as u64) + 1)
             .read_to_end(&mut bytes)
@@ -235,9 +233,7 @@ mod tests {
             format!(
                 r#"{{"projects":{{"acme-web":{{"password":"{SENTINEL}","user":"default"}}}}}}"#
             ),
-            format!(
-                r#"{{"projects":{{"acme-web":{{"password":"{SENTINEL}"}}}},"path":"/tmp/x"}}"#
-            ),
+            format!(r#"{{"projects":{{"acme-web":{{"password":"{SENTINEL}"}}}},"path":"/tmp/x"}}"#),
             r#"{"url":"http://127.0.0.1:8123","projects":{}}"#.to_owned(),
             format!(r#"{{"projects":{{"NOT-AN-ID":{{"password":"{SENTINEL}"}}}}}}"#),
             r#"{"projects":{"acme-web":{"password":""}}}"#.to_owned(),

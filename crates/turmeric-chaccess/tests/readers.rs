@@ -77,7 +77,10 @@ async fn seed(admin: &Client, project_id: &str, event: &str) {
         expire_at: DateTime<Utc>,
     }
     let ts: DateTime<Utc> = "2026-10-20T12:00:00Z".parse().unwrap();
-    let mut insert = admin.insert_unescaped::<Row<'_>>("turmeric.events").await.unwrap();
+    let mut insert = admin
+        .insert_unescaped::<Row<'_>>("turmeric.events")
+        .await
+        .unwrap();
     insert
         .write(&Row {
             project_id,
@@ -103,7 +106,7 @@ async fn seed(admin: &Client, project_id: &str, event: &str) {
     insert.end().await.unwrap();
 }
 
-#[derive(clickhouse::Row, Deserialize)]
+#[derive(clickhouse::Row, Deserialize, Debug)]
 struct Name {
     event: String,
 }
@@ -130,8 +133,12 @@ async fn mounted_readers_isolate_projects_and_fail_closed() {
     let sentinel = format!("sentinel-{suffix}-do-not-leak");
     let admin = turmeric_store::client(&url, "default", "");
     turmeric_store::migrate(&admin).await.unwrap();
-    let cred_a = turmeric_chaccess::ensure_project(&admin, &project(&a)).await.unwrap();
-    let cred_b = turmeric_chaccess::ensure_project(&admin, &project(&b)).await.unwrap();
+    let cred_a = turmeric_chaccess::ensure_project(&admin, &project(&a))
+        .await
+        .unwrap();
+    let cred_b = turmeric_chaccess::ensure_project(&admin, &project(&b))
+        .await
+        .unwrap();
     seed(&admin, &a, "alpha").await;
     seed(&admin, &b, "beta").await;
 
@@ -165,7 +172,10 @@ async fn mounted_readers_isolate_projects_and_fail_closed() {
     let rendered = format!("{missing} {missing:?}");
     assert!(!rendered.contains(&cred_a.password), "{rendered}");
     assert!(!rendered.contains(&sentinel), "{rendered}");
-    assert_eq!(names(&replaced.reader(&b).unwrap()).await, vec!["beta".to_owned()]);
+    assert_eq!(
+        names(&replaced.reader(&b).unwrap()).await,
+        vec!["beta".to_owned()]
+    );
 
     let (_wrong, wrong_path) = write_manifest(&format!(
         r#"{{"projects":{{"{a}":{{"password":"{sentinel}"}}}}}}"#
