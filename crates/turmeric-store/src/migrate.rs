@@ -207,7 +207,7 @@ async fn execute_statement(
     let query_id = format!("turmeric-migrate-{run}-{sequence}");
     let query = client
         .query(statement)
-        .with_option("query_id", query_id.clone());
+        .with_setting("query_id", query_id.clone());
     let future = query.execute();
     tokio::pin!(future);
     let mut heartbeat = tokio::time::interval(Duration::from_millis(100));
@@ -221,13 +221,10 @@ async fn execute_statement(
                     // running. Kill its query id and keep killing it for a
                     // short grace period in case the request is in flight.
                     for _ in 0..20 {
+                        let kill = format!("KILL QUERY WHERE query_id = '{query_id}' SYNC");
                         let _ = tokio::time::timeout(
                             Duration::from_secs(1),
-                            client
-                                .query(format!(
-                                    "KILL QUERY WHERE query_id = '{query_id}' SYNC"
-                                ))
-                                .execute(),
+                            client.query(&kill).execute(),
                         )
                         .await;
                         tokio::time::sleep(Duration::from_millis(100)).await;
