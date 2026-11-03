@@ -666,18 +666,22 @@ fn funnel_document(
         "order": order,
         "conversion_window": {"count": count, "unit": unit},
     });
-    if let Some(options) = options.as_object() {
-        for (key, value) in options {
-            insight[key] = value.clone();
-        }
-    }
-    serde_json::from_value(json!({
+    let mut document = json!({
         "version": 1,
         "date_range": {"type": "absolute", "since": since, "until": until},
         "interval": "day",
-        "insight": insight,
-    }))
-    .unwrap()
+    });
+    if let Some(options) = options.as_object() {
+        for (key, value) in options {
+            if key == "limit" {
+                document[key] = value.clone();
+            } else {
+                insight[key] = value.clone();
+            }
+        }
+    }
+    document["insight"] = insight;
+    serde_json::from_value(document).unwrap()
 }
 
 fn seeded(
