@@ -2,6 +2,7 @@
 //! reads: dictionaries are eventually refreshed and cannot enforce merge guards.
 use std::collections::{BTreeMap, HashMap};
 
+use anyhow::{Context as _, Result};
 use chrono::{DateTime, TimeDelta, Timelike, Utc};
 use clickhouse::Client;
 use serde::{Deserialize, Serialize};
@@ -181,7 +182,10 @@ pub(crate) async fn process(
     // (as before) but stays invisible to the rest of the batch.
     let now = Utc::now();
     for pair in &pairs {
-        let existing = current.get(pair.anon).copied().filter(|row| row.expire_at > now);
+        let existing = current
+            .get(pair.anon)
+            .copied()
+            .filter(|row| row.expire_at > now);
         // An unchanged mapping with enough life left needs no rewrite.
         if let Some(existing) = existing
             && existing.person_id == pair.person
@@ -189,7 +193,10 @@ pub(crate) async fn process(
         {
             continue;
         }
-        let target = current.get(pair.person).copied().filter(|row| row.expire_at > now);
+        let target = current
+            .get(pair.person)
+            .copied()
+            .filter(|row| row.expire_at > now);
         let reason = if (pair.anon != pair.person
             && existing.is_some_and(|row| row.person_id == pair.anon))
             || target.is_some_and(|row| row.person_id != pair.person)

@@ -1872,9 +1872,7 @@ async fn identity_writes_one_part_per_authenticated_batch() {
     payload.token_user = Some("u1".into());
     let mut base = payload.events[0].clone();
     // Fractional seconds exercise the second-precision expire_at column.
-    base.ts = "2026-10-20T12:00:00.123Z"
-        .parse::<DateTime<Utc>>()
-        .unwrap();
+    base.ts = "2026-10-20T12:00:00.123Z".parse::<DateTime<Utc>>().unwrap();
     base.client_ts = base.ts;
     let mut events = Vec::with_capacity(50);
     for i in 0..50 {
@@ -2143,15 +2141,17 @@ async fn identity_ignores_expired_mappings_staged_earlier_in_the_batch() {
     assert_eq!(live.len(), 1, "x must have one live self mapping");
     assert_eq!(live[0].person_id, "x");
     assert_eq!(
-        metrics
-            .snapshot()
-            .counter("turmeric.identity.rejected", &[("reason", "already_person")]),
+        metrics.snapshot().counter(
+            "turmeric.identity.rejected",
+            &[("reason", "already_person")]
+        ),
         0
     );
     assert_eq!(
-        metrics
-            .snapshot()
-            .counter("turmeric.identity.rejected", &[("reason", "already_aliased")]),
+        metrics.snapshot().counter(
+            "turmeric.identity.rejected",
+            &[("reason", "already_aliased")]
+        ),
         1
     );
     stream.delete_consumer(&project).await.unwrap();
