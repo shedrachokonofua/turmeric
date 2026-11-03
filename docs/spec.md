@@ -1251,35 +1251,46 @@ Property-rule and lookup-table names are derived event-property names, reference
   after the last reached step, in an abandoned attempt or outside the gaps
   changes nothing. Several exclusions on one gap combine with OR and the
   earliest failing gap wins. An exclusion is Unsupported only when it can
-  match the same occurrence as a funnel step; two matchers on one raw event
-  whose typed filters are provably disjoint (for example the same key with
-  disjoint `is` values) are allowed and their exclusion applies normally.
+  match the same occurrence as a funnel step. Two matchers on one raw event
+  are provably disjoint, and then allowed, when their ANDed filters cannot
+  both hold for one value: the same key with disjoint `is` sets, an `is` set
+  outside an ordered range, disjoint ordered ranges, a presence contradiction
+  (`is_not_set` with any value filter), or an `is` set wholly covered by an
+  `is_not` over the same key. Text, booleans and numbers never share a stored
+  value, numbers compare as Float64 and instants at whole milliseconds. Text
+  against an instant is not decided, so it counts as overlapping.
 
   `hold_constant` is an event or derived event property. Every matched step of
-  the winning attempt must carry one equal typed JSON value: numbers compare
-  numerically (`1` equals `1.0`), while strings, booleans and nulls do not
-  coerce, and a missing or JSON-null value never holds. The first step with a
-  different value ends the chain at the previous step; a missing or null value
-  on the entry step means the person did not convert. For an unordered funnel
-  the chronological entry is the earliest matched occurrence, and every matched
-  step, including input step 1, is
-  compared with that occurrence's value, so a mismatch at step 1 ends the
-  chain before it starts. Person and group property references are
-  Unsupported.
+  the winning attempt must carry one equal typed JSON value. JSON numbers
+  compare as exact decimals: `1` equals `1.0` and `1e3` equals `1000`, while
+  integers that a Float64 cannot tell apart (`9007199254740992` and
+  `9007199254740993`) stay distinct. Strings, booleans and nulls do not
+  coerce, and a missing or JSON-null value never holds; an integer beyond
+  UInt64 reads as JSON null in ClickHouse's reader and so never holds either.
+  The first step with a different value ends the chain at the previous step;
+  a missing or null value on the entry step means the person did not convert.
+  For an unordered funnel the chronological entry is the earliest matched
+  occurrence, ordered by whole second and then UUID, and every matched step,
+  including input step 1, is compared with that occurrence's value, so a
+  mismatch at step 1 ends the chain before it starts. Person and group
+  property references are Unsupported.
 
   `breakdown` is an event or person property. Ordered and strict funnels
   attribute the entrant by the winning attempt's entry event value; an
   unordered funnel uses its earliest matched occurrence, ordered by whole
   second and then UUID, and takes the dimension from that same row. A person
-  breakdown
-  reads the latest nonempty `person_properties` snapshot by `(ts, uuid)` per
-  resolved identity, independent of the chart window, exactly as Trends does.
+  breakdown reads the latest nonempty `person_properties` snapshot by `(ts,
+  uuid)` per resolved identity, independent of the chart window, exactly as
+  Trends does.
   Dimensions keep the typed JSON value, distinguish missing from a JSON null,
   and serialize as `breakdown` plus `breakdown_label` (`(missing)`, `other`, or
   the rendered value). A top-N `limit` ranks dimensions by entrant persons
   descending and then by dimension ascending; every other dimension folds into
   the literal `other`, so per-step persons across dimensions always conserve.
-  Group and cohort breakdowns remain Unsupported.
+  Group and cohort breakdowns remain Unsupported. A funnel result holds at most
+  100,000 step entries, dimensions times steps. ClickHouse returns no more rows
+  than that, and an unlimited breakdown beyond it fails with a query error
+  before expansion; a top-N `limit` bounds a large breakdown.
 
   `time_to_convert` adds, per step, `average_time_seconds` (mean) and
   `median_time_seconds` (`quantileExactInclusive(0.5)`; an even count averages

@@ -2093,3 +2093,194 @@ fn long_funnels_stay_linear_with_exclusions() {
         compiled.sql().len()
     );
 }
+
+fn one_filter(event: &str, key: &str, operator: &str, value: serde_json::Value) -> serde_json::Value {
+    json!({"matchers": [{"event": event, "filters": [
+        {"source": "event", "key": key, "operator": operator, "values": [value]}
+    ]}]})
+}
+
+#[test]
+fn filter_overlap_is_proven_per_value() {
+    let definitions = definitions(&[
+        ("high_a", one_filter("A", "score", "gt", json!({"type": "number", "value": 10}))),
+        ("mid_a", one_filter("A", "score", "gte", json!({"type": "number", "value": 10}))),
+        ("low_a", one_filter("A", "score", "lte", json!({"type": "number", "value": 10}))),
+        ("exact_a", one_filter("A", "at", "is", json!({"type": "date_time", "value": "2026-01-01T00:00:00Z"}))),
+        ("offset_a", one_filter("A", "at", "is", json!({"type": "date_time", "value": "2025-12-31T19:00:00-05:00"}))),
+    ]);
+    let compile_excluding = |entry: &str, exclusion: &str| {
+        let input = funnel_document(
+            json!([
+                {"source": "virtual_event", "name": entry},
+                {"source": "event", "name": "B"}
+            ]),
+            "ordered",
+            1,
+            "minute",
+            SINCE,
+            UNTIL,
+            json!({"exclusions": [
+                {"step": {"source": "virtual_event", "name": exclusion}, "after_step": 1}
+            ]}),
+        );
+        compile_with(&input, context("project-a"), &definitions)
+    };
+    // Score above 10 and score at most 10 share no value.
+    assert!(compile_excluding("high_a", "low_a").is_ok());
+    // Score above 10 and score at least 10 share 10.1.
+    assert!(matches!(
+        compile_excluding("high_a", "mid_a"),
+        Err(InsightError::Unsupported { feature })
+            if feature == "an exclusion whose predicate matches a funnel step"
+    ));
+    // The same instant written with two offsets is one value.
+    assert!(matches!(
+        compile_excluding("exact_a", "offset_a"),
+        Err(InsightError::Unsupported { feature })
+            if feature == "an exclusion whose predicate matches a funnel step"
+    ));
+}
+
+#[tokio::test]
+async fn real_clickhouse_funnel_disjoint_range_exclusion() {
+    let Some((url, admin)) = services().await else {
+        return;
+    };
+    let _services = SERVICES.lock().await;
+    let (project, reader) = provision(&admin, &url, "funnel-range-excl").await;
+    let high = json!({"score": 20});
+    let low = json!({"score": 5});
+    let none = json!({});
+    let rows = vec![
+        seeded(&project, "p1", 1, "A", 0, &high, &none),
+        seeded(&project, "p1", 2, "A", 5, &low, &none),
+        seeded(&project, "p1", 3, "B", 10, &none, &none),
+        seeded(&project, "p2", 4, "A", 0, &high, &none),
+        seeded(&project, "p2", 5, "B", 10, &none, &none),
+    ];
+    seed(&admin, &rows).await;
+    let definitions = definitions(&[
+        ("high_a", one_filter("A", "score", "gt", json!({"type": "number", "value": 10}))),
+        ("low_a", one_filter("A", "score", "lte", json!({"type": "number", "value": 10}))),
+    ]);
+    for order in ["ordered", "unordered"] {
+        let steps = json!([
+            {"source": "virtual_event", "name": "high_a"},
+            {"source": "event", "name": "B"}
+        ]);
+        let open = funnel_document(steps.clone(), order, 1, "minute", SINCE, UNTIL, json!({}));
+        assert_eq!(
+            persons(&run_with(&open, &project, &reader, &definitions).await),
+            [2, 2],
+            "{order} open"
+        );
+        // p1's low score sits between its entry and B and drops the
+        // conversion; p2 has no such event and keeps it.
+        let excluded = funnel_document(
+            steps,
+            order,
+            1,
+            "minute",
+            SINCE,
+            UNTIL,
+            json!({"exclusions": [
+                {"step": {"source": "virtual_event", "name": "low_a"}, "after_step": 1}
+            ]}),
+        );
+        assert_eq!(
+            persons(&run_with(&excluded, &project, &reader, &definitions).await),
+            [2, 1],
+            "{order} excluded"
+        );
+    }
+}
+
+#[tokio::test]
+async fn real_clickhouse_funnel_hold_large_integers_stay_distinct() {
+    let Some((url, admin)) = services().await else {
+        return;
+    };
+    let _services = SERVICES.lock().await;
+    let (project, reader) = provision(&admin, &url, "funnel-hold-big").await;
+    let none = json!({});
+    let below = json!({"acct": 9007199254740992_u64});
+    let above = json!({"acct": 9007199254740993_u64});
+    let mut float = seeded(&project, "same", 12, "B", 10, &none, &none);
+    // The JSON float 9007199254740993.0 is the integer 9007199254740993.
+    float.properties = r#"{"acct":9007199254740993.0}"#.to_owned();
+    let rows = vec![
+        seeded(&project, "distinct", 1, "A", 0, &below, &none),
+        seeded(&project, "distinct", 2, "B", 10, &above, &none),
+        seeded(&project, "same", 11, "A", 0, &above, &none),
+        float,
+    ];
+    seed(&admin, &rows).await;
+    for order in ["ordered", "unordered", "strict"] {
+        let steps = event_steps(&["A", "B"]);
+        let plain = funnel_document(steps.clone(), order, 1, "minute", SINCE, UNTIL, json!({}));
+        assert_eq!(persons(&run(&plain, &project, &reader).await), [2, 2], "{order} plain");
+        let held = funnel_document(
+            steps,
+            order,
+            1,
+            "minute",
+            SINCE,
+            UNTIL,
+            json!({"hold_constant": {"source": "event", "key": "acct"}}),
+        );
+        assert_eq!(persons(&run(&held, &project, &reader).await), [2, 1], "{order} held");
+    }
+}
+
+#[tokio::test]
+async fn real_clickhouse_funnel_breakdown_result_bound() {
+    let Some((url, admin)) = services().await else {
+        return;
+    };
+    let _services = SERVICES.lock().await;
+    let (project, reader) = provision(&admin, &url, "funnel-result-bound").await;
+    let names: Vec<String> = (0..10).map(|index| format!("E{index}")).collect();
+    let steps: Vec<&str> = names.iter().map(String::as_str).collect();
+    // Each person has its own plan and reaches step 1 only, so the result has
+    // 10,001 dimensions times 10 steps, one more than the bound allows.
+    let rows: Vec<Seed> = (0..10_001_u128)
+        .map(|index| {
+            seeded(
+                &project,
+                &format!("person{index}"),
+                index + 1,
+                "E0",
+                0,
+                &json!({"plan": format!("plan{index}")}),
+                &json!({}),
+            )
+        })
+        .collect();
+    seed(&admin, &rows).await;
+    let unlimited = funnel_document(
+        event_steps(&steps),
+        "ordered",
+        1,
+        "minute",
+        SINCE,
+        UNTIL,
+        json!({"breakdown": {"by": "event", "key": "plan"}}),
+    );
+    let error = compile(&unlimited, context(&project))
+        .unwrap()
+        .execute(&reader)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, clickhouse::error::Error::Custom(message) if message.contains("step entries")),
+        "{error:?}"
+    );
+    // A top-N limit folds the remainder into `other`, which stays in bounds.
+    let mut limited = unlimited.clone();
+    limited["limit"] = json!({"n": 2, "other": "other"});
+    let result = run(&limited, &project, &reader).await;
+    assert_eq!(result.steps.len(), 30);
+    let groups = grouped(&result);
+    assert_eq!(group_for(&groups, &BreakdownDimension::Other)[0], 9_999);
+}

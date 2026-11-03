@@ -42,6 +42,7 @@ mod compile;
 mod compile_common;
 mod definition;
 mod error;
+mod filter_overlap;
 mod formula;
 mod insight;
 mod resolve;

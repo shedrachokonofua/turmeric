@@ -14,6 +14,11 @@
 
 use std::collections::BTreeSet;
 
+/// Most step entries one funnel result may hold: dimensions times steps. The
+/// executor refuses a larger breakdown before expanding it, and ClickHouse
+/// returns no more rows than this. A top-N `limit` folds the remainder.
+const MAX_RESULT_ENTRIES: u64 = 100_000;
+
 /// An immutable compiled funnel. Missing rows mean no person reached a step.
 #[derive(Debug)]
 pub struct CompiledFunnels {
@@ -138,7 +143,11 @@ impl CompiledFunnels {
         &self,
         reader: &clickhouse::Client,
     ) -> Result<FunnelsResult, clickhouse::error::Error> {
-        let mut query = reader.query(&self.sql);
+        // ClickHouse returns at most as many rows as the executor accepts
+        // entries, so an oversized result fails before it is materialized.
+        let mut query = reader
+            .query(&self.sql)
+            .with_setting("max_result_rows", MAX_RESULT_ENTRIES.to_string());
         for (name, value) in &self.parameters {
             query = query.with_setting(format!("param_{name}"), value.transport());
         }
@@ -159,6 +168,13 @@ impl CompiledFunnels {
                     ))
                 })?;
             if groups.last().is_none_or(|(current, _)| current != &dimension) {
+                if (groups.len() as u64 + 1).saturating_mul(self.labels.len() as u64)
+                    > MAX_RESULT_ENTRIES
+                {
+                    return Err(clickhouse::error::Error::Custom(format!(
+                        "funnel result exceeds {MAX_RESULT_ENTRIES} step entries; add a top-N limit"
+                    )));
+                }
                 groups.push((dimension, vec![StepAggregate::default(); self.labels.len()]));
             }
             let aggregate = &mut groups.last_mut().unwrap().1[index];
@@ -381,7 +397,7 @@ fn compile_funnels(
     let held = funnels
         .hold_constant
         .as_ref()
-        .map(|held| hold_expression(held, &mut parameters))
+        .map(|held| hold_columns(held, &mut parameters))
         .transpose()?;
     let event_dimension = match &funnels.breakdown {
         Some(crate::Breakdown::Event { key }) => {
@@ -518,64 +534,43 @@ fn definition_matchers(
 fn can_share_occurrence(left: &[MatcherConstraint], right: &[MatcherConstraint]) -> bool {
     left.iter().any(|left| {
         right.iter().any(|right| {
-            left.event == right.event && !filters_disjoint(&left.filters, &right.filters)
+            left.event == right.event && !crate::filter_overlap::disjoint(&left.filters, &right.filters)
         })
     })
 }
 
-/// A sufficient (never unsound) test that two ANDed filter lists cannot both
-/// hold for one value.
-fn filters_disjoint(left: &[crate::PropertyFilter], right: &[crate::PropertyFilter]) -> bool {
-    left.iter().any(|left| {
-        right.iter().any(|right| {
-            left.source == right.source
-                && left.group_type == right.group_type
-                && left.key == right.key
-                && match (left.operator, right.operator) {
-                    (crate::FilterOperator::Is, crate::FilterOperator::Is) => {
-                        disjoint_values(&left.values, &right.values)
-                    }
-                    (crate::FilterOperator::Is, crate::FilterOperator::IsNot)
-                    | (crate::FilterOperator::IsNot, crate::FilterOperator::Is)
-                    | (crate::FilterOperator::Is, crate::FilterOperator::IsNotSet)
-                    | (crate::FilterOperator::IsNotSet, crate::FilterOperator::Is) => {
-                        let (is, is_not) = if left.operator == crate::FilterOperator::Is {
-                            (left, right)
-                        } else {
-                            (right, left)
-                        };
-                        if is_not.operator == crate::FilterOperator::IsNotSet {
-                            true
-                        } else {
-                            is.values.iter().all(|value| is_not.values.contains(value))
-                        }
-                    }
-                    (crate::FilterOperator::IsSet, crate::FilterOperator::IsNotSet)
-                    | (crate::FilterOperator::IsNotSet, crate::FilterOperator::IsSet) => true,
-                    _ => false,
-                }
-        })
-    })
-}
-
-fn disjoint_values(left: &[crate::FilterValue], right: &[crate::FilterValue]) -> bool {
-    !left.iter().any(|value| right.contains(value))
-}
-
-/// Typed JSON text of the held property. Null and a missing key stay SQL
-/// NULL, so they never compare equal across steps. Numbers are normalized
-/// through `JSONExtractFloat`, so `1` and `1.0` are one value; every other
-/// type keeps its raw JSON text, prefixed so it cannot equal a number.
-fn hold_expression(
+/// Held value of the event property, as aliased columns ending in `held`.
+/// Null and a missing key stay SQL NULL, so they never compare equal across
+/// steps. A JSON number becomes its exact decimal (sign, significant digits
+/// and power of ten), so `1` and `1.0` are one value while integers that
+/// Float64 cannot tell apart stay distinct. Any other type keeps its raw
+/// JSON text under a prefix, so it cannot equal a number. An exponent outside
+/// ±10^12 falls back to the raw text: distinct texts then stay distinct.
+fn hold_columns(
     held: &crate::PropertyRef,
     parameters: &mut Vec<(String, Parameter)>,
 ) -> Result<String, InsightError> {
     let (json, key) = property_ref(held.source, &held.key)?;
     let key = bind(parameters, Parameter::String(key.to_owned()));
     let kind = format!("JSONType({json}, {key})");
-    Ok(format!(
-        "if(JSONHas({json}, {key}) AND {kind} != 'Null', if({kind} IN ('Int64', 'UInt64', 'Double'), concat('n', toString(JSONExtractFloat({json}, {key}))), concat('x', JSONExtractRaw({json}, {key}))), NULL)"
-    ))
+    let columns = [
+        format!(
+            "if(JSONHas({json}, {key}) AND {kind} != 'Null', JSONExtractRaw({json}, {key}), NULL) AS held_text"
+        ),
+        // Groups: sign, integer digits, fraction digits, exponent.
+        "extractGroups(held_text, '^(-?)([0-9]+)(?:[.]([0-9]+))?(?:[eE]([+-]?[0-9]+))?$') AS held_parts".to_owned(),
+        "concat(held_parts[2], held_parts[3]) AS held_digits".to_owned(),
+        // Leading and trailing zeros do not change the value.
+        "replaceRegexpOne(held_digits, '^0+', '') AS held_unpadded".to_owned(),
+        "replaceRegexpOne(held_unpadded, '0+$', '') AS held_significand".to_owned(),
+        "if(held_parts[4] = '', toInt64(0), toInt64OrNull(held_parts[4])) AS held_exponent_raw".to_owned(),
+        "if(held_exponent_raw >= -1000000000000 AND held_exponent_raw <= 1000000000000, held_exponent_raw, NULL) AS held_exponent".to_owned(),
+        "toInt64(length(held_parts[2])) + held_exponent - toInt64(length(held_digits)) + toInt64(length(held_unpadded)) - toInt64(length(held_significand)) AS held_scale".to_owned(),
+        format!(
+            "if(held_text IS NULL, NULL, if({kind} IN ('Int64', 'UInt64', 'Double'), if(held_scale IS NULL, concat('r', held_text), if(held_significand = '', 'n0', concat('n', if(held_parts[1] = '-', '-', ''), held_significand, 'E', toString(held_scale)))), concat('x', held_text))) AS held"
+        ),
+    ];
+    Ok(columns.join(", "))
 }
 
 /// `v` + raw JSON for a present value, `m` otherwise. The prefix keeps a
@@ -736,7 +731,7 @@ fn detailed_sql(
         columns.push_str(&format!(", {step_idx} AS step_idx"));
     }
     if let Some(hold) = held {
-        columns.push_str(&format!(", {hold} AS held"));
+        columns.push_str(&format!(", {hold}"));
     }
     if let Some(dimension) = event_dimension {
         columns.push_str(&format!(", {dimension} AS raw_dim"));
