@@ -490,8 +490,9 @@ fn sequential_body(
     };
     let held_col = if held { ", held" } else { "" };
     let dimension = if event_breakdown(funnels) { ", raw_dimension" } else { "" };
+    let attempt_col = if funnels.order == FunnelOrder::Strict { ", attempt" } else { "" };
     let marked = format!(
-        "SELECT person, reached, reached > ifNull({previous}, 0) AS advanced, step_ts, event{held_col}{dimension}\nFROM (\nSELECT *, {reached} AS reached\nFROM (\n{from}\n)\n)"
+        "SELECT person{attempt_col}, reached, reached > ifNull({previous}, 0) AS advanced, step_ts, event{held_col}{dimension}\nFROM (\nSELECT *, {reached} AS reached\nFROM (\n{from}\n)\n)"
     );
     // The anchor window reads `advanced`, so it is a second pass.
     let marked = format!("SELECT *{anchor}\nFROM (\n{marked}\n)");
