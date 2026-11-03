@@ -1883,10 +1883,9 @@ async fn identity_writes_one_part_per_authenticated_batch() {
             30..=39 => event
                 .properties
                 .insert("$edge_anon_distinct_id".into(), json!("anon-30")),
-            _ => event.properties.insert(
-                "$edge_anon_distinct_id".into(),
-                json!(format!("anon-{i}")),
-            ),
+            _ => event
+                .properties
+                .insert("$edge_anon_distinct_id".into(), json!(format!("anon-{i}"))),
         };
         events.push(event);
     }
@@ -1957,11 +1956,10 @@ async fn identity_writes_one_part_per_authenticated_batch() {
         assert_eq!(resolved.value.as_str(), *target, "resolution for {id}");
     }
     assert_eq!(
-        metrics.snapshot().counter(
-            "turmeric.identity.rejected",
-            &[("reason", "placeholder")]
-        ),
-        1
+        metrics
+            .snapshot()
+            .counter("turmeric.identity.rejected", &[("reason", "placeholder")]),
+        1,
     );
     stream.delete_consumer(&project).await.unwrap();
 }
