@@ -396,7 +396,10 @@ async fn count(world: &World, table: &str) -> u64 {
 
 async fn wait_count(world: &World, table: &str, expected: u64) -> u64 {
     let mut seen = 0;
-    for _ in 0..50 {
+    // Every test in this binary starts a writer whose consumer sees all
+    // projects, so a late test can have tens of foreign messages ahead of its
+    // own. This bound covers that fan-out; it is not a latency assertion.
+    for _ in 0..200 {
         seen = count(world, table).await;
         if seen >= expected {
             return seen;
