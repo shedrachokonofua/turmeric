@@ -31,6 +31,10 @@ use turmeric_store::writer::{self, WriterSettings};
 use uuid::Uuid;
 
 async fn project_retention(project: &str) -> std::sync::Arc<RetentionCache> {
+    project_retention_days(project, RETENTION_DAYS).await
+}
+
+async fn project_retention_days(project: &str, retention_days: u32) -> std::sync::Arc<RetentionCache> {
     let url = std::env::var("TURMERIC_DATABASE_URL").expect("database configured");
     let control = Control::connect(&url).await.expect("connects control");
     control.migrate().await.expect("migrates control");
@@ -51,7 +55,7 @@ async fn project_retention(project: &str) -> std::sync::Arc<RetentionCache> {
                 ch_project_id: project.into(),
                 origins: vec!["https://app.test".into()],
                 settings: ProjectSettings {
-                    retention_days: RETENTION_DAYS,
+                    retention_days,
                     ..Default::default()
                 },
             },
@@ -1812,6 +1816,22 @@ async fn active_parts(client: &Client) -> u64 {
         .parts
 }
 
+#[derive(clickhouse::Row, Deserialize)]
+struct StoredMapping {
+    version: u64,
+    #[serde(with = "clickhouse::serde::chrono::datetime")]
+    expire_at: DateTime<Utc>,
+}
+
+async fn stored_mapping(client: &Client, project: &str) -> StoredMapping {
+    client
+        .query("SELECT version, expire_at FROM turmeric.person_distinct_id FINAL WHERE project_id = ? AND distinct_id = 'u1'")
+        .bind(project)
+        .fetch_one()
+        .await
+        .expect("reads the u1 identity mapping")
+}
+
 /// One authenticated 50-event batch takes one project lock, one FINAL read and
 /// one ClickHouse insert. A redelivery rewrites no mapping and adds no part.
 #[tokio::test]
@@ -1847,7 +1867,10 @@ async fn identity_writes_one_part_per_authenticated_batch() {
 
     let mut payload = batch(&project, &project, 1);
     payload.token_user = Some("u1".into());
-    let base = payload.events[0].clone();
+    let mut base = payload.events[0].clone();
+    // Fractional seconds exercise the second-precision expire_at column.
+    base.ts = "2026-10-20T12:00:00.123Z".parse().unwrap();
+    base.client_ts = base.ts;
     let mut events = Vec::with_capacity(50);
     for i in 0..50 {
         let mut event = base.clone();
@@ -1881,7 +1904,8 @@ async fn identity_writes_one_part_per_authenticated_batch() {
     }
     payload.events = events;
     assert_eq!(payload.events.len(), 50);
-    js.publish(subject, serde_json::to_vec(&payload).unwrap().into())
+    let payload_bytes = serde_json::to_vec(&payload).unwrap();
+    js.publish(subject.clone(), payload_bytes.clone().into())
         .await
         .unwrap()
         .await
@@ -1906,6 +1930,12 @@ async fn identity_writes_one_part_per_authenticated_batch() {
             .counter("turmeric.identity.rejected", &[("reason", "placeholder")]),
         1
     );
+    let first = stored_mapping(&client, &project).await;
+    assert_eq!(
+        first.expire_at,
+        "2027-10-20T12:00:00Z".parse().unwrap(),
+        "expiry is written at the column's second precision"
+    );
 
     // Redelivery: the events insert is deduplicated and every mapping already
     // has its target and enough expiry, so identity writes nothing.
@@ -1922,11 +1952,33 @@ async fn identity_writes_one_part_per_authenticated_batch() {
     );
     message.ack().await.unwrap();
 
-    client
-        .query("SYSTEM RELOAD DICTIONARY turmeric.person_identity")
-        .execute()
+    // A fresh message with the same payload has a different stream token, so
+    // ClickHouse cannot hide a redundant insert by deduplication. The identity
+    // skip must still see the stored mapping and write nothing.
+    js.publish(subject, payload_bytes.into())
+        .await
+        .unwrap()
         .await
         .unwrap();
+    let duplicate = messages.next().await.unwrap().unwrap();
+    assert_eq!(
+        writer::store(&client, &settings, created, &duplicate)
+            .await
+            .unwrap(),
+        writer::Disposition::Ack
+    );
+    let repeated = active_parts(&client).await;
+    assert!(
+        repeated <= before + 1,
+        "an identical fresh batch must not add a person_distinct_id part: {before} -> {repeated}"
+    );
+    let second = stored_mapping(&client, &project).await;
+    assert_eq!(
+        second.version, first.version,
+        "an identical fresh batch must not rewrite the identity mapping"
+    );
+    assert_eq!(second.expire_at, first.expire_at);
+    duplicate.ack().await.unwrap();
     #[derive(clickhouse::Row, Deserialize)]
     struct Person {
         value: String,
@@ -1951,13 +2003,133 @@ async fn identity_writes_one_part_per_authenticated_batch() {
             .unwrap();
         assert_eq!(resolved.value.as_str(), *target, "resolution for {id}");
     }
-    // The redelivery re-scans the batch, so the placeholder attempt counts
+    // Each delivery re-scans the batch, so the placeholder attempt counts
     // again even though no mapping row is written.
     assert_eq!(
         metrics
             .snapshot()
             .counter("turmeric.identity.rejected", &[("reason", "placeholder")]),
-        2,
+        3,
+    );
+    stream.delete_consumer(&project).await.unwrap();
+}
+
+/// Expired mappings accepted earlier in one batch stay invisible to later
+/// guards, and repeated attempts keep their place in event order.
+#[tokio::test]
+async fn identity_ignores_expired_mappings_staged_earlier_in_the_batch() {
+    let (Some(client), Some(js)) = (clickhouse_client(), nats_context().await) else {
+        return;
+    };
+    let _serial = STREAM.lock().await;
+    turmeric_store::migrate(&client).await.unwrap();
+    ensure_stream(&js).await;
+    let project = unique_project("identity-expiry");
+    let metrics = turmeric_telemetry::Metrics::in_memory();
+    let settings = WriterSettings {
+        consumer_name: project.clone(),
+        projects: project_retention_days(&project, 1).await,
+        metrics: metrics.clone(),
+        object_storage: None,
+        symbolicator: test_symbolicator(),
+    };
+    let stream = js.get_stream(STREAM_NAME).await.unwrap();
+    let created = stream.cached_info().created.unix_timestamp_nanos();
+    let subject = ingest_subject(&project, SubjectKind::Events);
+    let consumer = stream
+        .create_consumer(jetstream::consumer::pull::Config {
+            durable_name: Some(project.clone()),
+            filter_subject: subject.clone(),
+            ack_policy: jetstream::consumer::AckPolicy::Explicit,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let mut messages = consumer.messages().await.unwrap();
+
+    let now = Utc::now();
+    let expired = now - chrono::TimeDelta::hours(24) - chrono::TimeDelta::minutes(30);
+    let live = now - chrono::TimeDelta::hours(23);
+    let mut payload = batch(&project, &project, 1);
+    payload.token_user = None;
+    let base = payload.events[0].clone();
+    let mut events = Vec::new();
+    for (person, alias, ts) in [
+        // P aliased X so long ago that the mapping expires at now - 30m.
+        ("p", Some("x"), expired),
+        // X must still be able to establish its own live self mapping.
+        ("x", None, now),
+        // An expired u1<-a attempt must not pre-empt a later live u2<-a.
+        ("u1", Some("a"), expired),
+        ("u2", Some("a"), live),
+        // The repeated u1<-a is now refused because a is already u2.
+        ("u1", Some("a"), now),
+    ] {
+        let mut event = base.clone();
+        event.uuid = Uuid::new_v4();
+        event.event = "$identify".into();
+        event.distinct_id = person.into();
+        event.ts = ts;
+        event.client_ts = ts;
+        event.properties.clear();
+        if let Some(alias) = alias {
+            event
+                .properties
+                .insert("$anon_distinct_id".into(), json!(alias));
+        }
+        events.push(event);
+    }
+    payload.events = events;
+    js.publish(subject, serde_json::to_vec(&payload).unwrap().into())
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+    let message = messages.next().await.unwrap().unwrap();
+    let before = active_parts(&client).await;
+    assert_eq!(
+        writer::store(&client, &settings, created, &message)
+            .await
+            .unwrap(),
+        writer::Disposition::Ack
+    );
+    assert!(
+        active_parts(&client).await <= before + 1,
+        "one batch must still add at most one person_distinct_id part"
+    );
+    message.ack().await.unwrap();
+
+    client
+        .query("SYSTEM RELOAD DICTIONARY turmeric.person_identity")
+        .execute()
+        .await
+        .unwrap();
+    #[derive(clickhouse::Row, Deserialize)]
+    struct Person {
+        value: String,
+    }
+    for (id, expected) in [
+        ("p", "p"),
+        ("x", "x"),
+        ("a", "u2"),
+        ("u1", "u1"),
+        ("u2", "u2"),
+    ] {
+        let resolved = client
+            .query("SELECT dictGetOrDefault('turmeric.person_identity', 'person_id', tuple(?, ?), ?) AS value")
+            .bind(&project)
+            .bind(id)
+            .bind(id)
+            .fetch_one::<Person>()
+            .await
+            .unwrap();
+        assert_eq!(resolved.value, expected, "resolution for {id}");
+    }
+    assert_eq!(
+        metrics
+            .snapshot()
+            .counter("turmeric.identity.rejected", &[("reason", "already_aliased")]),
+        1
     );
     stream.delete_consumer(&project).await.unwrap();
 }

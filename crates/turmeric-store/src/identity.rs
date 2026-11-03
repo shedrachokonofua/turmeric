@@ -2,8 +2,7 @@
 //! reads: dictionaries are eventually refreshed and cannot enforce merge guards.
 use std::collections::{BTreeMap, HashMap};
 
-use anyhow::{Context as _, Result};
-use chrono::{DateTime, TimeDelta, Utc};
+use chrono::{DateTime, TimeDelta, Timelike, Utc};
 use clickhouse::Client;
 use serde::{Deserialize, Serialize};
 use turmeric_protocol::ingested::IngestedBatch;
@@ -38,8 +37,9 @@ struct Row<'a> {
     expire_at: DateTime<Utc>,
 }
 
-/// One distinct `(anon, person)` pair a batch asks for, with the latest event
-/// timestamp that asks for it.
+/// One `(anon, person)` mapping an event asks for, in event order. Repeated
+/// asks stay separate so an already-expired one cannot mask or pre-empt a
+/// later live attempt at the same pair.
 struct Pair<'a> {
     anon: &'a str,
     person: &'a str,
@@ -55,7 +55,14 @@ struct Current<'a> {
 }
 
 fn expiry(ts: DateTime<Utc>, retention: TimeDelta) -> Result<DateTime<Utc>> {
-    ts.checked_add_signed(retention)
+    let expiry = ts
+        .checked_add_signed(retention)
+        .context("identity expiry out of range")?;
+    // `person_distinct_id.expire_at` is a second-precision DateTime. Compare
+    // and write the same precision the column stores, or every redelivery of
+    // an event with fractional seconds looks like it needs a fresh insert.
+    expiry
+        .with_nanosecond(0)
         .context("identity expiry out of range")
 }
 
@@ -69,8 +76,9 @@ pub(crate) async fn process(
 ) -> Result<()> {
     let retention = TimeDelta::try_days(i64::from(retention_days))
         .context("project.retention_days is out of range")?;
-    // Collect first: one lock, one FINAL read and one insert per message. A
-    // pair's latest timestamp sets its expiry.
+    // Walk every attempt in event order: one lock, one FINAL read and one
+    // insert per message. Repeated attempts collapse only when the in-memory
+    // mapping already satisfies the later attempt.
     let mut pairs: Vec<Pair<'_>> = Vec::new();
     for event in &batch.events {
         if event
@@ -109,18 +117,11 @@ pub(crate) async fn process(
                 metrics.record_identity_rejected("placeholder");
                 continue;
             }
-            if let Some(pair) = pairs
-                .iter_mut()
-                .find(|pair| pair.anon == anon && pair.person == person)
-            {
-                pair.ts = pair.ts.max(event.ts);
-            } else {
-                pairs.push(Pair {
-                    anon,
-                    person,
-                    ts: event.ts,
-                });
-            }
+            pairs.push(Pair {
+                anon,
+                person,
+                ts: event.ts,
+            });
         }
     }
     if pairs.is_empty() {
@@ -171,13 +172,19 @@ pub(crate) async fn process(
     }
 
     // Distinct IDs mapped by this batch, in key order. One row per ID: a later
-    // pair can extend the same self mapping, but never adds a second row for it
-    // to an insert whose rows all share one version.
+    // attempt can extend the same self mapping, but never adds a second row for
+    // it to an insert whose rows all share one version.
     let mut writes: BTreeMap<&str, (&str, DateTime<Utc>)> = BTreeMap::new();
-    // Guards see the rows accepted earlier in this batch, exactly as the
-    // per-event implementation saw its own committed writes.
+    // Guards see the mappings accepted earlier in this batch only while they
+    // are unexpired, exactly as the previous per-event FINAL read would have
+    // seen them. An attempt whose own expiry is already past is still written
+    // (as before) but stays invisible to the rest of the batch.
+    let now = Utc::now();
     for pair in &pairs {
-        let existing = current.get(pair.anon).copied();
+        let existing = current
+            .get(pair.anon)
+            .copied()
+            .filter(|row| row.expire_at > now);
         // An unchanged mapping with enough life left needs no rewrite.
         if let Some(existing) = existing
             && existing.person_id == pair.person
@@ -185,7 +192,10 @@ pub(crate) async fn process(
         {
             continue;
         }
-        let target = current.get(pair.person).copied();
+        let target = current
+            .get(pair.person)
+            .copied()
+            .filter(|row| row.expire_at > now);
         let reason = if (pair.anon != pair.person
             && existing.is_some_and(|row| row.person_id == pair.anon))
             || target.is_some_and(|row| row.person_id != pair.person)
@@ -197,7 +207,9 @@ pub(crate) async fn process(
             && existing.is_none()
             && current
                 .iter()
-                .filter(|(id, row)| row.person_id == pair.person && **id != pair.person)
+                .filter(|(id, row)| {
+                    row.expire_at > now && row.person_id == pair.person && **id != pair.person
+                })
                 .count() as u64
                 >= MAX_ALIASES
         {
@@ -210,29 +222,37 @@ pub(crate) async fn process(
             continue;
         }
         let expire_at = expiry(pair.ts, retention)?;
+        let live = expire_at > now;
         if pair.anon != pair.person {
             writes.insert(pair.anon, (pair.person, expire_at));
-            current.insert(
-                pair.anon,
-                Current {
-                    person_id: pair.person,
-                    expire_at,
-                },
-            );
+            if live {
+                current.insert(
+                    pair.anon,
+                    Current {
+                        person_id: pair.person,
+                        expire_at,
+                    },
+                );
+            }
         }
         let self_needed = !matches!(
-            current.get(pair.person).copied(),
+            current
+                .get(pair.person)
+                .copied()
+                .filter(|row| row.expire_at > now),
             Some(row) if row.person_id == pair.person && row.expire_at >= expire_at
         );
         if self_needed {
             writes.insert(pair.person, (pair.person, expire_at));
-            current.insert(
-                pair.person,
-                Current {
-                    person_id: pair.person,
-                    expire_at,
-                },
-            );
+            if live {
+                current.insert(
+                    pair.person,
+                    Current {
+                        person_id: pair.person,
+                        expire_at,
+                    },
+                );
+            }
         }
     }
 
