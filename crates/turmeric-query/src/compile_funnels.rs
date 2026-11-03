@@ -837,12 +837,14 @@ fn unordered_rows(
             });
         format!("SELECT *, {mask} AS excluded_mask\nFROM (\n{joined}\n)")
     };
+    // Window results are plain columns of the subquery now; they are constant
+    // per person, so `any` preserves them across the aggregate.
     let mut aggregate = vec![
         "any(level) AS level".to_owned(),
         format!(
             "[{}] AS step_at",
             (0..count)
-                .map(|index| format!("m{index}"))
+                .map(|index| format!("any(m{index})"))
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
@@ -851,7 +853,7 @@ fn unordered_rows(
         aggregate.push(format!(
             "[{}] AS hold_at",
             (0..count)
-                .map(|index| format!("h{index}"))
+                .map(|index| format!("any(h{index})"))
                 .collect::<Vec<_>>()
                 .join(", ")
         ));
@@ -860,7 +862,7 @@ fn unordered_rows(
         aggregate.push(format!(
             "[{}] AS dim_at",
             (0..count)
-                .map(|index| format!("d{index}"))
+                .map(|index| format!("any(d{index})"))
                 .collect::<Vec<_>>()
                 .join(", ")
         ));
