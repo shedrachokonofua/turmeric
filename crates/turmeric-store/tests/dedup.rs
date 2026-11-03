@@ -2021,6 +2021,14 @@ async fn identity_writes_one_part_per_authenticated_batch() {
     struct Person {
         value: String,
     }
+    // Dictionaries are eventually visible; force a reload and then poll
+    // instead of assuming read-your-writes.
+    client
+        .query("SYSTEM RELOAD DICTIONARY turmeric.person_identity")
+        .execute()
+        .await
+        .unwrap();
+
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
         let mut wrong = Vec::new();
