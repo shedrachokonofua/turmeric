@@ -374,29 +374,23 @@ async fn ensure_project_impl(
         .bind(&user)
         .fetch_one()
         .await?;
-    let password = (rotate || existing == 0).then(generate_password);
+    let created = existing == 0;
+    let password = (rotate || created).then(generate_password);
     ensure_shared(admin, limits).await?;
-    let mut statements = Vec::with_capacity(2);
-    match &password {
-        // `IF NOT EXISTS` does not update an existing definition, so both
-        // statements run: the first creates, the second re-applies the
-        // profile binding and, on rotation, the password.
-        Some(password) => statements.push(format!(
+    // `IF NOT EXISTS` does not update an existing definition. A new user is
+    // born with its password; an existing user's password is untouched here so
+    // a rotation that fails below leaves the previous credential valid.
+    let create = match password.as_ref().filter(|_| created) {
+        Some(password) => format!(
             "CREATE USER IF NOT EXISTS {sql_user} IDENTIFIED BY {} SETTINGS PROFILE {PROFILE}",
             literal(password)
-        )),
-        None => statements.push(format!(
-            "CREATE USER IF NOT EXISTS {sql_user} SETTINGS PROFILE {PROFILE}"
-        )),
-    }
-    match &password {
-        Some(password) => statements.push(format!(
-            "ALTER USER {sql_user} IDENTIFIED BY {} SETTINGS PROFILE {PROFILE}",
-            literal(password)
-        )),
-        None => statements.push(format!("ALTER USER {sql_user} SETTINGS PROFILE {PROFILE}")),
-    }
-    for statement in statements {
+        ),
+        None => format!("CREATE USER IF NOT EXISTS {sql_user} SETTINGS PROFILE {PROFILE}"),
+    };
+    for statement in [
+        create,
+        format!("ALTER USER {sql_user} SETTINGS PROFILE {PROFILE}"),
+    ] {
         admin.query(&statement).execute().await?;
     }
     assign_quota(admin).await?;
@@ -455,6 +449,15 @@ async fn ensure_project_impl(
         ))
         .execute()
         .await?;
+    if let Some(password) = password.as_ref().filter(|_| rotate && !created) {
+        admin
+            .query(&format!(
+                "ALTER USER {sql_user} IDENTIFIED BY {} SETTINGS PROFILE {PROFILE}",
+                literal(password)
+            ))
+            .execute()
+            .await?;
+    }
     tracing::info!(
         event = "chaccess.project.ensured",
         user = %user,
