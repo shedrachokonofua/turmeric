@@ -373,7 +373,7 @@ async fn per_project_users_see_only_their_own_rows() {
             .await
             .unwrap();
     }
-    let own = turmeric_store::identity::resolution_sql(&a_id, "'shared'").unwrap();
+    let own = turmeric_protocol::identity::resolution_sql(&a_id, "'shared'").unwrap();
     assert_eq!(
         a_client
             .query(&format!("SELECT {own} AS value"))
@@ -383,7 +383,7 @@ async fn per_project_users_see_only_their_own_rows() {
             .value,
         "alice"
     );
-    let other = turmeric_store::identity::resolution_sql(&b_id, "'shared'").unwrap();
+    let other = turmeric_protocol::identity::resolution_sql(&b_id, "'shared'").unwrap();
     assert!(
         a_client
             .query(&format!("SELECT {other} AS value"))
@@ -393,7 +393,7 @@ async fn per_project_users_see_only_their_own_rows() {
     );
     // A known B-only key must not exist in A's filtered dictionary, even after
     // the administrator has populated both dictionary caches.
-    let foreign = turmeric_store::identity::resolution_sql(&a_id, "'foreign-only'").unwrap();
+    let foreign = turmeric_protocol::identity::resolution_sql(&a_id, "'foreign-only'").unwrap();
     assert_eq!(
         a_client
             .query(&format!("SELECT {foreign} AS value"))

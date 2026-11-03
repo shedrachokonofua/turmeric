@@ -68,7 +68,7 @@ pub struct AppState {
 pub struct ReplayState {
     pub limits: crate::replay::ReplayLimits,
     pub active: turmeric_protocol::replay_crypto::Kek,
-    pub lookup: turmeric_store::replay::KekLookup,
+    pub lookup: turmeric_protocol::replay::KekLookup,
 }
 
 #[derive(Deserialize)]

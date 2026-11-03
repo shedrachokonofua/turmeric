@@ -10,28 +10,15 @@
 //! tombstone exists, so a late upload after shred cannot recreate a usable key.
 //! Deleting the key object alone would not: the next chunk would generate one.
 
-use std::sync::Arc;
-
+use crate::keys::{self, KeyError};
+use crate::{Error as ObjectError, PutOutcome, Storage};
 use bytes::Bytes;
-use turmeric_objects::keys::{self, KeyError};
-use turmeric_objects::{Error as ObjectError, PutOutcome, Storage};
+use turmeric_protocol::replay::{KekLookup, SessionKey, open_chunk};
 use turmeric_protocol::replay_crypto::{self, CryptoError, DEK_LEN, Kek};
 /// The trailing segment of the wrapped DEK.
 pub const KEY_SEGMENT: &str = "key";
 /// The trailing segment of the durable deletion marker.
 pub const SHREDDED_SEGMENT: &str = "shredded";
-
-/// Resolves a KEK `kid` to its raw key. `None` means the `kid` is not configured.
-pub type KekLookup = Arc<dyn Fn(&str) -> Option<[u8; DEK_LEN]> + Send + Sync>;
-
-/// What a session's key object says right now.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SessionKey {
-    /// The DEK, unwrapped. `key_ref` is the object key of the wrap.
-    Open { dek: [u8; DEK_LEN], key_ref: String },
-    /// The tombstone exists. Chunks must not be stored or decrypted.
-    Shredded,
-}
 
 /// Why a session key could not be opened, created, or shredded.
 #[derive(Debug, thiserror::Error)]
@@ -111,26 +98,6 @@ where
     })?;
     Ok(SessionKey::Open { dek, key_ref })
 }
-
-/// Encrypts `plaintext` under the session DEK, bound to `object_key`.
-pub fn seal_chunk(
-    dek: &[u8; DEK_LEN],
-    object_key: &str,
-    plaintext: &[u8],
-) -> Result<Vec<u8>, CryptoError> {
-    replay_crypto::seal(dek, plaintext, object_key.as_bytes())
-}
-
-/// Decrypts a chunk sealed by [`seal_chunk`]. The wrong DEK, or a ciphertext
-/// moved to a different object key, fails authentication.
-pub fn open_chunk(
-    dek: &[u8; DEK_LEN],
-    object_key: &str,
-    sealed: &[u8],
-) -> Result<Vec<u8>, CryptoError> {
-    replay_crypto::open(dek, sealed, object_key.as_bytes())
-}
-
 /// Reads and decrypts one stored chunk. A missing chunk is `Ok(None)`;
 /// a shredded session returns an authentication error.
 pub async fn load_chunk(

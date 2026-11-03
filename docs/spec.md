@@ -309,8 +309,10 @@ JetStream and ClickHouse dedupe the durable record.
 ### Durable quota reconciliation evidence
 
 `turmeric_store::usage::read_evidence(client, project, DayRange, candidates)`
-returns `Evidence { usage, visible }`. It reads only `usage_daily`, once.
-`Contribution::{Event, Network, Error, Vital}` uses the record UUID parsed by
+(the quota contracts live in `turmeric_protocol::usage`) returns
+`Evidence { usage, visible }`. It reads only `usage_daily`, once.
+`turmeric_protocol::usage::Contribution::{Event, Network, Error, Vital}` uses
+the record UUID parsed by
 normalization, namespaced by channel and project; `Replay` uses the chunk
 object key. Batch IDs identify transport retries, not individual contributions.
 The evaluator must validate batch headers before reserving and reserve only
@@ -735,15 +737,16 @@ counts; the physical `usage_daily.sessions` column stays zero rather than
 counting aggregate input blocks. Session usage follows session retention;
 channel counters persist. Neither read requires OPTIMIZE.
 
-`Quota::from(&ProjectSettings)` maps the four `max_*_per_day` settings and
-`exceeded` reports every daily limit the recorded usage has reached, in the
-§8.1 degradation order replay → network bodies → console → events. A future
-admission check reads `DayRange::today(now)` before admitting data and blocks
-when recorded usage is at or over a limit (`usage >= limit`): equality blocks
-because the cap is already consumed. The evaluator compares counters, not the
-size of the request being admitted, so enforcement must still choose how a
-request that would cross a cap is handled. Limits are per UTC calendar day, not
-a rolling 24 hours; a project with no limit set is unlimited.
+`turmeric_protocol::usage::Quota::from(&ProjectSettings)` maps the four
+`max_*_per_day` settings and `exceeded` reports every daily limit the recorded
+usage has reached, in the §8.1 degradation order replay → network bodies →
+console → events. A future admission check reads
+`turmeric_protocol::usage::DayRange::today(now)` before admitting data and
+blocks when recorded usage is at or over a limit (`usage >= limit`): equality
+blocks because the cap is already consumed. The evaluator compares counters,
+not the size of the request being admitted, so enforcement must still choose
+how a request that would cross a cap is handled. Limits are per UTC calendar
+day, not a rolling 24 hours; a project with no limit set is unlimited.
 
 ### 8.3 Postgres (CNPG, sqlx)
 
@@ -833,8 +836,9 @@ The admin-only `person_identity` dictionary uses `COMPLEX_KEY_HASHED` with a
 two-string project/ID key. Tenant dictionaries `person_identity_<project>` filter
 their source query to exactly one project and use a one-string tuple key.
 Both use `LIFETIME(MIN 1 MAX 5)` (seconds); identity and expiry are therefore
-eventually visible, not read-your-writes. The compiler helper `resolution_sql`
-returns `dictGetOrDefault` with the original ID as the missing-key fallback.
+eventually visible, not read-your-writes. The compiler helper
+`turmeric_protocol::identity::resolution_sql` returns `dictGetOrDefault` with
+the original ID as the missing-key fallback.
 Its ID argument is a compiler-owned SQL expression, never untrusted raw SQL.
 
 Dictionary lookups bypass row policies (§10/§22). On ClickHouse 26.6,

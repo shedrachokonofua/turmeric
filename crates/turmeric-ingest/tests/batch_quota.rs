@@ -15,7 +15,7 @@ use turmeric_ingest::{
     retention::Retention,
 };
 use turmeric_protocol::SubjectKind;
-use turmeric_store::usage::{Contribution, DayRange, Evidence, Quota, Usage};
+use turmeric_protocol::usage::{Contribution, DayRange, Evidence, Quota, Usage};
 use uuid::Uuid;
 
 /// The default `[ingest] quota_retention_bytes`, isolated per test.
@@ -45,7 +45,7 @@ impl Source for Data {
         &'a self,
         _: &'a str,
         _: DayRange,
-        _: &'a [turmeric_store::usage::Contribution],
+        _: &'a [Contribution],
     ) -> ReadFuture<'a, Evidence> {
         Box::pin(async {
             Ok(Evidence {
@@ -1997,7 +1997,7 @@ impl Source for FailingReload {
         &'a self,
         _: &'a str,
         _: DayRange,
-        _: &'a [turmeric_store::usage::Contribution],
+        _: &'a [Contribution],
     ) -> ReadFuture<'a, Evidence> {
         Box::pin(async {
             Ok(Evidence {

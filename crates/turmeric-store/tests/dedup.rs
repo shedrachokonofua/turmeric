@@ -1097,8 +1097,8 @@ async fn capture_channels_redeliver_once_and_aggregate_one_session() {
             bytes: 100
         }
     );
-    let range = turmeric_store::usage::DayRange::trailing(Utc::now(), 365).unwrap();
-    let expected = turmeric_store::usage::Usage {
+    let range = turmeric_protocol::usage::DayRange::trailing(Utc::now(), 365).unwrap();
+    let expected = turmeric_protocol::usage::Usage {
         events: 1,
         network_records: 1,
         network_body_bytes: 16,
@@ -1148,11 +1148,11 @@ async fn capture_channels_redeliver_once_and_aggregate_one_session() {
     turmeric_store::insert_batch(&client, &late, &token, 365)
         .await
         .unwrap();
-    let previous = turmeric_store::usage::DayRange {
+    let previous = turmeric_protocol::usage::DayRange {
         start: yesterday,
         end: today,
     };
-    let current = turmeric_store::usage::DayRange {
+    let current = turmeric_protocol::usage::DayRange {
         start: today,
         end: today.succ_opt().unwrap(),
     };
@@ -1201,7 +1201,7 @@ async fn capture_channels_redeliver_once_and_aggregate_one_session() {
             .sessions,
         0
     );
-    let quota = turmeric_store::usage::Quota::from(&ProjectSettings {
+    let quota = turmeric_protocol::usage::Quota::from(&ProjectSettings {
         max_events_per_day: Some(1),
         max_replay_bytes_per_day: Some(120),
         max_network_body_bytes_per_day: Some(10),
@@ -1211,9 +1211,9 @@ async fn capture_channels_redeliver_once_and_aggregate_one_session() {
     assert_eq!(
         quota.exceeded(&today_usage),
         vec![
-            turmeric_store::usage::QuotaLimit::ReplayBytes,
-            turmeric_store::usage::QuotaLimit::NetworkBodyBytes,
-            turmeric_store::usage::QuotaLimit::Events,
+            turmeric_protocol::usage::QuotaLimit::ReplayBytes,
+            turmeric_protocol::usage::QuotaLimit::NetworkBodyBytes,
+            turmeric_protocol::usage::QuotaLimit::Events,
         ]
     );
     assert!(quota.over_quota(&today_usage));

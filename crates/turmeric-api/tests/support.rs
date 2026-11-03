@@ -21,7 +21,7 @@ pub async fn project_state(
     ch_project_id: &str,
     clickhouse: clickhouse::Client,
     objects: Option<turmeric_objects::Storage>,
-    kek_lookup: Option<turmeric_api::replay::KekLookup>,
+    kek_lookup: Option<turmeric_protocol::replay::KekLookup>,
 ) -> Option<(AppState, String, uuid::Uuid)> {
     let control = control().await?;
     let suffix = uuid::Uuid::new_v4().simple().to_string();

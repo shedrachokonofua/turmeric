@@ -13,11 +13,12 @@ use chrono::Utc;
 use serde_json::{Value, json};
 use tower::ServiceExt as _;
 use turmeric_api::router;
+use turmeric_objects::replay;
 use turmeric_objects::{Storage, StorageConfig};
+use turmeric_protocol::replay::{KekLookup, SessionKey, seal_chunk};
 use turmeric_protocol::replay_assets;
 use turmeric_protocol::replay_crypto::Kek;
 use turmeric_protocol::replay_index::{IngestedReplayIndex, ReplayChunk};
-use turmeric_store::replay::{self, SessionKey};
 use uuid::Uuid;
 
 const KEK: [u8; 32] = [9; 32];
@@ -84,7 +85,7 @@ async fn put_chunk(
     }
     let key = replay::chunk_key(project, session, seq, "chunk").expect("chunk key");
     let plaintext = serde_json::to_vec(&deduped.events).expect("chunk JSON");
-    let sealed = replay::seal_chunk(dek, &key, &plaintext).expect("seals the chunk");
+    let sealed = seal_chunk(dek, &key, &plaintext).expect("seals the chunk");
     storage
         .put(&key, Bytes::from(sealed.clone()), None)
         .await
@@ -119,7 +120,7 @@ async fn replay_restores_chunks_authorizes_assets_and_fails_closed() {
         .await
         .expect("migrates the schema");
     let project = format!("read-{}", Uuid::new_v4().simple());
-    let lookup: replay::KekLookup = Arc::new(|kid: &str| (kid == "rk1").then_some(KEK));
+    let lookup: KekLookup = Arc::new(|kid: &str| (kid == "rk1").then_some(KEK));
     let kek = Kek {
         kid: "rk1".into(),
         key: KEK,

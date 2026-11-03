@@ -1,7 +1,8 @@
 //! Real ClickHouse exercises the combined counter/evidence snapshot.
 use chrono::{Days, Utc};
 use clickhouse::Client;
-use turmeric_store::usage::{self, Contribution, DayRange};
+use turmeric_protocol::usage::{Contribution, DayRange};
+use turmeric_store::usage;
 use uuid::Uuid;
 
 async fn event(client: &Client, project: &str, id: Uuid, token: &str) {

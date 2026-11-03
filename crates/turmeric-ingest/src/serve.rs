@@ -26,9 +26,8 @@ pub struct ServeSettings {
     /// Object storage and the replay KEKs. `None` keeps the chunk route
     pub objects: Option<turmeric_objects::Storage>,
     pub replay: Option<handler::ReplayState>,
-    /// ClickHouse evidence for the process-scoped batch evaluator. The
-    /// control connection comes from `projects`.
-    pub clickhouse: clickhouse::Client,
+    /// Settings and usage reads for the process-scoped quota evaluator.
+    pub quota_source: Arc<dyn crate::quota::Source>,
     /// Byte bound for the process-wide retained quota decisions
     /// (`[ingest] quota_retention_bytes`).
     pub quota_retention_bytes: usize,
@@ -54,10 +53,7 @@ pub async fn serve(
     let max_raw_bytes = settings.limits.max_raw_bytes;
     let clock = Arc::new(crate::quota::UtcClock);
     let evaluator = Arc::new(crate::quota::Evaluator::new(
-        Arc::new(crate::quota::DatabaseSource {
-            control: settings.projects.control(),
-            clickhouse: settings.clickhouse,
-        }),
+        settings.quota_source,
         clock.clone(),
     ));
     let metrics = turmeric_telemetry::metrics();
