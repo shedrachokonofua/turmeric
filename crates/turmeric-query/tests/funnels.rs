@@ -241,7 +241,11 @@ fn supported_funnel_options_compile_and_bind_keys() {
             .iter()
             .any(|(_, parameter)| parameter == &Parameter::String(hostile.to_owned()))
     );
-    assert!(compiled.sql().contains("count() DESC, dimension ASC LIMIT {p"));
+    assert!(
+        compiled
+            .sql()
+            .contains("count() DESC, dimension ASC LIMIT {p")
+    );
 }
 
 #[test]
@@ -463,8 +467,24 @@ async fn real_clickhouse_funnels_modes_window_identity_merge_isolation() {
     // Identity merge: anon and identified are separate persons until the
     // dictionary maps them together.
     rows.extend([
-        seeded(&m, "merge-anon", 110, "A", 0, &json!({"plan": "paid"}), &json!({"plan": "paid"})),
-        seeded(&m, "merge-anon", 111, "B", 10, &json!({"plan": "paid"}), &json!({"plan": "paid"})),
+        seeded(
+            &m,
+            "merge-anon",
+            110,
+            "A",
+            0,
+            &json!({"plan": "paid"}),
+            &json!({"plan": "paid"}),
+        ),
+        seeded(
+            &m,
+            "merge-anon",
+            111,
+            "B",
+            10,
+            &json!({"plan": "paid"}),
+            &json!({"plan": "paid"}),
+        ),
         seeded(
             &m,
             "merge-identified",
@@ -604,7 +624,12 @@ async fn real_clickhouse_funnels_modes_window_identity_merge_isolation() {
     let merged = run(&merged_breakdown, &m, &reader_m).await;
     let groups = grouped(&merged);
     assert_eq!(
-        group_for(&groups, &BreakdownDimension::Value { value: json!("paid") }),
+        group_for(
+            &groups,
+            &BreakdownDimension::Value {
+                value: json!("paid")
+            }
+        ),
         [1, 1, 1]
     );
 
@@ -645,10 +670,12 @@ async fn real_clickhouse_funnels_modes_window_identity_merge_isolation() {
 // ---------------------------------------------------------------------------
 
 fn event_steps(names: &[&str]) -> serde_json::Value {
-    json!(names
-        .iter()
-        .map(|name| json!({"source": "event", "name": name}))
-        .collect::<Vec<_>>())
+    json!(
+        names
+            .iter()
+            .map(|name| json!({"source": "event", "name": name}))
+            .collect::<Vec<_>>()
+    )
 }
 
 fn funnel_document(
@@ -862,22 +889,41 @@ async fn real_clickhouse_funnel_breakdown_timing_topn_isolation() {
     let by_event = run(&by_event_input, &opt, &reader_opt).await;
     let groups = grouped(&by_event);
     assert_eq!(
-        group_for(&groups, &BreakdownDimension::Value { value: json!("free") }),
+        group_for(
+            &groups,
+            &BreakdownDimension::Value {
+                value: json!("free")
+            }
+        ),
         [2, 2, 2]
     );
     assert_eq!(
-        group_for(&groups, &BreakdownDimension::Value { value: json!("paid") }),
+        group_for(
+            &groups,
+            &BreakdownDimension::Value {
+                value: json!("paid")
+            }
+        ),
         [2, 2, 1]
     );
     assert_eq!(group_for(&groups, &BreakdownDimension::Other), [2, 2, 2]);
     for step in 0..3 {
         let total: u64 = groups.iter().map(|(_, counts)| counts[step]).sum();
-        assert_eq!(total, [6, 6, 5][step], "step {step} conserves entrant counts");
+        assert_eq!(
+            total,
+            [6, 6, 5][step],
+            "step {step} conserves entrant counts"
+        );
     }
     let paid_steps: Vec<_> = by_event
         .steps
         .iter()
-        .filter(|step| step.breakdown == Some(BreakdownDimension::Value { value: json!("paid") }))
+        .filter(|step| {
+            step.breakdown
+                == Some(BreakdownDimension::Value {
+                    value: json!("paid"),
+                })
+        })
         .collect();
     assert_eq!(paid_steps[0].conversion_rate, Some(1.0));
     assert_eq!(paid_steps[2].conversion_rate, Some(0.5));
@@ -901,11 +947,21 @@ async fn real_clickhouse_funnel_breakdown_timing_topn_isolation() {
     let by_person = run(&by_person, &opt, &reader_opt).await;
     let groups = grouped(&by_person);
     assert_eq!(
-        group_for(&groups, &BreakdownDimension::Value { value: json!("free") }),
+        group_for(
+            &groups,
+            &BreakdownDimension::Value {
+                value: json!("free")
+            }
+        ),
         [2, 2, 2]
     );
     assert_eq!(
-        group_for(&groups, &BreakdownDimension::Value { value: json!("paid") }),
+        group_for(
+            &groups,
+            &BreakdownDimension::Value {
+                value: json!("paid")
+            }
+        ),
         [2, 2, 1]
     );
     assert_eq!(group_for(&groups, &BreakdownDimension::Other), [2, 2, 2]);
@@ -915,7 +971,12 @@ async fn real_clickhouse_funnel_breakdown_timing_topn_isolation() {
     let groups = grouped(&isolated);
     assert_eq!(groups.len(), 1);
     assert_eq!(
-        group_for(&groups, &BreakdownDimension::Value { value: json!("paid") }),
+        group_for(
+            &groups,
+            &BreakdownDimension::Value {
+                value: json!("paid")
+            }
+        ),
         [1, 1, 1]
     );
 
@@ -932,12 +993,19 @@ async fn real_clickhouse_funnel_breakdown_timing_topn_isolation() {
     );
     let empty = run(&empty, &opt, &reader_opt).await;
     assert_eq!(persons(&empty), [0, 0, 0]);
-    assert!(empty.steps.iter().all(|step| step.conversion_rate.is_none()));
+    assert!(
+        empty
+            .steps
+            .iter()
+            .all(|step| step.conversion_rate.is_none())
+    );
     assert!(empty.steps.iter().all(|step| step.drop_off == 0));
-    assert!(empty
-        .steps
-        .iter()
-        .all(|step| step.breakdown.is_none() && step.average_time_seconds.is_none()));
+    assert!(
+        empty
+            .steps
+            .iter()
+            .all(|step| step.breakdown.is_none() && step.average_time_seconds.is_none())
+    );
 }
 
 #[tokio::test]
@@ -1017,7 +1085,11 @@ async fn real_clickhouse_funnel_exclusions_all_modes() {
             UNTIL,
             json!({"exclusions": exclusions}),
         );
-        assert_eq!(persons(&run(&input, &project, &reader).await), expected, "{order}");
+        assert_eq!(
+            persons(&run(&input, &project, &reader).await),
+            expected,
+            "{order}"
+        );
     }
     // Strict mode already refuses an interrupted chain, so exclusions change
     // nothing there; the same fixture without them must agree.
@@ -1030,7 +1102,10 @@ async fn real_clickhouse_funnel_exclusions_all_modes() {
         UNTIL,
         json!({}),
     );
-    assert_eq!(persons(&run(&strict_plain, &project, &reader).await), [9, 5, 4]);
+    assert_eq!(
+        persons(&run(&strict_plain, &project, &reader).await),
+        [9, 5, 4]
+    );
 
     // Every physical source in the option SQL is guarded or parenthesized.
     for order in ["ordered", "unordered", "strict"] {
@@ -1053,7 +1128,8 @@ async fn real_clickhouse_funnel_exclusions_all_modes() {
         let sql = compiled.sql();
         assert_eq!(
             sql.matches("FROM turmeric.events").count(),
-            sql.matches("FROM turmeric.events WHERE project_id = {project:String}").count(),
+            sql.matches("FROM turmeric.events WHERE project_id = {project:String}")
+                .count(),
             "{order}"
         );
         for (offset, _) in sql.match_indices("FROM ") {
@@ -1110,7 +1186,11 @@ async fn real_clickhouse_funnel_hold_constant_typed_values() {
             UNTIL,
             json!({"hold_constant": {"source": "event", "key": "acct"}}),
         );
-        assert_eq!(persons(&run(&input, &project, &reader).await), [5, 1, 1], "{order}");
+        assert_eq!(
+            persons(&run(&input, &project, &reader).await),
+            [5, 1, 1],
+            "{order}"
+        );
     }
     // With a breakdown the entrant is attributed by the entry event's value;
     // the held constant keeps whole funnels together.
@@ -1139,20 +1219,66 @@ async fn real_clickhouse_funnel_definitions_and_derived_properties() {
     let Some((url, admin)) = services().await else {
         return;
     };
-    let (derived_project, derived_reader) =
-        provision(&admin, &url, "funnel-derived").await;
-    let (virtual_project, virtual_reader) =
-        provision(&admin, &url, "funnel-virtual").await;
+    let (derived_project, derived_reader) = provision(&admin, &url, "funnel-derived").await;
+    let (virtual_project, virtual_reader) = provision(&admin, &url, "funnel-virtual").await;
     let none = json!({});
     let rows = vec![
         // Derived rule lowercases plan: Free/free/FREE all hold.
-        seeded(&derived_project, "ok", 1, "A", 0, &json!({"plan": "Free"}), &none),
-        seeded(&derived_project, "ok", 2, "B", 10, &json!({"plan": "free"}), &none),
-        seeded(&derived_project, "ok", 3, "C", 20, &json!({"plan": "FREE"}), &none),
+        seeded(
+            &derived_project,
+            "ok",
+            1,
+            "A",
+            0,
+            &json!({"plan": "Free"}),
+            &none,
+        ),
+        seeded(
+            &derived_project,
+            "ok",
+            2,
+            "B",
+            10,
+            &json!({"plan": "free"}),
+            &none,
+        ),
+        seeded(
+            &derived_project,
+            "ok",
+            3,
+            "C",
+            20,
+            &json!({"plan": "FREE"}),
+            &none,
+        ),
         // Entry is Paid, so the derived value changes at step 2.
-        seeded(&derived_project, "diff", 11, "A", 0, &json!({"plan": "Paid"}), &none),
-        seeded(&derived_project, "diff", 12, "B", 10, &json!({"plan": "free"}), &none),
-        seeded(&derived_project, "diff", 13, "C", 20, &json!({"plan": "Paid"}), &none),
+        seeded(
+            &derived_project,
+            "diff",
+            11,
+            "A",
+            0,
+            &json!({"plan": "Paid"}),
+            &none,
+        ),
+        seeded(
+            &derived_project,
+            "diff",
+            12,
+            "B",
+            10,
+            &json!({"plan": "free"}),
+            &none,
+        ),
+        seeded(
+            &derived_project,
+            "diff",
+            13,
+            "C",
+            20,
+            &json!({"plan": "Paid"}),
+            &none,
+        ),
         seeded(&virtual_project, "clean", 21, "A", 0, &none, &none),
         seeded(&virtual_project, "clean", 22, "B", 10, &none, &none),
         seeded(&virtual_project, "clean", 23, "C", 20, &none, &none),
@@ -1204,12 +1330,22 @@ async fn real_clickhouse_funnel_definitions_and_derived_properties() {
     let result = run_with(&by_derived, &derived_project, &derived_reader, &derived).await;
     let groups = grouped(&result);
     assert_eq!(
-        group_for(&groups, &BreakdownDimension::Value { value: json!("free") }),
+        group_for(
+            &groups,
+            &BreakdownDimension::Value {
+                value: json!("free")
+            }
+        ),
         [1, 1, 1]
     );
     // The held constant breaks at step 2 for `diff`, so it never reaches it.
     assert_eq!(
-        group_for(&groups, &BreakdownDimension::Value { value: json!("paid") }),
+        group_for(
+            &groups,
+            &BreakdownDimension::Value {
+                value: json!("paid")
+            }
+        ),
         [1, 0, 0]
     );
 
@@ -1235,7 +1371,15 @@ async fn real_clickhouse_funnel_definitions_and_derived_properties() {
         ]}),
     );
     assert_eq!(
-        persons(&run_with(&with_exclusion, &virtual_project, &virtual_reader, &virtual_definitions).await),
+        persons(
+            &run_with(
+                &with_exclusion,
+                &virtual_project,
+                &virtual_reader,
+                &virtual_definitions
+            )
+            .await
+        ),
         [3, 3, 2]
     );
 

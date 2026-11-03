@@ -183,7 +183,6 @@ impl References {
         }
     }
 
-
     pub fn breakdown(&mut self, breakdown: &Breakdown) -> Result<(), InsightError> {
         match breakdown {
             Breakdown::Event { key } => self.property(FilterSource::Event, key),
