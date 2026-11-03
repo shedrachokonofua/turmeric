@@ -58,11 +58,12 @@ const SCHEMA_MIGRATIONS_DDL: &str = "CREATE TABLE IF NOT EXISTS schema_migration
 ///
 /// The lock is session-scoped on a connection detached from the pool, so a
 /// severed backend cannot be checked out by the next locker before this holder
-/// notices. `ensure` checks that this connection still owns the lock, which
-/// fails once the backend is gone and Postgres has released it. Dropping the
-/// guard closes the connection, which releases the lock.
+/// notices. `ensure` checks that this backend still owns the lock, which fails
+/// once the backend is gone and Postgres has released it. Dropping the guard
+/// closes the connection, which releases the lock.
 pub struct MigrationLock {
     connection: Option<sqlx::PgConnection>,
+    backend: i32,
 }
 
 impl MigrationLock {
@@ -75,10 +76,22 @@ impl MigrationLock {
     /// severed backend stops the migrator before another one proceeds.
     pub async fn ensure(&mut self) -> Result<()> {
         let connection = self.connection()?;
-        let held: bool = sqlx::query_scalar("SELECT pg_advisory_lock_held($1)")
-            .bind(MIGRATION_LOCK)
-            .fetch_one(&mut *connection)
-            .await?;
+        // `pg_advisory_lock_held` only accepts a 32-bit key, so ownership of
+        // the 64-bit key is read from the lock table for this backend.
+        let held: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                SELECT 1 FROM pg_locks
+                WHERE locktype = 'advisory'
+                  AND pid = $1
+                  AND classid = ($2 >> 32)::integer
+                  AND objid = $2::integer
+                  AND granted
+            )",
+        )
+        .bind(self.backend)
+        .bind(MIGRATION_LOCK)
+        .fetch_one(&mut *connection)
+        .await?;
         if !held {
             // The backend is gone. Dropping the detached connection cannot
             // return it to the pool.
@@ -110,8 +123,12 @@ pub(super) async fn lock(pool: &PgPool) -> Result<MigrationLock> {
         .bind(MIGRATION_LOCK)
         .execute(&mut connection)
         .await?;
+    let backend: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut connection)
+        .await?;
     Ok(MigrationLock {
         connection: Some(connection),
+        backend,
     })
 }
 
