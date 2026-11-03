@@ -6,6 +6,7 @@ use std::sync::Arc;
 use turmeric_control::{Actor, AuditFilter, Control, NewProject, ProjectPatch, ProjectSettings};
 use turmeric_ingest::{batch_quota::Adapter, normalize::RequestFacts, quota::*};
 use turmeric_protocol::SubjectKind;
+use turmeric_store::quota::DatabaseSource;
 use uuid::Uuid;
 
 /// Migrations and the JetStream stream are shared by this binary's tests.

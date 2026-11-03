@@ -9,7 +9,8 @@ use std::sync::{
 };
 use turmeric_control::{Actor, Control, NewProject, ProjectPatch, ProjectSettings};
 use turmeric_ingest::quota::*;
-use turmeric_store::usage::Contribution;
+use turmeric_protocol::usage::Contribution;
+use turmeric_store::quota::DatabaseSource;
 use uuid::Uuid;
 
 struct TestClock(AtomicI64);

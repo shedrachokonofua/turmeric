@@ -24,10 +24,8 @@ use chrono::{DateTime, Utc};
 use tokio::sync::Mutex;
 use turmeric_objects::{ObjectMeta, Storage};
 use turmeric_protocol::replay_crypto::Kek;
-use turmeric_store::{
-    replay::{self, KekLookup, SessionKey},
-    usage::Contribution,
-};
+use turmeric_protocol::replay::{KekLookup, SessionKey, seal_chunk};
+use turmeric_store::replay;
 use uuid::Uuid;
 
 use crate::{
@@ -533,7 +531,7 @@ pub(crate) async fn store_chunk(
             }
         }
     }
-    let sealed = turmeric_store::replay::seal_chunk(dek, object_key, &chunk.plaintext)?;
+    let sealed = seal_chunk(dek, object_key, &chunk.plaintext)?;
     let mut bytes = sealed.len() as u64;
     let chunk_written = match objects
         .put_if_absent_owned(
@@ -570,7 +568,7 @@ mod tests {
 
     use super::*;
     use crate::quota::{ReadFuture, Source};
-    use turmeric_store::usage::{DayRange, Evidence, Quota, Usage};
+    use turmeric_protocol::usage::{DayRange, Evidence, Quota, Usage};
     use turmeric_telemetry::Metrics;
 
     struct Time(AtomicI64);

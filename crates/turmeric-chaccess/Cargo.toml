@@ -14,6 +14,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 turmeric-control.workspace = true
+turmeric-protocol.workspace = true
 uuid = { workspace = true, features = ["v4"] }
 
 [dev-dependencies]
@@ -21,7 +22,6 @@ chrono.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
-turmeric-protocol.workspace = true
 turmeric-store.workspace = true
 turmeric-symbolicate.workspace = true
 turmeric-telemetry.workspace = true

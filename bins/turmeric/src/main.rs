@@ -263,11 +263,7 @@ fn init_telemetry(role: &str) -> turmeric_telemetry::Guard {
 }
 
 fn run_api(config: &Config) -> Result<()> {
-    use std::sync::Arc;
-    let keks = config
-        .replay
-        .as_ref()
-        .map(|replay| Arc::new(replay.keks.clone()));
+    let keks = config.replay.as_ref().map(|replay| replay.keks.clone());
     tokio::runtime::Runtime::new()
         .context("starting the async runtime")?
         .block_on(async {
@@ -279,7 +275,7 @@ fn run_api(config: &Config) -> Result<()> {
                 sdk: turmeric_ingest::sdk_asset::sdk_asset()
                     .map(|asset| (asset.path.clone(), asset.integrity.clone())),
                 objects: object_storage(config)?,
-                kek_lookup: keks.map(turmeric_api::replay::kek_lookup),
+                kek_lookup: keks.map(|keks| keks.lookup()),
             };
             turmeric_api::serve(settings, shutdown_signal()).await
         })
@@ -638,35 +634,29 @@ fn ingest_settings(
     use std::time::Duration;
     use turmeric_ingest::pipeline::Limits;
     use turmeric_ingest::serve::ServeSettings;
-    use turmeric_ingest::stream::StreamSettings;
 
     let ingest = &config.ingest;
     let objects = object_storage(config)?;
+    let quota_source = Arc::new(turmeric_store::quota::DatabaseSource {
+        control: projects.control(),
+        clickhouse: clickhouse_client(config),
+    });
     let replay = match &config.replay {
-        Some(replay) => {
-            let keks = replay.keks.clone();
-            Some(turmeric_ingest::handler::ReplayState {
-                limits: turmeric_ingest::replay::ReplayLimits {
-                    max_raw_bytes: replay.max_raw_bytes,
-                    max_decompressed_bytes: replay.max_decompressed_bytes,
-                    asset_min_bytes: replay.asset_min_bytes,
-                },
-                active: replay.active()?,
-                lookup: Arc::new(move |kid: &str| {
-                    keks.get(kid).and_then(|key| key.as_slice().try_into().ok())
-                }),
-            })
-        }
+        Some(replay) => Some(turmeric_ingest::handler::ReplayState {
+            limits: turmeric_ingest::replay::ReplayLimits {
+                max_raw_bytes: replay.max_raw_bytes,
+                max_decompressed_bytes: replay.max_decompressed_bytes,
+                asset_min_bytes: replay.asset_min_bytes,
+            },
+            active: replay.active()?,
+            lookup: replay.keks.lookup(),
+        }),
         None => None,
     };
     Ok(ServeSettings {
         nats_url: config.nats.url.clone(),
         listen: ingest.listen,
-        stream: StreamSettings {
-            replicas: config.nats.stream_replicas,
-            duplicate_window: Duration::from_secs(config.nats.duplicate_window_secs),
-            max_age: Duration::from_secs(config.nats.max_age_secs),
-        },
+        stream: stream_settings(config),
         limits: Limits {
             max_raw_bytes: ingest.max_raw_bytes,
             max_decompressed_bytes: ingest.max_decompressed_bytes,
@@ -677,7 +667,7 @@ fn ingest_settings(
         projects,
         objects,
         replay,
-        clickhouse: clickhouse_client(config),
+        quota_source,
         quota_retention_bytes: ingest.quota_retention_bytes,
     })
 }

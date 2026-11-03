@@ -176,7 +176,7 @@ pub struct ReplayConfig {
     pub max_raw_bytes: usize,
     pub max_decompressed_bytes: usize,
     pub asset_min_bytes: usize,
-    pub keks: BTreeMap<String, Vec<u8>>,
+    pub keks: turmeric_protocol::replay::KekMap,
     pub active_kid: String,
 }
 
@@ -676,7 +676,7 @@ impl ReplayConfig {
             asset_min_bytes: raw
                 .asset_min_bytes
                 .unwrap_or(DEFAULT_REPLAY_ASSET_MIN_BYTES),
-            keks,
+            keks: turmeric_protocol::replay::KekMap::new(keks),
             active_kid: active_kid.trim().to_owned(),
         };
         if config.max_raw_bytes == 0 || config.max_decompressed_bytes == 0 {
@@ -693,10 +693,6 @@ impl ReplayConfig {
                 self.active_kid
             ))
         })?;
-        let key: [u8; 32] = key
-            .as_slice()
-            .try_into()
-            .map_err(|_| invalid(format!("replay kek {:?} is not 32 bytes", self.active_kid)))?;
         Ok(turmeric_protocol::replay_crypto::Kek {
             kid: self.active_kid.clone(),
             key,

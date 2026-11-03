@@ -44,7 +44,7 @@ pub struct AppState {
     pub objects: Option<turmeric_objects::Storage>,
     /// Project KEKs that unwrap session DEKs. `None` when replay is off.
     /// Lookups run per request; unwrapped DEKs are not retained.
-    pub kek_lookup: Option<replay::KekLookup>,
+    pub kek_lookup: Option<turmeric_protocol::replay::KekLookup>,
 }
 
 impl AppState {
@@ -74,7 +74,7 @@ pub struct ServeSettings {
     pub clickhouse: clickhouse::Client,
     pub readers: Option<turmeric_chaccess::ReaderFactory>,
     pub objects: Option<turmeric_objects::Storage>,
-    pub kek_lookup: Option<replay::KekLookup>,
+    pub kek_lookup: Option<turmeric_protocol::replay::KekLookup>,
 }
 
 /// Binds `listen` and serves until `shutdown` resolves. The bind is the first

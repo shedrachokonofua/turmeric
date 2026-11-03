@@ -27,11 +27,14 @@ use turmeric_ingest::{
     handler::{self, AppState},
     normalize::RequestFacts,
     pipeline::{self, Limits, ProjectIdentity},
-    quota::{DatabaseSource, Decision, Evaluator, Outcome, UtcClock},
+    quota::{Decision, Evaluator, Outcome, UtcClock},
     stream::{self, StreamSettings},
 };
 use turmeric_protocol::SubjectKind;
-use turmeric_store::writer::{self, WriterSettings};
+use turmeric_store::{
+    quota::DatabaseSource,
+    writer::{self, WriterSettings},
+};
 use uuid::Uuid;
 
 const ORIGIN: &str = "https://q.test";

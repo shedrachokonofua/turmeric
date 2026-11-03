@@ -31,7 +31,7 @@ use std::{
 use chrono::{DateTime, Utc};
 
 use turmeric_protocol::warnings::WarningReason;
-use turmeric_store::usage::Contribution;
+use turmeric_protocol::usage::Contribution;
 use turmeric_telemetry::Metrics;
 use uuid::Uuid;
 

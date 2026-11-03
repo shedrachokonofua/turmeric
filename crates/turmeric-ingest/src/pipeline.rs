@@ -162,6 +162,30 @@ impl Validated {
     }
 }
 
+/// Applies the origin allowlist, verifies the token bound to that origin and
+/// checks the claimed project. The batch and replay endpoints share this order.
+pub fn authenticate(
+    project: &ProjectIdentity,
+    keys: &KeyLookup,
+    token: &str,
+    origin: &str,
+    now_unix: i64,
+) -> Result<Claims, Rejection> {
+    if !project
+        .allowed_origins
+        .iter()
+        .any(|allowed| allowed == origin)
+    {
+        return Err(Rejection::OriginNotAllowed);
+    }
+    let claims =
+        turmeric_token::verify(token, keys, now_unix, Some(origin)).map_err(Rejection::Token)?;
+    if claims.project != project.project_id {
+        return Err(Rejection::TokenProjectMismatch);
+    }
+    Ok(claims)
+}
+
 /// Performs every pre-normalization check in the same order as [`accept`].
 pub fn validate(
     limits: &Limits,
@@ -181,18 +205,7 @@ pub fn validate(
     if body.len() > limits.max_raw_bytes {
         return Err(Rejection::BodyTooLarge);
     }
-    if !project
-        .allowed_origins
-        .iter()
-        .any(|allowed| allowed == origin)
-    {
-        return Err(Rejection::OriginNotAllowed);
-    }
-    let claims =
-        turmeric_token::verify(token, keys, now_unix, Some(origin)).map_err(Rejection::Token)?;
-    if claims.project != project.project_id {
-        return Err(Rejection::TokenProjectMismatch);
-    }
+    let claims = authenticate(project, keys, token, origin, now_unix)?;
     let json = if gzipped {
         gunzip_capped(body, limits.max_decompressed_bytes)?
     } else {
@@ -331,7 +344,7 @@ pub fn check_publishable(payload_len: usize, max_payload: usize) -> Result<(), R
 
 /// Inflates `body` and refuses output past `cap`. The read is bounded, so a
 /// gzip bomb is never fully materialized.
-fn gunzip_capped(body: &[u8], cap: usize) -> Result<Vec<u8>, Rejection> {
+pub fn gunzip_capped(body: &[u8], cap: usize) -> Result<Vec<u8>, Rejection> {
     let mut out = Vec::new();
     let limit = u64::try_from(cap).unwrap_or(u64::MAX).saturating_add(1);
     GzDecoder::new(body)

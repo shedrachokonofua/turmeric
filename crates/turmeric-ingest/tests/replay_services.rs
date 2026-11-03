@@ -23,9 +23,12 @@ use turmeric_ingest::pipeline::Limits;
 use turmeric_ingest::replay::ReplayLimits;
 use turmeric_ingest::stream::{self, StreamSettings};
 use turmeric_objects::{Storage, StorageConfig};
+use turmeric_protocol::replay::SessionKey;
 use turmeric_protocol::replay_crypto::{DEK_LEN, Kek};
+use turmeric_protocol::usage::{Contribution, DayRange, Evidence, Quota, Usage};
 use turmeric_protocol::{STREAM_NAME, SubjectKind, ingest_subject};
-use turmeric_store::replay::{self, SessionKey};
+use turmeric_store::quota::DatabaseSource;
+use turmeric_store::replay;
 use turmeric_store::writer::{self, WriterSettings};
 use uuid::Uuid;
 
@@ -46,25 +49,21 @@ fn required(name: &str) -> Option<String> {
 
 struct Unlimited;
 impl turmeric_ingest::quota::Source for Unlimited {
-    fn settings(
-        &self,
-        _project: Uuid,
-    ) -> turmeric_ingest::quota::ReadFuture<'_, turmeric_store::usage::Quota> {
+    fn settings(&self, _project: Uuid) -> turmeric_ingest::quota::ReadFuture<'_, Quota> {
         Box::pin(async {
-            Ok(turmeric_store::usage::Quota::from(
-                &turmeric_control::ProjectSettings::default(),
-            ))
+            Ok(Quota::from(&turmeric_control::ProjectSettings::default()))
         })
     }
+
     fn evidence<'a>(
         &'a self,
         _ch_project: &'a str,
-        _range: turmeric_store::usage::DayRange,
-        _candidates: &'a [turmeric_store::usage::Contribution],
-    ) -> turmeric_ingest::quota::ReadFuture<'a, turmeric_store::usage::Evidence> {
+        _range: DayRange,
+        _candidates: &'a [Contribution],
+    ) -> turmeric_ingest::quota::ReadFuture<'a, Evidence> {
         Box::pin(async {
-            Ok(turmeric_store::usage::Evidence {
-                usage: turmeric_store::usage::Usage::default(),
+            Ok(Evidence {
+                usage: Usage::default(),
                 visible: Vec::new(),
             })
         })
@@ -288,7 +287,7 @@ async fn consume_index(js: &jetstream::Context, clickhouse: &Client, project: &s
     message.ack_with(AckKind::Ack).await.expect("acks index");
 }
 
-fn lookup() -> turmeric_store::replay::KekLookup {
+fn lookup() -> turmeric_protocol::replay::KekLookup {
     Arc::new(|kid: &str| (kid == "rk1").then_some(KEK_KEY))
 }
 
@@ -427,7 +426,7 @@ async fn duplicate_retry_shared_asset_and_shred_are_durable() {
     let recovered = turmeric_store::usage::read(
         &clickhouse,
         &project,
-        turmeric_store::usage::DayRange::today(chrono::Utc::now()).unwrap(),
+        DayRange::today(chrono::Utc::now()).unwrap(),
     )
     .await
     .unwrap();
@@ -474,7 +473,7 @@ async fn duplicate_retry_shared_asset_and_shred_are_durable() {
     let usage = turmeric_store::usage::read(
         &clickhouse,
         &project,
-        turmeric_store::usage::DayRange::trailing(chrono::Utc::now(), 365).unwrap(),
+        DayRange::trailing(chrono::Utc::now(), 365).unwrap(),
     )
     .await
     .unwrap();

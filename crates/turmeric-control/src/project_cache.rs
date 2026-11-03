@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use futures_util::FutureExt as _;
 use tokio::sync::Semaphore;
 use uuid::Uuid;
+use turmeric_protocol::valid_project_id;
 
 use crate::{Control, Error, Result};
 
@@ -322,16 +323,6 @@ impl Drop for InflightGuard<'_> {
     fn drop(&mut self) {
         self.cache.state().inflight.remove(self.project);
     }
-}
-
-/// `ch_project_id` is `^[a-z0-9_-]{1,64}$` (the `projects` check constraint).
-/// Anything else cannot be a row, so it must not allocate a cache entry or
-/// open a database round trip.
-fn valid_project_id(value: &str) -> bool {
-    (1..=64).contains(&value.len())
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"_-".contains(&byte))
 }
 
 #[cfg(test)]
