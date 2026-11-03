@@ -24,13 +24,15 @@
 //! invalidate any running reader.
 //!
 //! [`ensure_project`] is the explicit rotation: it generates a fresh 32-byte
-//! password, applies it with `CREATE USER IF NOT EXISTS ... IDENTIFIED BY`
-//! followed by `ALTER USER ... IDENTIFIED BY` (the `IF NOT EXISTS` form does
-//! not update an existing user's password), and returns it once in
-//! [`Credentials`]. [`rotate_password`] changes one existing user's password
-//! without the policy work. The password is never stored in Postgres and
-//! never logged. The binary's `bootstrap clickhouse-sync --rotate --project`
-//! is the deliberate, per-project cutover; it prints that project's credentials
+//! password, applies it with `CREATE USER ... IDENTIFIED BY` for a missing
+//! user or `ALTER USER ... IDENTIFIED BY` for an existing one, and returns it
+//! once in [`Credentials`]. A failure before the credential is returned drops
+//! a user this call created, so a retry provisions it freshly; an existing
+//! user's password is never touched by that rollback.
+//! [`rotate_password`] changes one existing user's password without the
+//! policy work. The password is never stored in Postgres and never logged.
+//! The binary's `bootstrap clickhouse-sync --rotate --project` is the
+//! deliberate, per-project cutover; it prints that project's credentials
 //! once for aether's secret store (spec §19 — this repository ships artifacts
 //! only).
 //!
@@ -55,8 +57,9 @@
 //! # Project-reader credentials
 //!
 //! [`ReaderManifest`] loads the passwords aether stored after
-//! `bootstrap clickhouse-sync`. Query execution builds a per-project client
-//! from that manifest through [`ReaderFactory`]; it never mints, rotates, or
+//! `bootstrap clickhouse-sync`. [`ReaderFactory::mounted`] revalidates a
+//! changed mounted file before the next project read; query execution builds
+//! a per-project client from that manifest and never mints, rotates, or
 //! falls back to the writer. See the module docs on [`readers`].
 
 mod readers;
@@ -94,7 +97,7 @@ pub const QUOTA_MAX_READ_ROWS: u64 = 10_000_000_000;
 /// Maximum `read_bytes` per quota interval.
 pub const QUOTA_MAX_READ_BYTES: u64 = 100_000_000_000;
 /// Maximum `query_selects` per quota interval.
-pub const QUOTA_MAX_QUERY_SELECTS: u64 = 100_000;
+pub const QUOTA_MAX_QUERY_SELECTS: u64 = 10_000;
 
 /// A test-only profile/quota variant. Production provisioning always uses the
 /// crate constants; the isolation suite uses a tiny quota to prove ClickHouse
@@ -402,11 +405,61 @@ async fn ensure_project_impl(
     // A failure after CREATE USER would leave a user whose generated password
     // was never returned. Roll that user back so a routine retry provisions it
     // afresh; an existing user is never dropped.
-    let provisioned: Result<()> = async {
+    let provisioned = provision_project(
+        admin,
+        project,
+        &sql_user,
+        password.as_deref(),
+        rotate,
+        created,
+    )
+    .await;
+    if let Err(error) = provisioned {
+        if created {
+            if let Err(cleanup) = admin
+                .query(&format!("DROP USER IF EXISTS {sql_user}"))
+                .execute()
+                .await
+            {
+                tracing::warn!(
+                    event = "chaccess.project.rollback_failed",
+                    user = %user,
+                    error = %cleanup,
+                    "failed to roll back a partially created ClickHouse user"
+                );
+            } else if let Err(cleanup) = assign_quota(admin).await {
+                tracing::warn!(
+                    event = "chaccess.project.rollback_failed",
+                    user = %user,
+                    error = %cleanup,
+                    "failed to remove a rolled-back ClickHouse user from the quota"
+                );
+            }
+        }
+        return Err(error);
+    }
+    tracing::info!(
+        event = "chaccess.project.ensured",
+        user = %user,
+        ch_project_id = %project.ch_project_id,
+        rotated = password.is_some(),
+        "ensured ClickHouse read-only user"
+    );
+    Ok(password.map(|password| Credentials { user, password }))
+}
+
+async fn provision_project(
+    admin: &Client,
+    project: &Project,
+    sql_user: &str,
+    password: Option<&str>,
+    rotate: bool,
+    created: bool,
+) -> Result<()> {
     // `IF NOT EXISTS` does not update an existing definition. A new user is
     // born with its password; an existing user's password is untouched here so
     // a rotation that fails below leaves the previous credential valid.
-    let create = match password.as_ref().filter(|_| created) {
+    let create = match password.filter(|_| created) {
         Some(password) => format!(
             "CREATE USER IF NOT EXISTS {sql_user} IDENTIFIED BY {} SETTINGS PROFILE {PROFILE}",
             literal(password)
@@ -475,7 +528,7 @@ async fn ensure_project_impl(
         ))
         .execute()
         .await?;
-    if let Some(password) = password.as_ref().filter(|_| rotate && !created) {
+    if let Some(password) = password.filter(|_| rotate && !created) {
         admin
             .query(&format!(
                 "ALTER USER {sql_user} IDENTIFIED BY {} SETTINGS PROFILE {PROFILE}",
@@ -485,40 +538,6 @@ async fn ensure_project_impl(
             .await?;
     }
     Ok(())
-    }
-    .await;
-    if let Err(error) = provisioned {
-        if created {
-            if let Err(cleanup) = admin
-                .query(&format!("DROP USER IF EXISTS {sql_user}"))
-                .execute()
-                .await
-            {
-                tracing::warn!(
-                    event = "chaccess.project.rollback_failed",
-                    user = %user,
-                    error = %cleanup,
-                    "failed to roll back a partially created ClickHouse user"
-                );
-            } else if let Err(cleanup) = assign_quota(admin).await {
-                tracing::warn!(
-                    event = "chaccess.project.rollback_failed",
-                    user = %user,
-                    error = %cleanup,
-                    "failed to remove a rolled-back ClickHouse user from the quota"
-                );
-            }
-        }
-        return Err(error);
-    }
-    tracing::info!(
-        event = "chaccess.project.ensured",
-        user = %user,
-        ch_project_id = %project.ch_project_id,
-        rotated = password.is_some(),
-        "ensured ClickHouse read-only user"
-    );
-    Ok(password.map(|password| Credentials { user, password }))
 }
 
 /// Generates and applies a new password for the project's user, returning it

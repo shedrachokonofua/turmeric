@@ -206,7 +206,10 @@ async fn mounted_readers_isolate_projects_and_fail_closed() {
     assert!(!rendered.contains(&cred_a.password), "{rendered}");
     drop(dir);
 
-    let over = " ".repeat(turmeric_chaccess::MAX_MANIFEST_BYTES + 1);
+    let over = format!(
+        "{}sentinel-{sentinel}",
+        " ".repeat(turmeric_chaccess::MAX_MANIFEST_BYTES + 1)
+    );
     let (_over, over_path) = write_manifest(&over);
     let err = ReaderManifest::load(&over_path).unwrap_err();
     let rendered = format!("{err} {err:?}");

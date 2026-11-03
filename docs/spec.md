@@ -935,7 +935,7 @@ passwords.
 The shared `turmeric_ro` profile sets readonly=1, 120-second execution, 10 GB
 memory, one billion scanned rows, ten million result rows and overflow=throw.
 The hourly quota bounds read_rows (ten billion), read_bytes (100 GB) and
-query_selects (100,000). Aether tunes the constants in `turmeric-chaccess`, or
+query_selects (10,000). Aether tunes the constants in `turmeric-chaccess`, or
 applies overrides after sync (the next sync reasserts constants). Only SELECT
 on enumerated `turmeric` tables is granted, never `person_distinct_id` or
 `turmeric.*`; source privileges are explicitly revoked. Base

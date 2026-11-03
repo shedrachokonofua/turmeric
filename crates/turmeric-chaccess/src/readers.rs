@@ -227,9 +227,7 @@ impl ReaderFactory {
 
     /// The number of projects currently loaded.
     pub fn len(&self) -> usize {
-        self.state
-            .read()
-            .map_or(0, |state| state.manifest.len())
+        self.state.read().map_or(0, |state| state.manifest.len())
     }
 
     /// Whether the current document carries no projects.
@@ -260,6 +258,12 @@ impl ReaderFactory {
             .state
             .write()
             .map_err(|_| Error::Readers("project-reader manifest is unavailable".into()))?;
+        // Another reader may have refreshed the same file while this one was
+        // loading it. Keep the newer state rather than overwriting it with a
+        // document read from the same stamp.
+        if state.stamp == Some(stamp) {
+            return Ok(());
+        }
         state.manifest = manifest;
         state.stamp = Some(stamp);
         Ok(())
@@ -421,9 +425,14 @@ mod tests {
         .unwrap_err();
         assert!(!err.to_string().contains(&long[..32]), "{err}");
 
-        let huge = vec![b' '; MAX_MANIFEST_BYTES + 1];
+        let mut huge = document(&format!(
+            r#"{{"acme-web":{{"password":"{SENTINEL}"}}}}"#
+        ))
+        .into_bytes();
+        huge.resize(MAX_MANIFEST_BYTES + 1, b' ');
         let err = ReaderManifest::parse(&huge).unwrap_err();
         assert!(err.to_string().contains("limit"), "{err}");
+        assert!(!err.to_string().contains(SENTINEL), "{err}");
     }
 
     #[test]

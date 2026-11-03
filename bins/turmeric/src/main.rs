@@ -551,11 +551,11 @@ fn project_readers(config: &Config) -> Result<Option<turmeric_chaccess::ReaderFa
     let Some(path) = &config.clickhouse.readers else {
         return Ok(None);
     };
-    let readers = turmeric_chaccess::ReaderFactory::mounted(
-        config.clickhouse.url.clone(),
-        path.as_path(),
-    )
-    .with_context(|| format!("loading project-reader credentials from {}", path.display()))?;
+    let readers =
+        turmeric_chaccess::ReaderFactory::mounted(config.clickhouse.url.clone(), path.as_path())
+            .with_context(|| {
+                format!("loading project-reader credentials from {}", path.display())
+            })?;
     tracing::info!(
         event = "api.clickhouse.readers_loaded",
         projects = readers.len(),

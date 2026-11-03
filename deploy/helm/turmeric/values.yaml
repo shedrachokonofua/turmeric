@@ -28,7 +28,8 @@ objectStorage:
 # replay KEKs, and the project-reader manifest. Project identity and edge
 # credentials live in Postgres. `projectReaders.existingSecret` holds one key,
 # `credentials.json`, the mounted reader manifest (spec §10). The API role
-# requires it; the chart never creates that Secret.
+# requires it and reloads a changed file before the next project read; the
+# chart never creates that Secret.
 secrets:
   name: ""
   keys:

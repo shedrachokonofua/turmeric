@@ -120,8 +120,10 @@ pub struct ApiConfig {
 /// `user` and `password` authenticate the writer (ingest, worker, migrate,
 /// bootstrap). They are never a project reader. `readers` is the filesystem
 /// path of the aether-mounted project-reader manifest the API role loads;
-/// `None` when this process does not serve project queries. The path is an
-/// operator setting: a query cannot select it. `Debug` redacts `password`.
+/// `None` when this process does not serve project queries. A changed file is
+/// revalidated before the next project read, so replacement does not require
+/// a restart. The path is an operator setting: a query cannot select it.
+/// `Debug` redacts `password`.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ClickhouseConfig {
     pub url: String,
