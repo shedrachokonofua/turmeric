@@ -78,19 +78,26 @@ impl MigrationLock {
         let backend = self.backend;
         let connection = self.connection()?;
         // `pg_advisory_lock_held` only accepts a 32-bit key, so ownership of
-        // the 64-bit key is read from the lock table for this backend.
+        // the 64-bit key is read from the lock table for this backend. The
+        // halves are masked, not cast: the high half does not fit in a signed
+        // 32-bit integer.
+        let classid = i32::from_ne_bytes(
+            ((MIGRATION_LOCK as u64 >> 32) as u32).to_ne_bytes(),
+        );
+        let objid = i32::from_ne_bytes((MIGRATION_LOCK as u32).to_ne_bytes());
         let held: bool = sqlx::query_scalar(
             "SELECT EXISTS (
                 SELECT 1 FROM pg_locks
                 WHERE locktype = 'advisory'
                   AND pid = $1
-                  AND classid = ($2 >> 32)::integer
-                  AND objid = $2::integer
+                  AND classid = $2
+                  AND objid = $3
                   AND granted
             )",
         )
         .bind(backend)
-        .bind(MIGRATION_LOCK)
+        .bind(classid)
+        .bind(objid)
         .fetch_one(&mut *connection)
         .await?;
         if !held {
