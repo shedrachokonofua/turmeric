@@ -1200,6 +1200,7 @@ async fn real_clickhouse_funnel_hold_constant_typed_values() {
     let one = json!({"acct": 1});
     let two = json!({"acct": 2});
     let text = json!({"acct": "1"});
+    let float = json!({"acct": 1.0});
     let empty = json!({});
     let null = json!({"acct": null});
     let rows = vec![
@@ -1223,6 +1224,10 @@ async fn real_clickhouse_funnel_hold_constant_typed_values() {
         seeded(&project, "typed", 52, "B", 10, &text, &empty),
         seeded(&project, "typed", 53, "C", 20, &text, &empty),
         seeded(&project, "no_b", 61, "A", 0, &one, &empty),
+        // JSON numbers compare numerically: 1 and 1.0 are one held value.
+        seeded(&project, "numeric", 71, "A", 0, &one, &empty),
+        seeded(&project, "numeric", 72, "B", 10, &float, &empty),
+        seeded(&project, "numeric", 73, "C", 20, &float, &empty),
     ];
     seed(&admin, &rows).await;
     for order in ["ordered", "unordered", "strict"] {
@@ -1237,7 +1242,7 @@ async fn real_clickhouse_funnel_hold_constant_typed_values() {
         );
         assert_eq!(
             persons(&run(&input, &project, &reader).await),
-            [5, 1, 1],
+            [6, 2, 2],
             "{order}"
         );
     }
@@ -1259,7 +1264,7 @@ async fn real_clickhouse_funnel_hold_constant_typed_values() {
     let groups = grouped(&result);
     assert_eq!(
         group_for(&groups, &BreakdownDimension::Value { value: json!(1) }),
-        [5, 1, 1]
+        [6, 2, 2]
     );
 }
 /// The winning attempt is the one that actually completes: a stale earlier
@@ -1743,6 +1748,147 @@ async fn real_clickhouse_funnel_filtered_definition_steps() {
             "{order} click"
         );
     }
+}
+
+#[tokio::test]
+async fn real_clickhouse_funnel_disjoint_filtered_exclusion() {
+    let Some((url, admin)) = services().await else {
+        return;
+    };
+    let _services = SERVICES.lock().await;
+    let (project, reader) = provision(&admin, &url, "funnel-filtered-excl").await;
+    let paid = json!({"plan": "paid"});
+    let free = json!({"plan": "free"});
+    let none = json!({});
+    let rows = vec![
+        seeded(&project, "p1", 1, "A", 0, &paid, &none),
+        seeded(&project, "p1", 2, "A", 5, &free, &none),
+        seeded(&project, "p1", 3, "B", 10, &none, &none),
+    ];
+    seed(&admin, &rows).await;
+    let matcher = |plan: &str| {
+        json!({"matchers": [{"event": "A", "filters": [
+            {"source": "event", "key": "plan", "operator": "is",
+             "values": [{"type": "string", "value": plan}]}
+        ]}]})
+    };
+    let definitions = definitions(&[("paid_a", matcher("paid")), ("free_a", matcher("free"))]);
+    // Both predicates read raw event A, but their filters cannot match the
+    // same occurrence. The free A between the paid entry and B drops the
+    // conversion; the compiler must not reject the request as overlapping.
+    let excluded = funnel_document(
+        json!([
+            {"source": "virtual_event", "name": "paid_a"},
+            {"source": "event", "name": "B"}
+        ]),
+        "ordered",
+        1,
+        "minute",
+        SINCE,
+        UNTIL,
+        json!({"exclusions": [
+            {"step": {"source": "virtual_event", "name": "free_a"}, "after_step": 1}
+        ]}),
+    );
+    assert_eq!(
+        persons(&run_with(&excluded, &project, &reader, &definitions).await),
+        [1, 0]
+    );
+    let open = funnel_document(
+        json!([
+            {"source": "virtual_event", "name": "paid_a"},
+            {"source": "event", "name": "B"}
+        ]),
+        "ordered",
+        1,
+        "minute",
+        SINCE,
+        UNTIL,
+        json!({}),
+    );
+    assert_eq!(
+        persons(&run_with(&open, &project, &reader, &definitions).await),
+        [1, 1]
+    );
+}
+
+#[tokio::test]
+async fn real_clickhouse_strict_same_second_attempt_order() {
+    let Some((url, admin)) = services().await else {
+        return;
+    };
+    let _services = SERVICES.lock().await;
+    let (project, reader) = provision(&admin, &url, "funnel-strict-second").await;
+    let none = json!({});
+    // Step 2's UUID sorts before step 1's at the same whole second. Native
+    // windowFunnel orders conditions by step index, so both steps convert.
+    let rows = vec![
+        seeded(&project, "p1", 2, "A", 0, &none, &none),
+        seeded(&project, "p1", 1, "B", 0, &none, &none),
+        // Two entry events in one second: the first attempt by canonical
+        // order owns the entry dimension, and no winner field is mixed.
+        seeded(&project, "p2", 3, "A", 0, &json!({"plan": "first"}), &none),
+        seeded(&project, "p2", 4, "A", 0, &json!({"plan": "second"}), &none),
+    ];
+    seed(&admin, &rows).await;
+    for timing in [false, true] {
+        let input = funnel_document(
+            event_steps(&["A", "B"]),
+            "strict",
+            1,
+            "minute",
+            SINCE,
+            UNTIL,
+            if timing {
+                json!({"time_to_convert": true})
+            } else {
+                json!({})
+            },
+        );
+        let result = run(&input, &project, &reader).await;
+        assert_eq!(persons(&result), [2, 1], "timing {timing}");
+        if timing {
+            assert_eq!(
+                result.steps[1].average_time_seconds,
+                FunnelTiming::Seconds(0.0)
+            );
+            assert_eq!(
+                result.steps[1].median_time_seconds,
+                FunnelTiming::Seconds(0.0)
+            );
+        }
+    }
+    let attributed = funnel_document(
+        event_steps(&["A", "B"]),
+        "strict",
+        1,
+        "minute",
+        SINCE,
+        UNTIL,
+        json!({
+            "breakdown": {"by": "event", "key": "plan"},
+            "time_to_convert": true,
+        }),
+    );
+    let result = run(&attributed, &project, &reader).await;
+    let steps = grouped(&result);
+    assert_eq!(
+        group_for(
+            &steps,
+            &BreakdownDimension::Value {
+                value: json!("first")
+            }
+        ),
+        [1, 0],
+        "canonical first entry"
+    );
+    assert!(
+        steps.iter().all(|(dimension, _)| dimension
+            != &BreakdownDimension::Value {
+                value: json!("second")
+            }),
+        "later same-second entry must not win"
+    );
 }
 
 #[tokio::test]

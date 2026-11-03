@@ -242,6 +242,12 @@ fn decode_dimension(raw: &str) -> Result<BreakdownDimension, clickhouse::error::
     })
 }
 
+/// One raw-event matcher of a step or exclusion. The filters are ANDed.
+struct MatcherConstraint {
+    event: String,
+    filters: Vec<crate::PropertyFilter>,
+}
+
 struct StepQuery {
     predicate: String,
     label: String,
@@ -249,11 +255,13 @@ struct StepQuery {
     /// virtual event or action. Two sequential steps whose sets intersect can
     /// match one occurrence and are rejected.
     events: BTreeSet<String>,
+    matchers: Vec<MatcherConstraint>,
 }
 
 struct ExclusionQuery {
     predicate: String,
     events: BTreeSet<String>,
+    matchers: Vec<MatcherConstraint>,
     /// Zero-based index of the step the exclusion follows.
     after: usize,
 }
@@ -331,10 +339,13 @@ fn compile_funnels(
         ));
     }
     let exclusions = exclusion_queries(funnels, definitions, &identity, &mut parameters)?;
+    // An exclusion may only be rejected when it can actually match a step's
+    // occurrence. Two matchers on one raw event whose filters are provably
+    // disjoint (same key, disjoint `is` values) never share an occurrence.
     for exclusion in &exclusions {
         if steps
             .iter()
-            .any(|step| !step.events.is_disjoint(&exclusion.events))
+            .any(|step| can_share_occurrence(&step.matchers, &exclusion.matchers))
         {
             return Err(unsupported(
                 "an exclusion whose predicate matches a funnel step",
@@ -435,11 +446,13 @@ fn exclusion_queries(
             let StepQuery {
                 predicate,
                 events,
+                matchers,
                 ..
             } = named_predicate(&exclusion.step, definitions, identity, parameters)?;
             Ok(ExclusionQuery {
                 predicate,
                 events,
+                matchers,
                 after: exclusion.after_step.saturating_sub(1) as usize,
             })
         })
@@ -458,25 +471,34 @@ fn named_predicate(
                 return Err(InsightError::ReservedEventName { name: name.clone() });
             }
             let bound = bind(parameters, Parameter::String(name.clone()));
+            let name = name.clone();
             StepQuery {
                 predicate: format!("event = {bound}"),
+                matchers: vec![MatcherConstraint {
+                    event: name.clone(),
+                    filters: Vec::new(),
+                }],
                 label: name.clone(),
-                events: BTreeSet::from([name.clone()]),
+                events: BTreeSet::from([name]),
             }
         }
-        FunnelStep::VirtualEvent { name } | FunnelStep::Action { name } => StepQuery {
-            predicate: derived::matcher_predicate(name, definitions, identity, parameters)?,
-            label: name.clone(),
-            events: definition_events(name, definitions)?,
-        },
+        FunnelStep::VirtualEvent { name } | FunnelStep::Action { name } => {
+            let matchers = definition_matchers(name, definitions)?;
+            StepQuery {
+                predicate: derived::matcher_predicate(name, definitions, identity, parameters)?,
+                label: name.clone(),
+                events: matchers.iter().map(|matcher| matcher.event.clone()).collect(),
+                matchers,
+            }
+        }
     })
 }
 
-/// Every raw event name a definition's matchers can match.
-fn definition_events(
+/// Every raw event matcher of a definition, with its ANDed filters.
+fn definition_matchers(
     name: &str,
     definitions: &Definitions,
-) -> Result<BTreeSet<String>, InsightError> {
+) -> Result<Vec<MatcherConstraint>, InsightError> {
     let definition =
         definitions
             .virtual_event(name)
@@ -487,20 +509,75 @@ fn definition_events(
     Ok(definition
         .matchers
         .iter()
-        .map(|matcher| matcher.event.clone())
+        .map(|matcher| MatcherConstraint {
+            event: matcher.event.clone(),
+            filters: matcher.filters.clone(),
+        })
         .collect())
 }
 
+/// Whether two matcher lists can both be true of one raw occurrence. Event
+/// names must match and no filter pair may be provably unsatisfiable.
+fn can_share_occurrence(left: &[MatcherConstraint], right: &[MatcherConstraint]) -> bool {
+    left.iter().any(|left| {
+        right.iter().any(|right| {
+            left.event == right.event && !filters_disjoint(&left.filters, &right.filters)
+        })
+    })
+}
+
+/// A sufficient (never unsound) test that two ANDed filter lists cannot both
+/// hold for one value.
+fn filters_disjoint(left: &[crate::PropertyFilter], right: &[crate::PropertyFilter]) -> bool {
+    left.iter().any(|left| {
+        right.iter().any(|right| {
+            left.source == right.source
+                && left.group_type == right.group_type
+                && left.key == right.key
+                && match (left.operator, right.operator) {
+                    (crate::FilterOperator::Is, crate::FilterOperator::Is) => {
+                        disjoint_values(&left.values, &right.values)
+                    }
+                    (crate::FilterOperator::Is, crate::FilterOperator::IsNot)
+                    | (crate::FilterOperator::IsNot, crate::FilterOperator::Is)
+                    | (crate::FilterOperator::Is, crate::FilterOperator::IsNotSet)
+                    | (crate::FilterOperator::IsNotSet, crate::FilterOperator::Is) => {
+                        let (is, is_not) = if left.operator == crate::FilterOperator::Is {
+                            (left, right)
+                        } else {
+                            (right, left)
+                        };
+                        if is_not.operator == crate::FilterOperator::IsNotSet {
+                            true
+                        } else {
+                            is.values.iter().all(|value| is_not.values.contains(value))
+                        }
+                    }
+                    (crate::FilterOperator::IsSet, crate::FilterOperator::IsNotSet)
+                    | (crate::FilterOperator::IsNotSet, crate::FilterOperator::IsSet) => true,
+                    _ => false,
+                }
+        })
+    })
+}
+
+fn disjoint_values(left: &[crate::FilterValue], right: &[crate::FilterValue]) -> bool {
+    !left.iter().any(|value| right.contains(value))
+}
+
 /// Typed JSON text of the held property. Null and a missing key stay SQL
-/// NULL, so they never compare equal across steps.
+/// NULL, so they never compare equal across steps. Numbers are normalized
+/// through `JSONExtractFloat`, so `1` and `1.0` are one value; every other
+/// type keeps its raw JSON text, prefixed so it cannot equal a number.
 fn hold_expression(
     held: &crate::PropertyRef,
     parameters: &mut Vec<(String, Parameter)>,
 ) -> Result<String, InsightError> {
     let (json, key) = property_ref(held.source, &held.key)?;
     let key = bind(parameters, Parameter::String(key.to_owned()));
+    let kind = format!("JSONType({json}, {key})");
     Ok(format!(
-        "if(JSONHas({json}, {key}) AND JSONType({json}, {key}) != 'Null', JSONExtractRaw({json}, {key}), NULL)"
+        "if(JSONHas({json}, {key}) AND {kind} != 'Null', if({kind} IN ('Int64', 'UInt64', 'Double'), concat('n', toString(JSONExtractFloat({json}, {key}))), concat('x', JSONExtractRaw({json}, {key}))), NULL)"
     ))
 }
 
@@ -879,8 +956,11 @@ fn strict_rows(
         .map(|index| format!("m{index}"))
         .collect::<Vec<_>>()
         .join(", ");
+    // Attempts start at entry events in the same canonical order as the
+    // window: an equal-second step 1 must not be preceded by a later step's
+    // event, or a plain and an optioned strict funnel would disagree.
     let source = format!(
-        "SELECT *, sum(m1) OVER (PARTITION BY person ORDER BY funnel_ts, uuid ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS attempt\nFROM (\n{scan}\n)"
+        "SELECT *, sum(m1) OVER (PARTITION BY person ORDER BY funnel_ts, step_idx, uuid ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS attempt\nFROM (\n{scan}\n)"
     );
     let windowed = format!(
         "SELECT *, windowFunnel({{funnel_window:UInt64}}, 'strict_order', 'strict_deduplication')(funnel_ts, {matches}) OVER ({order} ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS window_level\nFROM (\n{source}\n)"
@@ -953,42 +1033,44 @@ fn strict_rows(
     if !exclusions.is_empty() {
         carried.push("excluded_mask".to_owned());
     }
-    carried.push("tuple(level, -toInt64(step_at[1])) AS rank".to_owned());
+    // Ties keep the earliest entry by canonical order, and one tuple argMax
+    // keeps every winner field from the same attempt.
+    carried.push("tuple(level, -toInt64(step_at[1]), -toInt64(attempt)) AS rank".to_owned());
     let with_entry = format!("SELECT {}\nFROM (\n{attempts}\n)", carried.join(", "));
-    let mut winners = vec![
-        "person".to_owned(),
-        "argMax(level, rank) AS winner_level".to_owned(),
-        "argMax(step_at, rank) AS winner_step_at".to_owned(),
-        "argMax(entry_ts, rank) AS winner_entry_ts".to_owned(),
-    ];
+    let mut packed = vec!["level", "step_at", "entry_ts"];
     if held {
-        winners.push("argMax(hold_at, rank) AS winner_hold_at".to_owned());
+        packed.push("hold_at");
     }
     if event_breakdown {
-        winners.push("argMax(entry_dim, rank) AS winner_entry_dim".to_owned());
+        packed.push("entry_dim");
     }
     if !exclusions.is_empty() {
-        winners.push("argMax(excluded_mask, rank) AS winner_excluded_mask".to_owned());
+        packed.push("excluded_mask");
     }
-    let ranked = format!(
-        "SELECT {}\nFROM (\n{with_entry}\n)\nGROUP BY person",
-        winners.join(", ")
+    let winners = format!(
+        "SELECT person, argMax(tuple({}), rank) AS winner\nFROM (\n{with_entry}\n)\nGROUP BY person",
+        packed.join(", ")
     );
     let mut renamed = vec![
         "person".to_owned(),
-        "winner_level AS level".to_owned(),
-        "winner_step_at AS step_at".to_owned(),
-        "winner_entry_ts AS entry_ts".to_owned(),
+        "tupleElement(winner, 1) AS level".to_owned(),
+        "tupleElement(winner, 2) AS step_at".to_owned(),
+        "tupleElement(winner, 3) AS entry_ts".to_owned(),
     ];
+    let mut field = 3;
     if held {
-        renamed.push("winner_hold_at AS hold_at".to_owned());
+        field += 1;
+        renamed.push(format!("tupleElement(winner, {field}) AS hold_at"));
     }
     if event_breakdown {
-        renamed.push("winner_entry_dim AS entry_dim".to_owned());
+        field += 1;
+        renamed.push(format!("tupleElement(winner, {field}) AS entry_dim"));
     }
     if !exclusions.is_empty() {
-        renamed.push("winner_excluded_mask AS excluded_mask".to_owned());
+        field += 1;
+        renamed.push(format!("tupleElement(winner, {field}) AS excluded_mask"));
     }
+    let ranked = format!("SELECT {}\nFROM (\n{winners}\n)", renamed.join(", "));
     PersonRows {
         sql: format!("SELECT {}\nFROM (\n{ranked}\n)", renamed.join(", ")),
         hold_entry: held.then(|| "hold_at[1]".to_owned()),

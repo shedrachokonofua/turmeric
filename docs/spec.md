@@ -1250,16 +1250,19 @@ Property-rule and lookup-table names are derived event-property names, reference
   reached, so a matching event at either boundary, before the winning entry,
   after the last reached step, in an abandoned attempt or outside the gaps
   changes nothing. Several exclusions on one gap combine with OR and the
-  earliest failing gap wins. An exclusion whose predicate matches a funnel
-  step is an Unsupported error rather than an always-empty funnel.
+  earliest failing gap wins. An exclusion is Unsupported only when it can
+  match the same occurrence as a funnel step; two matchers on one raw event
+  whose typed filters are provably disjoint (for example the same key with
+  disjoint `is` values) are allowed and their exclusion applies normally.
 
   `hold_constant` is an event or derived event property. Every matched step of
-  the winning attempt must carry one equal typed JSON value: numbers, strings,
-  booleans and nulls do not coerce, and a missing or JSON-null value never
-  holds. The first step with a different value ends the chain at the previous
-  step; a missing or null value on the entry step means the person did not
-  convert. For an unordered funnel the chronological entry is the earliest
-  matched occurrence, and every matched step, including input step 1, is
+  the winning attempt must carry one equal typed JSON value: numbers compare
+  numerically (`1` equals `1.0`), while strings, booleans and nulls do not
+  coerce, and a missing or JSON-null value never holds. The first step with a
+  different value ends the chain at the previous step; a missing or null value
+  on the entry step means the person did not convert. For an unordered funnel
+  the chronological entry is the earliest matched occurrence, and every matched
+  step, including input step 1, is
   compared with that occurrence's value, so a mismatch at step 1 ends the
   chain before it starts. Person and group property references are
   Unsupported.
@@ -1287,8 +1290,11 @@ Property-rule and lookup-table names are derived event-property names, reference
   the last matching occurrence before the next match, which identifies the
   latest-starting (shortest) attempt that completes there. A stale entry that
   never completes therefore supplies neither a timestamp nor a gap boundary.
-  Strict funnels partition attempts at every entry, keep the farthest level
-  and, on a tie, the earliest entry; inside the attempt each level's first row
+  Strict funnels partition attempts at every entry in the same canonical row
+  order (whole second, then step index, then UUID), keep the farthest level
+  and, on a tie, the earliest entry by that order; the winner's level, step
+  timestamps, held values, dimension and exclusion mask all come from one
+  attempt. Inside the attempt each level's first row
   is the matched step, and every row must continue the expected step sequence.
   Unordered funnels take the earliest event reaching the maximum prefix and,
   inside its half-open window, the earliest occurrence of each step, ordered
