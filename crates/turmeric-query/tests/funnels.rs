@@ -844,7 +844,12 @@ async fn services() -> Option<(String, clickhouse::Client)> {
         Err(_) => return None,
     };
     let admin = turmeric_store::client(&url, "default", "");
-    turmeric_store::migrate(&admin).await.unwrap();
+    // `migrate` takes the control plane since R11, and the clippy gate compiles
+    // this target. Resolve it the way the other migrate call in this file does.
+    let Some(control) = support::migration_control().await else {
+        return None;
+    };
+    turmeric_store::migrate(&admin, &control).await.unwrap();
     Some((url, admin))
 }
 
