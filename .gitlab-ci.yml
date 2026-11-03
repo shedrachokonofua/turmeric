@@ -1,7 +1,8 @@
 # Turmeric CI pipeline.
 #
 # Stages:
-#   prepare — the CI base image (deploy/ci), rebuilt when its inputs change.
+#   prepare — the CI base image (deploy/ci): ci:retag reuses the image already
+#             built for the same inputs; build:ci builds only when none exists.
 #   check   — Rust fmt/clippy/build, Go fmt/vet/test, and xcaddy build/adapt.
 #   test    — cargo test --workspace with Postgres, NATS, ClickHouse and MinIO
 #             started inside the job from the CI image (.services).
@@ -9,8 +10,12 @@
 #
 # The runner tags, the .buildah template, registry login, image naming and
 # the in-job NATS start are taken from daimyo's .gitlab-ci.yml, which proves
-# them on this fleet. Every merge request runs a pipeline, including docs-only
-# changes: Colony's merge gate waits for the MR head's pipeline.
+# them on this fleet. Every merge request runs a pipeline (Cicada gates review
+# and landing on its head's result), but only the jobs its changes can affect:
+# see the .on-* rules. Main and tag pipelines run every job.
+#
+# The heavy jobs (rust-test, e2e, runtime-budget) wait for fmt, so a push that
+# only needed `cargo fmt` fails in minutes instead of after the whole run.
 
 stages:
   - prepare
@@ -52,18 +57,137 @@ default:
     - buildah --version
     - echo "$CI_REGISTRY_PASSWORD" | buildah login -u "$CI_REGISTRY_USER" --password-stdin "$CI_REGISTRY"
 
+# Path filters, merge-request pipelines only: a job runs when the MR changes
+# something it reads (the lists include cross-directory test inputs: Rust
+# tests read schema/, spec/, sdk/ and ui/; the SDK, UI and e2e read spec/,
+# deploy/, edge/ and Taskfile.yml). Main and tag pipelines run everything,
+# so the full suite still runs on every landed commit.
+.on-rust:
+  rules:
+    - if: $CI_PIPELINE_SOURCE != "merge_request_event"
+    - changes:
+        - crates/**/*
+        - bins/**/*
+        - Cargo.toml
+        - Cargo.lock
+        - schema/**/*
+        - spec/**/*
+        - sdk/**/*
+        - ui/**/*
+        - rust-toolchain.toml
+        - deploy/ci/**/*
+        - .gitlab-ci.yml
+
+.on-edge:
+  rules:
+    - if: $CI_PIPELINE_SOURCE != "merge_request_event"
+    - changes:
+        - edge/**/*
+        - deploy/ci/**/*
+        - .gitlab-ci.yml
+
+.on-helm:
+  rules:
+    - if: $CI_PIPELINE_SOURCE != "merge_request_event"
+    - changes:
+        - deploy/helm/**/*
+        - deploy/ci/**/*
+        - .gitlab-ci.yml
+
+.on-sdk:
+  rules:
+    - if: $CI_PIPELINE_SOURCE != "merge_request_event"
+    - changes:
+        - sdk/**/*
+        - spec/**/*
+        - deploy/ci/**/*
+        - .gitlab-ci.yml
+
+.on-ui:
+  rules:
+    - if: $CI_PIPELINE_SOURCE != "merge_request_event"
+    - changes:
+        - ui/**/*
+        - sdk/**/*
+        - spec/**/*
+        - deploy/ci/**/*
+        - .gitlab-ci.yml
+
+# e2e and runtime-budget run the built server, SDK, UI and edge together.
+.on-system:
+  rules:
+    - if: $CI_PIPELINE_SOURCE != "merge_request_event"
+    - changes:
+        - crates/**/*
+        - bins/**/*
+        - Cargo.toml
+        - Cargo.lock
+        - schema/**/*
+        - spec/**/*
+        - sdk/**/*
+        - ui/**/*
+        - rust-toolchain.toml
+        - edge/**/*
+        - e2e/**/*
+        - deploy/**/*
+        - Taskfile.yml
+        - .gitlab-ci.yml
+
 # The CI image publishes on every pipeline: ci:<full commit sha> always (the
 # digest of that tag is what Cicada picks for the writer/acceptance sandbox),
 # and :latest only on the default branch (never from an MR pipeline).
-build:ci:
-  extends: .buildah
+#
+# Its content depends only on deploy/ci/ and rust-toolchain.toml, so it is
+# keyed on a hash of those files: ci:inputs-<hash>. ci:retag points the new
+# tags at that image registry-side (no layer pull or push, as daimyo's
+# tag-unchanged does); build:ci builds only when no image exists for the hash.
+# Rebuilding an unchanged image took 8 min median and up to 31 (vfs pulls of
+# every base image even on full cache hits).
+ci:retag:
   stage: prepare
+  image:
+    name: gcr.io/go-containerregistry/crane:debug
+    entrypoint: [""]
+  cache: []
+  needs: []
   variables:
     IMAGE: $CI_REGISTRY_IMAGE/ci
   script:
+    - INPUTS=$( (sha256sum rust-toolchain.toml; find deploy/ci -type f | sort | xargs sha256sum) | sha256sum | cut -c1-16)
+    - echo "CI_INPUTS=$INPUTS" > ci-image.env
+    - crane auth login -u "$CI_REGISTRY_USER" -p "$CI_REGISTRY_PASSWORD" "$CI_REGISTRY"
+    - |
+      if crane digest "$IMAGE:inputs-$INPUTS" >/dev/null 2>&1; then
+        crane tag "$IMAGE:inputs-$INPUTS" "$CI_COMMIT_SHA"
+        if [ "$CI_COMMIT_BRANCH" = "$CI_DEFAULT_BRANCH" ]; then crane tag "$IMAGE:inputs-$INPUTS" latest; fi
+        echo "CI_IMAGE_READY=1" >> ci-image.env
+        echo "ci:$CI_COMMIT_SHA -> ci:inputs-$INPUTS ($(crane digest "$IMAGE:$CI_COMMIT_SHA"))"
+      else
+        echo "CI_IMAGE_READY=0" >> ci-image.env
+        echo "no ci:inputs-$INPUTS yet: build:ci builds it"
+      fi
+  artifacts:
+    reports:
+      dotenv: ci-image.env
+
+build:ci:
+  extends: .buildah
+  stage: prepare
+  needs:
+    - job: ci:retag
+      artifacts: true
+  variables:
+    IMAGE: $CI_REGISTRY_IMAGE/ci
+  script:
+    - |
+      if [ "$CI_IMAGE_READY" = "1" ]; then
+        echo "ci:$CI_COMMIT_SHA already tagged from ci:inputs-$CI_INPUTS"
+        exit 0
+      fi
     - CACHE_IMAGE="$IMAGE/cache"
-    - buildah bud --platform linux/amd64 --layers=true --cache-from "$CACHE_IMAGE" --cache-to "$CACHE_IMAGE" --cache-ttl=24h -f deploy/ci/Dockerfile -t "$IMAGE:$CI_COMMIT_SHA" -t "$IMAGE:latest" .
+    - buildah bud --platform linux/amd64 --layers=true --cache-from "$CACHE_IMAGE" --cache-to "$CACHE_IMAGE" --cache-ttl=24h -f deploy/ci/Dockerfile -t "$IMAGE:$CI_COMMIT_SHA" -t "$IMAGE:inputs-$CI_INPUTS" -t "$IMAGE:latest" .
     - buildah push "$IMAGE:$CI_COMMIT_SHA"
+    - buildah push "$IMAGE:inputs-$CI_INPUTS"
     - |
       if [ "$CI_COMMIT_BRANCH" = "$CI_DEFAULT_BRANCH" ]; then
         buildah push "$IMAGE:latest"
@@ -133,6 +257,7 @@ build:ci:
 
 fmt:
   stage: check
+  extends: .on-rust
   needs:
     - job: build:ci
       optional: true
@@ -141,18 +266,19 @@ fmt:
 
 clippy:
   stage: check
-  extends: .cargo-job
+  extends: [.cargo-job, .on-rust]
   script:
     - cargo clippy --workspace --all-targets --locked -- -D warnings
 
 build:
   stage: check
-  extends: .cargo-job
+  extends: [.cargo-job, .on-rust]
   script:
     - cargo build --workspace --locked
 
 go:
   stage: check
+  extends: .on-edge
   needs:
     - job: build:ci
       optional: true
@@ -177,6 +303,7 @@ go:
 
 caddy-build:
   stage: check
+  extends: .on-edge
   needs:
     - job: build:ci
       optional: true
@@ -187,6 +314,7 @@ caddy-build:
 
 helm-test:
   stage: check
+  extends: .on-helm
   needs:
     - job: build:ci
       optional: true
@@ -196,7 +324,12 @@ helm-test:
 
 rust-test:
   stage: test
-  extends: [.cargo-job, .services]
+  extends: [.cargo-job, .services, .on-rust]
+  needs:
+    - job: build:ci
+      optional: true
+    - job: fmt
+      optional: true
   # The one cache writer: two writers of one cache key race.
   cache:
     policy: pull-push
@@ -205,6 +338,7 @@ rust-test:
 
 sdk:
   stage: test
+  extends: .on-sdk
   needs:
     - job: build:ci
       optional: true
@@ -213,6 +347,7 @@ sdk:
 
 ui:
   stage: test
+  extends: .on-ui
   needs:
     - job: build:ci
       optional: true
@@ -221,7 +356,12 @@ ui:
 
 e2e:
   stage: test
-  extends: [.cargo-job, .services]
+  extends: [.cargo-job, .services, .on-system]
+  needs:
+    - job: build:ci
+      optional: true
+    - job: fmt
+      optional: true
   variables:
     TURMERIC_CADDY_BIN: $CI_PROJECT_DIR/.caddy/caddy
   script:
@@ -245,7 +385,7 @@ e2e:
 
 runtime-budget:
   stage: budget
-  extends: [.cargo-job, .services]
+  extends: [.cargo-job, .services, .on-system]
   # Measure after the parallel build/service tests, not alongside their load.
   # Clear .cargo-job's needs so stage ordering actually applies.
   needs: null
