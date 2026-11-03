@@ -181,10 +181,7 @@ pub(crate) async fn process(
     // (as before) but stays invisible to the rest of the batch.
     let now = Utc::now();
     for pair in &pairs {
-        let existing = current
-            .get(pair.anon)
-            .copied()
-            .filter(|row| row.expire_at > now);
+        let existing = current.get(pair.anon).copied().filter(|row| row.expire_at > now);
         // An unchanged mapping with enough life left needs no rewrite.
         if let Some(existing) = existing
             && existing.person_id == pair.person
@@ -192,10 +189,7 @@ pub(crate) async fn process(
         {
             continue;
         }
-        let target = current
-            .get(pair.person)
-            .copied()
-            .filter(|row| row.expire_at > now);
+        let target = current.get(pair.person).copied().filter(|row| row.expire_at > now);
         let reason = if (pair.anon != pair.person
             && existing.is_some_and(|row| row.person_id == pair.anon))
             || target.is_some_and(|row| row.person_id != pair.person)
@@ -236,10 +230,7 @@ pub(crate) async fn process(
             }
         }
         let self_needed = !matches!(
-            current
-                .get(pair.person)
-                .copied()
-                .filter(|row| row.expire_at > now),
+            current.get(pair.person).copied().filter(|row| row.expire_at > now),
             Some(row) if row.person_id == pair.person && row.expire_at >= expire_at
         );
         if self_needed {
