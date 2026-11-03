@@ -114,7 +114,15 @@ default:
         - .gitlab-ci.yml
 
 # e2e and runtime-budget run the built server, SDK, UI and edge together.
+# The Kubernetes runner can tear down the build pod mid-job (CNI/pod-sandbox
+# errors, "container not found"); that is infrastructure, not a test result,
+# so retry those failures instead of failing the merge request on them.
 .on-system:
+  retry:
+    max: 2
+    when:
+      - runner_system_failure
+      - unknown_failure
   rules:
     - if: $CI_PIPELINE_SOURCE != "merge_request_event"
     - changes:
