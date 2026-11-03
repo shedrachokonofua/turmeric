@@ -10,11 +10,33 @@ use std::{
 use tower::ServiceExt;
 use turmeric_control::{Actor, Control, NewProject, ProjectCache, ProjectPatch, ProjectSettings};
 use turmeric_ingest::{
+    batch_quota::Adapter,
     handler::{AppState, router},
     pipeline::Limits,
+    quota::{Clock, Evaluator, Unlimited, UtcClock},
+    replay_quota::Adapter as ReplayAdapter,
+    retention::Retention,
 };
 use turmeric_token::{Claims, mint};
 use uuid::Uuid;
+
+/// Batch and replay admission on the real adapters with an unlimited,
+/// in-memory source, so every request runs the production admission path.
+fn unlimited_adapters(
+    metrics: turmeric_telemetry::Metrics,
+) -> (Arc<Adapter>, Arc<ReplayAdapter>) {
+    let clock: Arc<dyn Clock> = Arc::new(UtcClock);
+    let evaluator = Arc::new(Evaluator::new(Arc::new(Unlimited), clock.clone()));
+    let retention = Arc::new(Retention::new(1 << 20, metrics));
+    (
+        Arc::new(Adapter::new(
+            evaluator.clone(),
+            clock.clone(),
+            retention.clone(),
+        )),
+        Arc::new(ReplayAdapter::new(evaluator, clock, retention)),
+    )
+}
 
 async fn post(
     app: &axum::Router,
@@ -122,6 +144,8 @@ async fn project_keys_origins_and_ttl() {
     let ttl = Duration::from_millis(100);
     // Keep snapshot assertions independent of short TTLs under loaded CI; use
     // a separate short-lived cache to exercise expiry after mutations.
+    let metrics = turmeric_telemetry::Metrics::in_memory();
+    let (quota, replay_quota) = unlimited_adapters(metrics.clone());
     let state = AppState {
         limits: Arc::new(Limits {
             max_raw_bytes: 4096,
@@ -131,14 +155,14 @@ async fn project_keys_origins_and_ttl() {
         }),
         projects: Arc::new(ProjectCache::with_ttl(c.clone(), Duration::from_secs(3600))),
         body_timeout: Duration::from_secs(1),
-        jetstream: Some(async_nats::jetstream::new(nats)),
+        jetstream: async_nats::jetstream::new(nats),
         max_raw_bytes: 4096,
         max_payload: 4096,
-        metrics: turmeric_telemetry::Metrics::in_memory(),
+        metrics,
         objects: None,
         replay: None,
-        quota: None,
-        replay_quota: None,
+        quota,
+        replay_quota,
     };
     let app = router(state.clone());
     let expiring_app = router(AppState {

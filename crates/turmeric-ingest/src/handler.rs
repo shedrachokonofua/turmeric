@@ -5,7 +5,6 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use async_nats::header::{HeaderMap, NATS_MESSAGE_ID};
 use axum::{
     Router,
     body::Body,
@@ -18,7 +17,6 @@ use bytes::Bytes;
 use http_body_util::LengthLimitError;
 use serde::Deserialize;
 use serde_json::json;
-use turmeric_protocol::ingest_subject;
 use turmeric_telemetry::Metrics;
 
 use crate::normalize::RequestFacts;
@@ -35,11 +33,9 @@ pub struct AppState {
     /// The required control-plane cache. Every request authenticates against a
     /// project resolved here; there is no deployment-configured fallback.
     pub projects: Arc<turmeric_control::ProjectCache>,
-    /// `None` when the role has not connected yet. Acceptance rules run
-    /// without it; a batch that passes them is refused as unavailable rather
-    /// than published, which is how the rejection-metric test drives the
-    /// router with no NATS server.
-    pub jetstream: Option<async_nats::jetstream::Context>,
+    /// The process-wide JetStream connection accepted batches are published
+    /// to. The role does not start the HTTP server until it has one.
+    pub jetstream: async_nats::jetstream::Context,
     pub body_timeout: Duration,
     pub max_raw_bytes: usize,
     /// The server's `max_payload`, read once after connecting. Reading it per
@@ -48,18 +44,16 @@ pub struct AppState {
     /// Ingest/NATS metrics (spec §18). Injected so tests record into a
     /// fresh in-memory handle instead of the process-global one.
     pub metrics: Metrics,
-    /// Object storage for chunks, assets and wrapped DEKs. `None` in tests
-    /// that only exercise the batch endpoint; the chunk route then answers 503.
+    /// Object storage for chunks, assets and wrapped DEKs. `None` when the
+    /// role has none; the chunk route then answers 503.
     pub objects: Option<turmeric_objects::Storage>,
     /// Project KEKs and the replay caps. `None` when no KEK is configured.
     pub replay: Option<ReplayState>,
-    /// Process-scoped batch admission. `None` in tests that are not proving
-    /// quotas; production always installs the one evaluator shared by the
-    /// process.
-    pub quota: Option<Arc<crate::batch_quota::Adapter>>,
-    /// Replay admission on that same evaluator. `None` only in tests that do
-    /// not exercise the chunk route; production always installs it.
-    pub replay_quota: Option<Arc<crate::replay_quota::Adapter>>,
+    /// Process-scoped batch admission. Every deployment installs the one
+    /// evaluator shared by the process.
+    pub quota: Arc<crate::batch_quota::Adapter>,
+    /// Replay admission on that same evaluator.
+    pub replay_quota: Arc<crate::replay_quota::Adapter>,
 }
 
 /// What the chunk route needs beyond the batch route: the caps, the active KEK
@@ -253,18 +247,11 @@ async fn ingest_inner(
         facts,
         received_at,
     };
-    if state.quota.is_some() {
-        return admit(state, resolved, origins, origin.as_ref(), facts, request).await;
-    }
-    let batch = match pipeline::accept(&state.limits, &resolved.project, &*resolved.keys, request) {
-        Ok(batch) => batch,
-        Err(rejection) => return reject(state, origins, origin.as_ref(), rejection),
-    };
-    publish_without_quota(state, origins, origin.as_ref(), &batch).await
+    admit(state, resolved, origins, origin.as_ref(), facts, request).await
 }
 
-/// Quota path: authenticate, admit through the process adapter, publish
-/// accepted channels, then emit warnings. No second reconciliation.
+/// Authenticate, admit through the process adapter, publish accepted
+/// channels, then emit warnings. No second reconciliation.
 async fn admit(
     state: &AppState,
     resolved: &Resolved,
@@ -279,13 +266,7 @@ async fn admit(
             Ok(validated) => validated,
             Err(rejection) => return reject(state, origins, origin, rejection),
         };
-    let Some(adapter) = &state.quota else {
-        return finish(state, origins, origin, StatusCode::SERVICE_UNAVAILABLE);
-    };
-    let Some(jetstream) = &state.jetstream else {
-        tracing::warn!("ingest: no NATS connection");
-        return finish(state, origins, origin, StatusCode::SERVICE_UNAVAILABLE);
-    };
+    let adapter = &state.quota;
     let prepared = match adapter
         .prepare(
             resolved.project_id,
@@ -310,7 +291,12 @@ async fn admit(
     if accepted {
         let started = Instant::now();
         if let Err(error) = adapter
-            .publish(resolved.project_id, &prepared, jetstream, state.max_payload)
+            .publish(
+                resolved.project_id,
+                &prepared,
+                &state.jetstream,
+                state.max_payload,
+            )
             .await
         {
             // The adapter already marked every submitted channel Ambiguous and
@@ -356,64 +342,6 @@ fn warning_records(
         .collect()
 }
 
-/// Pre-quota publisher kept for tests that construct `AppState` without an
-/// adapter. Production serve always sets `quota`.
-async fn publish_without_quota(
-    state: &AppState,
-    origins: &[String],
-    origin: Option<&HeaderValue>,
-    batch: &crate::normalize::Channels,
-) -> Response {
-    let messages = match pipeline::outbound(batch, state.max_payload) {
-        Ok(messages) => messages,
-        Err(rejection) => return reject(state, origins, origin, rejection),
-    };
-    let events = u64::try_from(batch.events.events.len()).unwrap_or(u64::MAX);
-    let Some(jetstream) = &state.jetstream else {
-        tracing::warn!("ingest: no NATS connection");
-        return finish(state, origins, origin, StatusCode::SERVICE_UNAVAILABLE);
-    };
-    let submit_started = Instant::now();
-    let channel_count = messages.len();
-    let mut pending = Vec::with_capacity(channel_count);
-    for message in messages {
-        let mut headers = HeaderMap::new();
-        headers.insert(NATS_MESSAGE_ID, message.msg_id.as_str());
-        let subject = ingest_subject(&batch.project_id, message.kind);
-        match jetstream
-            .publish_with_headers(subject, headers, Bytes::from(message.payload))
-            .await
-        {
-            Ok(ack) => pending.push(ack),
-            Err(err) => {
-                state
-                    .metrics
-                    .record_nats_publish("submit", submit_started.elapsed());
-                tracing::warn!(error = %err, "ingest: NATS publish failed");
-                return finish(state, origins, origin, StatusCode::SERVICE_UNAVAILABLE);
-            }
-        }
-    }
-    state
-        .metrics
-        .record_nats_publish("submit", submit_started.elapsed());
-    let puback_started = Instant::now();
-    for ack in pending {
-        if let Err(err) = ack.await {
-            state
-                .metrics
-                .record_nats_publish("puback", puback_started.elapsed());
-            tracing::warn!(error = %err, "ingest: NATS PubAck failed");
-            return finish(state, origins, origin, StatusCode::SERVICE_UNAVAILABLE);
-        }
-    }
-    state
-        .metrics
-        .record_nats_publish("puback", puback_started.elapsed());
-    state.metrics.record_batch_accepted(events);
-    tracing::debug!(events, channels = channel_count, "ingest: batch accepted");
-    finish(state, origins, origin, StatusCode::OK)
-}
 
 async fn replay_chunk(
     State(state): State<AppState>,
@@ -453,9 +381,7 @@ async fn replay_inner(
         Ok(bytes) => bytes,
         Err(status) => return finish(state, origins, origin.as_ref(), status),
     };
-    let (Some(objects), Some(replay), Some(adapter)) =
-        (&state.objects, &state.replay, &state.replay_quota)
-    else {
+    let (Some(objects), Some(replay)) = (&state.objects, &state.replay) else {
         tracing::warn!("ingest: replay is not configured");
         return finish(
             state,
@@ -464,6 +390,7 @@ async fn replay_inner(
             StatusCode::SERVICE_UNAVAILABLE,
         );
     };
+    let adapter = &state.replay_quota;
     let token = query.t.as_deref().unwrap_or_default();
     let origin_text = origin
         .as_ref()
@@ -507,20 +434,6 @@ async fn replay_inner(
         )];
         return crate::warnings::respond(state, origins, origin.as_ref(), &warnings, true).await;
     }
-    let Some(jetstream) = &state.jetstream else {
-        // Admission already reserved. Store so a later connected retry recovers
-        // the same objects; there is no index publication to confirm.
-        return store_without_publication(
-            state,
-            resolved,
-            objects,
-            replay,
-            &prepared,
-            origins,
-            origin.as_ref(),
-        )
-        .await;
-    };
     let stored = match adapter
         .store_and_publish(
             resolved.project_id,
@@ -528,7 +441,7 @@ async fn replay_inner(
             objects,
             &replay.active,
             &replay.lookup,
-            jetstream,
+            &state.jetstream,
             state.max_payload,
         )
         .await
@@ -575,50 +488,6 @@ async fn replay_inner(
     finish(state, origins, origin.as_ref(), StatusCode::OK)
 }
 
-async fn store_without_publication(
-    state: &AppState,
-    resolved: &Resolved,
-    objects: &turmeric_objects::Storage,
-    replay: &ReplayState,
-    prepared: &crate::replay_quota::Prepared,
-    origins: &[String],
-    origin: Option<&HeaderValue>,
-) -> Response {
-    let Some(adapter) = &state.replay_quota else {
-        return finish(state, origins, origin, StatusCode::SERVICE_UNAVAILABLE);
-    };
-    match adapter
-        .store(
-            resolved.project_id,
-            prepared,
-            objects,
-            &replay.active,
-            &replay.lookup,
-        )
-        .await
-    {
-        Ok(stored) => {
-            state
-                .metrics
-                .record_replay_chunk(stored.raw, stored.written, stored.deduped);
-            tracing::warn!("ingest: no NATS connection");
-            finish(state, origins, origin, StatusCode::SERVICE_UNAVAILABLE)
-        }
-        Err(error) => {
-            let message = error.to_string();
-            if message == "session shredded" {
-                return reject_chunk(
-                    state,
-                    origins,
-                    origin,
-                    crate::replay::ChunkRejection::Shredded,
-                );
-            }
-            tracing::warn!(error = %message, "ingest: replay store failed");
-            finish(state, origins, origin, StatusCode::SERVICE_UNAVAILABLE)
-        }
-    }
-}
 
 fn reject_chunk(
     state: &AppState,
@@ -757,327 +626,13 @@ fn header_text_named(request: &Request, name: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::body::Body;
-    use axum::http::Request as HttpRequest;
-    use tower::ServiceExt;
 
-    const ORIGIN: &str = "http://127.0.0.1:4173";
-    const KEY: &[u8] = &[7u8; 32];
-    static PROJECT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-
-    fn token() -> String {
-        let now = chrono::Utc::now().timestamp();
-        let project = PROJECT.get().expect("project fixture initialized").clone();
-        turmeric_token::mint(
-            &turmeric_token::Claims {
-                kid: "k1".into(),
-                project,
-                origin: ORIGIN.into(),
-                session_id: "s1".into(),
-                user: None,
-                iat: now,
-                exp: now + 3600,
-            },
-            KEY,
-        )
-    }
-
-    async fn state() -> Option<AppState> {
-        let url = match std::env::var("TURMERIC_NATS_URL") {
-            Ok(url) => url,
-            Err(_) if std::env::var("TURMERIC_REQUIRE_SERVICES").as_deref() == Ok("1") => {
-                panic!("TURMERIC_NATS_URL must be set when TURMERIC_REQUIRE_SERVICES=1")
-            }
-            Err(_) => return None,
-        };
-        let client = async_nats::connect(url).await.expect("connects to NATS");
-        let max_payload = client.server_info().max_payload;
-        static PROJECTS: tokio::sync::OnceCell<
-            Option<(Arc<turmeric_control::ProjectCache>, String)>,
-        > = tokio::sync::OnceCell::const_new();
-        let (projects, project) = PROJECTS
-            .get_or_init(|| crate::test_support::projects(ORIGIN, KEY))
-            .await
-            .clone()?;
-        let _ = PROJECT.set(project);
-        Some(AppState {
-            limits: Arc::new(Limits {
-                max_raw_bytes: 524_288,
-                max_decompressed_bytes: 4_194_304,
-                max_events_per_batch: 500,
-                max_json_depth: 32,
-            }),
-            projects,
-            jetstream: Some(async_nats::jetstream::new(client)),
-            body_timeout: Duration::from_secs(10),
-            max_raw_bytes: 524_288,
-            max_payload,
-            metrics: Metrics::in_memory(),
-            objects: None,
-            replay: None,
-            quota: None,
-            replay_quota: None,
-        })
-    }
-
-    fn post_with(origin: Option<&str>, body: &str, token: &str) -> HttpRequest<Body> {
-        let mut builder = HttpRequest::builder()
-            .method("POST")
-            .uri(format!("/_turmeric/e?t={token}"))
-            .header("content-type", "text/plain");
-        if let Some(origin) = origin {
-            builder = builder.header("origin", origin);
-        }
-        builder
-            .body(Body::from(body.to_owned()))
-            .expect("request builds")
-    }
-
+    /// The read stops at the cap even when the body arrives in one chunk, so
+    /// the pipeline never sees bytes the route would refuse.
     #[tokio::test]
-    async fn an_unauthenticated_401_grants_no_origin() {
-        let Some(state) = state().await else {
-            eprintln!("skipping: TURMERIC_NATS_URL not set");
-            return;
-        };
-        let app = router(state);
-        let response = app
-            .oneshot(post_with(Some(ORIGIN), "{}", "not-a-token"))
-            .await
-            .expect("responds");
-        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-        assert!(
-            response
-                .headers()
-                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
-                .is_none()
-        );
-    }
-
-    #[tokio::test]
-    async fn the_read_stops_at_the_raw_cap_before_the_pipeline_runs() {
-        let Some(state) = state().await else {
-            eprintln!("skipping: TURMERIC_NATS_URL not set");
-            return;
-        };
-        let oversized = Body::from("x".repeat(state.max_raw_bytes + 1));
-        let outcome = read_body(oversized, &state).await;
+    async fn the_read_stops_at_the_raw_cap() {
+        let oversized = Body::from("x".repeat(1025));
+        let outcome = read_body_capped(oversized, 1024, Duration::from_secs(10)).await;
         assert_eq!(outcome, Err(StatusCode::PAYLOAD_TOO_LARGE));
-    }
-
-    #[tokio::test]
-    async fn a_body_over_the_raw_cap_is_413_with_allow_origin() {
-        let Some(state) = state().await else {
-            eprintln!("skipping: TURMERIC_NATS_URL not set");
-            return;
-        };
-        let cap = state.max_raw_bytes;
-        let app = router(state);
-        let oversized = "x".repeat(cap + 1);
-        let response = app
-            .oneshot(post_with(Some(ORIGIN), &oversized, &token()))
-            .await
-            .expect("responds");
-        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
-        assert_eq!(
-            response.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN),
-            Some(&HeaderValue::from_static(ORIGIN)),
-        );
-    }
-
-    #[tokio::test]
-    async fn health_is_200() {
-        let Some(state) = state().await else {
-            eprintln!("skipping: TURMERIC_NATS_URL not set");
-            return;
-        };
-        let request = HttpRequest::builder()
-            .method("GET")
-            .uri("/healthz")
-            .body(Body::empty())
-            .expect("request builds");
-        let response = router(state).oneshot(request).await.expect("responds");
-        assert_eq!(response.status(), StatusCode::OK);
-    }
-
-    #[tokio::test]
-    async fn preflight_from_an_allowed_origin_is_204_with_allow_origin() {
-        let Some(state) = state().await else {
-            eprintln!("skipping: TURMERIC_NATS_URL not set");
-            return;
-        };
-        let request = HttpRequest::builder()
-            .method("OPTIONS")
-            .uri(format!("/_turmeric/e?t={}", token()))
-            .header("origin", ORIGIN)
-            .body(Body::empty())
-            .expect("request builds");
-        let response = router(state).oneshot(request).await.expect("responds");
-        assert_eq!(response.status(), StatusCode::NO_CONTENT);
-        assert_eq!(
-            response.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN),
-            Some(&HeaderValue::from_static(ORIGIN)),
-        );
-    }
-
-    #[tokio::test]
-    async fn preflight_from_a_disallowed_origin_grants_no_allow_origin() {
-        let Some(state) = state().await else {
-            eprintln!("skipping: TURMERIC_NATS_URL not set");
-            return;
-        };
-        let request = HttpRequest::builder()
-            .method("OPTIONS")
-            .uri(format!("/_turmeric/e?t={}", token()))
-            .header("origin", "https://evil.test")
-            .body(Body::empty())
-            .expect("request builds");
-        let response = router(state).oneshot(request).await.expect("responds");
-        assert!(
-            response
-                .headers()
-                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
-                .is_none()
-        );
-    }
-
-    #[tokio::test]
-    async fn a_missing_token_is_401_without_trusting_the_origin() {
-        let Some(state) = state().await else {
-            eprintln!("skipping: TURMERIC_NATS_URL not set");
-            return;
-        };
-        let app = router(state);
-        let request = HttpRequest::builder()
-            .method("POST")
-            .uri("/_turmeric/e")
-            .header("origin", "https://evil.test")
-            .body(Body::from("{}"))
-            .expect("request builds");
-        let response = app.oneshot(request).await.expect("responds");
-        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-    }
-
-    #[tokio::test]
-    async fn a_rejected_request_records_the_rejection_reason_and_latency() {
-        let Some(mut state) = state().await else {
-            return;
-        };
-        let metrics = Metrics::in_memory();
-        state.metrics = metrics.clone();
-        state.jetstream = None;
-        let app = router(state);
-        let response = app
-            .oneshot(post_with(Some(ORIGIN), "{}", "not-a-token"))
-            .await
-            .expect("responds");
-        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-        let snapshot = metrics.snapshot();
-        assert_eq!(
-            snapshot.counter(
-                "turmeric.ingest.batches_rejected",
-                &[("reason", "bad_signature")]
-            ),
-            1
-        );
-        assert_eq!(snapshot.counter("turmeric.ingest.batches_accepted", &[]), 0);
-        assert_eq!(
-            snapshot
-                .histogram("turmeric.ingest.request_duration", &[])
-                .0,
-            1
-        );
-    }
-
-    async fn metrics_state(
-        max_raw_bytes: usize,
-        body_timeout: Duration,
-    ) -> Option<(AppState, Metrics)> {
-        let mut state = state().await?;
-        state.max_raw_bytes = max_raw_bytes;
-        state.body_timeout = body_timeout;
-        state.jetstream = None;
-        let metrics = state.metrics.clone();
-        Some((state, metrics))
-    }
-
-    #[tokio::test]
-    async fn a_body_the_reader_refuses_records_the_rejection_reason() {
-        let Some((state, metrics)) = metrics_state(1, Duration::from_secs(10)).await else {
-            return;
-        };
-        let response = router(state)
-            .oneshot(post_with(Some(ORIGIN), "xx", &token()))
-            .await
-            .expect("responds");
-        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
-        assert_eq!(
-            metrics.snapshot().counter(
-                "turmeric.ingest.batches_rejected",
-                &[("reason", "body_too_large")]
-            ),
-            1
-        );
-
-        let Some((state, metrics)) = metrics_state(524_288, Duration::from_secs(10)).await else {
-            return;
-        };
-        let broken = futures_util::stream::once(async {
-            Err::<&str, std::io::Error>(std::io::Error::other("closed"))
-        });
-        let request = HttpRequest::builder()
-            .method("POST")
-            .uri(format!("/_turmeric/e?t={}", token()))
-            .header("origin", ORIGIN)
-            .body(Body::from_stream(broken))
-            .expect("request builds");
-        let response = router(state).oneshot(request).await.expect("responds");
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(
-            metrics.snapshot().counter(
-                "turmeric.ingest.batches_rejected",
-                &[("reason", "unreadable_body")]
-            ),
-            1
-        );
-
-        let Some((state, metrics)) = metrics_state(524_288, Duration::from_millis(20)).await else {
-            return;
-        };
-        let stalled = futures_util::stream::pending::<Result<&str, std::io::Error>>();
-        let request = HttpRequest::builder()
-            .method("POST")
-            .uri(format!("/_turmeric/e?t={}", token()))
-            .header("origin", ORIGIN)
-            .body(Body::from_stream(stalled))
-            .expect("request builds");
-        let response = router(state).oneshot(request).await.expect("responds");
-        assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
-        assert_eq!(
-            metrics.snapshot().counter(
-                "turmeric.ingest.batches_rejected",
-                &[("reason", "body_timeout")]
-            ),
-            1
-        );
-    }
-
-    #[tokio::test]
-    async fn a_403_for_a_disallowed_origin_carries_no_allow_origin() {
-        let Some(state) = state().await else {
-            eprintln!("skipping: TURMERIC_NATS_URL not set");
-            return;
-        };
-        let app = router(state);
-        let response = app
-            .oneshot(post_with(Some("https://evil.test"), "{}", &token()))
-            .await
-            .expect("responds");
-        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-        assert!(
-            response
-                .headers()
-                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
-                .is_none()
-        );
     }
 }

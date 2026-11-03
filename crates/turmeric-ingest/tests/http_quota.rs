@@ -192,7 +192,7 @@ async fn world_with_capacity(
     ));
     let ingest = handler::router(state(
         &projects,
-        Some(js.clone()),
+        js.clone(),
         1024 * 1024,
         metrics.clone(),
         quota.clone(),
@@ -229,7 +229,7 @@ async fn world_with_capacity(
 #[allow(clippy::too_many_arguments)]
 fn state(
     projects: &Arc<ProjectCache>,
-    jetstream: Option<async_nats::jetstream::Context>,
+    jetstream: async_nats::jetstream::Context,
     max_payload: usize,
     metrics: turmeric_telemetry::Metrics,
     quota: Arc<Adapter>,
@@ -267,10 +267,10 @@ fn state(
         metrics,
         objects,
         replay,
-        quota: Some(quota),
-        replay_quota: Some(Arc::new(turmeric_ingest::replay_quota::Adapter::new(
+        quota,
+        replay_quota: Arc::new(turmeric_ingest::replay_quota::Adapter::new(
             evaluator, clock, retention,
-        ))),
+        )),
     }
 }
 

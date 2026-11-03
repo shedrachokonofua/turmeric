@@ -957,8 +957,7 @@ mod tests {
     use turmeric_telemetry::Metrics;
 
     use super::*;
-    use crate::quota::{ReadFuture, Source};
-    use turmeric_protocol::usage::{DayRange, Evidence, Quota, Usage};
+    use crate::quota::Unlimited;
 
     struct Time(AtomicI64);
     impl Clock for Time {
@@ -967,26 +966,7 @@ mod tests {
         }
     }
 
-    struct Unlimited;
-    impl Source for Unlimited {
-        fn settings(&self, _: Uuid) -> ReadFuture<'_, Quota> {
-            Box::pin(async { Ok(Quota::default()) })
-        }
 
-        fn evidence<'a>(
-            &'a self,
-            _: &'a str,
-            _: DayRange,
-            _: &'a [Contribution],
-        ) -> ReadFuture<'a, Evidence> {
-            Box::pin(async {
-                Ok(Evidence {
-                    usage: Usage::default(),
-                    visible: vec![],
-                })
-            })
-        }
-    }
 
     fn validated(at: DateTime<Utc>, body: &Value) -> Validated {
         let body = serde_json::to_vec(body).unwrap();

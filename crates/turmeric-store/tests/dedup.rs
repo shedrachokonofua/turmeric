@@ -5,6 +5,7 @@
 //! tests) these print a skip notice and return. With `TURMERIC_REQUIRE_SERVICES=1`
 //! they panic instead, so CI cannot pass by skipping.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_nats::jetstream;
@@ -15,6 +16,10 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::Mutex;
 use turmeric_control::{Actor, Control, NewProject, ProjectSettings, RetentionCache};
+use turmeric_ingest::batch_quota::Adapter;
+use turmeric_ingest::quota::{Clock, Evaluator, Unlimited, UtcClock};
+use turmeric_ingest::replay_quota::Adapter as ReplayAdapter;
+use turmeric_ingest::retention::Retention;
 use turmeric_ingest::stream::{self, StreamSettings};
 use turmeric_protocol::{
     STREAM_NAME, SubjectKind, ingest_subject,
@@ -623,23 +628,30 @@ async fn durable_warnings_survive_retries_without_payload_or_duplicate_rows() {
         Control::connect(&database).await.expect("connects control"),
     ));
     let metrics = turmeric_telemetry::Metrics::in_memory();
+    let clock: Arc<dyn Clock> = Arc::new(UtcClock);
+    let evaluator = Arc::new(Evaluator::new(Arc::new(Unlimited), clock.clone()));
+    let retention = Arc::new(Retention::new(1 << 20, metrics.clone()));
     let mut state = turmeric_ingest::handler::AppState {
-        limits: std::sync::Arc::new(turmeric_ingest::pipeline::Limits {
+        limits: Arc::new(turmeric_ingest::pipeline::Limits {
             max_raw_bytes: 1024,
             max_decompressed_bytes: 1024,
             max_events_per_batch: 10,
             max_json_depth: 32,
         }),
         projects: projects_cache,
-        jetstream: None,
+        jetstream: js.clone(),
         body_timeout: Duration::from_secs(1),
         max_raw_bytes: 1024,
-        max_payload: 1024,
+        max_payload: 1,
         metrics: metrics.clone(),
         objects: None,
         replay: None,
-        quota: None,
-        replay_quota: None,
+        quota: Arc::new(Adapter::new(
+            evaluator.clone(),
+            clock.clone(),
+            retention.clone(),
+        )),
+        replay_quota: Arc::new(ReplayAdapter::new(evaluator, clock, retention)),
     };
     let warning = turmeric_ingest::warnings::decision(
         project.clone(),
@@ -653,7 +665,7 @@ async fn durable_warnings_survive_retries_without_payload_or_duplicate_rows() {
         turmeric_ingest::warnings::emit(&state, &warning)
             .await
             .is_err(),
-        "a missing NATS connection must fail the decision"
+        "a warning over the wire cap must fail the decision"
     );
     assert_eq!(
         metrics
@@ -664,7 +676,7 @@ async fn durable_warnings_survive_retries_without_payload_or_duplicate_rows() {
 
     // Two attempts of the same logical decision: telemetry counts both, the
     // stream's message id keeps one message, so the worker stores one row.
-    state.jetstream = Some(js.clone());
+    state.max_payload = 1024;
     for _ in 0..2 {
         turmeric_ingest::warnings::emit(&state, &warning)
             .await
