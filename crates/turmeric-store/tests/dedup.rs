@@ -1840,7 +1840,7 @@ async fn stored_mapping(client: &Client, project: &str) -> StoredMapping {
     client
         .query("SELECT version, expire_at FROM turmeric.person_distinct_id FINAL WHERE project_id = ? AND distinct_id = 'u1'")
         .bind(project)
-        .fetch_one()
+        .fetch_one::<StoredMapping>()
         .await
         .expect("reads the u1 identity mapping")
 }
