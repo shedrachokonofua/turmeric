@@ -92,42 +92,59 @@ struct Record {
 /// migrators cannot interleave schema changes. Safe to run again and from
 /// several callers at once; a recorded version whose file changed is an error.
 ///
+/// The lock is session-scoped. Ownership is rechecked before every ClickHouse
+/// statement and before each migration is recorded: a backend that dies
+/// releases the lock, and the next statement then fails instead of continuing
+/// after another migrator has taken it.
+///
 /// A migration with version > 10 must not contain `DROP VIEW` or `DROP TABLE`:
 /// change a `TO`-table materialized view with
 /// `ALTER TABLE turmeric.<mv> MODIFY QUERY ...`, which keeps writers live.
 /// `migrations_after_010_do_not_drop_views` enforces the rule.
 pub async fn migrate(client: &Client, control: &Control) -> Result<()> {
-    let lock = control
+    let mut lock = control
         .lock_migrations()
         .await
         .context("acquiring the schema migration lock")?;
-    match apply(client).await {
+    match apply(client, &mut lock).await {
         Ok(()) => {
-            lock.commit()
+            lock.unlock()
                 .await
                 .context("releasing the schema migration lock")?;
             Ok(())
         }
         Err(error) => {
-            lock.rollback()
-                .await
-                .context("releasing the schema migration lock")?;
+            if let Err(release) = lock.unlock().await {
+                tracing::warn!(
+                    error = %format!("{release:#}"),
+                    "releasing the schema migration lock failed"
+                );
+            }
             Err(error)
         }
     }
 }
 
-async fn apply(client: &Client) -> Result<()> {
+async fn apply(client: &Client, lock: &mut turmeric_control::MigrationLock) -> Result<()> {
+    lock.ensure()
+        .await
+        .context("confirming the schema migration lock")?;
     client
         .query("CREATE DATABASE IF NOT EXISTS turmeric")
         .execute()
         .await
         .context("creating database turmeric")?;
+    lock.ensure()
+        .await
+        .context("confirming the schema migration lock")?;
     client
         .query(SCHEMA_MIGRATIONS_DDL)
         .execute()
         .await
         .context("creating turmeric.schema_migrations")?;
+    lock.ensure()
+        .await
+        .context("confirming the schema migration lock")?;
     let applied: Vec<Applied> = client
         .query("SELECT version, checksum FROM turmeric.schema_migrations FINAL")
         .fetch_all()
@@ -145,12 +162,18 @@ async fn apply(client: &Client) -> Result<()> {
             continue;
         }
         for statement in statements(migration.sql) {
+            lock.ensure()
+                .await
+                .context("confirming the schema migration lock")?;
             client
                 .query(statement)
                 .execute()
                 .await
                 .with_context(|| format!("applying {}: {statement}", migration.name))?;
         }
+        lock.ensure()
+            .await
+            .context("confirming the schema migration lock")?;
         let record = Record {
             version: migration.version,
             name: migration.name.to_owned(),

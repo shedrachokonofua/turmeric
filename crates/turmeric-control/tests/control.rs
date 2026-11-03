@@ -297,3 +297,34 @@ async fn adding_a_key_leaves_it_inactive_until_rotation() -> Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn the_migration_lock_survives_a_commit_and_unlock_releases_it() {
+    let Some(control) = control().await else {
+        eprintln!("skipping migration lock against Postgres");
+        return;
+    };
+    let mut held = control
+        .lock_migrations()
+        .await
+        .expect("acquires the migration lock");
+    held.ensure()
+        .await
+        .expect("the holder still owns the lock");
+    // A commit on another connection must not release a session lock, and a
+    // second locker must wait rather than proceed alongside the holder.
+    let racing = control.clone();
+    let waiter = tokio::spawn(async move { racing.lock_migrations().await });
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(
+        !waiter.is_finished(),
+        "a second locker acquired the lock while it was held"
+    );
+    held.unlock().await.expect("releases the migration lock");
+    let mut second = waiter
+        .await
+        .expect("waiter task")
+        .expect("acquires after release");
+    second.ensure().await.expect("the new holder owns the lock");
+    second.unlock().await.expect("releases the second lock");
+}

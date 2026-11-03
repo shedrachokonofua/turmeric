@@ -598,16 +598,20 @@ Codecs: ZSTD and `LowCardinality`. Retention: per-row `TTL expire_at`, with an o
 
 Schema migrations are embedded in `turmeric-store` and applied in version
 order. `turmeric migrate`, the Helm pre-install/pre-upgrade job and
-`turmeric bootstrap clickhouse-sync` hold the same Postgres advisory lock as
-the control-plane migrations, so concurrent migrators cannot interleave DDL.
+`turmeric bootstrap clickhouse-sync` hold the same session-level Postgres
+advisory lock as the control-plane migrations, rechecked before every
+ClickHouse statement, so concurrent migrators cannot interleave DDL and a
+migrator whose database connection dies stops instead of continuing after
+another has taken the lock.
 Every migration after `010_identity.sql` must not contain `DROP VIEW` or
 `DROP TABLE`; the migrator's unit test enforces that rule. Change a `TO`-table
 materialized view with `ALTER TABLE turmeric.<mv> MODIFY QUERY ...`, which is
 atomic for writers and loses no rows inserted while it runs. A migration that
 cannot be atomic — a destructive table change or an online backfill — requires
-pausing writers: scale the `worker` Deployment to zero before the upgrade and
-let the new revision restore its configured replicas afterwards. The chart
-README records the exact procedure. `009_usage_evidence.sql` predates the rule;
+pausing writers: scale the `worker` Deployment to zero, wait until its pods
+are deleted (a terminating pod still finishes the insert it already pulled),
+and only then upgrade. The new revision restores the configured replicas. The
+chart README records the exact procedure. `009_usage_evidence.sql` predates the rule;
 it is the last view-replacing migration and still requires writers paused.
 
 Frustration migration `004_frustration.sql` adds per-signal session counters
