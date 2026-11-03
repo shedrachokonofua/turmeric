@@ -1213,13 +1213,17 @@ Property-rule and lookup-table names are derived event-property names, reference
   start an attempt and the farthest reached level wins per person. `strict`
   uses `strict_order` and `strict_deduplication`, partitioned at every entry
   event so a repeated entry cannot bridge an older partial sequence. Repeated
-  non-entry steps interrupt the chain. Ordered and strict funnels with
-  repeated event names return Unsupported: native `windowFunnel` can match
-  one occurrence to multiple ordered steps or stop strict sequences early,
-  and strict partitioning confuses repeated entry steps with retries. Two
-  sequential steps naming the same event, or the same definition behind a
-  virtual event and an action, are the same shape and also return Unsupported.
-  Unrelated events break a strict chain; repeated entries start new attempts.
+  non-entry steps interrupt the chain. Ordered and strict funnels reject any
+  two steps whose expanded predicates can match the same raw event name:
+  repeated labels, the same definition behind a virtual event and an action,
+  and a virtual event or action whose matcher covers another step's event are
+  all Unsupported. Native `windowFunnel` can otherwise match one occurrence to
+  multiple ordered steps (and the detailed path would locate only the first),
+  or stop strict sequences early while strict partitioning confuses repeated
+  entry steps with retries. The overlap test is conservative: two definitions
+  that can match the same event name are rejected even when their filters
+  happen to be disjoint. Unrelated events break a strict chain; repeated
+  entries start new attempts.
   With options, the compiler evaluates the same `windowFunnel` aggregate as a
   prefix window and uses one canonical row order, whole second then step index
   then UUID, both for the level and for locating each matched step, so adding
@@ -1254,11 +1258,17 @@ Property-rule and lookup-table names are derived event-property names, reference
   booleans and nulls do not coerce, and a missing or JSON-null value never
   holds. The first step with a different value ends the chain at the previous
   step; a missing or null value on the entry step means the person did not
-  convert. Person and group property references are Unsupported.
+  convert. For an unordered funnel the chronological entry is the earliest
+  matched occurrence, and every matched step, including input step 1, is
+  compared with that occurrence's value, so a mismatch at step 1 ends the
+  chain before it starts. Person and group property references are
+  Unsupported.
 
   `breakdown` is an event or person property. Ordered and strict funnels
   attribute the entrant by the winning attempt's entry event value; an
-  unordered funnel uses its earliest matched occurrence. A person breakdown
+  unordered funnel uses its earliest matched occurrence, ordered by whole
+  second and then UUID, and takes the dimension from that same row. A person
+  breakdown
   reads the latest nonempty `person_properties` snapshot by `(ts, uuid)` per
   resolved identity, independent of the chart window, exactly as Trends does.
   Dimensions keep the typed JSON value, distinguish missing from a JSON null,
@@ -1281,11 +1291,13 @@ Property-rule and lookup-table names are derived event-property names, reference
   and, on a tie, the earliest entry; inside the attempt each level's first row
   is the matched step, and every row must continue the expected step sequence.
   Unordered funnels take the earliest event reaching the maximum prefix and,
-  inside its half-open window, the earliest occurrence of each step. Ordered
-  and strict funnels measure from matched step 1, so their entry step is zero;
-  an unordered funnel measures from its earliest matched occurrence.
-  Same-second steps share one timestamp, so their step delay is zero.
-  Unreached steps have null timing.
+  inside its half-open window, the earliest occurrence of each step, ordered
+  by whole second and then UUID. Ordered and strict funnels measure from
+  matched step 1, so their entry step is zero; an unordered funnel measures
+  from its earliest matched occurrence. Same-second steps share one timestamp,
+  so their step delay is zero. When requested, both timing fields are present
+  for every step: an unreached step is an explicit null, while a plain funnel
+  without `time_to_convert` omits them.
 
   The result is `QueryResult::Funnels(FunnelsResult)`, serialized without an
   envelope or kind tag as `{"steps": [...]}`. Each entry of `steps` has the
