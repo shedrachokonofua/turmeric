@@ -304,13 +304,7 @@ async fn a_valid_post_is_200_and_lands_on_the_stream_with_its_subject_and_msg_id
     assert_eq!(snapshot.counter("turmeric.ingest.events_accepted", &[]), 1);
     assert_eq!(
         snapshot
-            .histogram("turmeric.nats.publish_duration", &[("stage", "submit")])
-            .0,
-        1
-    );
-    assert_eq!(
-        snapshot
-            .histogram("turmeric.nats.publish_duration", &[("stage", "puback")])
+            .histogram("turmeric.nats.publish_duration", &[("stage", "publish")])
             .0,
         1
     );
