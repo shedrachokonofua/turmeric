@@ -44,7 +44,7 @@
 //! | `turmeric.ingest.batches_rejected` | counter | `reason` = `Rejection::error_key()` | ingest: every rejection |
 //! | `turmeric.ingest.warnings` | counter | `project`, `reason` | ingest: warning PubAck received (request attempts, including retries) |
 //! | `turmeric.ingest.request_duration` | histogram (s) | — | ingest: `POST /_turmeric/e` handling |
-//! | `turmeric.nats.publish_duration` | histogram (s) | `stage` = `submit`/`puback` | ingest: NATS publish + `PubAck` waits |
+//! | `turmeric.nats.publish_duration` | histogram (s) | `stage` = `publish` | ingest: accepted batch publish + `PubAck` waits |
 //! | `turmeric.ingest.quota_retained_bytes` | gauge | — | ingest: accounted bytes in the process-wide quota retention budget |
 //! | `turmeric.ch_writer.consumer_lag` | gauge | `consumer` | worker: pending (`num_pending`) polled from consumer info |
 //! | `turmeric.clickhouse.insert_duration` | histogram (s) | — | worker: one `insert_batch` call |
@@ -748,8 +748,8 @@ impl Metrics {
         );
     }
 
-    /// One NATS publish wait: `stage` is `"submit"` (until the publish is
-    /// queued) or `"puback"` (until the stream's `PubAck`).
+    /// One accepted batch's serial NATS publication and `PubAck` waits.
+    /// `stage` is `"publish"`.
     pub fn record_nats_publish(&self, stage: &str, duration: Duration) {
         let Some(instruments) = self.recorder.instruments() else {
             return;
