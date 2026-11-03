@@ -73,7 +73,9 @@ if [ -z "$password" ] && { [ ! -s "$manifest" ] || ! grep -q "\"$ch_project_id\"
 fi
 if [ -n "$password" ]; then
     umask 077
-    printf '{"projects":{"%s":{"password":"%s"}}}\n' "$ch_project_id" "$password" > "$manifest"
+    staging="$manifest.new"
+    printf '{"projects":{"%s":{"password":"%s"}}}\n' "$ch_project_id" "$password" > "$staging"
+    mv "$staging" "$manifest"
     printf 'wrote reader manifest %s; a running API reloads it before the next project read\n' "$manifest"
 else
     printf 'reader credentials in %s are unchanged; a running API keeps using them\n' "$manifest"

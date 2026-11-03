@@ -1,5 +1,5 @@
 import { spawn, execFileSync, type ChildProcess } from "node:child_process";
-import { mkdirSync, openSync, closeSync, existsSync, writeFileSync } from "node:fs";
+import { mkdirSync, openSync, closeSync, existsSync, writeFileSync, renameSync } from "node:fs";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
@@ -69,7 +69,12 @@ export default async function globalSetup() {
     // after clickhouse-sync prints the provisioned passwords. This exercises
     // credential replacement without a process restart.
     const manifest = resolve(dir, "reader-credentials.json");
-    writeFileSync(manifest, JSON.stringify({ projects: {} }), { mode: 0o600 });
+    const writeManifest = (body: unknown) => {
+      const staging = `${manifest}.staging`;
+      writeFileSync(staging, JSON.stringify(body), { mode: 0o600 });
+      renameSync(staging, manifest);
+    };
+    writeManifest({ projects: {} });
     process.env.TURMERIC_CLICKHOUSE_READERS = manifest;
     const roles = ["ingest", "worker", "api"] as const;
     const spawnRole = (role: (typeof roles)[number]) => {
@@ -93,12 +98,12 @@ export default async function globalSetup() {
       throw new Error("clickhouse-sync did not provision both projects");
     }
     // Passwords stay in this temporary file and env; the API reloads it.
-    writeFileSync(manifest, JSON.stringify({
+    writeManifest({
       projects: {
         [PROJECT.chProjectId]: { password: passwordA },
         [chProjectB]: { password: passwordB },
       },
-    }), { mode: 0o600 });
+    });
     process.env.TURMERIC_E2E_TOKEN = execFileSync(binary, ["--config", config, "token", "mint", "--project", PROJECT.slug, "--origin", PROJECT.origins[0]!, "--session-id", randomUUID()], { encoding: "utf8", timeout: 10000 }).trim();
     for (const mode of ["enabled", "failure", "disabled", "cookieless"]) {
       process.env[`TURMERIC_E2E_TOKEN_${mode}`] = execFileSync(binary, ["--config", config, "token", "mint", "--project", PROJECT.slug, "--origin", PROJECT.origins[0]!, "--session-id", randomUUID()], { encoding: "utf8", timeout: 10000 }).trim();
