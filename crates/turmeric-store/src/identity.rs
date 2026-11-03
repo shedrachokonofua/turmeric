@@ -196,7 +196,7 @@ pub(crate) async fn process(
             && existing.is_none()
             && current
                 .iter()
-                .filter(|(id, row)| row.person_id == pair.person && *id != pair.person)
+                .filter(|(id, row)| row.person_id == pair.person && **id != pair.person)
                 .count() as u64
                 >= MAX_ALIASES
         {
