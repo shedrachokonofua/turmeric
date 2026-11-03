@@ -1062,6 +1062,76 @@ mod tests {
         assert_eq!(retention.retained_bytes(), 0);
     }
 
+    /// A client disconnect drops the `prepare` future at its first suspension
+    /// point. The registration has to go with that future, or each cancelled
+    /// admission on a new session leaves an entry for the life of the process.
+    #[tokio::test]
+    async fn a_cancelled_admission_leaves_no_registry_state() {
+        let (_, _, adapter) = fixture(1 << 20);
+        let adapter = Arc::new(adapter);
+        let project = Uuid::new_v4();
+        for i in 0..50 {
+            let (entered, mut entered_rx) = tokio::sync::mpsc::unbounded_channel();
+            let head = Gated {
+                entered,
+                release: Arc::new(tokio::sync::Notify::new()),
+            };
+            let mut cancelled = chunk(Uuid::new_v4(), at(1_000), at(1_000), at(1_001), "a");
+            cancelled.session_id = format!("s{i}");
+            let task = {
+                let adapter = Arc::clone(&adapter);
+                tokio::spawn(async move { adapter.prepare(project, cancelled, &head).await })
+            };
+            entered_rx.recv().await.expect("prepare reached HEAD");
+            assert_eq!(adapter.debug_inflight(), 1);
+            task.abort();
+            assert!(matches!(task.await, Err(error) if error.is_cancelled()));
+        }
+        assert_eq!(adapter.debug_inflight(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_shred_flag_does_not_outlive_a_cancelled_admission() {
+        let (clock, retention, adapter) = fixture(1 << 20);
+        let adapter = Arc::new(adapter);
+        let project = Uuid::new_v4();
+        let (entered, mut entered_rx) = tokio::sync::mpsc::unbounded_channel();
+        let head = Gated {
+            entered,
+            release: Arc::new(tokio::sync::Notify::new()),
+        };
+        let task = {
+            let adapter = Arc::clone(&adapter);
+            let uploading = chunk(Uuid::new_v4(), at(1_000), at(1_000), at(1_001), "a");
+            tokio::spawn(async move { adapter.prepare(project, uploading, &head).await })
+        };
+        entered_rx.recv().await.expect("prepare reached HEAD");
+        adapter.note_shredded("p", "s", clock.now());
+        task.abort();
+        assert!(matches!(task.await, Err(error) if error.is_cancelled()));
+        assert_eq!(adapter.debug_inflight(), 0);
+
+        // The notice flagged the admission that was in flight, and that one is
+        // gone. A later admission for the same session is not flagged, so its
+        // entry stays.
+        let later = Uuid::new_v4();
+        adapter
+            .prepare(
+                project,
+                chunk(later, at(1_000), at(1_000), at(1_001), "b"),
+                &Absent,
+            )
+            .await
+            .unwrap();
+        assert!(
+            retention
+                .replay(&Key::replay(project, "p", later), clock.now())
+                .is_some(),
+            "a flag from a cancelled admission reached a later one"
+        );
+        assert_eq!(adapter.debug_inflight(), 0);
+    }
+
     #[test]
     fn shred_notices_leave_no_state_when_nothing_is_in_flight() {
         let (clock, retention, adapter) = fixture(1 << 20);
