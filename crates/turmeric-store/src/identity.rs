@@ -1,7 +1,9 @@
 //! Read-time identity. Writes require a cross-process project lock, not dictionary
 //! reads: dictionaries are eventually refreshed and cannot enforce merge guards.
+use std::collections::HashMap;
+
 use anyhow::{Context as _, Result};
-use chrono::{TimeDelta, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use clickhouse::Client;
 use serde::{Deserialize, Serialize};
 use turmeric_protocol::ingested::IngestedBatch;
@@ -22,6 +24,8 @@ fn placeholder(id: &str) -> bool {
 struct Mapping {
     distinct_id: String,
     person_id: String,
+    #[serde(with = "clickhouse::serde::chrono::datetime")]
+    expire_at: DateTime<Utc>,
 }
 
 #[derive(clickhouse::Row, Serialize)]
@@ -31,16 +35,43 @@ struct Row<'a> {
     person_id: &'a str,
     version: u64,
     #[serde(with = "clickhouse::serde::chrono::datetime")]
-    expire_at: chrono::DateTime<Utc>,
+    expire_at: DateTime<Utc>,
+}
+
+/// One distinct `(anon, person)` pair a batch asks for, with the latest event
+/// timestamp that asks for it.
+struct Pair<'a> {
+    anon: &'a str,
+    person: &'a str,
+    ts: DateTime<Utc>,
+}
+
+/// A distinct ID's row as this batch sees it: a `FINAL` row it read, or one it
+/// has accepted earlier in the same batch.
+#[derive(Clone, Copy)]
+struct Current<'a> {
+    person_id: &'a str,
+    expire_at: DateTime<Utc>,
+}
+
+fn expiry(ts: DateTime<Utc>, retention: TimeDelta) -> Result<DateTime<Utc>> {
+    ts.checked_add_signed(retention)
+        .context("identity expiry out of range")
 }
 
 pub(crate) async fn process(
     client: &Client,
     pool: &sqlx::PgPool,
     batch: &IngestedBatch,
+    token: &str,
     retention_days: u32,
     metrics: &Metrics,
 ) -> Result<()> {
+    let retention = TimeDelta::try_days(i64::from(retention_days))
+        .context("project.retention_days is out of range")?;
+    // Collect first: one lock, one FINAL read and one insert per message. A
+    // pair's latest timestamp sets its expiry.
+    let mut pairs: Vec<Pair<'_>> = Vec::new();
     for event in &batch.events {
         if event
             .properties
@@ -78,62 +109,154 @@ pub(crate) async fn process(
                 metrics.record_identity_rejected("placeholder");
                 continue;
             }
-            let mut tx = pool.begin().await?;
-            sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 127))")
-                .bind(&batch.project_id)
-                .execute(&mut *tx)
-                .await?;
-            // Fresh FINAL reads under the lock include every prior committed insert,
-            // including redelivery after a crash between ClickHouse and Postgres.
-            let mappings = client.query("SELECT distinct_id, person_id FROM turmeric.person_distinct_id FINAL WHERE project_id = ? AND expire_at > now() AND (distinct_id IN (?, ?) OR person_id = ?)")
-            .bind(&batch.project_id).bind(anon).bind(person).bind(person).fetch_all::<Mapping>().await?;
-            let existing = mappings.iter().find(|row| row.distinct_id == anon);
-            let target = mappings.iter().find(|row| row.distinct_id == person);
-            let reason = if (anon != person
-                && existing.is_some_and(|row| row.person_id == row.distinct_id))
-                || target.is_some_and(|row| row.person_id != person)
+            if let Some(pair) = pairs
+                .iter_mut()
+                .find(|pair| pair.anon == anon && pair.person == person)
             {
-                Some("already_person")
-            } else if existing.is_some_and(|row| row.person_id != person) {
-                Some("already_aliased")
-            } else if anon != person
-                && existing.is_none()
-                && mappings
-                    .iter()
-                    .filter(|row| row.person_id == person && row.distinct_id != person)
-                    .count() as u64
-                    >= MAX_ALIASES
-            {
-                Some("merge_cap")
+                pair.ts = pair.ts.max(event.ts);
             } else {
-                None
-            };
-            if let Some(reason) = reason {
-                metrics.record_identity_rejected(reason);
-                continue;
+                pairs.push(Pair {
+                    anon,
+                    person,
+                    ts: event.ts,
+                });
             }
-            let expire_at = event
-                .ts
-                .checked_add_signed(TimeDelta::days(i64::from(retention_days)))
-                .context("identity expiry out of range")?;
-            let version = u64::try_from(Utc::now().timestamp_micros())?;
-            let mut insert = client
-                .insert_unescaped::<Row<'_>>("turmeric.person_distinct_id")
-                .await?;
-            for id in std::iter::once(person).chain((anon != person).then_some(anon)) {
-                insert
-                    .write(&Row {
-                        project_id: &batch.project_id,
-                        distinct_id: id,
-                        person_id: person,
-                        version,
-                        expire_at,
-                    })
-                    .await?;
-            }
-            insert.end().await?;
-            tx.commit().await?;
         }
     }
+    if pairs.is_empty() {
+        return Ok(());
+    }
+
+    let mut ids: Vec<&str> = Vec::with_capacity(pairs.len() * 2);
+    for pair in &pairs {
+        for id in [pair.anon, pair.person] {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+    }
+    let placeholders = vec!["?"; ids.len()].join(", ");
+
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 127))")
+        .bind(&batch.project_id)
+        .execute(&mut *tx)
+        .await?;
+    // Fresh FINAL reads under the lock include every prior committed insert,
+    // including redelivery after a crash between ClickHouse and Postgres. One
+    // scan covers every candidate ID and every alias of every person.
+    let mut query = client
+        .query(&format!(
+            "SELECT distinct_id, person_id, expire_at FROM turmeric.person_distinct_id FINAL \
+             WHERE project_id = ? AND expire_at > now() \
+             AND (distinct_id IN ({placeholders}) OR person_id IN ({placeholders}))"
+        ))
+        .bind(&batch.project_id);
+    for id in &ids {
+        query = query.bind(*id);
+    }
+    for id in &ids {
+        query = query.bind(*id);
+    }
+    let mappings = query.fetch_all::<Mapping>().await?;
+    let mut current: HashMap<&str, Current<'_>> = HashMap::with_capacity(mappings.len());
+    for mapping in &mappings {
+        current.insert(
+            &mapping.distinct_id,
+            Current {
+                person_id: &mapping.person_id,
+                expire_at: mapping.expire_at,
+            },
+        );
+    }
+
+    let version = u64::try_from(Utc::now().timestamp_micros())?;
+    let mut rows: Vec<Row<'_>> = Vec::new();
+    // Guards see the rows accepted earlier in this batch, exactly as the
+    // per-event implementation saw its own committed writes.
+    for pair in &pairs {
+        let existing = current.get(pair.anon).copied();
+        // An unchanged mapping with enough life left needs no rewrite.
+        if let Some(existing) = existing {
+            if existing.person_id == pair.person
+                && existing.expire_at >= expiry(pair.ts, retention)?
+            {
+                continue;
+            }
+        }
+        let target = current.get(pair.person).copied();
+        let reason = if (pair.anon != pair.person
+            && existing.is_some_and(|row| row.person_id == pair.anon))
+            || target.is_some_and(|row| row.person_id != pair.person)
+        {
+            Some("already_person")
+        } else if existing.is_some_and(|row| row.person_id != pair.person) {
+            Some("already_aliased")
+        } else if pair.anon != pair.person
+            && existing.is_none()
+            && current
+                .iter()
+                .filter(|(id, row)| row.person_id == pair.person && *id != pair.person)
+                .count() as u64
+                >= MAX_ALIASES
+        {
+            Some("merge_cap")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            metrics.record_identity_rejected(reason);
+            continue;
+        }
+        let expire_at = expiry(pair.ts, retention)?;
+        if pair.anon != pair.person {
+            rows.push(Row {
+                project_id: &batch.project_id,
+                distinct_id: pair.anon,
+                person_id: pair.person,
+                version,
+                expire_at,
+            });
+            current.insert(
+                pair.anon,
+                Current {
+                    person_id: pair.person,
+                    expire_at,
+                },
+            );
+        }
+        match current.get(pair.person).copied() {
+            Some(row) if row.person_id == pair.person && row.expire_at >= expire_at => {}
+            _ => {
+                rows.push(Row {
+                    project_id: &batch.project_id,
+                    distinct_id: pair.person,
+                    person_id: pair.person,
+                    version,
+                    expire_at,
+                });
+                current.insert(
+                    pair.person,
+                    Current {
+                        person_id: pair.person,
+                        expire_at,
+                    },
+                );
+            }
+        }
+    }
+
+    if !rows.is_empty() {
+        let mut insert = client
+            .insert_unescaped::<Row<'_>>("turmeric.person_distinct_id")
+            .await?
+            .with_setting("insert_deduplication_token", format!("{token}:identity"))
+            .with_setting("async_insert", "0");
+        for row in &rows {
+            insert.write(row).await?;
+        }
+        insert.end().await?;
+    }
+    tx.commit().await?;
     Ok(())
 }
