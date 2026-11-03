@@ -738,14 +738,13 @@ counting aggregate input blocks. Session usage follows session retention;
 channel counters persist. Neither read requires OPTIMIZE.
 
 `turmeric_protocol::usage::Quota::from(&ProjectSettings)` maps the four
-`max_*_per_day` settings and
-`exceeded` reports every daily limit the recorded usage has reached, in the
-§8.1 degradation order replay → network bodies → console → events. A future
-admission check reads `turmeric_protocol::usage::DayRange::today(now)` before
-admitting data and blocks
-when recorded usage is at or over a limit (`usage >= limit`): equality blocks
-because the cap is already consumed. The evaluator compares counters, not the
-size of the request being admitted, so enforcement must still choose how a
+`max_*_per_day` settings and `exceeded` reports every daily limit the recorded
+usage has reached, in the §8.1 degradation order replay → network bodies →
+console → events. A future admission check reads
+`turmeric_protocol::usage::DayRange::today(now)` before admitting data and
+blocks when recorded usage is at or over a limit (`usage >= limit`): equality
+blocks because the cap is already consumed. The evaluator compares counters,
+not the size of the request being admitted, so enforcement must still choose how a
 request that would cross a cap is handled. Limits are per UTC calendar day, not
 a rolling 24 hours; a project with no limit set is unlimited.
 
@@ -838,8 +837,8 @@ two-string project/ID key. Tenant dictionaries `person_identity_<project>` filte
 their source query to exactly one project and use a one-string tuple key.
 Both use `LIFETIME(MIN 1 MAX 5)` (seconds); identity and expiry are therefore
 eventually visible, not read-your-writes. The compiler helper
-`turmeric_protocol::identity::resolution_sql`
-returns `dictGetOrDefault` with the original ID as the missing-key fallback.
+`turmeric_protocol::identity::resolution_sql` returns `dictGetOrDefault` with
+the original ID as the missing-key fallback.
 Its ID argument is a compiler-owned SQL expression, never untrusted raw SQL.
 
 Dictionary lookups bypass row policies (§10/§22). On ClickHouse 26.6,

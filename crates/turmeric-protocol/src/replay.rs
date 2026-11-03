@@ -5,6 +5,7 @@
 //! state a caller must honour before writing plaintext.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::sync::Arc;
 
 use crate::replay_crypto::{self, CryptoError, DEK_LEN};
@@ -17,9 +18,17 @@ pub type KekLookup = Arc<dyn Fn(&str) -> Option<[u8; DEK_LEN]> + Send + Sync>;
 /// Constructed once from deployment secrets, then shared with the ingest and
 /// API roles. [`lookup`](Self::lookup) is the only KEK lookup builder, so both
 /// roles apply the same 32-byte rule.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct KekMap {
     keys: BTreeMap<String, Vec<u8>>,
+}
+
+impl fmt::Debug for KekMap {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KekMap")
+            .field("kids", &self.keys.keys().collect::<Vec<_>>())
+            .finish()
+    }
 }
 
 impl KekMap {
