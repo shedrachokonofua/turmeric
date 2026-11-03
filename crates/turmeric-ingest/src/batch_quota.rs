@@ -966,8 +966,6 @@ mod tests {
         }
     }
 
-
-
     fn validated(at: DateTime<Utc>, body: &Value) -> Validated {
         let body = serde_json::to_vec(body).unwrap();
         let token = turmeric_token::mint(

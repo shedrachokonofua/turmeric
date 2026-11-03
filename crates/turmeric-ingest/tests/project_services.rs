@@ -22,9 +22,7 @@ use uuid::Uuid;
 
 /// Batch and replay admission on the real adapters with an unlimited,
 /// in-memory source, so every request runs the production admission path.
-fn unlimited_adapters(
-    metrics: turmeric_telemetry::Metrics,
-) -> (Arc<Adapter>, Arc<ReplayAdapter>) {
+fn unlimited_adapters(metrics: turmeric_telemetry::Metrics) -> (Arc<Adapter>, Arc<ReplayAdapter>) {
     let clock: Arc<dyn Clock> = Arc::new(UtcClock);
     let evaluator = Arc::new(Evaluator::new(Arc::new(Unlimited), clock.clone()));
     let retention = Arc::new(Retention::new(1 << 20, metrics));
