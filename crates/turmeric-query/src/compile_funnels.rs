@@ -590,11 +590,24 @@ fn sequential_rows(
     } else {
         (scan.to_owned(), "person")
     };
+    // The landed aggregate matcher is authoritative for the level; a window
+    // evaluation is only used to find the event that advanced each step,
+    // because windowFunnel does not expose its matched rows. The two agree
+    // except for equal-second ties in strict mode, where the aggregate is
+    // the documented behavior.
+    let levels = format!(
+        "SELECT {partition}, windowFunnel({{funnel_window:UInt64}}{mode})(funnel_ts, {conditions}) AS attempt_level\nFROM (\n{source}\n)\nGROUP BY {partition}"
+    );
+    let join = if strict {
+        "base.person = levels.person AND base.attempt = levels.attempt"
+    } else {
+        "base.person = levels.person"
+    };
     let windowed = format!(
-        "SELECT *, windowFunnel({{funnel_window:UInt64}}{mode})(funnel_ts, {conditions}) OVER (PARTITION BY {partition} ORDER BY funnel_ts, uuid ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS funnel_level\nFROM (\n{source}\n)"
+        "SELECT base.*, levels.attempt_level, windowFunnel({{funnel_window:UInt64}}{mode})(base.funnel_ts, {conditions}) OVER (PARTITION BY {partition} ORDER BY base.funnel_ts, base.uuid ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS window_level\nFROM (\n{source}\n) AS base\nINNER JOIN (\n{levels}\n) AS levels ON {join}"
     );
     let advanced = format!(
-        "SELECT *, funnel_level > ifNull(lagInFrame(toNullable(funnel_level), 1, NULL) OVER (PARTITION BY {partition} ORDER BY funnel_ts, uuid), 0) AS advanced\nFROM (\n{windowed}\n)"
+        "SELECT *, window_level > ifNull(lagInFrame(toNullable(window_level), 1, NULL) OVER (PARTITION BY {partition} ORDER BY funnel_ts, uuid), 0) AS advanced\nFROM (\n{windowed}\n)"
     );
     let mut needed = BTreeSet::new();
     for exclusion in exclusions {
@@ -608,18 +621,18 @@ fn sequential_rows(
             .iter()
             .map(|level| {
                 format!(
-                    ", minIf(step_ts, advanced AND funnel_level = {level}) OVER (PARTITION BY {partition}) AS w{level}"
+                    ", minIf(step_ts, advanced AND window_level = {level}) OVER (PARTITION BY {partition}) AS w{level}"
                 )
             })
             .collect::<String>();
         format!("SELECT *{windows}\nFROM (\n{advanced}\n)")
     };
     let mut aggregate = vec![
-        "max(funnel_level) AS level".to_owned(),
+        "any(attempt_level) AS level".to_owned(),
         format!(
             "[{}] AS step_at",
             (1..=count)
-                .map(|level| format!("minIf(step_ts, advanced AND funnel_level = {level})"))
+                .map(|level| format!("minIf(step_ts, advanced AND window_level = {level})"))
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
@@ -628,13 +641,13 @@ fn sequential_rows(
         aggregate.push(format!(
             "[{}] AS hold_at",
             (1..=count)
-                .map(|level| format!("anyIf(held, advanced AND funnel_level = {level})"))
+                .map(|level| format!("anyIf(held, advanced AND window_level = {level})"))
                 .collect::<Vec<_>>()
                 .join(", ")
         ));
     }
     if event_breakdown {
-        aggregate.push("anyIf(raw_dim, advanced AND funnel_level = 1) AS entry_dim".to_owned());
+        aggregate.push("anyIf(raw_dim, advanced AND window_level = 1) AS entry_dim".to_owned());
     }
     if !exclusions.is_empty() {
         aggregate.push(format!(
