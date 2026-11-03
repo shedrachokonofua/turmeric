@@ -56,55 +56,82 @@ const SCHEMA_MIGRATIONS_DDL: &str = "CREATE TABLE IF NOT EXISTS schema_migration
 
 /// The advisory lock held by every schema migrator.
 ///
-/// The lock is session-scoped on a dedicated connection. `ensure` checks that
-/// this connection still owns it, which fails once the backend is gone and
-/// Postgres has released the lock to the next waiter. Dropping the guard
-/// releases the lock.
+/// The lock is session-scoped on a dedicated connection that is detached from
+/// the pool, so a severed backend cannot be checked out by the next locker
+/// before this holder notices. `ensure` checks that this connection still owns
+/// the lock, which fails once the backend is gone and Postgres has released the
+/// lock. `unlock` returns the connection to the pool.
 pub struct MigrationLock {
-    connection: sqlx::pool::PoolConnection<Postgres>,
+    connection: Option<sqlx::pool::PoolConnection<Postgres>>,
 }
 
 impl MigrationLock {
+    fn connection(&mut self) -> Result<&mut sqlx::pool::PoolConnection<Postgres>> {
+        self.connection.as_mut().ok_or(Error::Unavailable)
+    }
+
     /// Fails when this connection no longer holds the migration lock. Call it
-    /// between statements of a migration that runs outside this transaction,
-    /// so a severed backend stops the migrator before another one proceeds.
+    /// between statements of a migration that runs on another server, so a
+    /// severed backend stops the migrator before another one proceeds.
     pub async fn ensure(&mut self) -> Result<()> {
+        let connection = self.connection()?;
         let held: bool = sqlx::query_scalar("SELECT pg_advisory_lock_held($1)")
             .bind(MIGRATION_LOCK)
-            .fetch_one(&mut *self.connection)
+            .fetch_one(&mut **connection)
             .await?;
         if !held {
+            // The backend is gone and the pool must not hand this connection
+            // out again: closing it makes the pool discard it.
+            connection.close().await?;
+            self.connection = None;
             return Err(Error::Unavailable);
         }
         Ok(())
     }
 
-    /// Releases the lock and returns the connection to the pool.
+    /// Releases the lock and returns the connection to the pool. A connection
+    /// that no longer answers is closed instead, so the pool discards it.
     pub async fn unlock(mut self) -> Result<()> {
-        sqlx::query("SELECT pg_advisory_unlock($1)")
+        let Some(mut connection) = self.connection.take() else {
+            return Ok(());
+        };
+        // `lock` detached the connection so a failed `ensure` cannot return it
+        // to the pool. Reattach before it drops, or the pool never sees it.
+        connection.reattach();
+        if let Err(error) = sqlx::query("SELECT pg_advisory_unlock($1)")
             .bind(MIGRATION_LOCK)
-            .execute(&mut *self.connection)
-            .await?;
+            .execute(&mut *connection)
+            .await
+        {
+            connection.close().await?;
+            return Err(error.into());
+        }
         Ok(())
     }
 }
 
 pub(super) async fn lock(pool: &PgPool) -> Result<MigrationLock> {
     let mut connection = pool.acquire().await?;
+    // Detach before taking the lock. A later `ensure` failure then cannot
+    // return this connection to the pool while it might still hold the lock.
+    connection.detach();
     sqlx::query("SELECT pg_advisory_lock($1)")
         .bind(MIGRATION_LOCK)
         .execute(&mut *connection)
         .await?;
-    Ok(MigrationLock { connection })
+    Ok(MigrationLock {
+        connection: Some(connection),
+    })
 }
 
 pub(super) async fn migrate_schema(pool: &PgPool) -> Result<()> {
     let mut lock = lock(pool).await?;
+    let connection = lock.connection()?;
     sqlx::query(SCHEMA_MIGRATIONS_DDL)
-        .execute(&mut *lock.connection)
+        .execute(&mut **connection)
         .await?;
     let rows = sqlx::query("SELECT version, checksum FROM schema_migrations ORDER BY version")
-        .fetch_all(&mut *lock.connection)
+        .fetch_all(&mut **connection)
         .await?;
     let applied: Vec<(i64, String)> = rows
         .into_iter()
@@ -118,14 +145,15 @@ pub(super) async fn migrate_schema(pool: &PgPool) -> Result<()> {
         {
             continue;
         }
+        let connection = lock.connection()?;
         sqlx::raw_sql(migration.sql)
-            .execute(&mut *lock.connection)
+            .execute(&mut **connection)
             .await?;
         sqlx::query("INSERT INTO schema_migrations (version, name, checksum) VALUES ($1, $2, $3)")
             .bind(migration.version)
             .bind(migration.name)
             .bind(checksum(migration.sql))
-            .execute(&mut *lock.connection)
+            .execute(&mut **connection)
             .await?;
         tracing::info!(
             event = "control.migration.applied",
