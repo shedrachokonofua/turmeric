@@ -1882,6 +1882,32 @@ fn overlapping_definition_steps_are_unsupported() {
                 if feature == "funnel steps whose predicates can match one occurrence"
         ));
     }
+    // The test is conservative: a matcher on the same event with a filter is
+    // rejected even when the filter could make the occurrences disjoint.
+    let filtered = definitions(&[(
+        "paid_a",
+        json!({"matchers": [{"event": "A", "filters": [
+            {"source": "event", "key": "plan", "operator": "is",
+             "values": [{"type": "string", "value": "paid"}]}
+        ]}]}),
+    )]);
+    let input = funnel_document(
+        json!([
+            {"source": "event", "name": "A"},
+            {"source": "virtual_event", "name": "paid_a"}
+        ]),
+        "ordered",
+        1,
+        "minute",
+        SINCE,
+        UNTIL,
+        json!({}),
+    );
+    assert!(matches!(
+        compile_with(&input, context("project-a"), &filtered),
+        Err(InsightError::Unsupported { feature })
+            if feature == "funnel steps whose predicates can match one occurrence"
+    ));
     let input = funnel_document(
         event_steps(&["A", "B"]),
         "ordered",
