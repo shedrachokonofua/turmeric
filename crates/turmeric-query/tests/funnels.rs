@@ -1863,7 +1863,7 @@ async fn real_clickhouse_funnel_unordered_occurrence_boundaries() {
 
 #[test]
 fn overlapping_definition_steps_are_unsupported() {
-    let definitions = definitions(&[("signup", json!({"matchers": [{"event": "A"}]}))]);
+    let signup = definitions(&[("signup", json!({"matchers": [{"event": "A"}]}))]);
     for steps in [
         json!([
             {"source": "event", "name": "A"},
@@ -1877,7 +1877,7 @@ fn overlapping_definition_steps_are_unsupported() {
     ] {
         let input = funnel_document(steps, "ordered", 1, "minute", SINCE, UNTIL, json!({}));
         assert!(matches!(
-            compile_with(&input, context("project-a"), &definitions),
+            compile_with(&input, context("project-a"), &signup),
             Err(InsightError::Unsupported { feature })
                 if feature == "funnel steps whose predicates can match one occurrence"
         ));
@@ -1920,7 +1920,7 @@ fn overlapping_definition_steps_are_unsupported() {
         ]}),
     );
     assert!(matches!(
-        compile_with(&input, context("project-a"), &definitions),
+        compile_with(&input, context("project-a"), &signup),
         Err(InsightError::Unsupported { feature })
             if feature == "an exclusion whose predicate matches a funnel step"
     ));
