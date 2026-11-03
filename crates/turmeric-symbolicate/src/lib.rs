@@ -598,7 +598,6 @@ fn fingerprint(exception_type: &str, message: &str, frames: &[Frame]) -> String 
 
 #[cfg(test)]
 mod tests {
-    use std::mem::size_of;
     use super::{
         DEFAULT_CACHE_BYTES, Frame, IngestedStackFrame, MAX_MAP_BYTES, MAX_MAP_TOKENS, Reason,
         Token, fingerprint, parse,
@@ -649,7 +648,7 @@ mod tests {
         // The ratio above rounds down, so also bound the non-token share: it is
         // fixed per-entry storage, not extra per-token cost.
         assert!(
-            entry.bytes <= TOKENS * size_of::<Token>() + 4096,
+            entry.bytes <= TOKENS * std::mem::size_of::<Token>() + 4096,
             "{} accounted bytes for {TOKENS} tokens",
             entry.bytes
         );
