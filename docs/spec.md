@@ -823,9 +823,11 @@ events without an identify or authenticated edge link create no mappings.
 
 Workers batch mapping work per message: they take the project's Postgres
 transaction advisory lock once, read the candidate IDs and every alias of
-their people in one `FINAL` query, and evaluate the guards in memory while
-walking the batch's `(anon, person)` attempts in event order. A mapping is
-visible only while its stored expiry is in the future, so an attempt whose
+their people in `FINAL` queries keyed by SHA-256 hashes of the IDs and chunked
+below ClickHouse's query-size limit, and evaluate the guards in memory while
+walking the batch's `(anon, person)` attempts in event order. Hash matches are
+a superset; a collision can only add a row the guards never look up. A mapping
+is visible only while its stored expiry is in the future, so an attempt whose
 `ts + retention` is already past can neither block nor pre-empt a later live
 attempt; repeated attempts collapse only when the in-memory mapping already
 satisfies the later attempt. Accepted rows are written in one insert with

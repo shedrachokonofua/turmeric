@@ -6,6 +6,7 @@ use anyhow::{Context as _, Result};
 use chrono::{DateTime, TimeDelta, Timelike, Utc};
 use clickhouse::Client;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 use turmeric_protocol::ingested::IngestedBatch;
 use turmeric_telemetry::Metrics;
 
@@ -65,6 +66,46 @@ fn expiry(ts: DateTime<Utc>, retention: TimeDelta) -> Result<DateTime<Utc>> {
     expiry
         .with_nanosecond(0)
         .context("identity expiry out of range")
+}
+
+/// ClickHouse `hex(SHA256(id))`, uppercase. The FINAL read binds hashes
+/// instead of raw IDs so a valid batch with long IDs cannot exceed
+/// ClickHouse's query-size limit.
+fn identity_hash(id: &str) -> String {
+    use std::fmt::Write as _;
+
+    let digest = Sha256::digest(id.as_bytes());
+    let mut hash = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        write!(hash, "{byte:02X}").expect("writing to a String cannot fail");
+    }
+    hash
+}
+
+/// Hashes per FINAL read. Two IN lists of 512 hashes add about 68 KiB of
+/// literals, well below ClickHouse's default 256 KiB `max_query_size`.
+const HASHES_PER_QUERY: usize = 512;
+
+async fn read_mappings(
+    client: &Client,
+    project: &str,
+    hashes: &[String],
+) -> Result<Vec<Mapping>> {
+    let placeholders = vec!["?"; hashes.len()].join(", ");
+    let mut query = client
+        .query(&format!(
+            "SELECT distinct_id, person_id, expire_at FROM turmeric.person_distinct_id FINAL \
+             WHERE project_id = ? AND expire_at > now() \
+             AND (hex(SHA256(distinct_id)) IN ({placeholders}) OR hex(SHA256(person_id)) IN ({placeholders}))"
+        ))
+        .bind(project);
+    for hash in hashes {
+        query = query.bind(hash.as_str());
+    }
+    for hash in hashes {
+        query = query.bind(hash.as_str());
+    }
+    Ok(query.fetch_all::<Mapping>().await?)
 }
 
 pub(crate) async fn process(
@@ -137,7 +178,7 @@ pub(crate) async fn process(
             }
         }
     }
-    let placeholders = vec!["?"; ids.len()].join(", ");
+    let hashes: Vec<String> = ids.iter().map(|id| identity_hash(id)).collect();
 
     let mut tx = pool.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 127))")
@@ -145,22 +186,13 @@ pub(crate) async fn process(
         .execute(&mut *tx)
         .await?;
     // Fresh FINAL reads under the lock include every prior committed insert,
-    // including redelivery after a crash between ClickHouse and Postgres. One
-    // scan covers every candidate ID and every alias of every person.
-    let mut query = client
-        .query(&format!(
-            "SELECT distinct_id, person_id, expire_at FROM turmeric.person_distinct_id FINAL \
-             WHERE project_id = ? AND expire_at > now() \
-             AND (distinct_id IN ({placeholders}) OR person_id IN ({placeholders}))"
-        ))
-        .bind(&batch.project_id);
-    for id in &ids {
-        query = query.bind(*id);
+    // including redelivery after a crash between ClickHouse and Postgres. A row
+    // matched by both IN lists or by two chunks is harmless: the state map is
+    // keyed by distinct ID.
+    let mut mappings = Vec::new();
+    for chunk in hashes.chunks(HASHES_PER_QUERY) {
+        mappings.extend(read_mappings(client, &batch.project_id, chunk).await?);
     }
-    for id in &ids {
-        query = query.bind(*id);
-    }
-    let mappings = query.fetch_all::<Mapping>().await?;
     let mut current: HashMap<&str, Current<'_>> = HashMap::with_capacity(mappings.len());
     for mapping in &mappings {
         current.insert(

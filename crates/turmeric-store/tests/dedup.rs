@@ -2204,3 +2204,120 @@ async fn identity_ignores_expired_mappings_staged_earlier_in_the_batch() {
     );
     stream.delete_consumer(&project).await.unwrap();
 }
+
+/// A valid large batch must not turn into an oversized identity SELECT. Both
+/// the 500-event / 300-byte case and the 50-event / 3000-byte case exceed the
+/// default 256 KiB query-size limit if raw IDs are bound into the IN lists.
+#[tokio::test]
+async fn identity_reads_long_and_numerous_candidates_by_hash() {
+    let (Some(client), Some(js)) = (clickhouse_client(), nats_context().await) else {
+        return;
+    };
+    let _serial = STREAM.lock().await;
+    turmeric_store::migrate(&client).await.unwrap();
+    ensure_stream(&js).await;
+    let project = unique_project("identity-large-ids");
+    let metrics = turmeric_telemetry::Metrics::in_memory();
+    let settings = WriterSettings {
+        consumer_name: project.clone(),
+        projects: project_retention(&project).await,
+        metrics: metrics.clone(),
+        object_storage: None,
+        symbolicator: test_symbolicator(),
+    };
+    let stream = js.get_stream(STREAM_NAME).await.unwrap();
+    let created = stream.cached_info().created.unix_timestamp_nanos();
+    let subject = ingest_subject(&project, SubjectKind::Events);
+    let consumer = stream
+        .create_consumer(jetstream::consumer::pull::Config {
+            durable_name: Some(project.clone()),
+            filter_subject: subject.clone(),
+            ack_policy: jetstream::consumer::AckPolicy::Explicit,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let mut messages = consumer.messages().await.unwrap();
+    let now = Utc::now();
+    let mut expected = BTreeMap::new();
+
+    // 1000 candidate IDs (2 hash chunks), valid under the 500-event limit.
+    let mut payload = batch(&project, &project, 1);
+    payload.token_user = Some("t".into());
+    let base = payload.events[0].clone();
+    let mut events = Vec::with_capacity(500);
+    for i in 0..500 {
+        let person = format!("p{i}-{}", "p".repeat(300));
+        let alias = format!("a{i}-{}", "a".repeat(300));
+        expected.insert(person.clone(), person.clone());
+        expected.insert(alias.clone(), person.clone());
+        let mut event = base.clone();
+        event.uuid = Uuid::new_v4();
+        event.event = "click".into();
+        event.distinct_id = person;
+        event.ts = now;
+        event.client_ts = now;
+        event.properties.clear();
+        event
+            .properties
+            .insert("$edge_anon_distinct_id".into(), json!(alias));
+        events.push(event);
+    }
+    payload.events = events;
+    js.publish(subject.clone(), serde_json::to_vec(&payload).unwrap().into())
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+    let message = messages.next().await.unwrap().unwrap();
+    assert_eq!(
+        writer::store(&client, &settings, created, &message)
+            .await
+            .unwrap(),
+        writer::Disposition::Ack
+    );
+    message.ack().await.unwrap();
+
+    // 3000-byte aliases: a single direct IN list would exceed 256 KiB.
+    let mut payload = batch(&project, &project, 1);
+    payload.token_user = Some("u2".into());
+    let base = payload.events[0].clone();
+    let mut events = Vec::with_capacity(50);
+    for i in 0..50 {
+        let alias = format!("b{i}-{}", "b".repeat(3000));
+        expected.insert(alias.clone(), "u2".to_string());
+        let mut event = base.clone();
+        event.uuid = Uuid::new_v4();
+        event.event = "click".into();
+        event.distinct_id = "u2".into();
+        event.ts = now;
+        event.client_ts = now;
+        event.properties.clear();
+        event
+            .properties
+            .insert("$edge_anon_distinct_id".into(), json!(alias));
+        events.push(event);
+    }
+    expected.insert("u2".into(), "u2".into());
+    payload.events = events;
+    js.publish(subject, serde_json::to_vec(&payload).unwrap().into())
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+    let message = messages.next().await.unwrap().unwrap();
+    assert_eq!(
+        writer::store(&client, &settings, created, &message)
+            .await
+            .unwrap(),
+        writer::Disposition::Ack
+    );
+    message.ack().await.unwrap();
+
+    assert_eq!(
+        live_mappings(&client, &project).await,
+        expected,
+        "long and numerous identity mappings"
+    );
+    stream.delete_consumer(&project).await.unwrap();
+}
