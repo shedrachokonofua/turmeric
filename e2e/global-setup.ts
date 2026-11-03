@@ -1,5 +1,5 @@
 import { spawn, execFileSync, type ChildProcess } from "node:child_process";
-import { mkdirSync, openSync, closeSync, existsSync } from "node:fs";
+import { mkdirSync, openSync, closeSync, existsSync, writeFileSync } from "node:fs";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
@@ -65,28 +65,47 @@ export default async function globalSetup() {
     execFileSync(binary, ["--config", config, "migrate"], { stdio: "inherit", timeout: 60000 });
     ensureProject(binary, config);
     mkdirSync(resolve(dir, "logs"), { recursive: true });
-    for (const role of ["ingest", "worker", "api"]) {
-      const fd = openSync(resolve(dir, "logs", `turmeric-${role}.log`), "w");
+    const roles = ["ingest", "worker", "api"] as const;
+    const spawnRole = (role: (typeof roles)[number]) => {
+      const fd = openSync(resolve(dir, "logs", `turmeric-${role}.log`), "a");
       const env = role === "ingest" ? { ...process.env, OTEL_EXPORTER_OTLP_METRICS_ENDPOINT: "http://127.0.0.1:4173/__metrics", OTEL_METRIC_EXPORT_INTERVAL: "100" } : process.env;
       const child = spawn(binary, ["--config", config, role], { stdio: ["ignore", fd, fd], env });
       closeSync(fd);
       child.on("error", error => failures.push(`${role}: ${error.message}`));
       child.on("exit", (code, signal) => failures.push(`${role} exited: ${code ?? signal}`));
       children.push(child);
-    }
-    for (const port of [8081, 8082]) {
-      const deadline = Date.now() + 60000;
-      for (;;) {
-        if (failures.length) throw new Error(failures.join("; "));
-        try {
-          const response = await fetch(`http://127.0.0.1:${port}/healthz`, { signal: AbortSignal.timeout(1000) });
-          if (response.ok) break;
-        } catch { /* Readiness is bounded by the deadline and child exit checks. */ }
-        if (Date.now() > deadline) throw new Error(`healthz timeout on ${port}; see e2e/logs`);
-        await delay(100);
-      }
-    }
+      return child;
+    };
+    for (const role of roles) spawnRole(role);
+    await waitForHealth(8081, failures);
+    await waitForHealth(8082, failures);
     const edge = await bootstrapApi(config, binary);
+    const passwordA = process.env.TURMERIC_E2E_CH_PASSWORD_A;
+    const passwordB = process.env.TURMERIC_E2E_CH_PASSWORD_B;
+    const chProjectB = process.env.TURMERIC_E2E_PROJECT_B_CH;
+    if (passwordA === undefined || passwordB === undefined || chProjectB === undefined) {
+      throw new Error("clickhouse-sync did not provision both projects");
+    }
+    // The API reads the mounted manifest at start, so replace it after sync and
+    // restart only that process. Passwords stay in this temporary file and env.
+    const manifest = resolve(dir, "reader-credentials.json");
+    writeFileSync(manifest, JSON.stringify({
+      projects: {
+        [PROJECT.chProjectId]: { password: passwordA },
+        [chProjectB]: { password: passwordB },
+      },
+    }), { mode: 0o600 });
+    process.env.TURMERIC_CLICKHOUSE_READERS = manifest;
+    const apiChild = children.find(child => child.spawnargs.at(-1) === "api");
+    if (apiChild === undefined) throw new Error("api process is missing");
+    apiChild.removeAllListeners("error");
+    apiChild.removeAllListeners("exit");
+    const exited = Promise.withResolvers<void>();
+    apiChild.once("exit", () => exited.resolve());
+    apiChild.kill("SIGTERM");
+    await exited.promise;
+    spawnRole("api");
+    await waitForHealth(8082, failures);
     process.env.TURMERIC_E2E_TOKEN = execFileSync(binary, ["--config", config, "token", "mint", "--project", PROJECT.slug, "--origin", PROJECT.origins[0]!, "--session-id", randomUUID()], { encoding: "utf8", timeout: 10000 }).trim();
     for (const mode of ["enabled", "failure", "disabled", "cookieless"]) {
       process.env[`TURMERIC_E2E_TOKEN_${mode}`] = execFileSync(binary, ["--config", config, "token", "mint", "--project", PROJECT.slug, "--origin", PROJECT.origins[0]!, "--session-id", randomUUID()], { encoding: "utf8", timeout: 10000 }).trim();
@@ -113,6 +132,19 @@ export default async function globalSetup() {
   } catch (error) {
     await teardown();
     throw error;
+  }
+}
+
+async function waitForHealth(port: number, failures: string[]) {
+  const deadline = Date.now() + 60000;
+  for (;;) {
+    if (failures.length) throw new Error(failures.join("; "));
+    try {
+      const response = await fetch(`http://127.0.0.1:${port}/healthz`, { signal: AbortSignal.timeout(1000) });
+      if (response.ok) return;
+    } catch { /* Readiness is bounded by the deadline and child exit checks. */ }
+    if (Date.now() > deadline) throw new Error(`healthz timeout on ${port}; see e2e/logs`);
+    await delay(100);
   }
 }
 

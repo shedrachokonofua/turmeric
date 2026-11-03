@@ -2,6 +2,10 @@
 //! Each test creates its own orgs, projects and object keys. Without the
 //! service URLs these return with a skip notice; `TURMERIC_REQUIRE_SERVICES=1`
 //! makes a missing service fatal.
+#[allow(dead_code)]
+#[path = "support.rs"]
+mod support;
+
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
 use chrono::Utc;
@@ -45,13 +49,14 @@ fn storage(endpoint: String) -> Storage {
 fn test_app(
     control: Control,
     clickhouse: clickhouse::Client,
+    readers: Option<turmeric_chaccess::ReaderFactory>,
     objects: Option<Storage>,
 ) -> axum::Router {
     router(AppState {
         control,
         sdk: None,
         clickhouse,
-        readers: None,
+        readers,
         metrics: turmeric_telemetry::Metrics::in_memory(),
         objects,
         kek_lookup: None,
@@ -193,7 +198,8 @@ async fn events_counts_and_isolation_follow_the_token() {
     let b = project(&control, org_b.id, "web-b", &format!("ch-b-{suffix}")).await;
     insert(&ch, &a.ch_project_id, "alpha").await;
     insert(&ch, &b.ch_project_id, "beta").await;
-    let app = test_app(control.clone(), ch, None);
+    let readers = support::readers(&[&a.ch_project_id, &b.ch_project_id]).await;
+    let app = test_app(control.clone(), ch, readers, None);
 
     let sa_a = service_account(&control, org_a.id).await;
     let sa_b = service_account(&control, org_b.id).await;
@@ -448,6 +454,7 @@ async fn mutations_require_their_scope_and_write_audit_rows() {
     let app = test_app(
         control.clone(),
         clickhouse::Client::default(),
+        None,
         Some(objects.clone()),
     );
 
@@ -604,7 +611,7 @@ async fn mutations_require_their_scope_and_write_audit_rows() {
     );
 
     let before_failed = audit.len();
-    let without_objects = test_app(control.clone(), clickhouse::Client::default(), None);
+    let without_objects = test_app(control.clone(), clickhouse::Client::default(), None, None);
     assert_eq!(
         call(
             &without_objects,
