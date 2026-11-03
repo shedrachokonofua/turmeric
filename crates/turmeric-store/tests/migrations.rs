@@ -88,14 +88,13 @@ impl Drop for PrivateClickHouse {
     fn drop(&mut self) {
         // `clickhouse server` runs a watchdog parent and the server child. The
         // server writes its own pid to `data/status`; terminate both.
-        if let Ok(status) = fs::read_to_string(self.directory.join("data/status")) {
-            if let Some(pid) = status
+        if let Ok(status) = fs::read_to_string(self.directory.join("data/status"))
+            && let Some(pid) = status
                 .lines()
                 .find_map(|line| line.strip_prefix("PID: "))
                 .map(str::to_owned)
-            {
-                let _ = Command::new("kill").arg(pid).status();
-            }
+        {
+            let _ = Command::new("kill").arg(pid).status();
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
