@@ -1220,13 +1220,14 @@ Property-rule and lookup-table names are derived event-property names, reference
   sequential steps naming the same event, or the same definition behind a
   virtual event and an action, are the same shape and also return Unsupported.
   Unrelated events break a strict chain; repeated entries start new attempts.
-  With options, the landed aggregate matcher remains authoritative for the
-  level and a window evaluation only locates the event that advanced each
-  step, so adding an option never changes which persons converted. Input sorts
-  by whole event second and UUID; native windowFunnel sorts equal-second
-  conditions by step index, so same-second steps can convert without
-  increasing timestamps, while a same-second unrelated event interrupts a
-  strict chain. Neither mode changes reader settings. `unordered` ignores
+  With options, the compiler evaluates the same `windowFunnel` aggregate as a
+  prefix window and uses one canonical row order, whole second then step index
+  then UUID, both for the level and for locating each matched step, so adding
+  an option never changes which persons converted. Native windowFunnel sorts
+  equal-second conditions by step index, so same-second steps convert in step
+  order without increasing timestamps; an equal-second unrelated event sorts
+  before the step matches and so only interrupts a strict chain that was
+  already live. Neither mode changes reader settings. `unordered` ignores
   order: a person reaches the largest prefix whose steps occur within one
   window, and per-person running latest timestamps determine the prefix at
   each event. Repeated unordered step definitions can share an occurrence. All
@@ -1239,13 +1240,14 @@ Property-rule and lookup-table names are derived event-property names, reference
   window converts a step at `entry + 59s` and not one at `entry + 60s`.
 
   An exclusion names a step and a 1-based `after_step`: a matching event
-  strictly after the matched timestamp of `after_step` and strictly before
-  that of `after_step + 1`, compared at whole seconds, drops the conversion to
-  `after_step`. It applies only when both steps were reached, so a matching
-  event at either boundary, before the entry, after the last reached step, or
-  outside the gaps changes nothing. Several exclusions on one gap combine with
-  OR and the earliest failing gap wins. An exclusion whose predicate matches a
-  funnel step is an Unsupported error rather than an always-empty funnel.
+  strictly after the winning attempt's matched timestamp of `after_step` and
+  strictly before that of `after_step + 1`, compared at whole seconds, drops
+  the conversion to `after_step`. It applies only when both steps were
+  reached, so a matching event at either boundary, before the winning entry,
+  after the last reached step, in an abandoned attempt or outside the gaps
+  changes nothing. Several exclusions on one gap combine with OR and the
+  earliest failing gap wins. An exclusion whose predicate matches a funnel
+  step is an Unsupported error rather than an always-empty funnel.
 
   `hold_constant` is an event or derived event property. Every matched step of
   the winning attempt must carry one equal typed JSON value: numbers, strings,
@@ -1254,30 +1256,36 @@ Property-rule and lookup-table names are derived event-property names, reference
   step; a missing or null value on the entry step means the person did not
   convert. Person and group property references are Unsupported.
 
-  `breakdown` is an event or person property. The entrant is attributed by the
-  entry event's value for ordered and strict funnels. An unordered funnel is
-  attributed by the earliest matched occurrence in its winning window. A
-  person breakdown reads the latest nonempty `person_properties` snapshot by
-  `(ts, uuid)` per resolved identity, independent of the chart window, exactly
-  as Trends does. Dimensions keep the typed JSON value, distinguish missing
-  from a JSON null, and serialize as `breakdown` plus `breakdown_label`
-  (`(missing)`, `other`, or the rendered value). A top-N `limit` ranks
-  dimensions by entrant persons descending and then by dimension ascending;
-  every other dimension folds into the literal `other`, so per-step persons
-  across dimensions always conserve. Group and cohort breakdowns remain
-  Unsupported.
+  `breakdown` is an event or person property. Ordered and strict funnels
+  attribute the entrant by the winning attempt's entry event value; an
+  unordered funnel uses its earliest matched occurrence. A person breakdown
+  reads the latest nonempty `person_properties` snapshot by `(ts, uuid)` per
+  resolved identity, independent of the chart window, exactly as Trends does.
+  Dimensions keep the typed JSON value, distinguish missing from a JSON null,
+  and serialize as `breakdown` plus `breakdown_label` (`(missing)`, `other`, or
+  the rendered value). A top-N `limit` ranks dimensions by entrant persons
+  descending and then by dimension ascending; every other dimension folds into
+  the literal `other`, so per-step persons across dimensions always conserve.
+  Group and cohort breakdowns remain Unsupported.
 
   `time_to_convert` adds, per step, `average_time_seconds` (mean) and
   `median_time_seconds` (`quantileExactInclusive(0.5)`; an even count averages
   the two central observations) of whole elapsed seconds from the winning
-  attempt's entry to that step, over the persons who reached it. The winning
-  attempt is the person's chain for ordered funnels, the farthest level for
-  strict funnels (ties keep the earliest entry), and the earliest event
-  reaching the maximum prefix for unordered funnels, whose matched occurrence
-  of each step is the earliest inside that window. Ordered and strict funnels
-  measure from matched step 1, so their entry step is zero; an unordered
-  funnel measures from its earliest matched occurrence. Unreached steps have
-  null timing.
+  attempt's entry to that step, over the persons who reached it. Ordered
+  funnels take the person's farthest level from the `windowFunnel` prefix and
+  the first row that reaches it; backwards from that row each earlier step is
+  the last matching occurrence before the next match, which identifies the
+  latest-starting (shortest) attempt that completes there. A stale entry that
+  never completes therefore supplies neither a timestamp nor a gap boundary.
+  Strict funnels partition attempts at every entry, keep the farthest level
+  and, on a tie, the earliest entry; inside the attempt each level's first row
+  is the matched step, and every row must continue the expected step sequence.
+  Unordered funnels take the earliest event reaching the maximum prefix and,
+  inside its half-open window, the earliest occurrence of each step. Ordered
+  and strict funnels measure from matched step 1, so their entry step is zero;
+  an unordered funnel measures from its earliest matched occurrence.
+  Same-second steps share one timestamp, so their step delay is zero.
+  Unreached steps have null timing.
 
   The result is `QueryResult::Funnels(FunnelsResult)`, serialized without an
   envelope or kind tag as `{"steps": [...]}`. Each entry of `steps` has the

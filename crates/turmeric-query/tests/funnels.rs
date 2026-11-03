@@ -1387,6 +1387,37 @@ async fn real_clickhouse_funnel_winning_attempt_boundaries() {
         [1, 1, 1]
     );
 
+    // Strict attributes the winning attempt partition's entry event; the
+    // abandoned stale entry and the pre-entry X must not change it.
+    let strict_by_plan = funnel_document(
+        event_steps(&["A", "B", "C"]),
+        "strict",
+        1,
+        "minute",
+        SINCE,
+        UNTIL,
+        json!({"breakdown": {"by": "event", "key": "plan"}}),
+    );
+    let groups = grouped(&run(&strict_by_plan, &project, &reader).await);
+    assert_eq!(
+        group_for(
+            &groups,
+            &BreakdownDimension::Value {
+                value: json!("paid")
+            }
+        ),
+        [3, 2, 1]
+    );
+    assert_eq!(
+        group_for(
+            &groups,
+            &BreakdownDimension::Value {
+                value: json!("free")
+            }
+        ),
+        [1, 0, 0]
+    );
+
     // An option never changes who converted in any mode.
     for order in ["ordered", "unordered", "strict"] {
         let plain = run(&plain(order), &project, &reader).await;
