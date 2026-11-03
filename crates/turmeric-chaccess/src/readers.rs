@@ -439,6 +439,27 @@ mod tests {
         let err = ReaderManifest::parse(&huge).unwrap_err();
         assert!(err.to_string().contains("limit"), "{err}");
         assert!(!err.to_string().contains(SENTINEL), "{err}");
+
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let path = std::env::temp_dir().join(format!(
+            "turmeric-readers-oversized-{}.json",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _cleanup = Cleanup(path.clone());
+        std::fs::write(&path, &huge).unwrap();
+        for error in [
+            ReaderManifest::load(&path).unwrap_err(),
+            ReaderFactory::mounted("http://127.0.0.1:8123", path.as_path()).unwrap_err(),
+        ] {
+            let rendered = error.to_string();
+            assert!(rendered.contains("limit"), "{rendered}");
+            assert!(!rendered.contains(SENTINEL), "{rendered}");
+        }
     }
 
     #[test]
