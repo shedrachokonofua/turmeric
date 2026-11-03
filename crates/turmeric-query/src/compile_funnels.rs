@@ -29,9 +29,10 @@ pub struct CompiledFunnels {
 /// Conversion timing for one step. The field is absent when the insight did
 /// not request `time_to_convert`; when requested it is an explicit null for a
 /// step nobody reached and a number of whole seconds otherwise.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub enum FunnelTiming {
     /// The insight did not request conversion timing.
+    #[default]
     Unspecified,
     /// Requested, but no person reached the step.
     Missing,
