@@ -27,7 +27,6 @@ turmeric-objects.workspace = true
 turmeric-protocol.workspace = true
 turmeric-query.workspace = true
 turmeric-store.workspace = true
-turmeric-telemetry.workspace = true
 turmeric-token.workspace = true
 uuid.workspace = true
 
