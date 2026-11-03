@@ -213,12 +213,12 @@ fn effective_statements(migration: &Migration) -> Result<Vec<String>> {
         .filter_map(|statement| dropped_view(statement))
         .collect();
     let mut effective = Vec::with_capacity(raw.len());
-    for statement in raw {
+    for statement in &raw {
         if dropped_view(statement).is_some() {
             continue;
         }
         if let Some(name) = created_view(statement) {
-            effective.push(statement.to_owned());
+            effective.push((*statement).to_owned());
             if replaced.contains(&name) {
                 let select = view_select(statement).with_context(|| {
                     format!(
@@ -240,7 +240,7 @@ fn effective_statements(migration: &Migration) -> Result<Vec<String>> {
                 migration.name
             );
         }
-        effective.push(statement.to_owned());
+        effective.push((*statement).to_owned());
     }
     for name in replaced {
         ensure!(
@@ -420,8 +420,7 @@ mod tests {
                 .all(|statement| !normalized(statement).contains("DROP VIEW"))
         );
         assert!(statements.iter().any(|statement| {
-            normalized(statement)
-                .starts_with("ALTER TABLE TURMERIC.USAGE_EVENTS_MV MODIFY QUERY")
+            normalized(statement).starts_with("ALTER TABLE TURMERIC.USAGE_EVENTS_MV MODIFY QUERY")
         }));
     }
 
