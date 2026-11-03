@@ -1004,7 +1004,9 @@ async fn real_clickhouse_funnel_exclusions_all_modes() {
     for (order, expected) in [
         ("ordered", [9_u64, 6, 5]),
         ("unordered", [9, 6, 5]),
-        ("strict", [9, 6, 4]),
+        // A same-second unrelated event interrupts strict matching, so `edge`
+        // stops at the entry step even though its X shares B's second.
+        ("strict", [9, 5, 4]),
     ] {
         let input = funnel_document(
             event_steps(&["A", "B", "C"]),
@@ -1028,7 +1030,7 @@ async fn real_clickhouse_funnel_exclusions_all_modes() {
         UNTIL,
         json!({}),
     );
-    assert_eq!(persons(&run(&strict_plain, &project, &reader).await), [9, 6, 4]);
+    assert_eq!(persons(&run(&strict_plain, &project, &reader).await), [9, 5, 4]);
 
     // Every physical source in the option SQL is guarded or parenthesized.
     for order in ["ordered", "unordered", "strict"] {
