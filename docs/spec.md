@@ -701,14 +701,14 @@ Thus API replacement/deletion becomes visible to every worker on its first
 lookup after expiry, without API-local invalidation. Failed reloads leave raw
 frames with a reason, never stale originals. Crate docs define the v1 hash and
 one-based coordinates. The parsed-token LRU defaults to 8 MiB of accounted
-retained allocations: flattened tokens index per-entry interned source and name
+retained allocations: flattened mappings are 20 bytes plus one shared 8-byte
+run per generated line, and they index per-entry interned source and name
 tables that hold only the raw strings a mapping references (copied once, both
-counted towards the entry), so a token costs 24 bytes whatever it names and an
-unreferenced source or name is never copied. A map's nonempty `sourceRoot` is
-retained once and joined onto those sources when a frame resolves, so original
-paths and their fingerprints keep the root. The root plus referenced string
-text over that 8 MiB budget is `oversized_map` before the interned strings are
-copied. Oversized token lists are used once, not cached.
+counted towards the entry), so a name repeated by mappings costs four bytes and
+an unreferenced source or name is never copied. A map's nonempty `sourceRoot`
+is retained once and joined onto those sources when a frame resolves, so
+original paths and their fingerprints keep the root. Oversized entries are used
+once, not cached.
 A stored build artifact may supply `sourceMappingURL`; only its local
 project/release key is read. Metrics: `turmeric.symbolicate.cache`
 (`result=hit|miss`) and `turmeric.symbolicate.duration` (seconds); no tenant

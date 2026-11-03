@@ -17,24 +17,22 @@
 //! then whitespace is collapsed. Output is `v1:` plus lowercase hex digest.
 //!
 //! Cache defaults to 8 MiB, leaving room in the worker's ~100 MiB RSS budget.
-//! It retains flattened 24-byte tokens, not source contents or the parser's map.
-//! Each token indexes per-entry `Arc<str>` source and name tables that hold
-//! only the raw strings its mappings reference, so a name repeated by tokens
-//! costs four bytes, not a string, and an unreferenced source or name is never
-//! copied. A map's nonempty `sourceRoot` is retained once and joined onto
-//! referenced sources at lookup, so original paths and fingerprints keep it.
-//! Accounted bytes include entry/key storage, all vector capacities, the root
-//! and those interned tables. A map whose root plus referenced strings exceed
-//! the cache budget is `OversizedMap` before those strings are copied.
-//! Oversized token lists are used once but never cached; zero disables
-//! caching. Raw input is capped at 16 MiB before parsing and maps over
-//! [`MAX_MAP_TOKENS`] mappings are `OversizedMap` before flattening, which
-//! bounds one parse's flatten cost. Transient parser allocations are not part
-//! of the retained-cache budget. Only regular v3 maps are supported;
-//! indexed and Hermes maps are `InvalidMap` and stay raw. Entries expire 30
-//! seconds after loading, independently of LRU hits. The next lookup reloads
-//! storage; replacement, deletion and storage failures never reuse an expired
-//! map.
+//! It retains flattened 20-byte tokens plus one 8-byte run per generated line,
+//! not source contents or the parser's map. Each token indexes per-entry
+//! `Arc<str>` source and name tables that hold only the raw strings its
+//! mappings reference, so a name repeated by tokens costs four bytes, not a
+//! string, and an unreferenced source or name is never copied. A map's nonempty
+//! `sourceRoot` is retained once and joined onto referenced sources at lookup,
+//! so original paths and fingerprints keep it. Accounted bytes include entry/key
+//! storage, all vector capacities, the root and those interned tables.
+//! Oversized entries are used once but never cached; zero disables caching. Raw
+//! input is capped at 16 MiB before parsing and maps over [`MAX_MAP_TOKENS`]
+//! mappings are `OversizedMap` before flattening, which bounds one parse's
+//! flatten cost. Transient parser allocations are not part of the retained-cache
+//! budget. Only regular v3 maps are supported; indexed and Hermes maps are
+//! `InvalidMap` and stay raw. Entries expire 30 seconds after loading,
+//! independently of LRU hits. The next lookup reloads storage; replacement,
+//! deletion and storage failures never reuse an expired map.
 //!
 //! The worker preloads bounded artifact bytes asynchronously through
 //! [`Artifacts::load_map`], implements [`Artifacts::map`] over that snapshot,
@@ -103,9 +101,8 @@ pub enum Reason {
     InvalidMap,
     /// Storage failed. The caller may retry the same record later.
     Unavailable,
-    /// Raw map exceeds `MAX_MAP_BYTES`, holds more than `MAX_MAP_TOKENS`
-    /// mappings, or its root plus referenced source and name strings exceed the
-    /// cache budget; it was never flattened or cached.
+    /// Raw map exceeds `MAX_MAP_BYTES` or holds more than `MAX_MAP_TOKENS`
+    /// mappings; it was never flattened or cached.
     OversizedMap,
     /// Frame URL or stored `sourceMappingURL` is not an absolute HTTP(S) URL.
     InvalidUrl,
@@ -157,13 +154,10 @@ pub struct SymbolicatedError {
 /// Interned-table index meaning "absent", sourcemap's `!0` sentinel.
 const NO_INDEX: u32 = u32::MAX;
 
-/// One flattened mapping. `source` and `function` are dense indices into the
-/// entry's interned tables (only strings a mapping references), so a token
-/// stays 24 bytes whatever those strings say.
+/// One flattened mapping. The generated line lives in [`Entry::lines`], so a
+/// token is 20 bytes whatever its names are.
 struct Token {
-    /// One-based generated line; the frame line is compared as-is.
-    line: u32,
-    /// Zero-based generated column; lookups subtract one from the frame column.
+    /// Zero-based generated column; the frame column is compared as-is.
     column: u32,
     /// One-based original line; meaningful only when `source != NO_INDEX`.
     src_line: u32,
@@ -176,8 +170,21 @@ struct Token {
     /// name.
     function: u32,
 }
+/// The account of a token's own storage in [`Entry::bytes`].
+const _: () = assert!(size_of::<Token>() == 20);
+
+/// First token of one generated line; that line's tokens follow until the next
+/// run. Tokens arrive sorted by generated position, so runs ascend.
+struct Line {
+    /// One-based generated line; the frame line is compared as-is.
+    line: u32,
+    /// Index of this line's first token in `Entry::tokens`.
+    start: u32,
+}
 struct Entry {
     key: String,
+    /// One run per generated line, in ascending line order.
+    lines: Vec<Line>,
     tokens: Vec<Token>,
     /// Raw source paths referenced by a mapping, interned once. Indices are
     /// dense, not the map's own source ids.
@@ -391,14 +398,7 @@ fn parse(key: String, bytes: &[u8]) -> Result<Entry, Reason> {
     if count > MAX_MAP_TOKENS {
         return Err(Reason::OversizedMap);
     }
-    // Embedded sources are never retained. Only present contents are cleared;
-    // `set_source_contents` copies a missing slot's stand-in, which would
-    // duplicate every absent source.
-    for index in 0..map.get_source_count() {
-        if map.get_source_contents(index).is_some() {
-            map.set_source_contents(index, None);
-        }
-    }
+    let mut lines: Vec<Line> = Vec::new();
     let mut tokens = Vec::with_capacity(count);
     let mut source_of: Vec<Option<u32>> = Vec::new();
     let mut name_of: Vec<Option<u32>> = Vec::new();
@@ -408,8 +408,16 @@ fn parse(key: String, bytes: &[u8]) -> Result<Entry, Reason> {
         let Some(line) = token.get_dst_line().checked_add(1) else {
             continue;
         };
+        // The parser sorts tokens by generated position, so this pass yields
+        // ascending runs and ascending columns within a run.
+        debug_assert!(lines.last().is_none_or(|run| run.line < line));
+        if lines.last().is_none_or(|run| run.line != line) {
+            lines.push(Line {
+                line,
+                start: tokens.len() as u32,
+            });
+        }
         let mut flattened = Token {
-            line,
             column: token.get_dst_col(),
             src_line: 0,
             src_col: 0,
@@ -433,35 +441,23 @@ fn parse(key: String, bytes: &[u8]) -> Result<Entry, Reason> {
         }
         tokens.push(flattened);
     }
-    tokens.sort_by_key(|t| (t.line, t.column));
     let source_ids = referenced_ids(&source_of, sources_used);
     let name_ids = referenced_ids(&name_of, names_used);
     // A nonempty `sourceRoot` makes the parser keep a prefixed copy of every
     // source, referenced or not. Retain the root once, drop that table, and
     // join the root onto referenced sources at lookup. A map with no mapped
-    // token keeps no root. The root copy itself is bounded before it is made.
+    // token keeps no root; either way an entry over the cache budget is used
+    // once, not cached.
     let source_root = if source_ids.is_empty() {
         None
     } else {
-        let root = map.get_source_root().filter(|root| !root.is_empty());
-        if root.is_some_and(|root| root.len() > DEFAULT_CACHE_BYTES) {
-            return Err(Reason::OversizedMap);
-        }
-        root.map(Arc::<str>::from)
+        map.get_source_root()
+            .filter(|root| !root.is_empty())
+            .map(Arc::<str>::from)
     };
     map.set_source_root(None::<&str>);
-    // The strings themselves are copied only after this check, and only for ids
-    // a mapping referenced. Their lengths are already in the parser's tables.
-    let mut referenced = source_root.as_ref().map_or(0, |root| root.len());
-    for index in &source_ids {
-        referenced = referenced.saturating_add(map.get_source(*index).unwrap_or("").len());
-    }
-    for index in &name_ids {
-        referenced = referenced.saturating_add(map.get_name(*index).unwrap_or("").len());
-    }
-    if referenced > DEFAULT_CACHE_BYTES {
-        return Err(Reason::OversizedMap);
-    }
+    // Only ids a mapping references are copied; unreferenced sources and names
+    // are never interned.
     let sources: Vec<Arc<str>> = source_ids
         .iter()
         .map(|index| Arc::<str>::from(map.get_source(*index).unwrap_or("")))
@@ -474,6 +470,7 @@ fn parse(key: String, bytes: &[u8]) -> Result<Entry, Reason> {
     let bytes = size_of::<Entry>()
         + 2 * size_of::<usize>()
         + key.capacity()
+        + lines.capacity() * size_of::<Line>()
         + tokens.capacity() * size_of::<Token>()
         + interned_bytes(&sources, sources.capacity())
         + interned_bytes(&names, names.capacity())
@@ -482,6 +479,7 @@ fn parse(key: String, bytes: &[u8]) -> Result<Entry, Reason> {
             .map_or(0, |root| 2 * size_of::<usize>() + root.len());
     Ok(Entry {
         key,
+        lines,
         tokens,
         sources,
         names,
@@ -531,13 +529,25 @@ fn interned_bytes(table: &[Arc<str>], capacity: usize) -> usize {
 }
 
 fn lookup(entry: &Entry, line: u32, column: u32) -> Result<Original, Reason> {
-    let tokens = &entry.tokens;
-    let index = tokens.partition_point(|t| (t.line, t.column) <= (line, column));
-    index
+    let run = entry.lines.partition_point(|run| run.line <= line);
+    let Some(index) = run.checked_sub(1) else {
+        return Err(Reason::NoMapping);
+    };
+    let first = &entry.lines[index];
+    if first.line != line {
+        return Err(Reason::NoMapping);
+    }
+    let start = first.start as usize;
+    let end = entry
+        .lines
+        .get(index + 1)
+        .map_or(entry.tokens.len(), |next| next.start as usize);
+    let tokens = &entry.tokens[start..end];
+    tokens
+        .partition_point(|token| token.column <= column)
         .checked_sub(1)
-        .and_then(|i| tokens.get(i))
-        .filter(|t| t.line == line)
-        .and_then(|t| entry.original(t))
+        .and_then(|index| tokens.get(index))
+        .and_then(|token| entry.original(token))
         .ok_or(Reason::NoMapping)
 }
 
@@ -598,7 +608,7 @@ fn fingerprint(exception_type: &str, message: &str, frames: &[Frame]) -> String 
 mod tests {
     use super::{
         DEFAULT_CACHE_BYTES, Frame, IngestedStackFrame, MAX_MAP_BYTES, MAX_MAP_TOKENS, Reason,
-        Token, fingerprint, parse,
+        fingerprint, parse,
     };
 
     /// A regular v3 map with `count` mappings on generated line 0, one column
@@ -637,16 +647,16 @@ mod tests {
         )
         .expect("fixture parses");
         assert_eq!(entry.tokens.len(), TOKENS);
+        assert_eq!(entry.lines.len(), 1);
         assert_eq!((entry.sources.len(), entry.names.len()), (1, 1));
         assert!(
             entry.bytes / TOKENS <= 24,
             "{} accounted bytes for {TOKENS} tokens",
             entry.bytes
         );
-        // The ratio above rounds down, so also bound the non-token share: it is
-        // fixed per-entry storage, not extra per-token cost.
+        // The acceptance's exact ratio, not a rounded one.
         assert!(
-            entry.bytes <= TOKENS * std::mem::size_of::<Token>() + 4096,
+            entry.bytes <= 24 * TOKENS,
             "{} accounted bytes for {TOKENS} tokens",
             entry.bytes
         );
@@ -672,6 +682,7 @@ mod tests {
         assert!(bytes.len() < MAX_MAP_BYTES, "the map fits the raw byte cap");
         let entry = parse("sourcemaps/p/r/assets/app.js.map".into(), &bytes).expect("parses");
         assert!(entry.tokens.is_empty());
+        assert!(entry.lines.is_empty());
         assert!(entry.names.is_empty());
         assert!(entry.sources.is_empty());
         assert!(entry.source_root.is_none());
@@ -762,15 +773,16 @@ mod tests {
     }
 
     #[test]
-    fn parse_rejects_a_referenced_source_over_the_cache_budget() {
+    fn oversized_referenced_text_is_used_once() {
         let source = "s".repeat(DEFAULT_CACHE_BYTES + 1);
         let bytes =
             format!(r#"{{"version":3,"sources":["{source}"],"names":[],"mappings":"AAAA"}}"#)
                 .into_bytes();
         assert!(bytes.len() < MAX_MAP_BYTES, "the map fits the raw byte cap");
-        assert_eq!(
-            parse("sourcemaps/p/r/assets/app.js.map".into(), &bytes).err(),
-            Some(Reason::OversizedMap)
-        );
+        let entry = parse("sourcemaps/p/r/assets/app.js.map".into(), &bytes)
+            .expect("oversized entries still resolve");
+        assert!(entry.bytes > DEFAULT_CACHE_BYTES);
+        let original = entry.original(&entry.tokens[0]).expect("mapped");
+        assert_eq!(original.source, source);
     }
 }
