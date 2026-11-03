@@ -177,12 +177,11 @@ pub(crate) async fn process(
     for pair in &pairs {
         let existing = current.get(pair.anon).copied();
         // An unchanged mapping with enough life left needs no rewrite.
-        if let Some(existing) = existing {
-            if existing.person_id == pair.person
-                && existing.expire_at >= expiry(pair.ts, retention)?
-            {
-                continue;
-            }
+        if let Some(existing) = existing
+            && existing.person_id == pair.person
+            && existing.expire_at >= expiry(pair.ts, retention)?
+        {
+            continue;
         }
         let target = current.get(pair.person).copied();
         let reason = if (pair.anon != pair.person
