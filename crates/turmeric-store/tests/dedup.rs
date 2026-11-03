@@ -2142,10 +2142,10 @@ async fn identity_ignores_expired_mappings_staged_earlier_in_the_batch() {
     struct LivePerson {
         person_id: String,
     }
-    let live: Vec<LivePerson> = client
+    let live = client
         .query("SELECT person_id FROM turmeric.person_distinct_id FINAL WHERE project_id = ? AND distinct_id = 'x' AND expire_at > now()")
         .bind(&project)
-        .fetch_all()
+        .fetch_all::<LivePerson>()
         .await
         .unwrap();
     assert_eq!(live.len(), 1, "x must have one live self mapping");
