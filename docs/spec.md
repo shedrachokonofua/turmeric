@@ -837,9 +837,8 @@ the later attempt. Accepted live rows are written in one insert with
 and `async_insert=0`. A pair whose current row already maps to the target and
 expires no earlier than `ts + retention`, compared at the column's second
 precision, is not rewritten, so redelivering a batch writes no mapping rows,
-even when its attempts are already expired. Guards
-read current `FINAL` rows, never the eventually refreshed dictionary.
-Placeholder comparisons are trimmed
+even when its attempts are already expired. Guards read current `FINAL` rows,
+never the eventually refreshed dictionary. Placeholder comparisons are trimmed
 and case-insensitive. `turmeric_store::identity::MAX_ALIASES` caps a person at
 100 anonymous aliases, excluding its self mapping. Existing aliases cannot move,
 person IDs cannot become aliases, and an alias cannot become a person. Rejected
