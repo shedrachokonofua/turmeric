@@ -254,13 +254,16 @@ fn compile_funnels(
     }
     // One occurrence must not satisfy two sequential steps. The same event
     // name, or the same definition behind a virtual event and an action,
-    // would; the repeated matcher owns that shape.
-    if steps.iter().enumerate().any(|(index, step)| {
-        steps
-            .iter()
-            .enumerate()
-            .any(|(other, candidate)| other != index && candidate.key == step.key)
-    }) {
+    // would; the repeated matcher owns that shape. Unordered funnels keep
+    // the landed contract that repeated definitions may share an occurrence.
+    if matches!(funnels.order, FunnelOrder::Ordered | FunnelOrder::Strict)
+        && steps.iter().enumerate().any(|(index, step)| {
+            steps
+                .iter()
+                .enumerate()
+                .any(|(other, candidate)| other != index && candidate.key == step.key)
+        })
+    {
         return Err(unsupported(
             "funnel steps whose predicates can match one occurrence",
         ));
