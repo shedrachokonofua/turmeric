@@ -46,16 +46,23 @@ backfill) still needs writers stopped. `ingest` only writes to NATS; the
 ```sh
 kubectl scale deployment/<release>-turmeric-worker --replicas=0
 kubectl rollout status deployment/<release>-turmeric-worker
+kubectl wait --for=delete pod \
+  -l app.kubernetes.io/instance=<release>,app.kubernetes.io/component=worker
 helm upgrade --install <release> deploy/helm/turmeric -f <values>
 ```
 
+`rollout status` reports success once the Deployment's replica counters are
+zero, which excludes pods that are still terminating. A terminating worker
+keeps finishing the ClickHouse insert it already pulled, so the migration must
+not start until `kubectl wait` reports every selected worker pod deleted.
+
 The upgrade runs the hook Job before it updates the Deployments, so the
-migration sees an empty writer. Helm then restores `turmeric.worker.replicas`
-from the values; verify the rollout:
+migration then sees no writer. Helm restores `turmeric.worker.replicas` from
+the values; verify the rollout:
 
 ```sh
 kubectl rollout status deployment/<release>-turmeric-worker
 ```
 
-Do not scale the worker back up between the two commands: the old revision
+Do not scale the worker back up between the commands above: the old revision
 must not write while the hook runs.
