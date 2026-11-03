@@ -3579,6 +3579,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
+ "turmeric-protocol",
  "url",
  "uuid",
 ]
@@ -3640,8 +3641,10 @@ name = "turmeric-protocol"
 version = "0.1.0"
 dependencies = [
  "aes-gcm",
+ "anyhow",
  "base64 0.23.1",
  "chrono",
+ "clickhouse",
  "regex",
  "schemars",
  "serde",
@@ -3666,6 +3669,7 @@ dependencies = [
  "tokio",
  "turmeric-chaccess",
  "turmeric-control",
+ "turmeric-protocol",
  "turmeric-store",
  "uuid",
 ]

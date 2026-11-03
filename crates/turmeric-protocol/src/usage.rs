@@ -2,7 +2,7 @@
 //! API. UTC calendar-day accounting; reads always sum counters and merge
 //! session states, so neither SummingMergeTree nor AggregatingMergeTree
 //! requires OPTIMIZE.
-
+use std::pin::Pin;
 
 use anyhow::{Result, ensure};
 use chrono::{DateTime, Days, NaiveDate, Utc};
