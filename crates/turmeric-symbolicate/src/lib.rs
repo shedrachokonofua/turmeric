@@ -219,9 +219,7 @@ impl Entry {
 fn rooted_source(root: &str, source: &str) -> String {
     let root = root.strip_suffix('/').unwrap_or(root);
     let absolute = !source.is_empty()
-        && (source.starts_with('/')
-            || source.starts_with("http:")
-            || source.starts_with("https:"));
+        && (source.starts_with('/') || source.starts_with("http:") || source.starts_with("https:"));
     if absolute {
         source.to_owned()
     } else {
