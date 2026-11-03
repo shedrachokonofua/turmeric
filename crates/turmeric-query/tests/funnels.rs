@@ -11,8 +11,8 @@ use chrono::{DateTime, Utc};
 use serde_json::json;
 use turmeric_query::{
     BreakdownDimension, CompileContext, DefinitionDocument, Definitions, FunnelStepResult,
-    FunnelTiming,
-    FunnelsResult, Insight, InsightError, Parameter, QueryResult, compile, compile_with,
+    FunnelTiming, FunnelsResult, Insight, InsightError, Parameter, QueryResult, compile,
+    compile_with,
 };
 
 const SINCE: &str = "2026-05-01T00:00:00Z";
@@ -1852,18 +1852,9 @@ async fn real_clickhouse_funnel_unordered_occurrence_boundaries() {
         )
         .await,
     );
-    for (plan, expected) in [
-        ("b", [1_u64, 1]),
-        ("early", [1, 1]),
-        ("old", [1, 1]),
-    ] {
+    for (plan, expected) in [("b", [1_u64, 1]), ("early", [1, 1]), ("old", [1, 1])] {
         assert_eq!(
-            group_for(
-                &groups,
-                &BreakdownDimension::Value {
-                    value: json!(plan)
-                }
-            ),
+            group_for(&groups, &BreakdownDimension::Value { value: json!(plan) }),
             expected,
             "{plan}"
         );
@@ -1913,15 +1904,8 @@ fn overlapping_definition_steps_are_unsupported() {
 fn long_funnels_stay_linear_with_exclusions() {
     let names: Vec<String> = (0..26).map(|index| format!("E{index}")).collect();
     let steps: Vec<&str> = names.iter().map(String::as_str).collect();
-    let mut document = serde_json::to_value(insight(
-        &steps,
-        "ordered",
-        1,
-        "minute",
-        SINCE,
-        UNTIL,
-    ))
-    .unwrap();
+    let mut document =
+        serde_json::to_value(insight(&steps, "ordered", 1, "minute", SINCE, UNTIL)).unwrap();
     document["insight"]["exclusions"] =
         json!([{"step": {"source": "event", "name": "X"}, "after_step": 1}]);
     document["insight"]["hold_constant"] = json!({"source": "event", "key": "acct"});
