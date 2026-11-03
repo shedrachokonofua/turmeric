@@ -157,7 +157,9 @@ impl<'a> Admission<'a> {
 
 impl Drop for Admission<'_> {
     fn drop(&mut self) {
-        let shredded = self.adapter.finish_admission(&self.ch_project, &self.session);
+        let shredded = self
+            .adapter
+            .finish_admission(&self.ch_project, &self.session);
         if shredded {
             self.adapter.retention.evict_replay_session(
                 &self.ch_project,
