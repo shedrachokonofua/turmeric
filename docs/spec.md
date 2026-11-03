@@ -852,11 +852,11 @@ There is currently no project anonymous-mode setting. Events explicitly carrying
 events without an identify or authenticated edge link create no mappings.
 
 Workers batch mapping work per message: they collect the distinct
-`(anon, person)` pairs with the latest event timestamp, take one Postgres
-transaction advisory lock keyed by project across processes, read all
-candidate IDs and their people in one `FINAL` query, evaluate guards in event
-order against those rows plus the pairs accepted earlier in the batch, and
-write the accepted rows in one insert with
+`(anon, person)` pairs with the latest event timestamp, take the project's
+Postgres transaction advisory lock once, read the candidate IDs and every
+alias of their people in one `FINAL` query, evaluate guards in event order
+against those rows plus the pairs already accepted in the batch, and write the
+accepted rows in one insert with
 `insert_deduplication_token` = the batch's stream dedup token plus `:identity`
 and `async_insert=0`. A pair whose current row already maps to the target and
 expires no earlier than `ts + retention` is not rewritten, so a redelivery
