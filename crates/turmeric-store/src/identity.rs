@@ -1,6 +1,6 @@
 //! Read-time identity. Writes require a cross-process project lock, not dictionary
 //! reads: dictionaries are eventually refreshed and cannot enforce merge guards.
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use anyhow::{Context as _, Result};
 use chrono::{DateTime, TimeDelta, Utc};
@@ -170,8 +170,10 @@ pub(crate) async fn process(
         );
     }
 
-    let version = u64::try_from(Utc::now().timestamp_micros())?;
-    let mut rows: Vec<Row<'_>> = Vec::new();
+    // Distinct IDs mapped by this batch, in key order. One row per ID: a later
+    // pair can extend the same self mapping, but never adds a second row for it
+    // to an insert whose rows all share one version.
+    let mut writes: BTreeMap<&str, (&str, DateTime<Utc>)> = BTreeMap::new();
     // Guards see the rows accepted earlier in this batch, exactly as the
     // per-event implementation saw its own committed writes.
     for pair in &pairs {
@@ -209,13 +211,7 @@ pub(crate) async fn process(
         }
         let expire_at = expiry(pair.ts, retention)?;
         if pair.anon != pair.person {
-            rows.push(Row {
-                project_id: &batch.project_id,
-                distinct_id: pair.anon,
-                person_id: pair.person,
-                version,
-                expire_at,
-            });
+            writes.insert(pair.anon, (pair.person, expire_at));
             current.insert(
                 pair.anon,
                 Current {
@@ -224,38 +220,43 @@ pub(crate) async fn process(
                 },
             );
         }
-        match current.get(pair.person).copied() {
-            Some(row) if row.person_id == pair.person && row.expire_at >= expire_at => {}
-            _ => {
-                rows.push(Row {
-                    project_id: &batch.project_id,
-                    distinct_id: pair.person,
+        let self_needed = match current.get(pair.person).copied() {
+            Some(row) if row.person_id == pair.person && row.expire_at >= expire_at => false,
+            _ => true,
+        };
+        if self_needed {
+            writes.insert(pair.person, (pair.person, expire_at));
+            current.insert(
+                pair.person,
+                Current {
                     person_id: pair.person,
-                    version,
                     expire_at,
-                });
-                current.insert(
-                    pair.person,
-                    Current {
-                        person_id: pair.person,
-                        expire_at,
-                    },
-                );
-            }
+                },
+            );
         }
     }
 
-    if !rows.is_empty() {
+    if !writes.is_empty() {
+        let version = u64::try_from(Utc::now().timestamp_micros())?;
         let mut insert = client
             .insert_unescaped::<Row<'_>>("turmeric.person_distinct_id")
             .await?
             .with_setting("insert_deduplication_token", format!("{token}:identity"))
             .with_setting("async_insert", "0");
-        for row in &rows {
-            insert.write(row).await?;
+        for (distinct_id, (person_id, expire_at)) in writes {
+            insert
+                .write(&Row {
+                    project_id: &batch.project_id,
+                    distinct_id,
+                    person_id,
+                    version,
+                    expire_at,
+                })
+                .await?;
         }
         insert.end().await?;
     }
+
     tx.commit().await?;
     Ok(())
 }
