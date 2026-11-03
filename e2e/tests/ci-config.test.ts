@@ -228,3 +228,8 @@ test("system jobs retry runner teardown instead of failing the merge request", (
   expect(ci.e2e.retry).toBeUndefined();
   expect(ci["runtime-budget"].retry).toBeUndefined();
 });
+  // Only the heavy system jobs inherit the retry; a Rust or Go failure still
+  // fails immediately.
+  for (const name of ["rust-test", "clippy", "go", "sdk", "ui"]) {
+    expect(ci[name].retry).toBeUndefined();
+  }
