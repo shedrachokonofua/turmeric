@@ -1,4 +1,7 @@
 //! Mirror schema supports versioned deletion and recreation without physical deletes.
+
+#[path = "support.rs"]
+mod support;
 use serde::Deserialize;
 
 #[derive(clickhouse::Row, Deserialize, Debug, PartialEq)]
@@ -20,8 +23,11 @@ async fn definition_mirrors_replace_and_tombstone() {
         }
     };
     let client = clickhouse::Client::default().with_url(url);
-    turmeric_store::migrate(&client).await.unwrap();
-    turmeric_store::migrate(&client).await.unwrap();
+    let Some(control) = support::migration_control().await else {
+        return;
+    };
+    turmeric_store::migrate(&client, &control).await.unwrap();
+    turmeric_store::migrate(&client, &control).await.unwrap();
     let project = uuid::Uuid::new_v4().to_string();
     for (table, key, extra) in [
         ("virtual_events", "name", ", definition"),

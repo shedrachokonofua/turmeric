@@ -94,10 +94,11 @@ fn storage_from_env(endpoint: String) -> Storage {
 }
 
 async fn services() -> Option<(Storage, jetstream::Context, Client)> {
-    let (Some(endpoint), Some(nats), Some(clickhouse)) = (
+    let (Some(endpoint), Some(nats), Some(clickhouse), Some(database)) = (
         required("TURMERIC_S3_ENDPOINT"),
         required("TURMERIC_NATS_URL"),
         required("TURMERIC_CLICKHOUSE_URL"),
+        required("TURMERIC_DATABASE_URL"),
     ) else {
         eprintln!("skipping: replay services are not configured");
         return None;
@@ -117,7 +118,10 @@ async fn services() -> Option<(Storage, jetstream::Context, Client)> {
     .await
     .expect("stream exists");
     let clickhouse = turmeric_store::client(&clickhouse, "default", "");
-    turmeric_store::migrate(&clickhouse)
+    let control = turmeric_control::Control::connect(&database)
+        .await
+        .expect("connects control");
+    turmeric_store::migrate(&clickhouse, &control)
         .await
         .expect("schema migrates");
     Some((storage, js, clickhouse))

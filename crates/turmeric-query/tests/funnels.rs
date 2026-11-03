@@ -12,6 +12,9 @@ use turmeric_query::{
     compile,
 };
 
+#[path = "support.rs"]
+mod support;
+
 const SINCE: &str = "2026-05-01T00:00:00Z";
 const UNTIL: &str = "2026-05-02T00:00:00Z";
 
@@ -347,7 +350,10 @@ async fn real_clickhouse_funnels_modes_window_identity_merge_isolation() {
         Err(_) => return,
     };
     let admin = turmeric_store::client(&url, "default", "");
-    turmeric_store::migrate(&admin).await.unwrap();
+    let Some(control) = support::migration_control().await else {
+        return;
+    };
+    turmeric_store::migrate(&admin, &control).await.unwrap();
     let (a, reader_a) = provision(&admin, &url, "funnel-a").await;
     let (b, reader_b) = provision(&admin, &url, "funnel-b").await;
     let (m, reader_m) = provision(&admin, &url, "funnel-m").await;

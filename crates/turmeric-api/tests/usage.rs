@@ -265,7 +265,10 @@ async fn usage_is_exact_isolated_and_quota_patch_is_audited() {
     let project = format!("usage-{}", Uuid::new_v4().simple());
     let other = format!("usage-other-{}", Uuid::new_v4().simple());
     let client = turmeric_store::client(&clickhouse_url, "default", "");
-    turmeric_store::migrate(&client).await.expect("schema");
+    let control = support::control().await.expect("database configured");
+    turmeric_store::migrate(&client, &control)
+        .await
+        .expect("schema");
     let (state, owner, project_id) = support::project_state(&project, client.clone(), None, None)
         .await
         .expect("database");
