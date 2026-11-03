@@ -505,7 +505,11 @@ Replay lifecycle:
   notice carries no fingerprint, chunk body or key. A replica that misses it
   keeps the entries until they expire; that is the same admission as an
   ordinary eviction, and the evaluator's reservation is not released.
-  Batch and record entries are not removed.
+  The same holds for an admission that starts after the notice: it is not
+  flagged, so the storage check that finds the tombstone drops the session's
+  entries, including its own. A chunk refused by its quota decision never
+  reaches storage and keeps its decision record until expiry; it holds no
+  plaintext or key. Batch and record entries are not removed.
 - Before writes, HEAD recovers the exact ciphertext size and assets whose
   accounting-owner metadata names this chunk. Reserve ciphertext (plaintext
   length + 28 when absent), owned assets, and every absent asset. This is an

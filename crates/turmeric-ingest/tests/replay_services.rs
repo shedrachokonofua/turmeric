@@ -1346,6 +1346,35 @@ async fn shred_evicts_retained_replay_on_every_ingest_replica() {
     );
     assert!(!dump.contains(&css), "plaintext survived a shred");
 
+    // A chunk admitted after the notice was not in flight when it landed, so
+    // no flag covers it. Its entry is inserted before the storage check that
+    // finds the shred, and that check must drop it.
+    let late = Uuid::new_v4();
+    let late_prepared = adapter_a
+        .prepare(project, accept(&session, late), &storage)
+        .await
+        .unwrap();
+    assert!(retention_a.replay(&key(late), clock.now()).is_some());
+    let active = Kek {
+        kid: "rk1".into(),
+        key: KEK_KEY,
+    };
+    let Err(error) = adapter_a
+        .store(project, &late_prepared, &storage, &active, &lookup())
+        .await
+    else {
+        panic!("a shredded session was stored");
+    };
+    assert_eq!(error.to_string(), "session shredded");
+    assert!(retention_a.replay(&key(late), clock.now()).is_none());
+    assert!(retention_a.replay(&key(chunk_other), clock.now()).is_some());
+    assert_eq!(
+        metrics_a
+            .snapshot()
+            .gauge("turmeric.ingest.quota_retained_bytes", &[]),
+        retention_a.retained_bytes() as u64
+    );
+
     let _ = stop_tx.send(true);
     let _ = listen_a.await;
     let _ = listen_b.await;

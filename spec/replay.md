@@ -297,7 +297,13 @@ when the last registered admission finishes, and a notice with nothing in
 flight leaves no state. Entries for other sessions, and batch or record
 entries, stay. A notice that arrives while a chunk of the shredded session is
 being admitted still drops that entry, whether the notice's eviction or the
-admission's own post-insert drop removes it. A replica that is down keeps its
+admission's own post-insert drop removes it. An admission that starts after the
+notice is not flagged, so its storage check is the one place that sees the
+shred: when `open_session` finds the tombstone, the replica drops the session's
+entries, including the one that admission just inserted, and the chunk gets
+`410 session_shredded`. A chunk refused by its quota decision never reaches
+storage; its decision record stays like any refused admission until it expires
+or is evicted, and it holds no plaintext or key. A replica that is down keeps its
 entries until they expire, which is the same new admission as any other
 eviction and does not release the evaluator's reservation. A publish failure
 or timeout is logged; the shred itself has already made the session

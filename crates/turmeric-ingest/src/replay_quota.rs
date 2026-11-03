@@ -501,6 +501,12 @@ impl Adapter {
         )
         .await?
         else {
+            // The tombstone precedes the key delete and the notice. A shred seen
+            // here can postdate this admission's retained entry, which `admit_new`
+            // inserted before any storage read; a notice that came before that
+            // insert never flagged it. Drop the session's entries here.
+            self.retention
+                .evict_replay_session(&chunk.project_id, &chunk.session_id, self.clock.now());
             anyhow::bail!("session shredded")
         };
         let stored = store_chunk(objects, chunk, &prepared.object_key, &dek).await?;
