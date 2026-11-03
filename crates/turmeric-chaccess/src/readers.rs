@@ -172,6 +172,14 @@ struct ReaderState {
     stamp: Option<(SystemTime, u64)>,
 }
 
+/// The metadata a reload compares. The path is never included in the error.
+fn stamp(path: &Path) -> Result<(SystemTime, u64)> {
+    let unreadable = || Error::Readers("project-reader manifest is not readable".into());
+    let metadata = std::fs::metadata(path).map_err(|_| unreadable())?;
+    let modified = metadata.modified().map_err(|_| unreadable())?;
+    Ok((modified, metadata.len()))
+}
+
 /// Builds ClickHouse clients for project readers.
 ///
 /// The URL is the deployment's ClickHouse HTTP endpoint. The user and
