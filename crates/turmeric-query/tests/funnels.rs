@@ -2233,23 +2233,27 @@ async fn real_clickhouse_funnel_disjoint_range_exclusion() {
 }
 
 #[tokio::test]
-async fn real_clickhouse_funnel_hold_large_integers_stay_distinct() {
+async fn real_clickhouse_funnel_hold_large_integers_exact() {
     let Some((url, admin)) = services().await else {
         return;
     };
     let _services = SERVICES.lock().await;
     let (project, reader) = provision(&admin, &url, "funnel-hold-big").await;
     let none = json!({});
+    // 2^53 and 2^53 + 1 are distinct integers that Float64 cannot tell apart.
     let below = json!({"acct": 9007199254740992_u64});
     let above = json!({"acct": 9007199254740993_u64});
-    let mut float = seeded(&project, "same", 12, "B", 10, &none, &none);
-    // The JSON float 9007199254740993.0 is the integer 9007199254740993.
-    float.properties = r#"{"acct":9007199254740993.0}"#.to_owned();
+    // 2^60 is one value as an integer and as the Double ingest stores for it.
+    let power = json!({"acct": 1152921504606846976_u64});
+    let mut double = seeded(&project, "same_double", 22, "B", 10, &none, &none);
+    double.properties = r#"{"acct":1.152921504606847e18}"#.to_owned();
     let rows = vec![
         seeded(&project, "distinct", 1, "A", 0, &below, &none),
         seeded(&project, "distinct", 2, "B", 10, &above, &none),
-        seeded(&project, "same", 11, "A", 0, &above, &none),
-        float,
+        seeded(&project, "same_int", 11, "A", 0, &above, &none),
+        seeded(&project, "same_int", 12, "B", 10, &above, &none),
+        seeded(&project, "same_double", 21, "A", 0, &power, &none),
+        double,
     ];
     seed(&admin, &rows).await;
     for order in ["ordered", "unordered", "strict"] {
@@ -2257,7 +2261,7 @@ async fn real_clickhouse_funnel_hold_large_integers_stay_distinct() {
         let plain = funnel_document(steps.clone(), order, 1, "minute", SINCE, UNTIL, json!({}));
         assert_eq!(
             persons(&run(&plain, &project, &reader).await),
-            [2, 2],
+            [3, 3],
             "{order} plain"
         );
         let held = funnel_document(
@@ -2271,7 +2275,7 @@ async fn real_clickhouse_funnel_hold_large_integers_stay_distinct() {
         );
         assert_eq!(
             persons(&run(&held, &project, &reader).await),
-            [2, 1],
+            [3, 2],
             "{order} held"
         );
     }

@@ -1262,11 +1262,14 @@ Property-rule and lookup-table names are derived event-property names, reference
 
   `hold_constant` is an event or derived event property. Every matched step of
   the winning attempt must carry one equal typed JSON value. JSON numbers
-  compare as exact decimals: `1` equals `1.0` and `1e3` equals `1000`, while
-  integers that a Float64 cannot tell apart (`9007199254740992` and
-  `9007199254740993`) stay distinct. Strings, booleans and nulls do not
-  coerce, and a missing or JSON-null value never holds; an integer beyond
-  UInt64 reads as JSON null in ClickHouse's reader and so never holds either.
+  compare by value: `1`, `1.0` and `1e3` are one value. An integral Double
+  below 2^64 holds its exact integer, so `1.152921504606847e18` equals the
+  integer `1152921504606846976`, while integers a Float64 cannot tell apart
+  (`9007199254740992` and `9007199254740993`) stay distinct. Other doubles
+  compare by the text ClickHouse's reader formats for them, one text per
+  distinct double. Strings, booleans and nulls do not coerce, and a missing
+  or JSON-null value never holds; an integer beyond UInt64 reads as JSON null
+  in ClickHouse's reader and so never holds either.
   The first step with a different value ends the chain at the previous step;
   a missing or null value on the entry step means the person did not convert.
   For an unordered funnel the chronological entry is the earliest matched

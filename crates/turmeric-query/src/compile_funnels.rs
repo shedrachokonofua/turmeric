@@ -15,9 +15,15 @@
 use std::collections::BTreeSet;
 
 /// Most step entries one funnel result may hold: dimensions times steps. The
-/// executor refuses a larger breakdown before expanding it, and ClickHouse
-/// returns no more rows than this. A top-N `limit` folds the remainder.
+/// query asks ClickHouse for one row past this, and the executor refuses a
+/// larger breakdown before expanding it. A top-N `limit` folds the remainder.
 const MAX_RESULT_ENTRIES: u64 = 100_000;
+
+fn too_large() -> clickhouse::error::Error {
+    clickhouse::error::Error::Custom(format!(
+        "funnel result exceeds {MAX_RESULT_ENTRIES} step entries; add a top-N limit"
+    ))
+}
 
 /// An immutable compiled funnel. Missing rows mean no person reached a step.
 #[derive(Debug)]
@@ -143,15 +149,17 @@ impl CompiledFunnels {
         &self,
         reader: &clickhouse::Client,
     ) -> Result<FunnelsResult, clickhouse::error::Error> {
-        // ClickHouse returns at most as many rows as the executor accepts
-        // entries, so an oversized result fails before it is materialized.
-        let mut query = reader
-            .query(&self.sql)
-            .with_setting("max_result_rows", MAX_RESULT_ENTRIES.to_string());
+        // One row past the bound is enough to prove the result too large, so
+        // the client never materializes more than that. The query is read-only
+        // for the project reader, so the bound is a trailing LIMIT, not a setting.
+        let mut query = reader.query(&format!("{} LIMIT {}", self.sql, MAX_RESULT_ENTRIES + 1));
         for (name, value) in &self.parameters {
             query = query.with_setting(format!("param_{name}"), value.transport());
         }
         let rows = query.fetch_all::<FunnelRow>().await?;
+        if rows.len() as u64 > MAX_RESULT_ENTRIES {
+            return Err(too_large());
+        }
         let observed = !rows.is_empty();
         let mut groups: Vec<(BreakdownDimension, Vec<StepAggregate>)> = Vec::new();
         for row in rows {
@@ -171,9 +179,7 @@ impl CompiledFunnels {
                 if (groups.len() as u64 + 1).saturating_mul(self.labels.len() as u64)
                     > MAX_RESULT_ENTRIES
                 {
-                    return Err(clickhouse::error::Error::Custom(format!(
-                        "funnel result exceeds {MAX_RESULT_ENTRIES} step entries; add a top-N limit"
-                    )));
+                    return Err(too_large());
                 }
                 groups.push((dimension, vec![StepAggregate::default(); self.labels.len()]));
             }
@@ -542,10 +548,12 @@ fn can_share_occurrence(left: &[MatcherConstraint], right: &[MatcherConstraint])
 /// Held value of the event property, as aliased columns ending in `held`.
 /// Null and a missing key stay SQL NULL, so they never compare equal across
 /// steps. A JSON number becomes its exact decimal (sign, significant digits
-/// and power of ten), so `1` and `1.0` are one value while integers that
-/// Float64 cannot tell apart stay distinct. Any other type keeps its raw
-/// JSON text under a prefix, so it cannot equal a number. An exponent outside
-/// ±10^12 falls back to the raw text: distinct texts then stay distinct.
+/// and power of ten), so `1`, `1.0` and `1e3` are one value while integers
+/// that Float64 cannot tell apart stay distinct. A Double that is integral
+/// and below 2^64 is first read as its exact integer, so it equals the same
+/// integer written in JSON. Any other type keeps its raw JSON text under a
+/// prefix, so it cannot equal a number. A number that does not parse, or an
+/// exponent outside ±10^12, falls back to its raw text.
 fn hold_columns(
     held: &crate::PropertyRef,
     parameters: &mut Vec<(String, Parameter)>,
@@ -553,21 +561,24 @@ fn hold_columns(
     let (json, key) = property_ref(held.source, &held.key)?;
     let key = bind(parameters, Parameter::String(key.to_owned()));
     let kind = format!("JSONType({json}, {key})");
+    let number = format!("JSONExtractFloat({json}, {key})");
     let columns = [
         format!(
-            "if(JSONHas({json}, {key}) AND {kind} != 'Null', JSONExtractRaw({json}, {key}), NULL) AS held_text"
+            "if(JSONHas({json}, {key}) AND {kind} != 'Null', if({kind} = 'Double' AND floor({number}) = {number} AND abs({number}) < 18446744073709551616.0, toString(toInt128(greatest(least({number}, 18446744073709551616.0), -18446744073709551616.0))), JSONExtractRaw({json}, {key})), NULL) AS held_text"
         ),
-        // Groups: sign, integer digits, fraction digits, exponent.
-        "extractGroups(held_text, '^(-?)([0-9]+)(?:[.]([0-9]+))?(?:[eE]([+-]?[0-9]+))?$') AS held_parts".to_owned(),
-        "concat(held_parts[2], held_parts[3]) AS held_digits".to_owned(),
+        // Groups: sign, integer digits, fraction with its dot, fraction digits,
+        // exponent with its `e`. Alternation stands in for optional parts: the
+        // query client reads a bare question mark in SQL as an unbound argument.
+        "extractGroups(held_text, '^(|-)([0-9]+)(|[.]([0-9]+))(|[eE][+-][0-9]+|[eE][0-9]+)$') AS held_parts".to_owned(),
+        "concat(held_parts[2], held_parts[4]) AS held_digits".to_owned(),
         // Leading and trailing zeros do not change the value.
         "replaceRegexpOne(held_digits, '^0+', '') AS held_unpadded".to_owned(),
         "replaceRegexpOne(held_unpadded, '0+$', '') AS held_significand".to_owned(),
-        "if(held_parts[4] = '', toInt64(0), toInt64OrNull(held_parts[4])) AS held_exponent_raw".to_owned(),
+        "if(held_parts[5] = '', toInt64(0), toInt64OrNull(replaceRegexpOne(held_parts[5], '^[eE]', ''))) AS held_exponent_raw".to_owned(),
         "if(held_exponent_raw >= -1000000000000 AND held_exponent_raw <= 1000000000000, held_exponent_raw, NULL) AS held_exponent".to_owned(),
         "toInt64(length(held_parts[2])) + held_exponent - toInt64(length(held_digits)) + toInt64(length(held_unpadded)) - toInt64(length(held_significand)) AS held_scale".to_owned(),
         format!(
-            "if(held_text IS NULL, NULL, if({kind} IN ('Int64', 'UInt64', 'Double'), if(held_scale IS NULL, concat('r', held_text), if(held_significand = '', 'n0', concat('n', if(held_parts[1] = '-', '-', ''), held_significand, 'E', toString(held_scale)))), concat('x', held_text))) AS held"
+            "if(held_text IS NULL, NULL, if({kind} IN ('Int64', 'UInt64', 'Double'), if(held_parts[2] = '' OR held_scale IS NULL, concat('r', held_text), if(held_significand = '', 'n0', concat('n', if(held_parts[1] = '-', '-', ''), held_significand, 'E', toString(held_scale)))), concat('x', held_text))) AS held"
         ),
     ];
     Ok(columns.join(", "))
