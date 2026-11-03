@@ -374,16 +374,16 @@ fn parse(key: String, bytes: &[u8]) -> Result<Entry, Reason> {
         };
         // Unmapped tokens and range endpoints carry sourcemap's `!0` sentinel;
         // an original position that overflows u32 leaves the token unmapped.
-        if token.get_src_id() != NO_INDEX {
-            if let (Some(src_line), Some(src_col)) = (
+        if token.get_src_id() != NO_INDEX
+            && let (Some(src_line), Some(src_col)) = (
                 token.get_src_line().checked_add(1),
                 token.get_src_col().checked_add(1),
-            ) {
-                flattened.source = token.get_src_id();
-                flattened.function = token.get_name_id();
-                flattened.src_line = src_line;
-                flattened.src_col = src_col;
-            }
+            )
+        {
+            flattened.source = token.get_src_id();
+            flattened.function = token.get_name_id();
+            flattened.src_line = src_line;
+            flattened.src_col = src_col;
         }
         tokens.push(flattened);
     }
