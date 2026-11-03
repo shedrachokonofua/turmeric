@@ -425,10 +425,8 @@ mod tests {
         .unwrap_err();
         assert!(!err.to_string().contains(&long[..32]), "{err}");
 
-        let mut huge = document(&format!(
-            r#"{{"acme-web":{{"password":"{SENTINEL}"}}}}"#
-        ))
-        .into_bytes();
+        let mut huge =
+            document(&format!(r#"{{"acme-web":{{"password":"{SENTINEL}"}}}}"#)).into_bytes();
         huge.resize(MAX_MANIFEST_BYTES + 1, b' ');
         let err = ReaderManifest::parse(&huge).unwrap_err();
         assert!(err.to_string().contains("limit"), "{err}");
