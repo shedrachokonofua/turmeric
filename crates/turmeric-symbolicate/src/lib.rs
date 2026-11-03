@@ -487,7 +487,7 @@ fn referenced_ids(seen: &[Option<u32>], used: u32) -> Vec<u32> {
 /// One `Arc<str>` per dense id, in dense order. A missing id (the parser
 /// rejected it, or it was out of range) becomes an empty string, which lookup
 /// reports as no mapping.
-fn intern(ids: &[u32], lookup: impl Fn(u32) -> Option<&str>) -> Vec<Arc<str>> {
+fn intern<'a>(ids: &[u32], lookup: impl Fn(u32) -> Option<&'a str>) -> Vec<Arc<str>> {
     ids.iter()
         .map(|id| Arc::<str>::from(lookup(*id).unwrap_or("")))
         .collect()
@@ -625,10 +625,8 @@ mod tests {
             }
             names.push_str("\"\"");
         }
-        format!(
-            r#"{{"version":3,"sources":["src/app.js"],"names":[{names}],"mappings":""}}"#
-        )
-        .into_bytes()
+        format!(r#"{{"version":3,"sources":["src/app.js"],"names":[{names}],"mappings":""}}"#)
+            .into_bytes()
     }
 
     #[test]
@@ -639,7 +637,11 @@ mod tests {
         assert!(entry.tokens.is_empty());
         assert!(entry.names.is_empty());
         assert!(entry.sources.is_empty());
-        assert!(entry.bytes < 4096, "{} bytes retained for no mappings", entry.bytes);
+        assert!(
+            entry.bytes < 4096,
+            "{} bytes retained for no mappings",
+            entry.bytes
+        );
     }
 
     /// One mapping, one short source, and `sourceRoot` long enough that
@@ -674,10 +676,9 @@ mod tests {
     #[test]
     fn parse_rejects_a_referenced_source_over_the_cache_budget() {
         let source = "s".repeat(DEFAULT_CACHE_BYTES + 1);
-        let bytes = format!(
-            r#"{{"version":3,"sources":["{source}"],"names":[],"mappings":"AAAA"}}"#
-        )
-        .into_bytes();
+        let bytes =
+            format!(r#"{{"version":3,"sources":["{source}"],"names":[],"mappings":"AAAA"}}"#)
+                .into_bytes();
         assert!(bytes.len() < MAX_MAP_BYTES, "the map fits the raw byte cap");
         assert_eq!(
             parse("sourcemaps/p/r/assets/app.js.map".into(), &bytes).err(),
