@@ -386,7 +386,7 @@ fn parse(key: String, bytes: &[u8]) -> Result<Entry, Reason> {
             map.set_source_contents(index, None);
         }
     }
-    map.set_source_root(None);
+    map.set_source_root(None::<&str>);
     let mut tokens = Vec::with_capacity(count);
     let mut source_of: Vec<Option<u32>> = Vec::new();
     let mut name_of: Vec<Option<u32>> = Vec::new();
