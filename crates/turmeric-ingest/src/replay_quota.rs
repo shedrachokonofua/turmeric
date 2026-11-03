@@ -365,7 +365,6 @@ impl Adapter {
         Ok(proven)
     }
 
-
     async fn store_locked(
         &self,
         project: Uuid,
@@ -561,8 +560,6 @@ mod tests {
             DateTime::from_timestamp(self.0.load(Ordering::SeqCst), 0).unwrap()
         }
     }
-
-
 
     /// Every key is absent: the admission upper bound uses plaintext + 28.
     struct Absent;

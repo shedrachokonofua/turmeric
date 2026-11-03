@@ -342,7 +342,6 @@ fn warning_records(
         .collect()
 }
 
-
 async fn replay_chunk(
     State(state): State<AppState>,
     Query(query): Query<IngestQuery>,
@@ -487,7 +486,6 @@ async fn replay_inner(
     tracing::debug!(seq = chunk.seq, "ingest: replay chunk accepted");
     finish(state, origins, origin.as_ref(), StatusCode::OK)
 }
-
 
 fn reject_chunk(
     state: &AppState,

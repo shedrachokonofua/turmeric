@@ -52,7 +52,6 @@ fn required(name: &str) -> Option<String> {
 }
 
 
-
 fn token(project: &str, session: &str) -> String {
     let now = chrono::Utc::now().timestamp();
     turmeric_token::mint(
@@ -303,7 +302,13 @@ async fn a_retry_on_a_fresh_replica_matches_its_stored_object() {
     let metrics = turmeric_telemetry::Metrics::in_memory();
     // The first attempt stores the chunk, then cannot publish its index
     // because the message exceeds the configured wire cap.
-    let first_attempt = state(projects.clone(), storage.clone(), js.clone(), 1, metrics.clone());
+    let first_attempt = state(
+        projects.clone(),
+        storage.clone(),
+        js.clone(),
+        1,
+        metrics.clone(),
+    );
     assert_eq!(
         post(
             &handler::router(first_attempt),
