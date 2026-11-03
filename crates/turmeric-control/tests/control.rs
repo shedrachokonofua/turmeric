@@ -308,9 +308,7 @@ async fn the_migration_lock_survives_a_commit_and_unlock_releases_it() {
         .lock_migrations()
         .await
         .expect("acquires the migration lock");
-    held.ensure()
-        .await
-        .expect("the holder still owns the lock");
+    held.ensure().await.expect("the holder still owns the lock");
     // A commit on another connection must not release a session lock, and a
     // second locker must wait rather than proceed alongside the holder.
     let racing = control.clone();

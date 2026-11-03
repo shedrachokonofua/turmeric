@@ -111,9 +111,10 @@ impl Control {
         migrate::migrate_schema(&self.pool).await
     }
 
-    /// Acquires the session-level advisory lock `migrate` takes, on its own
-    /// connection. The lock is held until `MigrationLock::unlock` or until that
-    /// connection's backend is gone; `MigrationLock::ensure` reports which.
+    /// Acquires the session-level advisory lock `migrate` takes, on a
+    /// connection detached from the pool. The lock is held until
+    /// `MigrationLock::unlock` or until that connection's backend is gone;
+    /// `MigrationLock::ensure` reports which.
     pub async fn lock_migrations(&self) -> Result<MigrationLock> {
         migrate::lock(&self.pool).await
     }

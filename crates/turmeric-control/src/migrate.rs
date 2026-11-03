@@ -7,7 +7,7 @@
 //! table creation idempotent.
 
 use sha2::{Digest, Sha256};
-use sqlx::{PgPool, Postgres, Row as _};
+use sqlx::{PgPool, Row as _};
 
 use crate::{Error, Result};
 
@@ -56,17 +56,17 @@ const SCHEMA_MIGRATIONS_DDL: &str = "CREATE TABLE IF NOT EXISTS schema_migration
 
 /// The advisory lock held by every schema migrator.
 ///
-/// The lock is session-scoped on a dedicated connection that is detached from
-/// the pool, so a severed backend cannot be checked out by the next locker
-/// before this holder notices. `ensure` checks that this connection still owns
-/// the lock, which fails once the backend is gone and Postgres has released the
-/// lock. `unlock` returns the connection to the pool.
+/// The lock is session-scoped on a connection detached from the pool, so a
+/// severed backend cannot be checked out by the next locker before this holder
+/// notices. `ensure` checks that this connection still owns the lock, which
+/// fails once the backend is gone and Postgres has released it. Dropping the
+/// guard closes the connection, which releases the lock.
 pub struct MigrationLock {
-    connection: Option<sqlx::pool::PoolConnection<Postgres>>,
+    connection: Option<sqlx::PgConnection>,
 }
 
 impl MigrationLock {
-    fn connection(&mut self) -> Result<&mut sqlx::pool::PoolConnection<Postgres>> {
+    fn connection(&mut self) -> Result<&mut sqlx::PgConnection> {
         self.connection.as_mut().ok_or(Error::Unavailable)
     }
 
@@ -80,44 +80,35 @@ impl MigrationLock {
             .fetch_one(&mut **connection)
             .await?;
         if !held {
-            // The backend is gone and the pool must not hand this connection
-            // out again: closing it makes the pool discard it.
-            connection.close().await?;
+            // The backend is gone. Dropping the detached connection cannot
+            // return it to the pool.
             self.connection = None;
             return Err(Error::Unavailable);
         }
         Ok(())
     }
 
-    /// Releases the lock and returns the connection to the pool. A connection
-    /// that no longer answers is closed instead, so the pool discards it.
+    /// Releases the lock and closes the connection.
     pub async fn unlock(mut self) -> Result<()> {
         let Some(mut connection) = self.connection.take() else {
             return Ok(());
         };
-        // `lock` detached the connection so a failed `ensure` cannot return it
-        // to the pool. Reattach before it drops, or the pool never sees it.
-        connection.reattach();
-        if let Err(error) = sqlx::query("SELECT pg_advisory_unlock($1)")
+        sqlx::query("SELECT pg_advisory_unlock($1)")
             .bind(MIGRATION_LOCK)
-            .execute(&mut *connection)
-            .await
-        {
-            connection.close().await?;
-            return Err(error.into());
-        }
+            .execute(&mut connection)
+            .await?;
         Ok(())
     }
 }
 
 pub(super) async fn lock(pool: &PgPool) -> Result<MigrationLock> {
-    let mut connection = pool.acquire().await?;
-    // Detach before taking the lock. A later `ensure` failure then cannot
-    // return this connection to the pool while it might still hold the lock.
-    connection.detach();
+    let mut pooled = pool.acquire().await?;
+    // Detach before taking the lock, so this connection can never return to
+    // the pool while it holds it. `detach` consumes the pooled handle.
+    let mut connection = pooled.detach();
     sqlx::query("SELECT pg_advisory_lock($1)")
         .bind(MIGRATION_LOCK)
-        .execute(&mut *connection)
+        .execute(&mut connection)
         .await?;
     Ok(MigrationLock {
         connection: Some(connection),
