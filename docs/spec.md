@@ -857,14 +857,17 @@ their people in `FINAL` queries keyed by SHA-256 hashes of the IDs and chunked
 below ClickHouse's query-size limit, and evaluate the guards in memory while
 walking the batch's `(anon, person)` attempts in event order. Hash matches are
 a superset; a collision can only add a row the guards never look up. A mapping
-is visible only while its stored expiry is in the future, so an attempt whose
-`ts + retention` is already past can neither block nor pre-empt a later live
-attempt; repeated attempts collapse only when the in-memory mapping already
-satisfies the later attempt. Accepted rows are written in one insert with
+is visible only while its stored expiry is in the future; visibility is checked
+per attempt, so a row that expires while the batch's chunks are read cannot
+block a later live attempt. An attempt whose `ts + retention` is already past
+can neither block nor pre-empt a later live attempt and writes no row;
+repeated attempts collapse only when the in-memory mapping already satisfies
+the later attempt. Accepted live rows are written in one insert with
 `insert_deduplication_token` = the batch's stream dedup token plus `:identity`
 and `async_insert=0`. A pair whose current row already maps to the target and
 expires no earlier than `ts + retention`, compared at the column's second
-precision, is not rewritten, so a redelivery writes no mapping rows. Guards
+precision, is not rewritten, so redelivering a batch writes no mapping rows,
+even when its attempts are already expired. Guards
 read current `FINAL` rows, never the eventually refreshed dictionary.
 Placeholder comparisons are trimmed
 and case-insensitive. `turmeric_store::identity::MAX_ALIASES` caps a person at
