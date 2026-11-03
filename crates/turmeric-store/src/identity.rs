@@ -1,9 +1,12 @@
 //! Read-time identity. Writes require a cross-process project lock, not dictionary
 //! reads: dictionaries are eventually refreshed and cannot enforce merge guards.
+use std::collections::{BTreeMap, HashMap, HashSet};
+
 use anyhow::{Context as _, Result};
-use chrono::{TimeDelta, Utc};
+use chrono::{DateTime, TimeDelta, Timelike, Utc};
 use clickhouse::Client;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 use turmeric_protocol::ingested::IngestedBatch;
 use turmeric_telemetry::Metrics;
 
@@ -22,6 +25,8 @@ fn placeholder(id: &str) -> bool {
 struct Mapping {
     distinct_id: String,
     person_id: String,
+    #[serde(with = "clickhouse::serde::chrono::datetime")]
+    expire_at: DateTime<Utc>,
 }
 
 #[derive(clickhouse::Row, Serialize)]
@@ -31,16 +36,104 @@ struct Row<'a> {
     person_id: &'a str,
     version: u64,
     #[serde(with = "clickhouse::serde::chrono::datetime")]
-    expire_at: chrono::DateTime<Utc>,
+    expire_at: DateTime<Utc>,
+}
+
+/// One `(anon, person)` mapping an event asks for, in event order. Repeated
+/// asks stay separate so an already-expired one cannot mask or pre-empt a
+/// later live attempt at the same pair.
+struct Pair<'a> {
+    anon: &'a str,
+    person: &'a str,
+    ts: DateTime<Utc>,
+}
+
+/// A distinct ID's row as this batch sees it: a `FINAL` row it read, or one it
+/// has accepted earlier in the same batch.
+#[derive(Clone, Copy)]
+struct Current<'a> {
+    person_id: &'a str,
+    expire_at: DateTime<Utc>,
+}
+
+/// A row is visible only while its stored expiry is in the future. Check it at
+/// each attempt: a row can expire while the batch's chunks are being read.
+fn visible(row: Current<'_>, now: DateTime<Utc>) -> Option<Current<'_>> {
+    (row.expire_at > now).then_some(row)
+}
+
+/// A person's aliases that are still live at `now`.
+fn live_aliases(
+    aliases: &HashMap<&str, HashMap<&str, DateTime<Utc>>>,
+    person: &str,
+    now: DateTime<Utc>,
+) -> u64 {
+    aliases.get(person).map_or(0, |by_id| {
+        by_id.values().filter(|expiry| **expiry > now).count() as u64
+    })
+}
+
+fn expiry(ts: DateTime<Utc>, retention: TimeDelta) -> Result<DateTime<Utc>> {
+    let expiry = ts
+        .checked_add_signed(retention)
+        .context("identity expiry out of range")?;
+    // `person_distinct_id.expire_at` is a second-precision DateTime. Compare
+    // and write the same precision the column stores, or every redelivery of
+    // an event with fractional seconds looks like it needs a fresh insert.
+    expiry
+        .with_nanosecond(0)
+        .context("identity expiry out of range")
+}
+
+/// ClickHouse `hex(SHA256(id))`, uppercase. The FINAL read binds hashes
+/// instead of raw IDs so a valid batch with long IDs cannot exceed
+/// ClickHouse's query-size limit.
+fn identity_hash(id: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut hash = String::with_capacity(64);
+    for byte in Sha256::digest(id.as_bytes()) {
+        hash.push(char::from(HEX[usize::from(byte >> 4)]));
+        hash.push(char::from(HEX[usize::from(byte & 15)]));
+    }
+    hash
+}
+
+/// Hashes per FINAL read. Two IN lists of 512 hashes add about 68 KiB of
+/// literals, well below ClickHouse's default 256 KiB `max_query_size`.
+const HASHES_PER_QUERY: usize = 512;
+
+async fn read_mappings(client: &Client, project: &str, hashes: &[String]) -> Result<Vec<Mapping>> {
+    let placeholders = vec!["?"; hashes.len()].join(", ");
+    let mut query = client
+        .query(&format!(
+            "SELECT distinct_id, person_id, expire_at FROM turmeric.person_distinct_id FINAL \
+             WHERE project_id = ? AND expire_at > now() \
+             AND (hex(SHA256(distinct_id)) IN ({placeholders}) OR hex(SHA256(person_id)) IN ({placeholders}))"
+        ))
+        .bind(project);
+    for hash in hashes {
+        query = query.bind(hash.as_str());
+    }
+    for hash in hashes {
+        query = query.bind(hash.as_str());
+    }
+    Ok(query.fetch_all::<Mapping>().await?)
 }
 
 pub(crate) async fn process(
     client: &Client,
     pool: &sqlx::PgPool,
     batch: &IngestedBatch,
+    token: &str,
     retention_days: u32,
     metrics: &Metrics,
 ) -> Result<()> {
+    let retention = TimeDelta::try_days(i64::from(retention_days))
+        .context("project.retention_days is out of range")?;
+    // Walk every attempt in event order: one lock, chunked FINAL reads and
+    // one insert per message. Repeated attempts collapse only when the
+    // in-memory mapping already satisfies the later attempt.
+    let mut pairs: Vec<Pair<'_>> = Vec::new();
     for event in &batch.events {
         if event
             .properties
@@ -78,62 +171,219 @@ pub(crate) async fn process(
                 metrics.record_identity_rejected("placeholder");
                 continue;
             }
-            let mut tx = pool.begin().await?;
-            sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 127))")
-                .bind(&batch.project_id)
-                .execute(&mut *tx)
-                .await?;
-            // Fresh FINAL reads under the lock include every prior committed insert,
-            // including redelivery after a crash between ClickHouse and Postgres.
-            let mappings = client.query("SELECT distinct_id, person_id FROM turmeric.person_distinct_id FINAL WHERE project_id = ? AND expire_at > now() AND (distinct_id IN (?, ?) OR person_id = ?)")
-            .bind(&batch.project_id).bind(anon).bind(person).bind(person).fetch_all::<Mapping>().await?;
-            let existing = mappings.iter().find(|row| row.distinct_id == anon);
-            let target = mappings.iter().find(|row| row.distinct_id == person);
-            let reason = if (anon != person
-                && existing.is_some_and(|row| row.person_id == row.distinct_id))
-                || target.is_some_and(|row| row.person_id != person)
-            {
-                Some("already_person")
-            } else if existing.is_some_and(|row| row.person_id != person) {
-                Some("already_aliased")
-            } else if anon != person
-                && existing.is_none()
-                && mappings
-                    .iter()
-                    .filter(|row| row.person_id == person && row.distinct_id != person)
-                    .count() as u64
-                    >= MAX_ALIASES
-            {
-                Some("merge_cap")
-            } else {
-                None
-            };
-            if let Some(reason) = reason {
-                metrics.record_identity_rejected(reason);
-                continue;
-            }
-            let expire_at = event
-                .ts
-                .checked_add_signed(TimeDelta::days(i64::from(retention_days)))
-                .context("identity expiry out of range")?;
-            let version = u64::try_from(Utc::now().timestamp_micros())?;
-            let mut insert = client
-                .insert_unescaped::<Row<'_>>("turmeric.person_distinct_id")
-                .await?;
-            for id in std::iter::once(person).chain((anon != person).then_some(anon)) {
-                insert
-                    .write(&Row {
-                        project_id: &batch.project_id,
-                        distinct_id: id,
-                        person_id: person,
-                        version,
-                        expire_at,
-                    })
-                    .await?;
-            }
-            insert.end().await?;
-            tx.commit().await?;
+            pairs.push(Pair {
+                anon,
+                person,
+                ts: event.ts,
+            });
         }
     }
+    if pairs.is_empty() {
+        return Ok(());
+    }
+
+    let mut ids: Vec<&str> = Vec::with_capacity(pairs.len() * 2);
+    let mut seen: HashSet<&str> = HashSet::with_capacity(pairs.len() * 2);
+    for pair in &pairs {
+        for id in [pair.anon, pair.person] {
+            if seen.insert(id) {
+                ids.push(id);
+            }
+        }
+    }
+    let hashes: Vec<String> = ids.iter().map(|id| identity_hash(id)).collect();
+
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 127))")
+        .bind(&batch.project_id)
+        .execute(&mut *tx)
+        .await?;
+    // Fresh FINAL reads under the lock include every prior committed insert,
+    // including redelivery after a crash between ClickHouse and Postgres. A row
+    // matched by both IN lists or by two chunks is harmless: the state map is
+    // keyed by distinct ID.
+    let mut mappings = Vec::new();
+    for chunk in hashes.chunks(HASHES_PER_QUERY) {
+        mappings.extend(read_mappings(client, &batch.project_id, chunk).await?);
+    }
+    let mut current: HashMap<&str, Current<'_>> = HashMap::with_capacity(mappings.len());
+    for mapping in &mappings {
+        current.insert(
+            &mapping.distinct_id,
+            Current {
+                person_id: &mapping.person_id,
+                expire_at: mapping.expire_at,
+            },
+        );
+    }
+
+    // Distinct IDs mapped by this batch, in key order. One row per ID: a later
+    // attempt can extend the same self mapping, but never adds a second row for
+    // it to an insert whose rows all share one version.
+    let mut writes: BTreeMap<&str, (&str, DateTime<Utc>)> = BTreeMap::new();
+    // Live aliases by person, so the cap check scans one person's aliases
+    // instead of the batch's whole mapping map.
+    let mut aliases: HashMap<&str, HashMap<&str, DateTime<Utc>>> = HashMap::new();
+    for (id, row) in &current {
+        if *id != row.person_id {
+            aliases
+                .entry(row.person_id)
+                .or_default()
+                .insert(*id, row.expire_at);
+        }
+    }
+    // Guards see the mappings accepted earlier in this batch only while they
+    // are unexpired; an accepted attempt whose own expiry is already past is
+    // not written, because it can never be visible.
+    for pair in &pairs {
+        let now = Utc::now();
+        let existing = current
+            .get(pair.anon)
+            .copied()
+            .and_then(|row| visible(row, now));
+        // An unchanged mapping with enough life left needs no rewrite.
+        if let Some(existing) = existing
+            && existing.person_id == pair.person
+            && existing.expire_at >= expiry(pair.ts, retention)?
+        {
+            continue;
+        }
+        let target = current
+            .get(pair.person)
+            .copied()
+            .and_then(|row| visible(row, now));
+        let reason = if (pair.anon != pair.person
+            && existing.is_some_and(|row| row.person_id == pair.anon))
+            || target.is_some_and(|row| row.person_id != pair.person)
+        {
+            Some("already_person")
+        } else if existing.is_some_and(|row| row.person_id != pair.person) {
+            Some("already_aliased")
+        } else if pair.anon != pair.person
+            && existing.is_none()
+            && live_aliases(&aliases, pair.person, now) >= MAX_ALIASES
+        {
+            Some("merge_cap")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            metrics.record_identity_rejected(reason);
+            continue;
+        }
+        let expire_at = expiry(pair.ts, retention)?;
+        // A mapping whose expiry is already past is invisible; writing it
+        // would make a redelivery insert the same dead row again.
+        if expire_at <= now {
+            continue;
+        }
+        if pair.anon != pair.person {
+            writes.insert(pair.anon, (pair.person, expire_at));
+            current.insert(
+                pair.anon,
+                Current {
+                    person_id: pair.person,
+                    expire_at,
+                },
+            );
+            aliases
+                .entry(pair.person)
+                .or_default()
+                .insert(pair.anon, expire_at);
+        }
+        let self_needed = !matches!(
+            current
+                .get(pair.person)
+                .copied()
+                .and_then(|row| visible(row, now)),
+            Some(row) if row.person_id == pair.person && row.expire_at >= expire_at
+        );
+        if self_needed {
+            writes.insert(pair.person, (pair.person, expire_at));
+            current.insert(
+                pair.person,
+                Current {
+                    person_id: pair.person,
+                    expire_at,
+                },
+            );
+        }
+    }
+
+    if !writes.is_empty() {
+        let version = u64::try_from(Utc::now().timestamp_micros())?;
+        let mut insert = client
+            .insert_unescaped::<Row<'_>>("turmeric.person_distinct_id")
+            .await?
+            .with_setting("insert_deduplication_token", format!("{token}:identity"))
+            .with_setting("async_insert", "0");
+        for (distinct_id, (person_id, expire_at)) in writes {
+            insert
+                .write(&Row {
+                    project_id: &batch.project_id,
+                    distinct_id,
+                    person_id,
+                    version,
+                    expire_at,
+                })
+                .await?;
+        }
+        insert.end().await?;
+    }
+
+    tx.commit().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Current, identity_hash, live_aliases, visible};
+    use chrono::{TimeDelta, Utc};
+    use std::collections::HashMap;
+
+    #[test]
+    fn identity_hash_matches_clickhouse_hex() {
+        // ClickHouse `hex(SHA256('abc'))`, uppercase.
+        assert_eq!(
+            identity_hash("abc"),
+            "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD"
+        );
+    }
+
+    #[test]
+    fn live_aliases_counts_only_one_person() {
+        let now = Utc::now();
+        let live = now + TimeDelta::seconds(1);
+        let mut aliases = HashMap::new();
+        aliases.insert("alice", HashMap::from([("a", live), ("expired", now)]));
+        aliases.insert("bob", HashMap::from([("b", live)]));
+        assert_eq!(live_aliases(&aliases, "alice", now), 1);
+        assert_eq!(live_aliases(&aliases, "bob", now), 1);
+        assert_eq!(live_aliases(&aliases, "carol", now), 0);
+    }
+
+    #[test]
+    fn identity_visibility_is_strictly_future() {
+        let now = Utc::now();
+        assert!(
+            visible(
+                Current {
+                    person_id: "x",
+                    expire_at: now,
+                },
+                now
+            )
+            .is_none()
+        );
+        assert!(
+            visible(
+                Current {
+                    person_id: "x",
+                    expire_at: now + TimeDelta::seconds(1),
+                },
+                now
+            )
+            .is_some()
+        );
+    }
 }

@@ -845,8 +845,23 @@ There is currently no project anonymous-mode setting. Events explicitly carrying
 `$process_person_profile: false` skip all person processing; ordinary anonymous
 events without an identify or authenticated edge link create no mappings.
 
-Workers serialize mapping checks and writes across processes with a Postgres
-transaction advisory lock keyed by project. Guards read current `FINAL` rows,
+Workers batch mapping work per message: they take the project's Postgres
+transaction advisory lock once, read the candidate IDs and every alias of
+their people in `FINAL` queries keyed by SHA-256 hashes of the IDs and chunked
+below ClickHouse's query-size limit, and evaluate the guards in memory while
+walking the batch's `(anon, person)` attempts in event order. Hash matches are
+a superset; a collision can only add a row the guards never look up. A mapping
+is visible only while its stored expiry is in the future; visibility is checked
+per attempt, so a row that expires while the batch's chunks are read cannot
+block a later live attempt. An attempt whose `ts + retention` is already past
+can neither block nor pre-empt a later live attempt and writes no row;
+repeated attempts collapse only when the in-memory mapping already satisfies
+the later attempt. Accepted live rows are written in one insert with
+`insert_deduplication_token` = the batch's stream dedup token plus `:identity`
+and `async_insert=0`. A pair whose current row already maps to the target and
+expires no earlier than `ts + retention`, compared at the column's second
+precision, is not rewritten, so redelivering a batch writes no mapping rows,
+even when its attempts are already expired. Guards read current `FINAL` rows,
 never the eventually refreshed dictionary. Placeholder comparisons are trimmed
 and case-insensitive. `turmeric_store::identity::MAX_ALIASES` caps a person at
 100 anonymous aliases, excluding its self mapping. Existing aliases cannot move,
