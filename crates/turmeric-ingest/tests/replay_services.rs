@@ -1102,7 +1102,7 @@ async fn concurrent_publication_after_eviction_is_serialized() {
 #[tokio::test]
 async fn shred_evicts_retained_replay_on_every_ingest_replica() {
     let _stream = STREAM.lock().await;
-    let Some((storage, _js, _clickhouse)) = services().await else {
+    let Some((storage, js, _clickhouse)) = services().await else {
         return;
     };
     let nats_url = std::env::var("TURMERIC_NATS_URL").expect("nats");
@@ -1360,7 +1360,15 @@ async fn shred_evicts_retained_replay_on_every_ingest_replica() {
         key: KEK_KEY,
     };
     let Err(error) = adapter_a
-        .store(project, &late_prepared, &storage, &active, &lookup())
+        .store_and_publish(
+            project,
+            &late_prepared,
+            &storage,
+            &active,
+            &lookup(),
+            &js,
+            65536,
+        )
         .await
     else {
         panic!("a shredded session was stored");
