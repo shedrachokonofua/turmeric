@@ -36,6 +36,7 @@ turmeric-chaccess.workspace = true
 sqlx.workspace = true
 chrono.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync"] }
+tower = { workspace = true, features = ["util"] }
 turmeric-protocol.workspace = true
 turmeric-store.workspace = true
 turmeric-symbolicate.workspace = true

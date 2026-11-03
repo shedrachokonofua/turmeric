@@ -9,9 +9,7 @@ static PROVISION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// A factory holding reader credentials for `ch_project_ids`, provisioned
 /// through the real ClickHouse path. `None` without a ClickHouse URL.
-pub async fn readers(
-    ch_project_ids: &[&str],
-) -> Option<turmeric_chaccess::ReaderFactory> {
+pub async fn readers(ch_project_ids: &[&str]) -> Option<turmeric_chaccess::ReaderFactory> {
     let url = std::env::var("TURMERIC_CLICKHOUSE_URL").ok()?;
     let admin = turmeric_store::client(&url, "default", "");
     let _guard = PROVISION.lock().await;
@@ -34,8 +32,8 @@ pub async fn readers(
         );
     }
     let document = serde_json::json!({ "projects": projects }).to_string();
-    let manifest = turmeric_chaccess::ReaderManifest::parse(document.as_bytes())
-        .expect("reader manifest");
+    let manifest =
+        turmeric_chaccess::ReaderManifest::parse(document.as_bytes()).expect("reader manifest");
     Some(turmeric_chaccess::ReaderFactory::new(url, manifest))
 }
 
