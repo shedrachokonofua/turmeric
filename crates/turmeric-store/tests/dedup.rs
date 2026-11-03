@@ -34,7 +34,10 @@ async fn project_retention(project: &str) -> std::sync::Arc<RetentionCache> {
     project_retention_days(project, RETENTION_DAYS).await
 }
 
-async fn project_retention_days(project: &str, retention_days: u32) -> std::sync::Arc<RetentionCache> {
+async fn project_retention_days(
+    project: &str,
+    retention_days: u32,
+) -> std::sync::Arc<RetentionCache> {
     let url = std::env::var("TURMERIC_DATABASE_URL").expect("database configured");
     let control = Control::connect(&url).await.expect("connects control");
     control.migrate().await.expect("migrates control");
