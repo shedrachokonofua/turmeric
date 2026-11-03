@@ -472,7 +472,7 @@ fn sequential_body(
                 "SELECT *, sum(({entry})) OVER (PARTITION BY person ORDER BY funnel_ts, uuid ROWS UNBOUNDED PRECEDING) AS attempt\nFROM (\n{scan}\nORDER BY person, funnel_ts, uuid\n)",
                 entry = steps[0].predicate
             ),
-            "person, attempt",
+            "person, attempt".to_owned(),
         )
     } else {
         (format!("{scan}\nORDER BY person, funnel_ts, uuid"), "person".to_owned())
