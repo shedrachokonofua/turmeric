@@ -33,3 +33,4 @@ spec:
               - key: credentials.json
                 path: credentials.json
         {{- end }}
+{{- end }}
