@@ -3628,6 +3628,7 @@ dependencies = [
  "reqwest",
  "rustls",
  "rusty-s3",
+ "serde_json",
  "thiserror",
  "tokio",
  "tracing",
