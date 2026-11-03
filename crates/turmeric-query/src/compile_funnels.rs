@@ -260,7 +260,6 @@ struct StepQuery {
 
 struct ExclusionQuery {
     predicate: String,
-    events: BTreeSet<String>,
     matchers: Vec<MatcherConstraint>,
     /// Zero-based index of the step the exclusion follows.
     after: usize,
@@ -445,13 +444,11 @@ fn exclusion_queries(
         .map(|exclusion| {
             let StepQuery {
                 predicate,
-                events,
                 matchers,
                 ..
             } = named_predicate(&exclusion.step, definitions, identity, parameters)?;
             Ok(ExclusionQuery {
                 predicate,
-                events,
                 matchers,
                 after: exclusion.after_step.saturating_sub(1) as usize,
             })
