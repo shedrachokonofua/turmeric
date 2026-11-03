@@ -604,9 +604,10 @@ ClickHouse statement. Control-plane DDL and its version record commit in one
 Postgres transaction. Every ClickHouse statement the migrator sends is
 idempotent and convergent: legacy migrations that replaced a view with
 `DROP VIEW` + `CREATE MATERIALIZED VIEW` are applied as
-`CREATE ... IF NOT EXISTS` plus `ALTER TABLE ... MODIFY QUERY`. A request
-already in flight when a database connection dies therefore cannot undo a
-migration another migrator completes. Every migration after
+`CREATE ... IF NOT EXISTS` plus `ALTER TABLE ... MODIFY QUERY`. Each request
+also carries a query id; if ownership is lost mid-request, the migrator kills
+that ClickHouse query. A delayed statement therefore cannot undo a migration
+another migrator completes. Every migration after
 `010_identity.sql` must not contain `DROP VIEW` or `DROP TABLE`; the
 migrator's unit test enforces that rule. Change a `TO`-table materialized view
 with `ALTER TABLE turmeric.<mv> MODIFY QUERY ...`, which is

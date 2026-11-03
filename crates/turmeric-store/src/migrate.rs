@@ -3,6 +3,8 @@
 //! changed is an error: an edited migration would otherwise diverge silently
 //! from the database it claims to describe.
 
+use std::time::Duration;
+
 use anyhow::{Context as _, Result, bail, ensure};
 use clickhouse::Client;
 use sha2::{Digest, Sha256};
@@ -96,8 +98,9 @@ struct Record {
 /// statement and before each migration is recorded: a backend that dies
 /// releases the lock, and the next statement then fails instead of continuing
 /// after another migrator has taken it. Every statement sent to ClickHouse is
-/// also idempotent and convergent (see `effective_statements`), so a request
-/// already in flight when the backend dies cannot corrupt a migration another
+/// also idempotent and convergent (see `effective_statements`), and every
+/// request carries a ClickHouse query id that the migrator kills if ownership
+/// is lost mid-request, so a delayed statement cannot undo a migration another
 /// migrator completes.
 ///
 /// A migration with version > 10 must not contain `DROP VIEW` or `DROP TABLE`:
@@ -129,20 +132,24 @@ pub async fn migrate(client: &Client, control: &Control) -> Result<()> {
 }
 
 async fn apply(client: &Client, lock: &mut turmeric_control::MigrationLock) -> Result<()> {
+    let run = uuid::Uuid::new_v4().simple().to_string();
+    let mut sequence = 0u32;
     lock.ensure()
         .await
         .context("confirming the schema migration lock")?;
-    client
-        .query("CREATE DATABASE IF NOT EXISTS turmeric")
-        .execute()
-        .await
-        .context("creating database turmeric")?;
+    execute_statement(
+        client,
+        lock,
+        &run,
+        &mut sequence,
+        "CREATE DATABASE IF NOT EXISTS turmeric",
+    )
+    .await
+    .context("creating database turmeric")?;
     lock.ensure()
         .await
         .context("confirming the schema migration lock")?;
-    client
-        .query(SCHEMA_MIGRATIONS_DDL)
-        .execute()
+    execute_statement(client, lock, &run, &mut sequence, SCHEMA_MIGRATIONS_DDL)
         .await
         .context("creating turmeric.schema_migrations")?;
     lock.ensure()
@@ -165,12 +172,7 @@ async fn apply(client: &Client, lock: &mut turmeric_control::MigrationLock) -> R
             continue;
         }
         for statement in effective_statements(migration)? {
-            lock.ensure()
-                .await
-                .context("confirming the schema migration lock")?;
-            client
-                .query(&statement)
-                .execute()
+            execute_statement(client, lock, &run, &mut sequence, &statement)
                 .await
                 .with_context(|| format!("applying {}: {statement}", migration.name))?;
         }
@@ -189,6 +191,52 @@ async fn apply(client: &Client, lock: &mut turmeric_control::MigrationLock) -> R
         insert.end().await?;
     }
     Ok(())
+}
+
+/// Runs one ClickHouse statement under the migration lock. The statement has
+/// its own query id, so when the lock is lost the migrator can kill a request
+/// that is already at the server instead of only refusing the next one.
+async fn execute_statement(
+    client: &Client,
+    lock: &mut turmeric_control::MigrationLock,
+    run: &str,
+    sequence: &mut u32,
+    statement: &str,
+) -> Result<()> {
+    *sequence += 1;
+    let query_id = format!("turmeric-migrate-{run}-{sequence}");
+    let query = client
+        .query(statement)
+        .with_option("query_id", query_id.clone());
+    let future = query.execute();
+    tokio::pin!(future);
+    let mut heartbeat = tokio::time::interval(Duration::from_millis(100));
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            result = &mut future => return result.context("executing migration statement"),
+            _ = heartbeat.tick() => {
+                if let Err(error) = lock.ensure().await {
+                    // A request sent before the lock was lost may still be
+                    // running. Kill its query id and keep killing it for a
+                    // short grace period in case the request is in flight.
+                    for _ in 0..20 {
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(1),
+                            client
+                                .query(format!(
+                                    "KILL QUERY WHERE query_id = '{query_id}' SYNC"
+                                ))
+                                .execute(),
+                        )
+                        .await;
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    return Err(error).context("confirming the schema migration lock");
+                }
+            }
+        }
+    }
 }
 
 /// Each statement in a migration file ends with `;` at the end of its line, so
