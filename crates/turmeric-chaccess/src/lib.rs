@@ -252,9 +252,28 @@ async fn ensure_shared(admin: &Client, limits: Limits) -> Result<()> {
         format!("CREATE QUOTA IF NOT EXISTS {QUOTA} {quota_limits}"),
         format!("ALTER QUOTA {QUOTA} {quota_limits}"),
         format!("CREATE ROLE IF NOT EXISTS {ROLE}"),
-        format!("REVOKE SELECT ON {DATABASE}.* FROM {ROLE}"),
     ] {
         admin.query(&statement).execute().await?;
+    }
+    // A broad `SELECT ON turmeric.*` grant would also cover dictionary tables
+    // and the identity source. Revoke it only when it exists: an unconditional
+    // revoke briefly removes the per-table grants and can fail a reader query
+    // that runs during a routine sync.
+    let broad: u64 = admin
+        .query(
+            "SELECT count() FROM system.grants WHERE role_name = ? \
+             AND access_type = 'SELECT' AND database = ? \
+             AND (table IS NULL OR table = '') AND is_partial_revoke = 0",
+        )
+        .bind(ROLE)
+        .bind(DATABASE)
+        .fetch_one()
+        .await?;
+    if broad > 0 {
+        admin
+            .query(&format!("REVOKE SELECT ON {DATABASE}.* FROM {ROLE}"))
+            .execute()
+            .await?;
     }
     // Source SELECT can authorize dictGet in ClickHouse 26.6, bypassing source
     // row policies. Only explicit grants on project-filtered dictionaries are

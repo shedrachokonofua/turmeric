@@ -199,3 +199,90 @@ async fn mounted_readers_isolate_projects_and_fail_closed() {
     assert!(rendered.contains("limit"), "{rendered}");
     assert!(!rendered.contains(&sentinel), "{rendered}");
 }
+
+#[tokio::test]
+async fn provisioning_another_project_does_not_interrupt_a_reader() {
+    let Some(url) = clickhouse_url() else {
+        return;
+    };
+    let suffix = Uuid::new_v4().simple().to_string();
+    let a = format!("rpa-{suffix}");
+    let b = format!("rpb-{suffix}");
+    let admin = turmeric_store::client(&url, "default", "");
+    turmeric_store::migrate(&admin).await.unwrap();
+    let cred_a = turmeric_chaccess::ensure_project(&admin, &project(&a))
+        .await
+        .unwrap();
+    turmeric_chaccess::ensure_project(&admin, &project(&b))
+        .await
+        .unwrap();
+    seed(&admin, &a, "alpha").await;
+
+    let body = format!(
+        r#"{{"projects":{{"{a}":{{"password":"{}"}}}}}}"#,
+        cred_a.password
+    );
+    let (_dir, path) = write_manifest(&body);
+    let reader = ReaderFactory::new(&url, ReaderManifest::load(&path).unwrap())
+        .reader(&a)
+        .unwrap();
+    let churn_admin = admin.clone();
+    let churn_project = project(&b);
+    let churn = async move {
+        for _ in 0..20 {
+            turmeric_chaccess::ensure_project(&churn_admin, &churn_project)
+                .await
+                .unwrap();
+        }
+    };
+    let reads = async {
+        for _ in 0..100 {
+            assert_eq!(names(&reader).await, vec!["alpha".to_owned()]);
+        }
+    };
+    tokio::join!(churn, reads);
+}
+
+#[tokio::test]
+async fn routine_sync_removes_a_broad_role_grant_without_breaking_readers() {
+    let Some(url) = clickhouse_url() else {
+        return;
+    };
+    let suffix = Uuid::new_v4().simple().to_string();
+    let a = format!("rga-{suffix}");
+    let b = format!("rgb-{suffix}");
+    let admin = turmeric_store::client(&url, "default", "");
+    turmeric_store::migrate(&admin).await.unwrap();
+    let cred_a = turmeric_chaccess::ensure_project(&admin, &project(&a))
+        .await
+        .unwrap();
+    seed(&admin, &a, "alpha").await;
+    admin
+        .query("GRANT SELECT ON turmeric.* TO turmeric_ro")
+        .execute()
+        .await
+        .unwrap();
+    turmeric_chaccess::ensure_project_once(&admin, &project(&b))
+        .await
+        .unwrap();
+    let broad: u64 = admin
+        .query(
+            "SELECT count() FROM system.grants WHERE role_name = 'turmeric_ro' \
+             AND access_type = 'SELECT' AND database = 'turmeric' \
+             AND (table IS NULL OR table = '') AND is_partial_revoke = 0",
+        )
+        .fetch_one()
+        .await
+        .unwrap();
+    assert_eq!(broad, 0, "the role must not keep a broad SELECT grant");
+
+    let body = format!(
+        r#"{{"projects":{{"{a}":{{"password":"{}"}}}}}}"#,
+        cred_a.password
+    );
+    let (_dir, path) = write_manifest(&body);
+    let reader = ReaderFactory::new(&url, ReaderManifest::load(&path).unwrap())
+        .reader(&a)
+        .unwrap();
+    assert_eq!(names(&reader).await, vec!["alpha".to_owned()]);
+}
