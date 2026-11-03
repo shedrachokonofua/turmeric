@@ -26,6 +26,54 @@ pub struct CompiledFunnels {
     time_to_convert: bool,
 }
 
+/// Conversion timing for one step. The field is absent when the insight did
+/// not request `time_to_convert`; when requested it is an explicit null for a
+/// step nobody reached and a number of whole seconds otherwise.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum FunnelTiming {
+    /// The insight did not request conversion timing.
+    Unspecified,
+    /// Requested, but no person reached the step.
+    Missing,
+    Seconds(f64),
+}
+
+impl FunnelTiming {
+    /// The number when the step was timed.
+    pub fn seconds(self) -> Option<f64> {
+        match self {
+            Self::Seconds(value) => Some(value),
+            Self::Unspecified | Self::Missing => None,
+        }
+    }
+
+    fn is_unspecified(&self) -> bool {
+        matches!(self, Self::Unspecified)
+    }
+}
+
+impl Serialize for FunnelTiming {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        match self {
+            Self::Seconds(value) => serializer.serialize_f64(*value),
+            Self::Unspecified | Self::Missing => serializer.serialize_none(),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for FunnelTiming {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        Option::<f64>::deserialize(deserializer)
+            .map(|value| value.map_or(Self::Missing, Self::Seconds))
+    }
+}
+
 /// Per-step funnel counts, overall conversion and the loss from the previous
 /// step. `conversion_rate` is relative to the entrant count of the same
 /// breakdown and is null when nobody entered; `drop_off` is zero for the
@@ -55,15 +103,15 @@ pub struct FunnelStepResult {
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub breakdown_label: Option<String>,
     /// Mean whole seconds from the winning attempt's entry to this step.
-    /// Null when nobody reached the step. Ordered and strict funnels measure
-    /// from matched step 1, so their entry step is zero; an unordered funnel
-    /// measures from its earliest matched occurrence in the winning window.
-    #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub average_time_seconds: Option<f64>,
+    /// Ordered and strict funnels measure from matched step 1, so their entry
+    /// step is zero; an unordered funnel measures from its earliest matched
+    /// occurrence in the winning window.
+    #[serde(skip_serializing_if = "FunnelTiming::is_unspecified", default)]
+    pub average_time_seconds: FunnelTiming,
     /// `quantileExactInclusive(0.5)` of the same whole seconds. With an even
     /// count this averages the two central observations.
-    #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub median_time_seconds: Option<f64>,
+    #[serde(skip_serializing_if = "FunnelTiming::is_unspecified", default)]
+    pub median_time_seconds: FunnelTiming,
 }
 
 #[derive(clickhouse::Row, Deserialize)]
@@ -132,11 +180,18 @@ impl CompiledFunnels {
                 (None, None)
             };
             for (index, aggregate) in counts.iter().enumerate() {
+                // Requested timing is always present on the wire: a step
+                // nobody reached is an explicit null, while a plain funnel
+                // leaves the fields out entirely.
                 let timing = |value: Option<f64>| {
-                    if !self.time_to_convert || aggregate.persons == 0 {
-                        None
+                    if !self.time_to_convert {
+                        FunnelTiming::Unspecified
+                    } else if aggregate.persons == 0 {
+                        FunnelTiming::Missing
                     } else {
-                        value.filter(|number| number.is_finite())
+                        value
+                            .filter(|number| number.is_finite())
+                            .map_or(FunnelTiming::Missing, FunnelTiming::Seconds)
                     }
                 };
                 steps.push(FunnelStepResult {
@@ -192,11 +247,16 @@ struct StepQuery {
     /// The semantic step identity, independent of parameter names: an event
     /// name, or the definition name a virtual event or action resolves.
     key: String,
+    /// Event names this step can match, including every matcher of a
+    /// virtual event or action. Two sequential steps whose sets intersect can
+    /// match one occurrence and are rejected.
+    events: BTreeSet<String>,
 }
 
 struct ExclusionQuery {
     predicate: String,
     key: String,
+    events: BTreeSet<String>,
     /// Zero-based index of the step the exclusion follows.
     after: usize,
 }
@@ -256,16 +316,17 @@ fn compile_funnels(
     {
         return Err(unsupported("ordered or strict funnels with repeated steps"));
     }
-    // One occurrence must not satisfy two sequential steps. The same event
-    // name, or the same definition behind a virtual event and an action,
-    // would; the repeated matcher owns that shape. Unordered funnels keep
-    // the landed contract that repeated definitions may share an occurrence.
+    // One occurrence must not satisfy two sequential steps. Any two steps
+    // that can match the same raw event name qualify (a repeated label, the
+    // same definition, or a virtual event/action whose matcher covers
+    // another step's event). The repeated/overlapping matcher owns that
+    // shape; unordered funnels keep the landed contract that repeated
+    // definitions may share an occurrence.
     if matches!(funnels.order, FunnelOrder::Ordered | FunnelOrder::Strict)
         && steps.iter().enumerate().any(|(index, step)| {
-            steps
+            steps[..index]
                 .iter()
-                .enumerate()
-                .any(|(other, candidate)| other != index && candidate.key == step.key)
+                .any(|earlier| !earlier.events.is_disjoint(&step.events))
         })
     {
         return Err(unsupported(
@@ -274,7 +335,10 @@ fn compile_funnels(
     }
     let exclusions = exclusion_queries(funnels, definitions, &identity, &mut parameters)?;
     for exclusion in &exclusions {
-        if steps.iter().any(|step| step.key == exclusion.key) {
+        if steps
+            .iter()
+            .any(|step| !step.events.is_disjoint(&exclusion.events))
+        {
             return Err(unsupported(
                 "an exclusion whose predicate matches a funnel step",
             ));
@@ -371,11 +435,16 @@ fn exclusion_queries(
         .exclusions
         .iter()
         .map(|exclusion| {
-            let StepQuery { predicate, key, .. } =
-                named_predicate(&exclusion.step, definitions, identity, parameters)?;
+            let StepQuery {
+                predicate,
+                key,
+                events,
+                ..
+            } = named_predicate(&exclusion.step, definitions, identity, parameters)?;
             Ok(ExclusionQuery {
                 predicate,
                 key,
+                events,
                 after: exclusion.after_step.saturating_sub(1) as usize,
             })
         })
@@ -398,14 +467,35 @@ fn named_predicate(
                 predicate: format!("event = {bound}"),
                 label: name.clone(),
                 key: format!("event:{name}"),
+                events: BTreeSet::from([name.clone()]),
             }
         }
         FunnelStep::VirtualEvent { name } | FunnelStep::Action { name } => StepQuery {
             predicate: derived::matcher_predicate(name, definitions, identity, parameters)?,
             label: name.clone(),
             key: format!("definition:{name}"),
+            events: definition_events(name, definitions)?,
         },
     })
+}
+
+/// Every raw event name a definition's matchers can match.
+fn definition_events(
+    name: &str,
+    definitions: &Definitions,
+) -> Result<BTreeSet<String>, InsightError> {
+    let definition =
+        definitions
+            .virtual_event(name)
+            .ok_or_else(|| InsightError::UnknownDefinition {
+                kind: "virtual event".into(),
+                name: name.to_owned(),
+            })?;
+    Ok(definition
+        .matchers
+        .iter()
+        .map(|matcher| matcher.event.clone())
+        .collect())
 }
 
 /// Typed JSON text of the held property. Null and a missing key stay SQL
@@ -456,7 +546,7 @@ fn fast_sql(
                 _ => "",
             };
             let rows = format!(
-                "SELECT {identity} AS person, toDateTime(ts) AS funnel_ts, uuid, event\nFROM {source}\nWHERE ts >= {since} AND ts < {until}{filters}\nORDER BY person, funnel_ts, uuid"
+                "SELECT {identity} AS person, toDateTime(ts) AS funnel_ts, uuid, event, properties, distinct_id\nFROM {source}\nWHERE ts >= {since} AND ts < {until}{filters}\nORDER BY person, funnel_ts, uuid"
             );
             let (rows, grouping) = if funnels.order == FunnelOrder::Strict {
                 (
@@ -480,7 +570,7 @@ fn fast_sql(
                 .collect::<Vec<_>>()
                 .join(" OR ");
             let rows = format!(
-                "SELECT {identity} AS person, toUInt64(toUnixTimestamp(toDateTime(ts))) AS step_ts, uuid, event\nFROM {source}\nWHERE ts >= {since} AND ts < {until}{filters} AND ({disjunction})"
+                "SELECT {identity} AS person, toUInt64(toUnixTimestamp(toDateTime(ts))) AS step_ts, uuid, event, properties, distinct_id\nFROM {source}\nWHERE ts >= {since} AND ts < {until}{filters} AND ({disjunction})"
             );
             let latest = steps
                 .iter()
@@ -547,7 +637,7 @@ fn detailed_sql(
     };
     let mut columns = match funnels.order {
         FunnelOrder::Unordered => format!(
-            "{identity} AS person, toDateTime(ts) AS funnel_ts, toUInt64(toUnixTimestamp(toDateTime(ts))) AS step_ts, uuid, event, properties"
+            "{identity} AS person, toDateTime(ts) AS funnel_ts, toUInt64(toUnixTimestamp(toDateTime(ts))) AS step_ts, uuid, event, properties, distinct_id"
         ),
         FunnelOrder::Ordered | FunnelOrder::Strict => format!(
             "{identity} AS person, toDateTime(ts) AS funnel_ts, toUInt64(toUnixTimestamp(toDateTime(ts))) AS step_ts, uuid"
@@ -962,7 +1052,7 @@ fn unordered_rows(
         .map(|index| format!(", x{index}"))
         .collect::<String>();
     let scanned = format!(
-        "SELECT person, step_ts, uuid, event, properties{held}{dimension}{exclusions_projection}, {latest}\nFROM (\n{scan}\n) AS s",
+        "SELECT person, step_ts, uuid, event, properties, distinct_id{held}{dimension}{exclusions_projection}, {latest}\nFROM (\n{scan}\n) AS s",
         held = if held { ", held" } else { "" },
         dimension = if event_breakdown { ", raw_dim" } else { "" },
     );
@@ -977,7 +1067,10 @@ fn unordered_rows(
         "SELECT person, max_level AS level, tupleElement(end_pair, 1) AS end_ts\nFROM (\n{persons}\n)\nWHERE max_level > 0"
     );
     // The matched occurrence of step k is its earliest occurrence inside the
-    // winning window [end - W + 1, end]. Every step of the prefix has one.
+    // winning window [end - W + 1, end]. The occurrence key keeps the
+    // timestamp and UUID together, so the held value, the breakdown dimension
+    // and the entry all describe that exact event; a missing held value stays
+    // NULL instead of borrowing a later occurrence's value.
     let mut windows = Vec::new();
     for (index, step) in steps.iter().enumerate() {
         let condition = format!(
@@ -987,14 +1080,17 @@ fn unordered_rows(
         windows.push(format!(
             "minIf(s.step_ts, {condition}) OVER (PARTITION BY s.person) AS m{index}"
         ));
+        windows.push(format!(
+            "argMinIf(tuple(s.step_ts, s.uuid), tuple(s.step_ts, s.uuid), {condition}) OVER (PARTITION BY s.person) AS k{index}"
+        ));
         if held {
             windows.push(format!(
-                "argMinIf(s.held, tuple(s.step_ts, s.uuid), {condition}) OVER (PARTITION BY s.person) AS h{index}"
+                "argMinIf(tuple(s.step_ts, s.uuid, s.held), tuple(s.step_ts, s.uuid), {condition}) OVER (PARTITION BY s.person) AS h{index}"
             ));
         }
         if event_breakdown {
             windows.push(format!(
-                "argMinIf(s.raw_dim, tuple(s.step_ts, s.uuid), {condition}) OVER (PARTITION BY s.person) AS d{index}"
+                "argMinIf(tuple(s.step_ts, s.uuid, s.raw_dim), tuple(s.step_ts, s.uuid), {condition}) OVER (PARTITION BY s.person) AS d{index}"
             ));
         }
     }
@@ -1024,9 +1120,16 @@ fn unordered_rows(
     let mut aggregate = vec![
         "any(level) AS level".to_owned(),
         format!(
+            "[{}] AS keys",
+            (0..count)
+                .map(|index| format!("any(k{index})"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        format!(
             "[{}] AS step_at",
             (0..count)
-                .map(|index| format!("any(m{index})"))
+                .map(|index| format!("tupleElement(any(k{index}), 1)"))
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
@@ -1035,7 +1138,7 @@ fn unordered_rows(
         aggregate.push(format!(
             "[{}] AS hold_at",
             (0..count)
-                .map(|index| format!("any(h{index})"))
+                .map(|index| format!("tupleElement(any(h{index}), 3)"))
                 .collect::<Vec<_>>()
                 .join(", ")
         ));
@@ -1044,7 +1147,7 @@ fn unordered_rows(
         aggregate.push(format!(
             "[{}] AS dim_at",
             (0..count)
-                .map(|index| format!("any(d{index})"))
+                .map(|index| format!("tupleElement(any(d{index}), 3)"))
                 .collect::<Vec<_>>()
                 .join(", ")
         ));
@@ -1060,6 +1163,7 @@ fn unordered_rows(
         "person".to_owned(),
         "level".to_owned(),
         "step_at".to_owned(),
+        "keys".to_owned(),
     ];
     if held {
         carried.push("hold_at".to_owned());
@@ -1070,11 +1174,16 @@ fn unordered_rows(
     if !exclusions.is_empty() {
         carried.push("excluded_mask".to_owned());
     }
-    carried.push("arrayMin(arraySlice(step_at, 1, level)) AS entry_ts".to_owned());
+    // The entry is the earliest matched occurrence, ordered by (second, UUID):
+    // the key decides which step's occurrence is chronologically first, even
+    // when several steps share one second.
+    carried.push("arrayMin(arraySlice(keys, 1, level)) AS entry_key".to_owned());
     let with_entry = format!("SELECT {}\nFROM (\n{per_person}\n)", carried.join(", "));
-    let entry_index = "arrayFirstIndex(x -> x = entry_ts, arraySlice(step_at, 1, level))";
+    let with_index = format!(
+        "SELECT *, tupleElement(entry_key, 1) AS entry_ts, arrayFirstIndex(x -> x = entry_key, arraySlice(keys, 1, level)) AS entry_index\nFROM (\n{with_entry}\n)"
+    );
     let sql = format!(
-        "SELECT person, level, step_at, entry_ts{hold}{dimension}{mask}\nFROM (\n{with_entry}\n)",
+        "SELECT person, level, step_at, entry_ts, entry_index{hold}{dimension}{mask}\nFROM (\n{with_index}\n)",
         hold = if held { ", hold_at" } else { "" },
         dimension = if event_breakdown { ", dim_at" } else { "" },
         mask = if exclusions.is_empty() {
@@ -1085,8 +1194,8 @@ fn unordered_rows(
     );
     PersonRows {
         sql,
-        hold_entry: held.then(|| format!("hold_at[{entry_index}]")),
-        dimension: event_breakdown.then(|| format!("dim_at[{entry_index}]")),
+        hold_entry: held.then(|| "hold_at[entry_index]".to_owned()),
+        dimension: event_breakdown.then(|| "dim_at[entry_index]".to_owned()),
         mask: (!exclusions.is_empty()).then(|| "excluded_mask".to_owned()),
     }
 }
@@ -1098,26 +1207,34 @@ fn attribute(
     rows: &PersonRows,
     parameters: &mut Vec<(String, Parameter)>,
 ) -> Result<String, InsightError> {
-    let mut level = "level".to_owned();
+    // Each cut is evaluated against the original level and the smallest one
+    // wins. An array keeps the SQL linear in the step count; nesting the
+    // previous expression twice per gap grew it exponentially.
+    let mut cuts = vec!["level".to_owned()];
     if let Some(entry) = &rows.hold_entry {
-        // Step 1 fixes the value. Step k with a null or different value is the
-        // first step that does not hold, so the chain ends at k - 1.
-        for step in (2..=funnels.steps.len()).rev() {
-            level = format!(
-                "if(level >= {step} AND ({entry} IS NULL OR hold_at[{step}] IS NULL OR hold_at[{step}] != {entry}), toUInt8({previous}), {level})",
+        // Every matched step, including the chronological entry of an
+        // unordered funnel, must carry the entry value.
+        cuts.push(format!("if({entry} IS NULL, toUInt8(0), level)"));
+        for step in 1..=funnels.steps.len() {
+            cuts.push(format!(
+                "if(hold_at[{step}] IS NULL OR hold_at[{step}] != {entry}, toUInt8({previous}), level)",
                 previous = step - 1
-            );
+            ));
         }
-        level = format!("if({entry} IS NULL, toUInt8(0), {level})");
     }
     if let Some(mask) = &rows.mask {
-        for after in (0..funnels.steps.len() - 1).rev() {
-            level = format!(
-                "if(bitTest({mask}, {after}) AND {level} > {step}, toUInt8({step}), {level})",
+        for after in 0..funnels.steps.len() - 1 {
+            cuts.push(format!(
+                "if(bitTest({mask}, {after}) AND level > {step}, toUInt8({step}), level)",
                 step = after + 1
-            );
+            ));
         }
     }
+    let level = if cuts.len() == 1 {
+        "level".to_owned()
+    } else {
+        format!("arrayMin([{}])", cuts.join(", "))
+    };
     if matches!(funnels.breakdown, Some(crate::Breakdown::Person { .. })) {
         let crate::Breakdown::Person { key } = funnels.breakdown.as_ref().unwrap() else {
             unreachable!()

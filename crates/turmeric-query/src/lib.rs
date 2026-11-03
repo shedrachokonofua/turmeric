@@ -50,6 +50,7 @@ mod validate;
 
 pub use compile::{
     BreakdownDimension, Bucket, Compiled, CompiledFunnels, CompiledTrends, FunnelStepResult,
+    FunnelTiming,
     FunnelsResult, QueryResult, SeriesResult, TrendsResult, compile, compile_with,
 };
 pub use compile_common::{CompileContext, Parameter};
