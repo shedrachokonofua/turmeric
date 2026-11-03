@@ -412,10 +412,7 @@ fn parse(key: String, bytes: &[u8]) -> Result<Entry, Reason> {
         // ascending runs and ascending columns within a run.
         debug_assert!(lines.last().is_none_or(|run| run.line < line));
         if lines.last().is_none_or(|run| run.line != line) {
-            lines.push(Line {
-                line,
-                start: tokens.len() as u32,
-            });
+            lines.push(Line { line, start: tokens.len() as u32 });
         }
         let mut flattened = Token {
             column: token.get_dst_col(),
