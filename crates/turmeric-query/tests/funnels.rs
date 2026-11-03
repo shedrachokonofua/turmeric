@@ -221,6 +221,10 @@ fn result_wire_shape() {
                 persons: 8,
                 conversion_rate: Some(1.0),
                 drop_off: 0,
+                breakdown: None,
+                breakdown_label: None,
+                average_time_seconds: None,
+                median_time_seconds: None,
             },
             FunnelStepResult {
                 index: 1,
@@ -228,6 +232,10 @@ fn result_wire_shape() {
                 persons: 0,
                 conversion_rate: None,
                 drop_off: 8,
+                breakdown: None,
+                breakdown_label: None,
+                average_time_seconds: None,
+                median_time_seconds: None,
             },
         ],
     });
