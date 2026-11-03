@@ -989,7 +989,7 @@ async fn real_clickhouse_funnel_exclusions_all_modes() {
     seed(&admin, &rows).await;
     let exclusions = json!([
         {"step": {"source": "event", "name": "X"}, "after_step": 1},
-        {"step": {"source": "event", "name": "Y"}, "after_step": 2},
+        {"step": {"source": "event", "name": "X"}, "after_step": 2},
     ]);
     let plain = funnel_document(
         event_steps(&["A", "B", "C"]),
@@ -1205,9 +1205,10 @@ async fn real_clickhouse_funnel_definitions_and_derived_properties() {
         group_for(&groups, &BreakdownDimension::Value { value: json!("free") }),
         [1, 1, 1]
     );
+    // The held constant breaks at step 2 for `diff`, so it never reaches it.
     assert_eq!(
         group_for(&groups, &BreakdownDimension::Value { value: json!("paid") }),
-        [1, 1, 0]
+        [1, 0, 0]
     );
 
     let virtual_definitions = definitions(&[
