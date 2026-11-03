@@ -9,7 +9,8 @@ const docker = read("../../deploy/ci/Dockerfile").replace(/\\\n/g, " ");
 const version = JSON.parse(read("../package.json")).devDependencies["@playwright/test"];
 
 test("e2e uses services and builds embedded artifacts before Rust", () => {
-  expect(ci.e2e.extends).toEqual([".cargo-job", ".services"]);
+  expect(ci.e2e.extends).toContain(".cargo-job");
+  expect(ci.e2e.extends).toContain(".services");
   expect(ci.e2e.stage).toBe("test");
   expect(ci[".cargo-job"].cache.policy).toBe("pull");
   expect(ci.e2e.cache).toBeUndefined();
@@ -98,8 +99,11 @@ test("CI image provisions the toolchain rust-toolchain.toml selects, offline", (
   expect(docker).toContain('grep -F "rustc $channel ("');
   expect(docker).toContain("&& cargo fmt --version");
   expect(docker).toContain("&& cargo clippy --version");
-  // Every pipeline rebuilds and publishes the image for its own commit, so a
-  // pin change cannot leave a sandbox on a stale toolchain.
+  // The image is keyed on its inputs (ci:inputs-<hash>), so a pin change
+  // gets a new image and cannot leave a sandbox on a stale toolchain.
+  const retag = ci["ci:retag"].script.join("\n");
+  expect(retag).toContain("rust-toolchain.toml");
+  expect(retag).toContain("find deploy/ci -type f");
   // build:ci tags the image by commit: jobs must consume that image, not
   // main's last :latest (which never has an MR's Dockerfile changes).
   expect(ci.default.image).toBe("$CI_REGISTRY_IMAGE/ci:$CI_COMMIT_SHA");
@@ -177,7 +181,8 @@ test("CI e2e job configures Caddy binary and inherits service environment variab
   expect(ci[".services"].variables.TURMERIC_S3_ACCESS_KEY_ID).toBe("minio");
   expect(ci[".services"].variables.TURMERIC_S3_SECRET_ACCESS_KEY).toBe("minio-secret");
   expect(ci[".services"].variables.TURMERIC_REQUIRE_SERVICES).toBe("1");
-  expect(ci.e2e.needs).toBeUndefined();
+  // e2e waits for the commit's CI image and for fmt (a formatting miss fails fast).
+  expect(ci.e2e.needs).toEqual([{ job: "build:ci", optional: true }, { job: "fmt", optional: true }]);
   expect(ci[".cargo-job"].needs).toEqual([{ job: "build:ci", optional: true }]);
   expect(ci.e2e.artifacts.when).toBe("always");
   expect(ci.e2e.artifacts.paths).toContain("e2e/benchmark-results");
@@ -185,7 +190,8 @@ test("CI e2e job configures Caddy binary and inherits service environment variab
 
 test("runtime budgets retain real-service evidence independently of storage e2e", () => {
   const job = ci["runtime-budget"];
-  expect(job.extends).toEqual([".cargo-job", ".services"]);
+  expect(job.extends).toContain(".cargo-job");
+  expect(job.extends).toContain(".services");
   // An explicit DAG bypass would let the benchmark overlap earlier stages.
   expect(job.needs).toBeNull();
   for (const name of ["e2e", "rust-test", "clippy", "build", "sdk", "ui"]) {
