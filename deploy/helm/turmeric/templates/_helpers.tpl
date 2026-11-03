@@ -68,7 +68,8 @@ listen = "0.0.0.0:8082"
           name: {{ . | quote }}
           key: "secret-access-key"
   {{- end }}
-  {{- if and (eq .role "api") .root.Values.projectReaders.existingSecret }}
+  {{- if eq .role "api" }}
+  {{- $readers := required "projectReaders.existingSecret is required" .root.Values.projectReaders.existingSecret }}
     - name: TURMERIC_CLICKHOUSE_READERS
       value: /etc/turmeric/readers/credentials.json
   {{- end }}
@@ -90,7 +91,8 @@ listen = "0.0.0.0:8082"
     - name: config
       mountPath: /etc/turmeric
       readOnly: true
-  {{- if and (eq .role "api") .root.Values.projectReaders.existingSecret }}
+  {{- if eq .role "api" }}
+  {{- $readers := required "projectReaders.existingSecret is required" .root.Values.projectReaders.existingSecret }}
     - name: project-readers
       mountPath: /etc/turmeric/readers
       readOnly: true

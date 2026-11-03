@@ -1385,8 +1385,8 @@ aether-owned CNPG Cluster's read-write service
 receives that key as its environment. `objectStorage.existingSecret` follows
 the same rule for RGW credentials. Project identity, signing keys and edge
 credentials come from Postgres, never from the chart's ConfigMap. The API
-role additionally mounts `projectReaders.existingSecret` (key
-`credentials.json`) and the chart does not render that Secret.
+role requires `projectReaders.existingSecret` (key `credentials.json`) and
+mounts it; the chart does not render that Secret.
 `deploy/dev/seed.sh` (also `task dev:seed`) applies migrations and seeds the
 dev org, project and credentials; a second run is a no-op.
 

@@ -212,7 +212,7 @@ elif printf '%s\n' "$empty" | grep -q 'OTEL_EXPORTER_OTLP_ENDPOINT'; then
     printf '%s\n' 'FAIL: an empty telemetry endpoint must render no OTLP env' >&2
     failures=$((failures + 1))
 fi
-for override in control.existingSecret= objectStorage.endpoint= objectStorage.bucket= objectStorage.existingSecret=; do
+for override in control.existingSecret= objectStorage.endpoint= objectStorage.bucket= objectStorage.existingSecret= projectReaders.existingSecret=; do
     if helm template test deploy/helm/turmeric -f deploy/helm/turmeric/values-example.yaml --set "$override" >/dev/null 2>&1; then
         printf '%s\n' "FAIL: rendering with $override must fail" >&2
         failures=$((failures + 1))
