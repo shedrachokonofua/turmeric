@@ -334,9 +334,15 @@ pub fn compile_with(
             compile_trends(insight, trends, context, identity, definitions, &plan)
                 .map(Compiled::Trends)
         }
-        InsightKind::Funnels(funnels) => {
-            compile_funnels(insight, funnels, context, identity, &plan).map(Compiled::Funnels)
-        }
+        InsightKind::Funnels(funnels) => compile_funnels(
+            insight,
+            funnels,
+            context,
+            identity,
+            definitions,
+            &plan,
+        )
+        .map(Compiled::Funnels),
         _ => Err(unsupported("non-Trends, non-Funnels insights")),
     }
 }

@@ -127,6 +127,20 @@ impl References {
                 references.breakdown(breakdown)?;
             }
         }
+        if let InsightKind::Funnels(funnels) = &insight.insight {
+            for step in &funnels.steps {
+                references.funnel_step(step)?;
+            }
+            for exclusion in &funnels.exclusions {
+                references.funnel_step(&exclusion.step)?;
+            }
+            if let Some(held) = &funnels.hold_constant {
+                references.property(held.source, &held.key)?;
+            }
+            if let Some(breakdown) = &funnels.breakdown {
+                references.breakdown(breakdown)?;
+            }
+        }
         Ok(references)
     }
 
@@ -153,6 +167,22 @@ impl References {
             }
         }
     }
+
+    pub fn funnel_step(&mut self, step: &crate::FunnelStep) -> Result<(), InsightError> {
+        match step {
+            crate::FunnelStep::Event { name } => {
+                if name.starts_with("virtual:") {
+                    return Err(InsightError::ReservedEventName { name: name.clone() });
+                }
+                Ok(())
+            }
+            crate::FunnelStep::VirtualEvent { name } | crate::FunnelStep::Action { name } => {
+                self.virtual_events.insert(name.clone());
+                Ok(())
+            }
+        }
+    }
+
 
     pub fn breakdown(&mut self, breakdown: &Breakdown) -> Result<(), InsightError> {
         match breakdown {

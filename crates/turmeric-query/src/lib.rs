@@ -15,11 +15,17 @@
 //! counts and sums are zero. Comparison and cumulative transforms then apply
 //! to those output series: the previous window is an equal-length period before
 //! the selected one, and a running total restarts per series, breakdown and
-//! window. Funnels group by resolved identity, compare events at whole seconds,
-//! and use `windowFunnel` for ordered and strict modes; unordered steps are
-//! matched inside one half-open conversion window. Person predicates use the
-//! latest nonempty event profile per resolved identity; both outer events and
-//! nested profile reads carry the structural project guard.
+//! window. Funnels group by resolved identity and compare events at whole
+//! seconds. Ordered and strict use `windowFunnel`; unordered matches a step
+//! prefix inside one half-open conversion window. An exclusion drops the
+//! conversion across the gap it sits in. A held event property must be one
+//! typed value on every matched step. Event and person breakdowns attribute
+//! the entrant and fold the remainder into `other`. `time_to_convert` is the
+//! per-step mean and exact inclusive median of whole seconds from the winning
+//! attempt's entry. Virtual events, actions and derived properties expand on
+//! the shared path. Person predicates use the latest nonempty event profile
+//! per resolved identity; both outer events and nested profile reads carry
+//! the structural project guard.
 //!
 //! Virtual events, actions and derived properties (property rules and lookup
 //! tables) resolve retroactively at query time from the ClickHouse definition
