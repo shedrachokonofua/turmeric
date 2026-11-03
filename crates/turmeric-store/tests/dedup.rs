@@ -2206,6 +2206,92 @@ async fn identity_ignores_expired_mappings_staged_earlier_in_the_batch() {
     stream.delete_consumer(&project).await.unwrap();
 }
 
+/// An attempt whose own expiry is already past writes no row, so redelivering
+/// its batch cannot add an identity part.
+#[tokio::test]
+async fn identity_redelivery_of_expired_attempt_writes_no_rows() {
+    let (Some(client), Some(js)) = (clickhouse_client(), nats_context().await) else {
+        return;
+    };
+    let _serial = STREAM.lock().await;
+    turmeric_store::migrate(&client).await.unwrap();
+    ensure_stream(&js).await;
+    let project = unique_project("identity-expired-redelivery");
+    let metrics = turmeric_telemetry::Metrics::in_memory();
+    let settings = WriterSettings {
+        consumer_name: project.clone(),
+        projects: project_retention_days(&project, 1).await,
+        metrics: metrics.clone(),
+        object_storage: None,
+        symbolicator: test_symbolicator(),
+    };
+    let stream = js.get_stream(STREAM_NAME).await.unwrap();
+    let created = stream.cached_info().created.unix_timestamp_nanos();
+    let subject = ingest_subject(&project, SubjectKind::Events);
+    let consumer = stream
+        .create_consumer(jetstream::consumer::pull::Config {
+            durable_name: Some(project.clone()),
+            filter_subject: subject.clone(),
+            ack_policy: jetstream::consumer::AckPolicy::Explicit,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let mut messages = consumer.messages().await.unwrap();
+    let now = Utc::now();
+    let mut payload = batch(&project, &project, 1);
+    payload.token_user = None;
+    let mut event = payload.events[0].clone();
+    event.uuid = Uuid::new_v4();
+    event.event = "$identify".into();
+    event.distinct_id = "expired-person".into();
+    event.ts = now - chrono::TimeDelta::hours(25);
+    event.client_ts = event.ts;
+    event.properties.clear();
+    event
+        .properties
+        .insert("$anon_distinct_id".into(), json!("expired-anon"));
+    payload.events = vec![event];
+    let payload_bytes = serde_json::to_vec(&payload).unwrap();
+    js.publish(subject.clone(), payload_bytes.clone().into())
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+    let message = messages.next().await.unwrap().unwrap();
+    let before = active_parts(&client).await;
+    assert_eq!(
+        writer::store(&client, &settings, created, &message)
+            .await
+            .unwrap(),
+        writer::Disposition::Ack
+    );
+    assert!(
+        active_parts(&client).await <= before,
+        "an already-expired attempt must write no identity row"
+    );
+    message.ack().await.unwrap();
+
+    js.publish(subject, payload_bytes.into())
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+    let message = messages.next().await.unwrap().unwrap();
+    assert_eq!(
+        writer::store(&client, &settings, created, &message)
+            .await
+            .unwrap(),
+        writer::Disposition::Ack
+    );
+    assert!(
+        active_parts(&client).await <= before,
+        "redelivering an already-expired attempt must add no identity part"
+    );
+    message.ack().await.unwrap();
+    stream.delete_consumer(&project).await.unwrap();
+}
+
 /// A valid large batch must not turn into an oversized identity SELECT. Both
 /// the 500-event / 300-byte case and the 50-event / 3000-byte case exceed the
 /// default 256 KiB query-size limit if raw IDs are bound into the IN lists.

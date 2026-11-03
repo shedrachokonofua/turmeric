@@ -56,6 +56,26 @@ struct Current<'a> {
     expire_at: DateTime<Utc>,
 }
 
+/// A row is visible only while its stored expiry is in the future. Check it at
+/// each attempt: a row can expire while the batch's chunks are being read.
+fn visible(row: Current<'_>, now: DateTime<Utc>) -> Option<Current<'_>> {
+    (row.expire_at > now).then_some(row)
+}
+
+/// A person's aliases that are still live at `now`.
+fn live_aliases(
+    aliases: &HashMap<&str, HashMap<&str, DateTime<Utc>>>,
+    person: &str,
+    now: DateTime<Utc>,
+) -> u64 {
+    aliases.get(person).map_or(0, |by_id| {
+        by_id
+            .values()
+            .filter(|expiry| **expiry > now)
+            .count() as u64
+    })
+}
+
 fn expiry(ts: DateTime<Utc>, retention: TimeDelta) -> Result<DateTime<Utc>> {
     let expiry = ts
         .checked_add_signed(retention)
@@ -204,13 +224,26 @@ pub(crate) async fn process(
     // attempt can extend the same self mapping, but never adds a second row for
     // it to an insert whose rows all share one version.
     let mut writes: BTreeMap<&str, (&str, DateTime<Utc>)> = BTreeMap::new();
+    // Live aliases by person, so the cap check scans one person's aliases
+    // instead of the batch's whole mapping map.
+    let mut aliases: HashMap<&str, HashMap<&str, DateTime<Utc>>> = HashMap::new();
+    for (id, row) in &current {
+        if *id != row.person_id {
+            aliases
+                .entry(row.person_id)
+                .or_default()
+                .insert(*id, row.expire_at);
+        }
+    }
     // Guards see the mappings accepted earlier in this batch only while they
-    // are unexpired, exactly as the previous per-event FINAL read would have
-    // seen them. An attempt whose own expiry is already past is still written
-    // (as before) but stays invisible to the rest of the batch.
-    let now = Utc::now();
+    // are unexpired; an accepted attempt whose own expiry is already past is
+    // not written, because it can never be visible.
     for pair in &pairs {
-        let existing = current.get(pair.anon).copied();
+        let now = Utc::now();
+        let existing = current
+            .get(pair.anon)
+            .copied()
+            .and_then(|row| visible(row, now));
         // An unchanged mapping with enough life left needs no rewrite.
         if let Some(existing) = existing
             && existing.person_id == pair.person
@@ -218,7 +251,10 @@ pub(crate) async fn process(
         {
             continue;
         }
-        let target = current.get(pair.person).copied();
+        let target = current
+            .get(pair.person)
+            .copied()
+            .and_then(|row| visible(row, now));
         let reason = if (pair.anon != pair.person
             && existing.is_some_and(|row| row.person_id == pair.anon))
             || target.is_some_and(|row| row.person_id != pair.person)
@@ -228,11 +264,7 @@ pub(crate) async fn process(
             Some("already_aliased")
         } else if pair.anon != pair.person
             && existing.is_none()
-            && current
-                .iter()
-                .filter(|(id, row)| row.person_id == pair.person && **id != pair.person)
-                .count() as u64
-                >= MAX_ALIASES
+            && live_aliases(&aliases, pair.person, now) >= MAX_ALIASES
         {
             Some("merge_cap")
         } else {
@@ -243,34 +275,41 @@ pub(crate) async fn process(
             continue;
         }
         let expire_at = expiry(pair.ts, retention)?;
-        let live = expire_at > now;
+        // A mapping whose expiry is already past is invisible; writing it
+        // would make a redelivery insert the same dead row again.
+        if expire_at <= now {
+            continue;
+        }
         if pair.anon != pair.person {
             writes.insert(pair.anon, (pair.person, expire_at));
-            if live {
-                current.insert(
-                    pair.anon,
-                    Current {
-                        person_id: pair.person,
-                        expire_at,
-                    },
-                );
-            }
+            current.insert(
+                pair.anon,
+                Current {
+                    person_id: pair.person,
+                    expire_at,
+                },
+            );
+            aliases
+                .entry(pair.person)
+                .or_default()
+                .insert(pair.anon, expire_at);
         }
         let self_needed = !matches!(
-            current.get(pair.person).copied(),
+            current
+                .get(pair.person)
+                .copied()
+                .and_then(|row| visible(row, now)),
             Some(row) if row.person_id == pair.person && row.expire_at >= expire_at
         );
         if self_needed {
             writes.insert(pair.person, (pair.person, expire_at));
-            if live {
-                current.insert(
-                    pair.person,
-                    Current {
-                        person_id: pair.person,
-                        expire_at,
-                    },
-                );
-            }
+            current.insert(
+                pair.person,
+                Current {
+                    person_id: pair.person,
+                    expire_at,
+                },
+            );
         }
     }
 
@@ -301,7 +340,9 @@ pub(crate) async fn process(
 
 #[cfg(test)]
 mod tests {
-    use super::identity_hash;
+    use super::{Current, identity_hash, live_aliases, visible};
+    use chrono::{TimeDelta, Utc};
+    use std::collections::HashMap;
 
     #[test]
     fn identity_hash_matches_clickhouse_hex() {
@@ -309,6 +350,43 @@ mod tests {
         assert_eq!(
             identity_hash("abc"),
             "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD"
+        );
+    }
+
+    #[test]
+    fn live_aliases_counts_only_one_person() {
+        let now = Utc::now();
+        let live = now + TimeDelta::seconds(1);
+        let mut aliases = HashMap::new();
+        aliases.insert("alice", HashMap::from([("a", live), ("expired", now)]));
+        aliases.insert("bob", HashMap::from([("b", live)]));
+        assert_eq!(live_aliases(&aliases, "alice", now), 1);
+        assert_eq!(live_aliases(&aliases, "bob", now), 1);
+        assert_eq!(live_aliases(&aliases, "carol", now), 0);
+    }
+
+    #[test]
+    fn identity_visibility_is_strictly_future() {
+        let now = Utc::now();
+        assert!(
+            visible(
+                Current {
+                    person_id: "x",
+                    expire_at: now,
+                },
+                now
+            )
+            .is_none()
+        );
+        assert!(
+            visible(
+                Current {
+                    person_id: "x",
+                    expire_at: now + TimeDelta::seconds(1),
+                },
+                now
+            )
+            .is_some()
         );
     }
 }
