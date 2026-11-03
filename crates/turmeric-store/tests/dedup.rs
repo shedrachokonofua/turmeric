@@ -2130,6 +2130,24 @@ async fn identity_ignores_expired_mappings_staged_earlier_in_the_batch() {
             .unwrap();
         assert_eq!(resolved.value, expected, "resolution for {id}");
     }
+    #[derive(clickhouse::Row, Deserialize)]
+    struct LivePerson {
+        person_id: String,
+    }
+    let live: Vec<LivePerson> = client
+        .query("SELECT person_id FROM turmeric.person_distinct_id FINAL WHERE project_id = ? AND distinct_id = 'x' AND expire_at > now()")
+        .bind(&project)
+        .fetch_all()
+        .await
+        .unwrap();
+    assert_eq!(live.len(), 1, "x must have one live self mapping");
+    assert_eq!(live[0].person_id, "x");
+    assert_eq!(
+        metrics
+            .snapshot()
+            .counter("turmeric.identity.rejected", &[("reason", "already_person")]),
+        0
+    );
     assert_eq!(
         metrics
             .snapshot()
