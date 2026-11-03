@@ -263,6 +263,7 @@ fn run_api(config: &Config) -> Result<()> {
             let settings = turmeric_api::ServeSettings {
                 listen: config.api.listen,
                 clickhouse: clickhouse_client(config),
+                readers: project_readers(config)?,
                 control: connect_control(config).await?,
                 sdk: turmeric_ingest::sdk_asset::sdk_asset()
                     .map(|asset| (asset.path.clone(), asset.integrity.clone())),
@@ -495,6 +496,28 @@ fn clickhouse_client(config: &Config) -> clickhouse::Client {
         &config.clickhouse.user,
         &config.clickhouse.password,
     )
+}
+
+/// Loads the API role's project-reader factory from the mounted manifest.
+///
+/// `None` when no path is configured: project queries then fail closed. The
+/// writer client is not a substitute, and this never calls `ensure_project`
+/// or `rotate_password`.
+fn project_readers(config: &Config) -> Result<Option<turmeric_chaccess::ReaderFactory>> {
+    let Some(path) = &config.clickhouse.readers else {
+        return Ok(None);
+    };
+    let manifest = turmeric_chaccess::ReaderManifest::load(path)
+        .with_context(|| format!("loading project-reader credentials from {}", path.display()))?;
+    tracing::info!(
+        event = "api.clickhouse.readers_loaded",
+        projects = manifest.len(),
+        "loaded project-reader credentials"
+    );
+    Ok(Some(turmeric_chaccess::ReaderFactory::new(
+        config.clickhouse.url.clone(),
+        manifest,
+    )))
 }
 /// Builds the object-storage client for roles that store replay chunks,
 /// assets or sourcemaps. `None` when the deployment configures no

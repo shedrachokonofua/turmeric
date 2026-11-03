@@ -45,6 +45,18 @@
 //! gets SELECT and `dictGet` only on its own project-filtered dictionary, never
 //! the global dictionary or another project's. No table-function source grants
 //! (`remote`, `url`, `file`, `s3`, `postgresql`, ...) are made.
+//!
+//! # Project-reader credentials
+//!
+//! [`ReaderManifest`] loads the passwords aether stored after
+//! `bootstrap clickhouse-sync`. Query execution builds a per-project client
+//! from that manifest through [`ReaderFactory`]; it never mints, rotates, or
+//! falls back to the writer. See the module docs on [`readers`].
+
+mod readers;
+pub use readers::{
+    ReaderFactory, ReaderManifest, MAX_MANIFEST_BYTES, MAX_PASSWORD_BYTES, MAX_PROJECTS,
+};
 
 use base64::Engine as _;
 use base64::prelude::BASE64_URL_SAFE_NO_PAD;
@@ -129,6 +141,10 @@ pub enum Error {
     /// The project's `ch_project_id` cannot name a ClickHouse user/policy.
     #[error("invalid ch_project_id {0:?}: must match ^[a-z0-9_-]{{1,64}}$")]
     InvalidProjectId(String),
+    /// A mounted project-reader credential is missing, oversized, or invalid.
+    /// The message is fixed and never carries a password, user, or path.
+    #[error("{0}")]
+    Readers(String),
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;

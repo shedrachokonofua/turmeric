@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use turmeric_token::decode_key;
@@ -31,6 +31,7 @@ const DEFAULT_CLICKHOUSE_URL: &str = "http://127.0.0.1:8123";
 const DEFAULT_CLICKHOUSE_USER: &str = "default";
 const CLICKHOUSE_USER_ENV: &str = "TURMERIC_CLICKHOUSE_USER";
 const CLICKHOUSE_PASSWORD_ENV: &str = "TURMERIC_CLICKHOUSE_PASSWORD";
+const CLICKHOUSE_READERS_ENV: &str = "TURMERIC_CLICKHOUSE_READERS";
 const DATABASE_URL_ENV: &str = "TURMERIC_DATABASE_URL";
 const S3_ENDPOINT_ENV: &str = "TURMERIC_S3_ENDPOINT";
 const S3_BUCKET_ENV: &str = "TURMERIC_S3_BUCKET";
@@ -114,11 +115,30 @@ pub struct ApiConfig {
     pub listen: SocketAddr,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The deployment ClickHouse endpoint.
+///
+/// `user` and `password` authenticate the writer (ingest, worker, migrate,
+/// bootstrap). They are never a project reader. `readers` is the filesystem
+/// path of the aether-mounted project-reader manifest the API role loads;
+/// `None` when this process does not serve project queries. The path is an
+/// operator setting: a query cannot select it. `Debug` redacts `password`.
+#[derive(Clone, PartialEq, Eq)]
 pub struct ClickhouseConfig {
     pub url: String,
     pub user: String,
     pub password: String,
+    pub readers: Option<PathBuf>,
+}
+
+impl fmt::Debug for ClickhouseConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClickhouseConfig")
+            .field("url", &self.url)
+            .field("user", &self.user)
+            .field("password", &"<redacted>")
+            .field("readers", &self.readers)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -285,6 +305,7 @@ struct RawClickhouse {
     url: Option<String>,
     user: Option<String>,
     password: Option<String>,
+    readers: Option<PathBuf>,
 }
 
 #[derive(Deserialize, Default)]
@@ -382,6 +403,9 @@ fn apply_env(config: &mut RawConfig, env: &dyn Fn(&str) -> Option<String>) {
     // valid value and must not fall back to the file's password.
     if let Some(password) = env(CLICKHOUSE_PASSWORD_ENV) {
         config.clickhouse.password = Some(password);
+    }
+    if let Some(readers) = env(CLICKHOUSE_READERS_ENV) {
+        config.clickhouse.readers = Some(PathBuf::from(readers));
     }
     // Object-storage settings are overridden only when the table exists: a
     // deployment that stores no objects must not gain one from stray CI
@@ -540,12 +564,18 @@ impl ApiConfig {
 
 impl ClickhouseConfig {
     fn validate(raw: RawClickhouse) -> Result<Self, ConfigError> {
+        if raw.readers.as_ref().is_some_and(|path| path.as_os_str().is_empty()) {
+            return Err(invalid(
+                "clickhouse.readers must be a non-empty file path".into(),
+            ));
+        }
         Ok(Self {
             url: Self::validate_url(raw.url.unwrap_or_else(|| DEFAULT_CLICKHOUSE_URL.to_owned()))?,
             user: raw
                 .user
                 .unwrap_or_else(|| DEFAULT_CLICKHOUSE_USER.to_owned()),
             password: raw.password.unwrap_or_default(),
+            readers: raw.readers,
         })
     }
 
@@ -725,5 +755,26 @@ mod tests {
             let text = format!("[control]\ndatabase_url = 'postgres://localhost/db'\n{table}");
             assert!(Config::load_with_env(&text, &|_| None).is_err());
         }
+    }
+
+    #[test]
+    fn clickhouse_readers_path_comes_from_the_environment_and_password_is_redacted() {
+        let config = Config::load_with_env(
+            "[control]\ndatabase_url = 'postgres://localhost/db'\n[clickhouse]\npassword = 'writer-secret'",
+            &|name| (name == CLICKHOUSE_READERS_ENV).then(|| "/etc/turmeric/readers/credentials.json".into()),
+        )
+        .unwrap();
+        assert_eq!(
+            config.clickhouse.readers.unwrap(),
+            PathBuf::from("/etc/turmeric/readers/credentials.json")
+        );
+        assert_eq!(config.clickhouse.password, "writer-secret");
+        assert!(!format!("{config:?}").contains("writer-secret"));
+        let err = Config::load_with_env(
+            "[control]\ndatabase_url = 'postgres://localhost/db'",
+            &|name| (name == CLICKHOUSE_READERS_ENV).then(String::new),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("clickhouse.readers"), "{err}");
     }
 }

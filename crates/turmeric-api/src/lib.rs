@@ -28,7 +28,14 @@ use turmeric_telemetry::Metrics;
 pub struct AppState {
     pub control: turmeric_control::Control,
     pub sdk: Option<(String, String)>,
+    /// The writer/admin ClickHouse client. Usage reads and other operator
+    /// queries use it. Project event, replay and insight reads do not: those
+    /// go through [`Self::readers`] and fail closed when it is absent.
     pub clickhouse: clickhouse::Client,
+    /// Project-reader clients built from aether's mounted manifest. `None`
+    /// until that manifest is configured; a project query then fails closed
+    /// instead of using [`Self::clickhouse`].
+    pub readers: Option<turmeric_chaccess::ReaderFactory>,
     /// HTTP metrics (spec §18); injected so tests assert recordings from a
     /// fresh in-memory handle instead of the process-global one.
     pub metrics: Metrics,
@@ -40,12 +47,32 @@ pub struct AppState {
     pub kek_lookup: Option<replay::KekLookup>,
 }
 
+impl AppState {
+    /// The ClickHouse client for one authenticated project.
+    ///
+    /// `ch_project_id` is the id authorization already resolved. The factory
+    /// derives `turmeric_ro_<ch_project_id>` and uses only the mounted
+    /// password. A missing factory, a missing entry, or an invalid id is an
+    /// internal problem whose body contains no secret and no writer client.
+    pub fn project_reader(&self, ch_project_id: &str) -> Result<clickhouse::Client, Problem> {
+        let Some(readers) = &self.readers else {
+            tracing::error!("api: project-reader credentials are not configured");
+            return Err(Problem::internal());
+        };
+        readers.reader(ch_project_id).map_err(|error| {
+            tracing::error!(error = %error, "api: project-reader credential rejected");
+            Problem::internal()
+        })
+    }
+}
+
 /// Everything the API role needs to start.
 pub struct ServeSettings {
     pub listen: SocketAddr,
     pub control: turmeric_control::Control,
     pub sdk: Option<(String, String)>,
     pub clickhouse: clickhouse::Client,
+    pub readers: Option<turmeric_chaccess::ReaderFactory>,
     pub objects: Option<turmeric_objects::Storage>,
     pub kek_lookup: Option<replay::KekLookup>,
 }
@@ -62,6 +89,7 @@ pub async fn serve(
         control: settings.control,
         sdk: settings.sdk,
         clickhouse: settings.clickhouse,
+        readers: settings.readers,
         metrics: turmeric_telemetry::metrics(),
         objects: settings.objects,
         kek_lookup: settings.kek_lookup,

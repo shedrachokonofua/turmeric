@@ -15,6 +15,7 @@ fn app(control: Control) -> Router {
         control,
         sdk: None,
         clickhouse: clickhouse::Client::default(),
+        readers: None,
         metrics: turmeric_telemetry::Metrics::in_memory(),
         objects: None,
         kek_lookup: None,

@@ -62,6 +62,7 @@ pub async fn project_state(
             control,
             sdk: None,
             clickhouse,
+            readers: None,
             metrics: turmeric_telemetry::Metrics::in_memory(),
             objects,
             kek_lookup,

@@ -891,6 +891,34 @@ secret store, not application logs or Postgres. Re-running rotates passwords.
 `rotate_password` and `deprovision` are also library operations. Provisioning is
 sequential; concurrent sync processes require external serialization.
 
+Project queries never use that admin connection. Aether stores the printed
+passwords and mounts one JSON file the API reads at start:
+
+```json
+{"projects":{"<ch_project_id>":{"password":"<password printed once>"}}}
+```
+
+`ch_project_id` is the authenticated project id (`^[a-z0-9_-]{1,64}$`). The
+ClickHouse user is derived as `turmeric_ro_<ch_project_id>` by `user_name`;
+the file cannot name a user, a URL, a path, or which project a request
+selects. A password is a nonempty string of at most 4096 bytes. The file
+holds at most 256 projects and 1 MiB, the latter checked before parsing.
+`turmeric-chaccess::ReaderManifest` loads it; `ReaderFactory::reader` builds
+that project's client. A missing file, an invalid document, an unknown
+project, or a project removed from the file fails closed. The error text
+contains no password. There is no fallback to the writer client, and query
+execution does not call `ensure_project` or `rotate_password`.
+
+The API reads the file once, from `clickhouse.readers` or
+`TURMERIC_CLICKHOUSE_READERS`. Replacing, adding, or removing a password
+takes effect when the API process starts again; requests cannot choose
+another path. The chart mounts an aether-owned Secret
+(`projectReaders.existingSecret`, key `credentials.json`) at
+`/etc/turmeric/readers/credentials.json` on the API role only. It creates no
+Secret. Ingest, worker, and migrate keep the writer password and do not
+mount the file. `Debug`, logs, API responses, and the ConfigMap omit the
+passwords.
+
 The shared `turmeric_ro` profile sets readonly=1, 120-second execution, 10 GB
 memory, one billion scanned rows, ten million result rows and overflow=throw.
 The hourly quota bounds read_rows (ten billion), read_bytes (100 GB) and
@@ -1106,7 +1134,8 @@ Property-rule and lookup-table names are derived event-property names, reference
   minus N-1 units and end at the supplied clock instant (Monday-start weeks).
   Buckets use `toStartOfInterval` in the project timezone, preserving DST days.
   `Compiled::execute` takes the existing authenticated project's reader
-  client; it does not provision credentials, cache, or create async jobs.
+  client from `ReaderFactory`; it does not provision credentials, cache, or
+  create async jobs.
   It returns `QueryResult::Trends(TrendsResult)` for Trends. The result boundary
   serializes without an envelope or kind tag, preserving the Trends wire shape.
   `TrendsResult` returns input-ordered series with zero-based index, original
@@ -1251,7 +1280,8 @@ Property-rule and lookup-table names are derived event-property names, reference
 
 - **Execution**: async jobs that can be cancelled (`KILL QUERY`); results cached by spec hash, project and data watermark (ClickHouse query cache plus in-process); per-tenant concurrency and scan limits.
 - **API rules for IaC**: every UI action is an API resource; stable IDs plus slugs; idempotent `PUT`; `If-Match` ETags; import by ID; write-only secrets; `managed_by` (resources owned by IaC are read-only in the UI); OpenAPI generated with `utoipa` into `spec/openapi.json`; RFC 9457 errors.
-- **Raw SQL** (editor, Grafana datasource): runs as the tenant's ClickHouse user.
+- **Raw SQL** (editor, Grafana datasource): runs as the tenant's ClickHouse user
+  from the same mounted `ReaderFactory`, never the writer.
 
 ## 12. Exploration UI (v1)
 
@@ -1345,7 +1375,7 @@ quota_retention_bytes` bound applies to the same accounting.
 
 | Turmeric repo provides | Aether owns |
 |---|---|
-| Image (by digest), Helm chart (Turmeric + NATS subchart), `schema/001_initial.sql`, Caddy module (module path or a source tarball pinned by SHA), Cloudflare helper, Grafana dashboards for Turmeric operations | `tofu/home/kubernetes/turmeric.tf` (namespace contract, `helm_release`, CiliumNetworkPolicies, HTTPRoute), the CNPG `Cluster` and its connection secret, the schema copy as `monitoring_stack/clickhouse/21-turmeric-schema.sql` with its checksum, ClickHouse writer/worker roles, the `--with` line in the home Caddy build, the `t.shdr.ch` site block and AppSec exemption, OpenBao secrets (HMAC keys, ClickHouse, RGW, NATS), the Keycloak client, the Turmeric provider configuration |
+| Image (by digest), Helm chart (Turmeric + NATS subchart), `schema/001_initial.sql`, Caddy module (module path or a source tarball pinned by SHA), Cloudflare helper, Grafana dashboards for Turmeric operations | `tofu/home/kubernetes/turmeric.tf` (namespace contract, `helm_release`, CiliumNetworkPolicies, HTTPRoute), the CNPG `Cluster` and its connection secret, the schema copy as `monitoring_stack/clickhouse/21-turmeric-schema.sql` with its checksum, ClickHouse writer/worker roles, the project-reader Secret (`credentials.json`, the manifest in §10), the `--with` line in the home Caddy build, the `t.shdr.ch` site block and AppSec exemption, OpenBao secrets (HMAC keys, ClickHouse, RGW, NATS), the Keycloak client, the Turmeric provider configuration |
 
 The chart renders no `Secret`, `Cluster` or other PostgreSQL resource and has
 no CNPG subchart. Its required `control.existingSecret` holds the key
@@ -1354,7 +1384,9 @@ aether-owned CNPG Cluster's read-write service
 (`turmeric-db-rw.<namespace>.svc.cluster.local:5432`); every runtime role
 receives that key as its environment. `objectStorage.existingSecret` follows
 the same rule for RGW credentials. Project identity, signing keys and edge
-credentials come from Postgres, never from the chart's ConfigMap.
+credentials come from Postgres, never from the chart's ConfigMap. The API
+role additionally mounts `projectReaders.existingSecret` (key
+`credentials.json`) and the chart does not render that Secret.
 `deploy/dev/seed.sh` (also `task dev:seed`) applies migrations and seeds the
 dev org, project and credentials; a second run is a no-op.
 

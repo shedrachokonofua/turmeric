@@ -21,7 +21,8 @@ serde_json.workspace = true
 subtle.workspace = true
 tokio = { workspace = true, features = ["net"] }
 tracing.workspace = true
-turmeric-control.workspace = true
+turmeric-telemetry.workspace = true
+turmeric-chaccess.workspace = true
 turmeric-objects.workspace = true
 turmeric-protocol.workspace = true
 turmeric-query.workspace = true

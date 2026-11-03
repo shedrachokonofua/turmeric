@@ -202,6 +202,7 @@ async fn world_with_capacity(
         control: control.clone(),
         sdk: None,
         clickhouse: clickhouse.clone(),
+        readers: None,
         metrics: turmeric_telemetry::Metrics::in_memory(),
         objects: None,
         kek_lookup: None,

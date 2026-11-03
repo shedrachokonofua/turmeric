@@ -33,6 +33,7 @@ fn app(control: Control) -> Router {
         control,
         sdk: None,
         clickhouse: clickhouse::Client::default().with_url("http://127.0.0.1:1"),
+        readers: None,
         metrics: turmeric_telemetry::Metrics::in_memory(),
         objects: None,
         kek_lookup: None,
