@@ -1837,13 +1837,18 @@ struct StoredMapping {
     expire_at: DateTime<Utc>,
 }
 
-async fn stored_mapping(client: &Client, project: &str) -> StoredMapping {
+async fn stored_mapping(
+    client: &Client,
+    project: &str,
+    distinct_id: &str,
+) -> StoredMapping {
     client
-        .query("SELECT version, expire_at FROM turmeric.person_distinct_id FINAL WHERE project_id = ? AND distinct_id = 'u1'")
+        .query("SELECT version, expire_at FROM turmeric.person_distinct_id FINAL WHERE project_id = ? AND distinct_id = ?")
         .bind(project)
+        .bind(distinct_id)
         .fetch_one::<StoredMapping>()
         .await
-        .expect("reads the u1 identity mapping")
+        .expect("reads the identity mapping")
 }
 
 #[derive(clickhouse::Row, Deserialize)]
@@ -1962,7 +1967,7 @@ async fn identity_writes_one_part_per_authenticated_batch() {
             .counter("turmeric.identity.rejected", &[("reason", "placeholder")]),
         1
     );
-    let first = stored_mapping(&client, &project).await;
+    let first = stored_mapping(&client, &project, "u1").await;
     assert_eq!(
         first.expire_at,
         "2027-10-20T12:00:00Z".parse::<DateTime<Utc>>().unwrap(),
@@ -2004,7 +2009,7 @@ async fn identity_writes_one_part_per_authenticated_batch() {
         repeated <= before + 1,
         "an identical fresh batch must not add a person_distinct_id part: {before} -> {repeated}"
     );
-    let second = stored_mapping(&client, &project).await;
+    let second = stored_mapping(&client, &project, "u1").await;
     assert_eq!(
         second.version, first.version,
         "an identical fresh batch must not rewrite the identity mapping"
@@ -2274,7 +2279,9 @@ async fn identity_reads_long_and_numerous_candidates_by_hash() {
         events.push(event);
     }
     payload.events = events;
-    js.publish(subject.clone(), serde_json::to_vec(&payload).unwrap().into())
+    let probe_person = payload.events[400].distinct_id.clone();
+    let payload_bytes = serde_json::to_vec(&payload).unwrap();
+    js.publish(subject.clone(), payload_bytes.clone().into())
         .await
         .unwrap()
         .await
@@ -2287,7 +2294,28 @@ async fn identity_reads_long_and_numerous_candidates_by_hash() {
         writer::Disposition::Ack
     );
     message.ack().await.unwrap();
-
+    let first_probe = stored_mapping(&client, &project, &probe_person).await;
+    // A fresh message has a different stream token, so a read failure cannot
+    // be hidden by ClickHouse insert deduplication. The probe is in the second
+    // hash chunk, proving both chunks read the stored mappings.
+    js.publish(subject.clone(), payload_bytes.into())
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+    let message = messages.next().await.unwrap().unwrap();
+    assert_eq!(
+        writer::store(&client, &settings, created, &message)
+            .await
+            .unwrap(),
+        writer::Disposition::Ack
+    );
+    message.ack().await.unwrap();
+    let second_probe = stored_mapping(&client, &project, &probe_person).await;
+    assert_eq!(
+        second_probe.version, first_probe.version,
+        "the second hash chunk must read the stored mapping"
+    );
     // 3000-byte aliases: a single direct IN list would exceed 256 KiB.
     let mut payload = batch(&project, &project, 1);
     payload.token_user = Some("u2".into());
