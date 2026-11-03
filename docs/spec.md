@@ -494,13 +494,17 @@ Replay lifecycle:
   pooled connection or the audit transaction. Each ingest replica subscribes
   and drops that session's retained replay entries from its own budget,
   including entries admitted while the notice is in flight, and reports
-  `turmeric.ingest.quota_retained_bytes`. The replica records the shredded
-  session as one marker entry in that same byte-accounted budget — it expires
-  with the retention window and pressure evicts it like any entry, so notices
-  cannot grow state outside the budget — and re-checks it after admitting a
-  chunk. The notice carries no fingerprint, chunk body or key. A replica that
-  misses it keeps the entries until they expire; that is the same admission
-  as an ordinary eviction, and the evaluator's reservation is not released.
+  `turmeric.ingest.quota_retained_bytes`. To catch an admission already
+  preparing, each replica counts in-flight admissions per session — ids-only
+  coordination state bounded by in-flight chunks, like the per-chunk
+  publication locks, not retained metadata — and a notice flags the admissions
+  registered at that moment. An admission that was flagged drops the
+  session's retained entries after inserting its own, so neither the shared
+  budget nor LRU order can lose the shred; the flag disappears when the last
+  registered admission finishes and a notice leaves no state of its own. The
+  notice carries no fingerprint, chunk body or key. A replica that misses it
+  keeps the entries until they expire; that is the same admission as an
+  ordinary eviction, and the evaluator's reservation is not released.
   Batch and record entries are not removed.
 - Before writes, HEAD recovers the exact ciphertext size and assets whose
   accounting-owner metadata names this chunk. Reserve ciphertext (plaintext

@@ -287,16 +287,19 @@ its pooled connection or the audit transaction's row lock. The payload is the
 ClickHouse project id and the session id; it carries no fingerprint, chunk
 body, plaintext or DEK. Every ingest replica subscribes and evicts that
 session's retained replay entries from the shared quota budget, then reports
-`turmeric.ingest.quota_retained_bytes`. The replica also records the shredded
-session as one marker entry in that same byte-accounted budget; the marker
-expires with the 48-hour retention window and budget pressure evicts it like
-any other entry, so notices cannot grow unbounded or unaccounted state.
-Entries for other sessions, and batch or record entries, stay. A notice that
-arrives while a chunk of the shredded session is being admitted still drops
-that entry: admission inserts under the chunk lock and re-checks the marker
-after it. A replica that is down keeps its entries until they expire, which is
-the same new admission as any other eviction and does not release the
-evaluator's reservation. A publish failure or timeout is logged; the shred
-itself has already made the session unreadable, and the route still returns
-`204` with its audit row committed.
+`turmeric.ingest.quota_retained_bytes`. The replica also counts admissions
+currently preparing per session: ids-only coordination state bounded by
+in-flight chunks, not retained metadata. A notice flags the admissions
+registered at that moment, and each flagged admission drops the session's
+retained entries after inserting its own. That flag is never in the retention
+budget, so neither the budget nor LRU order can lose the shred; it disappears
+when the last registered admission finishes, and a notice with nothing in
+flight leaves no state. Entries for other sessions, and batch or record
+entries, stay. A notice that arrives while a chunk of the shredded session is
+being admitted still drops that entry, whether the notice's eviction or the
+admission's own post-insert drop removes it. A replica that is down keeps its
+entries until they expire, which is the same new admission as any other
+eviction and does not release the evaluator's reservation. A publish failure
+or timeout is logged; the shred itself has already made the session
+unreadable, and the route still returns `204` with its audit row committed.
 

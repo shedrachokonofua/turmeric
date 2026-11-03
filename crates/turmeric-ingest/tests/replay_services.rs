@@ -1279,7 +1279,17 @@ async fn shred_evicts_retained_replay_on_every_ingest_replica() {
             .await
             .unwrap();
     });
-    tokio::task::yield_now().await;
+    // Run the shred while the upload is registered, so the notice flags an
+    // in-flight admission; if the admission finishes first, its entry is
+    // already there for the notice's eviction. Both orders must drop it.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while adapter_a.debug_inflight() == 0 && !upload.is_finished() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the racing upload never started"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 
     let response = api
         .clone()

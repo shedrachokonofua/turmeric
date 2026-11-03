@@ -2,11 +2,13 @@
 //!
 //! Retention is process-local, and `DELETE …/replay` does not run here, so
 //! each ingest replica subscribes to [`turmeric_protocol::replay_shred::SUBJECT`]
-//! and drops that session's retained replay entries from its own budget,
-//! leaving one budgeted marker so admissions that raced the notice drop too.
-//! The notice carries the project and session ids only. A replica that misses
-//! it keeps the entries until they expire, which is the same admission as an
-//! ordinary eviction: the evaluator's reservation is not released.
+//! and drops that session's retained replay entries from its own budget. It
+//! also flags admissions already preparing for that session; each such
+//! admission drops its own entry after inserting, so the drop does not depend
+//! on anything the retention budget could evict. The notice carries the
+//! project and session ids only. A replica that misses it keeps the entries
+//! until they expire, which is the same admission as an ordinary eviction:
+//! the evaluator's reservation is not released.
 
 use std::sync::Arc;
 

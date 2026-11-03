@@ -123,6 +123,16 @@ pub struct Stored {
 
 type Operations = HashMap<Key, Weak<Mutex<()>>>;
 
+/// One session's admissions currently preparing.
+#[derive(Default)]
+struct InFlight {
+    admissions: usize,
+    /// A shred notice arrived while at least one admission was registered.
+    /// The admission drops its own retained entry after inserting, so budget
+    /// eviction of anything else cannot lose the shred.
+    shredded: bool,
+}
+
 pub struct Adapter {
     evaluator: Arc<Evaluator>,
     clock: Arc<dyn Clock>,
@@ -132,6 +142,13 @@ pub struct Adapter {
     /// the next preparation once no `Prepared` uses it, so the map is bounded
     /// by in-flight chunks and a lock outlives the retained entry's eviction.
     operations: StdMutex<Operations>,
+    /// Admissions currently preparing, per session. Also coordination state,
+    /// bounded by in-flight chunks: an entry exists only while an admission
+    /// is in flight and disappears when the last one finishes, so notices
+    /// cannot accumulate state. A shred sets `shredded` on the sessions
+    /// registered at that moment (see [`Self::note_shredded`]). Ids only,
+    /// never plaintext.
+    inflight: StdMutex<HashMap<(String, String), InFlight>>,
 }
 impl Adapter {
     pub fn new(
@@ -144,38 +161,100 @@ impl Adapter {
             clock,
             retention,
             operations: StdMutex::new(HashMap::new()),
+            inflight: StdMutex::new(HashMap::new()),
         }
     }
 
     /// Records a shred and drops whatever this process still retains for it.
-    /// Called from the notice listener; the marker it leaves is what a racing
-    /// admission re-checks, so a chunk inserted under the chunk lock is not
-    /// kept either.
+    /// Called from the notice listener. The notice itself leaves no state:
+    /// it only flags admissions that are already in flight, and that flag
+    /// disappears when the last of them finishes.
     pub fn note_shredded(&self, ch_project: &str, session_id: &str, now: DateTime<Utc>) {
-        // One marker entry per session, inside the byte-accounted budget: a
-        // repeated notice refreshes it, it expires with the retention window,
-        // and pressure evicts it like any other entry.
-        self.retention.retain(
-            vec![Entry {
-                key: Key::shredded(ch_project, session_id),
-                value: Retained::Shredded,
-                expires: now + RETENTION,
-            }],
-            now,
-        );
+        // Hold the admission registry across the flag and the eviction. An
+        // admission that inserts after the eviction cannot finish in between
+        // (finishing needs this lock), so it sees the flag and drops its own
+        // entry; one that finished earlier had its entry evicted. The flag is
+        // coordination state, not budgeted metadata, so no eviction can lose
+        // the shred.
+        let mut in_flight = self
+            .inflight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let key = (ch_project.to_owned(), session_id.to_owned());
+        if let Some(entry) = in_flight.get_mut(&key) {
+            entry.shredded = true;
+        }
         self.retention
             .evict_replay_session(ch_project, session_id, now);
     }
 
-    fn session_shredded(&self, ch_project: &str, session_id: &str, now: DateTime<Utc>) -> bool {
-        self.retention
-            .shredded(&Key::shredded(ch_project, session_id), now)
+    fn begin_admission(&self, ch_project: &str, session_id: &str) {
+        let mut in_flight = self
+            .inflight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        in_flight
+            .entry((ch_project.to_owned(), session_id.to_owned()))
+            .or_default()
+            .admissions += 1;
+    }
+
+    /// Deregisters one admission and returns whether a notice arrived while
+    /// it was in flight. The caller then drops the session's retained
+    /// entries, including the one this admission just inserted.
+    fn finish_admission(&self, ch_project: &str, session_id: &str) -> bool {
+        let mut in_flight = self
+            .inflight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let key = (ch_project.to_owned(), session_id.to_owned());
+        let Some(entry) = in_flight.get_mut(&key) else {
+            return false;
+        };
+        entry.admissions -= 1;
+        let shredded = entry.shredded;
+        if entry.admissions == 0 {
+            in_flight.remove(&key);
+        }
+        shredded
+    }
+
+    /// Admissions currently registered, for tests that must place a shred
+    /// notice inside an in-flight admission.
+    #[doc(hidden)]
+    pub fn debug_inflight(&self) -> usize {
+        self.inflight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .values()
+            .map(|entry| entry.admissions)
+            .sum()
     }
 
     /// Input must come from `replay::accept`; authentication precedes all reads.
     /// A matching retry keeps the retained decision, ordered charges, charge
     /// day and timestamps while taking its payload and assets from `chunk`.
     pub async fn prepare(
+        &self,
+        project: Uuid,
+        chunk: AcceptedChunk,
+        objects: &impl Head,
+    ) -> Result<Prepared> {
+        // Registered before any I/O: a notice that arrives while this
+        // admission is between its reads and its retained insert flags the
+        // session, and the finish below drops the entry after it lands.
+        let ch_project = chunk.project_id.clone();
+        let session = chunk.session_id.clone();
+        self.begin_admission(&ch_project, &session);
+        let prepared = self.prepare_chunk(project, chunk, objects).await;
+        if self.finish_admission(&ch_project, &session) {
+            self.retention
+                .evict_replay_session(&ch_project, &session, self.clock.now());
+        }
+        prepared
+    }
+
+    async fn prepare_chunk(
         &self,
         project: Uuid,
         chunk: AcceptedChunk,
@@ -315,13 +394,6 @@ impl Adapter {
             }],
             now,
         );
-        if self.session_shredded(&prepared.chunk.project_id, &prepared.chunk.session_id, now) {
-            self.retention.evict_replay_session(
-                &prepared.chunk.project_id,
-                &prepared.chunk.session_id,
-                now,
-            );
-        }
         Ok(prepared)
     }
 
@@ -612,6 +684,26 @@ mod tests {
         fn head<'a>(&'a self, _: &'a str) -> HeadFuture<'a> {
             let meta = self.0.clone();
             Box::pin(async move { Ok(meta) })
+        }
+    }
+
+    /// Holds one HEAD call until released, so a shred can run while an
+    /// admission is between its reads and its retained insert.
+    struct Gated {
+        entered: tokio::sync::mpsc::UnboundedSender<()>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    impl Head for Gated {
+        fn head<'a>(&'a self, key: &'a str) -> HeadFuture<'a> {
+            let entered = self.entered.clone();
+            let release = self.release.clone();
+            let key = key.to_owned();
+            Box::pin(async move {
+                let _ = entered.send(());
+                release.notified().await;
+                Err(turmeric_objects::Error::NotFound { target: key })
+            })
         }
     }
 
@@ -908,5 +1000,66 @@ mod tests {
         assert!(!dump.contains(marker), "retained payload escaped: {dump}");
         assert!(retention.retained_bytes() > 0);
         assert!(retention.retained_bytes() < 1 << 20);
+    }
+
+    #[tokio::test]
+    async fn a_notice_during_prepare_drops_the_entry_when_the_budget_is_tight() {
+        // One replay entry fits exactly; shred state inside the budget would
+        // have been evicted by the entry's own insert before a re-check.
+        // Admission registration is separate coordination state, so neither
+        // the budget nor LRU order decides whether the shred is seen.
+        let (_, warm_retention, warm_adapter) = fixture(1 << 20);
+        let project = Uuid::new_v4();
+        let logical = at(1_000);
+        warm_adapter
+            .prepare(
+                project,
+                chunk(Uuid::new_v4(), logical, logical, at(1_001), "a"),
+                &Absent,
+            )
+            .await
+            .unwrap();
+        let one_entry = warm_retention.retained_bytes();
+        assert!(one_entry > 0);
+
+        let (clock, retention, adapter) = fixture(one_entry);
+        let adapter = Arc::new(adapter);
+        let (entered, mut entered_rx) = tokio::sync::mpsc::unbounded_channel();
+        let release = Arc::new(tokio::sync::Notify::new());
+        let head = Gated {
+            entered,
+            release: release.clone(),
+        };
+        let id = Uuid::new_v4();
+        let uploading = {
+            let adapter = Arc::clone(&adapter);
+            let uploading = chunk(id, logical, logical, at(1_001), "a");
+            tokio::spawn(async move { adapter.prepare(project, uploading, &head).await })
+        };
+        entered_rx.recv().await.expect("prepare reached HEAD");
+        assert_eq!(adapter.debug_inflight(), 1);
+        adapter.note_shredded("p", "s", clock.now());
+        release.notify_one();
+        let prepared = uploading.await.unwrap().unwrap();
+        assert_eq!(prepared.decision(), Decision::Accepted);
+        assert_eq!(prepared.chunk().chunk_id, id);
+        assert!(
+            retention
+                .replay(&Key::replay(project, "p", id), clock.now())
+                .is_none(),
+            "the shredded session's retained entry survived"
+        );
+        assert_eq!(adapter.debug_inflight(), 0);
+        assert_eq!(retention.retained_bytes(), 0);
+    }
+
+    #[test]
+    fn shred_notices_leave_no_state_when_nothing_is_in_flight() {
+        let (clock, retention, adapter) = fixture(1 << 20);
+        for i in 0..1_000 {
+            adapter.note_shredded("p", &format!("session-{i}"), clock.now());
+        }
+        assert_eq!(adapter.debug_inflight(), 0);
+        assert_eq!(retention.retained_bytes(), 0);
     }
 }
