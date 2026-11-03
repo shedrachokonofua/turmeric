@@ -1222,6 +1222,189 @@ async fn real_clickhouse_funnel_hold_constant_typed_values() {
         [5, 1, 1]
     );
 }
+/// The winning attempt is the one that actually completes: a stale earlier
+/// entry must not supply the entry time, the held value, the breakdown
+/// dimension or a gap boundary. Equal-second steps convert in step order
+/// (`windowFunnel`'s own tie rule), so their timing is zero and an event
+/// sharing that second is not strictly inside a gap.
+#[tokio::test]
+async fn real_clickhouse_funnel_winning_attempt_boundaries() {
+    let Some((url, admin)) = services().await else {
+        return;
+    };
+    let _services = SERVICES.lock().await;
+    let (project, reader) = provision(&admin, &url, "funnel-attempt").await;
+    let first = json!({"acct": "first", "plan": "free"});
+    let second = json!({"acct": "second", "plan": "paid"});
+    let one = json!({"acct": "one", "plan": "free"});
+    let tie = json!({"acct": "tie", "plan": "paid"});
+    let late = json!({"acct": "late", "plan": "paid"});
+    let none = json!({});
+    let rows = vec![
+        // The first entry is abandoned; the second attempt converts.
+        seeded(&project, "stale", 1, "A", 0, &first, &none),
+        seeded(&project, "stale", 2, "X", 5, &none, &none),
+        seeded(&project, "stale", 3, "A", 50, &second, &none),
+        seeded(&project, "stale", 4, "B", 60, &second, &none),
+        seeded(&project, "stale", 5, "C", 70, &second, &none),
+        // The exclusion sits inside the winning gap.
+        seeded(&project, "gap", 11, "A", 0, &one, &none),
+        seeded(&project, "gap", 12, "A", 50, &one, &none),
+        seeded(&project, "gap", 13, "X", 55, &none, &none),
+        seeded(&project, "gap", 14, "B", 60, &one, &none),
+        seeded(&project, "gap", 15, "C", 70, &one, &none),
+        // Equal-second steps in reverse UUID order still convert in step
+        // order; X shares that second and is not strictly inside a gap.
+        seeded(&project, "tie", 21, "C", 600, &tie, &none),
+        seeded(&project, "tie", 22, "X", 600, &none, &none),
+        seeded(&project, "tie", 23, "B", 600, &tie, &none),
+        seeded(&project, "tie", 24, "A", 600, &tie, &none),
+        // A stale entry followed by a converting attempt: timing measures 50
+        // seconds, not 100 from the abandoned entry.
+        seeded(&project, "late", 31, "A", 900, &late, &none),
+        seeded(&project, "late", 32, "A", 950, &late, &none),
+        seeded(&project, "late", 33, "B", 1000, &late, &none),
+    ];
+    seed(&admin, &rows).await;
+
+    let plain = |order: &str| {
+        funnel_document(
+            event_steps(&["A", "B", "C"]),
+            order,
+            1,
+            "minute",
+            SINCE,
+            UNTIL,
+            json!({}),
+        )
+    };
+    assert_eq!(
+        persons(&run(&plain("ordered"), &project, &reader).await),
+        [4, 4, 3]
+    );
+    assert_eq!(
+        persons(&run(&plain("unordered"), &project, &reader).await),
+        [4, 3, 2]
+    );
+    assert_eq!(
+        persons(&run(&plain("strict"), &project, &reader).await),
+        [4, 2, 1]
+    );
+
+    // Timing reads the winning chain: stale 10/20, gap 10/20, tie 0/0 and
+    // late 50 for step 2 (not 100 from the abandoned entry at 900).
+    let timing = funnel_document(
+        event_steps(&["A", "B", "C"]),
+        "ordered",
+        1,
+        "minute",
+        SINCE,
+        UNTIL,
+        json!({"time_to_convert": true}),
+    );
+    let timed = run(&timing, &project, &reader).await;
+    assert_eq!(persons(&timed), [4, 4, 3]);
+    close(timed.steps[0].average_time_seconds, 0.0);
+    close(timed.steps[0].median_time_seconds, 0.0);
+    close(timed.steps[1].average_time_seconds, 70.0 / 4.0);
+    close(timed.steps[1].median_time_seconds, 10.0);
+    close(timed.steps[2].average_time_seconds, 40.0 / 3.0);
+    close(timed.steps[2].median_time_seconds, 20.0);
+
+    // The winning attempt's held values, not the abandoned entry's, decide
+    // whether the chain holds.
+    let held = funnel_document(
+        event_steps(&["A", "B", "C"]),
+        "ordered",
+        1,
+        "minute",
+        SINCE,
+        UNTIL,
+        json!({"hold_constant": {"source": "event", "key": "acct"}}),
+    );
+    assert_eq!(persons(&run(&held, &project, &reader).await), [4, 4, 3]);
+
+    // The stale X before the winning entry and the tie-second X are outside
+    // every gap; only `gap`'s X inside the winning gap drops a conversion.
+    let excluded = |order: &str| {
+        funnel_document(
+            event_steps(&["A", "B", "C"]),
+            order,
+            1,
+            "minute",
+            SINCE,
+            UNTIL,
+            json!({"exclusions": [
+                {"step": {"source": "event", "name": "X"}, "after_step": 1}
+            ]}),
+        )
+    };
+    assert_eq!(
+        persons(&run(&excluded("ordered"), &project, &reader).await),
+        [4, 3, 2]
+    );
+    // Unordered reads the same gaps from its earliest matched occurrences.
+    assert_eq!(
+        persons(&run(&excluded("unordered"), &project, &reader).await),
+        [4, 2, 1]
+    );
+    // Strict already stops at every intervening event, so the exclusion does
+    // not change its counts.
+    assert_eq!(
+        persons(&run(&excluded("strict"), &project, &reader).await),
+        [4, 2, 1]
+    );
+
+    // The entrant is attributed by the winning entry event's value.
+    let by_plan = funnel_document(
+        event_steps(&["A", "B", "C"]),
+        "ordered",
+        1,
+        "minute",
+        SINCE,
+        UNTIL,
+        json!({"breakdown": {"by": "event", "key": "plan"}}),
+    );
+    let groups = grouped(&run(&by_plan, &project, &reader).await);
+    assert_eq!(
+        group_for(
+            &groups,
+            &BreakdownDimension::Value {
+                value: json!("paid")
+            }
+        ),
+        [3, 3, 2]
+    );
+    assert_eq!(
+        group_for(
+            &groups,
+            &BreakdownDimension::Value {
+                value: json!("free")
+            }
+        ),
+        [1, 1, 1]
+    );
+
+    // An option never changes who converted in any mode.
+    for order in ["ordered", "unordered", "strict"] {
+        let plain = run(&plain(order), &project, &reader).await;
+        let timed = run(
+            &funnel_document(
+                event_steps(&["A", "B", "C"]),
+                order,
+                1,
+                "minute",
+                SINCE,
+                UNTIL,
+                json!({"time_to_convert": true}),
+            ),
+            &project,
+            &reader,
+        )
+        .await;
+        assert_eq!(persons(&plain), persons(&timed), "{order}");
+    }
+}
 
 #[tokio::test]
 async fn real_clickhouse_funnel_definitions_and_derived_properties() {
