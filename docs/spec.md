@@ -821,9 +821,17 @@ There is currently no project anonymous-mode setting. Events explicitly carrying
 `$process_person_profile: false` skip all person processing; ordinary anonymous
 events without an identify or authenticated edge link create no mappings.
 
-Workers serialize mapping checks and writes across processes with a Postgres
-transaction advisory lock keyed by project. Guards read current `FINAL` rows,
-never the eventually refreshed dictionary. Placeholder comparisons are trimmed
+Workers batch mapping work per message: they collect the distinct
+`(anon, person)` pairs with the latest event timestamp, take one Postgres
+transaction advisory lock keyed by project across processes, read all
+candidate IDs and their people in one `FINAL` query, evaluate guards in event
+order against those rows plus the pairs accepted earlier in the batch, and
+write the accepted rows in one insert with
+`insert_deduplication_token` = the batch's stream dedup token plus `:identity`
+and `async_insert=0`. A pair whose current row already maps to the target and
+expires no earlier than `ts + retention` is not rewritten, so a redelivery
+writes no mapping rows. Guards read current `FINAL` rows, never the eventually
+refreshed dictionary. Placeholder comparisons are trimmed
 and case-insensitive. `turmeric_store::identity::MAX_ALIASES` caps a person at
 100 anonymous aliases, excluding its self mapping. Existing aliases cannot move,
 person IDs cannot become aliases, and an alias cannot become a person. Rejected

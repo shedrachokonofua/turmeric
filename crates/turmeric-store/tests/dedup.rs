@@ -1797,3 +1797,161 @@ async fn normalized_identified_events_preserve_sdk_aliases_and_person_ids() {
     );
     stream.delete_consumer(&project).await.unwrap();
 }
+
+#[derive(clickhouse::Row, Deserialize)]
+struct PartCount {
+    parts: u64,
+}
+
+async fn active_parts(client: &Client) -> u64 {
+    client
+        .query("SELECT count() AS parts FROM system.parts WHERE table = 'person_distinct_id' AND active")
+        .fetch_one::<PartCount>()
+        .await
+        .expect("counts person_distinct_id parts")
+        .parts
+}
+
+/// One authenticated 50-event batch takes one project lock, one FINAL read and
+/// one ClickHouse insert. A redelivery rewrites no mapping and adds no part.
+#[tokio::test]
+async fn identity_writes_one_part_per_authenticated_batch() {
+    let (Some(client), Some(js)) = (clickhouse_client(), nats_context().await) else {
+        return;
+    };
+    let _serial = STREAM.lock().await;
+    turmeric_store::migrate(&client).await.unwrap();
+    ensure_stream(&js).await;
+    let project = unique_project("identity-batch");
+    let metrics = turmeric_telemetry::Metrics::in_memory();
+    let settings = WriterSettings {
+        consumer_name: project.clone(),
+        projects: project_retention(&project).await,
+        metrics: metrics.clone(),
+        object_storage: None,
+        symbolicator: test_symbolicator(),
+    };
+    let stream = js.get_stream(STREAM_NAME).await.unwrap();
+    let created = stream.cached_info().created.unix_timestamp_nanos();
+    let subject = ingest_subject(&project, SubjectKind::Events);
+    let consumer = stream
+        .create_consumer(jetstream::consumer::pull::Config {
+            durable_name: Some(project.clone()),
+            filter_subject: subject.clone(),
+            ack_policy: jetstream::consumer::AckPolicy::Explicit,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let mut messages = consumer.messages().await.unwrap();
+
+    let mut payload = batch(&project, &project, 1);
+    payload.token_user = Some("u1".into());
+    let base = payload.events[0].clone();
+    let mut events = Vec::with_capacity(50);
+    for i in 0..50 {
+        let mut event = base.clone();
+        event.uuid = Uuid::new_v4();
+        event.event = "click".into();
+        event.distinct_id = "u1".into();
+        event.properties.clear();
+        match i {
+            20 => event
+                .properties
+                .insert("$edge_anon_distinct_id".into(), json!("guest")),
+            21 => {
+                event
+                    .properties
+                    .insert("$process_person_profile".into(), json!(false));
+                event
+                    .properties
+                    .insert("$edge_anon_distinct_id".into(), json!("ignored"))
+            }
+            22 => event
+                .properties
+                .insert("$edge_anon_distinct_id".into(), json!("u1")),
+            30..=39 => event
+                .properties
+                .insert("$edge_anon_distinct_id".into(), json!("anon-30")),
+            _ => event.properties.insert(
+                "$edge_anon_distinct_id".into(),
+                json!(format!("anon-{i}")),
+            ),
+        };
+        events.push(event);
+    }
+    payload.events = events;
+    assert_eq!(payload.events.len(), 50);
+    js.publish(subject, serde_json::to_vec(&payload).unwrap().into())
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+    let message = messages.next().await.unwrap().unwrap();
+
+    let before = active_parts(&client).await;
+    assert_eq!(
+        writer::store(&client, &settings, created, &message)
+            .await
+            .unwrap(),
+        writer::Disposition::Ack
+    );
+    let after = active_parts(&client).await;
+    assert!(
+        after <= before + 1,
+        "50 events must add at most one person_distinct_id part: {before} -> {after}"
+    );
+
+    // Redelivery: the events insert is deduplicated and every mapping already
+    // has its target and enough expiry, so identity writes nothing.
+    assert_eq!(
+        writer::store(&client, &settings, created, &message)
+            .await
+            .unwrap(),
+        writer::Disposition::Ack
+    );
+    let redelivered = active_parts(&client).await;
+    assert!(
+        redelivered <= before + 1,
+        "a redelivered batch must not add a person_distinct_id part: {before} -> {redelivered}"
+    );
+    message.ack().await.unwrap();
+
+    client
+        .query("SYSTEM RELOAD DICTIONARY turmeric.person_identity")
+        .execute()
+        .await
+        .unwrap();
+    #[derive(clickhouse::Row, Deserialize)]
+    struct Person {
+        value: String,
+    }
+    let mut expected: Vec<(String, &str)> = vec![
+        ("u1".into(), "u1"),
+        ("anon-30".into(), "u1"),
+        ("guest".into(), "guest"),
+        ("ignored".into(), "ignored"),
+    ];
+    for i in (0..20).chain(23..30).chain(40..50) {
+        expected.push((format!("anon-{i}"), "u1"));
+    }
+    for (id, target) in &expected {
+        let resolved = client
+            .query("SELECT dictGetOrDefault('turmeric.person_identity', 'person_id', tuple(?, ?), ?) AS value")
+            .bind(&project)
+            .bind(id.as_str())
+            .bind(id.as_str())
+            .fetch_one::<Person>()
+            .await
+            .unwrap();
+        assert_eq!(resolved.value.as_str(), *target, "resolution for {id}");
+    }
+    assert_eq!(
+        metrics.snapshot().counter(
+            "turmeric.identity.rejected",
+            &[("reason", "placeholder")]
+        ),
+        1
+    );
+    stream.delete_consumer(&project).await.unwrap();
+}
