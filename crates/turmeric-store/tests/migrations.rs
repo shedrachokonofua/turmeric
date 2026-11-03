@@ -47,6 +47,7 @@ impl PrivateClickHouse {
             .arg(format!("--mysql_port={mysql_port}"))
             .arg(format!("--postgresql_port={postgresql_port}"))
             .arg("--listen_host=127.0.0.1")
+            .current_dir(&directory)
             .stdout(Stdio::from(log.try_clone().expect("clones the log")))
             .stderr(Stdio::from(log))
             .spawn()
