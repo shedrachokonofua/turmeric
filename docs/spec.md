@@ -775,8 +775,10 @@ same way, with its own signing key, edge credential and pinned API token, and
 reaches Caddy only through `TURMERIC_E2E_PROJECT_B_ID` and
 `TURMERIC_E2E_PROJECT_B_EDGE_CREDENTIAL`. The Caddyfile carries no static
 project, token, signing key or credential. `turmeric bootstrap clickhouse-sync`
-provisions `turmeric_ro_<ch_project_id>` for every project; the harness keeps
-only the latest returned passwords in the worker process.
+provisions `turmeric_ro_<ch_project_id>` for every project. The harness writes
+the latest passwords to a temporary reader manifest, points
+`TURMERIC_CLICKHOUSE_READERS` at it and restarts only the API, so mounted
+reader credentials reach the event and replay routes (§10).
 
 Implemented in M4: orgs, members and the four roles, hashed API tokens,
 signing keys with rotation and explicit revocation, database edge credentials,
