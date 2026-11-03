@@ -217,19 +217,24 @@ test("Taskfile e2e builds Caddy with local edge module when xcaddy is present", 
 
 test("system jobs retry runner teardown instead of failing the merge request", () => {
   // The Kubernetes runner has destroyed the e2e pod mid-job (CNI/pod-sandbox
-  // errors, "container not found"); retry only infrastructure failures, never
-  // a script failure, so a red test still fails the merge request.
-  expect(ci[".on-system"].retry).toEqual({
-    max: 2,
-    when: ["runner_system_failure", "unknown_failure"],
-  });
+  // errors, "container not found"), or left a pod Pending until GitLab dropped
+  // the job for showing no activity. Those are infrastructure failures and are
+  // retried. A script failure must never be retried, or a red test would pass
+  // the merge request on a second run.
+  const retry = ci[".on-system"].retry;
+  expect(retry.max).toBe(2);
+  for (const reason of ["runner_system_failure", "unknown_failure", "stuck_or_timeout_failure"]) {
+    expect(retry.when).toContain(reason);
+  }
+  expect(retry.when).not.toContain("script_failure");
+  expect(retry.when).not.toContain("always");
   expect(ci.e2e.extends).toContain(".on-system");
   expect(ci["runtime-budget"].extends).toContain(".on-system");
   expect(ci.e2e.retry).toBeUndefined();
   expect(ci["runtime-budget"].retry).toBeUndefined();
-});
   // Only the heavy system jobs inherit the retry; a Rust or Go failure still
   // fails immediately.
   for (const name of ["rust-test", "clippy", "go", "sdk", "ui"]) {
     expect(ci[name].retry).toBeUndefined();
   }
+});
