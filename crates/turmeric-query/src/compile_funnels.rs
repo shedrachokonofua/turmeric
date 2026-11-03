@@ -360,9 +360,10 @@ fn compile_funnels(
         ));
     }
     let exclusions = exclusion_queries(funnels, definitions, &identity, &mut parameters)?;
-    // An exclusion may only be rejected when it can actually match a step's
-    // occurrence. Two matchers on one raw event whose filters are provably
-    // disjoint (same key, disjoint `is` values) never share an occurrence.
+    // An exclusion is accepted only when each of its matchers is provably
+    // disjoint from every step matcher on the same raw event (see
+    // `filter_overlap`). Any other pair could share one occurrence, so the
+    // funnel is rejected rather than guessed.
     for exclusion in &exclusions {
         if steps
             .iter()

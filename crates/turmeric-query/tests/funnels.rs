@@ -2172,6 +2172,130 @@ fn filter_overlap_is_proven_per_value() {
     ));
 }
 
+fn presence_filter(event: &str, key: &str, operator: &str) -> serde_json::Value {
+    json!({"matchers": [{"event": event, "filters": [
+        {"source": "event", "key": key, "operator": operator, "values": []}
+    ]}]})
+}
+
+#[test]
+fn presence_filters_prove_only_is_not_set_disjointness() {
+    let free = json!({"type": "string", "value": "free"});
+    let definitions = definitions(&[
+        ("plan_set", presence_filter("checkout", "plan", "is_set")),
+        ("plan_unset", presence_filter("checkout", "plan", "is_not_set")),
+        ("free", one_filter("checkout", "plan", "is", free.clone())),
+        ("not_free", one_filter("checkout", "plan", "is_not", free)),
+    ]);
+    let compile_between = |entry: &str, exclusion: &str| {
+        let input = funnel_document(
+            json!([
+                {"source": "event", "name": "A"},
+                {"source": "virtual_event", "name": entry},
+                {"source": "event", "name": "C"}
+            ]),
+            "ordered",
+            1,
+            "minute",
+            SINCE,
+            UNTIL,
+            json!({"exclusions": [
+                {"step": {"source": "virtual_event", "name": exclusion}, "after_step": 1}
+            ]}),
+        );
+        compile_with(&input, context("project-a"), &definitions)
+    };
+    let overlaps = |entry: &str, exclusion: &str| {
+        matches!(
+            compile_between(entry, exclusion),
+            Err(InsightError::Unsupported { feature })
+                if feature == "an exclusion whose predicate matches a funnel step"
+        )
+    };
+    // `is_set` holds for every present value, so it overlaps each filter that
+    // admits one, including itself. Only `is_not_set` is disjoint from it.
+    assert!(overlaps("plan_set", "plan_set"));
+    assert!(overlaps("plan_set", "free"));
+    assert!(overlaps("plan_set", "not_free"));
+    assert!(overlaps("free", "plan_set"));
+    assert!(overlaps("not_free", "plan_set"));
+    // Two `is_not_set` filters hold for the same absent value.
+    assert!(overlaps("plan_unset", "plan_unset"));
+    assert!(compile_between("plan_set", "plan_unset").is_ok());
+    assert!(compile_between("plan_unset", "plan_set").is_ok());
+    assert!(compile_between("plan_unset", "free").is_ok());
+    // `is_not free` admits no value that `is free` admits.
+    assert!(compile_between("not_free", "free").is_ok());
+}
+
+#[tokio::test]
+async fn real_clickhouse_funnel_presence_exclusion() {
+    let Some((url, admin)) = services().await else {
+        return;
+    };
+    let _services = SERVICES.lock().await;
+    let (project, reader) = provision(&admin, &url, "funnel-presence-excl").await;
+    let planned = json!({"plan": "pro"});
+    let none = json!({});
+    let rows = vec![
+        // The unplanned checkout at 3 sits between A and the first planned step.
+        seeded(&project, "p1", 1, "A", 0, &none, &none),
+        seeded(&project, "p1", 2, "checkout", 3, &none, &none),
+        seeded(&project, "p1", 3, "checkout", 5, &planned, &none),
+        seeded(&project, "p1", 4, "C", 10, &none, &none),
+        // No unplanned checkout in the gap: the conversion stands.
+        seeded(&project, "p2", 5, "A", 0, &none, &none),
+        seeded(&project, "p2", 6, "checkout", 5, &planned, &none),
+        seeded(&project, "p2", 7, "C", 10, &none, &none),
+        // The unplanned checkout at 5 follows the planned step at 3, so it is
+        // outside the A-to-step gap.
+        seeded(&project, "p3", 8, "A", 0, &none, &none),
+        seeded(&project, "p3", 9, "checkout", 3, &planned, &none),
+        seeded(&project, "p3", 10, "checkout", 5, &none, &none),
+        seeded(&project, "p3", 11, "C", 10, &none, &none),
+    ];
+    seed(&admin, &rows).await;
+    let definitions = definitions(&[
+        ("planned_checkout", presence_filter("checkout", "plan", "is_set")),
+        ("unplanned_checkout", presence_filter("checkout", "plan", "is_not_set")),
+    ]);
+    let steps = json!([
+        {"source": "event", "name": "A"},
+        {"source": "virtual_event", "name": "planned_checkout"},
+        {"source": "event", "name": "C"}
+    ]);
+    let open = funnel_document(
+        steps.clone(),
+        "ordered",
+        1,
+        "minute",
+        SINCE,
+        UNTIL,
+        json!({}),
+    );
+    assert_eq!(
+        persons(&run_with(&open, &project, &reader, &definitions).await),
+        [3, 3, 3]
+    );
+    let excluded = funnel_document(
+        steps,
+        "ordered",
+        1,
+        "minute",
+        SINCE,
+        UNTIL,
+        json!({"exclusions": [
+            {"step": {"source": "virtual_event", "name": "unplanned_checkout"}, "after_step": 1}
+        ]}),
+    );
+    // p1's unplanned checkout drops its conversion to the planned step; p2 and
+    // p3 have no unplanned event in the gap and keep theirs.
+    assert_eq!(
+        persons(&run_with(&excluded, &project, &reader, &definitions).await),
+        [3, 2, 2]
+    );
+}
+
 #[tokio::test]
 async fn real_clickhouse_funnel_disjoint_range_exclusion() {
     let Some((url, admin)) = services().await else {

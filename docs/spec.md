@@ -1250,13 +1250,16 @@ Property-rule and lookup-table names are derived event-property names, reference
   reached, so a matching event at either boundary, before the winning entry,
   after the last reached step, in an abandoned attempt or outside the gaps
   changes nothing. Several exclusions on one gap combine with OR and the
-  earliest failing gap wins. An exclusion is Unsupported only when it can
-  match the same occurrence as a funnel step. Two matchers on one raw event
-  are provably disjoint, and then allowed, when their ANDed filters cannot
-  both hold for one value: the same key with disjoint `is` sets, an `is` set
-  outside an ordered range, disjoint ordered ranges, a presence contradiction
-  (`is_not_set` with any value filter), or an `is` set wholly covered by an
-  `is_not` over the same key. Text, booleans and numbers never share a stored
+  earliest failing gap wins. An exclusion is Unsupported unless each of its
+  matchers is provably disjoint from every funnel step on the same raw event.
+  Two matchers are provably disjoint, and then allowed, when their ANDed
+  filters cannot both hold for one value: the same key with disjoint `is`
+  sets, an `is` set outside an ordered range, disjoint ordered ranges, an `is`
+  set wholly covered by an `is_not` over the same key, or a presence
+  contradiction: `is_not_set` against `is_set` or against any value filter
+  over the same key. `is_set` proves no other disjointness, two `is_not_set`
+  filters overlap, and a filter with no values proves nothing.
+  Text, booleans and numbers never share a stored
   value, numbers compare as Float64 and instants at whole milliseconds. Text
   against an instant is not decided, so it counts as overlapping.
 
