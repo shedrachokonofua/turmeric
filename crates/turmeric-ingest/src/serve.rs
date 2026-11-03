@@ -72,15 +72,15 @@ pub async fn serve(
     let state = AppState {
         limits: Arc::new(settings.limits),
         projects: settings.projects,
-        jetstream: Some(js),
+        jetstream: js,
         body_timeout: settings.body_timeout,
         max_raw_bytes,
         max_payload,
         metrics,
         objects: settings.objects,
         replay: settings.replay,
-        quota: Some(quota),
-        replay_quota: Some(replay_quota),
+        quota,
+        replay_quota,
     };
     let listener = tokio::net::TcpListener::bind(settings.listen)
         .await

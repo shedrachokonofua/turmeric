@@ -365,23 +365,6 @@ impl Adapter {
         Ok(proven)
     }
 
-    /// Storage after admission when no index can be published. Marks ambiguity
-    /// before the first write and settles proven ownership. Cancellation is no
-    /// longer possible; a later connected retry publishes the retained chunk.
-    pub async fn store(
-        &self,
-        project: Uuid,
-        prepared: &Prepared,
-        objects: &Storage,
-        active: &Kek,
-        lookup: &KekLookup,
-    ) -> Result<Stored> {
-        let _operation = prepared.operation.lock().await;
-        self.store_locked(project, prepared, objects, active, lookup)
-            .await
-            .map(|(stored, _)| stored)
-    }
-
     async fn store_locked(
         &self,
         project: Uuid,
@@ -567,8 +550,7 @@ mod tests {
     use std::sync::atomic::{AtomicI64, Ordering};
 
     use super::*;
-    use crate::quota::{ReadFuture, Source};
-    use turmeric_protocol::usage::{DayRange, Evidence, Quota, Usage};
+    use crate::quota::Unlimited;
     use turmeric_telemetry::Metrics;
 
     struct Time(AtomicI64);
@@ -576,28 +558,6 @@ mod tests {
     impl Clock for Time {
         fn now(&self) -> DateTime<Utc> {
             DateTime::from_timestamp(self.0.load(Ordering::SeqCst), 0).unwrap()
-        }
-    }
-
-    struct Unlimited;
-
-    impl Source for Unlimited {
-        fn settings(&self, _: Uuid) -> ReadFuture<'_, Quota> {
-            Box::pin(async { Ok(Quota::default()) })
-        }
-
-        fn evidence<'a>(
-            &'a self,
-            _: &'a str,
-            _: DayRange,
-            _: &'a [Contribution],
-        ) -> ReadFuture<'a, Evidence> {
-            Box::pin(async {
-                Ok(Evidence {
-                    usage: Usage::default(),
-                    visible: vec![],
-                })
-            })
         }
     }
 

@@ -21,7 +21,7 @@ use anyhow::{Result, bail, ensure};
 use chrono::{DateTime, Days, Duration, NaiveDate, Utc};
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, RwLock};
-use turmeric_protocol::usage::{Contribution, DayRange, Quota, Usage};
+use turmeric_protocol::usage::{Contribution, DayRange, Evidence, Quota, Usage};
 pub use turmeric_protocol::usage::{ReadFuture, Source};
 use uuid::Uuid;
 
@@ -45,6 +45,32 @@ pub struct UtcClock;
 impl Clock for UtcClock {
     fn now(&self) -> DateTime<Utc> {
         Utc::now()
+    }
+}
+
+/// An in-memory [`Source`]: every project is unlimited and recorded usage is
+/// empty. Tests install it on the real [`Evaluator`] so the production
+/// admission path runs without Postgres or ClickHouse.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Unlimited;
+
+impl Source for Unlimited {
+    fn settings(&self, _project: Uuid) -> ReadFuture<'_, Quota> {
+        Box::pin(async { Ok(Quota::default()) })
+    }
+
+    fn evidence<'a>(
+        &'a self,
+        _ch_project: &'a str,
+        _range: DayRange,
+        _candidates: &'a [Contribution],
+    ) -> ReadFuture<'a, Evidence> {
+        Box::pin(async {
+            Ok(Evidence {
+                usage: Usage::default(),
+                visible: vec![],
+            })
+        })
     }
 }
 
