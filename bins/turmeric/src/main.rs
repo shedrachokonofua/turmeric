@@ -128,9 +128,6 @@ enum BootstrapCommand {
     ClickhouseSync {
         /// Rotate one project's reader password instead of preserving it.
         /// Requires `--project`, so a cutover is always bounded.
-        #[arg(long)]
-        /// Rotate one project's reader password instead of preserving it.
-        /// Requires `--project`, so a cutover is always bounded.
         #[arg(long, requires = "project")]
         rotate: bool,
         /// The `ch_project_id` to process; with `--rotate`, the only project
