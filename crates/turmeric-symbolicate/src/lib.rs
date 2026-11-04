@@ -64,6 +64,7 @@ pub const MAX_MAP_BYTES: usize = 16 * 1024 * 1024;
 /// `mappings` (`matches(...).count() + 10`), so the same cap is applied to
 /// that separator count before `SourceMap::from_slice`. It then bounds one
 /// flatten to `MAX_MAP_TOKENS * 24` bytes of tokens.
+pub const MAX_MAP_TOKENS: usize = 2_000_000;
 /// Default parsed-cache budget, sized to leave room in the worker's RSS target.
 pub const DEFAULT_CACHE_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum age of parsed maps before reloading shared object storage.
