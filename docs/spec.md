@@ -1750,8 +1750,7 @@ Real-service acceptance for this path lives in `crates/turmeric-api/tests/defini
   inside the selected window opens the cohort of the project-timezone unit it
   falls in (`day`, `week` or `month`; weeks start Monday), so one person can
   belong to several cohorts. The anchor is that person's earliest start in the
-  unit. The returning event is counted with ClickHouse `retention()` at an
-  exact `dateDiff` of the retention unit from that anchor. A returning event
+  unit. The returning event is counted at an exact `dateDiff` of the retention unit from that anchor. ClickHouse 26.6 rejects `retention()` with an array of conditions (`NUMBER_OF_ARGUMENTS_DOESNT_MATCH`), so each offset is tested with `has` over the return offsets collected per actor, which is the same predicate `retention()` would apply. A returning event
   before the anchor does not count, including one earlier in the same unit.
   Bracket 0 is the start unit and counts every anchored actor. Empty `brackets`
   reports every later unit whose start is still before `until`, so a cohort

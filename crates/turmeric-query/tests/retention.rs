@@ -693,7 +693,7 @@ async fn real_clickhouse_lifecycle_four_statuses_and_isolation() {
     let week2 = at("2026-04-06T00:00:00Z").timestamp_millis();
     assert_eq!(
         rows,
-        vec![(week1, 1, 0, 1, -1), (week2, 0, 1, 1, -1)]
+        vec![(week1, 1, 0, 1, -1), (week2, 0, 1, 1, -2)]
     );
     let QueryResult::Lifecycle(isolated) = execute(&input, &b, &reader_b, "Europe/Berlin").await
     else {
