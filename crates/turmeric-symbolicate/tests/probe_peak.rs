@@ -88,9 +88,10 @@ fn repeat_join(item: &str, count: usize, separator: &str) -> String {
 }
 
 /// A body whose element budget is exactly `cap` units, or `cap + 1` for `tokens_over`.
+/// Long-string shapes fill the 16 MiB input and cost a few units.
 fn body(shape: &str, cap: usize) -> String {
+    let input = MAX_MAP_BYTES;
     match shape {
-        // 4 members + sources[0] + names[0] = 6 units, then one unit per separator.
         "tokens" => format!(
             r#"{{"version":3,"sources":["a.js"],"names":["n"],"mappings":"{}"}}"#,
             repeat_join("CAAAA", cap - 6 + 1, ",")
@@ -99,8 +100,6 @@ fn body(shape: &str, cap: usize) -> String {
             r#"{{"version":3,"sources":["a.js"],"names":["n"],"mappings":"{}"}}"#,
             repeat_join("CAAAA", cap - 6 + 2, ",")
         ),
-        // Names referenced by tokens: names[K] with K = cap/2, one token per name
-        // (name delta +1 each), then 5 units of members and sources.
         "tokens_named" => {
             let names = cap / 2;
             let tokens = cap - 5 - names + 1;
@@ -110,7 +109,6 @@ fn body(shape: &str, cap: usize) -> String {
                 repeat_join("AAAAC", tokens, ",")
             )
         }
-        // 4 members + sources[0] = 5 units, then one unit per line separator.
         "lines" => format!(
             r#"{{"version":3,"sources":["a.js"],"names":[],"mappings":"{}"}}"#,
             repeat_join("AAAA", cap - 5 + 1, ";")
@@ -151,33 +149,70 @@ fn body(shape: &str, cap: usize) -> String {
             r#"{{"version":3,"x":[{}],"mappings":""}}"#,
             repeat_join("{}", cap - 3, ",")
         ),
-        // 3 members + objects of one member each: two units per object.
         "unknown_pairs" => format!(
             r#"{{"version":3,"x":[{}],"mappings":""}}"#,
             repeat_join(r#"{"a":0}"#, (cap - 3) / 2, ",")
         ),
-        // Pairs at the cap plus one owned string filling the rest of the input.
         "pairs_and_copy" => {
             let objects = (cap - 5) / 2;
-            let long = "s".repeat(MAX_MAP_BYTES - 9 * objects - 200);
+            let long = "s".repeat(input - 9 * objects - 200);
             format!(
                 r#"{{"version":3,"x":[{}],"sourcesContent":["{long}"],"mappings":""}}"#,
                 repeat_join(r#"{"a":0}"#, objects, ",")
             )
         }
-        // 5 members + sources[0] + sourcesContent[0] + zeros: 7 + zeros units,
-        // with one long string filling the rest of the 16 MiB input.
+        "pairs_and_root" => {
+            let objects = (cap - 7) / 2;
+            let long = "s".repeat(input - 9 * objects - 250);
+            format!(
+                r#"{{"version":3,"x":[{}],"sourceRoot":"{long}","sources":["a.js"],"names":[],"mappings":"AAAA"}}"#,
+                repeat_join(r#"{"a":0}"#, objects, ",")
+            )
+        }
+        "pairs_and_referenced_source" => {
+            let objects = (cap - 6) / 2;
+            let long = "s".repeat(input - 9 * objects - 250);
+            format!(
+                r#"{{"version":3,"x":[{}],"sources":["{long}"],"names":[],"mappings":"AAAA"}}"#,
+                repeat_join(r#"{"a":0}"#, objects, ",")
+            )
+        }
+        "root_long" => {
+            let long = "s".repeat(input - 200);
+            format!(
+                r#"{{"version":3,"sourceRoot":"{long}","sources":["a.js"],"names":[],"mappings":"AAAA"}}"#
+            )
+        }
+        "sources_string" => {
+            let long = "s".repeat(input - 200);
+            format!(r#"{{"version":3,"sources":["{long}"],"names":[],"mappings":""}}"#)
+        }
+        "sources_string_referenced" => {
+            let long = "s".repeat(input - 200);
+            format!(r#"{{"version":3,"sources":["{long}"],"names":[],"mappings":"AAAA"}}"#)
+        }
+        "names_string" => {
+            let long = "s".repeat(input - 200);
+            format!(r#"{{"version":3,"sources":["a.js"],"names":["{long}"],"mappings":""}}"#)
+        }
+        "names_string_referenced" => {
+            let long = "s".repeat(input - 200);
+            format!(r#"{{"version":3,"sources":["a.js"],"names":["{long}"],"mappings":"AAAAA"}}"#)
+        }
+        "mappings_string" => {
+            let long = "A".repeat(input - 200);
+            format!(r#"{{"version":3,"sources":["a.js"],"names":[],"mappings":"{long}"}}"#)
+        }
         "string_mix" => {
             let zeros = cap - 7;
-            let long = "s".repeat(MAX_MAP_BYTES - 2 * zeros - 300);
+            let long = "s".repeat(input - 2 * zeros - 300);
             format!(
                 r#"{{"version":3,"sources":["a.js"],"x":[{}],"sourcesContent":["{long}"],"mappings":""}}"#,
                 repeat_join("0", zeros, ",")
             )
         }
-        // One unknown string filling the input cap, one unit.
         "string_unknown" => {
-            let long = "s".repeat(MAX_MAP_BYTES - 300);
+            let long = "s".repeat(input - 300);
             format!(r#"{{"version":3,"sources":["a.js"],"x":"{long}","mappings":""}}"#)
         }
         other => panic!("unknown shape {other}"),
@@ -243,6 +278,14 @@ async fn peak_by_shape() {
         "unknown_objects",
         "unknown_pairs",
         "pairs_and_copy",
+        "pairs_and_root",
+        "pairs_and_referenced_source",
+        "root_long",
+        "sources_string",
+        "sources_string_referenced",
+        "names_string",
+        "names_string_referenced",
+        "mappings_string",
         "string_mix",
         "string_unknown",
     ] {
