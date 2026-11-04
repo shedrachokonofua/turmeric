@@ -29,10 +29,13 @@
 //! input is capped at 16 MiB before parsing. A map whose `mappings` holds more
 //! than [`MAX_MAP_TOKENS`] separators is `OversizedMap` before the parser
 //! allocates its tokens, and a decoded map over that many mappings is rejected
-//! before flattening. That bounds one parse's token allocation. Transient
-//! parser allocations other than that vector are not part of the retained-cache
-//! budget. Only regular v3 maps are supported; indexed and Hermes maps are
-//! `InvalidMap` and stay raw. Entries expire 30 seconds after loading,
+//! before flattening. A non-null `sections` (index) or `x_facebook_sources`
+//! (Hermes) is `InvalidMap` before sourcemap decodes any nested `mappings`. That
+//! bounds the token allocation of one parse. Other decoder allocations are not
+//! yet bounded by a cap: the `names`, `sources` and `sourcesContent` arrays, and
+//! unknown top-level values that serde buffers. They are not part of the
+//! retained-cache budget. Only regular v3 maps are supported; indexed and Hermes
+//! maps are `InvalidMap` and stay raw. Entries expire 30 seconds after loading,
 //! independently of LRU hits. The next lookup reloads storage; replacement,
 //! deletion and storage failures never reuse an expired map.
 //!
@@ -502,7 +505,8 @@ fn parse(key: String, bytes: &[u8]) -> Result<Entry, Reason> {
 }
 
 /// Rejects a body whose top-level `mappings` holds more than [`MAX_MAP_TOKENS`]
-/// separators, before `SourceMap::from_slice` allocates.
+/// separators, and any body that is an index or Hermes map, before
+/// `SourceMap::from_slice` decodes it.
 ///
 /// sourcemap 9.3.2's `decode_regular` reserves `matches(',' or ';').count() + 10`
 /// `RawToken`s (28 bytes) before any segment is validated, so a 16 MiB body of
@@ -511,6 +515,12 @@ fn parse(key: String, bytes: &[u8]) -> Result<Entry, Reason> {
 /// its escapes mean what the decoder reads. Other values, such as
 /// `sourcesContent` and `names`, are skipped without being copied. The read
 /// stops as soon as the count passes the cap.
+///
+/// A non-null `sections` makes sourcemap decode each nested map with
+/// `decode_regular`, and a non-null `x_facebook_sources` decodes its nested
+/// mappings with `decode_hermes`. It rejects both bodies only after that
+/// decode, and nested mappings are not counted here, so both are `InvalidMap`
+/// at the key.
 fn check_mapping_separators(bytes: &[u8]) -> Result<(), Reason> {
     let mut separators = 0usize;
     let parsed = serde_json::Deserializer::from_slice(strip_junk_header(bytes))
@@ -536,10 +546,36 @@ impl<'de> Visitor<'de> for RootVisitor<'_> {
         while let Some(key) = map.next_key::<Cow<'de, str>>()? {
             if key == "mappings" {
                 map.next_value_seed(MappingsValue(&mut *separators))?;
+            } else if key == "sections" || key == "x_facebook_sources" {
+                map.next_value_seed(MustBeNull)?;
             } else {
                 map.next_value::<IgnoredAny>()?;
             }
         }
+        Ok(())
+    }
+}
+
+/// A value that must be `null`. Anything else is an index or Hermes body,
+/// which sourcemap rejects only after decoding its nested mappings.
+struct MustBeNull;
+
+impl<'de> DeserializeSeed<'de> for MustBeNull {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for MustBeNull {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("null")
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<(), E> {
         Ok(())
     }
 }
@@ -815,6 +851,40 @@ mod tests {
             check_mapping_separators(bytes.as_bytes()),
             Err(Reason::OversizedMap)
         );
+    }
+
+    /// A non-null `sections` is an index map. sourcemap would decode the nested
+    /// `mappings` before rejecting the body, so the check rejects it at the key.
+    #[test]
+    fn separator_check_rejects_index_maps_before_decode() {
+        let nested = one_field_segments(MAX_MAP_TOKENS + 2);
+        let bytes = format!(
+            r#"{{"version":3,"sections":[{{"offset":{{"line":0,"column":0}},"map":{{"version":3,"sources":["a.js"],"names":[],"mappings":"{nested}"}}}}]}}"#
+        );
+        assert_eq!(
+            check_mapping_separators(bytes.as_bytes()),
+            Err(Reason::InvalidMap)
+        );
+    }
+
+    /// A non-null `x_facebook_sources` is a Hermes map; its nested mappings are
+    /// decoded per segment before sourcemap rejects the body.
+    #[test]
+    fn separator_check_rejects_hermes_maps_before_decode() {
+        let bytes = r#"{"version":3,"sources":["a.js"],"names":[],"mappings":"AAAA","x_facebook_sources":[[{"names":[],"mappings":"A"}]]}"#;
+        assert_eq!(
+            check_mapping_separators(bytes.as_bytes()),
+            Err(Reason::InvalidMap)
+        );
+    }
+
+    /// `null` index and Hermes fields are ordinary: sourcemap decodes the body as
+    /// a regular map, so the check accepts it and `parse` succeeds.
+    #[test]
+    fn separator_check_accepts_null_index_and_hermes_fields() {
+        let bytes = r#"{"version":3,"sources":["a.js"],"names":[],"sections":null,"x_facebook_sources":null,"mappings":"AAAA"}"#;
+        assert_eq!(check_mapping_separators(bytes.as_bytes()), Ok(()));
+        assert!(parse("sourcemaps/p/r/assets/app.js.map".into(), bytes.as_bytes()).is_ok());
     }
 
     #[test]

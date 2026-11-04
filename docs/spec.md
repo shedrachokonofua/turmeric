@@ -688,11 +688,16 @@ once). Hosts are not part of the key: one project/release must use distinct
 pathnames for distinct bundles across hosts. No arbitrary client URL, source
 URL or `sourceMappingURL` is ever fetched. Symbolication reads only this local
 project/release key with the same 16 MiB input cap and a **2,000,000 mapping
-cap**. The mapping cap is also the cap on `,` and `;` inside `mappings`: the
-pinned parser reserves one token per such separator before any token is valid,
-so exceeding it is `oversized_map` before that allocation. A decoded map over
-the same count is `oversized_map` before its tokens are flattened. Invalid maps
-remain raw frames, not failed event ingestion. SDK
+cap**. The mapping cap is also the cap on `,` and `;` inside the top-level
+`mappings`: the pinned parser reserves one token per such separator before any
+token is valid, so exceeding it is `oversized_map` before that allocation. A
+decoded map over the same count is `oversized_map` before its tokens are
+flattened. A non-null `sections` (index map) or `x_facebook_sources` (Hermes
+map) is `invalid_map` before the parser decodes any nested `mappings`, because
+sourcemap would decode those first and reject the body afterwards. The element
+arrays `names`, `sources` and `sourcesContent`, and unknown top-level values,
+are decoded by the pinned parser without an element cap and are a follow-up.
+Invalid maps remain raw frames, not failed event ingestion. SDK
 frame lines and columns are one-based; source-map lookup columns are zero-based
 (subtract one on lookup, add one on output); source-map lines remain one-based.
 
