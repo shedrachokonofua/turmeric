@@ -568,6 +568,17 @@ fn spend<E: de::Error>(elements: &mut usize, units: usize) -> Result<(), E> {
     Ok(())
 }
 
+/// sourcemap 9.3.2 collects every field of a segment before it checks the count,
+/// so a segment with any count but 1, 4 or 5 is rejected here instead, which
+/// bounds that list to five fields. Empty segments are skipped, as the decoder
+/// skips them.
+fn check_segment<E: de::Error>(bytes: usize, fields: usize) -> Result<(), E> {
+    if bytes > 0 && !matches!(fields, 1 | 4 | 5) {
+        return Err(E::custom("mapping segments have 1, 4 or 5 fields"));
+    }
+    Ok(())
+}
+
 /// Any JSON value, walked without being built. Each array element and object
 /// member at any depth costs one unit; scalars cost nothing beyond the unit
 /// their parent charged.
@@ -662,8 +673,9 @@ impl<'de> Visitor<'de> for MustBeNull {
     }
 }
 
-/// The `mappings` value: a string whose `,` and `;` separators each cost a unit,
-/// or `null`, which sourcemap reads as empty. Anything else fails the decode anyway.
+/// The `mappings` value: each `,` and `;` separator costs a unit, and each
+/// segment must have 1, 4 or 5 fields. `null` reads as empty; anything else
+/// fails the decode anyway.
 struct MappingsValue<'a>(&'a mut usize);
 
 impl<'de> DeserializeSeed<'de> for MappingsValue<'_> {
@@ -686,10 +698,21 @@ impl<'de> Visitor<'de> for MappingsValue<'_> {
     }
 
     fn visit_str<E: de::Error>(self, value: &str) -> Result<(), E> {
-        let separators = value
-            .bytes()
-            .filter(|byte| matches!(byte, b',' | b';'))
-            .count();
+        let mut separators = 0usize;
+        let (mut segment_bytes, mut fields) = (0usize, 0usize);
+        for byte in value.bytes() {
+            if matches!(byte, b',' | b';') {
+                separators += 1;
+                check_segment::<E>(segment_bytes, fields)?;
+                (segment_bytes, fields) = (0, 0);
+            } else {
+                segment_bytes += 1;
+                // sourcemap counts a field per byte below 32 in its base64
+                // table: `A` to `Z` and `a` to `f`.
+                fields += usize::from(matches!(byte, b'A'..=b'Z' | b'a'..=b'f'));
+            }
+        }
+        check_segment::<E>(segment_bytes, fields)?;
         spend(self.0, separators)
     }
 }
@@ -1000,6 +1023,25 @@ mod tests {
         let bytes = r#"{"version":3,"sources":["a.js"],"names":[],"sections":null,"x_facebook_sources":null,"mappings":"AAAA"}"#;
         assert_eq!(check_map_elements(bytes.as_bytes()), Ok(()));
         assert!(parse("sourcemaps/p/r/assets/app.js.map".into(), bytes.as_bytes()).is_ok());
+    }
+
+    /// sourcemap accepts segments with 1, 4 or 5 fields and skips empty ones. Any
+    /// other field count fails its decode, so the check rejects it first.
+    #[test]
+    fn element_check_limits_segment_fields() {
+        for mappings in ["A", "AAAA", "AAAAA", "A,,AAAA;;AAAAA"] {
+            let bytes = format!(r#"{{"version":3,"mappings":"{mappings}"}}"#);
+            assert_eq!(check_map_elements(bytes.as_bytes()), Ok(()), "{mappings}");
+        }
+        let long = "A".repeat(1 << 20);
+        for mappings in ["AA", "AAA", "AAAAAA", "AAAAAA,A", "!", long.as_str()] {
+            let bytes = format!(r#"{{"version":3,"mappings":"{mappings}"}}"#);
+            assert_eq!(
+                check_map_elements(bytes.as_bytes()),
+                Err(Reason::InvalidMap),
+                "{mappings:.12}"
+            );
+        }
     }
 
     #[test]
