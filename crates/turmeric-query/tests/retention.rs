@@ -689,8 +689,8 @@ async fn real_clickhouse_lifecycle_four_statuses_and_isolation() {
             )
         })
         .collect();
-    let week1 = at("2026-03-29T22:00:00Z").timestamp_millis();
-    let week2 = at("2026-04-05T22:00:00Z").timestamp_millis();
+    let week1 = at("2026-03-30T00:00:00Z").timestamp_millis();
+    let week2 = at("2026-04-06T00:00:00Z").timestamp_millis();
     assert_eq!(
         rows,
         vec![(week1, 1, 0, 1, -1), (week2, 0, 1, 1, -1)]
