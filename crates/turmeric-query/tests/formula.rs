@@ -212,7 +212,7 @@ async fn real_formula_precedence_sparse_series_and_breakdown_alignment() {
     };
     let result = run("(A + B) / 2", totals(&["visit", "signup"]), None)
         .unwrap()
-        .execute(&reader)
+        .execute(&reader, None, None)
         .await
         .map(|r| match r {
             turmeric_query::QueryResult::Trends(r) => r,
@@ -235,7 +235,7 @@ async fn real_formula_precedence_sparse_series_and_breakdown_alignment() {
     // Multiplication precedes addition: 2*0 + 1 = 1, not (2+0)*1.
     let precedence = run("A * B + 1", totals(&["visit", "signup"]), None)
         .unwrap()
-        .execute(&reader)
+        .execute(&reader, None, None)
         .await
         .map(|r| match r {
             turmeric_query::QueryResult::Trends(r) => r,
@@ -252,7 +252,7 @@ async fn real_formula_precedence_sparse_series_and_breakdown_alignment() {
     );
     let unary = run("-(A) + +.5", totals(&["visit"]), None)
         .unwrap()
-        .execute(&reader)
+        .execute(&reader, None, None)
         .await
         .map(|r| match r {
             turmeric_query::QueryResult::Trends(r) => r,
@@ -269,7 +269,7 @@ async fn real_formula_precedence_sparse_series_and_breakdown_alignment() {
     // Division by zero and by an undefined average are omitted, not errors.
     let divided = run("A / B", totals(&["signup", "visit"]), None)
         .unwrap()
-        .execute(&reader)
+        .execute(&reader, None, None)
         .await
         .map(|r| match r {
             turmeric_query::QueryResult::Trends(r) => r,
@@ -286,7 +286,7 @@ async fn real_formula_precedence_sparse_series_and_breakdown_alignment() {
     ]);
     let undefined = run("A + B", average, None)
         .unwrap()
-        .execute(&reader)
+        .execute(&reader, None, None)
         .await
         .map(|r| match r {
             turmeric_query::QueryResult::Trends(r) => r,
@@ -301,7 +301,7 @@ async fn real_formula_precedence_sparse_series_and_breakdown_alignment() {
     let key = "plan";
     let broken = run("(B / A) * 100", totals(&["visit", "signup"]), Some(key))
         .unwrap()
-        .execute(&reader)
+        .execute(&reader, None, None)
         .await
         .map(|r| match r {
             turmeric_query::QueryResult::Trends(r) => r,
@@ -338,7 +338,7 @@ async fn real_formula_precedence_sparse_series_and_breakdown_alignment() {
         context(&b),
     )
     .unwrap()
-    .execute(&reader)
+    .execute(&reader, None, None)
     .await
     .map(|r| match r {
         turmeric_query::QueryResult::Trends(r) => r,
@@ -353,7 +353,7 @@ async fn real_formula_precedence_sparse_series_and_breakdown_alignment() {
     );
     let zero = run("A / 0", totals(&["visit"]), None)
         .unwrap()
-        .execute(&reader)
+        .execute(&reader, None, None)
         .await
         .map(|r| match r {
             turmeric_query::QueryResult::Trends(r) => r,

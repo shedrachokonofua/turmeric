@@ -45,13 +45,28 @@ impl Compiled {
     }
 
     /// Execute with the authenticated project's existing reader client.
+    ///
+    /// `query_id`, when set, is this attempt's stable ClickHouse id
+    /// (`turmeric-` plus the lease token). `max_execution_time` is the
+    /// server-side cap in seconds; `None` leaves the reader's own profile.
+    /// Both are client settings, so every compiled kind sends them without
+    /// the caller matching on the kind.
     pub async fn execute(
         &self,
         reader: &clickhouse::Client,
+        query_id: Option<&str>,
+        max_execution_time: Option<u64>,
     ) -> Result<QueryResult, clickhouse::error::Error> {
+        let mut reader = reader.clone();
+        if let Some(query_id) = query_id {
+            reader = reader.with_option("query_id", query_id);
+        }
+        if let Some(seconds) = max_execution_time {
+            reader = reader.with_option("max_execution_time", seconds.to_string());
+        }
         match self {
-            Self::Trends(compiled) => compiled.execute(reader).await.map(QueryResult::Trends),
-            Self::Funnels(compiled) => compiled.execute(reader).await.map(QueryResult::Funnels),
+            Self::Trends(compiled) => compiled.execute(&reader).await.map(QueryResult::Trends),
+            Self::Funnels(compiled) => compiled.execute(&reader).await.map(QueryResult::Funnels),
         }
     }
 }

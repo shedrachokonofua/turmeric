@@ -201,7 +201,7 @@ async fn real_breakdown_reaggregation_and_person_identity() {
     let run =
         |by: &str, math, limit| compile(&input(by, math, limit, hostile), context(&a)).unwrap();
     let total = run("event", json!({"type":"total"}), Some(1))
-        .execute(&reader)
+        .execute(&reader, None, None)
         .await
         .map(|r| match r {
             turmeric_query::QueryResult::Trends(r) => r,
@@ -239,7 +239,7 @@ async fn real_breakdown_reaggregation_and_person_identity() {
         (json!({"type":"percentile","key":"n","p":75}), 8.0),
     ] {
         let result = run("event", math, Some(1))
-            .execute(&reader)
+            .execute(&reader, None, None)
             .await
             .map(|r| match r {
                 turmeric_query::QueryResult::Trends(r) => r,
@@ -263,7 +263,7 @@ async fn real_breakdown_reaggregation_and_person_identity() {
         json!({"type":"unique_persons"}),
     ] {
         let result = run("event", math, Some(1))
-            .execute(&reader)
+            .execute(&reader, None, None)
             .await
             .map(|r| match r {
                 turmeric_query::QueryResult::Trends(r) => r,
@@ -286,7 +286,7 @@ async fn real_breakdown_reaggregation_and_person_identity() {
         json!({"type":"unique_property","key":"n"}),
         Some(1),
     )
-    .execute(&reader)
+    .execute(&reader, None, None)
     .await
     .map(|r| match r {
         turmeric_query::QueryResult::Trends(r) => r,
@@ -303,7 +303,7 @@ async fn real_breakdown_reaggregation_and_person_identity() {
     );
     assert_eq!(unique.series[1].buckets[0].value, Some(2.into()));
     let all = run("event", json!({"type":"total"}), None)
-        .execute(&reader)
+        .execute(&reader, None, None)
         .await
         .map(|r| match r {
             turmeric_query::QueryResult::Trends(r) => r,
@@ -333,7 +333,7 @@ async fn real_breakdown_reaggregation_and_person_identity() {
         .unwrap();
     assert_eq!(real_other.breakdown_label.as_deref(), Some("\"other\""));
     let person = run("person", json!({"type":"total"}), None)
-        .execute(&reader)
+        .execute(&reader, None, None)
         .await
         .map(|r| match r {
             turmeric_query::QueryResult::Trends(r) => r,
@@ -353,7 +353,7 @@ async fn real_breakdown_reaggregation_and_person_identity() {
         .unwrap();
     assert_eq!(paid.buckets[0].value, Some(3.into()));
     let person_top = run("person", json!({"type":"total"}), Some(1))
-        .execute(&reader)
+        .execute(&reader, None, None)
         .await
         .map(|r| match r {
             turmeric_query::QueryResult::Trends(r) => r,
@@ -368,7 +368,7 @@ async fn real_breakdown_reaggregation_and_person_identity() {
     assert_eq!(
         person_top,
         run("person", json!({"type":"total"}), Some(1))
-            .execute(&admin)
+            .execute(&admin, None, None)
             .await
             .map(|r| match r {
                 turmeric_query::QueryResult::Trends(r) => r,
@@ -379,7 +379,7 @@ async fn real_breakdown_reaggregation_and_person_identity() {
     assert_eq!(
         total,
         run("event", json!({"type":"total"}), Some(1))
-            .execute(&admin)
+            .execute(&admin, None, None)
             .await
             .map(|r| match r {
                 turmeric_query::QueryResult::Trends(r) => r,
@@ -394,7 +394,7 @@ async fn real_breakdown_reaggregation_and_person_identity() {
     trends.breakdown = None;
     let ungrouped = compile(&ungrouped, context(&a))
         .unwrap()
-        .execute(&reader)
+        .execute(&reader, None, None)
         .await
         .map(|r| match r {
             turmeric_query::QueryResult::Trends(r) => r,
@@ -403,7 +403,7 @@ async fn real_breakdown_reaggregation_and_person_identity() {
         .unwrap();
     assert_eq!(ungrouped.series[0].buckets[0].value, Some(8.into()));
     let unlimited = run("event", json!({"type":"total"}), Some(u32::MAX))
-        .execute(&reader)
+        .execute(&reader, None, None)
         .await
         .map(|r| match r {
             turmeric_query::QueryResult::Trends(r) => r,

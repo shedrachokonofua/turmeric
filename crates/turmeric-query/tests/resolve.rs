@@ -129,7 +129,7 @@ fn matcher(event: &str, filters: Value) -> Value {
 
 async fn run(project: &Project, insight: &Insight) -> Result<TrendsResult, ResolveError> {
     let compiled = compile_resolved(&project.reader, insight, context(&project.id)).await?;
-    let QueryResult::Trends(result) = compiled.execute(&project.reader).await? else {
+    let QueryResult::Trends(result) = compiled.execute(&project.reader, None, None).await? else {
         panic!("expected trends result");
     };
     Ok(result)
@@ -511,7 +511,7 @@ async fn definitions_resolve_retroactively_per_project() {
     let compiled = compile_resolved(&a.reader, &funnel, context(&a.id))
         .await
         .unwrap();
-    let QueryResult::Funnels(result) = compiled.execute(&a.reader).await.unwrap() else {
+    let QueryResult::Funnels(result) = compiled.execute(&a.reader, None, None).await.unwrap() else {
         panic!("expected funnels result");
     };
     assert_eq!(

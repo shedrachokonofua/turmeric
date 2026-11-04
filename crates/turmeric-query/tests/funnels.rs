@@ -425,7 +425,7 @@ async fn provision(
 
 async fn run(input: &Insight, project: &str, reader: &clickhouse::Client) -> FunnelsResult {
     let compiled = compile(input, context(project)).unwrap();
-    match compiled.execute(reader).await.unwrap() {
+    match compiled.execute(reader, None, None).await.unwrap() {
         QueryResult::Funnels(result) => result,
         QueryResult::Trends(result) => panic!("expected funnels, got trends: {result:?}"),
     }
@@ -795,7 +795,7 @@ async fn run_with(
     definitions: &Definitions,
 ) -> FunnelsResult {
     let compiled = compile_with(input, context(project), definitions).unwrap();
-    match compiled.execute(reader).await.unwrap() {
+    match compiled.execute(reader, None, None).await.unwrap() {
         QueryResult::Funnels(result) => result,
         other => panic!("expected funnel result, got {other:?}"),
     }
@@ -2459,7 +2459,7 @@ async fn real_clickhouse_funnel_breakdown_result_bound() {
     );
     let error = compile(&unlimited, context(&project))
         .unwrap()
-        .execute(&reader)
+        .execute(&reader, None, None)
         .await
         .unwrap_err();
     assert!(

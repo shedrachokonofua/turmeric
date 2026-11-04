@@ -856,8 +856,9 @@ The worker writes each complete serialized row before ending the insert, includi
 Mirrors are the only definition source the query compiler reads, so definition changes are eventually consistent in queries, not read-your-writes: a PUT or DELETE answered by the API becomes visible to insights after the next worker poll (up to 60 seconds plus ClickHouse scheduling), and a query running in between uses the previous version. Because definitions are applied at query time to stored events, a new version or a tombstone changes the meaning of already-ingested events retroactively; nothing is rewritten in `events`.
 
 **Query jobs (M5-13a).** The durable queue behind async insight queries is a
-`turmeric-control` library in `query_jobs.rs`; the HTTP routes and the
-ClickHouse executor are M5 work built on it. Migration `005_query_jobs.sql`
+`turmeric-control` library in `query_jobs.rs`. Its executor is the API role
+(below, "Query execution"); the HTTP routes that enqueue jobs are separate
+M5 work. Migration `005_query_jobs.sql`
 adds `query_jobs`, `query_scheduler` (a singleton holding the global cap and a
 lease-grant counter), `query_project_turns` (each project's last grant) and
 `project_settings.max_concurrent_queries`.
@@ -928,6 +929,11 @@ lease-grant counter), `query_project_turns` (each project's last grant) and
   killed, and then have ClickHouse receive the query. The executor MUST bound
   each ClickHouse query with a server-side execution limit (`max_execution_time`)
   so such a query ends on its own.
+- *Executor.* The API role runs the executor, in the same process as the HTTP
+  server. That process already holds the mounted project-reader factory and
+  the writer client. The worker role has only the writer, so running jobs
+  there would add a second credential consumer. The executor, the credential
+  path, the scan cap and cancellation are specified in §11 ("Query execution").
 - *Audit.* Job lifecycle is not written to `audit_log`; the API that enqueues
   and cancels decides what it audits.
 
@@ -1309,9 +1315,13 @@ Real-service acceptance for this path lives in `crates/turmeric-api/tests/defini
   Relative N-unit windows start at the current local calendar unit boundary
   minus N-1 units and end at the supplied clock instant (Monday-start weeks).
   Buckets use `toStartOfInterval` in the project timezone, preserving DST days.
-  `Compiled::execute` takes the existing authenticated project's reader
-  client from `ReaderFactory`; it does not provision credentials, cache, or
-  create async jobs.
+  `Compiled::execute(reader, query_id, max_execution_time)` takes the existing
+  authenticated project's reader client from `ReaderFactory`. `query_id` is
+  the attempt's stable ClickHouse id, or absent for a direct execution;
+  `max_execution_time` is the server-side cap in seconds, or absent to leave
+  the reader profile's own cap. Both are client settings, applied before the
+  kind-specific query, so a caller does not match on kind to set them.
+  Execution does not provision credentials, cache, or create async jobs.
   It returns `QueryResult::Trends(TrendsResult)` for Trends. The result boundary
   serializes without an envelope or kind tag, preserving the Trends wire shape.
   `TrendsResult` returns input-ordered series with zero-based index, original
@@ -1550,7 +1560,64 @@ Real-service acceptance for this path lives in `crates/turmeric-api/tests/defini
   identity merge after a dictionary reload, project isolation, zero entrants,
   guarded physical sources, and hostile event names, keys and filter values.
 
-- **Execution**: async jobs that can be cancelled (`KILL QUERY`); results cached by spec hash, project and data watermark (ClickHouse query cache plus in-process); per-tenant concurrency and scan limits.
+- **Query execution** (M5-13b). The API role's `turmeric api` process runs the
+  executor beside the HTTP server. A separate role was rejected: the worker
+  has the writer client only, and project reads must use the mounted
+  `ReaderFactory` the API already loads (`[clickhouse] readers`, spec §10,
+  §19). With no manifest the API still serves, and it claims no jobs.
+  Credentials are not stored in Postgres and are not rotated per job. The
+  factory derives `turmeric_ro_<ch_project_id>` from the project's id and the
+  mounted password. A missing entry fails that job as `reader_unavailable`
+  and never falls back to the writer.
+  Each attempt is `compile_resolved(reader, insight, CompileContext)` then
+  `Compiled::execute`. `CompileContext` carries the project's `ch_project_id`,
+  its stored IANA timezone and one UTC instant captured for that attempt.
+  The runner does not match on insight kind, so a kind compiled later is
+  executed by this same path. Kinds that are still `Unsupported` fail the job
+  through that path, with the insight problem's code. Definition versions
+  stay inside resolution: each mirror read uses `FINAL` and the latest
+  version. The stored `result` is the `QueryResult` JSON only, so a later
+  cache keys off the same compiler rather than a version copied here.
+  The attempt's `ch_query_id` (`turmeric-` plus the lease token's 32 hex
+  digits) is sent as ClickHouse `query_id`. `max_execution_time` is sent as
+  120 seconds, the same value as the `turmeric_ro` profile, so a query that
+  arrives after its lease was lost still ends. The profile also sets
+  `max_rows_to_read` to 1,000,000,000. That is the scan cap. The profile is
+  `readonly = 1`, so an attempt cannot raise or lower it, and the executor
+  does not change the shared profile per job. A scan violation fails the job
+  with problem code `scan_limit` (HTTP 422); exceeding the time limit fails
+  it with `execution_time`. Neither problem quotes the insight or the SQL.
+  The lease TTL is 30 seconds (inside the 1 to 3600 second grant range). The
+  holder renews at half that interval. One missed renewal still leaves the
+  lease valid; a second misses it and the next claim recovers the attempt.
+  Before every claim the executor drains `next_orphan_query`: it runs
+  `KILL QUERY WHERE query_id = '<orphan>' SYNC` on the writer client (a
+  reader cannot, because `readonly = 1`) and then
+  `acknowledge_orphan_query`. The kill is retried until `system.processes`
+  no longer lists that id. An id that is not `turmeric-` plus 32 hex digits
+  is not killed.
+  Cancellation of a running attempt drops the lease and sets
+  `orphan_query_id`. The holder's next renewal returns `LeaseLost`; it kills
+  the query and records nothing further, and the orphan drain acknowledges
+  the kill. A cancel that wins before the insight query is sent never sends
+  it: the executor renews immediately before `Compiled::execute`, and a lost
+  lease returns without contacting ClickHouse. Completion that loses the
+  race gets `LeaseLost`, discards the result and kills the query id.
+  Shutdown stops claiming, kills every query id the process still has in
+  flight, and does not complete those leases. The next claim's expiry
+  recovery requeues them, or fails them at `attempts = 3` with
+  `lease_expired`, and the orphan drain kills anything still running.
+  A result over 1 MiB or containing U+0000 is stored as the failure
+  `result_too_large` or `result_not_storable`, by the completion call.
+  Lifecycle telemetry, through `turmeric-telemetry`, is
+  `turmeric.query.job.queued_duration` and `turmeric.query.job.run_duration`
+  (histograms, seconds, label `outcome` of `succeeded`, `failed`,
+  `cancelled` or `lease_lost`), `turmeric.query.job.rows_read` (counter,
+  ClickHouse `read_rows` of the finished attempt) and
+  `turmeric.query.job.cancelled` (counter). A span `query.job` records the
+  same outcome and nothing else. No label or span field carries the project,
+  the principal, the insight or the query id. This item does not add the
+  result cache.
 - **API rules for IaC**: every UI action is an API resource; stable IDs plus slugs; idempotent `PUT`; `If-Match` ETags; import by ID; write-only secrets; `managed_by` (resources owned by IaC are read-only in the UI); OpenAPI generated with `utoipa` into `spec/openapi.json`; RFC 9457 errors.
 - **Raw SQL** (editor, Grafana datasource): runs as the tenant's ClickHouse user
   from the same mounted `ReaderFactory`, never the writer.
