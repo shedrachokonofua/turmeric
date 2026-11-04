@@ -699,3 +699,54 @@ async fn settings_defaults_and_bounds_are_enforced() {
         ));
     }
 }
+
+#[tokio::test]
+async fn text_postgres_cannot_store_is_refused_or_failed_cleanly() {
+    let Some((_, control)) = fresh().await else {
+        return;
+    };
+    let project = project(&control, 4).await;
+    let refused = control
+        .enqueue_query_job(NewQueryJob {
+            project_id: project,
+            principal: "member:test".into(),
+            insight: json!({"name": "a\u{0}b"}),
+        })
+        .await;
+    assert!(matches!(refused, Err(Error::Invalid(_))), "{refused:?}");
+
+    enqueue(&control, project).await;
+    let leased = lease(&control, "runner-a", TTL).await;
+    let failed = control
+        .complete_query_job(
+            leased,
+            QueryOutcome::Succeeded(json!({"rows": ["x\u{0}"]})),
+        )
+        .await
+        .expect("a result jsonb cannot store completes the job as failed");
+    assert_eq!(failed.state, QueryJobState::Failed);
+    assert!(failed.result.is_none());
+    assert_eq!(
+        failed.error.expect("a problem")["type"],
+        "urn:turmeric:query-job:result_not_storable"
+    );
+
+    enqueue(&control, project).await;
+    let leased = lease(&control, "runner-a", TTL).await;
+    let detailed = control
+        .complete_query_job(
+            leased,
+            QueryOutcome::Failed(QueryProblem::new(
+                "execution_failed",
+                "Query execution failed",
+                500,
+                "bad\u{0}byte",
+            )),
+        )
+        .await
+        .expect("a problem detail is stored");
+    assert_eq!(
+        detailed.error.expect("a problem")["detail"],
+        "bad\u{FFFD}byte"
+    );
+}

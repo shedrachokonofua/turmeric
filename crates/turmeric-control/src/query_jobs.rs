@@ -221,12 +221,21 @@ impl QueryProblem {
         )
     }
 
+    fn result_not_storable() -> Self {
+        Self::new(
+            "result_not_storable",
+            "Query result not storable",
+            422,
+            "the result contains U+0000, which Postgres JSON cannot store",
+        )
+    }
+
     fn to_json(&self) -> Value {
         json!({
             "type": format!("urn:turmeric:query-job:{}", self.code),
             "title": self.title,
             "status": self.status,
-            "detail": self.detail,
+            "detail": self.detail.replace('\0', "\u{FFFD}"),
             "code": self.code,
         })
     }
@@ -246,6 +255,9 @@ impl Control {
         validate_text(&new.principal, "query job principal")?;
         if !new.insight.is_object() {
             return Err(invalid("query job insight must be a JSON object"));
+        }
+        if contains_nul(&new.insight) {
+            return Err(invalid("query job insight must not contain U+0000"));
         }
         if !fits_within(&new.insight, MAX_INSIGHT_BYTES) {
             return Err(invalid(format!(
@@ -385,16 +397,13 @@ impl Control {
         lease: QueryLease,
         outcome: QueryOutcome,
     ) -> Result<QueryJob> {
-        let (state, result, error) = match outcome {
-            QueryOutcome::Succeeded(result) if fits_within(&result, MAX_RESULT_BYTES) => {
-                ("succeeded", Some(result), None)
-            }
-            QueryOutcome::Succeeded(_) => (
-                "failed",
-                None,
-                Some(QueryProblem::result_too_large().to_json()),
-            ),
-            QueryOutcome::Failed(problem) => ("failed", None, Some(problem.to_json())),
+        let stored = match outcome {
+            QueryOutcome::Succeeded(result) => storable_result(result),
+            QueryOutcome::Failed(problem) => Err(problem),
+        };
+        let (state, result, error) = match stored {
+            Ok(result) => ("succeeded", Some(result), None),
+            Err(problem) => ("failed", None, Some(problem.to_json())),
         };
         let mut tx = self.pool.begin().await?;
         let row = sqlx::query(&format!(
@@ -671,6 +680,29 @@ impl io::Write for BoundedWriter {
 
 fn fits_within(value: &Value, limit: usize) -> bool {
     serde_json::to_writer(BoundedWriter { remaining: limit }, value).is_ok()
+}
+
+/// Postgres `jsonb` cannot store U+0000, in a string or in a key.
+fn contains_nul(value: &Value) -> bool {
+    match value {
+        Value::String(text) => text.contains('\0'),
+        Value::Array(items) => items.iter().any(contains_nul),
+        Value::Object(map) => map
+            .iter()
+            .any(|(key, value)| key.contains('\0') || contains_nul(value)),
+        _ => false,
+    }
+}
+
+/// What a success stores: the result, or the problem that refuses it.
+fn storable_result(result: Value) -> Result<Value, QueryProblem> {
+    if !fits_within(&result, MAX_RESULT_BYTES) {
+        Err(QueryProblem::result_too_large())
+    } else if contains_nul(&result) {
+        Err(QueryProblem::result_not_storable())
+    } else {
+        Ok(result)
+    }
 }
 
 #[cfg(test)]
