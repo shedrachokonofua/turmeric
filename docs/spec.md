@@ -865,11 +865,13 @@ lease-grant counter), `query_project_turns` (each project's last grant) and
 
 - *Rows.* A job stores its principal, insight document, `spec_hash` (SHA-256
   of the insight's compact JSON with sorted keys), state, `attempts`, lease
-  owner, lease token and expiry, `ch_query_id`, `orphan_query_id`, `result`
-  (succeeded only), `error` (failed only: an RFC 9457 document whose `type` is
-  `urn:turmeric:query-job:<code>`), `created_at`, `started_at` (latest lease),
-  `finished_at` (terminal only) and `updated_at`. The lease columns are set
-  exactly while the job is `running`. Deleting a project deletes its jobs.
+  owner, lease token and expiry, `ch_query_id`, `orphan_query_id`,
+  `orphan_not_before`, `result` (succeeded only), `error` (failed only: an
+  RFC 9457 document whose `type` is `urn:turmeric:query-job:<code>`),
+  `created_at`, `started_at` (latest lease), `finished_at` (terminal only) and
+  `updated_at`. The lease columns are set exactly while the job is `running`.
+  `orphan_not_before` is set exactly while `orphan_query_id` is (migration
+  `006_orphan_fence.sql`). Deleting a project deletes its jobs.
 - *States.* `queued` becomes `running` on a lease grant; `running` becomes
   `succeeded` or `failed` on completion; `queued` or `running` becomes
   `cancelled`. The three finished states are terminal.
@@ -895,9 +897,17 @@ lease-grant counter), `query_project_turns` (each project's last grant) and
 - *Orphans.* An orphan is the query of an abandoned attempt, which may still be
   running. Expiry recovery and cancelling a running job both set one. While
   `orphan_query_id` is set the job is not leasable and its slot is occupied.
+  `orphan_not_before` is the fence before which the orphan may not be killed
+  or acknowledged. Expiry recovery sets it to `now() + ORPHAN_FENCE` (10
+  seconds, `turmeric_control::ORPHAN_FENCE`). Cancelling a running job sets it
+  to `greatest(lease_expires_at, now()) + ORPHAN_FENCE`: a holder can still
+  start a query until the deadline its last renewal recorded, so the fence
+  runs from that deadline, at most one lease TTL after the cancel.
+  `next_orphan_query` lists an orphan only once `orphan_not_before <= now()`.
   A runner MUST kill that `query_id` in ClickHouse and then call
-  `acknowledge_orphan_query`, which is idempotent. Runners drain orphans with
-  `next_orphan_query` before claiming.
+  `acknowledge_orphan_query`, which applies only after the fence and is
+  idempotent. An acknowledgement before the fence changes nothing. Runners
+  drain orphans with `next_orphan_query` before claiming.
 - *Caps.* An occupied slot is a `running` job or a job with an orphan, in any
   project. A grant needs occupied slots below the global cap, and occupied
   slots of its project below `project_settings.max_concurrent_queries`. The
@@ -925,13 +935,17 @@ lease-grant counter), `query_project_turns` (each project's last grant) and
   turmeric_query_jobs` in their transaction. Runners wait on
   `query_job_listener` with a poll timeout, because notifications are not
   delivered while the listener's connection is down.
-- *Residual window.* A holder can pass its last fenced check, have its orphan
-  killed, and then have ClickHouse receive the query. The reader profile bounds
-  every query with a server-side execution limit (`max_execution_time`, 120
-  seconds in `turmeric_ro`), so such a query ends on its own. The executor sends
-  no per-query limit, because a `readonly = 1` reader refuses one that differs
-  from its profile. The late query can therefore overlap a successor attempt
-  for at most that limit.
+- *Late start.* The executor sends the lease deadline with the insight query
+  (the start guard in §11). ClickHouse refuses to start that statement after
+  the deadline, before any scan, so a query that arrives after its lease ended
+  never registers. The fence then keeps the slot occupied until that deadline
+  plus `ORPHAN_FENCE`, and the drain kills anything that did start. A successor
+  attempt is not leased while the orphan is set. The fence also covers the
+  clocks: ClickHouse must not lag Postgres by more than `ORPHAN_FENCE` minus
+  the time from the guard's check to the query appearing in `system.processes`,
+  and must not lead Postgres by more than the lease TTL (a leading clock
+  refuses a still-valid start). The profile's `max_execution_time` of 120
+  seconds still bounds a query that started while its lease was valid.
 - *Executor.* The API role runs the executor, in the same process as the HTTP
   server. That process already holds the mounted project-reader factory and
   the writer client. The worker role has only the writer, so running jobs
@@ -1584,43 +1598,68 @@ Real-service acceptance for this path lives in `crates/turmeric-api/tests/defini
   The attempt's `ch_query_id` (`turmeric-` plus the lease token's 32 hex
   digits) is sent as ClickHouse `query_id`, with `wait_end_of_query=1` so the
   response summary is final. The attempt sends no `max_execution_time`: the
-  `turmeric_ro` profile's 120 seconds is the time limit, so a query that
-  arrives after its lease was lost still ends. A `readonly = 1` reader refuses
-  any per-query value that differs from its profile (ClickHouse code 164,
-  checked on 26.6), so the runner sends none. The profile also sets
+  `turmeric_ro` profile's 120 seconds is the time limit for a query that
+  started while its lease was valid. A `readonly = 1` reader refuses any
+  per-query value that differs from its profile (ClickHouse code 164, checked
+  on 26.6), so the runner sends none. The profile also sets
   `max_rows_to_read` to 1,000,000,000. That is the scan cap. The profile is
   `readonly = 1`, so an attempt cannot raise or lower it, and the executor
   does not change the shared profile per job. A scan violation fails the job
   with problem code `scan_limit` (HTTP 422); exceeding the time limit fails
   it with `execution_time`. Neither problem quotes the insight or the SQL.
+  The start guard is the lease deadline the holder holds when it sends the
+  query (`lease.expires_at`). `Compiled::execute_measured` wraps the statement
+  as `WITH (SELECT throwIf(toUnixTimestamp64Milli(now64(3)) > <deadline ms>,
+  'lease expired')) AS lease_guard SELECT * FROM (<sql>) WHERE lease_guard = 0`.
+  The check is a scalar subquery, which ClickHouse evaluates during analysis,
+  before any scan, so a start after the deadline fails in milliseconds with
+  code 395 and never appears in `system.processes`. A bare `WITH throwIf(...)`
+  without the scalar subquery does not: on an aggregated scan it is not
+  evaluated up front (observed to run for more than 90 seconds on 26.6). The
+  outer `WHERE` references the alias, because an unreferenced `WITH` alias is
+  never evaluated. The wrapper keeps the inner columns, rows and order. The
+  scalar subquery has no `FROM`, which ClickHouse counts as one row of
+  `system.one`; the reported `read_rows` subtracts that one row, so a guarded
+  run counts the same rows as the same statement unguarded. A refused start
+  ends the attempt as lost (`is_lease_expired`): the lease is gone, so the
+  job is recovered rather than failed, and the attempt records nothing
+  further. The deadline is the value copied before the query, so a renewal
+  during the query does not move it.
   The lease TTL is 30 seconds (inside the 1 to 3600 second grant range). The
   holder renews at half that interval. One missed renewal still leaves the
   lease valid; a second misses it and the next claim recovers the attempt.
-  Before every claim the executor drains `next_orphan_query`: it runs
+  Before every claim the executor drains `next_orphan_query`, which lists an
+  orphan only once `orphan_not_before` has passed (§8.3). It runs
   `KILL QUERY WHERE query_id = '<orphan>' SYNC` on the writer client (a
   reader cannot, because `readonly = 1`), then reads `system.processes`. Only
   an empty read acknowledges the orphan with `acknowledge_orphan_query`. The
   kill is retried until that read is empty. A denied kill, an unreadable list
   or a query still listed after the retries leaves the orphan in place: its
   job stays unleasable, and the drain stops there and retries it on the next
-  pass. An id that is not `turmeric-` plus 32 hex digits is never killed and
-  never acknowledged. The writer therefore needs `KILL QUERY ON *.*` and
+  pass. An acknowledgement before the fence changes nothing. An id that is
+  not `turmeric-` plus 32 hex digits is never killed and never acknowledged.
+  The writer therefore needs `KILL QUERY ON *.*` and
   `SELECT ON system.processes`, granted by aether (§19). Checked on 26.6: a
   user without `KILL QUERY` gets `ACCESS_DENIED` and the query keeps running;
   with `KILL QUERY` the statement reports `finished` and the query leaves the
   list. Without `KILL QUERY` an orphan is acknowledged only after its own
   query ends, which the profile bounds at 120 seconds.
-  Cancellation of a running attempt drops the lease and sets
-  `orphan_query_id`. The holder's next renewal returns `LeaseLost`; it kills
-  the query and records nothing further, and the orphan drain acknowledges
-  the kill. A cancel that wins before the insight query is sent never sends
-  it: the executor renews immediately before `Compiled::execute`, and a lost
-  lease returns without contacting ClickHouse. Completion that loses the
+  Cancellation of a running attempt drops the lease, sets `orphan_query_id`
+  and sets `orphan_not_before` to `greatest(lease_expires_at, now())` plus
+  the 10 second fence, because the holder may still start a query until that
+  deadline. The holder's next renewal returns `LeaseLost`; it kills the query
+  and records nothing further, and the orphan drain acknowledges the kill
+  once the fence has passed. A cancel that wins before the insight query is
+  sent never sends it: the executor renews immediately before
+  `Compiled::execute_measured`, and a lost lease returns without contacting
+  ClickHouse. A query that does get sent carries the deadline, so one that
+  arrives after it is refused before it registers. Completion that loses the
   race gets `LeaseLost`, discards the result and kills the query id.
   Shutdown stops claiming, kills every query id the process still has in
   flight, and does not complete those leases. The next claim's expiry
   recovery requeues them, or fails them at `attempts = 3` with
-  `lease_expired`, and the orphan drain kills anything still running.
+  `lease_expired`, and the orphan drain kills anything still running once
+  the fence has passed.
   A result over 1 MiB or containing U+0000 is stored as the failure
   `result_too_large` or `result_not_storable`, by the completion call.
   Lifecycle telemetry, through `turmeric-telemetry`, is
@@ -1629,12 +1668,16 @@ Real-service acceptance for this path lives in `crates/turmeric-api/tests/defini
   `cancelled` or `lease_lost`), `turmeric.query.job.rows_read` (counter: the
   insight query's `read_rows` from its `X-ClickHouse-Summary`, counted for
   succeeded attempts only, because the client cannot read an error response's
-  headers; resolution's mirror reads are not counted; `system.query_log` is
-  not read, since it can be disabled and flushes asynchronously) and
-  `turmeric.query.job.cancelled` (counter). A span `query.job` records the
-  same outcome and nothing else. No label or span field carries the project,
-  the principal, the insight or the query id. This item does not add the
-  result cache.
+  headers; resolution's mirror reads are not counted, and a guarded run does
+  not count the guard's own row; `system.query_log` is not read, since it can
+  be disabled and flushes asynchronously) and `turmeric.query.job.cancelled`
+  (counter). The cancellation counter is incremented once, when an orphan is
+  acknowledged, not when the holder observes the lost lease, so two runners
+  draining the same orphan count it once. A shutdown that abandons a lease
+  records `lease_lost` and is counted as cancelled only when recovery's drain
+  later acknowledges its orphan. A span `query.job` records the same outcome
+  and nothing else. No label or span field carries the project, the principal,
+  the insight or the query id. This item does not add the result cache.
 - **API rules for IaC**: every UI action is an API resource; stable IDs plus slugs; idempotent `PUT`; `If-Match` ETags; import by ID; write-only secrets; `managed_by` (resources owned by IaC are read-only in the UI); OpenAPI generated with `utoipa` into `spec/openapi.json`; RFC 9457 errors.
 - **Raw SQL** (editor, Grafana datasource): runs as the tenant's ClickHouse user
   from the same mounted `ReaderFactory`, never the writer.
