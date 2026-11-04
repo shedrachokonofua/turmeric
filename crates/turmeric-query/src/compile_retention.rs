@@ -327,28 +327,34 @@ fn compile_retention(
     let filters = predicates(&insight.filters, &identity, &mut parameters)?;
     let source = plan.source(&identity, &mut parameters)?;
     let unit = retention.unit.as_str().to_ascii_uppercase();
-    let cohort = bucket("start_ts", &unit);
+    let cohort = bucket("ts", &unit);
     // Bracket 0 is the constant first condition: `retention()` reports it for
     // every grouped row. Each later condition names the returning event at
     // that exact unit offset. A returning event before the actor's first start
     // in the cohort does not count, because the join keeps events at or after
     // that start.
-    let mut checks = Vec::with_capacity(MAX_BRACKET as usize);
-    for offset in 1..=MAX_BRACKET {
-        checks.push(format!(
-            "toUInt8(({returning}) AND dateDiff('{unit}', toDateTime(fromUnixTimestamp64Milli(cohort)), toDateTime(ts)) = {offset})",
-            returning = returning.predicate
-        ));
-    }
-    let conditions = format!("[toUInt8(1), {}]", checks.join(", "));
     let width = MAX_BRACKET + 1;
+    let returning_predicate = returning.predicate.clone();
+    let conditions = format!(
+        "[[toUInt8(1)], arrayMap(offset -> toUInt8(({returning_predicate}) AND dateDiff('{unit}', toDateTime(fromUnixTimestamp64Milli(cohort)), toDateTime(ts)) = offset), range(toUInt32(1), toUInt32({width})))]"
+    );
+    let returning = ActorQuery { predicate: returning_predicate.clone() };
     // Recurring cohorts: every start occurrence opens the cohort of its own
     // unit, so one person can belong to several. The actor's first start in
     // the unit is the anchor later events are measured against.
     let sql = format!(
-        "SELECT cohort, count() AS size, arrayMap(i -> toUInt32(i), range(toUInt32(0), toUInt32({width}))) AS offsets, arrayMap(i -> arrayCount(mask -> bitTest(mask, i), groupArray(mask)), range(toUInt32({width}))) AS counts, toUInt32(greatest(dateDiff('{unit}', toDateTime(fromUnixTimestamp64Milli(cohort)), toDateTime({until})), 0)) AS horizon\nFROM (\nSELECT person, cohort, retention({conditions}) AS mask\nFROM (\nSELECT {identity} AS person, {cohort} AS cohort, min(ts) AS start_ts\nFROM {source}\nWHERE {start} AND ts >= {since} AND ts < {until}{filters}\nGROUP BY person, cohort\n) AS starts\nINNER JOIN (\nSELECT {identity} AS person, ts\nFROM {source}\nWHERE (({start}) OR ({returning})) AND ts >= {since}{filters}\n) AS events ON events.person = starts.person AND events.ts >= starts.start_ts\nGROUP BY person, cohort\n)\nGROUP BY cohort\nORDER BY cohort",
+        "SELECT cohort, count() AS size, arrayMap(i -> toUInt32(i), range(toUInt32(0), toUInt32({width}))) AS offsets, arrayMap(i -> arrayCount(mask -> bitTest(mask, i), groupArray(mask)), range(toUInt32({width}))) AS counts, toUInt32(greatest(dateDiff('{unit}', toDateTime(fromUnixTimestamp64Milli(cohort)), toDateTime({until})), 0)) AS horizon\nFROM (\nSELECT person, cohort, retention(arrayFlatten({conditions})) AS mask\nFROM (\nSELECT {identity} AS person, {cohort} AS cohort, min(ts) AS start_ts\nFROM {source}\nWHERE {start} AND ts >= {since} AND ts < {until}{filters}\nGROUP BY person, cohort\n) AS starts\nINNER JOIN (\nSELECT {identity} AS person, ts\nFROM {source}\nWHERE (({start}) OR ({returning})) AND ts >= {since}{filters}\n) AS events ON events.person = starts.person AND events.ts >= starts.start_ts\nGROUP BY person, cohort\n)\nGROUP BY cohort\nORDER BY cohort",
         start = start.predicate,
         returning = returning.predicate,
+        conditions = conditions,
+        cohort = cohort,
+        identity = identity.as_str(),
+        source = source.as_str(),
+        since = since.as_str(),
+        until = until.as_str(),
+        filters = filters.as_str(),
+        unit = unit.as_str(),
+        width = width,
     );
     Ok(CompiledRetention {
         sql,
@@ -377,14 +383,20 @@ fn compile_stickiness(
     let unit = insight.interval.as_str().to_ascii_uppercase();
     let interval = bucket("ts", &unit);
     // Every interval that begins before the window ends, including the partial
-    // current one. The count is computed, not a literal.
-    let intervals = format!(
-        "toUInt32(dateDiff('{unit}', toDateTime(fromUnixTimestamp64Milli({start})), toDateTime({until})) + 1)",
-        start = bucket(&since, &unit)
-    );
+    // current one. The count is computed, not a literal. `window_start` is
+    // named once so the interval expression is not nested into itself.
+    let window_start = bucket(&since, &unit);
     let sql = format!(
-        "SELECT periods, persons, {intervals} AS intervals FROM (\nSELECT periods, count() AS persons\nFROM (\nSELECT person, uniqExact(interval) AS periods\nFROM (\nSELECT {identity} AS person, {interval} AS interval\nFROM {source}\nWHERE {event} AND ts >= {since} AND ts < {until}{filters}\n)\nGROUP BY person\n)\nGROUP BY periods\n)\nORDER BY periods",
+        "WITH {window_start} AS window_start\nSELECT periods, persons, toUInt32(dateDiff('{unit}', toDateTime(fromUnixTimestamp64Milli(window_start)), toDateTime({until})) + 1) AS intervals FROM (\nSELECT periods, count() AS persons\nFROM (\nSELECT person, uniqExact(interval_of) AS periods\nFROM (\nSELECT {identity} AS person, {interval} AS interval_of\nFROM {source}\nWHERE {event} AND ts >= {since} AND ts < {until}{filters}\n)\nGROUP BY person\n)\nGROUP BY periods\n)\nORDER BY periods",
         event = event.predicate,
+        interval = interval.as_str(),
+        identity = identity.as_str(),
+        source = source.as_str(),
+        since = since.as_str(),
+        until = until.as_str(),
+        filters = filters.as_str(),
+        unit = unit.as_str(),
+        window_start = window_start.as_str(),
     );
     Ok(CompiledStickiness { sql, parameters })
 }
@@ -418,13 +430,19 @@ fn compile_lifecycle(
     // Bucket numbers are whole milliseconds, so the previous interval is one
     // calendar unit earlier, not `bucket - 1`. The dormant arm emits the
     // following interval and only while that interval begins inside the window.
-    let previous = format!("toUnixTimestamp64Milli(toDateTime64({window_start} - INTERVAL 1 {unit}, 3))");
-    let next_bucket = format!(
-        "toUnixTimestamp64Milli(toDateTime64(fromUnixTimestamp64Milli(bucket) + INTERVAL 1 {unit}, 3))"
-    );
+    
     let sql = format!(
-        "SELECT bucket, countIf(status = 'new') AS new, countIf(status = 'returning') AS returning, countIf(status = 'resurrecting') AS resurrecting, -countIf(status = 'dormant') AS dormant\nFROM (\nSELECT person, bucket, multiIf(bucket = first_bucket, 'new', has(seen, prev), 'returning', 'resurrecting') AS status\nFROM (\nSELECT person, {interval} AS bucket, toUnixTimestamp64Milli(toDateTime64(fromUnixTimestamp64Milli({interval}) - INTERVAL 1 {unit}, 3)) AS prev\nFROM (\nSELECT {identity} AS person, ts\nFROM {source}\nWHERE {event} AND ts >= {since} AND ts < {until}{filters}\n)\nGROUP BY person, bucket\n) AS active\nINNER JOIN (\nSELECT person, {first_bucket} AS first_bucket, groupArray({interval}) AS seen\nFROM (\nSELECT {identity} AS person, ts, min(ts) OVER (PARTITION BY {identity}) AS first_ts\nFROM {source}\nWHERE {event} AND ts < {until}{filters}\n)\nGROUP BY person, first_bucket\n) AS history ON history.person = active.person\nUNION ALL\nSELECT person, {next_bucket} AS bucket, 'dormant' AS status\nFROM (\nSELECT person, {interval} AS bucket\nFROM (\nSELECT {identity} AS person, ts\nFROM {source}\nWHERE {event} AND ts >= {previous} AND ts < {until}{filters}\n)\nGROUP BY person, bucket\n) AS previous\nANTI LEFT JOIN (\nSELECT person, {interval} AS bucket\nFROM (\nSELECT {identity} AS person, ts\nFROM {source}\nWHERE {event} AND ts >= {since} AND ts < {until}{filters}\n)\nGROUP BY person, bucket\n) AS current ON current.person = previous.person AND current.bucket = {next_bucket}\nWHERE {next_bucket} >= {window_start} AND {next_bucket} < toUnixTimestamp64Milli(toDateTime64({until}, 3))\n)\nGROUP BY bucket\nORDER BY bucket",
+        "WITH {window_start} AS window_start\nSELECT bucket, countIf(status = 'new') AS new, countIf(status = 'returning') AS returning, countIf(status = 'resurrecting') AS resurrecting, -countIf(status = 'dormant') AS dormant\nFROM (\nSELECT person, bucket, multiIf(bucket = first_bucket, 'new', has(seen, prev), 'returning', 'resurrecting') AS status\nFROM (\nSELECT person, bucket, toUnixTimestamp64Milli(toDateTime64(fromUnixTimestamp64Milli(bucket) - INTERVAL 1 {unit}, 3)) AS prev\nFROM (\nSELECT {identity} AS person, {interval} AS bucket\nFROM {source}\nWHERE {event} AND ts >= {since} AND ts < {until}{filters}\n)\nGROUP BY person, bucket\n) AS active\nINNER JOIN (\nSELECT person, {first_bucket} AS first_bucket, groupArray(bucket) AS seen\nFROM (\nSELECT {identity} AS person, {interval} AS bucket, min(ts) OVER (PARTITION BY {identity}) AS first_ts\nFROM {source}\nWHERE {event} AND ts < {until}{filters}\n)\nGROUP BY person, first_bucket\n) AS history ON history.person = active.person\nUNION ALL\nSELECT person, next_bucket AS bucket, 'dormant' AS status\nFROM (\nSELECT person, bucket, toUnixTimestamp64Milli(toDateTime64(fromUnixTimestamp64Milli(bucket) + INTERVAL 1 {unit}, 3)) AS next_bucket\nFROM (\nSELECT {identity} AS person, {interval} AS bucket\nFROM {source}\nWHERE {event} AND ts >= toUnixTimestamp64Milli(toDateTime64(fromUnixTimestamp64Milli(window_start) - INTERVAL 1 {unit}, 3)) AND ts < {until}{filters}\n)\nGROUP BY person, bucket\n) AS previous\nANTI LEFT JOIN (\nSELECT person, bucket\nFROM (\nSELECT {identity} AS person, {interval} AS bucket\nFROM {source}\nWHERE {event} AND ts >= {since} AND ts < {until}{filters}\n)\nGROUP BY person, bucket\n) AS current ON current.person = previous.person AND current.bucket = previous.next_bucket\nWHERE next_bucket >= window_start AND next_bucket < toUnixTimestamp64Milli(toDateTime64({until}, 3))\n)\nGROUP BY bucket\nORDER BY bucket",
         event = event.predicate,
+        interval = interval.as_str(),
+        identity = identity.as_str(),
+        source = source.as_str(),
+        since = since.as_str(),
+        until = until.as_str(),
+        filters = filters.as_str(),
+        unit = unit.as_str(),
+        window_start = window_start.as_str(),
+        first_bucket = first_bucket.as_str(),
     );
     Ok(CompiledLifecycle { sql, parameters })
 }
