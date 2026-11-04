@@ -760,15 +760,15 @@ async fn a_cancelled_attempt_is_counted_once_across_runners() {
 #[tokio::test]
 async fn a_value_containing_the_guard_words_is_not_a_lost_lease() {
     let Some(world) = world().await else { return };
-    // The filter value is a query parameter. An unknown property key fails
-    // during execution, and ClickHouse formats the substituted statement into
-    // that error, so the words reach the body. They are not the guard.
+    // A regex filter value is a query parameter. A pattern that does not
+    // compile fails during execution, and ClickHouse quotes the substituted
+    // pattern in that error. The words are the value, not the guard.
     let mut insight = trends("view");
     insight["filters"] = json!([{
         "source": "event",
-        "key": "nope",
-        "operator": "is",
-        "values": [{"type": "string", "value": "lease expired"}]
+        "key": "name",
+        "operator": "regex",
+        "values": [{"type": "string", "value": "lease expired ["}]
     }]);
     enqueue(&world, insight).await;
     let lease = world
