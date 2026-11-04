@@ -64,11 +64,13 @@ pub enum Scope {
     MeteringRead,
     DefinitionRead,
     DefinitionWrite,
+    QueryRead,
+    QueryWrite,
 }
 
 impl Scope {
     /// Every scope, in contract order.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 14] = [
         Self::ProjectsRead,
         Self::ProjectsWrite,
         Self::EventsRead,
@@ -81,6 +83,8 @@ impl Scope {
         Self::MeteringRead,
         Self::DefinitionRead,
         Self::DefinitionWrite,
+        Self::QueryRead,
+        Self::QueryWrite,
     ];
 
     /// The value stored in Postgres.
@@ -98,6 +102,8 @@ impl Scope {
             Self::MeteringRead => "metering:read",
             Self::DefinitionRead => "definition:read",
             Self::DefinitionWrite => "definition:write",
+            Self::QueryRead => "query:read",
+            Self::QueryWrite => "query:write",
         }
     }
 
@@ -111,6 +117,7 @@ impl Scope {
                 | Self::MembersWrite
                 | Self::TokensWrite
                 | Self::DefinitionWrite
+                | Self::QueryWrite
         )
     }
 }

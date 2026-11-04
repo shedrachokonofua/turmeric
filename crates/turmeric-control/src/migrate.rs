@@ -48,6 +48,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "006_orphan_fence.sql",
         sql: include_str!("../migrations/006_orphan_fence.sql"),
     },
+    Migration {
+        version: 7,
+        name: "007_query_scopes.sql",
+        sql: include_str!("../migrations/007_query_scopes.sql"),
+    },
 ];
 
 // Any constant is fine; this one is arbitrary but fixed. The ClickHouse

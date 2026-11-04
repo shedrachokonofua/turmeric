@@ -167,7 +167,7 @@ async function waitForCaddy(failures: string[]) {
   }
 }
 
-const ALL_SCOPES = "projects:read,projects:write,events:read,replay:read,replay:shred,sourcemaps:write,members:write,tokens:write,audit:read,metering:read,definition:read,definition:write";
+const ALL_SCOPES = "projects:read,projects:write,events:read,replay:read,replay:shred,sourcemaps:write,members:write,tokens:write,audit:read,metering:read,definition:read,definition:write,query:read,query:write";
 
 function cli(binary: string, config: string, ...args: string[]): string {
   return execFileSync(binary, ["--config", config, ...args], { encoding: "utf8", timeout: 60000 });
