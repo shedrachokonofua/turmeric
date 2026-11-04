@@ -1,17 +1,19 @@
-SELECT cohort, count() AS size, arrayMap(i -> toUInt32(i), range(toUInt32(0), toUInt32(64))) AS offsets, sumForEach(arrayMap(offset -> toUInt64(offset = 0 OR has(returned, toInt64(offset))), range(toUInt32(0), toUInt32(64)))) AS counts, toUInt32(greatest(dateDiff('WEEK', toDateTime(fromUnixTimestamp64Milli(cohort)), toDateTime(fromUnixTimestamp64Milli({until:Int64}))), 0)) AS horizon
+WITH toStartOfInterval(toDateTime64(fromUnixTimestamp64Milli(toUnixTimestamp64Milli(fromUnixTimestamp64Milli(toUnixTimestamp64Milli(fromUnixTimestamp64Milli({until:Int64})) - 1)) + timeZoneOffset(toDateTime(fromUnixTimestamp64Milli(toUnixTimestamp64Milli(fromUnixTimestamp64Milli({until:Int64})) - 1), {timezone:String})) * 1000), 3, 'UTC'), INTERVAL 1 WEEK) AS last_bucket
+SELECT toUnixTimestamp64Milli(toDateTime64(toDateTime(toString(toDateTime(cohort, 'UTC')), {timezone:String}), 3)) AS start_ms, count() AS size, arrayMap(i -> toUInt32(i), range(toUInt32(0), toUInt32(64))) AS offsets, sumForEach(arrayMap(offset -> toUInt64(offset = 0 OR has(returned, toInt64(offset))), range(toUInt32(0), toUInt32(64)))) AS counts, toUInt32(greatest(dateDiff('WEEK', cohort, last_bucket, 'UTC'), 0)) AS horizon
 FROM (
-SELECT person, cohort, arraySort(arrayFilter(x -> x > 0, arrayMap(ts -> dateDiff('WEEK', toDateTime(fromUnixTimestamp64Milli(cohort)), toDateTime(ts)), groupArrayIf(ts, captured_returning)))) AS returned
+SELECT starts.cohort AS cohort, arrayFilter(x -> x > 0 AND x <= 63, arrayMap(u -> dateDiff('WEEK', cohort, u, 'UTC'), returns.units)) AS returned
 FROM (
-SELECT dictGetOrDefault('turmeric.person_identity_project-a', 'person_id', tuple(distinct_id), distinct_id) AS person, toUnixTimestamp64Milli(toDateTime64(toStartOfInterval(ts, INTERVAL 1 WEEK, {timezone:String}), 3)) AS cohort, min(ts) AS start_ts
+SELECT dictGetOrDefault('turmeric.person_identity_project-a', 'person_id', tuple(distinct_id), distinct_id) AS person, toStartOfInterval(toDateTime64(fromUnixTimestamp64Milli(toUnixTimestamp64Milli(ts) + timeZoneOffset(toDateTime(ts, {timezone:String})) * 1000), 3, 'UTC'), INTERVAL 1 WEEK) AS cohort
 FROM (SELECT * FROM turmeric.events WHERE project_id = {project:String})
 WHERE event = {p4:String} AND ts >= fromUnixTimestamp64Milli({since:Int64}) AND ts < fromUnixTimestamp64Milli({until:Int64})
 GROUP BY person, cohort
 ) AS starts
-INNER JOIN (
-SELECT dictGetOrDefault('turmeric.person_identity_project-a', 'person_id', tuple(distinct_id), distinct_id) AS person, ts, toUInt8(event = {p5:String}) AS captured_returning
+LEFT JOIN (
+SELECT dictGetOrDefault('turmeric.person_identity_project-a', 'person_id', tuple(distinct_id), distinct_id) AS person, groupUniqArray(toStartOfInterval(toDateTime64(fromUnixTimestamp64Milli(toUnixTimestamp64Milli(ts) + timeZoneOffset(toDateTime(ts, {timezone:String})) * 1000), 3, 'UTC'), INTERVAL 1 WEEK)) AS units
 FROM (SELECT * FROM turmeric.events WHERE project_id = {project:String})
-WHERE ((event = {p4:String}) OR (event = {p5:String})) AND ts >= fromUnixTimestamp64Milli({since:Int64})
-) AS events ON events.person = starts.person AND events.ts >= starts.start_ts
-GROUP BY person, cohort) AS returns
+WHERE event = {p5:String} AND ts >= fromUnixTimestamp64Milli({since:Int64}) AND ts < fromUnixTimestamp64Milli({until:Int64})
+GROUP BY person
+) AS returns ON returns.person = starts.person
+)
 GROUP BY cohort
 ORDER BY cohort
