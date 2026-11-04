@@ -1333,11 +1333,19 @@ Real-service acceptance for this path lives in `crates/turmeric-api/tests/defini
   minus N-1 units and end at the supplied clock instant (Monday-start weeks).
   Buckets use `toStartOfInterval` in the project timezone, preserving DST days.
   `Compiled::execute(reader, query_id, max_execution_time)` takes the existing
-  authenticated project's reader client from `ReaderFactory`. `query_id` is
-  the attempt's stable ClickHouse id, or absent for a direct execution;
-  `max_execution_time` is the server-side cap in seconds, or absent to leave
-  the reader profile's own cap. Both are client settings, applied before the
-  kind-specific query, so a caller does not match on kind to set them.
+  authenticated project's reader client from `ReaderFactory` and returns the
+  result only. `query_id` is the attempt's stable ClickHouse id, or absent for
+  a direct execution; `max_execution_time` is the server-side cap in seconds,
+  or absent to leave the reader profile's own cap. Both are client settings,
+  applied before the kind-specific query, so a caller does not match on kind
+  to set them. `Compiled::execute_measured` is the same call and also returns
+  the insight query's `read_rows`. Its `lease_not_after` is the attempt's
+  lease deadline: set, it wraps the statement in the start guard (§11, "Query
+  execution") and subtracts the guard's own row from the count; absent, the
+  statement is sent as `execute` sends it. The API runner uses
+  `execute_measured` and passes the deadline. A `readonly = 1` reader refuses
+  a `max_execution_time` that differs from its profile, so the runner passes
+  none.
   Execution does not provision credentials, cache, or create async jobs.
   It returns `QueryResult::Trends(TrendsResult)` for Trends. The result boundary
   serializes without an envelope or kind tag, preserving the Trends wire shape.
