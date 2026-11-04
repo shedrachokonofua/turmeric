@@ -59,10 +59,10 @@ impl Compiled {
     ) -> Result<QueryResult, clickhouse::error::Error> {
         let mut reader = reader.clone();
         if let Some(query_id) = query_id {
-            reader = reader.with_option("query_id", query_id);
+            reader = reader.with_setting("query_id", query_id);
         }
         if let Some(seconds) = max_execution_time {
-            reader = reader.with_option("max_execution_time", seconds.to_string());
+            reader = reader.with_setting("max_execution_time", seconds.to_string());
         }
         match self {
             Self::Trends(compiled) => compiled.execute(&reader).await.map(QueryResult::Trends),

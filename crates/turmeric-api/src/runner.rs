@@ -114,7 +114,6 @@ impl Runner {
         mut stop: watch::Receiver<bool>,
         running: Arc<tokio::sync::Mutex<Vec<Inflight>>>,
     ) {
-        let mut listener = self.control.query_job_listener().await.ok();
         loop {
             if *stop.borrow() {
                 return;
@@ -143,33 +142,24 @@ impl Runner {
                         table.lock().await.retain(|row| row.query_id != query_id);
                     });
                 }
-                Ok(None) => self.idle(&mut listener, &mut stop).await,
+                Ok(None) => self.idle(&mut stop).await,
                 Err(error) => {
                     tracing::warn!(error = %error, "query runner: claim failed");
-                    self.idle(&mut None, &mut stop).await;
+                    self.idle(&mut stop).await;
                 }
             }
         }
     }
 
-    async fn idle(
-        &self,
-        listener: &mut Option<sqlx::postgres::PgListener>,
-        stop: &mut watch::Receiver<bool>,
-    ) {
-        let notified = async {
-            if let Some(listener) = listener.as_mut() {
-                let _ = listener.recv().await;
-            } else {
-                tokio::time::sleep(POLL_INTERVAL).await;
-            }
-        };
+    async fn idle(&self, stop: &mut watch::Receiver<bool>) {
         tokio::select! {
-            () = stop.changed() => {}
-            () = notified => {}
+            result = stop.changed() => {
+                let _ = result;
+            }
             () = tokio::time::sleep(POLL_INTERVAL) => {}
         }
     }
+
 
     /// Kill every orphan, then acknowledge it. A job with an orphan is not
     /// leasable, so this runs before the next claim.
@@ -284,25 +274,16 @@ impl Runner {
         shutdown: &Notify,
         reader: Option<clickhouse::Client>,
     ) -> AttemptEnd {
-        let mut renew_at = tokio::time::interval(heartbeat(self.lease_ttl));
-        renew_at.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        renew_at.tick().await;
+        // The attempt future borrows the lease, so the heartbeat that renews
+        // it lives inside the attempt, next to the query.
         let work = self.attempt(lease, reader);
         tokio::pin!(work);
-        loop {
-            tokio::select! {
-                biased;
-                () = shutdown.notified() => return AttemptEnd::Shutdown,
-                result = &mut work => return result,
-                _ = renew_at.tick() => {
-                    if self.control.renew_query_lease(lease, self.lease_ttl).await.is_err() {
-                        return AttemptEnd::Lost;
-                    }
-                }
-            }
+        tokio::select! {
+            biased;
+            () = shutdown.notified() => AttemptEnd::Shutdown,
+            result = &mut work => result,
         }
     }
-
     /// Compile, then execute. A lease that is already gone before the query
     /// is sent returns [`AttemptEnd::Lost`] and never contacts ClickHouse, so
     /// a cancellation that won the race cannot leave a live query behind.
@@ -373,10 +354,25 @@ impl Runner {
             return AttemptEnd::Lost;
         }
         let query_id = lease.query_id.clone();
-        let executed = compiled
-            .execute(&reader, Some(query_id.as_str()), Some(MAX_EXECUTION_TIME_SECS))
-            .await;
-        let rows = self.rows_read(&query_id).await;
+        let executed = compiled.execute(
+            &reader,
+            Some(query_id.as_str()),
+            Some(MAX_EXECUTION_TIME_SECS),
+        );
+        tokio::pin!(executed);
+        let mut renew_at = tokio::time::interval(heartbeat(self.lease_ttl));
+        renew_at.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        renew_at.tick().await;
+        let executed = loop {
+            tokio::select! {
+                result = &mut executed => break result,
+                _ = renew_at.tick() => {
+                    if self.control.renew_query_lease(lease, self.lease_ttl).await.is_err() {
+                        return AttemptEnd::Lost;
+                    }
+                }
+            }
+        };
         match executed {
             Ok(result) => {
                 let outcome = match serde_json::to_value(&result) {
