@@ -602,7 +602,10 @@ const MAPPINGS_KEY: u64 = {
 
 /// sourcemap 9.3.2 `strip_junk_header`: a leading `)]}'` line is skipped.
 fn strip_junk_header(slice: &[u8]) -> &[u8] {
-    if slice.first().is_none_or(|byte| !matches!(byte, b')' | b']' | b'}' | b'\'')) {
+    if slice
+        .first()
+        .is_none_or(|byte| !matches!(byte, b')' | b']' | b'}' | b'\''))
+    {
         return slice;
     }
     let mut need_newline = false;
@@ -782,10 +785,9 @@ mod tests {
             }
             mappings.push('A');
         }
-        let bytes = format!(
-            r#"{{"version":3,"sources":["a.js"],"names":["n"],"mappings":"{mappings}"}}"#
-        )
-        .into_bytes();
+        let bytes =
+            format!(r#"{{"version":3,"sources":["a.js"],"names":["n"],"mappings":"{mappings}"}}"#)
+                .into_bytes();
         assert!(bytes.len() < MAX_MAP_BYTES, "the map fits the raw byte cap");
         assert_eq!(
             parse("sourcemaps/p/r/assets/app.js.map".into(), &bytes).err(),
