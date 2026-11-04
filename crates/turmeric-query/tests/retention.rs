@@ -699,9 +699,11 @@ async fn real_clickhouse_lifecycle_four_statuses_and_isolation() {
     else {
         panic!("expected lifecycle")
     };
-    assert_eq!(isolated.intervals.len(), 1);
+    assert_eq!(isolated.intervals.len(), 2);
     assert_eq!(isolated.intervals[0].new, 1);
     assert_eq!(isolated.intervals[0].dormant, 0);
+    assert_eq!(isolated.intervals[1].new, 0);
+    assert_eq!(isolated.intervals[1].dormant, -1);
 }
 
 #[tokio::test]
