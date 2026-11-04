@@ -530,13 +530,20 @@ fn mappings_separators(bytes: &[u8]) -> Result<usize, Reason> {
                 // Skip the escaped byte too, so `\"` does not end the string.
                 escape = true;
                 index += 1;
-            } else if byte == b'"' || byte == b'\n' {
+            } else if matches!(byte, b'"' | b'\n' | b']' | b'}') {
+                // A raw newline or a closing bracket ends the string: JSON
+                // would have escaped both, and a mappings segment is only
+                // VLQ characters, so neither is a separator to count. A
+                // bracket is then handled as structure below.
                 in_string = false;
                 if scanning_key {
                     mappings = depth == 1 && key_hash == MAPPINGS_KEY;
                     scanning_key = false;
                 } else if mappings && depth == 1 && byte == b'"' {
                     return Ok(separators);
+                }
+                if matches!(byte, b']' | b'}') {
+                    continue;
                 }
             } else if mappings && depth == 1 && matches!(byte, b',' | b';') {
                 separators += 1;
