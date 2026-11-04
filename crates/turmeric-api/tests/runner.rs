@@ -319,8 +319,6 @@ async fn a_scan_violation_persists_a_problem() {
     assert!(!error["detail"].as_str().unwrap_or("").contains("view"));
 }
 
-}
-
 #[tokio::test]
 async fn cancelling_a_slow_query_removes_it_from_system_processes() {
     let Some(world) = world().await else { return };
