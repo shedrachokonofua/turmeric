@@ -91,7 +91,7 @@ async fn world() -> Option<World> {
     Some(World {
         control,
         admin,
-        url: ch,
+        url: ch.clone(),
         ch_project_id,
         project_id: created.project.id,
         readers: ReaderFactory::new(ch, manifest),
