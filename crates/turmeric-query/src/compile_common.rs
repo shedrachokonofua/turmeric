@@ -68,7 +68,7 @@ pub(super) async fn fetch_measured<T>(
     query: clickhouse::query::Query,
 ) -> Result<(Vec<T>, Option<u64>), clickhouse::error::Error>
 where
-    T: clickhouse::Row<Value<'_> = T> + for<'b> serde::Deserialize<'b>,
+    for<'a> T: clickhouse::Row<Value<'a> = T> + serde::Deserialize<'a>,
 {
     let mut cursor = query.with_setting("wait_end_of_query", "1").fetch::<T>()?;
     let mut rows = Vec::new();
