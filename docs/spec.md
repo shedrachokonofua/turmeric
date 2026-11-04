@@ -1631,14 +1631,18 @@ Real-service acceptance for this path lives in `crates/turmeric-api/tests/defini
   scalar subquery has no `FROM`, which ClickHouse counts as one row of
   `system.one`; the reported `read_rows` subtracts that one row, so a guarded
   run counts the same rows as the same statement unguarded. A refused start
-  ends the attempt as lost only when the error is ClickHouse code 395 and
-  names the guard function (`FUNCTION throwIf(`). The message alone is not
-  enough: an analysis error formats the substituted statement, so an insight
-  or definition value containing the words `lease expired` would otherwise be
-  read as a lost lease, the real error discarded, and the job retried until
-  it failed as `lease_expired`. The lease is gone, so the attempt records
-  nothing further. The deadline is the value copied before the query, so a
-  renewal during the query does not move it.
+  ends the attempt as lost only when the error is a ClickHouse `BadResponse`
+  whose body begins `Code: 395. DB::Exception: lease expired: while executing
+  'FUNCTION throwIf(` (ClickHouse 26.6). The match is anchored to the start of
+  the body because a value is bound into the statement, and an analysis error
+  echoes the substituted statement anywhere in its text. A substring match
+  would let an insight value that carries the guard's words, or that carries
+  the whole refusal line inside a different error, end a live attempt as lost.
+  The real error would then be discarded and the job retried until it failed
+  as `lease_expired`. The lease is gone, so the attempt records nothing
+  further.
+  The deadline is the value copied before the query, so a renewal during the
+  query does not move it.
   The lease TTL is 30 seconds (inside the 1 to 3600 second grant range). The
   holder renews at half that interval. One missed renewal still leaves the
   lease valid; a second misses it and the next claim recovers the attempt.
