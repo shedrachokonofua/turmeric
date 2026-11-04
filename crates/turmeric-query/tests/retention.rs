@@ -1423,7 +1423,12 @@ async fn real_clickhouse_trends_week_buckets_start_at_local_midnight() {
     let buckets: Vec<(i64, Option<f64>)> = trends.series[0]
         .buckets
         .iter()
-        .map(|bucket| (bucket.start_ms, bucket.value.as_ref().and_then(|n| n.as_f64())))
+        .map(|bucket| {
+            (
+                bucket.start_ms,
+                bucket.value.as_ref().and_then(|n| n.as_f64()),
+            )
+        })
         .collect();
     assert_eq!(
         buckets,
