@@ -760,6 +760,8 @@ async fn a_cancelled_attempt_is_counted_once_across_runners() {
 #[tokio::test]
 async fn a_value_containing_the_guard_words_is_not_a_lost_lease() {
     let Some(world) = world().await else { return };
+    // ClickHouse evaluates the predicate per row, so the regex must see one.
+    seed(&world, "view").await;
     // A regex filter value is a query parameter. A pattern that does not
     // compile fails during execution, and ClickHouse quotes the substituted
     // pattern in that error. The words are the value, not the guard.
