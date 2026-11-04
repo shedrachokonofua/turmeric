@@ -281,6 +281,25 @@ async fn ensure_shared(admin: &Client, limits: Limits) -> Result<()> {
             .execute()
             .await?;
     }
+
+    // `SELECT ON *.*` would reach every other database and `system.*`, which
+    // spec §10 forbids (SELECT on `turmeric.*` only). Revoke it only when it
+    // exists, for the same reason as the `turmeric.*` revoke above.
+    let everything: u64 = admin
+        .query(
+            "SELECT count() FROM system.grants WHERE role_name = ? \
+             AND access_type = 'SELECT' AND database IS NULL \
+             AND table IS NULL AND is_partial_revoke = 0",
+        )
+        .bind(ROLE)
+        .fetch_one()
+        .await?;
+    if everything > 0 {
+        admin
+            .query(&format!("REVOKE SELECT ON *.* FROM {ROLE}"))
+            .execute()
+            .await?;
+    }
     // Source SELECT can authorize dictGet in ClickHouse 26.6, bypassing source
     // row policies. Only explicit grants on project-filtered dictionaries are
     // safe; deny both dictionary tables and their shared identity source.

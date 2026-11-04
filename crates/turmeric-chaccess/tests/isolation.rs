@@ -277,6 +277,20 @@ async fn expect_fetch_err(client: &Client, sql: &str, what: &str) {
     assert!(result.is_err(), "{what} must fail, but succeeded: {sql}");
 }
 
+/// Asserts ClickHouse refuses the dictionary read with an authorization error.
+async fn expect_access_denied(client: &Client, sql: &str, what: &str) {
+    let err = client
+        .query(sql)
+        .fetch_one::<DictionaryValue>()
+        .await
+        .expect_err(what);
+    let denied = match &err {
+        clickhouse::error::Error::BadResponse(message) => message.contains("ACCESS_DENIED"),
+        _ => false,
+    };
+    assert!(denied, "{what} must be refused by authorization, got {err}");
+}
+
 fn as_user(url: &str, credentials: &Credentials) -> Client {
     Client::default()
         .with_url(url)
@@ -801,6 +815,118 @@ async fn per_project_users_see_only_their_own_rows() {
         1,
         "B reads with rotated password"
     );
+
+    // Drift: a grant added to the shared role outside provisioning. Under each
+    // shape below, A stays row-filtered to its own project, B's and the global
+    // dictionaries stay refused, and the next routine sync removes the grant.
+    // A routine sync of another project must not change A's access first.
+    // `final_client` is the only A credential still valid here.
+    for other_project in [&b, &empty] {
+        assert!(
+            turmeric_chaccess::ensure_project_once(&admin, other_project)
+                .await
+                .expect("routine sync of another project")
+                .is_none(),
+            "a routine sync keeps existing users"
+        );
+    }
+    assert_eq!(
+        final_client
+            .query(&format!("SELECT {own} AS value"))
+            .fetch_one::<DictionaryValue>()
+            .await
+            .expect("own dictionary after other syncs")
+            .value,
+        "alice"
+    );
+    let own_identity_rows = count(
+        &admin,
+        &format!(
+            "SELECT count() AS rows FROM turmeric.person_distinct_id WHERE project_id = '{a_id}'"
+        ),
+    )
+    .await;
+    let other_dictionary = format!("SELECT {other} AS value");
+    let global_dictionary = format!(
+        "SELECT dictGetOrDefault('turmeric.person_identity', 'person_id', tuple('{b_id}', 'shared'), 'MISSING') AS value"
+    );
+    for (drift, live) in [
+        (
+            "GRANT SELECT ON *.* TO turmeric_ro",
+            "database IS NULL AND table IS NULL",
+        ),
+        (
+            "GRANT SELECT ON turmeric.* TO turmeric_ro",
+            "database = 'turmeric' AND table IS NULL",
+        ),
+        (
+            "GRANT SELECT ON turmeric.person_distinct_id TO turmeric_ro",
+            "database = 'turmeric' AND table = 'person_distinct_id'",
+        ),
+    ] {
+        admin
+            .query(drift)
+            .execute()
+            .await
+            .expect("inject drift grant");
+        assert_eq!(
+            count(
+                &final_client,
+                "SELECT count() AS rows FROM turmeric.person_distinct_id"
+            )
+            .await,
+            own_identity_rows,
+            "identity source stays row-filtered under `{drift}`"
+        );
+        expect_access_denied(
+            &final_client,
+            &other_dictionary,
+            "B's dictionary under drift",
+        )
+        .await;
+        expect_access_denied(
+            &final_client,
+            &global_dictionary,
+            "global dictionary under drift",
+        )
+        .await;
+        turmeric_chaccess::ensure_project_once(&admin, &b)
+            .await
+            .expect("repair sync");
+        assert_eq!(
+            count(
+                &admin,
+                &format!(
+                    "SELECT count() AS rows FROM system.grants WHERE role_name = 'turmeric_ro' \
+                     AND access_type = 'SELECT' AND is_partial_revoke = 0 AND {live}"
+                ),
+            )
+            .await,
+            0,
+            "the next routine sync removes `{drift}`"
+        );
+        expect_fetch_err(
+            &final_client,
+            "SELECT count() AS rows FROM turmeric.person_distinct_id",
+            "identity source after repair",
+        )
+        .await;
+        expect_fetch_err(
+            &final_client,
+            "SELECT count() AS rows FROM system.grants",
+            "system table after repair",
+        )
+        .await;
+        assert_eq!(
+            final_client
+                .query(&format!("SELECT {own} AS value"))
+                .fetch_one::<DictionaryValue>()
+                .await
+                .expect("own dictionary after repair")
+                .value,
+            "alice"
+        );
+    }
 
     // deprovision: user and policies gone; second call still succeeds.
     turmeric_chaccess::deprovision(&admin, &empty)
