@@ -408,9 +408,9 @@ fn parse(key: String, bytes: &[u8]) -> Result<Entry, Reason> {
         let Some(line) = token.get_dst_line().checked_add(1) else {
             continue;
         };
-        // The parser sorts tokens by generated position, so this pass yields
-        // ascending runs and ascending columns within a run.
-        debug_assert!(lines.last().is_none_or(|run| run.line < line));
+        // The parser sorts tokens by generated position, so a new line starts
+        // only after every earlier line, and columns within a run ascend.
+        debug_assert!(lines.last().is_none_or(|run| run.line <= line));
         if lines.last().is_none_or(|run| run.line != line) {
             lines.push(Line {
                 line,
