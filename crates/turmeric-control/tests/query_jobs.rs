@@ -718,10 +718,7 @@ async fn text_postgres_cannot_store_is_refused_or_failed_cleanly() {
     enqueue(&control, project).await;
     let leased = lease(&control, "runner-a", TTL).await;
     let failed = control
-        .complete_query_job(
-            leased,
-            QueryOutcome::Succeeded(json!({"rows": ["x\u{0}"]})),
-        )
+        .complete_query_job(leased, QueryOutcome::Succeeded(json!({"rows": ["x\u{0}"]})))
         .await
         .expect("a result jsonb cannot store completes the job as failed");
     assert_eq!(failed.state, QueryJobState::Failed);
