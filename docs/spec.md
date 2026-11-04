@@ -1755,8 +1755,11 @@ Real-service acceptance for this path lives in `crates/turmeric-api/tests/defini
   unit. The returning event is counted at an exact `dateDiff` of the retention unit from that anchor. ClickHouse 26.6 rejects `retention()` with an array of conditions (`NUMBER_OF_ARGUMENTS_DOESNT_MATCH`), so each offset is tested with `has` over the return offsets collected per actor, which is the same predicate `retention()` would apply. A returning event
   before the anchor does not count, including one earlier in the same unit.
   Bracket 0 is the start unit and counts every anchored actor. Empty `brackets`
-  reports every later unit whose start is still before `until`, so a cohort
-  near the end of the window has fewer brackets than an earlier one. Custom
+  reports every later unit up to the cohort's horizon, so a cohort near the end
+  of the window has fewer brackets than an earlier one. Counts exist only for
+  offsets through 63, so empty brackets over a window longer than 63 units are
+  an explicit Unsupported error, and the executor refuses a horizon past 63
+  rather than return a truncated matrix. Custom
   brackets are the validated strictly ascending offsets of at least 1, reported
   after bracket 0 and measured from the cohort unit rather than from the first
   custom offset; an offset nobody returned on is present with zero persons.
@@ -1806,7 +1809,9 @@ Real-service acceptance for this path lives in `crates/turmeric-api/tests/defini
   returning; activity only before that classifies a later appearance as
   resurrecting rather than new. A partial trailing interval is included. An
   interval nobody occupied is present with every count zero. Identity and the
-  group-aggregation error match retention.
+  group-aggregation error match retention. Buckets are the Trends keys: an hour
+  is an elapsed hour across DST, and a day, week or month is a project-timezone
+  calendar unit, so a DST gap at local midnight does not shift a day.
 
   The result is `QueryResult::Lifecycle(LifecycleResult)`, serialized without an
   envelope as `{"intervals":[{"start_ms", "new", "returning", "resurrecting",
