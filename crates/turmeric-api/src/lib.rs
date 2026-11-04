@@ -7,6 +7,7 @@ mod definitions;
 pub mod edge;
 pub mod events;
 pub mod replay;
+mod replay_shred;
 pub mod sourcemaps;
 
 use std::net::SocketAddr;
@@ -38,6 +39,10 @@ pub struct AppState {
     /// Project KEKs that unwrap session DEKs. `None` when replay is off.
     /// Lookups run per request; unwrapped DEKs are not retained.
     pub kek_lookup: Option<turmeric_protocol::replay::KekLookup>,
+    /// Core NATS client that publishes a shred notice to every ingest replica.
+    /// `None` in tests that do not exercise replay deletion; production always
+    /// connects, because the API role and the ingest role do not share a process.
+    pub nats: Option<async_nats::Client>,
 }
 
 /// Everything the API role needs to start.
@@ -48,6 +53,8 @@ pub struct ServeSettings {
     pub clickhouse: clickhouse::Client,
     pub objects: Option<turmeric_objects::Storage>,
     pub kek_lookup: Option<turmeric_protocol::replay::KekLookup>,
+    /// NATS url from `[nats]`. Shred notices go here; ingest subscribes.
+    pub nats_url: String,
 }
 
 /// Binds `listen` and serves until `shutdown` resolves. The bind is the first
@@ -58,6 +65,9 @@ pub async fn serve(
 ) -> anyhow::Result<()> {
     use anyhow::Context as _;
     let listen = settings.listen;
+    let nats = async_nats::connect(&settings.nats_url)
+        .await
+        .with_context(|| format!("connecting to NATS at {}", settings.nats_url))?;
     let state = AppState {
         control: settings.control,
         sdk: settings.sdk,
@@ -65,6 +75,7 @@ pub async fn serve(
         metrics: turmeric_telemetry::metrics(),
         objects: settings.objects,
         kek_lookup: settings.kek_lookup,
+        nats: Some(nats),
     };
     let listener = tokio::net::TcpListener::bind(listen)
         .await

@@ -486,7 +486,32 @@ Replay lifecycle:
   it. An evicted or expired entry is a new admission; durable accounting-owner
   metadata and the evaluator's retained request decision still keep a changed
   payload a conflict, and neither eviction nor expiry releases an outstanding
-  accounting reservation.
+  accounting reservation. `DELETE …/replay` runs in the API role and cannot
+  see this budget. After the tombstone and key delete it commits its audit
+  row, then publishes `turmeric.replay.shred` (core NATS, not the ingest
+  stream) naming the ClickHouse project and session; the publish is bounded
+  by a short timeout, so a disconnected NATS cannot hold the route, its
+  pooled connection or the audit transaction. Each ingest replica subscribes
+  and drops that session's retained replay entries from its own budget,
+  including entries admitted while the notice is in flight, and reports
+  `turmeric.ingest.quota_retained_bytes`. To catch an admission already
+  preparing, each replica counts in-flight admissions per session — ids-only
+  coordination state bounded by live admissions, like the per-chunk publication
+  locks, not retained metadata; a cancelled admission (client disconnect)
+  releases its registration when its future is dropped, including any flagged
+  eviction — and a notice flags the admissions
+  registered at that moment. An admission that was flagged drops the
+  session's retained entries after inserting its own, so neither the shared
+  budget nor LRU order can lose the shred; the flag disappears when the last
+  registered admission finishes and a notice leaves no state of its own. The
+  notice carries no fingerprint, chunk body or key. A replica that misses it
+  keeps the entries until they expire; that is the same admission as an
+  ordinary eviction, and the evaluator's reservation is not released.
+  The same holds for an admission that starts after the notice: it is not
+  flagged, so the storage check that finds the tombstone drops the session's
+  entries, including its own. A chunk refused by its quota decision never
+  reaches storage and keeps its decision record until expiry; it holds no
+  plaintext or key. Batch and record entries are not removed.
 - Before writes, HEAD recovers the exact ciphertext size and assets whose
   accounting-owner metadata names this chunk. Reserve ciphertext (plaintext
   length + 28 when absent), owned assets, and every absent asset. This is an
