@@ -256,7 +256,7 @@ fn totals(result: &TrendsResult) -> Vec<(String, f64)> {
                     bucket
                         .value
                         .as_ref()
-                        .and_then(Value::as_f64)
+                        .and_then(serde_json::Number::as_f64)
                         .expect("numeric bucket")
                 })
                 .sum();
