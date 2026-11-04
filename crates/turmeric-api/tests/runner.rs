@@ -847,3 +847,56 @@ async fn a_value_shaped_like_the_guard_refusal_is_not_a_lost_lease() {
     );
     assert_eq!(lost, 0, "a value cannot forge the guard's refusal");
 }
+
+/// Polls a job until it reaches `state`, failing after `deadline`.
+async fn wait_until_state(world: &World, job_id: Uuid, state: QueryJobState) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let job = world
+            .control
+            .query_job(world.project_id, job_id)
+            .await
+            .expect("job");
+        if job.state == state {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "job never reached {}; it is {}",
+            state.as_str(),
+            job.state.as_str()
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+#[tokio::test]
+async fn run_wakes_on_a_notification_instead_of_waiting_out_the_poll() {
+    let Some(world) = world().await else { return };
+    seed(&world, "view").await;
+    let first = enqueue(&world, trends("view")).await;
+    let (stop, mut stop_rx) = tokio::sync::watch::channel(false);
+    let executor = runner(&world);
+    let handle = tokio::spawn(async move {
+        executor
+            .run(async move {
+                let _ = stop_rx.changed().await;
+            })
+            .await;
+    });
+    // The first job is claimed as the loop starts.
+    wait_until_state(&world, first, QueryJobState::Succeeded).await;
+    // The loop is idle. Let one poll interval pass so its timer restarts from
+    // a known phase: without the listener, the next claim would then wait
+    // nearly the whole interval again.
+    tokio::time::sleep(runner::POLL_INTERVAL + Duration::from_millis(200)).await;
+    let second = enqueue(&world, trends("view")).await;
+    let started = Instant::now();
+    wait_until_state(&world, second, QueryJobState::Succeeded).await;
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "the notification wakes the claim loop, not the poll"
+    );
+    let _ = stop.send(true);
+    let _ = handle.await;
+}

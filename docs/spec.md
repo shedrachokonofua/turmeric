@@ -1646,8 +1646,15 @@ Real-service acceptance for this path lives in `crates/turmeric-api/tests/defini
   The lease TTL is 30 seconds (inside the 1 to 3600 second grant range). The
   holder renews at half that interval. One missed renewal still leaves the
   lease valid; a second misses it and the next claim recovers the attempt.
-  Before every claim the executor drains `next_orphan_query`, which lists an
-  orphan only once `orphan_not_before` has passed (§8.3). It runs
+  The claim loop itself waits on `query_job_listener`, not on a timer: an
+  enqueue, a completion, a cancellation, an orphan acknowledgement, a recovery
+  and a cap change each wake it at once, so a freed slot is refilled and an
+  idle job starts immediately. `POLL_INTERVAL` (2 seconds) is only the wait
+  timeout: the listener is reconnected whenever its connection is lost, and
+  while it cannot connect the timeout alone bounds the wait, so the loop
+  degrades to polling and never stalls. Before every claim the executor
+  drains `next_orphan_query`, which lists an orphan only once
+  `orphan_not_before` has passed (§8.3). It runs
   `KILL QUERY WHERE query_id = '<orphan>' SYNC` on the writer client (a
   reader cannot, because `readonly = 1`), then reads `system.processes`. Only
   an empty read acknowledges the orphan with `acknowledge_orphan_query`. The

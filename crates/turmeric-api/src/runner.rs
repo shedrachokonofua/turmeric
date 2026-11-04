@@ -21,7 +21,9 @@ use serde::Deserialize;
 use tokio::sync::{Notify, watch};
 use tracing::Instrument as _;
 use turmeric_chaccess::ReaderFactory;
-use turmeric_control::{Control, Error, QueryJob, QueryLease, QueryOutcome, QueryProblem};
+use turmeric_control::{
+    Control, Error, PgListener, QueryJob, QueryLease, QueryOutcome, QueryProblem,
+};
 use turmeric_query::{CompileContext, Insight, ResolveError, compile_resolved, is_lease_expired};
 use turmeric_telemetry::Metrics;
 use uuid::Uuid;
@@ -29,8 +31,11 @@ use uuid::Uuid;
 /// Lease length for an attempt. Renewal happens at half of this, so one
 /// missed heartbeat still leaves the lease valid.
 pub const DEFAULT_LEASE_TTL: Duration = Duration::from_secs(30);
-/// How often a runner with nothing to do looks again. Notifications are not
-/// delivered while the listener is down, so this is the recovery bound.
+/// How long `idle` waits for a notification before polling anyway. A
+/// notification (enqueue, completion, cancellation, orphan acknowledgement,
+/// recovery, cap change) wakes the loop at once; this timeout is the recovery
+/// bound, because notifications are not delivered while the listener's
+/// connection is down.
 pub const POLL_INTERVAL: Duration = Duration::from_secs(2);
 /// How long a kill is retried. A query can still be in flight when the first
 /// `KILL QUERY` runs.
@@ -111,6 +116,10 @@ impl Runner {
         mut stop: watch::Receiver<bool>,
         running: Arc<tokio::sync::Mutex<Vec<Inflight>>>,
     ) {
+        // A claim that finds nothing waits on the channel, not on the poll
+        // interval. The listener is reconnected inside `idle` whenever it is
+        // down, so a lost connection degrades to polling, never to a stall.
+        let mut listener = self.control.query_job_listener().await.ok();
         loop {
             if *stop.borrow() {
                 return;
@@ -140,21 +149,59 @@ impl Runner {
                         table.lock().await.retain(|row| row.query_id != query_id);
                     });
                 }
-                Ok(None) => self.idle(&mut stop).await,
+                Ok(None) => self.idle(&mut stop, &mut listener).await,
                 Err(error) => {
                     tracing::warn!(error = %error, "query runner: claim failed");
-                    self.idle(&mut stop).await;
+                    self.idle(&mut stop, &mut listener).await;
                 }
             }
         }
     }
 
-    async fn idle(&self, stop: &mut watch::Receiver<bool>) {
-        tokio::select! {
-            result = stop.changed() => {
-                let _ = result;
+    /// Waits for the next query-job notification, or for `POLL_INTERVAL`.
+    /// Enqueue, completion, cancellation, orphan acknowledgement, recovery
+    /// and cap changes all notify, so a freed slot or a new job is claimed at
+    /// once instead of after the poll. A listener that is down is reconnected
+    /// here; while it cannot connect, the timeout alone bounds the wait, which
+    /// is why the loop never stalls on a lost connection.
+    async fn idle(&self, stop: &mut watch::Receiver<bool>, listener: &mut Option<PgListener>) {
+        if listener.is_none() {
+            *listener = self.control.query_job_listener().await.ok();
+        }
+        let mut listener_failed = false;
+        if let Some(listener) = listener.as_mut() {
+            tokio::select! {
+                result = stop.changed() => {
+                    let _ = result;
+                }
+                result = listener.recv() => match result {
+                    Ok(_) => {}
+                    Err(error) => {
+                        tracing::warn!(
+                            error = %error,
+                            "query runner: listener failed; polling until it reconnects"
+                        );
+                        // The connection is gone, so no notification can
+                        // arrive. Keep this wait to the poll interval rather
+                        // than returning at once and busy-looping the claim.
+                        tokio::time::sleep(POLL_INTERVAL).await;
+                        listener_failed = true;
+                    }
+                },
+                () = tokio::time::sleep(POLL_INTERVAL) => {}
             }
-            () = tokio::time::sleep(POLL_INTERVAL) => {}
+        } else {
+            tokio::select! {
+                result = stop.changed() => {
+                    let _ = result;
+                }
+                () = tokio::time::sleep(POLL_INTERVAL) => {}
+            }
+        }
+        if listener_failed {
+            // Drop it so the next wait reconnects, rather than recv-ing on a
+            // dead connection forever.
+            *listener = None;
         }
     }
 
