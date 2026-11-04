@@ -200,6 +200,9 @@ impl CompiledLifecycle {
         &self,
         reader: &clickhouse::Client,
     ) -> Result<LifecycleResult, clickhouse::error::Error> {
+        if std::env::var("TURMERIC_DEBUG_LIFECYCLE").is_ok() {
+            eprintln!("LIFECYCLE_SQL {}", self.sql);
+        }
         let rows = reader_query(reader, &self.sql, &self.parameters)
             .fetch_all::<LifecycleRow>()
             .await?;

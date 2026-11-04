@@ -801,36 +801,3 @@ async fn real_clickhouse_virtual_and_action_actors() {
     };
     assert_eq!(isolated.cohorts[0].size, 1);
 }
-
-#[tokio::test]
-async fn debug_lifecycle_rows() {
-    let Some((url, admin)) = services().await else { return };
-    let _services = SERVICES.lock().await;
-    let (project, reader) = provision(&admin, &url, "life-debug").await;
-    let at = |day: &str| -> DateTime<Utc> { day.parse().unwrap() };
-    let none = json!({});
-    seed(&admin, &[
-        seeded(&project, "old", 1, "seen", at("2026-03-10T08:00:00Z"), &none, &none),
-        seeded(&project, "old", 2, "seen", at("2026-03-31T08:00:00Z"), &none, &none),
-        seeded(&project, "back", 3, "seen", at("2026-03-24T08:00:00Z"), &none, &none),
-        seeded(&project, "back", 4, "seen", at("2026-04-07T08:00:00Z"), &none, &none),
-        seeded(&project, "fresh", 5, "seen", at("2026-03-31T09:00:00Z"), &none, &none),
-        seeded(&project, "fresh", 6, "seen", at("2026-04-07T09:00:00Z"), &none, &none),
-        seeded(&project, "gone", 7, "seen", at("2026-03-31T10:00:00Z"), &none, &none),
-    ]).await;
-    let input = document(lifecycle("seen"), "2026-03-29T22:00:00Z", "2026-04-12T22:00:00Z", "week");
-    let compiled = compile(&input, context(&project, "Europe/Berlin", "2026-04-06T10:00:00Z")).unwrap();
-    let sql = compiled.sql().replacen(
-        "SELECT bucket, toInt64(countIf(status = 'new')) AS new",
-        "SELECT person, bucket, status FROM (SELECT person, bucket, status",
-    );
-    let mut query = reader.query(&format!("{sql})"));
-    for (name, value) in compiled.parameters() {
-        query = query.with_setting(format!("param_{name}"), value.transport());
-    }
-    #[derive(clickhouse::Row, serde::Deserialize, Debug)]
-    struct StatusRow { person: String, bucket: i64, status: String }
-    for row in query.fetch_all::<StatusRow>().await.unwrap() {
-        println!("{} {} {}", row.person, row.bucket, row.status);
-    }
-}
