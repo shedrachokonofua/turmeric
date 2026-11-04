@@ -16,7 +16,9 @@ use bytes::Bytes;
 use chrono::Utc;
 use serde_json::{Value, json};
 use turmeric_control::{NewQueryJob, Principal, QueryJob, QueryJobState, Role, Scope};
-use turmeric_query::{CompileContext, InsightError, InsightProblem, ResolveError, compile_resolved};
+use turmeric_query::{
+    CompileContext, InsightError, InsightProblem, ResolveError, compile_resolved,
+};
 use uuid::Uuid;
 
 use crate::{AppState, Problem, problem_document, runner};
@@ -24,7 +26,10 @@ use crate::{AppState, Problem, problem_document, runner};
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/v1/projects/{project}/queries", post(submit))
-        .route("/api/v1/projects/{project}/queries/{id}", get(read).delete(cancel))
+        .route(
+            "/api/v1/projects/{project}/queries/{id}",
+            get(read).delete(cancel),
+        )
 }
 
 /// `POST /api/v1/projects/{project}/queries`. The body is an insight. A document
@@ -121,7 +126,10 @@ fn params<T>(path: Result<Path<T>, PathRejection>) -> Result<T, Problem> {
 /// The 400 response for an insight the compiler refuses. The body is the
 /// insight problem, whose `type` names the rule that failed.
 fn insight_problem(error: &InsightError) -> Response {
-    problem_document(StatusCode::BAD_REQUEST, InsightProblem::from(error).to_body())
+    problem_document(
+        StatusCode::BAD_REQUEST,
+        InsightProblem::from(error).to_body(),
+    )
 }
 
 /// Who asked, in the `kind:id` form the audit log uses for actors.

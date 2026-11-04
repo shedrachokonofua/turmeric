@@ -613,16 +613,14 @@ pub async fn kill_on(writer: &clickhouse::Client, query_id: &str) -> bool {
     let statement = format!("KILL QUERY WHERE query_id = '{query_id}' SYNC");
     let mut reason = String::new();
     for _ in 0..KILL_ATTEMPTS {
-        reason = match tokio::time::timeout(
-            Duration::from_secs(1),
-            writer.query(&statement).execute(),
-        )
-        .await
-        {
-            Ok(Ok(())) => "system.processes still lists the query".to_owned(),
-            Ok(Err(error)) => format!("KILL QUERY failed: {error}"),
-            Err(_) => "KILL QUERY timed out".to_owned(),
-        };
+        reason =
+            match tokio::time::timeout(Duration::from_secs(1), writer.query(&statement).execute())
+                .await
+            {
+                Ok(Ok(())) => "system.processes still lists the query".to_owned(),
+                Ok(Err(error)) => format!("KILL QUERY failed: {error}"),
+                Err(_) => "KILL QUERY timed out".to_owned(),
+            };
         match listed_on(writer, query_id).await {
             Some(false) => return true,
             Some(true) => {}
