@@ -1478,6 +1478,52 @@ async fn real_clickhouse_stickiness_local_calendar_bounds() {
 }
 
 #[tokio::test]
+async fn real_clickhouse_lifecycle_mid_week_since_matches_monday_since() {
+    let Some((url, admin)) = services().await else {
+        return;
+    };
+    let _services = SERVICES.lock().await;
+    let (mid, mid_reader) = provision(&admin, &url, "life-mid").await;
+    seed(
+        &admin,
+        &[
+            // The Berlin week of Monday 2026-03-02 holds p, q and r. The week of
+            // Monday 2026-03-09 holds p and q again.
+            row(&mid, "p", 5, "seen", "2026-03-02T10:00:00Z"),
+            row(&mid, "q", 6, "seen", "2026-03-02T10:00:00Z"),
+            row(&mid, "r", 7, "seen", "2026-03-02T10:00:00Z"),
+            row(&mid, "p", 8, "seen", "2026-03-10T10:00:00Z"),
+            row(&mid, "q", 9, "seen", "2026-03-10T10:00:00Z"),
+        ],
+    )
+    .await;
+    // since is Wednesday 2026-03-04 local, inside the Mar 2 week, which is read
+    // as the previous interval but not displayed. The result must match the
+    // Monday since that starts the Mar 9 week.
+    let expected = vec![
+        (ms("2026-03-08T23:00:00Z"), 0, 2, 0, -1),
+        (ms("2026-03-15T23:00:00Z"), 0, 0, 0, -2),
+    ];
+    let mid_week = document(
+        lifecycle("seen"),
+        "2026-03-03T23:00:00Z",
+        "2026-03-18T12:00:00Z",
+        "week",
+    );
+    let result = lifecycle_result(&mid_week, &mid, &mid_reader, BERLIN).await;
+    assert_eq!(lifecycle_rows(&result), expected);
+
+    let monday = document(
+        lifecycle("seen"),
+        "2026-03-08T23:00:00Z",
+        "2026-03-18T12:00:00Z",
+        "week",
+    );
+    let result = lifecycle_result(&monday, &mid, &mid_reader, BERLIN).await;
+    assert_eq!(lifecycle_rows(&result), expected);
+}
+
+#[tokio::test]
 async fn real_clickhouse_trends_week_buckets_start_at_local_midnight() {
     let Some((url, admin)) = services().await else {
         return;
