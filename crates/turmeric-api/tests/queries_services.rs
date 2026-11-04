@@ -170,10 +170,7 @@ async fn readers(world: &World, tenants: &[&Tenant]) -> ReaderFactory {
         let credentials = turmeric_chaccess::ensure_project(&world.admin, &tenant.project)
             .await
             .expect("reader user");
-        projects.insert(
-            tenant.ch.clone(),
-            json!({"password": credentials.password}),
-        );
+        projects.insert(tenant.ch.clone(), json!({"password": credentials.password}));
     }
     let document = json!({"projects": projects}).to_string();
     let manifest = ReaderManifest::parse(document.as_bytes()).expect("reader manifest");
@@ -483,7 +480,14 @@ async fn invalid_and_unsupported_insights_are_400_problems_and_queue_nothing() {
         (missing_definition.to_string(), "unknown-definition"),
     ];
     for (body, code) in cases {
-        let reply = send(server.addr, "POST", &queries(&tenant), Some(&tenant.token), &body).await;
+        let reply = send(
+            server.addr,
+            "POST",
+            &queries(&tenant),
+            Some(&tenant.token),
+            &body,
+        )
+        .await;
         assert_eq!(reply.status, 400, "{code}: {}", reply.text());
         assert_eq!(
             reply.header("content-type").as_deref(),
@@ -526,9 +530,10 @@ async fn a_cancelled_slow_query_leaves_system_processes_and_stays_cancelled() {
 
     let cancelled = send(server.addr, "DELETE", &job, Some(&tenant.token), "").await;
     assert_eq!(cancelled.status, 204, "{}", cancelled.text());
-    wait_for("the cancelled query to leave system.processes", async || {
-        running(&world.admin, &user).await == 0
-    })
+    wait_for(
+        "the cancelled query to leave system.processes",
+        async || running(&world.admin, &user).await == 0,
+    )
     .await;
 
     tokio::time::sleep(Duration::from_secs(2)).await;
@@ -678,7 +683,10 @@ async fn a_crashed_runners_lease_expires_and_its_job_recovers() {
         .query_job(tenant.id, job.id)
         .await
         .expect("job");
-    assert_eq!(recovered.attempts, 2, "the expired lease was re-leased once");
+    assert_eq!(
+        recovered.attempts, 2,
+        "the expired lease was re-leased once"
+    );
     server.finish().await;
 }
 
@@ -693,14 +701,7 @@ async fn another_projects_token_gets_404_for_a_job() {
     let server = start(&world, readers).await;
 
     let id = submit(&server, &a, &trends("view")).await;
-    let foreign = send(
-        server.addr,
-        "GET",
-        &job_path(&a, &id),
-        Some(&b.token),
-        "",
-    )
-    .await;
+    let foreign = send(server.addr, "GET", &job_path(&a, &id), Some(&b.token), "").await;
     assert_eq!(foreign.status, 404, "B reads A's job through A's path");
     let foreign = send(
         server.addr,
@@ -711,14 +712,7 @@ async fn another_projects_token_gets_404_for_a_job() {
     )
     .await;
     assert_eq!(foreign.status, 404, "B cancels A's job through A's path");
-    let under_b = send(
-        server.addr,
-        "GET",
-        &job_path(&b, &id),
-        Some(&b.token),
-        "",
-    )
-    .await;
+    let under_b = send(server.addr, "GET", &job_path(&b, &id), Some(&b.token), "").await;
     assert_eq!(under_b.status, 404, "B reads A's job through B's path");
     let under_b = send(
         server.addr,
@@ -771,7 +765,10 @@ async fn a_scan_limit_violation_is_a_failed_problem() {
     assert_eq!(problem["code"], "scan_limit");
     assert_eq!(problem["status"], 422);
     assert!(
-        !problem["detail"].as_str().unwrap_or_default().contains("view"),
+        !problem["detail"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("view"),
         "the problem quotes neither the insight nor the SQL"
     );
     server.finish().await;
@@ -791,13 +788,7 @@ async fn query_scopes_gate_submission_and_cancellation() {
         vec![Scope::ProjectsRead, Scope::EventsRead],
     )
     .await;
-    let read_only = issue(
-        &world,
-        tenant.org,
-        Some(tenant.id),
-        vec![Scope::QueryRead],
-    )
-    .await;
+    let read_only = issue(&world, tenant.org, Some(tenant.id), vec![Scope::QueryRead]).await;
 
     let refused = send(
         server.addr,
