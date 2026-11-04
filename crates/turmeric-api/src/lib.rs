@@ -6,6 +6,7 @@ pub mod control;
 mod definitions;
 pub mod edge;
 pub mod events;
+mod queries;
 pub mod replay;
 mod replay_shred;
 pub mod runner;
@@ -302,16 +303,24 @@ impl IntoResponse for Problem {
             "status": self.status.as_u16(),
             "detail": self.detail,
         });
-        let mut response = (self.status, axum::Json(body)).into_response();
-        response.headers_mut().insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/problem+json"),
-        );
-        if self.status == StatusCode::UNAUTHORIZED {
+        let unauthorized = self.status == StatusCode::UNAUTHORIZED;
+        let mut response = problem_document(self.status, body);
+        if unauthorized {
             response
                 .headers_mut()
                 .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
         }
         response
     }
+}
+
+/// An `application/problem+json` response whose body is already a complete
+/// RFC 9457 document: an insight problem, or a failed job's stored problem.
+pub(crate) fn problem_document(status: StatusCode, body: serde_json::Value) -> Response {
+    let mut response = (status, axum::Json(body)).into_response();
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/problem+json"),
+    );
+    response
 }

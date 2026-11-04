@@ -838,10 +838,9 @@ Docker build context.
 Implemented in M4: orgs, members and the four roles, hashed API tokens,
 signing keys with rotation and explicit revocation, database edge credentials,
 per-project settings (retention, quotas, token TTL), the audit log, daily
-usage, and the ClickHouse read-only users. Still ahead, each named with the
-milestone that owns it: OIDC login (M6), SCIM (M6), property-level access and
-data views (M5), the query-job HTTP API and ClickHouse executor (M5, built on
-the queue below), and
+usage, the ClickHouse read-only users, and the query-job queue, HTTP routes and
+executor (§8.3, §11). Still ahead, each named with the milestone that owns it:
+OIDC login (M6), SCIM (M6), property-level access and data views (M5), and
 scanners, scouts, insights, dashboards, cohorts and the LLM policy (M6–M8).
 
 Definitions are authoritative in Postgres (`003_definitions.sql`), with stable UUIDs and project/kind/name keys. `GET /api/v1/projects/{project UUID}/definitions/{kind}` lists active definitions; `GET`, `PUT`, and `DELETE` on `/{name}` read, replace, and tombstone a definition. Kinds are `virtual-events`, `property-rules`, `lookup-tables`, and `endpoint-patterns`; endpoint patterns use the pattern as the URL-encoded name and accept exactly `{}` as their definition. Reads require `definition:read` and viewer; writes require `definition:write` and member. Project resolution conceals tenant and token-pin mismatches. PUT accepts `{ "definition": { ... }, "rows": { "key": <typed value> } }`; rows default to empty and are only allowed for lookup tables. PUT validates the closed types and semantics described in §11, returning RFC 9457 `application/problem+json` with status 400 on invalid input. The generated `spec/definition.schema.json` describes document alternatives; the URL kind selects the permitted alternative. Expansion remains compiler work, not CRUD.
@@ -857,8 +856,8 @@ Mirrors are the only definition source the query compiler reads, so definition c
 
 **Query jobs (M5-13a).** The durable queue behind async insight queries is a
 `turmeric-control` library in `query_jobs.rs`. Its executor is the API role
-(below, "Query execution"); the HTTP routes that enqueue jobs are separate
-M5 work. Migration `005_query_jobs.sql`
+(below, "Query execution"); its HTTP routes are in "Query-job HTTP API" below.
+Migration `005_query_jobs.sql`
 adds `query_jobs`, `query_scheduler` (a singleton holding the global cap and a
 lease-grant counter), `query_project_turns` (each project's last grant) and
 `project_settings.max_concurrent_queries`.
@@ -1053,7 +1052,7 @@ enforcement are implemented (M4-09). Spike detection remains future work. Hard
 caps are the four `max_*_per_day` settings enforced at ingest. The
 query-compiler guard, property-level access and data views (M5), scanners and
 the LLM policy (M6–M8). The query-job queue, with fair scheduling across
-projects, leases and caps, is in §8.3; its HTTP API and executor land in M5.
+projects, leases and caps, is in §8.3; its HTTP API and executor are in §11.
 
 
 `turmeric bootstrap clickhouse-sync` applies the ClickHouse schema and provisions
@@ -1167,6 +1166,8 @@ All paths below are relative to `/api/v1`; identifiers are UUIDs except member
 | `/projects/{project}/edge-credentials/{id}` | DELETE revoke immediately |
 | `/projects/{project}/usage` | GET daily usage (`metering:read`) |
 | `/orgs/{org}/audit` | GET JSON array or `format=ocsf` JSONL |
+| `/projects/{project}/queries` | POST insight (`query:read`): 202 with the job, or the 400 insight problem |
+| `/projects/{project}/queries/{id}` | GET state, result, or the failed job's problem (`query:read`); DELETE cancels (`query:write`) |
 
 Lists are JSON arrays; creates return 201, updates and revocations return 204
 (org PATCH returns the updated org). Project GET/create return `project`,
@@ -1707,6 +1708,43 @@ Real-service acceptance for this path lives in `crates/turmeric-api/tests/defini
   the attempt would stay entered across its awaits. No label or span field
   carries the project, the principal, the insight or the query id. This item
   does not add the result cache.
+- **Query-job HTTP API** (M5-13c). Three routes under `/api/v1/projects/{project}`,
+  where `{project}` is the database UUID resolved like the other project routes:
+  `POST /queries`, `GET /queries/{id}` and `DELETE /queries/{id}`. Scopes are
+  `query:read` (viewer) for submit and read, and `query:write` (member) for
+  cancel, both added by `007_query_scopes.sql`. A missing scope is 403; a
+  cross-tenant or pin mismatch is 404, and so is a job of another project, as for
+  definitions.
+  - Submit takes the body as an insight, parses it with `turmeric_query::parse` and
+    compiles it with `compile_resolved` against the project's reader, stored
+    timezone and one UTC instant. A malformed document, a version or validation
+    failure, an unsupported kind or an unknown definition is 400 with the insight
+    problem (`type` `urn:turmeric:insight:<code>`), and nothing is queued. A
+    project with no mounted reader, or a definition mirror that cannot be read, is
+    500 with the generic query failure. Otherwise the job is queued and the 202
+    carries its `Location` and the envelope `{id, state, created_at, started_at,
+    finished_at}`, where `state` is `queued`.
+  - GET answers 200 with that envelope while the job is queued or running. A
+    succeeded job adds `result`, the `QueryResult` JSON unchanged. A cancelled job
+    has no result. A failed job answers with its stored RFC 9457 problem as the
+    body, under the problem's own status: `scan_limit` and `execution_time` are 422,
+    `lease_expired` is 500, and the content type is `application/problem+json`.
+  - DELETE cancels a queued or running job and returns 204. Cancelling a cancelled
+    job changes nothing. A succeeded or failed job is 409. When the job still has
+    an orphan, the request runs `KILL QUERY` for that id through the writer at
+    once (`runner::kill_on`), so the query stops without waiting for its holder's
+    next heartbeat. The orphan drain still acknowledges the kill after the fence,
+    so the slot is released only once the kill is confirmed.
+  - Execution stays in the runner of the same API process. The routes dispatch on
+    nothing but `compile_resolved`, so an insight kind compiled later is accepted
+    and run without change.
+  - Real-service acceptance is `crates/turmeric-api/tests/queries_services.rs`. It
+    starts `turmeric_api::serve` on a TCP port and checks each response above:
+    submit against the library result, the 400 problems with no job row, a
+    cancelled ClickHouse query that leaves `system.processes` and stays cancelled,
+    the per-project cap with another project served, a crashed lease recovered
+    after expiry, cross-project 404s, a scan-limit failed problem, and scope
+    gating.
 - **API rules for IaC**: every UI action is an API resource; stable IDs plus slugs; idempotent `PUT`; `If-Match` ETags; import by ID; write-only secrets; `managed_by` (resources owned by IaC are read-only in the UI); OpenAPI generated with `utoipa` into `spec/openapi.json`; RFC 9457 errors.
 - **Raw SQL** (editor, Grafana datasource): runs as the tenant's ClickHouse user
   from the same mounted `ReaderFactory`, never the writer.

@@ -72,7 +72,7 @@ else
 
     turmeric bootstrap edge-credential create --project "$project_id" --name dev
     turmeric bootstrap api-token create --org "$org" --actor platform \
-        --scopes projects:read,projects:write,events:read,replay:read,replay:shred,sourcemaps:write,members:write,tokens:write,audit:read,metering:read,definition:read,definition:write \
+        --scopes projects:read,projects:write,events:read,replay:read,replay:shred,sourcemaps:write,members:write,tokens:write,audit:read,metering:read,definition:read,definition:write,query:read,query:write \
         --role owner
 fi
 

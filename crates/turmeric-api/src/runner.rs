@@ -225,58 +225,9 @@ impl Runner {
         Ok(())
     }
 
-    /// `KILL QUERY WHERE query_id = '<id>' SYNC`, retried until a read of
-    /// `system.processes` no longer lists the id. Returns `true` only on that
-    /// read. A denied kill (the writer lacks `KILL QUERY`), an unreadable list,
-    /// or a query still listed after every retry returns `false`. The id is
-    /// `turmeric-` plus 32 hex digits, the form a lease grant writes, so it is
-    /// safe to interpolate; any other id is refused and returns `false`.
+    /// `KILL QUERY` for `query_id` on the writer. See [`kill_on`].
     pub async fn kill(&self, query_id: &str) -> bool {
-        if !valid_query_id(query_id) {
-            tracing::warn!("query runner: refused to kill a query id that is not a lease id");
-            return false;
-        }
-        let statement = format!("KILL QUERY WHERE query_id = '{query_id}' SYNC");
-        let mut reason = String::new();
-        for _ in 0..KILL_ATTEMPTS {
-            reason = match tokio::time::timeout(
-                Duration::from_secs(1),
-                self.writer.query(&statement).execute(),
-            )
-            .await
-            {
-                Ok(Ok(())) => "system.processes still lists the query".to_owned(),
-                Ok(Err(error)) => format!("KILL QUERY failed: {error}"),
-                Err(_) => "KILL QUERY timed out".to_owned(),
-            };
-            match self.listed(query_id).await {
-                Some(false) => return true,
-                Some(true) => {}
-                None => reason = "system.processes could not be read".to_owned(),
-            }
-            tokio::time::sleep(KILL_INTERVAL).await;
-        }
-        tracing::warn!(reason = %reason, "query runner: query not confirmed killed");
-        false
-    }
-
-    /// Whether `system.processes` lists `query_id`. `None` when the list cannot
-    /// be read, which is never taken as proof that the query is gone.
-    async fn listed(&self, query_id: &str) -> Option<bool> {
-        #[derive(Deserialize, clickhouse::Row)]
-        struct Present {
-            present: u8,
-        }
-        self.writer
-            .query(
-                "SELECT toUInt8(count() > 0) AS present FROM system.processes WHERE query_id = {id:String}",
-            )
-            .with_setting("param_id", query_id)
-            .fetch_optional::<Present>()
-            .await
-            .ok()
-            .flatten()
-            .map(|row| row.present == 1)
+        kill_on(&self.writer, query_id).await
     }
 
     async fn execute_attempt(
@@ -642,6 +593,64 @@ fn valid_query_id(query_id: &str) -> bool {
     hex.len() == 32 && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+/// `KILL QUERY WHERE query_id = '<id>' SYNC` on `writer`, retried until a read
+/// of `system.processes` no longer lists the id. Returns `true` only on that
+/// read. A denied kill (the writer lacks `KILL QUERY`), an unreadable list, or a
+/// query still listed after every retry returns `false`. The id is `turmeric-`
+/// plus 32 hex digits, the form a lease grant writes, so it is safe to
+/// interpolate; any other id is refused and returns `false`.
+///
+/// A `true` result means the query is not running now. It does not mean the
+/// query can never start: a holder may still send it before its lease deadline,
+/// so only the orphan drain acknowledges a job, after the fence. A cancelling
+/// request may call this at once; a kill before the fence only stops an early
+/// start sooner.
+pub async fn kill_on(writer: &clickhouse::Client, query_id: &str) -> bool {
+    if !valid_query_id(query_id) {
+        tracing::warn!("query runner: refused to kill a query id that is not a lease id");
+        return false;
+    }
+    let statement = format!("KILL QUERY WHERE query_id = '{query_id}' SYNC");
+    let mut reason = String::new();
+    for _ in 0..KILL_ATTEMPTS {
+        reason =
+            match tokio::time::timeout(Duration::from_secs(1), writer.query(&statement).execute())
+                .await
+            {
+                Ok(Ok(())) => "system.processes still lists the query".to_owned(),
+                Ok(Err(error)) => format!("KILL QUERY failed: {error}"),
+                Err(_) => "KILL QUERY timed out".to_owned(),
+            };
+        match listed_on(writer, query_id).await {
+            Some(false) => return true,
+            Some(true) => {}
+            None => reason = "system.processes could not be read".to_owned(),
+        }
+        tokio::time::sleep(KILL_INTERVAL).await;
+    }
+    tracing::warn!(reason = %reason, "query runner: query not confirmed killed");
+    false
+}
+
+/// Whether `system.processes` lists `query_id`. `None` when the list cannot be
+/// read, which is never taken as proof that the query is gone.
+async fn listed_on(writer: &clickhouse::Client, query_id: &str) -> Option<bool> {
+    #[derive(Deserialize, clickhouse::Row)]
+    struct Present {
+        present: u8,
+    }
+    writer
+        .query(
+            "SELECT toUInt8(count() > 0) AS present FROM system.processes WHERE query_id = {id:String}",
+        )
+        .with_setting("param_id", query_id)
+        .fetch_optional::<Present>()
+        .await
+        .ok()
+        .flatten()
+        .map(|row| row.present == 1)
+}
+
 /// Run one already-leased attempt to completion and return the stored job.
 /// The production loop is [`Runner::run`]; tests use this to compare a direct
 /// compilation with the persisted result.
@@ -675,7 +684,7 @@ pub async fn kill_query(runner: &Runner, query_id: &str) -> bool {
 /// Whether `system.processes` lists `query_id`. An unreadable list counts as
 /// listed, so the caller never treats an unknown state as finished.
 pub async fn query_running(runner: &Runner, query_id: &str) -> bool {
-    runner.listed(query_id).await.unwrap_or(true)
+    listed_on(&runner.writer, query_id).await.unwrap_or(true)
 }
 
 /// Drain orphans once. Used by tests that expire a lease without driving the
