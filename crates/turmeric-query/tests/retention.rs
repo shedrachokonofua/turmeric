@@ -513,13 +513,13 @@ async fn real_clickhouse_retention_dst_brackets_identity_isolation() {
         })
         .collect();
     let monday = |day: &str| -> i64 { week(day).timestamp_millis() };
-    // Monday 00:00 Berlin is 23:00Z the previous day before DST and 22:00Z after.
+    // toStartOfInterval returns the UTC midnight of the Berlin Monday.
     assert_eq!(
         matrix,
         vec![
-            (monday("2026-03-22T23:00:00Z"), 3, vec![3, 2, 1]),
-            (monday("2026-03-29T22:00:00Z"), 1, vec![1, 1, 0]),
-            (monday("2026-04-05T22:00:00Z"), 2, vec![2, 0, 0]),
+            (monday("2026-03-23T00:00:00Z"), 3, vec![3, 2, 1]),
+            (monday("2026-03-30T00:00:00Z"), 1, vec![1, 1, 0]),
+            (monday("2026-04-06T00:00:00Z"), 2, vec![2, 0, 0]),
         ]
     );
 
