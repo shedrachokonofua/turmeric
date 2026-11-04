@@ -1264,6 +1264,7 @@ async fn shred_evicts_retained_replay_on_every_ingest_replica() {
         control,
         sdk: None,
         clickhouse: turmeric_store::client("http://127.0.0.1:1", "default", ""),
+        readers: None,
         metrics: turmeric_telemetry::Metrics::in_memory(),
         objects: Some(storage.clone()),
         kek_lookup: Some(kek),
