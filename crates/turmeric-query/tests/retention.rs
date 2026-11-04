@@ -288,7 +288,7 @@ fn result_wire_shapes() {
     assert_eq!(
         serde_json::to_value(&retention).unwrap(),
         json!({"cohorts": [{
-            "start_ms": 1_711_670_400_000,
+            "start_ms": 1_711_670_400_000_i64,
             "size": 3,
             "values": [{"bracket": 0, "persons": 3}, {"bracket": 1, "persons": 1}],
         }]})
