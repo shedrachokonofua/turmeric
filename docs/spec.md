@@ -1334,6 +1334,8 @@ Real-service acceptance for this path lives in `crates/turmeric-api/tests/defini
   Relative N-unit windows start at the current local calendar unit boundary
   minus N-1 units and end at the supplied clock instant (Monday-start weeks).
   Buckets use `toStartOfInterval` in the project timezone, preserving DST days.
+  Week and month keys are the project-timezone midnight of the bucket start: a
+  Date is zoned, not read as UTC midnight.
   `Compiled::execute(reader)` takes the existing authenticated project's
   reader client from `ReaderFactory` and returns the result only. It sends
   the statement unguarded, with the reader's own settings.
@@ -1760,7 +1762,10 @@ Real-service acceptance for this path lives in `crates/turmeric-api/tests/defini
   custom offset; an offset nobody returned on is present with zero persons.
   Offsets beyond 63 units are an explicit Unsupported error because the SQL
   builds a fixed 64-entry offset array per person (`range(0, 64)`), and that
-  width is the cap. A partial trailing unit is a
+  width is the cap. A window spans at most 1000 retention units, counted as the
+  interval cap counts them (a month is 28 days); a longer window is a
+  `retention-window` validation error, since each unit is one cohort row. A
+  partial trailing unit is a
   real cohort when a start falls in it. DST changes the unit's elapsed length
   and not its calendar boundary. `Aggregation::Person` resolves the actor with
   `turmeric_protocol::identity::resolution_sql`. `Aggregation::Group` is an

@@ -63,6 +63,7 @@ pub(crate) fn validate(insight: &Insight) -> Result<(), InsightError> {
         }
         InsightKind::Retention(retention) => {
             check_brackets(&retention.brackets, retention.unit)?;
+            check_retention_window(retention.unit, &insight.date_range)?;
         }
         InsightKind::Paths(paths) => {
             let anchored = match paths.direction {
@@ -111,15 +112,7 @@ fn check_range(range: &DateRange) -> Result<(), InsightError> {
 }
 
 fn check_interval(interval: Interval, range: &DateRange) -> Result<(), InsightError> {
-    let buckets = match range {
-        DateRange::Relative { count, unit } => relative_buckets(*count, *unit, interval),
-        DateRange::Absolute { since, until } => {
-            let seconds = (parse_instant(until)? - parse_instant(since)?)
-                .num_seconds()
-                .max(0) as u64;
-            absolute_buckets(seconds, interval)
-        }
-    };
+    let buckets = window_buckets(range, interval)?;
     if buckets > u64::from(MAX_BUCKETS) {
         return Err(InsightError::IntervalTooFine {
             interval: interval.as_str().to_owned(),
@@ -128,6 +121,38 @@ fn check_interval(interval: Interval, range: &DateRange) -> Result<(), InsightEr
         });
     }
     Ok(())
+}
+
+/// A retention window yields one cohort row per unit it spans, so it is capped
+/// like a chart's bucket count, in the retention's own unit. Months use the
+/// same conservative 28-day count as the interval cap.
+fn check_retention_window(unit: RetentionUnit, range: &DateRange) -> Result<(), InsightError> {
+    let interval = match unit {
+        RetentionUnit::Day => Interval::Day,
+        RetentionUnit::Week => Interval::Week,
+        RetentionUnit::Month => Interval::Month,
+    };
+    let buckets = window_buckets(range, interval)?;
+    if buckets > u64::from(MAX_BUCKETS) {
+        return Err(InsightError::RetentionWindow {
+            unit: unit.as_str().to_owned(),
+            buckets: u32::try_from(buckets).unwrap_or(u32::MAX),
+            max: MAX_BUCKETS,
+        });
+    }
+    Ok(())
+}
+
+fn window_buckets(range: &DateRange, interval: Interval) -> Result<u64, InsightError> {
+    Ok(match range {
+        DateRange::Relative { count, unit } => relative_buckets(*count, *unit, interval),
+        DateRange::Absolute { since, until } => {
+            let seconds = (parse_instant(until)? - parse_instant(since)?)
+                .num_seconds()
+                .max(0) as u64;
+            absolute_buckets(seconds, interval)
+        }
+    })
 }
 
 fn relative_buckets(count: u32, unit: RangeUnit, interval: Interval) -> u64 {

@@ -1392,3 +1392,44 @@ async fn real_clickhouse_stickiness_local_calendar_bounds() {
     assert_eq!(result.intervals, 3);
     assert!(result.buckets.is_empty());
 }
+
+#[tokio::test]
+async fn real_clickhouse_trends_week_buckets_start_at_local_midnight() {
+    let Some((url, admin)) = services().await else {
+        return;
+    };
+    let _services = SERVICES.lock().await;
+    let (project, reader) = provision(&admin, &url, "trends-week").await;
+
+    // Trends week keys are the project-timezone Monday midnight. Europe/Berlin
+    // Monday 2026-03-23 00:00 CET is 2026-03-22T23:00Z; Monday 2026-03-30
+    // 00:00 CEST, after the DST change, is 2026-03-29T22:00Z. UTC midnight of
+    // those dates is a different instant.
+    let rows = [
+        row(&project, "ada", 1, "visit", "2026-03-29T21:30:00Z"),
+        row(&project, "ben", 2, "visit", "2026-03-30T10:00:00Z"),
+    ];
+    seed(&admin, &rows).await;
+    let kind = json!({
+        "kind": "trends",
+        "series": [{"source": "event", "name": "visit", "math": {"type": "total"}}],
+        "display": "line",
+    });
+    let input = document(kind, "2026-03-22T23:00:00Z", "2026-04-12T22:00:00Z", "week");
+    let result = execute(&input, &project, &reader, "Europe/Berlin").await;
+    let QueryResult::Trends(trends) = result else {
+        unreachable!()
+    };
+    let buckets: Vec<(i64, Option<f64>)> = trends.series[0]
+        .buckets
+        .iter()
+        .map(|bucket| (bucket.start_ms, bucket.value.as_ref().and_then(|n| n.as_f64())))
+        .collect();
+    assert_eq!(
+        buckets,
+        vec![
+            (ms("2026-03-22T23:00:00Z"), Some(1.0)),
+            (ms("2026-03-29T22:00:00Z"), Some(1.0)),
+        ]
+    );
+}

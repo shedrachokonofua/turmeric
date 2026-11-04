@@ -241,6 +241,48 @@ fn retention_brackets_are_strictly_ascending() {
 }
 
 #[test]
+fn retention_window_is_capped_in_its_own_unit() {
+    let mut insight = base(InsightKind::Retention(Retention {
+        start: RetentionEvent::Event {
+            name: "signup".into(),
+        },
+        returning: RetentionEvent::Event {
+            name: "open".into(),
+        },
+        brackets: Vec::new(),
+        unit: RetentionUnit::Day,
+        aggregation: Aggregation::Person,
+    }));
+    // 2026-01-01 plus 1000 days is 2028-09-27, exactly at the cap.
+    insight.date_range = DateRange::Absolute {
+        since: "2026-01-01T00:00:00Z".into(),
+        until: "2028-09-27T00:00:00Z".into(),
+    };
+    turmeric_query::validate(&insight).unwrap();
+
+    insight.date_range = DateRange::Absolute {
+        since: "2026-01-01T00:00:00Z".into(),
+        until: "2028-09-28T00:00:00Z".into(),
+    };
+    assert_eq!(problem_code(&insight), "retention-window");
+
+    // A week cohort spans seven days, so 1000 weeks is exactly at the cap.
+    if let InsightKind::Retention(retention) = &mut insight.insight {
+        retention.unit = RetentionUnit::Week;
+    }
+    insight.date_range = DateRange::Relative {
+        count: 1000,
+        unit: RangeUnit::Week,
+    };
+    turmeric_query::validate(&insight).unwrap();
+    insight.date_range = DateRange::Relative {
+        count: 1001,
+        unit: RangeUnit::Week,
+    };
+    assert_eq!(problem_code(&insight), "retention-window");
+}
+
+#[test]
 fn paths_need_an_anchor_and_honest_cleaning_aliases() {
     let mut insight = base(InsightKind::Paths(Paths {
         direction: PathDirection::Forward,

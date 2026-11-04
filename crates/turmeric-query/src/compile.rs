@@ -4,7 +4,8 @@
 //! resolved by [`crate::resolve`] and expanded here by [`compile_with`], the
 //! single expansion path every insight kind shares.
 use super::compile_common::{
-    CompileContext, DateWindows, Parameter, bind, date_windows, fetch_measured, guarded_sql,
+    CompileContext, DateWindows, Parameter, bind, bucket_key, date_windows, fetch_measured,
+    guarded_sql,
 };
 use serde::{Deserialize, Serialize};
 
@@ -571,9 +572,7 @@ fn compile_trends(
         };
         labels.push(name.clone());
         for (window, since, until) in &windows {
-            let bucket = format!(
-                "toUnixTimestamp64Milli(toDateTime64(toStartOfInterval(ts, INTERVAL 1 {interval}, {{timezone:String}}), 3))"
-            );
+            let bucket = bucket_key("ts", &interval);
             if let Some(breakdown) = &trends.breakdown {
                 queries.push(
                     BreakdownQuery {

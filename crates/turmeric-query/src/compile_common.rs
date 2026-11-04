@@ -223,6 +223,23 @@ pub(super) fn date_windows(
     })
 }
 
+/// Epoch-millisecond key of the project-timezone `unit` bucket that holds
+/// `instant`. Every time-series kind buckets through this expression, so the
+/// keys agree across kinds.
+pub(super) fn bucket_key(instant: &str, unit: &str) -> String {
+    // WEEK and MONTH return a Date, which toDateTime64 reads as UTC midnight
+    // unless it is given the zone. DAY and finer return a DateTime that already
+    // holds its instant, so their SQL is unchanged.
+    let zone = if matches!(unit, "WEEK" | "MONTH") {
+        ", {timezone:String}"
+    } else {
+        ""
+    };
+    format!(
+        "toUnixTimestamp64Milli(toDateTime64(toStartOfInterval({instant}, INTERVAL 1 {unit}, {{timezone:String}}), 3{zone}))"
+    )
+}
+
 impl CompileContext<'_> {
     pub(super) fn validate(&self) -> Result<String, InsightError> {
         let identity = turmeric_protocol::identity::resolution_sql(self.project_id, "distinct_id")
