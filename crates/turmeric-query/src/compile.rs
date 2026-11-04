@@ -6,7 +6,6 @@
 use super::compile_common::{
     CompileContext, DateWindows, Parameter, bind, date_windows, fetch_measured, guarded_sql,
 };
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::resolve::{Definitions, References};
@@ -90,7 +89,7 @@ impl Compiled {
         reader: &clickhouse::Client,
         query_id: Option<&str>,
         max_execution_time: Option<u64>,
-        lease_not_after: Option<DateTime<Utc>>,
+        lease_not_after: Option<chrono::DateTime<chrono::Utc>>,
     ) -> Result<Measured, clickhouse::error::Error> {
         let mut reader = reader.clone();
         if let Some(query_id) = query_id {
@@ -218,7 +217,7 @@ impl CompiledTrends {
     async fn execute(
         &self,
         reader: &clickhouse::Client,
-        lease_not_after: Option<DateTime<Utc>>,
+        lease_not_after: Option<chrono::DateTime<chrono::Utc>>,
     ) -> Result<(TrendsResult, Option<u64>), clickhouse::error::Error> {
         // toJSONString must preserve UInt64 aggregates as JSON numbers, not strings.
         let sql = guarded_sql(&self.sql, lease_not_after);

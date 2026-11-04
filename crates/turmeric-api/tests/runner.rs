@@ -644,7 +644,10 @@ async fn a_start_before_the_deadline_matches_an_unguarded_run() {
             .execute_measured(&reader, None, None, Some(deadline))
             .await
             .expect("guarded");
-        assert_eq!(guarded.result, unguarded.result, "the guard changes no result");
+        assert_eq!(
+            guarded.result, unguarded.result,
+            "the guard changes no result"
+        );
         assert!(guarded.read_rows.is_some(), "the summary is present");
         assert_eq!(
             guarded.read_rows, unguarded.read_rows,

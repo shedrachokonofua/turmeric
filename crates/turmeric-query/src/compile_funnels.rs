@@ -148,7 +148,7 @@ impl CompiledFunnels {
     async fn execute(
         &self,
         reader: &clickhouse::Client,
-        lease_not_after: Option<DateTime<Utc>>,
+        lease_not_after: Option<chrono::DateTime<chrono::Utc>>,
     ) -> Result<(FunnelsResult, Option<u64>), clickhouse::error::Error> {
         // One row past the bound is enough to prove the result too large, so
         // the client never materializes more than that. The query is read-only
