@@ -736,9 +736,11 @@ async fn a_cancelled_attempt_is_counted_once_across_runners() {
     assert_eq!(stored.state, QueryJobState::Cancelled);
     tokio::time::sleep(turmeric_control::ORPHAN_FENCE + Duration::from_millis(500)).await;
     // Two replicas drain the same orphan at once; one acknowledgement clears it.
+    let primary = runner(&world);
+    let replica = runner_with(&world, world.admin.clone());
     let (first, second) = tokio::join!(
-        runner::acknowledge_orphans(&runner(&world)),
-        runner::acknowledge_orphans(&runner_with(&world, world.admin.clone())),
+        runner::acknowledge_orphans(&primary),
+        runner::acknowledge_orphans(&replica),
     );
     first.expect("drain");
     second.expect("drain");
