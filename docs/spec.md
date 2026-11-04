@@ -889,7 +889,8 @@ lease-grant counter), `query_project_turns` (each project's last grant) and
 - *Expiry.* The next claim recovers a running job whose lease has expired. It
   returns to `queued` with its `ch_query_id` moved to `orphan_query_id`. Once
   `attempts` reaches 3, it becomes `failed` with problem code `lease_expired`,
-  and its query is still set as the orphan. Expiry sends no notification.
+  and its query is still set as the orphan. Lease expiry itself sends no
+  notification; the claim that recovers it notifies when it changed a row.
 - *Orphans.* An orphan is the query of an abandoned attempt, which may still be
   running. Expiry recovery and cancelling a running job both set one. While
   `orphan_query_id` is set the job is not leasable and its slot is occupied.
