@@ -218,11 +218,11 @@ impl CompiledLifecycle {
     }
 }
 
-fn reader_query<'a>(
-    reader: &'a clickhouse::Client,
+fn reader_query(
+    reader: &clickhouse::Client,
     sql: &str,
     parameters: &[(String, Parameter)],
-) -> clickhouse::query::Query<'a> {
+) -> clickhouse::query::Query {
     let mut query = reader.query(sql);
     for (name, value) in parameters {
         query = query.with_setting(format!("param_{name}"), value.transport());
@@ -276,15 +276,12 @@ fn actor_query(
     }
 }
 
-fn base_parameters(context: CompileContext<'_>) -> Vec<(String, Parameter)> {
+fn base_parameters(project_id: &str, timezone: &str) -> Vec<(String, Parameter)> {
     vec![
-        (
-            "project".to_owned(),
-            Parameter::String(context.project_id.to_owned()),
-        ),
+        ("project".to_owned(), Parameter::String(project_id.to_owned())),
         (
             "timezone".to_owned(),
-            Parameter::String(context.timezone.to_owned()),
+            Parameter::String(timezone.to_owned()),
         ),
     ]
 }
@@ -316,9 +313,10 @@ fn compile_retention(
             "retention brackets beyond 63 units from the cohort",
         ));
     }
-    let mut parameters = base_parameters(context);
+    let now = context.now;
+    let mut parameters = base_parameters(context.project_id, context.timezone);
     let DateWindows { since, until, .. } =
-        date_windows(&insight.date_range, context.now, false, &mut parameters)?;
+        date_windows(&insight.date_range, now, false, &mut parameters)?;
     let start = actor_query(&retention.start, definitions, &identity, &mut parameters)?;
     let returning = actor_query(
         &retention.returning,
@@ -369,9 +367,10 @@ fn compile_stickiness(
 ) -> Result<CompiledStickiness, InsightError> {
     reject_common(insight)?;
     require_person(&stickiness.aggregation)?;
-    let mut parameters = base_parameters(context);
+    let now = context.now;
+    let mut parameters = base_parameters(context.project_id, context.timezone);
     let DateWindows { since, until, .. } =
-        date_windows(&insight.date_range, context.now, false, &mut parameters)?;
+        date_windows(&insight.date_range, now, false, &mut parameters)?;
     let event = actor_query(&stickiness.event, definitions, &identity, &mut parameters)?;
     let filters = predicates(&insight.filters, &identity, &mut parameters)?;
     let source = plan.source(&identity, &mut parameters)?;
@@ -400,9 +399,10 @@ fn compile_lifecycle(
 ) -> Result<CompiledLifecycle, InsightError> {
     reject_common(insight)?;
     require_person(&lifecycle.aggregation)?;
-    let mut parameters = base_parameters(context);
+    let now = context.now;
+    let mut parameters = base_parameters(context.project_id, context.timezone);
     let DateWindows { since, until, .. } =
-        date_windows(&insight.date_range, context.now, false, &mut parameters)?;
+        date_windows(&insight.date_range, now, false, &mut parameters)?;
     let event = actor_query(&lifecycle.event, definitions, &identity, &mut parameters)?;
     let filters = predicates(&insight.filters, &identity, &mut parameters)?;
     let source = plan.source(&identity, &mut parameters)?;
