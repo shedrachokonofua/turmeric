@@ -909,13 +909,7 @@ impl Metrics {
     /// `queued` is enqueue to the attempt's start; `ran` is that start to the
     /// observation. Neither duration nor `rows_read` carries a project,
     /// principal, insight or query id.
-    pub fn record_query_job(
-        &self,
-        outcome: &str,
-        queued: Duration,
-        ran: Duration,
-        rows_read: u64,
-    ) {
+    pub fn record_query_job(&self, outcome: &str, queued: Duration, ran: Duration, rows_read: u64) {
         let Some(instruments) = self.recorder.instruments() else {
             return;
         };

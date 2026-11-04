@@ -121,7 +121,11 @@ impl Runner {
             if *stop.borrow() {
                 return;
             }
-            match self.control.claim_query_job(&self.owner, self.lease_ttl).await {
+            match self
+                .control
+                .claim_query_job(&self.owner, self.lease_ttl)
+                .await
+            {
                 Ok(Some(lease)) => {
                     let shutdown = Arc::new(Notify::new());
                     running.lock().await.push(Inflight {
@@ -153,7 +157,6 @@ impl Runner {
             () = tokio::time::sleep(POLL_INTERVAL) => {}
         }
     }
-
 
     /// Kill every orphan, then acknowledge it. A job with an orphan is not
     /// leasable, so this runs before the next claim.
@@ -240,7 +243,11 @@ impl Runner {
             AttemptEnd::Finished(finished) => {
                 let rows = finished.rows_read;
                 let label = finished.label();
-                match self.control.complete_query_job(lease, finished.outcome).await {
+                match self
+                    .control
+                    .complete_query_job(lease, finished.outcome)
+                    .await
+                {
                     Ok(_) => {
                         span.record("outcome", label);
                         self.metrics.record_query_job(label, queued, ran, rows);
@@ -250,7 +257,8 @@ impl Runner {
                     }
                     Err(Error::LeaseLost) => {
                         span.record("outcome", "lease_lost");
-                        self.metrics.record_query_job("lease_lost", queued, ran, rows);
+                        self.metrics
+                            .record_query_job("lease_lost", queued, ran, rows);
                         self.metrics.record_query_cancelled();
                         self.kill(&query_id).await;
                     }
@@ -529,7 +537,12 @@ fn classify_clickhouse(text: &str) -> (QueryProblem, bool) {
         )
     } else if cancelled {
         (
-            problem("cancelled", "Query cancelled", 409, "the query was cancelled"),
+            problem(
+                "cancelled",
+                "Query cancelled",
+                409,
+                "the query was cancelled",
+            ),
             true,
         )
     } else {
@@ -546,7 +559,6 @@ fn valid_query_id(query_id: &str) -> bool {
     };
     hex.len() == 32 && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
-
 
 /// Run one already-leased attempt to completion and return the stored job.
 /// The production loop is [`Runner::run`]; tests use this to compare a direct

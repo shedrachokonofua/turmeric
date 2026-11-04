@@ -70,7 +70,9 @@ async fn world() -> Option<World> {
         .await
         .expect("project");
     let admin = turmeric_store::client(&ch, "default", "");
-    turmeric_store::migrate(&admin, &control).await.expect("ch schema");
+    turmeric_store::migrate(&admin, &control)
+        .await
+        .expect("ch schema");
     let project = Project {
         id: created.project.id,
         org_id: org.id,
@@ -234,10 +236,18 @@ async fn a_reader_sees_only_its_project() {
         .await
         .expect("foreign seed");
     let job_id = enqueue(&world, trends("view")).await;
-    let lease = world.control.claim_query_job("api-test", TTL).await.unwrap().unwrap();
+    let lease = world
+        .control
+        .claim_query_job("api-test", TTL)
+        .await
+        .unwrap()
+        .unwrap();
     let stored = runner::execute_lease(&runner(&world), lease).await.unwrap();
     assert_eq!(stored.id, job_id);
-    assert_eq!(stored.result.unwrap()["series"][0]["buckets"][0]["value"], 1);
+    assert_eq!(
+        stored.result.unwrap()["series"][0]["buckets"][0]["value"],
+        1
+    );
 }
 
 #[tokio::test]
@@ -256,7 +266,12 @@ async fn an_unsupported_kind_fails_as_a_problem() {
         }
     });
     enqueue(&world, insight).await;
-    let lease = world.control.claim_query_job("api-test", TTL).await.unwrap().unwrap();
+    let lease = world
+        .control
+        .claim_query_job("api-test", TTL)
+        .await
+        .unwrap()
+        .unwrap();
     let stored = runner::execute_lease(&runner(&world), lease).await.unwrap();
     assert_eq!(stored.state, QueryJobState::Failed);
     let error = stored.error.expect("problem");
@@ -310,7 +325,11 @@ async fn a_scan_violation_persists_a_problem() {
     let stored = runner::execute_lease_with(&runner(&world), lease, Some(limited))
         .await
         .unwrap();
-    let _ = world.admin.query(&format!("DROP USER {user}")).execute().await;
+    let _ = world
+        .admin
+        .query(&format!("DROP USER {user}"))
+        .execute()
+        .await;
     assert_eq!(stored.state, QueryJobState::Failed);
     let error = stored.error.expect("problem");
     assert_eq!(error["type"], "urn:turmeric:query-job:scan_limit");
@@ -334,7 +353,10 @@ async fn cancelling_a_slow_query_removes_it_from_system_processes() {
     });
     let started = Instant::now();
     while !runner::query_running(&runner(&world), &id).await {
-        assert!(started.elapsed() < Duration::from_secs(5), "query never appeared");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "query never appeared"
+        );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     runner::kill_query(&runner(&world), &id).await;
@@ -347,7 +369,12 @@ async fn a_cancelled_lease_does_not_leave_a_query_running() {
     let Some(world) = world().await else { return };
     seed(&world, "view").await;
     enqueue(&world, trends("view")).await;
-    let lease = world.control.claim_query_job("api-test", TTL).await.unwrap().unwrap();
+    let lease = world
+        .control
+        .claim_query_job("api-test", TTL)
+        .await
+        .unwrap()
+        .unwrap();
     let id = lease.query_id.clone();
     world
         .control
@@ -382,31 +409,58 @@ async fn an_expired_attempt_is_killed_before_it_can_be_reclaimed() {
     });
     tokio::time::sleep(Duration::from_millis(1500)).await;
     // The recovering claim fences the expired attempt before granting anything.
-    let next = world.control.claim_query_job("api-test", TTL).await.unwrap();
+    let next = world
+        .control
+        .claim_query_job("api-test", TTL)
+        .await
+        .unwrap();
     assert!(next.is_none(), "an orphaned attempt must not be re-leased");
     runner::acknowledge_orphans(&runner(&world)).await.unwrap();
     assert!(!runner::query_running(&runner(&world), &id).await);
-    let again = world.control.claim_query_job("api-test", TTL).await.unwrap();
-    assert!(again.is_some(), "the job is leasable once the orphan is killed");
+    let again = world
+        .control
+        .claim_query_job("api-test", TTL)
+        .await
+        .unwrap();
+    assert!(
+        again.is_some(),
+        "the job is leasable once the orphan is killed"
+    );
 }
 
 #[tokio::test]
 async fn caps_still_skip_a_saturated_project_while_the_runner_holds_a_lease() {
     let Some(world) = world().await else { return };
-    world
-        .control
-        .set_global_query_concurrency(1)
-        .await
-        .unwrap();
+    world.control.set_global_query_concurrency(1).await.unwrap();
     enqueue(&world, trends("view")).await;
     enqueue(&world, funnel()).await;
-    let first = world.control.claim_query_job("api-test", TTL).await.unwrap();
+    let first = world
+        .control
+        .claim_query_job("api-test", TTL)
+        .await
+        .unwrap();
     assert!(first.is_some());
-    let second = world.control.claim_query_job("api-test", TTL).await.unwrap();
-    assert!(second.is_none(), "the global cap holds while the first lease runs");
-    let _ = runner::execute_lease(&runner(&world), first.unwrap()).await.unwrap();
-    let second = world.control.claim_query_job("api-test", TTL).await.unwrap();
-    assert!(second.is_some(), "the slot frees when the attempt completes");
+    let second = world
+        .control
+        .claim_query_job("api-test", TTL)
+        .await
+        .unwrap();
+    assert!(
+        second.is_none(),
+        "the global cap holds while the first lease runs"
+    );
+    let _ = runner::execute_lease(&runner(&world), first.unwrap())
+        .await
+        .unwrap();
+    let second = world
+        .control
+        .claim_query_job("api-test", TTL)
+        .await
+        .unwrap();
+    assert!(
+        second.is_some(),
+        "the slot frees when the attempt completes"
+    );
 }
 
 #[tokio::test]
@@ -414,7 +468,12 @@ async fn telemetry_records_the_attempt_without_a_project_label() {
     let Some(world) = world().await else { return };
     seed(&world, "view").await;
     enqueue(&world, trends("view")).await;
-    let lease = world.control.claim_query_job("api-test", TTL).await.unwrap().unwrap();
+    let lease = world
+        .control
+        .claim_query_job("api-test", TTL)
+        .await
+        .unwrap()
+        .unwrap();
     runner::execute_lease(&runner(&world), lease).await.unwrap();
     let snapshot = world.metrics.snapshot();
     let (queued, _) = snapshot.histogram(
@@ -428,7 +487,10 @@ async fn telemetry_records_the_attempt_without_a_project_label() {
     assert!(queued >= 1);
     assert!(ran >= 1);
     assert_eq!(
-        snapshot.counter("turmeric.query.job.rows_read", &[("project", world.ch_project_id.as_str())]),
+        snapshot.counter(
+            "turmeric.query.job.rows_read",
+            &[("project", world.ch_project_id.as_str())]
+        ),
         0,
         "project is not a label"
     );
