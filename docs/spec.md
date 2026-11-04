@@ -840,7 +840,8 @@ signing keys with rotation and explicit revocation, database edge credentials,
 per-project settings (retention, quotas, token TTL), the audit log, daily
 usage, and the ClickHouse read-only users. Still ahead, each named with the
 milestone that owns it: OIDC login (M6), SCIM (M6), property-level access and
-data views (M5), fair worker scheduling (M5), async query jobs (M5), and
+data views (M5), the query-job HTTP API and ClickHouse executor (M5, built on
+the queue below), and
 scanners, scouts, insights, dashboards, cohorts and the LLM policy (M6–M8).
 
 Definitions are authoritative in Postgres (`003_definitions.sql`), with stable UUIDs and project/kind/name keys. `GET /api/v1/projects/{project UUID}/definitions/{kind}` lists active definitions; `GET`, `PUT`, and `DELETE` on `/{name}` read, replace, and tombstone a definition. Kinds are `virtual-events`, `property-rules`, `lookup-tables`, and `endpoint-patterns`; endpoint patterns use the pattern as the URL-encoded name and accept exactly `{}` as their definition. Reads require `definition:read` and viewer; writes require `definition:write` and member. Project resolution conceals tenant and token-pin mismatches. PUT accepts `{ "definition": { ... }, "rows": { "key": <typed value> } }`; rows default to empty and are only allowed for lookup tables. PUT validates the closed types and semantics described in §11, returning RFC 9457 `application/problem+json` with status 400 on invalid input. The generated `spec/definition.schema.json` describes document alternatives; the URL kind selects the permitted alternative. Expansion remains compiler work, not CRUD.
@@ -853,6 +854,82 @@ Mirror JSONEachRow inserts send the statement and the row as separate request pa
 The worker writes each complete serialized row before ending the insert, including rows larger than the client's insert buffer.
 
 Mirrors are the only definition source the query compiler reads, so definition changes are eventually consistent in queries, not read-your-writes: a PUT or DELETE answered by the API becomes visible to insights after the next worker poll (up to 60 seconds plus ClickHouse scheduling), and a query running in between uses the previous version. Because definitions are applied at query time to stored events, a new version or a tombstone changes the meaning of already-ingested events retroactively; nothing is rewritten in `events`.
+
+**Query jobs (M5-13a).** The durable queue behind async insight queries is a
+`turmeric-control` library in `query_jobs.rs`; the HTTP routes and the
+ClickHouse executor are M5 work built on it. Migration `005_query_jobs.sql`
+adds `query_jobs`, `query_scheduler` (a singleton holding the global cap and a
+lease-grant counter), `query_project_turns` (each project's last grant) and
+`project_settings.max_concurrent_queries`.
+
+- *Rows.* A job stores its principal, insight document, `spec_hash` (SHA-256
+  of the insight's compact JSON with sorted keys), state, `attempts`, lease
+  owner, lease token and expiry, `ch_query_id`, `orphan_query_id`, `result`
+  (succeeded only), `error` (failed only: an RFC 9457 document whose `type` is
+  `urn:turmeric:query-job:<code>`), `created_at`, `started_at` (latest lease),
+  `finished_at` (terminal only) and `updated_at`. The lease columns are set
+  exactly while the job is `running`. Deleting a project deletes its jobs.
+- *States.* `queued` becomes `running` on a lease grant; `running` becomes
+  `succeeded` or `failed` on completion; `queued` or `running` becomes
+  `cancelled`. The three finished states are terminal.
+- *Serialization.* Lease grants, expiry recovery, cancellations and global-cap
+  changes take the transaction-scoped advisory lock `turmquer`
+  (`0x7475726d71756572`). Caps are counted under it, so claimers in different
+  processes cannot overshoot them. Renewal and completion take no lock: their
+  updates are fenced by their predicate.
+- *Grant.* A claim first recovers expired leases, then grants at most one
+  lease, and only when both caps have room. Lease TTL is 1 to 3600 seconds. A
+  grant sets a fresh random `lease_token`, increments `attempts`, sets
+  `started_at`, and sets `ch_query_id` to `turmeric-` followed by the token's
+  32 hex digits. The executor sends that value as the ClickHouse `query_id`.
+- *Fencing.* Renewal and completion apply only while the job is `running`, its
+  token matches and `lease_expires_at > now()`. Otherwise they return
+  `LeaseLost`, which the API maps to 409. Completion consumes the lease. A
+  holder that gets `LeaseLost` stops and records nothing further.
+- *Expiry.* The next claim recovers a running job whose lease has expired. It
+  returns to `queued` with its `ch_query_id` moved to `orphan_query_id`. Once
+  `attempts` reaches 3, it becomes `failed` with problem code `lease_expired`,
+  and its query is still set as the orphan. Lease expiry itself sends no
+  notification; the claim that recovers it notifies when it changed a row.
+- *Orphans.* An orphan is the query of an abandoned attempt, which may still be
+  running. Expiry recovery and cancelling a running job both set one. While
+  `orphan_query_id` is set the job is not leasable and its slot is occupied.
+  A runner MUST kill that `query_id` in ClickHouse and then call
+  `acknowledge_orphan_query`, which is idempotent. Runners drain orphans with
+  `next_orphan_query` before claiming.
+- *Caps.* An occupied slot is a `running` job or a job with an orphan, in any
+  project. A grant needs occupied slots below the global cap, and occupied
+  slots of its project below `project_settings.max_concurrent_queries`. The
+  project cap is an integer from 1 to 1000; new projects default to 4, and
+  existing rows get the same default. Settings PATCH replaces it like the
+  other settings. The global cap is `query_scheduler.max_concurrent_queries`:
+  an integer from 1 to 10000, default 16, changed with
+  `set_global_query_concurrency`. Lowering a cap never revokes a lease.
+- *Fairness.* Among projects with an eligible job and room under their caps,
+  the least-recently-served one is chosen: the smallest `last_claim`, with a
+  project never served counting as 0. Its oldest eligible job is granted. A
+  saturated project is skipped, so the other projects progress.
+- *Cancellation.* Cancelling a queued or running job sets it to `cancelled` in
+  one statement, and a running attempt's query becomes its orphan. Cancelling a
+  cancelled job returns it unchanged. Cancelling a succeeded or failed job is
+  `Conflict`. A job outside the given project is `NotFound`.
+- *Bounds.* An insight over 64 KiB of compact JSON is `Invalid`, and so is one
+  containing U+0000, which `jsonb` cannot store. A success whose compact JSON
+  exceeds 1 MiB (1,048,576 bytes) completes as `failed` with
+  `result_too_large`; one containing U+0000 completes as `failed` with
+  `result_not_storable`. Problem details replace U+0000 with U+FFFD. Principal
+  and lease-owner strings are 1 to 256 bytes.
+- *Notifications.* Enqueue, completion, cancellation, orphan acknowledgement,
+  recovery that changed a row, and cap changes each `NOTIFY
+  turmeric_query_jobs` in their transaction. Runners wait on
+  `query_job_listener` with a poll timeout, because notifications are not
+  delivered while the listener's connection is down.
+- *Residual window.* A holder can pass its last fenced check, have its orphan
+  killed, and then have ClickHouse receive the query. The executor MUST bound
+  each ClickHouse query with a server-side execution limit (`max_execution_time`)
+  so such a query ends on its own.
+- *Audit.* Job lifecycle is not written to `audit_log`; the API that enqueues
+  and cancels decides what it audits.
 
 ## 9. Identity
 
@@ -952,8 +1029,8 @@ and needs a real IdP (M6). Usage storage, the quota evaluator and ingest
 enforcement are implemented (M4-09). Spike detection remains future work. Hard
 caps are the four `max_*_per_day` settings enforced at ingest. The
 query-compiler guard, property-level access and data views (M5), scanners and
-the LLM policy (M6–M8), fair worker scheduling (M5) and async query jobs (M5)
-land with their milestones.
+the LLM policy (M6–M8). The query-job queue, with fair scheduling across
+projects, leases and caps, is in §8.3; its HTTP API and executor land in M5.
 
 
 `turmeric bootstrap clickhouse-sync` applies the ClickHouse schema and provisions
