@@ -30,6 +30,7 @@ mod projects;
 pub use projects::*;
 mod query_jobs;
 pub use query_jobs::*;
+pub use sqlx::postgres::PgListener;
 mod resources;
 pub use resources::*;
 mod retention_cache;

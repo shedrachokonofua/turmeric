@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use chrono::{DateTime, Utc};
 
 use crate::{DateRange, InsightError, RangeUnit};
@@ -57,6 +59,80 @@ pub(super) fn bind(parameters: &mut Vec<(String, Parameter)>, value: Parameter) 
     let placeholder = format!("{{{name}:{ty}}}");
     parameters.push((name, value));
     placeholder
+}
+
+/// Rows the lease guard reads: its scalar subquery has no `FROM`, which
+/// ClickHouse counts as one row of `system.one`. The summary includes it.
+const LEASE_GUARD_ROWS: u64 = 1;
+
+/// Message of the lease guard's ClickHouse error.
+const LEASE_EXPIRED_MESSAGE: &str = "lease expired";
+
+/// Wraps `sql` so that ClickHouse refuses to start it after `not_after`. The
+/// check is a scalar subquery, which ClickHouse evaluates during analysis,
+/// before any scan, so a late start fails without reading. The outer `WHERE`
+/// references it, since an unreferenced `WITH` alias is never evaluated. The
+/// wrapper keeps the inner columns, rows and order. `None` returns `sql` as is.
+///
+/// The message is a string literal in the wrapper, never a query parameter, so
+/// a value from the insight cannot change it. A refusal begins the body with
+/// [`LEASE_REFUSAL_PREFIX`]; [`is_lease_expired`] matches only that.
+pub(super) fn guarded_sql(sql: &str, not_after: Option<DateTime<Utc>>) -> Cow<'_, str> {
+    let Some(not_after) = not_after else {
+        return Cow::Borrowed(sql);
+    };
+    Cow::Owned(format!(
+        "WITH (SELECT throwIf(toUnixTimestamp64Milli(now64(3)) > {}, '{LEASE_EXPIRED_MESSAGE}')) AS lease_guard \
+         SELECT * FROM ({sql}) WHERE lease_guard = 0",
+        not_after.timestamp_millis()
+    ))
+}
+
+/// The first line of a refusal by the lease guard, as ClickHouse 26.6 writes
+/// it: the code, then the exception text, then the function that threw. The
+/// body echoes the statement's values in later text, so only a body that
+/// begins with this line is the guard.
+const LEASE_REFUSAL_PREFIX: &str =
+    "Code: 395. DB::Exception: lease expired: while executing 'FUNCTION throwIf(";
+
+/// Whether `error` is the lease guard refusing a start. The runner ends such an
+/// attempt as lost: its lease ended, so the job is recovered rather than failed.
+///
+/// Matches only a `BadResponse` body that begins with [`LEASE_REFUSAL_PREFIX`].
+/// Substring matching is not enough: a value bound into the statement can be
+/// echoed anywhere in an analysis error's body, including inside a different
+/// error's text. A value cannot change the start of the body.
+pub fn is_lease_expired(error: &clickhouse::error::Error) -> bool {
+    matches!(
+        error,
+        clickhouse::error::Error::BadResponse(body) if body.starts_with(LEASE_REFUSAL_PREFIX)
+    )
+}
+
+/// Runs `query` and returns its rows with ClickHouse's `read_rows` for it.
+/// `wait_end_of_query` makes the server finish the response before it sends
+/// the summary header, so the count is final rather than a partial read. The
+/// count is `None` when the response carried no summary. An error response
+/// never does: the client does not expose its headers. `lease_guarded` removes
+/// the guard's own row from the count; see [`guarded_sql`].
+pub(super) async fn fetch_measured<T>(
+    query: clickhouse::query::Query,
+    lease_guarded: bool,
+) -> Result<(Vec<T>, Option<u64>), clickhouse::error::Error>
+where
+    for<'a> T: clickhouse::Row<Value<'a> = T> + serde::Deserialize<'a>,
+{
+    let mut cursor = query.with_setting("wait_end_of_query", "1").fetch::<T>()?;
+    let mut rows = Vec::new();
+    while let Some(row) = cursor.next().await? {
+        rows.push(row);
+    }
+    let read_rows = cursor.summary().and_then(|summary| summary.read_rows());
+    let read_rows = match (read_rows, lease_guarded) {
+        (Some(count), true) => Some(count.saturating_sub(LEASE_GUARD_ROWS)),
+        (count, _) => count,
+    };
+    Ok((rows, read_rows))
 }
 
 /// SQL expressions for adjacent half-open windows in the project timezone.

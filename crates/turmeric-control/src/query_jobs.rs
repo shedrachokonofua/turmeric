@@ -13,10 +13,13 @@
 //!   while the job is `running`, the lease token matches and the lease has not
 //!   expired. Otherwise they fail with `Error::LeaseLost`.
 //! - `cancel_query_job` is idempotent. Cancelling a running attempt, or letting
-//!   its lease expire, moves its `ch_query_id` to `orphan_query_id`.
+//!   its lease expire, moves its `ch_query_id` to `orphan_query_id` and sets
+//!   `orphan_not_before`, the fence after which the orphan may be acknowledged.
 //! - `next_orphan_query` and `acknowledge_orphan_query`: a runner kills each
-//!   orphan in ClickHouse, then acknowledges it. A job with an orphan is not
-//!   leasable, so no attempt starts while its predecessor may still be running.
+//!   orphan in ClickHouse, then acknowledges it. An orphan is listed, and
+//!   acknowledged, only once its fence has passed: `ORPHAN_FENCE` after its
+//!   lease ended. That bounds a late start (spec §8.3). A job with an orphan
+//!   is not leasable, so no attempt starts while its predecessor may still run.
 //!
 //! Waiting runners `LISTEN` on `QUERY_JOB_CHANNEL`. The channel carries no
 //! payload, and lease expiry sends no notification, so runners also poll.
@@ -50,9 +53,14 @@ pub const MAX_LEASE_TTL: Duration = Duration::from_secs(3600);
 pub const DEFAULT_PROJECT_QUERY_CONCURRENCY: u32 = 4;
 pub const MAX_PROJECT_QUERY_CONCURRENCY: u32 = 1000;
 pub const MAX_GLOBAL_QUERY_CONCURRENCY: u32 = 10_000;
+/// How long after an attempt's lease ended its orphan stays unacknowledgeable.
+/// It covers the clock skew between Postgres and ClickHouse and the time from
+/// a query's start check to its appearance in `system.processes`. The
+/// migration that adds the fence uses the same value.
+pub const ORPHAN_FENCE: Duration = Duration::from_secs(10);
 
 const JOB_COLUMNS: &str = "id, project_id, principal, insight, spec_hash, state, attempts, \
-     lease_owner, lease_expires_at, ch_query_id, orphan_query_id, result, error, \
+     lease_owner, lease_expires_at, ch_query_id, orphan_query_id, orphan_not_before, result, error, \
      created_at, started_at, finished_at, updated_at";
 
 /// A job that holds a cap slot: a live lease, or an orphan awaiting its kill.
@@ -143,6 +151,8 @@ pub struct QueryJob {
     /// Query id of an abandoned attempt that may still run. While set, the job
     /// is not leasable and the attempt's slot is occupied.
     pub orphan_query_id: Option<String>,
+    /// The orphan may be killed and acknowledged only from this time on.
+    pub orphan_not_before: Option<DateTime<Utc>>,
     pub result: Option<Value>,
     /// An RFC 9457 problem document, set exactly when the job failed.
     pub error: Option<Value>,
@@ -171,6 +181,7 @@ pub struct QueryLease {
 
 /// The ClickHouse query of an abandoned attempt. Kill `query_id`, then
 /// acknowledge this value; until then no attempt of `job_id` is leased.
+/// Listed, and so acknowledgeable, only once `ORPHAN_FENCE` has passed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OrphanQuery {
     pub job_id: Uuid,
@@ -308,6 +319,9 @@ impl Control {
             "UPDATE query_jobs SET
                  state = 'cancelled',
                  orphan_query_id = CASE WHEN state = 'running' THEN ch_query_id ELSE orphan_query_id END,
+                 orphan_not_before = CASE WHEN state = 'running'
+                     THEN greatest(lease_expires_at, now()) + make_interval(secs => $3)
+                     ELSE orphan_not_before END,
                  lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL,
                  finished_at = now(), updated_at = now()
              WHERE id = $1 AND project_id = $2 AND state IN ('queued', 'running')
@@ -315,6 +329,7 @@ impl Control {
         ))
         .bind(job_id)
         .bind(project_id)
+        .bind(ORPHAN_FENCE.as_secs_f64())
         .fetch_optional(&mut *tx)
         .await?;
         let job = match cancelled {
@@ -427,11 +442,13 @@ impl Control {
         job_from_row(&row)
     }
 
-    /// The next orphaned query to kill, oldest first.
+    /// The oldest orphaned query whose fence has passed: it may be killed and
+    /// acknowledged.
     pub async fn next_orphan_query(&self) -> Result<Option<OrphanQuery>> {
         let Some(row) = sqlx::query(
             "SELECT id, project_id, orphan_query_id FROM query_jobs
-             WHERE orphan_query_id IS NOT NULL ORDER BY updated_at, id LIMIT 1",
+             WHERE orphan_query_id IS NOT NULL AND orphan_not_before <= now()
+             ORDER BY updated_at, id LIMIT 1",
         )
         .fetch_optional(&self.pool)
         .await?
@@ -446,13 +463,16 @@ impl Control {
         }))
     }
 
-    /// Records that the orphan's query is no longer running. Idempotent: a
-    /// second acknowledgement, or one for a replaced orphan, changes nothing.
-    pub async fn acknowledge_orphan_query(&self, orphan: &OrphanQuery) -> Result<()> {
+    /// Records that the orphan's query is no longer running, once its fence has
+    /// passed. Returns `true` when this call cleared the orphan. It returns
+    /// `false` while the fence is open, and when the orphan was already cleared
+    /// or replaced. Idempotent.
+    pub async fn acknowledge_orphan_query(&self, orphan: &OrphanQuery) -> Result<bool> {
         let mut tx = self.pool.begin().await?;
         let cleared = sqlx::query(
-            "UPDATE query_jobs SET orphan_query_id = NULL, updated_at = now()
-             WHERE id = $1 AND orphan_query_id = $2",
+            "UPDATE query_jobs
+             SET orphan_query_id = NULL, orphan_not_before = NULL, updated_at = now()
+             WHERE id = $1 AND orphan_query_id = $2 AND orphan_not_before <= now()",
         )
         .bind(orphan.job_id)
         .bind(&orphan.query_id)
@@ -463,7 +483,7 @@ impl Control {
             notify_query_jobs(&mut tx).await?;
         }
         tx.commit().await?;
-        Ok(())
+        Ok(cleared > 0)
     }
 
     /// A listener subscribed to `QUERY_JOB_CHANNEL`. Wait on it with a poll
@@ -531,6 +551,7 @@ async fn recover_expired_leases(tx: &mut Transaction<'_, Postgres>) -> Result<u6
         "UPDATE query_jobs SET
              state = CASE WHEN attempts < $1 THEN 'queued' ELSE 'failed' END,
              orphan_query_id = ch_query_id,
+             orphan_not_before = now() + make_interval(secs => $3),
              error = CASE WHEN attempts < $1 THEN NULL ELSE $2 END,
              finished_at = CASE WHEN attempts < $1 THEN NULL ELSE now() END,
              lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL,
@@ -539,6 +560,7 @@ async fn recover_expired_leases(tx: &mut Transaction<'_, Postgres>) -> Result<u6
     )
     .bind(MAX_QUERY_ATTEMPTS)
     .bind(problem)
+    .bind(ORPHAN_FENCE.as_secs_f64())
     .execute(&mut **tx)
     .await?;
     Ok(recovered.rows_affected())
@@ -631,6 +653,7 @@ fn job_from_row(row: &PgRow) -> Result<QueryJob> {
         lease_expires_at: row.try_get("lease_expires_at")?,
         ch_query_id: row.try_get("ch_query_id")?,
         orphan_query_id: row.try_get("orphan_query_id")?,
+        orphan_not_before: row.try_get("orphan_not_before")?,
         result: row.try_get("result")?,
         error: row.try_get("error")?,
         created_at: row.try_get("created_at")?,

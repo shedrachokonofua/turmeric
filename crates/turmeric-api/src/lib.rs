@@ -8,8 +8,10 @@ pub mod edge;
 pub mod events;
 pub mod replay;
 mod replay_shred;
+pub mod runner;
 pub mod sourcemaps;
 
+use std::future::Future;
 use std::net::SocketAddr;
 use std::time::Instant;
 
@@ -96,22 +98,46 @@ pub async fn serve(
         .await
         .with_context(|| format!("connecting to NATS at {}", settings.nats_url))?;
     let state = AppState {
-        control: settings.control,
+        control: settings.control.clone(),
         sdk: settings.sdk,
-        clickhouse: settings.clickhouse,
-        readers: settings.readers,
+        clickhouse: settings.clickhouse.clone(),
+        readers: settings.readers.clone(),
         metrics: turmeric_telemetry::metrics(),
         objects: settings.objects,
         kek_lookup: settings.kek_lookup,
         nats: Some(nats),
     };
+    let jobs = settings.readers.clone().map(|readers| {
+        let runner = runner::Runner::new(
+            settings.control,
+            settings.clickhouse,
+            readers,
+            turmeric_telemetry::metrics(),
+            format!("api-{}", listen),
+            runner::DEFAULT_LEASE_TTL,
+        );
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let handle = tokio::spawn(async move {
+            runner
+                .run(async move {
+                    let _ = shutdown_rx.clone().changed().await;
+                })
+                .await;
+        });
+        (shutdown_tx, handle)
+    });
     let listener = tokio::net::TcpListener::bind(listen)
         .await
         .with_context(|| format!("binding {listen}"))?;
-    axum::serve(listener, router(state))
+    let server = axum::serve(listener, router(state))
         .with_graceful_shutdown(shutdown)
         .await
-        .context("serving the read API")
+        .context("serving the read API");
+    if let Some((shutdown_tx, handle)) = jobs {
+        let _ = shutdown_tx.send(true);
+        let _ = handle.await;
+    }
+    server
 }
 
 pub fn router(state: AppState) -> Router {
