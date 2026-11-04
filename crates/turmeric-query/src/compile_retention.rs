@@ -92,7 +92,7 @@ pub struct LifecycleInterval {
 
 #[derive(clickhouse::Row, Deserialize)]
 struct RetentionRow {
-    cohort: i64,
+    start_ms: i64,
     size: u64,
     offsets: Vec<u32>,
     counts: Vec<u64>,
@@ -101,14 +101,14 @@ struct RetentionRow {
 
 #[derive(clickhouse::Row, Deserialize)]
 struct StickinessRow {
-    periods: u64,
-    persons: u64,
     intervals: u32,
+    periods: Vec<u64>,
+    persons: Vec<u64>,
 }
 
 #[derive(clickhouse::Row, Deserialize)]
 struct LifecycleRow {
-    bucket: i64,
+    start_ms: i64,
     new: i64,
     returning: i64,
     resurrecting: i64,
@@ -152,7 +152,7 @@ impl CompiledRetention {
                 values.push(RetentionValue { bracket, persons });
             }
             cohorts.push(RetentionCohort {
-                start_ms: row.cohort,
+                start_ms: row.start_ms,
                 size: row.size,
                 values,
             });
@@ -173,19 +173,24 @@ impl CompiledStickiness {
         &self,
         reader: &clickhouse::Client,
     ) -> Result<StickinessResult, clickhouse::error::Error> {
-        let rows = reader_query(reader, &self.sql, &self.parameters)
-            .fetch_all::<StickinessRow>()
+        // The window aggregate always yields one row, so an empty window still
+        // reports its interval count with no buckets.
+        let row = reader_query(reader, &self.sql, &self.parameters)
+            .fetch_one::<StickinessRow>()
             .await?;
-        let mut intervals = 0;
-        let mut buckets = Vec::with_capacity(rows.len());
-        for row in rows {
-            intervals = row.intervals;
-            buckets.push(StickinessBucket {
-                periods: u32::try_from(row.periods).unwrap_or(u32::MAX),
-                persons: row.persons,
-            });
-        }
-        Ok(StickinessResult { intervals, buckets })
+        let buckets = row
+            .periods
+            .into_iter()
+            .zip(row.persons)
+            .map(|(periods, persons)| StickinessBucket {
+                periods: u32::try_from(periods).unwrap_or(u32::MAX),
+                persons,
+            })
+            .collect();
+        Ok(StickinessResult {
+            intervals: row.intervals,
+            buckets,
+        })
     }
 }
 
@@ -208,7 +213,7 @@ impl CompiledLifecycle {
             intervals: rows
                 .into_iter()
                 .map(|row| LifecycleInterval {
-                    start_ms: row.bucket,
+                    start_ms: row.start_ms,
                     new: row.new,
                     returning: row.returning,
                     resurrecting: row.resurrecting,
@@ -287,11 +292,93 @@ fn base_parameters(project_id: &str, timezone: &str) -> Vec<(String, Parameter)>
     ]
 }
 
-/// Project-timezone unit start as UTC epoch milliseconds. Weeks start Monday,
-/// which is ClickHouse's default for `toStartOfInterval`.
-fn bucket(timestamp: &str, unit: &str) -> String {
+/// A calendar unit of the project-timezone wall clock.
+#[derive(Clone, Copy)]
+enum CalendarUnit {
+    Minute,
+    Hour,
+    Day,
+    Week,
+    Month,
+}
+
+impl CalendarUnit {
+    /// The name `INTERVAL` and `dateDiff` take.
+    fn sql(self) -> &'static str {
+        match self {
+            Self::Minute => "MINUTE",
+            Self::Hour => "HOUR",
+            Self::Day => "DAY",
+            Self::Week => "WEEK",
+            Self::Month => "MONTH",
+        }
+    }
+
+    /// Calendar arithmetic that adds whole units to a naive wall-clock value.
+    fn add(self) -> &'static str {
+        match self {
+            Self::Minute => "addMinutes",
+            Self::Hour => "addHours",
+            Self::Day => "addDays",
+            Self::Week => "addWeeks",
+            Self::Month => "addMonths",
+        }
+    }
+}
+
+impl From<crate::Interval> for CalendarUnit {
+    fn from(interval: crate::Interval) -> Self {
+        match interval {
+            crate::Interval::Minute => Self::Minute,
+            crate::Interval::Hour => Self::Hour,
+            crate::Interval::Day => Self::Day,
+            crate::Interval::Week => Self::Week,
+            crate::Interval::Month => Self::Month,
+        }
+    }
+}
+
+impl From<crate::RetentionUnit> for CalendarUnit {
+    fn from(unit: crate::RetentionUnit) -> Self {
+        match unit {
+            crate::RetentionUnit::Day => Self::Day,
+            crate::RetentionUnit::Week => Self::Week,
+            crate::RetentionUnit::Month => Self::Month,
+        }
+    }
+}
+
+/// Naive project-timezone wall clock of an instant: the instant shifted by the
+/// zone's offset at that instant, carried as a UTC-typed DateTime64. Calendar
+/// arithmetic on it follows local dates and never sees DST.
+fn local_wall_clock(instant: &str) -> String {
     format!(
-        "toUnixTimestamp64Milli(toDateTime64(toStartOfInterval({timestamp}, INTERVAL 1 {unit}, {{timezone:String}}), 3))"
+        "toDateTime64(fromUnixTimestamp64Milli(toUnixTimestamp64Milli({instant}) + timeZoneOffset(toDateTime({instant}, {{timezone:String}})) * 1000), 3, 'UTC')"
+    )
+}
+
+/// Start of the calendar unit containing a naive wall-clock value. Weeks start
+/// Monday, which is `toStartOfInterval`'s alignment.
+fn unit_start(local: &str, unit: CalendarUnit) -> String {
+    format!("toStartOfInterval({local}, INTERVAL 1 {})", unit.sql())
+}
+
+/// Whole calendar units added to a naive wall-clock value.
+fn unit_add(local: &str, unit: CalendarUnit, count: &str) -> String {
+    format!("{}({local}, {count})", unit.add())
+}
+
+/// `until - 1ms`. The unit holding it is the last one that begins before `until`.
+fn last_instant(until: &str) -> String {
+    format!("fromUnixTimestamp64Milli(toUnixTimestamp64Milli({until}) - 1)")
+}
+
+/// UTC epoch milliseconds of a naive project-timezone wall-clock value.
+/// ClickHouse resolves the wall time in the project timezone, so DST gaps and
+/// folds follow its rules. Only aggregated rows reach this, never raw events.
+fn instant_ms(local: &str) -> String {
+    format!(
+        "toUnixTimestamp64Milli(toDateTime64(toDateTime(toString(toDateTime({local}, 'UTC')), {{timezone:String}}), 3))"
     )
 }
 
@@ -327,31 +414,26 @@ fn compile_retention(
     )?;
     let filters = predicates(&insight.filters, &identity, &mut parameters)?;
     let source = plan.source(&identity, &mut parameters)?;
-    let unit = retention.unit.as_str().to_ascii_uppercase();
-    let cohort = bucket("ts", &unit);
-    // Bracket 0 is the constant first condition: `retention()` reports it for
-    // every grouped row. Each later condition names the returning event at
-    // that exact unit offset. A returning event before the actor's first start
-    // in the cohort does not count, because the join keeps events at or after
-    // that start.
+    let unit = CalendarUnit::from(retention.unit);
+    let cohort = unit_start(&local_wall_clock("ts"), unit);
+    let last = unit_start(&local_wall_clock(&last_instant(&until)), unit);
     let width = MAX_BRACKET + 1;
-    let returning_predicate = returning.predicate.clone();
-    let returning = ActorQuery { predicate: returning_predicate.clone() };
-    // Recurring cohorts: every start occurrence opens the cohort of its own
-    // unit, so one person can belong to several. The actor's first start in
-    // the unit is the anchor later events are measured against.
+    // Cohorts and offsets are calendar units of the project-timezone wall clock.
+    // A return counts at its unit distance from the cohort. Offset 0 is the
+    // cohort itself, which bracket 0 already counts. Returns are read only inside
+    // [since, until), so events at or after `until` cannot change a cohort.
     let sql = format!(
-        "SELECT cohort, count() AS size, arrayMap(i -> toUInt32(i), range(toUInt32(0), toUInt32({width}))) AS offsets, sumForEach(arrayMap(offset -> toUInt64(offset = 0 OR has(returned, toInt64(offset))), range(toUInt32(0), toUInt32({width})))) AS counts, toUInt32(greatest(dateDiff('{unit}', toDateTime(fromUnixTimestamp64Milli(cohort)), toDateTime({until})), 0)) AS horizon\nFROM (\nSELECT person, cohort, arraySort(arrayFilter(x -> x > 0, arrayMap(ts -> dateDiff('{unit}', toDateTime(fromUnixTimestamp64Milli(cohort)), toDateTime(ts)), groupArrayIf(ts, captured_returning)))) AS returned\nFROM (\nSELECT {identity} AS person, {cohort} AS cohort, min(ts) AS start_ts\nFROM {source}\nWHERE {start} AND ts >= {since} AND ts < {until}{filters}\nGROUP BY person, cohort\n) AS starts\nINNER JOIN (\nSELECT {identity} AS person, ts, toUInt8({returning_predicate}) AS captured_returning\nFROM {source}\nWHERE (({start}) OR ({returning_predicate})) AND ts >= {since}{filters}\n) AS events ON events.person = starts.person AND events.ts >= starts.start_ts\nGROUP BY person, cohort) AS returns\nGROUP BY cohort\nORDER BY cohort",
-        start = start.predicate,
-        returning_predicate = returning.predicate,
-        cohort = cohort,
+        "WITH {last} AS last_bucket\nSELECT {ms} AS start_ms, count() AS size, arrayMap(i -> toUInt32(i), range(toUInt32(0), toUInt32({width}))) AS offsets, sumForEach(arrayMap(offset -> toUInt64(offset = 0 OR has(returned, toInt64(offset))), range(toUInt32(0), toUInt32({width})))) AS counts, toUInt32(greatest(dateDiff('{unit}', cohort, last_bucket, 'UTC'), 0)) AS horizon\nFROM (\nSELECT starts.cohort AS cohort, arrayFilter(x -> x > 0 AND x <= {max}, arrayMap(u -> dateDiff('{unit}', cohort, u, 'UTC'), returns.units)) AS returned\nFROM (\nSELECT {identity} AS person, {cohort} AS cohort\nFROM {source}\nWHERE {start} AND ts >= {since} AND ts < {until}{filters}\nGROUP BY person, cohort\n) AS starts\nLEFT JOIN (\nSELECT {identity} AS person, groupUniqArray({cohort}) AS units\nFROM {source}\nWHERE {returning} AND ts >= {since} AND ts < {until}{filters}\nGROUP BY person\n) AS returns ON returns.person = starts.person\n)\nGROUP BY cohort\nORDER BY cohort",
+        ms = instant_ms(&cohort),
+        unit = unit.sql(),
         identity = identity.as_str(),
         source = source.as_str(),
         since = since.as_str(),
         until = until.as_str(),
         filters = filters.as_str(),
-        unit = unit.as_str(),
-        width = width,
+        start = start.predicate,
+        returning = returning.predicate,
+        max = MAX_BRACKET,
     );
     Ok(CompiledRetention {
         sql,
@@ -377,23 +459,22 @@ fn compile_stickiness(
     let event = actor_query(&stickiness.event, definitions, &identity, &mut parameters)?;
     let filters = predicates(&insight.filters, &identity, &mut parameters)?;
     let source = plan.source(&identity, &mut parameters)?;
-    let unit = insight.interval.as_str().to_ascii_uppercase();
-    let interval = bucket("ts", &unit);
-    // Every interval that begins before the window ends, including the partial
-    // current one. The count is computed, not a literal. `window_start` is
-    // named once so the interval expression is not nested into itself.
-    let window_start = bucket(&since, &unit);
+    let unit = CalendarUnit::from(insight.interval);
+    let bucket = unit_start(&local_wall_clock("ts"), unit);
+    // `intervals` counts every interval from the one holding `since` through the
+    // one holding `until - 1ms`. The histogram is an aggregate, so the query
+    // yields one row even for an empty window and the count is still reported.
+    let first = unit_start(&local_wall_clock(&since), unit);
+    let last = unit_start(&local_wall_clock(&last_instant(&until)), unit);
     let sql = format!(
-        "WITH {window_start} AS window_start\nSELECT periods, persons, toUInt32(dateDiff('{unit}', toDateTime(fromUnixTimestamp64Milli(window_start)), toDateTime({until})) + 1) AS intervals FROM (\nSELECT periods, count() AS persons\nFROM (\nSELECT person, uniqExact(interval_of) AS periods\nFROM (\nSELECT {identity} AS person, {interval} AS interval_of\nFROM {source}\nWHERE {event} AND ts >= {since} AND ts < {until}{filters}\n)\nGROUP BY person\n)\nGROUP BY periods\n)\nORDER BY periods",
-        event = event.predicate,
-        interval = interval.as_str(),
+        "WITH {first} AS first_bucket, {last} AS last_bucket\nSELECT toUInt32(dateDiff('{unit}', first_bucket, last_bucket, 'UTC') + 1) AS intervals, arrayMap(pair -> pair.1, pairs) AS periods, arrayMap(pair -> pair.2, pairs) AS persons\nFROM (\nSELECT arraySort(pair -> pair.1, arrayZip(groupArray(periods), groupArray(persons))) AS pairs\nFROM (\nSELECT periods, count() AS persons\nFROM (\nSELECT person, uniqExactIf(bucket, bucket >= first_bucket AND bucket <= last_bucket) AS periods\nFROM (\nSELECT {identity} AS person, {bucket} AS bucket\nFROM {source}\nWHERE {event} AND ts >= {since} AND ts < {until}{filters}\n)\nGROUP BY person\n)\nWHERE periods > 0\nGROUP BY periods\n)\n)",
         identity = identity.as_str(),
         source = source.as_str(),
         since = since.as_str(),
         until = until.as_str(),
         filters = filters.as_str(),
-        unit = unit.as_str(),
-        window_start = window_start.as_str(),
+        event = event.predicate,
+        unit = unit.sql(),
     );
     Ok(CompiledStickiness { sql, parameters })
 }
@@ -415,31 +496,38 @@ fn compile_lifecycle(
     let event = actor_query(&lifecycle.event, definitions, &identity, &mut parameters)?;
     let filters = predicates(&insight.filters, &identity, &mut parameters)?;
     let source = plan.source(&identity, &mut parameters)?;
-    let unit = insight.interval.as_str().to_ascii_uppercase();
-    let interval = bucket("ts", &unit);
-    let window_start = bucket(&since, &unit);
-    let first_bucket = bucket("first_ts", &unit);
-    // Lookback is the person's first matching event in the whole project, not
-    // the chart window. `new` is that first event's own interval. Activity in
-    // the interval immediately before the window makes the first displayed
-    // interval dormant or returning; anything earlier is resurrecting.
-    //
-    // Bucket numbers are whole milliseconds, so the previous interval is one
-    // calendar unit earlier, not `bucket - 1`. The dormant arm emits the
-    // following interval and only while that interval begins inside the window.
-    
+    let unit = CalendarUnit::from(insight.interval);
+    let bucket = unit_start(&local_wall_clock("ts"), unit);
+    let window_start = unit_start(&local_wall_clock(&since), unit);
+    let last_bucket = unit_start(&local_wall_clock(&last_instant(&until)), unit);
+    // One pass over each person's history builds `first_bucket` (the interval of
+    // the first matching event ever, so lookback is unbounded), `seen` (every
+    // interval with a matching event before `until`) and `active` (intervals
+    // with an event inside the window). An active interval whose predecessor is
+    // active is returning; a later-than-first interval whose predecessor is not
+    // is resurrecting. The predecessor of the first displayed interval is read
+    // from `seen`, so it can be dormant or returning. Dormant is emitted at each
+    // inactive interval that follows an active one and begins inside the window.
+    let statuses = format!(
+        "arrayMap(b -> (b, multiIf(b = first_bucket, 'new', if({previous} < window_start, has(seen, {previous}), has(active, {previous})), 'returning', 'resurrecting')), active)",
+        previous = unit_add("b", unit, "-1"),
+    );
+    let dormant = format!(
+        "arrayMap(p -> ({next}, 'dormant'), arrayFilter(p -> {next} <= last_bucket AND NOT has(active, {next}), arrayConcat(active, arrayFilter(q -> q = {before_window}, seen))))",
+        next = unit_add("p", unit, "1"),
+        before_window = unit_add("window_start", unit, "-1"),
+    );
     let sql = format!(
-        "WITH {window_start} AS window_start\nSELECT bucket, toInt64(countIf(status = 'new')) AS new, toInt64(countIf(status = 'returning')) AS returning, toInt64(countIf(status = 'resurrecting')) AS resurrecting, -toInt64(countIf(status = 'dormant')) AS dormant\nFROM (\nSELECT person, bucket, multiIf(bucket = first_bucket, 'new', has(seen, prev), 'returning', 'resurrecting') AS status\nFROM (\nSELECT person, bucket, toUnixTimestamp64Milli(toDateTime64(fromUnixTimestamp64Milli(bucket) - INTERVAL 1 {unit}, 3)) AS prev\nFROM (\nSELECT {identity} AS person, {interval} AS bucket\nFROM {source}\nWHERE {event} AND ts >= {since} AND ts < {until}{filters}\n)\nGROUP BY person, bucket\n) AS active\nINNER JOIN (\nSELECT person, {first_bucket} AS first_bucket, groupArray(bucket) AS seen\nFROM (\nSELECT {identity} AS person, {interval} AS bucket, min(ts) OVER (PARTITION BY {identity}) AS first_ts\nFROM {source}\nWHERE {event} AND ts < {until}{filters}\n)\nGROUP BY person, first_bucket\n) AS history ON history.person = active.person\nUNION ALL\nSELECT person, next_bucket AS bucket, 'dormant' AS status\nFROM (\nSELECT person, bucket, toUnixTimestamp64Milli(toDateTime64(fromUnixTimestamp64Milli(bucket) + INTERVAL 1 {unit}, 3)) AS next_bucket\nFROM (\nSELECT {identity} AS person, {interval} AS bucket\nFROM {source}\nWHERE {event} AND ts >= toDateTime64(fromUnixTimestamp64Milli(window_start) - INTERVAL 1 {unit}, 3) AND ts < {until}{filters}\n)\nGROUP BY person, bucket\n) AS previous\nANTI LEFT JOIN (\nSELECT person, bucket\nFROM (\nSELECT {identity} AS person, {interval} AS bucket\nFROM {source}\nWHERE {event} AND ts >= {since} AND ts < {until}{filters}\n)\nGROUP BY person, bucket\n) AS current ON current.person = previous.person AND current.bucket = previous.next_bucket\nWHERE next_bucket >= window_start AND next_bucket < toUnixTimestamp64Milli(toDateTime64({until}, 3))\n)\nGROUP BY bucket\nORDER BY bucket",
-        event = event.predicate,
-        interval = interval.as_str(),
+        "WITH {window_start} AS window_start, {last_bucket} AS last_bucket\nSELECT {ms} AS start_ms, counts.new AS new, counts.returning AS returning, counts.resurrecting AS resurrecting, counts.dormant AS dormant\nFROM (\nSELECT arrayJoin(arrayMap(i -> {series}, range(toUInt64(dateDiff('{unit}', window_start, last_bucket, 'UTC') + 1)))) AS bucket\n) AS series\nLEFT JOIN (\nSELECT change.1 AS bucket, toInt64(countIf(change.2 = 'new')) AS new, toInt64(countIf(change.2 = 'returning')) AS returning, toInt64(countIf(change.2 = 'resurrecting')) AS resurrecting, -toInt64(countIf(change.2 = 'dormant')) AS dormant\nFROM (\nSELECT arrayJoin(arrayConcat({statuses}, {dormant})) AS change\nFROM (\nSELECT {identity} AS person, min(bucket) AS first_bucket, groupUniqArray(bucket) AS seen, groupUniqArrayIf(bucket, ts >= {since}) AS active\nFROM (\nSELECT {identity} AS person, {bucket} AS bucket, ts\nFROM {source}\nWHERE {event} AND ts < {until}{filters}\n)\nGROUP BY person\n)\n)\nGROUP BY bucket\n) AS counts ON counts.bucket = series.bucket\nORDER BY start_ms",
+        ms = instant_ms("series.bucket"),
+        series = unit_add("window_start", unit, "toInt64(i)"),
+        unit = unit.sql(),
         identity = identity.as_str(),
         source = source.as_str(),
         since = since.as_str(),
         until = until.as_str(),
         filters = filters.as_str(),
-        unit = unit.as_str(),
-        window_start = window_start.as_str(),
-        first_bucket = first_bucket.as_str(),
+        event = event.predicate,
     );
     Ok(CompiledLifecycle { sql, parameters })
 }
