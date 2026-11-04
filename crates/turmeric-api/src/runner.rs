@@ -302,7 +302,6 @@ impl Runner {
         }
     }
 
-
     async fn run_attempt(
         &self,
         lease: &mut QueryLease,
