@@ -65,7 +65,7 @@ pub(super) fn bind(parameters: &mut Vec<(String, Parameter)>, value: Parameter) 
 /// ClickHouse counts as one row of `system.one`. The summary includes it.
 const LEASE_GUARD_ROWS: u64 = 1;
 
-/// Message of the lease guard's ClickHouse error. Only the guard produces it.
+/// Message of the lease guard's ClickHouse error.
 const LEASE_EXPIRED_MESSAGE: &str = "lease expired";
 
 /// Wraps `sql` so that ClickHouse refuses to start it after `not_after`. The
@@ -73,6 +73,10 @@ const LEASE_EXPIRED_MESSAGE: &str = "lease expired";
 /// before any scan, so a late start fails without reading. The outer `WHERE`
 /// references it, since an unreferenced `WITH` alias is never evaluated. The
 /// wrapper keeps the inner columns, rows and order. `None` returns `sql` as is.
+///
+/// The message is a string literal in the wrapper, never a query parameter, so
+/// a value from the insight cannot change it. ClickHouse reports the refusal
+/// as code 395 and names this function; [`is_lease_expired`] requires both.
 pub(super) fn guarded_sql(sql: &str, not_after: Option<DateTime<Utc>>) -> Cow<'_, str> {
     let Some(not_after) = not_after else {
         return Cow::Borrowed(sql);
@@ -86,8 +90,15 @@ pub(super) fn guarded_sql(sql: &str, not_after: Option<DateTime<Utc>>) -> Cow<'_
 
 /// Whether `error` is the lease guard refusing a start. The runner ends such an
 /// attempt as lost: its lease ended, so the job is recovered rather than failed.
+///
+/// ClickHouse 26.6 reports that refusal as `Code: 395` and quotes the guard
+/// function (`FUNCTION throwIf(...)`). Both are required. A message that merely
+/// contains the words is not enough: an analysis error formats the substituted
+/// statement, so an insight or definition value carrying those words would
+/// otherwise be read as a lost lease.
 pub fn is_lease_expired(error: &clickhouse::error::Error) -> bool {
-    error.to_string().contains(LEASE_EXPIRED_MESSAGE)
+    let text = error.to_string();
+    text.contains("Code: 395") && text.contains("FUNCTION throwIf(")
 }
 
 /// Runs `query` and returns its rows with ClickHouse's `read_rows` for it.

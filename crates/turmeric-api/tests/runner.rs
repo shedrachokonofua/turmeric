@@ -756,3 +756,36 @@ async fn a_cancelled_attempt_is_counted_once_across_runners() {
     );
     assert_eq!(lost, 1, "the holder's lost attempt is timed once");
 }
+
+#[tokio::test]
+async fn a_value_containing_the_guard_words_is_not_a_lost_lease() {
+    let Some(world) = world().await else { return };
+    // The filter value is a query parameter. An unknown property key fails
+    // during execution, and ClickHouse formats the substituted statement into
+    // that error, so the words reach the body. They are not the guard.
+    let mut insight = trends("view");
+    insight["filters"] = json!([{
+        "source": "event",
+        "key": "nope",
+        "operator": "is",
+        "values": [{"type": "string", "value": "lease expired"}]
+    }]);
+    enqueue(&world, insight).await;
+    let lease = world
+        .control
+        .claim_query_job("api-test", TTL)
+        .await
+        .expect("claim")
+        .expect("a lease");
+    let stored = runner::execute_lease(&runner(&world), lease)
+        .await
+        .expect("executed");
+    assert_eq!(stored.state, QueryJobState::Failed);
+    let error = stored.error.expect("problem");
+    assert_eq!(error["code"], "query_failed");
+    let (lost, _) = world.metrics.snapshot().histogram(
+        "turmeric.query.job.run_duration",
+        &[("outcome", "lease_lost")],
+    );
+    assert_eq!(lost, 0, "the words in the value are not the guard");
+}

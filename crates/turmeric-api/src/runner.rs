@@ -19,6 +19,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use tokio::sync::{Notify, watch};
+use tracing::Instrument as _;
 use turmeric_chaccess::ReaderFactory;
 use turmeric_control::{Control, Error, QueryJob, QueryLease, QueryOutcome, QueryProblem};
 use turmeric_query::{CompileContext, Insight, ResolveError, compile_resolved, is_lease_expired};
@@ -237,8 +238,22 @@ impl Runner {
         shutdown: Arc<Notify>,
         reader: Option<clickhouse::Client>,
     ) {
+        // Instrument the future. `span.enter()` held across these awaits would
+        // stay entered on whichever worker the task suspended on, so other
+        // tasks' events would be recorded inside it, and a resume on another
+        // worker would never close it.
         let span = tracing::info_span!("query.job", outcome = tracing::field::Empty);
-        let _entered = span.enter();
+        self.execute_entered(lease, shutdown, reader)
+            .instrument(span)
+            .await;
+    }
+
+    async fn execute_entered(
+        &self,
+        mut lease: QueryLease,
+        shutdown: Arc<Notify>,
+        reader: Option<clickhouse::Client>,
+    ) {
         let created = self.created_at(lease.project_id, lease.job_id).await;
         let started = Utc::now();
         let query_id = lease.query_id.clone();
@@ -250,12 +265,12 @@ impl Runner {
                 // The lease stays running and ends unfinished. Recovery turns the
                 // query id into an orphan, which the drain counts once acknowledged.
                 self.kill(&query_id).await;
-                span.record("outcome", "lease_lost");
+                record_outcome("lease_lost");
                 self.metrics.record_query_job("lease_lost", queued, ran, 0);
             }
             AttemptEnd::Lost => {
                 self.kill(&query_id).await;
-                span.record("outcome", "lease_lost");
+                record_outcome("lease_lost");
                 self.metrics.record_query_job("lease_lost", queued, ran, 0);
             }
             AttemptEnd::Finished(finished) => {
@@ -267,14 +282,14 @@ impl Runner {
                     .await
                 {
                     Ok(_) => {
-                        span.record("outcome", label);
+                        record_outcome(label);
                         self.metrics.record_query_job(label, queued, ran, rows);
                         if label == "cancelled" {
                             self.metrics.record_query_cancelled();
                         }
                     }
                     Err(Error::LeaseLost) => {
-                        span.record("outcome", "lease_lost");
+                        record_outcome("lease_lost");
                         self.metrics
                             .record_query_job("lease_lost", queued, ran, rows);
                         self.kill(&query_id).await;
@@ -286,6 +301,7 @@ impl Runner {
             }
         }
     }
+
 
     async fn run_attempt(
         &self,
@@ -460,6 +476,13 @@ impl Runner {
             .map(|job| job.created_at)
             .unwrap_or_else(|_| Utc::now())
     }
+}
+
+/// Records `outcome` on the `query.job` span this attempt is instrumented
+/// with. Recording the current span keeps the field on the span that closes
+/// with the future, rather than on a guard held across an await.
+fn record_outcome(outcome: &str) {
+    tracing::Span::current().record("outcome", outcome);
 }
 
 struct ProjectContext {

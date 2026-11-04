@@ -1631,10 +1631,14 @@ Real-service acceptance for this path lives in `crates/turmeric-api/tests/defini
   scalar subquery has no `FROM`, which ClickHouse counts as one row of
   `system.one`; the reported `read_rows` subtracts that one row, so a guarded
   run counts the same rows as the same statement unguarded. A refused start
-  ends the attempt as lost (`is_lease_expired`): the lease is gone, so the
-  job is recovered rather than failed, and the attempt records nothing
-  further. The deadline is the value copied before the query, so a renewal
-  during the query does not move it.
+  ends the attempt as lost only when the error is ClickHouse code 395 and
+  names the guard function (`FUNCTION throwIf(`). The message alone is not
+  enough: an analysis error formats the substituted statement, so an insight
+  or definition value containing the words `lease expired` would otherwise be
+  read as a lost lease, the real error discarded, and the job retried until
+  it failed as `lease_expired`. The lease is gone, so the attempt records
+  nothing further. The deadline is the value copied before the query, so a
+  renewal during the query does not move it.
   The lease TTL is 30 seconds (inside the 1 to 3600 second grant range). The
   holder renews at half that interval. One missed renewal still leaves the
   lease valid; a second misses it and the next claim recovers the attempt.
@@ -1686,8 +1690,12 @@ Real-service acceptance for this path lives in `crates/turmeric-api/tests/defini
   draining the same orphan count it once. A shutdown that abandons a lease
   records `lease_lost` and is counted as cancelled only when recovery's drain
   later acknowledges its orphan. A span `query.job` records the same outcome
-  and nothing else. No label or span field carries the project, the principal,
-  the insight or the query id. This item does not add the result cache.
+  and nothing else. It instruments the attempt future, so it is current only
+  while that future runs and it closes when the future finishes, including
+  when the task resumes on another worker. A span entered for the duration of
+  the attempt would stay entered across its awaits. No label or span field
+  carries the project, the principal, the insight or the query id. This item
+  does not add the result cache.
 - **API rules for IaC**: every UI action is an API resource; stable IDs plus slugs; idempotent `PUT`; `If-Match` ETags; import by ID; write-only secrets; `managed_by` (resources owned by IaC are read-only in the UI); OpenAPI generated with `utoipa` into `spec/openapi.json`; RFC 9457 errors.
 - **Raw SQL** (editor, Grafana datasource): runs as the tenant's ClickHouse user
   from the same mounted `ReaderFactory`, never the writer.
