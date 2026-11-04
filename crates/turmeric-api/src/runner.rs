@@ -21,7 +21,7 @@ use serde::Deserialize;
 use tokio::sync::{Notify, watch};
 use turmeric_chaccess::ReaderFactory;
 use turmeric_control::{Control, Error, QueryJob, QueryLease, QueryOutcome, QueryProblem};
-use turmeric_query::{CompileContext, Insight, ResolveError, compile_resolved};
+use turmeric_query::{CompileContext, Insight, ResolveError, compile_resolved, is_lease_expired};
 use turmeric_telemetry::Metrics;
 use uuid::Uuid;
 
@@ -157,11 +157,11 @@ impl Runner {
         }
     }
 
-    /// Kill every orphan, then acknowledge it. An orphan is acknowledged only
-    /// once its kill is confirmed, because acknowledging frees its job for a
-    /// new attempt. A job with an orphan is not leasable, so an orphan that
-    /// survives its kill keeps its job fenced. It also stops this drain: the
-    /// next drain retries the same oldest orphan first.
+    /// Kills every orphan that has passed its fence, then acknowledges it. An
+    /// orphan is acknowledged only once its kill is confirmed, because that frees
+    /// its job for a new attempt. A job with an orphan is not leasable, so an
+    /// orphan that survives its kill keeps its job fenced. It also stops this
+    /// drain: the next drain retries the same oldest orphan first.
     async fn drain_orphans(&self) -> Result<(), Error> {
         while let Some(orphan) = self.control.next_orphan_query().await? {
             if !self.kill(&orphan.query_id).await {
@@ -170,8 +170,9 @@ impl Runner {
                 );
                 return Ok(());
             }
-            self.control.acknowledge_orphan_query(&orphan).await?;
-            self.metrics.record_query_cancelled();
+            if self.control.acknowledge_orphan_query(&orphan).await? {
+                self.metrics.record_query_cancelled();
+            }
         }
         Ok(())
     }
@@ -246,18 +247,16 @@ impl Runner {
         let queued = (started - created).to_std().unwrap_or(Duration::ZERO);
         match end {
             AttemptEnd::Shutdown => {
-                // The lease stays running. Recovery moves the query id to the
-                // orphan and the next loop kills whatever this kill missed.
+                // The lease stays running and ends unfinished. Recovery turns the
+                // query id into an orphan, which the drain counts once acknowledged.
                 self.kill(&query_id).await;
-                span.record("outcome", "cancelled");
-                self.metrics.record_query_job("cancelled", queued, ran, 0);
-                self.metrics.record_query_cancelled();
+                span.record("outcome", "lease_lost");
+                self.metrics.record_query_job("lease_lost", queued, ran, 0);
             }
             AttemptEnd::Lost => {
                 self.kill(&query_id).await;
                 span.record("outcome", "lease_lost");
                 self.metrics.record_query_job("lease_lost", queued, ran, 0);
-                self.metrics.record_query_cancelled();
             }
             AttemptEnd::Finished(finished) => {
                 let rows = finished.rows_read;
@@ -278,7 +277,6 @@ impl Runner {
                         span.record("outcome", "lease_lost");
                         self.metrics
                             .record_query_job("lease_lost", queued, ran, rows);
-                        self.metrics.record_query_cancelled();
                         self.kill(&query_id).await;
                     }
                     Err(error) => {
@@ -305,9 +303,10 @@ impl Runner {
             result = &mut work => result,
         }
     }
-    /// Compile, then execute. A lease that is already gone before the query
-    /// is sent returns [`AttemptEnd::Lost`] and never contacts ClickHouse, so
-    /// a cancellation that won the race cannot leave a live query behind.
+    /// Compile, then execute. A lease already gone before the query is sent
+    /// returns [`AttemptEnd::Lost`] and never contacts ClickHouse, so a
+    /// cancellation that won the race cannot leave a live query behind. A start
+    /// that the guard refuses after the lease deadline ends the same way.
     async fn attempt(
         &self,
         lease: &mut QueryLease,
@@ -378,8 +377,16 @@ impl Runner {
         // No per-query `max_execution_time`: the reader profile is
         // `readonly = 1`, which refuses a value that differs from it, so the
         // profile's cap (`turmeric_chaccess::MAX_EXECUTION_TIME_SECS`) is the
-        // only time limit and it still ends a query whose lease was lost.
-        let executed = compiled.execute_measured(&reader, Some(query_id.as_str()), None);
+        // only time limit, and it ends a query that started before its lease
+        // was lost. The lease deadline is the start guard: ClickHouse refuses a
+        // start after `lease.expires_at`, so a lost lease cannot start a query
+        // late. The deadline is copied, so the heartbeat can still renew.
+        let executed = compiled.execute_measured(
+            &reader,
+            Some(query_id.as_str()),
+            None,
+            Some(lease.expires_at),
+        );
         tokio::pin!(executed);
         let mut renew_at = tokio::time::interval(heartbeat(self.lease_ttl));
         renew_at.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -412,6 +419,11 @@ impl Runner {
                 })
             }
             Err(error) => {
+                // The guard refused a start after the lease deadline. The lease
+                // is gone, so the attempt ends as lost and records nothing more.
+                if is_lease_expired(&error) {
+                    return AttemptEnd::Lost;
+                }
                 // An error response carries no summary the client can read,
                 // so a failed or cancelled attempt reports no rows read.
                 let text = error.to_string();

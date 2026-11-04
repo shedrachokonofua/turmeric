@@ -257,7 +257,7 @@ async fn cancelling_a_running_attempt_keeps_its_query_until_it_is_killed() {
     };
     let project = project(&control, 4).await;
     let job = enqueue(&control, project).await;
-    let mut lease = lease(&control, "runner-a", TTL).await;
+    let mut lease = lease(&control, "runner-a", SHORT_TTL).await;
 
     let cancelled = control
         .cancel_query_job(project, job.id)
@@ -293,11 +293,38 @@ async fn cancelling_a_running_attempt_keeps_its_query_until_it_is_killed() {
     assert_eq!(stored.state, QueryJobState::Cancelled);
     assert!(stored.result.is_none());
 
+    // Fenced: the orphan is neither listed nor acknowledgeable yet.
+    assert!(
+        control
+            .next_orphan_query()
+            .await
+            .expect("read orphans")
+            .is_none(),
+        "an orphan is not listed before its fence"
+    );
+    let early = OrphanQuery {
+        job_id: job.id,
+        project_id: project,
+        query_id: cancelled.orphan_query_id.clone().expect("an orphan id"),
+    };
+    assert!(
+        !control
+            .acknowledge_orphan_query(&early)
+            .await
+            .expect("acknowledge during the fence"),
+        "an orphan is not acknowledged before its fence"
+    );
+    assert!(
+        try_lease(&control, "runner-b", TTL).await.is_none(),
+        "a cancelled job is never leased"
+    );
+
+    tokio::time::sleep(turmeric_control::ORPHAN_FENCE + Duration::from_millis(500)).await;
     let orphan = control
         .next_orphan_query()
         .await
         .expect("read orphans")
-        .expect("the running query is still an orphan");
+        .expect("the running query is an orphan once fenced");
     assert_eq!(
         orphan,
         OrphanQuery {
@@ -307,17 +334,19 @@ async fn cancelling_a_running_attempt_keeps_its_query_until_it_is_killed() {
         }
     );
     assert!(
-        try_lease(&control, "runner-b", TTL).await.is_none(),
-        "a cancelled job is never leased"
+        control
+            .acknowledge_orphan_query(&orphan)
+            .await
+            .expect("acknowledge the kill"),
+        "the first acknowledgement clears the orphan"
     );
-    control
-        .acknowledge_orphan_query(&orphan)
-        .await
-        .expect("acknowledge the kill");
-    control
-        .acknowledge_orphan_query(&orphan)
-        .await
-        .expect("a second acknowledgement is a no-op");
+    assert!(
+        !control
+            .acknowledge_orphan_query(&orphan)
+            .await
+            .expect("a second acknowledgement"),
+        "a second acknowledgement changes nothing"
+    );
     assert!(
         control
             .next_orphan_query()
@@ -451,16 +480,27 @@ async fn an_expired_lease_is_fenced_and_its_query_is_killed_before_another_attem
     let expired = control.query_job(project, job.id).await.expect("read");
     assert_eq!(expired.state, QueryJobState::Queued);
     assert_eq!(expired.attempts, 1);
+    assert!(
+        control
+            .next_orphan_query()
+            .await
+            .expect("read orphans")
+            .is_none(),
+        "the expired attempt's query is fenced"
+    );
+    tokio::time::sleep(turmeric_control::ORPHAN_FENCE + Duration::from_millis(500)).await;
     let orphan = control
         .next_orphan_query()
         .await
         .expect("read orphans")
         .expect("the expired attempt's query");
     assert_eq!(orphan.query_id, stale.query_id);
-    control
-        .acknowledge_orphan_query(&orphan)
-        .await
-        .expect("acknowledge the kill");
+    assert!(
+        control
+            .acknowledge_orphan_query(&orphan)
+            .await
+            .expect("acknowledge the kill")
+    );
 
     let fresh_lease = lease(&control, "runner-b", TTL).await;
     assert_eq!(fresh_lease.attempt, 2);
@@ -494,16 +534,19 @@ async fn a_job_whose_leases_all_expire_fails_with_a_problem() {
         tokio::time::sleep(PAST_EXPIRY).await;
         // The next claim recovers the expiry and leaves the orphan blocking.
         assert!(try_lease(&control, "runner-b", TTL).await.is_none());
+        tokio::time::sleep(turmeric_control::ORPHAN_FENCE + Duration::from_millis(500)).await;
         let orphan = control
             .next_orphan_query()
             .await
             .expect("read orphans")
             .expect("the expired attempt's query");
         assert_eq!(orphan.query_id, leased.query_id);
-        control
-            .acknowledge_orphan_query(&orphan)
-            .await
-            .expect("acknowledge the kill");
+        assert!(
+            control
+                .acknowledge_orphan_query(&orphan)
+                .await
+                .expect("acknowledge the kill")
+        );
     }
 
     let failed = control.query_job(project, job.id).await.expect("read");

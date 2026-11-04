@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use chrono::{DateTime, Utc};
 
 use crate::{DateRange, InsightError, RangeUnit};
@@ -59,13 +61,44 @@ pub(super) fn bind(parameters: &mut Vec<(String, Parameter)>, value: Parameter) 
     placeholder
 }
 
+/// Rows the lease guard reads: its scalar subquery has no `FROM`, which
+/// ClickHouse counts as one row of `system.one`. The summary includes it.
+const LEASE_GUARD_ROWS: u64 = 1;
+
+/// Message of the lease guard's ClickHouse error. Only the guard produces it.
+const LEASE_EXPIRED_MESSAGE: &str = "lease expired";
+
+/// Wraps `sql` so that ClickHouse refuses to start it after `not_after`. The
+/// check is a scalar subquery, which ClickHouse evaluates during analysis,
+/// before any scan, so a late start fails without reading. The outer `WHERE`
+/// references it, since an unreferenced `WITH` alias is never evaluated. The
+/// wrapper keeps the inner columns, rows and order. `None` returns `sql` as is.
+pub(super) fn guarded_sql(sql: &str, not_after: Option<DateTime<Utc>>) -> Cow<'_, str> {
+    let Some(not_after) = not_after else {
+        return Cow::Borrowed(sql);
+    };
+    Cow::Owned(format!(
+        "WITH (SELECT throwIf(toUnixTimestamp64Milli(now64(3)) > {}, '{LEASE_EXPIRED_MESSAGE}')) AS lease_guard \
+         SELECT * FROM ({sql}) WHERE lease_guard = 0",
+        not_after.timestamp_millis()
+    ))
+}
+
+/// Whether `error` is the lease guard refusing a start. The runner ends such an
+/// attempt as lost: its lease ended, so the job is recovered rather than failed.
+pub fn is_lease_expired(error: &clickhouse::error::Error) -> bool {
+    error.to_string().contains(LEASE_EXPIRED_MESSAGE)
+}
+
 /// Runs `query` and returns its rows with ClickHouse's `read_rows` for it.
 /// `wait_end_of_query` makes the server finish the response before it sends
 /// the summary header, so the count is final rather than a partial read. The
 /// count is `None` when the response carried no summary. An error response
-/// never does: the client does not expose its headers.
+/// never does: the client does not expose its headers. `lease_guarded` removes
+/// the guard's own row from the count; see [`guarded_sql`].
 pub(super) async fn fetch_measured<T>(
     query: clickhouse::query::Query,
+    lease_guarded: bool,
 ) -> Result<(Vec<T>, Option<u64>), clickhouse::error::Error>
 where
     for<'a> T: clickhouse::Row<Value<'a> = T> + serde::Deserialize<'a>,
@@ -76,6 +109,10 @@ where
         rows.push(row);
     }
     let read_rows = cursor.summary().and_then(|summary| summary.read_rows());
+    let read_rows = match (read_rows, lease_guarded) {
+        (Some(count), true) => Some(count.saturating_sub(LEASE_GUARD_ROWS)),
+        (count, _) => count,
+    };
     Ok((rows, read_rows))
 }
 

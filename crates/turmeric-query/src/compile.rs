@@ -4,8 +4,9 @@
 //! resolved by [`crate::resolve`] and expanded here by [`compile_with`], the
 //! single expansion path every insight kind shares.
 use super::compile_common::{
-    CompileContext, DateWindows, Parameter, bind, date_windows, fetch_measured,
+    CompileContext, DateWindows, Parameter, bind, date_windows, fetch_measured, guarded_sql,
 };
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::resolve::{Definitions, References};
@@ -63,7 +64,7 @@ impl Compiled {
         query_id: Option<&str>,
         max_execution_time: Option<u64>,
     ) -> Result<QueryResult, clickhouse::error::Error> {
-        self.execute_measured(reader, query_id, max_execution_time)
+        self.execute_measured(reader, query_id, max_execution_time, None)
             .await
             .map(|measured| measured.result)
     }
@@ -79,11 +80,17 @@ impl Compiled {
     /// (ClickHouse code 164), so the API runner sends `None`. Both are client
     /// settings, so every compiled kind sends them without the caller matching
     /// on the kind.
+    ///
+    /// `lease_not_after` is the lease deadline the attempt holds. ClickHouse
+    /// refuses to start the statement after it, before any scan, and the rows
+    /// reported exclude the guard's own read. `None` sends the statement
+    /// unguarded, as [`Compiled::execute`] does.
     pub async fn execute_measured(
         &self,
         reader: &clickhouse::Client,
         query_id: Option<&str>,
         max_execution_time: Option<u64>,
+        lease_not_after: Option<DateTime<Utc>>,
     ) -> Result<Measured, clickhouse::error::Error> {
         let mut reader = reader.clone();
         if let Some(query_id) = query_id {
@@ -94,11 +101,11 @@ impl Compiled {
         }
         let (result, read_rows) = match self {
             Self::Trends(compiled) => {
-                let (result, read_rows) = compiled.execute(&reader).await?;
+                let (result, read_rows) = compiled.execute(&reader, lease_not_after).await?;
                 (QueryResult::Trends(result), read_rows)
             }
             Self::Funnels(compiled) => {
-                let (result, read_rows) = compiled.execute(&reader).await?;
+                let (result, read_rows) = compiled.execute(&reader, lease_not_after).await?;
                 (QueryResult::Funnels(result), read_rows)
             }
         };
@@ -211,10 +218,13 @@ impl CompiledTrends {
     async fn execute(
         &self,
         reader: &clickhouse::Client,
+        lease_not_after: Option<DateTime<Utc>>,
     ) -> Result<(TrendsResult, Option<u64>), clickhouse::error::Error> {
         // toJSONString must preserve UInt64 aggregates as JSON numbers, not strings.
+        let sql = guarded_sql(&self.sql, lease_not_after);
+        let lease_guarded = lease_not_after.is_some();
         let mut query = reader
-            .query(&self.sql)
+            .query(&sql)
             .with_setting("output_format_json_quote_64bit_integers", "0");
         for (name, value) in &self.parameters {
             query = query.with_setting(format!("param_{name}"), value.transport());
@@ -225,7 +235,7 @@ impl CompiledTrends {
                     .map_err(|e| clickhouse::error::Error::Custom(e.to_string()))
             };
         if self.breakdown {
-            let (rows, read_rows) = fetch_measured::<BreakdownRow>(query).await?;
+            let (rows, read_rows) = fetch_measured::<BreakdownRow>(query, lease_guarded).await?;
             let mut series: Vec<SeriesResult> = Vec::new();
             for row in rows {
                 let value = parse_value(&row.value)?;
@@ -283,7 +293,7 @@ impl CompiledTrends {
             }
             return Ok((TrendsResult { series }, read_rows));
         }
-        let (rows, read_rows) = fetch_measured::<Row>(query).await?;
+        let (rows, read_rows) = fetch_measured::<Row>(query, lease_guarded).await?;
         if let Some(formula) = &self.formula {
             let mut result = SeriesResult {
                 index: 0,

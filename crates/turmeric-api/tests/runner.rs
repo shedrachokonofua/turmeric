@@ -446,6 +446,7 @@ async fn an_expired_attempt_is_killed_before_it_can_be_reclaimed() {
         .await
         .unwrap();
     assert!(next.is_none(), "an orphaned attempt must not be re-leased");
+    tokio::time::sleep(turmeric_control::ORPHAN_FENCE + Duration::from_millis(500)).await;
     runner::acknowledge_orphans(&runner(&world)).await.unwrap();
     assert!(!runner::query_running(&runner(&world), &id).await);
     let again = world
@@ -479,6 +480,7 @@ async fn an_orphan_the_writer_cannot_confirm_stays_fenced() {
         .await
         .unwrap();
     assert!(fenced.is_none(), "the expired attempt fences its job");
+    tokio::time::sleep(turmeric_control::ORPHAN_FENCE + Duration::from_millis(500)).await;
     // Acknowledging frees the job, so an orphan is acknowledged only after a
     // confirmed kill. A writer without `KILL QUERY`, or one that cannot list
     // the queries, must leave the orphan in place.
@@ -577,4 +579,171 @@ async fn telemetry_counts_rows_read_for_a_succeeded_attempt() {
         snapshot.counter("turmeric.query.job.rows_read", &[]) >= 1,
         "the seeded row is read"
     );
+}
+
+/// Compiles `insight` for the world's project the way the runner does.
+async fn compile_world(world: &World, insight: Value) -> turmeric_query::Compiled {
+    let reader = world.readers.reader(&world.ch_project_id).expect("reader");
+    let parsed: Insight = serde_json::from_value(insight).expect("insight");
+    compile_resolved(
+        &reader,
+        &parsed,
+        CompileContext {
+            project_id: &world.ch_project_id,
+            timezone: "UTC",
+            now: chrono::Utc::now(),
+        },
+    )
+    .await
+    .expect("compile")
+}
+
+#[tokio::test]
+async fn a_start_after_the_lease_deadline_is_refused_before_it_registers() {
+    let Some(world) = world().await else { return };
+    seed(&world, "view").await;
+    enqueue(&world, trends("view")).await;
+    let lease = world
+        .control
+        .claim_query_job("api-test", Duration::from_secs(1))
+        .await
+        .expect("claim")
+        .expect("a lease");
+    let id = lease.query_id.clone();
+    let deadline = lease.expires_at;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let compiled = compile_world(&world, trends("view")).await;
+    let reader = world.readers.reader(&world.ch_project_id).expect("reader");
+    let error = compiled
+        .execute_measured(&reader, Some(id.as_str()), None, Some(deadline))
+        .await
+        .expect_err("a start after the deadline is refused");
+    assert!(
+        turmeric_query::is_lease_expired(&error),
+        "the guard names the expired lease"
+    );
+    assert!(
+        !runner::query_running(&runner(&world), &id).await,
+        "the refused query never registers"
+    );
+}
+
+#[tokio::test]
+async fn a_start_before_the_deadline_matches_an_unguarded_run() {
+    let Some(world) = world().await else { return };
+    seed(&world, "view").await;
+    let reader = world.readers.reader(&world.ch_project_id).expect("reader");
+    let deadline = chrono::Utc::now() + chrono::Duration::minutes(10);
+    for insight in [trends("view"), funnel()] {
+        let compiled = compile_world(&world, insight).await;
+        let unguarded = compiled
+            .execute_measured(&reader, None, None, None)
+            .await
+            .expect("unguarded");
+        let guarded = compiled
+            .execute_measured(&reader, None, None, Some(deadline))
+            .await
+            .expect("guarded");
+        assert_eq!(guarded.result, unguarded.result, "the guard changes no result");
+        assert!(guarded.read_rows.is_some(), "the summary is present");
+        assert_eq!(
+            guarded.read_rows, unguarded.read_rows,
+            "the guard's own row is not counted"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_late_start_holds_its_slot_until_the_fence_kills_it() {
+    let Some(world) = world().await else { return };
+    world
+        .control
+        .set_global_query_concurrency(1)
+        .await
+        .expect("one global slot");
+    enqueue(&world, trends("view")).await;
+    let waiting = enqueue(&world, funnel()).await;
+    let lease = world
+        .control
+        .claim_query_job("api-test", Duration::from_secs(1))
+        .await
+        .expect("claim")
+        .expect("a lease");
+    let id = lease.query_id.clone();
+    world
+        .control
+        .cancel_query_job(world.project_id, lease.job_id)
+        .await
+        .expect("cancel");
+    // A start that beat the lease deadline registers after the cancellation.
+    spawn_long_query(&world.admin, &id);
+    wait_until_listed(&runner(&world), &id).await;
+    assert!(
+        world
+            .control
+            .claim_query_job("api-test", TTL)
+            .await
+            .expect("claim")
+            .is_none(),
+        "the orphan holds the only global slot"
+    );
+    runner::acknowledge_orphans(&runner(&world))
+        .await
+        .expect("drain");
+    assert!(
+        runner::query_running(&runner(&world), &id).await,
+        "a fenced orphan is neither killed nor acknowledged"
+    );
+    tokio::time::sleep(turmeric_control::ORPHAN_FENCE + Duration::from_millis(500)).await;
+    runner::acknowledge_orphans(&runner(&world))
+        .await
+        .expect("drain");
+    assert!(
+        !runner::query_running(&runner(&world), &id).await,
+        "the late start is killed once its fence passes"
+    );
+    let next = world
+        .control
+        .claim_query_job("api-test", TTL)
+        .await
+        .expect("claim")
+        .expect("the freed slot");
+    assert_eq!(next.job_id, waiting);
+}
+
+#[tokio::test]
+async fn a_cancelled_attempt_is_counted_once_across_runners() {
+    let Some(world) = world().await else { return };
+    enqueue(&world, trends("view")).await;
+    let lease = world
+        .control
+        .claim_query_job("api-test", Duration::from_secs(1))
+        .await
+        .expect("claim")
+        .expect("a lease");
+    world
+        .control
+        .cancel_query_job(world.project_id, lease.job_id)
+        .await
+        .expect("cancel");
+    // The holder finds its lease gone before it starts anything.
+    let stored = runner::execute_lease(&runner(&world), lease)
+        .await
+        .expect("executed");
+    assert_eq!(stored.state, QueryJobState::Cancelled);
+    tokio::time::sleep(turmeric_control::ORPHAN_FENCE + Duration::from_millis(500)).await;
+    // Two replicas drain the same orphan at once; one acknowledgement clears it.
+    let (first, second) = tokio::join!(
+        runner::acknowledge_orphans(&runner(&world)),
+        runner::acknowledge_orphans(&runner_with(&world, world.admin.clone())),
+    );
+    first.expect("drain");
+    second.expect("drain");
+    let snapshot = world.metrics.snapshot();
+    assert_eq!(snapshot.counter("turmeric.query.job.cancelled", &[]), 1);
+    let (lost, _) = snapshot.histogram(
+        "turmeric.query.job.run_duration",
+        &[("outcome", "lease_lost")],
+    );
+    assert_eq!(lost, 1, "the holder's lost attempt is timed once");
 }
