@@ -322,8 +322,7 @@ impl CalendarUnit {
     }
 
     /// The function that moves a bucket key by whole units. Minutes and hours
-    /// move elapsed time; days, weeks and months move the project-timezone wall
-    /// clock.
+    /// move elapsed time; days, weeks and months move calendar dates.
     fn add(self) -> &'static str {
         match self {
             Self::Minute => "addMinutes",
@@ -375,16 +374,23 @@ fn last_instant(until: &str) -> String {
     format!("fromUnixTimestamp64Milli(toUnixTimestamp64Milli({}) - 1)", zoned(until))
 }
 
-/// The bucket key `count` units after the bucket keyed `key`. Hours and minutes
-/// step elapsed time. Days, weeks and months step the project-timezone wall
-/// clock and then truncate, so a DST gap or fold lands on the bucket that
-/// really follows.
+/// The bucket key `count` units after the bucket keyed `key`. Minutes and hours
+/// step elapsed time. Days, weeks and months step the local calendar date and
+/// re-anchor at local noon, so a DST gap at midnight cannot land on the
+/// previous day: noon is at least 11 hours from any midnight gap.
 fn bucket_step(key: &str, unit: CalendarUnit, count: &str) -> String {
-    format!(
-        "toUnixTimestamp64Milli(toDateTime64(toStartOfInterval({add}(toTimeZone(fromUnixTimestamp64Milli({key}), {{timezone:String}}), {count}), INTERVAL 1 {unit}, {{timezone:String}}), 3, {{timezone:String}}))",
-        add = unit.add(),
-        unit = unit.sql(),
-    )
+    match unit {
+        CalendarUnit::Minute | CalendarUnit::Hour => format!(
+            "toUnixTimestamp64Milli(toDateTime64(toStartOfInterval({add}(toTimeZone(fromUnixTimestamp64Milli({key}), {{timezone:String}}), {count}), INTERVAL 1 {unit}, {{timezone:String}}), 3, {{timezone:String}}))",
+            add = unit.add(),
+            unit = unit.sql(),
+        ),
+        CalendarUnit::Day | CalendarUnit::Week | CalendarUnit::Month => format!(
+            "toUnixTimestamp64Milli(toDateTime64(toStartOfInterval(addHours(toDateTime64({add}(toDate(toTimeZone(fromUnixTimestamp64Milli({key}), {{timezone:String}})), {count}), 3, {{timezone:String}}), 12), INTERVAL 1 {unit}, {{timezone:String}}), 3, {{timezone:String}}))",
+            add = unit.add(),
+            unit = unit.sql(),
+        ),
+    }
 }
 
 /// Whole units from the bucket keyed `first` to the one keyed `last`, counted on
