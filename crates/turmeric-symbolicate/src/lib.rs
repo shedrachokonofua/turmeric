@@ -516,26 +516,29 @@ fn mappings_separators(bytes: &[u8]) -> Result<usize, Reason> {
     let mut depth = 0i32;
     let mut in_string = false;
     let mut escape = false;
-    let mut key_is_mappings = false;
+    // An object key is the string that follows `{` or a depth-1 `,`.
+    let mut expect_key = false;
     let mut scanning_key = false;
     let mut key_hash = 0u64;
+    let mut mappings = false;
     while index < bytes.len() {
         let byte = bytes[index];
         if in_string {
             if escape {
                 escape = false;
             } else if byte == b'\\' {
+                // Skip the escaped byte too, so `\"` does not end the string.
                 escape = true;
                 index += 1;
             } else if byte == b'"' {
                 in_string = false;
                 if scanning_key {
-                    key_is_mappings = key_hash == MAPPINGS_KEY;
+                    mappings = depth == 1 && key_hash == MAPPINGS_KEY;
                     scanning_key = false;
-                } else if key_is_mappings && depth == 1 {
+                } else if mappings && depth == 1 {
                     return Ok(separators);
                 }
-            } else if key_is_mappings && depth == 1 && matches!(byte, b',' | b';') {
+            } else if mappings && depth == 1 && matches!(byte, b',' | b';') {
                 separators += 1;
                 if separators > MAX_MAP_TOKENS {
                     return Ok(separators);
@@ -549,23 +552,29 @@ fn mappings_separators(bytes: &[u8]) -> Result<usize, Reason> {
         match byte {
             b'"' => {
                 in_string = true;
-                // A key is a string that a colon follows before the next
-                // structural character. Record it only at object depth 1.
-                if depth == 1 && next_significant_is_colon(bytes, index + 1) {
+                if expect_key {
                     scanning_key = true;
                     key_hash = 0;
+                    expect_key = false;
                 }
             }
-            b'{' | b'[' => depth += 1,
+            b'{' => {
+                depth += 1;
+                expect_key = true;
+            }
+            b'[' => {
+                depth += 1;
+                expect_key = false;
+            }
             b'}' | b']' => {
                 depth -= 1;
-                if depth < 0 {
-                    return Err(Reason::InvalidMap);
+                if depth <= 0 {
+                    break;
                 }
             }
-            b':' | b',' => {}
-            b' ' | b'\t' | b'\n' | b'\r' => {}
-            _ => key_is_mappings = false,
+            b',' if depth == 1 => expect_key = true,
+            b':' | b' ' | b'\t' | b'\n' | b'\r' => {}
+            _ => mappings = false,
         }
         index += 1;
     }
@@ -602,17 +611,6 @@ fn strip_junk_header(slice: &[u8]) -> &[u8] {
         }
     }
     &[]
-}
-
-fn next_significant_is_colon(bytes: &[u8], mut index: usize) -> bool {
-    while index < bytes.len() {
-        match bytes[index] {
-            b' ' | b'\t' | b'\n' | b'\r' => index += 1,
-            b':' => return true,
-            _ => return false,
-        }
-    }
-    false
 }
 
 /// Dense index of `raw`, recording it in `seen` the first time it appears.
