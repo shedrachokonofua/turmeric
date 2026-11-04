@@ -24,14 +24,20 @@ objectStorage:
   region: us-east-1
   pathStyle: true
   existingSecret: ""
-# Runtime secrets owned by aether: the ClickHouse writer/worker password and
-# the replay KEKs. Project identity and edge credentials live in Postgres.
+# Runtime secrets owned by aether: the ClickHouse writer/worker password, the
+# replay KEKs, and the project-reader manifest. Project identity and edge
+# credentials live in Postgres. `projectReaders.existingSecret` holds one key,
+# `credentials.json`, the mounted reader manifest (spec §10). The API role
+# requires it and reloads a changed file before the next project read; the
+# chart never creates that Secret.
 secrets:
   name: ""
   keys:
     clickhousePassword: clickhouse-password
     replayKeks: replay-keks
     replayActiveKid: replay-active-kid
+projectReaders:
+  existingSecret: ""
 config:
   replay:
     maxRawBytes: 524288

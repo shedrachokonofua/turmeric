@@ -825,9 +825,15 @@ queries remain valid, and passes its project UUID and edge credential to the
 same way, with its own signing key, edge credential and pinned API token, and
 reaches Caddy only through `TURMERIC_E2E_PROJECT_B_ID` and
 `TURMERIC_E2E_PROJECT_B_EDGE_CREDENTIAL`. The Caddyfile carries no static
-project, token, signing key or credential. `turmeric bootstrap clickhouse-sync`
-provisions `turmeric_ro_<ch_project_id>` for every project; the harness keeps
-only the latest returned passwords in the worker process.
+project, token, signing key or credential. `turmeric bootstrap clickhouse-sync
+--rotate --project <ch_project_id>` provisions and prints a fresh password for
+each project. The harness starts the API with an empty reader manifest in a
+private temporary directory (directory mode 0700, file mode 0600), points
+`TURMERIC_CLICKHOUSE_READERS` at it, then replaces the file with the latest
+passwords; the running API reloads it before the next project read, so mounted
+credentials reach the event and replay routes (§10). Teardown removes the
+directory after the API stops; no manifest is written under the checkout or the
+Docker build context.
 
 Implemented in M4: orgs, members and the four roles, hashed API tokens,
 signing keys with rotation and explicit revocation, database edge credentials,
@@ -952,17 +958,63 @@ land with their milestones.
 
 `turmeric bootstrap clickhouse-sync` applies the ClickHouse schema and provisions
 every Postgres project through `turmeric-chaccess`. Run after `turmeric migrate`
-with an admin ClickHouse connection and `[control]` configured. It prints each
-project's user and fresh password to stdout once; capture directly into aether's
-secret store, not application logs or Postgres. Re-running rotates passwords.
+with an admin ClickHouse connection and `[control]` configured. Existing reader
+passwords are preserved, so onboarding a project or covering a new table does
+not interrupt running reads; a newly created user's password is printed once.
+Capture it directly into aether's secret store, not application logs or
+Postgres. `--rotate --project <ch_project_id>` replaces exactly one project's
+password; rotation is always per project. ClickHouse retires the old password
+in the same ALTER; publish the new one to the mounted file immediately (the
+API reloads it before the next project read). Queries in the gap between the
+ALTER and publication fail closed.
 `rotate_password` and `deprovision` are also library operations. Provisioning is
 sequential; concurrent sync processes require external serialization.
+
+Project queries never use that admin connection. Aether stores the printed
+passwords and mounts one JSON file the API validates at start and reloads when
+its metadata changes:
+
+```json
+{"projects":{"<ch_project_id>":{"password":"<password printed once>"}}}
+```
+
+`ch_project_id` is the authenticated project id (`^[a-z0-9_-]{1,64}$`). The
+ClickHouse user is derived as `turmeric_ro_<ch_project_id>` by `user_name`;
+the file cannot name a user, a URL, a path, or which project a request
+selects. A password is a nonempty string of at most 4096 bytes. The file
+holds at most 10,000 projects and 1 MiB, the latter checked before parsing
+(the Kubernetes Secret payload limit; deployments above it must split the
+document outside this contract). `turmeric-chaccess::ReaderManifest` loads it;
+`ReaderFactory::reader` builds that project's client. A missing file, an
+invalid document, an unknown project, or a project removed from the file
+fails closed. A malformed replacement also fails closed until repaired; it
+does not fall back to stale credentials. The error text contains no password.
+There is no fallback to the writer client, and query execution does not call
+`ensure_project` or `rotate_password`. A query already running keeps the client
+it was given until it ends; removing the ClickHouse user is `deprovision`'s job.
+
+The API path comes from `clickhouse.readers` or
+`TURMERIC_CLICKHOUSE_READERS`; requests cannot choose another path. Replacing,
+adding, or removing a password takes effect before that project's next query
+without a process restart. The chart mounts an aether-owned Secret
+(`projectReaders.existingSecret`, key `credentials.json`) at
+`/etc/turmeric/readers/credentials.json` on the API role only. It creates no
+Secret. Ingest, worker, and migrate keep the writer password and do not
+mount the file. `Debug`, logs, API responses, and the ConfigMap omit the
+passwords.
 
 The shared `turmeric_ro` profile sets readonly=1, 120-second execution, 10 GB
 memory, one billion scanned rows, ten million result rows and overflow=throw.
 The hourly quota bounds read_rows (ten billion), read_bytes (100 GB) and
-query_selects (10,000). Aether tunes the constants in `turmeric-chaccess`, or
-applies overrides after sync (the next sync reasserts constants). Only SELECT
+query_selects (100,000) per project reader. The quota is keyed by user name, so
+each project's reader has its own counters: one project's exhausted budget does
+not fail another project's reads. Readers of one project share that project's
+budget, which is the per-tenant hard cap in the platform rules above. Project
+reads run as this user, so the live UI's polling (events every 2 seconds, counts
+every 10) costs about 2,160 selects per open dashboard per hour; 100,000 admits
+roughly 46 such dashboards per project per hour. Aether tunes the constants in
+`turmeric-chaccess`, or applies overrides after sync (the next sync reasserts
+constants and re-keys an existing quota). Only SELECT
 on enumerated `turmeric` tables is granted, never `person_distinct_id` or
 `turmeric.*`; source privileges are explicitly revoked. Base
 tables are enumerated at every provision; synchronize before exposing newly
@@ -1089,7 +1141,11 @@ parallel quota route.
 `deploy/acceptance/api.sh` is the full HTTP acceptance for this surface:
 bootstrap, org/project/member/edge-credential creation, edge-config and signing
 rotation, the two-org isolation matrix, viewer 403, revoked 401, replay
-`DELETE` 403 versus 204, and audit coverage.
+`DELETE` 403 versus 204, and audit coverage. Each project it creates gets its
+reader provisioned by `clickhouse-sync`; the password is merged into
+`TURMERIC_READERS`, the mounted manifest the API loads, before the first
+project read. The API must already be running with that file present;
+`{"projects":{}}` is valid.
 
 `TURMERIC_REQUIRE_SERVICES=1 bun run e2e/data-path.ts` composes the M4 data
 path against real Postgres, JetStream and ClickHouse. It launches API, ingest
@@ -1175,7 +1231,8 @@ Property-rule and lookup-table names are derived event-property names, reference
   minus N-1 units and end at the supplied clock instant (Monday-start weeks).
   Buckets use `toStartOfInterval` in the project timezone, preserving DST days.
   `Compiled::execute` takes the existing authenticated project's reader
-  client; it does not provision credentials, cache, or create async jobs.
+  client from `ReaderFactory`; it does not provision credentials, cache, or
+  create async jobs.
   It returns `QueryResult::Trends(TrendsResult)` for Trends. The result boundary
   serializes without an envelope or kind tag, preserving the Trends wire shape.
   `TrendsResult` returns input-ordered series with zero-based index, original
@@ -1416,7 +1473,8 @@ Property-rule and lookup-table names are derived event-property names, reference
 
 - **Execution**: async jobs that can be cancelled (`KILL QUERY`); results cached by spec hash, project and data watermark (ClickHouse query cache plus in-process); per-tenant concurrency and scan limits.
 - **API rules for IaC**: every UI action is an API resource; stable IDs plus slugs; idempotent `PUT`; `If-Match` ETags; import by ID; write-only secrets; `managed_by` (resources owned by IaC are read-only in the UI); OpenAPI generated with `utoipa` into `spec/openapi.json`; RFC 9457 errors.
-- **Raw SQL** (editor, Grafana datasource): runs as the tenant's ClickHouse user.
+- **Raw SQL** (editor, Grafana datasource): runs as the tenant's ClickHouse user
+  from the same mounted `ReaderFactory`, never the writer.
 
 ## 12. Exploration UI (v1)
 
@@ -1510,7 +1568,7 @@ quota_retention_bytes` bound applies to the same accounting.
 
 | Turmeric repo provides | Aether owns |
 |---|---|
-| Image (by digest), Helm chart (Turmeric + NATS subchart), `schema/001_initial.sql`, Caddy module (module path or a source tarball pinned by SHA), Cloudflare helper, Grafana dashboards for Turmeric operations | `tofu/home/kubernetes/turmeric.tf` (namespace contract, `helm_release`, CiliumNetworkPolicies, HTTPRoute), the CNPG `Cluster` and its connection secret, the schema copy as `monitoring_stack/clickhouse/21-turmeric-schema.sql` with its checksum, ClickHouse writer/worker roles, the `--with` line in the home Caddy build, the `t.shdr.ch` site block and AppSec exemption, OpenBao secrets (HMAC keys, ClickHouse, RGW, NATS), the Keycloak client, the Turmeric provider configuration |
+| Image (by digest), Helm chart (Turmeric + NATS subchart), `schema/001_initial.sql`, Caddy module (module path or a source tarball pinned by SHA), Cloudflare helper, Grafana dashboards for Turmeric operations | `tofu/home/kubernetes/turmeric.tf` (namespace contract, `helm_release`, CiliumNetworkPolicies, HTTPRoute), the CNPG `Cluster` and its connection secret, the schema copy as `monitoring_stack/clickhouse/21-turmeric-schema.sql` with its checksum, ClickHouse writer/worker roles, the project-reader Secret (`credentials.json`, the manifest in §10), the `--with` line in the home Caddy build, the `t.shdr.ch` site block and AppSec exemption, OpenBao secrets (HMAC keys, ClickHouse, RGW, NATS), the Keycloak client, the Turmeric provider configuration |
 
 The chart renders no `Secret`, `Cluster` or other PostgreSQL resource and has
 no CNPG subchart. Its required `control.existingSecret` holds the key
@@ -1519,9 +1577,15 @@ aether-owned CNPG Cluster's read-write service
 (`turmeric-db-rw.<namespace>.svc.cluster.local:5432`); every runtime role
 receives that key as its environment. `objectStorage.existingSecret` follows
 the same rule for RGW credentials. Project identity, signing keys and edge
-credentials come from Postgres, never from the chart's ConfigMap.
-`deploy/dev/seed.sh` (also `task dev:seed`) applies migrations and seeds the
-dev org, project and credentials; a second run is a no-op.
+credentials come from Postgres, never from the chart's ConfigMap. The API
+role requires `projectReaders.existingSecret` (key `credentials.json`) and
+mounts it; the chart does not render that Secret.
+`deploy/dev/seed.sh` (also `task dev:seed`) applies migrations, seeds the dev
+org, project, credentials and ClickHouse reader, and merges the dev project's
+entry into the gitignored `deploy/dev/readers.json` manifest the dev API loads,
+keeping every other project's entry. A second run is a no-op
+for identity and reader passwords; a running dev API reloads a changed file
+before its next project read.
 
 ## 20. Repository layout
 

@@ -114,9 +114,13 @@ mkdir -p .caddy && xcaddy build "$(cd edge/caddy && go list -m -f '{{.Version}}'
 `tests/control-plane.spec.ts` drives a second project through
 `http://127.0.0.1:4177`. Global setup bootstraps that project (its own org,
 signing key, edge credential and pinned API token) and `bootstrap
-clickhouse-sync` provisions `turmeric_ro_<ch_project_id>` for both projects.
-Only the latest returned read-only passwords are kept, in the worker process,
-never in a checked-in artifact or the retained logs. The 4177 site block in
+clickhouse-sync --rotate --project <ch_project_id>` provisions each project's
+`turmeric_ro_<ch_project_id>` in turn. The harness starts the API with an empty
+reader manifest in a private temporary directory (mode 0700; file mode 0600),
+points `TURMERIC_CLICKHOUSE_READERS` at it, then replaces the file with the
+latest returned passwords; the running API reloads it before the next project
+read. Teardown removes that directory after the API stops. Nothing reaches the
+checkout, a checked-in artifact, the Docker build context or the retained logs.
 `edge/caddy/testdata/Caddyfile.e2e` carries that project's own directive UUID
 and credential; 4174, 4176 and 4175 keep the first project's.
 

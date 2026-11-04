@@ -25,4 +25,13 @@ spec:
         - name: config
           configMap:
             name: {{ $.Release.Name }}-turmeric-config
+        {{- if eq $role "api" }}
+        {{- $readers := required "projectReaders.existingSecret is required" $.Values.projectReaders.existingSecret }}
+        - name: project-readers
+          secret:
+            secretName: {{ $readers | quote }}
+            items:
+              - key: credentials.json
+                path: credentials.json
+        {{- end }}
 {{- end }}

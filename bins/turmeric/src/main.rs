@@ -122,8 +122,19 @@ enum BootstrapCommand {
         command: SigningKeyCommand,
     },
     /// Ensure every project's ClickHouse read-only user, row policies, profile
-    /// and quota, printing each password once (spec §10).
-    ClickhouseSync,
+    /// and quota. Existing passwords are preserved; a newly created user's
+    /// password is printed once. `--rotate --project` replaces one project's
+    /// password instead (spec §10).
+    ClickhouseSync {
+        /// Rotate one project's reader password instead of preserving it.
+        /// Requires `--project`, so a cutover is always bounded.
+        #[arg(long, requires = "project")]
+        rotate: bool,
+        /// The `ch_project_id` to process; with `--rotate`, the only project
+        /// whose password is replaced.
+        #[arg(long, value_name = "CH_PROJECT_ID")]
+        project: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -259,6 +270,7 @@ fn run_api(config: &Config) -> Result<()> {
             let settings = turmeric_api::ServeSettings {
                 listen: config.api.listen,
                 clickhouse: clickhouse_client(config),
+                readers: project_readers(config)?,
                 control: connect_control(config).await?,
                 sdk: turmeric_ingest::sdk_asset::sdk_asset()
                     .map(|asset| (asset.path.clone(), asset.integrity.clone())),
@@ -391,42 +403,74 @@ fn run_bootstrap(config: &Config, command: BootstrapCommand) -> Result<()> {
                     );
                     println!("signing_kid={}", key.kid);
                 }
-                BootstrapCommand::ClickhouseSync => {
-                    clickhouse_sync(config, &control).await?;
+                BootstrapCommand::ClickhouseSync { rotate, project } => {
+                    clickhouse_sync(config, &control, rotate, project.as_deref()).await?;
                 }
             }
             Ok(())
         })
 }
 
-/// Applies the ClickHouse schema, then ensures every project's read-only user,
-/// row policies, profile and quota. The ClickHouse schema runs first so a table
-/// added by a migration is enumerated and covered in the same call. Each
-/// project's password is printed once; re-running rotates it, so the operator
-/// hands the output to aether's secret store (spec §19) rather than a file here.
-async fn clickhouse_sync(config: &Config, control: &Control) -> Result<()> {
+/// Applies the ClickHouse schema, then ensures each selected project's
+/// read-only user, row policies, profile and quota. The ClickHouse schema runs
+/// first so a table added by a migration is enumerated and covered in the same
+/// call.
+///
+/// A routine run preserves every existing password: onboarding a project or
+/// covering a new table prints only the new user's password and leaves running
+/// readers valid. `--rotate --project` prints a fresh password for that one
+/// project instead, so the cutover aether performs is bounded.
+async fn clickhouse_sync(
+    config: &Config,
+    control: &Control,
+    rotate: bool,
+    only: Option<&str>,
+) -> Result<()> {
+    if rotate && only.is_none() {
+        bail!("clickhouse-sync --rotate requires --project <ch_project_id>");
+    }
     let client = clickhouse_client(config);
     turmeric_store::migrate(&client, control)
         .await
         .context("applying the ClickHouse schema")?;
     let projects = control.all_projects().await.context("listing projects")?;
-    for project in &projects {
-        let credentials = turmeric_chaccess::ensure_project(&client, project)
-            .await
-            .with_context(|| format!("provisioning project {}", project.ch_project_id))?;
+    let selected: Vec<_> = projects
+        .iter()
+        .filter(|project| only.is_none_or(|id| project.ch_project_id == id))
+        .collect();
+    if selected.is_empty() {
+        bail!(
+            "no project matches ch_project_id {:?}",
+            only.unwrap_or_default()
+        );
+    }
+    for project in &selected {
+        let credentials = if rotate {
+            Some(
+                turmeric_chaccess::ensure_project(&client, project)
+                    .await
+                    .with_context(|| format!("rotating project {}", project.ch_project_id))?,
+            )
+        } else {
+            turmeric_chaccess::ensure_project_once(&client, project)
+                .await
+                .with_context(|| format!("provisioning project {}", project.ch_project_id))?
+        };
         tracing::info!(
             event = "bootstrap.clickhouse.synced",
             project_id = %project.id,
             ch_project_id = %project.ch_project_id,
-            user = %credentials.user,
+            rotated = credentials.is_some(),
             "ensured ClickHouse read-only user"
         );
-        println!("project_id={}", project.id);
-        println!("ch_project_id={}", project.ch_project_id);
-        println!("clickhouse_user={}", credentials.user);
-        println!("clickhouse_password={}", credentials.password);
+        if let Some(credentials) = credentials {
+            println!("project_id={}", project.id);
+            println!("ch_project_id={}", project.ch_project_id);
+            println!("clickhouse_user={}", credentials.user);
+            println!("clickhouse_password={}", credentials.password);
+        }
     }
-    eprintln!("synced {} project(s)", projects.len());
+    eprintln!("synced {} project(s)", selected.len());
     Ok(())
 }
 
@@ -492,6 +536,29 @@ fn clickhouse_client(config: &Config) -> clickhouse::Client {
         &config.clickhouse.user,
         &config.clickhouse.password,
     )
+}
+
+/// Loads the API role's project-reader factory from the mounted manifest.
+///
+/// `None` when no path is configured: project queries then fail closed. The
+/// factory revalidates the mounted file when it changes, so credential
+/// replacement does not require an API restart. The writer client is not a
+/// substitute, and this never calls `ensure_project` or `rotate_password`.
+fn project_readers(config: &Config) -> Result<Option<turmeric_chaccess::ReaderFactory>> {
+    let Some(path) = &config.clickhouse.readers else {
+        return Ok(None);
+    };
+    let readers =
+        turmeric_chaccess::ReaderFactory::mounted(config.clickhouse.url.clone(), path.as_path())
+            .with_context(|| {
+                format!("loading project-reader credentials from {}", path.display())
+            })?;
+    tracing::info!(
+        event = "api.clickhouse.readers_loaded",
+        projects = readers.len(),
+        "loaded project-reader credentials"
+    );
+    Ok(Some(readers))
 }
 /// Builds the object-storage client for roles that store replay chunks,
 /// assets or sourcemaps. `None` when the deployment configures no

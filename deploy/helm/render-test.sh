@@ -94,6 +94,16 @@ function workload(doc, role,    pod,container,resources,security,volumes,mounts)
     volumes = block(pod, "volumes")
     expect(block(volumes, "configMap"), "name", "test-turmeric-" (role == "migrate" ? "migrate-config" : "config"))
     check(value(mounts, "- name") == value(volumes, "- name"), "configuration volume and mount names match")
+    if (role == "api") {
+        plain_env(container, "TURMERIC_CLICKHOUSE_READERS", "/etc/turmeric/readers/credentials.json")
+        expect(block(volumes, "secret"), "secretName", "turmeric-project-readers")
+        check(block(volumes, "items") ~ /key: credentials\.json/, "reader secret key is credentials.json")
+        check(block(volumes, "items") ~ /path: credentials\.json/, "reader secret mounts as credentials.json")
+        check(mounts ~ /mountPath: [\047"]?\/etc\/turmeric\/readers[\047"]?\n/, "reader manifest mounted read-only")
+    } else {
+        check(container !~ /TURMERIC_CLICKHOUSE_READERS/, "only the api role receives project readers")
+        check(volumes !~ /project-readers/, "only the api role mounts project readers")
+    }
     if (role == "ingest" || role == "api") {
         check(block(container, "livenessProbe") ~ /httpGet:/, "HTTP liveness probe")
         check(block(container, "readinessProbe") ~ /httpGet:/, "HTTP readiness probe")
@@ -202,7 +212,7 @@ elif printf '%s\n' "$empty" | grep -q 'OTEL_EXPORTER_OTLP_ENDPOINT'; then
     printf '%s\n' 'FAIL: an empty telemetry endpoint must render no OTLP env' >&2
     failures=$((failures + 1))
 fi
-for override in control.existingSecret= objectStorage.endpoint= objectStorage.bucket= objectStorage.existingSecret=; do
+for override in control.existingSecret= objectStorage.endpoint= objectStorage.bucket= objectStorage.existingSecret= projectReaders.existingSecret=; do
     if helm template test deploy/helm/turmeric -f deploy/helm/turmeric/values-example.yaml --set "$override" >/dev/null 2>&1; then
         printf '%s\n' "FAIL: rendering with $override must fail" >&2
         failures=$((failures + 1))

@@ -44,9 +44,10 @@ async fn app_for(url: &str, project: &str) -> (axum::Router, String) {
     turmeric_store::migrate(&client, &control)
         .await
         .expect("migrates the schema");
-    let (state, token, _) = support::project_state(project, client, None, None)
+    let (mut state, token, _) = support::project_state(project, client, None, None)
         .await
         .expect("database configured");
+    state.readers = support::readers(&[project]).await;
     (router(state), token)
 }
 

@@ -45,7 +45,7 @@ function mint(session: string, kid: string): string {
   return execFileSync(binary, [
     "--config", "turmeric.e2e.toml", "token", "mint",
     "--project", projectB, "--origin", SITE_B, "--session-id", session, "--kid", kid, "--ttl-secs", "600",
-  ], { encoding: "utf8" }).trim();
+  ], { encoding: "utf8", timeout: 30_000 }).trim();
 }
 
 async function probe(token: string, session: string): Promise<number> {

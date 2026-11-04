@@ -17,16 +17,24 @@
 //!
 //! # Passwords
 //!
-//! Every `ensure_project` call generates a fresh 32-byte password, applies it
-//! with `CREATE USER IF NOT EXISTS ... IDENTIFIED BY` followed by
-//! `ALTER USER ... IDENTIFIED BY` (the `IF NOT EXISTS` form does not update
-//! an existing user's password), and returns it once in [`Credentials`].
-//! The password is never stored in Postgres and never logged; callers that
-//! only need idempotent re-provisioning drop it. A deployment that needs the
-//! password later calls [`rotate_password`], which returns a new one. This is
-//! the caller hook: the binary's `bootstrap clickhouse-sync` prints each
-//! project's credentials once for aether to place in its own secret store
-//! (spec §19 — this repository ships artifacts only).
+//! [`ensure_project_once`] is the routine path: it creates a missing user,
+//! applies its row policies, profile and quota, and leaves an existing user's
+//! password unchanged. It returns [`Credentials`] only when it created the
+//! user, so a sync that covers a new table or onboards a project does not
+//! invalidate any running reader.
+//!
+//! [`ensure_project`] is the explicit rotation: it generates a fresh 32-byte
+//! password, applies it with `CREATE USER ... IDENTIFIED BY` for a missing
+//! user or `ALTER USER ... IDENTIFIED BY` for an existing one, and returns it
+//! once in [`Credentials`]. A failure before the credential is returned drops
+//! a user this call created, so a retry provisions it freshly; an existing
+//! user's password is never touched by that rollback.
+//! [`rotate_password`] changes one existing user's password without the
+//! policy work. The password is never stored in Postgres and never logged.
+//! The binary's `bootstrap clickhouse-sync --rotate --project` is the
+//! deliberate, per-project cutover; it prints that project's credentials
+//! once for aether's secret store (spec §19 — this repository ships artifacts
+//! only).
 //!
 //! # Tuning the caps
 //!
@@ -45,6 +53,19 @@
 //! gets SELECT and `dictGet` only on its own project-filtered dictionary, never
 //! the global dictionary or another project's. No table-function source grants
 //! (`remote`, `url`, `file`, `s3`, `postgresql`, ...) are made.
+//!
+//! # Project-reader credentials
+//!
+//! [`ReaderManifest`] loads the passwords aether stored after
+//! `bootstrap clickhouse-sync`. [`ReaderFactory::mounted`] revalidates a
+//! changed mounted file before the next project read; query execution builds
+//! a per-project client from that manifest and never mints, rotates, or
+//! falls back to the writer. See the module docs on [`readers`].
+
+mod readers;
+pub use readers::{
+    MAX_MANIFEST_BYTES, MAX_PASSWORD_BYTES, MAX_PROJECTS, ReaderFactory, ReaderManifest,
+};
 
 use base64::Engine as _;
 use base64::prelude::BASE64_URL_SAFE_NO_PAD;
@@ -75,8 +96,12 @@ pub const QUOTA_INTERVAL_SECS: u64 = 3_600;
 pub const QUOTA_MAX_READ_ROWS: u64 = 10_000_000_000;
 /// Maximum `read_bytes` per quota interval.
 pub const QUOTA_MAX_READ_BYTES: u64 = 100_000_000_000;
-/// Maximum `query_selects` per quota interval.
-pub const QUOTA_MAX_QUERY_SELECTS: u64 = 10_000;
+/// Maximum `query_selects` per quota interval, for each project reader. The
+/// quota is keyed by user name, so the counters are per project. Project reads
+/// run as this user, so they are charged here: the live UI polls events every 2
+/// seconds and counts every 10, about 2,160 selects per open dashboard per
+/// hour. 100,000 admits roughly 46 such dashboards per project per hour.
+pub const QUOTA_MAX_QUERY_SELECTS: u64 = 100_000;
 
 /// A test-only profile/quota variant. Production provisioning always uses the
 /// crate constants; the isolation suite uses a tiny quota to prove ClickHouse
@@ -129,6 +154,10 @@ pub enum Error {
     /// The project's `ch_project_id` cannot name a ClickHouse user/policy.
     #[error("invalid ch_project_id {0:?}: must match ^[a-z0-9_-]{{1,64}}$")]
     InvalidProjectId(String),
+    /// A mounted project-reader credential is missing, oversized, or invalid.
+    /// The message is fixed and never carries a password, user, or path.
+    #[error("{0}")]
+    Readers(String),
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -215,8 +244,11 @@ async fn ensure_shared(admin: &Client, limits: Limits) -> Result<()> {
          max_result_rows = {MAX_RESULT_ROWS}, \
          result_overflow_mode = 'throw'"
     );
+    // Keyed by user name: each project reader gets its own counters. ClickHouse's
+    // default key is none, which charges every grantee against one shared budget,
+    // so one project's reads would exhaust every other project's.
     let quota_limits = format!(
-        "FOR INTERVAL {QUOTA_INTERVAL_SECS} SECOND \
+        "KEYED BY user_name FOR INTERVAL {QUOTA_INTERVAL_SECS} SECOND \
          MAX read_rows = {}, read_bytes = {}, query_selects = {}",
         limits.quota_max_read_rows, limits.quota_max_read_bytes, limits.quota_max_query_selects,
     );
@@ -226,9 +258,47 @@ async fn ensure_shared(admin: &Client, limits: Limits) -> Result<()> {
         format!("CREATE QUOTA IF NOT EXISTS {QUOTA} {quota_limits}"),
         format!("ALTER QUOTA {QUOTA} {quota_limits}"),
         format!("CREATE ROLE IF NOT EXISTS {ROLE}"),
-        format!("REVOKE SELECT ON {DATABASE}.* FROM {ROLE}"),
     ] {
         admin.query(&statement).execute().await?;
+    }
+    // A broad `SELECT ON turmeric.*` grant would also cover dictionary tables
+    // and the identity source. Revoke it only when it exists: an unconditional
+    // revoke briefly removes the per-table grants and can fail a reader query
+    // that runs during a routine sync.
+    let broad: u64 = admin
+        .query(
+            "SELECT count() FROM system.grants WHERE role_name = ? \
+             AND access_type = 'SELECT' AND database = ? \
+             AND (table IS NULL OR table = '') AND is_partial_revoke = 0",
+        )
+        .bind(ROLE)
+        .bind(DATABASE)
+        .fetch_one()
+        .await?;
+    if broad > 0 {
+        admin
+            .query(&format!("REVOKE SELECT ON {DATABASE}.* FROM {ROLE}"))
+            .execute()
+            .await?;
+    }
+
+    // `SELECT ON *.*` would reach every other database and `system.*`, which
+    // spec §10 forbids (SELECT on `turmeric.*` only). Revoke it only when it
+    // exists, for the same reason as the `turmeric.*` revoke above.
+    let everything: u64 = admin
+        .query(
+            "SELECT count() FROM system.grants WHERE role_name = ? \
+             AND access_type = 'SELECT' AND database IS NULL \
+             AND table IS NULL AND is_partial_revoke = 0",
+        )
+        .bind(ROLE)
+        .fetch_one()
+        .await?;
+    if everything > 0 {
+        admin
+            .query(&format!("REVOKE SELECT ON *.* FROM {ROLE}"))
+            .execute()
+            .await?;
     }
     // Source SELECT can authorize dictGet in ClickHouse 26.6, bypassing source
     // row policies. Only explicit grants on project-filtered dictionaries are
@@ -302,8 +372,23 @@ async fn assign_quota(admin: &Client) -> Result<()> {
     Ok(())
 }
 
+/// Creates the per-project user if it is missing, and re-applies its row
+/// policies, profile and quota.
+///
+/// An existing user keeps its current password: this is the routine
+/// `clickhouse-sync` path, so onboarding a project or covering a new table
+/// does not interrupt any running reader. Credentials are returned only when
+/// the user was created now; `None` means the caller must keep the password it
+/// already holds. Use [`ensure_project`] for an explicit rotation.
+pub async fn ensure_project_once(admin: &Client, project: &Project) -> Result<Option<Credentials>> {
+    ensure_project_impl(admin, project, Limits::default(), false).await
+}
+
 /// Creates (or re-applies) the per-project user and its row policies, with a
 /// freshly generated password. See the crate docs for the password contract.
+/// If provisioning fails after creating a missing user, that new user is
+/// dropped so a retry gets a fresh, returned password; an existing user and
+/// its password are never touched by the rollback.
 pub async fn ensure_project(admin: &Client, project: &Project) -> Result<Credentials> {
     ensure_project_with_limits(admin, project, Limits::default()).await
 }
@@ -316,22 +401,96 @@ pub async fn ensure_project_with_limits(
     project: &Project,
     limits: Limits,
 ) -> Result<Credentials> {
+    ensure_project_impl(admin, project, limits, true)
+        .await
+        .map(|credentials| credentials.expect("rotation always returns credentials"))
+}
+
+/// `rotate` unconditionally replaces the password; otherwise an existing user
+/// keeps it and no credentials are returned.
+async fn ensure_project_impl(
+    admin: &Client,
+    project: &Project,
+    limits: Limits,
+    rotate: bool,
+) -> Result<Option<Credentials>> {
     let user = user_name(&project.ch_project_id)?;
     let sql_user = ident(&user);
-    let password = generate_password();
+    let existing: u64 = admin
+        .query("SELECT count() FROM system.users WHERE name = ?")
+        .bind(&user)
+        .fetch_one()
+        .await?;
+    let created = existing == 0;
+    let password = (rotate || created).then(generate_password);
     ensure_shared(admin, limits).await?;
-    for statement in [
-        // `IF NOT EXISTS` does not update an existing definition, so both
-        // statements run: the first creates, the second re-applies the
-        // profile binding and password.
-        format!(
+    // A failure after CREATE USER would leave a user whose generated password
+    // was never returned. Roll that user back so a routine retry provisions it
+    // afresh; an existing user is never dropped.
+    let provisioned = provision_project(
+        admin,
+        project,
+        &sql_user,
+        password.as_deref(),
+        rotate,
+        created,
+    )
+    .await;
+    if let Err(error) = provisioned {
+        if created {
+            if let Err(cleanup) = admin
+                .query(&format!("DROP USER IF EXISTS {sql_user}"))
+                .execute()
+                .await
+            {
+                tracing::warn!(
+                    event = "chaccess.project.rollback_failed",
+                    user = %user,
+                    error = %cleanup,
+                    "failed to roll back a partially created ClickHouse user"
+                );
+            } else if let Err(cleanup) = assign_quota(admin).await {
+                tracing::warn!(
+                    event = "chaccess.project.rollback_failed",
+                    user = %user,
+                    error = %cleanup,
+                    "failed to remove a rolled-back ClickHouse user from the quota"
+                );
+            }
+        }
+        return Err(error);
+    }
+    tracing::info!(
+        event = "chaccess.project.ensured",
+        user = %user,
+        ch_project_id = %project.ch_project_id,
+        rotated = password.is_some(),
+        "ensured ClickHouse read-only user"
+    );
+    Ok(password.map(|password| Credentials { user, password }))
+}
+
+async fn provision_project(
+    admin: &Client,
+    project: &Project,
+    sql_user: &str,
+    password: Option<&str>,
+    rotate: bool,
+    created: bool,
+) -> Result<()> {
+    // `IF NOT EXISTS` does not update an existing definition. A new user is
+    // born with its password; an existing user's password is untouched here so
+    // a rotation that fails below leaves the previous credential valid.
+    let create = match password.filter(|_| created) {
+        Some(password) => format!(
             "CREATE USER IF NOT EXISTS {sql_user} IDENTIFIED BY {} SETTINGS PROFILE {PROFILE}",
-            literal(&password)
+            literal(password)
         ),
-        format!(
-            "ALTER USER {sql_user} IDENTIFIED BY {} SETTINGS PROFILE {PROFILE}",
-            literal(&password)
-        ),
+        None => format!("CREATE USER IF NOT EXISTS {sql_user} SETTINGS PROFILE {PROFILE}"),
+    };
+    for statement in [
+        create,
+        format!("ALTER USER {sql_user} SETTINGS PROFILE {PROFILE}"),
     ] {
         admin.query(&statement).execute().await?;
     }
@@ -391,13 +550,16 @@ pub async fn ensure_project_with_limits(
         ))
         .execute()
         .await?;
-    tracing::info!(
-        event = "chaccess.project.ensured",
-        user = %user,
-        ch_project_id = %project.ch_project_id,
-        "ensured ClickHouse read-only user"
-    );
-    Ok(Credentials { user, password })
+    if let Some(password) = password.filter(|_| rotate && !created) {
+        admin
+            .query(&format!(
+                "ALTER USER {sql_user} IDENTIFIED BY {} SETTINGS PROFILE {PROFILE}",
+                literal(password)
+            ))
+            .execute()
+            .await?;
+    }
+    Ok(())
 }
 
 /// Generates and applies a new password for the project's user, returning it

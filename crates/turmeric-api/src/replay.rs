@@ -117,7 +117,7 @@ pub async fn asset(
         found: u8,
     }
     let matched = state
-        .clickhouse
+        .project_reader(&project)?
         .query(
             "SELECT 1 AS found FROM turmeric.replay_index WHERE project_id = ? \
          AND session_id = ? AND has(asset_refs, ?) LIMIT 1",
@@ -282,7 +282,11 @@ async fn load_index(
         sql.push_str(" AND (seq > ? OR (seq = ? AND object_key > ?))");
     }
     sql.push_str(" ORDER BY seq, object_key LIMIT ?");
-    let mut query = state.clickhouse.query(&sql).bind(project).bind(session_id);
+    let mut query = state
+        .project_reader(project)?
+        .query(&sql)
+        .bind(project)
+        .bind(session_id);
     if let Some((seq, key)) = after {
         query = query.bind(seq).bind(seq).bind(key);
     }
@@ -327,7 +331,7 @@ struct Gaps {
 /// extra row to distinguish an exact list from a truncated one.
 async fn load_gaps(state: &AppState, project: &str, session_id: &str) -> Result<Gaps, Problem> {
     let rows = state
-        .clickhouse
+        .project_reader(project)?
         .query(concat!(
             "SELECT toUInt64(if(rn = 1, 0, prev + 1)) AS first, ",
             "toUInt64(seq - 1) AS last FROM (",

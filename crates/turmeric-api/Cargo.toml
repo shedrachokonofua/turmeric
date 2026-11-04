@@ -22,12 +22,13 @@ serde_json.workspace = true
 subtle.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
 tracing.workspace = true
+turmeric-telemetry.workspace = true
 turmeric-control.workspace = true
+turmeric-chaccess.workspace = true
 turmeric-objects.workspace = true
 turmeric-protocol.workspace = true
 turmeric-query.workspace = true
 turmeric-store.workspace = true
-turmeric-telemetry.workspace = true
 turmeric-token.workspace = true
 uuid.workspace = true
 
@@ -35,7 +36,7 @@ uuid.workspace = true
 turmeric-chaccess.workspace = true
 sqlx.workspace = true
 chrono.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync"] }
 tower = { workspace = true, features = ["util"] }
 turmeric-protocol.workspace = true
 turmeric-store.workspace = true

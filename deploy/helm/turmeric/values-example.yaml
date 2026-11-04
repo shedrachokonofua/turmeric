@@ -5,6 +5,8 @@ telemetry:
   otlpEndpoint: http://collector.example.test:4318
 secrets:
   name: turmeric-secrets
+projectReaders:
+  existingSecret: turmeric-project-readers
 # Aether owns the CNPG Cluster and this secret; the chart only consumes it.
 # `TURMERIC_DATABASE_URL` points at the Cluster's read-write service for
 # database `turmeric`, e.g.

@@ -68,6 +68,11 @@ listen = "0.0.0.0:8082"
           name: {{ . | quote }}
           key: "secret-access-key"
   {{- end }}
+  {{- if eq .role "api" }}
+  {{- $readers := required "projectReaders.existingSecret is required" .root.Values.projectReaders.existingSecret }}
+    - name: TURMERIC_CLICKHOUSE_READERS
+      value: /etc/turmeric/readers/credentials.json
+  {{- end }}
   {{- with .root.Values.telemetry.otlpEndpoint }}
     - name: OTEL_EXPORTER_OTLP_ENDPOINT
       value: {{ . | quote }}
@@ -86,6 +91,12 @@ listen = "0.0.0.0:8082"
     - name: config
       mountPath: /etc/turmeric
       readOnly: true
+  {{- if eq .role "api" }}
+  {{- $readers := required "projectReaders.existingSecret is required" .root.Values.projectReaders.existingSecret }}
+    - name: project-readers
+      mountPath: /etc/turmeric/readers
+      readOnly: true
+  {{- end }}
   {{- if or (eq .role "ingest") (eq .role "api") }}
   {{- $port := ternary 8081 8082 (eq .role "ingest") }}
   ports:

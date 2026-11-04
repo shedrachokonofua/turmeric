@@ -10,6 +10,7 @@ publish.workspace = true
 base64.workspace = true
 clickhouse.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 turmeric-control.workspace = true

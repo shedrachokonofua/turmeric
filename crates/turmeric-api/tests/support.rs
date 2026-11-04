@@ -1,5 +1,43 @@
+#![allow(dead_code)] // Each test binary includes this module and uses a subset.
 use turmeric_api::AppState;
+
 use turmeric_control::{Actor, Control, NewApiToken, NewProject, ProjectSettings, Role, Scope};
+
+use std::collections::BTreeMap;
+
+/// Provisioning rewrites the shared profile and quota, so tests that need
+/// readers take this lock instead of racing `clickhouse-sync` semantics.
+static PROVISION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// A factory holding reader credentials for `ch_project_ids`, provisioned
+/// through the real ClickHouse path. `None` without a ClickHouse URL.
+pub async fn readers(ch_project_ids: &[&str]) -> Option<turmeric_chaccess::ReaderFactory> {
+    let url = std::env::var("TURMERIC_CLICKHOUSE_URL").ok()?;
+    let admin = turmeric_store::client(&url, "default", "");
+    let _guard = PROVISION.lock().await;
+    let mut projects = BTreeMap::new();
+    for ch_project_id in ch_project_ids {
+        let project = turmeric_control::Project {
+            id: uuid::Uuid::new_v4(),
+            org_id: uuid::Uuid::new_v4(),
+            slug: (*ch_project_id).to_owned(),
+            name: (*ch_project_id).to_owned(),
+            ch_project_id: (*ch_project_id).to_owned(),
+            created_at: chrono::Utc::now(),
+        };
+        let credentials = turmeric_chaccess::ensure_project(&admin, &project)
+            .await
+            .expect("project reader");
+        projects.insert(
+            (*ch_project_id).to_owned(),
+            serde_json::json!({ "password": credentials.password }),
+        );
+    }
+    let document = serde_json::json!({ "projects": projects }).to_string();
+    let manifest =
+        turmeric_chaccess::ReaderManifest::parse(document.as_bytes()).expect("reader manifest");
+    Some(turmeric_chaccess::ReaderFactory::new(url, manifest))
+}
 
 pub async fn control() -> Option<Control> {
     let url = match std::env::var("TURMERIC_DATABASE_URL") {
@@ -62,6 +100,7 @@ pub async fn project_state(
             control,
             sdk: None,
             clickhouse,
+            readers: None,
             metrics: turmeric_telemetry::Metrics::in_memory(),
             objects,
             kek_lookup,

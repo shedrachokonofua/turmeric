@@ -47,6 +47,13 @@ workflow:
 default:
   image: $CI_REGISTRY_IMAGE/ci:$CI_COMMIT_SHA
   interruptible: true
+  # Runner-side failures (a node going NotReady, the CNI plugin not initialized)
+  # kill a job before any test runs: pipeline 11027 lost rust-test and e2e this
+  # way. Retry only those; a failing test still fails at once.
+  retry:
+    max: 2
+    when:
+      - runner_system_failure
 
 .buildah:
   image: quay.io/buildah/stable:latest

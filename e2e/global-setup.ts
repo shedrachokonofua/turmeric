@@ -1,6 +1,7 @@
 import { spawn, execFileSync, type ChildProcess } from "node:child_process";
-import { mkdirSync, openSync, closeSync, existsSync } from "node:fs";
-import { resolve, dirname } from "node:path";
+import { mkdirSync, openSync, closeSync, existsSync, writeFileSync, renameSync, mkdtempSync, rmSync } from "node:fs";
+import { join, resolve, dirname } from "node:path";
+import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
@@ -46,6 +47,7 @@ export default async function globalSetup() {
       await exited;
       clearTimeout(timer);
     }));
+    rmSync(readerDir, { recursive: true, force: true });
   };
   const caddyBin = process.env.TURMERIC_CADDY_BIN;
   const caddyAvailable = caddyBin !== undefined && existsSync(caddyBin);
@@ -57,6 +59,10 @@ export default async function globalSetup() {
   } else {
     delete process.env.TURMERIC_E2E_EDGE_SKIP;
   }
+  // Reader passwords stay out of the checkout and the Docker build context:
+  // the manifest lives in a private temp directory that teardown removes after
+  // the API has stopped.
+  const readerDir = mkdtempSync(join(tmpdir(), "turmeric-e2e-readers-"));
   try {
     // Fixture-only KEK, inherited by ingest and API; production keys stay external.
     process.env.TURMERIC_REPLAY_KEKS ??= "e2e=AUqmfKqmjjmvOBRJ5fhvLMtS5kgBJjHVSbOXXPycSsA";
@@ -65,28 +71,45 @@ export default async function globalSetup() {
     execFileSync(binary, ["--config", config, "migrate"], { stdio: "inherit", timeout: 60000 });
     ensureProject(binary, config);
     mkdirSync(resolve(dir, "logs"), { recursive: true });
-    for (const role of ["ingest", "worker", "api"]) {
-      const fd = openSync(resolve(dir, "logs", `turmeric-${role}.log`), "w");
+    // The API starts with an empty, valid manifest and reloads the same path
+    // after clickhouse-sync prints the provisioned passwords. This exercises
+    // credential replacement without a process restart.
+    const manifest = join(readerDir, "reader-credentials.json");
+    const writeManifest = (body: unknown) => {
+      const staging = `${manifest}.staging`;
+      writeFileSync(staging, JSON.stringify(body), { mode: 0o600 });
+      renameSync(staging, manifest);
+    };
+    writeManifest({ projects: {} });
+    process.env.TURMERIC_CLICKHOUSE_READERS = manifest;
+    const roles = ["ingest", "worker", "api"] as const;
+    const spawnRole = (role: (typeof roles)[number]) => {
+      const fd = openSync(resolve(dir, "logs", `turmeric-${role}.log`), "a");
       const env = role === "ingest" ? { ...process.env, OTEL_EXPORTER_OTLP_METRICS_ENDPOINT: "http://127.0.0.1:4173/__metrics", OTEL_METRIC_EXPORT_INTERVAL: "100" } : process.env;
       const child = spawn(binary, ["--config", config, role], { stdio: ["ignore", fd, fd], env });
       closeSync(fd);
       child.on("error", error => failures.push(`${role}: ${error.message}`));
       child.on("exit", (code, signal) => failures.push(`${role} exited: ${code ?? signal}`));
       children.push(child);
-    }
-    for (const port of [8081, 8082]) {
-      const deadline = Date.now() + 60000;
-      for (;;) {
-        if (failures.length) throw new Error(failures.join("; "));
-        try {
-          const response = await fetch(`http://127.0.0.1:${port}/healthz`, { signal: AbortSignal.timeout(1000) });
-          if (response.ok) break;
-        } catch { /* Readiness is bounded by the deadline and child exit checks. */ }
-        if (Date.now() > deadline) throw new Error(`healthz timeout on ${port}; see e2e/logs`);
-        await delay(100);
-      }
-    }
+      return child;
+    };
+    for (const role of roles) spawnRole(role);
+    await waitForHealth(8081, failures);
+    await waitForHealth(8082, failures);
     const edge = await bootstrapApi(config, binary);
+    const passwordA = process.env.TURMERIC_E2E_CH_PASSWORD_A;
+    const passwordB = process.env.TURMERIC_E2E_CH_PASSWORD_B;
+    const chProjectB = process.env.TURMERIC_E2E_PROJECT_B_CH;
+    if (passwordA === undefined || passwordB === undefined || chProjectB === undefined) {
+      throw new Error("clickhouse-sync did not provision both projects");
+    }
+    // Passwords stay in this temporary file and env; the API reloads it.
+    writeManifest({
+      projects: {
+        [PROJECT.chProjectId]: { password: passwordA },
+        [chProjectB]: { password: passwordB },
+      },
+    });
     process.env.TURMERIC_E2E_TOKEN = execFileSync(binary, ["--config", config, "token", "mint", "--project", PROJECT.slug, "--origin", PROJECT.origins[0]!, "--session-id", randomUUID()], { encoding: "utf8", timeout: 10000 }).trim();
     for (const mode of ["enabled", "failure", "disabled", "cookieless"]) {
       process.env[`TURMERIC_E2E_TOKEN_${mode}`] = execFileSync(binary, ["--config", config, "token", "mint", "--project", PROJECT.slug, "--origin", PROJECT.origins[0]!, "--session-id", randomUUID()], { encoding: "utf8", timeout: 10000 }).trim();
@@ -113,6 +136,19 @@ export default async function globalSetup() {
   } catch (error) {
     await teardown();
     throw error;
+  }
+}
+
+async function waitForHealth(port: number, failures: string[]) {
+  const deadline = Date.now() + 60000;
+  for (;;) {
+    if (failures.length) throw new Error(failures.join("; "));
+    try {
+      const response = await fetch(`http://127.0.0.1:${port}/healthz`, { signal: AbortSignal.timeout(1000) });
+      if (response.ok) return;
+    } catch { /* Readiness is bounded by the deadline and child exit checks. */ }
+    if (Date.now() > deadline) throw new Error(`healthz timeout on ${port}; see e2e/logs`);
+    await delay(100);
   }
 }
 
@@ -225,11 +261,17 @@ async function ensureProjectB(binary: string, config: string, admin: string): Pr
   return { id: project.id, credential: credential.secret };
 }
 
-// bootstrap clickhouse-sync rotates every project's read-only password and
-// prints each one once. Only the latest pair is kept, in the process env the
-// spec reads; nothing is written to a checked-in artifact or the retained logs.
+// clickhouse-sync --rotate --project replaces one project's read-only
+// password and prints it once. Rotating A and B separately keeps the cutover
+// bounded; only the latest pair is kept, in the process env the spec reads,
+// never in a checked-in artifact or the retained logs. Routine sync preserves
+// passwords; this harness needs known ones for its own ClickHouse checks.
 function syncClickHouseUsers(binary: string, config: string) {
-  const printed = cli(binary, config, "bootstrap", "clickhouse-sync");
+  const chProjectB = process.env.TURMERIC_E2E_PROJECT_B_CH;
+  if (chProjectB === undefined) throw new Error("project B is missing its ch_project_id");
+  const printed = [PROJECT.chProjectId, chProjectB]
+    .map(chProjectId => cli(binary, config, "bootstrap", "clickhouse-sync", "--rotate", "--project", chProjectId))
+    .join("");
   const blocks = printed.split(/(?=^project_id=)/m).filter(block => block.startsWith("project_id="));
   for (const block of blocks) {
     const field = (name: string) => {
