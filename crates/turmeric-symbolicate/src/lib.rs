@@ -26,9 +26,11 @@
 //! so original paths and fingerprints keep it. Accounted bytes include entry/key
 //! storage, all vector capacities, the root and those interned tables.
 //! Oversized entries are used once but never cached; zero disables caching. Raw
-//! input is capped at 16 MiB before parsing and maps over [`MAX_MAP_TOKENS`]
-//! mappings are `OversizedMap` before flattening, which bounds one parse's
-//! flatten cost. Transient parser allocations are not part of the retained-cache
+//! input is capped at 16 MiB before parsing. A map whose `mappings` holds more
+//! than [`MAX_MAP_TOKENS`] separators is `OversizedMap` before the parser
+//! allocates its tokens, and a decoded map over that many mappings is rejected
+//! before flattening. That bounds one parse's token allocation. Transient
+//! parser allocations other than that vector are not part of the retained-cache
 //! budget. Only regular v3 maps are supported; indexed and Hermes maps are
 //! `InvalidMap` and stay raw. Entries expire 30 seconds after loading,
 //! independently of LRU hits. The next lookup reloads storage; replacement,
@@ -58,8 +60,10 @@ use url::Url;
 /// Hard cap for one map's raw bytes; larger maps stay raw (`OversizedMap`).
 pub const MAX_MAP_BYTES: usize = 16 * 1024 * 1024;
 /// Hard cap for one map's mappings; larger maps stay raw (`OversizedMap`).
-/// It bounds one flatten to `MAX_MAP_TOKENS * 24` bytes of tokens.
-pub const MAX_MAP_TOKENS: usize = 2_000_000;
+/// sourcemap 9.3.2 sizes its token vector from the count of `,` and `;` in
+/// `mappings` (`matches(...).count() + 10`), so the same cap is applied to
+/// that separator count before `SourceMap::from_slice`. It then bounds one
+/// flatten to `MAX_MAP_TOKENS * 24` bytes of tokens.
 /// Default parsed-cache budget, sized to leave room in the worker's RSS target.
 pub const DEFAULT_CACHE_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum age of parsed maps before reloading shared object storage.
@@ -393,6 +397,14 @@ fn http_url(value: &str) -> Result<Url, Reason> {
 }
 
 fn parse(key: String, bytes: &[u8]) -> Result<Entry, Reason> {
+    // sourcemap 9.3.2's `decode_regular` does
+    // `mappings.matches(&[',', ';']).count() + 10` and reserves that many
+    // `RawToken`s (28 bytes) before any token is valid. A 16 MiB body of
+    // one-field segments is millions of those, so count the separators in the
+    // raw `mappings` string and reject before `from_slice`.
+    if mappings_separators(bytes)? > MAX_MAP_TOKENS {
+        return Err(Reason::OversizedMap);
+    }
     let mut map = sourcemap::SourceMap::from_slice(bytes).map_err(|_| Reason::InvalidMap)?;
     let count = map.get_token_count() as usize;
     if count > MAX_MAP_TOKENS {
@@ -487,6 +499,119 @@ fn parse(key: String, bytes: &[u8]) -> Result<Entry, Reason> {
         bytes,
         loaded_at: Instant::now(),
     })
+}
+
+/// Upper bound on the token vector sourcemap 9.3.2 reserves for this body:
+/// the number of `,` and `;` inside the top-level `mappings` string. The
+/// decoder adds ten. `Err(InvalidMap)` when the body is not a regular map
+/// object with a string `mappings`, so `from_slice` is not reached either.
+///
+/// The scan is a byte walk, not a JSON parse: it tracks strings and escapes
+/// only far enough to find that one value, and it does not allocate.
+fn mappings_separators(bytes: &[u8]) -> Result<usize, Reason> {
+    let bytes = strip_junk_header(bytes);
+    let mut index = 0;
+    let mut separators = 0usize;
+    let mut depth = 0i32;
+    let mut in_string = false;
+    let mut escape = false;
+    let mut key_is_mappings = false;
+    let mut scanning_key = false;
+    let mut key_hash = 0u64;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if in_string {
+            if escape {
+                escape = false;
+            } else if byte == b'\\' {
+                escape = true;
+                index += 1;
+            } else if byte == b'"' {
+                in_string = false;
+                if scanning_key {
+                    key_is_mappings = key_hash == MAPPINGS_KEY;
+                    scanning_key = false;
+                } else if key_is_mappings && depth == 1 {
+                    return Ok(separators);
+                }
+            } else if key_is_mappings && depth == 1 && matches!(byte, b',' | b';') {
+                separators += 1;
+                if separators > MAX_MAP_TOKENS {
+                    return Ok(separators);
+                }
+            } else if scanning_key {
+                key_hash = key_hash.wrapping_mul(16777619) ^ u64::from(byte);
+            }
+            index += 1;
+            continue;
+        }
+        match byte {
+            b'"' => {
+                in_string = true;
+                // A key is a string that a colon follows before the next
+                // structural character. Record it only at object depth 1.
+                if depth == 1 && next_significant_is_colon(bytes, index + 1) {
+                    scanning_key = true;
+                    key_hash = 0;
+                }
+            }
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => {
+                depth -= 1;
+                if depth < 0 {
+                    return Err(Reason::InvalidMap);
+                }
+            }
+            b':' | b',' => {}
+            b' ' | b'\t' | b'\n' | b'\r' => {}
+            _ => key_is_mappings = false,
+        }
+        index += 1;
+    }
+    Err(Reason::InvalidMap)
+}
+
+/// FNV-1a of the bytes `mappings`, so the key compare is one integer.
+const MAPPINGS_KEY: u64 = {
+    let mut hash = 0u64;
+    let bytes = b"mappings";
+    let mut index = 0;
+    while index < bytes.len() {
+        hash = hash.wrapping_mul(16777619) ^ bytes[index] as u64;
+        index += 1;
+    }
+    hash
+};
+
+/// sourcemap 9.3.2 `strip_junk_header`: a leading `)]}'` line is skipped.
+fn strip_junk_header(slice: &[u8]) -> &[u8] {
+    if slice.first().is_none_or(|byte| !matches!(byte, b')' | b']' | b'}' | b'\'')) {
+        return slice;
+    }
+    let mut need_newline = false;
+    for (index, &byte) in slice.iter().enumerate() {
+        if need_newline && byte != b'\n' {
+            return &[];
+        } else if matches!(byte, b')' | b']' | b'}' | b'\'') {
+            continue;
+        } else if byte == b'\r' {
+            need_newline = true;
+        } else if byte == b'\n' {
+            return &slice[index..];
+        }
+    }
+    &[]
+}
+
+fn next_significant_is_colon(bytes: &[u8], mut index: usize) -> bool {
+    while index < bytes.len() {
+        match bytes[index] {
+            b' ' | b'\t' | b'\n' | b'\r' => index += 1,
+            b':' => return true,
+            _ => return false,
+        }
+    }
+    false
 }
 
 /// Dense index of `raw`, recording it in `seen` the first time it appears.
@@ -631,6 +756,30 @@ mod tests {
     #[test]
     fn parse_rejects_maps_over_token_cap() {
         let bytes = map_with_tokens(MAX_MAP_TOKENS + 1);
+        assert!(bytes.len() < MAX_MAP_BYTES, "the map fits the raw byte cap");
+        assert_eq!(
+            parse("sourcemaps/p/r/assets/app.js.map".into(), &bytes).err(),
+            Some(Reason::OversizedMap)
+        );
+    }
+
+    /// One VLQ field per segment (`"A,"` repeated). sourcemap 9.3.2 reserves a
+    /// `RawToken` per comma before it knows the segment is only one field, so
+    /// this must be rejected from the raw `mappings` string.
+    #[test]
+    fn parse_rejects_separator_count_before_decode() {
+        let count = MAX_MAP_TOKENS + 1;
+        let mut mappings = String::with_capacity(count * 2);
+        for index in 0..count {
+            if index > 0 {
+                mappings.push(',');
+            }
+            mappings.push('A');
+        }
+        let bytes = format!(
+            r#"{{"version":3,"sources":["a.js"],"names":["n"],"mappings":"{mappings}"}}"#
+        )
+        .into_bytes();
         assert!(bytes.len() < MAX_MAP_BYTES, "the map fits the raw byte cap");
         assert_eq!(
             parse("sourcemaps/p/r/assets/app.js.map".into(), &bytes).err(),
