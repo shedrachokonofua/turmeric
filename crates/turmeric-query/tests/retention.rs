@@ -234,6 +234,33 @@ fn unsupported_options_fail_explicitly() {
         Err(InsightError::Unsupported { feature }) if feature.contains("63")
     ));
 
+    // Empty brackets reach every offset up to the horizon, which the 64-entry
+    // array counts only through 63: a 90-day window must name its brackets.
+    let long_default = document(
+        retention("signup", "return", None, "day"),
+        "2026-01-01T00:00:00Z",
+        "2026-04-01T00:00:00Z",
+        "week",
+    );
+    assert!(matches!(
+        compile(&long_default, berlin("project-a")),
+        Err(InsightError::Unsupported { feature }) if feature.contains("63")
+    ));
+    let boundary = document(
+        retention("signup", "return", None, "day"),
+        "2026-01-01T00:00:00Z",
+        "2026-03-05T00:00:00Z",
+        "week",
+    );
+    compile(&boundary, berlin("project-a")).unwrap();
+    let long_explicit = document(
+        retention("signup", "return", Some(vec![1, 63]), "day"),
+        "2026-01-01T00:00:00Z",
+        "2026-04-01T00:00:00Z",
+        "week",
+    );
+    compile(&long_explicit, berlin("project-a")).unwrap();
+
     let mut virtual_event = serde_json::to_value(&base).unwrap();
     virtual_event["insight"]["start"] = json!({"source": "virtual_event", "name": "saved"});
     let virtual_event: Insight = serde_json::from_value(virtual_event).unwrap();
@@ -1437,4 +1464,167 @@ async fn real_clickhouse_trends_week_buckets_start_at_local_midnight() {
             (ms("2026-03-29T22:00:00Z"), Some(1.0)),
         ]
     );
+}
+
+fn relative_document(kind: serde_json::Value, count: u32, unit: &str, interval: &str) -> Insight {
+    serde_json::from_value(json!({
+        "version": 1,
+        "date_range": {"type": "relative", "count": count, "unit": unit},
+        "interval": interval,
+        "insight": kind,
+    }))
+    .unwrap()
+}
+
+/// Relative windows resolve to the same instants as their absolute spelling,
+/// and every kind must execute on a Date-typed week start.
+#[tokio::test]
+async fn real_clickhouse_relative_windows_bucket_like_absolute_ones() {
+    let Some((url, admin)) = services().await else {
+        return;
+    };
+    let _services = SERVICES.lock().await;
+    let (project, reader) = provision(&admin, &url, "relative-windows").await;
+    // `execute` fixes now at 2026-04-06T10:00Z. Two week units ending then run
+    // from Berlin Monday 2026-03-30 00:00 (2026-03-29T22:00Z), and the current
+    // week starts Monday 2026-04-06 (2026-04-05T22:00Z).
+    let rows = [
+        row(&project, "ada", 1, "signup", "2026-03-30T09:00:00Z"),
+        row(&project, "ada", 2, "visit", "2026-03-31T09:00:00Z"),
+        row(&project, "ada", 3, "visit", "2026-04-06T08:00:00Z"),
+        row(&project, "ben", 4, "signup", "2026-03-31T09:00:00Z"),
+        row(&project, "ben", 5, "visit", "2026-04-01T09:00:00Z"),
+        // Before the window: lifecycle lookback only, outside every window count.
+        row(&project, "ben", 6, "visit", "2026-03-20T09:00:00Z"),
+    ];
+    seed(&admin, &rows).await;
+    let first_week = ms("2026-03-29T22:00:00Z");
+    let second_week = ms("2026-04-05T22:00:00Z");
+
+    let retention_doc = relative_document(
+        retention("signup", "visit", None, "week"),
+        2,
+        "week",
+        "week",
+    );
+    let result = retention_result(&retention_doc, &project, &reader, "Europe/Berlin").await;
+    // The W1 cohort holds ada and ben. ada returns in W2, offset 1.
+    assert_eq!(retention_matrix(&result), vec![(first_week, 2, vec![2, 1])]);
+
+    let sticky_doc = relative_document(stickiness("visit"), 2, "week", "week");
+    let result = stickiness_result(&sticky_doc, &project, &reader, "Europe/Berlin").await;
+    assert_eq!(result.intervals, 2);
+    assert_eq!(stickiness_buckets(&result), vec![(1, 1), (2, 1)]);
+
+    let life_doc = relative_document(lifecycle("visit"), 2, "week", "week");
+    let result = lifecycle_result(&life_doc, &project, &reader, "Europe/Berlin").await;
+    // ada is new in W1 and returning in W2. ben was seen the week before the
+    // window, so his W1 visit resurrects him and his W2 absence is dormant.
+    assert_eq!(
+        lifecycle_rows(&result),
+        vec![(first_week, 1, 0, 1, 0), (second_week, 0, 1, 0, -1)]
+    );
+}
+
+/// Hour buckets are elapsed hours and day buckets are local days, including the
+/// DST switches that Berlin and Havana make inside the windows.
+#[tokio::test]
+async fn real_clickhouse_hour_and_day_buckets_follow_the_zone() {
+    let Some((url, admin)) = services().await else {
+        return;
+    };
+    let _services = SERVICES.lock().await;
+    let (project, reader) = provision(&admin, &url, "zone-buckets").await;
+    let rows = [
+        // Berlin springs forward at 02:00 CET on 2026-03-29, so the real hours
+        // 00:00Z, 01:00Z and 02:00Z are consecutive. hal returns in the second.
+        row(&project, "hal", 1, "spring", "2026-03-29T00:30:00Z"),
+        row(&project, "hal", 2, "spring", "2026-03-29T01:30:00Z"),
+        // Berlin falls back on 2026-10-25: 00:00Z and 01:00Z both read 02:xx
+        // local and are two distinct hours.
+        row(&project, "ivy", 3, "fall", "2026-10-25T00:30:00Z"),
+        row(&project, "ivy", 4, "fall", "2026-10-25T01:30:00Z"),
+        // Havana switches at midnight, so 2026-03-08 starts at 01:00 CDT (05:00Z).
+        row(&project, "hal", 5, "havana", "2026-03-08T16:00:00Z"),
+    ];
+    seed(&admin, &rows).await;
+
+    let spring = document(
+        lifecycle("spring"),
+        "2026-03-28T23:00:00Z",
+        "2026-03-29T03:00:00Z",
+        "hour",
+    );
+    let result = lifecycle_result(&spring, &project, &reader, "Europe/Berlin").await;
+    assert_eq!(
+        lifecycle_rows(&result),
+        vec![
+            (ms("2026-03-28T23:00:00Z"), 0, 0, 0, 0),
+            (ms("2026-03-29T00:00:00Z"), 1, 0, 0, 0),
+            (ms("2026-03-29T01:00:00Z"), 0, 1, 0, 0),
+            (ms("2026-03-29T02:00:00Z"), 0, 0, 0, -1),
+        ]
+    );
+    let spring_sticky = document(
+        stickiness("spring"),
+        "2026-03-28T23:00:00Z",
+        "2026-03-29T03:00:00Z",
+        "hour",
+    );
+    let result = stickiness_result(&spring_sticky, &project, &reader, "Europe/Berlin").await;
+    assert_eq!(result.intervals, 4);
+    assert_eq!(stickiness_buckets(&result), vec![(2, 1)]);
+
+    let fall = document(
+        lifecycle("fall"),
+        "2026-10-24T22:00:00Z",
+        "2026-10-25T04:00:00Z",
+        "hour",
+    );
+    let result = lifecycle_result(&fall, &project, &reader, "Europe/Berlin").await;
+    assert_eq!(
+        lifecycle_rows(&result),
+        vec![
+            (ms("2026-10-24T22:00:00Z"), 0, 0, 0, 0),
+            (ms("2026-10-24T23:00:00Z"), 0, 0, 0, 0),
+            (ms("2026-10-25T00:00:00Z"), 1, 0, 0, 0),
+            (ms("2026-10-25T01:00:00Z"), 0, 1, 0, 0),
+            (ms("2026-10-25T02:00:00Z"), 0, 0, 0, -1),
+            (ms("2026-10-25T03:00:00Z"), 0, 0, 0, 0),
+        ]
+    );
+    let fall_sticky = document(
+        stickiness("fall"),
+        "2026-10-24T22:00:00Z",
+        "2026-10-25T04:00:00Z",
+        "hour",
+    );
+    let result = stickiness_result(&fall_sticky, &project, &reader, "Europe/Berlin").await;
+    assert_eq!(result.intervals, 6);
+    assert_eq!(stickiness_buckets(&result), vec![(2, 1)]);
+
+    let havana = document(
+        lifecycle("havana"),
+        "2026-03-07T05:00:00Z",
+        "2026-03-10T04:00:00Z",
+        "day",
+    );
+    let result = lifecycle_result(&havana, &project, &reader, "America/Havana").await;
+    assert_eq!(
+        lifecycle_rows(&result),
+        vec![
+            (ms("2026-03-07T05:00:00Z"), 0, 0, 0, 0),
+            (ms("2026-03-08T05:00:00Z"), 1, 0, 0, 0),
+            (ms("2026-03-09T04:00:00Z"), 0, 0, 0, -1),
+        ]
+    );
+    let havana_sticky = document(
+        stickiness("havana"),
+        "2026-03-07T05:00:00Z",
+        "2026-03-10T04:00:00Z",
+        "day",
+    );
+    let result = stickiness_result(&havana_sticky, &project, &reader, "America/Havana").await;
+    assert_eq!(result.intervals, 3);
+    assert_eq!(stickiness_buckets(&result), vec![(1, 1)]);
 }

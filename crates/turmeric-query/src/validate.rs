@@ -127,12 +127,7 @@ fn check_interval(interval: Interval, range: &DateRange) -> Result<(), InsightEr
 /// like a chart's bucket count, in the retention's own unit. Months use the
 /// same conservative 28-day count as the interval cap.
 fn check_retention_window(unit: RetentionUnit, range: &DateRange) -> Result<(), InsightError> {
-    let interval = match unit {
-        RetentionUnit::Day => Interval::Day,
-        RetentionUnit::Week => Interval::Week,
-        RetentionUnit::Month => Interval::Month,
-    };
-    let buckets = window_buckets(range, interval)?;
+    let buckets = retention_window_buckets(range, unit)?;
     if buckets > u64::from(MAX_BUCKETS) {
         return Err(InsightError::RetentionWindow {
             unit: unit.as_str().to_owned(),
@@ -141,6 +136,19 @@ fn check_retention_window(unit: RetentionUnit, range: &DateRange) -> Result<(), 
         });
     }
     Ok(())
+}
+
+/// Units a retention window spans, counted in the retention's own unit.
+pub(crate) fn retention_window_buckets(
+    range: &DateRange,
+    unit: RetentionUnit,
+) -> Result<u64, InsightError> {
+    let interval = match unit {
+        RetentionUnit::Day => Interval::Day,
+        RetentionUnit::Week => Interval::Week,
+        RetentionUnit::Month => Interval::Month,
+    };
+    window_buckets(range, interval)
 }
 
 fn window_buckets(range: &DateRange, interval: Interval) -> Result<u64, InsightError> {
