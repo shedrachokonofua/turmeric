@@ -13,6 +13,16 @@ struct Counting;
 static CURRENT: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
 
+/// Bytes glibc takes for a request: a 16-byte chunk grain with an 8-byte
+/// header and 32-byte minimum below the mmap threshold, whole pages above it.
+fn chunk(size: usize) -> usize {
+    if size >= 128 * 1024 {
+        (size + 4095) & !4095
+    } else {
+        ((size + 8 + 15) & !15).max(32)
+    }
+}
+
 fn grow(bytes: usize) {
     let now = CURRENT.fetch_add(bytes, Relaxed) + bytes;
     PEAK.fetch_max(now, Relaxed);
@@ -22,28 +32,30 @@ unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let pointer = unsafe { System.alloc(layout) };
         if !pointer.is_null() {
-            grow(layout.size());
+            grow(chunk(layout.size()));
         }
         pointer
     }
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         let pointer = unsafe { System.alloc_zeroed(layout) };
         if !pointer.is_null() {
-            grow(layout.size());
+            grow(chunk(layout.size()));
         }
         pointer
     }
     unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
         unsafe { System.dealloc(pointer, layout) };
-        CURRENT.fetch_sub(layout.size(), Relaxed);
+        CURRENT.fetch_sub(chunk(layout.size()), Relaxed);
     }
     unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         let moved = unsafe { System.realloc(pointer, layout, new_size) };
         if !moved.is_null() {
-            if new_size >= layout.size() {
-                grow(new_size - layout.size());
+            let old = chunk(layout.size());
+            let new = chunk(new_size);
+            if new >= old {
+                grow(new - old);
             } else {
-                CURRENT.fetch_sub(layout.size() - new_size, Relaxed);
+                CURRENT.fetch_sub(old - new, Relaxed);
             }
         }
         moved
@@ -87,32 +99,54 @@ fn body(shape: &str, cap: usize) -> String {
             r#"{{"version":3,"sources":["a.js"],"names":["n"],"mappings":"{}"}}"#,
             repeat_join("CAAAA", cap - 6 + 2, ",")
         ),
+        // Names referenced by tokens: names[K] with K = cap/2, one token per name
+        // (name delta +1 each), then 5 units of members and sources.
+        "tokens_named" => {
+            let names = cap / 2;
+            let tokens = cap - 5 - names + 1;
+            format!(
+                r#"{{"version":3,"sources":["a.js"],"names":[{}],"mappings":"{}"}}"#,
+                repeat_join(r#""a""#, names, ","),
+                repeat_join("AAAAC", tokens, ",")
+            )
+        }
         // 4 members + sources[0] = 5 units, then one unit per line separator.
         "lines" => format!(
             r#"{{"version":3,"sources":["a.js"],"names":[],"mappings":"{}"}}"#,
             repeat_join("AAAA", cap - 5 + 1, ";")
         ),
-        // 4 members + sources[0] + names elements.
         "names" => format!(
             r#"{{"version":3,"sources":["a.js"],"names":[{}],"mappings":""}}"#,
             repeat_join(r#""""#, cap - 5, ",")
         ),
-        // 4 members + sources elements.
+        "names_short" => format!(
+            r#"{{"version":3,"sources":["a.js"],"names":[{}],"mappings":""}}"#,
+            repeat_join(r#""a""#, cap - 5, ",")
+        ),
         "sources" => format!(
             r#"{{"version":3,"sources":[{}],"names":[],"mappings":""}}"#,
             repeat_join(r#""""#, cap - 4, ",")
         ),
-        // 4 members + sources[0] + sourcesContent elements.
+        "sources_short" => format!(
+            r#"{{"version":3,"sources":[{}],"names":[],"mappings":""}}"#,
+            repeat_join(r#""a""#, cap - 4, ",")
+        ),
         "sources_content" => format!(
             r#"{{"version":3,"sources":["a.js"],"sourcesContent":[{}],"mappings":""}}"#,
             repeat_join("null", cap - 5, ",")
         ),
-        // 4 members + sources[0] + unknown array elements.
+        "sources_content_short" => format!(
+            r#"{{"version":3,"sources":["a.js"],"sourcesContent":[{}],"mappings":""}}"#,
+            repeat_join(r#""a""#, cap - 5, ",")
+        ),
         "unknown_array" => format!(
             r#"{{"version":3,"sources":["a.js"],"x":[{}],"mappings":""}}"#,
             repeat_join("0", cap - 5, ",")
         ),
-        // 3 members + unknown object elements.
+        "unknown_short_strings" => format!(
+            r#"{{"version":3,"sources":["a.js"],"x":[{}],"mappings":""}}"#,
+            repeat_join(r#""a""#, cap - 5, ",")
+        ),
         "unknown_objects" => format!(
             r#"{{"version":3,"x":[{}],"mappings":""}}"#,
             repeat_join("{}", cap - 3, ",")
@@ -122,6 +156,15 @@ fn body(shape: &str, cap: usize) -> String {
             r#"{{"version":3,"x":[{}],"mappings":""}}"#,
             repeat_join(r#"{"a":0}"#, (cap - 3) / 2, ",")
         ),
+        // Pairs at the cap plus one owned string filling the rest of the input.
+        "pairs_and_copy" => {
+            let objects = (cap - 5) / 2;
+            let long = "s".repeat(MAX_MAP_BYTES - 9 * objects - 200);
+            format!(
+                r#"{{"version":3,"x":[{}],"sourcesContent":["{long}"],"mappings":""}}"#,
+                repeat_join(r#"{"a":0}"#, objects, ",")
+            )
+        }
         // 5 members + sources[0] + sourcesContent[0] + zeros: 7 + zeros units,
         // with one long string filling the rest of the 16 MiB input.
         "string_mix" => {
@@ -132,7 +175,7 @@ fn body(shape: &str, cap: usize) -> String {
                 repeat_join("0", zeros, ",")
             )
         }
-        // 4 members + sources[0] + one unknown string filling the input cap.
+        // One unknown string filling the input cap, one unit.
         "string_unknown" => {
             let long = "s".repeat(MAX_MAP_BYTES - 300);
             format!(r#"{{"version":3,"sources":["a.js"],"x":"{long}","mappings":""}}"#)
@@ -184,22 +227,26 @@ async fn measure(shape: &str, cap: usize) {
 #[tokio::test]
 async fn peak_by_shape() {
     let cap = MAX_MAP_ELEMENTS;
+    println!("probe cap={cap}");
     for shape in [
         "tokens",
+        "tokens_named",
         "lines",
         "names",
+        "names_short",
         "sources",
+        "sources_short",
         "sources_content",
+        "sources_content_short",
         "unknown_array",
+        "unknown_short_strings",
         "unknown_objects",
         "unknown_pairs",
+        "pairs_and_copy",
         "string_mix",
         "string_unknown",
     ] {
         measure(shape, cap).await;
-    }
-    for shape in ["tokens", "names", "unknown_array", "unknown_objects"] {
-        measure(shape, cap / 2).await;
     }
     measure("tokens_over", cap).await;
 }

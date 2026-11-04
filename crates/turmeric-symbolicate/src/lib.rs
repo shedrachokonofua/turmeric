@@ -73,7 +73,7 @@ pub const MAX_MAP_BYTES: usize = 16 * 1024 * 1024;
 /// `RawToken` per separator and decodes every element before any check, and
 /// serde buffers unknown values, so one budget bounds one parse's allocations.
 /// spec §8.2 records the measured peak at this cap.
-pub const MAX_MAP_ELEMENTS: usize = 1_000_000;
+pub const MAX_MAP_ELEMENTS: usize = 150_000;
 /// Default parsed-cache budget, sized to leave room in the worker's RSS target.
 pub const DEFAULT_CACHE_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum age of parsed maps before reloading shared object storage.
