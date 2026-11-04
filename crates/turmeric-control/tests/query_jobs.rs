@@ -319,7 +319,9 @@ async fn cancelling_a_running_attempt_keeps_its_query_until_it_is_killed() {
         "a cancelled job is never leased"
     );
 
-    tokio::time::sleep(turmeric_control::ORPHAN_FENCE + Duration::from_millis(500)).await;
+    // The fence runs from the lease's expiry, at most one lease TTL after cancel.
+    let fence = SHORT_TTL + turmeric_control::ORPHAN_FENCE;
+    tokio::time::sleep(fence + Duration::from_millis(500)).await;
     let orphan = control
         .next_orphan_query()
         .await

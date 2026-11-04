@@ -697,7 +697,9 @@ async fn a_late_start_holds_its_slot_until_the_fence_kills_it() {
         runner::query_running(&runner(&world), &id).await,
         "a fenced orphan is neither killed nor acknowledged"
     );
-    tokio::time::sleep(turmeric_control::ORPHAN_FENCE + Duration::from_millis(500)).await;
+    // The fence runs from the lease's expiry, at most one lease TTL after cancel.
+    let fence = Duration::from_secs(1) + turmeric_control::ORPHAN_FENCE;
+    tokio::time::sleep(fence + Duration::from_millis(500)).await;
     runner::acknowledge_orphans(&runner(&world))
         .await
         .expect("drain");
@@ -734,7 +736,9 @@ async fn a_cancelled_attempt_is_counted_once_across_runners() {
         .await
         .expect("executed");
     assert_eq!(stored.state, QueryJobState::Cancelled);
-    tokio::time::sleep(turmeric_control::ORPHAN_FENCE + Duration::from_millis(500)).await;
+    // The fence runs from the lease's expiry, at most one lease TTL after cancel.
+    let fence = Duration::from_secs(1) + turmeric_control::ORPHAN_FENCE;
+    tokio::time::sleep(fence + Duration::from_millis(500)).await;
     // Two replicas drain the same orphan at once; one acknowledgement clears it.
     let primary = runner(&world);
     let replica = runner_with(&world, world.admin.clone());
