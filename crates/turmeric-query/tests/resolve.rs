@@ -511,8 +511,7 @@ async fn definitions_resolve_retroactively_per_project() {
     let compiled = compile_resolved(&a.reader, &funnel, context(&a.id))
         .await
         .unwrap();
-    let QueryResult::Funnels(result) = compiled.execute(&a.reader).await.unwrap()
-    else {
+    let QueryResult::Funnels(result) = compiled.execute(&a.reader).await.unwrap() else {
         panic!("expected funnels result");
     };
     assert_eq!(
