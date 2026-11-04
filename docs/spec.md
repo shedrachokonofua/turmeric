@@ -926,9 +926,12 @@ lease-grant counter), `query_project_turns` (each project's last grant) and
   `query_job_listener` with a poll timeout, because notifications are not
   delivered while the listener's connection is down.
 - *Residual window.* A holder can pass its last fenced check, have its orphan
-  killed, and then have ClickHouse receive the query. The executor MUST bound
-  each ClickHouse query with a server-side execution limit (`max_execution_time`)
-  so such a query ends on its own.
+  killed, and then have ClickHouse receive the query. The reader profile bounds
+  every query with a server-side execution limit (`max_execution_time`, 120
+  seconds in `turmeric_ro`), so such a query ends on its own. The executor sends
+  no per-query limit, because a `readonly = 1` reader refuses one that differs
+  from its profile. The late query can therefore overlap a successor attempt
+  for at most that limit.
 - *Executor.* The API role runs the executor, in the same process as the HTTP
   server. That process already holds the mounted project-reader factory and
   the writer client. The worker role has only the writer, so running jobs
@@ -1570,7 +1573,7 @@ Real-service acceptance for this path lives in `crates/turmeric-api/tests/defini
   mounted password. A missing entry fails that job as `reader_unavailable`
   and never falls back to the writer.
   Each attempt is `compile_resolved(reader, insight, CompileContext)` then
-  `Compiled::execute`. `CompileContext` carries the project's `ch_project_id`,
+  `Compiled::execute_measured`. `CompileContext` carries the project's `ch_project_id`,
   its stored IANA timezone and one UTC instant captured for that attempt.
   The runner does not match on insight kind, so a kind compiled later is
   executed by this same path. Kinds that are still `Unsupported` fail the job
@@ -1579,9 +1582,12 @@ Real-service acceptance for this path lives in `crates/turmeric-api/tests/defini
   version. The stored `result` is the `QueryResult` JSON only, so a later
   cache keys off the same compiler rather than a version copied here.
   The attempt's `ch_query_id` (`turmeric-` plus the lease token's 32 hex
-  digits) is sent as ClickHouse `query_id`. `max_execution_time` is sent as
-  120 seconds, the same value as the `turmeric_ro` profile, so a query that
-  arrives after its lease was lost still ends. The profile also sets
+  digits) is sent as ClickHouse `query_id`, with `wait_end_of_query=1` so the
+  response summary is final. The attempt sends no `max_execution_time`: the
+  `turmeric_ro` profile's 120 seconds is the time limit, so a query that
+  arrives after its lease was lost still ends. A `readonly = 1` reader refuses
+  any per-query value that differs from its profile (ClickHouse code 164,
+  checked on 26.6), so the runner sends none. The profile also sets
   `max_rows_to_read` to 1,000,000,000. That is the scan cap. The profile is
   `readonly = 1`, so an attempt cannot raise or lower it, and the executor
   does not change the shared profile per job. A scan violation fails the job
@@ -1592,10 +1598,18 @@ Real-service acceptance for this path lives in `crates/turmeric-api/tests/defini
   lease valid; a second misses it and the next claim recovers the attempt.
   Before every claim the executor drains `next_orphan_query`: it runs
   `KILL QUERY WHERE query_id = '<orphan>' SYNC` on the writer client (a
-  reader cannot, because `readonly = 1`) and then
-  `acknowledge_orphan_query`. The kill is retried until `system.processes`
-  no longer lists that id. An id that is not `turmeric-` plus 32 hex digits
-  is not killed.
+  reader cannot, because `readonly = 1`), then reads `system.processes`. Only
+  an empty read acknowledges the orphan with `acknowledge_orphan_query`. The
+  kill is retried until that read is empty. A denied kill, an unreadable list
+  or a query still listed after the retries leaves the orphan in place: its
+  job stays unleasable, and the drain stops there and retries it on the next
+  pass. An id that is not `turmeric-` plus 32 hex digits is never killed and
+  never acknowledged. The writer therefore needs `KILL QUERY ON *.*` and
+  `SELECT ON system.processes`, granted by aether (§19). Checked on 26.6: a
+  user without `KILL QUERY` gets `ACCESS_DENIED` and the query keeps running;
+  with `KILL QUERY` the statement reports `finished` and the query leaves the
+  list. Without `KILL QUERY` an orphan is acknowledged only after its own
+  query ends, which the profile bounds at 120 seconds.
   Cancellation of a running attempt drops the lease and sets
   `orphan_query_id`. The holder's next renewal returns `LeaseLost`; it kills
   the query and records nothing further, and the orphan drain acknowledges
@@ -1612,8 +1626,11 @@ Real-service acceptance for this path lives in `crates/turmeric-api/tests/defini
   Lifecycle telemetry, through `turmeric-telemetry`, is
   `turmeric.query.job.queued_duration` and `turmeric.query.job.run_duration`
   (histograms, seconds, label `outcome` of `succeeded`, `failed`,
-  `cancelled` or `lease_lost`), `turmeric.query.job.rows_read` (counter,
-  ClickHouse `read_rows` of the finished attempt) and
+  `cancelled` or `lease_lost`), `turmeric.query.job.rows_read` (counter: the
+  insight query's `read_rows` from its `X-ClickHouse-Summary`, counted for
+  succeeded attempts only, because the client cannot read an error response's
+  headers; resolution's mirror reads are not counted; `system.query_log` is
+  not read, since it can be disabled and flushes asynchronously) and
   `turmeric.query.job.cancelled` (counter). A span `query.job` records the
   same outcome and nothing else. No label or span field carries the project,
   the principal, the insight or the query id. This item does not add the

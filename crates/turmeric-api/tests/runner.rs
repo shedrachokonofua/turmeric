@@ -106,9 +106,13 @@ fn required() -> bool {
 }
 
 fn runner(world: &World) -> Runner {
+    runner_with(world, world.admin.clone())
+}
+
+fn runner_with(world: &World, writer: clickhouse::Client) -> Runner {
     Runner::new(
         world.control.clone(),
-        world.admin.clone(),
+        writer,
         world.readers.clone(),
         world.metrics.clone(),
         "api-test",
@@ -167,6 +171,58 @@ async fn enqueue(world: &World, insight: Value) -> Uuid {
         .await
         .expect("enqueue")
         .id
+}
+
+/// Starts a scan with `query_id` that outlives the test. The admin user runs
+/// it, so only a kill ends it.
+fn spawn_long_query(admin: &clickhouse::Client, query_id: &str) {
+    let admin = admin.clone();
+    let query_id = query_id.to_owned();
+    tokio::spawn(async move {
+        let _ = admin
+            .query("SELECT sum(sipHash64(number)) FROM numbers(100000000000) FORMAT Null")
+            .with_setting("query_id", query_id)
+            .execute()
+            .await;
+    });
+}
+
+/// Waits until `system.processes` lists `query_id`, so a kill has a target.
+async fn wait_until_listed(runner: &Runner, query_id: &str) {
+    let started = Instant::now();
+    while !runner::query_running(runner, query_id).await {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the query never appeared"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// A writer holding `grant` and nothing else, for the kill and list checks.
+/// Returns its user name so the caller can drop it.
+async fn weak_writer(world: &World, grant: Option<&str>) -> (String, clickhouse::Client) {
+    let user = format!("weak_{}", Uuid::new_v4().simple());
+    let password = format!("pw_{}", Uuid::new_v4().simple());
+    world
+        .admin
+        .query(&format!("CREATE USER {user} IDENTIFIED BY '{password}'"))
+        .execute()
+        .await
+        .expect("weak user");
+    if let Some(grant) = grant {
+        world
+            .admin
+            .query(&format!("GRANT {grant} TO {user}"))
+            .execute()
+            .await
+            .expect("grant");
+    }
+    let client = clickhouse::Client::default()
+        .with_url(&world.url)
+        .with_user(&user)
+        .with_password(&password);
+    (user, client)
 }
 
 #[tokio::test]
@@ -336,26 +392,14 @@ async fn a_scan_violation_persists_a_problem() {
 async fn cancelling_a_slow_query_removes_it_from_system_processes() {
     let Some(world) = world().await else { return };
     let id = format!("turmeric-{}", Uuid::new_v4().simple());
-    let admin = world.admin.clone();
-    let query_id = id.clone();
-    let running = tokio::spawn(async move {
-        let _ = admin
-            .query("SELECT sleep(3)")
-            .with_setting("query_id", query_id)
-            .fetch_one::<u8>()
-            .await;
-    });
-    let started = Instant::now();
-    while !runner::query_running(&runner(&world), &id).await {
-        assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "query never appeared"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    runner::kill_query(&runner(&world), &id).await;
-    assert!(!runner::query_running(&runner(&world), &id).await);
-    let _ = running.await;
+    spawn_long_query(&world.admin, &id);
+    let executor = runner(&world);
+    wait_until_listed(&executor, &id).await;
+    assert!(
+        runner::kill_query(&executor, &id).await,
+        "the kill is confirmed"
+    );
+    assert!(!runner::query_running(&executor, &id).await);
 }
 
 #[tokio::test]
@@ -392,15 +436,8 @@ async fn an_expired_attempt_is_killed_before_it_can_be_reclaimed() {
         .unwrap()
         .unwrap();
     let id = lease.query_id.clone();
-    let admin = world.admin.clone();
-    let query_id = id.clone();
-    tokio::spawn(async move {
-        let _ = admin
-            .query("SELECT sleep(30)")
-            .with_setting("query_id", query_id)
-            .fetch_one::<u8>()
-            .await;
-    });
+    spawn_long_query(&world.admin, &id);
+    wait_until_listed(&runner(&world), &id).await;
     tokio::time::sleep(Duration::from_millis(1500)).await;
     // The recovering claim fences the expired attempt before granting anything.
     let next = world
@@ -419,6 +456,62 @@ async fn an_expired_attempt_is_killed_before_it_can_be_reclaimed() {
     assert!(
         again.is_some(),
         "the job is leasable once the orphan is killed"
+    );
+}
+
+#[tokio::test]
+async fn an_orphan_the_writer_cannot_confirm_stays_fenced() {
+    let Some(world) = world().await else { return };
+    enqueue(&world, trends("view")).await;
+    let lease = world
+        .control
+        .claim_query_job("api-test", Duration::from_secs(1))
+        .await
+        .unwrap()
+        .unwrap();
+    let id = lease.query_id.clone();
+    spawn_long_query(&world.admin, &id);
+    wait_until_listed(&runner(&world), &id).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let fenced = world
+        .control
+        .claim_query_job("api-test", TTL)
+        .await
+        .unwrap();
+    assert!(fenced.is_none(), "the expired attempt fences its job");
+    // Acknowledging frees the job, so an orphan is acknowledged only after a
+    // confirmed kill. A writer without `KILL QUERY`, or one that cannot list
+    // the queries, must leave the orphan in place.
+    for grant in [Some("SELECT ON system.processes"), None] {
+        let (user, writer) = weak_writer(&world, grant).await;
+        runner::acknowledge_orphans(&runner_with(&world, writer))
+            .await
+            .unwrap();
+        assert!(
+            world.control.next_orphan_query().await.unwrap().is_some(),
+            "an unconfirmed kill keeps the orphan"
+        );
+        let _ = world
+            .admin
+            .query(&format!("DROP USER {user}"))
+            .execute()
+            .await;
+    }
+    assert!(
+        runner::query_running(&runner(&world), &id).await,
+        "the refused kills leave the query running"
+    );
+    runner::acknowledge_orphans(&runner(&world)).await.unwrap();
+    assert!(!runner::query_running(&runner(&world), &id).await);
+    assert!(world.control.next_orphan_query().await.unwrap().is_none());
+    let leased = world
+        .control
+        .claim_query_job("api-test", TTL)
+        .await
+        .unwrap();
+    assert!(
+        leased.is_some(),
+        "the job is leasable once the kill is confirmed"
     );
 }
 
@@ -458,7 +551,7 @@ async fn caps_still_skip_a_saturated_project_while_the_runner_holds_a_lease() {
 }
 
 #[tokio::test]
-async fn telemetry_records_the_attempt_without_a_project_label() {
+async fn telemetry_counts_rows_read_for_a_succeeded_attempt() {
     let Some(world) = world().await else { return };
     seed(&world, "view").await;
     enqueue(&world, trends("view")).await;
@@ -480,12 +573,8 @@ async fn telemetry_records_the_attempt_without_a_project_label() {
     );
     assert!(queued >= 1);
     assert!(ran >= 1);
-    assert_eq!(
-        snapshot.counter(
-            "turmeric.query.job.rows_read",
-            &[("project", world.ch_project_id.as_str())]
-        ),
-        0,
-        "project is not a label"
+    assert!(
+        snapshot.counter("turmeric.query.job.rows_read", &[]) >= 1,
+        "the seeded row is read"
     );
 }

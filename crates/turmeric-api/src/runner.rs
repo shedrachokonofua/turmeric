@@ -6,10 +6,11 @@
 //! reader profile is `readonly = 1`, so `KILL QUERY` is issued by the writer,
 //! the same way schema migration kills a statement it no longer owns.
 //!
-//! Every attempt goes through `compile_resolved` and then `Compiled::execute`.
-//! The runner does not match on insight kind. Definition versions stay inside
-//! that path (`FINAL` selects the latest); the stored result is the
-//! `QueryResult` alone.
+//! Every attempt goes through `compile_resolved` and then
+//! `Compiled::execute_measured`. The runner does not match on insight kind.
+//! Definition versions stay inside that path (`FINAL` selects the latest); the
+//! stored result is the `QueryResult` alone. The rows read come from the
+//! response summary and are reported as telemetry, never stored.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -30,10 +31,6 @@ pub const DEFAULT_LEASE_TTL: Duration = Duration::from_secs(30);
 /// How often a runner with nothing to do looks again. Notifications are not
 /// delivered while the listener is down, so this is the recovery bound.
 pub const POLL_INTERVAL: Duration = Duration::from_secs(2);
-/// Server-side cap sent with every attempt. The reader profile's
-/// `max_execution_time` is the same value; sending it here bounds a query
-/// that reaches ClickHouse after its lease was already lost.
-pub const MAX_EXECUTION_TIME_SECS: u64 = turmeric_chaccess::MAX_EXECUTION_TIME_SECS;
 /// How long a kill is retried. A query can still be in flight when the first
 /// `KILL QUERY` runs.
 const KILL_ATTEMPTS: u32 = 20;
@@ -43,7 +40,7 @@ const KILL_INTERVAL: Duration = Duration::from_millis(100);
 pub struct Runner {
     control: Control,
     /// Writer/admin client. Used only to kill a query by id and to read
-    /// `system.processes` / `system.query_log`. Never used to read project data.
+    /// `system.processes`. Never used to read project data.
     writer: clickhouse::Client,
     readers: ReaderFactory,
     metrics: Metrics,
@@ -102,6 +99,8 @@ impl Runner {
             row.shutdown.notify_waiters();
         }
         for row in inflight {
+            // An unconfirmed kill leaves the query listed. Recovery's orphan
+            // drain, in whichever process next claims, retries it.
             runner.kill(&row.query_id).await;
         }
     }
@@ -158,57 +157,77 @@ impl Runner {
         }
     }
 
-    /// Kill every orphan, then acknowledge it. A job with an orphan is not
-    /// leasable, so this runs before the next claim.
+    /// Kill every orphan, then acknowledge it. An orphan is acknowledged only
+    /// once its kill is confirmed, because acknowledging frees its job for a
+    /// new attempt. A job with an orphan is not leasable, so an orphan that
+    /// survives its kill keeps its job fenced. It also stops this drain: the
+    /// next drain retries the same oldest orphan first.
     async fn drain_orphans(&self) -> Result<(), Error> {
         while let Some(orphan) = self.control.next_orphan_query().await? {
-            self.kill(&orphan.query_id).await;
+            if !self.kill(&orphan.query_id).await {
+                tracing::warn!(
+                    "query runner: orphan query still listed after kill; its job stays fenced"
+                );
+                return Ok(());
+            }
             self.control.acknowledge_orphan_query(&orphan).await?;
             self.metrics.record_query_cancelled();
         }
         Ok(())
     }
 
-    /// `KILL QUERY WHERE query_id = '<id>' SYNC`, retried so a request still
-    /// in flight is caught. The id is `turmeric-` plus 32 hex digits, the
-    /// form a lease grant writes, so it is safe to interpolate.
-    pub async fn kill(&self, query_id: &str) {
+    /// `KILL QUERY WHERE query_id = '<id>' SYNC`, retried until a read of
+    /// `system.processes` no longer lists the id. Returns `true` only on that
+    /// read. A denied kill (the writer lacks `KILL QUERY`), an unreadable list,
+    /// or a query still listed after every retry returns `false`. The id is
+    /// `turmeric-` plus 32 hex digits, the form a lease grant writes, so it is
+    /// safe to interpolate; any other id is refused and returns `false`.
+    pub async fn kill(&self, query_id: &str) -> bool {
         if !valid_query_id(query_id) {
             tracing::warn!("query runner: refused to kill a query id that is not a lease id");
-            return;
+            return false;
         }
         let statement = format!("KILL QUERY WHERE query_id = '{query_id}' SYNC");
+        let mut reason = String::new();
         for _ in 0..KILL_ATTEMPTS {
-            let _ = tokio::time::timeout(
+            reason = match tokio::time::timeout(
                 Duration::from_secs(1),
                 self.writer.query(&statement).execute(),
             )
-            .await;
-            if !self.query_running(query_id).await {
-                return;
+            .await
+            {
+                Ok(Ok(())) => "system.processes still lists the query".to_owned(),
+                Ok(Err(error)) => format!("KILL QUERY failed: {error}"),
+                Err(_) => "KILL QUERY timed out".to_owned(),
+            };
+            match self.listed(query_id).await {
+                Some(false) => return true,
+                Some(true) => {}
+                None => reason = "system.processes could not be read".to_owned(),
             }
             tokio::time::sleep(KILL_INTERVAL).await;
         }
+        tracing::warn!(reason = %reason, "query runner: query not confirmed killed");
+        false
     }
-    async fn query_running(&self, query_id: &str) -> bool {
+
+    /// Whether `system.processes` lists `query_id`. `None` when the list cannot
+    /// be read, which is never taken as proof that the query is gone.
+    async fn listed(&self, query_id: &str) -> Option<bool> {
         #[derive(Deserialize, clickhouse::Row)]
         struct Present {
             present: u8,
         }
-        let Ok(row) = self
-            .writer
+        self.writer
             .query(
                 "SELECT toUInt8(count() > 0) AS present FROM system.processes WHERE query_id = {id:String}",
             )
             .with_setting("param_id", query_id)
             .fetch_optional::<Present>()
             .await
-        else {
-            // An unreadable process list is treated as still running, so the
-            // kill is retried rather than acknowledged early.
-            return true;
-        };
-        row.is_some_and(|row| row.present == 1)
+            .ok()
+            .flatten()
+            .map(|row| row.present == 1)
     }
 
     async fn execute_attempt(
@@ -356,11 +375,11 @@ impl Runner {
             return AttemptEnd::Lost;
         }
         let query_id = lease.query_id.clone();
-        let executed = compiled.execute(
-            &reader,
-            Some(query_id.as_str()),
-            Some(MAX_EXECUTION_TIME_SECS),
-        );
+        // No per-query `max_execution_time`: the reader profile is
+        // `readonly = 1`, which refuses a value that differs from it, so the
+        // profile's cap (`turmeric_chaccess::MAX_EXECUTION_TIME_SECS`) is the
+        // only time limit and it still ends a query whose lease was lost.
+        let executed = compiled.execute_measured(&reader, Some(query_id.as_str()), None);
         tokio::pin!(executed);
         let mut renew_at = tokio::time::interval(heartbeat(self.lease_ttl));
         renew_at.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -375,10 +394,9 @@ impl Runner {
                 }
             }
         };
-        let rows = self.rows_read(&query_id).await;
         match executed {
-            Ok(result) => {
-                let outcome = match serde_json::to_value(&result) {
+            Ok(measured) => {
+                let outcome = match serde_json::to_value(&measured.result) {
                     Ok(value) => QueryOutcome::Succeeded(value),
                     Err(_) => QueryOutcome::Failed(problem(
                         "result_not_storable",
@@ -389,16 +407,18 @@ impl Runner {
                 };
                 AttemptEnd::Finished(Finished {
                     outcome,
-                    rows_read: rows,
+                    rows_read: measured.read_rows.unwrap_or(0),
                     cancelled: false,
                 })
             }
             Err(error) => {
+                // An error response carries no summary the client can read,
+                // so a failed or cancelled attempt reports no rows read.
                 let text = error.to_string();
                 let (problem, cancelled) = classify_clickhouse(&text);
                 AttemptEnd::Finished(Finished {
                     outcome: QueryOutcome::Failed(problem),
-                    rows_read: rows,
+                    rows_read: 0,
                     cancelled,
                 })
             }
@@ -427,25 +447,6 @@ impl Runner {
             .await
             .map(|job| job.created_at)
             .unwrap_or_else(|_| Utc::now())
-    }
-
-    async fn rows_read(&self, query_id: &str) -> u64 {
-        #[derive(Deserialize, clickhouse::Row)]
-        struct ReadRows {
-            rows: u64,
-        }
-        self.writer
-            .query(
-                "SELECT toUInt64(ifNull(sum(read_rows), 0)) AS rows FROM system.query_log \
-                 WHERE query_id = {id:String} AND type = 'QueryFinish'",
-            )
-            .with_setting("param_id", query_id)
-            .fetch_optional::<ReadRows>()
-            .await
-            .ok()
-            .flatten()
-            .map(|row| row.rows)
-            .unwrap_or(0)
     }
 }
 
@@ -584,18 +585,21 @@ pub async fn execute_lease_with(
     runner.control.query_job(project_id, job_id).await
 }
 
-/// Kill `query_id` the way the loop kills an orphan.
-pub async fn kill_query(runner: &Runner, query_id: &str) {
-    runner.kill(query_id).await;
+/// Kill `query_id` the way the loop kills an orphan. `true` only when the
+/// kill is confirmed; see [`Runner::kill`].
+pub async fn kill_query(runner: &Runner, query_id: &str) -> bool {
+    runner.kill(query_id).await
 }
 
-/// Whether `system.processes` still lists `query_id`.
+/// Whether `system.processes` lists `query_id`. An unreadable list counts as
+/// listed, so the caller never treats an unknown state as finished.
 pub async fn query_running(runner: &Runner, query_id: &str) -> bool {
-    runner.query_running(query_id).await
+    runner.listed(query_id).await.unwrap_or(true)
 }
 
 /// Drain orphans once. Used by tests that expire a lease without driving the
-/// whole loop, and by the loop before each claim.
+/// whole loop, and by the loop before each claim. An orphan whose kill is not
+/// confirmed stays unacknowledged, so this returns `Ok` with its job fenced.
 pub async fn acknowledge_orphans(runner: &Runner) -> Result<(), Error> {
     runner.drain_orphans().await
 }

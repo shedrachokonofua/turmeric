@@ -59,6 +59,26 @@ pub(super) fn bind(parameters: &mut Vec<(String, Parameter)>, value: Parameter) 
     placeholder
 }
 
+/// Runs `query` and returns its rows with ClickHouse's `read_rows` for it.
+/// `wait_end_of_query` makes the server finish the response before it sends
+/// the summary header, so the count is final rather than a partial read. The
+/// count is `None` when the response carried no summary. An error response
+/// never does: the client does not expose its headers.
+pub(super) async fn fetch_measured<T>(
+    query: clickhouse::query::Query,
+) -> Result<(Vec<T>, Option<u64>), clickhouse::error::Error>
+where
+    T: clickhouse::Row + for<'b> serde::Deserialize<'b>,
+{
+    let mut cursor = query.with_option("wait_end_of_query", "1").fetch::<T>()?;
+    let mut rows = Vec::new();
+    while let Some(row) = cursor.next().await? {
+        rows.push(row);
+    }
+    let read_rows = cursor.summary().and_then(|summary| summary.read_rows());
+    Ok((rows, read_rows))
+}
+
 /// SQL expressions for adjacent half-open windows in the project timezone.
 pub(super) struct DateWindows {
     pub since: String,

@@ -148,7 +148,7 @@ impl CompiledFunnels {
     async fn execute(
         &self,
         reader: &clickhouse::Client,
-    ) -> Result<FunnelsResult, clickhouse::error::Error> {
+    ) -> Result<(FunnelsResult, Option<u64>), clickhouse::error::Error> {
         // One row past the bound is enough to prove the result too large, so
         // the client never materializes more than that. The query is read-only
         // for the project reader, so the bound is a trailing LIMIT, not a setting.
@@ -156,7 +156,7 @@ impl CompiledFunnels {
         for (name, value) in &self.parameters {
             query = query.with_setting(format!("param_{name}"), value.transport());
         }
-        let rows = query.fetch_all::<FunnelRow>().await?;
+        let (rows, read_rows) = fetch_measured::<FunnelRow>(query).await?;
         if rows.len() as u64 > MAX_RESULT_ENTRIES {
             return Err(too_large());
         }
@@ -234,7 +234,7 @@ impl CompiledFunnels {
                 });
             }
         }
-        Ok(FunnelsResult { steps })
+        Ok((FunnelsResult { steps }, read_rows))
     }
 }
 

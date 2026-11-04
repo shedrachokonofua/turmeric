@@ -52,7 +52,7 @@
 //! | `turmeric.worker.dead_lettered` | counter | `channel` | worker: batches that failed every delivery and were terminated |
 //! | `turmeric.query.job.queued_duration` | histogram (s) | `outcome` = `succeeded`\|`failed`\|`cancelled`\|`lease_lost` | api runner: enqueue to the attempt's start |
 //! | `turmeric.query.job.run_duration` | histogram (s) | `outcome` | api runner: the attempt's start to its end |
-//! | `turmeric.query.job.rows_read` | counter | — | api runner: ClickHouse `read_rows` of a finished attempt |
+//! | `turmeric.query.job.rows_read` | counter | — | api runner: ClickHouse `read_rows` of a succeeded attempt's insight query; failed and cancelled attempts add nothing |
 //! | `turmeric.query.job.cancelled` | counter | — | api runner: an attempt stopped by cancellation or expiry |
 //!
 //! Tests record against [`Snapshot`] instead of an exporter: build
