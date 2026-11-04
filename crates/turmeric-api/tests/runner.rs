@@ -760,15 +760,25 @@ async fn a_cancelled_attempt_is_counted_once_across_runners() {
 #[tokio::test]
 async fn a_value_containing_the_guard_words_is_not_a_lost_lease() {
     let Some(world) = world().await else { return };
-    // ClickHouse evaluates the predicate per row, so the regex must see one.
-    seed(&world, "view").await;
-    // A regex filter value is a query parameter. A pattern that does not
-    // compile fails during execution, and ClickHouse quotes the substituted
-    // pattern in that error. The words are the value, not the guard.
+    // The compiler guards a comparison on the JSON value being a String, so the
+    // regex runs only on a row whose `page` is one. Seed such a row.
+    world
+        .admin
+        .query(
+            "INSERT INTO turmeric.events \
+             (project_id, uuid, event, distinct_id, session_id, ts, properties, person_properties, expire_at) \
+             VALUES (?, generateUUIDv4(), 'view', 'person', 'session', toDateTime64('2026-03-29 12:00:00', 3, 'UTC'), '{\"page\":\"home\"}', '{}', toDateTime('2099-01-01 00:00:00'))",
+        )
+        .bind(&world.ch_project_id)
+        .execute()
+        .await
+        .expect("seed a string property");
+    // A pattern that does not compile fails during execution, and ClickHouse
+    // quotes the substituted pattern in that error. The words are the value.
     let mut insight = trends("view");
     insight["filters"] = json!([{
         "source": "event",
-        "key": "name",
+        "key": "page",
         "operator": "regex",
         "values": [{"type": "string", "value": "lease expired ["}]
     }]);
