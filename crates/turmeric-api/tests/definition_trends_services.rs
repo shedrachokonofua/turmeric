@@ -347,7 +347,12 @@ fn project_b_events() -> Vec<(&'static str, &'static str, u32, Value)> {
             1,
             json!({"email": "b@example.test", "country_code": "US", "plan": "pro"}),
         ),
-        ("visit", "b2", 2, json!({"country_code": "US", "plan": "free"})),
+        (
+            "visit",
+            "b2",
+            2,
+            json!({"country_code": "US", "plan": "free"}),
+        ),
         (
             "visit",
             "b3",
@@ -394,17 +399,53 @@ async fn define_a(h: &Harness, a: &Tenant) {
     ]});
     store(h, a, "virtual-events", "buy_click", buy_click, json!({}), 1).await;
     let hostile = json!({"matchers": [matcher(HOSTILE_EVENT, json!([]))]});
-    store(h, a, "virtual-events", "hostile_matcher", hostile, json!({}), 1).await;
+    store(
+        h,
+        a,
+        "virtual-events",
+        "hostile_matcher",
+        hostile,
+        json!({}),
+        1,
+    )
+    .await;
     let named = json!({"matchers": [matcher("visit", json!([]))]});
-    store(h, a, "virtual-events", HOSTILE_NAME_PATH, named, json!({}), 1).await;
+    store(
+        h,
+        a,
+        "virtual-events",
+        HOSTILE_NAME_PATH,
+        named,
+        json!({}),
+        1,
+    )
+    .await;
     let email_lower = rule(json!({"op": "lower", "value": property("email", "string")}));
-    store(h, a, "property-rules", "email_lower", email_lower, json!({}), 1).await;
+    store(
+        h,
+        a,
+        "property-rules",
+        "email_lower",
+        email_lower,
+        json!({}),
+        1,
+    )
+    .await;
     let score_plus = rule(json!({
         "op": "add",
         "left": property("score", "number"),
         "right": literal(number(10.0)),
     }));
-    store(h, a, "property-rules", "score_plus", score_plus, json!({}), 1).await;
+    store(
+        h,
+        a,
+        "property-rules",
+        "score_plus",
+        score_plus,
+        json!({}),
+        1,
+    )
+    .await;
     let rows = json!({
         "US": text("United States"),
         "DE": text("Germany"),
@@ -422,7 +463,16 @@ async fn define_b(h: &Harness, b: &Tenant) {
     let buy_click = json!({"matchers": [matcher("visit", json!([]))]});
     store(h, b, "virtual-events", "buy_click", buy_click, json!({}), 1).await;
     let email_lower = rule(literal(text("x")));
-    store(h, b, "property-rules", "email_lower", email_lower, json!({}), 1).await;
+    store(
+        h,
+        b,
+        "property-rules",
+        "email_lower",
+        email_lower,
+        json!({}),
+        1,
+    )
+    .await;
     let rows = json!({"US": text("B-US")});
     let country = lookup("country_code", "string");
     store(h, b, "lookup-tables", "country_name", country, rows, 1).await;
@@ -433,7 +483,13 @@ async fn define_b(h: &Harness, b: &Tenant) {
 
 /// Exact results for project A's definitions over its seeded events.
 async fn assert_project_a(reader: &Client, project: &str) {
-    check(reader, project, count_of("action", "buy_click"), &[("-", 2.0)]).await;
+    check(
+        reader,
+        project,
+        count_of("action", "buy_click"),
+        &[("-", 2.0)],
+    )
+    .await;
     let alias = count_of("virtual_event", "buy_click");
     check(reader, project, alias, &[("-", 2.0)]).await;
     let pro_or_us = count_of("virtual_event", "pro_or_us");
@@ -521,9 +577,13 @@ async fn assert_project_a(reader: &Client, project: &str) {
     );
     check(reader, project, hostile, &[("-", 1.0)]).await;
     // A hostile matcher name is bound: it matches no stored event.
-    let matched = trends(reader, project, &count_of("virtual_event", "hostile_matcher"))
-        .await
-        .unwrap();
+    let matched = trends(
+        reader,
+        project,
+        &count_of("virtual_event", "hostile_matcher"),
+    )
+    .await
+    .unwrap();
     assert!(
         totals(&matched).iter().all(|(_, value)| *value == 0.0),
         "{matched:?}"
@@ -546,7 +606,13 @@ async fn assert_project_a(reader: &Client, project: &str) {
 
 /// Exact results for project B's same-named definitions.
 async fn assert_project_b(reader: &Client, project: &str) {
-    check(reader, project, count_of("action", "buy_click"), &[("-", 3.0)]).await;
+    check(
+        reader,
+        project,
+        count_of("action", "buy_click"),
+        &[("-", 3.0)],
+    )
+    .await;
     let email = insight(
         series_of("event", "visit", total()),
         json!([is("derived:email_lower", text("x"))]),
@@ -558,7 +624,13 @@ async fn assert_project_b(reader: &Client, project: &str) {
         json!([]),
         Some(by_event("derived:country_name")),
     );
-    check(reader, project, by_name, &[("(missing)", 1.0), ("B-US", 2.0)]).await;
+    check(
+        reader,
+        project,
+        by_name,
+        &[("(missing)", 1.0), ("B-US", 2.0)],
+    )
+    .await;
     let seats = insight(
         series_of("event", "visit", sum("derived:seats")),
         json!([]),
@@ -656,9 +728,21 @@ async fn retroactive_definitions_through_api_mirror_and_reader() {
         matcher("click", json!([op("path", "contains", text("/buy/1"))])),
     ]});
     store(&h, &a, "virtual-events", "buy_click", changed, json!({}), 2).await;
-    check(&reader_a, &a.ch, count_of("action", "buy_click"), &[("-", 2.0)]).await;
+    check(
+        &reader_a,
+        &a.ch,
+        count_of("action", "buy_click"),
+        &[("-", 2.0)],
+    )
+    .await;
     h.reconcile().await;
-    check(&reader_a, &a.ch, count_of("action", "buy_click"), &[("-", 1.0)]).await;
+    check(
+        &reader_a,
+        &a.ch,
+        count_of("action", "buy_click"),
+        &[("-", 1.0)],
+    )
+    .await;
     let by_name = insight(
         series_of("event", "visit", total()),
         json!([]),
@@ -666,12 +750,27 @@ async fn retroactive_definitions_through_api_mirror_and_reader() {
     );
     let rows = [("(missing)", 2.0), ("Germany", 1.0), ("USA", 2.0)];
     check(&reader_a, &a.ch, by_name, &rows).await;
-    check(&reader_a, &a.ch, count_of("virtual_event", "pro_or_us"), &[("-", 4.0)]).await;
+    check(
+        &reader_a,
+        &a.ch,
+        count_of("virtual_event", "pro_or_us"),
+        &[("-", 4.0)],
+    )
+    .await;
 
     // A rule and a lookup table with one name are ambiguous, not resolved by
     // precedence. Deleting the rule restores the lookup.
     let clash = rule(literal(text("clash")));
-    store(&h, &a, "property-rules", "country_name", clash, json!({}), 1).await;
+    store(
+        &h,
+        &a,
+        "property-rules",
+        "country_name",
+        clash,
+        json!({}),
+        1,
+    )
+    .await;
     h.reconcile().await;
     let ambiguous = insight(
         series_of("event", "visit", total()),
@@ -743,7 +842,13 @@ async fn retroactive_definitions_through_api_mirror_and_reader() {
 
     // Deletion: the tombstone is visible only after the worker's poll.
     remove(&h, &a, "virtual-events", "buy_click").await;
-    check(&reader_a, &a.ch, count_of("action", "buy_click"), &[("-", 1.0)]).await;
+    check(
+        &reader_a,
+        &a.ch,
+        count_of("action", "buy_click"),
+        &[("-", 1.0)],
+    )
+    .await;
     h.reconcile().await;
     for kind in ["action", "virtual_event"] {
         let error = failure(&reader_a, &a.ch, count_of(kind, "buy_click")).await;
@@ -754,14 +859,26 @@ async fn retroactive_definitions_through_api_mirror_and_reader() {
     }
     // B's same-named definition is untouched by A's deletion.
     assert_project_b(&reader_b, &b.ch).await;
-    check(&reader_a, &a.ch, count_of("virtual_event", "pro_or_us"), &[("-", 4.0)]).await;
+    check(
+        &reader_a,
+        &a.ch,
+        count_of("virtual_event", "pro_or_us"),
+        &[("-", 4.0)],
+    )
+    .await;
     // Recreating a deleted definition revives it at the next version.
     let revived = json!({"matchers": [
         matcher("click", json!([op("path", "contains", text("/buy"))])),
     ]});
     store(&h, &a, "virtual-events", "buy_click", revived, json!({}), 4).await;
     h.reconcile().await;
-    check(&reader_a, &a.ch, count_of("action", "buy_click"), &[("-", 2.0)]).await;
+    check(
+        &reader_a,
+        &a.ch,
+        count_of("action", "buy_click"),
+        &[("-", 2.0)],
+    )
+    .await;
 
     // Deleted rules and lookup tables give typed errors on their references too.
     remove(&h, &a, "property-rules", "score_plus").await;
