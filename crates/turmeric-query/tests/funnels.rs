@@ -427,7 +427,7 @@ async fn run(input: &Insight, project: &str, reader: &clickhouse::Client) -> Fun
     let compiled = compile(input, context(project)).unwrap();
     match compiled.execute(reader).await.unwrap() {
         QueryResult::Funnels(result) => result,
-        QueryResult::Trends(result) => panic!("expected funnels, got trends: {result:?}"),
+        other => panic!("expected funnels, got {other:?}"),
     }
 }
 
