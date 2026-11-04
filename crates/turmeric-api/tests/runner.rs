@@ -636,22 +636,40 @@ async fn a_start_before_the_deadline_matches_an_unguarded_run() {
     let deadline = chrono::Utc::now() + chrono::Duration::minutes(10);
     for insight in [trends("view"), funnel()] {
         let compiled = compile_world(&world, insight).await;
-        let unguarded = compiled
-            .execute_measured(&reader, None, None, None)
-            .await
-            .expect("unguarded");
-        let guarded = compiled
-            .execute_measured(&reader, None, None, Some(deadline))
-            .await
-            .expect("guarded");
-        assert_eq!(
-            guarded.result, unguarded.result,
-            "the guard changes no result"
-        );
-        assert!(guarded.read_rows.is_some(), "the summary is present");
-        assert_eq!(
-            guarded.read_rows, unguarded.read_rows,
-            "the guard's own row is not counted"
+        let mut judged = false;
+        for _ in 0..3 {
+            let first = compiled
+                .execute_measured(&reader, None, None, None)
+                .await
+                .expect("unguarded");
+            let guarded = compiled
+                .execute_measured(&reader, None, None, Some(deadline))
+                .await
+                .expect("guarded");
+            let second = compiled
+                .execute_measured(&reader, None, None, None)
+                .await
+                .expect("unguarded again");
+            assert_eq!(guarded.result, first.result, "the guard changes no result");
+            assert!(guarded.read_rows.is_some(), "the summary is present");
+            // `events` is shared by every suite in the workspace, so a merge
+            // another suite triggers can change how many granules this
+            // project-filtered scan reads between two executions. The count
+            // is only decidable when two unguarded runs agree; under that
+            // stability the guarded run must read exactly the same rows, so
+            // the guard's own `system.one` row is provably not counted.
+            if first.read_rows == second.read_rows {
+                assert_eq!(
+                    guarded.read_rows, first.read_rows,
+                    "the guard's own row is not counted"
+                );
+                judged = true;
+                break;
+            }
+        }
+        assert!(
+            judged,
+            "read_rows never stabilized; the guard row count is not decidable"
         );
     }
 }
