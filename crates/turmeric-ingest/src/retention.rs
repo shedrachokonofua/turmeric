@@ -21,9 +21,16 @@
 //! evaluator's request decisions or accounting reservations. A retry after an
 //! eviction re-normalizes and is admitted again against the evaluator, which
 //! still owns its own retention and reservations.
+//!
+//! A shred is the same drop, aimed at one session. Replay entries are also
+//! indexed by `(ch_project, session_id)`, taken from the chunk object key, so
+//! [`Retention::evict_replay_session`] removes every retained chunk of that
+//! session without reading a payload. Batch and record entries are not in
+//! that index. The index holds the same key the LRU already stores, never
+//! plaintext.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     mem::size_of,
     sync::{Mutex, MutexGuard},
 };
@@ -151,6 +158,9 @@ struct State {
     lru: BTreeMap<u64, Key>,
     /// `(expires, seq) -> key`, so an expiry sweep pops only expired entries.
     expiry: BTreeMap<(DateTime<Utc>, u64), Key>,
+    /// `(ch_project, session_id) -> replay keys`. Built from the chunk object
+    /// key, so a shred can drop one session without scanning every entry.
+    replay_sessions: HashMap<(String, String), HashSet<Key>>,
     bytes: usize,
     tick: u64,
     seq: u64,
@@ -187,6 +197,29 @@ impl Retention {
                 break;
             };
             state.remove(&oldest);
+        }
+        let bytes = state.bytes;
+        drop(state);
+        self.report(bytes);
+    }
+
+    /// Drops every retained replay entry for one session and reports the
+    /// resulting byte gauge. Batch and record entries stay. A session with
+    /// nothing retained is a no-op, so a notice that arrives after expiry, or
+    /// on a replica that never admitted the session, changes nothing.
+    ///
+    /// The session id comes from the chunk object key
+    /// (`replay/{project}/{session}/…`). An entry whose charge is not a chunk
+    /// under that shape is not indexed and therefore not removed.
+    pub fn evict_replay_session(&self, ch_project: &str, session_id: &str, now: DateTime<Utc>) {
+        let mut state = self.lock();
+        state.sweep(now);
+        let keys = state
+            .replay_sessions
+            .remove(&(ch_project.to_owned(), session_id.to_owned()))
+            .unwrap_or_default();
+        for key in keys {
+            state.remove(&key);
         }
         let bytes = state.bytes;
         drop(state);
@@ -316,6 +349,7 @@ impl State {
         self.expiry.insert((entry.expires, seq), entry.key.clone());
         self.lru.insert(tick, entry.key.clone());
         self.bytes += bytes;
+        self.index_replay(&entry.key, &entry.value);
         self.entries.insert(
             entry.key,
             Slot {
@@ -340,7 +374,44 @@ impl State {
         self.bytes = self.bytes.saturating_sub(slot.bytes);
         self.lru.remove(&slot.tick);
         self.expiry.remove(&(slot.expires, slot.seq));
+        self.unindex_replay(key, &slot.value);
         Some(slot)
+    }
+
+    fn index_replay(&mut self, key: &Key, value: &Retained) {
+        let Retained::Replay(replay) = value else {
+            return;
+        };
+        let Key::Replay { ch_project, .. } = key else {
+            return;
+        };
+        let Some(session_id) = replay_session(replay) else {
+            return;
+        };
+        self.replay_sessions
+            .entry((ch_project.clone(), session_id))
+            .or_default()
+            .insert(key.clone());
+    }
+
+    fn unindex_replay(&mut self, key: &Key, value: &Retained) {
+        let Retained::Replay(replay) = value else {
+            return;
+        };
+        let Key::Replay { ch_project, .. } = key else {
+            return;
+        };
+        let Some(session_id) = replay_session(replay) else {
+            return;
+        };
+        let index = (ch_project.clone(), session_id);
+        let Some(keys) = self.replay_sessions.get_mut(&index) else {
+            return;
+        };
+        keys.remove(key);
+        if keys.is_empty() {
+            self.replay_sessions.remove(&index);
+        }
     }
 
     fn next_tick(&mut self) -> u64 {
@@ -370,6 +441,12 @@ fn accounted(key: &Key, value: &Retained) -> usize {
         }
         Key::Replay { ch_project, .. } => ch_project.capacity(),
     };
+    // A shred index holds one more copy of a replay key, plus the session id
+    // it was built from. Unindexed entries (batch, record, a replay charge
+    // that is not a chunk key) add nothing.
+    let session_index = replay_session_of(key, value)
+        .map(|session| size_of::<Key>() + key_heap + session.capacity())
+        .unwrap_or(0);
     let value_heap = match value {
         Retained::Batch(batch) => {
             batch.charges.capacity() * size_of::<Charge>()
@@ -388,7 +465,40 @@ fn accounted(key: &Key, value: &Retained) -> usize {
                     .sum::<usize>()
         }
     };
-    size_of::<Slot>() + 3 * (size_of::<Key>() + key_heap) + value_heap
+    size_of::<Slot>() + 3 * (size_of::<Key>() + key_heap) + value_heap + session_index
+}
+
+fn replay_session_of(key: &Key, value: &Retained) -> Option<String> {
+    let Retained::Replay(replay) = value else {
+        return None;
+    };
+    let Key::Replay { .. } = key else {
+        return None;
+    };
+    replay_session(replay)
+}
+
+/// `replay/{project}/{session}/…` from a retained chunk charge. `None` when
+/// the charge is not a chunk under that shape, so a malformed identity is
+/// never indexed and a shred cannot match it by accident.
+fn replay_session(replay: &ReplayRetained) -> Option<String> {
+    let object = replay
+        .charges
+        .iter()
+        .find_map(|charge| match &charge.identity {
+            Contribution::Replay(object) => Some(object.as_str()),
+            _ => None,
+        })?;
+    let mut parts = object.split('/');
+    if parts.next()? != "replay" {
+        return None;
+    }
+    let _project = parts.next()?;
+    let session = parts.next()?;
+    if session.is_empty() || parts.next().is_none() {
+        return None;
+    }
+    Some(session.to_owned())
 }
 
 #[cfg(test)]
@@ -543,5 +653,65 @@ mod tests {
         assert!(retention.batch(&key, at(1)).is_none());
         assert!(retention.record(&key, at(1)).is_none());
         assert!(retention.retained_bytes() > 0);
+    }
+
+    fn replay_entry(chunk: u128, session: &str, project_key: &str) -> (Key, Entry) {
+        let key = Key::replay(project(), project_key, Uuid::from_u128(chunk));
+        let fingerprint = Fingerprint::of(session.as_bytes());
+        let entry = Entry {
+            key: key.clone(),
+            value: Retained::Replay(ReplayRetained {
+                fingerprint,
+                decision: Decision::Accepted,
+                charges: vec![Charge::at(
+                    Contribution::Replay(format!(
+                        "replay/{project_key}/{session}/00000000-{chunk}"
+                    )),
+                    fingerprint,
+                    at(5),
+                    Counters::default(),
+                )],
+                first_ts: at(5),
+                last_ts: at(6),
+                received_at: at(7),
+            }),
+            expires: at(100),
+        };
+        (key, entry)
+    }
+
+    #[test]
+    fn shredding_one_session_drops_its_replay_entries_and_nothing_else() {
+        let metrics = Metrics::in_memory();
+        let retention = Retention::new(1 << 20, metrics.clone());
+        let (gone, gone_entry) = replay_entry(1, "session-a", "p");
+        let (also_gone, also_entry) = replay_entry(2, "session-a", "p");
+        let (kept, kept_entry) = replay_entry(3, "session-b", "p");
+        let (other_project, other_entry) = replay_entry(4, "session-a", "q");
+        retention.retain(
+            vec![
+                gone_entry,
+                also_entry,
+                kept_entry,
+                other_entry,
+                record(9, 1, at(0), at(100)),
+            ],
+            at(0),
+        );
+        let before = retention.retained_bytes();
+        retention.evict_replay_session("p", "session-a", at(1));
+        assert!(retention.replay(&gone, at(1)).is_none());
+        assert!(retention.replay(&also_gone, at(1)).is_none());
+        assert!(retention.replay(&kept, at(1)).is_some());
+        assert!(retention.replay(&other_project, at(1)).is_some());
+        assert!(retention.record(&record_key(9), at(1)).is_some());
+        let after = retention.retained_bytes();
+        assert!(after < before);
+        assert_eq!(gauge(&metrics), after as u64);
+        // A second notice, and one for a session never retained, change nothing.
+        retention.evict_replay_session("p", "session-a", at(1));
+        retention.evict_replay_session("p", "never", at(1));
+        assert_eq!(retention.retained_bytes(), after);
+        assert_eq!(gauge(&metrics), after as u64);
     }
 }

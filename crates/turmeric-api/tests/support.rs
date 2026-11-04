@@ -104,6 +104,7 @@ pub async fn project_state(
             metrics: turmeric_telemetry::Metrics::in_memory(),
             objects,
             kek_lookup,
+            nats: None,
         },
         token.plaintext,
         project.project.id,

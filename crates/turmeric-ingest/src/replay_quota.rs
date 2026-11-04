@@ -123,6 +123,53 @@ pub struct Stored {
 
 type Operations = HashMap<Key, Weak<Mutex<()>>>;
 
+/// One session's admissions currently preparing.
+#[derive(Default)]
+struct InFlight {
+    admissions: usize,
+    /// A shred notice arrived while at least one admission was registered.
+    /// The admission drops its own retained entry after inserting, so budget
+    /// eviction of anything else cannot lose the shred.
+    shredded: bool,
+}
+
+/// One registered admission. Dropping it deregisters the admission, whether
+/// `prepare` returned or its future was dropped mid-flight, and drops the
+/// session's retained entries when a notice flagged it. A cancelled admission
+/// therefore leaves no registry state, so the registry stays bounded by live
+/// admissions.
+struct Admission<'a> {
+    adapter: &'a Adapter,
+    ch_project: String,
+    session: String,
+}
+
+impl<'a> Admission<'a> {
+    fn begin(adapter: &'a Adapter, ch_project: &str, session: &str) -> Self {
+        adapter.begin_admission(ch_project, session);
+        Self {
+            adapter,
+            ch_project: ch_project.to_owned(),
+            session: session.to_owned(),
+        }
+    }
+}
+
+impl Drop for Admission<'_> {
+    fn drop(&mut self) {
+        let shredded = self
+            .adapter
+            .finish_admission(&self.ch_project, &self.session);
+        if shredded {
+            self.adapter.retention.evict_replay_session(
+                &self.ch_project,
+                &self.session,
+                self.adapter.clock.now(),
+            );
+        }
+    }
+}
+
 pub struct Adapter {
     evaluator: Arc<Evaluator>,
     clock: Arc<dyn Clock>,
@@ -132,6 +179,13 @@ pub struct Adapter {
     /// the next preparation once no `Prepared` uses it, so the map is bounded
     /// by in-flight chunks and a lock outlives the retained entry's eviction.
     operations: StdMutex<Operations>,
+    /// Admissions currently preparing, per session. Also coordination state,
+    /// bounded by live admissions: an entry exists only while an [`Admission`]
+    /// is alive, and its drop removes the entry when the admission finishes or
+    /// its future is cancelled, so notices cannot accumulate state. A shred
+    /// sets `shredded` on the sessions registered at that moment (see
+    /// [`Self::note_shredded`]). Ids only, never plaintext.
+    inflight: StdMutex<HashMap<(String, String), InFlight>>,
 }
 impl Adapter {
     pub fn new(
@@ -144,13 +198,96 @@ impl Adapter {
             clock,
             retention,
             operations: StdMutex::new(HashMap::new()),
+            inflight: StdMutex::new(HashMap::new()),
         }
+    }
+
+    /// Records a shred and drops whatever this process still retains for it.
+    /// Called from the notice listener. The notice itself leaves no state:
+    /// it only flags admissions that are already in flight, and that flag
+    /// disappears when the last of them finishes.
+    pub fn note_shredded(&self, ch_project: &str, session_id: &str, now: DateTime<Utc>) {
+        // Hold the admission registry across the flag and the eviction. An
+        // admission that inserts after the eviction cannot finish in between
+        // (finishing needs this lock), so it sees the flag and drops its own
+        // entry; one that finished earlier had its entry evicted. The flag is
+        // coordination state, not budgeted metadata, so no eviction can lose
+        // the shred.
+        let mut in_flight = self
+            .inflight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let key = (ch_project.to_owned(), session_id.to_owned());
+        if let Some(entry) = in_flight.get_mut(&key) {
+            entry.shredded = true;
+        }
+        self.retention
+            .evict_replay_session(ch_project, session_id, now);
+    }
+
+    fn begin_admission(&self, ch_project: &str, session_id: &str) {
+        let mut in_flight = self
+            .inflight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        in_flight
+            .entry((ch_project.to_owned(), session_id.to_owned()))
+            .or_default()
+            .admissions += 1;
+    }
+
+    /// Deregisters one admission and returns whether a notice arrived while
+    /// it was in flight. Only [`Admission`]'s drop calls this; on `true` that
+    /// drop evicts the session's retained entries, including the one this
+    /// admission just inserted.
+    fn finish_admission(&self, ch_project: &str, session_id: &str) -> bool {
+        let mut in_flight = self
+            .inflight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let key = (ch_project.to_owned(), session_id.to_owned());
+        let Some(entry) = in_flight.get_mut(&key) else {
+            return false;
+        };
+        entry.admissions -= 1;
+        let shredded = entry.shredded;
+        if entry.admissions == 0 {
+            in_flight.remove(&key);
+        }
+        shredded
+    }
+
+    /// Admissions currently registered, for tests that must place a shred
+    /// notice inside an in-flight admission.
+    #[doc(hidden)]
+    pub fn debug_inflight(&self) -> usize {
+        self.inflight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .values()
+            .map(|entry| entry.admissions)
+            .sum()
     }
 
     /// Input must come from `replay::accept`; authentication precedes all reads.
     /// A matching retry keeps the retained decision, ordered charges, charge
     /// day and timestamps while taking its payload and assets from `chunk`.
     pub async fn prepare(
+        &self,
+        project: Uuid,
+        chunk: AcceptedChunk,
+        objects: &impl Head,
+    ) -> Result<Prepared> {
+        // Registered before any I/O: a notice that arrives while this
+        // admission is between its reads and its retained insert flags the
+        // session. The guard deregisters on drop, so a dropped future (client
+        // disconnect) releases the registration and applies the flagged
+        // eviction, exactly as a finished admission does.
+        let _admission = Admission::begin(self, &chunk.project_id, &chunk.session_id);
+        self.prepare_chunk(project, chunk, objects).await
+    }
+
+    async fn prepare_chunk(
         &self,
         project: Uuid,
         chunk: AcceptedChunk,
@@ -397,6 +534,15 @@ impl Adapter {
         )
         .await?
         else {
+            // The tombstone precedes the key delete and the notice. A shred seen
+            // here can postdate this admission's retained entry, which `admit_new`
+            // inserted before any storage read; a notice that came before that
+            // insert never flagged it. Drop the session's entries here.
+            self.retention.evict_replay_session(
+                &chunk.project_id,
+                &chunk.session_id,
+                self.clock.now(),
+            );
             anyhow::bail!("session shredded")
         };
         let stored = store_chunk(objects, chunk, &prepared.object_key, &dek).await?;
@@ -580,6 +726,26 @@ mod tests {
         fn head<'a>(&'a self, _: &'a str) -> HeadFuture<'a> {
             let meta = self.0.clone();
             Box::pin(async move { Ok(meta) })
+        }
+    }
+
+    /// Holds one HEAD call until released, so a shred can run while an
+    /// admission is between its reads and its retained insert.
+    struct Gated {
+        entered: tokio::sync::mpsc::UnboundedSender<()>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    impl Head for Gated {
+        fn head<'a>(&'a self, key: &'a str) -> HeadFuture<'a> {
+            let entered = self.entered.clone();
+            let release = self.release.clone();
+            let key = key.to_owned();
+            Box::pin(async move {
+                let _ = entered.send(());
+                release.notified().await;
+                Err(turmeric_objects::Error::NotFound { target: key })
+            })
         }
     }
 
@@ -876,5 +1042,136 @@ mod tests {
         assert!(!dump.contains(marker), "retained payload escaped: {dump}");
         assert!(retention.retained_bytes() > 0);
         assert!(retention.retained_bytes() < 1 << 20);
+    }
+
+    #[tokio::test]
+    async fn a_notice_during_prepare_drops_the_entry_when_the_budget_is_tight() {
+        // One replay entry fits exactly; shred state inside the budget would
+        // have been evicted by the entry's own insert before a re-check.
+        // Admission registration is separate coordination state, so neither
+        // the budget nor LRU order decides whether the shred is seen.
+        let (_, warm_retention, warm_adapter) = fixture(1 << 20);
+        let project = Uuid::new_v4();
+        let logical = at(1_000);
+        warm_adapter
+            .prepare(
+                project,
+                chunk(Uuid::new_v4(), logical, logical, at(1_001), "a"),
+                &Absent,
+            )
+            .await
+            .unwrap();
+        let one_entry = warm_retention.retained_bytes();
+        assert!(one_entry > 0);
+
+        let (clock, retention, adapter) = fixture(one_entry);
+        let adapter = Arc::new(adapter);
+        let (entered, mut entered_rx) = tokio::sync::mpsc::unbounded_channel();
+        let release = Arc::new(tokio::sync::Notify::new());
+        let head = Gated {
+            entered,
+            release: release.clone(),
+        };
+        let id = Uuid::new_v4();
+        let uploading = {
+            let adapter = Arc::clone(&adapter);
+            let uploading = chunk(id, logical, logical, at(1_001), "a");
+            tokio::spawn(async move { adapter.prepare(project, uploading, &head).await })
+        };
+        entered_rx.recv().await.expect("prepare reached HEAD");
+        assert_eq!(adapter.debug_inflight(), 1);
+        adapter.note_shredded("p", "s", clock.now());
+        release.notify_one();
+        let prepared = uploading.await.unwrap().unwrap();
+        assert_eq!(prepared.decision(), Decision::Accepted);
+        assert_eq!(prepared.chunk().chunk_id, id);
+        assert!(
+            retention
+                .replay(&Key::replay(project, "p", id), clock.now())
+                .is_none(),
+            "the shredded session's retained entry survived"
+        );
+        assert_eq!(adapter.debug_inflight(), 0);
+        assert_eq!(retention.retained_bytes(), 0);
+    }
+
+    /// A client disconnect drops the `prepare` future at its first suspension
+    /// point. The registration has to go with that future, or each cancelled
+    /// admission on a new session leaves an entry for the life of the process.
+    #[tokio::test]
+    async fn a_cancelled_admission_leaves_no_registry_state() {
+        let (_, _, adapter) = fixture(1 << 20);
+        let adapter = Arc::new(adapter);
+        let project = Uuid::new_v4();
+        for i in 0..50 {
+            let (entered, mut entered_rx) = tokio::sync::mpsc::unbounded_channel();
+            let head = Gated {
+                entered,
+                release: Arc::new(tokio::sync::Notify::new()),
+            };
+            let mut cancelled = chunk(Uuid::new_v4(), at(1_000), at(1_000), at(1_001), "a");
+            cancelled.session_id = format!("s{i}");
+            let task = {
+                let adapter = Arc::clone(&adapter);
+                tokio::spawn(async move { adapter.prepare(project, cancelled, &head).await })
+            };
+            entered_rx.recv().await.expect("prepare reached HEAD");
+            assert_eq!(adapter.debug_inflight(), 1);
+            task.abort();
+            assert!(matches!(task.await, Err(error) if error.is_cancelled()));
+        }
+        assert_eq!(adapter.debug_inflight(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_shred_flag_does_not_outlive_a_cancelled_admission() {
+        let (clock, retention, adapter) = fixture(1 << 20);
+        let adapter = Arc::new(adapter);
+        let project = Uuid::new_v4();
+        let (entered, mut entered_rx) = tokio::sync::mpsc::unbounded_channel();
+        let head = Gated {
+            entered,
+            release: Arc::new(tokio::sync::Notify::new()),
+        };
+        let task = {
+            let adapter = Arc::clone(&adapter);
+            let uploading = chunk(Uuid::new_v4(), at(1_000), at(1_000), at(1_001), "a");
+            tokio::spawn(async move { adapter.prepare(project, uploading, &head).await })
+        };
+        entered_rx.recv().await.expect("prepare reached HEAD");
+        adapter.note_shredded("p", "s", clock.now());
+        task.abort();
+        assert!(matches!(task.await, Err(error) if error.is_cancelled()));
+        assert_eq!(adapter.debug_inflight(), 0);
+
+        // The notice flagged the admission that was in flight, and that one is
+        // gone. A later admission for the same session is not flagged, so its
+        // entry stays.
+        let later = Uuid::new_v4();
+        adapter
+            .prepare(
+                project,
+                chunk(later, at(1_000), at(1_000), at(1_001), "b"),
+                &Absent,
+            )
+            .await
+            .unwrap();
+        assert!(
+            retention
+                .replay(&Key::replay(project, "p", later), clock.now())
+                .is_some(),
+            "a flag from a cancelled admission reached a later one"
+        );
+        assert_eq!(adapter.debug_inflight(), 0);
+    }
+
+    #[test]
+    fn shred_notices_leave_no_state_when_nothing_is_in_flight() {
+        let (clock, retention, adapter) = fixture(1 << 20);
+        for i in 0..1_000 {
+            adapter.note_shredded("p", &format!("session-{i}"), clock.now());
+        }
+        assert_eq!(adapter.debug_inflight(), 0);
+        assert_eq!(retention.retained_bytes(), 0);
     }
 }

@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 anyhow.workspace = true
 axum.workspace = true
+async-nats.workspace = true
 base64.workspace = true
 bytes.workspace = true
 chrono.workspace = true
@@ -19,7 +20,7 @@ rust-embed.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 subtle.workspace = true
-tokio = { workspace = true, features = ["net"] }
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
 tracing.workspace = true
 turmeric-telemetry.workspace = true
 turmeric-control.workspace = true

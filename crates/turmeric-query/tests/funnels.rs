@@ -4,12 +4,15 @@
 //! order mode, both window boundaries, repeated attempts, equal timestamps and
 //! non-entrants. A second project isolates project-scoped reads, a third proves
 //! anonymous-to-identified merge through the identity dictionary, and a fourth
-//! pins the conversion-window boundary.
+//! pins the conversion-window boundary. Option projects pin exclusion gap
+//! boundaries, typed held values, winning-attempt timing, top-N attribution
+//! and virtual-event/action expansion.
 use chrono::{DateTime, Utc};
 use serde_json::json;
 use turmeric_query::{
-    CompileContext, FunnelStepResult, FunnelsResult, Insight, InsightError, Parameter, QueryResult,
-    compile,
+    BreakdownDimension, CompileContext, DefinitionDocument, Definitions, FunnelStepResult,
+    FunnelTiming, FunnelsResult, Insight, InsightError, Parameter, QueryResult, compile,
+    compile_with,
 };
 
 #[path = "support.rs"]
@@ -17,6 +20,11 @@ mod support;
 
 const SINCE: &str = "2026-05-01T00:00:00Z";
 const UNTIL: &str = "2026-05-02T00:00:00Z";
+/// Provisioning revokes and regrants the shared read-only role, which the
+/// bootstrap contract serializes (one operator process walking projects).
+/// Real-service tests hold this for their whole body so one test's
+/// provisioning cannot revoke another test's grants mid-query.
+static SERVICES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn context(project_id: &str) -> CompileContext<'_> {
     CompileContext {
@@ -131,41 +139,41 @@ fn structural_project_guards() {
 
 #[test]
 fn unsupported_funnel_options_fail_explicitly() {
-    let mut document = serde_json::to_value(main_funnel("ordered")).unwrap();
-    document["insight"]["steps"][0] = json!({"source": "virtual_event", "name": "saved"});
-    let input: Insight = serde_json::from_value(document).unwrap();
-    assert_eq!(unsupported(&input), "definition expansion");
-
-    let mut document = serde_json::to_value(main_funnel("ordered")).unwrap();
-    document["insight"]["steps"][1] = json!({"source": "action", "name": "saved"});
-    let input: Insight = serde_json::from_value(document).unwrap();
-    assert_eq!(unsupported(&input), "definition expansion");
+    // Virtual events and actions resolve through the shared definition path.
+    // Without definitions they are unknown, never a silent empty count.
+    for (index, step) in [
+        (0, json!({"source": "virtual_event", "name": "saved"})),
+        (1, json!({"source": "action", "name": "saved"})),
+    ] {
+        let mut document = serde_json::to_value(main_funnel("ordered")).unwrap();
+        document["insight"]["steps"][index] = step;
+        let input: Insight = serde_json::from_value(document).unwrap();
+        assert!(matches!(
+            compile(&input, context("project-a")),
+            Err(InsightError::UnknownDefinition { name, .. }) if name == "saved"
+        ));
+    }
 
     for (path, value, feature) in [
         (
-            "insight.exclusions",
-            json!([{"step": {"source": "event", "name": "X"}, "after_step": 1}]),
-            "funnel exclusion steps",
-        ),
-        (
-            "insight.hold_constant",
-            json!({"source": "event", "key": "k"}),
-            "funnel hold constant",
+            "insight.breakdown",
+            json!({"by": "group", "group_type": "company", "key": "k"}),
+            "group/cohort funnel breakdowns",
         ),
         (
             "insight.breakdown",
-            json!({"by": "event", "key": "k"}),
-            "funnel breakdowns",
+            json!({"by": "cohort", "name": "c"}),
+            "group/cohort funnel breakdowns",
         ),
         (
-            "insight.time_to_convert",
-            json!(true),
-            "funnel time to convert",
+            "insight.hold_constant",
+            json!({"source": "person", "key": "k"}),
+            "hold constant on a person or group property",
         ),
         (
             "limit",
             json!({"n": 3, "other": "other"}),
-            "top-N for funnels",
+            "top-N without breakdown",
         ),
         (
             "filter_test_accounts",
@@ -184,6 +192,16 @@ fn unsupported_funnel_options_fail_explicitly() {
         let input: Insight = serde_json::from_value(document).unwrap();
         assert_eq!(unsupported(&input), feature, "{path}");
     }
+
+    // An exclusion that names a step event would always drop its own gap.
+    let mut document = serde_json::to_value(main_funnel("ordered")).unwrap();
+    document["insight"]["exclusions"] =
+        json!([{"step": {"source": "event", "name": "B"}, "after_step": 1}]);
+    let input: Insight = serde_json::from_value(document).unwrap();
+    assert_eq!(
+        unsupported(&input),
+        "an exclusion whose predicate matches a funnel step"
+    );
 
     let long = vec!["A"; 27];
     assert_eq!(
@@ -215,8 +233,35 @@ fn unsupported_funnel_options_fail_explicitly() {
 }
 
 #[test]
+fn supported_funnel_options_compile_and_bind_keys() {
+    let hostile = "x' OR 1=1 -- ?fields\n\t\\";
+    let mut document = serde_json::to_value(main_funnel("ordered")).unwrap();
+    document["insight"]["exclusions"] = json!([
+        {"step": {"source": "event", "name": "X"}, "after_step": 1}
+    ]);
+    document["insight"]["hold_constant"] = json!({"source": "event", "key": hostile});
+    document["insight"]["breakdown"] = json!({"by": "event", "key": hostile});
+    document["insight"]["time_to_convert"] = json!(true);
+    document["limit"] = json!({"n": 3, "other": "other"});
+    let input: Insight = serde_json::from_value(document).unwrap();
+    let compiled = compile(&input, context("project-a")).unwrap();
+    assert!(!compiled.sql().contains(hostile));
+    assert!(
+        compiled
+            .parameters()
+            .iter()
+            .any(|(_, parameter)| parameter == &Parameter::String(hostile.to_owned()))
+    );
+    assert!(
+        compiled
+            .sql()
+            .contains("count() DESC, dimension ASC LIMIT {p")
+    );
+}
+
+#[test]
 fn result_wire_shape() {
-    let result = QueryResult::Funnels(FunnelsResult {
+    let plain = QueryResult::Funnels(FunnelsResult {
         steps: vec![
             FunnelStepResult {
                 index: 0,
@@ -224,6 +269,10 @@ fn result_wire_shape() {
                 persons: 8,
                 conversion_rate: Some(1.0),
                 drop_off: 0,
+                breakdown: None,
+                breakdown_label: None,
+                average_time_seconds: FunnelTiming::Unspecified,
+                median_time_seconds: FunnelTiming::Unspecified,
             },
             FunnelStepResult {
                 index: 1,
@@ -231,16 +280,58 @@ fn result_wire_shape() {
                 persons: 0,
                 conversion_rate: None,
                 drop_off: 8,
+                breakdown: None,
+                breakdown_label: None,
+                average_time_seconds: FunnelTiming::Unspecified,
+                median_time_seconds: FunnelTiming::Unspecified,
             },
         ],
     });
     assert_eq!(
-        serde_json::to_value(&result).unwrap(),
+        serde_json::to_value(&plain).unwrap(),
         json!({"steps": [
             {"index": 0, "label": "A", "persons": 8, "conversion_rate": 1.0, "drop_off": 0},
             {"index": 1, "label": "B", "persons": 0, "conversion_rate": null, "drop_off": 8},
         ]})
     );
+    // Requested timing is present: a reached step carries seconds and an
+    // unreached one carries an explicit null.
+    let timed = QueryResult::Funnels(FunnelsResult {
+        steps: vec![FunnelStepResult {
+            index: 0,
+            label: "A".into(),
+            persons: 1,
+            conversion_rate: Some(1.0),
+            drop_off: 0,
+            breakdown: None,
+            breakdown_label: None,
+            average_time_seconds: FunnelTiming::Seconds(0.0),
+            median_time_seconds: FunnelTiming::Seconds(0.0),
+        }],
+    });
+    assert_eq!(
+        serde_json::to_value(&timed).unwrap(),
+        json!({"steps": [{
+            "index": 0, "label": "A", "persons": 1, "conversion_rate": 1.0,
+            "drop_off": 0, "average_time_seconds": 0.0, "median_time_seconds": 0.0,
+        }]})
+    );
+    let missing = serde_json::to_value(QueryResult::Funnels(FunnelsResult {
+        steps: vec![FunnelStepResult {
+            index: 1,
+            label: "B".into(),
+            persons: 0,
+            conversion_rate: None,
+            drop_off: 1,
+            breakdown: None,
+            breakdown_label: None,
+            average_time_seconds: FunnelTiming::Missing,
+            median_time_seconds: FunnelTiming::Missing,
+        }],
+    }))
+    .unwrap();
+    assert_eq!(missing["steps"][0]["average_time_seconds"], json!(null));
+    assert_eq!(missing["steps"][0]["median_time_seconds"], json!(null));
 }
 
 // ---------------------------------------------------------------------------
@@ -349,6 +440,7 @@ async fn real_clickhouse_funnels_modes_window_identity_merge_isolation() {
         }
         Err(_) => return,
     };
+    let _services = SERVICES.lock().await;
     let admin = turmeric_store::client(&url, "default", "");
     let Some(control) = support::migration_control().await else {
         return;
@@ -428,9 +520,33 @@ async fn real_clickhouse_funnels_modes_window_identity_merge_isolation() {
     // Identity merge: anon and identified are separate persons until the
     // dictionary maps them together.
     rows.extend([
-        event(&m, "merge-anon", 110, "A", 0),
-        event(&m, "merge-anon", 111, "B", 10),
-        event(&m, "merge-identified", 112, "C", 20),
+        seeded(
+            &m,
+            "merge-anon",
+            110,
+            "A",
+            0,
+            &json!({"plan": "paid"}),
+            &json!({"plan": "paid"}),
+        ),
+        seeded(
+            &m,
+            "merge-anon",
+            111,
+            "B",
+            10,
+            &json!({"plan": "paid"}),
+            &json!({"plan": "paid"}),
+        ),
+        seeded(
+            &m,
+            "merge-identified",
+            112,
+            "C",
+            20,
+            &json!({"plan": "paid"}),
+            &json!({"plan": "paid"}),
+        ),
     ]);
     // Window boundary: exactly 60s after entry must not convert.
     rows.extend([
@@ -547,6 +663,29 @@ async fn real_clickhouse_funnels_modes_window_identity_merge_isolation() {
     let after = run(&main_funnel("ordered"), &m, &reader_m).await;
     assert_eq!(persons(&after), [1, 1, 1]);
 
+    // The detailed path groups by the same dictionary identity: the merged
+    // person is one entrant, attributed by the entry event's plan.
+    let merged_breakdown = funnel_document(
+        event_steps(&["A", "B", "C"]),
+        "ordered",
+        1,
+        "minute",
+        SINCE,
+        UNTIL,
+        json!({"breakdown": {"by": "event", "key": "plan"}}),
+    );
+    let merged = run(&merged_breakdown, &m, &reader_m).await;
+    let groups = grouped(&merged);
+    assert_eq!(
+        group_for(
+            &groups,
+            &BreakdownDimension::Value {
+                value: json!("paid")
+            }
+        ),
+        [1, 1, 1]
+    );
+
     // Hostile event names, event-property values and person filters stay data.
     let hostile = insight(
         &[hostile_name, hostile_next],
@@ -577,4 +716,1771 @@ async fn real_clickhouse_funnels_modes_window_identity_merge_isolation() {
     }
     let hostile = run(&hostile, &a, &reader_a).await;
     assert_eq!(persons(&hostile), [1, 1]);
+}
+
+// ---------------------------------------------------------------------------
+// Options: exclusions, hold constant, breakdown, timing and definitions
+// ---------------------------------------------------------------------------
+
+fn event_steps(names: &[&str]) -> serde_json::Value {
+    json!(
+        names
+            .iter()
+            .map(|name| json!({"source": "event", "name": name}))
+            .collect::<Vec<_>>()
+    )
+}
+
+fn funnel_document(
+    steps: serde_json::Value,
+    order: &str,
+    count: u32,
+    unit: &str,
+    since: &str,
+    until: &str,
+    options: serde_json::Value,
+) -> Insight {
+    let mut insight = json!({
+        "kind": "funnels",
+        "steps": steps,
+        "order": order,
+        "conversion_window": {"count": count, "unit": unit},
+    });
+    let mut document = json!({
+        "version": 1,
+        "date_range": {"type": "absolute", "since": since, "until": until},
+        "interval": "day",
+    });
+    if let Some(options) = options.as_object() {
+        for (key, value) in options {
+            if key == "limit" {
+                document[key] = value.clone();
+            } else {
+                insight[key] = value.clone();
+            }
+        }
+    }
+    document["insight"] = insight;
+    serde_json::from_value(document).unwrap()
+}
+
+fn seeded(
+    project: &str,
+    person: &str,
+    id: u128,
+    name: &str,
+    offset: i64,
+    properties: &serde_json::Value,
+    person_properties: &serde_json::Value,
+) -> Seed {
+    let mut row = event(project, person, id, name, offset);
+    row.properties = properties.to_string();
+    row.person_properties = person_properties.to_string();
+    row
+}
+
+fn definitions(documents: &[(&str, serde_json::Value)]) -> Definitions {
+    let mut definitions = Definitions::default();
+    for (name, document) in documents {
+        let document: DefinitionDocument = serde_json::from_value(document.clone()).unwrap();
+        definitions = definitions.with(*name, document).unwrap();
+    }
+    definitions
+}
+
+async fn run_with(
+    input: &Insight,
+    project: &str,
+    reader: &clickhouse::Client,
+    definitions: &Definitions,
+) -> FunnelsResult {
+    let compiled = compile_with(input, context(project), definitions).unwrap();
+    match compiled.execute(reader).await.unwrap() {
+        QueryResult::Funnels(result) => result,
+        other => panic!("expected funnel result, got {other:?}"),
+    }
+}
+
+/// One entry per breakdown dimension, each holding every step's persons.
+fn grouped(result: &FunnelsResult) -> Vec<(BreakdownDimension, Vec<u64>)> {
+    let mut groups: Vec<(BreakdownDimension, Vec<u64>)> = Vec::new();
+    for step in &result.steps {
+        if step.index == 0 {
+            groups.push((
+                step.breakdown.clone().expect("breakdown dimension"),
+                Vec::new(),
+            ));
+        }
+        groups.last_mut().unwrap().1.push(step.persons);
+    }
+    groups
+}
+
+fn group_for<'a>(
+    groups: &'a [(BreakdownDimension, Vec<u64>)],
+    dimension: &BreakdownDimension,
+) -> &'a [u64] {
+    &groups
+        .iter()
+        .find(|(current, _)| current == dimension)
+        .unwrap_or_else(|| panic!("missing dimension {dimension:?}"))
+        .1
+}
+
+fn close(actual: FunnelTiming, expected: f64) {
+    let actual = actual.seconds().expect("timing present");
+    assert!(
+        (actual - expected).abs() < 1e-9,
+        "expected {expected}, got {actual}"
+    );
+}
+
+async fn services() -> Option<(String, clickhouse::Client)> {
+    let url = match std::env::var("TURMERIC_CLICKHOUSE_URL") {
+        Ok(url) => url,
+        Err(_) if std::env::var("TURMERIC_REQUIRE_SERVICES").as_deref() == Ok("1") => {
+            panic!("ClickHouse required")
+        }
+        Err(_) => return None,
+    };
+    let admin = turmeric_store::client(&url, "default", "");
+    // `migrate` takes the control plane since R11, and the clippy gate compiles
+    // this target. Resolve it the way the other migrate call in this file does.
+    let control = support::migration_control().await?;
+    turmeric_store::migrate(&admin, &control).await.unwrap();
+    Some((url, admin))
+}
+
+#[tokio::test]
+async fn real_clickhouse_funnel_breakdown_timing_topn_isolation() {
+    let Some((url, admin)) = services().await else {
+        return;
+    };
+    let _services = SERVICES.lock().await;
+    let (opt, reader_opt) = provision(&admin, &url, "funnel-opt").await;
+    let (iso, reader_iso) = provision(&admin, &url, "funnel-iso").await;
+    let free = json!({"plan": "free"});
+    let paid = json!({"plan": "paid"});
+    let trial = json!({"plan": "trial"});
+    let none = json!({});
+    let free_person = json!({"plan": "free"});
+    let paid_person = json!({"plan": "paid"});
+    let trial_person = json!({"plan": "trial"});
+    let rows = vec![
+        seeded(&opt, "c1", 1, "A", 0, &free, &free_person),
+        seeded(&opt, "c1", 2, "B", 10, &free, &free_person),
+        seeded(&opt, "c1", 3, "C", 20, &free, &free_person),
+        // c2's entry is paid and its latest profile is paid; an earlier
+        // profile says free, so the latest snapshot must win.
+        seeded(&opt, "c2", 11, "A", 0, &paid, &free_person),
+        seeded(&opt, "c2", 12, "B", 20, &paid, &paid_person),
+        seeded(&opt, "c2", 13, "C", 59, &paid, &paid_person),
+        seeded(&opt, "c3", 21, "A", 0, &free, &free_person),
+        seeded(&opt, "c3", 22, "B", 30, &free, &free_person),
+        seeded(&opt, "c3", 23, "C", 40, &free, &free_person),
+        seeded(&opt, "c4", 31, "A", 0, &paid, &paid_person),
+        seeded(&opt, "c4", 32, "B", 40, &paid, &paid_person),
+        seeded(&opt, "c5", 41, "A", 0, &trial, &trial_person),
+        seeded(&opt, "c5", 42, "B", 5, &trial, &trial_person),
+        seeded(&opt, "c5", 43, "C", 10, &trial, &trial_person),
+        seeded(&opt, "c6", 51, "A", 0, &none, &none),
+        seeded(&opt, "c6", 52, "B", 5, &none, &none),
+        seeded(&opt, "c6", 53, "C", 10, &none, &none),
+        seeded(&iso, "i1", 61, "A", 0, &paid, &paid_person),
+        seeded(&iso, "i1", 62, "B", 10, &paid, &paid_person),
+        seeded(&iso, "i1", 63, "C", 20, &paid, &paid_person),
+    ];
+    seed(&admin, &rows).await;
+
+    // Timing: all six entrants reach B; five reach C. Elapsed seconds are
+    // [10, 20, 30, 40, 5, 5] for B and [20, 59, 40, 10, 10] for C.
+    let timing = funnel_document(
+        event_steps(&["A", "B", "C"]),
+        "ordered",
+        1,
+        "minute",
+        SINCE,
+        UNTIL,
+        json!({"time_to_convert": true}),
+    );
+    let timed = run(&timing, &opt, &reader_opt).await;
+    assert_eq!(persons(&timed), [6, 6, 5]);
+    close(timed.steps[0].average_time_seconds, 0.0);
+    close(timed.steps[0].median_time_seconds, 0.0);
+    close(timed.steps[1].average_time_seconds, 110.0 / 6.0);
+    close(timed.steps[1].median_time_seconds, 15.0);
+    close(timed.steps[2].average_time_seconds, 139.0 / 5.0);
+    close(timed.steps[2].median_time_seconds, 20.0);
+
+    // Unordered measures from the earliest matched occurrence. Every step of
+    // this fixture is inside one window from A, so counts and timing agree.
+    let unordered = funnel_document(
+        event_steps(&["A", "B", "C"]),
+        "unordered",
+        1,
+        "minute",
+        SINCE,
+        UNTIL,
+        json!({"time_to_convert": true}),
+    );
+    let unordered = run(&unordered, &opt, &reader_opt).await;
+    assert_eq!(persons(&unordered), [6, 6, 5]);
+    close(unordered.steps[1].median_time_seconds, 15.0);
+    close(unordered.steps[2].median_time_seconds, 20.0);
+
+    // Top-2 event breakdown, remainder folded into `other`; entrant counts
+    // conserve at every step.
+    let by_event_input = funnel_document(
+        event_steps(&["A", "B", "C"]),
+        "ordered",
+        1,
+        "minute",
+        SINCE,
+        UNTIL,
+        json!({
+            "breakdown": {"by": "event", "key": "plan"},
+            "limit": {"n": 2, "other": "other"},
+            "time_to_convert": true,
+        }),
+    );
+    let by_event = run(&by_event_input, &opt, &reader_opt).await;
+    let groups = grouped(&by_event);
+    assert_eq!(
+        group_for(
+            &groups,
+            &BreakdownDimension::Value {
+                value: json!("free")
+            }
+        ),
+        [2, 2, 2]
+    );
+    assert_eq!(
+        group_for(
+            &groups,
+            &BreakdownDimension::Value {
+                value: json!("paid")
+            }
+        ),
+        [2, 2, 1]
+    );
+    assert_eq!(group_for(&groups, &BreakdownDimension::Other), [2, 2, 2]);
+    for step in 0..3 {
+        let total: u64 = groups.iter().map(|(_, counts)| counts[step]).sum();
+        assert_eq!(
+            total,
+            [6, 6, 5][step],
+            "step {step} conserves entrant counts"
+        );
+    }
+    let paid_steps: Vec<_> = by_event
+        .steps
+        .iter()
+        .filter(|step| {
+            step.breakdown
+                == Some(BreakdownDimension::Value {
+                    value: json!("paid"),
+                })
+        })
+        .collect();
+    assert_eq!(paid_steps[0].conversion_rate, Some(1.0));
+    assert_eq!(paid_steps[2].conversion_rate, Some(0.5));
+    assert_eq!(paid_steps[2].drop_off, 1);
+    assert_eq!(paid_steps[0].drop_off, 0);
+
+    // Person breakdown reads the latest nonempty profile per resolved
+    // identity, so c2 is paid despite its older free snapshot.
+    let by_person = funnel_document(
+        event_steps(&["A", "B", "C"]),
+        "ordered",
+        1,
+        "minute",
+        SINCE,
+        UNTIL,
+        json!({
+            "breakdown": {"by": "person", "key": "plan"},
+            "limit": {"n": 2, "other": "other"},
+        }),
+    );
+    let by_person = run(&by_person, &opt, &reader_opt).await;
+    let groups = grouped(&by_person);
+    assert_eq!(
+        group_for(
+            &groups,
+            &BreakdownDimension::Value {
+                value: json!("free")
+            }
+        ),
+        [2, 2, 2]
+    );
+    assert_eq!(
+        group_for(
+            &groups,
+            &BreakdownDimension::Value {
+                value: json!("paid")
+            }
+        ),
+        [2, 2, 1]
+    );
+    assert_eq!(group_for(&groups, &BreakdownDimension::Other), [2, 2, 2]);
+
+    // Project isolation: the same breakdown sees only the other project.
+    let isolated = run(&by_event_input, &iso, &reader_iso).await;
+    let groups = grouped(&isolated);
+    assert_eq!(groups.len(), 1);
+    assert_eq!(
+        group_for(
+            &groups,
+            &BreakdownDimension::Value {
+                value: json!("paid")
+            }
+        ),
+        [1, 1, 1]
+    );
+
+    // Zero entrants keep every count zero, every rate null, every drop-off
+    // zero, and omit a dimension nobody was attributed to.
+    let empty = funnel_document(
+        event_steps(&["A", "B", "C"]),
+        "ordered",
+        1,
+        "minute",
+        "2020-01-01T00:00:00Z",
+        "2020-01-02T00:00:00Z",
+        json!({"breakdown": {"by": "event", "key": "plan"}, "time_to_convert": true}),
+    );
+    let empty = run(&empty, &opt, &reader_opt).await;
+    assert_eq!(persons(&empty), [0, 0, 0]);
+    assert!(
+        empty
+            .steps
+            .iter()
+            .all(|step| step.conversion_rate.is_none())
+    );
+    assert!(empty.steps.iter().all(|step| step.drop_off == 0));
+    assert!(empty.steps.iter().all(|step| {
+        step.breakdown.is_none()
+            && step.average_time_seconds == FunnelTiming::Missing
+            && step.median_time_seconds == FunnelTiming::Missing
+    }));
+}
+
+#[tokio::test]
+async fn real_clickhouse_funnel_exclusions_all_modes() {
+    let Some((url, admin)) = services().await else {
+        return;
+    };
+    let _services = SERVICES.lock().await;
+    let (project, reader) = provision(&admin, &url, "funnel-excl").await;
+    let none = json!({});
+    let rows = vec![
+        seeded(&project, "clean", 1, "A", 0, &none, &none),
+        seeded(&project, "clean", 2, "B", 10, &none, &none),
+        seeded(&project, "clean", 3, "C", 20, &none, &none),
+        seeded(&project, "gap1", 11, "A", 0, &none, &none),
+        seeded(&project, "gap1", 12, "X", 5, &none, &none),
+        seeded(&project, "gap1", 13, "B", 10, &none, &none),
+        seeded(&project, "gap1", 14, "C", 20, &none, &none),
+        seeded(&project, "gap2", 21, "A", 0, &none, &none),
+        seeded(&project, "gap2", 22, "B", 10, &none, &none),
+        seeded(&project, "gap2", 23, "X", 15, &none, &none),
+        seeded(&project, "gap2", 24, "C", 20, &none, &none),
+        // The exclusion shares B's whole second, so it is not strictly after
+        // the matched step and cannot drop the conversion.
+        seeded(&project, "edge", 31, "A", 0, &none, &none),
+        seeded(&project, "edge", 32, "B", 10, &none, &none),
+        seeded(&project, "edge", 33, "X", 10, &none, &none),
+        seeded(&project, "edge", 34, "C", 20, &none, &none),
+        // After the last step and before the entry, neither gap applies.
+        seeded(&project, "after", 41, "A", 0, &none, &none),
+        seeded(&project, "after", 42, "B", 10, &none, &none),
+        seeded(&project, "after", 43, "C", 20, &none, &none),
+        seeded(&project, "after", 44, "X", 30, &none, &none),
+        seeded(&project, "before", 51, "X", 0, &none, &none),
+        seeded(&project, "before", 52, "A", 10, &none, &none),
+        seeded(&project, "before", 53, "B", 20, &none, &none),
+        seeded(&project, "before", 54, "C", 30, &none, &none),
+        // Both gaps excluded: the earliest break wins.
+        seeded(&project, "both", 61, "A", 0, &none, &none),
+        seeded(&project, "both", 62, "X", 5, &none, &none),
+        seeded(&project, "both", 63, "B", 10, &none, &none),
+        seeded(&project, "both", 64, "Y", 15, &none, &none),
+        seeded(&project, "both", 65, "C", 20, &none, &none),
+        seeded(&project, "only_a", 71, "A", 0, &none, &none),
+        seeded(&project, "outside", 81, "A", 0, &none, &none),
+        seeded(&project, "outside", 82, "B", 10, &none, &none),
+        seeded(&project, "outside", 83, "C", 20, &none, &none),
+        seeded(&project, "outside", 84, "X", 100, &none, &none),
+    ];
+    seed(&admin, &rows).await;
+    let exclusions = json!([
+        {"step": {"source": "event", "name": "X"}, "after_step": 1},
+        {"step": {"source": "event", "name": "X"}, "after_step": 2},
+    ]);
+    let plain = funnel_document(
+        event_steps(&["A", "B", "C"]),
+        "ordered",
+        1,
+        "minute",
+        SINCE,
+        UNTIL,
+        json!({}),
+    );
+    assert_eq!(persons(&run(&plain, &project, &reader).await), [9, 8, 8]);
+    for (order, expected) in [
+        ("ordered", [9_u64, 6, 5]),
+        ("unordered", [9, 6, 5]),
+        // A same-second unrelated event interrupts strict matching, so `edge`
+        // stops at the entry step even though its X shares B's second.
+        ("strict", [9, 5, 4]),
+    ] {
+        let input = funnel_document(
+            event_steps(&["A", "B", "C"]),
+            order,
+            1,
+            "minute",
+            SINCE,
+            UNTIL,
+            json!({"exclusions": exclusions}),
+        );
+        assert_eq!(
+            persons(&run(&input, &project, &reader).await),
+            expected,
+            "{order}"
+        );
+    }
+    // Strict mode already refuses an interrupted chain, so exclusions change
+    // nothing there; the same fixture without them must agree.
+    let strict_plain = funnel_document(
+        event_steps(&["A", "B", "C"]),
+        "strict",
+        1,
+        "minute",
+        SINCE,
+        UNTIL,
+        json!({}),
+    );
+    assert_eq!(
+        persons(&run(&strict_plain, &project, &reader).await),
+        [9, 5, 4]
+    );
+
+    // Every physical source in the option SQL is guarded or parenthesized.
+    for order in ["ordered", "unordered", "strict"] {
+        let input = funnel_document(
+            event_steps(&["A", "B", "C"]),
+            order,
+            1,
+            "minute",
+            SINCE,
+            UNTIL,
+            json!({
+                "exclusions": exclusions,
+                "hold_constant": {"source": "event", "key": "acct"},
+                "breakdown": {"by": "person", "key": "plan"},
+                "time_to_convert": true,
+                "limit": {"n": 2, "other": "other"},
+            }),
+        );
+        let compiled = compile(&input, context(&project)).unwrap();
+        let sql = compiled.sql();
+        assert_eq!(
+            sql.matches("FROM turmeric.events").count(),
+            sql.matches("FROM turmeric.events WHERE project_id = {project:String}")
+                .count(),
+            "{order}"
+        );
+        for (offset, _) in sql.match_indices("FROM ") {
+            let rest = &sql[offset + "FROM ".len()..];
+            assert!(
+                rest.starts_with('(') || rest.starts_with("turmeric.events WHERE project_id"),
+                "{order}: {sql}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn real_clickhouse_funnel_hold_constant_typed_values() {
+    let Some((url, admin)) = services().await else {
+        return;
+    };
+    let _services = SERVICES.lock().await;
+    let (project, reader) = provision(&admin, &url, "funnel-hold").await;
+    let one = json!({"acct": 1});
+    let two = json!({"acct": 2});
+    let text = json!({"acct": "1"});
+    let float = json!({"acct": 1.0});
+    let empty = json!({});
+    let null = json!({"acct": null});
+    let rows = vec![
+        seeded(&project, "clean", 1, "A", 0, &one, &empty),
+        seeded(&project, "clean", 2, "B", 10, &one, &empty),
+        seeded(&project, "clean", 3, "C", 20, &one, &empty),
+        seeded(&project, "diff", 11, "A", 0, &one, &empty),
+        seeded(&project, "diff", 12, "B", 10, &two, &empty),
+        seeded(&project, "diff", 13, "C", 20, &two, &empty),
+        seeded(&project, "mid_missing", 21, "A", 0, &one, &empty),
+        seeded(&project, "mid_missing", 22, "B", 10, &empty, &empty),
+        seeded(&project, "mid_missing", 23, "C", 20, &one, &empty),
+        seeded(&project, "entry_missing", 31, "A", 0, &empty, &empty),
+        seeded(&project, "entry_missing", 32, "B", 10, &one, &empty),
+        seeded(&project, "entry_missing", 33, "C", 20, &one, &empty),
+        seeded(&project, "nulls", 41, "A", 0, &null, &empty),
+        seeded(&project, "nulls", 42, "B", 10, &null, &empty),
+        seeded(&project, "nulls", 43, "C", 20, &null, &empty),
+        // A JSON string "1" is not the number 1.
+        seeded(&project, "typed", 51, "A", 0, &one, &empty),
+        seeded(&project, "typed", 52, "B", 10, &text, &empty),
+        seeded(&project, "typed", 53, "C", 20, &text, &empty),
+        seeded(&project, "no_b", 61, "A", 0, &one, &empty),
+        // JSON numbers compare numerically: 1 and 1.0 are one held value.
+        seeded(&project, "numeric", 71, "A", 0, &one, &empty),
+        seeded(&project, "numeric", 72, "B", 10, &float, &empty),
+        seeded(&project, "numeric", 73, "C", 20, &float, &empty),
+    ];
+    seed(&admin, &rows).await;
+    for order in ["ordered", "unordered", "strict"] {
+        let input = funnel_document(
+            event_steps(&["A", "B", "C"]),
+            order,
+            1,
+            "minute",
+            SINCE,
+            UNTIL,
+            json!({"hold_constant": {"source": "event", "key": "acct"}}),
+        );
+        assert_eq!(
+            persons(&run(&input, &project, &reader).await),
+            [6, 2, 2],
+            "{order}"
+        );
+    }
+    // With a breakdown the entrant is attributed by the entry event's value;
+    // the held constant keeps whole funnels together.
+    let input = funnel_document(
+        event_steps(&["A", "B", "C"]),
+        "ordered",
+        1,
+        "minute",
+        SINCE,
+        UNTIL,
+        json!({
+            "hold_constant": {"source": "event", "key": "acct"},
+            "breakdown": {"by": "event", "key": "acct"},
+        }),
+    );
+    let result = run(&input, &project, &reader).await;
+    let groups = grouped(&result);
+    assert_eq!(
+        group_for(&groups, &BreakdownDimension::Value { value: json!(1) }),
+        [6, 2, 2]
+    );
+}
+/// The winning attempt is the one that actually completes: a stale earlier
+/// entry must not supply the entry time, the held value, the breakdown
+/// dimension or a gap boundary. Equal-second steps convert in step order
+/// (`windowFunnel`'s own tie rule), so their timing is zero and an event
+/// sharing that second is not strictly inside a gap.
+#[tokio::test]
+async fn real_clickhouse_funnel_winning_attempt_boundaries() {
+    let Some((url, admin)) = services().await else {
+        return;
+    };
+    let _services = SERVICES.lock().await;
+    let (project, reader) = provision(&admin, &url, "funnel-attempt").await;
+    let first = json!({"acct": "first", "plan": "free"});
+    let second = json!({"acct": "second", "plan": "paid"});
+    let one = json!({"acct": "one", "plan": "free"});
+    let tie = json!({"acct": "tie", "plan": "paid"});
+    let late = json!({"acct": "late", "plan": "paid"});
+    let none = json!({});
+    let rows = vec![
+        // The first entry is abandoned; the second attempt converts.
+        seeded(&project, "stale", 1, "A", 0, &first, &none),
+        seeded(&project, "stale", 2, "X", 5, &none, &none),
+        seeded(&project, "stale", 3, "A", 50, &second, &none),
+        seeded(&project, "stale", 4, "B", 60, &second, &none),
+        seeded(&project, "stale", 5, "C", 70, &second, &none),
+        // The exclusion sits inside the winning gap.
+        seeded(&project, "gap", 11, "A", 0, &one, &none),
+        seeded(&project, "gap", 12, "A", 50, &one, &none),
+        seeded(&project, "gap", 13, "X", 55, &none, &none),
+        seeded(&project, "gap", 14, "B", 60, &one, &none),
+        seeded(&project, "gap", 15, "C", 70, &one, &none),
+        // Equal-second steps in reverse UUID order still convert in step
+        // order; X shares that second and is not strictly inside a gap.
+        seeded(&project, "tie", 21, "C", 600, &tie, &none),
+        seeded(&project, "tie", 22, "X", 600, &none, &none),
+        seeded(&project, "tie", 23, "B", 600, &tie, &none),
+        seeded(&project, "tie", 24, "A", 600, &tie, &none),
+        // A stale entry followed by a converting attempt: timing measures 50
+        // seconds, not 100 from the abandoned entry.
+        seeded(&project, "late", 31, "A", 900, &late, &none),
+        seeded(&project, "late", 32, "A", 950, &late, &none),
+        seeded(&project, "late", 33, "B", 1000, &late, &none),
+    ];
+    seed(&admin, &rows).await;
+
+    let plain = |order: &str| {
+        funnel_document(
+            event_steps(&["A", "B", "C"]),
+            order,
+            1,
+            "minute",
+            SINCE,
+            UNTIL,
+            json!({}),
+        )
+    };
+    assert_eq!(
+        persons(&run(&plain("ordered"), &project, &reader).await),
+        [4, 4, 3]
+    );
+    assert_eq!(
+        persons(&run(&plain("unordered"), &project, &reader).await),
+        [4, 4, 3]
+    );
+    assert_eq!(
+        persons(&run(&plain("strict"), &project, &reader).await),
+        [4, 3, 2]
+    );
+
+    // Timing reads the winning chain: stale 10/20, gap 10/20, tie 0/0 and
+    // late 50 for step 2 (not 100 from the abandoned entry at 900).
+    let timing = funnel_document(
+        event_steps(&["A", "B", "C"]),
+        "ordered",
+        1,
+        "minute",
+        SINCE,
+        UNTIL,
+        json!({"time_to_convert": true}),
+    );
+    let timed = run(&timing, &project, &reader).await;
+    assert_eq!(persons(&timed), [4, 4, 3]);
+    close(timed.steps[0].average_time_seconds, 0.0);
+    close(timed.steps[0].median_time_seconds, 0.0);
+    close(timed.steps[1].average_time_seconds, 70.0 / 4.0);
+    close(timed.steps[1].median_time_seconds, 10.0);
+    close(timed.steps[2].average_time_seconds, 40.0 / 3.0);
+    close(timed.steps[2].median_time_seconds, 20.0);
+
+    // The winning attempt's held values, not the abandoned entry's, decide
+    // whether the chain holds.
+    let held = funnel_document(
+        event_steps(&["A", "B", "C"]),
+        "ordered",
+        1,
+        "minute",
+        SINCE,
+        UNTIL,
+        json!({"hold_constant": {"source": "event", "key": "acct"}}),
+    );
+    assert_eq!(persons(&run(&held, &project, &reader).await), [4, 4, 3]);
+
+    // The stale X before the winning entry and the tie-second X are outside
+    // every gap; only `gap`'s X inside the winning gap drops a conversion.
+    let excluded = |order: &str| {
+        funnel_document(
+            event_steps(&["A", "B", "C"]),
+            order,
+            1,
+            "minute",
+            SINCE,
+            UNTIL,
+            json!({"exclusions": [
+                {"step": {"source": "event", "name": "X"}, "after_step": 1}
+            ]}),
+        )
+    };
+    assert_eq!(
+        persons(&run(&excluded("ordered"), &project, &reader).await),
+        [4, 3, 2]
+    );
+    // Unordered reads the same gaps from its earliest matched occurrences;
+    // the tie-second chain converts because its matched occurrences share one
+    // second inside the window.
+    assert_eq!(
+        persons(&run(&excluded("unordered"), &project, &reader).await),
+        [4, 3, 2]
+    );
+    // Strict already stops at every intervening event, so the exclusion does
+    // not change its counts.
+    assert_eq!(
+        persons(&run(&excluded("strict"), &project, &reader).await),
+        [4, 3, 2]
+    );
+
+    // The entrant is attributed by the winning entry event's value.
+    let by_plan = funnel_document(
+        event_steps(&["A", "B", "C"]),
+        "ordered",
+        1,
+        "minute",
+        SINCE,
+        UNTIL,
+        json!({"breakdown": {"by": "event", "key": "plan"}}),
+    );
+    let groups = grouped(&run(&by_plan, &project, &reader).await);
+    assert_eq!(
+        group_for(
+            &groups,
+            &BreakdownDimension::Value {
+                value: json!("paid")
+            }
+        ),
+        [3, 3, 2]
+    );
+    assert_eq!(
+        group_for(
+            &groups,
+            &BreakdownDimension::Value {
+                value: json!("free")
+            }
+        ),
+        [1, 1, 1]
+    );
+
+    // Strict attributes the winning attempt partition's entry event; the
+    // abandoned stale entry and the pre-entry X must not change it.
+    let strict_by_plan = funnel_document(
+        event_steps(&["A", "B", "C"]),
+        "strict",
+        1,
+        "minute",
+        SINCE,
+        UNTIL,
+        json!({"breakdown": {"by": "event", "key": "plan"}}),
+    );
+    let groups = grouped(&run(&strict_by_plan, &project, &reader).await);
+    assert_eq!(
+        group_for(
+            &groups,
+            &BreakdownDimension::Value {
+                value: json!("paid")
+            }
+        ),
+        [3, 3, 2]
+    );
+    assert_eq!(
+        group_for(
+            &groups,
+            &BreakdownDimension::Value {
+                value: json!("free")
+            }
+        ),
+        [1, 0, 0]
+    );
+
+    // An option never changes who converted in any mode.
+    for order in ["ordered", "unordered", "strict"] {
+        let plain = run(&plain(order), &project, &reader).await;
+        let timed = run(
+            &funnel_document(
+                event_steps(&["A", "B", "C"]),
+                order,
+                1,
+                "minute",
+                SINCE,
+                UNTIL,
+                json!({"time_to_convert": true}),
+            ),
+            &project,
+            &reader,
+        )
+        .await;
+        assert_eq!(persons(&plain), persons(&timed), "{order}");
+    }
+}
+
+#[tokio::test]
+async fn real_clickhouse_funnel_definitions_and_derived_properties() {
+    let Some((url, admin)) = services().await else {
+        return;
+    };
+    let _services = SERVICES.lock().await;
+    let (derived_project, derived_reader) = provision(&admin, &url, "funnel-derived").await;
+    let (virtual_project, virtual_reader) = provision(&admin, &url, "funnel-virtual").await;
+    let none = json!({});
+    let rows = vec![
+        // Derived rule lowercases plan: Free/free/FREE all hold.
+        seeded(
+            &derived_project,
+            "ok",
+            1,
+            "A",
+            0,
+            &json!({"plan": "Free"}),
+            &none,
+        ),
+        seeded(
+            &derived_project,
+            "ok",
+            2,
+            "B",
+            10,
+            &json!({"plan": "free"}),
+            &none,
+        ),
+        seeded(
+            &derived_project,
+            "ok",
+            3,
+            "C",
+            20,
+            &json!({"plan": "FREE"}),
+            &none,
+        ),
+        // Entry is Paid, so the derived value changes at step 2.
+        seeded(
+            &derived_project,
+            "diff",
+            11,
+            "A",
+            0,
+            &json!({"plan": "Paid"}),
+            &none,
+        ),
+        seeded(
+            &derived_project,
+            "diff",
+            12,
+            "B",
+            10,
+            &json!({"plan": "free"}),
+            &none,
+        ),
+        seeded(
+            &derived_project,
+            "diff",
+            13,
+            "C",
+            20,
+            &json!({"plan": "Paid"}),
+            &none,
+        ),
+        seeded(&virtual_project, "clean", 21, "A", 0, &none, &none),
+        seeded(&virtual_project, "clean", 22, "B", 10, &none, &none),
+        seeded(&virtual_project, "clean", 23, "C", 20, &none, &none),
+        seeded(&virtual_project, "abandon", 31, "A", 0, &none, &none),
+        seeded(&virtual_project, "abandon", 32, "B", 10, &none, &none),
+        seeded(&virtual_project, "abandon", 33, "X", 15, &none, &none),
+        seeded(&virtual_project, "abandon", 34, "C", 20, &none, &none),
+        // An intervening X is allowed by ordered funnels; the exclusion only
+        // names the gap after the last step.
+        seeded(&virtual_project, "interrupt", 41, "A", 0, &none, &none),
+        seeded(&virtual_project, "interrupt", 42, "X", 5, &none, &none),
+        seeded(&virtual_project, "interrupt", 43, "B", 10, &none, &none),
+        seeded(&virtual_project, "interrupt", 44, "C", 20, &none, &none),
+    ];
+    seed(&admin, &rows).await;
+
+    let derived = definitions(&[(
+        "plan_lc",
+        json!({"expression": {
+            "op": "lower",
+            "value": {"op": "property", "property": {"source": "event", "key": "plan"}, "value_type": "string"}
+        }}),
+    )]);
+    let held = funnel_document(
+        event_steps(&["A", "B", "C"]),
+        "ordered",
+        1,
+        "minute",
+        SINCE,
+        UNTIL,
+        json!({"hold_constant": {"source": "event", "key": "derived:plan_lc"}}),
+    );
+    assert_eq!(
+        persons(&run_with(&held, &derived_project, &derived_reader, &derived).await),
+        [2, 1, 1]
+    );
+    let by_derived = funnel_document(
+        event_steps(&["A", "B", "C"]),
+        "ordered",
+        1,
+        "minute",
+        SINCE,
+        UNTIL,
+        json!({
+            "hold_constant": {"source": "event", "key": "derived:plan_lc"},
+            "breakdown": {"by": "event", "key": "derived:plan_lc"},
+        }),
+    );
+    let result = run_with(&by_derived, &derived_project, &derived_reader, &derived).await;
+    let groups = grouped(&result);
+    assert_eq!(
+        group_for(
+            &groups,
+            &BreakdownDimension::Value {
+                value: json!("free")
+            }
+        ),
+        [1, 1, 1]
+    );
+    // The held constant breaks at step 2 for `diff`, so it never reaches it.
+    assert_eq!(
+        group_for(
+            &groups,
+            &BreakdownDimension::Value {
+                value: json!("paid")
+            }
+        ),
+        [1, 0, 0]
+    );
+
+    let virtual_definitions = definitions(&[
+        ("signup", json!({"matchers": [{"event": "A"}]})),
+        ("checkout", json!({"matchers": [{"event": "B"}]})),
+        ("abandon", json!({"matchers": [{"event": "X"}]})),
+    ]);
+    let virtual_steps = json!([
+        {"source": "virtual_event", "name": "signup"},
+        {"source": "action", "name": "checkout"},
+        {"source": "event", "name": "C"},
+    ]);
+    let with_exclusion = funnel_document(
+        virtual_steps.clone(),
+        "ordered",
+        1,
+        "minute",
+        SINCE,
+        UNTIL,
+        json!({"exclusions": [
+            {"step": {"source": "virtual_event", "name": "abandon"}, "after_step": 2}
+        ]}),
+    );
+    assert_eq!(
+        persons(
+            &run_with(
+                &with_exclusion,
+                &virtual_project,
+                &virtual_reader,
+                &virtual_definitions
+            )
+            .await
+        ),
+        [3, 3, 2]
+    );
+
+    // A missing definition is a typed error, not a zero-filled funnel.
+    let unknown = funnel_document(
+        json!([
+            {"source": "virtual_event", "name": "nope"},
+            {"source": "event", "name": "B"},
+        ]),
+        "ordered",
+        1,
+        "minute",
+        SINCE,
+        UNTIL,
+        json!({}),
+    );
+    let compiled = compile_with(&unknown, context(&virtual_project), &virtual_definitions);
+    assert!(matches!(
+        compiled,
+        Err(InsightError::UnknownDefinition { name, .. }) if name == "nope"
+    ));
+}
+
+#[tokio::test]
+async fn real_clickhouse_funnel_filtered_definition_steps() {
+    let Some((url, admin)) = services().await else {
+        return;
+    };
+    let _services = SERVICES.lock().await;
+    let (project, reader) = provision(&admin, &url, "funnel-filtered-def").await;
+    let paid = json!({"plan": "paid"});
+    let free = json!({"plan": "free"});
+    let paid_person = json!({"plan": "paid"});
+    let rows = vec![
+        seeded(&project, "p1", 1, "A", 0, &paid, &paid_person),
+        seeded(&project, "p1", 2, "B", 10, &paid, &paid_person),
+        seeded(&project, "p1", 3, "C", 20, &paid, &paid_person),
+        seeded(&project, "p2", 11, "A", 0, &free, &paid_person),
+        seeded(&project, "p2", 12, "B", 10, &paid, &paid_person),
+        seeded(&project, "p2", 13, "C", 20, &paid, &paid_person),
+    ];
+    seed(&admin, &rows).await;
+    let definitions = definitions(&[
+        (
+            "paid_signup",
+            json!({"matchers": [{"event": "A", "filters": [
+                {"source": "event", "key": "plan", "operator": "is",
+                 "values": [{"type": "string", "value": "paid"}]}
+            ]}]}),
+        ),
+        (
+            "paid_click",
+            json!({"matchers": [{"event": "B", "filters": [
+                {"source": "person", "key": "plan", "operator": "is",
+                 "values": [{"type": "string", "value": "paid"}]}
+            ]}]}),
+        ),
+    ]);
+    // Filtered event matchers read `properties`; filtered person matchers read
+    // `distinct_id` through the identity expression. Both plain paths and the
+    // detailed unordered scan must keep those columns.
+    for order in ["ordered", "unordered"] {
+        let signup = funnel_document(
+            json!([
+                {"source": "virtual_event", "name": "paid_signup"},
+                {"source": "event", "name": "B"}
+            ]),
+            order,
+            1,
+            "minute",
+            SINCE,
+            UNTIL,
+            json!({}),
+        );
+        assert_eq!(
+            persons(&run_with(&signup, &project, &reader, &definitions).await),
+            [1, 1],
+            "{order} signup"
+        );
+        let click = funnel_document(
+            json!([
+                {"source": "virtual_event", "name": "paid_click"},
+                {"source": "event", "name": "C"}
+            ]),
+            order,
+            1,
+            "minute",
+            SINCE,
+            UNTIL,
+            json!({"time_to_convert": true}),
+        );
+        assert_eq!(
+            persons(&run_with(&click, &project, &reader, &definitions).await),
+            [2, 2],
+            "{order} click"
+        );
+    }
+}
+
+#[tokio::test]
+async fn real_clickhouse_funnel_disjoint_filtered_exclusion() {
+    let Some((url, admin)) = services().await else {
+        return;
+    };
+    let _services = SERVICES.lock().await;
+    let (project, reader) = provision(&admin, &url, "funnel-filtered-excl").await;
+    let paid = json!({"plan": "paid"});
+    let free = json!({"plan": "free"});
+    let none = json!({});
+    let rows = vec![
+        seeded(&project, "p1", 1, "A", 0, &paid, &none),
+        seeded(&project, "p1", 2, "A", 5, &free, &none),
+        seeded(&project, "p1", 3, "B", 10, &none, &none),
+    ];
+    seed(&admin, &rows).await;
+    let matcher = |plan: &str| {
+        json!({"matchers": [{"event": "A", "filters": [
+            {"source": "event", "key": "plan", "operator": "is",
+             "values": [{"type": "string", "value": plan}]}
+        ]}]})
+    };
+    let definitions = definitions(&[("paid_a", matcher("paid")), ("free_a", matcher("free"))]);
+    // Both predicates read raw event A, but their filters cannot match the
+    // same occurrence. The free A between the paid entry and B drops the
+    // conversion; the compiler must not reject the request as overlapping.
+    let excluded = funnel_document(
+        json!([
+            {"source": "virtual_event", "name": "paid_a"},
+            {"source": "event", "name": "B"}
+        ]),
+        "ordered",
+        1,
+        "minute",
+        SINCE,
+        UNTIL,
+        json!({"exclusions": [
+            {"step": {"source": "virtual_event", "name": "free_a"}, "after_step": 1}
+        ]}),
+    );
+    assert_eq!(
+        persons(&run_with(&excluded, &project, &reader, &definitions).await),
+        [1, 0]
+    );
+    let open = funnel_document(
+        json!([
+            {"source": "virtual_event", "name": "paid_a"},
+            {"source": "event", "name": "B"}
+        ]),
+        "ordered",
+        1,
+        "minute",
+        SINCE,
+        UNTIL,
+        json!({}),
+    );
+    assert_eq!(
+        persons(&run_with(&open, &project, &reader, &definitions).await),
+        [1, 1]
+    );
+}
+
+#[tokio::test]
+async fn real_clickhouse_strict_same_second_attempt_order() {
+    let Some((url, admin)) = services().await else {
+        return;
+    };
+    let _services = SERVICES.lock().await;
+    let (project, reader) = provision(&admin, &url, "funnel-strict-second").await;
+    let none = json!({});
+    // Step 2's UUID sorts before step 1's at the same whole second. Native
+    // windowFunnel orders conditions by step index, so both steps convert.
+    let rows = vec![
+        seeded(&project, "p1", 2, "A", 0, &none, &none),
+        seeded(&project, "p1", 1, "B", 0, &none, &none),
+        // Two entry events in one second: the first attempt by canonical
+        // order owns the entry dimension, and no winner field is mixed.
+        seeded(&project, "p2", 3, "A", 0, &json!({"plan": "first"}), &none),
+        seeded(&project, "p2", 4, "A", 0, &json!({"plan": "second"}), &none),
+    ];
+    seed(&admin, &rows).await;
+    for timing in [false, true] {
+        let input = funnel_document(
+            event_steps(&["A", "B"]),
+            "strict",
+            1,
+            "minute",
+            SINCE,
+            UNTIL,
+            if timing {
+                json!({"time_to_convert": true})
+            } else {
+                json!({})
+            },
+        );
+        let result = run(&input, &project, &reader).await;
+        assert_eq!(persons(&result), [2, 1], "timing {timing}");
+        if timing {
+            assert_eq!(
+                result.steps[1].average_time_seconds,
+                FunnelTiming::Seconds(0.0)
+            );
+            assert_eq!(
+                result.steps[1].median_time_seconds,
+                FunnelTiming::Seconds(0.0)
+            );
+        }
+    }
+    let attributed = funnel_document(
+        event_steps(&["A", "B"]),
+        "strict",
+        1,
+        "minute",
+        SINCE,
+        UNTIL,
+        json!({
+            "breakdown": {"by": "event", "key": "plan"},
+            "time_to_convert": true,
+        }),
+    );
+    let result = run(&attributed, &project, &reader).await;
+    let steps = grouped(&result);
+    assert_eq!(
+        group_for(
+            &steps,
+            &BreakdownDimension::Value {
+                value: json!("first")
+            }
+        ),
+        [1, 0],
+        "canonical first entry"
+    );
+    assert!(
+        steps.iter().all(|(dimension, _)| dimension
+            != &BreakdownDimension::Value {
+                value: json!("second")
+            }),
+        "later same-second entry must not win"
+    );
+}
+
+#[tokio::test]
+async fn real_clickhouse_funnel_unordered_occurrence_boundaries() {
+    let Some((url, admin)) = services().await else {
+        return;
+    };
+    let _services = SERVICES.lock().await;
+    let (project, reader) = provision(&admin, &url, "funnel-occurrence").await;
+    let none = json!({});
+    let rows = vec![
+        // B is the chronological entry and its held value differs from A's.
+        seeded(
+            &project,
+            "held_order",
+            1,
+            "B",
+            100,
+            &json!({"acct": "b", "plan": "early"}),
+            &none,
+        ),
+        seeded(
+            &project,
+            "held_order",
+            2,
+            "A",
+            110,
+            &json!({"acct": "a", "plan": "late"}),
+            &none,
+        ),
+        // The matched A occurrence has no acct; a later A must not supply it.
+        seeded(
+            &project,
+            "held_null",
+            11,
+            "A",
+            200,
+            &json!({"plan": "old"}),
+            &none,
+        ),
+        seeded(
+            &project,
+            "held_null",
+            12,
+            "A",
+            205,
+            &json!({"acct": "x", "plan": "new"}),
+            &none,
+        ),
+        seeded(
+            &project,
+            "held_null",
+            13,
+            "B",
+            210,
+            &json!({"acct": "x", "plan": "new"}),
+            &none,
+        ),
+        // Same second: B's UUID sorts before A's, so B is the entrant.
+        seeded(
+            &project,
+            "same_second",
+            21,
+            "B",
+            300,
+            &json!({"acct": "same", "plan": "b"}),
+            &none,
+        ),
+        seeded(
+            &project,
+            "same_second",
+            22,
+            "A",
+            300,
+            &json!({"acct": "same", "plan": "a"}),
+            &none,
+        ),
+    ];
+    seed(&admin, &rows).await;
+    let steps = event_steps(&["A", "B"]);
+    let order = |options: serde_json::Value| {
+        funnel_document(
+            steps.clone(),
+            "unordered",
+            1,
+            "minute",
+            SINCE,
+            UNTIL,
+            options,
+        )
+    };
+    assert_eq!(
+        persons(&run(&order(json!({})), &project, &reader).await),
+        [3, 3]
+    );
+    // Every matched step must equal the chronological entry's value. The
+    // first two persons therefore stop at step 0; the same-second pair holds.
+    let held = order(json!({"hold_constant": {"source": "event", "key": "acct"}}));
+    assert_eq!(persons(&run(&held, &project, &reader).await), [1, 1]);
+    // The entrant is the earliest matched occurrence by (second, UUID): the
+    // same-second pair is attributed to B's plan, not A's.
+    let groups = grouped(
+        &run(
+            &order(json!({"breakdown": {"by": "event", "key": "plan"}})),
+            &project,
+            &reader,
+        )
+        .await,
+    );
+    for (plan, expected) in [("b", [1_u64, 1]), ("early", [1, 1]), ("old", [1, 1])] {
+        assert_eq!(
+            group_for(&groups, &BreakdownDimension::Value { value: json!(plan) }),
+            expected,
+            "{plan}"
+        );
+    }
+}
+
+#[test]
+fn overlapping_definition_steps_are_unsupported() {
+    let signup = definitions(&[("signup", json!({"matchers": [{"event": "A"}]}))]);
+    for steps in [
+        json!([
+            {"source": "event", "name": "A"},
+            {"source": "virtual_event", "name": "signup"}
+        ]),
+        json!([
+            {"source": "virtual_event", "name": "signup"},
+            {"source": "event", "name": "A"},
+            {"source": "event", "name": "B"}
+        ]),
+    ] {
+        let input = funnel_document(steps, "ordered", 1, "minute", SINCE, UNTIL, json!({}));
+        assert!(matches!(
+            compile_with(&input, context("project-a"), &signup),
+            Err(InsightError::Unsupported { feature })
+                if feature == "funnel steps whose predicates can match one occurrence"
+        ));
+    }
+    // The test is conservative: a matcher on the same event with a filter is
+    // rejected even when the filter could make the occurrences disjoint.
+    let filtered = definitions(&[(
+        "paid_a",
+        json!({"matchers": [{"event": "A", "filters": [
+            {"source": "event", "key": "plan", "operator": "is",
+             "values": [{"type": "string", "value": "paid"}]}
+        ]}]}),
+    )]);
+    let input = funnel_document(
+        json!([
+            {"source": "event", "name": "A"},
+            {"source": "virtual_event", "name": "paid_a"}
+        ]),
+        "ordered",
+        1,
+        "minute",
+        SINCE,
+        UNTIL,
+        json!({}),
+    );
+    assert!(matches!(
+        compile_with(&input, context("project-a"), &filtered),
+        Err(InsightError::Unsupported { feature })
+            if feature == "funnel steps whose predicates can match one occurrence"
+    ));
+    let input = funnel_document(
+        event_steps(&["A", "B"]),
+        "ordered",
+        1,
+        "minute",
+        SINCE,
+        UNTIL,
+        json!({"exclusions": [
+            {"step": {"source": "virtual_event", "name": "signup"}, "after_step": 1}
+        ]}),
+    );
+    assert!(matches!(
+        compile_with(&input, context("project-a"), &signup),
+        Err(InsightError::Unsupported { feature })
+            if feature == "an exclusion whose predicate matches a funnel step"
+    ));
+}
+
+#[test]
+fn long_funnels_stay_linear_with_exclusions() {
+    let names: Vec<String> = (0..26).map(|index| format!("E{index}")).collect();
+    let steps: Vec<&str> = names.iter().map(String::as_str).collect();
+    let mut document =
+        serde_json::to_value(insight(&steps, "ordered", 1, "minute", SINCE, UNTIL)).unwrap();
+    document["insight"]["exclusions"] =
+        json!([{"step": {"source": "event", "name": "X"}, "after_step": 1}]);
+    document["insight"]["hold_constant"] = json!({"source": "event", "key": "acct"});
+    document["insight"]["breakdown"] = json!({"by": "event", "key": "plan"});
+    document["insight"]["time_to_convert"] = json!(true);
+    let input: Insight = serde_json::from_value(document).unwrap();
+    let compiled = compile(&input, context("project-a")).unwrap();
+    // The level reduction is linear; nesting it per gap used to reach
+    // gigabytes for supported step counts.
+    assert!(
+        compiled.sql().len() < 100_000,
+        "SQL grew to {} bytes",
+        compiled.sql().len()
+    );
+}
+
+fn one_filter(
+    event: &str,
+    key: &str,
+    operator: &str,
+    value: serde_json::Value,
+) -> serde_json::Value {
+    json!({"matchers": [{"event": event, "filters": [
+        {"source": "event", "key": key, "operator": operator, "values": [value]}
+    ]}]})
+}
+
+#[test]
+fn filter_overlap_is_proven_per_value() {
+    let definitions = definitions(&[
+        (
+            "high_a",
+            one_filter("A", "score", "gt", json!({"type": "number", "value": 10})),
+        ),
+        (
+            "mid_a",
+            one_filter("A", "score", "gte", json!({"type": "number", "value": 10})),
+        ),
+        (
+            "low_a",
+            one_filter("A", "score", "lte", json!({"type": "number", "value": 10})),
+        ),
+        (
+            "exact_a",
+            one_filter(
+                "A",
+                "at",
+                "is",
+                json!({"type": "date_time", "value": "2026-01-01T00:00:00Z"}),
+            ),
+        ),
+        (
+            "offset_a",
+            one_filter(
+                "A",
+                "at",
+                "is",
+                json!({"type": "date_time", "value": "2025-12-31T19:00:00-05:00"}),
+            ),
+        ),
+    ]);
+    let compile_excluding = |entry: &str, exclusion: &str| {
+        let input = funnel_document(
+            json!([
+                {"source": "virtual_event", "name": entry},
+                {"source": "event", "name": "B"}
+            ]),
+            "ordered",
+            1,
+            "minute",
+            SINCE,
+            UNTIL,
+            json!({"exclusions": [
+                {"step": {"source": "virtual_event", "name": exclusion}, "after_step": 1}
+            ]}),
+        );
+        compile_with(&input, context("project-a"), &definitions)
+    };
+    // Score above 10 and score at most 10 share no value.
+    assert!(compile_excluding("high_a", "low_a").is_ok());
+    // Score above 10 and score at least 10 share 10.1.
+    assert!(matches!(
+        compile_excluding("high_a", "mid_a"),
+        Err(InsightError::Unsupported { feature })
+            if feature == "an exclusion whose predicate matches a funnel step"
+    ));
+    // The same instant written with two offsets is one value.
+    assert!(matches!(
+        compile_excluding("exact_a", "offset_a"),
+        Err(InsightError::Unsupported { feature })
+            if feature == "an exclusion whose predicate matches a funnel step"
+    ));
+}
+
+fn presence_filter(event: &str, key: &str, operator: &str) -> serde_json::Value {
+    json!({"matchers": [{"event": event, "filters": [
+        {"source": "event", "key": key, "operator": operator, "values": []}
+    ]}]})
+}
+
+#[test]
+fn presence_filters_prove_only_is_not_set_disjointness() {
+    let free = json!({"type": "string", "value": "free"});
+    let definitions = definitions(&[
+        ("plan_set", presence_filter("checkout", "plan", "is_set")),
+        (
+            "plan_unset",
+            presence_filter("checkout", "plan", "is_not_set"),
+        ),
+        ("free", one_filter("checkout", "plan", "is", free.clone())),
+        ("not_free", one_filter("checkout", "plan", "is_not", free)),
+    ]);
+    let compile_between = |entry: &str, exclusion: &str| {
+        let input = funnel_document(
+            json!([
+                {"source": "event", "name": "A"},
+                {"source": "virtual_event", "name": entry},
+                {"source": "event", "name": "C"}
+            ]),
+            "ordered",
+            1,
+            "minute",
+            SINCE,
+            UNTIL,
+            json!({"exclusions": [
+                {"step": {"source": "virtual_event", "name": exclusion}, "after_step": 1}
+            ]}),
+        );
+        compile_with(&input, context("project-a"), &definitions)
+    };
+    let overlaps = |entry: &str, exclusion: &str| {
+        matches!(
+            compile_between(entry, exclusion),
+            Err(InsightError::Unsupported { feature })
+                if feature == "an exclusion whose predicate matches a funnel step"
+        )
+    };
+    // `is_set` holds for every present value, so it overlaps each filter that
+    // admits one, including itself. Only `is_not_set` is disjoint from it.
+    assert!(overlaps("plan_set", "plan_set"));
+    assert!(overlaps("plan_set", "free"));
+    assert!(overlaps("plan_set", "not_free"));
+    assert!(overlaps("free", "plan_set"));
+    assert!(overlaps("not_free", "plan_set"));
+    // Two `is_not_set` filters hold for the same absent value.
+    assert!(overlaps("plan_unset", "plan_unset"));
+    assert!(compile_between("plan_set", "plan_unset").is_ok());
+    assert!(compile_between("plan_unset", "plan_set").is_ok());
+    assert!(compile_between("plan_unset", "free").is_ok());
+    // `is_not free` admits no value that `is free` admits.
+    assert!(compile_between("not_free", "free").is_ok());
+}
+
+#[tokio::test]
+async fn real_clickhouse_funnel_presence_exclusion() {
+    let Some((url, admin)) = services().await else {
+        return;
+    };
+    let _services = SERVICES.lock().await;
+    let (project, reader) = provision(&admin, &url, "funnel-presence-excl").await;
+    let planned = json!({"plan": "pro"});
+    let none = json!({});
+    let rows = vec![
+        // The unplanned checkout at 3 sits between A and the first planned step.
+        seeded(&project, "p1", 1, "A", 0, &none, &none),
+        seeded(&project, "p1", 2, "checkout", 3, &none, &none),
+        seeded(&project, "p1", 3, "checkout", 5, &planned, &none),
+        seeded(&project, "p1", 4, "C", 10, &none, &none),
+        // No unplanned checkout in the gap: the conversion stands.
+        seeded(&project, "p2", 5, "A", 0, &none, &none),
+        seeded(&project, "p2", 6, "checkout", 5, &planned, &none),
+        seeded(&project, "p2", 7, "C", 10, &none, &none),
+        // The unplanned checkout at 5 follows the planned step at 3, so it is
+        // outside the A-to-step gap.
+        seeded(&project, "p3", 8, "A", 0, &none, &none),
+        seeded(&project, "p3", 9, "checkout", 3, &planned, &none),
+        seeded(&project, "p3", 10, "checkout", 5, &none, &none),
+        seeded(&project, "p3", 11, "C", 10, &none, &none),
+    ];
+    seed(&admin, &rows).await;
+    let definitions = definitions(&[
+        (
+            "planned_checkout",
+            presence_filter("checkout", "plan", "is_set"),
+        ),
+        (
+            "unplanned_checkout",
+            presence_filter("checkout", "plan", "is_not_set"),
+        ),
+    ]);
+    let steps = json!([
+        {"source": "event", "name": "A"},
+        {"source": "virtual_event", "name": "planned_checkout"},
+        {"source": "event", "name": "C"}
+    ]);
+    let open = funnel_document(
+        steps.clone(),
+        "ordered",
+        1,
+        "minute",
+        SINCE,
+        UNTIL,
+        json!({}),
+    );
+    assert_eq!(
+        persons(&run_with(&open, &project, &reader, &definitions).await),
+        [3, 3, 3]
+    );
+    let excluded = funnel_document(
+        steps,
+        "ordered",
+        1,
+        "minute",
+        SINCE,
+        UNTIL,
+        json!({"exclusions": [
+            {"step": {"source": "virtual_event", "name": "unplanned_checkout"}, "after_step": 1}
+        ]}),
+    );
+    // p1's unplanned checkout drops its conversion to the planned step; p2 and
+    // p3 have no unplanned event in the gap and keep theirs.
+    assert_eq!(
+        persons(&run_with(&excluded, &project, &reader, &definitions).await),
+        [3, 2, 2]
+    );
+}
+
+#[tokio::test]
+async fn real_clickhouse_funnel_disjoint_range_exclusion() {
+    let Some((url, admin)) = services().await else {
+        return;
+    };
+    let _services = SERVICES.lock().await;
+    let (project, reader) = provision(&admin, &url, "funnel-range-excl").await;
+    let high = json!({"score": 20});
+    let low = json!({"score": 5});
+    let none = json!({});
+    let rows = vec![
+        seeded(&project, "p1", 1, "A", 0, &high, &none),
+        seeded(&project, "p1", 2, "A", 5, &low, &none),
+        seeded(&project, "p1", 3, "B", 10, &none, &none),
+        seeded(&project, "p2", 4, "A", 0, &high, &none),
+        seeded(&project, "p2", 5, "B", 10, &none, &none),
+    ];
+    seed(&admin, &rows).await;
+    let definitions = definitions(&[
+        (
+            "high_a",
+            one_filter("A", "score", "gt", json!({"type": "number", "value": 10})),
+        ),
+        (
+            "low_a",
+            one_filter("A", "score", "lte", json!({"type": "number", "value": 10})),
+        ),
+    ]);
+    for order in ["ordered", "unordered"] {
+        let steps = json!([
+            {"source": "virtual_event", "name": "high_a"},
+            {"source": "event", "name": "B"}
+        ]);
+        let open = funnel_document(steps.clone(), order, 1, "minute", SINCE, UNTIL, json!({}));
+        assert_eq!(
+            persons(&run_with(&open, &project, &reader, &definitions).await),
+            [2, 2],
+            "{order} open"
+        );
+        // p1's low score sits between its entry and B and drops the
+        // conversion; p2 has no such event and keeps it.
+        let excluded = funnel_document(
+            steps,
+            order,
+            1,
+            "minute",
+            SINCE,
+            UNTIL,
+            json!({"exclusions": [
+                {"step": {"source": "virtual_event", "name": "low_a"}, "after_step": 1}
+            ]}),
+        );
+        assert_eq!(
+            persons(&run_with(&excluded, &project, &reader, &definitions).await),
+            [2, 1],
+            "{order} excluded"
+        );
+    }
+}
+
+#[tokio::test]
+async fn real_clickhouse_funnel_hold_large_integers_exact() {
+    let Some((url, admin)) = services().await else {
+        return;
+    };
+    let _services = SERVICES.lock().await;
+    let (project, reader) = provision(&admin, &url, "funnel-hold-big").await;
+    let none = json!({});
+    // 2^53 and 2^53 + 1 are distinct integers that Float64 cannot tell apart.
+    let below = json!({"acct": 9007199254740992_u64});
+    let above = json!({"acct": 9007199254740993_u64});
+    // 2^60 is one value as an integer and as the Double ingest stores for it.
+    let power = json!({"acct": 1152921504606846976_u64});
+    let mut double = seeded(&project, "same_double", 22, "B", 10, &none, &none);
+    double.properties = r#"{"acct":1.152921504606847e18}"#.to_owned();
+    let rows = vec![
+        seeded(&project, "distinct", 1, "A", 0, &below, &none),
+        seeded(&project, "distinct", 2, "B", 10, &above, &none),
+        seeded(&project, "same_int", 11, "A", 0, &above, &none),
+        seeded(&project, "same_int", 12, "B", 10, &above, &none),
+        seeded(&project, "same_double", 21, "A", 0, &power, &none),
+        double,
+    ];
+    seed(&admin, &rows).await;
+    for order in ["ordered", "unordered", "strict"] {
+        let steps = event_steps(&["A", "B"]);
+        let plain = funnel_document(steps.clone(), order, 1, "minute", SINCE, UNTIL, json!({}));
+        assert_eq!(
+            persons(&run(&plain, &project, &reader).await),
+            [3, 3],
+            "{order} plain"
+        );
+        let held = funnel_document(
+            steps,
+            order,
+            1,
+            "minute",
+            SINCE,
+            UNTIL,
+            json!({"hold_constant": {"source": "event", "key": "acct"}}),
+        );
+        assert_eq!(
+            persons(&run(&held, &project, &reader).await),
+            [3, 2],
+            "{order} held"
+        );
+    }
+}
+
+#[tokio::test]
+async fn real_clickhouse_funnel_breakdown_result_bound() {
+    let Some((url, admin)) = services().await else {
+        return;
+    };
+    let _services = SERVICES.lock().await;
+    let (project, reader) = provision(&admin, &url, "funnel-result-bound").await;
+    let names: Vec<String> = (0..10).map(|index| format!("E{index}")).collect();
+    let steps: Vec<&str> = names.iter().map(String::as_str).collect();
+    // Each person has its own plan and reaches step 1 only, so the result has
+    // 10,001 dimensions times 10 steps, one more than the bound allows.
+    let rows: Vec<Seed> = (0..10_001_u128)
+        .map(|index| {
+            seeded(
+                &project,
+                &format!("person{index}"),
+                index + 1,
+                "E0",
+                0,
+                &json!({"plan": format!("plan{index}")}),
+                &json!({}),
+            )
+        })
+        .collect();
+    seed(&admin, &rows).await;
+    let unlimited = funnel_document(
+        event_steps(&steps),
+        "ordered",
+        1,
+        "minute",
+        SINCE,
+        UNTIL,
+        json!({"breakdown": {"by": "event", "key": "plan"}}),
+    );
+    let error = compile(&unlimited, context(&project))
+        .unwrap()
+        .execute(&reader)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, clickhouse::error::Error::Custom(message) if message.contains("step entries")),
+        "{error:?}"
+    );
+    // A top-N limit folds the remainder into `other`, which stays in bounds.
+    let limited = funnel_document(
+        event_steps(&steps),
+        "ordered",
+        1,
+        "minute",
+        SINCE,
+        UNTIL,
+        json!({
+            "breakdown": {"by": "event", "key": "plan"},
+            "limit": {"n": 2, "other": "other"},
+        }),
+    );
+    let result = run(&limited, &project, &reader).await;
+    assert_eq!(result.steps.len(), 30);
+    let groups = grouped(&result);
+    assert_eq!(group_for(&groups, &BreakdownDimension::Other)[0], 9_999);
 }
