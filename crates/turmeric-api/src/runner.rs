@@ -234,7 +234,7 @@ impl Runner {
 
     async fn execute_attempt(
         &self,
-        mut lease: QueryLease,
+        lease: QueryLease,
         shutdown: Arc<Notify>,
         reader: Option<clickhouse::Client>,
     ) {
