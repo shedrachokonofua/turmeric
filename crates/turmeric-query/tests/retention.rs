@@ -691,10 +691,7 @@ async fn real_clickhouse_lifecycle_four_statuses_and_isolation() {
         .collect();
     let week1 = at("2026-03-30T00:00:00Z").timestamp_millis();
     let week2 = at("2026-04-06T00:00:00Z").timestamp_millis();
-    assert_eq!(
-        rows,
-        vec![(week1, 2, 0, 1, -1), (week2, 0, 1, 1, -2)]
-    );
+    assert_eq!(rows, vec![(week1, 2, 0, 1, -1), (week2, 0, 1, 1, -2)]);
     let QueryResult::Lifecycle(isolated) = execute(&input, &b, &reader_b, "Europe/Berlin").await
     else {
         panic!("expected lifecycle")
@@ -720,12 +717,60 @@ async fn real_clickhouse_virtual_and_action_actors() {
     seed(
         &admin,
         &[
-            seeded(&project, "ada", 1, "signup", at("2026-03-23T08:00:00Z"), &paid, &none),
-            seeded(&project, "ada", 2, "active", at("2026-03-30T08:00:00Z"), &paid, &none),
-            seeded(&project, "ben", 3, "signup", at("2026-03-23T08:00:00Z"), &json!({"plan": "free"}), &none),
-            seeded(&project, "ben", 4, "active", at("2026-03-30T08:00:00Z"), &paid, &none),
-            seeded(&other, "foreign", 5, "signup", at("2026-03-23T08:00:00Z"), &paid, &none),
-            seeded(&other, "foreign", 6, "active", at("2026-03-30T08:00:00Z"), &paid, &none),
+            seeded(
+                &project,
+                "ada",
+                1,
+                "signup",
+                at("2026-03-23T08:00:00Z"),
+                &paid,
+                &none,
+            ),
+            seeded(
+                &project,
+                "ada",
+                2,
+                "active",
+                at("2026-03-30T08:00:00Z"),
+                &paid,
+                &none,
+            ),
+            seeded(
+                &project,
+                "ben",
+                3,
+                "signup",
+                at("2026-03-23T08:00:00Z"),
+                &json!({"plan": "free"}),
+                &none,
+            ),
+            seeded(
+                &project,
+                "ben",
+                4,
+                "active",
+                at("2026-03-30T08:00:00Z"),
+                &paid,
+                &none,
+            ),
+            seeded(
+                &other,
+                "foreign",
+                5,
+                "signup",
+                at("2026-03-23T08:00:00Z"),
+                &paid,
+                &none,
+            ),
+            seeded(
+                &other,
+                "foreign",
+                6,
+                "active",
+                at("2026-03-30T08:00:00Z"),
+                &paid,
+                &none,
+            ),
         ],
     )
     .await;

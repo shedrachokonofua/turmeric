@@ -1,5 +1,5 @@
 WITH toUnixTimestamp64Milli(toDateTime64(toStartOfInterval(fromUnixTimestamp64Milli({since:Int64}), INTERVAL 1 WEEK, {timezone:String}), 3)) AS window_start
-SELECT bucket, countIf(status = 'new') AS new, countIf(status = 'returning') AS returning, countIf(status = 'resurrecting') AS resurrecting, -countIf(status = 'dormant') AS dormant
+SELECT bucket, toInt64(countIf(status = 'new')) AS new, toInt64(countIf(status = 'returning')) AS returning, toInt64(countIf(status = 'resurrecting')) AS resurrecting, -toInt64(countIf(status = 'dormant')) AS dormant
 FROM (
 SELECT person, bucket, multiIf(bucket = first_bucket, 'new', has(seen, prev), 'returning', 'resurrecting') AS status
 FROM (
@@ -27,7 +27,7 @@ SELECT person, bucket, toUnixTimestamp64Milli(toDateTime64(fromUnixTimestamp64Mi
 FROM (
 SELECT dictGetOrDefault('turmeric.person_identity_project-a', 'person_id', tuple(distinct_id), distinct_id) AS person, toUnixTimestamp64Milli(toDateTime64(toStartOfInterval(ts, INTERVAL 1 WEEK, {timezone:String}), 3)) AS bucket
 FROM (SELECT * FROM turmeric.events WHERE project_id = {project:String})
-WHERE event = {p4:String} AND ts >= toUnixTimestamp64Milli(toDateTime64(fromUnixTimestamp64Milli(window_start) - INTERVAL 1 WEEK, 3)) AND ts < fromUnixTimestamp64Milli({until:Int64})
+WHERE event = {p4:String} AND ts >= toDateTime64(fromUnixTimestamp64Milli(window_start) - INTERVAL 1 WEEK, 3) AND ts < fromUnixTimestamp64Milli({until:Int64})
 )
 GROUP BY person, bucket
 ) AS previous
