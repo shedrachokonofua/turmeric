@@ -1317,10 +1317,11 @@ Real-service acceptance for this path lives in `crates/turmeric-api/tests/defini
   boundary revalidates the document and dispatches by insight kind. Currently
   `Compiled::Trends(CompiledTrends)` supports event Trends counts, exact unique
   persons/sessions, numeric sum/avg/min/max/median/percentile and exact unique
-  property values, and `Compiled::Funnels(CompiledFunnels)` supports Funnels
-  with event, virtual-event and action steps, exclusions, a held property,
-  event/person breakdowns and conversion timing. Other kinds remain explicitly
-  Unsupported.
+  property values, `Compiled::Funnels(CompiledFunnels)` supports Funnels with
+  event, virtual-event and action steps, and
+  `Compiled::Retention`/`Compiled::Stickiness`/`Compiled::Lifecycle` support
+  those three charts for event, virtual-event and action actors. Paths remains
+  explicitly Unsupported.
   Context validation, typed parameter binding and absolute/relative date-window
   expressions are shared; each compiled kind owns its SQL and result decoder.
   Unsupported features return `InsightError::Unsupported`, never partial
@@ -1745,6 +1746,81 @@ Real-service acceptance for this path lives in `crates/turmeric-api/tests/defini
     the per-project cap with another project served, a crashed lease recovered
     after expiry, cross-project 404s, a scan-limit failed problem, and scope
     gating.
+- **Retention**: cohorts are recurring, not first-time. Each start occurrence
+  inside the selected window opens the cohort of the project-timezone unit it
+  falls in (`day`, `week` or `month`; weeks start Monday), so one person can
+  belong to several cohorts. The anchor is that person's earliest start in the
+  unit. The returning event is counted with ClickHouse `retention()` at an
+  exact `dateDiff` of the retention unit from that anchor. A returning event
+  before the anchor does not count, including one earlier in the same unit.
+  Bracket 0 is the start unit and counts every anchored actor. Empty `brackets`
+  reports every later unit whose start is still before `until`, so a cohort
+  near the end of the window has fewer brackets than an earlier one. Custom
+  brackets are the validated strictly ascending offsets of at least 1, reported
+  after bracket 0 and measured from the cohort unit rather than from the first
+  custom offset; an offset nobody returned on is present with zero persons.
+  Offsets beyond 63 units are an explicit Unsupported error because `retention()`
+  takes a fixed condition list of that length. A partial trailing unit is a
+  real cohort when a start falls in it. DST changes the unit's elapsed length
+  and not its calendar boundary. `Aggregation::Person` resolves the actor with
+  `turmeric_protocol::identity::resolution_sql`. `Aggregation::Group` is an
+  explicit Unsupported error: there is no group store yet.
+
+  The result is `QueryResult::Retention(RetentionResult)`, serialized without an
+  envelope or kind tag as `{"cohorts":[...]}`. Cohorts ascend by `start_ms`,
+  the UTC epoch milliseconds of the unit start. Each has `size` (anchored
+  actors) and `values` of `{bracket, persons}` in bracket order. An empty
+  window has an empty `cohorts` list.
+
+- **Stickiness**: the histogram counts persons by how many distinct intervals
+  inside the selected window contained the event. The interval is the insight's
+  `interval` (minute through month), bucketed with `toStartOfInterval` in the
+  project timezone, not a separate stickiness unit. `intervals` is how many
+  such intervals begin before `until`, including a partial current interval, so
+  a relative window that ends mid-interval still counts that interval.
+  A person active in none of them is omitted: there is no `0 of N` bucket, and
+  a period count of zero persons is omitted. The same identity resolution and
+  group-aggregation error apply as for retention.
+
+  The result is `QueryResult::Stickiness(StickinessResult)`, serialized without
+  an envelope as `{"intervals": N, "buckets":[{"periods": k, "persons": n}]}`.
+  Buckets ascend by `periods`. An empty window has `intervals` from the same
+  calendar count and an empty `buckets` list; a window with no events still
+  reports that interval count.
+
+- **Lifecycle**: each actor has exactly one status in each interval that begins
+  inside the selected window. The interval is the insight's `interval`. `new`
+  means the person's first matching event in the whole project, not merely the
+  chart window, falls in that interval: lookback is unbounded. `returning`
+  means the person is active in this interval and in the immediately previous
+  one. `resurrecting` means the person is active now, was seen before the
+  previous interval, and was absent then. `dormant` means the person was active
+  in the previous interval and is absent now; its count is stored negative, so
+  the four signed counts of an interval sum to the net change. The interval
+  before the window is read so the first displayed interval can be dormant or
+  returning; activity only before that classifies a later appearance as
+  resurrecting rather than new. A partial trailing interval is included. An
+  interval nobody occupied is present with every count zero. Identity and the
+  group-aggregation error match retention.
+
+  The result is `QueryResult::Lifecycle(LifecycleResult)`, serialized without an
+  envelope as `{"intervals":[{"start_ms", "new", "returning", "resurrecting",
+  "dormant"}]}`, ordered by `start_ms`. `dormant` is zero or negative.
+
+  All three reuse the Trends filters, date windows, timezone buckets, guarded
+  sources and typed named parameters. Virtual events and actions on
+  `Retention.start`, `Retention.returning`, `Stickiness.event` and
+  `Lifecycle.event` expand through the shared definition path; derived event
+  properties in the common filters follow the same typed rules. Sampling, bot
+  filtering, test-account filtering, a top-N limit and group aggregation are
+  explicit Unsupported errors. No event name, property key or filter value
+  enters SQL text. Real-service acceptance lives in
+  `crates/turmeric-query/tests/retention.rs`: Berlin DST week cohorts, custom
+  brackets, identity merge after a dictionary reload, the stickiness histogram,
+  all four lifecycle statuses, project isolation, virtual and action actors,
+  guarded physical sources and bound hostile values.
+
+- **Execution**: async jobs that can be cancelled (`KILL QUERY`); results cached by spec hash, project and data watermark (ClickHouse query cache plus in-process); per-tenant concurrency and scan limits.
 - **API rules for IaC**: every UI action is an API resource; stable IDs plus slugs; idempotent `PUT`; `If-Match` ETags; import by ID; write-only secrets; `managed_by` (resources owned by IaC are read-only in the UI); OpenAPI generated with `utoipa` into `spec/openapi.json`; RFC 9457 errors.
 - **Raw SQL** (editor, Grafana datasource): runs as the tenant's ClickHouse user
   from the same mounted `ReaderFactory`, never the writer.
