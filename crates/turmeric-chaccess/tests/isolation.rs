@@ -917,6 +917,12 @@ async fn per_project_users_see_only_their_own_rows() {
             "system table after repair",
         )
         .await;
+        expect_fetch_err(
+            &final_client,
+            "SELECT count() AS rows FROM turmeric.person_identity",
+            "global identity dictionary table after repair",
+        )
+        .await;
         assert_eq!(
             final_client
                 .query(&format!("SELECT {own} AS value"))
