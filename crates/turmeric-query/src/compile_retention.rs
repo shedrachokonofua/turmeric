@@ -3,8 +3,9 @@
 // Cohorting and buckets use the project timezone. Group aggregation has no
 // store yet and is an explicit error.
 
-/// `retention()` takes a fixed condition list. Bracket 0 is its first
-/// condition; the next 63 cover one unit through this many units later.
+/// Bracket 0 is the start unit; the next 63 cover one unit through this many
+/// units later. The SQL builds a fixed 64-entry offset array per person, so
+/// this cap bounds that width.
 const MAX_BRACKET: u32 = 63;
 
 /// One compiled retention query. An empty `brackets` list means the result

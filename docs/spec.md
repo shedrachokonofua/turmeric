@@ -1758,8 +1758,9 @@ Real-service acceptance for this path lives in `crates/turmeric-api/tests/defini
   brackets are the validated strictly ascending offsets of at least 1, reported
   after bracket 0 and measured from the cohort unit rather than from the first
   custom offset; an offset nobody returned on is present with zero persons.
-  Offsets beyond 63 units are an explicit Unsupported error because `retention()`
-  takes a fixed condition list of that length. A partial trailing unit is a
+  Offsets beyond 63 units are an explicit Unsupported error because the SQL
+  builds a fixed 64-entry offset array per person (`range(0, 64)`), and that
+  width is the cap. A partial trailing unit is a
   real cohort when a start falls in it. DST changes the unit's elapsed length
   and not its calendar boundary. `Aggregation::Person` resolves the actor with
   `turmeric_protocol::identity::resolution_sql`. `Aggregation::Group` is an
