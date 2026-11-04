@@ -253,6 +253,10 @@ fn retention_window_is_capped_in_its_own_unit() {
         unit: RetentionUnit::Day,
         aggregation: Aggregation::Person,
     }));
+    // The chart interval has its own cap, and `base` uses day. A month
+    // interval keeps that cap out of the way so only the retention window's
+    // cap decides these windows.
+    insight.interval = Interval::Month;
     // 2026-01-01 plus 1000 days is 2028-09-27, exactly at the cap.
     insight.date_range = DateRange::Absolute {
         since: "2026-01-01T00:00:00Z".into(),
