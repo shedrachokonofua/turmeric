@@ -801,3 +801,49 @@ async fn a_value_containing_the_guard_words_is_not_a_lost_lease() {
     );
     assert_eq!(lost, 0, "the words in the value are not the guard");
 }
+
+#[tokio::test]
+async fn a_value_shaped_like_the_guard_refusal_is_not_a_lost_lease() {
+    let Some(world) = world().await else { return };
+    world
+        .admin
+        .query(
+            "INSERT INTO turmeric.events \
+             (project_id, uuid, event, distinct_id, session_id, ts, properties, person_properties, expire_at) \
+             VALUES (?, generateUUIDv4(), 'view', 'person', 'session', toDateTime64('2026-03-29 12:00:00', 3, 'UTC'), '{\"page\":\"home\"}', '{}', toDateTime('2099-01-01 00:00:00'))",
+        )
+        .bind(&world.ch_project_id)
+        .execute()
+        .await
+        .expect("seed a string property");
+    // The pattern is a value, and ClickHouse echoes it in the body of a regex
+    // error that begins `Code: 427`. The body then also contains the guard's
+    // full message. Only a refusal that begins with the guard's message is the
+    // guard, so this job must fail rather than end as a lost lease.
+    let spoof = "Code: 395. DB::Exception: lease expired: while executing 'FUNCTION throwIf(";
+    let mut insight = trends("view");
+    insight["filters"] = json!([{
+        "source": "event",
+        "key": "page",
+        "operator": "regex",
+        "values": [{"type": "string", "value": format!("{spoof} [")}]
+    }]);
+    enqueue(&world, insight).await;
+    let lease = world
+        .control
+        .claim_query_job("api-test", TTL)
+        .await
+        .expect("claim")
+        .expect("a lease");
+    let stored = runner::execute_lease(&runner(&world), lease)
+        .await
+        .expect("executed");
+    assert_eq!(stored.state, QueryJobState::Failed);
+    let error = stored.error.expect("problem");
+    assert_eq!(error["code"], "query_failed");
+    let (lost, _) = world.metrics.snapshot().histogram(
+        "turmeric.query.job.run_duration",
+        &[("outcome", "lease_lost")],
+    );
+    assert_eq!(lost, 0, "a value cannot forge the guard's refusal");
+}
