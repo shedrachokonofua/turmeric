@@ -1,9 +1,9 @@
 //! Retroactive definitions end to end (spec §8.3, §11): events are stored
 //! before any definition exists, definitions are PUT through the authenticated
 //! API, the mirror worker's poll reconciles them into ClickHouse, and the
-//! project's provisioned reader compiles and executes the Trends queries.
-//! Every expectation is exact, computed by hand from the seeded rows. Two
-//! projects reuse every definition name with different meaning.
+//! project's provisioned reader compiles and executes Trends queries. Every
+//! expectation is exact, computed by hand from the seeded rows. Two projects
+//! reuse every definition name with different meaning.
 mod support;
 
 use axum::{
@@ -28,6 +28,10 @@ use uuid::Uuid;
 const HOSTILE_VALUE: &str = "v'}) OR 1=1 -- \\";
 /// Drops the events table if it reached SQL text as an event name.
 const HOSTILE_EVENT: &str = "click'); DROP TABLE turmeric.events; --";
+/// Drops the events table if it reached SQL text as a definition name.
+const HOSTILE_NAME: &str = "x'; DROP TABLE turmeric.events; --";
+/// `HOSTILE_NAME` percent-encoded for the definition URL path.
+const HOSTILE_NAME_PATH: &str = "x%27%3B%20DROP%20TABLE%20turmeric.events%3B%20--";
 
 struct Tenant {
     id: Uuid,
@@ -100,12 +104,13 @@ async fn send(
     token: &str,
     body: Option<Value>,
 ) -> (StatusCode, String, Value) {
+    let body = body.map_or_else(String::new, |body| body.to_string());
     let request = Request::builder()
         .method(method)
         .uri(path)
         .header(header::AUTHORIZATION, format!("Bearer {token}"))
         .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(body.map_or_else(String::new, |body| body.to_string())))
+        .body(Body::from(body))
         .unwrap();
     let response = app.clone().oneshot(request).await.unwrap();
     let status = response.status();
@@ -114,32 +119,32 @@ async fn send(
         .get(header::CONTENT_TYPE)
         .map_or_else(String::new, |value| value.to_str().unwrap().to_owned());
     let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-    (
-        status,
-        content_type,
-        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
-    )
+    let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, content_type, body)
 }
 
-/// PUTs one definition through the API and returns the stored resource.
-async fn put(
+/// PUTs a definition through the API and checks the version it stores.
+async fn store(
     h: &Harness,
     tenant: &Tenant,
     kind: &str,
     name: &str,
     definition: Value,
     rows: Value,
-) -> Value {
-    let (status, _, body) = send(
-        &h.app,
-        "PUT",
-        &path(tenant, kind, name),
-        &tenant.token,
-        Some(json!({"definition": definition, "rows": rows})),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{kind}/{name}: {body}");
-    body
+    version: i64,
+) {
+    let uri = path(tenant, kind, name);
+    let body = json!({"definition": definition, "rows": rows});
+    let (status, _, stored) = send(&h.app, "PUT", &uri, &tenant.token, Some(body)).await;
+    assert_eq!(status, StatusCode::OK, "{kind}/{name}: {stored}");
+    assert_eq!(stored["version"], version, "{kind}/{name}");
+}
+
+/// DELETEs a definition through the API; the tombstone is stored at once.
+async fn remove(h: &Harness, tenant: &Tenant, kind: &str, name: &str) {
+    let uri = path(tenant, kind, name);
+    let (status, _, _) = send(&h.app, "DELETE", &uri, &tenant.token, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{kind}/{name}");
 }
 
 fn matcher(event: &str, filters: Value) -> Value {
@@ -209,6 +214,11 @@ fn insight(series: Value, filters: Value, breakdown: Option<Value>) -> Insight {
     .unwrap()
 }
 
+/// A total over one series with no filters or breakdown.
+fn count_of(source: &str, name: &str) -> Insight {
+    insight(series_of(source, name, total()), json!([]), None)
+}
+
 /// Compiles through the mirrors with `reader`, then executes on it.
 async fn trends(
     reader: &Client,
@@ -276,11 +286,11 @@ fn expected(pairs: &[(&str, f64)]) -> Vec<(String, f64)> {
     rows
 }
 
-async fn check(reader: &Client, project: &str, insight: Insight, expected_rows: &[(&str, f64)]) {
+async fn check(reader: &Client, project: &str, insight: Insight, pairs: &[(&str, f64)]) {
     let result = trends(reader, project, &insight)
         .await
         .unwrap_or_else(|error| panic!("trends query failed: {error:?}"));
-    assert_eq!(totals(&result), expected(expected_rows), "{insight:?}");
+    assert_eq!(totals(&result), expected(pairs), "{insight:?}");
 }
 
 /// Events for project A. Stored before any definition exists.
@@ -337,12 +347,7 @@ fn project_b_events() -> Vec<(&'static str, &'static str, u32, Value)> {
             1,
             json!({"email": "b@example.test", "country_code": "US", "plan": "pro"}),
         ),
-        (
-            "visit",
-            "b2",
-            2,
-            json!({"country_code": "US", "plan": "free"}),
-        ),
+        ("visit", "b2", 2, json!({"country_code": "US", "plan": "free"})),
         (
             "visit",
             "b3",
@@ -383,101 +388,55 @@ async fn define_a(h: &Harness, a: &Tenant) {
         matcher("visit", json!([is("plan", text("pro"))])),
         matcher("visit", json!([is("country_code", text("US"))])),
     ]});
-    assert_eq!(
-        put(h, a, "virtual-events", "pro_or_us", pro_or_us, json!({})).await["version"],
-        1
-    );
+    store(h, a, "virtual-events", "pro_or_us", pro_or_us, json!({}), 1).await;
     let buy_click = json!({"matchers": [
         matcher("click", json!([op("path", "contains", text("/buy"))])),
     ]});
-    assert_eq!(
-        put(h, a, "virtual-events", "buy_click", buy_click, json!({})).await["version"],
-        1
-    );
+    store(h, a, "virtual-events", "buy_click", buy_click, json!({}), 1).await;
     let hostile = json!({"matchers": [matcher(HOSTILE_EVENT, json!([]))]});
-    assert_eq!(
-        put(h, a, "virtual-events", "hostile_matcher", hostile, json!({})).await["version"],
-        1
-    );
+    store(h, a, "virtual-events", "hostile_matcher", hostile, json!({}), 1).await;
+    let named = json!({"matchers": [matcher("visit", json!([]))]});
+    store(h, a, "virtual-events", HOSTILE_NAME_PATH, named, json!({}), 1).await;
     let email_lower = rule(json!({"op": "lower", "value": property("email", "string")}));
-    assert_eq!(
-        put(h, a, "property-rules", "email_lower", email_lower, json!({})).await["version"],
-        1
-    );
+    store(h, a, "property-rules", "email_lower", email_lower, json!({}), 1).await;
     let score_plus = rule(json!({
         "op": "add",
         "left": property("score", "number"),
         "right": literal(number(10.0)),
     }));
-    assert_eq!(
-        put(h, a, "property-rules", "score_plus", score_plus, json!({})).await["version"],
-        1
-    );
+    store(h, a, "property-rules", "score_plus", score_plus, json!({}), 1).await;
     let rows = json!({
         "US": text("United States"),
         "DE": text("Germany"),
         "FR": text("France"),
         "XX": text(HOSTILE_VALUE),
     });
-    assert_eq!(
-        put(
-            h,
-            a,
-            "lookup-tables",
-            "country_name",
-            lookup("country_code", "string"),
-            rows
-        )
-        .await["version"],
-        1
-    );
+    let country = lookup("country_code", "string");
+    store(h, a, "lookup-tables", "country_name", country, rows, 1).await;
     let rows = json!({"US": number(10.0), "DE": number(2.5)});
-    assert_eq!(
-        put(h, a, "lookup-tables", "seats", lookup("country_code", "number"), rows).await["version"],
-        1
-    );
+    let seats = lookup("country_code", "number");
+    store(h, a, "lookup-tables", "seats", seats, rows, 1).await;
 }
 
 async fn define_b(h: &Harness, b: &Tenant) {
     let buy_click = json!({"matchers": [matcher("visit", json!([]))]});
-    assert_eq!(
-        put(h, b, "virtual-events", "buy_click", buy_click, json!({})).await["version"],
-        1
-    );
+    store(h, b, "virtual-events", "buy_click", buy_click, json!({}), 1).await;
     let email_lower = rule(literal(text("x")));
-    assert_eq!(
-        put(h, b, "property-rules", "email_lower", email_lower, json!({})).await["version"],
-        1
-    );
+    store(h, b, "property-rules", "email_lower", email_lower, json!({}), 1).await;
     let rows = json!({"US": text("B-US")});
-    assert_eq!(
-        put(h, b, "lookup-tables", "country_name", lookup("country_code", "string"), rows).await
-            ["version"],
-        1
-    );
+    let country = lookup("country_code", "string");
+    store(h, b, "lookup-tables", "country_name", country, rows, 1).await;
     // The same name as project A's lookup table, with the other kind.
     let seats = rule(literal(number(99.0)));
-    assert_eq!(
-        put(h, b, "property-rules", "seats", seats, json!({})).await["version"],
-        1
-    );
+    store(h, b, "property-rules", "seats", seats, json!({}), 1).await;
 }
 
 /// Exact results for project A's definitions over its seeded events.
 async fn assert_project_a(reader: &Client, project: &str) {
-    let action = insight(series_of("action", "buy_click", total()), json!([]), None);
-    check(reader, project, action, &[("-", 2.0)]).await;
-    let alias = insight(
-        series_of("virtual_event", "buy_click", total()),
-        json!([]),
-        None,
-    );
+    check(reader, project, count_of("action", "buy_click"), &[("-", 2.0)]).await;
+    let alias = count_of("virtual_event", "buy_click");
     check(reader, project, alias, &[("-", 2.0)]).await;
-    let pro_or_us = insight(
-        series_of("virtual_event", "pro_or_us", total()),
-        json!([]),
-        None,
-    );
+    let pro_or_us = count_of("virtual_event", "pro_or_us");
     check(reader, project, pro_or_us, &[("-", 4.0)]).await;
     // Rule filter on a raw visit.
     let filtered = insight(
@@ -499,37 +458,46 @@ async fn assert_project_a(reader: &Client, project: &str) {
         json!([]),
         Some(by_event("derived:email_lower")),
     );
-    check(
-        reader,
-        project,
-        by_email,
-        &[
-            ("(missing)", 1.0),
-            ("alice@example.com", 2.0),
-            ("carol@example.com", 1.0),
-        ],
-    )
-    .await;
+    let rows = [
+        ("(missing)", 1.0),
+        ("alice@example.com", 2.0),
+        ("carol@example.com", 1.0),
+    ];
+    check(reader, project, by_email, &rows).await;
+    // Action semantics: an action is a virtual event, so derived filters and
+    // breakdowns apply to it. The click without an email is missing.
+    let action_alice = insight(
+        series_of("action", "buy_click", total()),
+        json!([is("derived:email_lower", text("alice@example.com"))]),
+        None,
+    );
+    check(reader, project, action_alice, &[("-", 1.0)]).await;
+    let action_by_email = insight(
+        series_of("action", "buy_click", total()),
+        json!([]),
+        Some(by_event("derived:email_lower")),
+    );
+    let rows = [("(missing)", 1.0), ("alice@example.com", 1.0)];
+    check(reader, project, action_by_email, &rows).await;
     // Lookup breakdown: the hostile mapped value is returned as data.
     let by_name = insight(
         series_of("event", "visit", total()),
         json!([]),
         Some(by_event("derived:country_name")),
     );
-    check(
-        reader,
-        project,
-        by_name,
-        &[
-            ("France", 1.0),
-            ("Germany", 1.0),
-            ("United States", 2.0),
-            (HOSTILE_VALUE, 1.0),
-        ],
-    )
-    .await;
+    let rows = [
+        ("France", 1.0),
+        ("Germany", 1.0),
+        ("United States", 2.0),
+        (HOSTILE_VALUE, 1.0),
+    ];
+    check(reader, project, by_name, &rows).await;
     // Typed numeric lookup: fractional and integral values sum exactly.
-    let seats = insight(series_of("event", "visit", sum("derived:seats")), json!([]), None);
+    let seats = insight(
+        series_of("event", "visit", sum("derived:seats")),
+        json!([]),
+        None,
+    );
     check(reader, project, seats, &[("-", 22.5)]).await;
     // Rule math under a raw breakdown; a string score contributes nothing.
     let score = insight(
@@ -553,37 +521,32 @@ async fn assert_project_a(reader: &Client, project: &str) {
     );
     check(reader, project, hostile, &[("-", 1.0)]).await;
     // A hostile matcher name is bound: it matches no stored event.
-    let matched = trends(
-        reader,
-        project,
-        &insight(
-            series_of("virtual_event", "hostile_matcher", total()),
-            json!([]),
-            None,
-        ),
-    )
-    .await
-    .unwrap();
+    let matched = trends(reader, project, &count_of("virtual_event", "hostile_matcher"))
+        .await
+        .unwrap();
     assert!(
         totals(&matched).iter().all(|(_, value)| *value == 0.0),
         "{matched:?}"
     );
+    // A hostile definition name is bound as data: it resolves like any name.
+    let named = count_of("virtual_event", HOSTILE_NAME);
+    check(reader, project, named, &[("-", 5.0)]).await;
     // A name nobody defined is a typed error, never a raw event or null.
     let unknown = insight(
         series_of("event", "visit", total()),
         json!([is("derived:nope", text("x"))]),
         None,
     );
-    assert!(matches!(
-        failure(reader, project, unknown).await,
-        InsightError::UnknownDefinition { .. }
-    ));
+    let error = failure(reader, project, unknown).await;
+    assert!(
+        matches!(error, InsightError::UnknownDefinition { .. }),
+        "{error:?}"
+    );
 }
 
 /// Exact results for project B's same-named definitions.
 async fn assert_project_b(reader: &Client, project: &str) {
-    let action = insight(series_of("action", "buy_click", total()), json!([]), None);
-    check(reader, project, action, &[("-", 3.0)]).await;
+    check(reader, project, count_of("action", "buy_click"), &[("-", 3.0)]).await;
     let email = insight(
         series_of("event", "visit", total()),
         json!([is("derived:email_lower", text("x"))]),
@@ -595,14 +558,12 @@ async fn assert_project_b(reader: &Client, project: &str) {
         json!([]),
         Some(by_event("derived:country_name")),
     );
-    check(
-        reader,
-        project,
-        by_name,
-        &[("(missing)", 1.0), ("B-US", 2.0)],
-    )
-    .await;
-    let seats = insight(series_of("event", "visit", sum("derived:seats")), json!([]), None);
+    check(reader, project, by_name, &[("(missing)", 1.0), ("B-US", 2.0)]).await;
+    let seats = insight(
+        series_of("event", "visit", sum("derived:seats")),
+        json!([]),
+        None,
+    );
     check(reader, project, seats, &[("-", 297.0)]).await;
 }
 
@@ -655,98 +616,82 @@ async fn retroactive_definitions_through_api_mirror_and_reader() {
     seed(&h.admin, &b.ch, &project_b_events()).await;
     assert_eq!(stored_events(&h.admin, &a.ch).await, 8);
     assert_eq!(stored_events(&h.admin, &b.ch).await, 4);
-    check(
-        &reader_a,
-        &a.ch,
-        insight(series_of("event", "click", total()), json!([]), None),
-        &[("-", 3.0)],
-    )
-    .await;
-    let undefined = insight(
-        series_of("action", "buy_click", total()),
-        json!([]),
-        None,
+    check(&reader_a, &a.ch, count_of("event", "click"), &[("-", 3.0)]).await;
+    let error = failure(&reader_a, &a.ch, count_of("action", "buy_click")).await;
+    assert!(
+        matches!(error, InsightError::UnknownDefinition { .. }),
+        "{error:?}"
     );
-    assert!(matches!(
-        failure(&reader_a, &a.ch, undefined).await,
-        InsightError::UnknownDefinition { .. }
-    ));
 
-    // Definitions go in through the API; the worker has not run yet.
+    // The API stores the definitions; the worker has not run, so the mirrors
+    // still hold nothing for project A.
     define_a(&h, &a).await;
-    let undefined = insight(
-        series_of("action", "buy_click", total()),
-        json!([]),
-        None,
+    let error = failure(&reader_a, &a.ch, count_of("action", "buy_click")).await;
+    assert!(
+        matches!(error, InsightError::UnknownDefinition { .. }),
+        "{error:?}"
     );
-    assert!(matches!(
-        failure(&reader_a, &a.ch, undefined).await,
-        InsightError::UnknownDefinition { .. }
-    ));
     h.reconcile().await;
     assert_project_a(&reader_a, &a.ch).await;
 
-    // Project B's same-named definitions never apply to project A, and names
-    // only A defines are unknown to B.
+    // B's same-named definitions never apply to A, and A-only names are unknown
+    // to B.
     define_b(&h, &b).await;
     h.reconcile().await;
     assert_project_b(&reader_b, &b.ch).await;
     assert_project_a(&reader_a, &a.ch).await;
-    let a_only = insight(
-        series_of("virtual_event", "pro_or_us", total()),
-        json!([]),
-        None,
+    let error = failure(&reader_b, &b.ch, count_of("virtual_event", "pro_or_us")).await;
+    assert!(
+        matches!(error, InsightError::UnknownDefinition { .. }),
+        "{error:?}"
     );
-    assert!(matches!(
-        failure(&reader_b, &b.ch, a_only).await,
-        InsightError::UnknownDefinition { .. }
-    ));
 
-    // An update: removing lookup keys and changing a virtual event's matcher.
-    let updated = put(
-        &h,
-        &a,
-        "lookup-tables",
-        "country_name",
-        lookup("country_code", "string"),
-        json!({"US": text("USA"), "DE": text("Germany")}),
-    )
-    .await;
-    assert_eq!(updated["version"], 2);
-    let updated = put(
-        &h,
-        &a,
-        "virtual-events",
-        "buy_click",
-        json!({"matchers": [matcher("click", json!([op("path", "contains", text("/buy/1"))]))]}),
-        json!({}),
-    )
-    .await;
-    assert_eq!(updated["version"], 2);
-    // The mirror serves the previous versions until the worker reconciles.
-    let stale = insight(series_of("action", "buy_click", total()), json!([]), None);
-    check(&reader_a, &a.ch, stale, &[("-", 2.0)]).await;
+    // Updates: a lookup table drops two keys and renames one value, and a
+    // virtual event changes its matcher. Until the worker runs, queries serve
+    // the previous versions.
+    let rows = json!({"US": text("USA"), "DE": text("Germany")});
+    let country = lookup("country_code", "string");
+    store(&h, &a, "lookup-tables", "country_name", country, rows, 2).await;
+    let changed = json!({"matchers": [
+        matcher("click", json!([op("path", "contains", text("/buy/1"))])),
+    ]});
+    store(&h, &a, "virtual-events", "buy_click", changed, json!({}), 2).await;
+    check(&reader_a, &a.ch, count_of("action", "buy_click"), &[("-", 2.0)]).await;
     h.reconcile().await;
-    let fresh = insight(series_of("action", "buy_click", total()), json!([]), None);
-    check(&reader_a, &a.ch, fresh, &[("-", 1.0)]).await;
-    let renamed = insight(
+    check(&reader_a, &a.ch, count_of("action", "buy_click"), &[("-", 1.0)]).await;
+    let by_name = insight(
         series_of("event", "visit", total()),
         json!([]),
         Some(by_event("derived:country_name")),
     );
-    check(
-        &reader_a,
-        &a.ch,
-        renamed,
-        &[("(missing)", 2.0), ("Germany", 1.0), ("USA", 2.0)],
-    )
-    .await;
-    let pro_or_us = insight(
-        series_of("virtual_event", "pro_or_us", total()),
+    let rows = [("(missing)", 2.0), ("Germany", 1.0), ("USA", 2.0)];
+    check(&reader_a, &a.ch, by_name, &rows).await;
+    check(&reader_a, &a.ch, count_of("virtual_event", "pro_or_us"), &[("-", 4.0)]).await;
+
+    // A rule and a lookup table with one name are ambiguous, not resolved by
+    // precedence. Deleting the rule restores the lookup.
+    let clash = rule(literal(text("clash")));
+    store(&h, &a, "property-rules", "country_name", clash, json!({}), 1).await;
+    h.reconcile().await;
+    let ambiguous = insight(
+        series_of("event", "visit", total()),
         json!([]),
-        None,
+        Some(by_event("derived:country_name")),
     );
-    check(&reader_a, &a.ch, pro_or_us, &[("-", 4.0)]).await;
+    let error = failure(&reader_a, &a.ch, ambiguous).await;
+    assert!(
+        matches!(error, InsightError::AmbiguousDefinition { .. }),
+        "{error:?}"
+    );
+    remove(&h, &a, "property-rules", "country_name").await;
+    h.reconcile().await;
+    let restored = insight(
+        series_of("event", "visit", total()),
+        json!([]),
+        Some(by_event("derived:country_name")),
+    );
+    let rows = [("(missing)", 2.0), ("Germany", 1.0), ("USA", 2.0)];
+    check(&reader_a, &a.ch, restored, &rows).await;
 
     // Rejected documents answer problem+json and store nothing.
     let rejected = [
@@ -778,101 +723,81 @@ async fn retroactive_definitions_through_api_mirror_and_reader() {
         ),
     ];
     for (kind, definition, rows) in rejected {
-        let (status, content_type, body) = send(
-            &h.app,
-            "PUT",
-            &path(&a, kind, "broken"),
-            &a.token,
-            Some(json!({"definition": definition, "rows": rows})),
-        )
-        .await;
+        let body = json!({"definition": definition, "rows": rows});
+        let uri = path(&a, kind, "broken");
+        let (status, content_type, body) = send(&h.app, "PUT", &uri, &a.token, Some(body)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{kind}: {body}");
         assert_eq!(content_type, "application/problem+json", "{kind}");
         assert_eq!(body["status"], 400);
     }
-    let (status, _, _) = send(
-        &h.app,
-        "GET",
-        &path(&a, "virtual-events", "broken"),
-        &a.token,
-        None,
-    )
-    .await;
+    let uri = path(&a, "virtual-events", "broken");
+    let (status, _, _) = send(&h.app, "GET", &uri, &a.token, None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    let (status, _, body) = send(
-        &h.app,
-        "GET",
-        &path(&a, "virtual-events", "buy_click"),
-        &a.token,
-        None,
-    )
-    .await;
+    let uri = path(&a, "virtual-events", "buy_click");
+    let (status, _, body) = send(&h.app, "GET", &uri, &a.token, None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["version"], 2);
     // Project B's token cannot address project A: the pin is concealed.
-    let (status, _, _) = send(
-        &h.app,
-        "GET",
-        &path(&a, "virtual-events", "buy_click"),
-        &b.token,
-        None,
-    )
-    .await;
+    let (status, _, _) = send(&h.app, "GET", &uri, &b.token, None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 
     // Deletion: the tombstone is visible only after the worker's poll.
-    let (status, _, _) = send(
-        &h.app,
-        "DELETE",
-        &path(&a, "virtual-events", "buy_click"),
-        &a.token,
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::NO_CONTENT);
-    let stale = insight(series_of("action", "buy_click", total()), json!([]), None);
-    check(&reader_a, &a.ch, stale, &[("-", 1.0)]).await;
+    remove(&h, &a, "virtual-events", "buy_click").await;
+    check(&reader_a, &a.ch, count_of("action", "buy_click"), &[("-", 1.0)]).await;
     h.reconcile().await;
     for kind in ["action", "virtual_event"] {
-        let deleted = insight(series_of(kind, "buy_click", total()), json!([]), None);
-        let error = failure(&reader_a, &a.ch, deleted).await;
+        let error = failure(&reader_a, &a.ch, count_of(kind, "buy_click")).await;
         assert!(
             matches!(error, InsightError::DeletedDefinition { .. }),
             "{kind}: {error:?}"
         );
     }
-    // Deleting A's definition leaves B's same-named definition intact.
+    // B's same-named definition is untouched by A's deletion.
     assert_project_b(&reader_b, &b.ch).await;
-    let pro_or_us = insight(
-        series_of("virtual_event", "pro_or_us", total()),
+    check(&reader_a, &a.ch, count_of("virtual_event", "pro_or_us"), &[("-", 4.0)]).await;
+    // Recreating a deleted definition revives it at the next version.
+    let revived = json!({"matchers": [
+        matcher("click", json!([op("path", "contains", text("/buy"))])),
+    ]});
+    store(&h, &a, "virtual-events", "buy_click", revived, json!({}), 4).await;
+    h.reconcile().await;
+    check(&reader_a, &a.ch, count_of("action", "buy_click"), &[("-", 2.0)]).await;
+
+    // Deleted rules and lookup tables give typed errors on their references too.
+    remove(&h, &a, "property-rules", "score_plus").await;
+    remove(&h, &a, "lookup-tables", "seats").await;
+    h.reconcile().await;
+    let score = insight(
+        series_of("event", "visit", sum("derived:score_plus")),
         json!([]),
         None,
     );
-    check(&reader_a, &a.ch, pro_or_us, &[("-", 4.0)]).await;
-    // Recreating a deleted definition revives it at the next version.
-    let recreated = put(
-        &h,
-        &a,
-        "virtual-events",
-        "buy_click",
-        json!({"matchers": [matcher("click", json!([op("path", "contains", text("/buy"))]))]}),
-        json!({}),
-    )
-    .await;
-    assert_eq!(recreated["version"], 4);
-    h.reconcile().await;
-    let revived = insight(series_of("action", "buy_click", total()), json!([]), None);
-    check(&reader_a, &a.ch, revived, &[("-", 2.0)]).await;
+    let error = failure(&reader_a, &a.ch, score).await;
+    assert!(
+        matches!(error, InsightError::DeletedDefinition { .. }),
+        "{error:?}"
+    );
+    let seats = insight(
+        series_of("event", "visit", sum("derived:seats")),
+        json!([]),
+        None,
+    );
+    let error = failure(&reader_a, &a.ch, seats).await;
+    assert!(
+        matches!(error, InsightError::DeletedDefinition { .. }),
+        "{error:?}"
+    );
 
     // Mirror reads are structurally guarded: another project's reader sees
-    // none of A's definition rows, and A's own reader sees its three.
+    // none of A's definition rows, and A's own reader sees its live virtual
+    // events (pro_or_us, buy_click, hostile_matcher and the hostile name).
     let own: u64 = reader_a
         .query("SELECT count() FROM turmeric.virtual_events FINAL WHERE project_id = ?")
         .bind(&a.ch)
         .fetch_one()
         .await
         .unwrap();
-    assert_eq!(own, 3);
+    assert_eq!(own, 4);
     for table in [
         "virtual_events",
         "property_rules",
