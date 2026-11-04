@@ -60,6 +60,11 @@ impl From<Error> for Problem {
                 detail,
             },
             Error::Unavailable => Self::unavailable(),
+            Error::LeaseLost => Self {
+                status: StatusCode::CONFLICT,
+                title: "Conflict",
+                detail: "the query lease is no longer held".into(),
+            },
             Error::Database(_) => Self::internal(),
         }
     }
