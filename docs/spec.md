@@ -1817,8 +1817,10 @@ Real-service acceptance for this path lives in `crates/turmeric-api/tests/defini
   enters SQL text. Real-service acceptance lives in
   `crates/turmeric-query/tests/retention.rs`: Berlin DST week cohorts, custom
   brackets, identity merge after a dictionary reload, the stickiness histogram,
-  all four lifecycle statuses, project isolation, virtual and action actors,
-  guarded physical sources and bound hostile values.
+  all four lifecycle statuses, Berlin Monday-midnight and Los Angeles day
+  cohort offsets, DST and lookback lifecycle, stickiness bounds, project
+  isolation, virtual and action actors, guarded physical sources and bound
+  hostile values.
 
 - **Execution**: async jobs that can be cancelled (`KILL QUERY`); results cached by spec hash, project and data watermark (ClickHouse query cache plus in-process); per-tenant concurrency and scan limits.
 - **API rules for IaC**: every UI action is an API resource; stable IDs plus slugs; idempotent `PUT`; `If-Match` ETags; import by ID; write-only secrets; `managed_by` (resources owned by IaC are read-only in the UI); OpenAPI generated with `utoipa` into `spec/openapi.json`; RFC 9457 errors.

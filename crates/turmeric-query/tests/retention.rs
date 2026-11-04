@@ -625,25 +625,15 @@ async fn real_clickhouse_retention_dst_brackets_identity_isolation() {
     else {
         panic!("expected retention")
     };
-    let matrix: Vec<(i64, u64, Vec<u64>)> = result
-        .cohorts
-        .iter()
-        .map(|cohort| {
-            (
-                cohort.start_ms,
-                cohort.size,
-                cohort.values.iter().map(|value| value.persons).collect(),
-            )
-        })
-        .collect();
-    let monday = |day: &str| -> i64 { week(day).timestamp_millis() };
-    // toStartOfInterval returns the UTC midnight of the Berlin Monday.
+    let matrix = retention_matrix(&result);
+    // Cohort starts are the instants of the Berlin Mondays: CET before the
+    // 2026-03-29 switch, CEST after it.
     assert_eq!(
         matrix,
         vec![
-            (monday("2026-03-23T00:00:00Z"), 3, vec![3, 2, 1]),
-            (monday("2026-03-30T00:00:00Z"), 1, vec![1, 1, 0]),
-            (monday("2026-04-06T00:00:00Z"), 2, vec![2, 0, 0]),
+            (ms("2026-03-22T23:00:00Z"), 3, vec![3, 2, 1]),
+            (ms("2026-03-29T22:00:00Z"), 1, vec![1, 1, 0]),
+            (ms("2026-04-05T22:00:00Z"), 2, vec![2, 0, 0]),
         ]
     );
 
@@ -848,9 +838,9 @@ async fn real_clickhouse_lifecycle_four_statuses_and_isolation() {
     // Window is the two weeks starting Monday 2026-03-30. `old` was active
     // only before the previous interval, so week 1 is resurrecting. `back`
     // was active in the previous interval and absent in week 1 (dormant),
-    // then returns in week 2 (returning). `fresh` is new in week 1 and
-    // returning in week 2. `gone` is active only in week 1, so week 2 is
-    // dormant.
+    // then returns in week 2: resurrecting, since it was seen before week 1.
+    // `fresh` is new in week 1 and returning in week 2. `gone` is active only
+    // in week 1, so week 2 is dormant.
     seed(
         &admin,
         &[
@@ -936,21 +926,10 @@ async fn real_clickhouse_lifecycle_four_statuses_and_isolation() {
     else {
         panic!("expected lifecycle")
     };
-    let rows: Vec<(i64, i64, i64, i64, i64)> = result
-        .intervals
-        .iter()
-        .map(|interval| {
-            (
-                interval.start_ms,
-                interval.new,
-                interval.returning,
-                interval.resurrecting,
-                interval.dormant,
-            )
-        })
-        .collect();
-    let week1 = at("2026-03-30T00:00:00Z").timestamp_millis();
-    let week2 = at("2026-04-06T00:00:00Z").timestamp_millis();
+    let rows = lifecycle_rows(&result);
+    // Berlin Monday midnights: CEST for both 2026-03-30 and 2026-04-06.
+    let week1 = ms("2026-03-29T22:00:00Z");
+    let week2 = ms("2026-04-05T22:00:00Z");
     assert_eq!(rows, vec![(week1, 2, 0, 1, -1), (week2, 0, 1, 1, -2)]);
     let QueryResult::Lifecycle(isolated) = execute(&input, &b, &reader_b, "Europe/Berlin").await
     else {
@@ -1107,4 +1086,309 @@ async fn real_clickhouse_virtual_and_action_actors() {
         panic!("expected retention")
     };
     assert_eq!(isolated.cohorts[0].size, 1);
+}
+
+const BERLIN: &str = "Europe/Berlin";
+const LOS_ANGELES: &str = "America/Los_Angeles";
+
+fn row(project: &str, person: &str, id: u128, name: &str, ts: &str) -> Seed {
+    seeded(
+        project,
+        person,
+        id,
+        name,
+        ts.parse().unwrap(),
+        &json!({}),
+        &json!({}),
+    )
+}
+
+fn ms(instant: &str) -> i64 {
+    instant.parse::<DateTime<Utc>>().unwrap().timestamp_millis()
+}
+
+fn retention_matrix(result: &RetentionResult) -> Vec<(i64, u64, Vec<u64>)> {
+    result
+        .cohorts
+        .iter()
+        .map(|cohort| {
+            (
+                cohort.start_ms,
+                cohort.size,
+                cohort.values.iter().map(|value| value.persons).collect(),
+            )
+        })
+        .collect()
+}
+
+fn lifecycle_rows(result: &LifecycleResult) -> Vec<(i64, i64, i64, i64, i64)> {
+    result
+        .intervals
+        .iter()
+        .map(|interval| {
+            (
+                interval.start_ms,
+                interval.new,
+                interval.returning,
+                interval.resurrecting,
+                interval.dormant,
+            )
+        })
+        .collect()
+}
+
+fn stickiness_buckets(result: &StickinessResult) -> Vec<(u32, u64)> {
+    result
+        .buckets
+        .iter()
+        .map(|bucket| (bucket.periods, bucket.persons))
+        .collect()
+}
+
+async fn retention_result(
+    input: &Insight,
+    project: &str,
+    reader: &clickhouse::Client,
+    timezone: &str,
+) -> RetentionResult {
+    let QueryResult::Retention(result) = execute(input, project, reader, timezone).await else {
+        panic!("expected retention")
+    };
+    result
+}
+
+async fn lifecycle_result(
+    input: &Insight,
+    project: &str,
+    reader: &clickhouse::Client,
+    timezone: &str,
+) -> LifecycleResult {
+    let QueryResult::Lifecycle(result) = execute(input, project, reader, timezone).await else {
+        panic!("expected lifecycle")
+    };
+    result
+}
+
+async fn stickiness_result(
+    input: &Insight,
+    project: &str,
+    reader: &clickhouse::Client,
+    timezone: &str,
+) -> StickinessResult {
+    let QueryResult::Stickiness(result) = execute(input, project, reader, timezone).await else {
+        panic!("expected stickiness")
+    };
+    result
+}
+
+#[tokio::test]
+async fn real_clickhouse_retention_local_calendar_offsets() {
+    let Some((url, admin)) = services().await else {
+        return;
+    };
+    let _services = SERVICES.lock().await;
+    let (berlin, berlin_reader) = provision(&admin, &url, "cal-berlin").await;
+    let (la, la_reader) = provision(&admin, &url, "cal-la").await;
+    seed(
+        &admin,
+        &[
+            // Europe/Berlin weekly cohorts. p1 returns Monday 00:30 local, which is
+            // Sunday 22:30Z: one week after a Monday 00:30 start.
+            row(&berlin, "p1", 1, "signup", "2026-03-22T23:30:00Z"),
+            row(&berlin, "p1", 2, "return", "2026-03-29T22:30:00Z"),
+            // p2 returns Sunday 23:30 local, still in the cohort week: offset 0.
+            row(&berlin, "p2", 3, "signup", "2026-03-23T11:00:00Z"),
+            row(&berlin, "p2", 4, "return", "2026-03-29T21:30:00Z"),
+            // p3 returns Monday 00:30 local two weeks after its start.
+            row(&berlin, "p3", 5, "signup", "2026-03-22T23:10:00Z"),
+            row(&berlin, "p3", 6, "return", "2026-04-05T22:30:00Z"),
+            // p4 returns Monday Apr 13 00:30 local, after `until`: outside the window.
+            row(&berlin, "p4", 7, "signup", "2026-03-23T08:00:00Z"),
+            row(&berlin, "p4", 8, "return", "2026-04-12T22:30:00Z"),
+            // p5 starts Monday Mar 30 00:30 local and returns one week later.
+            row(&berlin, "p5", 9, "signup", "2026-03-29T22:30:00Z"),
+            row(&berlin, "p5", 10, "return", "2026-04-05T22:20:00Z"),
+            // Los Angeles daily cohorts (PDT, UTC-7).
+            // q1 returns at 17:00 local on its start day, the next UTC day.
+            row(&la, "q1", 11, "signup", "2026-03-10T16:00:00Z"),
+            row(&la, "q1", 12, "return", "2026-03-11T00:00:00Z"),
+            // q2 returns at 00:30 local the next day.
+            row(&la, "q2", 13, "signup", "2026-03-10T17:00:00Z"),
+            row(&la, "q2", 14, "return", "2026-03-11T07:30:00Z"),
+            // q3 returns at 23:30 local three days later, before `until`.
+            row(&la, "q3", 15, "signup", "2026-03-10T18:00:00Z"),
+            row(&la, "q3", 16, "return", "2026-03-14T06:30:00Z"),
+            // q4 starts 22:00 local Mar 13, which is Mar 14 UTC: cohort Mar 13.
+            row(&la, "q4", 17, "signup", "2026-03-14T05:00:00Z"),
+            // q5 starts Mar 14 00:30 local, after `until`: outside the window.
+            row(&la, "q5", 18, "signup", "2026-03-14T07:30:00Z"),
+        ],
+    )
+    .await;
+
+    let berlin_since = "2026-03-22T23:00:00Z";
+    let berlin_until = "2026-04-12T22:00:00Z";
+    let custom = document(
+        retention("signup", "return", Some(vec![1, 2, 3]), "week"),
+        berlin_since,
+        berlin_until,
+        "week",
+    );
+    let result = retention_result(&custom, &berlin, &berlin_reader, BERLIN).await;
+    assert_eq!(
+        retention_matrix(&result),
+        vec![
+            (ms("2026-03-22T23:00:00Z"), 4, vec![4, 1, 1, 0]),
+            (ms("2026-03-29T22:00:00Z"), 1, vec![1, 1, 0, 0]),
+        ]
+    );
+
+    // Default brackets stop at the last unit that begins before `until`.
+    let default = document(
+        retention("signup", "return", None, "week"),
+        berlin_since,
+        berlin_until,
+        "week",
+    );
+    let result = retention_result(&default, &berlin, &berlin_reader, BERLIN).await;
+    assert_eq!(
+        retention_matrix(&result),
+        vec![
+            (ms("2026-03-22T23:00:00Z"), 4, vec![4, 1, 1]),
+            (ms("2026-03-29T22:00:00Z"), 1, vec![1, 1]),
+        ]
+    );
+
+    let la_since = "2026-03-10T07:00:00Z";
+    let la_until = "2026-03-14T07:00:00Z";
+    let daily = document(
+        retention("signup", "return", None, "day"),
+        la_since,
+        la_until,
+        "day",
+    );
+    let result = retention_result(&daily, &la, &la_reader, LOS_ANGELES).await;
+    assert_eq!(
+        retention_matrix(&result),
+        vec![
+            (ms(la_since), 3, vec![3, 1, 0, 1]),
+            (ms("2026-03-13T07:00:00Z"), 1, vec![1]),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn real_clickhouse_lifecycle_local_calendar_dst_gaps_and_lookback() {
+    let Some((url, admin)) = services().await else {
+        return;
+    };
+    let _services = SERVICES.lock().await;
+    let (dst, dst_reader) = provision(&admin, &url, "life-dst").await;
+    let (gap, gap_reader) = provision(&admin, &url, "life-gap").await;
+    seed(
+        &admin,
+        &[
+            // dan is active at 10:00 local on Mar 28, 29 and 30. The DST switch is
+            // on Mar 29, which changes the day's UTC length, not its local interval.
+            row(&dst, "dan", 1, "seen", "2026-03-28T09:00:00Z"),
+            row(&dst, "dan", 2, "seen", "2026-03-29T08:00:00Z"),
+            row(&dst, "dan", 3, "seen", "2026-03-30T08:00:00Z"),
+            // old1 was active only before the window: Monday Mar 23 00:30 local.
+            row(&gap, "old1", 4, "seen", "2026-03-22T23:30:00Z"),
+            // gap1 is active once, in the second week of the window.
+            row(&gap, "gap1", 5, "seen", "2026-04-07T08:00:00Z"),
+        ],
+    )
+    .await;
+
+    // Berlin days Mar 28 through Mar 31.
+    let daily = document(
+        lifecycle("seen"),
+        "2026-03-27T23:00:00Z",
+        "2026-03-31T22:00:00Z",
+        "day",
+    );
+    let result = lifecycle_result(&daily, &dst, &dst_reader, BERLIN).await;
+    assert_eq!(
+        lifecycle_rows(&result),
+        vec![
+            (ms("2026-03-27T23:00:00Z"), 1, 0, 0, 0),
+            (ms("2026-03-28T23:00:00Z"), 0, 1, 0, 0),
+            (ms("2026-03-29T22:00:00Z"), 0, 1, 0, 0),
+            (ms("2026-03-30T22:00:00Z"), 0, 0, 0, -1),
+        ]
+    );
+
+    // Berlin weeks Mar 30 through Apr 27: every interval is present, empty or not.
+    let weekly = document(
+        lifecycle("seen"),
+        "2026-03-29T22:00:00Z",
+        "2026-05-03T22:00:00Z",
+        "week",
+    );
+    let result = lifecycle_result(&weekly, &gap, &gap_reader, BERLIN).await;
+    assert_eq!(
+        lifecycle_rows(&result),
+        vec![
+            (ms("2026-03-29T22:00:00Z"), 0, 0, 0, -1),
+            (ms("2026-04-05T22:00:00Z"), 1, 0, 0, 0),
+            (ms("2026-04-12T22:00:00Z"), 0, 0, 0, -1),
+            (ms("2026-04-19T22:00:00Z"), 0, 0, 0, 0),
+            (ms("2026-04-26T22:00:00Z"), 0, 0, 0, 0),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn real_clickhouse_stickiness_local_calendar_bounds() {
+    let Some((url, admin)) = services().await else {
+        return;
+    };
+    let _services = SERVICES.lock().await;
+    let (la, la_reader) = provision(&admin, &url, "stick-la").await;
+    let (berlin, berlin_reader) = provision(&admin, &url, "stick-berlin").await;
+    let (empty, empty_reader) = provision(&admin, &url, "stick-empty").await;
+    seed(
+        &admin,
+        &[
+            // Los Angeles days (PDT). s1 is active Mar 10 and Mar 11 local. s2 is
+            // active at 23:00 local Mar 12, which is Mar 13 UTC. s3 is active on all
+            // three days. s4 is at 01:00 local Mar 13, after `until`.
+            row(&la, "s1", 1, "opened", "2026-03-10T16:00:00Z"),
+            row(&la, "s1", 2, "opened", "2026-03-12T00:00:00Z"),
+            row(&la, "s2", 3, "opened", "2026-03-13T06:00:00Z"),
+            row(&la, "s3", 4, "opened", "2026-03-10T17:00:00Z"),
+            row(&la, "s3", 5, "opened", "2026-03-11T17:00:00Z"),
+            row(&la, "s3", 6, "opened", "2026-03-12T17:00:00Z"),
+            row(&la, "s4", 7, "opened", "2026-03-13T08:00:00Z"),
+            // Berlin weeks. t1 is active in both weeks, its second event at Monday
+            // 00:45 local before `until`. t2 is active in the first week only.
+            row(&berlin, "t1", 8, "opened", "2026-03-23T11:00:00Z"),
+            row(&berlin, "t1", 9, "opened", "2026-03-29T22:45:00Z"),
+            row(&berlin, "t2", 10, "opened", "2026-03-23T09:00:00Z"),
+        ],
+    )
+    .await;
+
+    let la_since = "2026-03-10T07:00:00Z";
+    let la_until = "2026-03-13T07:00:00Z";
+    let days = document(stickiness("opened"), la_since, la_until, "day");
+    let result = stickiness_result(&days, &la, &la_reader, LOS_ANGELES).await;
+    assert_eq!(result.intervals, 3);
+    assert_eq!(stickiness_buckets(&result), vec![(1, 1), (2, 1), (3, 1)]);
+
+    let weeks = document(
+        stickiness("opened"),
+        "2026-03-22T23:00:00Z",
+        "2026-03-29T23:30:00Z",
+        "week",
+    );
+    let result = stickiness_result(&weeks, &berlin, &berlin_reader, BERLIN).await;
+    assert_eq!(result.intervals, 2);
+    assert_eq!(stickiness_buckets(&result), vec![(1, 1), (2, 1)]);
+
+    // An empty window still reports its calendar interval count.
+    let result = stickiness_result(&days, &empty, &empty_reader, LOS_ANGELES).await;
+    assert_eq!(result.intervals, 3);
+    assert!(result.buckets.is_empty());
 }
