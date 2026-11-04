@@ -48,7 +48,9 @@ async fn fresh_database_url() -> Option<String> {
 
 async fn fresh() -> Option<(String, Control)> {
     let url = fresh_database_url().await?;
-    let control = Control::connect(&url).await.expect("connect to the test database");
+    let control = Control::connect(&url)
+        .await
+        .expect("connect to the test database");
     control.migrate().await.expect("migrate the control schema");
     Some((url, control))
 }
@@ -244,10 +246,7 @@ async fn results_are_bounded_by_their_compact_json_size() {
     assert_eq!(refused.state, QueryJobState::Failed);
     assert!(refused.result.is_none());
     let problem = refused.error.expect("a problem");
-    assert_eq!(
-        problem["type"],
-        "urn:turmeric:query-job:result_too_large"
-    );
+    assert_eq!(problem["type"], "urn:turmeric:query-job:result_too_large");
     assert_eq!(problem["status"], 422);
 }
 
@@ -397,11 +396,7 @@ async fn jobs_are_scoped_to_their_project_and_validated() {
         Err(Error::NotFound("query job"))
     ));
     assert_eq!(
-        control
-            .query_job(owner, job.id)
-            .await
-            .expect("read")
-            .state,
+        control.query_job(owner, job.id).await.expect("read").state,
         QueryJobState::Queued
     );
     let unknown = control
@@ -559,10 +554,7 @@ async fn the_global_cap_holds_across_projects_and_concurrent_claimers() {
         .set_global_query_concurrency(3)
         .await
         .expect("set the global cap");
-    assert_eq!(
-        control.global_query_concurrency().await.expect("read"),
-        3
-    );
+    assert_eq!(control.global_query_concurrency().await.expect("read"), 3);
     let mut projects = Vec::new();
     for _ in 0..3 {
         let project = project(&control, 4).await;
@@ -572,7 +564,11 @@ async fn the_global_cap_holds_across_projects_and_concurrent_claimers() {
     }
 
     let mut leases = concurrent_claims(&url, 6).await;
-    assert_eq!(leases.len(), 3, "the global cap admits exactly three leases");
+    assert_eq!(
+        leases.len(),
+        3,
+        "the global cap admits exactly three leases"
+    );
     let mut served: Vec<Uuid> = leases.iter().map(|lease| lease.project_id).collect();
     served.sort();
     projects.sort();

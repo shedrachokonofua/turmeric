@@ -27,7 +27,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use sqlx::postgres::{PgListener, PgRow};
-use sqlx::{Postgres, Row as _, Transaction};
+use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::migrate::checksum;
@@ -467,12 +467,12 @@ impl Control {
 
     /// The cap on leases and orphans across all projects.
     pub async fn global_query_concurrency(&self) -> Result<u32> {
-        let value: i32 = sqlx::query_scalar(
-            "SELECT max_concurrent_queries FROM query_scheduler WHERE id = 1",
-        )
-        .fetch_one(&self.pool)
-        .await?;
-        u32::try_from(value).map_err(|_| invalid("database column max_concurrent_queries is negative"))
+        let value: i32 =
+            sqlx::query_scalar("SELECT max_concurrent_queries FROM query_scheduler WHERE id = 1")
+                .fetch_one(&self.pool)
+                .await?;
+        u32::try_from(value)
+            .map_err(|_| invalid("database column max_concurrent_queries is negative"))
     }
 
     /// Changes the global cap. Lowering it never revokes a lease; it stops new
@@ -486,7 +486,10 @@ impl Control {
         let mut tx = self.pool.begin().await?;
         lock_claims(&mut tx).await?;
         sqlx::query("UPDATE query_scheduler SET max_concurrent_queries = $1 WHERE id = 1")
-            .bind(i32::try_from(value).map_err(|_| invalid("global query concurrency is too large"))?)
+            .bind(
+                i32::try_from(value)
+                    .map_err(|_| invalid("global query concurrency is too large"))?,
+            )
             .execute(&mut *tx)
             .await?;
         notify_query_jobs(&mut tx).await?;
@@ -541,14 +544,18 @@ async fn grant_lease(
         sqlx::query_scalar("SELECT max_concurrent_queries FROM query_scheduler WHERE id = 1")
             .fetch_one(&mut **tx)
             .await?;
-    let occupied: i64 =
-        sqlx::query_scalar(&format!("SELECT count(*) FROM query_jobs WHERE {OCCUPYING}"))
-            .fetch_one(&mut **tx)
-            .await?;
+    let occupied: i64 = sqlx::query_scalar(&format!(
+        "SELECT count(*) FROM query_jobs WHERE {OCCUPYING}"
+    ))
+    .fetch_one(&mut **tx)
+    .await?;
     if occupied >= i64::from(global_cap) {
         return Ok(None);
     }
-    let Some(candidate) = sqlx::query(NEXT_CANDIDATE).fetch_optional(&mut **tx).await? else {
+    let Some(candidate) = sqlx::query(NEXT_CANDIDATE)
+        .fetch_optional(&mut **tx)
+        .await?
+    else {
         return Ok(None);
     };
     let job_id: Uuid = candidate.try_get("id")?;
