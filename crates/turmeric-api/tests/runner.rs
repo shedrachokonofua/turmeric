@@ -256,7 +256,7 @@ async fn persisted_result_equals_a_direct_compile() {
     )
     .await
     .expect("compile")
-    .execute(&reader, None, None)
+    .execute(&reader)
     .await
     .expect("direct");
     let QueryResult::Trends(direct) = direct else {

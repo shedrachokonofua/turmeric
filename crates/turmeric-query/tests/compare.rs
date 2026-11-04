@@ -236,7 +236,7 @@ async fn real_previous_and_cumulative_alignment() {
     };
 
     let compared = run(json!({"compare_previous": true}), "Europe/Berlin")
-        .execute(&reader, None, None)
+        .execute(&reader)
         .await
         .map(|r| match r {
             turmeric_query::QueryResult::Trends(r) => r,
@@ -260,7 +260,7 @@ async fn real_previous_and_cumulative_alignment() {
     );
 
     let cumulative = run(json!({"cumulative": true}), "Europe/Berlin")
-        .execute(&reader, None, None)
+        .execute(&reader)
         .await
         .map(|r| match r {
             turmeric_query::QueryResult::Trends(r) => r,
@@ -280,7 +280,7 @@ async fn real_previous_and_cumulative_alignment() {
         json!({"compare_previous": true, "cumulative": true}),
         "Europe/Berlin",
     )
-    .execute(&reader, None, None)
+    .execute(&reader)
     .await
     .map(|r| match r {
         turmeric_query::QueryResult::Trends(r) => r,
@@ -308,7 +308,7 @@ async fn real_previous_and_cumulative_alignment() {
         ]}),
         "Europe/Berlin",
     )
-    .execute(&reader, None, None)
+    .execute(&reader)
     .await
     .map(|r| match r { turmeric_query::QueryResult::Trends(r) => r, _ => panic!("expected Trends") })
     .unwrap();
@@ -346,7 +346,7 @@ async fn real_previous_and_cumulative_alignment() {
     });
     let ranked = compile(&ranked, context(&a, "Europe/Berlin"))
         .unwrap()
-        .execute(&reader, None, None)
+        .execute(&reader)
         .await
         .map(|r| match r {
             turmeric_query::QueryResult::Trends(r) => r,
@@ -402,7 +402,7 @@ async fn real_previous_and_cumulative_alignment() {
     });
     let integrated = compile(&integrated, context(&a, "Europe/Berlin"))
         .unwrap()
-        .execute(&reader, None, None)
+        .execute(&reader)
         .await
         .map(|r| match r {
             turmeric_query::QueryResult::Trends(r) => r,
@@ -445,7 +445,7 @@ async fn real_previous_and_cumulative_alignment() {
     };
     let spring = compile(&spring, context(&a, "Europe/Berlin"))
         .unwrap()
-        .execute(&reader, None, None)
+        .execute(&reader)
         .await
         .map(|r| match r {
             turmeric_query::QueryResult::Trends(r) => r,
@@ -479,7 +479,7 @@ async fn real_previous_and_cumulative_alignment() {
     };
     let fall = compile(&fall, context(&a, "Europe/Berlin"))
         .unwrap()
-        .execute(&reader, None, None)
+        .execute(&reader)
         .await
         .map(|r| match r {
             turmeric_query::QueryResult::Trends(r) => r,
@@ -506,7 +506,7 @@ async fn real_previous_and_cumulative_alignment() {
     };
     let exact = compile(&exact, context(&a, "Europe/Berlin"))
         .unwrap()
-        .execute(&reader, None, None)
+        .execute(&reader)
         .await
         .map(|r| match r {
             turmeric_query::QueryResult::Trends(r) => r,
@@ -539,7 +539,7 @@ async fn real_previous_and_cumulative_alignment() {
         },
     )
     .unwrap()
-    .execute(&reader, None, None)
+    .execute(&reader)
     .await
     .map(|r| match r {
         turmeric_query::QueryResult::Trends(r) => r,
@@ -568,7 +568,7 @@ async fn real_previous_and_cumulative_alignment() {
         },
     )
     .unwrap()
-    .execute(&reader, None, None)
+    .execute(&reader)
     .await
     .map(|r| match r {
         turmeric_query::QueryResult::Trends(r) => r,
@@ -605,7 +605,7 @@ async fn real_previous_and_cumulative_alignment() {
         },
     )
     .unwrap()
-    .execute(&reader, None, None)
+    .execute(&reader)
     .await
     .map(|r| match r {
         turmeric_query::QueryResult::Trends(r) => r,
@@ -626,7 +626,7 @@ async fn real_previous_and_cumulative_alignment() {
         context(&b, "Europe/Berlin"),
     )
     .unwrap()
-    .execute(&reader, None, None)
+    .execute(&reader)
     .await
     .map(|r| match r {
         turmeric_query::QueryResult::Trends(r) => r,

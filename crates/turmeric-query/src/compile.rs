@@ -56,14 +56,13 @@ impl Compiled {
     }
 
     /// Execute with the authenticated project's existing reader client and
-    /// keep only the result. See [`Compiled::execute_measured`].
+    /// keep only the result. The statement is unguarded and uses the reader's
+    /// own settings. See [`Compiled::execute_measured`].
     pub async fn execute(
         &self,
         reader: &clickhouse::Client,
-        query_id: Option<&str>,
-        max_execution_time: Option<u64>,
     ) -> Result<QueryResult, clickhouse::error::Error> {
-        self.execute_measured(reader, query_id, max_execution_time, None)
+        self.execute_measured(reader, None, None, None)
             .await
             .map(|measured| measured.result)
     }

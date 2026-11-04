@@ -192,7 +192,7 @@ async fn real_clickhouse_trends_identity_isolation_dst_and_transport() {
     })
     .collect();
     let compiled = compile(&input, context(&a)).unwrap();
-    let output = compiled.execute(&reader, None, None).await.unwrap();
+    let output = compiled.execute(&reader).await.unwrap();
     let turmeric_query::QueryResult::Trends(before) = &output else {
         panic!("expected Trends")
     };
@@ -246,7 +246,7 @@ async fn real_clickhouse_trends_identity_isolation_dst_and_transport() {
         .await
         .unwrap();
     let after = compiled
-        .execute(&reader, None, None)
+        .execute(&reader)
         .await
         .map(|result| match result {
             turmeric_query::QueryResult::Trends(result) => result,
@@ -271,7 +271,7 @@ async fn real_clickhouse_trends_identity_isolation_dst_and_transport() {
     }];
     let isolated = compile(&input, context(&b))
         .unwrap()
-        .execute(&reader, None, None)
+        .execute(&reader)
         .await
         .map(|result| match result {
             turmeric_query::QueryResult::Trends(result) => result,
@@ -297,7 +297,7 @@ async fn real_clickhouse_trends_identity_isolation_dst_and_transport() {
         let input: Insight = serde_json::from_value(document).unwrap();
         let result = compile(&input, context(&a))
             .unwrap()
-            .execute(&reader, None, None)
+            .execute(&reader)
             .await
             .map(|result| match result {
                 turmeric_query::QueryResult::Trends(result) => result,
@@ -353,7 +353,7 @@ async fn real_clickhouse_trends_identity_isolation_dst_and_transport() {
         let input: Insight = serde_json::from_value(document).unwrap();
         let result = compile(&input, context(&a))
             .unwrap()
-            .execute(&reader, None, None)
+            .execute(&reader)
             .await
             .map(|result| match result {
                 turmeric_query::QueryResult::Trends(result) => result,
@@ -377,7 +377,7 @@ async fn real_clickhouse_trends_identity_isolation_dst_and_transport() {
         let input: Insight = serde_json::from_value(document).unwrap();
         let result = compile(&input, context(&a))
             .unwrap()
-            .execute(&reader, None, None)
+            .execute(&reader)
             .await
             .map(|result| match result {
                 turmeric_query::QueryResult::Trends(result) => result,
@@ -461,7 +461,7 @@ async fn real_clickhouse_trends_identity_isolation_dst_and_transport() {
             2
         );
         let result = compiled
-            .execute(&reader, None, None)
+            .execute(&reader)
             .await
             .map(|result| match result {
                 turmeric_query::QueryResult::Trends(result) => result,
@@ -476,7 +476,7 @@ async fn real_clickhouse_trends_identity_isolation_dst_and_transport() {
         assert_eq!(total, expected, "person {key} {operator}");
         // The nested profile source is guarded even without tenant row policies.
         let result = compiled
-            .execute(&admin, None, None)
+            .execute(&admin)
             .await
             .map(|result| match result {
                 turmeric_query::QueryResult::Trends(result) => result,
@@ -497,7 +497,7 @@ async fn real_clickhouse_trends_identity_isolation_dst_and_transport() {
         let compiled = compile(&input, context(&a)).unwrap();
         assert!(!compiled.sql().contains(hostile));
         let result = compiled
-            .execute(&admin, None, None)
+            .execute(&admin)
             .await
             .map(|result| match result {
                 turmeric_query::QueryResult::Trends(result) => result,
@@ -515,7 +515,7 @@ async fn real_clickhouse_trends_identity_isolation_dst_and_transport() {
         let input: Insight = serde_json::from_value(document).unwrap();
         let result = compile(&input, context(&a))
             .unwrap()
-            .execute(&reader, None, None)
+            .execute(&reader)
             .await
             .map(|result| match result {
                 turmeric_query::QueryResult::Trends(result) => result,
