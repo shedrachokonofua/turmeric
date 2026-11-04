@@ -529,31 +529,39 @@ fn compile_lifecycle(
     let unit = CalendarUnit::from(insight.interval);
     let bucket = bucket_ms("ts", unit);
     let window_start = bucket_ms(&zoned(&since), unit);
+    // The first interval beginning inside [since, until). The interval holding
+    // `since` begins before the window unless `since` is a unit boundary. It is
+    // read as the interval before the first displayed one, but never displayed.
+    let first_inside = format!(
+        "if(window_start = toUnixTimestamp64Milli({since_at}), window_start, {next})",
+        since_at = zoned(&since),
+        next = bucket_step("window_start", unit, "1"),
+    );
     let last_bucket = bucket_ms(&last_instant(&until), unit);
-    let span = units_between("window_start", "last_bucket", unit);
+    let span = units_between("first_inside", "last_bucket", unit);
     // One pass over each person's history builds `first_bucket` (the interval of
     // the first matching event ever, so lookback is unbounded), `seen` (every
-    // interval with a matching event before `until`) and `active` (intervals
-    // with an event inside the window). An active interval whose predecessor is
-    // active is returning; a later-than-first interval whose predecessor is not
-    // is resurrecting. The predecessor of the first displayed interval is read
-    // from `seen`, so it can be dormant or returning. Dormant is emitted at each
-    // inactive interval that follows an active one and begins inside the window.
+    // interval with a matching event before `until`) and `active` (every interval
+    // from `window_start` on with a matching event, so events before `since` in
+    // the leading interval count as its activity). An active interval whose
+    // predecessor is active is returning; a later-than-first interval whose
+    // predecessor is not is resurrecting. A predecessor before `window_start` is
+    // read from `seen`. Dormant is emitted at each inactive interval that follows
+    // an active one and begins inside [first_inside, last_bucket].
     let statuses = format!(
-        "arrayMap(b -> (b, multiIf(b = first_bucket, 'new', if({previous} < window_start, has(seen, {previous}), has(active, {previous})), 'returning', 'resurrecting')), active)",
+        "arrayMap(b -> (b, multiIf(b = first_bucket, 'new', if({previous} < window_start, has(seen, {previous}), has(active, {previous})), 'returning', 'resurrecting')), arrayFilter(s -> s >= first_inside, active))",
         previous = bucket_step("b", unit, "-1"),
     );
     let dormant = format!(
-        "arrayMap(p -> ({next}, 'dormant'), arrayFilter(p -> {next} <= last_bucket AND NOT has(active, {next}), arrayConcat(active, arrayFilter(q -> q = {before_window}, seen))))",
+        "arrayMap(p -> ({next}, 'dormant'), arrayFilter(p -> {next} >= first_inside AND {next} <= last_bucket AND NOT has(active, {next}), arrayConcat(active, arrayFilter(q -> q = {before_window}, seen))))",
         next = bucket_step("p", unit, "1"),
         before_window = bucket_step("window_start", unit, "-1"),
     );
-    let series = bucket_step("window_start", unit, "toInt64(i)");
+    let series = bucket_step("first_inside", unit, "toInt64(i)");
     let sql = format!(
-        "WITH {window_start} AS window_start, {last_bucket} AS last_bucket\nSELECT series.bucket AS start_ms, counts.new AS new, counts.returning AS returning, counts.resurrecting AS resurrecting, counts.dormant AS dormant\nFROM (\nSELECT arrayJoin(arrayMap(i -> {series}, range(toUInt64({span} + 1)))) AS bucket\n) AS series\nLEFT JOIN (\nSELECT change.1 AS bucket, toInt64(countIf(change.2 = 'new')) AS new, toInt64(countIf(change.2 = 'returning')) AS returning, toInt64(countIf(change.2 = 'resurrecting')) AS resurrecting, -toInt64(countIf(change.2 = 'dormant')) AS dormant\nFROM (\nSELECT arrayJoin(arrayConcat({statuses}, {dormant})) AS change\nFROM (\nSELECT person, min(bucket) AS first_bucket, groupUniqArray(bucket) AS seen, groupUniqArrayIf(bucket, ts >= {since_at}) AS active\nFROM (\nSELECT {identity} AS person, {bucket} AS bucket, ts\nFROM {source}\nWHERE {event} AND ts < {until_at}{filters}\n)\nGROUP BY person\n)\n)\nGROUP BY bucket\n) AS counts ON counts.bucket = series.bucket\nORDER BY start_ms",
+        "WITH {window_start} AS window_start, {first_inside} AS first_inside, {last_bucket} AS last_bucket\nSELECT series.bucket AS start_ms, counts.new AS new, counts.returning AS returning, counts.resurrecting AS resurrecting, counts.dormant AS dormant\nFROM (\nSELECT arrayJoin(arrayMap(i -> {series}, range(toUInt64(greatest({span} + 1, 0))))) AS bucket\n) AS series\nLEFT JOIN (\nSELECT change.1 AS bucket, toInt64(countIf(change.2 = 'new')) AS new, toInt64(countIf(change.2 = 'returning')) AS returning, toInt64(countIf(change.2 = 'resurrecting')) AS resurrecting, -toInt64(countIf(change.2 = 'dormant')) AS dormant\nFROM (\nSELECT arrayJoin(arrayConcat({statuses}, {dormant})) AS change\nFROM (\nSELECT person, min(bucket) AS first_bucket, groupUniqArray(bucket) AS seen, groupUniqArrayIf(bucket, bucket >= window_start) AS active\nFROM (\nSELECT {identity} AS person, {bucket} AS bucket, ts\nFROM {source}\nWHERE {event} AND ts < {until_at}{filters}\n)\nGROUP BY person\n)\n)\nGROUP BY bucket\n) AS counts ON counts.bucket = series.bucket\nORDER BY start_ms",
         identity = identity.as_str(),
         source = source.as_str(),
-        since_at = zoned(&since),
         until_at = zoned(&until),
         filters = filters.as_str(),
         event = event.predicate,

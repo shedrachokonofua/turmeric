@@ -1367,6 +1367,63 @@ async fn real_clickhouse_lifecycle_local_calendar_dst_gaps_and_lookback() {
 }
 
 #[tokio::test]
+async fn real_clickhouse_lifecycle_unaligned_since_leading_interval() {
+    let Some((url, admin)) = services().await else {
+        return;
+    };
+    let _services = SERVICES.lock().await;
+    let (lead, lead_reader) = provision(&admin, &url, "life-lead").await;
+    seed(
+        &admin,
+        &[
+            // The Berlin week of Monday 2026-03-23 00:00 local starts at
+            // 2026-03-22T23:00Z. p and r are active in it, before `since` below.
+            row(&lead, "p", 1, "seen", "2026-03-22T23:30:00Z"),
+            row(&lead, "r", 2, "seen", "2026-03-22T23:30:00Z"),
+            // p is active again in the week of Mar 30, where s is new.
+            row(&lead, "p", 3, "seen", "2026-03-31T10:00:00Z"),
+            row(&lead, "s", 4, "seen", "2026-03-31T11:00:00Z"),
+        ],
+    )
+    .await;
+    // The week of Mar 30 is the first displayed interval. p is returning there
+    // because the unaligned leading week is its previous interval. r is dormant
+    // there. p and s are dormant in the week of Apr 6.
+    let expected = vec![
+        (ms("2026-03-29T22:00:00Z"), 1, 1, 0, -1),
+        (ms("2026-04-05T22:00:00Z"), 0, 0, 0, -2),
+    ];
+    let unaligned = document(
+        lifecycle("seen"),
+        "2026-03-23T00:00:00Z",
+        "2026-04-06T00:00:00Z",
+        "week",
+    );
+    let result = lifecycle_result(&unaligned, &lead, &lead_reader, BERLIN).await;
+    assert_eq!(lifecycle_rows(&result), expected);
+
+    // Aligned `since` at the Mar 30 boundary reads the same statuses from `seen`.
+    let aligned = document(
+        lifecycle("seen"),
+        "2026-03-29T22:00:00Z",
+        "2026-04-06T00:00:00Z",
+        "week",
+    );
+    let result = lifecycle_result(&aligned, &lead, &lead_reader, BERLIN).await;
+    assert_eq!(lifecycle_rows(&result), expected);
+
+    // A window that begins and ends inside the Mar 23 week starts no interval.
+    let inside = document(
+        lifecycle("seen"),
+        "2026-03-23T00:00:00Z",
+        "2026-03-23T12:00:00Z",
+        "week",
+    );
+    let result = lifecycle_result(&inside, &lead, &lead_reader, BERLIN).await;
+    assert!(result.intervals.is_empty());
+}
+
+#[tokio::test]
 async fn real_clickhouse_stickiness_local_calendar_bounds() {
     let Some((url, admin)) = services().await else {
         return;

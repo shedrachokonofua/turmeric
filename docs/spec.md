@@ -1807,7 +1807,10 @@ Real-service acceptance for this path lives in `crates/turmeric-api/tests/defini
   the four signed counts of an interval sum to the net change. The interval
   before the window is read so the first displayed interval can be dormant or
   returning; activity only before that classifies a later appearance as
-  resurrecting rather than new. A partial trailing interval is included. An
+  resurrecting rather than new. When `since` is not an interval boundary, the
+  interval holding it begins before the window: it is never displayed, and its
+  events, including those before `since`, are the previous interval of the first
+  displayed one. A partial trailing interval is included. An
   interval nobody occupied is present with every count zero. Identity and the
   group-aggregation error match retention. Buckets are the Trends keys: an hour
   is an elapsed hour across DST, and a day, week or month is a project-timezone
