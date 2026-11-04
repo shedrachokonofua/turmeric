@@ -17,7 +17,6 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
-use serde_json::Value;
 use tokio::sync::{Notify, watch};
 use turmeric_chaccess::ReaderFactory;
 use turmeric_control::{Control, Error, QueryJob, QueryLease, QueryOutcome, QueryProblem};
@@ -56,8 +55,6 @@ pub struct Runner {
 /// One running attempt, addressed by the id ClickHouse was given.
 struct Inflight {
     query_id: String,
-    started: DateTime<Utc>,
-    created: DateTime<Utc>,
     /// Set when this process is shutting down. The attempt then kills its
     /// query and leaves the lease for recovery instead of completing it.
     shutdown: Arc<Notify>,
@@ -126,12 +123,9 @@ impl Runner {
             }
             match self.control.claim_query_job(&self.owner, self.lease_ttl).await {
                 Ok(Some(lease)) => {
-                    let created = self.created_at(lease.project_id, lease.job_id).await;
                     let shutdown = Arc::new(Notify::new());
                     running.lock().await.push(Inflight {
                         query_id: lease.query_id.clone(),
-                        started: Utc::now(),
-                        created,
                         shutdown: Arc::clone(&shutdown),
                     });
                     let runner = Arc::clone(&self);
@@ -373,6 +367,7 @@ impl Runner {
                 }
             }
         };
+        let rows = self.rows_read(&query_id).await;
         match executed {
             Ok(result) => {
                 let outcome = match serde_json::to_value(&result) {
