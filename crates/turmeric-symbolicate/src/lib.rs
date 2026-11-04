@@ -43,10 +43,15 @@
 //! Cache hits never call `load_map`.
 
 use regex::Regex;
-use serde::Serialize;
+use serde::{
+    Deserializer, Serialize,
+    de::{self, DeserializeSeed, IgnoredAny, MapAccess, Visitor},
+};
 use sha2::{Digest, Sha256};
 use std::{
+    borrow::Cow,
     collections::LinkedList,
+    fmt,
     future::Future,
     mem::size_of,
     sync::{Arc, LazyLock},
@@ -63,7 +68,7 @@ pub const MAX_MAP_BYTES: usize = 16 * 1024 * 1024;
 /// sourcemap 9.3.2 sizes its token vector from the count of `,` and `;` in
 /// `mappings` (`matches(...).count() + 10`), so the same cap is applied to
 /// that separator count before `SourceMap::from_slice`. It then bounds one
-/// flatten to `MAX_MAP_TOKENS * 24` bytes of tokens.
+/// flatten to `MAX_MAP_TOKENS * 20` bytes of tokens.
 pub const MAX_MAP_TOKENS: usize = 2_000_000;
 /// Default parsed-cache budget, sized to leave room in the worker's RSS target.
 pub const DEFAULT_CACHE_BYTES: usize = 8 * 1024 * 1024;
@@ -398,14 +403,8 @@ fn http_url(value: &str) -> Result<Url, Reason> {
 }
 
 fn parse(key: String, bytes: &[u8]) -> Result<Entry, Reason> {
-    // sourcemap 9.3.2's `decode_regular` does
-    // `mappings.matches(&[',', ';']).count() + 10` and reserves that many
-    // `RawToken`s (28 bytes) before any token is valid. A 16 MiB body of
-    // one-field segments is millions of those, so count the separators in the
-    // raw `mappings` string and reject before `from_slice`.
-    if mappings_separators(bytes)? > MAX_MAP_TOKENS {
-        return Err(Reason::OversizedMap);
-    }
+    // Before `from_slice`, which reserves a `RawToken` per separator.
+    check_mapping_separators(bytes)?;
     let mut map = sourcemap::SourceMap::from_slice(bytes).map_err(|_| Reason::InvalidMap)?;
     let count = map.get_token_count() as usize;
     if count > MAX_MAP_TOKENS {
@@ -502,103 +501,84 @@ fn parse(key: String, bytes: &[u8]) -> Result<Entry, Reason> {
     })
 }
 
-/// Upper bound on the token vector sourcemap 9.3.2 reserves for this body:
-/// the number of `,` and `;` inside the top-level `mappings` string. The
-/// decoder adds ten. `Err(InvalidMap)` when the body is not a regular map
-/// object with a string `mappings`, so `from_slice` is not reached either.
+/// Rejects a body whose top-level `mappings` holds more than [`MAX_MAP_TOKENS`]
+/// separators, before `SourceMap::from_slice` allocates.
 ///
-/// The scan is a byte walk, not a JSON parse: it tracks strings and escapes
-/// only far enough to find that one value, and it does not allocate.
-fn mappings_separators(bytes: &[u8]) -> Result<usize, Reason> {
-    let bytes = strip_junk_header(bytes);
-    let mut index = 0;
+/// sourcemap 9.3.2's `decode_regular` reserves `matches(',' or ';').count() + 10`
+/// `RawToken`s (28 bytes) before any segment is validated, so a 16 MiB body of
+/// one-field segments would allocate about 224 MiB first. This reads the body
+/// with serde_json, the JSON layer sourcemap uses, so the key `mappings` and
+/// its escapes mean what the decoder reads. Other values, such as
+/// `sourcesContent` and `names`, are skipped without being copied. The read
+/// stops as soon as the count passes the cap.
+fn check_mapping_separators(bytes: &[u8]) -> Result<(), Reason> {
     let mut separators = 0usize;
-    let mut depth = 0i32;
-    let mut in_string = false;
-    let mut escape = false;
-    // An object key is the string that follows `{` or a depth-1 `,`.
-    let mut expect_key = false;
-    let mut scanning_key = false;
-    let mut key_hash = 0u64;
-    let mut mappings = false;
-    while index < bytes.len() {
-        let byte = bytes[index];
-        if in_string {
-            if escape {
-                escape = false;
-            } else if byte == b'\\' {
-                // Skip the escaped byte too, so `\"` does not end the string.
-                escape = true;
-                index += 1;
-            } else if matches!(byte, b'"' | b'\n' | b']' | b'}') {
-                // A raw newline or a closing bracket ends the string: JSON
-                // would have escaped both, and a mappings segment is only
-                // VLQ characters, so neither is a separator to count. A
-                // bracket is then handled as structure below.
-                in_string = false;
-                if scanning_key {
-                    mappings = depth == 1 && key_hash == MAPPINGS_KEY;
-                    scanning_key = false;
-                } else if mappings && depth == 1 && byte == b'"' {
-                    return Ok(separators);
-                }
-                if matches!(byte, b']' | b'}') {
-                    continue;
-                }
-            } else if mappings && depth == 1 && matches!(byte, b',' | b';') {
-                separators += 1;
-                if separators > MAX_MAP_TOKENS {
-                    return Ok(separators);
-                }
-            } else if scanning_key {
-                key_hash = key_hash.wrapping_mul(16777619) ^ u64::from(byte);
-            }
-            index += 1;
-            continue;
-        }
-        match byte {
-            b'"' => {
-                in_string = true;
-                if expect_key {
-                    scanning_key = true;
-                    key_hash = 0;
-                    expect_key = false;
-                }
-            }
-            b'{' => {
-                depth += 1;
-                expect_key = true;
-            }
-            b'[' => {
-                depth += 1;
-                expect_key = false;
-            }
-            b'}' | b']' => {
-                depth -= 1;
-                if depth <= 0 {
-                    break;
-                }
-            }
-            b',' if depth == 1 => expect_key = true,
-            b':' | b' ' | b'\t' | b'\n' | b'\r' => {}
-            _ => mappings = false,
-        }
-        index += 1;
+    let parsed = serde_json::Deserializer::from_slice(strip_junk_header(bytes))
+        .deserialize_map(RootVisitor(&mut separators));
+    if separators > MAX_MAP_TOKENS {
+        return Err(Reason::OversizedMap);
     }
-    Err(Reason::InvalidMap)
+    parsed.map_err(|_| Reason::InvalidMap)
 }
 
-/// FNV-1a of the bytes `mappings`, so the key compare is one integer.
-const MAPPINGS_KEY: u64 = {
-    let mut hash = 0u64;
-    let bytes = b"mappings";
-    let mut index = 0;
-    while index < bytes.len() {
-        hash = hash.wrapping_mul(16777619) ^ bytes[index] as u64;
-        index += 1;
+/// Walks the top-level object and counts only the `mappings` value.
+struct RootVisitor<'a>(&'a mut usize);
+
+impl<'de> Visitor<'de> for RootVisitor<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("a source map object")
     }
-    hash
-};
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        let separators = self.0;
+        while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+            if key == "mappings" {
+                map.next_value_seed(MappingsValue(&mut *separators))?;
+            } else {
+                map.next_value::<IgnoredAny>()?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The `mappings` value: a string whose separators are counted, or `null`,
+/// which sourcemap reads as empty. Anything else fails the decode anyway.
+struct MappingsValue<'a>(&'a mut usize);
+
+impl<'de> DeserializeSeed<'de> for MappingsValue<'_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for MappingsValue<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("a mappings string")
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<(), E> {
+        let separators = value
+            .bytes()
+            .filter(|byte| matches!(byte, b',' | b';'))
+            .count();
+        *self.0 = self.0.saturating_add(separators);
+        if *self.0 > MAX_MAP_TOKENS {
+            return Err(E::custom("mapping separators exceed the cap"));
+        }
+        Ok(())
+    }
+}
 
 /// sourcemap 9.3.2 `strip_junk_header`: a leading `)]}'` line is skipped.
 fn strip_junk_header(slice: &[u8]) -> &[u8] {
@@ -742,7 +722,7 @@ fn fingerprint(exception_type: &str, message: &str, frames: &[Frame]) -> String 
 mod tests {
     use super::{
         DEFAULT_CACHE_BYTES, Frame, IngestedStackFrame, MAX_MAP_BYTES, MAX_MAP_TOKENS, Reason,
-        fingerprint, parse,
+        check_mapping_separators, fingerprint, parse,
     };
 
     /// A regular v3 map with `count` mappings on generated line 0, one column
@@ -772,26 +752,68 @@ mod tests {
         );
     }
 
-    /// One VLQ field per segment (`"A,"` repeated). sourcemap 9.3.2 reserves a
-    /// `RawToken` per comma before it knows the segment is only one field, so
-    /// this must be rejected from the raw `mappings` string.
+    /// `count` one-field segments (`A,A,...`). sourcemap 9.3.2 accepts them and
+    /// reserves a `RawToken` per separator before it validates anything else.
+    fn one_field_segments(count: usize) -> String {
+        let mut segments = "A,".repeat(count);
+        segments.pop();
+        segments
+    }
+
     #[test]
-    fn parse_rejects_separator_count_before_decode() {
-        let count = MAX_MAP_TOKENS + 1;
-        let mut mappings = String::with_capacity(count * 2);
-        for index in 0..count {
-            if index > 0 {
-                mappings.push(',');
-            }
-            mappings.push('A');
-        }
-        let bytes =
-            format!(r#"{{"version":3,"sources":["a.js"],"names":["n"],"mappings":"{mappings}"}}"#)
-                .into_bytes();
-        assert!(bytes.len() < MAX_MAP_BYTES, "the map fits the raw byte cap");
+    fn separator_check_rejects_more_separators_than_the_cap() {
+        let at_cap = format!(
+            r#"{{"version":3,"sources":["a.js"],"names":[],"mappings":"{}"}}"#,
+            one_field_segments(MAX_MAP_TOKENS + 1)
+        );
+        assert_eq!(check_mapping_separators(at_cap.as_bytes()), Ok(()));
+        let over = format!(
+            r#"{{"version":3,"sources":["a.js"],"names":[],"mappings":"{}"}}"#,
+            one_field_segments(MAX_MAP_TOKENS + 2)
+        );
+        assert!(over.len() < MAX_MAP_BYTES, "the map fits the raw byte cap");
         assert_eq!(
-            parse("sourcemaps/p/r/assets/app.js.map".into(), &bytes).err(),
-            Some(Reason::OversizedMap)
+            check_mapping_separators(over.as_bytes()),
+            Err(Reason::OversizedMap)
+        );
+    }
+
+    /// The key is read after JSON unescaping, as the decoder reads it, so an
+    /// escaped spelling of `mappings` is counted too.
+    #[test]
+    fn separator_check_counts_an_escaped_mappings_key() {
+        let bytes = format!(
+            r#"{{"version":3,"sources":["a.js"],"names":[],"\u006dappings":"{}"}}"#,
+            one_field_segments(MAX_MAP_TOKENS + 2)
+        );
+        assert_eq!(
+            check_mapping_separators(bytes.as_bytes()),
+            Err(Reason::OversizedMap)
+        );
+    }
+
+    /// Only the `mappings` value is counted: a `sourcesContent` string full of
+    /// separators is ordinary content.
+    #[test]
+    fn separator_check_ignores_separators_in_other_values() {
+        let commas = ",".repeat(MAX_MAP_TOKENS + 5);
+        let bytes = format!(
+            r#"{{"version":3,"sources":["a.js"],"sourcesContent":["{commas}"],"names":[],"mappings":"AAAA"}}"#
+        );
+        assert_eq!(check_mapping_separators(bytes.as_bytes()), Ok(()));
+    }
+
+    /// Escaped quotes and backslashes, and brackets inside a string, must not
+    /// move the count out of step with the decoder.
+    #[test]
+    fn separator_check_stays_in_step_across_escapes_and_brackets() {
+        let bytes = format!(
+            r#"{{"version":3,"sourcesContent":["x\\\"]}}\\"],"names":[],"mappings":"{}"}}"#,
+            one_field_segments(MAX_MAP_TOKENS + 2)
+        );
+        assert_eq!(
+            check_mapping_separators(bytes.as_bytes()),
+            Err(Reason::OversizedMap)
         );
     }
 
