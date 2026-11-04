@@ -262,7 +262,7 @@ async fn an_unsupported_kind_fails_as_a_problem() {
             "start": {"source": "event", "name": "view"},
             "returning": {"source": "event", "name": "view"},
             "unit": "day",
-            "aggregation": "person"
+            "aggregation": {"by": "person"}
         }
     });
     enqueue(&world, insight).await;
@@ -283,28 +283,19 @@ async fn an_unsupported_kind_fails_as_a_problem() {
 #[tokio::test]
 async fn a_scan_violation_persists_a_problem() {
     let Some(world) = world().await else { return };
-    // The shared reader profile caps a billion rows, which this test cannot
-    // fill, and `readonly = 1` refuses a per-query SETTINGS clause. A
-    // throwaway user with its own one-row profile is the reader the attempt
-    // uses; the runner still compiles and classifies the real exception.
+    // The shared profile caps a billion rows and `readonly = 1` refuses a
+    // per-query SETTINGS clause. This user has its own one-row cap and
+    // `readonly = 2`, so the compiled insight query is what exceeds it.
     let user = format!("scan_{}", Uuid::new_v4().simple());
     let password = format!("pw_{}", Uuid::new_v4().simple());
     world
         .admin
         .query(&format!(
-            "CREATE USER {user} IDENTIFIED BY '{password}' SETTINGS PROFILE turmeric_ro"
+            "CREATE USER {user} IDENTIFIED BY '{password}' SETTINGS readonly = 2, max_rows_to_read = 1"
         ))
         .execute()
         .await
         .expect("scan user");
-    world
-        .admin
-        .query(&format!(
-            "ALTER USER {user} SETTINGS readonly = 2, max_rows_to_read = 1"
-        ))
-        .execute()
-        .await
-        .expect("scan cap");
     world
         .admin
         .query(&format!("GRANT SELECT ON turmeric.* TO {user}"))
@@ -315,6 +306,9 @@ async fn a_scan_violation_persists_a_problem() {
         .with_url(&world.url)
         .with_user(&user)
         .with_password(&password);
+    for _ in 0..5 {
+        seed(&world, "view").await;
+    }
     enqueue(&world, trends("view")).await;
     let lease = world
         .control
