@@ -225,7 +225,10 @@ fn endpoint_mirror_read_is_guarded_final_and_keeps_tombstones_for_classification
                 .any(|(_, value)| value == &Parameter::String(pattern.into())),
             "{pattern} is not collected"
         );
-        assert!(!read.sql.contains(pattern), "{pattern} entered the SQL text");
+        assert!(
+            !read.sql.contains(pattern),
+            "{pattern} entered the SQL text"
+        );
     }
     // The project is bound, never written into the text.
     assert!(!read.sql.contains("project-a"));
@@ -380,8 +383,16 @@ fn validation_bounds_steps_rules_and_regexes_as_re2() {
     // backslash, so a zero-capture pattern refuses it and a one-capture one
     // accepts it. A backslash pair before anything else is still refused.
     assert_eq!(rule("/a", "x\\\\y"), "path-alias", "pair before a letter");
-    assert_eq!(rule("/a", "\\\\1"), "path-alias-group", "pair before a group");
-    assert_eq!(rule("(a)", "\\\\1"), "valid", "pair before a group it defines");
+    assert_eq!(
+        rule("/a", "\\\\1"),
+        "path-alias-group",
+        "pair before a group"
+    );
+    assert_eq!(
+        rule("(a)", "\\\\1"),
+        "valid",
+        "pair before a group it defines"
+    );
     assert_eq!(rule("/a", "\\\\0"), "valid", "pair before the whole match");
     assert_eq!(rule("/a", "\\1"), "path-alias-group");
     for pattern in [
@@ -1099,12 +1110,14 @@ async fn continuations_at_max_steps_count_every_session() {
     // there: all three are in its count, only the ending one drops off, and no
     // tail label appears because `max_steps` is one.
     assert_eq!(
-        run(&insight(forward(url("/start"), 1), json!([])), &project, &reader).await,
+        run(
+            &insight(forward(url("/start"), 1), json!([])),
+            &project,
+            &reader
+        )
+        .await,
         PathsResult {
-            nodes: vec![
-                node(0, "/start", 3, 0),
-                node(1, "/shared", 3, 1),
-            ],
+            nodes: vec![node(0, "/start", 3, 0), node(1, "/shared", 3, 1),],
             edges: vec![edge((0, "/start"), (1, "/shared"), 3)],
         }
     );

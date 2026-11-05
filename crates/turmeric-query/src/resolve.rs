@@ -221,9 +221,9 @@ impl References {
                     self.endpoint_patterns.insert(pattern.clone());
                 }
             }
+        }
         self.endpoint_patterns
             .extend(paths.endpoint_patterns.iter().cloned());
-        }
         Ok(())
     }
 
