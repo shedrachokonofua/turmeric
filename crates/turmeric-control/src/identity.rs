@@ -264,17 +264,26 @@ pub struct ApiTokenSummary {
 /// `audit_log.details`.
 #[derive(Clone, Debug)]
 pub enum AuditDetails {
-    MemberAdded { role: Role },
+    MemberAdded {
+        role: Role,
+    },
     MemberRemoved,
-    MemberRoleChanged { role: Role },
+    MemberRoleChanged {
+        role: Role,
+    },
     ServiceAccountCreated,
-    ServiceAccountDisabled { disabled: bool },
+    ServiceAccountDisabled {
+        disabled: bool,
+    },
     TokenCreated,
     TokenRevoked,
     OrgCreated,
     OrgUpdated,
     ProjectCreated,
-    ProjectUpdated { timezone: Option<String>, test_account_filters: Option<usize> },
+    ProjectUpdated {
+        timezone: Option<String>,
+        test_account_filters: Option<usize>,
+    },
     SigningKeyAdded,
     SigningKeyRotated,
     SigningKeyRevoked,
@@ -283,8 +292,14 @@ pub enum AuditDetails {
     ReplayShredded,
     SourcemapStored,
     SourcemapDeleted,
-    DefinitionStored { kind: DefinitionKind, version: i64 },
-    DefinitionDeleted { kind: DefinitionKind, version: i64 },
+    DefinitionStored {
+        kind: DefinitionKind,
+        version: i64,
+    },
+    DefinitionDeleted {
+        kind: DefinitionKind,
+        version: i64,
+    },
 }
 
 impl AuditDetails {

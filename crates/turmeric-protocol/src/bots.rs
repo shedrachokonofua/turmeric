@@ -109,7 +109,10 @@ mod tests {
     #[test]
     fn taxonomy_classifies_crawlers_headless_clients_and_humans() {
         assert!(classify(None, Some(DEVICE_TYPE_BOT)));
-        assert!(classify(Some("Mozilla/5.0 (compatible; Googlebot/2.1)"), None));
+        assert!(classify(
+            Some("Mozilla/5.0 (compatible; Googlebot/2.1)"),
+            None
+        ));
         assert!(classify(
             Some("Mozilla/5.0 HeadlessChrome/120.0.0.0 Safari/537.36"),
             Some("desktop")

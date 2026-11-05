@@ -197,7 +197,10 @@ impl Control {
                 project: Some(id),
                 actor: actor.clone(),
                 resource_id: id,
-                details: AuditDetails::ProjectUpdated { timezone, test_account_filters },
+                details: AuditDetails::ProjectUpdated {
+                    timezone,
+                    test_account_filters,
+                },
             },
         )
         .await?;

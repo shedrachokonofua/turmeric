@@ -464,14 +464,25 @@ async fn bots_and_test_accounts_filter_the_guarded_event_read() {
     // Bot modes: include keeps all six, exclude keeps the two humans, only
     // keeps the four automated rows. B's six rows classify the same way.
     assert_eq!(count(&server, &a, &trends(None, false)).await, 6.0);
-    assert_eq!(count(&server, &a, &trends(Some("include"), false)).await, 6.0);
-    assert_eq!(count(&server, &a, &trends(Some("exclude"), false)).await, 2.0);
+    assert_eq!(
+        count(&server, &a, &trends(Some("include"), false)).await,
+        6.0
+    );
+    assert_eq!(
+        count(&server, &a, &trends(Some("exclude"), false)).await,
+        2.0
+    );
     assert_eq!(count(&server, &a, &trends(Some("only"), false)).await, 4.0);
-    assert_eq!(count(&server, &b, &trends(Some("exclude"), false)).await, 2.0);
-    assert_eq!(count(&server, &b, &trends(Some("only"), false)).await, 4.0);
+    assert_eq!(
+        count(&server, &b, &trends(Some("exclude"), false)).await,
+        2.0
+    );
 
     // A fresh project's list is empty, so the flag excludes nobody.
-    assert_eq!(settings(&server, &a).await["test_account_filters"], json!([]));
+    assert_eq!(
+        settings(&server, &a).await["test_account_filters"],
+        json!([])
+    );
     assert_eq!(count(&server, &b, &trends(None, true)).await, 6.0);
 
     // An invalid rule is refused: 400 problem+json, nothing stored.
@@ -497,7 +508,10 @@ async fn bots_and_test_accounts_filter_the_guarded_event_read() {
         "{}",
         rejected.text()
     );
-    assert_eq!(settings(&server, &a).await["test_account_filters"], json!([]));
+    assert_eq!(
+        settings(&server, &a).await["test_account_filters"],
+        json!([])
+    );
 
     // A valid rule on A is stored and audited with its count.
     let rule = json!([person_email("ada@example.test")]);
@@ -522,7 +536,11 @@ async fn bots_and_test_accounts_filter_the_guarded_event_read() {
         .any(|row| {
             row["action"] == "project.update" && row["details"]["test_account_filters"] == 1
         });
-    assert!(audited, "the stored filter count is audited: {}", audit.text());
+    assert!(
+        audited,
+        "the stored filter count is audited: {}",
+        audit.text()
+    );
 
     // The flag drops only A's ada person; the document cannot supply rules.
     assert_eq!(count(&server, &a, &trends(None, false)).await, 6.0);

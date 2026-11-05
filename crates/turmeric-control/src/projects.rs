@@ -527,7 +527,11 @@ pub(crate) fn settings_from_row(row: &PgRow) -> Result<ProjectSettings> {
         max_console_records_per_day: row.get("max_console_records_per_day"),
         max_concurrent_queries: u32_from(row, "max_concurrent_queries")?,
         test_account_filters: serde_json::from_value(row.get("test_account_filters")).map_err(
-            |error| invalid(format!("stored test_account_filters are not the spec: {error}")),
+            |error| {
+                invalid(format!(
+                    "stored test_account_filters are not the spec: {error}"
+                ))
+            },
         )?,
     })
 }
