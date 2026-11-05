@@ -4,8 +4,8 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use turmeric_protocol::ingested::IngestedStackFrame;
 use turmeric_symbolicate::{
-    Artifacts, DEFAULT_CACHE_BYTES, ErrorInput, MAX_MAP_BYTES, MAX_MAP_ELEMENTS, Reason,
-    Symbolicator,
+    Artifacts, DEFAULT_CACHE_BYTES, ErrorInput, MAX_MAP_BYTES, MAX_MAP_TOKENS,
+    MAX_OWNED_STRING_BYTES, Reason, Symbolicator,
 };
 use turmeric_telemetry::Metrics;
 
@@ -13,8 +13,6 @@ struct Counting;
 static CURRENT: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
 
-/// Bytes glibc takes for a request: a 16-byte chunk grain with an 8-byte
-/// header and 32-byte minimum below the mmap threshold, whole pages above it.
 fn chunk(size: usize) -> usize {
     if size >= 128 * 1024 {
         (size + 4095) & !4095
@@ -87,140 +85,82 @@ fn repeat_join(item: &str, count: usize, separator: &str) -> String {
     out
 }
 
-/// A body whose element budget is exactly `cap` units, or `cap + 1` for `tokens_over`.
-/// Long-string shapes fill the 16 MiB input and cost a few units.
-fn body(shape: &str, cap: usize) -> String {
+/// Tokens `n` on one line (`A,A,...`) or one per line (`A;A;...`).
+fn tokens_line(n: usize, separator: char) -> String {
+    if n == 1 {
+        return "A".into();
+    }
+    let mut text = repeat_join("A", n, &separator.to_string());
+    text
+}
+
+fn body(shape: &str, tokens: usize) -> String {
     let input = MAX_MAP_BYTES;
+    let string_cap = MAX_OWNED_STRING_BYTES;
     match shape {
-        "tokens" => format!(
-            r#"{{"version":3,"sources":["a.js"],"names":["n"],"mappings":"{}"}}"#,
-            repeat_join("CAAAA", cap - 6 + 1, ",")
-        ),
-        "tokens_over" => format!(
-            r#"{{"version":3,"sources":["a.js"],"names":["n"],"mappings":"{}"}}"#,
-            repeat_join("CAAAA", cap - 6 + 2, ",")
-        ),
-        "tokens_named" => {
-            let names = cap / 2;
-            let tokens = cap - 5 - names + 1;
-            format!(
-                r#"{{"version":3,"sources":["a.js"],"names":[{}],"mappings":"{}"}}"#,
-                repeat_join(r#""a""#, names, ","),
-                repeat_join("AAAAC", tokens, ",")
-            )
-        }
-        "lines" => format!(
+        // One-field tokens on one line: `n - 1` commas.
+        "tokens_comma" => format!(
             r#"{{"version":3,"sources":["a.js"],"names":[],"mappings":"{}"}}"#,
-            repeat_join("AAAA", cap - 5 + 1, ";")
+            tokens_line(tokens, ',')
         ),
-        "names" => format!(
-            r#"{{"version":3,"sources":["a.js"],"names":[{}],"mappings":""}}"#,
-            repeat_join(r#""""#, cap - 5, ",")
+        // One-field tokens on their own lines: `n - 1` semicolons, 2 bytes each.
+        "tokens_lines" => format!(
+            r#"{{"version":3,"sources":["a.js"],"names":[],"mappings":"{}"}}"#,
+            tokens_line(tokens, ';')
         ),
-        "names_short" => format!(
-            r#"{{"version":3,"sources":["a.js"],"names":[{}],"mappings":""}}"#,
-            repeat_join(r#""a""#, cap - 5, ",")
+        // 4-field tokens on their own lines: 5 bytes each.
+        "tokens_sources" => format!(
+            r#"{{"version":3,"sources":["a.js"],"names":[],"mappings":"{}"}}"#,
+            repeat_join("AAAA", tokens, ";")
         ),
-        "sources" => format!(
-            r#"{{"version":3,"sources":[{}],"names":[],"mappings":""}}"#,
-            repeat_join(r#""""#, cap - 4, ",")
+        // 5-field tokens on their own lines: 6 bytes each.
+        "tokens_named" => format!(
+            r#"{{"version":3,"sources":["a.js"],"names":["n"],"mappings":"{}"}}"#,
+            repeat_join("AAAAA", tokens, ";")
         ),
-        "sources_short" => format!(
-            r#"{{"version":3,"sources":[{}],"names":[],"mappings":""}}"#,
-            repeat_join(r#""a""#, cap - 4, ",")
-        ),
-        "sources_content" => format!(
-            r#"{{"version":3,"sources":["a.js"],"sourcesContent":[{}],"mappings":""}}"#,
-            repeat_join("null", cap - 5, ",")
-        ),
-        "sources_content_short" => format!(
-            r#"{{"version":3,"sources":["a.js"],"sourcesContent":[{}],"mappings":""}}"#,
-            repeat_join(r#""a""#, cap - 5, ",")
-        ),
-        "unknown_array" => format!(
-            r#"{{"version":3,"sources":["a.js"],"x":[{}],"mappings":""}}"#,
-            repeat_join("0", cap - 5, ",")
-        ),
-        "unknown_short_strings" => format!(
-            r#"{{"version":3,"sources":["a.js"],"x":[{}],"mappings":""}}"#,
-            repeat_join(r#""a""#, cap - 5, ",")
-        ),
-        "unknown_objects" => format!(
-            r#"{{"version":3,"x":[{}],"mappings":""}}"#,
-            repeat_join("{}", cap - 3, ",")
-        ),
-        "unknown_pairs" => format!(
-            r#"{{"version":3,"x":[{}],"mappings":""}}"#,
-            repeat_join(r#"{"a":0}"#, (cap - 3) / 2, ",")
-        ),
-        "pairs_and_copy" => {
-            let objects = (cap - 5) / 2;
-            let long = "s".repeat(input - 9 * objects - 200);
+        // `tokens` separators plus a sourcesContent string that fills the
+        // owned-string budget.
+        "tokens_and_string" => {
+            let text = tokens_line(tokens, ',');
+            let fill = string_cap
+                .saturating_sub(text.len() + 64)
+                .min(input.saturating_sub(text.len() + 200));
             format!(
-                r#"{{"version":3,"x":[{}],"sourcesContent":["{long}"],"mappings":""}}"#,
-                repeat_join(r#"{"a":0}"#, objects, ",")
+                r#"{{"version":3,"sources":["a.js"],"sourcesContent":["{}"],"names":[],"mappings":"{text}"}}"#,
+                "s".repeat(fill)
             )
         }
-        "pairs_and_root" => {
-            let objects = (cap - 7) / 2;
-            let long = "s".repeat(input - 9 * objects - 250);
+        // 150,000 distinct referenced sources plus a long sourceRoot.
+        "sources_and_root" => {
+            let sources = repeat_join(r#""a""#, 149_000, ",");
+            let root = "r".repeat(string_cap.saturating_sub(sources.len() + 64));
             format!(
-                r#"{{"version":3,"x":[{}],"sourceRoot":"{long}","sources":["a.js"],"names":[],"mappings":"AAAA"}}"#,
-                repeat_join(r#"{"a":0}"#, objects, ",")
+                r#"{{"version":3,"sourceRoot":"{root}","sources":[{sources}],"names":[],"mappings":"AAAA"}}"#
             )
         }
-        "pairs_and_referenced_source" => {
-            let objects = (cap - 6) / 2;
-            let long = "s".repeat(input - 9 * objects - 250);
-            format!(
-                r#"{{"version":3,"x":[{}],"sources":["{long}"],"names":[],"mappings":"AAAA"}}"#,
-                repeat_join(r#"{"a":0}"#, objects, ",")
-            )
-        }
-        "root_long" => {
-            let long = "s".repeat(input - 200);
-            format!(
-                r#"{{"version":3,"sourceRoot":"{long}","sources":["a.js"],"names":[],"mappings":"AAAA"}}"#
-            )
-        }
-        "sources_string" => {
-            let long = "s".repeat(input - 200);
-            format!(r#"{{"version":3,"sources":["{long}"],"names":[],"mappings":""}}"#)
-        }
-        "sources_string_referenced" => {
-            let long = "s".repeat(input - 200);
-            format!(r#"{{"version":3,"sources":["{long}"],"names":[],"mappings":"AAAA"}}"#)
-        }
-        "names_string" => {
-            let long = "s".repeat(input - 200);
-            format!(r#"{{"version":3,"sources":["a.js"],"names":["{long}"],"mappings":""}}"#)
-        }
-        "names_string_referenced" => {
-            let long = "s".repeat(input - 200);
-            format!(r#"{{"version":3,"sources":["a.js"],"names":["{long}"],"mappings":"AAAAA"}}"#)
-        }
-        "mappings_string" => {
-            let long = "A".repeat(input - 200);
-            format!(r#"{{"version":3,"sources":["a.js"],"names":[],"mappings":"{long}"}}"#)
-        }
-        "string_mix" => {
-            let zeros = cap - 7;
-            let long = "s".repeat(input - 2 * zeros - 300);
-            format!(
-                r#"{{"version":3,"sources":["a.js"],"x":[{}],"sourcesContent":["{long}"],"mappings":""}}"#,
-                repeat_join("0", zeros, ",")
-            )
-        }
-        "string_unknown" => {
-            let long = "s".repeat(input - 300);
-            format!(r#"{{"version":3,"sources":["a.js"],"x":"{long}","mappings":""}}"#)
+        // The full worst case: tokens, a 150,000-element sources array, and a
+        // string that fills what the other two leave of the string budget.
+        "worst" => {
+            let sources = repeat_join(r#""a""#, 149_000, ",");
+            let room = string_cap.saturating_sub(sources.len() + 64);
+            let tokens_text = tokens_line(tokens, ',');
+            if tokens_text.len() >= room {
+                format!(
+                    r#"{{"version":3,"sources":[{sources}],"names":[],"mappings":"{tokens_text}"}}"#
+                )
+            } else {
+                let root = "r".repeat(room - tokens_text.len());
+                format!(
+                    r#"{{"version":3,"sourceRoot":"{root}","sources":[{sources}],"names":[],"mappings":"{tokens_text}"}}"#
+                )
+            }
         }
         other => panic!("unknown shape {other}"),
     }
 }
 
-async fn measure(shape: &str, cap: usize) {
-    let text = body(shape, cap);
+async fn measure(shape: &str, tokens: usize) {
+    let text = body(shape, tokens);
     let len = text.len();
     let mut store = Store {
         bytes: text.into_bytes(),
@@ -250,7 +190,7 @@ async fn measure(shape: &str, cap: usize) {
     let peak = PEAK.load(Relaxed).saturating_sub(base);
     let frame = &result.frames[0];
     println!(
-        "probe shape={shape} cap={cap} body_mib={:.2} peak_mib={:.2} reason={:?} mapped={} cache_bytes={}",
+        "probe shape={shape} tokens={tokens} body_mib={:.2} peak_mib={:.2} reason={:?} mapped={} cache_bytes={}",
         len as f64 / 1048576.0,
         peak as f64 / 1048576.0,
         frame.reason,
@@ -261,35 +201,20 @@ async fn measure(shape: &str, cap: usize) {
 
 #[tokio::test]
 async fn peak_by_shape() {
-    let cap = MAX_MAP_ELEMENTS;
-    println!("probe cap={cap}");
-    for shape in [
-        "tokens",
-        "tokens_named",
-        "lines",
-        "names",
-        "names_short",
-        "sources",
-        "sources_short",
-        "sources_content",
-        "sources_content_short",
-        "unknown_array",
-        "unknown_short_strings",
-        "unknown_objects",
-        "unknown_pairs",
-        "pairs_and_copy",
-        "pairs_and_root",
-        "pairs_and_referenced_source",
-        "root_long",
-        "sources_string",
-        "sources_string_referenced",
-        "names_string",
-        "names_string_referenced",
-        "mappings_string",
-        "string_mix",
-        "string_unknown",
-    ] {
-        measure(shape, cap).await;
+    println!(
+        "probe token_cap={MAX_MAP_TOKENS} string_cap={MAX_OWNED_STRING_BYTES}"
+    );
+    for tokens in [MAX_MAP_TOKENS, 1_250_000, 750_000, 500_000] {
+        measure("tokens_comma", tokens).await;
     }
-    measure("tokens_over", cap).await;
+    for shape in ["tokens_lines", "tokens_sources", "tokens_named"] {
+        measure(shape, (MAX_OWNED_STRING_BYTES / 6).min(MAX_MAP_TOKENS)).await;
+    }
+    for tokens in [MAX_MAP_TOKENS, 750_000, 500_000] {
+        measure("tokens_and_string", tokens).await;
+    }
+    measure("sources_and_root", 1).await;
+    for tokens in [MAX_MAP_TOKENS, 750_000, 500_000] {
+        measure("worst", tokens).await;
+    }
 }
