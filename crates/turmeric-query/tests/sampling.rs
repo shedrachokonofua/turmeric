@@ -331,18 +331,19 @@ async fn real_clickhouse_actor_sampling_extrapolates_every_kind() {
         .map(|n| n * 2.0)
         .sum::<f64>()
         + if anon_kept { 9.0 } else { 0.0 };
-    eprintln!("test actors {}", serde_json::to_string(&sampled.series[1]).unwrap());
-    eprintln!(
-        "buckets {} values {:?}",
-        sampled.series[1].buckets.len(),
-        sampled.series[1].buckets.iter().map(|bucket| &bucket.value).collect::<Vec<_>>()
-    );
-    assert_close("actors", series_sum(&sampled.series[1]), scale(actor_count, &estimate));
-    assert_close("sessions", series_sum(&sampled.series[2]), scale(sessions, &estimate));
-    assert_close("sum", series_sum(&sampled.series[3]), scale(sum_n, &estimate));
-    // The average is the sample mean. Scaling it would double-count the factor.
+    for series in &sampled.series[..4] {
+        for bucket in &series.buckets {
+            let expected = match series.index {
+                0 => scale(views / 2.0, &estimate),
+                1 => scale(actor_count, &estimate),
+                2 => scale(sessions / 2.0, &estimate),
+                3 => scale(sum_n / 2.0, &estimate),
+                _ => unreachable!(),
+            };
+            assert_close(&format!("series {}", series.index), number(&bucket.value), expected);
+        }
+    }
     assert_close("avg", number(&sampled.series[4].buckets[0].value), sum_n / views);
-
     let QueryResult::Trends(ratio) = execute(&with_factor(ratio(), Some(FACTOR)), &project, &reader).await else { panic!("ratio") };
     let buys = people.len() as f64 + if anon_kept { 1.0 } else { 0.0 };
     assert_close("ratio", number(&ratio.series[0].buckets[0].value), buys / views);
