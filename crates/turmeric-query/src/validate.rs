@@ -8,7 +8,7 @@ use crate::Insight;
 use crate::error::InsightError;
 use crate::insight::{
     DateRange, FilterOperator, FilterValue, InsightKind, Interval, PathCleaning, PathDirection,
-    PathPoint, PropertyFilter, RangeUnit, RetentionUnit,
+    PropertyFilter, RangeUnit, RetentionUnit,
 };
 use crate::re2;
 
