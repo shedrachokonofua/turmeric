@@ -37,6 +37,23 @@
 //! mirrors; see [`resolve`] and [`compile_with`]. Mirrors are eventually
 //! consistent: a definition write is visible to queries after the mirror
 //! worker's next poll, never read-your-writes.
+//!
+//! Sampling is opt-in at the shared guarded event source. Absence and
+//! `sampling.factor = 1` compile the exact unsampled query and return no
+//! sampling metadata. An explicit factor in `(0, 1)` keeps an actor when
+//! `cityHash64(project_id, actor) % 1_000_000 < round(factor × 1_000_000)`,
+//! and every event of that actor with it. `actor` is the resolved person,
+//! which is the distinct id until an identity merge, so a merged person stays
+//! whole across devices and an anonymous distinct id is its own actor. An
+//! empty person key falls back to `session_id`. Group keys are not the sample
+//! unit. Additive counts (event totals, distincts, sums, and the actor counts
+//! of funnels, retention, stickiness and lifecycle, including a negative
+//! dormant count) are multiplied by `1_000_000 / kept_slots`. Averages,
+//! extrema, quantiles, conversion rates and conversion times stay estimates
+//! computed on the sample. A formula is the arithmetic of those already
+//! scaled inputs and is not scaled again. The result carries `sampling` with
+//! the requested factor, the effective factor (`kept_slots / 1_000_000`),
+//! `kept_slots` and method `actor`; an exact result omits it.
 
 mod compile;
 mod compile_common;

@@ -86,10 +86,8 @@ impl SamplingEstimate {
         let numerator = (count as u128) * (SAMPLE_SLOTS as u128);
         let value = numerator / self.kept_slots as u128;
         let remainder = numerator % self.kept_slots as u128;
-        if remainder == 0 {
-            if let Ok(value) = u64::try_from(value) {
-                return value.into();
-            }
+        if remainder == 0 && let Ok(value) = u64::try_from(value) {
+            return value.into();
         }
         let scaled = count as f64 * SAMPLE_SLOTS as f64 / self.kept_slots as f64;
         serde_json::Number::from_f64(scaled).unwrap_or_else(|| 0.into())

@@ -1383,6 +1383,30 @@ Real-service acceptance for this path lives in `crates/turmeric-api/tests/defini
 - **Insight spec** (`spec/insight.schema.json`, versioned): the contract for every chart type. The UI edits specs, OpenTofu stores them, MCP agents fill them in, alerts and scouts evaluate them. v1 lives in `turmeric-query` as a tagged `insight.kind` of `trends`, `funnels`, `retention`, `paths`, `stickiness` or `lifecycle` (the §12 chart kinds; correlation and the other rows are not this document). Common fields are `version` (1), `date_range` (`absolute` or `relative`), `interval`, typed `filters` (operator plus typed values; the values are data and are never SQL), `filter_test_accounts`, `bots` (`include`, `exclude`, `only`), optional `sampling.factor` in `(0, 1]`, and optional top-N `limit` whose remainder bucket is the literal `other`. `validate` rejects a document that cannot mean a query: unknown version, a range that does not move forward or is empty, an interval finer than 1000 buckets, a formula that names a missing series letter or is not arithmetic over the series, a funnel with fewer than two steps or an exclusion outside them, retention brackets that are not strictly ascending, a path with no anchor for its direction, and a path-cleaning alias whose `\1`..`\9` names a group the pattern does not define. Failures are [`InsightError`](../crates/turmeric-query/src/error.rs), mapped to an RFC 9457 problem (`urn:turmeric:insight:<code>`, status 400) whose schema is `$defs/InsightProblem` in the same file. `spec/examples/insight-*.json` is one valid document per kind. The schema is generated from the types and fails CI when stale (`UPDATE_SPEC=1 cargo test -p turmeric-query insight_schema_is_current` rewrites it). This crate does not compile SQL.
   Trend formulas accept series letters (`A` through `Z`), decimal literals (`12`, `1.25`, `.25`), binary `+ - * /`, unary signs and nonempty parenthesized expressions. Whitespace separates tokens; implicit multiplication, exponent notation and trailing decimal points are not accepted. Validation checks complete operand/operator syntax without evaluating the expression.
 - **`turmeric-query`** compiles a spec to ClickHouse SQL. It adds the project guard, resolves identity via `dictGet`, expands virtual events, property rules and lookup tables, applies the bot taxonomy, buckets in the project's timezone, uses `windowFunnel` / `retention` / `sequenceMatch`, applies top-N with "other", substitutes materialized columns, and applies opt-in sampling with extrapolation (labelled in the UI). Compilation is not part of the spec contract above.
+  Sampling is opt-in and lives on the shared guarded event source, so every
+  compiled kind uses it and Paths will when it compiles. Absence and
+  `sampling.factor = 1` are exact: no predicate and no sampling metadata.
+  An explicit factor in `(0, 1)` keeps an actor, and therefore all of that
+  actor's events, when `cityHash64(project_id, actor) % 1000000` is below
+  `round(factor × 1000000)`. The actor is the resolved person. Until an
+  identity merge that is the distinct id, so an anonymous id is its own actor
+  and a merged person is one actor across every device that resolves to it.
+  An empty person key falls back to `session_id`, keeping that session whole.
+  Group keys are not the sample unit; group aggregation and group breakdowns
+  have no store yet. Sampling whole actors keeps a funnel conversion, a
+  retention return and a lifecycle transition together. Independently sampled
+  event rows would not.
+  Additive counts are extrapolated by `1000000 / kept_slots`: event totals,
+  distinct persons, sessions and property values, sums, and the actor counts
+  of funnels, retention, stickiness and lifecycle, including cohort size and
+  the negative dormant count. Averages, extrema, quantiles, funnel conversion
+  rates and conversion times are computed on the kept actors and are not
+  multiplied. A formula is the arithmetic of those inputs, so a ratio of two
+  extrapolated counts keeps the ratio and is not scaled a second time.
+  A sampled result carries `sampling`: `requested_factor`, `effective_factor`
+  (`kept_slots / 1000000`, the rate the counts were scaled by), `kept_slots`
+  and `method: "actor"`. An exact result omits it. The UI and MCP label an
+  estimate from that object.
   The public `compile(&Insight, CompileContext) -> Result<Compiled, InsightError>`
   boundary revalidates the document and dispatches by insight kind. Currently
   `Compiled::Trends(CompiledTrends)` supports event Trends counts, exact unique
