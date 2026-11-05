@@ -636,7 +636,7 @@
               ]
             },
             "endpoint_patterns": {
-              "description": "Endpoint patterns by name: a live mirrored version applies, a tombstoned one is ignored, and a name with no row is its own pattern text.",
+              "description": "Endpoint patterns by name: a live mirrored version applies, a tombstoned\none is ignored, and a name with no row is its own pattern text.",
               "type": "array",
               "items": {
                 "type": "string"
