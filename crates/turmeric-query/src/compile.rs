@@ -374,6 +374,15 @@ impl CompiledTrends {
                 previous: self.compare_previous.then(Vec::new),
             })
             .collect();
+        for row in &rows {
+            if row.series == 1 {
+                eprintln!(
+                    "persons raw {} count_like {:?}",
+                    row.value,
+                    self.count_like.get(1)
+                );
+            }
+        }
         for row in rows {
             let buckets = if row.window == 0 {
                 &mut series[row.series as usize].buckets
