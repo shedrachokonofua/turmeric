@@ -26,15 +26,16 @@
 //! so original paths and fingerprints keep it. Accounted bytes include entry/key
 //! storage, all vector capacities, the root and those interned tables.
 //! Oversized entries are used once but never cached; zero disables caching. Raw
-//! input is capped at 16 MiB before parsing. One element budget,
-//! [`MAX_MAP_ELEMENTS`], counts each `,` and `;` in the top-level `mappings`
-//! plus every array element and object member at any depth, so `names`,
-//! `sources`, `sourcesContent` and unknown values share it. A body over it is
-//! `OversizedMap` before sourcemap decodes it. A non-null `sections` (index) or
-//! `x_facebook_sources` (Hermes) is `InvalidMap` before sourcemap decodes any
-//! nested `mappings`. String copies scale with the 16 MiB input cap; spec §8.2
-//! records the measured peak of one parse at the budget. Only regular v3 maps
-//! are supported; indexed and Hermes maps are `InvalidMap` and stay raw.
+//! input is capped at 16 MiB before parsing. Three budgets bound one body before
+//! sourcemap decodes it: [`MAX_MAP_ELEMENTS`] for JSON elements outside
+//! `mappings`, [`MAX_MAP_TOKENS`] for the `,` and `;` separators of `mappings`,
+//! and [`MAX_OWNED_STRING_BYTES`] for the strings sourcemap copies (`sourceRoot`,
+//! `sources`, `names`, `sourcesContent`, `mappings`). Crossing one is
+//! `OversizedMap`. A non-null `sections` (index) or `x_facebook_sources` (Hermes)
+//! is `InvalidMap` before sourcemap decodes any nested `mappings`, and each
+//! segment must have 1, 4 or 5 fields, as sourcemap requires. spec §8.2 records
+//! the measured peak of one parse at these caps. Only regular v3 maps are
+//! supported; indexed and Hermes maps are `InvalidMap` and stay raw.
 //! Entries expire 30 seconds after loading,
 //! independently of LRU hits. The next lookup reloads storage; replacement,
 //! deletion and storage failures never reuse an expired map.
@@ -67,13 +68,19 @@ use url::Url;
 
 /// Hard cap for one map's raw bytes; larger maps stay raw (`OversizedMap`).
 pub const MAX_MAP_BYTES: usize = 16 * 1024 * 1024;
-/// Hard cap for one map body's elements; larger maps stay raw (`OversizedMap`).
-/// Each `,` and `;` in the top-level `mappings`, and each array element or object
-/// member at any depth elsewhere, costs one unit. sourcemap 9.3.2 reserves a
-/// `RawToken` per separator and decodes every element before any check, and
-/// serde buffers unknown values, so one budget bounds one parse's allocations.
-/// spec §8.2 records the measured peak at this cap.
+/// Hard cap for one map body's JSON elements outside `mappings`: array elements
+/// and object members at any depth, root members included. `names`, `sources`,
+/// `sourcesContent` and unknown values share it. spec §8.2 records the measured
+/// peak at this cap.
 pub const MAX_MAP_ELEMENTS: usize = 150_000;
+/// Hard cap for one map's mapping separators: `,` and `;` in its `mappings`.
+/// sourcemap 9.3.2 reserves a `RawToken` per separator before it decodes, so
+/// this bounds one parse's token allocation. spec §8.2 records the measured peak.
+pub const MAX_MAP_TOKENS: usize = 2_000_000;
+/// Hard cap for the bytes of owned strings in one map body: `sourceRoot`,
+/// `sources`, `names`, `sourcesContent` and `mappings`. sourcemap copies each of
+/// them, so this bounds those copies. spec §8.2 records the measured peak.
+pub const MAX_OWNED_STRING_BYTES: usize = 4 * 1024 * 1024;
 /// Default parsed-cache budget, sized to leave room in the worker's RSS target.
 pub const DEFAULT_CACHE_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum age of parsed maps before reloading shared object storage.
@@ -115,8 +122,8 @@ pub enum Reason {
     InvalidMap,
     /// Storage failed. The caller may retry the same record later.
     Unavailable,
-    /// Raw map exceeds `MAX_MAP_BYTES` or `MAX_MAP_ELEMENTS`; it was never
-    /// flattened or cached.
+    /// Raw map exceeds `MAX_MAP_BYTES`, `MAX_MAP_ELEMENTS`, `MAX_MAP_TOKENS` or
+    /// `MAX_OWNED_STRING_BYTES`; it was never flattened or cached.
     OversizedMap,
     /// Frame URL or stored `sourceMappingURL` is not an absolute HTTP(S) URL.
     InvalidUrl,
@@ -505,35 +512,57 @@ fn parse(key: String, bytes: &[u8]) -> Result<Entry, Reason> {
     })
 }
 
-/// Rejects a body whose elements exceed [`MAX_MAP_ELEMENTS`], and any body that
-/// is an index or Hermes map, before `SourceMap::from_slice` decodes it.
+/// Rejects a body over one of its three budgets, and any body that is an index
+/// or Hermes map, before `SourceMap::from_slice` decodes it.
+///
+/// The budgets are charged while the body is walked, never built:
+/// - [`MAX_MAP_ELEMENTS`]: array elements and object members outside `mappings`;
+/// - [`MAX_MAP_TOKENS`]: `,` and `;` separators in the top-level `mappings`;
+/// - [`MAX_OWNED_STRING_BYTES`]: bytes of the strings sourcemap copies, which are
+///   `sourceRoot`, `sources`, `names`, `sourcesContent` and `mappings`.
 ///
 /// sourcemap 9.3.2's `decode_regular` reserves `matches(',' or ';').count() + 10`
 /// `RawToken`s (28 bytes) before any segment is validated, and its serde pass
-/// builds every `names`, `sources` and `sourcesContent` element and buffers every
-/// unknown value. This reads the body with serde_json, the JSON layer sourcemap
-/// uses, so the key `mappings` and its escapes mean what the decoder reads.
-/// Strings are walked, not copied, and the walk stops as soon as the count
-/// passes the cap.
+/// copies every string it keeps and buffers every unknown value. This reads the
+/// body with serde_json, the JSON layer sourcemap uses, so the key `mappings`
+/// and its escapes mean what the decoder reads. The walk stops as soon as a
+/// budget is passed.
 ///
 /// A non-null `sections` makes sourcemap decode each nested map with
 /// `decode_regular`, and a non-null `x_facebook_sources` decodes its nested
 /// mappings with `decode_hermes`. Both keys are rejected where they appear,
 /// before any nested value is walked.
 fn check_map_elements(bytes: &[u8]) -> Result<(), Reason> {
-    let mut elements = 0usize;
+    let mut budget = Budget::default();
     let parsed = serde_json::Deserializer::from_slice(strip_junk_header(bytes))
-        .deserialize_map(RootVisitor(&mut elements));
-    if elements > MAX_MAP_ELEMENTS {
+        .deserialize_map(RootVisitor(&mut budget));
+    if budget.elements > MAX_MAP_ELEMENTS
+        || budget.separators > MAX_MAP_TOKENS
+        || budget.string_bytes > MAX_OWNED_STRING_BYTES
+    {
         return Err(Reason::OversizedMap);
     }
     parsed.map_err(|_| Reason::InvalidMap)
 }
 
-/// Walks the top-level object. Every member costs a unit; `mappings` counts its
-/// separators, `sections` and `x_facebook_sources` must be null, and any other
-/// value is walked by [`Element`].
-struct RootVisitor<'a>(&'a mut usize);
+/// What one body has spent so far. A counter may pass its cap by one unit
+/// before the walk stops, so the caller compares it against the cap.
+#[derive(Default)]
+struct Budget {
+    /// Array elements and object members outside `mappings`.
+    elements: usize,
+    /// `,` and `;` separators in the top-level `mappings`.
+    separators: usize,
+    /// Bytes of owned strings: `sourceRoot`, `sources`, `names`,
+    /// `sourcesContent` and `mappings`.
+    string_bytes: usize,
+}
+
+/// Walks the top-level object. Every member costs an element unit. `mappings`
+/// is counted by [`MappingsValue`], `sections` and `x_facebook_sources` must be
+/// null, the owned keys are walked as owned strings, and any other key is
+/// walked by [`Element`] without string accounting.
+struct RootVisitor<'a>(&'a mut Budget);
 
 impl<'de> Visitor<'de> for RootVisitor<'_> {
     type Value = ();
@@ -543,27 +572,34 @@ impl<'de> Visitor<'de> for RootVisitor<'_> {
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
-        let elements = self.0;
+        let budget = self.0;
         while let Some(key) = map.next_key::<Cow<'de, str>>()? {
-            spend::<A::Error>(elements, 1)?;
-            if key == "mappings" {
-                map.next_value_seed(MappingsValue(&mut *elements))?;
-            } else if key == "sections" || key == "x_facebook_sources" {
-                map.next_value_seed(MustBeNull)?;
-            } else {
-                map.next_value_seed(Element(&mut *elements))?;
+            spend::<A::Error>(&mut budget.elements, 1, MAX_MAP_ELEMENTS)?;
+            match &*key {
+                "mappings" => map.next_value_seed(MappingsValue(&mut *budget))?,
+                "sourceRoot" | "sources" | "names" | "sourcesContent" => {
+                    map.next_value_seed(Element {
+                        budget: &mut *budget,
+                        owned: true,
+                    })?
+                }
+                "sections" | "x_facebook_sources" => map.next_value_seed(MustBeNull)?,
+                _ => map.next_value_seed(Element {
+                    budget: &mut *budget,
+                    owned: false,
+                })?,
             }
         }
         Ok(())
     }
 }
 
-/// Adds `units` to the body's element count and fails once it passes the cap,
-/// so the walk stops at the first excess element.
-fn spend<E: de::Error>(elements: &mut usize, units: usize) -> Result<(), E> {
-    *elements = elements.saturating_add(units);
-    if *elements > MAX_MAP_ELEMENTS {
-        return Err(E::custom("map elements exceed the cap"));
+/// Adds `units` to `total` and fails once it passes `cap`, so the walk stops at
+/// the first excess unit.
+fn spend<E: de::Error>(total: &mut usize, units: usize, cap: usize) -> Result<(), E> {
+    *total = total.saturating_add(units);
+    if *total > cap {
+        return Err(E::custom("map budget exceeded"));
     }
     Ok(())
 }
@@ -580,9 +616,12 @@ fn check_segment<E: de::Error>(bytes: usize, fields: usize) -> Result<(), E> {
 }
 
 /// Any JSON value, walked without being built. Each array element and object
-/// member at any depth costs one unit; scalars cost nothing beyond the unit
-/// their parent charged.
-struct Element<'a>(&'a mut usize);
+/// member at any depth costs an element unit. A string costs its bytes against
+/// the string budget only when `owned`, that is, when sourcemap copies it.
+struct Element<'a> {
+    budget: &'a mut Budget,
+    owned: bool,
+}
 
 impl<'de> DeserializeSeed<'de> for Element<'_> {
     type Value = ();
@@ -615,8 +654,12 @@ impl<'de> Visitor<'de> for Element<'_> {
         Ok(())
     }
 
-    fn visit_str<E: de::Error>(self, _: &str) -> Result<(), E> {
-        Ok(())
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<(), E> {
+        if self.owned {
+            spend(&mut self.budget.string_bytes, value.len(), MAX_OWNED_STRING_BYTES)
+        } else {
+            Ok(())
+        }
     }
 
     fn visit_unit<E: de::Error>(self) -> Result<(), E> {
@@ -632,18 +675,27 @@ impl<'de> Visitor<'de> for Element<'_> {
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
-        let elements = self.0;
-        while seq.next_element_seed(Element(&mut *elements))?.is_some() {
-            spend::<A::Error>(elements, 1)?;
+        let Element { budget, owned } = self;
+        while seq
+            .next_element_seed(Element {
+                budget: &mut *budget,
+                owned,
+            })?
+            .is_some()
+        {
+            spend::<A::Error>(&mut budget.elements, 1, MAX_MAP_ELEMENTS)?;
         }
         Ok(())
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
-        let elements = self.0;
+        let Element { budget, owned } = self;
         while map.next_key::<IgnoredAny>()?.is_some() {
-            spend::<A::Error>(elements, 1)?;
-            map.next_value_seed(Element(&mut *elements))?;
+            spend::<A::Error>(&mut budget.elements, 1, MAX_MAP_ELEMENTS)?;
+            map.next_value_seed(Element {
+                budget: &mut *budget,
+                owned,
+            })?;
         }
         Ok(())
     }
@@ -673,10 +725,10 @@ impl<'de> Visitor<'de> for MustBeNull {
     }
 }
 
-/// The `mappings` value: each `,` and `;` separator costs a unit, and each
-/// segment must have 1, 4 or 5 fields. `null` reads as empty; anything else
-/// fails the decode anyway.
-struct MappingsValue<'a>(&'a mut usize);
+/// The `mappings` value. Its bytes are owned, and each `,` and `;` separator
+/// costs a unit of the token budget. Each segment must have 1, 4 or 5 fields.
+/// `null` reads as empty; anything else fails the decode anyway.
+struct MappingsValue<'a>(&'a mut Budget);
 
 impl<'de> DeserializeSeed<'de> for MappingsValue<'_> {
     type Value = ();
@@ -698,6 +750,8 @@ impl<'de> Visitor<'de> for MappingsValue<'_> {
     }
 
     fn visit_str<E: de::Error>(self, value: &str) -> Result<(), E> {
+        let budget = self.0;
+        spend::<E>(&mut budget.string_bytes, value.len(), MAX_OWNED_STRING_BYTES)?;
         let mut separators = 0usize;
         let (mut segment_bytes, mut fields) = (0usize, 0usize);
         for byte in value.bytes() {
@@ -713,7 +767,7 @@ impl<'de> Visitor<'de> for MappingsValue<'_> {
             }
         }
         check_segment::<E>(segment_bytes, fields)?;
-        spend(self.0, separators)
+        spend(&mut budget.separators, separators, MAX_MAP_TOKENS)
     }
 }
 
@@ -858,8 +912,8 @@ fn fingerprint(exception_type: &str, message: &str, frames: &[Frame]) -> String 
 #[cfg(test)]
 mod tests {
     use super::{
-        DEFAULT_CACHE_BYTES, Frame, IngestedStackFrame, MAX_MAP_BYTES, MAX_MAP_ELEMENTS, Reason,
-        check_map_elements, fingerprint, parse,
+        DEFAULT_CACHE_BYTES, Frame, IngestedStackFrame, MAX_MAP_BYTES, MAX_MAP_ELEMENTS,
+        MAX_MAP_TOKENS, MAX_OWNED_STRING_BYTES, Reason, check_map_elements, fingerprint, parse,
     };
 
     /// A regular v3 map with `count` mappings on generated line 0, one column
@@ -879,16 +933,6 @@ mod tests {
         .into_bytes()
     }
 
-    #[test]
-    fn parse_rejects_maps_over_element_cap() {
-        let bytes = map_with_tokens(MAX_MAP_ELEMENTS + 1);
-        assert!(bytes.len() < MAX_MAP_BYTES, "the map fits the raw byte cap");
-        assert_eq!(
-            parse("sourcemaps/p/r/assets/app.js.map".into(), &bytes).err(),
-            Some(Reason::OversizedMap)
-        );
-    }
-
     /// `separators` `,` separators between `separators + 1` one-field segments
     /// (`A,A,...`). sourcemap 9.3.2 accepts them and reserves a `RawToken` per
     /// separator before it validates anything else.
@@ -898,35 +942,44 @@ mod tests {
         text
     }
 
-    /// `version` and `mappings` are two members of one unit each, so this body
-    /// costs `separators + 2` units.
+    /// The token budget is charged before sourcemap reserves a `RawToken` per
+    /// separator, so `MAX_MAP_TOKENS + 1` separators never reach `from_slice`.
     #[test]
-    fn element_check_accepts_exactly_the_cap() {
-        let at_cap = format!(
+    fn parse_rejects_maps_over_token_cap() {
+        let bytes = format!(
             r#"{{"version":3,"mappings":"{}"}}"#,
-            segments(MAX_MAP_ELEMENTS - 2)
+            segments(MAX_MAP_TOKENS + 1)
         );
-        assert_eq!(check_map_elements(at_cap.as_bytes()), Ok(()));
-        let over = format!(
-            r#"{{"version":3,"mappings":"{}"}}"#,
-            segments(MAX_MAP_ELEMENTS - 1)
-        );
-        assert!(over.len() < MAX_MAP_BYTES, "the map fits the raw byte cap");
+        assert!(bytes.len() < MAX_MAP_BYTES, "the map fits the raw byte cap");
         assert_eq!(
-            check_map_elements(over.as_bytes()),
-            Err(Reason::OversizedMap)
+            parse("sourcemaps/p/r/assets/app.js.map".into(), bytes.as_bytes()).err(),
+            Some(Reason::OversizedMap)
         );
     }
 
-    /// Unknown values count at any depth. This body costs three members, two
-    /// elements of `x`, two elements of `[0,0]`, two members of the object and
-    /// one element of `[0]`: ten units plus its separators.
+    /// `version` and `mappings` are two members. The token budget counts only
+    /// separators, so exactly `MAX_MAP_TOKENS` of them pass and one more does not.
+    #[test]
+    fn token_check_accepts_exactly_the_cap() {
+        let at_cap = format!(r#"{{"version":3,"mappings":"{}"}}"#, segments(MAX_MAP_TOKENS));
+        assert_eq!(check_map_elements(at_cap.as_bytes()), Ok(()));
+        let over = format!(
+            r#"{{"version":3,"mappings":"{}"}}"#,
+            segments(MAX_MAP_TOKENS + 1)
+        );
+        assert_eq!(check_map_elements(over.as_bytes()), Err(Reason::OversizedMap));
+    }
+
+    /// Unknown values count at any depth. Three root members, two elements of
+    /// `x` plus `pad` zeros, two elements of `[0,0]`, two members of the object
+    /// and one element of `[0]` make `pad + 10` units. `mappings` has no
+    /// separators, so only the element budget moves.
     #[test]
     fn element_check_counts_nested_values() {
-        let body = |separators: usize| {
+        let body = |pad: usize| {
             format!(
-                r#"{{"version":3,"x":[[0,0],{{"a":0,"b":[0]}}],"mappings":"{}"}}"#,
-                segments(separators)
+                r#"{{"version":3,"x":[[0,0],{{"a":0,"b":[0]}}{}],"mappings":"AAAA"}}"#,
+                ",0".repeat(pad)
             )
         };
         assert_eq!(
@@ -958,7 +1011,7 @@ mod tests {
     fn element_check_counts_an_escaped_mappings_key() {
         let bytes = format!(
             r#"{{"version":3,"\u006dappings":"{}"}}"#,
-            segments(MAX_MAP_ELEMENTS - 1)
+            segments(MAX_MAP_TOKENS + 1)
         );
         assert_eq!(
             check_map_elements(bytes.as_bytes()),
@@ -983,7 +1036,7 @@ mod tests {
     fn element_check_stays_in_step_across_escapes_and_brackets() {
         let bytes = format!(
             r#"{{"version":3,"sourcesContent":["x\\\"]}}\\"],"names":[],"mappings":"{}"}}"#,
-            segments(MAX_MAP_ELEMENTS - 1)
+            segments(MAX_MAP_TOKENS + 1)
         );
         assert_eq!(
             check_map_elements(bytes.as_bytes()),
@@ -1178,17 +1231,33 @@ mod tests {
         );
     }
 
+    /// A map of 500,000 tokens (3 MB of raw text) flattens to more than the
+    /// cache budget. It resolves and is used once, not cached.
     #[test]
-    fn oversized_referenced_text_is_used_once() {
-        let source = "s".repeat(DEFAULT_CACHE_BYTES + 1);
-        let bytes =
-            format!(r#"{{"version":3,"sources":["{source}"],"names":[],"mappings":"AAAA"}}"#)
-                .into_bytes();
+    fn oversized_entries_are_used_once() {
+        let bytes = map_with_tokens(500_000);
         assert!(bytes.len() < MAX_MAP_BYTES, "the map fits the raw byte cap");
         let entry = parse("sourcemaps/p/r/assets/app.js.map".into(), &bytes)
             .expect("oversized entries still resolve");
         assert!(entry.bytes > DEFAULT_CACHE_BYTES);
         let original = entry.original(&entry.tokens[0]).expect("mapped");
-        assert_eq!(original.source, source);
+        assert_eq!(original.source, "src/app.js");
+    }
+
+    /// Owned strings share one budget. A `sources` entry that fills it passes;
+    /// one more byte is `OversizedMap` before sourcemap copies it.
+    #[test]
+    fn owned_string_check_bounds_copied_text() {
+        let body = |len: usize| {
+            format!(r#"{{"version":3,"sources":["{}"],"mappings":""}}"#, "s".repeat(len))
+        };
+        assert_eq!(
+            check_map_elements(body(MAX_OWNED_STRING_BYTES).as_bytes()),
+            Ok(())
+        );
+        assert_eq!(
+            check_map_elements(body(MAX_OWNED_STRING_BYTES + 1).as_bytes()),
+            Err(Reason::OversizedMap)
+        );
     }
 }
