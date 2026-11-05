@@ -346,6 +346,7 @@ async fn real_clickhouse_actor_sampling_extrapolates_every_kind() {
     let QueryResult::Trends(ratio) = execute(&with_factor(ratio(), Some(FACTOR)), &project, &reader).await else { panic!("ratio") };
     let buys = people.len() as f64 + if anon_kept { 1.0 } else { 0.0 };
     let mut checked = false;
+    eprintln!("ratio {} views {:?}", serde_json::to_string(&ratio.series[0].buckets).unwrap(), sampled.series[0].buckets.iter().map(|bucket| (bucket.start_ms, number(&bucket.value))).collect::<Vec<_>>());
     for bucket in &ratio.series[0].buckets {
         let day = sampled.series[0]
             .buckets
