@@ -267,7 +267,12 @@ fn definition_errors_are_typed() {
     };
     // An inline pattern is text, not a saved definition: it applies with no
     // mirror row at all.
-    let inline = compile_with(&listed("/nope/*"), context("project-a"), Definitions::none()).unwrap();
+    let inline = compile_with(
+        &listed("/nope/*"),
+        context("project-a"),
+        Definitions::none(),
+    )
+    .unwrap();
     assert!(
         inline
             .parameters()
@@ -291,7 +296,11 @@ fn definition_errors_are_typed() {
     );
     // A pattern that is not an absolute path can never match a pathname.
     assert!(matches!(
-        compile_with(&listed("checkout-api"), context("project-a"), Definitions::none()),
+        compile_with(
+            &listed("checkout-api"),
+            context("project-a"),
+            Definitions::none()
+        ),
         Err(InsightError::InvalidDefinition { .. })
     ));
     // An anchor is required, so a tombstoned anchor is a deleted definition.
@@ -1010,7 +1019,10 @@ async fn sdk_events_are_steps_and_can_anchor() {
     // A `$` event anchors a path like any other event.
     assert_eq!(
         run(
-            &insight(forward(json!({"source": "event", "name": "$autocapture"}), 2), json!([])),
+            &insight(
+                forward(json!({"source": "event", "name": "$autocapture"}), 2),
+                json!([])
+            ),
             &project,
             &reader,
         )
