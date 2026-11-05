@@ -374,15 +374,7 @@ impl CompiledTrends {
                 previous: self.compare_previous.then(Vec::new),
             })
             .collect();
-        for row in &rows {
-            if row.series == 1 {
-                eprintln!(
-                    "persons raw {} count_like {:?}",
-                    row.value,
-                    self.count_like.get(1)
-                );
-            }
-        }
+        eprintln!("person rows {}", rows.iter().filter(|row| row.series == 1).count());
         for row in rows {
             let buckets = if row.window == 0 {
                 &mut series[row.series as usize].buckets
@@ -412,7 +404,7 @@ impl CompiledTrends {
                 continue;
             }
             if series.index == 1 {
-                eprintln!("before {}", serde_json::to_string(&series.buckets).unwrap());
+                eprintln!("buckets {} before {}", series.buckets.len(), serde_json::to_string(&series.buckets).unwrap());
             }
             for buckets in [&mut series.buckets]
                 .into_iter()
