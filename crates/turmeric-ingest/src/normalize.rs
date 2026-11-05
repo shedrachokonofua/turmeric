@@ -4,6 +4,7 @@
 
 use chrono::{DateTime, Duration, Utc};
 use serde_json::{Map, Value, json};
+use thiserror::Error;
 use turmeric_protocol::bots;
 use turmeric_protocol::ingested::{
     IngestedAttribution, IngestedBatch, IngestedBody, IngestedErrorRecord, IngestedErrors,
