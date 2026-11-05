@@ -176,6 +176,8 @@ fn structural_project_guards_and_no_raw_values() {
         "/o'brien",
         "paid's",
         "/user/([0-9]+)",
+        "^/orders/",
+        "/purchases/",
         "/orders/*",
         "/landing",
     ] {

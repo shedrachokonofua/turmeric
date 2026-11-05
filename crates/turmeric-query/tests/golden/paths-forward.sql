@@ -1,4 +1,4 @@
-SELECT toUInt32(pos) AS step_index, label, if(pos = {p12:UInt32}, if(any(next_label) IS NULL, NULL, ''), any(next_label)) AS target, count() AS sessions FROM (
+WITH linked AS (
 SELECT pos, label, leadInFrame(toNullable(label), 1) OVER (PARTITION BY session_id ORDER BY pos ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS next_label FROM (
 SELECT session_id, toInt64(run) - toInt64(anchor_run) AS pos, run_label AS label FROM (
 SELECT session_id, run, run_label, run_anchor, run_stop, ifNull(min(if(run_anchor = 1, run, NULL)) OVER (PARTITION BY session_id), 0) AS anchor_run FROM (
@@ -14,4 +14,4 @@ SELECT session_id, ts, uuid, event, JSONExtractString(properties, '$pathname') A
 )
 ) WHERE anchor_run > 0 AND run >= anchor_run
 )
-) WHERE pos <= {p12:UInt32} GROUP BY pos, label ORDER BY step_index, label
+) SELECT toUInt32(pos) AS step_index, label, target, count() AS sessions FROM (SELECT pos, label, next_label AS target FROM linked WHERE pos < {p12:UInt32} UNION ALL SELECT pos, label, NULL AS target FROM linked WHERE pos = {p12:UInt32} AND next_label IS NULL UNION ALL SELECT pos, label, '' AS target FROM linked WHERE pos = {p12:UInt32} AND next_label IS NOT NULL GROUP BY pos, label) GROUP BY step_index, label, target ORDER BY step_index, label, target
