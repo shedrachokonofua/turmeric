@@ -197,35 +197,27 @@ async fn provision(
 }
 
 #[derive(clickhouse::Row, serde::Deserialize)]
-struct Membership {
+struct Actor {
     actor: String,
-    kept: u8,
 }
 
-/// Actors ClickHouse itself keeps for this project and factor. The predicate
-/// is the compiler's, so the expected counts cannot drift from a second hash.
-async fn membership(
-    admin: &clickhouse::Client,
-    project: &str,
-    actors: &[String],
-    factor: f64,
-) -> Vec<String> {
-    let slots = (factor * 1_000_000.0).round() as u64;
-    let listed = actors
-        .iter()
-        .map(|actor| format!("'{}'", actor.replace('\'', "\\'")))
-        .collect::<Vec<_>>()
-        .join(",");
+/// Actors the compiler's predicate keeps, read back from the seeded events.
+async fn kept_actors(admin: &clickhouse::Client, project: &str, factor: f64) -> Vec<String> {
     let sql = format!(
-        "SELECT actor, toUInt8(cityHash64({{project:String}}, actor) % 1000000 < {slots}) AS kept \
-         FROM (SELECT arrayJoin([{listed}]) AS actor)"
+        "SELECT DISTINCT if(empty(dictGetOrDefault('turmeric.person_identity_{project}', 'person_id', tuple(distinct_id), distinct_id)), session_id, dictGetOrDefault('turmeric.person_identity_{project}', 'person_id', tuple(distinct_id), distinct_id)) AS actor \
+         FROM turmeric.events \
+         WHERE project_id = {{project:String}} AND event = 'view' \
+         AND cityHash64(project_id, actor) % 1000000 < toUInt32(round({{factor:Float64}} * 1000000)) \
+         ORDER BY actor"
     );
-    let query = admin
+    admin
         .query(&sql)
-        .with_setting("param_project", project);
-    let rows: Vec<Membership> = query.fetch_all().await.unwrap();
-    rows.into_iter()
-        .filter(|row| row.kept == 1)
+        .with_setting("param_project", project)
+        .with_setting("param_factor", factor.to_string())
+        .fetch_all::<Actor>()
+        .await
+        .unwrap()
+        .into_iter()
         .map(|row| row.actor)
         .collect()
 }
@@ -301,7 +293,7 @@ async fn real_clickhouse_actor_sampling_extrapolates_every_kind() {
     }
     insert.end().await.unwrap();
 
-    let kept = membership(&admin, &project, &actors, FACTOR).await;
+    let kept = kept_actors(&admin, &project, FACTOR).await;
     assert!(kept.len() > 1 && kept.len() < actors.len(), "kept {} of {}", kept.len(), actors.len());
     let anon_kept = kept.iter().any(|actor| actor == "anon-session");
     let people: Vec<_> = kept.iter().filter(|actor| actor.starts_with('p')).cloned().collect();
@@ -318,7 +310,6 @@ async fn real_clickhouse_actor_sampling_extrapolates_every_kind() {
     assert_close(series_sum(&exact.series[0]), 81.0);
 
     let compiled = compile(&with_factor(trends(true), Some(FACTOR)), context(&project)).unwrap();
-    eprintln!("SQL {}", compiled.sql());
     assert!(!compiled.sql().contains("SAMPLE "), "sampling is an actor predicate");
     assert!(compiled.sql().contains("cityHash64(project_id, if(empty("));
     let first = compiled.execute(&reader).await.unwrap();
@@ -340,9 +331,6 @@ async fn real_clickhouse_actor_sampling_extrapolates_every_kind() {
         .map(|n| n * 2.0)
         .sum::<f64>()
         + if anon_kept { 9.0 } else { 0.0 };
-    eprintln!("kept {} people, anon {anon_kept}: {people:?}", people.len());
-    eprintln!("sampled {}", serde_json::to_string(&sampled).unwrap());
-    eprintln!("views {views} sum_n {sum_n} scaled {}", scale(views, &estimate));
     assert_close(series_sum(&sampled.series[0]), scale(views, &estimate));
     assert_close(series_sum(&sampled.series[1]), scale(actor_count, &estimate));
     assert_close(series_sum(&sampled.series[2]), scale(sessions, &estimate));

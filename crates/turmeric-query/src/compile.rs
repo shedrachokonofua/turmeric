@@ -374,9 +374,6 @@ impl CompiledTrends {
                 previous: self.compare_previous.then(Vec::new),
             })
             .collect();
-        for row in &rows {
-            eprintln!("raw series {} bucket {} value {}", row.series, row.bucket, row.value);
-        }
         for row in rows {
             let buckets = if row.window == 0 {
                 &mut series[row.series as usize].buckets
