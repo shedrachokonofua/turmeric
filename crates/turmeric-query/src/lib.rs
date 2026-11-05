@@ -137,6 +137,31 @@ pub fn validate(insight: &Insight) -> Result<(), InsightError> {
     validate::validate(insight)
 }
 
+/// Whether one property filter is a legal comparison: operator against value
+/// type, a nonempty key, and `group_type` present only for a group source.
+/// Insight filters and a project's test-account filters share this check.
+pub fn validate_property_filter(filter: &PropertyFilter) -> Result<(), InsightError> {
+    if filter.key.trim().is_empty() {
+        return Err(InsightError::FilterOperator {
+            operator: filter.operator.as_str().to_owned(),
+            type_name: "empty key".to_owned(),
+        });
+    }
+    let group = filter.source == FilterSource::Group;
+    if group != filter.group_type.is_some()
+        || filter
+            .group_type
+            .as_ref()
+            .is_some_and(|group_type| group_type.trim().is_empty())
+    {
+        return Err(InsightError::FilterOperator {
+            operator: filter.operator.as_str().to_owned(),
+            type_name: "group_type".to_owned(),
+        });
+    }
+    validate::check_filter(filter)
+}
+
 /// Deserialize and [`validate`].
 pub fn parse(bytes: &[u8]) -> Result<Insight, InsightError> {
     let insight: Insight = serde_json::from_slice(bytes)?;

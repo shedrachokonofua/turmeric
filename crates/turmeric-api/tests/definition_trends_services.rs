@@ -229,6 +229,7 @@ async fn trends(
         project_id: project,
         timezone: "Europe/Berlin",
         now: Utc::now(),
+        test_account_filters: &[],
     };
     let compiled = compile_resolved(reader, insight, context).await?;
     let QueryResult::Trends(result) = compiled.execute(reader).await? else {

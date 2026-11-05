@@ -367,6 +367,7 @@ impl Runner {
             project_id: &project.ch_project_id,
             timezone: &project.timezone,
             now,
+            test_account_filters: &project.test_account_filters,
         };
         let compiled = match compile_resolved(&reader, &insight, context).await {
             Ok(compiled) => compiled,
@@ -459,6 +460,7 @@ impl Runner {
         Some(ProjectContext {
             ch_project_id: details.project.ch_project_id,
             timezone: details.settings.timezone,
+            test_account_filters: details.settings.test_account_filters,
         })
     }
 
@@ -543,6 +545,7 @@ fn record_outcome(outcome: &str) {
 struct ProjectContext {
     ch_project_id: String,
     timezone: String,
+    test_account_filters: Vec<turmeric_query::PropertyFilter>,
 }
 
 enum AttemptEnd {

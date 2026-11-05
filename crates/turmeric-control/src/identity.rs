@@ -274,7 +274,7 @@ pub enum AuditDetails {
     OrgCreated,
     OrgUpdated,
     ProjectCreated,
-    ProjectUpdated { timezone: Option<String> },
+    ProjectUpdated { timezone: Option<String>, test_account_filters: Option<usize> },
     SigningKeyAdded,
     SigningKeyRotated,
     SigningKeyRevoked,
@@ -340,8 +340,18 @@ impl AuditDetails {
             }
             Self::ServiceAccountDisabled { disabled } => json!({ "disabled": disabled }),
             Self::ProjectUpdated {
-                timezone: Some(timezone),
-            } => json!({ "timezone": timezone }),
+                timezone,
+                test_account_filters,
+            } => {
+                let mut details = serde_json::Map::new();
+                if let Some(timezone) = timezone {
+                    details.insert("timezone".to_owned(), json!(timezone));
+                }
+                if let Some(count) = test_account_filters {
+                    details.insert("test_account_filters".to_owned(), json!(count));
+                }
+                Value::Object(details)
+            }
             Self::DefinitionStored { kind, version }
             | Self::DefinitionDeleted { kind, version } => {
                 json!({"kind": kind.as_str(), "version": version})

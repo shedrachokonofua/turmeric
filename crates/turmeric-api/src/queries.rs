@@ -57,6 +57,7 @@ async fn submit(
         project_id: &project.ch_project_id,
         timezone: &details.settings.timezone,
         now: Utc::now(),
+        test_account_filters: &details.settings.test_account_filters,
     };
     if let Err(error) = compile_resolved(&reader, &insight, context).await {
         return match error {

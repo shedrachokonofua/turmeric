@@ -317,13 +317,7 @@ fn compile_funnels(
     definitions: &Definitions,
     plan: &derived::DerivedPlan,
 ) -> Result<CompiledFunnels, InsightError> {
-    for (present, name) in [
-        (insight.filter_test_accounts, "test account filtering"),
-        (!insight.bots.is_include(), "bot filtering"),
-    ] {
-        if present {
-            return Err(unsupported(name));
-        }
+
     }
     if !(2..=26).contains(&funnels.steps.len()) {
         return Err(unsupported("funnel step count outside 2..=26"));
@@ -409,7 +403,20 @@ fn compile_funnels(
     let DateWindows { since, until, .. } =
         date_windows(&insight.date_range, context.now, false, &mut parameters)?;
     bind_sampling(&mut parameters, insight.sampling.as_ref());
-    let filters = predicates(&insight.filters, &identity, insight.sampling.as_ref(), &mut parameters)?;
+    let filters = predicates(
+        &insight.filters,
+        &identity,
+        insight.sampling.as_ref(),
+        &mut parameters,
+    )?;
+    let audience = audience(
+        insight,
+        context.test_account_filters,
+        &identity,
+        insight.sampling.as_ref(),
+        &mut parameters,
+    )?;
+    let filters = format!("{filters}{audience}");
     let source = plan.source(&identity, &mut parameters, insight.sampling.as_ref())?;
     // windowFunnel includes its upper bound. Passing one second less makes
     // the documented half-open [entry, entry + W) exact at whole seconds.

@@ -470,13 +470,7 @@ fn compile_trends(
     definitions: &Definitions,
     plan: &derived::DerivedPlan,
 ) -> Result<CompiledTrends, InsightError> {
-    for (present, name) in [
-        (insight.filter_test_accounts, "test account filtering"),
-        (!insight.bots.is_include(), "bot filtering"),
-    ] {
-        if present {
-            return Err(unsupported(name));
-        }
+
     }
     let formula = trends
         .formula
@@ -537,6 +531,14 @@ fn compile_trends(
         insight.sampling.as_ref(),
         &mut parameters,
     )?;
+    let audience = audience(
+        insight,
+        context.test_account_filters,
+        &identity,
+        insight.sampling.as_ref(),
+        &mut parameters,
+    )?;
+    let filters = format!("{filters}{audience}");
     let mut queries = Vec::with_capacity(trends.series.len() * windows.len());
     let mut zero_fill = Vec::with_capacity(trends.series.len());
     let mut labels = Vec::with_capacity(trends.series.len());

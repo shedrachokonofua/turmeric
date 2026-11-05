@@ -15,7 +15,7 @@ use turmeric_protocol::wire::{
     Batch, CapturedBody, ErrorRecord, Event, EventProperties, LoafScript, NetworkRecord,
     ResourceTiming, VitalAttribution, VitalRecord,
 };
-use turmeric_token::Claims;
+use turmeric_protocol::bots;
 use uuid::Uuid;
 use woothee::parser::Parser;
 
@@ -157,6 +157,7 @@ fn normalize(
         skew_ms,
         received_at,
         horizon,
+        user_agent: facts.user_agent,
         request_props: &request_props,
     };
     let events = batch
@@ -257,6 +258,7 @@ struct EventContext<'a> {
     /// past the first-delivery horizon.
     horizon: Option<Duration>,
     request_props: &'a Map<String, Value>,
+    user_agent: Option<&'a str>,
 }
 
 /// Returns `None` for an event that cannot be stored: a bad UUID, an empty
@@ -273,7 +275,25 @@ fn normalize_event(event: Event, ctx: &EventContext<'_>) -> Option<IngestedEvent
     let trace_id = normalize_hex_id(&props.trace_id.take().unwrap_or_default(), 32);
     let span_id = normalize_hex_id(&props.span_id.take().unwrap_or_default(), 16);
     redact_properties(&mut props);
+    redact_properties(&mut props);
+    // Request facts win over anything the client sent under the same key,
+    // including a forged `$bot`.
     props.extra.extend(ctx.request_props.clone());
+    let device_type = props
+        .extra
+        .get(bots::DEVICE_TYPE_PROPERTY)
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let automated = bots::classify(ctx.user_agent, device_type.as_deref());
+    props
+        .extra
+        .insert(bots::BOT_PROPERTY.to_owned(), json!(automated));
+    props.extra.remove(bots::RAW_USER_AGENT_PROPERTY);
+    if automated && let Some(agent) = ctx.user_agent {
+        props
+            .extra
+            .insert(bots::RAW_USER_AGENT_PROPERTY.to_owned(), json!(agent));
+    }
     props
         .extra
         .insert("$delivery_attempt".to_owned(), json!(ctx.attempt));
@@ -769,6 +789,40 @@ mod tests {
         assert_eq!(event.properties["$browser_version"], json!("120.0.0.0"));
         assert_eq!(event.properties["$device_type"], json!("desktop"));
         assert!(event.properties.contains_key("$os"));
+        assert_eq!(event.properties["$bot"], json!(false));
+        assert!(!event.properties.contains_key("$raw_user_agent"));
+    }
+
+    #[test]
+    fn crawler_and_headless_user_agents_are_classified_automated() {
+        let crawler = "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)";
+        let event = normalize_one(
+            json!({"$bot": false, "$raw_user_agent": "forged"}),
+            None,
+            RequestFacts {
+                user_agent: Some(crawler),
+                country: None,
+            },
+        );
+        assert_eq!(event.properties["$device_type"], json!("bot"));
+        assert_eq!(event.properties["$bot"], json!(true));
+        assert_eq!(event.properties["$raw_user_agent"], json!(crawler));
+
+        let headless = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/120.0.0.0 Safari/537.36";
+        let event = normalize_one(
+            json!({}),
+            None,
+            RequestFacts {
+                user_agent: Some(headless),
+                country: None,
+            },
+        );
+        assert_eq!(event.properties["$bot"], json!(true));
+        assert_eq!(event.properties["$raw_user_agent"], json!(headless));
+
+        let human = normalize_one(json!({"$bot": true}), None, RequestFacts::default());
+        assert_eq!(human.properties["$bot"], json!(false));
+        assert!(!human.properties.contains_key("$raw_user_agent"));
     }
 
     #[test]

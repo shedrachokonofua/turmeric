@@ -106,6 +106,10 @@ pub struct ProjectSettings {
     pub max_console_records_per_day: Option<i64>,
     /// Leases, running or orphaned, this project may hold at once (`query_jobs`).
     pub max_concurrent_queries: u32,
+    /// Property filters that mark a person or event as a test account. The
+    /// compiler applies their negation when an insight sets
+    /// `filter_test_accounts`; the document never supplies the list.
+    pub test_account_filters: Vec<turmeric_query::PropertyFilter>,
 }
 
 impl Default for ProjectSettings {
@@ -124,6 +128,7 @@ impl Default for ProjectSettings {
             max_network_body_bytes_per_day: None,
             max_console_records_per_day: None,
             max_concurrent_queries: DEFAULT_PROJECT_QUERY_CONCURRENCY,
+            test_account_filters: Vec::new(),
         }
     }
 }
@@ -191,6 +196,13 @@ impl ProjectSettings {
         ] {
             i32::try_from(value)
                 .map_err(|_| invalid(format!("project settings {name} is too large")))?;
+        }
+        for (index, filter) in self.test_account_filters.iter().enumerate() {
+            if let Err(error) = turmeric_query::validate_property_filter(filter) {
+                return Err(invalid(format!(
+                    "project settings test_account_filters[{index}] {error}"
+                )));
+            }
         }
         Ok(())
     }
@@ -347,7 +359,7 @@ impl Control {
                     edge_config_max_age_secs, consent_mode, remote_config_version,
                     remote_config, max_events_per_day, max_replay_bytes_per_day,
                     max_network_body_bytes_per_day, max_console_records_per_day, timezone,
-                    max_concurrent_queries
+                    max_concurrent_queries, test_account_filters
              FROM project_settings WHERE project_id = $1",
         )
         .bind(project_id)
@@ -476,8 +488,8 @@ pub(crate) async fn insert_settings(
              edge_config_max_age_secs, consent_mode, remote_config_version,
              remote_config, max_events_per_day, max_replay_bytes_per_day,
              max_network_body_bytes_per_day, max_console_records_per_day, timezone,
-             max_concurrent_queries
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
+             max_concurrent_queries, test_account_filters
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
     )
     .bind(project_id)
     .bind(settings.retention_days as i32)
@@ -493,6 +505,7 @@ pub(crate) async fn insert_settings(
     .bind(settings.max_console_records_per_day)
     .bind(&settings.timezone)
     .bind(settings.max_concurrent_queries as i32)
+    .bind(serde_json::to_value(&settings.test_account_filters).expect("filters serialize"))
     .execute(&mut **transaction)
     .await?;
     Ok(())
@@ -513,6 +526,9 @@ pub(crate) fn settings_from_row(row: &PgRow) -> Result<ProjectSettings> {
         max_network_body_bytes_per_day: row.get("max_network_body_bytes_per_day"),
         max_console_records_per_day: row.get("max_console_records_per_day"),
         max_concurrent_queries: u32_from(row, "max_concurrent_queries")?,
+        test_account_filters: serde_json::from_value(row.get("test_account_filters")).map_err(
+            |error| invalid(format!("stored test_account_filters are not the spec: {error}")),
+        )?,
     })
 }
 

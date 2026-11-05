@@ -83,3 +83,77 @@ fn predicate(filter: &PropertyFilter, parameters: &mut Vec<(String, Parameter)>)
     let comparisons = comparisons.join(" OR ");
     Ok(format!("({present}) AND {}({comparisons})", if negative { "NOT " } else { "" }))
 }
+
+/// Predicates every compiled kind applies to the events it reads, after the
+/// insight's own filters. Bot handling and test-account exclusion live here so
+/// a later kind inherits them instead of growing its own copy.
+fn audience(insight: &Insight, test_accounts: &[PropertyFilter], identity: &str, sampling: Option<&crate::Sampling>, parameters: &mut Vec<(String, Parameter)>) -> Result<String, InsightError> {
+    let mut result = String::new();
+    match insight.bots {
+        crate::BotHandling::Include => {}
+        crate::BotHandling::Exclude => result.push_str(&format!(" AND NOT ({})", bot_predicate(parameters))),
+        crate::BotHandling::Only => result.push_str(&format!(" AND ({})", bot_predicate(parameters))),
+    }
+    if insight.filter_test_accounts {
+        let test_accounts = test_account_predicate(test_accounts, identity, sampling, parameters)?;
+        result.push_str(&format!(" AND NOT ({test_accounts})"));
+    }
+    Ok(result)
+}
+
+/// The bot taxonomy as a ClickHouse predicate over one event row.
+///
+/// `$bot` is the flag ingest writes. Rows stored before that flag still
+/// classify: `$device_type = bot` is the woothee crawler mark, and
+/// `$raw_user_agent` matches the same closed signature list. A missing
+/// property is not a bot.
+fn bot_predicate(parameters: &mut Vec<(String, Parameter)>) -> String {
+    use turmeric_protocol::bots::{
+        BOT_PROPERTY, DEVICE_TYPE_BOT, DEVICE_TYPE_PROPERTY, RAW_USER_AGENT_PROPERTY, SIGNATURES,
+    };
+    let bot = bind(parameters, Parameter::String(BOT_PROPERTY.to_owned()));
+    let device_key = bind(parameters, Parameter::String(DEVICE_TYPE_PROPERTY.to_owned()));
+    let device_bot = bind(parameters, Parameter::String(DEVICE_TYPE_BOT.to_owned()));
+    let agent_key = bind(parameters, Parameter::String(RAW_USER_AGENT_PROPERTY.to_owned()));
+    let flag = format!("JSONExtractBool(properties, {bot}) AND JSONType(properties, {bot}) = 'Bool'");
+    let device = format!("JSONExtractString(properties, {device_key}) = {device_bot}");
+    let agent = format!("JSONExtractString(properties, {agent_key})");
+    let signatures = SIGNATURES
+        .iter()
+        .map(|signature| {
+            let bound = bind(parameters, Parameter::String((*signature).to_owned()));
+            format!("positionCaseInsensitive({agent}, {bound}) > 0")
+        })
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    format!("({flag}) OR ({device}) OR (JSONType(properties, {agent_key}) = 'String' AND ({signatures}))")
+}
+
+/// OR of the project's test-account filters. An empty list matches nothing,
+/// so excluding it drops no one. Person filters use the same identity-resolved
+/// snapshot as insight person filters; event filters read the row.
+fn test_account_predicate(filters: &[PropertyFilter], identity: &str, sampling: Option<&crate::Sampling>, parameters: &mut Vec<(String, Parameter)>) -> Result<String, InsightError> {
+    if filters.is_empty() {
+        return Ok("0".to_owned());
+    }
+    let mut parts = Vec::with_capacity(filters.len());
+    for filter in filters {
+        if filter.source == FilterSource::Group {
+            return Err(unsupported("group property filters"));
+        }
+        let mut effective = filter.clone();
+        let missing_person = filter.source == FilterSource::Person && filter.operator == FilterOperator::IsNotSet;
+        if missing_person {
+            effective.operator = FilterOperator::IsSet;
+        }
+        let predicate = predicate(&effective, parameters)?;
+        if filter.source == FilterSource::Person {
+            let source = Source::sampled_events(sampling, identity).render();
+            let membership = if missing_person { "NOT IN" } else { "IN" };
+            parts.push(format!("{identity} {membership} (SELECT person FROM (SELECT {identity} AS person, argMax(person_properties, tuple(ts, uuid)) AS properties FROM {source} WHERE person_properties != '{{}}' GROUP BY person) WHERE {predicate})"));
+        } else {
+            parts.push(format!("({predicate})"));
+        }
+    }
+    Ok(parts.join(" OR "))
+}

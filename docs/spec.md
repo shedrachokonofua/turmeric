@@ -1351,6 +1351,12 @@ Control resource library prerequisites:
   fields. Origins must be canonical browser origins. Settings validate all
   fourteen remote-config keys; the library owns the version and increments it
   only when the remote-config document changes, under the project row lock.
+  `test_account_filters` is a list of insight `PropertyFilter`s, validated by
+  the same operator, value, key and `group_type` rules, and defaults to `[]`.
+  An invalid list is `application/problem+json` with status 400. Creating or
+  patching settings records the filter count in the `project.update` audit
+  details next to the timezone. The compiler reads the stored list from the
+  authenticated project; the insight document never supplies it.
 - `resolve_project` and `resolve_ch_project` conceal cross-tenant and pinned
   project mismatches as not-found, then apply `require` for role/scope checks.
   Platform actors can list all orgs and cross org boundaries, but cannot bypass
@@ -1434,7 +1440,8 @@ Real-service acceptance for this path lives in `crates/turmeric-api/tests/defini
   expressions are shared; each compiled kind owns its SQL and result decoder.
   Unsupported features return `InsightError::Unsupported`, never partial
   results. Context carries the authenticated `ch_project_id`, stored IANA
-  timezone and one deterministic UTC clock instant; it is not document input.
+  timezone, the project's stored `test_account_filters` and one deterministic
+  UTC clock instant; it is not document input.
   Every table leaf is a project-guarded structural source, including nested
   sources. All values use typed named HTTP query parameters. Only compiler
   expressions and the validated identity dictionary name enter SQL text.
@@ -1543,7 +1550,26 @@ Real-service acceptance for this path lives in `crates/turmeric-api/tests/defini
   Types do not coerce (numeric strings and booleans are not numbers); date-time
   comparisons parse RFC3339 strings as UTC instants at millisecond precision.
   Presence means an existing non-null JSON value. Group filters remain
-  explicit unsupported errors. Definition series and derived properties are
+  explicit unsupported errors, including a group's test-account filter.
+  `bots` applies the bot taxonomy at the same guarded event read, for every
+  compiled kind. An event is automated when any stored input says so: `$bot`
+  is the boolean ingest writes for a new row (a client value is overwritten);
+  `$device_type` is `bot`, the mark woothee already stores for a crawler; or
+  `$raw_user_agent` contains a signature from the closed list in
+  `turmeric_protocol::bots::SIGNATURES` (headless and automation clients, plus
+  crawler tokens woothee misses). Ingest stores `$raw_user_agent` only for a
+  row the taxonomy classifies, so a human agent is not persisted. Rows written
+  before `$bot` existed have no flag; their `$device_type` and a stored
+  `$raw_user_agent` still classify at query time, with no backfill. `include`
+  adds no predicate, `exclude` keeps the rows that are not automated, and
+  `only` keeps the rows that are. A missing property is not a bot.
+  `filter_test_accounts` ANDs the negation of the project's stored
+  `test_account_filters`, which combine with OR. Person filters use the same
+  identity-resolved snapshot as other person filters; event filters read the
+  row. An empty list matches nobody, so the flag excludes nothing until the
+  project sets its own rules. One project's filters never apply to another.
+  Sampling remains unsupported.
+  Definition series and derived properties are
   resolved and expanded as specified under "Query-time definition resolution".
   An outer query orders the entire
   series union. Empty buckets are omitted; display is presentation-only.

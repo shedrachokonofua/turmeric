@@ -309,11 +309,7 @@ fn reader_query(
 }
 
 fn reject_common(insight: &Insight) -> Result<(), InsightError> {
-    for (present, name) in [
-        (insight.filter_test_accounts, "test account filtering"),
-        (!insight.bots.is_include(), "bot filtering"),
-        (insight.limit.is_some(), "top-N without breakdown"),
-    ] {
+    for (present, name) in [(insight.limit.is_some(), "top-N without breakdown")] {
         if present {
             return Err(unsupported(name));
         }
@@ -507,6 +503,8 @@ fn compile_retention(
         &mut parameters,
     )?;
     let filters = predicates(&insight.filters, &identity, insight.sampling.as_ref(), &mut parameters)?;
+    let audience = audience(insight, context.test_account_filters, &identity, insight.sampling.as_ref(), &mut parameters)?;
+    let filters = format!("{filters}{audience}");
     let source = plan.source(&identity, &mut parameters, insight.sampling.as_ref())?;
     let unit = CalendarUnit::from(retention.unit);
     let bucket = bucket_ms("ts", unit);
@@ -555,6 +553,8 @@ fn compile_stickiness(
         date_windows(&insight.date_range, now, false, &mut parameters)?;
     let event = actor_query(&stickiness.event, definitions, &identity, &mut parameters)?;
     let filters = predicates(&insight.filters, &identity, insight.sampling.as_ref(), &mut parameters)?;
+    let audience = audience(insight, context.test_account_filters, &identity, insight.sampling.as_ref(), &mut parameters)?;
+    let filters = format!("{filters}{audience}");
     let source = plan.source(&identity, &mut parameters, insight.sampling.as_ref())?;
     let unit = CalendarUnit::from(insight.interval);
     let bucket = bucket_ms("ts", unit);
@@ -597,6 +597,8 @@ fn compile_lifecycle(
         date_windows(&insight.date_range, now, false, &mut parameters)?;
     let event = actor_query(&lifecycle.event, definitions, &identity, &mut parameters)?;
     let filters = predicates(&insight.filters, &identity, insight.sampling.as_ref(), &mut parameters)?;
+    let audience = audience(insight, context.test_account_filters, &identity, insight.sampling.as_ref(), &mut parameters)?;
+    let filters = format!("{filters}{audience}");
     let source = plan.source(&identity, &mut parameters, insight.sampling.as_ref())?;
     let unit = CalendarUnit::from(insight.interval);
     let bucket = bucket_ms("ts", unit);

@@ -8,6 +8,7 @@
 //! - [`replay`]: the KEK map and session state shared by ingest and the API.
 //! - [`redact`]: the redaction floor applied before any data is stored.
 
+pub mod bots;
 pub mod identity;
 pub mod ingested;
 pub mod redact;
