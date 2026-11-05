@@ -220,7 +220,7 @@ async fn membership(
         "SELECT actor, toUInt8(cityHash64({{project:String}}, actor) % 1000000 < {slots}) AS kept \
          FROM (SELECT arrayJoin([{listed}]) AS actor)"
     );
-    let mut query = admin
+    let query = admin
         .query(&sql)
         .with_setting("param_project", project);
     let rows: Vec<Membership> = query.fetch_all().await.unwrap();
@@ -315,6 +315,7 @@ async fn real_clickhouse_actor_sampling_extrapolates_every_kind() {
         ones.series.iter().map(series_sum).collect::<Vec<_>>()
     );
     // 40 actors × 2 views, plus the anonymous view, across two days.
+    eprintln!("{}", serde_json::to_string_pretty(&exact).unwrap());
     assert_close(series_sum(&exact.series[0]), 82.0);
 
     let compiled = compile(&with_factor(trends(true), Some(FACTOR)), context(&project)).unwrap();
