@@ -401,7 +401,7 @@ fn compile_paths(
         "SELECT pos, label, leadInFrame(toNullable(label), 1) OVER (PARTITION BY session_id ORDER BY pos ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS next_label FROM (\n{path}\n)"
     );
     let sql = format!(
-        "SELECT toUInt32(pos) AS step_index, label, if(pos = {max}, if(any(next_label) IS NULL, NULL, ''), any(next_label)) AS target, count() AS sessions FROM (\n{linked}\n) WHERE pos <= {max} GROUP BY step_index, label ORDER BY step_index, label"
+        "SELECT toUInt32(pos) AS step_index, label, if(pos = {max}, if(any(next_label) IS NULL, NULL, ''), any(next_label)) AS target, count() AS sessions FROM (\n{linked}\n) WHERE pos <= {max} GROUP BY pos, label ORDER BY step_index, label"
     );
     Ok(CompiledPaths {
         sql,

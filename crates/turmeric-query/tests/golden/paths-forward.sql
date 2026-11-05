@@ -14,4 +14,4 @@ SELECT session_id, ts, uuid, event, JSONExtractString(properties, '$pathname') A
 )
 ) WHERE anchor_run > 0 AND run >= anchor_run
 )
-) WHERE pos <= {p12:UInt32} GROUP BY step_index, label ORDER BY step_index, label
+) WHERE pos <= {p12:UInt32} GROUP BY pos, label ORDER BY step_index, label
