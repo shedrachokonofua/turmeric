@@ -104,11 +104,11 @@ fn body(shape: &str, tokens: usize) -> String {
     let input = MAX_MAP_BYTES;
     let string_cap = MAX_OWNED_STRING_BYTES;
     match shape {
-        // The worst body: 74,997 one-member objects (149,994 element units) plus
-        // five root members, tokens on their own lines, and `sourcesContent`
-        // filling the rest of the string budget.
+        // The worst body: 74,996 one-member objects (149,992 element units), a
+        // one-element `sources` array and six root members: 149,999 units.
+        // Tokens on their own lines, `sourcesContent` filling the string budget.
         "worst" => {
-            let objects = 74_997;
+            let objects = 74_996;
             let mappings = tokens_per_line(tokens);
             let fill = string_cap
                 .saturating_sub(mappings.len() + 4)

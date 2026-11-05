@@ -764,7 +764,11 @@ impl<'de> Visitor<'de> for RootValue<'_> {
     fn visit_str<E: de::Error>(self, value: &str) -> Result<(), E> {
         let budget = self.0;
         budget.root_bytes = value.len();
-        spend(&mut budget.string_bytes, value.len(), MAX_OWNED_STRING_BYTES)
+        spend(
+            &mut budget.string_bytes,
+            value.len(),
+            MAX_OWNED_STRING_BYTES,
+        )
     }
 }
 
@@ -1245,9 +1249,10 @@ mod tests {
     }
 
     /// One mapping, one short source, and `sourceRoot` long enough that the
-    /// parser's prefixed copy of every source would dominate memory.
+    /// parser's prefixed copy of every source (the root times 128) dominates
+    /// memory while the root itself stays small.
     fn map_with_bloated_source_root() -> Vec<u8> {
-        let root = "x".repeat(1_048_576);
+        let root = "x".repeat(32_768);
         let mut sources = String::from(r#""app.js""#);
         for _ in 0..127 {
             sources.push_str(r#","""#);
@@ -1268,12 +1273,12 @@ mod tests {
         assert_eq!(&*entry.sources[0], "app.js");
         assert!(entry.names.is_empty());
         let original = entry.original(&entry.tokens[0]).expect("mapped");
-        assert_eq!(original.source, format!("{}/app.js", "x".repeat(1_048_576)));
+        assert_eq!(original.source, format!("{}/app.js", "x".repeat(32_768)));
         assert_eq!((original.line, original.column), (1, 1));
         assert!(original.function.is_none());
         // The root is retained once, not once per source.
         assert!(
-            entry.bytes < 1_048_576 + 4096,
+            entry.bytes < 32_768 + 4096,
             "{} accounted bytes",
             entry.bytes
         );
