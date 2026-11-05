@@ -519,7 +519,10 @@ fn parse(key: String, bytes: &[u8]) -> Result<Entry, Reason> {
 /// - [`MAX_MAP_ELEMENTS`]: array elements and object members outside `mappings`;
 /// - [`MAX_MAP_TOKENS`]: `,` and `;` separators in the top-level `mappings`;
 /// - [`MAX_OWNED_STRING_BYTES`]: bytes of the strings sourcemap copies, which are
-///   `sourceRoot`, `sources`, `names`, `sourcesContent` and `mappings`.
+///   `sourceRoot`, `sources`, `names`, `sourcesContent` and `mappings`, and the
+///   product of the `sourceRoot` length and the `sources` count, because
+///   sourcemap prefixes every relative source with the root before `parse` can
+///   clear it.
 ///
 /// sourcemap 9.3.2's `decode_regular` reserves `matches(',' or ';').count() + 10`
 /// `RawToken`s (28 bytes) before any segment is validated, and its serde pass
@@ -539,6 +542,7 @@ fn check_map_elements(bytes: &[u8]) -> Result<(), Reason> {
     if budget.elements > MAX_MAP_ELEMENTS
         || budget.separators > MAX_MAP_TOKENS
         || budget.string_bytes > MAX_OWNED_STRING_BYTES
+        || budget.root_bytes.saturating_mul(budget.sources_count) > MAX_OWNED_STRING_BYTES
     {
         return Err(Reason::OversizedMap);
     }
@@ -556,6 +560,11 @@ struct Budget {
     /// Bytes of owned strings: `sourceRoot`, `sources`, `names`,
     /// `sourcesContent` and `mappings`.
     string_bytes: usize,
+    /// Bytes of `sourceRoot`, and the number of `sources` elements. sourcemap
+    /// prefixes every relative source with the root before `parse` can clear
+    /// it, so their product is bounded too.
+    root_bytes: usize,
+    sources_count: usize,
 }
 
 /// Walks the top-level object. Every member costs an element unit. `mappings`
@@ -577,12 +586,12 @@ impl<'de> Visitor<'de> for RootVisitor<'_> {
             spend::<A::Error>(&mut budget.elements, 1, MAX_MAP_ELEMENTS)?;
             match &*key {
                 "mappings" => map.next_value_seed(MappingsValue(&mut *budget))?,
-                "sourceRoot" | "sources" | "names" | "sourcesContent" => {
-                    map.next_value_seed(Element {
-                        budget: &mut *budget,
-                        owned: true,
-                    })?
-                }
+                "sourceRoot" => map.next_value_seed(RootValue(&mut *budget))?,
+                "sources" => map.next_value_seed(SourcesValue(&mut *budget))?,
+                "names" | "sourcesContent" => map.next_value_seed(Element {
+                    budget: &mut *budget,
+                    owned: true,
+                })?,
                 "sections" | "x_facebook_sources" => map.next_value_seed(MustBeNull)?,
                 _ => map.next_value_seed(Element {
                     budget: &mut *budget,
@@ -725,6 +734,75 @@ impl<'de> Visitor<'de> for MustBeNull {
     }
 
     fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+        Ok(())
+    }
+}
+
+/// The `sourceRoot` value: its bytes are owned, and its length is recorded so
+/// the per-source prefix copies can be bounded. `null` reads as no root.
+struct RootValue<'a>(&'a mut Budget);
+
+impl<'de> DeserializeSeed<'de> for RootValue<'_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for RootValue<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("a sourceRoot string")
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<(), E> {
+        let budget = self.0;
+        budget.root_bytes = value.len();
+        spend(&mut budget.string_bytes, value.len(), MAX_OWNED_STRING_BYTES)
+    }
+}
+
+/// The `sources` value: each element is an owned string and counts towards the
+/// `sourceRoot` prefix bound. `null` reads as no sources.
+struct SourcesValue<'a>(&'a mut Budget);
+
+impl<'de> DeserializeSeed<'de> for SourcesValue<'_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for SourcesValue<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("a sources array")
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        let budget = self.0;
+        while seq
+            .next_element_seed(Element {
+                budget: &mut *budget,
+                owned: true,
+            })?
+            .is_some()
+        {
+            budget.sources_count += 1;
+            spend::<A::Error>(&mut budget.elements, 1, MAX_MAP_ELEMENTS)?;
+        }
         Ok(())
     }
 }
@@ -1274,6 +1352,26 @@ mod tests {
         );
         assert_eq!(
             check_map_elements(body(MAX_OWNED_STRING_BYTES + 1).as_bytes()),
+            Err(Reason::OversizedMap)
+        );
+    }
+
+    /// sourcemap prefixes every relative source with `sourceRoot` before `parse`
+    /// can clear it, so a root that fits can still overflow when multiplied by
+    /// the sources count.
+    #[test]
+    fn owned_string_check_bounds_root_prefix_copies() {
+        let body = |root: usize, sources: usize| {
+            let list = vec![r#""a""#; sources].join(",");
+            format!(
+                r#"{{"version":3,"sourceRoot":"{}","sources":[{list}],"mappings":""}}"#,
+                "r".repeat(root)
+            )
+        };
+        // 1,024 sources times a 4,096-byte root is exactly the string budget.
+        assert_eq!(check_map_elements(body(4096, 1024).as_bytes()), Ok(()));
+        assert_eq!(
+            check_map_elements(body(4097, 1024).as_bytes()),
             Err(Reason::OversizedMap)
         );
     }

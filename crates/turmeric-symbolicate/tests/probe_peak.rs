@@ -85,12 +85,18 @@ fn repeat_join(item: &str, count: usize, separator: &str) -> String {
     out
 }
 
-/// Tokens `n` on one line (`A,A,...`) or one per line (`A;A;...`).
-fn tokens_line(n: usize, separator: char) -> String {
-    if n == 1 {
-        return "A".into();
+/// Tokens `n`, each on its own line (worst per token: one `Line` each).
+fn tokens_per_line(n: usize) -> String {
+    if n == 0 {
+        return String::new();
     }
-    let mut text = repeat_join("A", n, &separator.to_string());
+    let mut text = String::with_capacity(2 * n - 1);
+    for index in 0..n {
+        if index > 0 {
+            text.push(';');
+        }
+        text.push('A');
+    }
     text
 }
 
@@ -98,62 +104,42 @@ fn body(shape: &str, tokens: usize) -> String {
     let input = MAX_MAP_BYTES;
     let string_cap = MAX_OWNED_STRING_BYTES;
     match shape {
-        // One-field tokens on one line: `n - 1` commas.
-        "tokens_comma" => format!(
-            r#"{{"version":3,"sources":["a.js"],"names":[],"mappings":"{}"}}"#,
-            tokens_line(tokens, ',')
-        ),
-        // One-field tokens on their own lines: `n - 1` semicolons, 2 bytes each.
-        "tokens_lines" => format!(
-            r#"{{"version":3,"sources":["a.js"],"names":[],"mappings":"{}"}}"#,
-            tokens_line(tokens, ';')
-        ),
-        // 4-field tokens on their own lines: 5 bytes each.
-        "tokens_sources" => format!(
-            r#"{{"version":3,"sources":["a.js"],"names":[],"mappings":"{}"}}"#,
-            repeat_join("AAAA", tokens, ";")
-        ),
-        // 5-field tokens on their own lines: 6 bytes each.
-        "tokens_named" => format!(
-            r#"{{"version":3,"sources":["a.js"],"names":["n"],"mappings":"{}"}}"#,
-            repeat_join("AAAAA", tokens, ";")
-        ),
-        // `tokens` separators plus a sourcesContent string that fills the
-        // owned-string budget.
-        "tokens_and_string" => {
-            let text = tokens_line(tokens, ',');
+        // The worst body: 74,997 one-member objects (149,994 element units) plus
+        // five root members, tokens on their own lines, and `sourcesContent`
+        // filling the rest of the string budget.
+        "worst" => {
+            let objects = 74_997;
+            let mappings = tokens_per_line(tokens);
             let fill = string_cap
-                .saturating_sub(text.len() + 64)
-                .min(input.saturating_sub(text.len() + 200));
+                .saturating_sub(mappings.len() + 4)
+                .min(input.saturating_sub(9 * objects + mappings.len() + 200));
             format!(
-                r#"{{"version":3,"sources":["a.js"],"sourcesContent":["{}"],"names":[],"mappings":"{text}"}}"#,
+                r#"{{"version":3,"x":[{}],"sources":["a.js"],"sourcesContent":["{}"],"names":[],"mappings":"{mappings}"}}"#,
+                repeat_join(r#"{"a":0}"#, objects, ","),
                 "s".repeat(fill)
             )
         }
-        // 150,000 distinct referenced sources plus a long sourceRoot.
-        "sources_and_root" => {
+        // Tokens alone, each on its own line.
+        "tokens_lines" => format!(
+            r#"{{"version":3,"sources":["a.js"],"names":[],"mappings":"{}"}}"#,
+            tokens_per_line(tokens)
+        ),
+        // A 4 MiB string plus the token budget.
+        "tokens_and_string" => {
+            let mappings = tokens_per_line(tokens);
+            let fill = string_cap.saturating_sub(mappings.len() + 4);
+            format!(
+                r#"{{"version":3,"sources":["a.js"],"sourcesContent":["{}"],"names":[],"mappings":"{mappings}"}}"#,
+                "s".repeat(fill)
+            )
+        }
+        // A long root next to many sources: bounded by root times count.
+        "root_and_sources" => {
             let sources = repeat_join(r#""a""#, 149_000, ",");
             let root = "r".repeat(string_cap.saturating_sub(sources.len() + 64));
             format!(
                 r#"{{"version":3,"sourceRoot":"{root}","sources":[{sources}],"names":[],"mappings":"AAAA"}}"#
             )
-        }
-        // The full worst case: tokens, a 150,000-element sources array, and a
-        // string that fills what the other two leave of the string budget.
-        "worst" => {
-            let sources = repeat_join(r#""a""#, 149_000, ",");
-            let room = string_cap.saturating_sub(sources.len() + 64);
-            let tokens_text = tokens_line(tokens, ',');
-            if tokens_text.len() >= room {
-                format!(
-                    r#"{{"version":3,"sources":[{sources}],"names":[],"mappings":"{tokens_text}"}}"#
-                )
-            } else {
-                let root = "r".repeat(room - tokens_text.len());
-                format!(
-                    r#"{{"version":3,"sourceRoot":"{root}","sources":[{sources}],"names":[],"mappings":"{tokens_text}"}}"#
-                )
-            }
         }
         other => panic!("unknown shape {other}"),
     }
@@ -189,32 +175,35 @@ async fn measure(shape: &str, tokens: usize) {
         .await;
     let peak = PEAK.load(Relaxed).saturating_sub(base);
     let frame = &result.frames[0];
+    // baseline 25.15 + 8 MiB cache + body + parse peak
+    let total = 25.15 + 8.0 + len as f64 / 1048576.0 + peak as f64 / 1048576.0;
     println!(
-        "probe shape={shape} tokens={tokens} body_mib={:.2} peak_mib={:.2} reason={:?} mapped={} cache_bytes={}",
+        "probe shape={shape} tokens={tokens} body_mib={:.2} peak_mib={:.2} total_mib={:.2} reason={:?} cache_bytes={}",
         len as f64 / 1048576.0,
         peak as f64 / 1048576.0,
+        total,
         frame.reason,
-        frame.original.is_some(),
         symbolicator.cache_bytes(),
     );
 }
 
 #[tokio::test]
 async fn peak_by_shape() {
-    println!(
-        "probe token_cap={MAX_MAP_TOKENS} string_cap={MAX_OWNED_STRING_BYTES}"
-    );
-    for tokens in [MAX_MAP_TOKENS, 1_250_000, 750_000, 500_000] {
-        measure("tokens_comma", tokens).await;
+    println!("probe token_cap={MAX_MAP_TOKENS} string_cap={MAX_OWNED_STRING_BYTES}");
+    measure("root_and_sources", 1).await;
+    for tokens in [
+        MAX_MAP_TOKENS,
+        1_500_000,
+        1_000_000,
+        750_000,
+        650_000,
+        600_000,
+        550_000,
+        500_000,
+    ] {
+        measure("tokens_lines", tokens).await;
     }
-    for shape in ["tokens_lines", "tokens_sources", "tokens_named"] {
-        measure(shape, (MAX_OWNED_STRING_BYTES / 6).min(MAX_MAP_TOKENS)).await;
-    }
-    for tokens in [MAX_MAP_TOKENS, 750_000, 500_000] {
-        measure("tokens_and_string", tokens).await;
-    }
-    measure("sources_and_root", 1).await;
-    for tokens in [MAX_MAP_TOKENS, 750_000, 500_000] {
+    for tokens in [750_000, 650_000, 600_000, 550_000, 500_000, 400_000] {
         measure("worst", tokens).await;
     }
 }
