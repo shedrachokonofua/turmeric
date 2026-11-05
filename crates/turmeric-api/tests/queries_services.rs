@@ -455,7 +455,9 @@ async fn invalid_and_unsupported_insights_are_400_problems_and_queue_nothing() {
 
     let mut wrong_version = trends("view");
     wrong_version["version"] = json!(2);
-    let retention = json!({
+    // Retention compiles; group aggregation stays Unsupported while there is no
+    // group store, so the document is valid and the compiler refuses it.
+    let grouped_retention = json!({
         "version": 1,
         "date_range": {"type": "relative", "count": 7, "unit": "day"},
         "interval": "day",
@@ -464,7 +466,7 @@ async fn invalid_and_unsupported_insights_are_400_problems_and_queue_nothing() {
             "start": {"source": "event", "name": "view"},
             "returning": {"source": "event", "name": "view"},
             "unit": "day",
-            "aggregation": {"by": "person"}
+            "aggregation": {"by": "group", "group_type": "company"}
         }
     });
     let missing_definition = json!({
@@ -476,7 +478,7 @@ async fn invalid_and_unsupported_insights_are_400_problems_and_queue_nothing() {
     let cases = [
         ("not json".to_owned(), "invalid-json"),
         (wrong_version.to_string(), "unsupported-version"),
-        (retention.to_string(), "unsupported-feature"),
+        (grouped_retention.to_string(), "unsupported-feature"),
         (missing_definition.to_string(), "unknown-definition"),
     ];
     for (body, code) in cases {
