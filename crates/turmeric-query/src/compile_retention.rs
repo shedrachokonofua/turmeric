@@ -224,7 +224,7 @@ impl CompiledStickiness {
                 "stickiness query returned no row".to_owned(),
             ));
         };
-        let buckets = row
+        let mut buckets: Vec<StickinessBucket> = row
             .periods
             .into_iter()
             .zip(row.persons)
@@ -233,18 +233,15 @@ impl CompiledStickiness {
                 persons,
             })
             .collect();
+        if let Some(sampling) = &self.sampling {
+            for bucket in &mut buckets {
+                bucket.persons = sampling.scale_count(bucket.persons);
+            }
+        }
         Ok((
             StickinessResult {
                 intervals: row.intervals,
-                buckets: {
-                    let mut buckets = buckets;
-                    if let Some(sampling) = &self.sampling {
-                        for bucket in &mut buckets {
-                            bucket.persons = sampling.scale_count(bucket.persons);
-                        }
-                    }
-                    buckets
-                },
+                buckets,
                 sampling: self.sampling.clone(),
             },
             read_rows,

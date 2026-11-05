@@ -50,7 +50,7 @@ pub struct SamplingEstimate {
     /// Hash slots the predicate kept. Always at least 1.
     pub kept_slots: u64,
     /// `actor`. Event rows of one actor are kept or dropped together.
-    pub method: &'static str,
+    pub method: String,
 }
 
 impl SamplingEstimate {
@@ -65,7 +65,7 @@ impl SamplingEstimate {
             requested_factor: factor,
             effective_factor: kept_slots as f64 / SAMPLE_SLOTS as f64,
             kept_slots,
-            method: "actor",
+            method: "actor".to_owned(),
         })
     }
 
