@@ -230,9 +230,9 @@ fn series_sum(series: &turmeric_query::SeriesResult) -> f64 {
     series.buckets.iter().map(|bucket| number(&bucket.value)).sum()
 }
 
-fn assert_close(actual: f64, expected: f64) {
+fn assert_close(label: &str, actual: f64, expected: f64) {
     let tolerance = (expected.abs() * 1e-6).max(1e-6);
-    assert!((actual - expected).abs() <= tolerance, "{actual} != {expected}");
+    assert!((actual - expected).abs() <= tolerance, "{label}: {actual} != {expected}");
 }
 
 fn scale(count: f64, estimate: &SamplingEstimate) -> f64 {
@@ -307,7 +307,7 @@ async fn real_clickhouse_actor_sampling_extrapolates_every_kind() {
         ones.series.iter().map(series_sum).collect::<Vec<_>>()
     );
     // 40 actors × 2 views, plus one anonymous view.
-    assert_close(series_sum(&exact.series[0]), 81.0);
+    assert_close("exact views", series_sum(&exact.series[0]), 81.0);
 
     let compiled = compile(&with_factor(trends(true), Some(FACTOR)), context(&project)).unwrap();
     assert!(!compiled.sql().contains("SAMPLE "), "sampling is an actor predicate");
@@ -331,16 +331,16 @@ async fn real_clickhouse_actor_sampling_extrapolates_every_kind() {
         .map(|n| n * 2.0)
         .sum::<f64>()
         + if anon_kept { 9.0 } else { 0.0 };
-    assert_close(series_sum(&sampled.series[0]), scale(views, &estimate));
-    assert_close(series_sum(&sampled.series[1]), scale(actor_count, &estimate));
-    assert_close(series_sum(&sampled.series[2]), scale(sessions, &estimate));
-    assert_close(series_sum(&sampled.series[3]), scale(sum_n, &estimate));
+    assert_close("views", series_sum(&sampled.series[0]), scale(views, &estimate));
+    assert_close("actors", series_sum(&sampled.series[1]), scale(actor_count, &estimate));
+    assert_close("sessions", series_sum(&sampled.series[2]), scale(sessions, &estimate));
+    assert_close("sum", series_sum(&sampled.series[3]), scale(sum_n, &estimate));
     // The average is the sample mean. Scaling it would double-count the factor.
-    assert_close(number(&sampled.series[4].buckets[0].value), sum_n / views);
+    assert_close("avg", number(&sampled.series[4].buckets[0].value), sum_n / views);
 
     let QueryResult::Trends(ratio) = execute(&with_factor(ratio(), Some(FACTOR)), &project, &reader).await else { panic!("ratio") };
     let buys = people.len() as f64 + if anon_kept { 1.0 } else { 0.0 };
-    assert_close(number(&ratio.series[0].buckets[0].value), buys / views);
+    assert_close("ratio", number(&ratio.series[0].buckets[0].value), buys / views);
 
     let QueryResult::Funnels(funnel) = execute(&with_factor(funnel(), Some(FACTOR)), &project, &reader).await else { panic!("funnel") };
     let converted = people.len() as u64 + u64::from(anon_kept);
