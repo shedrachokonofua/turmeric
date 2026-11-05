@@ -176,12 +176,7 @@ fn unsupported_funnel_options_fail_explicitly() {
             json!({"n": 3, "other": "other"}),
             "top-N without breakdown",
         ),
-        (
-            "filter_test_accounts",
-            json!(true),
-            "test account filtering",
-        ),
-        ("bots", json!("exclude"), "bot filtering"),
+
     ] {
         let mut document = serde_json::to_value(main_funnel("ordered")).unwrap();
         let mut target = &mut document;
@@ -192,6 +187,57 @@ fn unsupported_funnel_options_fail_explicitly() {
         let input: Insight = serde_json::from_value(document).unwrap();
         assert_eq!(unsupported(&input), feature, "{path}");
     }
+
+    // Bots and test-account exclusion share the guarded event read. An empty
+    // project list excludes nobody; the document never supplies the filters.
+    let mut excluded = serde_json::to_value(main_funnel("ordered")).unwrap();
+    excluded["bots"] = json!("exclude");
+    let excluded: Insight = serde_json::from_value(excluded).unwrap();
+    let compiled = compile(&excluded, context("project-a")).unwrap();
+    assert!(
+        compiled
+            .parameters()
+            .iter()
+            .any(|(_, value)| matches!(value, Parameter::String(text) if text == "$bot")),
+        "exclude must bind the bot flag"
+    );
+    let mut only = serde_json::to_value(main_funnel("ordered")).unwrap();
+    only["bots"] = json!("only");
+    let only: Insight = serde_json::from_value(only).unwrap();
+    assert!(
+        compile(&only, context("project-a"))
+            .unwrap()
+            .parameters()
+            .iter()
+            .any(|(_, value)| matches!(value, Parameter::String(text) if text == "$bot"))
+    );
+    let mut filter = serde_json::to_value(main_funnel("ordered")).unwrap();
+    filter["filter_test_accounts"] = json!(true);
+    let filter: Insight = serde_json::from_value(filter).unwrap();
+    let empty = compile(&filter, context("project-a")).unwrap();
+    assert!(
+        !empty
+            .parameters()
+            .iter()
+            .any(|(_, value)| matches!(value, Parameter::String(text) if text == "email")),
+        "an empty project list excludes nobody"
+    );
+    let filters = [serde_json::from_value(json!({
+        "source": "event",
+        "key": "email",
+        "operator": "is",
+        "values": [{"type": "string", "value": "qa@example.test"}]
+    }))
+    .unwrap()];
+    let mut ctx = context("project-a");
+    ctx.test_account_filters = &filters;
+    let compiled = compile(&filter, ctx).unwrap();
+    assert!(
+        compiled.parameters().iter().any(|(_, value)| {
+            matches!(value, Parameter::String(text) if text == "email" || text == "qa@example.test")
+        }),
+        "the project's test-account filter must reach the funnel read"
+    );
 
     // An exclusion that names a step event would always drop its own gap.
     let mut document = serde_json::to_value(main_funnel("ordered")).unwrap();
