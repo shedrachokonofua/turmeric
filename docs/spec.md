@@ -2208,10 +2208,14 @@ no native surface yet; a native descriptor never weakens or widens it.
   repetition that is not canonical decimal (`{1, 6}`, `{01}`), which RE2 reads as
   literal text; a capture name outside ASCII letters, digits and `_`; a repetition
   of a repetition; a count above 1000; and nested counts whose product exceeds 1000.
-  It also refuses a backslash other than `\0`..`\9` or `\\` in an alias, an alias
-  group the pattern does not define (groups are counted in the parsed pattern, named
-  groups included), `max_steps` outside 1..=20, and more than 32 cleaning rules or
-  endpoint patterns. The pattern must also parse as Rust regex syntax, so the accepted
+  It also refuses a backslash other than `\0`..`\9` or `\\` in an alias — a
+  trailing backslash, or a pair before anything but a digit, included — an alias
+  group the pattern does not define (groups are counted in the parsed pattern,
+  named groups included), `max_steps` outside 1..=20, and more than 32 cleaning
+  rules or endpoint patterns. A group reference is found the way the engine
+  scans a replacement: every byte, so a backslash before a digit names that
+  group even after another backslash (`\\1` names group 1, `\\0` the whole
+  match). The pattern must also parse as Rust regex syntax, so the accepted
   set is narrower than RE2's (for example `\Q..\E` is refused). Matching is RE2's
   (`\d`, `\w`, `\s` and `\b` are ASCII there). The check is syntactic: RE2's
   compiled-size cap is not modelled, so a very large pattern can still fail the
@@ -2227,9 +2231,10 @@ no native surface yet; a native descriptor never weakens or widens it.
   from `turmeric.endpoint_patterns` FINAL, guarded by the project, through the
   shared `References` / `resolve` path; a tombstoned anchor is `deleted-definition`
   and an unknown one is `unknown-definition`. The statement never names the table.
-  Definitions: each entry in `endpoint_patterns` is the pattern text itself and is
-  applied whether or not the project has saved it, so the list does not read the
-  mirror.
+  Definitions: every entry in `endpoint_patterns` is read from the same mirror.
+  A live latest version applies; a tombstoned latest version retires the name
+  and applies nothing; a name with no row at all is its own pattern text and
+  applies as written.
   Filters, the date range, the project timezone and the structural guard are the
   shared helpers. Top-N, sampling, bot and test-account filtering are Unsupported.
   Result: `QueryResult::Paths(PathsResult)`, serialized without an envelope as
@@ -2240,17 +2245,20 @@ no native surface yet; a native descriptor never weakens or widens it.
   {index, label}, sessions}`, one per (source position, source label, next label)
   with at least one session, emitted only from positions below `max_steps`. Nodes
   sort by position then label; edges by source position, source label, then target
-  label. The statement returns one row per (position, label, next label) below
-  `max_steps`, and one row per label at `max_steps`, where the next label only
-  distinguishes a continuation from a drop-off, so a wide tail cannot grow the
-  result. The edge counts and drop-offs are computed in ClickHouse and Rust only
-  folds them; a result above 100,000 rows fails with a query error, as funnels do.
-  Real-service acceptance is `crates/turmeric-query/tests/paths.rs`: golden forward
-  and reverse SQL, exact nodes and edges for forward, reverse, end and start stops,
-  cleaning that merges two user URLs, an inline endpoint pattern applied with no
-  saved row, a saved endpoint anchor beside a tombstoned one, cleaning of an
-  endpoint label, `max_steps` truncation, duplicate collapse, a hostile path value,
-  an empty anchor, project B isolation including its own endpoint anchors, guard
+  label. Below `max_steps` the statement returns one row per (position, label,
+  next label); at `max_steps` it returns a label's drop-offs and continuations
+  as two counted rows, never one row per continuation, so a wide tail cannot
+  grow the result and every session that reached the position is counted. The
+  edge counts and drop-offs are computed in ClickHouse and Rust only folds
+  them; a result above 100,000 rows, or above 256 KiB of decoded labels, fails
+  with a query error, as funnels do. Real-service acceptance is
+  `crates/turmeric-query/tests/paths.rs`: golden forward and reverse SQL, exact
+  nodes and edges for forward, reverse, end and start stops, cleaning that
+  merges two user URLs, a mirrored live pattern applied and a tombstoned one
+  ignored beside an inline pattern with no saved row, a saved endpoint anchor,
+  cleaning of an endpoint label, `max_steps` truncation counting every session
+  that reached the last position, duplicate collapse, a hostile path value, an
+  empty anchor, project B isolation including its own endpoint rows, guard
   inspection, and validation of hostile regexes and aliases.
 
 - **Query execution** (M5-13b). The API role's `turmeric api` process runs the

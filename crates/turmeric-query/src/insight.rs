@@ -457,7 +457,8 @@ pub struct Paths {
     /// Cleaning rules, applied in order to page paths and endpoint labels.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cleaning: Vec<PathCleaning>,
-    /// Inline endpoint patterns that collapse matching URLs to one node.
+    /// Endpoint patterns by name: a live mirrored version applies, a tombstoned
+    /// one is ignored, and a name with no row is its own pattern text.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub endpoint_patterns: Vec<String>,
     /// How many steps to follow from the anchor.

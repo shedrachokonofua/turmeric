@@ -321,20 +321,27 @@ fn check_path_pattern(index: usize, pattern: &str) -> Result<u32, InsightError> 
     Ok(groups)
 }
 
-/// The group numbers an RE2 rewrite names, or `None` when the alias holds a
-/// backslash RE2 rejects: only `\0`..`\9` and `\\` are valid.
+/// The group numbers ClickHouse's replacement names, or `None` when the alias
+/// holds a backslash it refuses. The engine scans every byte: a backslash
+/// before a digit is a substitution wherever it appears, `\\` notwithstanding,
+/// so `\\1` names group 1 and `\0` the whole match. A backslash before
+/// anything but a digit or another backslash, or a trailing one, is refused;
+/// the engine would run those as identity escapes.
 fn alias_references(alias: &str) -> Option<Vec<u32>> {
+    let bytes = alias.as_bytes();
     let mut groups = Vec::new();
-    let mut chars = alias.chars();
-    while let Some(next) = chars.next() {
-        if next != '\\' {
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] != b'\\' {
+            index += 1;
             continue;
         }
-        match chars.next()? {
-            '\\' => {}
-            digit @ '0'..='9' => groups.push(digit.to_digit(10)?),
+        match bytes.get(index + 1)? {
+            digit @ b'0'..=b'9' => groups.push((digit - b'0') as u32),
+            b'\\' => {}
             _ => return None,
         }
+        index += 1;
     }
     Some(groups)
 }

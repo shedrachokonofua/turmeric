@@ -123,7 +123,7 @@ fn landing_definitions() -> Definitions {
 fn landing_paths() -> Value {
     let mut paths = forward(url("/landing"), 2);
     paths["cleaning"] = user_cleaning();
-    paths["endpoint_patterns"] = json!(["/orders/*", "/old/*"]);
+    paths["endpoint_patterns"] = json!(["/orders/*", "/old/*", "/inline/*"]);
     paths
 }
 
@@ -195,18 +195,9 @@ fn structural_project_guards_and_no_raw_values() {
 
 #[test]
 fn endpoint_mirror_read_is_guarded_final_and_keeps_tombstones_for_classification() {
-    // Inline patterns are text, so a path with only those reads no mirror.
+    // Every listed pattern and every endpoint anchor is read from the mirror
+    // with FINAL, tombstones kept for classification, the project bound.
     let references = References::of_insight(&insight(landing_paths(), json!([]))).unwrap();
-    let reads = mirror_reads(&references, "project-a");
-    assert!(
-        !reads.iter().any(|read| read.table == "endpoint_patterns"),
-        "an inline pattern must not read the mirror"
-    );
-
-    // An endpoint anchor names a saved definition and is read with FINAL,
-    // tombstones kept for classification, the project bound.
-    let anchored = insight(forward(endpoint("/orders/*"), 2), json!([]));
-    let references = References::of_insight(&anchored).unwrap();
     let reads = mirror_reads(&references, "project-a");
     let read = reads
         .iter()
@@ -226,6 +217,15 @@ fn endpoint_mirror_read_is_guarded_final_and_keeps_tombstones_for_classification
             .any(|(name, value)| name == "project"
                 && value == &Parameter::String("project-a".into()))
     );
+    for pattern in ["/orders/*", "/old/*", "/inline/*"] {
+        assert!(
+            read.parameters
+                .iter()
+                .any(|(_, value)| value == &Parameter::String(pattern.into())),
+            "{pattern} is not collected"
+        );
+        assert!(!read.sql.contains(pattern), "{pattern} entered the SQL text");
+    }
     // The project is bound, never written into the text.
     assert!(!read.sql.contains("project-a"));
 }
@@ -283,7 +283,8 @@ fn definition_errors_are_typed() {
             .any(|(_, parameter)| parameter == &Parameter::String("/nope/*".into())),
         "an inline pattern applies without a saved row"
     );
-    // A tombstoned row does not retire an inline pattern either.
+    // A tombstoned latest version retires a listed name: it applies nothing
+    // and is not an error.
     let retired = compile_with(
         &listed("/old/*"),
         context("project-a"),
@@ -291,11 +292,11 @@ fn definition_errors_are_typed() {
     )
     .unwrap();
     assert!(
-        retired
+        !retired
             .parameters()
             .iter()
             .any(|(_, parameter)| parameter == &Parameter::String("/old/*".into())),
-        "a tombstoned row does not retire an inline pattern"
+        "a tombstoned pattern must not be applied"
     );
     // A pattern that is not an absolute path can never match a pathname.
     assert!(matches!(
@@ -373,8 +374,14 @@ fn validation_bounds_steps_rules_and_regexes_as_re2() {
     assert_eq!(rule("a{1001}", "x"), "path-pattern", "repeat above RE2");
     assert_eq!(rule("a{1,1001}", "x"), "path-pattern", "repeat above RE2");
     assert_eq!(rule("a{1000}", "x"), "valid");
-    assert_eq!(rule("/a", "x\\y"), "path-alias", "RE2 rejects \\y");
-    assert_eq!(rule("/a", "x\\\\y"), "valid", "an escaped backslash");
+    assert_eq!(rule("/a", "x\\y"), "path-alias", "refused escape");
+    // ClickHouse scans every byte: `\\1` names group 1 even after another
+    // backslash, so a zero-capture pattern refuses it and a one-capture one
+    // accepts it. A backslash pair before anything else is still refused.
+    assert_eq!(rule("/a", "x\\\\y"), "path-alias", "pair before a letter");
+    assert_eq!(rule("/a", "\\\\1"), "path-alias-group", "pair before a group");
+    assert_eq!(rule("(a)", "\\\\1"), "valid", "pair before a group it defines");
+    assert_eq!(rule("/a", "\\\\0"), "valid", "pair before the whole match");
     assert_eq!(rule("/a", "\\1"), "path-alias-group");
     for pattern in [
         r"(?x) /user/ ([0-9]+)",
@@ -645,6 +652,7 @@ fn project_a_landing(a: &str) -> Vec<Seed> {
         ("l3", 120, "/orders/10", "/checkout"),
         ("l4", 130, "/orders/11", "/checkout"),
         ("l5", 140, "/old/7", "/pricing"),
+        ("l6", 150, "/inline/x", "/checkout"),
     ] {
         rows.push(page(a, session, base, "/landing", 0));
         rows.push(page(a, session, base + 1, second, 10));
@@ -863,25 +871,29 @@ async fn real_clickhouse_paths_anchors_bounds_collapse_and_cleaning() {
         }
     );
 
-    // Cleaning merges `/user/1` and `/user/2`. An inline endpoint pattern
-    // collapses `/orders/10` and `/orders/11` with no saved row, and cleaning
-    // then renames that label. The tombstoned `/old/*` row does not retire the
-    // inline pattern, so `/old/7` collapses too.
+    // Cleaning merges `/user/1` and `/user/2`. The mirrored live `/orders/*`
+    // collapses `/orders/10` and `/orders/11`, and cleaning then renames that
+    // label. The tombstoned `/old/*` row is ignored, so `/old/7` stays a page
+    // of its own, and `/inline/*` has no row at all and applies as its own
+    // text.
     let landing = insight(landing_paths(), json!([]));
     let landing_expected = PathsResult {
         nodes: vec![
-            node(0, "/landing", 5, 0),
-            node(1, "/old/*", 1, 0),
+            node(0, "/landing", 6, 0),
+            node(1, "/inline/*", 1, 0),
+            node(1, "/old/7", 1, 0),
             node(1, "/purchases/*", 2, 0),
             node(1, "/user/:id", 2, 0),
-            node(2, "/checkout", 2, 2),
+            node(2, "/checkout", 3, 3),
             node(2, "/pricing", 3, 3),
         ],
         edges: vec![
-            edge((0, "/landing"), (1, "/old/*"), 1),
+            edge((0, "/landing"), (1, "/inline/*"), 1),
+            edge((0, "/landing"), (1, "/old/7"), 1),
             edge((0, "/landing"), (1, "/purchases/*"), 2),
             edge((0, "/landing"), (1, "/user/:id"), 2),
-            edge((1, "/old/*"), (2, "/pricing"), 1),
+            edge((1, "/inline/*"), (2, "/checkout"), 1),
+            edge((1, "/old/7"), (2, "/pricing"), 1),
             edge((1, "/purchases/*"), (2, "/checkout"), 2),
             edge((1, "/user/:id"), (2, "/pricing"), 2),
         ],
@@ -922,8 +934,9 @@ async fn real_clickhouse_paths_anchors_bounds_collapse_and_cleaning() {
         }
     );
 
-    // An inline pattern needs no saved row. A tombstoned anchor is a deleted
-    // definition, and a name that exists only in project B is unknown here.
+    // A listed name with no row at all is its own text. A tombstoned anchor
+    // is a deleted definition, and a name that exists only in project B is
+    // unknown here.
     let mut inline = forward(url("/"), 2);
     inline["endpoint_patterns"] = json!(["/nope/*"]);
     compile_resolved(&reader_a, &insight(inline, json!([])), context(&a))
@@ -946,8 +959,8 @@ async fn real_clickhouse_paths_anchors_bounds_collapse_and_cleaning() {
         )) if name == "/orders/*"
     ));
 
-    // Project B sees only its own session. Its inline `/old/*` collapses the
-    // page, and project A's rows do not change B's answer or the reverse.
+    // Project B sees only its own session and its own live `/old/*` row;
+    // project A's rows do not change B's answer or the reverse.
     let mut b_paths = landing_paths();
     b_paths["endpoint_patterns"] = json!(["/old/*"]);
     assert_eq!(
@@ -1041,6 +1054,51 @@ async fn sdk_events_are_steps_and_can_anchor() {
                 edge((0, "$autocapture"), (1, "$pageleave"), 1),
                 edge((1, "$pageleave"), (2, "/pricing"), 1),
             ],
+        }
+    );
+}
+
+/// Every session that reaches a node counts, including at `max_steps`, where
+/// the continuation past the position is folded but never merges sessions.
+#[tokio::test]
+async fn continuations_at_max_steps_count_every_session() {
+    let clickhouse_url = match std::env::var("TURMERIC_CLICKHOUSE_URL") {
+        Ok(value) => value,
+        Err(_) if std::env::var("TURMERIC_REQUIRE_SERVICES").as_deref() == Ok("1") => {
+            panic!("ClickHouse required")
+        }
+        Err(_) => return,
+    };
+    let _services = SERVICES.lock().await;
+    let admin = turmeric_store::client(&clickhouse_url, "default", "");
+    let Some(control) = support::migration_control().await else {
+        return;
+    };
+    turmeric_store::migrate(&admin, &control).await.unwrap();
+    let (project, reader) = provision(&admin, &clickhouse_url, "paths-tail").await;
+    let rows = vec![
+        page(&project, "c1", 1, "/start", 0),
+        page(&project, "c1", 2, "/shared", 10),
+        page(&project, "c1", 3, "/tail-a", 20),
+        page(&project, "c2", 4, "/start", 0),
+        page(&project, "c2", 5, "/shared", 10),
+        page(&project, "c2", 6, "/tail-b", 20),
+        page(&project, "c3", 7, "/start", 0),
+        page(&project, "c3", 8, "/shared", 10),
+    ];
+    seed(&admin, &rows).await;
+
+    // Two sessions continue past `/shared` onto different tails and one ends
+    // there: all three are in its count, only the ending one drops off, and no
+    // tail label appears because `max_steps` is one.
+    assert_eq!(
+        run(&insight(forward(url("/start"), 1), json!([])), &project, &reader).await,
+        PathsResult {
+            nodes: vec![
+                node(0, "/start", 3, 0),
+                node(1, "/shared", 3, 1),
+            ],
+            edges: vec![edge((0, "/start"), (1, "/shared"), 3)],
         }
     );
 }
