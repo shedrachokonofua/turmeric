@@ -499,12 +499,7 @@ fn expect_ratio(series: &SeriesResult, events: &[Ev], kept: &BTreeSet<String>) {
     }
 }
 
-fn expect_funnel(
-    steps: &[FunnelStepResult],
-    events: &[Ev],
-    kept: &BTreeSet<String>,
-    scale: f64,
-) {
+fn expect_funnel(steps: &[FunnelStepResult], events: &[Ev], kept: &BTreeSet<String>, scale: f64) {
     let entrants = active_days(events, kept, "view").len() as f64;
     let converted = converted_actors(events, kept).len() as f64;
     assert_close("entry persons", steps[0].persons as f64, entrants * scale);
@@ -639,9 +634,7 @@ fn check(name: &str, result: &QueryResult, events: &[Ev], kept: &BTreeSet<String
         ("trends", QueryResult::Trends(result)) => {
             expect_trends(&result.series, events, kept, scale)
         }
-        ("ratio", QueryResult::Trends(result)) => {
-            expect_ratio(&result.series[0], events, kept)
-        }
+        ("ratio", QueryResult::Trends(result)) => expect_ratio(&result.series[0], events, kept),
         ("funnel", QueryResult::Funnels(result)) => {
             expect_funnel(&result.steps, events, kept, scale)
         }
@@ -769,9 +762,5 @@ async fn real_clickhouse_actor_sampling_extrapolates_every_kind() {
         panic!("trends")
     };
     let expected = if kept_b.contains("p00") { scale } else { 0.0 };
-    assert_close(
-        "B's own view",
-        at_day(&own.series[0], day_ms(0)),
-        expected,
-    );
+    assert_close("B's own view", at_day(&own.series[0], day_ms(0)), expected);
 }
