@@ -29,6 +29,7 @@ fn context<'a>(project_id: &'a str, timezone: &'a str, now: &'a str) -> CompileC
         project_id,
         timezone,
         now: now.parse().unwrap(),
+        test_account_filters: &[],
     }
 }
 
@@ -183,12 +184,7 @@ fn unsupported_options_fail_explicitly() {
             json!({"by": "group", "group_type": "company"}),
             "group aggregation (no group store yet)",
         ),
-        (
-            "filter_test_accounts",
-            json!(true),
-            "test account filtering",
-        ),
-        ("bots", json!("exclude"), "bot filtering"),
+
         (
             "limit",
             json!({"n": 3, "other": "other"}),
@@ -206,6 +202,60 @@ fn unsupported_options_fail_explicitly() {
             Err(InsightError::Unsupported { feature: found }) => assert_eq!(found, feature),
             other => panic!("expected Unsupported for {path}, got {other:?}"),
         }
+    }
+
+    // Bots and test-account exclusion share the guarded event read of every
+    // compiled kind. An empty project list excludes nobody.
+    for (label, kind) in [
+        (
+            "retention",
+            retention("signup", "return", Some(vec![1]), "day"),
+        ),
+        ("stickiness", stickiness("opened")),
+        ("lifecycle", lifecycle("$pageview")),
+    ] {
+        let mut excluded = serde_json::to_value(document(
+            kind.clone(),
+            "2026-03-01T00:00:00Z",
+            "2026-03-08T00:00:00Z",
+            "day",
+        ))
+        .unwrap();
+        excluded["bots"] = json!("exclude");
+        let excluded: Insight = serde_json::from_value(excluded).unwrap();
+        assert!(
+            compile(&excluded, berlin("project-a"))
+                .unwrap()
+                .parameters()
+                .iter()
+                .any(|(_, value)| matches!(value, Parameter::String(text) if text == "$bot")),
+            "{label} exclude must bind the bot flag"
+        );
+        let mut only = serde_json::to_value(document(
+            kind,
+            "2026-03-01T00:00:00Z",
+            "2026-03-08T00:00:00Z",
+            "day",
+        ))
+        .unwrap();
+        only["bots"] = json!("only");
+        only["filter_test_accounts"] = json!(true);
+        let only: Insight = serde_json::from_value(only).unwrap();
+        let empty = compile(&only, berlin("project-a")).unwrap();
+        assert!(
+            empty
+                .parameters()
+                .iter()
+                .any(|(_, value)| matches!(value, Parameter::String(text) if text == "$bot")),
+            "{label} only must bind the bot flag"
+        );
+        assert!(
+            !empty
+                .parameters()
+                .iter()
+                .any(|(_, value)| matches!(value, Parameter::String(text) if text == "email")),
+            "{label} empty project list excludes nobody"
+        );
     }
 
     let mut grouped = serde_json::to_value(document(

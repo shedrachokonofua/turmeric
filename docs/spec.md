@@ -1714,10 +1714,11 @@ Real-service acceptance for this path lives in `crates/turmeric-api/tests/defini
   persons leave timing null. Persons without any event in the range do not
   enter. Sampling applies to the entrant population, so a kept actor's steps and
   conversion timing stay together and its counts are estimates as described
-  above. Bot filtering, test-account filtering, group filters, group/cohort
-  breakdowns, person/group hold constants, top-N without a breakdown and
-  repeated ordered/strict steps remain explicit Unsupported
-  errors rather than ignored options. Funnel SQL reuses the Trends filters,
+  above. Bot handling and test-account exclusion compile through the shared
+  guarded event read described above. Group filters, group/cohort breakdowns,
+  person/group hold constants, top-N without a breakdown and repeated
+  ordered/strict steps remain explicit Unsupported errors rather than ignored
+  options. Funnel SQL reuses the Trends filters,
   person snapshots, guarded sources and typed named parameters; no event name,
   property key, dimension or filter value enters SQL text. Real-service
   acceptance lives in `crates/turmeric-query/tests/funnels.rs`, covering all
