@@ -168,7 +168,8 @@ fn structural_project_guards_and_no_raw_values() {
         assert!(
             rest.starts_with('(')
                 || rest.starts_with("turmeric.events WHERE project_id")
-                || rest.starts_with("linked "),
+                || rest.starts_with("linked ")
+                || rest.starts_with("rows"),
             "{sql}"
         );
     }
@@ -801,21 +802,24 @@ async fn real_clickhouse_paths_anchors_bounds_collapse_and_cleaning() {
         run(&reverse_three, &a, &reader_a).await,
         PathsResult {
             nodes: vec![
-                node(0, "/checkout", 4, 0),
+                node(0, "/checkout", 5, 0),
                 node(1, "/", 1, 0),
+                node(1, "/inline/x", 1, 0),
                 node(1, "/orders/10", 1, 0),
                 node(1, "/orders/11", 1, 0),
                 node(1, "/pricing", 1, 0),
                 node(2, "/", 1, 1),
                 node(2, "/about", 1, 1),
-                node(2, "/landing", 2, 2),
+                node(2, "/landing", 3, 3),
             ],
             edges: vec![
                 edge((0, "/checkout"), (1, "/"), 1),
+                edge((0, "/checkout"), (1, "/inline/x"), 1),
                 edge((0, "/checkout"), (1, "/orders/10"), 1),
                 edge((0, "/checkout"), (1, "/orders/11"), 1),
                 edge((0, "/checkout"), (1, "/pricing"), 1),
                 edge((1, "/"), (2, "/about"), 1),
+                edge((1, "/inline/x"), (2, "/landing"), 1),
                 edge((1, "/orders/10"), (2, "/landing"), 1),
                 edge((1, "/orders/11"), (2, "/landing"), 1),
                 edge((1, "/pricing"), (2, "/"), 1),
@@ -830,20 +834,23 @@ async fn real_clickhouse_paths_anchors_bounds_collapse_and_cleaning() {
         run(&insight(reverse_bounded, json!([])), &a, &reader_a).await,
         PathsResult {
             nodes: vec![
-                node(0, "/checkout", 4, 0),
+                node(0, "/checkout", 5, 0),
                 node(1, "/", 1, 0),
+                node(1, "/inline/x", 1, 0),
                 node(1, "/orders/10", 1, 0),
                 node(1, "/orders/11", 1, 0),
                 node(1, "/pricing", 1, 1),
                 node(2, "/about", 1, 1),
-                node(2, "/landing", 2, 2),
+                node(2, "/landing", 3, 3),
             ],
             edges: vec![
                 edge((0, "/checkout"), (1, "/"), 1),
+                edge((0, "/checkout"), (1, "/inline/x"), 1),
                 edge((0, "/checkout"), (1, "/orders/10"), 1),
                 edge((0, "/checkout"), (1, "/orders/11"), 1),
                 edge((0, "/checkout"), (1, "/pricing"), 1),
                 edge((1, "/"), (2, "/about"), 1),
+                edge((1, "/inline/x"), (2, "/landing"), 1),
                 edge((1, "/orders/10"), (2, "/landing"), 1),
                 edge((1, "/orders/11"), (2, "/landing"), 1),
             ],

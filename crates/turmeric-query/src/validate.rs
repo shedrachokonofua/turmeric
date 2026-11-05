@@ -280,8 +280,8 @@ fn check_brackets(brackets: &[u32], unit: RetentionUnit) -> Result<(), InsightEr
 }
 
 /// A cleaning rule's pattern must pass the RE2 subset, and its alias must be a
-/// valid RE2 rewrite whose `\1`..`\9` name a capturing group the pattern
-/// defines.
+/// valid RE2 rewrite whose references name the whole match or a capturing
+/// group the pattern defines.
 fn check_cleaning(index: usize, rule: &PathCleaning) -> Result<(), InsightError> {
     let groups = check_path_pattern(index, &rule.pattern)?;
     let Some(references) = alias_references(&rule.alias) else {
@@ -291,7 +291,7 @@ fn check_cleaning(index: usize, rule: &PathCleaning) -> Result<(), InsightError>
         });
     };
     for group in references {
-        if group == 0 || group > groups {
+        if group > groups {
             return Err(InsightError::PathAliasGroup {
                 index,
                 alias: rule.alias.clone(),
