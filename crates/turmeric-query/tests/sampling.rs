@@ -369,6 +369,7 @@ async fn real_clickhouse_actor_sampling_extrapolates_every_kind() {
         .iter()
         .map(|cohort| cohort.values.iter().find(|value| value.bracket == 1).unwrap().persons)
         .sum();
+    eprintln!("retention {}", serde_json::to_string(&retention).unwrap());
     assert_eq!(size, estimate.scale_count(actor_count as u64));
     // The anonymous actor buys inside its start day, so only identified actors
     // return on the next day.
