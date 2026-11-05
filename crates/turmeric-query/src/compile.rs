@@ -4,8 +4,8 @@
 //! resolved by [`crate::resolve`] and expanded here by [`compile_with`], the
 //! single expansion path every insight kind shares.
 use super::compile_common::{
-    CompileContext, DateWindows, Parameter, bind, bucket_key, date_windows, fetch_measured,
-    guarded_sql,
+    CompileContext, DateWindows, Parameter, bind, bind_sample_factor, bucket_key, date_windows,
+    fetch_measured, guarded_sql,
 };
 use serde::{Deserialize, Serialize};
 
@@ -173,9 +173,13 @@ pub struct SeriesResult {
     pub previous: Option<Vec<Bucket>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TrendsResult {
     pub series: Vec<SeriesResult>,
+    /// Present only when an explicit factor below 1 sampled actors.
+    /// Absence is an exact, unsampled result.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub sampling: Option<crate::SamplingEstimate>,
 }
 
 /// An immutable compiler product. Missing buckets are omitted, not zero-filled,
@@ -193,6 +197,11 @@ pub struct CompiledTrends {
     /// Original formula text when the result is one computed series.
     formula: Option<String>,
     compare_previous: bool,
+    /// Count-like series (event totals, distincts, sums), in input order.
+    /// A formula has no per-series flag: it is extrapolated only as the
+    /// arithmetic of already-scaled inputs.
+    count_like: Vec<bool>,
+    sampling: Option<crate::SamplingEstimate>,
 }
 
 #[derive(clickhouse::Row, Deserialize)]
@@ -317,7 +326,7 @@ impl CompiledTrends {
                     value,
                 });
             }
-            return Ok((TrendsResult { series }, read_rows));
+            return Ok((self.extrapolate(TrendsResult { series, sampling: self.sampling.clone() }), read_rows));
         }
         let (rows, read_rows) = fetch_measured::<Row>(query, lease_guarded).await?;
         if let Some(formula) = &self.formula {
@@ -345,9 +354,10 @@ impl CompiledTrends {
                 });
             }
             return Ok((
-                TrendsResult {
+                self.extrapolate(TrendsResult {
                     series: vec![result],
-                },
+                    sampling: self.sampling.clone(),
+                }),
                 read_rows,
             ));
         }
@@ -375,10 +385,37 @@ impl CompiledTrends {
                 value: parse_value(&row.value)?,
             });
         }
-        Ok((TrendsResult { series }, read_rows))
+        Ok((self.extrapolate(TrendsResult { series, sampling: self.sampling.clone() }), read_rows))
+    }
+
+    /// Scale count-like series by `1 / effective_factor`. Averages, extrema
+    /// and quantiles stay sample estimates. A formula is already the
+    /// arithmetic of those inputs, so it is not scaled again.
+    fn extrapolate(&self, mut result: TrendsResult) -> TrendsResult {
+        let Some(sampling) = &self.sampling else {
+            return result;
+        };
+        if self.formula.is_some() {
+            return result;
+        }
+        for series in &mut result.series {
+            if !self.count_like.get(series.index).copied().unwrap_or(false) {
+                continue;
+            }
+            for buckets in [&mut series.buckets]
+                .into_iter()
+                .chain(series.previous.as_mut())
+            {
+                for bucket in buckets {
+                    if let Some(value) = bucket.value.as_ref().and_then(|value| value.as_u64()) {
+                        bucket.value = Some(sampling.scale_number(value));
+                    }
+                }
+            }
+        }
+        result
     }
 }
-
 include!("compile_properties.rs");
 include!("compile_breakdown.rs");
 include!("compile_funnels.rs");
@@ -456,7 +493,6 @@ fn compile_trends(
     for (present, name) in [
         (insight.filter_test_accounts, "test account filtering"),
         (!insight.bots.is_include(), "bot filtering"),
-        (insight.sampling.is_some(), "sampling"),
     ] {
         if present {
             return Err(unsupported(name));
@@ -511,8 +547,9 @@ fn compile_trends(
     } else {
         vec![(0, since.as_str(), until.as_str())]
     };
-    let source = plan.source(&identity, &mut parameters)?;
-    let filters = predicates(&insight.filters, &identity, &mut parameters)?;
+    bind_sample_factor(&mut parameters, insight.sampling.as_ref());
+    let source = plan.source(&identity, &mut parameters, insight.sampling.as_ref())?;
+    let filters = predicates(&insight.filters, &identity, insight.sampling.as_ref(), &mut parameters)?;
     let mut queries = Vec::with_capacity(trends.series.len() * windows.len());
     let mut zero_fill = Vec::with_capacity(trends.series.len());
     let mut labels = Vec::with_capacity(trends.series.len());
@@ -585,6 +622,7 @@ fn compile_trends(
                         aggregation: &aggregation,
                         source: &source,
                         identity: &identity,
+                        sampling: insight.sampling.as_ref(),
                         since,
                         until,
                         filters: &filters,
@@ -659,5 +697,7 @@ fn compile_trends(
         breakdown,
         formula: trends.formula.clone().filter(|_| formula.is_some()),
         compare_previous: trends.compare_previous,
+        count_like: zero_fill,
+        sampling: crate::SamplingEstimate::from_request(insight.sampling.as_ref()),
     })
 }

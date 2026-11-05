@@ -16,6 +16,7 @@ pub struct CompiledRetention {
     sql: String,
     parameters: Vec<(String, Parameter)>,
     brackets: Vec<u32>,
+    sampling: Option<crate::SamplingEstimate>,
 }
 
 /// One compiled stickiness query. The interval count, including a partial
@@ -24,6 +25,7 @@ pub struct CompiledRetention {
 pub struct CompiledStickiness {
     sql: String,
     parameters: Vec<(String, Parameter)>,
+    sampling: Option<crate::SamplingEstimate>,
 }
 
 /// One compiled lifecycle query. Every interval that begins inside the window
@@ -32,12 +34,17 @@ pub struct CompiledStickiness {
 pub struct CompiledLifecycle {
     sql: String,
     parameters: Vec<(String, Parameter)>,
+    sampling: Option<crate::SamplingEstimate>,
 }
 
 /// Cohorts ordered by their start. Bracket 0 is the start unit.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RetentionResult {
     pub cohorts: Vec<RetentionCohort>,
+    /// Present only when an explicit factor below 1 sampled actors.
+    /// Absence is an exact, unsampled result.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub sampling: Option<crate::SamplingEstimate>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,10 +66,14 @@ pub struct RetentionValue {
 /// Persons by how many distinct intervals inside the range contained the event.
 /// `intervals` counts every interval that begins before the window ends,
 /// including a partial current one. A count of zero is omitted.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StickinessResult {
     pub intervals: u32,
     pub buckets: Vec<StickinessBucket>,
+    /// Present only when an explicit factor below 1 sampled actors.
+    /// Absence is an exact, unsampled result.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub sampling: Option<crate::SamplingEstimate>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,9 +85,13 @@ pub struct StickinessBucket {
 
 /// Exactly one lifecycle status per actor per interval. `dormant` is negative.
 /// An interval nobody occupied is present with every count zero.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LifecycleResult {
     pub intervals: Vec<LifecycleInterval>,
+    /// Present only when an explicit factor below 1 sampled actors.
+    /// Absence is an exact, unsampled result.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub sampling: Option<crate::SamplingEstimate>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -169,7 +184,16 @@ impl CompiledRetention {
                 values,
             });
         }
-        Ok((RetentionResult { cohorts }, read_rows))
+        let sampling = self.sampling.clone();
+        if let Some(sampling) = &sampling {
+            for cohort in &mut cohorts {
+                cohort.size = sampling.scale_count(cohort.size);
+                for value in &mut cohort.values {
+                    value.persons = sampling.scale_count(value.persons);
+                }
+            }
+        }
+        Ok((RetentionResult { cohorts, sampling }, read_rows))
     }
 }
 
@@ -212,7 +236,16 @@ impl CompiledStickiness {
         Ok((
             StickinessResult {
                 intervals: row.intervals,
-                buckets,
+                buckets: {
+                    let mut buckets = buckets;
+                    if let Some(sampling) = &self.sampling {
+                        for bucket in &mut buckets {
+                            bucket.persons = sampling.scale_count(bucket.persons);
+                        }
+                    }
+                    buckets
+                },
+                sampling: self.sampling.clone(),
             },
             read_rows,
         ))
@@ -243,14 +276,23 @@ impl CompiledLifecycle {
             LifecycleResult {
                 intervals: rows
                     .into_iter()
-                    .map(|row| LifecycleInterval {
-                        start_ms: row.start_ms,
-                        new: row.new,
-                        returning: row.returning,
-                        resurrecting: row.resurrecting,
-                        dormant: row.dormant,
+                    .map(|row| {
+                        let scale = |count: i64| {
+                            self.sampling
+                                .as_ref()
+                                .map(|sampling| sampling.scale_signed(count))
+                                .unwrap_or(count)
+                        };
+                        LifecycleInterval {
+                            start_ms: row.start_ms,
+                            new: scale(row.new),
+                            returning: scale(row.returning),
+                            resurrecting: scale(row.resurrecting),
+                            dormant: scale(row.dormant),
+                        }
                     })
                     .collect(),
+                sampling: self.sampling.clone(),
             },
             read_rows,
         ))
@@ -273,7 +315,6 @@ fn reject_common(insight: &Insight) -> Result<(), InsightError> {
     for (present, name) in [
         (insight.filter_test_accounts, "test account filtering"),
         (!insight.bots.is_include(), "bot filtering"),
-        (insight.sampling.is_some(), "sampling"),
         (insight.limit.is_some(), "top-N without breakdown"),
     ] {
         if present {
@@ -458,6 +499,7 @@ fn compile_retention(
     }
     let now = context.now;
     let mut parameters = base_parameters(context.project_id, context.timezone);
+    bind_sample_factor(&mut parameters, insight.sampling.as_ref());
     let DateWindows { since, until, .. } =
         date_windows(&insight.date_range, now, false, &mut parameters)?;
     let start = actor_query(&retention.start, definitions, &identity, &mut parameters)?;
@@ -467,8 +509,8 @@ fn compile_retention(
         &identity,
         &mut parameters,
     )?;
-    let filters = predicates(&insight.filters, &identity, &mut parameters)?;
-    let source = plan.source(&identity, &mut parameters)?;
+    let filters = predicates(&insight.filters, &identity, insight.sampling.as_ref(), &mut parameters)?;
+    let source = plan.source(&identity, &mut parameters, insight.sampling.as_ref())?;
     let unit = CalendarUnit::from(retention.unit);
     let bucket = bucket_ms("ts", unit);
     let last = bucket_ms(&last_instant(&until), unit);
@@ -495,6 +537,7 @@ fn compile_retention(
         sql,
         parameters,
         brackets: retention.brackets.clone(),
+        sampling: crate::SamplingEstimate::from_request(insight.sampling.as_ref()),
     })
 }
 
@@ -510,11 +553,12 @@ fn compile_stickiness(
     require_person(&stickiness.aggregation)?;
     let now = context.now;
     let mut parameters = base_parameters(context.project_id, context.timezone);
+    bind_sample_factor(&mut parameters, insight.sampling.as_ref());
     let DateWindows { since, until, .. } =
         date_windows(&insight.date_range, now, false, &mut parameters)?;
     let event = actor_query(&stickiness.event, definitions, &identity, &mut parameters)?;
-    let filters = predicates(&insight.filters, &identity, &mut parameters)?;
-    let source = plan.source(&identity, &mut parameters)?;
+    let filters = predicates(&insight.filters, &identity, insight.sampling.as_ref(), &mut parameters)?;
+    let source = plan.source(&identity, &mut parameters, insight.sampling.as_ref())?;
     let unit = CalendarUnit::from(insight.interval);
     let bucket = bucket_ms("ts", unit);
     // `intervals` counts every interval from the one holding `since` through the
@@ -532,7 +576,11 @@ fn compile_stickiness(
         filters = filters.as_str(),
         event = event.predicate,
     );
-    Ok(CompiledStickiness { sql, parameters })
+    Ok(CompiledStickiness {
+        sql,
+        parameters,
+        sampling: crate::SamplingEstimate::from_request(insight.sampling.as_ref()),
+    })
 }
 
 fn compile_lifecycle(
@@ -547,11 +595,12 @@ fn compile_lifecycle(
     require_person(&lifecycle.aggregation)?;
     let now = context.now;
     let mut parameters = base_parameters(context.project_id, context.timezone);
+    bind_sample_factor(&mut parameters, insight.sampling.as_ref());
     let DateWindows { since, until, .. } =
         date_windows(&insight.date_range, now, false, &mut parameters)?;
     let event = actor_query(&lifecycle.event, definitions, &identity, &mut parameters)?;
-    let filters = predicates(&insight.filters, &identity, &mut parameters)?;
-    let source = plan.source(&identity, &mut parameters)?;
+    let filters = predicates(&insight.filters, &identity, insight.sampling.as_ref(), &mut parameters)?;
+    let source = plan.source(&identity, &mut parameters, insight.sampling.as_ref())?;
     let unit = CalendarUnit::from(insight.interval);
     let bucket = bucket_ms("ts", unit);
     let window_start = bucket_ms(&zoned(&since), unit);
@@ -592,5 +641,9 @@ fn compile_lifecycle(
         filters = filters.as_str(),
         event = event.predicate,
     );
-    Ok(CompiledLifecycle { sql, parameters })
+    Ok(CompiledLifecycle {
+        sql,
+        parameters,
+        sampling: crate::SamplingEstimate::from_request(insight.sampling.as_ref()),
+    })
 }

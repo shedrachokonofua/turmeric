@@ -61,7 +61,25 @@ pub(super) fn bind(parameters: &mut Vec<(String, Parameter)>, value: Parameter) 
     placeholder
 }
 
-/// Rows the lease guard reads: its scalar subquery has no `FROM`, which
+/// Records `{sample_factor:Float64}` when the shared event leaf will filter
+/// actors. Exact requests bind nothing, so an unsampled statement has no
+/// unused parameter.
+pub(super) fn bind_sample_factor(
+    parameters: &mut Vec<(String, Parameter)>,
+    sampling: Option<&crate::Sampling>,
+) {
+    if crate::SamplingEstimate::from_request(sampling).is_none() {
+        return;
+    }
+    if parameters.iter().any(|(name, _)| name == "sample_factor") {
+        return;
+    }
+    parameters.push((
+        "sample_factor".to_owned(),
+        Parameter::Float64(sampling.expect("opt-in factor").factor),
+    ));
+}
+
 /// ClickHouse counts as one row of `system.one`. The summary includes it.
 const LEASE_GUARD_ROWS: u64 = 1;
 

@@ -41,6 +41,7 @@ pub struct CompiledFunnels {
     breakdown: bool,
     /// Set when each step also returns conversion timing.
     time_to_convert: bool,
+    sampling: Option<crate::SamplingEstimate>,
 }
 
 /// Conversion timing for one step. The field is absent when the insight did
@@ -100,6 +101,10 @@ impl<'de> Deserialize<'de> for FunnelTiming {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FunnelsResult {
     pub steps: Vec<FunnelStepResult>,
+    /// Present only when an explicit factor below 1 sampled actors.
+    /// Absence is an exact, unsampled result.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub sampling: Option<crate::SamplingEstimate>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -244,7 +249,14 @@ impl CompiledFunnels {
                 });
             }
         }
-        Ok((FunnelsResult { steps }, read_rows))
+        let sampling = self.sampling.clone();
+        if let Some(sampling) = &sampling {
+            for step in &mut steps {
+                step.persons = sampling.scale_count(step.persons);
+                step.drop_off = sampling.scale_count(step.drop_off);
+            }
+        }
+        Ok((FunnelsResult { steps, sampling }, read_rows))
     }
 }
 
@@ -308,7 +320,6 @@ fn compile_funnels(
     for (present, name) in [
         (insight.filter_test_accounts, "test account filtering"),
         (!insight.bots.is_include(), "bot filtering"),
-        (insight.sampling.is_some(), "sampling"),
     ] {
         if present {
             return Err(unsupported(name));
@@ -397,8 +408,9 @@ fn compile_funnels(
     }
     let DateWindows { since, until, .. } =
         date_windows(&insight.date_range, context.now, false, &mut parameters)?;
-    let filters = predicates(&insight.filters, &identity, &mut parameters)?;
-    let source = plan.source(&identity, &mut parameters)?;
+    bind_sample_factor(&mut parameters, insight.sampling.as_ref());
+    let filters = predicates(&insight.filters, &identity, insight.sampling.as_ref(), &mut parameters)?;
+    let source = plan.source(&identity, &mut parameters, insight.sampling.as_ref())?;
     // windowFunnel includes its upper bound. Passing one second less makes
     // the documented half-open [entry, entry + W) exact at whole seconds.
     // The unordered matcher compares with its own exclusive bound.
@@ -439,6 +451,7 @@ fn compile_funnels(
             &until,
             &filters,
             insight.limit.as_ref(),
+            insight.sampling.as_ref(),
             &mut parameters,
         )?
     } else {
@@ -450,6 +463,7 @@ fn compile_funnels(
         labels: steps.into_iter().map(|step| step.label).collect(),
         breakdown: funnels.breakdown.is_some(),
         time_to_convert: funnels.time_to_convert,
+        sampling: crate::SamplingEstimate::from_request(insight.sampling.as_ref()),
     })
 }
 
@@ -721,6 +735,7 @@ fn detailed_sql(
     until: &str,
     filters: &str,
     limit: Option<&crate::TopLimit>,
+    sampling: Option<&crate::Sampling>,
     parameters: &mut Vec<(String, Parameter)>,
 ) -> Result<String, InsightError> {
     // Sequential modes compare step matches by whole second and, inside one
@@ -787,7 +802,7 @@ fn detailed_sql(
             unordered_rows(steps, exclusions, held.is_some(), event_dimension.is_some(), &scan)
         }
     };
-    let attributed = attribute(funnels, identity, &rows, parameters)?;
+    let attributed = attribute(funnels, identity, sampling, &rows, parameters)?;
     Ok(aggregate(&attributed, funnels, limit, parameters))
 }
 
@@ -1305,6 +1320,7 @@ fn unordered_rows(
 fn attribute(
     funnels: &Funnels,
     identity: &str,
+    sampling: Option<&crate::Sampling>,
     rows: &PersonRows,
     parameters: &mut Vec<(String, Parameter)>,
 ) -> Result<String, InsightError> {
@@ -1346,7 +1362,7 @@ fn attribute(
         return Ok(format!(
             "SELECT a.person AS person, a.level AS level, a.entry_ts AS entry_ts, a.step_at AS step_at, {dimension} AS dimension\nFROM (\nSELECT person, {level} AS level, step_at, entry_ts\nFROM (\n{sql}\n)\nWHERE level > 0\n) AS a\nLEFT JOIN {snapshot} AS s ON a.person = s.breakdown_person",
             sql = rows.sql,
-            snapshot = person_snapshot(identity),
+            snapshot = person_snapshot(identity, sampling),
         ));
     }
     let dimension = match &funnels.breakdown {
@@ -1364,8 +1380,8 @@ fn attribute(
 
 /// The latest nonempty person profile per resolved identity, the same
 /// snapshot Trends reads.
-fn person_snapshot(identity: &str) -> String {
-    let events = Source::events().render();
+fn person_snapshot(identity: &str, sampling: Option<&crate::Sampling>) -> String {
+    let events = Source::sampled_events(sampling, identity).render();
     format!(
         "(SELECT {identity} AS breakdown_person, argMax(person_properties, tuple(ts, uuid)) AS breakdown_properties FROM {events} WHERE person_properties != '{{}}' GROUP BY breakdown_person)"
     )

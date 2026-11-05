@@ -3,6 +3,16 @@
 //! joins compose Sources, so the authenticated-project guard is structural on
 //! every leaf (events and every definition mirror read, including
 //! `lookup_rows`), not on the outer query.
+//!
+//! Event reads share one sampling boundary. Absent sampling and `factor = 1`
+//! render the unfiltered guarded events leaf. An explicit `factor` in `(0, 1)`
+//! keeps an actor, and therefore every event of that actor, when
+//! `cityHash64(project_id, actor) % 1_000_000 < round(factor × 1_000_000)`.
+//! `actor` is the resolved person (`dictGet` of `distinct_id`, which is the
+//! distinct id itself until a merge), falling back to `session_id` only when
+//! that person key is empty. The predicate is on the leaf, so person snapshots,
+//! derived joins and every insight kind see the same actors. Definition mirrors
+//! and lookup rows are not event populations and are never sampled.
 
 /// Definition mirror parents. Their rows carry the document as JSON text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,7 +58,18 @@ pub(crate) enum Table {
 }
 
 pub(crate) enum Source {
-    Table { table: Table, project_guard: bool },
+    Table {
+        table: Table,
+        project_guard: bool,
+    },
+    /// Guarded events restricted to one deterministic actor sample.
+    SampledEvents {
+        inner: Box<Source>,
+        /// Bound `{name:Float64}` placeholder for the requested factor.
+        factor: String,
+        /// Identity SQL. A compiler expression, never a document value.
+        actor: String,
+    },
     Subquery(Box<Source>),
 }
 
@@ -58,6 +79,23 @@ impl Source {
             table: Table::Events,
             project_guard: true,
         }))
+    }
+
+    /// The events leaf every insight reads. `sampling` is the validated
+    /// request: `None` and `1` are exact, and only `(0, 1)` filters actors.
+    /// `actor` is the resolved-person expression the kind already uses.
+    pub(crate) fn sampled_events(sampling: Option<&crate::Sampling>, actor: &str) -> Self {
+        let Some(sampling) = sampling else {
+            return Self::events();
+        };
+        if sampling.factor >= 1.0 {
+            return Self::events();
+        }
+        Self::SampledEvents {
+            inner: Box::new(Self::events()),
+            factor: "{sample_factor:Float64}".to_owned(),
+            actor: actor.to_owned(),
+        }
     }
 
     pub(crate) fn mirror(table: MirrorTable, names: Vec<String>) -> Self {
@@ -77,7 +115,7 @@ impl Source {
     fn guarded(&self) -> bool {
         match self {
             Self::Table { project_guard, .. } => *project_guard,
-            Self::Subquery(source) => source.guarded(),
+            Self::SampledEvents { inner, .. } | Self::Subquery(inner) => inner.guarded(),
         }
     }
 
@@ -101,6 +139,14 @@ impl Source {
                 ..
             } => format!(
                 "SELECT key, value FROM turmeric.lookup_rows FINAL WHERE project_id = {{project:String}} AND name = {name} AND deleted = 0"
+            ),
+            Self::SampledEvents {
+                inner,
+                factor,
+                actor,
+            } => format!(
+                "(SELECT * FROM {inner} WHERE cityHash64(project_id, if(empty({actor}), session_id, {actor})) % 1000000 < toUInt32(round({factor} * 1000000)))",
+                inner = inner.render(),
             ),
             Self::Subquery(source) => format!("({})", source.render()),
         }

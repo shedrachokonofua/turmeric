@@ -46,6 +46,7 @@ mod filter_overlap;
 mod formula;
 mod insight;
 mod resolve;
+mod sampling;
 mod source;
 mod validate;
 
@@ -56,6 +57,7 @@ pub use compile::{
     RetentionValue, SeriesResult, StickinessBucket, StickinessResult, TrendsResult, compile,
     compile_with,
 };
+pub use sampling::SamplingEstimate;
 pub use compile_common::{CompileContext, Parameter, is_lease_expired};
 pub use definition::*;
 pub use error::{InsightError, InsightProblem};
