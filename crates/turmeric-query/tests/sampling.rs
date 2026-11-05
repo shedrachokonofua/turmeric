@@ -332,7 +332,11 @@ async fn real_clickhouse_actor_sampling_extrapolates_every_kind() {
         .sum::<f64>()
         + if anon_kept { 9.0 } else { 0.0 };
     eprintln!("test actors {}", serde_json::to_string(&sampled.series[1]).unwrap());
-    eprintln!("actual {} expected {}", series_sum(&sampled.series[1]), scale(actor_count, &estimate));
+    eprintln!(
+        "buckets {} values {:?}",
+        sampled.series[1].buckets.len(),
+        sampled.series[1].buckets.iter().map(|bucket| &bucket.value).collect::<Vec<_>>()
+    );
     assert_close("actors", series_sum(&sampled.series[1]), scale(actor_count, &estimate));
     assert_close("sessions", series_sum(&sampled.series[2]), scale(sessions, &estimate));
     assert_close("sum", series_sum(&sampled.series[3]), scale(sum_n, &estimate));
