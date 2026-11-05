@@ -136,10 +136,8 @@ struct Seed {
     expire_at: DateTime<Utc>,
 }
 
-fn at(day: i64, hour: i64) -> DateTime<Utc> {
-    "2026-06-01T00:00:00Z".parse::<DateTime<Utc>>().unwrap()
-        + chrono::Duration::days(day)
-        + chrono::Duration::hours(hour)
+fn at(hours: i64) -> DateTime<Utc> {
+    "2026-06-01T00:00:00Z".parse::<DateTime<Utc>>().unwrap() + chrono::Duration::hours(hours)
 }
 
 fn row(
@@ -148,8 +146,7 @@ fn row(
     session: &str,
     id: u128,
     event: &str,
-    day: i64,
-    hour: i64,
+    hours: i64,
     n: i64,
 ) -> Seed {
     Seed {
@@ -158,10 +155,10 @@ fn row(
         event: event.to_owned(),
         distinct_id: person.to_owned(),
         session_id: session.to_owned(),
-        ts: at(day, hour),
-        client_ts: at(day, hour),
-        sent_at: at(day, hour),
-        received_at: at(day, hour),
+        ts: at(hours),
+        client_ts: at(hours),
+        sent_at: at(hours),
+        received_at: at(hours),
         properties: json!({"n": n}).to_string(),
         person_properties: "{}".to_owned(),
         groups: std::collections::BTreeMap::new(),
@@ -271,21 +268,21 @@ async fn real_clickhouse_actor_sampling_extrapolates_every_kind() {
         let person = format!("p{actor:02}");
         actors.push(person.clone());
         let n = (actor % 5) as i64 + 1;
-        rows.push(row(&project, &person, &format!("s{actor}a"), id, "view", 0, 1, n));
+        rows.push(row(&project, &person, &format!("s{actor}a"), id, "view", 1, n));
         id += 1;
-        rows.push(row(&project, &person, &format!("s{actor}b"), id, "view", 1, 2, n));
+        rows.push(row(&project, &person, &format!("s{actor}b"), id, "view", 26, n));
         id += 1;
-        rows.push(row(&project, &person, &format!("s{actor}b"), id, "buy", 1, 3, n));
+        rows.push(row(&project, &person, &format!("s{actor}b"), id, "buy", 27, n));
         id += 1;
     }
     // No distinct id: the session is the actor, and both events share it.
     actors.push("anon-session".to_owned());
-    rows.push(row(&project, "", "anon-session", id, "view", 0, 4, 9));
+    rows.push(row(&project, "", "anon-session", id, "view", 4, 9));
     id += 1;
-    rows.push(row(&project, "", "anon-session", id, "buy", 0, 5, 9));
+    rows.push(row(&project, "", "anon-session", id, "buy", 5, 9));
     id += 1;
     // Same person name in another project. A's predicate includes the project.
-    rows.push(row(&other, "p00", "foreign", id, "view", 0, 1, 100));
+    rows.push(row(&other, "p00", "foreign", id, "view", 1, 100));
 
     let mut insert = admin.insert_unescaped::<Seed>("turmeric.events").await.unwrap();
     for row in &rows {
