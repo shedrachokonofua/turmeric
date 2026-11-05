@@ -190,20 +190,9 @@ async fn measure(shape: &str, tokens: usize) {
 #[tokio::test]
 async fn peak_by_shape() {
     println!("probe token_cap={MAX_MAP_TOKENS} string_cap={MAX_OWNED_STRING_BYTES}");
-    measure("root_and_sources", 1).await;
     for tokens in [
-        MAX_MAP_TOKENS,
-        1_500_000,
-        1_000_000,
-        750_000,
-        650_000,
-        600_000,
-        550_000,
-        500_000,
+        1_100_000, 1_050_000, 1_000_000, 950_000, 900_000, 850_000, 800_000,
     ] {
-        measure("tokens_lines", tokens).await;
-    }
-    for tokens in [750_000, 650_000, 600_000, 550_000, 500_000, 400_000] {
         measure("worst", tokens).await;
     }
 }
