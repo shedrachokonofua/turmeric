@@ -326,7 +326,13 @@ impl CompiledTrends {
                     value,
                 });
             }
-            return Ok((self.extrapolate(TrendsResult { series, sampling: self.sampling.clone() }), read_rows));
+            return Ok((
+                self.extrapolate(TrendsResult {
+                    series,
+                    sampling: self.sampling.clone(),
+                }),
+                read_rows,
+            ));
         }
         let (rows, read_rows) = fetch_measured::<Row>(query, lease_guarded).await?;
         if let Some(formula) = &self.formula {
@@ -385,7 +391,13 @@ impl CompiledTrends {
                 value: parse_value(&row.value)?,
             });
         }
-        Ok((self.extrapolate(TrendsResult { series, sampling: self.sampling.clone() }), read_rows))
+        Ok((
+            self.extrapolate(TrendsResult {
+                series,
+                sampling: self.sampling.clone(),
+            }),
+            read_rows,
+        ))
     }
 
     /// Scale count-like series by `1 / effective_factor`. Averages, extrema
@@ -549,7 +561,12 @@ fn compile_trends(
     };
     bind_sample_factor(&mut parameters, insight.sampling.as_ref());
     let source = plan.source(&identity, &mut parameters, insight.sampling.as_ref())?;
-    let filters = predicates(&insight.filters, &identity, insight.sampling.as_ref(), &mut parameters)?;
+    let filters = predicates(
+        &insight.filters,
+        &identity,
+        insight.sampling.as_ref(),
+        &mut parameters,
+    )?;
     let mut queries = Vec::with_capacity(trends.series.len() * windows.len());
     let mut zero_fill = Vec::with_capacity(trends.series.len());
     let mut labels = Vec::with_capacity(trends.series.len());

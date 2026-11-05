@@ -74,7 +74,6 @@ pub use compile::{
     RetentionValue, SeriesResult, StickinessBucket, StickinessResult, TrendsResult, compile,
     compile_with,
 };
-pub use sampling::SamplingEstimate;
 pub use compile_common::{CompileContext, Parameter, is_lease_expired};
 pub use definition::*;
 pub use error::{InsightError, InsightProblem};
@@ -82,6 +81,7 @@ pub use insight::*;
 pub use resolve::{
     Definitions, MirrorRead, References, ResolveError, compile_resolved, mirror_reads, resolve,
 };
+pub use sampling::SamplingEstimate;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};

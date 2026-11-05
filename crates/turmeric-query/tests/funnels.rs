@@ -181,7 +181,6 @@ fn unsupported_funnel_options_fail_explicitly() {
             "test account filtering",
         ),
         ("bots", json!("exclude"), "bot filtering"),
-
     ] {
         let mut document = serde_json::to_value(main_funnel("ordered")).unwrap();
         let mut target = &mut document;
