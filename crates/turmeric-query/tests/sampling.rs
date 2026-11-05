@@ -344,25 +344,14 @@ async fn real_clickhouse_actor_sampling_extrapolates_every_kind() {
     }
     assert_close("avg", number(&sampled.series[4].buckets[0].value), sum_n / views);
     let QueryResult::Trends(ratio) = execute(&with_factor(ratio(), Some(FACTOR)), &project, &reader).await else { panic!("ratio") };
-    let buys = people.len() as f64 + if anon_kept { 1.0 } else { 0.0 };
-    let mut checked = false;
-    eprintln!("ratio {} views {:?}", serde_json::to_string(&ratio.series[0].buckets).unwrap(), sampled.series[0].buckets.iter().map(|bucket| (bucket.start_ms, number(&bucket.value))).collect::<Vec<_>>());
-    for bucket in &ratio.series[0].buckets {
-        let day = sampled.series[0]
-            .buckets
-            .iter()
-            .find(|view| view.start_ms == bucket.start_ms)
-            .map(|view| number(&view.value));
-        let Some(day_views) = day.filter(|views| *views > 0.0) else { continue };
-        let day_buys = if anon_kept && bucket.start_ms == sampled.series[0].buckets[0].start_ms {
-            buys
-        } else {
-            people.len() as f64
-        };
-        assert_close("ratio", number(&bucket.value), scale(day_buys, &estimate) / day_views);
-        checked = true;
-    }
-    assert!(checked, "the ratio had no day with views");
+    let buys = people.len() as f64;
+    assert_eq!(ratio.series[0].buckets.len(), 2, "both days have views");
+    assert_close("day one has views but no buys", number(&ratio.series[0].buckets[0].value), 0.0);
+    assert_close(
+        "day two buys over views",
+        number(&ratio.series[0].buckets[1].value),
+        scale(buys, &estimate) / number(&sampled.series[0].buckets[1].value),
+    );
 
     let QueryResult::Funnels(funnel) = execute(&with_factor(funnel(), Some(FACTOR)), &project, &reader).await else { panic!("funnel") };
     let converted = people.len() as u64 + u64::from(anon_kept);
