@@ -181,7 +181,7 @@ fn unsupported_funnel_options_fail_explicitly() {
             "test account filtering",
         ),
         ("bots", json!("exclude"), "bot filtering"),
-        ("sampling", json!({"factor": 0.5}), "sampling"),
+
     ] {
         let mut document = serde_json::to_value(main_funnel("ordered")).unwrap();
         let mut target = &mut document;
@@ -286,6 +286,7 @@ fn result_wire_shape() {
                 median_time_seconds: FunnelTiming::Unspecified,
             },
         ],
+        sampling: None,
     });
     assert_eq!(
         serde_json::to_value(&plain).unwrap(),
@@ -308,6 +309,7 @@ fn result_wire_shape() {
             average_time_seconds: FunnelTiming::Seconds(0.0),
             median_time_seconds: FunnelTiming::Seconds(0.0),
         }],
+        sampling: None,
     });
     assert_eq!(
         serde_json::to_value(&timed).unwrap(),
@@ -328,6 +330,7 @@ fn result_wire_shape() {
             average_time_seconds: FunnelTiming::Missing,
             median_time_seconds: FunnelTiming::Missing,
         }],
+        sampling: None,
     }))
     .unwrap();
     assert_eq!(missing["steps"][0]["average_time_seconds"], json!(null));
