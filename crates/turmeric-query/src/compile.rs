@@ -403,9 +403,6 @@ impl CompiledTrends {
             if !self.count_like.get(series.index).copied().unwrap_or(false) {
                 continue;
             }
-            if series.index == 1 {
-                eprintln!("buckets {} before {}", series.buckets.len(), serde_json::to_string(&series.buckets).unwrap());
-            }
             for buckets in [&mut series.buckets]
                 .into_iter()
                 .chain(series.previous.as_mut())
@@ -416,9 +413,9 @@ impl CompiledTrends {
                     }
                 }
             }
-            if series.index == 1 {
-                eprintln!("after {}", serde_json::to_string(&series.buckets).unwrap());
-            }
+        }
+        if let Some(series) = result.series.iter().find(|series| series.index == 1) {
+            eprintln!("returned {}", serde_json::to_string(&series.buckets).unwrap());
         }
         result
     }
