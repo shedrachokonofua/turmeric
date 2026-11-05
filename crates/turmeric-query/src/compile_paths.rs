@@ -394,14 +394,14 @@ fn compile_paths(
     );
     // The next label within the path, null after its last position. The
     // path is contiguous per session, so a null next label is a drop-off.
-    // The row past `max_steps` only says the path continues, so its distinct
-    // next labels collapse into one row per label instead of one per
-    // continuation.
+    // Below `max_steps` each distinct next label is an edge. At `max_steps`
+    // the next label only says whether the path continues, so every
+    // continuation collapses into one row per label.
     let linked = format!(
         "SELECT pos, label, leadInFrame(toNullable(label), 1) OVER (PARTITION BY session_id ORDER BY pos ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS next_label FROM (\n{path}\n)"
     );
     let sql = format!(
-        "SELECT toUInt32(pos) AS step_index, label, if(pos = {max}, if(any(next_label) IS NULL, NULL, ''), any(next_label)) AS target, count() AS sessions FROM (\n{linked}\n) WHERE pos <= {max} GROUP BY pos, label ORDER BY step_index, label"
+        "SELECT toUInt32(pos) AS step_index, label, target, count() AS sessions FROM (SELECT pos, label, next_label AS target FROM (\n{linked}\n) WHERE pos < {max} UNION ALL SELECT pos, label, if(any(next_label) IS NULL, NULL, '') AS target FROM (\n{linked}\n) WHERE pos = {max} GROUP BY pos, label) GROUP BY step_index, label, target ORDER BY step_index, label, target"
     );
     Ok(CompiledPaths {
         sql,

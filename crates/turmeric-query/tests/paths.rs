@@ -994,7 +994,8 @@ async fn sdk_events_are_steps_and_can_anchor() {
     seed(&admin, &rows).await;
 
     // `$` events sit between the pages: `/` goes to `$autocapture`, not straight
-    // to `/pricing`. The repeated `/pricing` still collapses into one run.
+    // to `/pricing`. The second `/pricing` is its own run, because `$pageleave`
+    // separates the two pageviews.
     assert_eq!(
         run(&insight(forward(url("/"), 5), json!([])), &project, &reader).await,
         PathsResult {
@@ -1004,14 +1005,14 @@ async fn sdk_events_are_steps_and_can_anchor() {
                 node(2, "$pageleave", 1, 0),
                 node(3, "/pricing", 1, 0),
                 node(4, "$pageleave", 1, 0),
-                node(5, "/checkout", 1, 1),
+                node(5, "/pricing", 1, 0),
             ],
             edges: vec![
                 edge((0, "/"), (1, "$autocapture"), 1),
                 edge((1, "$autocapture"), (2, "$pageleave"), 1),
                 edge((2, "$pageleave"), (3, "/pricing"), 1),
                 edge((3, "/pricing"), (4, "$pageleave"), 1),
-                edge((4, "$pageleave"), (5, "/checkout"), 1),
+                edge((4, "$pageleave"), (5, "/pricing"), 1),
             ],
         }
     );
