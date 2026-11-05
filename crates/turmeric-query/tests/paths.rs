@@ -61,9 +61,13 @@ fn endpoint(pattern: &str) -> Value {
     json!({"source": "endpoint", "pattern": pattern})
 }
 
-/// The cleaning rule that merges `/user/<id>` into `/user/:id`.
+/// Cleaning rules: merge `/user/<id>` into `/user/:id`, and rename the
+/// `/orders/*` endpoint label to `/purchases/*`.
 fn user_cleaning() -> Value {
-    json!([{"pattern": "/user/([0-9]+)", "alias": "/user/:id"}])
+    json!([
+        {"pattern": "/user/([0-9]+)", "alias": "/user/:id"},
+        {"pattern": "^/orders/", "alias": "/purchases/"},
+    ])
 }
 
 fn node(index: u32, label: &str, sessions: u64, drop_off: u64) -> PathNode {
@@ -188,7 +192,18 @@ fn structural_project_guards_and_no_raw_values() {
 
 #[test]
 fn endpoint_mirror_read_is_guarded_final_and_keeps_tombstones_for_classification() {
+    // Inline patterns are text, so a path with only those reads no mirror.
     let references = References::of_insight(&insight(landing_paths(), json!([]))).unwrap();
+    let reads = mirror_reads(&references, "project-a");
+    assert!(
+        !reads.iter().any(|read| read.table == "endpoint_patterns"),
+        "an inline pattern must not read the mirror"
+    );
+
+    // An endpoint anchor names a saved definition and is read with FINAL,
+    // tombstones kept for classification, the project bound.
+    let anchored = insight(forward(endpoint("/orders/*"), 2), json!([]));
+    let references = References::of_insight(&anchored).unwrap();
     let reads = mirror_reads(&references, "project-a");
     let read = reads
         .iter()
@@ -250,12 +265,17 @@ fn definition_errors_are_typed() {
         paths["endpoint_patterns"] = json!([pattern]);
         insight(paths, json!([]))
     };
-    // An unknown listed name is an error: the project has no such pattern.
-    assert!(matches!(
-        compile_with(&listed("/nope/*"), context("project-a"), Definitions::none()),
-        Err(InsightError::UnknownDefinition { name, .. }) if name == "/nope/*"
-    ));
-    // A tombstoned listed name is retired: it applies nothing and is not an error.
+    // An inline pattern is text, not a saved definition: it applies with no
+    // mirror row at all.
+    let inline = compile_with(&listed("/nope/*"), context("project-a"), Definitions::none()).unwrap();
+    assert!(
+        inline
+            .parameters()
+            .iter()
+            .any(|(_, parameter)| parameter == &Parameter::String("/nope/*".into())),
+        "an inline pattern applies without a saved row"
+    );
+    // A tombstoned row does not retire an inline pattern either.
     let retired = compile_with(
         &listed("/old/*"),
         context("project-a"),
@@ -263,19 +283,15 @@ fn definition_errors_are_typed() {
     )
     .unwrap();
     assert!(
-        !retired
+        retired
             .parameters()
             .iter()
             .any(|(_, parameter)| parameter == &Parameter::String("/old/*".into())),
-        "a tombstoned pattern must not be applied"
+        "a tombstoned row does not retire an inline pattern"
     );
     // A pattern that is not an absolute path can never match a pathname.
     assert!(matches!(
-        compile_with(
-            &listed("checkout-api"),
-            context("project-a"),
-            &Definitions::default().with_endpoint_pattern("checkout-api", false),
-        ),
+        compile_with(&listed("checkout-api"), context("project-a"), Definitions::none()),
         Err(InsightError::InvalidDefinition { .. })
     ));
     // An anchor is required, so a tombstoned anchor is a deleted definition.
@@ -835,25 +851,26 @@ async fn real_clickhouse_paths_anchors_bounds_collapse_and_cleaning() {
         }
     );
 
-    // Cleaning merges `/user/1` and `/user/2`. A live endpoint pattern
-    // collapses `/orders/10` and `/orders/11`, and wins over cleaning. The
-    // tombstoned `/old/*` is ignored, so `/old/7` stays a page of its own.
+    // Cleaning merges `/user/1` and `/user/2`. An inline endpoint pattern
+    // collapses `/orders/10` and `/orders/11` with no saved row, and cleaning
+    // then renames that label. The tombstoned `/old/*` row does not retire the
+    // inline pattern, so `/old/7` collapses too.
     let landing = insight(landing_paths(), json!([]));
     let landing_expected = PathsResult {
         nodes: vec![
             node(0, "/landing", 5, 0),
-            node(1, "/old/7", 1, 0),
-            node(1, "/orders/*", 2, 0),
+            node(1, "/old/*", 1, 0),
+            node(1, "/purchases/*", 2, 0),
             node(1, "/user/:id", 2, 0),
             node(2, "/checkout", 2, 2),
             node(2, "/pricing", 3, 3),
         ],
         edges: vec![
-            edge((0, "/landing"), (1, "/old/7"), 1),
-            edge((0, "/landing"), (1, "/orders/*"), 2),
+            edge((0, "/landing"), (1, "/old/*"), 1),
+            edge((0, "/landing"), (1, "/purchases/*"), 2),
             edge((0, "/landing"), (1, "/user/:id"), 2),
-            edge((1, "/old/7"), (2, "/pricing"), 1),
-            edge((1, "/orders/*"), (2, "/checkout"), 2),
+            edge((1, "/old/*"), (2, "/pricing"), 1),
+            edge((1, "/purchases/*"), (2, "/checkout"), 2),
             edge((1, "/user/:id"), (2, "/pricing"), 2),
         ],
     };
@@ -893,16 +910,13 @@ async fn real_clickhouse_paths_anchors_bounds_collapse_and_cleaning() {
         }
     );
 
-    // Unknown names are typed errors. A tombstoned anchor is a deleted
+    // An inline pattern needs no saved row. A tombstoned anchor is a deleted
     // definition, and a name that exists only in project B is unknown here.
-    let mut unknown = forward(url("/"), 2);
-    unknown["endpoint_patterns"] = json!(["/nope/*"]);
-    assert!(matches!(
-        compile_resolved(&reader_a, &insight(unknown, json!([])), context(&a)).await,
-        Err(turmeric_query::ResolveError::Insight(
-            InsightError::UnknownDefinition { name, .. }
-        )) if name == "/nope/*"
-    ));
+    let mut inline = forward(url("/"), 2);
+    inline["endpoint_patterns"] = json!(["/nope/*"]);
+    compile_resolved(&reader_a, &insight(inline, json!([])), context(&a))
+        .await
+        .unwrap();
     let mut deleted_anchor = forward(endpoint("/old/*"), 2);
     deleted_anchor["endpoint_patterns"] = json!([]);
     assert!(matches!(
@@ -911,18 +925,17 @@ async fn real_clickhouse_paths_anchors_bounds_collapse_and_cleaning() {
             InsightError::DeletedDefinition { name, .. }
         )) if name == "/old/*"
     ));
-    let mut b_only = landing_paths();
-    b_only["endpoint_patterns"] = json!(["/orders/*"]);
+    let mut b_anchor = forward(endpoint("/orders/*"), 2);
+    b_anchor["endpoint_patterns"] = json!([]);
     assert!(matches!(
-        compile_resolved(&reader_b, &insight(b_only, json!([])), context(&b)).await,
+        compile_resolved(&reader_b, &insight(b_anchor, json!([])), context(&b)).await,
         Err(turmeric_query::ResolveError::Insight(
             InsightError::UnknownDefinition { name, .. }
         )) if name == "/orders/*"
     ));
 
-    // Project B sees only its own session and its own live pattern. Project
-    // A's tombstoned pattern does not apply to B, and B's live `/old/*` does
-    // not change project A's answer above.
+    // Project B sees only its own session. Its inline `/old/*` collapses the
+    // page, and project A's rows do not change B's answer or the reverse.
     let mut b_paths = landing_paths();
     b_paths["endpoint_patterns"] = json!(["/old/*"]);
     assert_eq!(
@@ -942,11 +955,10 @@ async fn real_clickhouse_paths_anchors_bounds_collapse_and_cleaning() {
     assert_eq!(run(&landing, &a, &reader_a).await, landing_expected);
 }
 
-/// The SDK emits `$pageleave` before every pageview on a route change and an
-/// `$autocapture` per click, in the same session. Those are not steps: a route
-/// change is one page to the next, and a reload collapses across its pageleave.
+/// Every event is a step, including the SDK's own `$` events, and an event
+/// anchor matches one.
 #[tokio::test]
-async fn sdk_sessions_have_page_steps_only() {
+async fn sdk_events_are_steps_and_can_anchor() {
     let clickhouse_url = match std::env::var("TURMERIC_CLICKHOUSE_URL") {
         Ok(value) => value,
         Err(_) if std::env::var("TURMERIC_REQUIRE_SERVICES").as_deref() == Ok("1") => {
@@ -969,39 +981,50 @@ async fn sdk_sessions_have_page_steps_only() {
         event(&project, "s1", 5, "$pageleave", 19, json!({})),
         page(&project, "s1", 6, "/pricing", 20),
         page(&project, "s1", 7, "/checkout", 30),
-        page(&project, "s2", 8, "/a", 0),
-        event(&project, "s2", 9, "$pageleave", 5, json!({})),
-        page(&project, "s2", 10, "/a", 10),
     ];
     seed(&admin, &rows).await;
 
-    // No `$` event appears as a step or an edge: `/` goes straight to `/pricing`.
+    // `$` events sit between the pages: `/` goes to `$autocapture`, not straight
+    // to `/pricing`. The repeated `/pricing` still collapses into one run.
     assert_eq!(
-        run(&insight(forward(url("/"), 3), json!([])), &project, &reader).await,
+        run(&insight(forward(url("/"), 5), json!([])), &project, &reader).await,
         PathsResult {
             nodes: vec![
                 node(0, "/", 1, 0),
-                node(1, "/pricing", 1, 0),
-                node(2, "/checkout", 1, 1),
+                node(1, "$autocapture", 1, 0),
+                node(2, "$pageleave", 1, 0),
+                node(3, "/pricing", 1, 0),
+                node(4, "$pageleave", 1, 0),
+                node(5, "/checkout", 1, 1),
             ],
             edges: vec![
-                edge((0, "/"), (1, "/pricing"), 1),
-                edge((1, "/pricing"), (2, "/checkout"), 1),
+                edge((0, "/"), (1, "$autocapture"), 1),
+                edge((1, "$autocapture"), (2, "$pageleave"), 1),
+                edge((2, "$pageleave"), (3, "/pricing"), 1),
+                edge((3, "/pricing"), (4, "$pageleave"), 1),
+                edge((4, "$pageleave"), (5, "/checkout"), 1),
             ],
         }
     );
 
-    // A reload collapses across its `$pageleave`: one run, not three positions.
+    // A `$` event anchors a path like any other event.
     assert_eq!(
         run(
-            &insight(forward(url("/a"), 2), json!([])),
+            &insight(forward(json!({"source": "event", "name": "$autocapture"}), 2), json!([])),
             &project,
-            &reader
+            &reader,
         )
         .await,
         PathsResult {
-            nodes: vec![node(0, "/a", 1, 1)],
-            edges: Vec::new(),
+            nodes: vec![
+                node(0, "$autocapture", 1, 0),
+                node(1, "$pageleave", 1, 0),
+                node(2, "/pricing", 1, 0),
+            ],
+            edges: vec![
+                edge((0, "$autocapture"), (1, "$pageleave"), 1),
+                edge((1, "$pageleave"), (2, "/pricing"), 1),
+            ],
         }
     );
 }

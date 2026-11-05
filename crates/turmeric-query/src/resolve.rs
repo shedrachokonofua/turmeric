@@ -129,8 +129,9 @@ pub struct References {
     pub virtual_events: BTreeSet<String>,
     /// `derived:<name>` property names, prefix stripped exactly once.
     pub derived: BTreeSet<String>,
-    /// Endpoint pattern names (the pattern text): every listed pattern and
-    /// every endpoint anchor. Each is read from the project's mirror.
+    /// Endpoint pattern names (the pattern text) used as a start or end point.
+    /// Each is read from the project's mirror. Inline `endpoint_patterns` are
+    /// pattern text, not definition references, and are not read.
     pub endpoint_patterns: BTreeSet<String>,
 }
 
@@ -221,8 +222,6 @@ impl References {
                 }
             }
         }
-        self.endpoint_patterns
-            .extend(paths.endpoint_patterns.iter().cloned());
         Ok(())
     }
 

@@ -2189,19 +2189,16 @@ no native surface yet; a native descriptor never weakens or widens it.
 
 - **Paths** (M5-10). `Paths` (`kind: paths`) is a session-scoped path: each session
   is one sequence, so no person resolution is involved and no identity dictionary
-  is read. Its steps are the session's guarded events in `(ts, uuid)` order, but
-  only a `$pageview` with a string `$pathname` (the step is that path) or an event
-  whose name does not start with `$` (the step is that name). The SDK's own `$`
-  events — `$pageleave` before each pageview, `$autocapture` per click, and the
-  like — are not steps, so a route change is one page to the next. Consecutive
-  equal labels form one run, so repeated `$pageview` rows of one page collapse,
-  including a reload whose `$pageleave` is skipped. Endpoint
-  patterns apply before cleaning: the first live pattern whose segments match the
-  raw path names the step (`*` or `:name` matches one non-empty segment, other
-  segments match literally; more literal segments win over fewer, then the pattern
-  text). Otherwise each cleaning rule replaces every match of its RE2 pattern with
-  its alias, in order, on page paths only: a path an endpoint pattern matched is not
-  cleaned. Patterns and aliases are bound parameters, and `\1`..`\9` name capturing
+  is read. Its steps are the session's guarded events in `(ts, uuid)` order. A
+  `$pageview` with a string `$pathname` is that path, and any other event is its
+  name, including the SDK's own `$` events. A pageview without a path is not a
+  step. Consecutive equal labels form one run, so repeated rows of one page
+  collapse. The first endpoint pattern whose segments match the raw path names
+  the pageview (`*` or `:name` matches one non-empty segment, other segments
+  match literally; more literal segments win over fewer, then the pattern text),
+  and the cleaning rules then run over that label in order: each replaces every
+  match of its RE2 pattern with its alias, on page paths and on endpoint labels
+  alike. Patterns and aliases are bound parameters, and `\1`..`\9` name capturing
   groups the pattern defines.
   Validation (`validate`, before any query) refuses an empty pattern and any pattern
   outside the RE2 subset in `crates/turmeric-query/src/re2.rs`: the `x`, `u` and `R`
@@ -2226,13 +2223,13 @@ no native surface yet; a native descriptor never weakens or widens it.
   the path inclusively at its nearest match after the anchor in path direction; a
   session that never reaches it runs to its end. A session with no anchor match
   contributes nothing. Positions are relative to the anchor run, which is position
-  zero, and run to `max_steps`. Endpoint points are resolved like any listed
-  pattern, so an anchor that names a tombstoned pattern is `deleted-definition`.
-  Definitions: each name in `endpoint_patterns` is applied when it is live, and a
-  tombstoned name is ignored (its latest `FINAL` version is the tombstone). A name
-  with no row at all is `unknown-definition`. Endpoint rows come from
-  `turmeric.endpoint_patterns` FINAL, guarded by the project, through the shared
-  `References` / `resolve` path; the statement never names the table.
+  zero, and run to `max_steps`. An endpoint point names a saved definition, read
+  from `turmeric.endpoint_patterns` FINAL, guarded by the project, through the
+  shared `References` / `resolve` path; a tombstoned anchor is `deleted-definition`
+  and an unknown one is `unknown-definition`. The statement never names the table.
+  Definitions: each entry in `endpoint_patterns` is the pattern text itself and is
+  applied whether or not the project has saved it, so the list does not read the
+  mirror.
   Filters, the date range, the project timezone and the structural guard are the
   shared helpers. Top-N, sampling, bot and test-account filtering are Unsupported.
   Result: `QueryResult::Paths(PathsResult)`, serialized without an envelope as
@@ -2243,15 +2240,18 @@ no native surface yet; a native descriptor never weakens or widens it.
   {index, label}, sessions}`, one per (source position, source label, next label)
   with at least one session, emitted only from positions below `max_steps`. Nodes
   sort by position then label; edges by source position, source label, then target
-  label. The statement returns one row per (position, label, next label), so the
-  edge counts and drop-offs are computed in ClickHouse and Rust only folds them; a
-  result above 100,000 rows fails with a query error, as funnels do. Real-service
-  acceptance is `crates/turmeric-query/tests/paths.rs`: golden forward and reverse
-  SQL, exact nodes and edges for forward, reverse, end and start stops, cleaning that
-  merges two user URLs, a live endpoint pattern beside a tombstoned one, `max_steps`
-  truncation, duplicate collapse, a hostile path value, an empty anchor, project B
-  isolation including its own `endpoint_patterns` rows, guard inspection, and
-  validation of hostile regexes and aliases.
+  label. The statement returns one row per (position, label, next label) below
+  `max_steps`, and one row per label at `max_steps`, where the next label only
+  distinguishes a continuation from a drop-off, so a wide tail cannot grow the
+  result. The edge counts and drop-offs are computed in ClickHouse and Rust only
+  folds them; a result above 100,000 rows fails with a query error, as funnels do.
+  Real-service acceptance is `crates/turmeric-query/tests/paths.rs`: golden forward
+  and reverse SQL, exact nodes and edges for forward, reverse, end and start stops,
+  cleaning that merges two user URLs, an inline endpoint pattern applied with no
+  saved row, a saved endpoint anchor beside a tombstoned one, cleaning of an
+  endpoint label, `max_steps` truncation, duplicate collapse, a hostile path value,
+  an empty anchor, project B isolation including its own endpoint anchors, guard
+  inspection, and validation of hostile regexes and aliases.
 
 - **Query execution** (M5-13b). The API role's `turmeric api` process runs the
   executor beside the HTTP server. A separate role was rejected: the worker

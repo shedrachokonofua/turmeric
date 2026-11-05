@@ -50,8 +50,6 @@ pub enum InsightError {
     RetentionBrackets { unit: String },
     #[error("a path needs a start point going forward or an end point going in reverse")]
     PathAnchor,
-    #[error("a path anchor cannot be the SDK's own `{name}` event; `$` events are not steps")]
-    PathEventAnchor { name: String },
     #[error(
         "path cleaning rule {index} alias {alias:?} uses group {group}, which the pattern does not define"
     )]
@@ -134,7 +132,6 @@ impl InsightError {
             Self::ExclusionStep { .. } => "exclusion-step",
             Self::RetentionBrackets { .. } => "retention-brackets",
             Self::PathAnchor => "path-anchor",
-            Self::PathEventAnchor { .. } => "path-anchor-event",
             Self::PathPattern { .. } => "path-pattern",
             Self::PathAlias { .. } => "path-alias",
             Self::PathSteps { .. } => "path-steps",
@@ -170,7 +167,7 @@ impl InsightError {
             Self::FunnelSteps { .. } => vec!["/insight/steps"],
             Self::ExclusionStep { .. } => vec!["/insight/exclusions"],
             Self::RetentionBrackets { .. } => vec!["/insight/brackets"],
-            Self::PathAnchor | Self::PathEventAnchor { .. } => vec!["/insight"],
+            Self::PathAnchor => vec!["/insight"],
             Self::PathPattern { .. } | Self::PathAlias { .. } => vec!["/insight/cleaning"],
             Self::PathSteps { .. } => vec!["/insight/max_steps"],
             Self::PathRules { list, .. } => vec![if *list == "cleaning rules" {

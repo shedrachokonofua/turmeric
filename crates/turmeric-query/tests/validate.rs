@@ -333,19 +333,6 @@ fn paths_need_an_anchor_and_honest_cleaning_aliases() {
         paths.cleaning[0].alias = r"/user/\1".into();
     }
     turmeric_query::validate(&insight).unwrap();
-
-    // The SDK's own `$` events are not steps, so they cannot anchor a path.
-    insight.insight = InsightKind::Paths(Paths {
-        direction: PathDirection::Forward,
-        start: Some(PathPoint::Event {
-            name: "$pageleave".into(),
-        }),
-        end: None,
-        cleaning: Vec::new(),
-        endpoint_patterns: Vec::new(),
-        max_steps: 5,
-    });
-    assert_eq!(problem_code(&insight), "path-anchor-event");
 }
 
 #[test]

@@ -81,14 +81,6 @@ pub(crate) fn validate(insight: &Insight) -> Result<(), InsightError> {
             if !anchored {
                 return Err(InsightError::PathAnchor);
             }
-            let points = paths.start.iter().chain(paths.end.iter());
-            for point in points {
-                if let PathPoint::Event { name } = point
-                    && name.starts_with('$')
-                {
-                    return Err(InsightError::PathEventAnchor { name: name.clone() });
-                }
-            }
             if paths.max_steps == 0 || paths.max_steps > MAX_PATH_STEPS {
                 return Err(InsightError::PathSteps {
                     max_steps: paths.max_steps,

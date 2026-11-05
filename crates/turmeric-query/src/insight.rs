@@ -454,10 +454,10 @@ pub struct Paths {
     /// Where a reverse path ends. Required when `direction` is `reverse`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end: Option<PathPoint>,
-    /// Cleaning rules, applied in order to each page path no endpoint pattern matched.
+    /// Cleaning rules, applied in order to page paths and endpoint labels.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cleaning: Vec<PathCleaning>,
-    /// Saved endpoint-pattern names that collapse matching URLs to one node.
+    /// Inline endpoint patterns that collapse matching URLs to one node.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub endpoint_patterns: Vec<String>,
     /// How many steps to follow from the anchor.
@@ -476,15 +476,15 @@ pub enum PathDirection {
 pub enum PathPoint {
     /// A pageview whose `$pathname` equals `path`.
     Url { path: String },
-    /// A non-`$` event whose name equals `name`. The SDK's own `$` events are
-    /// not steps.
+    /// An event whose name equals `name`, including the SDK's own `$` events.
     Event { name: String },
     /// A saved endpoint pattern, by its definition name.
     Endpoint { pattern: String },
 }
 
-/// One cleaning rule: replace the matched span of a page path with `alias`.
-/// `alias` may contain `\1`..`\9`, which must name a group the pattern defines.
+/// One cleaning rule: replace the matched span of a path or endpoint label with
+/// `alias`. `alias` may contain `\1`..`\9`, which must name a group the pattern
+/// defines.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PathCleaning {

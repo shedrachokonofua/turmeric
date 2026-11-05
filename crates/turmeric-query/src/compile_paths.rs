@@ -1,15 +1,18 @@
 // Paths compilation (spec §11). One path per session: the session's guarded
-// events in `(ts, uuid)` order become steps. A `$pageview` is its `$pathname`,
-// cleaned by the rules in order, unless an endpoint pattern matches the raw
-// path; any other event is its name. Consecutive equal labels form one run.
-// The anchor is the first run matching the start point in path direction: the
-// first start match going forward, the last end match going in reverse. An
-// optional opposite point stops the path inclusively. Positions run from the
-// anchor (zero) through `max_steps`.
+// events in `(ts, uuid)` order become steps. A `$pageview` with a string
+// `$pathname` is that path; any other event, including the SDK's own `$`
+// events, is its name. An endpoint pattern that matches the raw path names
+// the pageview, and the cleaning rules then run over that label in order.
+// Consecutive equal labels form one run. The anchor is the first run matching
+// the start point in path direction: the first start match going forward, the
+// last end match going in reverse. An optional opposite point stops the path
+// inclusively. Positions run from the anchor (zero) through `max_steps`.
 //
 // The statement returns one row per (position, label, next label), counted
-// over every session, and Rust folds those rows into nodes and edges. One
-// statement keeps one lease guard and one `read_rows` count.
+// over every session, and Rust folds those rows into nodes and edges. The
+// continuation past `max_steps` is one row per label: only whether it exists
+// is used, so its distinct next labels never add rows. One statement keeps
+// one lease guard and one `read_rows` count.
 
 use std::collections::BTreeMap;
 
@@ -178,8 +181,9 @@ impl Endpoint {
         })
     }
 
-    /// The named pattern when the project defines it live. Unknown and deleted
-    /// names are the errors every other definition kind gives.
+    /// The pattern when the project defines it live. Unknown and deleted names
+    /// are the errors every other definition kind gives. An endpoint *point*
+    /// names a saved definition, so it always resolves this way.
     fn live(pattern: &str, definitions: &Definitions) -> Result<Self, InsightError> {
         match definitions.endpoint_pattern(pattern) {
             None => Err(InsightError::UnknownDefinition {
@@ -195,30 +199,18 @@ impl Endpoint {
     }
 }
 
-/// The endpoint patterns one path applies, most specific first. Every listed
-/// pattern is applied when it is live. A listed pattern whose latest version
-/// is a tombstone is retired and ignored, while an unknown name is an error.
-/// A pattern that serves as a start or end point is always applied, and must
-/// be live.
+/// The endpoint patterns one path applies, most specific first. A pattern
+/// listed inline in `endpoint_patterns` is the pattern text itself and is
+/// applied whether or not the project has saved it. A pattern that serves as a
+/// start or end point is a saved definition and must be live.
 fn applied_endpoints(
     paths: &Paths,
     definitions: &Definitions,
 ) -> Result<Vec<Endpoint>, InsightError> {
     let mut applied = BTreeMap::new();
     for name in &paths.endpoint_patterns {
-        match definitions.endpoint_pattern(name) {
-            None => {
-                return Err(InsightError::UnknownDefinition {
-                    kind: "endpoint-patterns".into(),
-                    name: name.clone(),
-                });
-            }
-            Some(true) => {}
-            Some(false) => {
-                let endpoint = Endpoint::new(name)?;
-                applied.insert(endpoint.pattern.clone(), endpoint);
-            }
-        }
+        let endpoint = Endpoint::new(name)?;
+        applied.insert(endpoint.pattern.clone(), endpoint);
     }
     for point in [paths.start.as_ref(), paths.end.as_ref()]
         .into_iter()
@@ -266,33 +258,34 @@ fn point_predicate(
 }
 
 /// The label of a `$pageview` step. The first endpoint pattern that matches the
-/// raw path names it. Otherwise the cleaning rules apply in order, each to the
-/// whole path, and every match is replaced.
+/// raw path names it. The cleaning rules then apply in order, each to the whole
+/// label, and every match is replaced.
 fn page_label(
     endpoints: &[Endpoint],
     cleaning: &[PathCleaning],
     parameters: &mut Vec<(String, Parameter)>,
 ) -> String {
-    let mut cleaned = "page_path".to_owned();
+    let mut label = if endpoints.is_empty() {
+        "page_path".to_owned()
+    } else {
+        let branches = endpoints
+            .iter()
+            .map(|endpoint| {
+                format!(
+                    "match(page_path, {}), {}",
+                    bind(parameters, Parameter::String(endpoint.regex.clone())),
+                    bind(parameters, Parameter::String(endpoint.pattern.clone())),
+                )
+            })
+            .collect::<Vec<_>>();
+        format!("ifNull(multiIf({}, NULL), page_path)", branches.join(", "))
+    };
     for rule in cleaning {
         let pattern = bind(parameters, Parameter::String(rule.pattern.clone()));
         let alias = bind(parameters, Parameter::String(rule.alias.clone()));
-        cleaned = format!("replaceRegexpAll({cleaned}, {pattern}, {alias})");
+        label = format!("replaceRegexpAll({label}, {pattern}, {alias})");
     }
-    if endpoints.is_empty() {
-        return cleaned;
-    }
-    let branches = endpoints
-        .iter()
-        .map(|endpoint| {
-            format!(
-                "match(page_path, {}), {}",
-                bind(parameters, Parameter::String(endpoint.regex.clone())),
-                bind(parameters, Parameter::String(endpoint.pattern.clone())),
-            )
-        })
-        .collect::<Vec<_>>();
-    format!("ifNull(multiIf({}, NULL), {cleaned})", branches.join(", "))
+    label
 }
 
 fn compile_paths(
@@ -347,12 +340,11 @@ fn compile_paths(
     };
     let max = bind(&mut parameters, Parameter::UInt32(paths.max_steps));
 
-    // Guarded events of the window, with only steps kept: a `$pageview` that has
-    // a path, or an event that is not the SDK's own. The SDK emits `$pageleave`
-    // and `$autocapture` around every pageview; those are instrumentation, not
-    // navigation, so they must not split one page from the next.
+    // Guarded events of the window, each one a step. A `$pageview` with a
+    // string `$pathname` is that path; every other event, including the SDK's
+    // own `$` events, is its name. A pageview without a path is not a step.
     let pages = format!(
-        "SELECT session_id, ts, uuid, event, JSONExtractString(properties, '$pathname') AS page_path FROM {source} WHERE ts >= {since} AND ts < {until} AND session_id != '' AND ((event = '$pageview' AND JSONType(properties, '$pathname') = 'String') OR NOT startsWith(event, '$')){filters}"
+        "SELECT session_id, ts, uuid, event, JSONExtractString(properties, '$pathname') AS page_path FROM {source} WHERE ts >= {since} AND ts < {until} AND session_id != '' AND (event != '$pageview' OR JSONType(properties, '$pathname') = 'String'){filters}"
     );
     let steps = format!(
         "SELECT session_id, ts, uuid, if(event = '$pageview', {label}, event) AS step_label, if({anchor}, 1, 0) AS anchor_flag, {stop_flag} AS stop_flag FROM (\n{pages}\n)"
@@ -402,11 +394,14 @@ fn compile_paths(
     );
     // The next label within the path, null after its last position. The
     // path is contiguous per session, so a null next label is a drop-off.
+    // The row past `max_steps` only says the path continues, so its distinct
+    // next labels collapse into one row per label instead of one per
+    // continuation.
     let linked = format!(
         "SELECT pos, label, leadInFrame(toNullable(label), 1) OVER (PARTITION BY session_id ORDER BY pos ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS next_label FROM (\n{path}\n)"
     );
     let sql = format!(
-        "SELECT toUInt32(pos) AS step_index, label, next_label AS target, count() AS sessions FROM (\n{linked}\n) WHERE pos <= {max} GROUP BY step_index, label, target ORDER BY step_index, label, target"
+        "SELECT toUInt32(pos) AS step_index, label, if(pos = {max}, if(any(next_label) IS NULL, NULL, ''), any(next_label)) AS target, count() AS sessions FROM (\n{linked}\n) WHERE pos <= {max} GROUP BY step_index, label ORDER BY step_index, label"
     );
     Ok(CompiledPaths {
         sql,

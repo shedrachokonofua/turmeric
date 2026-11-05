@@ -615,7 +615,7 @@
           "type": "object",
           "properties": {
             "cleaning": {
-              "description": "Cleaning rules, applied in order to each page path no endpoint pattern matched.",
+              "description": "Cleaning rules, applied in order to page paths and endpoint labels.",
               "type": "array",
               "items": {
                 "$ref": "#/$defs/PathCleaning"
@@ -636,7 +636,7 @@
               ]
             },
             "endpoint_patterns": {
-              "description": "Saved endpoint-pattern names that collapse matching URLs to one node.",
+              "description": "Inline endpoint patterns that collapse matching URLs to one node.",
               "type": "array",
               "items": {
                 "type": "string"
@@ -947,7 +947,7 @@
       ]
     },
     "PathCleaning": {
-      "description": "One cleaning rule: replace the matched span of a page path with `alias`.\n`alias` may contain `\\1`..`\\9`, which must name a group the pattern defines.",
+      "description": "One cleaning rule: replace the matched span of a path or endpoint label with\n`alias`. `alias` may contain `\\1`..`\\9`, which must name a group the pattern\ndefines.",
       "type": "object",
       "properties": {
         "alias": {
@@ -992,7 +992,7 @@
           ]
         },
         {
-          "description": "A non-`$` event whose name equals `name`. The SDK's own `$` events are\nnot steps.",
+          "description": "An event whose name equals `name`, including the SDK's own `$` events.",
           "type": "object",
           "properties": {
             "name": {
