@@ -411,6 +411,9 @@ impl CompiledTrends {
             if !self.count_like.get(series.index).copied().unwrap_or(false) {
                 continue;
             }
+            if series.index == 1 {
+                eprintln!("before {}", serde_json::to_string(&series.buckets).unwrap());
+            }
             for buckets in [&mut series.buckets]
                 .into_iter()
                 .chain(series.previous.as_mut())
@@ -420,6 +423,9 @@ impl CompiledTrends {
                         bucket.value = Some(sampling.scale_number(value));
                     }
                 }
+            }
+            if series.index == 1 {
+                eprintln!("after {}", serde_json::to_string(&series.buckets).unwrap());
             }
         }
         result
