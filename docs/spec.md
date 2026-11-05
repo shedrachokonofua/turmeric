@@ -687,16 +687,35 @@ frame's release. URL-encode API path segments when uploading (the router decodes
 once). Hosts are not part of the key: one project/release must use distinct
 pathnames for distinct bundles across hosts. No arbitrary client URL, source
 URL or `sourceMappingURL` is ever fetched. Symbolication reads only this local
-project/release key with the same 16 MiB input cap and a **2,000,000 mapping
-cap**. The mapping cap is also the cap on `,` and `;` inside the top-level
-`mappings`: the pinned parser reserves one token per such separator before any
-token is valid, so exceeding it is `oversized_map` before that allocation. A
-decoded map over the same count is `oversized_map` before its tokens are
-flattened. A non-null `sections` (index map) or `x_facebook_sources` (Hermes
-map) is `invalid_map` before the parser decodes any nested `mappings`, because
-sourcemap would decode those first and reject the body afterwards. The element
-arrays `names`, `sources` and `sourcesContent`, and unknown top-level values,
-are decoded by the pinned parser without an element cap and are a follow-up.
+project/release key with the same 16 MiB input cap and three per-body budgets,
+each charged while the body is walked and before the pinned parser decodes it;
+crossing one is `oversized_map`:
+
+- **150,000 JSON elements** outside `mappings`: array elements and object members
+  at any depth, the root's included, so `names`, `sources`, `sourcesContent` and
+  unknown values share one cap. The worst measured body at this cap peaks at
+  23.5 MiB of parser allocations.
+- **1,000,000 mapping separators**, the `,` and `;` bytes of the top-level
+  `mappings`. The pinned parser reserves a `RawToken` per separator before any
+  token is valid, so the count is charged first; a segment yields at most one
+  token, so the same cap bounds the flattened tokens. The worst measured body at
+  1,000,000 separators (one token per generated line, the full element budget and
+  the full string budget) peaks at 55.9 MiB of parser allocations. With the
+  25.15 MiB worker baseline, the 8 MiB parsed cache and its 4.57 MiB raw body
+  that is 93.6 MiB RSS; 1,050,000 separators measure 103.8 MiB, so 1,000,000 is
+  the largest round cap under the 100 MiB target.
+- **4 MiB of copied string bytes** across `sourceRoot`, `sources`, `names`,
+  `sourcesContent` and `mappings`, and the product of the `sourceRoot` length and
+  the `sources` count. The pinned parser prefixes every relative source with the
+  root before the symbolicator can clear it, so a 16 MiB root beside 149,000
+  sources would allocate about 550 GB without the product bound.
+
+A non-null `sections` (index map) or `x_facebook_sources` (Hermes map) is
+`invalid_map` before the parser decodes any nested `mappings`, because sourcemap
+would decode those first and reject the body afterwards. Every `mappings` segment
+must have 1, 4 or 5 fields, as the parser requires; any other count is
+`invalid_map` before the parser collects the segment's fields.
+
 Invalid maps remain raw frames, not failed event ingestion. SDK
 frame lines and columns are one-based; source-map lookup columns are zero-based
 (subtract one on lookup, add one on output); source-map lines remain one-based.

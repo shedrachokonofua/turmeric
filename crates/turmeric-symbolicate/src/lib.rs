@@ -30,12 +30,13 @@
 //! sourcemap decodes it: [`MAX_MAP_ELEMENTS`] for JSON elements outside
 //! `mappings`, [`MAX_MAP_TOKENS`] for the `,` and `;` separators of `mappings`,
 //! and [`MAX_OWNED_STRING_BYTES`] for the strings sourcemap copies (`sourceRoot`,
-//! `sources`, `names`, `sourcesContent`, `mappings`). Crossing one is
-//! `OversizedMap`. A non-null `sections` (index) or `x_facebook_sources` (Hermes)
-//! is `InvalidMap` before sourcemap decodes any nested `mappings`, and each
-//! segment must have 1, 4 or 5 fields, as sourcemap requires. spec §8.2 records
-//! the measured peak of one parse at these caps. Only regular v3 maps are
-//! supported; indexed and Hermes maps are `InvalidMap` and stay raw.
+//! `sources`, `names`, `sourcesContent`, `mappings`) and for the `sourceRoot`
+//! length times the `sources` count, its per-source prefix copies. Crossing one
+//! is `OversizedMap`. A non-null `sections` (index) or `x_facebook_sources`
+//! (Hermes) is `InvalidMap` before sourcemap decodes any nested `mappings`, and
+//! each segment must have 1, 4 or 5 fields, as sourcemap requires. spec §8.2
+//! records the measured peak of one parse at these caps. Only regular v3 maps
+//! are supported; indexed and Hermes maps are `InvalidMap` and stay raw.
 //! Entries expire 30 seconds after loading,
 //! independently of LRU hits. The next lookup reloads storage; replacement,
 //! deletion and storage failures never reuse an expired map.
@@ -75,11 +76,13 @@ pub const MAX_MAP_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_MAP_ELEMENTS: usize = 150_000;
 /// Hard cap for one map's mapping separators: `,` and `;` in its `mappings`.
 /// sourcemap 9.3.2 reserves a `RawToken` per separator before it decodes, so
-/// this bounds one parse's token allocation. spec §8.2 records the measured peak.
-pub const MAX_MAP_TOKENS: usize = 2_000_000;
+/// this bounds one parse's token allocation. Measured on the worst body, 1,000,000
+/// separators stay under the worker's 100 MiB RSS target and 1,050,000 do not.
+pub const MAX_MAP_TOKENS: usize = 1_000_000;
 /// Hard cap for the bytes of owned strings in one map body: `sourceRoot`,
-/// `sources`, `names`, `sourcesContent` and `mappings`. sourcemap copies each of
-/// them, so this bounds those copies. spec §8.2 records the measured peak.
+/// `sources`, `names`, `sourcesContent` and `mappings`, and the product of the
+/// `sourceRoot` length and the `sources` count, because sourcemap prefixes
+/// every relative source with the root. spec §8.2 records the measured peak.
 pub const MAX_OWNED_STRING_BYTES: usize = 4 * 1024 * 1024;
 /// Default parsed-cache budget, sized to leave room in the worker's RSS target.
 pub const DEFAULT_CACHE_BYTES: usize = 8 * 1024 * 1024;
