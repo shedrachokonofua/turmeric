@@ -149,6 +149,7 @@ pub struct Bucket {
 /// A typed property value, or the synthetic folded remainder. Missing and JSON
 /// null are separate dimensions; JSON values retain their original type.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum BreakdownDimension {
     Missing,
     Value { value: serde_json::Value },
