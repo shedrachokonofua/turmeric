@@ -4,15 +4,17 @@
 //! resolved by [`crate::resolve`] and expanded here by [`compile_with`], the
 //! single expansion path every insight kind shares.
 use super::compile_common::{
-    CompileContext, DateWindows, Parameter, bind, date_windows, fetch_measured, guarded_sql,
+    CompileContext, DateWindows, Parameter, bind, bucket_key, date_windows, fetch_measured,
+    guarded_sql,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::resolve::{Definitions, References};
 use crate::source::Source;
 use crate::{
-    DateRange, DurationUnit, FilterOperator, FilterSource, FilterValue, FunnelOrder, FunnelStep,
-    Funnels, Insight, InsightError, InsightKind, Math, PropertyFilter, Series, Trends,
+    Aggregation, DateRange, DurationUnit, FilterOperator, FilterSource, FilterValue, FunnelOrder,
+    FunnelStep, Funnels, Insight, InsightError, InsightKind, Math, PropertyFilter, RetentionEvent,
+    Series, Trends,
 };
 
 /// Immutable per-kind compiler product. Each variant owns its SQL and decoder.
@@ -20,15 +22,23 @@ use crate::{
 pub enum Compiled {
     Trends(CompiledTrends),
     Funnels(CompiledFunnels),
+    Retention(CompiledRetention),
+    Stickiness(CompiledStickiness),
+    Lifecycle(CompiledLifecycle),
 }
 
 /// Per-kind execution result. The wire shape has no envelope or kind tag:
-/// Trends returns `series`, Funnels returns `steps`.
+/// Trends returns `series`, Funnels returns `steps`, Retention returns
+/// `cohorts`, Stickiness returns `intervals` plus `buckets`, and Lifecycle
+/// returns `intervals`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum QueryResult {
     Trends(TrendsResult),
     Funnels(FunnelsResult),
+    Retention(RetentionResult),
+    Stickiness(StickinessResult),
+    Lifecycle(LifecycleResult),
 }
 
 /// A compiled insight's result and the rows ClickHouse read to produce it.
@@ -45,6 +55,9 @@ impl Compiled {
         match self {
             Self::Trends(compiled) => compiled.sql(),
             Self::Funnels(compiled) => compiled.sql(),
+            Self::Retention(compiled) => compiled.sql(),
+            Self::Stickiness(compiled) => compiled.sql(),
+            Self::Lifecycle(compiled) => compiled.sql(),
         }
     }
 
@@ -52,6 +65,9 @@ impl Compiled {
         match self {
             Self::Trends(compiled) => compiled.parameters(),
             Self::Funnels(compiled) => compiled.parameters(),
+            Self::Retention(compiled) => compiled.parameters(),
+            Self::Stickiness(compiled) => compiled.parameters(),
+            Self::Lifecycle(compiled) => compiled.parameters(),
         }
     }
 
@@ -105,6 +121,18 @@ impl Compiled {
             Self::Funnels(compiled) => {
                 let (result, read_rows) = compiled.execute(&reader, lease_not_after).await?;
                 (QueryResult::Funnels(result), read_rows)
+            }
+            Self::Retention(compiled) => {
+                let (result, read_rows) = compiled.execute(&reader, lease_not_after).await?;
+                (QueryResult::Retention(result), read_rows)
+            }
+            Self::Stickiness(compiled) => {
+                let (result, read_rows) = compiled.execute(&reader, lease_not_after).await?;
+                (QueryResult::Stickiness(result), read_rows)
+            }
+            Self::Lifecycle(compiled) => {
+                let (result, read_rows) = compiled.execute(&reader, lease_not_after).await?;
+                (QueryResult::Lifecycle(result), read_rows)
             }
         };
         Ok(Measured { result, read_rows })
@@ -354,6 +382,7 @@ impl CompiledTrends {
 include!("compile_properties.rs");
 include!("compile_breakdown.rs");
 include!("compile_funnels.rs");
+include!("compile_retention.rs");
 #[path = "compile_formula.rs"]
 mod compile_formula;
 #[path = "derived.rs"]
@@ -373,8 +402,8 @@ pub fn compile(insight: &Insight, context: CompileContext<'_>) -> Result<Compile
 }
 
 /// Validate even publicly constructed Insights, then compile the supported
-/// Trends and Funnels against already-resolved `definitions`, including
-/// event, virtual-event and action funnel steps.
+/// Trends, Funnels, Retention, Stickiness and Lifecycle insights against
+/// already-resolved `definitions`, including virtual-event and action events.
 /// Unsupported semantics fail explicitly. Absolute bounds are instants;
 /// relative count N begins at the local calendar start of the current unit
 /// minus N-1 units, ending at `now` (weeks start Monday). `toStartOfInterval`
@@ -400,7 +429,19 @@ pub fn compile_with(
             compile_funnels(insight, funnels, context, identity, definitions, &plan)
                 .map(Compiled::Funnels)
         }
-        _ => Err(unsupported("non-Trends, non-Funnels insights")),
+        InsightKind::Retention(retention) => {
+            compile_retention(insight, retention, context, identity, definitions, &plan)
+                .map(Compiled::Retention)
+        }
+        InsightKind::Stickiness(stickiness) => {
+            compile_stickiness(insight, stickiness, context, identity, definitions, &plan)
+                .map(Compiled::Stickiness)
+        }
+        InsightKind::Lifecycle(lifecycle) => {
+            compile_lifecycle(insight, lifecycle, context, identity, definitions, &plan)
+                .map(Compiled::Lifecycle)
+        }
+        InsightKind::Paths(_) => Err(unsupported("paths insights")),
     }
 }
 
@@ -532,9 +573,7 @@ fn compile_trends(
         };
         labels.push(name.clone());
         for (window, since, until) in &windows {
-            let bucket = format!(
-                "toUnixTimestamp64Milli(toDateTime64(toStartOfInterval(ts, INTERVAL 1 {interval}, {{timezone:String}}), 3))"
-            );
+            let bucket = bucket_key("ts", &interval);
             if let Some(breakdown) = &trends.breakdown {
                 queries.push(
                     BreakdownQuery {

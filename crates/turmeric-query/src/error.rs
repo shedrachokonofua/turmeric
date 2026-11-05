@@ -30,6 +30,12 @@ pub enum InsightError {
         buckets: u32,
         max: u32,
     },
+    #[error("retention {unit} window spans {buckets} units; at most {max} are supported")]
+    RetentionWindow {
+        unit: String,
+        buckets: u32,
+        max: u32,
+    },
     #[error("formula {formula:?} references series {letter}, which is not defined")]
     UnknownSeries { formula: String, letter: char },
     #[error("formula {formula:?} must reference at least one series")]
@@ -98,6 +104,7 @@ impl InsightError {
             Self::InvalidInstant { .. } => "invalid-instant",
             Self::EmptyRange { .. } => "empty-range",
             Self::IntervalTooFine { .. } => "interval-too-fine",
+            Self::RetentionWindow { .. } => "retention-window",
             Self::UnknownSeries { .. } => "unknown-series",
             Self::FormulaWithoutSeries { .. } => "formula-without-series",
             Self::FormulaSyntax { .. } => "formula-syntax",
@@ -127,6 +134,7 @@ impl InsightError {
                 vec!["/date_range"]
             }
             Self::IntervalTooFine { .. } => vec!["/interval", "/date_range"],
+            Self::RetentionWindow { .. } => vec!["/date_range", "/insight/unit"],
             Self::UnknownSeries { .. }
             | Self::FormulaWithoutSeries { .. }
             | Self::FormulaSyntax { .. } => {

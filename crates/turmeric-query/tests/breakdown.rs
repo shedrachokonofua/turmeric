@@ -22,6 +22,44 @@ fn context(project: &str) -> CompileContext<'_> {
     }
 }
 
+/// docs/spec.md §11: `breakdown` is tagged by `kind` with `missing`, `value`
+/// (carrying the original JSON value, including null) and `other`. Serde's
+/// default external tagging would make a client reading `breakdown.kind` see
+/// nothing, so this pins the wire shape independently of the Rust enum.
+#[test]
+fn breakdown_dimension_wire_shape() {
+    for (dimension, expected) in [
+        (BreakdownDimension::Missing, json!({"kind": "missing"})),
+        (
+            BreakdownDimension::Value { value: json!("US") },
+            json!({"kind": "value", "value": "US"}),
+        ),
+        (
+            BreakdownDimension::Value { value: json!(null) },
+            json!({"kind": "value", "value": null}),
+        ),
+        (BreakdownDimension::Other, json!({"kind": "other"})),
+    ] {
+        assert_eq!(serde_json::to_value(&dimension).unwrap(), expected);
+        assert_eq!(
+            serde_json::from_value::<BreakdownDimension>(expected.clone()).unwrap(),
+            dimension
+        );
+        let series = turmeric_query::SeriesResult {
+            index: 0,
+            label: "visit".into(),
+            breakdown: Some(dimension),
+            breakdown_label: Some("US".into()),
+            buckets: Vec::new(),
+            previous: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&series).unwrap()["breakdown"],
+            expected
+        );
+    }
+}
+
 #[test]
 fn golden_breakdown_sources_and_bound_ranking() {
     for by in ["event", "person"] {

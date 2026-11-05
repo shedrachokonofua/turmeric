@@ -307,7 +307,7 @@ async fn a_reader_sees_only_its_project() {
 }
 
 #[tokio::test]
-async fn an_unsupported_kind_fails_as_a_problem() {
+async fn an_unsupported_feature_fails_as_a_problem() {
     let Some(world) = world().await else { return };
     let insight = json!({
         "version": 1,
@@ -318,7 +318,7 @@ async fn an_unsupported_kind_fails_as_a_problem() {
             "start": {"source": "event", "name": "view"},
             "returning": {"source": "event", "name": "view"},
             "unit": "day",
-            "aggregation": {"by": "person"}
+            "aggregation": {"by": "group", "group_type": "company"}
         }
     });
     enqueue(&world, insight).await;
@@ -333,7 +333,12 @@ async fn an_unsupported_kind_fails_as_a_problem() {
     let error = stored.error.expect("problem");
     assert_eq!(error["code"], "unsupported-feature");
     assert_eq!(error["type"], "urn:turmeric:query-job:unsupported-feature");
-    assert!(error["detail"].as_str().unwrap().contains("non-Trends"));
+    assert!(
+        error["detail"]
+            .as_str()
+            .unwrap()
+            .contains("group aggregation (no group store yet)")
+    );
 }
 
 #[tokio::test]
