@@ -222,15 +222,16 @@ fn unsupported_funnel_options_fail_explicitly() {
             .any(|(_, value)| matches!(value, Parameter::String(text) if text == "email")),
         "an empty project list excludes nobody"
     );
-    let filters = [serde_json::from_value(json!({
+    let rule: turmeric_query::PropertyFilter = serde_json::from_value(json!({
         "source": "event",
         "key": "email",
         "operator": "is",
         "values": [{"type": "string", "value": "qa@example.test"}]
     }))
-    .unwrap()];
+    .unwrap();
+    let filters = vec![rule];
     let mut ctx = context("project-a");
-    ctx.test_account_filters = &filters;
+    ctx.test_account_filters = filters.as_slice();
     let compiled = compile(&filter, ctx).unwrap();
     assert!(
         compiled.parameters().iter().any(|(_, value)| {

@@ -2,21 +2,21 @@
 //! (spec §10, §11).
 //!
 //! Seeded human, crawler and headless rows count exactly under `bots`
-//! include, exclude and only, including a row stored before `$bot` existed.
+//! include, exclude and only, including rows stored before `$bot` existed.
 //! The project settings API stores `test_account_filters`, audits the count,
 //! and rejects an invalid list as `application/problem+json`. A Trends query
-//! with `filter_test_accounts` excludes exactly the matching persons when the
-//! flag is true and includes them when it is false. Project B's rules never
-//! apply to A.
+//! with `filter_test_accounts` excludes exactly the matching persons of the
+//! authenticated project when the flag is true, and keeps them when false.
+//! Each project's rules apply only to that project.
 //!
 //! Skips unless the service URLs are set. `TURMERIC_REQUIRE_SERVICES=1` turns
 //! a missing URL into a failure.
-
 
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+use sqlx::Connection as _;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 use tokio::sync::oneshot;
@@ -71,11 +71,20 @@ fn env(name: &str) -> Option<String> {
     }
 }
 
+/// A database of its own, so this test's API runner only claims its jobs.
 async fn world() -> Option<World> {
     let pg = env("TURMERIC_DATABASE_URL")?;
     let ch_url = env("TURMERIC_CLICKHOUSE_URL")?;
     let nats_url = env("TURMERIC_NATS_URL")?;
-    let control = Control::connect(&pg).await.expect("control");
+    let name = format!("taud_{}", Uuid::new_v4().simple());
+    let mut admin_pg = sqlx::PgConnection::connect(&pg).await.expect("postgres");
+    sqlx::query(&format!("CREATE DATABASE {name}"))
+        .execute(&mut admin_pg)
+        .await
+        .expect("create database");
+    let mut url = url::Url::parse(&pg).expect("database url");
+    url.set_path(&name);
+    let control = Control::connect(url.as_str()).await.expect("control");
     control.migrate().await.expect("migrate");
     let admin = turmeric_store::client(&ch_url, "default", "");
     turmeric_store::migrate(&admin, &control)
@@ -112,8 +121,6 @@ async fn tenant(world: &World) -> Tenant {
         .await
         .expect("project")
         .project;
-    let ch = created.ch_project_id.clone();
-    let id = created.id;
     let token = world
         .control
         .create_api_token(
@@ -121,7 +128,7 @@ async fn tenant(world: &World) -> Tenant {
                 org: org.id,
                 actor: Actor::Platform,
                 scopes: Scope::ALL.to_vec(),
-                project: Some(id),
+                project: Some(created.id),
                 min_role: Role::Owner,
                 expires_at: None,
             },
@@ -132,8 +139,8 @@ async fn tenant(world: &World) -> Tenant {
         .plaintext;
     Tenant {
         org: org.id,
-        id,
-        ch,
+        id: created.id,
+        ch: created.ch_project_id.clone(),
         project: created,
         token,
     }
@@ -214,6 +221,7 @@ impl Reply {
     }
 }
 
+/// One HTTP/1.1 request on its own connection, `Connection: close`.
 async fn send(addr: SocketAddr, method: &str, path: &str, token: &str, body: &str) -> Reply {
     let request = format!(
         "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
@@ -242,13 +250,14 @@ async fn send(addr: SocketAddr, method: &str, path: &str, token: &str, body: &st
     }
 }
 
-/// One `page_view` at a fixed instant. `properties` and `person` are JSON text.
+/// One stored `page_view` for `person`, with its event and person properties
+/// as JSON text. The instant falls inside the query window.
 async fn insert(
     admin: &clickhouse::Client,
     project: &str,
     person: &str,
-    properties: &str,
-    person_properties: &str,
+    properties: Value,
+    person_properties: Value,
 ) {
     admin
         .query(
@@ -261,13 +270,15 @@ async fn insert(
         .bind(project)
         .bind(person)
         .bind(format!("s-{person}"))
-        .bind(properties)
-        .bind(person_properties)
+        .bind(properties.to_string())
+        .bind(person_properties.to_string())
         .execute()
         .await
         .expect("seed event");
 }
 
+/// A Trends total of `page_view` over the window, with the bot mode and the
+/// test-account flag as the document states them.
 fn trends(bots: Option<&str>, filter_test_accounts: bool) -> Value {
     let mut document = json!({
         "version": 1,
@@ -284,6 +295,7 @@ fn trends(bots: Option<&str>, filter_test_accounts: bool) -> Value {
     document
 }
 
+/// Submits `insight` as a job and returns the total of its single series.
 async fn count(server: &Server, tenant: &Tenant, insight: &Value) -> f64 {
     let reply = send(
         server.addr,
@@ -294,20 +306,25 @@ async fn count(server: &Server, tenant: &Tenant, insight: &Value) -> f64 {
     )
     .await;
     assert_eq!(reply.status, 202, "{}", reply.text());
-    let id = reply.json()["id"].as_str().expect("job id");
+    let id = reply.json()["id"].as_str().expect("job id").to_owned();
     let path = format!("/api/v1/projects/{}/queries/{id}", tenant.id);
     let started = Instant::now();
     loop {
         let reply = send(server.addr, "GET", &path, &tenant.token, "").await;
-        let state = reply.json()["state"].as_str().unwrap_or_default().to_owned();
+        let state = reply.json()["state"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
         if reply.status != 200 || state == "succeeded" || state == "failed" {
             assert_eq!(reply.status, 200, "{}", reply.text());
             assert_eq!(state, "succeeded", "{}", reply.text());
-            let series = reply.json()["result"]["series"].clone();
-            let buckets = series[0]["buckets"].as_array().expect("buckets");
-            return buckets.iter().fold(0.0, |sum, bucket| {
-                sum + bucket["value"].as_f64().expect("numeric bucket")
-            });
+            let buckets = reply.json()["result"]["series"][0]["buckets"].clone();
+            return buckets
+                .as_array()
+                .expect("buckets")
+                .iter()
+                .map(|bucket| bucket["value"].as_f64().expect("numeric bucket"))
+                .sum();
         }
         assert!(
             started.elapsed() < JOB_WAIT,
@@ -327,120 +344,150 @@ fn person_email(email: &str) -> Value {
     })
 }
 
+/// The project's settings document as the API returns it.
+async fn settings(server: &Server, tenant: &Tenant) -> Value {
+    let reply = send(
+        server.addr,
+        "GET",
+        &format!("/api/v1/projects/{}", tenant.id),
+        &tenant.token,
+        "",
+    )
+    .await;
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    reply.json()["settings"].clone()
+}
+
+/// PATCHes `test_account_filters` on the project, keeping its other settings.
+async fn patch_filters(server: &Server, tenant: &Tenant, filters: Value) -> Reply {
+    let mut document = settings(server, tenant).await;
+    document["test_account_filters"] = filters;
+    send(
+        server.addr,
+        "PATCH",
+        &format!("/api/v1/projects/{}", tenant.id),
+        &tenant.token,
+        &json!({"settings": document}).to_string(),
+    )
+    .await
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bots_and_test_accounts_filter_the_guarded_event_read() {
     let Some(world) = world().await else { return };
     let a = tenant(&world).await;
     let b = tenant(&world).await;
 
-    // New rows: ingest's persisted flag. Two humans, one crawler, one headless.
+    // Project A: rows as ingest persists them now, plus two rows stored before
+    // `$bot` existed. Humans carry person emails for the test-account rule.
+    let ada = json!({"email": "ada@example.test"});
+    let bea = json!({"email": "bea@example.test"});
     insert(
         &world.admin,
         &a.ch,
         "human-1",
-        &json!({"$bot": false, "$device_type": "desktop"}).to_string(),
-        &json!({"email": "ada@example.test"}).to_string(),
+        json!({"$bot": false, "$device_type": "desktop"}),
+        ada.clone(),
     )
     .await;
     insert(
         &world.admin,
         &a.ch,
         "human-2",
-        &json!({"$bot": false, "$device_type": "desktop"}).to_string(),
-        &json!({"email": "bea@example.test"}).to_string(),
+        json!({"$bot": false, "$device_type": "desktop"}),
+        bea,
     )
     .await;
     insert(
         &world.admin,
         &a.ch,
         "crawler",
-        &json!({"$bot": true, "$device_type": "bot", "$raw_user_agent": CRAWLER}).to_string(),
-        "{}",
+        json!({"$bot": true, "$device_type": "bot", "$raw_user_agent": CRAWLER}),
+        json!({}),
     )
     .await;
     insert(
         &world.admin,
         &a.ch,
         "headless",
-        &json!({"$bot": true, "$device_type": "desktop", "$raw_user_agent": HEADLESS}).to_string(),
-        "{}",
+        json!({"$bot": true, "$device_type": "desktop", "$raw_user_agent": HEADLESS}),
+        json!({}),
     )
     .await;
-    // A row ingested before `$bot`: only the woothee device type marks it.
+    // Stored before `$bot`: only the woothee device type marks it.
     insert(
         &world.admin,
         &a.ch,
         "legacy-crawler",
-        &json!({"$device_type": "bot"}).to_string(),
-        "{}",
+        json!({"$device_type": "bot"}),
+        json!({}),
     )
     .await;
-    // A row ingested before `$bot`: only the stored agent marks it.
+    // Stored before `$bot`: only the stored agent marks it.
     insert(
         &world.admin,
         &a.ch,
         "legacy-headless",
-        &json!({"$raw_user_agent": HEADLESS}).to_string(),
-        "{}",
+        json!({"$raw_user_agent": HEADLESS}),
+        json!({}),
     )
     .await;
-    // The same six shapes on B, plus one human the test-account rule would
-    // match if B's settings leaked onto A.
+
+    // Project B: the same shapes, every person carrying ada's email except
+    // `extra-human`, which carries eve's. Any rule of A's that leaked would
+    // drop B's ada rows; any rule of B's that leaked would drop eve's.
+    let eve = json!({"email": "eve@example.test"});
     for (person, properties) in [
         ("human-1", json!({"$bot": false})),
         ("crawler", json!({"$bot": true, "$device_type": "bot"})),
-        ("headless", json!({"$bot": true, "$raw_user_agent": HEADLESS})),
+        (
+            "headless",
+            json!({"$bot": true, "$raw_user_agent": HEADLESS}),
+        ),
         ("legacy-crawler", json!({"$device_type": "bot"})),
         ("legacy-headless", json!({"$raw_user_agent": HEADLESS})),
-        ("extra-human", json!({"$bot": false})),
     ] {
-        insert(
-            &world.admin,
-            &b.ch,
-            person,
-            &properties.to_string(),
-            &json!({"email": "ada@example.test"}).to_string(),
-        )
-        .await;
+        insert(&world.admin, &b.ch, person, properties, ada.clone()).await;
     }
+    insert(
+        &world.admin,
+        &b.ch,
+        "extra-human",
+        json!({"$bot": false}),
+        eve.clone(),
+    )
+    .await;
 
     let readers = readers(&world, &[&a, &b]).await;
-    let server = start(&world, readers.clone()).await;
+    let server = start(&world, readers).await;
 
-    // include 6, exclude the two humans, only the four automated rows.
+    // Bot modes: include keeps all six, exclude keeps the two humans, only
+    // keeps the four automated rows. B's six rows classify the same way.
     assert_eq!(count(&server, &a, &trends(None, false)).await, 6.0);
     assert_eq!(count(&server, &a, &trends(Some("include"), false)).await, 6.0);
     assert_eq!(count(&server, &a, &trends(Some("exclude"), false)).await, 2.0);
     assert_eq!(count(&server, &a, &trends(Some("only"), false)).await, 4.0);
-    // B's rows stay on B.
     assert_eq!(count(&server, &b, &trends(Some("exclude"), false)).await, 2.0);
     assert_eq!(count(&server, &b, &trends(Some("only"), false)).await, 4.0);
 
-    let project = format!("/api/v1/projects/{}", a.id);
-    let current = send(server.addr, "GET", &project, &a.token, "").await;
-    assert_eq!(current.status, 200, "{}", current.text());
-    let mut settings = current.json()["settings"].clone();
-    assert_eq!(settings["test_account_filters"], json!([]));
+    // A fresh project's list is empty, so the flag excludes nobody.
+    assert_eq!(settings(&server, &a).await["test_account_filters"], json!([]));
+    assert_eq!(count(&server, &b, &trends(None, true)).await, 6.0);
 
+    // An invalid rule is refused: 400 problem+json, nothing stored.
     let invalid = json!([{
         "source": "event",
         "key": "",
         "operator": "is",
         "values": [{"type": "string", "value": "qa"}]
     }]);
-    settings["test_account_filters"] = invalid;
-    let rejected = send(
-        server.addr,
-        "PATCH",
-        &project,
-        &a.token,
-        &json!({"settings": settings}).to_string(),
-    )
-    .await;
+    let rejected = patch_filters(&server, &a, invalid).await;
     assert_eq!(rejected.status, 400, "{}", rejected.text());
     assert_eq!(
         rejected.header("content-type").as_deref(),
-        Some("application/problem+json")
+        Some("application/problem+json"),
+        "{}",
+        rejected.text()
     );
     assert!(
         rejected.json()["detail"]
@@ -450,25 +497,13 @@ async fn bots_and_test_accounts_filter_the_guarded_event_read() {
         "{}",
         rejected.text()
     );
-    let still = send(server.addr, "GET", &project, &a.token, "").await;
-    assert_eq!(still.json()["settings"]["test_account_filters"], json!([]));
+    assert_eq!(settings(&server, &a).await["test_account_filters"], json!([]));
 
-    let mut settings = still.json()["settings"].clone();
-    settings["test_account_filters"] = json!([person_email("ada@example.test")]);
-    let patched = send(
-        server.addr,
-        "PATCH",
-        &project,
-        &a.token,
-        &json!({"settings": settings}).to_string(),
-    )
-    .await;
-    assert_eq!(patched.status, 204, "{}", patched.text());
-    let stored = send(server.addr, "GET", &project, &a.token, "").await;
-    assert_eq!(
-        stored.json()["settings"]["test_account_filters"],
-        json!([person_email("ada@example.test")])
-    );
+    // A valid rule on A is stored and audited with its count.
+    let rule = json!([person_email("ada@example.test")]);
+    let stored = patch_filters(&server, &a, rule.clone()).await;
+    assert_eq!(stored.status, 204, "{}", stored.text());
+    assert_eq!(settings(&server, &a).await["test_account_filters"], rule);
 
     let audit = send(
         server.addr,
@@ -479,24 +514,28 @@ async fn bots_and_test_accounts_filter_the_guarded_event_read() {
     )
     .await;
     assert_eq!(audit.status, 200, "{}", audit.text());
-    let updates: Vec<&Value> = audit
+    let audited = audit
         .json()
         .as_array()
         .expect("audit rows")
         .iter()
-        .filter(|row| row["action"] == "project.update")
-        .collect();
-    assert!(
-        updates.iter().any(|row| row["details"]["test_account_filters"] == 1),
-        "the stored filter count is audited: {}",
-        audit.text()
-    );
+        .any(|row| {
+            row["action"] == "project.update" && row["details"]["test_account_filters"] == 1
+        });
+    assert!(audited, "the stored filter count is audited: {}", audit.text());
 
-    // The flag off keeps ada; on drops only ada. B never received A's rule,
-    // so the same flag drops nobody there, including B's copy of ada.
+    // The flag drops only A's ada person; the document cannot supply rules.
     assert_eq!(count(&server, &a, &trends(None, false)).await, 6.0);
     assert_eq!(count(&server, &a, &trends(None, true)).await, 5.0);
-    assert_eq!(count(&server, &b, &trends(None, true)).await, 6.0);
+
+    // B's settings are its own: its rule drops only eve, and A's ada rule
+    // does not reach B's ada rows. A keeps its count after B changes.
+    let eve_rule = json!([person_email("eve@example.test")]);
+    let b_stored = patch_filters(&server, &b, eve_rule).await;
+    assert_eq!(b_stored.status, 204, "{}", b_stored.text());
+    assert_eq!(count(&server, &b, &trends(None, true)).await, 5.0);
+    assert_eq!(count(&server, &b, &trends(None, false)).await, 6.0);
+    assert_eq!(count(&server, &a, &trends(None, true)).await, 5.0);
 
     server.finish().await;
 }
