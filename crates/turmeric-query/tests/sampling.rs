@@ -340,8 +340,8 @@ async fn real_clickhouse_actor_sampling_extrapolates_every_kind() {
         .sum::<f64>()
         + if anon_kept { 9.0 } else { 0.0 };
     eprintln!("kept {} people, anon {anon_kept}: {people:?}", people.len());
-    eprintln!("sampled {}", serde_json::to_string(&sampled.series.iter().map(series_sum).collect::<Vec<_>>()).unwrap());
-    eprintln!("views {views} scaled {}", scale(views, &estimate));
+    eprintln!("sampled {}", serde_json::to_string(&sampled).unwrap());
+    eprintln!("views {views} sum_n {sum_n} scaled {}", scale(views, &estimate));
     assert_close(series_sum(&sampled.series[0]), scale(views, &estimate));
     assert_close(series_sum(&sampled.series[1]), scale(actor_count, &estimate));
     assert_close(series_sum(&sampled.series[2]), scale(sessions, &estimate));
