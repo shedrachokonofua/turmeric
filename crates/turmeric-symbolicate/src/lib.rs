@@ -656,7 +656,11 @@ impl<'de> Visitor<'de> for Element<'_> {
 
     fn visit_str<E: de::Error>(self, value: &str) -> Result<(), E> {
         if self.owned {
-            spend(&mut self.budget.string_bytes, value.len(), MAX_OWNED_STRING_BYTES)
+            spend(
+                &mut self.budget.string_bytes,
+                value.len(),
+                MAX_OWNED_STRING_BYTES,
+            )
         } else {
             Ok(())
         }
@@ -751,7 +755,11 @@ impl<'de> Visitor<'de> for MappingsValue<'_> {
 
     fn visit_str<E: de::Error>(self, value: &str) -> Result<(), E> {
         let budget = self.0;
-        spend::<E>(&mut budget.string_bytes, value.len(), MAX_OWNED_STRING_BYTES)?;
+        spend::<E>(
+            &mut budget.string_bytes,
+            value.len(),
+            MAX_OWNED_STRING_BYTES,
+        )?;
         let mut separators = 0usize;
         let (mut segment_bytes, mut fields) = (0usize, 0usize);
         for byte in value.bytes() {
@@ -961,13 +969,19 @@ mod tests {
     /// separators, so exactly `MAX_MAP_TOKENS` of them pass and one more does not.
     #[test]
     fn token_check_accepts_exactly_the_cap() {
-        let at_cap = format!(r#"{{"version":3,"mappings":"{}"}}"#, segments(MAX_MAP_TOKENS));
+        let at_cap = format!(
+            r#"{{"version":3,"mappings":"{}"}}"#,
+            segments(MAX_MAP_TOKENS)
+        );
         assert_eq!(check_map_elements(at_cap.as_bytes()), Ok(()));
         let over = format!(
             r#"{{"version":3,"mappings":"{}"}}"#,
             segments(MAX_MAP_TOKENS + 1)
         );
-        assert_eq!(check_map_elements(over.as_bytes()), Err(Reason::OversizedMap));
+        assert_eq!(
+            check_map_elements(over.as_bytes()),
+            Err(Reason::OversizedMap)
+        );
     }
 
     /// Unknown values count at any depth. Three root members, two elements of
@@ -1249,7 +1263,10 @@ mod tests {
     #[test]
     fn owned_string_check_bounds_copied_text() {
         let body = |len: usize| {
-            format!(r#"{{"version":3,"sources":["{}"],"mappings":""}}"#, "s".repeat(len))
+            format!(
+                r#"{{"version":3,"sources":["{}"],"mappings":""}}"#,
+                "s".repeat(len)
+            )
         };
         assert_eq!(
             check_map_elements(body(MAX_OWNED_STRING_BYTES).as_bytes()),
