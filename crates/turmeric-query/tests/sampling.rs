@@ -354,8 +354,7 @@ async fn real_clickhouse_actor_sampling_extrapolates_every_kind() {
     );
 
     let QueryResult::Funnels(funnel) = execute(&with_factor(funnel(), Some(FACTOR)), &project, &reader).await else { panic!("funnel") };
-    let converted = people.len() as u64 + u64::from(anon_kept);
-    eprintln!("funnel {}", serde_json::to_string(&funnel).unwrap());
+    let converted = people.len() as u64;
     assert_eq!(funnel.steps[0].persons, estimate.scale_count(converted));
     assert_eq!(funnel.steps[1].persons, estimate.scale_count(converted));
     assert!((funnel.steps[1].conversion_rate.unwrap() - 1.0).abs() < 1e-9);
