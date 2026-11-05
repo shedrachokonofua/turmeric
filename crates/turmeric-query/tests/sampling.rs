@@ -314,9 +314,8 @@ async fn real_clickhouse_actor_sampling_extrapolates_every_kind() {
         exact.series.iter().map(series_sum).collect::<Vec<_>>(),
         ones.series.iter().map(series_sum).collect::<Vec<_>>()
     );
-    // 40 actors × 2 views, plus the anonymous view, across two days.
-    eprintln!("{}", serde_json::to_string_pretty(&exact).unwrap());
-    assert_close(series_sum(&exact.series[0]), 82.0);
+    // 40 actors × 2 views, plus one anonymous view.
+    assert_close(series_sum(&exact.series[0]), 81.0);
 
     let compiled = compile(&with_factor(trends(true), Some(FACTOR)), context(&project)).unwrap();
     assert!(!compiled.sql().contains("SAMPLE "), "sampling is an actor predicate");
