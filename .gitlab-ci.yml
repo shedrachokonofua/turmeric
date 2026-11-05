@@ -168,6 +168,16 @@ ci:retag:
     entrypoint: [""]
   cache: []
   needs: []
+  # This job runs before any test can assert the runner is healthy. The k8s
+  # runner drops prepare pods the same way it drops e2e pods (empty log,
+  # pipeline 11769), and the default retry covers runner_system_failure only,
+  # so retry the other infrastructure classes like .on-system does.
+  retry:
+    max: 2
+    when:
+      - runner_system_failure
+      - unknown_failure
+      - stuck_or_timeout_failure
   variables:
     IMAGE: $CI_REGISTRY_IMAGE/ci
   script:
