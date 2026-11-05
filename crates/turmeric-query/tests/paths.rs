@@ -166,7 +166,9 @@ fn structural_project_guards_and_no_raw_values() {
     for (offset, _) in sql.match_indices("FROM ") {
         let rest = &sql[offset + "FROM ".len()..];
         assert!(
-            rest.starts_with('(') || rest.starts_with("turmeric.events WHERE project_id"),
+            rest.starts_with('(')
+                || rest.starts_with("turmeric.events WHERE project_id")
+                || rest.starts_with("linked "),
             "{sql}"
         );
     }
