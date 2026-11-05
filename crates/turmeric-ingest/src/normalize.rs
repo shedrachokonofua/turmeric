@@ -4,7 +4,7 @@
 
 use chrono::{DateTime, Duration, Utc};
 use serde_json::{Map, Value, json};
-use thiserror::Error;
+use turmeric_protocol::bots;
 use turmeric_protocol::ingested::{
     IngestedAttribution, IngestedBatch, IngestedBody, IngestedErrorRecord, IngestedErrors,
     IngestedEvent, IngestedLoafScript, IngestedNetwork, IngestedNetworkRecord, IngestedStackFrame,
@@ -15,7 +15,7 @@ use turmeric_protocol::wire::{
     Batch, CapturedBody, ErrorRecord, Event, EventProperties, LoafScript, NetworkRecord,
     ResourceTiming, VitalAttribution, VitalRecord,
 };
-use turmeric_protocol::bots;
+use turmeric_token::Claims;
 use uuid::Uuid;
 use woothee::parser::Parser;
 
