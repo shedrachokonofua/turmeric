@@ -318,6 +318,7 @@ async fn real_clickhouse_actor_sampling_extrapolates_every_kind() {
     assert_close(series_sum(&exact.series[0]), 81.0);
 
     let compiled = compile(&with_factor(trends(true), Some(FACTOR)), context(&project)).unwrap();
+    eprintln!("SQL {}", compiled.sql());
     assert!(!compiled.sql().contains("SAMPLE "), "sampling is an actor predicate");
     assert!(compiled.sql().contains("cityHash64(project_id, if(empty("));
     let first = compiled.execute(&reader).await.unwrap();
