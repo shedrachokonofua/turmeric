@@ -615,7 +615,7 @@
           "type": "object",
           "properties": {
             "cleaning": {
-              "description": "Cleaning rules, applied in order to page paths and endpoint URLs.",
+              "description": "Cleaning rules, applied in order to each page path no endpoint pattern matched.",
               "type": "array",
               "items": {
                 "$ref": "#/$defs/PathCleaning"
@@ -947,7 +947,7 @@
       ]
     },
     "PathCleaning": {
-      "description": "One cleaning rule: replace the matched span of a path or URL with `alias`.\n`alias` may contain `\\1`..`\\9`, which must name a group the pattern defines.",
+      "description": "One cleaning rule: replace the matched span of a page path with `alias`.\n`alias` may contain `\\1`..`\\9`, which must name a group the pattern defines.",
       "type": "object",
       "properties": {
         "alias": {
@@ -955,7 +955,7 @@
           "type": "string"
         },
         "pattern": {
-          "description": "Rust regex, matched against the path or URL.",
+          "description": "RE2 pattern, matched against the page path. Rust-only syntax is refused.",
           "type": "string"
         }
       },
@@ -992,6 +992,7 @@
           ]
         },
         {
+          "description": "A non-`$` event whose name equals `name`. The SDK's own `$` events are\nnot steps.",
           "type": "object",
           "properties": {
             "name": {

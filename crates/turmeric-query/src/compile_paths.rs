@@ -1,0 +1,416 @@
+// Paths compilation (spec §11). One path per session: the session's guarded
+// events in `(ts, uuid)` order become steps. A `$pageview` is its `$pathname`,
+// cleaned by the rules in order, unless an endpoint pattern matches the raw
+// path; any other event is its name. Consecutive equal labels form one run.
+// The anchor is the first run matching the start point in path direction: the
+// first start match going forward, the last end match going in reverse. An
+// optional opposite point stops the path inclusively. Positions run from the
+// anchor (zero) through `max_steps`.
+//
+// The statement returns one row per (position, label, next label), counted
+// over every session, and Rust folds those rows into nodes and edges. One
+// statement keeps one lease guard and one `read_rows` count.
+
+use std::collections::BTreeMap;
+
+/// Most path result rows one query may return. As for funnels, the query asks
+/// for one row past the bound, which proves the result too large.
+const MAX_PATH_ROWS: u64 = 100_000;
+
+/// One step of a path, at its position. Position zero is the anchor run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PathStep {
+    pub index: u32,
+    pub label: String,
+}
+
+/// A path position. `sessions` reached it; `drop_off` of them ended their path
+/// there. A session that continues past `max_steps` is neither.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PathNode {
+    pub index: u32,
+    pub label: String,
+    pub sessions: u64,
+    pub drop_off: u64,
+}
+
+/// Sessions that moved from one position to the next.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PathEdge {
+    pub source: PathStep,
+    pub target: PathStep,
+    pub sessions: u64,
+}
+
+/// Paths result. The wire shape has no envelope: `{"nodes": [...], "edges": [...]}`.
+/// Nodes sort by position then label; edges by source position, source label,
+/// then target label.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PathsResult {
+    pub nodes: Vec<PathNode>,
+    pub edges: Vec<PathEdge>,
+}
+
+/// An immutable compiled path query. Its parameters carry every user value.
+#[derive(Debug)]
+pub struct CompiledPaths {
+    sql: String,
+    parameters: Vec<(String, Parameter)>,
+    max_steps: u32,
+}
+
+#[derive(clickhouse::Row, Deserialize)]
+struct PathRow {
+    step_index: u32,
+    label: String,
+    target: Option<String>,
+    sessions: u64,
+}
+
+impl CompiledPaths {
+    pub fn sql(&self) -> &str {
+        &self.sql
+    }
+
+    pub fn parameters(&self) -> &[(String, Parameter)] {
+        &self.parameters
+    }
+
+    async fn execute(
+        &self,
+        reader: &clickhouse::Client,
+        lease_not_after: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Result<(PathsResult, Option<u64>), clickhouse::error::Error> {
+        let bounded = format!("{} LIMIT {}", self.sql, MAX_PATH_ROWS + 1);
+        let sql = guarded_sql(&bounded, lease_not_after);
+        let lease_guarded = lease_not_after.is_some();
+        let mut query = reader.query(&sql);
+        for (name, value) in &self.parameters {
+            query = query.with_setting(format!("param_{name}"), value.transport());
+        }
+        let (rows, read_rows) = fetch_measured::<PathRow>(query, lease_guarded).await?;
+        if rows.len() as u64 > MAX_PATH_ROWS {
+            return Err(clickhouse::error::Error::Custom(format!(
+                "path result exceeds {MAX_PATH_ROWS} rows; lower max_steps or add filters"
+            )));
+        }
+        // Each row is one (position, label, next label) group. Its count is
+        // sessions at the position, and when there is no next label the
+        // session's path ended there.
+        let mut nodes: BTreeMap<(u32, String), (u64, u64)> = BTreeMap::new();
+        let mut edges = Vec::new();
+        for row in rows {
+            let node = nodes
+                .entry((row.step_index, row.label.clone()))
+                .or_default();
+            node.0 += row.sessions;
+            match row.target {
+                Some(target) => {
+                    if row.step_index < self.max_steps {
+                        edges.push(PathEdge {
+                            source: PathStep {
+                                index: row.step_index,
+                                label: row.label,
+                            },
+                            target: PathStep {
+                                index: row.step_index + 1,
+                                label: target,
+                            },
+                            sessions: row.sessions,
+                        });
+                    }
+                }
+                None => node.1 += row.sessions,
+            }
+        }
+        let nodes = nodes
+            .into_iter()
+            .map(|((index, label), (sessions, drop_off))| PathNode {
+                index,
+                label,
+                sessions,
+                drop_off,
+            })
+            .collect();
+        Ok((PathsResult { nodes, edges }, read_rows))
+    }
+}
+
+/// An endpoint pattern a path applies. Its name is the pattern text, such as
+/// `/users/:id`. A segment of `*` or `:name` matches exactly one non-empty
+/// path segment; every other segment matches itself.
+struct Endpoint {
+    pattern: String,
+    /// Anchored RE2 expression over a whole pathname, bound as a parameter.
+    regex: String,
+    /// Literal segments. The most specific match wins: more literals first,
+    /// then the pattern text.
+    literals: usize,
+}
+
+impl Endpoint {
+    fn new(pattern: &str) -> Result<Self, InsightError> {
+        if !pattern.starts_with('/') {
+            return Err(InsightError::InvalidDefinition {
+                kind: "endpoint-patterns".into(),
+                name: pattern.to_owned(),
+                detail: "an endpoint pattern is an absolute path such as /users/:id".into(),
+            });
+        }
+        let mut regex = String::from("^");
+        let mut literals = 0;
+        for (index, segment) in pattern.split('/').enumerate() {
+            if index > 0 {
+                regex.push('/');
+            }
+            if segment == "*" || segment.starts_with(':') {
+                regex.push_str("[^/]+");
+            } else {
+                literals += 1;
+                regex.push_str(&regex::escape(segment));
+            }
+        }
+        regex.push('$');
+        Ok(Self {
+            pattern: pattern.to_owned(),
+            regex,
+            literals,
+        })
+    }
+
+    /// The named pattern when the project defines it live. Unknown and deleted
+    /// names are the errors every other definition kind gives.
+    fn live(pattern: &str, definitions: &Definitions) -> Result<Self, InsightError> {
+        match definitions.endpoint_pattern(pattern) {
+            None => Err(InsightError::UnknownDefinition {
+                kind: "endpoint-patterns".into(),
+                name: pattern.to_owned(),
+            }),
+            Some(true) => Err(InsightError::DeletedDefinition {
+                kind: "endpoint-patterns".into(),
+                name: pattern.to_owned(),
+            }),
+            Some(false) => Self::new(pattern),
+        }
+    }
+}
+
+/// The endpoint patterns one path applies, most specific first. Every listed
+/// pattern is applied when it is live. A listed pattern whose latest version
+/// is a tombstone is retired and ignored, while an unknown name is an error.
+/// A pattern that serves as a start or end point is always applied, and must
+/// be live.
+fn applied_endpoints(
+    paths: &Paths,
+    definitions: &Definitions,
+) -> Result<Vec<Endpoint>, InsightError> {
+    let mut applied = BTreeMap::new();
+    for name in &paths.endpoint_patterns {
+        match definitions.endpoint_pattern(name) {
+            None => {
+                return Err(InsightError::UnknownDefinition {
+                    kind: "endpoint-patterns".into(),
+                    name: name.clone(),
+                });
+            }
+            Some(true) => {}
+            Some(false) => {
+                let endpoint = Endpoint::new(name)?;
+                applied.insert(endpoint.pattern.clone(), endpoint);
+            }
+        }
+    }
+    for point in [paths.start.as_ref(), paths.end.as_ref()]
+        .into_iter()
+        .flatten()
+    {
+        if let PathPoint::Endpoint { pattern } = point {
+            let endpoint = Endpoint::live(pattern, definitions)?;
+            applied.insert(endpoint.pattern.clone(), endpoint);
+        }
+    }
+    let mut endpoints: Vec<Endpoint> = applied.into_values().collect();
+    endpoints.sort_by(|left, right| {
+        right
+            .literals
+            .cmp(&left.literals)
+            .then_with(|| left.pattern.cmp(&right.pattern))
+    });
+    Ok(endpoints)
+}
+
+/// The SQL predicate marking a step as `point`, over the `event` and
+/// `page_path` columns of the page stage.
+fn point_predicate(
+    point: &PathPoint,
+    definitions: &Definitions,
+    parameters: &mut Vec<(String, Parameter)>,
+) -> Result<String, InsightError> {
+    Ok(match point {
+        PathPoint::Url { path } => format!(
+            "event = '$pageview' AND page_path = {}",
+            bind(parameters, Parameter::String(path.clone()))
+        ),
+        PathPoint::Event { name } => format!(
+            "event = {}",
+            bind(parameters, Parameter::String(name.clone()))
+        ),
+        PathPoint::Endpoint { pattern } => {
+            let endpoint = Endpoint::live(pattern, definitions)?;
+            format!(
+                "event = '$pageview' AND match(page_path, {})",
+                bind(parameters, Parameter::String(endpoint.regex))
+            )
+        }
+    })
+}
+
+/// The label of a `$pageview` step. The first endpoint pattern that matches the
+/// raw path names it. Otherwise the cleaning rules apply in order, each to the
+/// whole path, and every match is replaced.
+fn page_label(
+    endpoints: &[Endpoint],
+    cleaning: &[PathCleaning],
+    parameters: &mut Vec<(String, Parameter)>,
+) -> String {
+    let mut cleaned = "page_path".to_owned();
+    for rule in cleaning {
+        let pattern = bind(parameters, Parameter::String(rule.pattern.clone()));
+        let alias = bind(parameters, Parameter::String(rule.alias.clone()));
+        cleaned = format!("replaceRegexpAll({cleaned}, {pattern}, {alias})");
+    }
+    if endpoints.is_empty() {
+        return cleaned;
+    }
+    let branches = endpoints
+        .iter()
+        .map(|endpoint| {
+            format!(
+                "match(page_path, {}), {}",
+                bind(parameters, Parameter::String(endpoint.regex.clone())),
+                bind(parameters, Parameter::String(endpoint.pattern.clone())),
+            )
+        })
+        .collect::<Vec<_>>();
+    format!("ifNull(multiIf({}, NULL), {cleaned})", branches.join(", "))
+}
+
+fn compile_paths(
+    insight: &Insight,
+    paths: &Paths,
+    context: CompileContext<'_>,
+    identity: String,
+    definitions: &Definitions,
+    plan: &derived::DerivedPlan,
+) -> Result<CompiledPaths, InsightError> {
+    for (present, name) in [
+        (insight.filter_test_accounts, "test account filtering"),
+        (!insight.bots.is_include(), "bot filtering"),
+        (insight.sampling.is_some(), "sampling"),
+        (insight.limit.is_some(), "top-N paths"),
+    ] {
+        if present {
+            return Err(unsupported(name));
+        }
+    }
+    let forward = matches!(paths.direction, PathDirection::Forward);
+    let (anchor_point, stop_point) = if forward {
+        (paths.start.as_ref(), paths.end.as_ref())
+    } else {
+        (paths.end.as_ref(), paths.start.as_ref())
+    };
+    let anchor_point = anchor_point.ok_or(InsightError::PathAnchor)?;
+    let mut parameters = vec![(
+        "project".to_owned(),
+        Parameter::String(context.project_id.to_owned()),
+    )];
+    if matches!(insight.date_range, DateRange::Relative { .. }) {
+        parameters.push((
+            "timezone".to_owned(),
+            Parameter::String(context.timezone.to_owned()),
+        ));
+    }
+    let DateWindows { since, until, .. } =
+        date_windows(&insight.date_range, context.now, false, &mut parameters)?;
+    let filters = predicates(&insight.filters, &identity, &mut parameters)?;
+    let source = plan.source(&identity, &mut parameters)?;
+    let endpoints = applied_endpoints(paths, definitions)?;
+    let label = page_label(&endpoints, &paths.cleaning, &mut parameters);
+    let anchor = point_predicate(anchor_point, definitions, &mut parameters)?;
+    let has_stop = stop_point.is_some();
+    let stop_flag = match stop_point {
+        Some(point) => format!(
+            "if({}, 1, 0)",
+            point_predicate(point, definitions, &mut parameters)?
+        ),
+        None => "0".to_owned(),
+    };
+    let max = bind(&mut parameters, Parameter::UInt32(paths.max_steps));
+
+    // Guarded events of the window, with only steps kept: a `$pageview` that has
+    // a path, or an event that is not the SDK's own. The SDK emits `$pageleave`
+    // and `$autocapture` around every pageview; those are instrumentation, not
+    // navigation, so they must not split one page from the next.
+    let pages = format!(
+        "SELECT session_id, ts, uuid, event, JSONExtractString(properties, '$pathname') AS page_path FROM {source} WHERE ts >= {since} AND ts < {until} AND session_id != '' AND ((event = '$pageview' AND JSONType(properties, '$pathname') = 'String') OR NOT startsWith(event, '$')){filters}"
+    );
+    let steps = format!(
+        "SELECT session_id, ts, uuid, if(event = '$pageview', {label}, event) AS step_label, if({anchor}, 1, 0) AS anchor_flag, {stop_flag} AS stop_flag FROM (\n{pages}\n)"
+    );
+    // Consecutive equal labels become one run. `new_run` marks where a run
+    // starts, and the running sum numbers the runs from one per session.
+    let sequenced = format!(
+        "SELECT session_id, ts, uuid, step_label, anchor_flag, stop_flag, if(seq = 1 OR step_label != previous_label, 1, 0) AS new_run FROM (SELECT session_id, ts, uuid, step_label, anchor_flag, stop_flag, row_number() OVER (PARTITION BY session_id ORDER BY ts, uuid) AS seq, lagInFrame(step_label, 1, '') OVER (PARTITION BY session_id ORDER BY ts, uuid ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS previous_label FROM (\n{steps}\n))"
+    );
+    let numbered = format!(
+        "SELECT session_id, step_label, anchor_flag, stop_flag, sum(new_run) OVER (PARTITION BY session_id ORDER BY ts, uuid ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS run FROM (\n{sequenced}\n)"
+    );
+    let runs = format!(
+        "SELECT session_id, run, any(step_label) AS run_label, max(anchor_flag) AS run_anchor, max(stop_flag) AS run_stop FROM (\n{numbered}\n) GROUP BY session_id, run"
+    );
+    // The anchor run is the first start match in path direction: the smallest
+    // run going forward, the largest going in reverse. Zero means no match.
+    let (pick, nearest) = if forward { ("min", ">") } else { ("max", "<") };
+    let anchored = format!(
+        "SELECT session_id, run, run_label, run_anchor, run_stop, ifNull({pick}(if(run_anchor = 1, run, NULL)) OVER (PARTITION BY session_id), 0) AS anchor_run FROM (\n{runs}\n)"
+    );
+    // The stop run is the nearest stop match past the anchor in path direction,
+    // or zero when there is none.
+    let bounded = if has_stop {
+        format!(
+            "SELECT session_id, run, run_label, run_anchor, run_stop, anchor_run, ifNull({pick}(if(run_stop = 1 AND run {nearest} anchor_run, run, NULL)) OVER (PARTITION BY session_id), 0) AS stop_run FROM (\n{anchored}\n)"
+        )
+    } else {
+        anchored
+    };
+    let (position, reached, stop_clause) = match (forward, has_stop) {
+        (true, true) => (
+            "toInt64(run) - toInt64(anchor_run)",
+            "run >= anchor_run",
+            " AND (stop_run = 0 OR run <= stop_run)",
+        ),
+        (true, false) => ("toInt64(run) - toInt64(anchor_run)", "run >= anchor_run", ""),
+        (false, true) => (
+            "toInt64(anchor_run) - toInt64(run)",
+            "run <= anchor_run",
+            " AND (stop_run = 0 OR run >= stop_run)",
+        ),
+        (false, false) => ("toInt64(anchor_run) - toInt64(run)", "run <= anchor_run", ""),
+    };
+    let path = format!(
+        "SELECT session_id, {position} AS pos, run_label AS label FROM (\n{bounded}\n) WHERE anchor_run > 0 AND {reached}{stop_clause}"
+    );
+    // The next label within the path, null after its last position. The
+    // path is contiguous per session, so a null next label is a drop-off.
+    let linked = format!(
+        "SELECT pos, label, leadInFrame(toNullable(label), 1) OVER (PARTITION BY session_id ORDER BY pos ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS next_label FROM (\n{path}\n)"
+    );
+    let sql = format!(
+        "SELECT toUInt32(pos) AS step_index, label, next_label AS target, count() AS sessions FROM (\n{linked}\n) WHERE pos <= {max} GROUP BY step_index, label, target ORDER BY step_index, label, target"
+    );
+    Ok(CompiledPaths {
+        sql,
+        parameters,
+        max_steps: paths.max_steps,
+    })
+}

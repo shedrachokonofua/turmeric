@@ -31,6 +31,7 @@ pub(crate) enum MirrorTable {
     VirtualEvents,
     PropertyRules,
     LookupTables,
+    EndpointPatterns,
 }
 
 impl MirrorTable {
@@ -39,6 +40,7 @@ impl MirrorTable {
             Self::VirtualEvents => "virtual_events",
             Self::PropertyRules => "property_rules",
             Self::LookupTables => "lookup_tables",
+            Self::EndpointPatterns => "endpoint_patterns",
         }
     }
 
@@ -48,6 +50,7 @@ impl MirrorTable {
             Self::VirtualEvents => "virtual-events",
             Self::PropertyRules => "property-rules",
             Self::LookupTables => "lookup-tables",
+            Self::EndpointPatterns => "endpoint-patterns",
         }
     }
 }
@@ -137,6 +140,19 @@ impl Source {
             } => format!(
                 "SELECT *, {columns} FROM turmeric.events WHERE project_id = {{project:String}}",
                 columns = crate::materialized::PROJECTION
+            ),
+            // An endpoint pattern's name is its `pattern` column and it carries
+            // no document: `{}` is the only accepted definition.
+            Self::Table {
+                table:
+                    Table::Mirror {
+                        table: MirrorTable::EndpointPatterns,
+                        names,
+                    },
+                ..
+            } => format!(
+                "SELECT pattern AS name, '{{}}' AS definition, deleted FROM turmeric.endpoint_patterns FINAL WHERE project_id = {{project:String}} AND pattern IN ({})",
+                names.join(", ")
             ),
             Self::Table {
                 table: Table::Mirror { table, names },

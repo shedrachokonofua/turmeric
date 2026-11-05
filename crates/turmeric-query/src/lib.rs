@@ -70,6 +70,7 @@ mod insight;
 mod materialized;
 mod policy;
 mod policy_sql;
+mod re2;
 mod resolve;
 mod result_budget;
 mod sampling;
@@ -77,11 +78,11 @@ mod source;
 mod validate;
 
 pub use compile::{
-    BreakdownDimension, Bucket, Compiled, CompiledFunnels, CompiledLifecycle, CompiledRetention,
-    CompiledStickiness, CompiledTrends, FunnelStepResult, FunnelTiming, FunnelsResult,
-    LifecycleInterval, LifecycleResult, Measured, QueryResult, RetentionCohort, RetentionResult,
-    RetentionValue, SeriesResult, StickinessBucket, StickinessResult, TrendsResult, compile,
-    compile_with,
+    BreakdownDimension, Bucket, Compiled, CompiledFunnels, CompiledLifecycle, CompiledPaths,
+    CompiledRetention, CompiledStickiness, CompiledTrends, FunnelStepResult, FunnelTiming,
+    FunnelsResult, LifecycleInterval, LifecycleResult, Measured, PathEdge, PathNode, PathStep,
+    PathsResult, QueryResult, RetentionCohort, RetentionResult, RetentionValue, SeriesResult,
+    StickinessBucket, StickinessResult, TrendsResult, compile, compile_with,
 };
 pub use compile_common::{CompileContext, Parameter, is_lease_expired, is_result_too_large};
 pub use definition::*;

@@ -50,6 +50,8 @@ pub enum InsightError {
     RetentionBrackets { unit: String },
     #[error("a path needs a start point going forward or an end point going in reverse")]
     PathAnchor,
+    #[error("a path anchor cannot be the SDK's own `{name}` event; `$` events are not steps")]
+    PathEventAnchor { name: String },
     #[error(
         "path cleaning rule {index} alias {alias:?} uses group {group}, which the pattern does not define"
     )]
@@ -84,6 +86,26 @@ pub enum InsightError {
         "event name {name:?} uses the reserved `virtual:` prefix; use a virtual_event or action series"
     )]
     ReservedEventName { name: String },
+    #[error(
+        "path cleaning rule {index} pattern {pattern:?} is not a valid RE2-compatible regex: {detail}"
+    )]
+    PathPattern {
+        index: usize,
+        pattern: String,
+        detail: String,
+    },
+    #[error(
+        "path cleaning rule {index} alias {alias:?} is not a valid replacement: a backslash must be followed by a digit 1 to 9 or another backslash"
+    )]
+    PathAlias { index: usize, alias: String },
+    #[error("path max_steps must be between 1 and {max}, found {max_steps}")]
+    PathSteps { max_steps: u32, max: u32 },
+    #[error("a path takes at most {max} {list}, found {found}")]
+    PathRules {
+        list: &'static str,
+        found: usize,
+        max: usize,
+    },
 }
 
 impl From<serde_json::Error> for InsightError {
@@ -112,6 +134,11 @@ impl InsightError {
             Self::ExclusionStep { .. } => "exclusion-step",
             Self::RetentionBrackets { .. } => "retention-brackets",
             Self::PathAnchor => "path-anchor",
+            Self::PathEventAnchor { .. } => "path-anchor-event",
+            Self::PathPattern { .. } => "path-pattern",
+            Self::PathAlias { .. } => "path-alias",
+            Self::PathSteps { .. } => "path-steps",
+            Self::PathRules { .. } => "path-rules",
             Self::PathAliasGroup { .. } => "path-alias-group",
             Self::SamplingFactor { .. } => "sampling-factor",
             Self::TopLimit { .. } => "top-limit",
@@ -143,7 +170,14 @@ impl InsightError {
             Self::FunnelSteps { .. } => vec!["/insight/steps"],
             Self::ExclusionStep { .. } => vec!["/insight/exclusions"],
             Self::RetentionBrackets { .. } => vec!["/insight/brackets"],
-            Self::PathAnchor => vec!["/insight"],
+            Self::PathAnchor | Self::PathEventAnchor { .. } => vec!["/insight"],
+            Self::PathPattern { .. } | Self::PathAlias { .. } => vec!["/insight/cleaning"],
+            Self::PathSteps { .. } => vec!["/insight/max_steps"],
+            Self::PathRules { list, .. } => vec![if *list == "cleaning rules" {
+                "/insight/cleaning"
+            } else {
+                "/insight/endpoint_patterns"
+            }],
             Self::PathAliasGroup { index, .. } => {
                 // The index is carried in the detail; the pointer stays the list.
                 let _ = index;

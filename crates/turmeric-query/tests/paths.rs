@@ -1,0 +1,1007 @@
+//! Paths compilation and real-service acceptance (spec §11).
+//!
+//! Golden SQL pins the compiled statements. The real-ClickHouse fixtures are
+//! deterministic sessions. Project A holds the base sessions (anchors, bounds,
+//! collapse, filters, max-steps truncation), landing sessions (cleaning, a live
+//! endpoint pattern, a tombstoned one) and a hostile-value session. Project B
+//! shares session ids with A and holds its own endpoint rows, so any leak of
+//! events or patterns across the project guard changes an exact count.
+use std::collections::BTreeMap;
+
+use chrono::{DateTime, Utc};
+use serde_json::{Value, json};
+use turmeric_query::{
+    CompileContext, Compiled, Definitions, Insight, InsightError, Parameter, PathEdge, PathNode,
+    PathStep, PathsResult, QueryResult, References, compile, compile_resolved, compile_with,
+    mirror_reads, validate,
+};
+
+#[path = "support.rs"]
+mod support;
+
+const SINCE: &str = "2026-05-01T00:00:00Z";
+const UNTIL: &str = "2026-05-02T00:00:00Z";
+/// Provisioning revokes and regrants the shared read-only role, so the
+/// real-service tests of this binary hold this lock for their whole body.
+static SERVICES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn context(project_id: &str) -> CompileContext<'_> {
+    CompileContext {
+        project_id,
+        timezone: "Europe/Berlin",
+        now: "2026-05-01T12:00:00Z".parse().unwrap(),
+    }
+}
+
+/// A paths insight over the fixed window. `paths` is the `insight` object.
+fn insight(paths: Value, filters: Value) -> Insight {
+    serde_json::from_value(json!({
+        "version": 1,
+        "date_range": {"type": "absolute", "since": SINCE, "until": UNTIL},
+        "interval": "day",
+        "filters": filters,
+        "insight": paths,
+    }))
+    .unwrap()
+}
+
+fn forward(start: Value, max_steps: u32) -> Value {
+    json!({"kind": "paths", "direction": "forward", "start": start, "max_steps": max_steps})
+}
+
+fn reverse(end: Value, max_steps: u32) -> Value {
+    json!({"kind": "paths", "direction": "reverse", "end": end, "max_steps": max_steps})
+}
+
+fn url(path: &str) -> Value {
+    json!({"source": "url", "path": path})
+}
+
+fn endpoint(pattern: &str) -> Value {
+    json!({"source": "endpoint", "pattern": pattern})
+}
+
+/// The cleaning rule that merges `/user/<id>` into `/user/:id`.
+fn user_cleaning() -> Value {
+    json!([{"pattern": "/user/([0-9]+)", "alias": "/user/:id"}])
+}
+
+fn node(index: u32, label: &str, sessions: u64, drop_off: u64) -> PathNode {
+    PathNode {
+        index,
+        label: label.to_owned(),
+        sessions,
+        drop_off,
+    }
+}
+
+fn step(index: u32, label: &str) -> PathStep {
+    PathStep {
+        index,
+        label: label.to_owned(),
+    }
+}
+
+fn edge(source: (u32, &str), target: (u32, &str), sessions: u64) -> PathEdge {
+    PathEdge {
+        source: step(source.0, source.1),
+        target: step(target.0, target.1),
+        sessions,
+    }
+}
+
+fn golden(name: &str, actual: &str) {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/golden")
+        .join(name);
+    if std::env::var_os("UPDATE_GOLDEN").is_some() {
+        std::fs::write(&path, format!("{actual}\n")).unwrap();
+        return;
+    }
+    let expected = std::fs::read_to_string(&path).unwrap_or_default();
+    assert_eq!(actual, expected.trim_end(), "{name}");
+}
+
+/// The error code of a document that fails validation, or `valid`.
+fn code(paths: Value) -> &'static str {
+    match validate(&insight(paths, json!([]))) {
+        Err(error) => error.code(),
+        Ok(()) => "valid",
+    }
+}
+
+fn landing_definitions() -> Definitions {
+    Definitions::default()
+        .with_endpoint_pattern("/orders/*", false)
+        .with_endpoint_pattern("/old/*", true)
+}
+
+fn landing_paths() -> Value {
+    let mut paths = forward(url("/landing"), 2);
+    paths["cleaning"] = user_cleaning();
+    paths["endpoint_patterns"] = json!(["/orders/*", "/old/*"]);
+    paths
+}
+
+// ---------------------------------------------------------------------------
+// Compilation without a service
+// ---------------------------------------------------------------------------
+
+#[test]
+fn golden_forward_and_reverse_sql() {
+    let forward_compiled = compile_with(
+        &insight(landing_paths(), json!([])),
+        context("project-a"),
+        &landing_definitions(),
+    )
+    .unwrap();
+    golden("paths-forward.sql", forward_compiled.sql());
+
+    let mut reversed = reverse(url("/checkout"), 3);
+    reversed["cleaning"] = user_cleaning();
+    let reverse_compiled = compile(&insight(reversed, json!([])), context("project-a")).unwrap();
+    golden("paths-reverse.sql", reverse_compiled.sql());
+}
+
+#[test]
+fn structural_project_guards_and_no_raw_values() {
+    let mut paths = landing_paths();
+    paths["cleaning"] = json!([
+        {"pattern": "/o'brien", "alias": "/x"},
+        {"pattern": "/user/([0-9]+)", "alias": "/user/:id"},
+    ]);
+    let input = insight(
+        paths,
+        json!([{"source": "person", "key": "plan", "operator": "is", "values": [{"type": "string", "value": "paid's"}]}]),
+    );
+    let compiled = compile_with(&input, context("project-a"), &landing_definitions()).unwrap();
+    let sql = compiled.sql();
+    let guarded = "SELECT * FROM turmeric.events WHERE project_id = {project:String}";
+    // The page stage reads events once; the person filter reads them again.
+    assert_eq!(sql.matches(guarded).count(), 2, "{sql}");
+    for (offset, _) in sql.match_indices("FROM ") {
+        let rest = &sql[offset + "FROM ".len()..];
+        assert!(
+            rest.starts_with('(') || rest.starts_with("turmeric.events WHERE project_id"),
+            "{sql}"
+        );
+    }
+    // Definitions are read by resolution, never inside the statement.
+    assert!(!sql.contains("endpoint_patterns"), "{sql}");
+    for value in [
+        "/o'brien",
+        "paid's",
+        "/user/([0-9]+)",
+        "/orders/*",
+        "/landing",
+    ] {
+        assert!(!sql.contains(value), "{value} entered the SQL text");
+        assert!(
+            compiled
+                .parameters()
+                .iter()
+                .any(|(_, parameter)| parameter == &Parameter::String(value.to_owned())),
+            "{value} is not bound"
+        );
+    }
+}
+
+#[test]
+fn endpoint_mirror_read_is_guarded_final_and_keeps_tombstones_for_classification() {
+    let references = References::of_insight(&insight(landing_paths(), json!([]))).unwrap();
+    let reads = mirror_reads(&references, "project-a");
+    let read = reads
+        .iter()
+        .find(|read| read.table == "endpoint_patterns")
+        .expect("endpoint read");
+    assert!(
+        read.sql.contains(
+            "SELECT pattern AS name, '{}' AS definition, deleted FROM turmeric.endpoint_patterns FINAL WHERE project_id = {project:String} AND pattern IN ("
+        ),
+        "{}",
+        read.sql
+    );
+    assert!(!read.sql.contains("deleted = 0"), "{}", read.sql);
+    assert!(
+        read.parameters
+            .iter()
+            .any(|(name, value)| name == "project"
+                && value == &Parameter::String("project-a".into()))
+    );
+    // The project is bound, never written into the text.
+    assert!(!read.sql.contains("project-a"));
+}
+
+#[test]
+fn unsupported_options_fail_explicitly() {
+    let feature = |document: Value| -> String {
+        let input: Insight = serde_json::from_value(document).unwrap();
+        match compile(&input, context("project-a")) {
+            Err(InsightError::Unsupported { feature }) => feature,
+            other => panic!("expected Unsupported, got {other:?}"),
+        }
+    };
+    let base = || {
+        json!({
+            "version": 1,
+            "date_range": {"type": "absolute", "since": SINCE, "until": UNTIL},
+            "interval": "day",
+            "insight": forward(url("/"), 2),
+        })
+    };
+    let mut bots = base();
+    bots["bots"] = json!("exclude");
+    assert_eq!(feature(bots), "bot filtering");
+    let mut accounts = base();
+    accounts["filter_test_accounts"] = json!(true);
+    assert_eq!(feature(accounts), "test account filtering");
+    let mut sampled = base();
+    sampled["sampling"] = json!({"factor": 0.5});
+    assert_eq!(feature(sampled), "sampling");
+    let mut limited = base();
+    limited["limit"] = json!({"n": 3, "other": "other"});
+    assert_eq!(feature(limited), "top-N paths");
+}
+
+#[test]
+fn definition_errors_are_typed() {
+    let listed = |pattern: &str| {
+        let mut paths = forward(url("/"), 2);
+        paths["endpoint_patterns"] = json!([pattern]);
+        insight(paths, json!([]))
+    };
+    // An unknown listed name is an error: the project has no such pattern.
+    assert!(matches!(
+        compile_with(&listed("/nope/*"), context("project-a"), Definitions::none()),
+        Err(InsightError::UnknownDefinition { name, .. }) if name == "/nope/*"
+    ));
+    // A tombstoned listed name is retired: it applies nothing and is not an error.
+    let retired = compile_with(
+        &listed("/old/*"),
+        context("project-a"),
+        &landing_definitions(),
+    )
+    .unwrap();
+    assert!(
+        !retired
+            .parameters()
+            .iter()
+            .any(|(_, parameter)| parameter == &Parameter::String("/old/*".into())),
+        "a tombstoned pattern must not be applied"
+    );
+    // A pattern that is not an absolute path can never match a pathname.
+    assert!(matches!(
+        compile_with(
+            &listed("checkout-api"),
+            context("project-a"),
+            &Definitions::default().with_endpoint_pattern("checkout-api", false),
+        ),
+        Err(InsightError::InvalidDefinition { .. })
+    ));
+    // An anchor is required, so a tombstoned anchor is a deleted definition.
+    let mut anchored = forward(endpoint("/old/*"), 2);
+    anchored["endpoint_patterns"] = json!([]);
+    assert!(matches!(
+        compile_with(
+            &insight(anchored, json!([])),
+            context("project-a"),
+            &landing_definitions(),
+        ),
+        Err(InsightError::DeletedDefinition { name, .. }) if name == "/old/*"
+    ));
+    // A `virtual:` event anchor is reserved, as for series.
+    let reserved = forward(json!({"source": "event", "name": "virtual:saved"}), 2);
+    assert!(matches!(
+        compile(&insight(reserved, json!([])), context("project-a")),
+        Err(InsightError::ReservedEventName { .. })
+    ));
+}
+
+/// Cleaning patterns the validator accepts. Each must compile in ClickHouse's RE2;
+/// the live test below runs them through the real query path.
+const RE2_ACCEPTED: &[&str] = &[
+    r"/user/([0-9]+)",
+    r"(?i)/USER/(\d+)",
+    r"/user/(?P<id>[^/]+)",
+    r"(?<name>[a-z]+)",
+    r"(?U)/a/(.+?)$",
+    r"(?m)^/a$",
+    r"(?s)a.b",
+    r"x\/y",
+    r"\x41\x{42}",
+    r"[[:alpha:]]+",
+    r"\b\w+\b",
+    r"\A/a\z",
+    r"a*?b+c??",
+    r"(a{10}){100}",
+    r"a{1000}",
+    r"/user/[0-9]{1,6}",
+    r"(?P<a_b1>x)",
+    r"a{0}",
+    r"a{1,}",
+    r"a{2}?",
+];
+
+#[test]
+fn validation_bounds_steps_rules_and_regexes_as_re2() {
+    let mut paths = forward(url("/"), 2);
+    assert_eq!(code(paths.clone()), "valid");
+    for steps in [0, 21] {
+        paths["max_steps"] = json!(steps);
+        assert_eq!(code(paths.clone()), "path-steps", "max_steps {steps}");
+    }
+    paths["max_steps"] = json!(20);
+    assert_eq!(code(paths.clone()), "valid");
+
+    let rule = |pattern: &str, alias: &str| {
+        let mut paths = forward(url("/"), 2);
+        paths["cleaning"] = json!([{"pattern": pattern, "alias": alias}]);
+        code(paths)
+    };
+    assert_eq!(rule("(", "x"), "path-pattern");
+    assert_eq!(rule("", "x"), "path-pattern");
+    assert_eq!(rule("(?=a)", "x"), "path-pattern", "lookahead");
+    assert_eq!(rule("(a)\\1", "x"), "path-pattern", "backreference");
+    assert_eq!(rule("a{1001}", "x"), "path-pattern", "repeat above RE2");
+    assert_eq!(rule("a{1,1001}", "x"), "path-pattern", "repeat above RE2");
+    assert_eq!(rule("a{1000}", "x"), "valid");
+    assert_eq!(rule("/a", "x\\y"), "path-alias", "RE2 rejects \\y");
+    assert_eq!(rule("/a", "x\\\\y"), "valid", "an escaped backslash");
+    assert_eq!(rule("/a", "\\1"), "path-alias-group");
+    for pattern in [
+        r"(?x) /user/ ([0-9]+)",
+        r"(?u)a",
+        r"(?R)a",
+        r"/user/\u0031",
+        r"/user/\U00000031",
+        r"a\<",
+        r"a\>",
+        r"a\b{start}",
+        r"\pL",
+        r"\p{Greek}",
+        r"[a&&b]",
+        r"[a--b]",
+        r"[a[b]]",
+        r"a**",
+        r"a{2}{3}",
+        r"(a{11}){91}",
+        r"(a{100}){100}",
+        r"\Q.\E",
+        r"/user/[0-9]{1, 6}",
+        r"/user/[0-9]{ 3 }",
+        r"(?P<a.b>a)",
+        r"(?<a[b]>a)",
+        r"a++",
+        r"a*+",
+        r"a?+",
+        r"a{2}+",
+        r"a{01}",
+        r"a{00}",
+        r"a{1,06}",
+        r"a{01,6}",
+    ] {
+        assert_eq!(rule(pattern, "x"), "path-pattern", "{pattern}");
+    }
+    for pattern in RE2_ACCEPTED {
+        assert_eq!(rule(pattern, "x"), "valid", "{pattern}");
+    }
+    assert_eq!(rule("(?P<id>a)", "\\1"), "valid", "named group");
+    assert_eq!(rule("(a)[(]", "\\2"), "path-alias-group", "bracket paren");
+
+    let many = |field: &str| {
+        let mut paths = forward(url("/"), 2);
+        paths[field] = if field == "cleaning" {
+            json!(vec![json!({"pattern": "/a", "alias": "x"}); 33])
+        } else {
+            json!(vec!["/a/*"; 33])
+        };
+        code(paths)
+    };
+    assert_eq!(many("cleaning"), "path-rules");
+    assert_eq!(many("endpoint_patterns"), "path-rules");
+}
+
+#[tokio::test]
+async fn validated_cleaning_patterns_run_in_clickhouse_re2() {
+    let clickhouse_url = match std::env::var("TURMERIC_CLICKHOUSE_URL") {
+        Ok(value) => value,
+        Err(_) if std::env::var("TURMERIC_REQUIRE_SERVICES").as_deref() == Ok("1") => {
+            panic!("ClickHouse required")
+        }
+        Err(_) => return,
+    };
+    let _services = SERVICES.lock().await;
+    let admin = turmeric_store::client(&clickhouse_url, "default", "");
+    let Some(control) = support::migration_control().await else {
+        return;
+    };
+    turmeric_store::migrate(&admin, &control).await.unwrap();
+    let (project, reader) = provision(&admin, &clickhouse_url, "paths-re2").await;
+    let rows = vec![
+        page(&project, "re2", 1, "/", 0),
+        page(&project, "re2", 2, "/user/12", 10),
+    ];
+    seed(&admin, &rows).await;
+    for pattern in RE2_ACCEPTED {
+        let mut paths = forward(url("/"), 2);
+        paths["cleaning"] = json!([{"pattern": pattern, "alias": "x"}]);
+        let input = insight(paths, json!([]));
+        let compiled = compile_resolved(&reader, &input, context(&project))
+            .await
+            .unwrap_or_else(|error| panic!("{pattern}: {error:?}"));
+        compiled
+            .execute(&reader)
+            .await
+            .unwrap_or_else(|error| panic!("{pattern}: {error:?}"));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Real ClickHouse
+// ---------------------------------------------------------------------------
+
+#[derive(clickhouse::Row, serde::Serialize)]
+struct Seed {
+    project_id: String,
+    #[serde(with = "clickhouse::serde::uuid")]
+    uuid: uuid::Uuid,
+    event: String,
+    distinct_id: String,
+    session_id: String,
+    #[serde(with = "clickhouse::serde::chrono::datetime64::millis")]
+    ts: DateTime<Utc>,
+    #[serde(with = "clickhouse::serde::chrono::datetime64::millis")]
+    client_ts: DateTime<Utc>,
+    #[serde(with = "clickhouse::serde::chrono::datetime64::millis")]
+    sent_at: DateTime<Utc>,
+    #[serde(with = "clickhouse::serde::chrono::datetime64::millis")]
+    received_at: DateTime<Utc>,
+    properties: String,
+    person_properties: String,
+    groups: BTreeMap<String, String>,
+    release: String,
+    trace_id: String,
+    span_id: String,
+    batch_id: String,
+    #[serde(with = "clickhouse::serde::chrono::datetime")]
+    expire_at: DateTime<Utc>,
+}
+
+/// One endpoint pattern row. Latest version wins under `FINAL`.
+#[derive(clickhouse::Row, serde::Serialize)]
+struct EndpointRow {
+    project_id: String,
+    pattern: String,
+    version: u64,
+    deleted: u8,
+    #[serde(with = "clickhouse::serde::chrono::datetime64::micros")]
+    updated_at: DateTime<Utc>,
+}
+
+fn at(offset: i64) -> DateTime<Utc> {
+    "2026-05-01T00:00:00Z".parse::<DateTime<Utc>>().unwrap() + chrono::Duration::seconds(offset)
+}
+
+fn event(
+    project: &str,
+    session: &str,
+    uuid: u128,
+    name: &str,
+    offset: i64,
+    properties: Value,
+) -> Seed {
+    Seed {
+        project_id: project.to_owned(),
+        uuid: uuid::Uuid::from_u128(uuid),
+        event: name.to_owned(),
+        distinct_id: format!("person-{session}"),
+        session_id: session.to_owned(),
+        ts: at(offset),
+        client_ts: at(offset),
+        sent_at: at(offset),
+        received_at: at(offset),
+        properties: properties.to_string(),
+        person_properties: "{}".to_owned(),
+        groups: BTreeMap::new(),
+        release: String::new(),
+        trace_id: String::new(),
+        span_id: String::new(),
+        batch_id: String::new(),
+        expire_at: "2099-01-01T00:00:00Z".parse().unwrap(),
+    }
+}
+
+fn page(project: &str, session: &str, uuid: u128, path: &str, offset: i64) -> Seed {
+    event(
+        project,
+        session,
+        uuid,
+        "$pageview",
+        offset,
+        json!({"$pathname": path}),
+    )
+}
+
+async fn seed(admin: &clickhouse::Client, rows: &[Seed]) {
+    let mut insert = admin
+        .insert_unescaped::<Seed>("turmeric.events")
+        .await
+        .unwrap();
+    for row in rows {
+        insert.write(row).await.unwrap();
+    }
+    insert.end().await.unwrap();
+}
+
+async fn seed_endpoints(admin: &clickhouse::Client, rows: &[EndpointRow]) {
+    let mut insert = admin
+        .insert_unescaped::<EndpointRow>("turmeric.endpoint_patterns")
+        .await
+        .unwrap();
+    for row in rows {
+        insert.write(row).await.unwrap();
+    }
+    insert.end().await.unwrap();
+}
+
+async fn provision(
+    admin: &clickhouse::Client,
+    url: &str,
+    prefix: &str,
+) -> (String, clickhouse::Client) {
+    let id = format!("{prefix}-{}", uuid::Uuid::new_v4().simple());
+    let project = turmeric_control::Project {
+        id: uuid::Uuid::new_v4(),
+        org_id: uuid::Uuid::new_v4(),
+        slug: id.clone(),
+        name: id.clone(),
+        ch_project_id: id.clone(),
+        created_at: Utc::now(),
+    };
+    let credentials = turmeric_chaccess::ensure_project(admin, &project)
+        .await
+        .unwrap();
+    let reader = turmeric_store::client(url, &credentials.user, &credentials.password);
+    (id, reader)
+}
+
+async fn run(input: &Insight, project: &str, reader: &clickhouse::Client) -> PathsResult {
+    let compiled = compile_resolved(reader, input, context(project))
+        .await
+        .unwrap();
+    paths_of(&compiled, reader).await
+}
+
+async fn paths_of(compiled: &Compiled, reader: &clickhouse::Client) -> PathsResult {
+    match compiled.execute(reader).await.unwrap() {
+        QueryResult::Paths(result) => result,
+        other => panic!("expected paths, got {other:?}"),
+    }
+}
+
+/// Project A's base sessions. Each starts from `/` or `/about`, or from an
+/// event, and every event in `a1` carries `plan: paid` for the filter case.
+fn project_a_base(a: &str) -> Vec<Seed> {
+    let paid = json!({"plan": "paid"});
+    let with_path = |path: &str| {
+        let mut properties = paid.clone();
+        properties["$pathname"] = json!(path);
+        properties
+    };
+    vec![
+        event(a, "a1", 1, "$pageview", 0, with_path("/")),
+        event(a, "a1", 2, "$pageview", 10, with_path("/")),
+        event(a, "a1", 3, "$pageview", 20, with_path("/pricing")),
+        event(a, "a1", 4, "$pageview", 30, with_path("/checkout")),
+        event(a, "a1", 5, "purchase", 40, paid.clone()),
+        page(a, "a2", 11, "/", 0),
+        page(a, "a2", 12, "/blog", 10),
+        page(a, "a2", 13, "/blog/post-1", 20),
+        page(a, "a3", 21, "/pricing", 0),
+        page(a, "a3", 22, "/", 10),
+        page(a, "a3", 23, "/pricing", 20),
+        page(a, "a4", 31, "/", 0),
+        page(a, "a5", 41, "/about", 0),
+        page(a, "a5", 42, "/", 10),
+        page(a, "a5", 43, "/checkout", 20),
+    ]
+}
+
+/// Project A's landing sessions: cleaning merges two user ids, endpoint
+/// patterns collapse orders and an old section, and `c6` carries hostile text.
+fn project_a_landing(a: &str) -> Vec<Seed> {
+    let mut rows = Vec::new();
+    for (session, base, second, last) in [
+        ("l1", 100_u128, "/user/1", "/pricing"),
+        ("l2", 110, "/user/2", "/pricing"),
+        ("l3", 120, "/orders/10", "/checkout"),
+        ("l4", 130, "/orders/11", "/checkout"),
+        ("l5", 140, "/old/7", "/pricing"),
+    ] {
+        rows.push(page(a, session, base, "/landing", 0));
+        rows.push(page(a, session, base + 1, second, 10));
+        rows.push(page(a, session, base + 2, last, 20));
+    }
+    rows.push(page(a, "h6", 150, "/o'brien", 0));
+    rows.push(page(a, "h6", 151, "/o'brien/x'--", 10));
+    rows
+}
+
+#[tokio::test]
+async fn real_clickhouse_paths_anchors_bounds_collapse_and_cleaning() {
+    let clickhouse_url = match std::env::var("TURMERIC_CLICKHOUSE_URL") {
+        Ok(value) => value,
+        Err(_) if std::env::var("TURMERIC_REQUIRE_SERVICES").as_deref() == Ok("1") => {
+            panic!("ClickHouse required")
+        }
+        Err(_) => return,
+    };
+    let _services = SERVICES.lock().await;
+    let admin = turmeric_store::client(&clickhouse_url, "default", "");
+    let Some(control) = support::migration_control().await else {
+        return;
+    };
+    turmeric_store::migrate(&admin, &control).await.unwrap();
+    let (a, reader_a) = provision(&admin, &clickhouse_url, "paths-a").await;
+    let (b, reader_b) = provision(&admin, &clickhouse_url, "paths-b").await;
+
+    let mut rows = project_a_base(&a);
+    rows.extend(project_a_landing(&a));
+    // Project B shares session ids and paths, and sees only its own rows.
+    rows.extend([
+        page(&b, "l1", 901, "/landing", 0),
+        page(&b, "l1", 902, "/old/7", 10),
+        page(&b, "l1", 903, "/pricing", 20),
+    ]);
+    seed(&admin, &rows).await;
+    // Project A: `/orders/*` is live; `/old/*` was live, then tombstoned.
+    // Project B: `/old/*` is live, and `/orders/*` does not exist.
+    seed_endpoints(
+        &admin,
+        &[
+            EndpointRow {
+                project_id: a.clone(),
+                pattern: "/orders/*".into(),
+                version: 1,
+                updated_at: at(0),
+                deleted: 0,
+            },
+            EndpointRow {
+                project_id: a.clone(),
+                pattern: "/old/*".into(),
+                version: 1,
+                updated_at: at(0),
+                deleted: 0,
+            },
+            EndpointRow {
+                project_id: a.clone(),
+                pattern: "/old/*".into(),
+                version: 2,
+                updated_at: at(0),
+                deleted: 1,
+            },
+            EndpointRow {
+                project_id: b.clone(),
+                pattern: "/old/*".into(),
+                version: 1,
+                updated_at: at(0),
+                deleted: 0,
+            },
+        ],
+    )
+    .await;
+
+    // Forward from `/`: duplicate `/` rows collapse into one run, and the
+    // anchor is the first `/` of each session.
+    let forward_two = insight(forward(url("/"), 2), json!([]));
+    let expected = PathsResult {
+        nodes: vec![
+            node(0, "/", 5, 1),
+            node(1, "/blog", 1, 0),
+            node(1, "/checkout", 1, 1),
+            node(1, "/pricing", 2, 1),
+            node(2, "/blog/post-1", 1, 1),
+            node(2, "/checkout", 1, 0),
+        ],
+        edges: vec![
+            edge((0, "/"), (1, "/blog"), 1),
+            edge((0, "/"), (1, "/checkout"), 1),
+            edge((0, "/"), (1, "/pricing"), 2),
+            edge((1, "/blog"), (2, "/blog/post-1"), 1),
+            edge((1, "/pricing"), (2, "/checkout"), 1),
+        ],
+    };
+    assert_eq!(run(&forward_two, &a, &reader_a).await, expected);
+
+    // `max_steps` truncates: the continuation past position one is neither an
+    // edge nor a drop-off, so one step gives only the first hop.
+    let forward_one = insight(forward(url("/"), 1), json!([]));
+    assert_eq!(
+        run(&forward_one, &a, &reader_a).await,
+        PathsResult {
+            nodes: vec![
+                node(0, "/", 5, 1),
+                node(1, "/blog", 1, 0),
+                node(1, "/checkout", 1, 1),
+                node(1, "/pricing", 2, 1),
+            ],
+            edges: vec![
+                edge((0, "/"), (1, "/blog"), 1),
+                edge((0, "/"), (1, "/checkout"), 1),
+                edge((0, "/"), (1, "/pricing"), 2),
+            ],
+        }
+    );
+
+    // A forward end point stops the path inclusively at its first match after
+    // the anchor. Sessions without one run to their end.
+    let mut bounded = forward(url("/"), 3);
+    bounded["end"] = url("/checkout");
+    assert_eq!(
+        run(&insight(bounded, json!([])), &a, &reader_a).await,
+        PathsResult {
+            nodes: vec![
+                node(0, "/", 5, 1),
+                node(1, "/blog", 1, 0),
+                node(1, "/checkout", 1, 1),
+                node(1, "/pricing", 2, 1),
+                node(2, "/blog/post-1", 1, 1),
+                node(2, "/checkout", 1, 1),
+            ],
+            edges: vec![
+                edge((0, "/"), (1, "/blog"), 1),
+                edge((0, "/"), (1, "/checkout"), 1),
+                edge((0, "/"), (1, "/pricing"), 2),
+                edge((1, "/blog"), (2, "/blog/post-1"), 1),
+                edge((1, "/pricing"), (2, "/checkout"), 1),
+            ],
+        }
+    );
+
+    // Reverse from `/checkout` reads backwards from its last match. The
+    // purchase after it is never part of the path.
+    let reverse_three = insight(reverse(url("/checkout"), 3), json!([]));
+    assert_eq!(
+        run(&reverse_three, &a, &reader_a).await,
+        PathsResult {
+            nodes: vec![
+                node(0, "/checkout", 4, 0),
+                node(1, "/", 1, 0),
+                node(1, "/orders/10", 1, 0),
+                node(1, "/orders/11", 1, 0),
+                node(1, "/pricing", 1, 0),
+                node(2, "/", 1, 1),
+                node(2, "/about", 1, 1),
+                node(2, "/landing", 2, 2),
+            ],
+            edges: vec![
+                edge((0, "/checkout"), (1, "/"), 1),
+                edge((0, "/checkout"), (1, "/orders/10"), 1),
+                edge((0, "/checkout"), (1, "/orders/11"), 1),
+                edge((0, "/checkout"), (1, "/pricing"), 1),
+                edge((1, "/"), (2, "/about"), 1),
+                edge((1, "/orders/10"), (2, "/landing"), 1),
+                edge((1, "/orders/11"), (2, "/landing"), 1),
+                edge((1, "/pricing"), (2, "/"), 1),
+            ],
+        }
+    );
+
+    // A reverse start point stops backwards at its nearest earlier match.
+    let mut reverse_bounded = reverse(url("/checkout"), 3);
+    reverse_bounded["start"] = url("/pricing");
+    assert_eq!(
+        run(&insight(reverse_bounded, json!([])), &a, &reader_a).await,
+        PathsResult {
+            nodes: vec![
+                node(0, "/checkout", 4, 0),
+                node(1, "/", 1, 0),
+                node(1, "/orders/10", 1, 0),
+                node(1, "/orders/11", 1, 0),
+                node(1, "/pricing", 1, 1),
+                node(2, "/about", 1, 1),
+                node(2, "/landing", 2, 2),
+            ],
+            edges: vec![
+                edge((0, "/checkout"), (1, "/"), 1),
+                edge((0, "/checkout"), (1, "/orders/10"), 1),
+                edge((0, "/checkout"), (1, "/orders/11"), 1),
+                edge((0, "/checkout"), (1, "/pricing"), 1),
+                edge((1, "/"), (2, "/about"), 1),
+                edge((1, "/orders/10"), (2, "/landing"), 1),
+                edge((1, "/orders/11"), (2, "/landing"), 1),
+            ],
+        }
+    );
+
+    // Person and event filters apply to the events the path reads. Only `a1`
+    // carries `plan: paid`, so only its path remains.
+    let filtered = insight(
+        forward(url("/"), 2),
+        json!([{"source": "event", "key": "plan", "operator": "is", "values": [{"type": "string", "value": "paid"}]}]),
+    );
+    assert_eq!(
+        run(&filtered, &a, &reader_a).await,
+        PathsResult {
+            nodes: vec![
+                node(0, "/", 1, 0),
+                node(1, "/pricing", 1, 0),
+                node(2, "/checkout", 1, 0),
+            ],
+            edges: vec![
+                edge((0, "/"), (1, "/pricing"), 1),
+                edge((1, "/pricing"), (2, "/checkout"), 1),
+            ],
+        }
+    );
+
+    // Cleaning merges `/user/1` and `/user/2`. A live endpoint pattern
+    // collapses `/orders/10` and `/orders/11`, and wins over cleaning. The
+    // tombstoned `/old/*` is ignored, so `/old/7` stays a page of its own.
+    let landing = insight(landing_paths(), json!([]));
+    let landing_expected = PathsResult {
+        nodes: vec![
+            node(0, "/landing", 5, 0),
+            node(1, "/old/7", 1, 0),
+            node(1, "/orders/*", 2, 0),
+            node(1, "/user/:id", 2, 0),
+            node(2, "/checkout", 2, 2),
+            node(2, "/pricing", 3, 3),
+        ],
+        edges: vec![
+            edge((0, "/landing"), (1, "/old/7"), 1),
+            edge((0, "/landing"), (1, "/orders/*"), 2),
+            edge((0, "/landing"), (1, "/user/:id"), 2),
+            edge((1, "/old/7"), (2, "/pricing"), 1),
+            edge((1, "/orders/*"), (2, "/checkout"), 2),
+            edge((1, "/user/:id"), (2, "/pricing"), 2),
+        ],
+    };
+    assert_eq!(run(&landing, &a, &reader_a).await, landing_expected);
+
+    // The compiled statement for the resolved definitions returns the same
+    // rows, so resolution is the only source of the patterns.
+    let resolved = compile_resolved(&reader_a, &landing, context(&a))
+        .await
+        .unwrap();
+    assert_eq!(paths_of(&resolved, &reader_a).await, landing_expected);
+
+    // Hostile values are bound. A cleaning pattern with quotes merges the
+    // hostile session's second path into its first, so the run collapses.
+    let mut hostile = forward(url("/o'brien"), 1);
+    hostile["cleaning"] = json!([{"pattern": "/o'brien(/.*)?$", "alias": "/o'brien"}]);
+    let hostile_input = insight(hostile, json!([]));
+    assert_eq!(
+        run(&hostile_input, &a, &reader_a).await,
+        PathsResult {
+            nodes: vec![node(0, "/o'brien", 1, 1)],
+            edges: vec![],
+        }
+    );
+
+    // A session that never matches the anchor yields an empty result.
+    assert_eq!(
+        run(
+            &insight(forward(url("/nowhere"), 2), json!([])),
+            &a,
+            &reader_a,
+        )
+        .await,
+        PathsResult {
+            nodes: vec![],
+            edges: vec![],
+        }
+    );
+
+    // Unknown names are typed errors. A tombstoned anchor is a deleted
+    // definition, and a name that exists only in project B is unknown here.
+    let mut unknown = forward(url("/"), 2);
+    unknown["endpoint_patterns"] = json!(["/nope/*"]);
+    assert!(matches!(
+        compile_resolved(&reader_a, &insight(unknown, json!([])), context(&a)).await,
+        Err(turmeric_query::ResolveError::Insight(
+            InsightError::UnknownDefinition { name, .. }
+        )) if name == "/nope/*"
+    ));
+    let mut deleted_anchor = forward(endpoint("/old/*"), 2);
+    deleted_anchor["endpoint_patterns"] = json!([]);
+    assert!(matches!(
+        compile_resolved(&reader_a, &insight(deleted_anchor, json!([])), context(&a)).await,
+        Err(turmeric_query::ResolveError::Insight(
+            InsightError::DeletedDefinition { name, .. }
+        )) if name == "/old/*"
+    ));
+    let mut b_only = landing_paths();
+    b_only["endpoint_patterns"] = json!(["/orders/*"]);
+    assert!(matches!(
+        compile_resolved(&reader_b, &insight(b_only, json!([])), context(&b)).await,
+        Err(turmeric_query::ResolveError::Insight(
+            InsightError::UnknownDefinition { name, .. }
+        )) if name == "/orders/*"
+    ));
+
+    // Project B sees only its own session and its own live pattern. Project
+    // A's tombstoned pattern does not apply to B, and B's live `/old/*` does
+    // not change project A's answer above.
+    let mut b_paths = landing_paths();
+    b_paths["endpoint_patterns"] = json!(["/old/*"]);
+    assert_eq!(
+        run(&insight(b_paths, json!([])), &b, &reader_b).await,
+        PathsResult {
+            nodes: vec![
+                node(0, "/landing", 1, 0),
+                node(1, "/old/*", 1, 0),
+                node(2, "/pricing", 1, 1),
+            ],
+            edges: vec![
+                edge((0, "/landing"), (1, "/old/*"), 1),
+                edge((1, "/old/*"), (2, "/pricing"), 1),
+            ],
+        }
+    );
+    assert_eq!(run(&landing, &a, &reader_a).await, landing_expected);
+}
+
+/// The SDK emits `$pageleave` before every pageview on a route change and an
+/// `$autocapture` per click, in the same session. Those are not steps: a route
+/// change is one page to the next, and a reload collapses across its pageleave.
+#[tokio::test]
+async fn sdk_sessions_have_page_steps_only() {
+    let clickhouse_url = match std::env::var("TURMERIC_CLICKHOUSE_URL") {
+        Ok(value) => value,
+        Err(_) if std::env::var("TURMERIC_REQUIRE_SERVICES").as_deref() == Ok("1") => {
+            panic!("ClickHouse required")
+        }
+        Err(_) => return,
+    };
+    let _services = SERVICES.lock().await;
+    let admin = turmeric_store::client(&clickhouse_url, "default", "");
+    let Some(control) = support::migration_control().await else {
+        return;
+    };
+    turmeric_store::migrate(&admin, &control).await.unwrap();
+    let (project, reader) = provision(&admin, &clickhouse_url, "paths-sdk").await;
+    let rows = vec![
+        page(&project, "s1", 1, "/", 0),
+        event(&project, "s1", 2, "$autocapture", 5, json!({})),
+        event(&project, "s1", 3, "$pageleave", 9, json!({})),
+        page(&project, "s1", 4, "/pricing", 10),
+        event(&project, "s1", 5, "$pageleave", 19, json!({})),
+        page(&project, "s1", 6, "/pricing", 20),
+        page(&project, "s1", 7, "/checkout", 30),
+        page(&project, "s2", 8, "/a", 0),
+        event(&project, "s2", 9, "$pageleave", 5, json!({})),
+        page(&project, "s2", 10, "/a", 10),
+    ];
+    seed(&admin, &rows).await;
+
+    // No `$` event appears as a step or an edge: `/` goes straight to `/pricing`.
+    assert_eq!(
+        run(&insight(forward(url("/"), 3), json!([])), &project, &reader).await,
+        PathsResult {
+            nodes: vec![
+                node(0, "/", 1, 0),
+                node(1, "/pricing", 1, 0),
+                node(2, "/checkout", 1, 1),
+            ],
+            edges: vec![
+                edge((0, "/"), (1, "/pricing"), 1),
+                edge((1, "/pricing"), (2, "/checkout"), 1),
+            ],
+        }
+    );
+
+    // A reload collapses across its `$pageleave`: one run, not three positions.
+    assert_eq!(
+        run(
+            &insight(forward(url("/a"), 2), json!([])),
+            &project,
+            &reader
+        )
+        .await,
+        PathsResult {
+            nodes: vec![node(0, "/a", 1, 1)],
+            edges: Vec::new(),
+        }
+    );
+}

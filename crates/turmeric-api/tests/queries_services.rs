@@ -476,11 +476,32 @@ async fn invalid_and_unsupported_insights_are_400_problems_and_queue_nothing() {
         "interval": "day",
         "insight": {"kind": "trends", "series": [{"source": "virtual_event", "name": "missing", "math": {"type": "total"}}], "display": "line"}
     });
+    // Rust-only cleaning syntax is refused at submit: RE2 in ClickHouse would
+    // fail the job later, after it was accepted.
+    let paths_with = |pattern: &str| {
+        json!({
+            "version": 1,
+            "date_range": {"type": "relative", "count": 7, "unit": "day"},
+            "interval": "day",
+            "insight": {
+                "kind": "paths",
+                "direction": "forward",
+                "start": {"source": "url", "path": "/"},
+                "cleaning": [{"pattern": pattern, "alias": "x"}],
+                "max_steps": 5
+            }
+        })
+    };
     let cases = [
         ("not json".to_owned(), "invalid-json"),
         (wrong_version.to_string(), "unsupported-version"),
         (grouped_retention.to_string(), "unsupported-feature"),
         (missing_definition.to_string(), "unknown-definition"),
+        (
+            paths_with("(?x) /user/ ([0-9]+)").to_string(),
+            "path-pattern",
+        ),
+        (paths_with(r"/user/\u0031").to_string(), "path-pattern"),
     ];
     for (body, code) in cases {
         let reply = send(

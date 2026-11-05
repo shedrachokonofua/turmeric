@@ -13,8 +13,9 @@ use serde::{Deserialize, Serialize};
 use crate::resolve::{Definitions, References};
 use crate::source::Source;
 use crate::{
-    Aggregation, DateRange, DurationUnit, FilterOperator, FilterSource, FunnelOrder, FunnelStep,
-    Funnels, Insight, InsightError, InsightKind, Math, PropertyFilter, RetentionEvent, Series,
+    Aggregation, DateRange, DurationUnit, FilterOperator, FilterSource, FilterValue, FunnelOrder,
+    FunnelStep, Funnels, Insight, InsightError, InsightKind, Math, PathCleaning, PathDirection,
+    PathPoint, Paths, PropertyFilter, RetentionEvent, Series,
     Trends,
 };
 
@@ -26,17 +27,19 @@ pub enum Compiled {
     Retention(CompiledRetention),
     Stickiness(CompiledStickiness),
     Lifecycle(CompiledLifecycle),
+    Paths(CompiledPaths),
 }
 
 /// Per-kind execution result. The wire shape has no envelope or kind tag:
 /// Trends returns `series`, Funnels returns `steps`, Retention returns
-/// `cohorts`, Stickiness returns `intervals` plus `buckets`, and Lifecycle
-/// returns `intervals`.
+/// `cohorts`, Stickiness returns `intervals` plus `buckets`, Lifecycle returns
+/// `intervals`, and Paths returns `nodes` and `edges`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum QueryResult {
     Trends(TrendsResult),
     Funnels(FunnelsResult),
+    Paths(PathsResult),
     Retention(RetentionResult),
     Stickiness(StickinessResult),
     Lifecycle(LifecycleResult),
@@ -56,6 +59,7 @@ impl Compiled {
         match self {
             Self::Trends(compiled) => compiled.sql(),
             Self::Funnels(compiled) => compiled.sql(),
+            Self::Paths(compiled) => compiled.sql(),
             Self::Retention(compiled) => compiled.sql(),
             Self::Stickiness(compiled) => compiled.sql(),
             Self::Lifecycle(compiled) => compiled.sql(),
@@ -66,6 +70,7 @@ impl Compiled {
         match self {
             Self::Trends(compiled) => compiled.parameters(),
             Self::Funnels(compiled) => compiled.parameters(),
+            Self::Paths(compiled) => compiled.parameters(),
             Self::Retention(compiled) => compiled.parameters(),
             Self::Stickiness(compiled) => compiled.parameters(),
             Self::Lifecycle(compiled) => compiled.parameters(),
@@ -132,6 +137,10 @@ impl Compiled {
                 let (result, read_rows) =
                     compiled.execute(&reader, lease_not_after, budget).await?;
                 (QueryResult::Funnels(result), read_rows)
+            }
+            Self::Paths(compiled) => {
+                let (result, read_rows) = compiled.execute(&reader, lease_not_after).await?;
+                (QueryResult::Paths(result), read_rows)
             }
             Self::Retention(compiled) => {
                 let (result, read_rows) =
@@ -996,6 +1005,7 @@ mod budget_tests {
 include!("compile_properties.rs");
 include!("compile_breakdown.rs");
 include!("compile_funnels.rs");
+include!("compile_paths.rs");
 include!("compile_retention.rs");
 #[path = "compile_formula.rs"]
 mod compile_formula;
@@ -1016,8 +1026,9 @@ pub fn compile(insight: &Insight, context: CompileContext<'_>) -> Result<Compile
 }
 
 /// Validate even publicly constructed Insights, then compile the supported
-/// Trends, Funnels, Retention, Stickiness and Lifecycle insights against
-/// already-resolved `definitions`, including virtual-event and action events.
+/// Trends, Funnels, Retention, Stickiness, Lifecycle and Paths insights against
+/// already-resolved `definitions`, including event, virtual-event and action
+/// events.
 /// Unsupported semantics fail explicitly. Absolute bounds are instants;
 /// relative count N begins at the local calendar start of the current unit
 /// minus N-1 units, ending at `now` (weeks start Monday). `toStartOfInterval`
@@ -1043,6 +1054,10 @@ pub fn compile_with(
             compile_funnels(insight, funnels, context, identity, definitions, &plan)
                 .map(Compiled::Funnels)
         }
+        InsightKind::Paths(paths) => {
+            compile_paths(insight, paths, context, identity, definitions, &plan)
+                .map(Compiled::Paths)
+        }
         InsightKind::Retention(retention) => {
             compile_retention(insight, retention, context, identity, definitions, &plan)
                 .map(Compiled::Retention)
@@ -1055,7 +1070,6 @@ pub fn compile_with(
             compile_lifecycle(insight, lifecycle, context, identity, definitions, &plan)
                 .map(Compiled::Lifecycle)
         }
-        InsightKind::Paths(_) => Err(unsupported("paths insights")),
     }
 }
 

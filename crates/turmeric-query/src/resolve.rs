@@ -24,7 +24,8 @@ use crate::compile_common::{CompileContext, Parameter};
 use crate::source::{MirrorTable, Source};
 use crate::{
     Breakdown, Compiled, DefinitionDocument, FilterSource, Insight, InsightError, InsightKind,
-    LookupTable, Math, PropertyFilter, PropertyRule, Series, VirtualEvent, compile_with,
+    LookupTable, Math, PathPoint, Paths, PropertyFilter, PropertyRule, Series, VirtualEvent,
+    compile_with,
 };
 
 /// The prefix that selects a derived property in event-source keys.
@@ -37,6 +38,9 @@ pub struct Definitions {
     virtual_events: BTreeMap<String, VirtualEvent>,
     rules: BTreeMap<String, PropertyRule>,
     lookups: BTreeMap<String, LookupTable>,
+    /// Endpoint pattern names the project defines, mapped to whether the
+    /// latest version is a tombstone. A name absent here is unknown.
+    endpoint_patterns: BTreeMap<String, bool>,
 }
 
 impl Definitions {
@@ -46,8 +50,22 @@ impl Definitions {
             virtual_events: BTreeMap::new(),
             rules: BTreeMap::new(),
             lookups: BTreeMap::new(),
+            endpoint_patterns: BTreeMap::new(),
         };
         &NONE
+    }
+
+    /// Record an endpoint pattern by its name, with whether its latest version
+    /// is a deleted tombstone. Endpoint patterns carry no document, so they are
+    /// not added through [`Definitions::with`].
+    pub fn with_endpoint_pattern(mut self, pattern: impl Into<String>, deleted: bool) -> Self {
+        self.endpoint_patterns.insert(pattern.into(), deleted);
+        self
+    }
+
+    /// `Some(deleted)` for a pattern the project defines, `None` when unknown.
+    pub(crate) fn endpoint_pattern(&self, pattern: &str) -> Option<bool> {
+        self.endpoint_patterns.get(pattern).copied()
     }
 
     /// Add one validated document under its name. A document that fails its
@@ -111,6 +129,9 @@ pub struct References {
     pub virtual_events: BTreeSet<String>,
     /// `derived:<name>` property names, prefix stripped exactly once.
     pub derived: BTreeSet<String>,
+    /// Endpoint pattern names (the pattern text): every listed pattern and
+    /// every endpoint anchor. Each is read from the project's mirror.
+    pub endpoint_patterns: BTreeSet<String>,
 }
 
 impl References {
@@ -142,6 +163,9 @@ impl References {
             }
         }
         match &insight.insight {
+            InsightKind::Paths(paths) => {
+                references.paths(paths)?;
+            }
             InsightKind::Retention(retention) => {
                 references.retention_event(&retention.start)?;
                 references.retention_event(&retention.returning)?;
@@ -177,6 +201,28 @@ impl References {
         for filter in filters {
             self.property(filter.source, &filter.key)?;
         }
+        Ok(())
+    }
+
+    fn paths(&mut self, paths: &Paths) -> Result<(), InsightError> {
+        for point in [paths.start.as_ref(), paths.end.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            match point {
+                PathPoint::Url { .. } => {}
+                PathPoint::Event { name } => {
+                    if name.starts_with("virtual:") {
+                        return Err(InsightError::ReservedEventName { name: name.clone() });
+                    }
+                }
+                PathPoint::Endpoint { pattern } => {
+                    self.endpoint_patterns.insert(pattern.clone());
+                }
+            }
+        }
+        self.endpoint_patterns
+            .extend(paths.endpoint_patterns.iter().cloned());
         Ok(())
     }
 
@@ -242,7 +288,9 @@ impl References {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.virtual_events.is_empty() && self.derived.is_empty()
+        self.virtual_events.is_empty()
+            && self.derived.is_empty()
+            && self.endpoint_patterns.is_empty()
     }
 }
 
@@ -302,6 +350,7 @@ pub fn mirror_reads(references: &References, project_id: &str) -> Vec<MirrorRead
     read(MirrorTable::VirtualEvents, &references.virtual_events);
     read(MirrorTable::PropertyRules, &references.derived);
     read(MirrorTable::LookupTables, &references.derived);
+    read(MirrorTable::EndpointPatterns, &references.endpoint_patterns);
     reads
 }
 
@@ -318,6 +367,7 @@ pub(crate) struct MirrorRows {
     pub virtual_events: Vec<MirrorRow>,
     pub rules: Vec<MirrorRow>,
     pub lookups: Vec<MirrorRow>,
+    pub endpoints: Vec<MirrorRow>,
 }
 
 /// Classify mirror rows into [`Definitions`]. A reference with no row is
@@ -351,6 +401,13 @@ pub(crate) fn definitions_from_rows(
             if let Some(row) = row.filter(|row| row.deleted == 0) {
                 definitions = definitions.with(name.clone(), parse(table, name, row)?)?;
             }
+        }
+    }
+    // An endpoint pattern carries no document. A listed name with no row is
+    // unknown; a tombstoned latest version is kept as deleted for the caller.
+    for name in &references.endpoint_patterns {
+        if let Some(row) = find(&rows.endpoints, name) {
+            definitions = definitions.with_endpoint_pattern(name.clone(), row.deleted != 0);
         }
     }
     Ok(definitions)
@@ -430,7 +487,8 @@ pub async fn resolve(
         match read.table {
             "virtual_events" => rows.virtual_events = fetched,
             "property_rules" => rows.rules = fetched,
-            _ => rows.lookups = fetched,
+            "lookup_tables" => rows.lookups = fetched,
+            _ => rows.endpoints = fetched,
         }
     }
     Ok(definitions_from_rows(&references, &rows)?)

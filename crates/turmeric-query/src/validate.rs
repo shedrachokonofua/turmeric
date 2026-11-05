@@ -8,12 +8,20 @@ use crate::Insight;
 use crate::error::InsightError;
 use crate::insight::{
     DateRange, FilterOperator, FilterValue, InsightKind, Interval, PathCleaning, PathDirection,
-    PropertyFilter, RangeUnit, RetentionUnit,
+    PathPoint, PropertyFilter, RangeUnit, RetentionUnit,
 };
+use crate::re2;
 
 /// Most buckets one chart may ask for. A minute interval across a year is a
 /// refusal, not a query.
 const MAX_BUCKETS: u32 = 1000;
+
+/// Most steps one path may follow from its anchor.
+const MAX_PATH_STEPS: u32 = 20;
+/// Most cleaning rules, and most endpoint patterns, one path may name.
+const MAX_PATH_RULES: usize = 32;
+/// Compiled-size cap for a cleaning regex, far above what a path rule needs.
+const REGEX_SIZE_LIMIT: usize = 1 << 20;
 
 pub(crate) fn validate(insight: &Insight) -> Result<(), InsightError> {
     if insight.version != INSIGHT_VERSION {
@@ -72,6 +80,32 @@ pub(crate) fn validate(insight: &Insight) -> Result<(), InsightError> {
             };
             if !anchored {
                 return Err(InsightError::PathAnchor);
+            }
+            let points = paths.start.iter().chain(paths.end.iter());
+            for point in points {
+                if let PathPoint::Event { name } = point
+                    && name.starts_with('$')
+                {
+                    return Err(InsightError::PathEventAnchor { name: name.clone() });
+                }
+            }
+            if paths.max_steps == 0 || paths.max_steps > MAX_PATH_STEPS {
+                return Err(InsightError::PathSteps {
+                    max_steps: paths.max_steps,
+                    max: MAX_PATH_STEPS,
+                });
+            }
+            for (list, found) in [
+                ("cleaning rules", paths.cleaning.len()),
+                ("endpoint patterns", paths.endpoint_patterns.len()),
+            ] {
+                if found > MAX_PATH_RULES {
+                    return Err(InsightError::PathRules {
+                        list,
+                        found,
+                        max: MAX_PATH_RULES,
+                    });
+                }
             }
             for (index, rule) in paths.cleaning.iter().enumerate() {
                 check_cleaning(index, rule)?;
@@ -253,11 +287,18 @@ fn check_brackets(brackets: &[u32], unit: RetentionUnit) -> Result<(), InsightEr
     Ok(())
 }
 
-/// `\1`..`\9` in the alias must name a capturing group the pattern defines.
-/// Groups are counted as unescaped `(` that are not `(?…)`.
+/// A cleaning rule's pattern must pass the RE2 subset, and its alias must be a
+/// valid RE2 rewrite whose `\1`..`\9` name a capturing group the pattern
+/// defines.
 fn check_cleaning(index: usize, rule: &PathCleaning) -> Result<(), InsightError> {
-    let groups = capturing_groups(&rule.pattern);
-    for group in backreferences(&rule.alias) {
+    let groups = check_path_pattern(index, &rule.pattern)?;
+    let Some(references) = alias_references(&rule.alias) else {
+        return Err(InsightError::PathAlias {
+            index,
+            alias: rule.alias.clone(),
+        });
+    };
+    for group in references {
         if group == 0 || group > groups {
             return Err(InsightError::PathAliasGroup {
                 index,
@@ -269,47 +310,41 @@ fn check_cleaning(index: usize, rule: &PathCleaning) -> Result<(), InsightError>
     Ok(())
 }
 
-fn capturing_groups(pattern: &str) -> u32 {
-    let bytes = pattern.as_bytes();
-    let mut groups = 0u32;
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\\' => i += 2,
-            b'[' => {
-                i += 1;
-                if bytes.get(i) == Some(&b'^') {
-                    i += 1;
-                }
-                if bytes.get(i) == Some(&b']') {
-                    i += 1;
-                }
-                while i < bytes.len() && bytes[i] != b']' {
-                    if bytes[i] == b'\\' {
-                        i += 2;
-                    } else {
-                        i += 1;
-                    }
-                }
-                i += 1;
-            }
-            b'(' => {
-                if bytes.get(i + 1) != Some(&b'?') {
-                    groups += 1;
-                }
-                i += 1;
-            }
-            _ => i += 1,
-        }
+/// Checks a cleaning pattern against the RE2 subset (`re2`), then compiles it
+/// with the regex crate under a size cap. Returns the capturing-group count.
+fn check_path_pattern(index: usize, pattern: &str) -> Result<u32, InsightError> {
+    let invalid = |detail: String| InsightError::PathPattern {
+        index,
+        pattern: pattern.to_owned(),
+        detail,
+    };
+    if pattern.is_empty() {
+        return Err(invalid("the pattern is empty".into()));
     }
-    groups
+    let groups = re2::check(pattern).map_err(invalid)?;
+    regex::RegexBuilder::new(pattern)
+        .size_limit(REGEX_SIZE_LIMIT)
+        .build()
+        .map_err(|error| invalid(error.to_string()))?;
+    Ok(groups)
 }
 
-fn backreferences(alias: &str) -> impl Iterator<Item = u32> + '_ {
-    let bytes = alias.as_bytes();
-    (0..bytes.len().saturating_sub(1))
-        .filter(move |&i| bytes[i] == b'\\' && bytes[i + 1].is_ascii_digit())
-        .map(|i| u32::from(bytes[i + 1] - b'0'))
+/// The group numbers an RE2 rewrite names, or `None` when the alias holds a
+/// backslash RE2 rejects: only `\0`..`\9` and `\\` are valid.
+fn alias_references(alias: &str) -> Option<Vec<u32>> {
+    let mut groups = Vec::new();
+    let mut chars = alias.chars();
+    while let Some(next) = chars.next() {
+        if next != '\\' {
+            continue;
+        }
+        match chars.next()? {
+            '\\' => {}
+            digit @ '0'..='9' => groups.push(digit.to_digit(10)?),
+            _ => return None,
+        }
+    }
+    Some(groups)
 }
 
 fn parse_instant(value: &str) -> Result<chrono::DateTime<chrono::Utc>, InsightError> {

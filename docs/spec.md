@@ -1862,10 +1862,11 @@ no native surface yet; a native descriptor never weakens or widens it.
   `Compiled::Trends(CompiledTrends)` supports event Trends counts, exact unique
   persons/sessions, numeric sum/avg/min/max/median/percentile and exact unique
   property values, `Compiled::Funnels(CompiledFunnels)` supports Funnels with
-  event, virtual-event and action steps, and
+  event, virtual-event and action steps, exclusions, a held property,
+  event/person breakdowns and conversion timing,
   `Compiled::Retention`/`Compiled::Stickiness`/`Compiled::Lifecycle` support
-  those three charts for event, virtual-event and action actors. Paths remains
-  explicitly Unsupported.
+  those three charts for event, virtual-event and action actors, and
+  `Compiled::Paths(CompiledPaths)` supports Paths (below).
   Context validation, typed parameter binding and absolute/relative date-window
   expressions are shared; each compiled kind owns its SQL and result decoder.
   Unsupported features return `InsightError::Unsupported`, never partial
@@ -2185,6 +2186,72 @@ no native surface yet; a native descriptor never weakens or widens it.
   mean and median timing, virtual-event/action steps with derived properties,
   identity merge after a dictionary reload, project isolation, zero entrants,
   guarded physical sources, and hostile event names, keys and filter values.
+
+- **Paths** (M5-10). `Paths` (`kind: paths`) is a session-scoped path: each session
+  is one sequence, so no person resolution is involved and no identity dictionary
+  is read. Its steps are the session's guarded events in `(ts, uuid)` order, but
+  only a `$pageview` with a string `$pathname` (the step is that path) or an event
+  whose name does not start with `$` (the step is that name). The SDK's own `$`
+  events — `$pageleave` before each pageview, `$autocapture` per click, and the
+  like — are not steps, so a route change is one page to the next. Consecutive
+  equal labels form one run, so repeated `$pageview` rows of one page collapse,
+  including a reload whose `$pageleave` is skipped. Endpoint
+  patterns apply before cleaning: the first live pattern whose segments match the
+  raw path names the step (`*` or `:name` matches one non-empty segment, other
+  segments match literally; more literal segments win over fewer, then the pattern
+  text). Otherwise each cleaning rule replaces every match of its RE2 pattern with
+  its alias, in order, on page paths only: a path an endpoint pattern matched is not
+  cleaned. Patterns and aliases are bound parameters, and `\1`..`\9` name capturing
+  groups the pattern defines.
+  Validation (`validate`, before any query) refuses an empty pattern and any pattern
+  outside the RE2 subset in `crates/turmeric-query/src/re2.rs`: the `x`, `u` and `R`
+  flags; `\u` and `\U` escapes; `\<` and `\>`, which RE2 reads as literal `<` and `>`;
+  `\b{..}` and `\B{..}` bounds; Unicode property classes (`\p`, `\P`); class set
+  operators, and a class nested in a class, which RE2 reads as literals; a counted
+  repetition that is not canonical decimal (`{1, 6}`, `{01}`), which RE2 reads as
+  literal text; a capture name outside ASCII letters, digits and `_`; a repetition
+  of a repetition; a count above 1000; and nested counts whose product exceeds 1000.
+  It also refuses a backslash other than `\0`..`\9` or `\\` in an alias, an alias
+  group the pattern does not define (groups are counted in the parsed pattern, named
+  groups included), `max_steps` outside 1..=20, and more than 32 cleaning rules or
+  endpoint patterns. The pattern must also parse as Rust regex syntax, so the accepted
+  set is narrower than RE2's (for example `\Q..\E` is refused). Matching is RE2's
+  (`\d`, `\w`, `\s` and `\b` are ASCII there). The check is syntactic: RE2's
+  compiled-size cap is not modelled, so a very large pattern can still fail the
+  query. The live test in `tests/paths.rs` compiles every accepted pattern in
+  ClickHouse.
+  Anchors: a forward path starts at the first run matching `start`; a reverse path
+  starts at the last run matching `end` and reads backwards. The anchor matches the
+  raw path or event name, not the cleaned label. The optional opposite point stops
+  the path inclusively at its nearest match after the anchor in path direction; a
+  session that never reaches it runs to its end. A session with no anchor match
+  contributes nothing. Positions are relative to the anchor run, which is position
+  zero, and run to `max_steps`. Endpoint points are resolved like any listed
+  pattern, so an anchor that names a tombstoned pattern is `deleted-definition`.
+  Definitions: each name in `endpoint_patterns` is applied when it is live, and a
+  tombstoned name is ignored (its latest `FINAL` version is the tombstone). A name
+  with no row at all is `unknown-definition`. Endpoint rows come from
+  `turmeric.endpoint_patterns` FINAL, guarded by the project, through the shared
+  `References` / `resolve` path; the statement never names the table.
+  Filters, the date range, the project timezone and the structural guard are the
+  shared helpers. Top-N, sampling, bot and test-account filtering are Unsupported.
+  Result: `QueryResult::Paths(PathsResult)`, serialized without an envelope as
+  `{"nodes": [...], "edges": [...]}`. A node is `{index, label, sessions, drop_off}`:
+  `sessions` is the sessions whose path includes that position, and `drop_off` is
+  those whose path ends there (no next position). A session that continues past
+  `max_steps` is in neither count. An edge is `{source: {index, label}, target:
+  {index, label}, sessions}`, one per (source position, source label, next label)
+  with at least one session, emitted only from positions below `max_steps`. Nodes
+  sort by position then label; edges by source position, source label, then target
+  label. The statement returns one row per (position, label, next label), so the
+  edge counts and drop-offs are computed in ClickHouse and Rust only folds them; a
+  result above 100,000 rows fails with a query error, as funnels do. Real-service
+  acceptance is `crates/turmeric-query/tests/paths.rs`: golden forward and reverse
+  SQL, exact nodes and edges for forward, reverse, end and start stops, cleaning that
+  merges two user URLs, a live endpoint pattern beside a tombstoned one, `max_steps`
+  truncation, duplicate collapse, a hostile path value, an empty anchor, project B
+  isolation including its own `endpoint_patterns` rows, guard inspection, and
+  validation of hostile regexes and aliases.
 
 - **Query execution** (M5-13b). The API role's `turmeric api` process runs the
   executor beside the HTTP server. A separate role was rejected: the worker
