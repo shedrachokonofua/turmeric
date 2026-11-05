@@ -69,11 +69,11 @@ impl SamplingEstimate {
         })
     }
 
-    pub(crate) fn scale_count(&self, count: u64) -> u64 {
+    pub fn scale_count(&self, count: u64) -> u64 {
         scale_count(count, self.kept_slots)
     }
 
-    pub(crate) fn scale_signed(&self, count: i64) -> i64 {
+    pub fn scale_signed(&self, count: i64) -> i64 {
         let negative = count < 0;
         let scaled = scale_count(count.unsigned_abs(), self.kept_slots);
         let scaled = i64::try_from(scaled).unwrap_or(i64::MAX);
