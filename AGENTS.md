@@ -3,6 +3,9 @@
 `docs/spec.md`, `docs/decisions.md` and the contracts in `spec/` are
 authoritative.
 
+Recurring CI and test failures, and the remedies that have actually fixed
+them, are in [`docs/field-guide.md`](docs/field-guide.md).
+
 ## Building and testing
 
 Your own container has no Rust, Go or Caddy toolchain. Run builds and tests
