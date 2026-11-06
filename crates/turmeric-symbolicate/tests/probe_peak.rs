@@ -73,7 +73,122 @@ impl Artifacts for Store {
     }
 }
 
-async fn measure(name: &str, text: String, bytes_of_string: usize) {
+fn repeat_join(item: &str, count: usize, separator: &str) -> String {
+    let mut out = String::with_capacity(count * (item.len() + separator.len()));
+    for index in 0..count {
+        if index > 0 {
+            out.push_str(separator);
+        }
+        out.push_str(item);
+    }
+    out
+}
+
+/// `n` tokens, one per generated line (`A;A;...`): the worst layout for lines.
+fn tokens_lines(n: usize) -> String {
+    repeat_join("A", n, ";")
+}
+
+const W: usize = 4 * 1024 * 1024;
+
+/// Pads with trailing spaces (JSON whitespace, no allocation) to exactly the raw cap.
+fn pad(mut text: String) -> String {
+    assert!(text.len() <= MAX_MAP_BYTES, "body {} over the cap", text.len());
+    let missing = MAX_MAP_BYTES - text.len();
+    text.extend(std::iter::repeat_n(' ', missing));
+    text
+}
+
+fn body(shape: &str, n: usize) -> String {
+    let m = tokens_lines(n);
+    let ml = m.len();
+    let text = match shape {
+        // Owned-copy shapes: one long string fills the rest of the budget.
+        "content_fill" => {
+            let c = (W - ml - 64) / 2;
+            format!(
+                r#"{{"version":3,"sources":["a.js"],"sourcesContent":["{}"],"names":[],"mappings":"{m}"}}"#,
+                "c".repeat(c)
+            )
+        }
+        "root_fill" => {
+            let r = (W - ml - 64) / 5;
+            format!(
+                r#"{{"version":3,"sourceRoot":"{}","sources":["a.js"],"names":[],"mappings":"{m}"}}"#,
+                "r".repeat(r)
+            )
+        }
+        "sources_fill" => {
+            let s = (W - ml - 64) / 4;
+            format!(
+                r#"{{"version":3,"sources":["{}"],"names":[],"mappings":"{m}"}}"#,
+                "s".repeat(s)
+            )
+        }
+        // Element-heavy shapes with tokens; the rest of the budget is content.
+        "sources_short_plus_content" => {
+            let short = repeat_join(r#""a""#, 149_900, ",");
+            let c = (W - ml - 4 * 149_900 - 64) / 2;
+            format!(
+                r#"{{"version":3,"sources":[{short}],"sourcesContent":["{}"],"names":[],"mappings":"{m}"}}"#,
+                "c".repeat(c)
+            )
+        }
+        "names_numbers_plus_content" => {
+            let numbers = repeat_join("0", 149_900, ",");
+            let c = (W - ml - 64) / 2;
+            format!(
+                r#"{{"version":3,"sources":["a.js"],"sourcesContent":["{}"],"names":[{numbers}],"mappings":"{m}"}}"#,
+                "c".repeat(c)
+            )
+        }
+        "names_short_plus_content" => {
+            let short = repeat_join(r#""a""#, 149_900, ",");
+            let c = (W - ml - 4 * 149_900 - 64) / 2;
+            format!(
+                r#"{{"version":3,"sources":["a.js"],"sourcesContent":["{}"],"names":[{short}],"mappings":"{m}"}}"#,
+                "c".repeat(c)
+            )
+        }
+        "objects_plus_content" => {
+            let objects = repeat_join(r#"{"a":0}"#, 74_900, ",");
+            let c = (W - ml - 64) / 2;
+            format!(
+                r#"{{"version":3,"x":[{objects}],"sources":["a.js"],"sourcesContent":["{}"],"names":[],"mappings":"{m}"}}"#,
+                "c".repeat(c)
+            )
+        }
+        "sourcesContent_short_plus_sources" => {
+            let short = repeat_join(r#""a""#, 149_900, ",");
+            let s = (W - ml - 2 * 149_900 - 64) / 4;
+            format!(
+                r#"{{"version":3,"sources":["{}"],"sourcesContent":[{short}],"names":[],"mappings":"{m}"}}"#,
+                "s".repeat(s)
+            )
+        }
+        // Root with two sources: prefixed copies per source.
+        "root_two_sources" => {
+            let r = 1024 * 1024 - 64;
+            format!(
+                r#"{{"version":3,"sourceRoot":"{}","sources":["a.js","b.js"],"names":[],"mappings":"AAAA"}}"#,
+                "r".repeat(r)
+            )
+        }
+        // Referenced name with name id 0.
+        "names_referenced" => {
+            let s = 4 * 1024 * 1024 - 64;
+            format!(
+                r#"{{"version":3,"sources":["a.js"],"names":["{}"],"mappings":"AAAAA"}}"#,
+                "n".repeat(s)
+            )
+        }
+        other => panic!("unknown shape {other}"),
+    };
+    pad(text)
+}
+
+async fn measure(shape: &str, n: usize) {
+    let text = body(shape, n);
     let len = text.len();
     let mut store = Store {
         bytes: text.into_bytes(),
@@ -102,60 +217,34 @@ async fn measure(name: &str, text: String, bytes_of_string: usize) {
         .await;
     let peak = PEAK.load(Relaxed).saturating_sub(base);
     let frame = &result.frames[0];
+    let mib = |bytes: usize| bytes as f64 / 1048576.0;
+    let total = 25.15 + 8.0 + mib(len) + mib(peak);
     println!(
-        "probe field={name} body_bytes={len} string_bytes={bytes_of_string} peak_mib={:.2} copies={:.2} reason={:?} mapped={}",
-        peak as f64 / 1048576.0,
-        peak as f64 / bytes_of_string as f64,
+        "probe shape={shape} n={n} body_mib={:.2} peak_mib={:.2} total_mib={:.2} reason={:?} mapped={}",
+        mib(len),
+        mib(peak),
+        total,
         frame.reason,
         frame.original.is_some(),
     );
 }
 
 #[tokio::test]
-async fn copies_by_field() {
-    // Each body holds one 4 MiB-minus-64 string in one field; the rest is minimal.
-    let s = 4 * 1024 * 1024 - 64;
-    let text = "x".repeat(s);
-    measure(
-        "sourceRoot",
-        format!(r#"{{"version":3,"sourceRoot":"{text}","sources":["a.js"],"names":[],"mappings":"AAAA"}}"#),
-        s,
-    )
-    .await;
-    measure(
-        "sources_referenced",
-        format!(r#"{{"version":3,"sources":["{text}"],"names":[],"mappings":"AAAA"}}"#),
-        s,
-    )
-    .await;
-    measure(
-        "sources_unreferenced",
-        format!(r#"{{"version":3,"sources":["{text}"],"names":[],"mappings":""}}"#),
-        s,
-    )
-    .await;
-    measure(
-        "names_referenced",
-        format!(r#"{{"version":3,"sources":["a.js"],"names":["{text}"],"mappings":"AAAAC"}}"#),
-        s,
-    )
-    .await;
-    measure(
-        "sourcesContent",
-        format!(r#"{{"version":3,"sources":["a.js"],"sourcesContent":["{text}"],"names":[],"mappings":""}}"#),
-        s,
-    )
-    .await;
-    measure(
-        "file",
-        format!(r#"{{"version":3,"file":"{text}","sources":["a.js"],"names":[],"mappings":""}}"#),
-        s,
-    )
-    .await;
-    measure(
-        "unknown_key_value",
-        format!(r#"{{"version":3,"x":"{text}","sources":["a.js"],"names":[],"mappings":""}}"#),
-        s,
-    )
-    .await;
+async fn joint_peak() {
+    measure("names_referenced", 1).await;
+    measure("root_two_sources", 1).await;
+    for n in [850_000, 800_000, 700_000, 600_000] {
+        for shape in [
+            "content_fill",
+            "root_fill",
+            "sources_fill",
+            "sources_short_plus_content",
+            "names_numbers_plus_content",
+            "names_short_plus_content",
+            "objects_plus_content",
+            "sourcesContent_short_plus_sources",
+        ] {
+            measure(shape, n).await;
+        }
+    }
 }
