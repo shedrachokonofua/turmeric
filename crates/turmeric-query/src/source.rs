@@ -144,7 +144,9 @@ impl Source {
             // An endpoint pattern's name is its `pattern` column and it carries
             // no document: `{}` is the only accepted definition. The latest
             // version of every saved pattern comes back, and tombstones only for
-            // the listed names, which need them to retire those names.
+            // the listed names, which need them to retire those names. The read
+            // returns at most one row past what a compile can apply, so a project
+            // over the limit is refused without loading its whole list.
             Self::Table {
                 table:
                     Table::Mirror {
@@ -158,8 +160,12 @@ impl Source {
                 } else {
                     format!(" OR name IN ({})", names.join(", "))
                 };
+                // Listed tombstones are at most `names.len()`, so with live rows
+                // capped at the limit plus one, a truncated read holds more live
+                // rows than the limit exactly when the project is over it.
+                let limit = turmeric_control::MAX_ENDPOINT_PATTERNS + names.len() + 1;
                 format!(
-                    "SELECT name, definition, deleted FROM (SELECT pattern AS name, '{{}}' AS definition, deleted FROM turmeric.endpoint_patterns FINAL WHERE project_id = {{project:String}}) WHERE deleted = 0{listed}"
+                    "SELECT name, definition, deleted FROM (SELECT pattern AS name, '{{}}' AS definition, deleted FROM turmeric.endpoint_patterns FINAL WHERE project_id = {{project:String}}) WHERE deleted = 0{listed} LIMIT {limit}"
                 )
             }
             Self::Table {

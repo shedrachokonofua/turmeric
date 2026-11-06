@@ -326,3 +326,40 @@ async fn the_migration_lock_survives_a_commit_and_unlock_releases_it() {
     second.ensure().await.expect("the new holder owns the lock");
     second.unlock().await.expect("releases the second lock");
 }
+
+#[tokio::test]
+async fn endpoint_patterns_are_capped_per_project() {
+    let Some(control) = control().await else {
+        return;
+    };
+    let project = seed(&control, ProjectSettings::default()).await.project.id;
+    let kind = turmeric_control::DefinitionKind::EndpointPatterns;
+    let actor = turmeric_control::Actor::Platform;
+    let rows = || std::collections::BTreeMap::new();
+    for index in 0..32 {
+        control
+            .put_definition(project, kind, &format!("/saved/{index}"), json!({}), rows(), &actor)
+            .await
+            .unwrap();
+    }
+    let refused = control
+        .put_definition(project, kind, "/saved/32", json!({}), rows(), &actor)
+        .await;
+    assert!(
+        matches!(refused, Err(Error::Invalid(_))),
+        "a 33rd live pattern is refused"
+    );
+    // Replacing a live name adds nothing, and a tombstone frees its slot.
+    control
+        .put_definition(project, kind, "/saved/0", json!({"replaced": true}), rows(), &actor)
+        .await
+        .unwrap();
+    control
+        .delete_definition(project, kind, "/saved/1", &actor)
+        .await
+        .unwrap();
+    control
+        .put_definition(project, kind, "/saved/32", json!({}), rows(), &actor)
+        .await
+        .unwrap();
+}

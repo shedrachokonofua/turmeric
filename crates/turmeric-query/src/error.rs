@@ -104,6 +104,9 @@ pub enum InsightError {
         found: usize,
         max: usize,
     },
+    /// A project saves more live endpoint patterns than a path query applies.
+    #[error("a project keeps at most {max} saved endpoint patterns, found {found}")]
+    SavedPatternLimit { found: usize, max: usize },
 }
 
 impl From<serde_json::Error> for InsightError {
@@ -136,6 +139,7 @@ impl InsightError {
             Self::PathAlias { .. } => "path-alias",
             Self::PathSteps { .. } => "path-steps",
             Self::PathRules { .. } => "path-rules",
+            Self::SavedPatternLimit { .. } => "saved-pattern-limit",
             Self::PathAliasGroup { .. } => "path-alias-group",
             Self::SamplingFactor { .. } => "sampling-factor",
             Self::TopLimit { .. } => "top-limit",
@@ -175,6 +179,7 @@ impl InsightError {
             } else {
                 "/insight/endpoint_patterns"
             }],
+            Self::SavedPatternLimit { .. } => vec!["/insight"],
             Self::PathAliasGroup { index, .. } => {
                 // The index is carried in the detail; the pointer stays the list.
                 let _ = index;

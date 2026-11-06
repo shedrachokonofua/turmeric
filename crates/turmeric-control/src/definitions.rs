@@ -8,6 +8,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::*;
 
+/// Most live endpoint patterns one project keeps. Every Paths query applies all
+/// of them, so the count bounds each path statement. The query side refuses a
+/// project over the count too, which covers patterns stored before this rule.
+pub const MAX_ENDPOINT_PATTERNS: usize = 32;
+
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 pub enum DefinitionKind {
     #[serde(rename = "virtual-events")]
@@ -87,6 +92,21 @@ impl Control {
         }
         let mut tx = self.pool.begin().await?;
         let org = lock_project(&mut tx, project).await?;
+        if matches!(kind, DefinitionKind::EndpointPatterns) {
+            let others: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM definitions WHERE project_id = $1 AND kind = $2 AND name <> $3 AND NOT deleted",
+            )
+            .bind(project)
+            .bind(kind.as_str())
+            .bind(name)
+            .fetch_one(&mut *tx)
+            .await?;
+            if others >= MAX_ENDPOINT_PATTERNS as i64 {
+                return Err(invalid(format!(
+                    "a project keeps at most {MAX_ENDPOINT_PATTERNS} endpoint patterns"
+                )));
+            }
+        }
         let row = sqlx::query("INSERT INTO definitions (id, project_id, kind, name, definition, version, updated_at) VALUES ($1, $2, $3, $4, $5, 1, GREATEST(clock_timestamp(), COALESCE((SELECT max(updated_at) + interval '1 microsecond' FROM definitions WHERE project_id = $2), clock_timestamp()))) ON CONFLICT (project_id, kind, name) DO UPDATE SET definition = EXCLUDED.definition, version = definitions.version + 1, updated_at = EXCLUDED.updated_at, deleted = false RETURNING *")
             .bind(Uuid::new_v4()).bind(project).bind(kind.as_str()).bind(name).bind(&definition).fetch_one(&mut *tx).await?;
         let id: Uuid = row.get("id");

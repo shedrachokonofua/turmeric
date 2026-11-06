@@ -238,7 +238,7 @@ fn endpoint_mirror_read_covers_saved_patterns_and_listed_names() {
 }
 
 #[test]
-fn saved_patterns_apply_unlisted_and_a_saved_non_path_is_refused() {
+fn live_saved_patterns_apply_unlisted_and_tombstones_do_not() {
     // A live saved pattern applies to every pageview whether or not the insight
     // lists it, and a tombstoned one applies to none.
     let unlisted = compile_with(
@@ -258,16 +258,67 @@ fn saved_patterns_apply_unlisted_and_a_saved_non_path_is_refused() {
         "a live saved pattern must apply unlisted"
     );
     assert!(!bound("/old/*"), "a tombstoned pattern must not apply");
-    // A saved name must be an absolute path, as a listed name must be. It is
-    // refused by name rather than skipped.
+}
+
+#[test]
+fn saved_names_apply_without_a_leading_slash_and_listed_or_anchor_names_must_have_one() {
+    // A saved name applies as its own text, leading slash or not, so a stored
+    // name never makes an unrelated query fail.
     let saved = Definitions::default().with_endpoint_pattern("checkout-api", false);
+    let applied = compile_with(
+        &insight(forward(url("/"), 2), json!([])),
+        context("project-a"),
+        &saved,
+    )
+    .unwrap();
+    assert!(
+        applied
+            .parameters()
+            .iter()
+            .any(|(_, parameter)| parameter == &Parameter::String("checkout-api".into())),
+        "a saved name applies unlisted"
+    );
+    // A name the insight lists, or anchors on, must be an absolute path.
+    let mut listed = forward(url("/"), 2);
+    listed["endpoint_patterns"] = json!(["checkout-api"]);
+    assert!(matches!(
+        compile_with(&insight(listed, json!([])), context("project-a"), &saved),
+        Err(InsightError::InvalidDefinition { name, .. }) if name == "checkout-api"
+    ));
     assert!(matches!(
         compile_with(
-            &insight(forward(url("/"), 2), json!([])),
+            &insight(forward(endpoint("checkout-api"), 2), json!([])),
             context("project-a"),
             &saved,
         ),
         Err(InsightError::InvalidDefinition { name, .. }) if name == "checkout-api"
+    ));
+}
+
+#[test]
+fn saved_patterns_are_capped_at_the_project_limit() {
+    // Every path applies every saved pattern, so a project over the cap is
+    // refused rather than compiled into an unbounded statement.
+    let saved = |count: usize| {
+        (0..count).fold(Definitions::default(), |definitions, index| {
+            definitions.with_endpoint_pattern(format!("/saved/{index}"), false)
+        })
+    };
+    assert!(
+        compile_with(
+            &insight(forward(url("/"), 2), json!([])),
+            context("project-a"),
+            &saved(32),
+        )
+        .is_ok()
+    );
+    assert!(matches!(
+        compile_with(
+            &insight(forward(url("/"), 2), json!([])),
+            context("project-a"),
+            &saved(33),
+        ),
+        Err(InsightError::SavedPatternLimit { found: 33, max: 32 })
     ));
 }
 
@@ -1248,5 +1299,117 @@ async fn label_budget_refuses_an_over_budget_result() {
             .to_string()
             .contains("path result exceeds the label byte budget"),
         "{error}"
+    );
+}
+
+/// Pageview totals over the window the path tests read: a plain scan of the
+/// same events, so its `read_rows` is the cost of one pass over them.
+fn pageview_totals() -> Insight {
+    serde_json::from_value(json!({
+        "version": 1,
+        "date_range": {"type": "absolute", "since": SINCE, "until": UNTIL},
+        "interval": "day",
+        "insight": {
+            "kind": "trends",
+            "series": [{"source": "event", "name": "$pageview", "math": {"type": "total"}}]
+        },
+    }))
+    .unwrap()
+}
+
+#[tokio::test]
+async fn paths_read_the_window_once() {
+    let clickhouse_url = match std::env::var("TURMERIC_CLICKHOUSE_URL") {
+        Ok(value) => value,
+        Err(_) if std::env::var("TURMERIC_REQUIRE_SERVICES").as_deref() == Ok("1") => {
+            panic!("ClickHouse required")
+        }
+        Err(_) => return,
+    };
+    let _services = SERVICES.lock().await;
+    let admin = turmeric_store::client(&clickhouse_url, "default", "");
+    let Some(control) = support::migration_control().await else {
+        return;
+    };
+    turmeric_store::migrate(&admin, &control).await.unwrap();
+    let (a, reader) = provision(&admin, &clickhouse_url, "paths-scan").await;
+    let mut rows = project_a_base(&a);
+    rows.extend(project_a_landing(&a));
+    seed(&admin, &rows).await;
+
+    // The path statement reads the window as one scan: its `read_rows` may not
+    // exceed the cost of a single pass over the same events.
+    let baseline = compile_resolved(&reader, &pageview_totals(), context(&a))
+        .await
+        .unwrap();
+    let scanned = baseline
+        .execute_measured(&reader, None, None, None)
+        .await
+        .unwrap()
+        .read_rows
+        .expect("the response carries a summary");
+    let paths = compile_resolved(
+        &reader,
+        &insight(forward(url("/"), 3), json!([])),
+        context(&a),
+    )
+    .await
+    .unwrap();
+    let read = paths
+        .execute_measured(&reader, None, None, None)
+        .await
+        .unwrap()
+        .read_rows
+        .expect("the response carries a summary");
+    assert!(scanned > 0, "the baseline scan reads the window");
+    assert!(
+        read <= scanned,
+        "the path statement read {read} rows; one scan of the window reads {scanned}"
+    );
+}
+
+#[tokio::test]
+async fn saved_pattern_limit_is_enforced_by_the_mirror_read() {
+    let clickhouse_url = match std::env::var("TURMERIC_CLICKHOUSE_URL") {
+        Ok(value) => value,
+        Err(_) if std::env::var("TURMERIC_REQUIRE_SERVICES").as_deref() == Ok("1") => {
+            panic!("ClickHouse required")
+        }
+        Err(_) => return,
+    };
+    let _services = SERVICES.lock().await;
+    let admin = turmeric_store::client(&clickhouse_url, "default", "");
+    let Some(control) = support::migration_control().await else {
+        return;
+    };
+    turmeric_store::migrate(&admin, &control).await.unwrap();
+    let (project, reader) = provision(&admin, &clickhouse_url, "paths-limit").await;
+    let rows: Vec<EndpointRow> = (0..33)
+        .map(|index| EndpointRow {
+            project_id: project.clone(),
+            pattern: format!("/saved/{index}"),
+            version: 1,
+            updated_at: at(0),
+            deleted: 0,
+        })
+        .collect();
+    seed_endpoints(&admin, &rows).await;
+    let refused = compile_resolved(
+        &reader,
+        &insight(forward(url("/"), 2), json!([])),
+        context(&project),
+    )
+    .await
+    .err()
+    .expect("a project over the saved-pattern limit is refused");
+    assert!(
+        matches!(
+            refused,
+            turmeric_query::ResolveError::Insight(InsightError::SavedPatternLimit {
+                max: 32,
+                ..
+            })
+        ),
+        "{refused:?}"
     );
 }

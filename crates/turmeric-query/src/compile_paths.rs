@@ -157,14 +157,11 @@ struct Endpoint {
 }
 
 impl Endpoint {
-    fn new(pattern: &str) -> Result<Self, InsightError> {
-        if !pattern.starts_with('/') {
-            return Err(InsightError::InvalidDefinition {
-                kind: "endpoint-patterns".into(),
-                name: pattern.to_owned(),
-                detail: "an endpoint pattern is an absolute path such as /users/:id".into(),
-            });
-        }
+    /// The pattern a saved name denotes. A segment of `*` or `:name` matches
+    /// exactly one non-empty path segment; every other segment matches itself. A
+    /// saved name needs no leading slash: `$pathname` is free text at ingest, so
+    /// a stored name must never make an unrelated query fail.
+    fn saved(pattern: &str) -> Self {
         let mut regex = String::from("^");
         let mut literals = 0;
         for (index, segment) in pattern.split('/').enumerate() {
@@ -179,11 +176,24 @@ impl Endpoint {
             }
         }
         regex.push('$');
-        Ok(Self {
+        Self {
             pattern: pattern.to_owned(),
             regex,
             literals,
-        })
+        }
+    }
+
+    /// The pattern an insight lists or anchors on. It must be an absolute path,
+    /// as the pathnames it matches are.
+    fn listed(pattern: &str) -> Result<Self, InsightError> {
+        if !pattern.starts_with('/') {
+            return Err(InsightError::InvalidDefinition {
+                kind: "endpoint-patterns".into(),
+                name: pattern.to_owned(),
+                detail: "an endpoint pattern is an absolute path such as /users/:id".into(),
+            });
+        }
+        Ok(Self::saved(pattern))
     }
 
     /// The pattern when the project defines it live. Unknown and deleted names
@@ -199,33 +209,39 @@ impl Endpoint {
                 kind: "endpoint-patterns".into(),
                 name: pattern.to_owned(),
             }),
-            Some(false) => Self::new(pattern),
+            Some(false) => Self::listed(pattern),
         }
     }
 }
 
 /// The endpoint patterns one path applies, most specific first. Every live
-/// pattern the project saved applies, listed or not. A listed name whose latest
-/// mirrored version is a tombstone is retired and applies nothing; any other
-/// listed name is its own pattern text, saved or not. A pattern that serves as
-/// a start or end point is a saved definition and must be live.
+/// pattern the project saved applies, listed or not, and a project keeps at most
+/// `MAX_ENDPOINT_PATTERNS` of them, so each path statement stays bounded. A
+/// listed name whose latest mirrored version is a tombstone is retired and
+/// applies nothing; any other listed name is its own pattern text, saved or
+/// not, and must be an absolute path. A pattern that serves as a start or end
+/// point is a saved definition, must be live, and must be an absolute path.
 fn applied_endpoints(
     paths: &Paths,
     definitions: &Definitions,
 ) -> Result<Vec<Endpoint>, InsightError> {
+    let saved: Vec<&str> = definitions.live_endpoint_patterns().collect();
+    if saved.len() > turmeric_control::MAX_ENDPOINT_PATTERNS {
+        return Err(InsightError::SavedPatternLimit {
+            found: saved.len(),
+            max: turmeric_control::MAX_ENDPOINT_PATTERNS,
+        });
+    }
     let mut applied = BTreeMap::new();
-    // Every live pattern the project saved applies, listed or not. A saved name
-    // is held to the same rule as a listed one, so a name that is not an
-    // absolute path is refused by name.
-    for name in definitions.live_endpoint_patterns() {
-        let endpoint = Endpoint::new(name)?;
+    for name in saved {
+        let endpoint = Endpoint::saved(name);
         applied.insert(endpoint.pattern.clone(), endpoint);
     }
     for name in &paths.endpoint_patterns {
         if definitions.endpoint_pattern(name) == Some(true) {
             continue;
         }
-        let endpoint = Endpoint::new(name)?;
+        let endpoint = Endpoint::listed(name)?;
         applied.insert(endpoint.pattern.clone(), endpoint);
     }
     for point in [paths.start.as_ref(), paths.end.as_ref()]
