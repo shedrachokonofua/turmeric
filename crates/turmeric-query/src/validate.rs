@@ -20,6 +20,10 @@ const MAX_BUCKETS: u32 = 1000;
 const MAX_PATH_STEPS: u32 = 20;
 /// Most cleaning rules, and most endpoint patterns, one path may name.
 const MAX_PATH_RULES: usize = 32;
+/// Most a cleaning chain may multiply a page label by, the product of its rules'
+/// growth factors (see `check_cleaning`). Bounds the work a label costs before any
+/// budget check runs: a label of n bytes cleans to at most (n+1) times this.
+const MAX_CLEANING_EXPANSION: u64 = 1024;
 /// Compiled-size cap for a cleaning regex, far above what a path rule needs.
 const REGEX_SIZE_LIMIT: usize = 1 << 20;
 
@@ -99,8 +103,15 @@ pub(crate) fn validate(insight: &Insight) -> Result<(), InsightError> {
                     });
                 }
             }
+            let mut expansion: u64 = 1;
             for (index, rule) in paths.cleaning.iter().enumerate() {
-                check_cleaning(index, rule)?;
+                expansion = expansion.saturating_mul(check_cleaning(index, rule)?);
+            }
+            if expansion > MAX_CLEANING_EXPANSION {
+                return Err(InsightError::PathExpansion {
+                    expansion,
+                    max: MAX_CLEANING_EXPANSION,
+                });
             }
         }
         InsightKind::Stickiness(_) | InsightKind::Lifecycle(_) => {}
@@ -281,8 +292,9 @@ fn check_brackets(brackets: &[u32], unit: RetentionUnit) -> Result<(), InsightEr
 
 /// A cleaning rule's pattern must pass the RE2 subset, and its alias must be a
 /// valid RE2 rewrite whose references name the whole match or a capturing
-/// group the pattern defines.
-fn check_cleaning(index: usize, rule: &PathCleaning) -> Result<(), InsightError> {
+/// group the pattern defines. Returns the rule's growth factor: the most its
+/// replacement multiplies a label by, as `MAX_CLEANING_EXPANSION` bounds.
+fn check_cleaning(index: usize, rule: &PathCleaning) -> Result<u64, InsightError> {
     let groups = check_path_pattern(index, &rule.pattern)?;
     let Some(references) = alias_references(&rule.alias) else {
         return Err(InsightError::PathAlias {
@@ -299,7 +311,13 @@ fn check_cleaning(index: usize, rule: &PathCleaning) -> Result<(), InsightError>
             });
         }
     }
-    Ok(())
+    // An empty match puts the alias in each of a label's n+1 gaps, so a rule
+    // that can match empty grows a label to at most (n+1)(alias+1) - 1 bytes.
+    // A match of one byte or more keeps at most the alias length per matched
+    // byte, so its factor is the alias length, or one when that is shorter.
+    let alias = rule.alias.len() as u64;
+    let empty = can_match_empty(index, &rule.pattern)?;
+    Ok(if empty { alias + 1 } else { alias.max(1) })
 }
 
 /// Checks a cleaning pattern against the RE2 subset (`re2`), then compiles it
@@ -319,6 +337,21 @@ fn check_path_pattern(index: usize, pattern: &str) -> Result<u32, InsightError> 
         .build()
         .map_err(|error| invalid(error.to_string()))?;
     Ok(groups)
+}
+
+/// Whether a cleaning pattern can match the empty string, read from its parsed
+/// form. A pattern with no minimum length matches nothing, and is reported as
+/// able to match empty: the conservative answer for the growth bound.
+fn can_match_empty(index: usize, pattern: &str) -> Result<bool, InsightError> {
+    let invalid = |detail: String| InsightError::PathPattern {
+        index,
+        pattern: pattern.to_owned(),
+        detail,
+    };
+    let hir = regex_syntax::Parser::new()
+        .parse(pattern)
+        .map_err(|error| invalid(error.to_string()))?;
+    Ok(hir.properties().minimum_len().is_none_or(|len| len == 0))
 }
 
 /// The group numbers ClickHouse's replacement names, or `None` when the alias

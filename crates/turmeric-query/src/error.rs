@@ -107,6 +107,11 @@ pub enum InsightError {
     /// A project saves more live endpoint patterns than a path query applies.
     #[error("a project keeps at most {max} saved endpoint patterns, found {found}")]
     SavedPatternLimit { found: usize, max: usize },
+    /// The cleaning rules together could multiply a page label past the limit.
+    #[error(
+        "path cleaning rules could expand a label {expansion} times; at most {max} is allowed"
+    )]
+    PathExpansion { expansion: u64, max: u64 },
 }
 
 impl From<serde_json::Error> for InsightError {
@@ -140,6 +145,7 @@ impl InsightError {
             Self::PathSteps { .. } => "path-steps",
             Self::PathRules { .. } => "path-rules",
             Self::SavedPatternLimit { .. } => "saved-pattern-limit",
+            Self::PathExpansion { .. } => "path-expansion",
             Self::PathAliasGroup { .. } => "path-alias-group",
             Self::SamplingFactor { .. } => "sampling-factor",
             Self::TopLimit { .. } => "top-limit",
@@ -180,6 +186,7 @@ impl InsightError {
                 "/insight/endpoint_patterns"
             }],
             Self::SavedPatternLimit { .. } => vec!["/insight"],
+            Self::PathExpansion { .. } => vec!["/insight/cleaning"],
             Self::PathAliasGroup { index, .. } => {
                 // The index is carried in the detail; the pointer stays the list.
                 let _ = index;

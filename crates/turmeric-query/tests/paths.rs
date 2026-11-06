@@ -534,6 +534,27 @@ fn validation_bounds_steps_rules_and_regexes_as_re2() {
     };
     assert_eq!(many("cleaning"), "path-rules");
     assert_eq!(many("endpoint_patterns"), "path-rules");
+
+    // A cleaning chain multiplies a page label by its rules' growth factors: the
+    // alias length (at least one) for a pattern that cannot match empty, and the
+    // alias length plus one for one that can. A product above the limit is refused.
+    let chain = |rules: Value| {
+        let mut paths = forward(url("/"), 2);
+        paths["cleaning"] = rules;
+        code(paths)
+    };
+    let long = "A".repeat(1024);
+    let dot = |alias: &str| json!({"pattern": ".", "alias": alias});
+    let empty_match = |alias: &str| json!({"pattern": "x*", "alias": alias});
+    assert_eq!(
+        chain(json!([dot(long.as_str()), dot(long.as_str()), dot(long.as_str())])),
+        "path-expansion"
+    );
+    assert_eq!(chain(json!([dot(long.as_str())])), "valid");
+    assert_eq!(chain(json!([empty_match(long.as_str())])), "path-expansion");
+    assert_eq!(chain(json!(vec![empty_match("A"); 11])), "path-expansion");
+    assert_eq!(chain(json!(vec![empty_match("A"); 10])), "valid");
+    assert_eq!(chain(json!(vec![dot("A"); 32])), "valid");
 }
 
 #[tokio::test]
