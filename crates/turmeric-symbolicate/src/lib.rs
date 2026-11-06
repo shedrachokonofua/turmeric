@@ -926,7 +926,7 @@ impl<'de> Visitor<'de> for NumberValue {
 /// reads as none.
 struct NumbersValue<'a>(&'a mut Budget);
 
-impl<'de> DeserializeSeed<'de> for NumbersValue {
+impl<'de> DeserializeSeed<'de> for NumbersValue<'_> {
     type Value = ();
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
@@ -934,7 +934,7 @@ impl<'de> DeserializeSeed<'de> for NumbersValue {
     }
 }
 
-impl<'de> Visitor<'de> for NumbersValue {
+impl<'de> Visitor<'de> for NumbersValue<'_> {
     type Value = ();
 
     fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
