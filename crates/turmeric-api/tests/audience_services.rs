@@ -585,9 +585,30 @@ fn team_rule(key: &str) -> Value {
 async fn test_account_rules_resolve_derived_definitions() {
     let Some(world) = world().await else { return };
     let c = tenant(&world).await;
-    insert(&world.admin, &c.ch, "core-1", json!({"team": "Core"}), json!({})).await;
-    insert(&world.admin, &c.ch, "core-2", json!({"team": "core"}), json!({})).await;
-    insert(&world.admin, &c.ch, "sales", json!({"team": "Sales"}), json!({})).await;
+    insert(
+        &world.admin,
+        &c.ch,
+        "core-1",
+        json!({"team": "Core"}),
+        json!({}),
+    )
+    .await;
+    insert(
+        &world.admin,
+        &c.ch,
+        "core-2",
+        json!({"team": "core"}),
+        json!({}),
+    )
+    .await;
+    insert(
+        &world.admin,
+        &c.ch,
+        "sales",
+        json!({"team": "Sales"}),
+        json!({}),
+    )
+    .await;
     insert(&world.admin, &c.ch, "unset", json!({}), json!({})).await;
 
     let readers = readers(&world, &[&c]).await;
@@ -598,14 +619,20 @@ async fn test_account_rules_resolve_derived_definitions() {
     let stored = send(
         server.addr,
         "PUT",
-        &format!("/api/v1/projects/{}/definitions/property-rules/team_lower", c.id),
+        &format!(
+            "/api/v1/projects/{}/definitions/property-rules/team_lower",
+            c.id
+        ),
         &c.token,
         &json!({"definition": team_lower_rule(), "rows": {}}).to_string(),
     )
     .await;
     assert_eq!(stored.status, 200, "{}", stored.text());
     let mut mirror = Mirror::default();
-    mirror.poll(&world.control, &world.admin).await.expect("mirror sync");
+    mirror
+        .poll(&world.control, &world.admin)
+        .await
+        .expect("mirror sync");
 
     // The rule drops the two core rows only when the insight applies it.
     let applied = patch_filters(&server, &c, team_rule("derived:team_lower")).await;

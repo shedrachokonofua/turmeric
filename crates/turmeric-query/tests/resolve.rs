@@ -1081,5 +1081,10 @@ fn test_account_references_are_collected_only_when_applied() {
         json!([]),
         Value::Null,
     );
-    assert!(References::of_insight(&unapplied, &rules).unwrap().derived.is_empty());
+    assert!(
+        References::of_insight(&unapplied, &rules)
+            .unwrap()
+            .derived
+            .is_empty()
+    );
 }

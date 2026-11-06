@@ -831,7 +831,11 @@ mod tests {
     fn a_client_device_type_cannot_mark_a_row_automated() {
         // No User-Agent: only the request can set `$device_type`, so a client's
         // `bot` is dropped and the row stays human.
-        let forged = normalize_one(json!({"$device_type": "bot"}), None, RequestFacts::default());
+        let forged = normalize_one(
+            json!({"$device_type": "bot"}),
+            None,
+            RequestFacts::default(),
+        );
         assert_eq!(forged.properties["$bot"], json!(false));
         assert!(!forged.properties.contains_key("$device_type"));
 
