@@ -111,14 +111,54 @@ fn pad(mut text: String) -> String {
 }
 
 /// Owned-string bytes left for one body after `used` bytes, with a 64-byte margin.
-/// Flat budget: every owned value counts once, as `check_map_elements` does.
 fn room(used: usize) -> usize {
     MAX_OWNED_STRING_BYTES - used - 64
 }
 
-/// The worst combined shape found so far: every name referenced by its own token,
-/// and a sourceRoot filling the rest of the owned budget (one source, so root x 1
-/// is the prefix product).
+/// Bytes a single non-owned string can take: whatever the raw cap leaves after the
+/// mappings text and a fixed allowance for the rest of the body.
+fn raw_room(mappings_len: usize) -> usize {
+    MAX_MAP_BYTES - mappings_len - 512
+}
+
+/// `file` is copied by sourcemap (`file: Option<Value>`) and is not in the owned budget.
+fn file_fill(n: usize) -> String {
+    let m = tokens_lines(n);
+    let f = raw_room(m.len());
+    format!(
+        r#"{{"version":3,"file":"{}","sources":["a.js"],"names":[],"mappings":"{m}"}}"#,
+        "f".repeat(f)
+    )
+}
+
+/// A top-level unknown member: serde's flatten buffers unknown top-level members.
+fn unknown_string(n: usize) -> String {
+    let m = tokens_lines(n);
+    let u = raw_room(m.len());
+    format!(
+        r#"{{"version":3,"zz":"{}","sources":["a.js"],"names":[],"mappings":"{m}"}}"#,
+        "u".repeat(u)
+    )
+}
+
+/// 149,990 top-level unknown members, each a key and a zero: the element budget is
+/// spent entirely on flattened keys.
+fn unknown_keys(n: usize) -> String {
+    let m = tokens_lines(n);
+    let keys = repeat_join_indexed(149_990);
+    format!(r#"{{"version":3,{keys}"sources":["a.js"],"names":[],"mappings":"{m}"}}"#)
+}
+
+fn repeat_join_indexed(count: usize) -> String {
+    let mut out = String::with_capacity(count * 12);
+    for index in 0..count {
+        out.push_str(&format!(r#""k{index}":0,"#));
+    }
+    out
+}
+
+/// The worst shape found in the owned budget so far: every name referenced by its
+/// own token, and a sourceRoot filling the rest of the owned budget.
 fn names_referenced_root(n: usize) -> String {
     let mappings = referencing("AAAAA", "AAAAC", 149_900, n);
     let short = repeat_join(r#""a""#, 149_900, ",");
@@ -129,27 +169,21 @@ fn names_referenced_root(n: usize) -> String {
     )
 }
 
-/// Token-heavy body plus the largest unknown-value load the element budget allows:
-/// 74,995 one-member objects under an unknown key (149,990 units, with 6 root members
-/// and the one source that is 149,997). With `root`, a sourceRoot fills the owned
-/// budget that the mappings text leaves.
-fn tokens_unknown(n: usize, root: bool) -> String {
-    let m = tokens_lines(n);
-    let objects = repeat_join(r#"{"a":0}"#, 74_995, ",");
-    let root_member = if root {
-        format!(r#""sourceRoot":"{}","#, "r".repeat(room(4 + m.len())))
-    } else {
-        String::new()
-    };
+/// Referenced names (element budget) plus a 14 MB `file` (outside the owned budget).
+fn names_referenced_file(n: usize) -> String {
+    let mappings = referencing("AAAAA", "AAAAC", 149_900, n);
+    let short = repeat_join(r#""a""#, 149_900, ",");
+    let f = MAX_MAP_BYTES - mappings.len() - short.len() - 512;
     format!(
-        r#"{{"version":3,{root_member}"x":[{objects}],"sources":["a.js"],"names":[],"mappings":"{m}"}}"#
+        r#"{{"version":3,"file":"{}","sources":["a.js"],"names":[{short}],"mappings":"{mappings}"}}"#,
+        "f".repeat(f)
     )
 }
 
 async fn measure(label: &str, n: usize, text: String) {
     let len = text.len();
     let mut store = Store {
-        bytes: text.into_bytes(),
+        bytes: pad(text).into_bytes(),
     };
     let stack = [IngestedStackFrame {
         url: "https://app.test/assets/app.js".into(),
@@ -176,9 +210,9 @@ async fn measure(label: &str, n: usize, text: String) {
     let peak = PEAK.load(Relaxed).saturating_sub(base);
     let frame = &result.frames[0];
     let mib = |bytes: usize| bytes as f64 / 1048576.0;
-    let total = 25.15 + 8.0 + mib(len) + mib(peak);
+    let total = 25.15 + 8.0 + mib(MAX_MAP_BYTES) + mib(peak);
     println!(
-        "probe shape={label} n={n} body_mib={:.2} peak_mib={:.2} total_mib={:.2} reason={:?} mapped={}",
+        "probe shape={label} n={n} text_mib={:.2} peak_mib={:.2} total_mib={:.2} reason={:?} mapped={}",
         mib(len),
         mib(peak),
         total,
@@ -189,9 +223,10 @@ async fn measure(label: &str, n: usize, text: String) {
 
 #[tokio::test]
 async fn joint_peak() {
-    for n in [400_000, 475_000] {
-        measure("tokens_unknown", n, pad(tokens_unknown(n, false))).await;
-        measure("tokens_unknown_root", n, pad(tokens_unknown(n, true))).await;
-        measure("names_referenced_root", n, pad(names_referenced_root(n))).await;
-    }
+    let n = 475_000;
+    measure("file_fill", n, file_fill(n)).await;
+    measure("unknown_string", n, unknown_string(n)).await;
+    measure("unknown_keys", n, unknown_keys(n)).await;
+    measure("names_referenced_file", n, names_referenced_file(n)).await;
+    measure("names_referenced_root", n, names_referenced_root(n)).await;
 }
