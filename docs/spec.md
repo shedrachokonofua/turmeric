@@ -1963,9 +1963,10 @@ Real-service acceptance for this path lives in `crates/turmeric-api/tests/defini
   `Lifecycle.event` expand through the shared definition path; derived event
   properties in the common filters follow the same typed rules. Sampling keeps
   the same actors across retention, stickiness and lifecycle, and their counts
-  are estimates as described above. Bot filtering, test-account filtering, a
-  top-N limit and group aggregation are
-  explicit Unsupported errors. No event name, property key or filter value
+  are estimates as described above. Bot handling and test-account exclusion
+  apply at the shared guarded event read, as for Trends and Funnels. A top-N
+  limit and group aggregation are explicit Unsupported errors. No event name,
+  property key or filter value
   enters SQL text. Real-service acceptance lives in
   `crates/turmeric-query/tests/retention.rs`: Berlin DST week cohorts, custom
   brackets, identity merge after a dictionary reload, the stickiness histogram,
