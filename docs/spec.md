@@ -699,7 +699,8 @@ crossing one is `oversized_map`:
   and `debugId`/`debug_id` are checked by type here (a number, arrays of numbers, a
   debug ID of at most 36 bytes), because the parser's error text quotes a string
   value in full, escaping each 0x7F byte as six, so a 16 MiB string there would cost
-  about 96 MiB before the parser rejects the body.
+  about 96 MiB before the parser rejects the body; their array elements still cost
+  element units, so a typed array cannot build an unbounded vector in the parser.
 - **475,000 mapping separators**, the `,` and `;` bytes of the top-level
   `mappings`. The pinned parser reserves a `RawToken` per separator before any
   token is valid, so the count is charged first; a segment yields at most one

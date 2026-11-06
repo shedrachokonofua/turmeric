@@ -32,7 +32,10 @@
 //! and [`MAX_OWNED_STRING_BYTES`] for the strings sourcemap copies (`sourceRoot`,
 //! `sources`, `names`, `sourcesContent`, `mappings`, `file`, `rangeMappings` and
 //! `x_metro_module_paths`) and for the `sourceRoot`
-//! length times the `sources` count, its per-source prefix copies. Crossing one
+//! length times the `sources` count, its per-source prefix copies. The keys
+//! sourcemap types (`version`, `ignoreList`, `x_facebook_offsets`, `debugId` and
+//! `debug_id`) are checked by type, since its error text quotes a string in full.
+//! Crossing one
 //! is `OversizedMap`. A non-null `sections` (index) or `x_facebook_sources`
 //! (Hermes) is `InvalidMap` before sourcemap decodes any nested `mappings`, and
 //! each segment must have 1, 4 or 5 fields, as sourcemap requires. spec §8.2
@@ -532,7 +535,9 @@ fn parse(key: String, bytes: &[u8]) -> Result<Entry, Reason> {
 ///
 /// sourcemap 9.3.2's `decode_regular` reserves `matches(',' or ';').count() + 10`
 /// `RawToken`s (28 bytes) before any segment is validated, and its serde pass
-/// copies every string it keeps. Unknown values are skipped without copies. This reads the
+/// copies every string it keeps. Unknown values are skipped without copies, and
+/// the typed keys are checked by type before the parser quotes them in an error.
+/// This reads the
 /// body with serde_json, the JSON layer sourcemap uses, so the key `mappings`
 /// and its escapes mean what the decoder reads. The walk stops as soon as a
 /// budget is passed.
@@ -541,6 +546,11 @@ fn parse(key: String, bytes: &[u8]) -> Result<Entry, Reason> {
 /// `decode_regular`, and a non-null `x_facebook_sources` decodes its nested
 /// mappings with `decode_hermes`. Both keys are rejected where they appear,
 /// before any nested value is walked.
+///
+/// The keys sourcemap types as a number, arrays of numbers or a debug ID
+/// (`version`, `ignoreList`, `x_facebook_offsets`, `debugId` and `debug_id`) are
+/// checked by type here, because its error text quotes the offending value in
+/// full. Their array elements still cost element units.
 fn check_map_elements(bytes: &[u8]) -> Result<(), Reason> {
     let mut budget = Budget::default();
     let parsed = serde_json::Deserializer::from_slice(strip_junk_header(bytes))
@@ -630,7 +640,9 @@ impl<'de> Visitor<'de> for RootVisitor<'_> {
                     })?,
                 "sections" | "x_facebook_sources" => map.next_value_seed(MustBeNull)?,
                 "version" => map.next_value_seed(NumberValue)?,
-                "ignoreList" | "x_facebook_offsets" => map.next_value_seed(NumbersValue)?,
+                "ignoreList" | "x_facebook_offsets" => {
+                    map.next_value_seed(NumbersValue(&mut *budget))?
+                }
                 "debugId" | "debug_id" => map.next_value_seed(DebugIdValue)?,
                 _ => map.next_value_seed(Element {
                     budget: &mut *budget,
@@ -912,7 +924,7 @@ impl<'de> Visitor<'de> for NumberValue {
 
 /// An array of numbers, or nulls, for `ignoreList` and `x_facebook_offsets`. `null`
 /// reads as none.
-struct NumbersValue;
+struct NumbersValue<'a>(&'a mut Budget);
 
 impl<'de> DeserializeSeed<'de> for NumbersValue {
     type Value = ();
@@ -934,7 +946,10 @@ impl<'de> Visitor<'de> for NumbersValue {
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
-        while seq.next_element_seed(NumberValue)?.is_some() {}
+        let budget = self.0;
+        while seq.next_element_seed(NumberValue)?.is_some() {
+            spend::<A::Error>(&mut budget.elements, 1, MAX_MAP_ELEMENTS)?;
+        }
         Ok(())
     }
 
@@ -1765,5 +1780,17 @@ mod tests {
         }
         let ok = r#"{"version":3,"ignoreList":[0,2],"debugId":"00000000-0000-0000-0000-000000000000","mappings":""}"#;
         assert_eq!(check_map_elements(ok.as_bytes()), Ok(()));
+    }
+
+    /// A typed array still costs element units, so a huge `ignoreList` cannot make
+    /// the parser build an unbounded vector of numbers.
+    #[test]
+    fn typed_arrays_still_cost_elements() {
+        let zeros = "0,".repeat(MAX_MAP_ELEMENTS + 1);
+        let body = format!(r#"{{"version":3,"ignoreList":[{zeros}],"mappings":""}}"#);
+        assert_eq!(
+            check_map_elements(body.as_bytes()),
+            Err(Reason::OversizedMap)
+        );
     }
 }
