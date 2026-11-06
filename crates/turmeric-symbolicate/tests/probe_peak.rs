@@ -90,18 +90,6 @@ fn tokens_lines(n: usize) -> String {
     repeat_join("A", n, ";")
 }
 
-/// `referenced` tokens whose first id is 0 and each later one bumps the id by one
-/// (`first` is the zero-delta token, `step` the bump), then `n - referenced`
-/// plain tokens. The ids run 0..referenced, so every entry is referenced once.
-fn referencing(first: &str, step: &str, referenced: usize, n: usize) -> String {
-    let head = format!("{first};{}", repeat_join(step, referenced - 1, ";"));
-    if n > referenced {
-        format!("{head};{}", repeat_join("A", n - referenced, ";"))
-    } else {
-        head
-    }
-}
-
 /// Pads with trailing spaces (JSON whitespace, no allocation) to exactly the raw cap.
 fn pad(mut text: String) -> String {
     assert!(text.len() <= MAX_MAP_BYTES, "body {} over the cap", text.len());
@@ -111,72 +99,44 @@ fn pad(mut text: String) -> String {
 }
 
 /// Owned-string bytes left for one body after `used` bytes, with a 64-byte margin.
+/// The owned budget is flat: every copied string value counts once.
 fn room(used: usize) -> usize {
     MAX_OWNED_STRING_BYTES - used - 64
 }
 
-/// Bytes a single non-owned string can take: whatever the raw cap leaves after the
-/// mappings text and a fixed allowance for the rest of the body.
-fn raw_room(mappings_len: usize) -> usize {
-    MAX_MAP_BYTES - mappings_len - 512
-}
-
-/// `file` is copied by sourcemap (`file: Option<Value>`) and is not in the owned budget.
-fn file_fill(n: usize) -> String {
+/// 149,900 one-byte strings under `sourcesContent`, with a sourceRoot filling the
+/// owned budget that the mappings text and the strings leave.
+fn sources_content_root(n: usize) -> String {
     let m = tokens_lines(n);
-    let f = raw_room(m.len());
-    format!(
-        r#"{{"version":3,"file":"{}","sources":["a.js"],"names":[],"mappings":"{m}"}}"#,
-        "f".repeat(f)
-    )
-}
-
-/// A top-level unknown member: serde's flatten buffers unknown top-level members.
-fn unknown_string(n: usize) -> String {
-    let m = tokens_lines(n);
-    let u = raw_room(m.len());
-    format!(
-        r#"{{"version":3,"zz":"{}","sources":["a.js"],"names":[],"mappings":"{m}"}}"#,
-        "u".repeat(u)
-    )
-}
-
-/// 149,990 top-level unknown members, each a key and a zero: the element budget is
-/// spent entirely on flattened keys.
-fn unknown_keys(n: usize) -> String {
-    let m = tokens_lines(n);
-    let keys = repeat_join_indexed(149_990);
-    format!(r#"{{"version":3,{keys}"sources":["a.js"],"names":[],"mappings":"{m}"}}"#)
-}
-
-fn repeat_join_indexed(count: usize) -> String {
-    let mut out = String::with_capacity(count * 12);
-    for index in 0..count {
-        out.push_str(&format!(r#""k{index}":0,"#));
-    }
-    out
-}
-
-/// The worst shape found in the owned budget so far: every name referenced by its
-/// own token, and a sourceRoot filling the rest of the owned budget.
-fn names_referenced_root(n: usize) -> String {
-    let mappings = referencing("AAAAA", "AAAAC", 149_900, n);
     let short = repeat_join(r#""a""#, 149_900, ",");
-    let r = room(149_900 + 4 + mappings.len());
+    let r = room(149_900 + 4 + m.len());
     format!(
-        r#"{{"version":3,"sourceRoot":"{}","sources":["a.js"],"names":[{short}],"mappings":"{mappings}"}}"#,
+        r#"{{"version":3,"sourceRoot":"{}","sources":["a.js"],"sourcesContent":[{short}],"names":[],"mappings":"{m}"}}"#,
         "r".repeat(r)
     )
 }
 
-/// Referenced names (element budget) plus a 14 MB `file` (outside the owned budget).
-fn names_referenced_file(n: usize) -> String {
-    let mappings = referencing("AAAAA", "AAAAC", 149_900, n);
+/// 149,900 one-byte strings under `x_metro_module_paths` (owned once it is counted),
+/// with a sourceRoot filling the owned budget that is left.
+fn metro_root(n: usize) -> String {
+    let m = tokens_lines(n);
     let short = repeat_join(r#""a""#, 149_900, ",");
-    let f = MAX_MAP_BYTES - mappings.len() - short.len() - 512;
+    let r = room(149_900 + 4 + m.len());
     format!(
-        r#"{{"version":3,"file":"{}","sources":["a.js"],"names":[{short}],"mappings":"{mappings}"}}"#,
-        "f".repeat(f)
+        r#"{{"version":3,"sourceRoot":"{}","sources":["a.js"],"x_metro_module_paths":[{short}],"names":[],"mappings":"{m}"}}"#,
+        "r".repeat(r)
+    )
+}
+
+/// 149,900 numbers under `names`: sourcemap builds a Value per element, and no
+/// string is owned, so the sourceRoot can take the whole remaining owned budget.
+fn names_numbers_root(n: usize) -> String {
+    let m = tokens_lines(n);
+    let numbers = repeat_join("0", 149_900, ",");
+    let r = room(4 + m.len());
+    format!(
+        r#"{{"version":3,"sourceRoot":"{}","sources":["a.js"],"names":[{numbers}],"mappings":"{m}"}}"#,
+        "r".repeat(r)
     )
 }
 
@@ -224,9 +184,7 @@ async fn measure(label: &str, n: usize, text: String) {
 #[tokio::test]
 async fn joint_peak() {
     let n = 475_000;
-    measure("file_fill", n, file_fill(n)).await;
-    measure("unknown_string", n, unknown_string(n)).await;
-    measure("unknown_keys", n, unknown_keys(n)).await;
-    measure("names_referenced_file", n, names_referenced_file(n)).await;
-    measure("names_referenced_root", n, names_referenced_root(n)).await;
+    measure("sources_content_root", n, sources_content_root(n)).await;
+    measure("metro_root", n, metro_root(n)).await;
+    measure("names_numbers_root", n, names_numbers_root(n)).await;
 }
