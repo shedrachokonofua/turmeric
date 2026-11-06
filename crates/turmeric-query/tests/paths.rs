@@ -1350,14 +1350,7 @@ async fn an_over_long_page_label_fails_before_cleaning() {
     // `$pathname` on any other event must not: the SDK sets it on every event,
     // and such an event's step is its name, never a cleaned path.
     let mut rows = project_a_base(&a);
-    rows.push(event(
-        &a,
-        "click-long",
-        97,
-        "$click",
-        4,
-        json!({"$pathname": "c".repeat(1025)}),
-    ));
+    rows.push(event(&a, "click-long", 97, "$click", 4, json!({"$pathname": "c".repeat(1025)})));
     seed(&admin, &rows).await;
     let mut over = forward(url("/"), 3);
     over["cleaning"] = user_cleaning();
