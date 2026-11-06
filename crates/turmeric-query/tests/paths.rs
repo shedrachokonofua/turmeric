@@ -847,6 +847,8 @@ async fn real_clickhouse_paths_anchors_bounds_collapse_and_cleaning() {
 
     // Reverse from `/checkout` reads backwards from its last match. The
     // purchase after it is never part of the path.
+    // The project's live `/orders/*` applies to every path, listed or not, so the
+    // two orders collapse into one label.
     let reverse_three = insight(reverse(url("/checkout"), 3), json!([]));
     assert_eq!(
         run(&reverse_three, &a, &reader_a).await,
@@ -855,8 +857,7 @@ async fn real_clickhouse_paths_anchors_bounds_collapse_and_cleaning() {
                 node(0, "/checkout", 5, 0),
                 node(1, "/", 1, 0),
                 node(1, "/inline/x", 1, 0),
-                node(1, "/orders/10", 1, 0),
-                node(1, "/orders/11", 1, 0),
+                node(1, "/orders/*", 2, 0),
                 node(1, "/pricing", 1, 0),
                 node(2, "/", 1, 1),
                 node(2, "/about", 1, 1),
@@ -865,13 +866,11 @@ async fn real_clickhouse_paths_anchors_bounds_collapse_and_cleaning() {
             edges: vec![
                 edge((0, "/checkout"), (1, "/"), 1),
                 edge((0, "/checkout"), (1, "/inline/x"), 1),
-                edge((0, "/checkout"), (1, "/orders/10"), 1),
-                edge((0, "/checkout"), (1, "/orders/11"), 1),
+                edge((0, "/checkout"), (1, "/orders/*"), 2),
                 edge((0, "/checkout"), (1, "/pricing"), 1),
                 edge((1, "/"), (2, "/about"), 1),
                 edge((1, "/inline/x"), (2, "/landing"), 1),
-                edge((1, "/orders/10"), (2, "/landing"), 1),
-                edge((1, "/orders/11"), (2, "/landing"), 1),
+                edge((1, "/orders/*"), (2, "/landing"), 2),
                 edge((1, "/pricing"), (2, "/"), 1),
             ],
         }
@@ -887,8 +886,7 @@ async fn real_clickhouse_paths_anchors_bounds_collapse_and_cleaning() {
                 node(0, "/checkout", 5, 0),
                 node(1, "/", 1, 0),
                 node(1, "/inline/x", 1, 0),
-                node(1, "/orders/10", 1, 0),
-                node(1, "/orders/11", 1, 0),
+                node(1, "/orders/*", 2, 0),
                 node(1, "/pricing", 1, 1),
                 node(2, "/about", 1, 1),
                 node(2, "/landing", 3, 3),
@@ -896,13 +894,11 @@ async fn real_clickhouse_paths_anchors_bounds_collapse_and_cleaning() {
             edges: vec![
                 edge((0, "/checkout"), (1, "/"), 1),
                 edge((0, "/checkout"), (1, "/inline/x"), 1),
-                edge((0, "/checkout"), (1, "/orders/10"), 1),
-                edge((0, "/checkout"), (1, "/orders/11"), 1),
+                edge((0, "/checkout"), (1, "/orders/*"), 2),
                 edge((0, "/checkout"), (1, "/pricing"), 1),
                 edge((1, "/"), (2, "/about"), 1),
                 edge((1, "/inline/x"), (2, "/landing"), 1),
-                edge((1, "/orders/10"), (2, "/landing"), 1),
-                edge((1, "/orders/11"), (2, "/landing"), 1),
+                edge((1, "/orders/*"), (2, "/landing"), 2),
             ],
         }
     );
