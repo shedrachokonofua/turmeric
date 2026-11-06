@@ -8,25 +8,28 @@
 //! `round(factor × 1_000_000)`, then multiplies additive counts by
 //! `1_000_000 / kept`.
 //!
-//! `actor` is the resolved person. `dictGetOrDefault` returns `distinct_id`
-//! until an identity merge, so an anonymous distinct id is its own actor and
-//! a merged one follows every device that resolves to the same person. An
-//! empty person key falls back to `session_id`, so a row with no identity
-//! still travels with the rest of its session. Group keys are not the sample
-//! unit: group aggregation and group breakdowns have no store yet, and a
-//! group chart would otherwise split one actor's rows.
+//! `actor` is the resolved identity: `dictGetOrDefault` returns `distinct_id`
+//! until an identity merge, so an anonymous distinct id is its own actor and a
+//! merged one follows every device that resolves to the same person. Events
+//! with no distinct id share the empty identity, which every person-based count
+//! already treats as one person, so the sample keeps or drops them together.
+//! Group keys are not the sample unit: group aggregation and group breakdowns
+//! have no store yet, and a group chart would otherwise split one actor's rows.
 //!
 //! Because the predicate drops whole actors, a kept actor's funnel steps,
 //! retention returns and lifecycle transitions stay together. Independently
 //! sampled event rows would not.
 //!
-//! Additive counts are event totals, distinct persons, sessions and property
-//! values, sums, and the actor counts of funnels, retention, stickiness and
-//! lifecycle (including cohort size and dormant). Averages, medians,
-//! percentiles, funnel conversion rates and conversion times are computed on
-//! the sample and are not multiplied. A formula is computed on already
-//! extrapolated count series and unscaled numeric aggregates, so a ratio of
-//! two counts keeps the ratio.
+//! Additive counts are event totals, distinct persons, sums, and the actor
+//! counts of funnels, retention, stickiness and lifecycle (including cohort size
+//! and dormant). Each actor contributes independently, so a count over the kept
+//! actors times `1 / effective_factor` is unbiased. Distinct sessions and
+//! distinct property values are not additive over actors: a session can span
+//! several actors and a value can be held by several, so their sample counts are
+//! reported unscaled and are lower bounds. Averages, medians, percentiles, funnel
+//! conversion rates and conversion times are computed on the sample and are not
+//! multiplied. A formula is computed on already extrapolated count series and
+//! unscaled numeric aggregates, so a ratio of two counts keeps the ratio.
 
 use serde::{Deserialize, Serialize};
 
@@ -40,7 +43,7 @@ pub(crate) const SAMPLE_SLOTS: u64 = 1_000_000;
 /// `effective_factor` is `kept_slots / 1_000_000`, so repeated runs of the
 /// same factor select the same actors and the UI can label the estimate with
 /// the rate the counts were scaled by. `method` is `actor`: one decision per
-/// resolved person (or session, when the person key is empty).
+/// resolved identity; events with no distinct id share one.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SamplingEstimate {
     /// The requested fraction, in `(0, 1)`.

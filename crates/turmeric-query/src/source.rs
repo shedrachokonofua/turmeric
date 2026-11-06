@@ -8,9 +8,11 @@
 //! render the unfiltered guarded events leaf. An explicit `factor` in `(0, 1)`
 //! keeps an actor, and therefore every event of that actor, when
 //! `cityHash64(project_id, actor) % 1_000_000 < round(factor × 1_000_000)`.
-//! `actor` is the resolved person (`dictGet` of `distinct_id`, which is the
-//! distinct id itself until a merge), falling back to `session_id` only when
-//! that person key is empty. The predicate is on the leaf, so person snapshots,
+//! `actor` is the resolved identity (`dictGet` of `distinct_id`, the distinct
+//! id itself until a merge). Events with no distinct id resolve to the empty
+//! identity, which every person-based count already treats as one person, so
+//! the sample keeps or drops them together. The predicate is on the leaf, so
+//! person snapshots,
 //! derived joins and every insight kind see the same actors. Definition mirrors
 //! and lookup rows are not event populations and are never sampled.
 
@@ -145,7 +147,7 @@ impl Source {
                 factor,
                 actor,
             } => format!(
-                "(SELECT * FROM {inner} WHERE cityHash64(project_id, if(empty({actor}), session_id, {actor})) % 1000000 < toUInt32(round({factor} * 1000000)))",
+                "(SELECT * FROM {inner} WHERE cityHash64(project_id, {actor}) % 1000000 < toUInt32(round({factor} * 1000000)))",
                 inner = inner.render(),
             ),
             Self::Subquery(source) => format!("({})", source.render()),

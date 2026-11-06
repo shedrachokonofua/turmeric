@@ -197,10 +197,10 @@ pub struct CompiledTrends {
     /// Original formula text when the result is one computed series.
     formula: Option<String>,
     compare_previous: bool,
-    /// Count-like series (event totals, distincts, sums), in input order.
-    /// A formula has no per-series flag: it is extrapolated only as the
-    /// arithmetic of already-scaled inputs.
-    count_like: Vec<bool>,
+    /// Additive series, in input order: event totals, distinct persons and sums.
+    /// Scaled by the sampling factor. A formula has no per-series flag: it is
+    /// extrapolated only as the arithmetic of already-scaled inputs.
+    additive: Vec<bool>,
     sampling: Option<crate::SamplingEstimate>,
 }
 
@@ -411,7 +411,7 @@ impl CompiledTrends {
             return result;
         }
         for series in &mut result.series {
-            if !self.count_like.get(series.index).copied().unwrap_or(false) {
+            if !self.additive.get(series.index).copied().unwrap_or(false) {
                 continue;
             }
             for buckets in [&mut series.buckets]
@@ -569,6 +569,7 @@ fn compile_trends(
     )?;
     let mut queries = Vec::with_capacity(trends.series.len() * windows.len());
     let mut zero_fill = Vec::with_capacity(trends.series.len());
+    let mut additive = Vec::with_capacity(trends.series.len());
     let mut labels = Vec::with_capacity(trends.series.len());
     for (index, series) in trends.series.iter().enumerate() {
         let (name, math, is_virtual) = match series {
@@ -619,6 +620,9 @@ fn compile_trends(
             }
         };
         zero_fill.push(fills_zero);
+        // Distinct sessions and distinct property values are not additive over
+        // actors, so they are reported unscaled.
+        additive.push(matches!(math, Math::Total | Math::UniquePersons | Math::Sum { .. }));
         let event_predicate = if is_virtual {
             derived::matcher_predicate(name, definitions, &identity, &mut parameters)?
         } else {
@@ -714,7 +718,7 @@ fn compile_trends(
         breakdown,
         formula: trends.formula.clone().filter(|_| formula.is_some()),
         compare_previous: trends.compare_previous,
-        count_like: zero_fill,
+        additive,
         sampling: crate::SamplingEstimate::from_request(insight.sampling.as_ref()),
     })
 }

@@ -42,13 +42,14 @@
 //! `sampling.factor = 1` compile the exact unsampled query and return no
 //! sampling metadata. An explicit factor in `(0, 1)` keeps an actor when
 //! `cityHash64(project_id, actor) % 1_000_000 < round(factor × 1_000_000)`,
-//! and every event of that actor with it. `actor` is the resolved person,
-//! which is the distinct id until an identity merge, so a merged person stays
-//! whole across devices and an anonymous distinct id is its own actor. An
-//! empty person key falls back to `session_id`. Group keys are not the sample
-//! unit. Additive counts (event totals, distincts, sums, and the actor counts
-//! of funnels, retention, stickiness and lifecycle, including a negative
-//! dormant count) are multiplied by `1_000_000 / kept_slots`. Averages,
+//! and every event of that actor with it. `actor` is the resolved identity: the
+//! distinct id until an identity merge, so a merged person stays whole across
+//! devices. Events with no distinct id share the empty identity, one actor, as
+//! every person-based count already treats them. Group keys are not the sample
+//! unit. Additive counts (event totals, distinct persons, sums, and the actor
+//! counts of funnels, retention, stickiness and lifecycle, including a negative
+//! dormant count) are multiplied by `1_000_000 / kept_slots`. Distinct sessions
+//! and distinct property values are unscaled lower bounds. Averages,
 //! extrema, quantiles, conversion rates and conversion times stay estimates
 //! computed on the sample. A formula is the arithmetic of those already
 //! scaled inputs and is not scaled again. The result carries `sampling` with

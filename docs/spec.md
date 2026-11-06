@@ -1388,21 +1388,26 @@ Real-service acceptance for this path lives in `crates/turmeric-api/tests/defini
   `sampling.factor = 1` are exact: no predicate and no sampling metadata.
   An explicit factor in `(0, 1)` keeps an actor, and therefore all of that
   actor's events, when `cityHash64(project_id, actor) % 1000000` is below
-  `round(factor × 1000000)`. The actor is the resolved person. Until an
-  identity merge that is the distinct id, so an anonymous id is its own actor
-  and a merged person is one actor across every device that resolves to it.
-  An empty person key falls back to `session_id`, keeping that session whole.
+  `round(factor × 1000000)`. The actor is the resolved identity: the distinct id
+  until an identity merge, so a merged person is one actor across every device
+  that resolves to it. Events with no distinct id share the empty identity, which
+  every person-based count already treats as one person, so that anonymous
+  traffic is kept or dropped as one unit.
   Group keys are not the sample unit; group aggregation and group breakdowns
   have no store yet. Sampling whole actors keeps a funnel conversion, a
   retention return and a lifecycle transition together. Independently sampled
   event rows would not.
   Additive counts are extrapolated by `1000000 / kept_slots`: event totals,
-  distinct persons, sessions and property values, sums, and the actor counts
-  of funnels, retention, stickiness and lifecycle, including cohort size and
-  the negative dormant count. Averages, extrema, quantiles, funnel conversion
-  rates and conversion times are computed on the kept actors and are not
-  multiplied. A formula is the arithmetic of those inputs, so a ratio of two
-  extrapolated counts keeps the ratio and is not scaled a second time.
+  distinct persons, sums, and the actor counts of funnels, retention,
+  stickiness and lifecycle, including cohort size and the negative dormant
+  count. Each actor contributes independently, so these are unbiased for the
+  effective factor. Distinct sessions and distinct property values are not
+  additive over actors (a session can span actors; a value can be held by
+  several), so their sample counts are unscaled and are lower bounds. Averages,
+  extrema, quantiles, funnel conversion rates and conversion times are computed
+  on the kept actors and are not multiplied. A formula is the arithmetic of
+  those inputs, so a ratio of two extrapolated counts keeps the ratio and is
+  not scaled a second time.
   A sampled result carries `sampling`: `requested_factor`, `effective_factor`
   (`kept_slots / 1000000`, the rate the counts were scaled by), `kept_slots`
   and `method: "actor"`. An exact result omits it. The UI and MCP label an

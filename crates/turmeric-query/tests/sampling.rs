@@ -24,7 +24,7 @@ const SINCE: &str = "2026-06-01T00:00:00Z";
 const UNTIL: &str = "2026-06-04T00:00:00Z";
 const FACTOR: f64 = 0.25;
 const PEOPLE: usize = 40;
-/// The actor key of an event with no distinct id is its session.
+/// Events with no distinct id share the empty identity: one actor.
 const ANON: &str = "anon-session";
 const ANON_N: i64 = 9;
 const DAY_MS: i64 = 86_400_000;
@@ -70,7 +70,8 @@ fn trends() -> Insight {
             {"source": "event", "name": "view", "math": {"type": "unique_persons"}},
             {"source": "event", "name": "view", "math": {"type": "unique_sessions"}},
             {"source": "event", "name": "view", "math": {"type": "sum", "key": "n"}},
-            {"source": "event", "name": "view", "math": {"type": "avg", "key": "n"}}
+            {"source": "event", "name": "view", "math": {"type": "avg", "key": "n"}},
+            {"source": "event", "name": "view", "math": {"type": "unique_property", "key": "n"}}
         ],
         "display": "line"
     }))
@@ -167,8 +168,8 @@ struct Seed {
     expire_at: DateTime<Utc>,
 }
 
-/// One seeded event. An empty `person` means no distinct id, so the actor is
-/// the session. `hours` is the offset from `SINCE`.
+/// One seeded event. An empty `person` is the empty identity, which is one actor
+/// shared by every event with no distinct id. `hours` is the offset from `SINCE`.
 #[derive(Clone, Debug)]
 struct Ev {
     person: String,
@@ -180,11 +181,7 @@ struct Ev {
 
 impl Ev {
     fn actor(&self) -> &str {
-        if self.person.is_empty() {
-            &self.session
-        } else {
-            &self.person
-        }
+        &self.person
     }
 
     fn day(&self) -> i64 {
@@ -223,7 +220,7 @@ fn population() -> Vec<Ev> {
 fn population_keys() -> Vec<String> {
     (0..PEOPLE)
         .map(|index| format!("p{index:02}"))
-        .chain([ANON.to_owned()])
+        .chain([String::new()])
         .collect()
 }
 
@@ -322,7 +319,7 @@ async fn pick_project(admin: &clickhouse::Client) -> String {
         let id = format!("sample-{}", uuid::Uuid::new_v4().simple());
         let kept = membership(admin, &id, &keys).await;
         let people = kept.iter().filter(|key| key.starts_with('p')).count();
-        if (5..=35).contains(&people) && kept.contains(ANON) {
+        if (5..=35).contains(&people) && kept.contains("") {
             return id;
         }
     }
@@ -333,7 +330,7 @@ async fn pick_project(admin: &clickhouse::Client) -> String {
 /// actor expression and hash as the source leaf.
 async fn kept_actors(admin: &clickhouse::Client, project: &str) -> BTreeSet<String> {
     let sql = format!(
-        "SELECT DISTINCT if(empty(dictGetOrDefault('turmeric.person_identity_{project}', 'person_id', tuple(distinct_id), distinct_id)), session_id, dictGetOrDefault('turmeric.person_identity_{project}', 'person_id', tuple(distinct_id), distinct_id)) AS actor \
+        "SELECT DISTINCT dictGetOrDefault('turmeric.person_identity_{project}', 'person_id', tuple(distinct_id), distinct_id) AS actor \
          FROM turmeric.events \
          WHERE project_id = {{project:String}} AND event = 'view' \
          AND cityHash64(project_id, actor) % 1000000 < toUInt32(round({{factor:Float64}} * 1000000)) \
@@ -405,6 +402,7 @@ struct Day {
     persons: BTreeSet<String>,
     sessions: BTreeSet<String>,
     sum: i64,
+    values: BTreeSet<i64>,
 }
 
 fn tally(events: &[Ev], kept: &BTreeSet<String>, day: i64) -> Day {
@@ -419,6 +417,7 @@ fn tally(events: &[Ev], kept: &BTreeSet<String>, day: i64) -> Day {
                 out.persons.insert(event.actor().to_owned());
                 out.sessions.insert(event.session.clone());
                 out.sum += event.n;
+                out.values.insert(event.n);
             }
             "buy" => out.buys += 1,
             other => unreachable!("unexpected event {other}"),
@@ -473,10 +472,11 @@ fn expect_trends(series: &[SeriesResult], events: &[Ev], kept: &BTreeSet<String>
             got(1),
             t.persons.len() as f64 * scale,
         );
+        // A session can span actors, so its sample count is not additive.
         assert_close(
-            &format!("unique sessions {day}"),
+            &format!("distinct sessions {day}"),
             got(2),
-            t.sessions.len() as f64 * scale,
+            t.sessions.len() as f64,
         );
         assert_close(&format!("sum n {day}"), got(3), t.sum as f64 * scale);
         // An average is the sample mean and is never multiplied by the scale.
@@ -484,6 +484,12 @@ fn expect_trends(series: &[SeriesResult], events: &[Ev], kept: &BTreeSet<String>
             &format!("avg n {day}"),
             got(4),
             t.sum as f64 / t.views as f64,
+        );
+        // Distinct values are not additive over actors: unscaled, a lower bound.
+        assert_close(
+            &format!("distinct n values {day}"),
+            got(5),
+            t.values.len() as f64,
         );
     }
 }
@@ -694,9 +700,9 @@ async fn real_clickhouse_actor_sampling_extrapolates_every_kind() {
     );
     let people = kept.iter().filter(|key| key.starts_with('p')).count();
     assert!(
-        (5..=35).contains(&people) && kept.contains(ANON),
+        (5..=35).contains(&people) && kept.contains(""),
         "the sample keeps {people} people and anon={}",
-        kept.contains(ANON)
+        kept.contains("")
     );
 
     // Omitted and factor 1 are exact: no estimate, the same result, and the
