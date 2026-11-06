@@ -1350,13 +1350,11 @@ async fn an_over_long_page_label_fails_before_cleaning() {
     let mut rows = project_a_base(&a);
     rows.push(page(&a, "long", 99, &"a".repeat(1025), 5));
     seed(&admin, &rows).await;
-    let compiled = compile_resolved(
-        &reader,
-        &insight(forward(url("/"), 3), user_cleaning()),
-        context(&a),
-    )
-    .await
-    .unwrap();
+    let mut over = forward(url("/"), 3);
+    over["cleaning"] = user_cleaning();
+    let compiled = compile_resolved(&reader, &insight(over, json!([])), context(&a))
+        .await
+        .unwrap();
     let error = compiled
         .execute(&reader)
         .await
@@ -1367,22 +1365,11 @@ async fn an_over_long_page_label_fails_before_cleaning() {
     );
 }
 
-/// Pageview totals over the window the path tests read: a plain scan of the
-/// same events, so its `read_rows` is the cost of one pass over them.
-fn pageview_totals() -> Insight {
-    serde_json::from_value(json!({
-        "version": 1,
-        "date_range": {"type": "absolute", "since": SINCE, "until": UNTIL},
-        "interval": "day",
-        "insight": {
-            "kind": "trends",
-            "series": [{"source": "event", "name": "$pageview", "math": {"type": "total"}}],
-            "display": "line"
-        },
-    }))
-    .unwrap()
-}
-
+/// A minimal path (one step, no cleaning) reads the window's events exactly
+/// once; a fuller one — more steps, cleaning rules — must not read more event
+/// rows than that, so anything past the single scan shows up here. A Trends
+/// baseline would not: it reads only `$pageview` rows, while every event is a
+/// path step.
 #[tokio::test]
 async fn paths_read_the_window_once() {
     let clickhouse_url = match std::env::var("TURMERIC_CLICKHOUSE_URL") {
@@ -1403,34 +1390,34 @@ async fn paths_read_the_window_once() {
     rows.extend(project_a_landing(&a));
     seed(&admin, &rows).await;
 
-    // The path statement reads the window as one scan: its `read_rows` may not
-    // exceed the cost of a single pass over the same events.
-    let baseline = compile_resolved(&reader, &pageview_totals(), context(&a))
-        .await
-        .unwrap();
-    let scanned = baseline
+    let minimal = compile_resolved(
+        &reader,
+        &insight(forward(url("/"), 1), json!([])),
+        context(&a),
+    )
+    .await
+    .unwrap();
+    let scanned = minimal
         .execute_measured(&reader, None, None, None)
         .await
         .unwrap()
         .read_rows
         .expect("the response carries a summary");
-    let paths = compile_resolved(
-        &reader,
-        &insight(forward(url("/"), 3), json!([])),
-        context(&a),
-    )
-    .await
-    .unwrap();
+    let mut fuller = forward(url("/"), 3);
+    fuller["cleaning"] = user_cleaning();
+    let paths = compile_resolved(&reader, &insight(fuller, json!([])), context(&a))
+        .await
+        .unwrap();
     let read = paths
         .execute_measured(&reader, None, None, None)
         .await
         .unwrap()
         .read_rows
         .expect("the response carries a summary");
-    assert!(scanned > 0, "the baseline scan reads the window");
+    assert!(scanned > 0, "the minimal path reads the window");
     assert!(
         read <= scanned,
-        "the path statement read {read} rows; one scan of the window reads {scanned}"
+        "the fuller path read {read} rows; the minimal single scan reads {scanned}"
     );
 }
 
