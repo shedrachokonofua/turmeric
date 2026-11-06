@@ -31,6 +31,7 @@ use anyhow::{Result, ensure};
 use chrono::{DateTime, Days, NaiveDate, NaiveTime, Utc};
 use serde_json::Value;
 use tokio::sync::Mutex;
+use turmeric_protocol::bots;
 use turmeric_protocol::usage::Contribution;
 use turmeric_protocol::warnings::WarningReason;
 use turmeric_protocol::{SubjectKind, wire::Batch};
@@ -932,6 +933,8 @@ fn canonical_record(record: &mut Value) {
             "$os",
             "$device_type",
             "$country",
+            bots::BOT_PROPERTY,
+            bots::RAW_USER_AGENT_PROPERTY,
         ] {
             properties.remove(key);
         }
