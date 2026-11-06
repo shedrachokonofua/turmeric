@@ -132,8 +132,7 @@ async fn typed_key_shapes() {
     measure("x_facebook_offsets", body("x_facebook_offsets", &arrayed)).await;
     // A typed array of numbers filling the raw cap: eight million elements would
     // be a 64 MiB `Vec<Option<u32>>` in the parser without the element cap.
-    let zeros = "0,".repeat(MAX_MAP_BYTES / 2);
-    let zeros = format!("[{zeros}]");
+    let zeros = format!("[{}0]", "0,".repeat((MAX_MAP_BYTES - 128) / 2));
     measure("offsets_zeros", body("x_facebook_offsets", &zeros)).await;
     measure("ignoreList_zeros", body("ignoreList", &zeros)).await;
 }
