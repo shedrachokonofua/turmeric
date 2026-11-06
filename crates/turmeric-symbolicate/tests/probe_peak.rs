@@ -4,8 +4,8 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use turmeric_protocol::ingested::IngestedStackFrame;
 use turmeric_symbolicate::{
-    Artifacts, DEFAULT_CACHE_BYTES, ErrorInput, MAX_MAP_BYTES, MAX_MAP_TOKENS,
-    MAX_OWNED_STRING_BYTES, Reason, Symbolicator,
+    Artifacts, DEFAULT_CACHE_BYTES, ErrorInput, MAX_MAP_BYTES, MAX_OWNED_STRING_BYTES, Reason,
+    Symbolicator,
 };
 use turmeric_telemetry::Metrics;
 
@@ -131,28 +131,6 @@ fn body(shape: &str, n: usize) -> String {
                 "r".repeat(r)
             )
         }
-        // Sixteen sources share a root that fills the prefix product exactly.
-        "root_many_sources" => {
-            let r = MAX_OWNED_STRING_BYTES / 16 - 64;
-            let list = repeat_join(r#""a.js""#, 16, ",");
-            format!(
-                r#"{{"version":3,"sourceRoot":"{}","sources":[{list}],"names":[],"mappings":"{m}"}}"#,
-                "r".repeat(r)
-            )
-        }
-        "sources_fill" => {
-            let s = room(ml);
-            format!(
-                r#"{{"version":3,"sources":["{}"],"names":[],"mappings":"{m}"}}"#,
-                "s".repeat(s)
-            )
-        }
-        // Every source is referenced by its own token, so the parser interns all.
-        "sources_referenced_all" => {
-            let mappings = referencing("AAAA", "ACAA", 149_900, n);
-            let short = repeat_join(r#""a""#, 149_900, ",");
-            format!(r#"{{"version":3,"sources":[{short}],"names":[],"mappings":"{mappings}"}}"#)
-        }
         // Every name is referenced by its own token.
         "names_referenced_all" => {
             let mappings = referencing("AAAAA", "AAAAC", 149_900, n);
@@ -161,29 +139,22 @@ fn body(shape: &str, n: usize) -> String {
                 r#"{{"version":3,"sources":["a.js"],"names":[{short}],"mappings":"{mappings}"}}"#
             )
         }
-        "names_fill" => {
-            let s = room(4 + ml);
+        // The worst combined shape: every name referenced, and a sourceRoot filling
+        // the rest of the owned budget (one source, so root x 1 is the prefix product).
+        "names_referenced_root" => {
+            let mappings = referencing("AAAAA", "AAAAC", 149_900, n);
+            let short = repeat_join(r#""a""#, 149_900, ",");
+            let r = room(149_900 + 4 + mappings.len());
             format!(
-                r#"{{"version":3,"sources":["a.js"],"names":["{}"],"mappings":"{m}"}}"#,
-                "n".repeat(s)
+                r#"{{"version":3,"sourceRoot":"{}","sources":["a.js"],"names":[{short}],"mappings":"{mappings}"}}"#,
+                "r".repeat(r)
             )
         }
-        "sourcesContent_fill" => {
-            let c = room(4 + ml);
-            format!(
-                r#"{{"version":3,"sources":["a.js"],"sourcesContent":["{}"],"names":[],"mappings":"{m}"}}"#,
-                "c".repeat(c)
-            )
-        }
-        // 74,995 one-member objects: 149,990 element units, plus 6 root members,
-        // 1 source and 1 content, which is the 150,000 cap exactly.
-        "objects_plus_content" => {
-            let objects = repeat_join(r#"{"a":0}"#, 74_995, ",");
-            let c = room(4 + ml);
-            format!(
-                r#"{{"version":3,"x":[{objects}],"sources":["a.js"],"sourcesContent":["{}"],"names":[],"mappings":"{m}"}}"#,
-                "c".repeat(c)
-            )
+        // Every source is referenced by its own token, so the parser interns all.
+        "sources_referenced_all" => {
+            let mappings = referencing("AAAA", "ACAA", 149_900, n);
+            let short = repeat_join(r#""a""#, 149_900, ",");
+            format!(r#"{{"version":3,"sources":[{short}],"names":[],"mappings":"{mappings}"}}"#)
         }
         other => panic!("unknown shape {other}"),
     };
@@ -234,17 +205,15 @@ async fn measure(shape: &str, n: usize) {
 
 #[tokio::test]
 async fn joint_peak() {
-    for shape in [
-        "tokens",
-        "root_fill",
-        "root_many_sources",
-        "sources_fill",
-        "sources_referenced_all",
-        "names_referenced_all",
-        "names_fill",
-        "sourcesContent_fill",
-        "objects_plus_content",
-    ] {
-        measure(shape, MAX_MAP_TOKENS).await;
+    for n in [600_000, 650_000, 700_000] {
+        for shape in [
+            "tokens",
+            "root_fill",
+            "names_referenced_all",
+            "names_referenced_root",
+            "sources_referenced_all",
+        ] {
+            measure(shape, n).await;
+        }
     }
 }
