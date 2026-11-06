@@ -717,7 +717,9 @@ crossing one is `oversized_map`:
   root before the symbolicator can clear it, so a 16 MiB root beside 149,000
   sources would allocate about 550 GB without the product bound. Before `file` was
   counted, a 14 MB `file` beside 149,900 referenced names measured 110.87 MiB at
-  475,000 separators; that is why `file` is in the owned set.
+  475,000 separators; that is why `file` is in the owned set. Numbers under `names`
+  are copied as text too, 24 bytes each: 135,176 of them beside 475,000 separators
+  measure 89.09 MiB, so they do not bind the cap.
 
 A non-null `sections` (index map) or `x_facebook_sources` (Hermes map) is
 `invalid_map` before the parser decodes any nested `mappings`, because sourcemap

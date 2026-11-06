@@ -640,7 +640,11 @@ const MAX_NUMBER_TEXT_BYTES: usize = 24;
 /// Charges a number of an owned field its text, `MAX_NUMBER_TEXT_BYTES` at most.
 fn charge_number<E: de::Error>(budget: &mut Budget, owned: bool) -> Result<(), E> {
     if owned {
-        spend(&mut budget.string_bytes, MAX_NUMBER_TEXT_BYTES, MAX_OWNED_STRING_BYTES)
+        spend(
+            &mut budget.string_bytes,
+            MAX_NUMBER_TEXT_BYTES,
+            MAX_OWNED_STRING_BYTES,
+        )
     } else {
         Ok(())
     }
