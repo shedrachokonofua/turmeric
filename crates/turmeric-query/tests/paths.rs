@@ -1362,6 +1362,7 @@ async fn an_over_long_page_label_fails_before_cleaning() {
     let mut over = forward(url("/"), 3);
     over["cleaning"] = user_cleaning();
     let input = insight(over, json!([]));
+    let bare_input = insight(forward(url("/"), 3), json!([]));
     let compiled = compile_resolved(&reader, &input, context(&a))
         .await
         .unwrap();
@@ -1369,6 +1370,12 @@ async fn an_over_long_page_label_fails_before_cleaning() {
         .execute(&reader)
         .await
         .expect("a long non-pageview pathname is not a path label");
+    let bare = compile_resolved(&reader, &bare_input, context(&a))
+        .await
+        .unwrap();
+    bare.execute(&reader)
+        .await
+        .expect("a long non-pageview pathname is not a label, cleaning or not");
     seed(&admin, &[page(&a, "long", 99, &"a".repeat(1025), 5)]).await;
     let compiled = compile_resolved(&reader, &input, context(&a))
         .await
@@ -1376,10 +1383,74 @@ async fn an_over_long_page_label_fails_before_cleaning() {
     let error = compiled
         .execute(&reader)
         .await
-        .expect_err("a pageview past the cleaning input limit fails the query");
+        .expect_err("a pageview past the label limit fails the query");
     assert!(
-        error.to_string().contains("cleaning input limit"),
+        error
+            .to_string()
+            .contains("path label exceeds the 1024-byte limit"),
         "{error}"
+    );
+    let bare = compile_resolved(&reader, &bare_input, context(&a))
+        .await
+        .unwrap();
+    let bare_error = bare
+        .execute(&reader)
+        .await
+        .expect_err("the label limit applies without cleaning too");
+    assert!(
+        bare_error
+            .to_string()
+            .contains("path label exceeds the 1024-byte limit"),
+        "{bare_error}"
+    );
+}
+
+#[tokio::test]
+async fn a_session_contributes_at_most_the_step_cap() {
+    let clickhouse_url = match std::env::var("TURMERIC_CLICKHOUSE_URL") {
+        Ok(value) => value,
+        Err(_) if std::env::var("TURMERIC_REQUIRE_SERVICES").as_deref() == Ok("1") => {
+            panic!("ClickHouse required")
+        }
+        Err(_) => return,
+    };
+    let _services = SERVICES.lock().await;
+    let admin = turmeric_store::client(&clickhouse_url, "default", "");
+    let Some(control) = support::migration_control().await else {
+        return;
+    };
+    turmeric_store::migrate(&admin, &control).await.unwrap();
+    let (a, reader) = provision(&admin, &clickhouse_url, "paths-cap").await;
+    // One session fills the step cap before its anchor, so the anchor step is
+    // past what the statement keeps; a control session anchors at step two.
+    let mut rows = Vec::new();
+    for index in 0..1000_u128 {
+        rows.push(page(
+            &a,
+            "cap",
+            40_000 + index * 2,
+            &format!("/f/{index}"),
+            index as i64,
+        ));
+    }
+    rows.push(page(&a, "cap", 41_001, "/start", 1000));
+    rows.push(page(&a, "ok", 41_003, "/f/first", 0));
+    rows.push(page(&a, "ok", 41_005, "/start", 1));
+    seed(&admin, &rows).await;
+    let compiled = compile_resolved(
+        &reader,
+        &insight(forward(url("/start"), 2), json!([])),
+        context(&a),
+    )
+    .await
+    .unwrap();
+    let QueryResult::Paths(result) = compiled.execute(&reader).await.unwrap() else {
+        panic!("expected paths");
+    };
+    assert_eq!(
+        result.nodes.first().map(|node| node.sessions),
+        Some(1),
+        "only the control session's anchor survives the step cap: {result:?}"
     );
 }
 

@@ -110,6 +110,10 @@ pub const MAX_MEMORY_USAGE_BYTES: u64 = 10_000_000_000;
 /// `max_memory_usage`, so a query with many distinct group keys slows down
 /// rather than spending the shared server's memory against other projects.
 pub const MAX_BYTES_BEFORE_EXTERNAL_GROUP_BY: u64 = 2_000_000_000;
+/// `max_bytes_before_external_sort` (bytes) in the `turmeric_ro` profile: 2 GB.
+/// The window stages sort by session before they stream; past this they spill
+/// to disk instead of growing toward `max_memory_usage`.
+pub const MAX_BYTES_BEFORE_EXTERNAL_SORT: u64 = 2_000_000_000;
 /// `max_rows_to_read` in the `turmeric_ro` profile.
 pub const MAX_ROWS_TO_READ: u64 = 1_000_000_000;
 /// `max_result_rows` in the `turmeric_ro` profile.
@@ -294,6 +298,7 @@ pub(crate) async fn ensure_profile(admin: &Client) -> Result<()> {
          max_execution_time = {MAX_EXECUTION_TIME_SECS}, \
          max_memory_usage = {MAX_MEMORY_USAGE_BYTES}, \
          max_bytes_before_external_group_by = {MAX_BYTES_BEFORE_EXTERNAL_GROUP_BY}, \
+         max_bytes_before_external_sort = {MAX_BYTES_BEFORE_EXTERNAL_SORT}, \
          max_rows_to_read = {MAX_ROWS_TO_READ}, \
          max_result_rows = {MAX_RESULT_ROWS}, \
          result_overflow_mode = 'throw'"

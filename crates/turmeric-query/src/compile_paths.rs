@@ -29,6 +29,11 @@ const MAX_PATH_LABEL_BYTES: u64 = 256 * 1024;
 /// row is its expansion bound times this cap, not times an ingested megabyte
 /// string.
 const MAX_CLEANING_INPUT_BYTES: u64 = 1024;
+/// Most steps one session contributes to a path window. The statement's window
+/// stages hold one session partition in memory at a time, and any event sender
+/// can fill a session id of its choosing, so an uncapped session would hold
+/// the query's memory hostage up to the reader profile's limit.
+const MAX_PATH_SESSION_STEPS: u64 = 1_000;
 
 /// One step of a path, at its position. Position zero is the anchor run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -377,12 +382,9 @@ fn compile_paths(
     let source = plan.source(&identity, &mut parameters)?;
     let endpoints = applied_endpoints(paths, definitions)?;
     let base = page_base(&endpoints, &mut parameters);
-    let cleaning_input = if paths.cleaning.is_empty() {
-        String::new()
-    } else {
-        bind(&mut parameters, Parameter::UInt64(MAX_CLEANING_INPUT_BYTES))
-    };
-    let label = page_label("page_base", &paths.cleaning, &cleaning_input, &mut parameters);
+    let label_cap = bind(&mut parameters, Parameter::UInt64(MAX_CLEANING_INPUT_BYTES));
+    let label = page_label("page_base", &paths.cleaning, &label_cap, &mut parameters);
+    let steps_cap = bind(&mut parameters, Parameter::UInt64(MAX_PATH_SESSION_STEPS));
     let anchor = point_predicate(anchor_point, definitions, &mut parameters)?;
     let has_stop = stop_point.is_some();
     let stop_flag = match stop_point {
@@ -398,18 +400,15 @@ fn compile_paths(
     // Guarded events of the window, each one a step. A `$pageview` with a
     // string `$pathname` is that path; every other event, including the SDK's
     // own `$` events, is its name. A pageview without a path is not a step.
-    // The guard reads the raw base, before any replacement, and fails the query
-    // on a label past the cleaning input cap. It lives in the page scan's WHERE:
-    // an unused SELECT column would be eliminated before its throwIf ran. The
-    // chain itself reads the capped base, so its per-row work is bounded
-    // whatever the evaluation order.
-    let input_guard = if paths.cleaning.is_empty() {
-        String::new()
-    } else {
-        format!(" AND (event != '$pageview' OR length(page_base) <= {cleaning_input} OR throwIf(event = '$pageview' AND length(page_base) > {cleaning_input}, 'path label exceeds the 1024-byte cleaning input limit; add filters') = 1)")
-    };
+    // The guard reads the raw base, before any replacement, and fails the
+    // query on a pageview label past the cap, cleaning or not: raw pathnames
+    // reach the window stages as labels too. It lives in the page scan's
+    // WHERE: an unused SELECT column would be eliminated before its throwIf
+    // ran. The step number caps what one session contributes, for the same
+    // reason: the window stages keep a session partition whole.
+    let input_guard = format!(" AND (event != '$pageview' OR length(page_base) <= {label_cap} OR throwIf(event = '$pageview' AND length(page_base) > {label_cap}, 'path label exceeds the 1024-byte limit; add filters') = 1)");
     let pages = format!(
-        "SELECT session_id, ts, uuid, event, JSONExtractString(properties, '$pathname') AS page_path, {base} AS page_base FROM {source} WHERE ts >= {since} AND ts < {until} AND session_id != '' AND (event != '$pageview' OR JSONType(properties, '$pathname') = 'String'){filters}{input_guard}"
+        "SELECT session_id, ts, uuid, event, page_path, page_base FROM (SELECT session_id, ts, uuid, event, page_path, page_base, row_number() OVER (PARTITION BY session_id ORDER BY ts, uuid) AS step_seq FROM (SELECT session_id, ts, uuid, event, JSONExtractString(properties, '$pathname') AS page_path, {base} AS page_base FROM {source} WHERE ts >= {since} AND ts < {until} AND session_id != '' AND (event != '$pageview' OR JSONType(properties, '$pathname') = 'String'){filters}{input_guard}) WHERE step_seq <= {steps_cap})"
     );
     let steps = format!(
         "SELECT session_id, ts, uuid, if(event = '$pageview', {label}, event) AS step_label, if({anchor}, 1, 0) AS anchor_flag, {stop_flag} AS stop_flag FROM (\n{pages}\n)"
@@ -467,7 +466,7 @@ fn compile_paths(
         "SELECT pos, label, leadInFrame(toNullable(label), 1) OVER (PARTITION BY session_id ORDER BY pos ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS next_label FROM (\n{path}\n)"
     );
     let sql = format!(
-        "WITH linked AS (\n{linked}\n), rows AS (SELECT toUInt32(pos) AS step_index, label, target, count() AS sessions FROM (SELECT pos, label, multiIf(pos < {max}, next_label, next_label IS NULL, NULL, '') AS target FROM linked WHERE pos <= {max}) GROUP BY pos, label, target) SELECT step_index, label, target, sessions FROM (SELECT *, throwIf(sum(length(label) + coalesce(length(target), 0)) OVER () > {budget}, 'path result exceeds the label byte budget; lower max_steps or add filters') AS over_budget FROM rows) WHERE over_budget = 0 ORDER BY step_index, label, target"
+        "WITH linked AS (\n{linked}\n), rows AS (SELECT toUInt32(pos) AS step_index, label, target, count() AS sessions FROM (SELECT pos, label, multiIf(pos < {max}, next_label, next_label IS NULL, NULL, '') AS target FROM linked WHERE pos <= {max}) GROUP BY pos, label, target) SELECT step_index, label, target, sessions FROM (SELECT *, throwIf((SELECT sum(length(label) + coalesce(length(target), 0)) FROM rows) > {budget}, 'path result exceeds the label byte budget; lower max_steps or add filters') AS over_budget FROM rows) WHERE over_budget = 0 ORDER BY step_index, label, target"
     );
     Ok(CompiledPaths {
         sql,
