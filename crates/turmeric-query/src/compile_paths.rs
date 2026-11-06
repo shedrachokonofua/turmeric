@@ -321,12 +321,13 @@ fn page_base(endpoints: &[Endpoint], parameters: &mut Vec<(String, Parameter)>) 
 fn page_label(
     base: &str,
     cleaning: &[PathCleaning],
+    input_cap: &str,
     parameters: &mut Vec<(String, Parameter)>,
 ) -> String {
     if cleaning.is_empty() {
         return base.to_owned();
     }
-    let mut label = format!("substr({base}, 1, {{cleaning_input:UInt64}})");
+    let mut label = format!("substr({base}, 1, {input_cap})");
     for rule in cleaning {
         let pattern = bind(parameters, Parameter::String(rule.pattern.clone()));
         let alias = bind(parameters, Parameter::String(rule.alias.clone()));
@@ -376,10 +377,12 @@ fn compile_paths(
     let source = plan.source(&identity, &mut parameters)?;
     let endpoints = applied_endpoints(paths, definitions)?;
     let base = page_base(&endpoints, &mut parameters);
-    let label = page_label(&base, &paths.cleaning, &mut parameters);
-    if !paths.cleaning.is_empty() {
-        parameters.push(("cleaning_input".to_owned(), Parameter::UInt64(MAX_CLEANING_INPUT_BYTES)));
-    }
+    let cleaning_input = if paths.cleaning.is_empty() {
+        String::new()
+    } else {
+        bind(&mut parameters, Parameter::UInt64(MAX_CLEANING_INPUT_BYTES))
+    };
+    let label = page_label("page_base", &paths.cleaning, &cleaning_input, &mut parameters);
     let anchor = point_predicate(anchor_point, definitions, &mut parameters)?;
     let has_stop = stop_point.is_some();
     let stop_flag = match stop_point {
@@ -403,7 +406,7 @@ fn compile_paths(
     let input_guard = if paths.cleaning.is_empty() {
         String::new()
     } else {
-        " AND (length(page_base) <= {cleaning_input:UInt64} OR throwIf(length(page_base) > {cleaning_input:UInt64}, 'path label exceeds the 1024-byte cleaning input limit; add filters') = 1)".to_owned()
+        format!(" AND (length(page_base) <= {cleaning_input} OR throwIf(length(page_base) > {cleaning_input}, 'path label exceeds the 1024-byte cleaning input limit; add filters') = 1)")
     };
     let pages = format!(
         "SELECT session_id, ts, uuid, event, JSONExtractString(properties, '$pathname') AS page_path, {base} AS page_base FROM {source} WHERE ts >= {since} AND ts < {until} AND session_id != '' AND (event != '$pageview' OR JSONType(properties, '$pathname') = 'String'){filters}{input_guard}"
