@@ -1873,7 +1873,10 @@ async fn identity_writes_one_part_per_authenticated_batch() {
         return;
     };
     let _serial = STREAM.lock().await;
-    turmeric_store::migrate(&client).await.unwrap();
+    // Out-of-scope repair carried by item 177's merge of main: `migrate` gained a
+    // `&Control` argument for the advisory lock, and these four sites still called
+    // the old one-arg form; the file's `migrate` helper is the current call.
+    migrate(&client).await;
     ensure_stream(&js).await;
     let project = unique_project("identity-batch");
     let metrics = turmeric_telemetry::Metrics::in_memory();
@@ -2084,7 +2087,7 @@ async fn identity_ignores_expired_mappings_staged_earlier_in_the_batch() {
         return;
     };
     let _serial = STREAM.lock().await;
-    turmeric_store::migrate(&client).await.unwrap();
+    migrate(&client).await;
     ensure_stream(&js).await;
     let project = unique_project("identity-expiry");
     let metrics = turmeric_telemetry::Metrics::in_memory();
@@ -2224,7 +2227,7 @@ async fn identity_redelivery_of_expired_attempt_writes_no_rows() {
         return;
     };
     let _serial = STREAM.lock().await;
-    turmeric_store::migrate(&client).await.unwrap();
+    migrate(&client).await;
     ensure_stream(&js).await;
     let project = unique_project("identity-expired-redelivery");
     let metrics = turmeric_telemetry::Metrics::in_memory();
@@ -2311,7 +2314,7 @@ async fn identity_reads_long_and_numerous_candidates_by_hash() {
         return;
     };
     let _serial = STREAM.lock().await;
-    turmeric_store::migrate(&client).await.unwrap();
+    migrate(&client).await;
     ensure_stream(&js).await;
     let project = unique_project("identity-large-ids");
     let metrics = turmeric_telemetry::Metrics::in_memory();
