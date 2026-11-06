@@ -846,10 +846,8 @@ async fn services() -> Option<(String, clickhouse::Client)> {
     let admin = turmeric_store::client(&url, "default", "");
     // Out-of-scope repair carried by item 177's merge of main: `migrate` gained a
     // `&Control` argument for the advisory lock; this site still called the old
-    // one-arg form. Same shape as breakdown.rs and compare.rs.
-    let Some(control) = support::migration_control().await else {
-        return None;
-    };
+    // one-arg form, as breakdown.rs and compare.rs now pass it too.
+    let control = support::migration_control().await?;
     turmeric_store::migrate(&admin, &control).await.unwrap();
     Some((url, admin))
 }
