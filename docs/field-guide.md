@@ -6,29 +6,45 @@ in `AGENTS.md`; do not copy it here with different wording.
 
 ## Formatting and `--locked` failures
 
-The writer container has no `cargo`. Builds and tests run in the pinned CI
-image through Cicada's `ci_exec` tool, as `AGENTS.md` describes: push the
-commit first, then run the command against that head.
+The writer container has no `cargo`. Run checks in the pinned CI image with
+`ci_exec` (see `AGENTS.md`). It runs a checkout of your last pushed commit, so
+push first and test that head. That checkout is not a git repository, and any
+rewrite made there never reaches your commit.
 
-Before a full service or e2e pipeline, run in that image:
+Gate the pushed head with one `ci_exec` call:
 
 ```sh
-cargo fmt --all
 cargo fmt --all --check
 cargo metadata --locked --no-deps --format-version 1
 cargo clippy --workspace --all-targets --locked -- -D warnings
 ```
 
-`cargo fmt --all` writes the fix; `--check` is what CI fails on. Do both.
+Do not run `cargo fmt --all` without `--check` in the gate. It rewrites the
+sandbox copy, so the check that follows passes on an unformatted head.
 
-After a change to a manifest dependency, resolve and update `Cargo.lock` in
-that same MR and commit the lockfile `cargo` wrote. Then rerun the locked
-commands above. Do not hand-edit `Cargo.lock`.
+If `--check` exits 1, stdout lists each unformatted hunk as
+`Diff in <absolute path>:<line>:`, followed by `-` and `+` lines. Apply every
+hunk to the same file in the writer checkout with `edit`, commit, push, and
+rerun the gate on the new head. If the output tail is cut off, narrow it with
+`cargo fmt -p <package> --check`.
 
-Pipeline [9402](https://gitlab.home.shdr.ch/so/turmeric/-/pipelines/9402)
-failed on fmt/clippy. Pipeline
-[9360](https://gitlab.home.shdr.ch/so/turmeric/-/pipelines/9360) failed because
-the lockfile was not updated with the manifest.
+Pipeline [9402](https://gitlab.home.shdr.ch/so/turmeric/-/pipelines/9402) failed
+on fmt/clippy. Its job 42993 (commit `7ed9b13f`) reported three hunks in
+`crates/turmeric-ingest/src/replay.rs`, at lines 200, 219 and 615.
+
+Lockfile: the writer cannot run cargo, so a `Cargo.lock` change is also produced
+in `ci_exec`. Copy the file, run the resolving command, and print the difference:
+
+```sh
+cp Cargo.lock /tmp/before.lock
+cargo update -p <crate>
+diff -u /tmp/before.lock Cargo.lock
+```
+
+Apply those hunks with `edit` in the same MR as the manifest change, then rerun
+the locked gate. Do not edit `Cargo.lock` by hand; apply only what `diff`
+printed. Pipeline [9360](https://gitlab.home.shdr.ch/so/turmeric/-/pipelines/9360)
+failed because the lockfile was not updated with the manifest.
 
 ## Service-test evidence
 
@@ -63,32 +79,40 @@ The ingest quota evaluator's day boundaries are `TestClock` in
 ## Runtime-budget p99
 
 The target is the fixed 250 ms in `e2e/budgets.json` (`ingestP99MsTarget`).
-`docs/spec.md` §23 disallows a latency retry and an automatic rebaseline.
-This entry does not raise that cap, mark the job `allow_failure`, add a
+`docs/spec.md` §23 disallows a latency retry and an automatic rebaseline. This
+entry does not raise that cap, mark the job `allow_failure`, add a
 retry-until-green step, or suggest an empty commit. Writing it down does not
 make a red runtime-budget job green.
 
-On a failure, read the retained artifacts before changing ingest or the host:
+`e2e/runtime-budget.ts` writes these files to `e2e/benchmark-results/runtime/`
+on success and failure. Read them before changing ingest or the host:
 
-- `e2e/benchmark-results/runtime/report.json` (written on success and failure
-  by `e2e/runtime-budget.ts`): `environment`, both `modes`, every
-  `latenciesMs` sample, and `p99Ms`.
-- Both telemetry modes. A miss that exists only with OTLP on is not the same
-  failure as a miss in both.
-- Role and NATS logs beside the report (`ingest.log`, `worker.log`, `api.log`,
-  and the NATS logs in that directory).
-- The environment block: kernel, CPU, cgroup quota, release build, shared-host
-  topology.
+- `report.json`: top-level `environment` (kernel, CPU, cgroup limits, topology
+  note) and `error`, which is set on failure. `modes` has one entry per
+  telemetry mode: `"telemetry": false` is off, `true` is on. Each entry's
+  `throughput.p99Ms` is checked against the target, and
+  `throughput.latenciesMs` holds all 200 sorted request latencies.
+- Role logs, one set per mode: `false-ingest.log`, `false-worker.log` and
+  `false-api.log` for off; `true-ingest.log`, `true-worker.log` and
+  `true-api.log` for on. Compare the two sets. A miss that appears only with
+  telemetry on is a different failure from a miss in both modes.
+- `nats-0.log`, `nats-1.log` and `nats-2.log` (with their `.conf` files): the
+  three JetStream nodes, started once per job and shared by both modes.
+- `runtime.toml`: the e2e config with the replica and port overrides applied.
 
-Two red jobs, both against the 250 ms target:
+The artifact listings of jobs 43167 and 43021 contain these exact names.
 
-- [job 43167](https://gitlab.home.shdr.ch/so/turmeric/-/jobs/43167/raw):
-  telemetry off 211.86 ms, on 283.01 ms.
-- [job 43021](https://gitlab.home.shdr.ch/so/turmeric/-/jobs/43021/raw):
-  telemetry off 200.47 ms, on 283.69 ms.
+Two red jobs, both against the 250 ms target. Both ran from
+`refs/merge-requests/96/head`:
 
-Those two observations do not prove shared-host interference rather than a
-regression. Keep the original failed `report.json` and job log. Compare that
-head's ingest, worker and benchmark commits with the last green head, and
-compare the environment blocks, before any diagnostic rerun. A rerun is
-evidence about the new run; it does not replace the failed one.
+- [job 43167](https://gitlab.home.shdr.ch/so/turmeric/-/jobs/43167/raw), pipeline
+  9466, commit `7453141e`: telemetry off 211.86 ms, on 283.01 ms.
+- [job 43021](https://gitlab.home.shdr.ch/so/turmeric/-/jobs/43021/raw), pipeline
+  9410, commit `2a622574`: telemetry off 200.47 ms, on 283.69 ms.
+
+These two observations do not prove shared-host interference rather than a
+regression. The two jobs ran different commits, so a code change is one
+candidate. Keep each failed `report.json` and job log unchanged. Before any
+diagnostic rerun, compare each job's `environment` block, its `runtime.toml`
+and its commit with the last green run. A rerun is evidence about the new run;
+it does not replace the failed one.
