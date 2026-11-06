@@ -4,7 +4,8 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use turmeric_protocol::ingested::IngestedStackFrame;
 use turmeric_symbolicate::{
-    Artifacts, DEFAULT_CACHE_BYTES, ErrorInput, MAX_MAP_BYTES, Reason, Symbolicator,
+    Artifacts, DEFAULT_CACHE_BYTES, ErrorInput, MAX_MAP_BYTES, MAX_MAP_TOKENS,
+    MAX_OWNED_STRING_BYTES, Reason, Symbolicator,
 };
 use turmeric_telemetry::Metrics;
 
@@ -84,7 +85,7 @@ fn repeat_join(item: &str, count: usize, separator: &str) -> String {
     out
 }
 
-/// `n` tokens, one per generated line (`A;A;...`): the worst layout for lines.
+/// `n` tokens, one per generated line (`A;A;...`).
 fn tokens_lines(n: usize) -> String {
     repeat_join("A", n, ";")
 }
@@ -101,8 +102,6 @@ fn referencing(first: &str, step: &str, referenced: usize, n: usize) -> String {
     }
 }
 
-const W: usize = 4 * 1024 * 1024;
-
 /// Pads with trailing spaces (JSON whitespace, no allocation) to exactly the raw cap.
 fn pad(mut text: String) -> String {
     assert!(text.len() <= MAX_MAP_BYTES, "body {} over the cap", text.len());
@@ -111,76 +110,40 @@ fn pad(mut text: String) -> String {
     text
 }
 
+/// Owned-string bytes left for one body after `used` bytes, with a 64-byte margin.
+/// Flat budget: every owned value counts once, as `check_map_elements` does.
+fn room(used: usize) -> usize {
+    MAX_OWNED_STRING_BYTES - used - 64
+}
+
 fn body(shape: &str, n: usize) -> String {
     let m = tokens_lines(n);
     let ml = m.len();
     let text = match shape {
-        "content_fill" => {
-            let c = (W - ml - 64) / 2;
-            format!(
-                r#"{{"version":3,"sources":["a.js"],"sourcesContent":["{}"],"names":[],"mappings":"{m}"}}"#,
-                "c".repeat(c)
-            )
+        "tokens" => {
+            format!(r#"{{"version":3,"sources":["a.js"],"names":[],"mappings":"{m}"}}"#)
         }
+        // One long sourceRoot, one source: root x 1 is the prefix product.
         "root_fill" => {
-            let r = (W - ml - 64) / 5;
+            let r = room(4 + ml);
             format!(
                 r#"{{"version":3,"sourceRoot":"{}","sources":["a.js"],"names":[],"mappings":"{m}"}}"#,
                 "r".repeat(r)
             )
         }
+        // Sixteen sources share a root that fills the prefix product exactly.
+        "root_many_sources" => {
+            let r = MAX_OWNED_STRING_BYTES / 16 - 64;
+            let list = repeat_join(r#""a.js""#, 16, ",");
+            format!(
+                r#"{{"version":3,"sourceRoot":"{}","sources":[{list}],"names":[],"mappings":"{m}"}}"#,
+                "r".repeat(r)
+            )
+        }
         "sources_fill" => {
-            let s = (W - ml - 64) / 4;
+            let s = room(ml);
             format!(
                 r#"{{"version":3,"sources":["{}"],"names":[],"mappings":"{m}"}}"#,
-                "s".repeat(s)
-            )
-        }
-        "sources_short_plus_content" => {
-            let short = repeat_join(r#""a""#, 149_900, ",");
-            let c = (W - ml - 4 * 149_900 - 64) / 2;
-            format!(
-                r#"{{"version":3,"sources":[{short}],"sourcesContent":["{}"],"names":[],"mappings":"{m}"}}"#,
-                "c".repeat(c)
-            )
-        }
-        "names_numbers_plus_content" => {
-            let numbers = repeat_join("0", 149_900, ",");
-            let c = (W - ml - 64) / 2;
-            format!(
-                r#"{{"version":3,"sources":["a.js"],"sourcesContent":["{}"],"names":[{numbers}],"mappings":"{m}"}}"#,
-                "c".repeat(c)
-            )
-        }
-        "names_short_plus_content" => {
-            let short = repeat_join(r#""a""#, 149_900, ",");
-            let c = (W - ml - 2 * 149_900 - 64) / 2;
-            format!(
-                r#"{{"version":3,"sources":["a.js"],"sourcesContent":["{}"],"names":[{short}],"mappings":"{m}"}}"#,
-                "c".repeat(c)
-            )
-        }
-        "objects_plus_content" => {
-            let objects = repeat_join(r#"{"a":0}"#, 74_900, ",");
-            let c = (W - ml - 64) / 2;
-            format!(
-                r#"{{"version":3,"x":[{objects}],"sources":["a.js"],"sourcesContent":["{}"],"names":[],"mappings":"{m}"}}"#,
-                "c".repeat(c)
-            )
-        }
-        "sourcesContent_short_plus_sources" => {
-            let short = repeat_join(r#""a""#, 149_900, ",");
-            let s = (W - ml - 2 * 149_900 - 64) / 4;
-            format!(
-                r#"{{"version":3,"sources":["{}"],"sourcesContent":[{short}],"names":[],"mappings":"{m}"}}"#,
-                "s".repeat(s)
-            )
-        }
-        "content_nulls_plus_sources_fill" => {
-            let nulls = repeat_join("null", 149_900, ",");
-            let s = (W - ml - 64) / 4;
-            format!(
-                r#"{{"version":3,"sources":["{}"],"sourcesContent":[{nulls}],"names":[],"mappings":"{m}"}}"#,
                 "s".repeat(s)
             )
         }
@@ -188,53 +151,38 @@ fn body(shape: &str, n: usize) -> String {
         "sources_referenced_all" => {
             let mappings = referencing("AAAA", "ACAA", 149_900, n);
             let short = repeat_join(r#""a""#, 149_900, ",");
-            let c = (W - mappings.len() - 4 * 149_900 - 64) / 2;
-            format!(
-                r#"{{"version":3,"sources":[{short}],"sourcesContent":["{}"],"names":[],"mappings":"{mappings}"}}"#,
-                "c".repeat(c)
-            )
+            format!(r#"{{"version":3,"sources":[{short}],"names":[],"mappings":"{mappings}"}}"#)
         }
         // Every name is referenced by its own token.
         "names_referenced_all" => {
             let mappings = referencing("AAAAA", "AAAAC", 149_900, n);
             let short = repeat_join(r#""a""#, 149_900, ",");
-            let c = (W - mappings.len() - 2 * 149_900 - 64) / 2;
             format!(
-                r#"{{"version":3,"sources":["a.js"],"sourcesContent":["{}"],"names":[{short}],"mappings":"{mappings}"}}"#,
-                "c".repeat(c)
+                r#"{{"version":3,"sources":["a.js"],"names":[{short}],"mappings":"{mappings}"}}"#
             )
         }
-        // `file` as an array of 149,900 numbers: sourcemap keeps the `Value`
-        // alive through the token build, like `names`.
-        "file_numbers_plus_content" => {
-            let numbers = repeat_join("0", 149_900, ",");
-            let c = (W - ml - 64) / 2;
+        "names_fill" => {
+            let s = room(4 + ml);
             format!(
-                r#"{{"version":3,"file":[{numbers}],"sources":["a.js"],"sourcesContent":["{}"],"names":[],"mappings":"{m}"}}"#,
-                "c".repeat(c)
-            )
-        }
-        // `x_metro_module_paths` holds 149,900 owned strings for the whole parse.
-        "metro_paths_short_plus_content" => {
-            let short = repeat_join(r#""a""#, 149_900, ",");
-            let c = (W - ml - 149_900 - 64) / 2;
-            format!(
-                r#"{{"version":3,"sources":["a.js"],"x_metro_module_paths":[{short}],"sourcesContent":["{}"],"names":[],"mappings":"{m}"}}"#,
-                "c".repeat(c)
-            )
-        }
-        "root_two_sources" => {
-            let r = 1024 * 1024 - 64;
-            format!(
-                r#"{{"version":3,"sourceRoot":"{}","sources":["a.js","b.js"],"names":[],"mappings":"AAAA"}}"#,
-                "r".repeat(r)
-            )
-        }
-        "names_referenced_string" => {
-            let s = 4 * 1024 * 1024 - 64;
-            format!(
-                r#"{{"version":3,"sources":["a.js"],"names":["{}"],"mappings":"AAAAA"}}"#,
+                r#"{{"version":3,"sources":["a.js"],"names":["{}"],"mappings":"{m}"}}"#,
                 "n".repeat(s)
+            )
+        }
+        "sourcesContent_fill" => {
+            let c = room(4 + ml);
+            format!(
+                r#"{{"version":3,"sources":["a.js"],"sourcesContent":["{}"],"names":[],"mappings":"{m}"}}"#,
+                "c".repeat(c)
+            )
+        }
+        // 74,995 one-member objects: 149,990 element units, plus 6 root members,
+        // 1 source and 1 content, which is the 150,000 cap exactly.
+        "objects_plus_content" => {
+            let objects = repeat_join(r#"{"a":0}"#, 74_995, ",");
+            let c = room(4 + ml);
+            format!(
+                r#"{{"version":3,"x":[{objects}],"sources":["a.js"],"sourcesContent":["{}"],"names":[],"mappings":"{m}"}}"#,
+                "c".repeat(c)
             )
         }
         other => panic!("unknown shape {other}"),
@@ -286,12 +234,17 @@ async fn measure(shape: &str, n: usize) {
 
 #[tokio::test]
 async fn joint_peak() {
-    for shape in ["names_referenced_string", "root_two_sources"] {
-        measure(shape, 1).await;
-    }
-    for n in [510_000, 500_000] {
-        for shape in ["file_numbers_plus_content", "metro_paths_short_plus_content"] {
-            measure(shape, n).await;
-        }
+    for shape in [
+        "tokens",
+        "root_fill",
+        "root_many_sources",
+        "sources_fill",
+        "sources_referenced_all",
+        "names_referenced_all",
+        "names_fill",
+        "sourcesContent_fill",
+        "objects_plus_content",
+    ] {
+        measure(shape, MAX_MAP_TOKENS).await;
     }
 }
