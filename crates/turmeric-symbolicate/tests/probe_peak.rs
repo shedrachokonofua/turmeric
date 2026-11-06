@@ -270,15 +270,8 @@ async fn joint_peak() {
     for shape in ["names_referenced_string", "root_two_sources"] {
         measure(shape, 1).await;
     }
-    for n in [600_000, 500_000, 400_000] {
-        for shape in [
-            "sources_referenced_all",
-            "names_referenced_all",
-            "content_nulls_plus_sources_fill",
-            "names_numbers_plus_content",
-            "sources_short_plus_content",
-            "sourcesContent_short_plus_sources",
-        ] {
+    for n in [510_000, 520_000, 550_000] {
+        for shape in ["sources_referenced_all", "names_referenced_all"] {
             measure(shape, n).await;
         }
     }
