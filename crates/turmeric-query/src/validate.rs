@@ -307,7 +307,7 @@ fn check_cleaning(index: usize, rule: &PathCleaning) -> Result<u64, InsightError
             return Err(InsightError::PathAliasGroup {
                 index,
                 alias: rule.alias.clone(),
-                group,
+                group: *group,
             });
         }
     }
