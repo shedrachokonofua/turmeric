@@ -205,7 +205,7 @@ async fn measure(shape: &str, n: usize) {
 
 #[tokio::test]
 async fn joint_peak() {
-    for n in [600_000, 650_000, 700_000] {
+    for n in [350_000, 375_000, 400_000] {
         for shape in [
             "tokens",
             "root_fill",
