@@ -618,12 +618,11 @@ impl<'de> Visitor<'de> for RootVisitor<'_> {
                 "sources" => map.next_value_seed(SourcesValue(&mut *budget))?,
                 "names" => map.next_value_seed(NamesValue(&mut *budget))?,
                 "file" => map.next_value_seed(Scalar(&mut *budget))?,
-                "sourcesContent" | "rangeMappings" | "x_metro_module_paths" => {
-                    map.next_value_seed(Element {
+                "sourcesContent" | "rangeMappings" | "x_metro_module_paths" => map
+                    .next_value_seed(Element {
                         budget: &mut *budget,
                         owned: true,
-                    })?
-                }
+                    })?,
                 "sections" | "x_facebook_sources" => map.next_value_seed(MustBeNull)?,
                 _ => map.next_value_seed(Element {
                     budget: &mut *budget,
@@ -835,7 +834,11 @@ impl<'de> Visitor<'de> for Scalar<'_> {
     }
 
     fn visit_str<E: de::Error>(self, value: &str) -> Result<(), E> {
-        spend(&mut self.0.string_bytes, value.len(), MAX_OWNED_STRING_BYTES)
+        spend(
+            &mut self.0.string_bytes,
+            value.len(),
+            MAX_OWNED_STRING_BYTES,
+        )
     }
 
     fn visit_unit<E: de::Error>(self) -> Result<(), E> {
@@ -1606,9 +1609,11 @@ mod tests {
     fn root_times_sources_bounds_prefix_copies() {
         let root = "r".repeat(MAX_OWNED_STRING_BYTES);
         let sources = vec![r#""""#; 149_990].join(",");
-        let body = format!(
-            r#"{{"version":3,"sourceRoot":"{root}","sources":[{sources}],"mappings":""}}"#
+        let body =
+            format!(r#"{{"version":3,"sourceRoot":"{root}","sources":[{sources}],"mappings":""}}"#);
+        assert_eq!(
+            check_map_elements(body.as_bytes()),
+            Err(Reason::OversizedMap)
         );
-        assert_eq!(check_map_elements(body.as_bytes()), Err(Reason::OversizedMap));
     }
 }
