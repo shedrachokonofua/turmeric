@@ -30,7 +30,8 @@
 //! sourcemap decodes it: [`MAX_MAP_ELEMENTS`] for JSON elements outside
 //! `mappings`, [`MAX_MAP_TOKENS`] for the `,` and `;` separators of `mappings`,
 //! and [`MAX_OWNED_STRING_BYTES`] for the strings sourcemap copies (`sourceRoot`,
-//! `sources`, `names`, `sourcesContent`, `mappings`) and for the `sourceRoot`
+//! `sources`, `names`, `sourcesContent`, `mappings`, `file`, `rangeMappings` and
+//! `x_metro_module_paths`) and for the `sourceRoot`
 //! length times the `sources` count, its per-source prefix copies. Crossing one
 //! is `OversizedMap`. A non-null `sections` (index) or `x_facebook_sources`
 //! (Hermes) is `InvalidMap` before sourcemap decodes any nested `mappings`, and
@@ -76,13 +77,15 @@ pub const MAX_MAP_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_MAP_ELEMENTS: usize = 150_000;
 /// Hard cap for one map's mapping separators: `,` and `;` in its `mappings`.
 /// sourcemap 9.3.2 reserves a `RawToken` per separator before it decodes, so
-/// this bounds one parse's token allocation. Measured on the worst body, 1,000,000
-/// separators stay under the worker's 100 MiB RSS target and 1,050,000 do not.
-pub const MAX_MAP_TOKENS: usize = 1_000_000;
-/// Hard cap for the bytes of owned strings in one map body: `sourceRoot`,
-/// `sources`, `names`, `sourcesContent` and `mappings`, and the product of the
-/// `sourceRoot` length and the `sources` count, because sourcemap prefixes
-/// every relative source with the root. spec §8.2 records the measured peak.
+/// this bounds one parse's token allocation. Measured worst case (spec §8.2):
+/// 475,000 separators peak at 99.30 MiB total with a 16 MiB body, and 500,000 at
+/// 100.39 MiB, so 475,000 is the largest 25,000 step under the 100 MiB target.
+pub const MAX_MAP_TOKENS: usize = 475_000;
+/// Hard cap for the bytes of owned strings in one map body: the strings sourcemap
+/// copies (`sourceRoot`, `sources`, `names`, `sourcesContent`, `mappings`, `file`,
+/// `rangeMappings`, `x_metro_module_paths`), and the product of the `sourceRoot`
+/// length and the `sources` count, because sourcemap prefixes every relative
+/// source with the root. spec §8.2 records the measured peak.
 pub const MAX_OWNED_STRING_BYTES: usize = 4 * 1024 * 1024;
 /// Default parsed-cache budget, sized to leave room in the worker's RSS target.
 pub const DEFAULT_CACHE_BYTES: usize = 8 * 1024 * 1024;
@@ -522,14 +525,14 @@ fn parse(key: String, bytes: &[u8]) -> Result<Entry, Reason> {
 /// - [`MAX_MAP_ELEMENTS`]: array elements and object members outside `mappings`;
 /// - [`MAX_MAP_TOKENS`]: `,` and `;` separators in the top-level `mappings`;
 /// - [`MAX_OWNED_STRING_BYTES`]: bytes of the strings sourcemap copies, which are
-///   `sourceRoot`, `sources`, `names`, `sourcesContent` and `mappings`, and the
-///   product of the `sourceRoot` length and the `sources` count, because
-///   sourcemap prefixes every relative source with the root before `parse` can
-///   clear it.
+///   `sourceRoot`, `sources`, `names`, `sourcesContent`, `mappings`, `file`,
+///   `rangeMappings` and `x_metro_module_paths`, and the product of the
+///   `sourceRoot` length and the `sources` count, because sourcemap prefixes
+///   every relative source with the root before `parse` can clear it.
 ///
 /// sourcemap 9.3.2's `decode_regular` reserves `matches(',' or ';').count() + 10`
 /// `RawToken`s (28 bytes) before any segment is validated, and its serde pass
-/// copies every string it keeps and buffers every unknown value. This reads the
+/// copies every string it keeps. Unknown values are skipped without copies. This reads the
 /// body with serde_json, the JSON layer sourcemap uses, so the key `mappings`
 /// and its escapes mean what the decoder reads. The walk stops as soon as a
 /// budget is passed.
@@ -591,10 +594,12 @@ impl<'de> Visitor<'de> for RootVisitor<'_> {
                 "mappings" => map.next_value_seed(MappingsValue(&mut *budget))?,
                 "sourceRoot" => map.next_value_seed(RootValue(&mut *budget))?,
                 "sources" => map.next_value_seed(SourcesValue(&mut *budget))?,
-                "names" | "sourcesContent" => map.next_value_seed(Element {
-                    budget: &mut *budget,
-                    owned: true,
-                })?,
+                "names" | "sourcesContent" | "file" | "rangeMappings" | "x_metro_module_paths" => {
+                    map.next_value_seed(Element {
+                        budget: &mut *budget,
+                        owned: true,
+                    })?
+                }
                 "sections" | "x_facebook_sources" => map.next_value_seed(MustBeNull)?,
                 _ => map.next_value_seed(Element {
                     budget: &mut *budget,
@@ -1122,7 +1127,7 @@ mod tests {
     /// `sourcesContent` string full of them is one element.
     #[test]
     fn element_check_ignores_separators_in_other_values() {
-        let commas = ",".repeat(MAX_MAP_ELEMENTS + 5);
+        let commas = ",".repeat(MAX_MAP_TOKENS + 5);
         let bytes = format!(
             r#"{{"version":3,"sourcesContent":["{commas}"],"names":[],"mappings":"AAAA"}}"#
         );
@@ -1331,11 +1336,11 @@ mod tests {
         );
     }
 
-    /// A map of 500,000 tokens (3 MB of raw text) flattens to more than the
+    /// A map of `MAX_MAP_TOKENS` tokens (about 2.9 MB of raw text) flattens to more than the
     /// cache budget. It resolves and is used once, not cached.
     #[test]
     fn oversized_entries_are_used_once() {
-        let bytes = map_with_tokens(500_000);
+        let bytes = map_with_tokens(MAX_MAP_TOKENS);
         assert!(bytes.len() < MAX_MAP_BYTES, "the map fits the raw byte cap");
         let entry = parse("sourcemaps/p/r/assets/app.js.map".into(), &bytes)
             .expect("oversized entries still resolve");
@@ -1380,6 +1385,31 @@ mod tests {
         assert_eq!(check_map_elements(body(4096, 1024).as_bytes()), Ok(()));
         assert_eq!(
             check_map_elements(body(4097, 1024).as_bytes()),
+            Err(Reason::OversizedMap)
+        );
+    }
+
+    /// `file`, `rangeMappings` and `x_metro_module_paths` are copied by sourcemap
+    /// too, so they count against the same owned-string budget.
+    #[test]
+    fn owned_string_check_counts_file_and_metro_paths() {
+        let file = |len: usize| {
+            format!(r#"{{"version":3,"file":"{}","mappings":""}}"#, "f".repeat(len))
+        };
+        assert_eq!(check_map_elements(file(MAX_OWNED_STRING_BYTES).as_bytes()), Ok(()));
+        assert_eq!(
+            check_map_elements(file(MAX_OWNED_STRING_BYTES + 1).as_bytes()),
+            Err(Reason::OversizedMap)
+        );
+        let metro = |len: usize| {
+            format!(
+                r#"{{"version":3,"x_metro_module_paths":["{}"],"mappings":""}}"#,
+                "m".repeat(len)
+            )
+        };
+        assert_eq!(check_map_elements(metro(MAX_OWNED_STRING_BYTES).as_bytes()), Ok(()));
+        assert_eq!(
+            check_map_elements(metro(MAX_OWNED_STRING_BYTES + 1).as_bytes()),
             Err(Reason::OversizedMap)
         );
     }

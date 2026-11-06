@@ -693,22 +693,31 @@ crossing one is `oversized_map`:
 
 - **150,000 JSON elements** outside `mappings`: array elements and object members
   at any depth, the root's included, so `names`, `sources`, `sourcesContent` and
-  unknown values share one cap. The worst measured body at this cap peaks at
-  23.5 MiB of parser allocations.
-- **1,000,000 mapping separators**, the `,` and `;` bytes of the top-level
+  unknown values share one cap. Unknown values are skipped without copies: 149,990
+  unknown top-level members and a 15 MB unknown string both measure 74.90 MiB at
+  475,000 separators, the same as 74,995 unknown nested objects, so they add no copy.
+- **475,000 mapping separators**, the `,` and `;` bytes of the top-level
   `mappings`. The pinned parser reserves a `RawToken` per separator before any
   token is valid, so the count is charged first; a segment yields at most one
-  token, so the same cap bounds the flattened tokens. The worst measured body at
-  1,000,000 separators (one token per generated line, the full element budget and
-  the full string budget) peaks at 55.9 MiB of parser allocations. With the
-  25.15 MiB worker baseline, the 8 MiB parsed cache and its 4.57 MiB raw body
-  that is 93.6 MiB RSS; 1,050,000 separators measure 103.8 MiB, so 1,000,000 is
-  the largest round cap under the 100 MiB target.
+  token, so the same cap bounds the flattened tokens. Measured with a counting
+  allocator on `Symbolicator::symbolicate`, one frame, a 16 MiB raw body padded to
+  the cap: total = 25.15 MiB worker baseline + 8 MiB parsed cache + 16 MiB body +
+  parse peak. The worst body is 149,900 names, each referenced by its own token,
+  with a `sourceRoot` filling the owned budget: 99.30 MiB at 475,000 separators,
+  100.39 MiB at 500,000, so 475,000 is the largest 25,000 step under the 100 MiB
+  target. The same body at 1,000,000 separators measures 124.94 MiB without the
+  root. Other bodies at 475,000 separators: 74,995 one-member objects with tokens
+  74.90 MiB, with a root 81.10 MiB; `sourcesContent` strings with a root 92.25 MiB;
+  `x_metro_module_paths` strings with a root 85.13 MiB; numeric `names` with a root
+  93.67 MiB.
 - **4 MiB of copied string bytes** across `sourceRoot`, `sources`, `names`,
-  `sourcesContent` and `mappings`, and the product of the `sourceRoot` length and
-  the `sources` count. The pinned parser prefixes every relative source with the
+  `sourcesContent`, `mappings`, `file`, `rangeMappings` and `x_metro_module_paths`,
+  and the product of the `sourceRoot` length and the `sources` count. sourcemap
+  copies each of these, and the parser prefixes every relative source with the
   root before the symbolicator can clear it, so a 16 MiB root beside 149,000
-  sources would allocate about 550 GB without the product bound.
+  sources would allocate about 550 GB without the product bound. Before `file` was
+  counted, a 14 MB `file` beside 149,900 referenced names measured 110.87 MiB at
+  475,000 separators; that is why `file` is in the owned set.
 
 A non-null `sections` (index map) or `x_facebook_sources` (Hermes map) is
 `invalid_map` before the parser decodes any nested `mappings`, because sourcemap
