@@ -89,10 +89,11 @@ fn tokens_lines(n: usize) -> String {
     repeat_join("A", n, ";")
 }
 
-/// `referenced` tokens with `step` (`ACAA` bumps the source id, `AAAAC` the
-/// name id), then `n - referenced` plain tokens.
-fn referencing(step: &str, referenced: usize, n: usize) -> String {
-    let head = repeat_join(step, referenced, ";");
+/// `referenced` tokens whose first id is 0 and each later one bumps the id by one
+/// (`first` is the zero-delta token, `step` the bump), then `n - referenced`
+/// plain tokens. The ids run 0..referenced, so every entry is referenced once.
+fn referencing(first: &str, step: &str, referenced: usize, n: usize) -> String {
+    let head = format!("{first};{}", repeat_join(step, referenced - 1, ";"));
     if n > referenced {
         format!("{head};{}", repeat_join("A", n - referenced, ";"))
     } else {
@@ -185,7 +186,7 @@ fn body(shape: &str, n: usize) -> String {
         }
         // Every source is referenced by its own token, so the parser interns all.
         "sources_referenced_all" => {
-            let mappings = referencing("ACAA", 149_900, n);
+            let mappings = referencing("AAAA", "ACAA", 149_900, n);
             let short = repeat_join(r#""a""#, 149_900, ",");
             let c = (W - mappings.len() - 4 * 149_900 - 64) / 2;
             format!(
@@ -195,7 +196,7 @@ fn body(shape: &str, n: usize) -> String {
         }
         // Every name is referenced by its own token.
         "names_referenced_all" => {
-            let mappings = referencing("AAAAC", 149_900, n);
+            let mappings = referencing("AAAAA", "AAAAC", 149_900, n);
             let short = repeat_join(r#""a""#, 149_900, ",");
             let c = (W - mappings.len() - 2 * 149_900 - 64) / 2;
             format!(
