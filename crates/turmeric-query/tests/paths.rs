@@ -1350,18 +1350,29 @@ async fn an_over_long_page_label_fails_before_cleaning() {
     // `$pathname` on any other event must not: the SDK sets it on every event,
     // and such an event's step is its name, never a cleaned path.
     let mut rows = project_a_base(&a);
-    rows.push(event(&a, "click-long", 97, "$click", 4, json!({"$pathname": "c".repeat(1025)})));
+    rows.push(event(
+        &a,
+        "click-long",
+        97,
+        "$click",
+        4,
+        json!({"$pathname": "c".repeat(1025)}),
+    ));
     seed(&admin, &rows).await;
     let mut over = forward(url("/"), 3);
     over["cleaning"] = user_cleaning();
     let input = insight(over, json!([]));
-    let compiled = compile_resolved(&reader, &input, context(&a)).await.unwrap();
+    let compiled = compile_resolved(&reader, &input, context(&a))
+        .await
+        .unwrap();
     compiled
         .execute(&reader)
         .await
         .expect("a long non-pageview pathname is not a path label");
     seed(&admin, &[page(&a, "long", 99, &"a".repeat(1025), 5)]).await;
-    let compiled = compile_resolved(&reader, &input, context(&a)).await.unwrap();
+    let compiled = compile_resolved(&reader, &input, context(&a))
+        .await
+        .unwrap();
     let error = compiled
         .execute(&reader)
         .await
