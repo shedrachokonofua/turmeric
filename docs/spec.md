@@ -693,9 +693,14 @@ crossing one is `oversized_map`:
 
 - **150,000 JSON elements** outside `mappings`: array elements and object members
   at any depth, the root's included, so `names`, `sources`, `sourcesContent` and
-  unknown values share one cap. Unknown values are skipped without copies: 149,990
-  unknown top-level members and a 15 MB unknown string both measure 74.90 MiB at
-  475,000 separators. The typed keys `version`, `ignoreList`, `x_facebook_offsets`
+  unknown values share one cap. Borrowable unknown strings add no copy (serde's
+  flatten buffer keeps them borrowed): 149,990 unknown top-level members and a
+  15 MB unknown string both measure 74.90 MiB at 475,000 separators. Escaped
+  unknown strings are copied once, at most their raw bytes, and the flatten buffer
+  costs about 64 bytes per element, so the element cap bounds it: 100,000 members
+  of 100-byte strings peak 8.00 MiB, 25,000 members of 600-byte escaped strings
+  4.67 MiB, 149,990 members of one-byte strings 16.00 MiB. The typed keys
+  `version`, `ignoreList`, `x_facebook_offsets`
   and `debugId`/`debug_id` are checked by type here (a number, arrays of numbers, a
   debug ID of at most 36 bytes), because the parser's error text quotes a string
   value in full, escaping each 0x7F byte as six, so a 16 MiB string there would cost
