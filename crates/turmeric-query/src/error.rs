@@ -108,9 +108,7 @@ pub enum InsightError {
     #[error("a project keeps at most {max} saved endpoint patterns, found {found}")]
     SavedPatternLimit { found: usize, max: usize },
     /// The cleaning rules together could multiply a page label past the limit.
-    #[error(
-        "path cleaning rules could expand a label {expansion} times; at most {max} is allowed"
-    )]
+    #[error("path cleaning rules could expand a label {expansion} times; at most {max} is allowed")]
     PathExpansion { expansion: u64, max: u64 },
 }
 

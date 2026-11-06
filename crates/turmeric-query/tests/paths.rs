@@ -547,7 +547,11 @@ fn validation_bounds_steps_rules_and_regexes_as_re2() {
     let dot = |alias: &str| json!({"pattern": ".", "alias": alias});
     let empty_match = |alias: &str| json!({"pattern": "x*", "alias": alias});
     assert_eq!(
-        chain(json!([dot(long.as_str()), dot(long.as_str()), dot(long.as_str())])),
+        chain(json!([
+            dot(long.as_str()),
+            dot(long.as_str()),
+            dot(long.as_str())
+        ])),
         "path-expansion"
     );
     assert_eq!(chain(json!([dot(long.as_str())])), "valid");
