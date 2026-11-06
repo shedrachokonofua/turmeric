@@ -406,7 +406,7 @@ fn compile_paths(
     let input_guard = if paths.cleaning.is_empty() {
         String::new()
     } else {
-        format!(" AND (length(page_base) <= {cleaning_input} OR throwIf(length(page_base) > {cleaning_input}, 'path label exceeds the 1024-byte cleaning input limit; add filters') = 1)")
+        format!(" AND (event != '$pageview' OR length(page_base) <= {cleaning_input} OR throwIf(event = '$pageview' AND length(page_base) > {cleaning_input}, 'path label exceeds the 1024-byte cleaning input limit; add filters') = 1)")
     };
     let pages = format!(
         "SELECT session_id, ts, uuid, event, JSONExtractString(properties, '$pathname') AS page_path, {base} AS page_base FROM {source} WHERE ts >= {since} AND ts < {until} AND session_id != '' AND (event != '$pageview' OR JSONType(properties, '$pathname') = 'String'){filters}{input_guard}"
