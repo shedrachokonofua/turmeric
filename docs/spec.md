@@ -701,6 +701,9 @@ crossing one is `oversized_map`:
   value in full, escaping each 0x7F byte as six, so a 16 MiB string there would cost
   about 96 MiB before the parser rejects the body; their array elements still cost
   element units, so a typed array cannot build an unbounded vector in the parser.
+  A body whose first non-whitespace byte, after the optional `)]}'` header, is not
+  `{` is `invalid_map` before the walk, so a root-level string is never quoted into
+  an error either.
 - **475,000 mapping separators**, the `,` and `;` bytes of the top-level
   `mappings`. The pinned parser reserves a `RawToken` per separator before any
   token is valid, so the count is charged first; a segment yields at most one

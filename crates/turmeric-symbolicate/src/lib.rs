@@ -550,11 +550,21 @@ fn parse(key: String, bytes: &[u8]) -> Result<Entry, Reason> {
 /// The keys sourcemap types as a number, arrays of numbers or a debug ID
 /// (`version`, `ignoreList`, `x_facebook_offsets`, `debugId` and `debug_id`) are
 /// checked by type here, because its error text quotes the offending value in
-/// full. Their array elements still cost element units.
+/// full. Their array elements still cost element units. A body whose first
+/// non-whitespace byte is not `{` is `InvalidMap` before the walk, so a root string
+/// is never quoted into an error.
 fn check_map_elements(bytes: &[u8]) -> Result<(), Reason> {
     let mut budget = Budget::default();
-    let parsed = serde_json::Deserializer::from_slice(strip_junk_header(bytes))
-        .deserialize_map(RootVisitor(&mut budget));
+    let body = strip_junk_header(bytes);
+    if !body
+        .iter()
+        .find(|byte| !byte.is_ascii_whitespace())
+        .is_some_and(|byte| *byte == b'{')
+    {
+        return Err(Reason::InvalidMap);
+    }
+    let parsed =
+        serde_json::Deserializer::from_slice(body).deserialize_map(RootVisitor(&mut budget));
     if budget.elements > MAX_MAP_ELEMENTS
         || budget.separators > MAX_MAP_TOKENS
         || budget.string_bytes > MAX_OWNED_STRING_BYTES
@@ -1791,6 +1801,26 @@ mod tests {
         assert_eq!(
             check_map_elements(body.as_bytes()),
             Err(Reason::OversizedMap)
+        );
+    }
+
+    /// A root that is not an object would make serde_json quote it in its
+    /// `invalid_type` error, so the walk requires `{` first.
+    #[test]
+    fn root_must_be_an_object() {
+        for body in [
+            r#""a string""#,
+            "[1,2]",
+            "3",
+            "null",
+            ")]}'\n\"a string\"",
+            "  \n\t \"a string\"",
+        ] {
+            assert_eq!(check_map_elements(body.as_bytes()), Err(Reason::InvalidMap));
+        }
+        assert_eq!(
+            check_map_elements(r#"{"version":3,"mappings":""}"#.as_bytes()),
+            Ok(())
         );
     }
 }
