@@ -210,9 +210,12 @@ fn endpoint_mirror_read_covers_saved_patterns_and_listed_names() {
         "{}",
         read.sql
     );
-    assert!(read.parameters.iter().any(
-        |(name, value)| name == "project" && value == &Parameter::String("project-a".into())
-    ));
+    assert!(
+        read.parameters
+            .iter()
+            .any(|(name, value)| name == "project"
+                && value == &Parameter::String("project-a".into()))
+    );
 
     let references = References::of_insight(&insight(landing_paths(), json!([]))).unwrap();
     let read = mirror_reads(&references, "project-a")
@@ -250,7 +253,10 @@ fn saved_patterns_apply_unlisted_and_a_saved_non_path_is_refused() {
             .iter()
             .any(|(_, parameter)| parameter == &Parameter::String(value.into()))
     };
-    assert!(bound("/orders/*"), "a live saved pattern must apply unlisted");
+    assert!(
+        bound("/orders/*"),
+        "a live saved pattern must apply unlisted"
+    );
     assert!(!bound("/old/*"), "a tombstoned pattern must not apply");
     // A saved name must be an absolute path, as a listed name must be. It is
     // refused by name rather than skipped.
@@ -1063,7 +1069,12 @@ async fn real_clickhouse_paths_anchors_bounds_collapse_and_cleaning() {
     // A session of its own in project B: project A's live `/orders/*` does not
     // reach it, so its `/orders/5` stays as written.
     assert_eq!(
-        run(&insight(forward(url("/mstart"), 1), json!([])), &b, &reader_b).await,
+        run(
+            &insight(forward(url("/mstart"), 1), json!([])),
+            &b,
+            &reader_b
+        )
+        .await,
         PathsResult {
             nodes: vec![node(0, "/mstart", 1, 0), node(1, "/orders/5", 1, 1)],
             edges: vec![edge((0, "/mstart"), (1, "/orders/5"), 1)],
