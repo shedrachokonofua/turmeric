@@ -622,7 +622,10 @@ fn compile_trends(
         zero_fill.push(fills_zero);
         // Distinct sessions and distinct property values are not additive over
         // actors, so they are reported unscaled.
-        additive.push(matches!(math, Math::Total | Math::UniquePersons | Math::Sum { .. }));
+        additive.push(matches!(
+            math,
+            Math::Total | Math::UniquePersons | Math::Sum { .. }
+        ));
         let event_predicate = if is_virtual {
             derived::matcher_predicate(name, definitions, &identity, &mut parameters)?
         } else {
