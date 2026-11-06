@@ -838,7 +838,10 @@ async fn real_clickhouse_actor_sampling_extrapolates_every_kind() {
     // carry `1 / p`, while an unscaled input (distinct sessions) is a sample count.
     for (text, series, expected) in formula_cases() {
         let exact = run(&formula(text, series.clone()), &project, &reader).await;
-        assert!(estimate_of(&exact).is_none(), "{text}: an omitted factor is exact");
+        assert!(
+            estimate_of(&exact).is_none(),
+            "{text}: an omitted factor is exact"
+        );
         expect_formula(&exact, &events, &everyone, 1.0, expected);
         let sampled = run(
             &with_factor(formula(text, series), Some(FACTOR)),
@@ -917,7 +920,11 @@ async fn check_boundary(admin: &clickhouse::Client, url: &str, factor: f64, kept
         .unwrap_or_else(|| panic!("factor {factor}: sampled result has no estimate"))
         .clone();
     assert_eq!(estimate.kept_slots, kept, "factor {factor}: kept slots");
-    assert_close("effective factor", estimate.effective_factor, kept as f64 / 1_000_000.0);
+    assert_close(
+        "effective factor",
+        estimate.effective_factor,
+        kept as f64 / 1_000_000.0,
+    );
     let QueryResult::Trends(trends) = result else {
         panic!("trends")
     };

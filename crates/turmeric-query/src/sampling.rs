@@ -64,7 +64,10 @@ pub(crate) fn kept_placeholder() -> String {
 /// additive series under sampling. The multiplication is exact for counts
 /// below 2^53, so the single division is the only rounding.
 pub(crate) fn extrapolate_sql(aggregate: &str) -> String {
-    format!("(toFloat64({aggregate}) * {SAMPLE_SLOTS} / {})", kept_placeholder())
+    format!(
+        "(toFloat64({aggregate}) * {SAMPLE_SLOTS} / {})",
+        kept_placeholder()
+    )
 }
 
 /// What the caller asked for, and what the predicate actually kept.
@@ -94,8 +97,7 @@ impl SamplingEstimate {
         if !(factor > 0.0 && factor < 1.0) {
             return None;
         }
-        let kept_slots =
-            ((factor * SAMPLE_SLOTS as f64).round() as u64).clamp(1, SAMPLE_SLOTS - 1);
+        let kept_slots = ((factor * SAMPLE_SLOTS as f64).round() as u64).clamp(1, SAMPLE_SLOTS - 1);
         Some(Self {
             requested_factor: factor,
             effective_factor: kept_slots as f64 / SAMPLE_SLOTS as f64,
@@ -109,7 +111,10 @@ impl SamplingEstimate {
     /// result fields are integers, so the rounding is the only estimate error
     /// beyond sampling itself.
     pub fn scale_count(&self, count: u64) -> u64 {
-        let scaled = round_div(count as u128 * SAMPLE_SLOTS as u128, self.kept_slots as u128);
+        let scaled = round_div(
+            count as u128 * SAMPLE_SLOTS as u128,
+            self.kept_slots as u128,
+        );
         u64::try_from(scaled).unwrap_or(u64::MAX)
     }
 

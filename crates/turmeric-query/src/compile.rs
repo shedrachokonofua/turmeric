@@ -592,13 +592,12 @@ fn compile_trends(
         // Additive counts are extrapolated here, in SQL, so a formula and a
         // cumulative total read estimates. Distinct sessions and distinct
         // property values are not additive over actors and stay unscaled.
-        let aggregation = if sampled
-            && matches!(math, Math::Total | Math::UniquePersons | Math::Sum { .. })
-        {
-            crate::sampling::extrapolate_sql(&aggregation)
-        } else {
-            aggregation
-        };
+        let aggregation =
+            if sampled && matches!(math, Math::Total | Math::UniquePersons | Math::Sum { .. }) {
+                crate::sampling::extrapolate_sql(&aggregation)
+            } else {
+                aggregation
+            };
         let event_predicate = if is_virtual {
             derived::matcher_predicate(name, definitions, &identity, &mut parameters)?
         } else {
