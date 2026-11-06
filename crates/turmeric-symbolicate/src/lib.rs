@@ -1394,9 +1394,15 @@ mod tests {
     #[test]
     fn owned_string_check_counts_file_and_metro_paths() {
         let file = |len: usize| {
-            format!(r#"{{"version":3,"file":"{}","mappings":""}}"#, "f".repeat(len))
+            format!(
+                r#"{{"version":3,"file":"{}","mappings":""}}"#,
+                "f".repeat(len)
+            )
         };
-        assert_eq!(check_map_elements(file(MAX_OWNED_STRING_BYTES).as_bytes()), Ok(()));
+        assert_eq!(
+            check_map_elements(file(MAX_OWNED_STRING_BYTES).as_bytes()),
+            Ok(())
+        );
         assert_eq!(
             check_map_elements(file(MAX_OWNED_STRING_BYTES + 1).as_bytes()),
             Err(Reason::OversizedMap)
@@ -1407,7 +1413,10 @@ mod tests {
                 "m".repeat(len)
             )
         };
-        assert_eq!(check_map_elements(metro(MAX_OWNED_STRING_BYTES).as_bytes()), Ok(()));
+        assert_eq!(
+            check_map_elements(metro(MAX_OWNED_STRING_BYTES).as_bytes()),
+            Ok(())
+        );
         assert_eq!(
             check_map_elements(metro(MAX_OWNED_STRING_BYTES + 1).as_bytes()),
             Err(Reason::OversizedMap)
