@@ -21,9 +21,9 @@ const MAX_PATH_STEPS: u32 = 20;
 /// Most cleaning rules, and most endpoint patterns, one path may name.
 const MAX_PATH_RULES: usize = 32;
 /// Most a cleaning chain may multiply a page label by, the product of its rules'
-/// growth factors (see `check_cleaning`). Bounds the work a label costs before any
-/// budget check runs: a label of n bytes cleans to at most (n+1) times this.
-const MAX_CLEANING_EXPANSION: u64 = 1024;
+/// growth factors (see `check_cleaning`). With the cleaning input cap this bounds
+/// the bytes one row's label can reach before any budget check runs.
+const MAX_CLEANING_EXPANSION: u64 = 64;
 /// Compiled-size cap for a cleaning regex, far above what a path rule needs.
 const REGEX_SIZE_LIMIT: usize = 1 << 20;
 
@@ -311,13 +311,19 @@ fn check_cleaning(index: usize, rule: &PathCleaning) -> Result<u64, InsightError
             });
         }
     }
-    // An empty match puts the alias in each of a label's n+1 gaps, so a rule
-    // that can match empty grows a label to at most (n+1)(alias+1) - 1 bytes.
-    // A match of one byte or more keeps at most the alias length per matched
-    // byte, so its factor is the alias length, or one when that is shorter.
-    let alias = rule.alias.len() as u64;
-    let empty = can_match_empty(index, &rule.pattern)?;
-    Ok(if empty { alias + 1 } else { alias.max(1) })
+    // A reference copies the whole capture, up to the whole match, so it costs
+    // a full input length per match, while a literal alias byte costs one. A
+    // pattern whose matches need m bytes makes at most len/m matches per label;
+    // one that can match empty puts its output in each of len+1 gaps instead.
+    let references = references.len() as u64;
+    let literals = rule.alias.len() as u64 - 2 * references;
+    let (empty, min_match) = pattern_shape(index, &rule.pattern)?;
+    let factor = if empty {
+        literals + references.max(1)
+    } else {
+        literals.div_ceil(min_match) + references + 1
+    };
+    Ok(factor.max(1))
 }
 
 /// Checks a cleaning pattern against the RE2 subset (`re2`), then compiles it
@@ -339,10 +345,11 @@ fn check_path_pattern(index: usize, pattern: &str) -> Result<u32, InsightError> 
     Ok(groups)
 }
 
-/// Whether a cleaning pattern can match the empty string, read from its parsed
-/// form. A pattern with no minimum length matches nothing, and is reported as
-/// able to match empty: the conservative answer for the growth bound.
-fn can_match_empty(index: usize, pattern: &str) -> Result<bool, InsightError> {
+/// Whether a cleaning pattern can match the empty string, and the least bytes
+/// one of its matches needs, read from its parsed form. A pattern with no
+/// minimum length matches nothing, and is reported as able to match empty: the
+/// conservative answer for the growth bound.
+fn pattern_shape(index: usize, pattern: &str) -> Result<(bool, u64), InsightError> {
     let invalid = |detail: String| InsightError::PathPattern {
         index,
         pattern: pattern.to_owned(),
@@ -351,7 +358,10 @@ fn can_match_empty(index: usize, pattern: &str) -> Result<bool, InsightError> {
     let hir = regex_syntax::Parser::new()
         .parse(pattern)
         .map_err(|error| invalid(error.to_string()))?;
-    Ok(hir.properties().minimum_len().is_none_or(|len| len == 0))
+    Ok(match hir.properties().minimum_len() {
+        None | Some(0) => (true, 0),
+        Some(len) => (false, len as u64),
+    })
 }
 
 /// The group numbers ClickHouse's replacement names, or `None` when the alias

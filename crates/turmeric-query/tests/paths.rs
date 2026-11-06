@@ -543,22 +543,24 @@ fn validation_bounds_steps_rules_and_regexes_as_re2() {
         paths["cleaning"] = rules;
         code(paths)
     };
-    let long = "A".repeat(1024);
     let dot = |alias: &str| json!({"pattern": ".", "alias": alias});
     let empty_match = |alias: &str| json!({"pattern": "x*", "alias": alias});
+    let whole = |refs: usize| json!({"pattern": "(.*)", "alias": "\\0".repeat(refs)});
+    assert_eq!(chain(json!([dot(&"A".repeat(63))])), "valid");
+    assert_eq!(chain(json!([dot(&"A".repeat(64))])), "path-expansion");
+    assert_eq!(chain(json!([dot(&"A".repeat(1024))])), "path-expansion");
+    assert_eq!(chain(json!(vec![empty_match("A"); 6])), "valid");
+    assert_eq!(chain(json!(vec![empty_match("A"); 7])), "path-expansion");
+    assert_eq!(chain(json!([whole(4), whole(4)])), "valid");
+    assert_eq!(chain(json!([whole(32), whole(33)])), "path-expansion");
     assert_eq!(
         chain(json!([
-            dot(long.as_str()),
-            dot(long.as_str()),
-            dot(long.as_str())
+            {"pattern": "/user/([^/]+)", "alias": "/user/:id"},
+            {"pattern": "/order/([^/]+)/item/([^/]+)", "alias": "/order/:id/item/:id"}
         ])),
-        "path-expansion"
+        "valid",
+        "the documented cleaning example stays inside the bound"
     );
-    assert_eq!(chain(json!([dot(long.as_str())])), "valid");
-    assert_eq!(chain(json!([empty_match(long.as_str())])), "path-expansion");
-    assert_eq!(chain(json!(vec![empty_match("A"); 11])), "path-expansion");
-    assert_eq!(chain(json!(vec![empty_match("A"); 10])), "valid");
-    assert_eq!(chain(json!(vec![dot("A"); 32])), "valid");
 }
 
 #[tokio::test]
@@ -1325,6 +1327,41 @@ async fn label_budget_refuses_an_over_budget_result() {
             .contains("path result exceeds the label byte budget"),
         "{error}"
     );
+}
+
+#[tokio::test]
+async fn an_over_long_page_label_fails_before_cleaning() {
+    let clickhouse_url = match std::env::var("TURMERIC_CLICKHOUSE_URL") {
+        Ok(value) => value,
+        Err(_) if std::env::var("TURMERIC_REQUIRE_SERVICES").as_deref() == Ok("1") => {
+            panic!("ClickHouse required")
+        }
+        Err(_) => return,
+    };
+    let _services = SERVICES.lock().await;
+    let admin = turmeric_store::client(&clickhouse_url, "default", "");
+    let Some(control) = support::migration_control().await else {
+        return;
+    };
+    turmeric_store::migrate(&admin, &control).await.unwrap();
+    let (a, reader) = provision(&admin, &clickhouse_url, "paths-long").await;
+    // One pageview past the cleaning input cap: the chain must fail the query
+    // rather than read a megabyte label into its replacements.
+    let mut rows = project_a_base(&a);
+    rows.push(page(&a, "long", 99, &"a".repeat(1025), 5));
+    seed(&admin, &rows).await;
+    let compiled = compile_resolved(
+        &reader,
+        &insight(forward(url("/"), 3), user_cleaning()),
+        context(&a),
+    )
+    .await
+    .unwrap();
+    let error = compiled
+        .execute(&reader)
+        .await
+        .expect_err("a pageview past the cleaning input limit fails the query");
+    assert!(error.to_string().contains("cleaning input limit"), "{error}");
 }
 
 /// Pageview totals over the window the path tests read: a plain scan of the

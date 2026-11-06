@@ -2201,11 +2201,18 @@ no native surface yet; a native descriptor never weakens or widens it.
   and the cleaning rules then run over that label in order: each replaces every
   match of its RE2 pattern with its alias, on page paths and on endpoint labels
   alike. Patterns and aliases are bound parameters, and `\1`..`\9` name capturing
-  groups the pattern defines. A label of n bytes cleans to at most (n+1) times the
-  product of the rules' growth factors, and that product must be at most 1024: a
-  rule's factor is its alias length (at least 1) when its pattern cannot match the
-  empty string, and its alias length plus one when it can. A larger product is
-  refused as `path-expansion` before any query runs.
+  groups the pattern defines. A rule's growth factor is what its replacement can
+  multiply a label by: its alias's literal bytes cost one output byte per match,
+  and each reference copies the whole capture, up to the whole match, so it costs
+  a full input length per match. A pattern whose matches need at least m bytes
+  makes at most len/m matches in a label of len bytes, so its factor is the
+  literal bytes divided by m (rounded up), plus the references, plus one; a
+  pattern that can match the empty string instead counts its literal bytes plus
+  its references (at least one). The product of the rules' factors must be at
+  most 64, or the insight is refused as `path-expansion` before any query runs.
+  At query time the chain reads at most 1024 bytes of each label: a pageview
+  whose path (or matched endpoint pattern) is longer fails the query, so one
+  cleaned label is at most 64 times 1025 bytes.
   Validation (`validate`, before any query) refuses an empty pattern and any pattern
   outside the RE2 subset in `crates/turmeric-query/src/re2.rs`: the `x`, `u` and `R`
   flags; `\u` and `\U` escapes; `\<` and `\>`, which RE2 reads as literal `<` and `>`;

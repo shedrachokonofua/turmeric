@@ -24,6 +24,11 @@ const MAX_PATH_ROWS: u64 = 100_000;
 /// labels and fails past the bound, so a tail of huge pathnames cannot grow
 /// the response — and the decoder's copy of it — without limit.
 const MAX_PATH_LABEL_BYTES: u64 = 256 * 1024;
+/// Most bytes a cleaning chain reads of one label. A pageview path (or matched
+/// endpoint pattern) longer than this fails the query, so the chain's work per
+/// row is its expansion bound times this cap, not times an ingested megabyte
+/// string.
+const MAX_CLEANING_INPUT_BYTES: u64 = 1024;
 
 /// One step of a path, at its position. Position zero is the anchor run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -290,14 +295,9 @@ fn point_predicate(
 }
 
 /// The label of a `$pageview` step. The first endpoint pattern that matches the
-/// raw path names it. The cleaning rules then apply in order, each to the whole
-/// label, and every match is replaced.
-fn page_label(
-    endpoints: &[Endpoint],
-    cleaning: &[PathCleaning],
-    parameters: &mut Vec<(String, Parameter)>,
-) -> String {
-    let mut label = if endpoints.is_empty() {
+/// raw path names it.
+fn page_base(endpoints: &[Endpoint], parameters: &mut Vec<(String, Parameter)>) -> String {
+    if endpoints.is_empty() {
         "page_path".to_owned()
     } else {
         let branches = endpoints
@@ -311,7 +311,22 @@ fn page_label(
             })
             .collect::<Vec<_>>();
         format!("ifNull(multiIf({}, NULL), page_path)", branches.join(", "))
-    };
+    }
+}
+
+/// The label the cleaning rules run over: the base capped at
+/// `MAX_CLEANING_INPUT_BYTES`, then every rule in order, each over the whole
+/// previous label. The cap is what bounds the chain's work per row; a longer
+/// pageview fails the query at the guard in `compile_paths`.
+fn page_label(
+    base: &str,
+    cleaning: &[PathCleaning],
+    parameters: &mut Vec<(String, Parameter)>,
+) -> String {
+    if cleaning.is_empty() {
+        return base.to_owned();
+    }
+    let mut label = format!("substr({base}, 1, {{cleaning_input:UInt64}})");
     for rule in cleaning {
         let pattern = bind(parameters, Parameter::String(rule.pattern.clone()));
         let alias = bind(parameters, Parameter::String(rule.alias.clone()));
@@ -360,7 +375,11 @@ fn compile_paths(
     let filters = predicates(&insight.filters, &identity, &mut parameters)?;
     let source = plan.source(&identity, &mut parameters)?;
     let endpoints = applied_endpoints(paths, definitions)?;
-    let label = page_label(&endpoints, &paths.cleaning, &mut parameters);
+    let base = page_base(&endpoints, &mut parameters);
+    let label = page_label(&base, &paths.cleaning, &mut parameters);
+    if !paths.cleaning.is_empty() {
+        parameters.push(("cleaning_input".to_owned(), Parameter::UInt64(MAX_CLEANING_INPUT_BYTES)));
+    }
     let anchor = point_predicate(anchor_point, definitions, &mut parameters)?;
     let has_stop = stop_point.is_some();
     let stop_flag = match stop_point {
@@ -377,10 +396,18 @@ fn compile_paths(
     // string `$pathname` is that path; every other event, including the SDK's
     // own `$` events, is its name. A pageview without a path is not a step.
     let pages = format!(
-        "SELECT session_id, ts, uuid, event, JSONExtractString(properties, '$pathname') AS page_path FROM {source} WHERE ts >= {since} AND ts < {until} AND session_id != '' AND (event != '$pageview' OR JSONType(properties, '$pathname') = 'String'){filters}"
+        "SELECT session_id, ts, uuid, event, JSONExtractString(properties, '$pathname') AS page_path, {base} AS page_base FROM {source} WHERE ts >= {since} AND ts < {until} AND session_id != '' AND (event != '$pageview' OR JSONType(properties, '$pathname') = 'String'){filters}"
     );
+    // The guard reads the raw base, before any replacement, and fails the query
+    // on a label past the cleaning input cap. The chain itself reads the capped
+    // base, so its per-row work is bounded whatever the evaluation order.
+    let guard = if paths.cleaning.is_empty() {
+        String::new()
+    } else {
+        "throwIf(event = '$pageview' AND length(page_base) > {cleaning_input:UInt64}, 'path label exceeds the 1024-byte cleaning input limit; add filters') AS label_over_limit, ".to_owned()
+    };
     let steps = format!(
-        "SELECT session_id, ts, uuid, if(event = '$pageview', {label}, event) AS step_label, if({anchor}, 1, 0) AS anchor_flag, {stop_flag} AS stop_flag FROM (\n{pages}\n)"
+        "SELECT session_id, ts, uuid, {guard}if(event = '$pageview', {label}, event) AS step_label, if({anchor}, 1, 0) AS anchor_flag, {stop_flag} AS stop_flag FROM (\n{pages}\n)"
     );
     // Consecutive equal labels become one run. `new_run` marks where a run
     // starts, and the running sum numbers the runs from one per session.
