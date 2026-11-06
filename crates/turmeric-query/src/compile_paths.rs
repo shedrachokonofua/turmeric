@@ -395,19 +395,21 @@ fn compile_paths(
     // Guarded events of the window, each one a step. A `$pageview` with a
     // string `$pathname` is that path; every other event, including the SDK's
     // own `$` events, is its name. A pageview without a path is not a step.
-    let pages = format!(
-        "SELECT session_id, ts, uuid, event, JSONExtractString(properties, '$pathname') AS page_path, {base} AS page_base FROM {source} WHERE ts >= {since} AND ts < {until} AND session_id != '' AND (event != '$pageview' OR JSONType(properties, '$pathname') = 'String'){filters}"
-    );
     // The guard reads the raw base, before any replacement, and fails the query
-    // on a label past the cleaning input cap. The chain itself reads the capped
-    // base, so its per-row work is bounded whatever the evaluation order.
-    let guard = if paths.cleaning.is_empty() {
+    // on a label past the cleaning input cap. It lives in the page scan's WHERE:
+    // an unused SELECT column would be eliminated before its throwIf ran. The
+    // chain itself reads the capped base, so its per-row work is bounded
+    // whatever the evaluation order.
+    let input_guard = if paths.cleaning.is_empty() {
         String::new()
     } else {
-        "throwIf(event = '$pageview' AND length(page_base) > {cleaning_input:UInt64}, 'path label exceeds the 1024-byte cleaning input limit; add filters') AS label_over_limit, ".to_owned()
+        " AND (length(page_base) <= {cleaning_input:UInt64} OR throwIf(length(page_base) > {cleaning_input:UInt64}, 'path label exceeds the 1024-byte cleaning input limit; add filters') = 1)".to_owned()
     };
+    let pages = format!(
+        "SELECT session_id, ts, uuid, event, JSONExtractString(properties, '$pathname') AS page_path, {base} AS page_base FROM {source} WHERE ts >= {since} AND ts < {until} AND session_id != '' AND (event != '$pageview' OR JSONType(properties, '$pathname') = 'String'){filters}{input_guard}"
+    );
     let steps = format!(
-        "SELECT session_id, ts, uuid, {guard}if(event = '$pageview', {label}, event) AS step_label, if({anchor}, 1, 0) AS anchor_flag, {stop_flag} AS stop_flag FROM (\n{pages}\n)"
+        "SELECT session_id, ts, uuid, if(event = '$pageview', {label}, event) AS step_label, if({anchor}, 1, 0) AS anchor_flag, {stop_flag} AS stop_flag FROM (\n{pages}\n)"
     );
     // Consecutive equal labels become one run. `new_run` marks where a run
     // starts, and the running sum numbers the runs from one per session.
