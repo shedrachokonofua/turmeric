@@ -198,7 +198,7 @@ impl ProjectSettings {
                 .map_err(|_| invalid(format!("project settings {name} is too large")))?;
         }
         for (index, filter) in self.test_account_filters.iter().enumerate() {
-            if let Err(error) = turmeric_query::validate_property_filter(filter) {
+            if let Err(error) = turmeric_query::validate_test_account_filter(filter) {
                 return Err(invalid(format!(
                     "project settings test_account_filters[{index}] {error}"
                 )));

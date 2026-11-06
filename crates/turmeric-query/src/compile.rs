@@ -435,7 +435,7 @@ pub fn compile_with(
 ) -> Result<Compiled, InsightError> {
     crate::validate(insight)?;
     let identity = context.validate()?;
-    let references = References::of_insight(insight)?;
+    let references = References::of_insight(insight, context.test_account_filters)?;
     let plan = derived::DerivedPlan::build(&references, definitions)?;
     match &insight.insight {
         InsightKind::Trends(trends) => {

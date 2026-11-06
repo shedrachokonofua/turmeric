@@ -1,19 +1,23 @@
 //! Bot taxonomy (spec §7, §11).
 //!
-//! One event is automated when any stored input says so:
+//! Ingest owns every input here. It drops a client's `$bot`, `$device_type` and
+//! `$raw_user_agent` before it classifies, then writes:
 //!
-//! - `$bot` is the boolean flag ingest writes for a new row.
-//! - `$device_type` is `bot`, which ingest already writes when woothee
-//!   classifies the User-Agent as a crawler.
-//! - `$raw_user_agent` matches a known crawler or headless signature. Ingest
-//!   stores the raw agent only for a row this taxonomy classifies, so a human
-//!   agent is not persisted. Query time still matches the property when an
-//!   older row has it.
+//! - `$bot`: the boolean for every new row. It is true when the User-Agent
+//!   matches [`SIGNATURES`] or woothee reports the crawler category.
+//! - `$device_type`: the woothee category only. A crawler is `bot`.
+//! - `$raw_user_agent`: the agent, stored only for a row classified automated,
+//!   as evidence. No query reads it.
 //!
-//! Rows ingested before `$bot` existed have neither flag. Their `$device_type`
-//! still marks woothee crawlers, and a stored `$raw_user_agent` is matched
-//! here, so those rows classify at query time without a backfill. A client
-//! cannot set `$bot`: ingest overwrites it.
+//! Query time reads `$bot` and `$device_type`, and nothing else. A row with
+//! neither property is not automated.
+//!
+//! Rows ingested before `$bot` existed have no flag and no stored agent. Their
+//! `$device_type` still marks woothee crawlers, so they classify without a
+//! backfill. A headless browser that woothee reported as desktop has no
+//! remaining evidence, so it stays a human row. A client's pre-change
+//! `$device_type` was not overwritten by ingest, so a pre-change row cannot be
+//! told apart from a client's own mark.
 //!
 //! The SDK's `$lib` names the capture library, not automation, and is not a
 //! taxonomy input.

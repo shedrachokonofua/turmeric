@@ -103,30 +103,20 @@ fn audience(insight: &Insight, test_accounts: &[PropertyFilter], identity: &str,
 
 /// The bot taxonomy as a ClickHouse predicate over one event row.
 ///
-/// `$bot` is the flag ingest writes. Rows stored before that flag still
-/// classify: `$device_type = bot` is the woothee crawler mark, and
-/// `$raw_user_agent` matches the same closed signature list. A missing
-/// property is not a bot.
+/// `$bot` is the flag ingest writes for every new row. Rows stored before that
+/// flag keep only their woothee `$device_type`, and `bot` marks a crawler. The
+/// stored agent is evidence only, so it is not read here. A missing property
+/// is not a bot.
 fn bot_predicate(parameters: &mut Vec<(String, Parameter)>) -> String {
-    use turmeric_protocol::bots::{
-        BOT_PROPERTY, DEVICE_TYPE_BOT, DEVICE_TYPE_PROPERTY, RAW_USER_AGENT_PROPERTY, SIGNATURES,
-    };
+    use turmeric_protocol::bots::{BOT_PROPERTY, DEVICE_TYPE_BOT, DEVICE_TYPE_PROPERTY};
     let bot = bind(parameters, Parameter::String(BOT_PROPERTY.to_owned()));
     let device_key = bind(parameters, Parameter::String(DEVICE_TYPE_PROPERTY.to_owned()));
     let device_bot = bind(parameters, Parameter::String(DEVICE_TYPE_BOT.to_owned()));
-    let agent_key = bind(parameters, Parameter::String(RAW_USER_AGENT_PROPERTY.to_owned()));
-    let flag = format!("JSONExtractBool(properties, {bot}) AND JSONType(properties, {bot}) = 'Bool'");
+    let flag = format!(
+        "JSONExtractBool(properties, {bot}) AND JSONType(properties, {bot}) = 'Bool'"
+    );
     let device = format!("JSONExtractString(properties, {device_key}) = {device_bot}");
-    let agent = format!("JSONExtractString(properties, {agent_key})");
-    let signatures = SIGNATURES
-        .iter()
-        .map(|signature| {
-            let bound = bind(parameters, Parameter::String((*signature).to_owned()));
-            format!("positionCaseInsensitive({agent}, {bound}) > 0")
-        })
-        .collect::<Vec<_>>()
-        .join(" OR ");
-    format!("({flag}) OR ({device}) OR (JSONType(properties, {agent_key}) = 'String' AND ({signatures}))")
+    format!("({flag}) OR ({device})")
 }
 
 /// OR of the project's test-account filters. An empty list matches nothing,

@@ -162,6 +162,22 @@ pub fn validate_property_filter(filter: &PropertyFilter) -> Result<(), InsightEr
     validate::check_filter(filter)
 }
 
+/// Whether one test-account rule can be applied to every event or person a
+/// query reads. Stricter than [`validate_property_filter`]: group filters are
+/// unsupported, and a person-position `derived:` key is refused by the walker
+/// insight filters use. Refusing both at write time keeps a stored rule from
+/// failing every `filter_test_accounts` query later.
+pub fn validate_test_account_filter(filter: &PropertyFilter) -> Result<(), InsightError> {
+    validate_property_filter(filter)?;
+    if filter.source == FilterSource::Group {
+        return Err(InsightError::Unsupported {
+            feature: "group test-account filters".to_owned(),
+        });
+    }
+    resolve::derived_name(filter.source, &filter.key)?;
+    Ok(())
+}
+
 /// Deserialize and [`validate`].
 pub fn parse(bytes: &[u8]) -> Result<Insight, InsightError> {
     let insight: Insight = serde_json::from_slice(bytes)?;

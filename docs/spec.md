@@ -1353,6 +1353,10 @@ Control resource library prerequisites:
   only when the remote-config document changes, under the project row lock.
   `test_account_filters` is a list of insight `PropertyFilter`s, validated by
   the same operator, value, key and `group_type` rules, and defaults to `[]`.
+  Group-sourced rules and person-position `derived:<name>` keys are refused at
+  save time, because no query can apply them. An event-source `derived:<name>`
+  rule resolves the project's stored definition as an insight filter does, and
+  a name with no definition fails the submit as an unknown definition.
   An invalid list is `application/problem+json` with status 400. Creating or
   patching settings records the filter count in the `project.update` audit
   details next to the timezone. The compiler reads the stored list from the
@@ -1383,6 +1387,8 @@ All document objects reject unknown fields, including raw SQL fields. Action is 
 Property-rule and lookup-table names are derived event-property names, referenced by `derived:<name>` in event-source insight filters, breakdowns and numeric/unique math keys. Raw keys remain unprefixed, including `$` reserved properties. Names are exact, case-sensitive, nonempty strings; the prefix is stripped exactly once. A name shared by a rule and lookup is ambiguous and must be rejected by compilation, not resolved by precedence. Derived references in person/group positions are invalid. Definition expression sources and virtual-event filters accept only raw properties, so derived dependencies and cycles are not permitted. Virtual events and actions are referenced by `virtual_event` and `action` series sources naming the definition; matcher event names remain raw, and a raw `event` series whose name starts with the reserved `virtual:` prefix is rejected with a typed error rather than counted as a raw event. Unknown, deleted, or ambiguous references are compiler errors, never silently treated as raw events/properties or null; deleting a definition does not rewrite saved insights. PUT permits forward/unknown consumers because it validates documents, not saved queries.
 
 **Query-time definition resolution.** `turmeric-query` collects every definition an insight names in one place (`References::of_insight`, covering filters, series, breakdowns and math keys), reads them from the ClickHouse mirrors with `resolve`, and compiles with `compile_with`; `compile_resolved` composes both for callers holding the project's reader client. Every insight kind compiled later MUST add its walkers to `References` and call this path rather than resolving definitions on its own. Each mirror read (`virtual_events`, `property_rules`, `lookup_tables`, and `lookup_rows` inside derived-property expansion) selects the latest version per key with `FINAL`, excludes tombstones (`deleted = 0`) only after that selection, and carries the authenticated project's `project_id = {project:String}` guard on its own leaf; the compiler refuses unguarded mirror sources. Definition names, keys and values are bound parameters; only the closed expression grammar is expanded into compiler-owned SQL text. Resolution is retroactive: a definition version applies to all stored events in the queried range, and mirror reads are eventually consistent (§8.3), not read-your-writes. Failures are typed: `unknown-definition` (no mirror row), `deleted-definition` (latest version is a tombstone), `ambiguous-definition` (a derived name live as both rule and lookup), `invalid-definition` (a mirrored document that fails its kind's validation), `invalid-derived-reference` (person/group position or empty name) and `reserved-event-name`. Derived properties are materialized per event as a `derived_properties` JSON object and read exactly as `properties` is, so they work in filters, breakdowns and math; a null derived value is absent. Number values, including fractional ones, are read as numbers whether ClickHouse types the stored JSON number as `Int64`, `UInt64` or `Double`.
+
+Test-account rules (§10) join the same collection. When an insight sets `filter_test_accounts`, `References::of_insight` also walks the project's stored `test_account_filters`, so an event-source `derived:<name>` rule resolves through the same mirrors as an insight filter. Unapplied rules add no references, so a rule that names a deleted definition does not fail an unrelated query.
 
 Real-service acceptance for this path lives in `crates/turmeric-api/tests/definition_trends_services.rs`. Definitions are PUT through the authenticated API, the mirror worker's poll reconciles them, and the project's provisioned reader compiles and executes Trends. It asserts exact results over events stored before the definitions, for virtual, action, rule and lookup filters and breakdowns, derived math, typed numeric lookups, the `unknown-definition`, `deleted-definition` and `ambiguous-definition` errors, hostile names and values, invalid documents as problem+json, a cross-project token's 404, and project B's same-named definitions never applying to A.
 
@@ -1550,19 +1556,25 @@ Real-service acceptance for this path lives in `crates/turmeric-api/tests/defini
   Types do not coerce (numeric strings and booleans are not numbers); date-time
   comparisons parse RFC3339 strings as UTC instants at millisecond precision.
   Presence means an existing non-null JSON value. Group filters remain
-  explicit unsupported errors, including a group's test-account filter.
+  explicit unsupported errors; a group's test-account filter is refused on save.
   `bots` applies the bot taxonomy at the same guarded event read, for every
-  compiled kind. An event is automated when any stored input says so: `$bot`
-  is the boolean ingest writes for a new row (a client value is overwritten);
-  `$device_type` is `bot`, the mark woothee already stores for a crawler; or
-  `$raw_user_agent` contains a signature from the closed list in
-  `turmeric_protocol::bots::SIGNATURES` (headless and automation clients, plus
-  crawler tokens woothee misses). Ingest stores `$raw_user_agent` only for a
-  row the taxonomy classifies, so a human agent is not persisted. Rows written
-  before `$bot` existed have no flag; their `$device_type` and a stored
-  `$raw_user_agent` still classify at query time, with no backfill. `include`
-  adds no predicate, `exclude` keeps the rows that are not automated, and
-  `only` keeps the rows that are. A missing property is not a bot.
+  compiled kind. Ingest decides each new row from server-owned inputs: it drops
+  any client `$bot`, `$device_type` or `$raw_user_agent`, writes `$bot` as a
+  boolean (true when the User-Agent matches the closed list in
+  `turmeric_protocol::bots::SIGNATURES`, or woothee reports the crawler
+  category), and writes `$device_type` from the User-Agent category alone
+  (`bot` for a crawler). It stores `$raw_user_agent` only for a row it
+  classifies automated, as evidence; no query reads it. At query time an event
+  is automated when `$bot` is true or `$device_type` is `bot`. Rows written
+  before `$bot` existed have no flag and no stored agent, so they classify only
+  by the `$device_type` ingest wrote then: woothee crawlers are caught with no
+  backfill, while a headless browser that woothee reported as desktop has no
+  remaining evidence and stays a human row. Ingest did not overwrite a client
+  `$device_type` before this change, so a pre-change row that a client marked
+  `bot` without a categorized User-Agent cannot be told apart from a real
+  crawler. `include` adds no predicate, `exclude` keeps the rows that are not
+  automated, and `only` keeps the rows that are. A missing property is not a
+  bot.
   `filter_test_accounts` ANDs the negation of the project's stored
   `test_account_filters`, which combine with OR. Person filters use the same
   identity-resolved snapshot as other person filters; event filters read the

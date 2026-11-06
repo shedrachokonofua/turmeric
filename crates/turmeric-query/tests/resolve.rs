@@ -853,7 +853,7 @@ fn every_mirror_and_event_read_is_project_guarded() {
         json!([is("derived:rule", "x"), is("derived:lookup", "y")]),
         json!({"by":"event","key":"derived:lookup"}),
     );
-    let references = References::of_insight(&everything).unwrap();
+    let references = References::of_insight(&everything, &[]).unwrap();
     let reads = mirror_reads(&references, "project-a");
     let tables = reads.iter().map(|read| read.table).collect::<Vec<_>>();
     assert_eq!(
@@ -1051,11 +1051,35 @@ fn virtual_prefixed_raw_event_series_is_a_typed_error() {
         Value::Null,
     );
     assert!(matches!(
-        References::of_insight(&reserved).unwrap_err(),
+        References::of_insight(&reserved, &[]).unwrap_err(),
         InsightError::ReservedEventName { name } if name == "virtual:signup"
     ));
     assert!(matches!(
         compile(&reserved, context("project-a")).unwrap_err(),
         InsightError::ReservedEventName { .. }
     ));
+}
+
+#[test]
+fn test_account_references_are_collected_only_when_applied() {
+    let rules: Vec<turmeric_query::PropertyFilter> =
+        serde_json::from_value(json!([is("derived:team", "core")])).unwrap();
+    let mut applied = insight(
+        event_series("visit", json!({"type":"total"})),
+        json!([]),
+        Value::Null,
+    );
+    applied.filter_test_accounts = true;
+    let references = References::of_insight(&applied, &rules).unwrap();
+    assert!(references.derived.contains("team"));
+    assert_eq!(references.derived.len(), 1);
+
+    // Unapplied rules add nothing, so a deleted definition they name cannot
+    // fail a query that never reads them.
+    let unapplied = insight(
+        event_series("visit", json!({"type":"total"})),
+        json!([]),
+        Value::Null,
+    );
+    assert!(References::of_insight(&unapplied, &rules).unwrap().derived.is_empty());
 }

@@ -276,15 +276,17 @@ fn normalize_event(event: Event, ctx: &EventContext<'_>) -> Option<IngestedEvent
     let trace_id = normalize_hex_id(&props.trace_id.take().unwrap_or_default(), 32);
     let span_id = normalize_hex_id(&props.span_id.take().unwrap_or_default(), 16);
     redact_properties(&mut props);
-    // Request facts win over anything the client sent under the same key,
-    // including a forged `$bot`.
+    // Ingest owns the taxonomy inputs. A client's `$device_type` is dropped, so
+    // only the User-Agent category can set it; the row is then classified from
+    // request facts alone. Request facts also win over a client `$bot`, and a
+    // client `$raw_user_agent` is removed.
+    props.extra.remove(bots::DEVICE_TYPE_PROPERTY);
     props.extra.extend(ctx.request_props.clone());
-    let device_type = props
-        .extra
+    let device_type = ctx
+        .request_props
         .get(bots::DEVICE_TYPE_PROPERTY)
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    let automated = bots::classify(ctx.user_agent, device_type.as_deref());
+        .and_then(Value::as_str);
+    let automated = bots::classify(ctx.user_agent, device_type);
     props
         .extra
         .insert(bots::BOT_PROPERTY.to_owned(), json!(automated));
@@ -823,6 +825,28 @@ mod tests {
         let human = normalize_one(json!({"$bot": true}), None, RequestFacts::default());
         assert_eq!(human.properties["$bot"], json!(false));
         assert!(!human.properties.contains_key("$raw_user_agent"));
+    }
+
+    #[test]
+    fn a_client_device_type_cannot_mark_a_row_automated() {
+        // No User-Agent: only the request can set `$device_type`, so a client's
+        // `bot` is dropped and the row stays human.
+        let forged = normalize_one(json!({"$device_type": "bot"}), None, RequestFacts::default());
+        assert_eq!(forged.properties["$bot"], json!(false));
+        assert!(!forged.properties.contains_key("$device_type"));
+
+        // A browser User-Agent: the request's category replaces the client's.
+        let desktop = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+        let forged = normalize_one(
+            json!({"$device_type": "bot"}),
+            None,
+            RequestFacts {
+                user_agent: Some(desktop),
+                country: None,
+            },
+        );
+        assert_eq!(forged.properties["$device_type"], json!("desktop"));
+        assert_eq!(forged.properties["$bot"], json!(false));
     }
 
     #[test]

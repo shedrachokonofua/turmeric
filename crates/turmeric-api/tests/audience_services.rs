@@ -26,6 +26,7 @@ use turmeric_chaccess::{ReaderFactory, ReaderManifest};
 use turmeric_control::{
     Actor, Control, NewApiToken, NewProject, Project, ProjectSettings, Role, Scope,
 };
+use turmeric_store::definitions::Mirror;
 use uuid::Uuid;
 
 const JOB_WAIT: Duration = Duration::from_secs(60);
@@ -423,12 +424,13 @@ async fn bots_and_test_accounts_filter_the_guarded_event_read() {
         json!({}),
     )
     .await;
-    // Stored before `$bot`: only the stored agent marks it.
+    // Stored before `$bot`, as main wrote it: woothee reports headless as
+    // desktop and no agent was kept, so no stored input marks it.
     insert(
         &world.admin,
         &a.ch,
         "legacy-headless",
-        json!({"$raw_user_agent": HEADLESS}),
+        json!({"$device_type": "desktop"}),
         json!({}),
     )
     .await;
@@ -445,7 +447,7 @@ async fn bots_and_test_accounts_filter_the_guarded_event_read() {
             json!({"$bot": true, "$raw_user_agent": HEADLESS}),
         ),
         ("legacy-crawler", json!({"$device_type": "bot"})),
-        ("legacy-headless", json!({"$raw_user_agent": HEADLESS})),
+        ("legacy-headless", json!({"$device_type": "desktop"})),
     ] {
         insert(&world.admin, &b.ch, person, properties, ada.clone()).await;
     }
@@ -461,8 +463,9 @@ async fn bots_and_test_accounts_filter_the_guarded_event_read() {
     let readers = readers(&world, &[&a, &b]).await;
     let server = start(&world, readers).await;
 
-    // Bot modes: include keeps all six, exclude keeps the two humans, only
-    // keeps the four automated rows. B's six rows classify the same way.
+    // Bot modes: include keeps all six, exclude keeps the three humans, only
+    // keeps the three automated rows. The pre-`$bot` headless row carries no
+    // evidence, so it stays human in A and B alike.
     assert_eq!(count(&server, &a, &trends(None, false)).await, 6.0);
     assert_eq!(
         count(&server, &a, &trends(Some("include"), false)).await,
@@ -470,12 +473,12 @@ async fn bots_and_test_accounts_filter_the_guarded_event_read() {
     );
     assert_eq!(
         count(&server, &a, &trends(Some("exclude"), false)).await,
-        2.0
+        3.0
     );
-    assert_eq!(count(&server, &a, &trends(Some("only"), false)).await, 4.0);
+    assert_eq!(count(&server, &a, &trends(Some("only"), false)).await, 3.0);
     assert_eq!(
         count(&server, &b, &trends(Some("exclude"), false)).await,
-        2.0
+        3.0
     );
 
     // A fresh project's list is empty, so the flag excludes nobody.
@@ -554,6 +557,111 @@ async fn bots_and_test_accounts_filter_the_guarded_event_read() {
     assert_eq!(count(&server, &b, &trends(None, true)).await, 5.0);
     assert_eq!(count(&server, &b, &trends(None, false)).await, 6.0);
     assert_eq!(count(&server, &a, &trends(None, true)).await, 5.0);
+
+    server.finish().await;
+}
+
+/// The stored rule `lower(event.team)`, as the definitions API takes it.
+fn team_lower_rule() -> Value {
+    let key = json!({"source": "event", "key": "team"});
+    let team = json!({"op": "property", "property": key, "value_type": "string"});
+    json!({"expression": {"op": "lower", "value": team}})
+}
+
+/// A test-account rule on `key`: the value is `core`, as an event filter.
+fn team_rule(key: &str) -> Value {
+    json!([{
+        "source": "event",
+        "key": key,
+        "operator": "is",
+        "values": [{"type": "string", "value": "core"}]
+    }])
+}
+
+/// A test-account rule over a derived property reads the project's stored
+/// definition. A rule that cannot be applied is refused when it is saved or
+/// submitted, never run and failed inside ClickHouse.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_account_rules_resolve_derived_definitions() {
+    let Some(world) = world().await else { return };
+    let c = tenant(&world).await;
+    insert(&world.admin, &c.ch, "core-1", json!({"team": "Core"}), json!({})).await;
+    insert(&world.admin, &c.ch, "core-2", json!({"team": "core"}), json!({})).await;
+    insert(&world.admin, &c.ch, "sales", json!({"team": "Sales"}), json!({})).await;
+    insert(&world.admin, &c.ch, "unset", json!({}), json!({})).await;
+
+    let readers = readers(&world, &[&c]).await;
+    let server = start(&world, readers).await;
+
+    // The definitions API stores the rule. The mirror sync makes it readable to
+    // the query path, as the turmeric binary's definition sync does.
+    let stored = send(
+        server.addr,
+        "PUT",
+        &format!("/api/v1/projects/{}/definitions/property-rules/team_lower", c.id),
+        &c.token,
+        &json!({"definition": team_lower_rule(), "rows": {}}).to_string(),
+    )
+    .await;
+    assert_eq!(stored.status, 200, "{}", stored.text());
+    let mut mirror = Mirror::default();
+    mirror.poll(&world.control, &world.admin).await.expect("mirror sync");
+
+    // The rule drops the two core rows only when the insight applies it.
+    let applied = patch_filters(&server, &c, team_rule("derived:team_lower")).await;
+    assert_eq!(applied.status, 204, "{}", applied.text());
+    assert_eq!(count(&server, &c, &trends(None, false)).await, 4.0);
+    assert_eq!(count(&server, &c, &trends(None, true)).await, 2.0);
+
+    // A rule naming no definition is refused at submit with a problem.
+    let missing = patch_filters(&server, &c, team_rule("derived:team_missing")).await;
+    assert_eq!(missing.status, 204, "{}", missing.text());
+    let refused = send(
+        server.addr,
+        "POST",
+        &format!("/api/v1/projects/{}/queries", c.id),
+        &c.token,
+        &trends(None, true).to_string(),
+    )
+    .await;
+    assert_eq!(refused.status, 400, "{}", refused.text());
+    assert_eq!(
+        refused.header("content-type").as_deref(),
+        Some("application/problem+json"),
+        "{}",
+        refused.text()
+    );
+    // Unflagged, the missing name is never read, so the query still runs.
+    assert_eq!(count(&server, &c, &trends(None, false)).await, 4.0);
+
+    // Person and group rules are refused when saved; nothing is stored.
+    let person = json!([{
+        "source": "person",
+        "key": "derived:team_lower",
+        "operator": "is",
+        "values": [{"type": "string", "value": "core"}]
+    }]);
+    let rejected = patch_filters(&server, &c, person).await;
+    assert_eq!(rejected.status, 400, "{}", rejected.text());
+    assert_eq!(
+        rejected.header("content-type").as_deref(),
+        Some("application/problem+json"),
+        "{}",
+        rejected.text()
+    );
+    let group = json!([{
+        "source": "group",
+        "group_type": "company",
+        "key": "name",
+        "operator": "is",
+        "values": [{"type": "string", "value": "acme"}]
+    }]);
+    let rejected = patch_filters(&server, &c, group).await;
+    assert_eq!(rejected.status, 400, "{}", rejected.text());
+    assert_eq!(
+        settings(&server, &c).await["test_account_filters"],
+        team_rule("derived:team_missing")
+    );
 
     server.finish().await;
 }
