@@ -573,9 +573,9 @@ struct Budget {
     sources_count: usize,
 }
 
-/// Keys whose values this pass charges. Each may appear at most once: a repeat would
-/// be charged twice while sourcemap keeps one value.
-const CHARGED_KEYS: [&str; 8] = [
+/// Keys whose values this pass charges or types. Each may appear at most once: a
+/// repeat would be charged twice while sourcemap keeps one value.
+const CHARGED_KEYS: [&str; 13] = [
     "mappings",
     "sourceRoot",
     "sources",
@@ -584,6 +584,11 @@ const CHARGED_KEYS: [&str; 8] = [
     "file",
     "rangeMappings",
     "x_metro_module_paths",
+    "version",
+    "ignoreList",
+    "x_facebook_offsets",
+    "debugId",
+    "debug_id",
 ];
 
 /// Walks the top-level object. Every member costs an element unit. `mappings`,
@@ -624,6 +629,9 @@ impl<'de> Visitor<'de> for RootVisitor<'_> {
                         owned: true,
                     })?,
                 "sections" | "x_facebook_sources" => map.next_value_seed(MustBeNull)?,
+                "version" => map.next_value_seed(NumberValue)?,
+                "ignoreList" | "x_facebook_offsets" => map.next_value_seed(NumbersValue)?,
+                "debugId" | "debug_id" => map.next_value_seed(DebugIdValue)?,
                 _ => map.next_value_seed(Element {
                     budget: &mut *budget,
                     owned: false,
@@ -659,6 +667,9 @@ fn check_segment<E: de::Error>(bytes: usize, fields: usize) -> Result<(), E> {
 /// (`num.to_string()` in sourcemap 9.3.2's decoder), and serde_json writes the
 /// longest i64, u64 or f64 in 24 bytes, such as `-1.7976931348623157e308`.
 const MAX_NUMBER_TEXT_BYTES: usize = 24;
+/// Longest text a debug ID can have (`debugId`, `debug_id`); anything longer is
+/// rejected before sourcemap can quote it in an error.
+const MAX_DEBUG_ID_BYTES: usize = 36;
 
 /// Charges a number of an owned field its text, `MAX_NUMBER_TEXT_BYTES` at most.
 fn charge_number<E: de::Error>(budget: &mut Budget, owned: bool) -> Result<(), E> {
@@ -786,6 +797,10 @@ impl<'de> Visitor<'de> for NamesValue<'_> {
         Ok(())
     }
 
+    fn visit_str<E: de::Error>(self, _: &str) -> Result<(), E> {
+        Err(E::custom("names is not a string"))
+    }
+
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
         let budget = self.0;
         while seq.next_element_seed(Scalar(&mut *budget))?.is_some() {
@@ -854,6 +869,113 @@ impl<'de> Visitor<'de> for Scalar<'_> {
     }
 }
 
+/// The `version` value: sourcemap types it as a number. Its error text quotes the
+/// value it was given, so a string is rejected here with a short message instead of
+/// being escaped into an error.
+struct NumberValue;
+
+impl<'de> DeserializeSeed<'de> for NumberValue {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for NumberValue {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("a number")
+    }
+
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_str<E: de::Error>(self, _: &str) -> Result<(), E> {
+        Err(E::custom("a number is not a string"))
+    }
+}
+
+/// An array of numbers, or nulls, for `ignoreList` and `x_facebook_offsets`. `null`
+/// reads as none.
+struct NumbersValue;
+
+impl<'de> DeserializeSeed<'de> for NumbersValue {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for NumbersValue {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("an array of numbers")
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        while seq.next_element_seed(NumberValue)?.is_some() {}
+        Ok(())
+    }
+
+    fn visit_str<E: de::Error>(self, _: &str) -> Result<(), E> {
+        Err(E::custom("an array of numbers is not a string"))
+    }
+}
+
+/// A debug ID string for `debugId` and `debug_id`. sourcemap keeps only a short form
+/// and quotes anything longer in its error, so the length is bounded before it sees
+/// the value.
+struct DebugIdValue;
+
+impl<'de> DeserializeSeed<'de> for DebugIdValue {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for DebugIdValue {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("a debug ID string")
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<(), E> {
+        if value.len() <= MAX_DEBUG_ID_BYTES {
+            Ok(())
+        } else {
+            Err(E::custom("a debug ID is at most 36 bytes"))
+        }
+    }
+}
+
 /// A value that must be `null`. Anything else is an index or Hermes body,
 /// which sourcemap rejects only after decoding its nested mappings.
 struct MustBeNull;
@@ -875,6 +997,10 @@ impl<'de> Visitor<'de> for MustBeNull {
 
     fn visit_unit<E: de::Error>(self) -> Result<(), E> {
         Ok(())
+    }
+
+    fn visit_str<E: de::Error>(self, _: &str) -> Result<(), E> {
+        Err(E::custom("this value is not a string"))
     }
 }
 
@@ -933,6 +1059,10 @@ impl<'de> Visitor<'de> for SourcesValue<'_> {
 
     fn visit_unit<E: de::Error>(self) -> Result<(), E> {
         Ok(())
+    }
+
+    fn visit_str<E: de::Error>(self, _: &str) -> Result<(), E> {
+        Err(E::custom("sources is not a string"))
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
@@ -1615,5 +1745,25 @@ mod tests {
             check_map_elements(body.as_bytes()),
             Err(Reason::OversizedMap)
         );
+    }
+
+    /// sourcemap types these keys, and its error text quotes the value it was given.
+    /// A string there is rejected here with a short message, so a 16 MiB string is
+    /// never escaped into an error by either pass.
+    #[test]
+    fn typed_keys_reject_strings() {
+        let long = "s".repeat(1024);
+        let body = format!(r#"{{"version":"{long}","mappings":""}}"#);
+        assert_eq!(check_map_elements(body.as_bytes()), Err(Reason::InvalidMap));
+        for key in ["ignoreList", "x_facebook_offsets", "debugId", "debug_id"] {
+            let body = format!(r#"{{"version":3,"{key}":"{long}","mappings":""}}"#);
+            assert_eq!(
+                check_map_elements(body.as_bytes()),
+                Err(Reason::InvalidMap),
+                "{key}"
+            );
+        }
+        let ok = r#"{"version":3,"ignoreList":[0,2],"debugId":"00000000-0000-0000-0000-000000000000","mappings":""}"#;
+        assert_eq!(check_map_elements(ok.as_bytes()), Ok(()));
     }
 }

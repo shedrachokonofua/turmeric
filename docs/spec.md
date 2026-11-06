@@ -695,7 +695,11 @@ crossing one is `oversized_map`:
   at any depth, the root's included, so `names`, `sources`, `sourcesContent` and
   unknown values share one cap. Unknown values are skipped without copies: 149,990
   unknown top-level members and a 15 MB unknown string both measure 74.90 MiB at
-  475,000 separators, the same as 74,995 unknown nested objects, so they add no copy.
+  475,000 separators. The typed keys `version`, `ignoreList`, `x_facebook_offsets`
+  and `debugId`/`debug_id` are checked by type here (a number, arrays of numbers, a
+  debug ID of at most 36 bytes), because the parser's error text quotes a string
+  value in full, escaping each 0x7F byte as six, so a 16 MiB string there would cost
+  about 96 MiB before the parser rejects the body.
 - **475,000 mapping separators**, the `,` and `;` bytes of the top-level
   `mappings`. The pinned parser reserves a `RawToken` per separator before any
   token is valid, so the count is charged first; a segment yields at most one
