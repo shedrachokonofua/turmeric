@@ -1,5 +1,7 @@
 //! Bounded, commit-ordered snapshots for the ClickHouse definition mirror.
 use crate::*;
+use chrono::{DateTime, Utc};
+use serde_json::Value;
 
 /// One parent and all retained lookup keys, from the same SQL snapshot.
 pub struct MirrorDefinition {

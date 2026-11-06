@@ -31,9 +31,9 @@ use anyhow::{Result, ensure};
 use chrono::{DateTime, Days, NaiveDate, NaiveTime, Utc};
 use serde_json::Value;
 use tokio::sync::Mutex;
+use turmeric_protocol::usage::Contribution;
 use turmeric_protocol::warnings::WarningReason;
 use turmeric_protocol::{SubjectKind, wire::Batch};
-use turmeric_store::usage::Contribution;
 use turmeric_token::Claims;
 use uuid::Uuid;
 
@@ -957,34 +957,12 @@ mod tests {
     use turmeric_telemetry::Metrics;
 
     use super::*;
-    use crate::quota::{ReadFuture, Source};
-    use turmeric_store::usage::{DayRange, Evidence, Quota, Usage};
+    use crate::quota::Unlimited;
 
     struct Time(AtomicI64);
     impl Clock for Time {
         fn now(&self) -> DateTime<Utc> {
             DateTime::from_timestamp(self.0.load(Ordering::SeqCst), 0).unwrap()
-        }
-    }
-
-    struct Unlimited;
-    impl Source for Unlimited {
-        fn settings(&self, _: Uuid) -> ReadFuture<'_, Quota> {
-            Box::pin(async { Ok(Quota::default()) })
-        }
-
-        fn evidence<'a>(
-            &'a self,
-            _: &'a str,
-            _: DayRange,
-            _: &'a [Contribution],
-        ) -> ReadFuture<'a, Evidence> {
-            Box::pin(async {
-                Ok(Evidence {
-                    usage: Usage::default(),
-                    visible: vec![],
-                })
-            })
         }
     }
 

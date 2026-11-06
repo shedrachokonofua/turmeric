@@ -6,6 +6,7 @@ use std::sync::Arc;
 use turmeric_control::{Actor, AuditFilter, Control, NewProject, ProjectPatch, ProjectSettings};
 use turmeric_ingest::{batch_quota::Adapter, normalize::RequestFacts, quota::*};
 use turmeric_protocol::SubjectKind;
+use turmeric_store::quota::DatabaseSource;
 use uuid::Uuid;
 
 /// Migrations and the JetStream stream are shared by this binary's tests.
@@ -25,7 +26,9 @@ async fn batch_adapter_real_settings_evidence_and_nats() {
     control.migrate().await.unwrap();
     let clickhouse =
         clickhouse::Client::default().with_url(std::env::var("TURMERIC_CLICKHOUSE_URL").unwrap());
-    turmeric_store::migrate(&clickhouse).await.unwrap();
+    turmeric_store::migrate(&clickhouse, &control)
+        .await
+        .unwrap();
     let client = async_nats::connect(std::env::var("TURMERIC_NATS_URL").unwrap())
         .await
         .unwrap();
@@ -505,7 +508,9 @@ async fn batch_adapter_multichannel_publication_and_partial_outcomes() {
     control.migrate().await.unwrap();
     let clickhouse =
         clickhouse::Client::default().with_url(std::env::var("TURMERIC_CLICKHOUSE_URL").unwrap());
-    turmeric_store::migrate(&clickhouse).await.unwrap();
+    turmeric_store::migrate(&clickhouse, &control)
+        .await
+        .unwrap();
     let client = async_nats::connect(std::env::var("TURMERIC_NATS_URL").unwrap())
         .await
         .unwrap();
@@ -774,7 +779,9 @@ async fn batch_adapter_utc_reset_keeps_late_records_on_their_day() {
     control.migrate().await.unwrap();
     let clickhouse =
         clickhouse::Client::default().with_url(std::env::var("TURMERIC_CLICKHOUSE_URL").unwrap());
-    turmeric_store::migrate(&clickhouse).await.unwrap();
+    turmeric_store::migrate(&clickhouse, &control)
+        .await
+        .unwrap();
     let suffix = Uuid::new_v4().simple().to_string();
     let org = control
         .create_org(&suffix, "Reset", &Actor::Platform)

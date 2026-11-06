@@ -19,10 +19,7 @@ pub async fn emit(state: &AppState, warning: &IngestionWarning) -> anyhow::Resul
         payload.len() <= state.max_payload,
         "warning exceeds NATS payload cap"
     );
-    let js = state
-        .jetstream
-        .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("NATS unavailable"))?;
+    let js = &state.jetstream;
     let mut headers = HeaderMap::new();
     headers.insert(NATS_MESSAGE_ID, warning.message_id());
     js.publish_with_headers(

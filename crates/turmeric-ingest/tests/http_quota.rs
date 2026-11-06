@@ -27,11 +27,14 @@ use turmeric_ingest::{
     handler::{self, AppState},
     normalize::RequestFacts,
     pipeline::{self, Limits, ProjectIdentity},
-    quota::{DatabaseSource, Decision, Evaluator, Outcome, UtcClock},
+    quota::{Decision, Evaluator, Outcome, UtcClock},
     stream::{self, StreamSettings},
 };
 use turmeric_protocol::SubjectKind;
-use turmeric_store::writer::{self, WriterSettings};
+use turmeric_store::{
+    quota::DatabaseSource,
+    writer::{self, WriterSettings},
+};
 use uuid::Uuid;
 
 const ORIGIN: &str = "https://q.test";
@@ -91,7 +94,7 @@ async fn world_with_capacity(
     let control = Control::connect(&database).await.expect("postgres");
     control.migrate().await.expect("postgres schema");
     let clickhouse = turmeric_store::client(&clickhouse_url, "default", "");
-    turmeric_store::migrate(&clickhouse)
+    turmeric_store::migrate(&clickhouse, &control)
         .await
         .expect("clickhouse schema");
     let suffix = Uuid::new_v4().simple().to_string();
@@ -189,7 +192,7 @@ async fn world_with_capacity(
     ));
     let ingest = handler::router(state(
         &projects,
-        Some(js.clone()),
+        js.clone(),
         1024 * 1024,
         metrics.clone(),
         quota.clone(),
@@ -226,7 +229,7 @@ async fn world_with_capacity(
 #[allow(clippy::too_many_arguments)]
 fn state(
     projects: &Arc<ProjectCache>,
-    jetstream: Option<async_nats::jetstream::Context>,
+    jetstream: async_nats::jetstream::Context,
     max_payload: usize,
     metrics: turmeric_telemetry::Metrics,
     quota: Arc<Adapter>,
@@ -264,10 +267,10 @@ fn state(
         metrics,
         objects,
         replay,
-        quota: Some(quota),
-        replay_quota: Some(Arc::new(turmeric_ingest::replay_quota::Adapter::new(
+        quota,
+        replay_quota: Arc::new(turmeric_ingest::replay_quota::Adapter::new(
             evaluator, clock, retention,
-        ))),
+        )),
     }
 }
 

@@ -47,17 +47,6 @@ workflow:
 default:
   image: $CI_REGISTRY_IMAGE/ci:$CI_COMMIT_SHA
   interruptible: true
-  # Runner nodes on this fleet die under long jobs: pipelines 12396 and 12461
-  # lost runtime-budget, then e2e and rust-test, to "Node is not ready" /
-  # "cni plugin not initialized" / "Job failed (system failure)" exit 255
-  # mid-run, with tests passing up to the kill. Retry only those failure
-  # classifications; a script or test failure still fails on its first run.
-  retry:
-    max: 2
-    when:
-      - runner_system_failure
-      - scheduler_failure
-      - unknown_failure
 
 .buildah:
   image: quay.io/buildah/stable:latest
@@ -125,7 +114,18 @@ default:
         - .gitlab-ci.yml
 
 # e2e and runtime-budget run the built server, SDK, UI and edge together.
+# The Kubernetes runner can tear down the build pod mid-job (CNI/pod-sandbox
+# errors, "container not found"), or leave the pod Pending until GitLab drops
+# the job for showing no activity (pipeline 11024: runtime-budget pod Pending
+# for 38 minutes, no test output, not retried). That is infrastructure, not a
+# test result, so retry those failures instead of failing the merge request.
 .on-system:
+  retry:
+    max: 2
+    when:
+      - runner_system_failure
+      - unknown_failure
+      - stuck_or_timeout_failure
   rules:
     - if: $CI_PIPELINE_SOURCE != "merge_request_event"
     - changes:

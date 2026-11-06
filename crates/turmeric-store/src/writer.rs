@@ -516,6 +516,7 @@ pub async fn store(
                         client,
                         settings.projects.pool(),
                         &batch,
+                        &token,
                         retention.retention_days,
                         &settings.metrics,
                     )

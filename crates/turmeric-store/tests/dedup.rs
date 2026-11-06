@@ -5,6 +5,8 @@
 //! tests) these print a skip notice and return. With `TURMERIC_REQUIRE_SERVICES=1`
 //! they panic instead, so CI cannot pass by skipping.
 
+use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_nats::jetstream;
@@ -15,6 +17,10 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::Mutex;
 use turmeric_control::{Actor, Control, NewProject, ProjectSettings, RetentionCache};
+use turmeric_ingest::batch_quota::Adapter;
+use turmeric_ingest::quota::{Clock, Evaluator, Unlimited, UtcClock};
+use turmeric_ingest::replay_quota::Adapter as ReplayAdapter;
+use turmeric_ingest::retention::Retention;
 use turmeric_ingest::stream::{self, StreamSettings};
 use turmeric_protocol::{
     STREAM_NAME, SubjectKind, ingest_subject,
@@ -25,7 +31,17 @@ use turmeric_protocol::{
 use turmeric_store::writer::{self, WriterSettings};
 use uuid::Uuid;
 
+#[path = "support.rs"]
+mod support;
+
 async fn project_retention(project: &str) -> std::sync::Arc<RetentionCache> {
+    project_retention_days(project, RETENTION_DAYS).await
+}
+
+async fn project_retention_days(
+    project: &str,
+    retention_days: u32,
+) -> std::sync::Arc<RetentionCache> {
     let url = std::env::var("TURMERIC_DATABASE_URL").expect("database configured");
     let control = Control::connect(&url).await.expect("connects control");
     control.migrate().await.expect("migrates control");
@@ -46,7 +62,7 @@ async fn project_retention(project: &str) -> std::sync::Arc<RetentionCache> {
                 ch_project_id: project.into(),
                 origins: vec!["https://app.test".into()],
                 settings: ProjectSettings {
-                    retention_days: RETENTION_DAYS,
+                    retention_days,
                     ..Default::default()
                 },
             },
@@ -79,7 +95,7 @@ async fn worker_uses_project_retention_and_dead_letters_unknown_projects() {
         }
     };
     let _serial = STREAM.lock().await;
-    turmeric_store::migrate(&client).await.expect("migrates");
+    migrate(&client).await;
     ensure_stream(&js).await;
     let control = Control::connect(&url).await.expect("connects");
     control.migrate().await.expect("migrates control");
@@ -370,6 +386,17 @@ fn clickhouse_client() -> Option<Client> {
     }
 }
 
+/// Every migration runs under the control-plane advisory lock; the shared
+/// ClickHouse instance is migrated by several test binaries at once.
+async fn migrate(client: &Client) {
+    let control = support::migration_control()
+        .await
+        .expect("TURMERIC_DATABASE_URL is required for ClickHouse migrations");
+    turmeric_store::migrate(client, &control)
+        .await
+        .expect("migrates");
+}
+
 async fn nats_context() -> Option<jetstream::Context> {
     match std::env::var("TURMERIC_NATS_URL") {
         Ok(url) => {
@@ -468,12 +495,8 @@ async fn migrate_twice_succeeds_and_records_each_version_once() {
     let Some(client) = clickhouse_client() else {
         return;
     };
-    turmeric_store::migrate(&client)
-        .await
-        .expect("first migrate");
-    turmeric_store::migrate(&client)
-        .await
-        .expect("second migrate");
+    migrate(&client).await;
+    migrate(&client).await;
     let recorded: Count = client
         .query("SELECT count() AS rows FROM turmeric.schema_migrations FINAL WHERE version = 1")
         .fetch_one()
@@ -487,7 +510,7 @@ async fn inserting_the_same_batch_twice_with_one_token_stores_it_once() {
     let Some(client) = clickhouse_client() else {
         return;
     };
-    turmeric_store::migrate(&client).await.expect("migrates");
+    migrate(&client).await;
     let project = unique_project("twice");
     let batch = batch(&project, "b-1", 3);
     let token = fresh_token();
@@ -506,7 +529,7 @@ async fn a_repeated_token_drops_a_batch_whose_contents_differ() {
     let Some(client) = clickhouse_client() else {
         return;
     };
-    turmeric_store::migrate(&client).await.expect("migrates");
+    migrate(&client).await;
     let project = unique_project("token-only");
     let token = fresh_token();
     turmeric_store::insert_batch(&client, &batch(&project, "t-1", 2), &token, RETENTION_DAYS)
@@ -527,7 +550,7 @@ async fn a_redelivered_stream_message_creates_no_duplicates() {
         return;
     };
     let _serial = STREAM.lock().await;
-    turmeric_store::migrate(&client).await.expect("migrates");
+    migrate(&client).await;
     ensure_stream(&js).await;
     let project = unique_project("redeliver");
     let created_nanos = js
@@ -614,7 +637,7 @@ async fn durable_warnings_survive_retries_without_payload_or_duplicate_rows() {
         return;
     };
     let _serial = STREAM.lock().await;
-    turmeric_store::migrate(&client).await.expect("migrates");
+    migrate(&client).await;
     ensure_stream(&js).await;
     let project = unique_project("warning");
     let database = std::env::var("TURMERIC_DATABASE_URL").expect("database configured");
@@ -623,23 +646,30 @@ async fn durable_warnings_survive_retries_without_payload_or_duplicate_rows() {
         Control::connect(&database).await.expect("connects control"),
     ));
     let metrics = turmeric_telemetry::Metrics::in_memory();
+    let clock: Arc<dyn Clock> = Arc::new(UtcClock);
+    let evaluator = Arc::new(Evaluator::new(Arc::new(Unlimited), clock.clone()));
+    let retention = Arc::new(Retention::new(1 << 20, metrics.clone()));
     let mut state = turmeric_ingest::handler::AppState {
-        limits: std::sync::Arc::new(turmeric_ingest::pipeline::Limits {
+        limits: Arc::new(turmeric_ingest::pipeline::Limits {
             max_raw_bytes: 1024,
             max_decompressed_bytes: 1024,
             max_events_per_batch: 10,
             max_json_depth: 32,
         }),
         projects: projects_cache,
-        jetstream: None,
+        jetstream: js.clone(),
         body_timeout: Duration::from_secs(1),
         max_raw_bytes: 1024,
-        max_payload: 1024,
+        max_payload: 1,
         metrics: metrics.clone(),
         objects: None,
         replay: None,
-        quota: None,
-        replay_quota: None,
+        quota: Arc::new(Adapter::new(
+            evaluator.clone(),
+            clock.clone(),
+            retention.clone(),
+        )),
+        replay_quota: Arc::new(ReplayAdapter::new(evaluator, clock, retention)),
     };
     let warning = turmeric_ingest::warnings::decision(
         project.clone(),
@@ -653,7 +683,7 @@ async fn durable_warnings_survive_retries_without_payload_or_duplicate_rows() {
         turmeric_ingest::warnings::emit(&state, &warning)
             .await
             .is_err(),
-        "a missing NATS connection must fail the decision"
+        "a warning over the wire cap must fail the decision"
     );
     assert_eq!(
         metrics
@@ -664,7 +694,7 @@ async fn durable_warnings_survive_retries_without_payload_or_duplicate_rows() {
 
     // Two attempts of the same logical decision: telemetry counts both, the
     // stream's message id keeps one message, so the worker stores one row.
-    state.jetstream = Some(js.clone());
+    state.max_payload = 1024;
     for _ in 0..2 {
         turmeric_ingest::warnings::emit(&state, &warning)
             .await
@@ -765,7 +795,7 @@ async fn an_undecodable_payload_is_terminated_not_redelivered() {
         return;
     };
     let _serial = STREAM.lock().await;
-    turmeric_store::migrate(&client).await.expect("migrates");
+    migrate(&client).await;
     ensure_stream(&js).await;
     let project = unique_project("garbage");
     let subject = ingest_subject(&project, SubjectKind::Events);
@@ -833,7 +863,7 @@ async fn starting_the_writer_updates_an_existing_consumer_to_its_settings() {
     let Some(client) = clickhouse_client() else {
         return;
     };
-    turmeric_store::migrate(&client).await.expect("migrates");
+    migrate(&client).await;
     let settings = WriterSettings {
         consumer_name: consumer_name.clone(),
         projects: project_retention(&project).await,
@@ -880,7 +910,7 @@ async fn the_writer_stores_a_published_batch_end_to_end() {
         return;
     };
     let _serial = STREAM.lock().await;
-    turmeric_store::migrate(&client).await.expect("migrates");
+    migrate(&client).await;
     ensure_stream(&js).await;
     // The production writer consumes every project from the start of the stream.
     // Earlier service tests leave messages (including large identity batches),
@@ -948,7 +978,7 @@ async fn capture_channels_redeliver_once_and_aggregate_one_session() {
         return;
     };
     let _serial = STREAM.lock().await;
-    turmeric_store::migrate(&client).await.unwrap();
+    migrate(&client).await;
     ensure_stream(&js).await;
     let project = unique_project("capture");
     let fixtures: serde_json::Value =
@@ -1097,8 +1127,8 @@ async fn capture_channels_redeliver_once_and_aggregate_one_session() {
             bytes: 100
         }
     );
-    let range = turmeric_store::usage::DayRange::trailing(Utc::now(), 365).unwrap();
-    let expected = turmeric_store::usage::Usage {
+    let range = turmeric_protocol::usage::DayRange::trailing(Utc::now(), 365).unwrap();
+    let expected = turmeric_protocol::usage::Usage {
         events: 1,
         network_records: 1,
         network_body_bytes: 16,
@@ -1148,11 +1178,11 @@ async fn capture_channels_redeliver_once_and_aggregate_one_session() {
     turmeric_store::insert_batch(&client, &late, &token, 365)
         .await
         .unwrap();
-    let previous = turmeric_store::usage::DayRange {
+    let previous = turmeric_protocol::usage::DayRange {
         start: yesterday,
         end: today,
     };
-    let current = turmeric_store::usage::DayRange {
+    let current = turmeric_protocol::usage::DayRange {
         start: today,
         end: today.succ_opt().unwrap(),
     };
@@ -1201,7 +1231,7 @@ async fn capture_channels_redeliver_once_and_aggregate_one_session() {
             .sessions,
         0
     );
-    let quota = turmeric_store::usage::Quota::from(&ProjectSettings {
+    let quota = turmeric_protocol::usage::Quota::from(&ProjectSettings {
         max_events_per_day: Some(1),
         max_replay_bytes_per_day: Some(120),
         max_network_body_bytes_per_day: Some(10),
@@ -1211,9 +1241,9 @@ async fn capture_channels_redeliver_once_and_aggregate_one_session() {
     assert_eq!(
         quota.exceeded(&today_usage),
         vec![
-            turmeric_store::usage::QuotaLimit::ReplayBytes,
-            turmeric_store::usage::QuotaLimit::NetworkBodyBytes,
-            turmeric_store::usage::QuotaLimit::Events,
+            turmeric_protocol::usage::QuotaLimit::ReplayBytes,
+            turmeric_protocol::usage::QuotaLimit::NetworkBodyBytes,
+            turmeric_protocol::usage::QuotaLimit::Events,
         ]
     );
     assert!(quota.over_quota(&today_usage));
@@ -1235,7 +1265,7 @@ async fn an_unparseable_network_url_does_not_block_or_retry_its_batch() {
         return;
     };
     let _serial = STREAM.lock().await;
-    turmeric_store::migrate(&client).await.unwrap();
+    migrate(&client).await;
     ensure_stream(&js).await;
     let project = unique_project("network-url");
     let fixtures: serde_json::Value =
@@ -1391,7 +1421,7 @@ async fn pageview_events_are_counted_on_the_session_row() {
     let Some(client) = clickhouse_client() else {
         return;
     };
-    turmeric_store::migrate(&client).await.expect("migrates");
+    migrate(&client).await;
     let project = unique_project("pageviews");
     let mut events = batch(&project, "pageviews-1", 6);
     for (i, event) in events.events.iter_mut().enumerate() {
@@ -1429,7 +1459,7 @@ async fn frustration_scores_merge_across_blocks_and_rank_sessions() {
     let Some(client) = clickhouse_client() else {
         return;
     };
-    turmeric_store::migrate(&client).await.unwrap();
+    migrate(&client).await;
     let project = unique_project("frustration");
     for (session, names) in [
         ("calm", vec!["$pageview"]),
@@ -1505,8 +1535,8 @@ async fn identity_links_are_guarded_and_project_scoped() {
         return;
     };
     let _serial = STREAM.lock().await;
-    turmeric_store::migrate(&client).await.unwrap();
-    turmeric_store::migrate(&client).await.unwrap();
+    migrate(&client).await;
+    migrate(&client).await;
     ensure_stream(&js).await;
     let stream = js.get_stream(STREAM_NAME).await.unwrap();
     let created = stream.cached_info().created.unix_timestamp_nanos();
@@ -1645,7 +1675,7 @@ async fn normalized_identified_events_preserve_sdk_aliases_and_person_ids() {
         return;
     };
     let _serial = STREAM.lock().await;
-    turmeric_store::migrate(&client).await.unwrap();
+    migrate(&client).await;
     ensure_stream(&js).await;
     let project = unique_project("normalized-identity");
     let metrics = turmeric_telemetry::Metrics::in_memory();
@@ -1782,6 +1812,632 @@ async fn normalized_identified_events_preserve_sdk_aliases_and_person_ids() {
             &[("reason", "already_person")]
         ),
         2
+    );
+    stream.delete_consumer(&project).await.unwrap();
+}
+
+#[derive(clickhouse::Row, Deserialize)]
+struct PartCount {
+    parts: u64,
+}
+
+async fn active_parts(client: &Client) -> u64 {
+    client
+        .query("SELECT count() AS parts FROM system.parts WHERE table = 'person_distinct_id' AND active")
+        .fetch_one::<PartCount>()
+        .await
+        .expect("counts person_distinct_id parts")
+        .parts
+}
+
+#[derive(clickhouse::Row, Deserialize)]
+struct StoredMapping {
+    version: u64,
+    #[serde(with = "clickhouse::serde::chrono::datetime")]
+    expire_at: DateTime<Utc>,
+}
+
+async fn stored_mapping(client: &Client, project: &str, distinct_id: &str) -> StoredMapping {
+    client
+        .query("SELECT version, expire_at FROM turmeric.person_distinct_id FINAL WHERE project_id = ? AND distinct_id = ?")
+        .bind(project)
+        .bind(distinct_id)
+        .fetch_one::<StoredMapping>()
+        .await
+        .expect("reads the identity mapping")
+}
+
+#[derive(clickhouse::Row, Deserialize)]
+struct LiveMapping {
+    distinct_id: String,
+    person_id: String,
+}
+
+async fn live_mappings(client: &Client, project: &str) -> BTreeMap<String, String> {
+    client
+        .query("SELECT distinct_id, person_id FROM turmeric.person_distinct_id FINAL WHERE project_id = ? AND expire_at > now()")
+        .bind(project)
+        .fetch_all::<LiveMapping>()
+        .await
+        .expect("reads the live identity mappings")
+        .into_iter()
+        .map(|row| (row.distinct_id, row.person_id))
+        .collect()
+}
+
+/// One authenticated 50-event batch takes one project lock, one FINAL read and
+/// one ClickHouse insert. A redelivery rewrites no mapping and adds no part.
+#[tokio::test]
+async fn identity_writes_one_part_per_authenticated_batch() {
+    let (Some(client), Some(js)) = (clickhouse_client(), nats_context().await) else {
+        return;
+    };
+    let _serial = STREAM.lock().await;
+    turmeric_store::migrate(&client).await.unwrap();
+    ensure_stream(&js).await;
+    let project = unique_project("identity-batch");
+    let metrics = turmeric_telemetry::Metrics::in_memory();
+    let settings = WriterSettings {
+        consumer_name: project.clone(),
+        projects: project_retention(&project).await,
+        metrics: metrics.clone(),
+        object_storage: None,
+        symbolicator: test_symbolicator(),
+    };
+    let stream = js.get_stream(STREAM_NAME).await.unwrap();
+    let created = stream.cached_info().created.unix_timestamp_nanos();
+    let subject = ingest_subject(&project, SubjectKind::Events);
+    let consumer = stream
+        .create_consumer(jetstream::consumer::pull::Config {
+            durable_name: Some(project.clone()),
+            filter_subject: subject.clone(),
+            ack_policy: jetstream::consumer::AckPolicy::Explicit,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let mut messages = consumer.messages().await.unwrap();
+
+    let mut payload = batch(&project, &project, 1);
+    payload.token_user = Some("u1".into());
+    let mut base = payload.events[0].clone();
+    // Fractional seconds exercise the second-precision expire_at column.
+    base.ts = "2026-10-20T12:00:00.123Z".parse::<DateTime<Utc>>().unwrap();
+    base.client_ts = base.ts;
+    let mut events = Vec::with_capacity(50);
+    for i in 0..50 {
+        let mut event = base.clone();
+        event.uuid = Uuid::new_v4();
+        event.event = "click".into();
+        event.distinct_id = "u1".into();
+        event.properties.clear();
+        match i {
+            20 => event
+                .properties
+                .insert("$edge_anon_distinct_id".into(), json!("guest")),
+            21 => {
+                event
+                    .properties
+                    .insert("$process_person_profile".into(), json!(false));
+                event
+                    .properties
+                    .insert("$edge_anon_distinct_id".into(), json!("ignored"))
+            }
+            22 => event
+                .properties
+                .insert("$edge_anon_distinct_id".into(), json!("u1")),
+            30..=39 => event
+                .properties
+                .insert("$edge_anon_distinct_id".into(), json!("anon-30")),
+            _ => event
+                .properties
+                .insert("$edge_anon_distinct_id".into(), json!(format!("anon-{i}"))),
+        };
+        events.push(event);
+    }
+    payload.events = events;
+    assert_eq!(payload.events.len(), 50);
+    let payload_bytes = serde_json::to_vec(&payload).unwrap();
+    js.publish(subject.clone(), payload_bytes.clone().into())
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+    let message = messages.next().await.unwrap().unwrap();
+
+    let before = active_parts(&client).await;
+    assert_eq!(
+        writer::store(&client, &settings, created, &message)
+            .await
+            .unwrap(),
+        writer::Disposition::Ack
+    );
+    let after = active_parts(&client).await;
+    assert!(
+        after <= before + 1,
+        "50 events must add at most one person_distinct_id part: {before} -> {after}"
+    );
+    assert_eq!(
+        metrics
+            .snapshot()
+            .counter("turmeric.identity.rejected", &[("reason", "placeholder")]),
+        1
+    );
+    let first = stored_mapping(&client, &project, "u1").await;
+    assert_eq!(
+        first.expire_at,
+        "2027-10-20T12:00:00Z".parse::<DateTime<Utc>>().unwrap(),
+        "expiry is written at the column's second precision"
+    );
+
+    // Redelivery: the events insert is deduplicated and every mapping already
+    // has its target and enough expiry, so identity writes nothing.
+    assert_eq!(
+        writer::store(&client, &settings, created, &message)
+            .await
+            .unwrap(),
+        writer::Disposition::Ack
+    );
+    let redelivered = active_parts(&client).await;
+    assert!(
+        redelivered <= before + 1,
+        "a redelivered batch must not add a person_distinct_id part: {before} -> {redelivered}"
+    );
+    message.ack().await.unwrap();
+
+    // A fresh message with the same payload has a different stream token, so
+    // ClickHouse cannot hide a redundant insert by deduplication. The identity
+    // skip must still see the stored mapping and write nothing.
+    js.publish(subject, payload_bytes.into())
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+    let duplicate = messages.next().await.unwrap().unwrap();
+    assert_eq!(
+        writer::store(&client, &settings, created, &duplicate)
+            .await
+            .unwrap(),
+        writer::Disposition::Ack
+    );
+    let repeated = active_parts(&client).await;
+    assert!(
+        repeated <= before + 1,
+        "an identical fresh batch must not add a person_distinct_id part: {before} -> {repeated}"
+    );
+    let second = stored_mapping(&client, &project, "u1").await;
+    assert_eq!(
+        second.version, first.version,
+        "an identical fresh batch must not rewrite the identity mapping"
+    );
+    let mut expected_live = BTreeMap::from([
+        ("u1".to_string(), "u1".to_string()),
+        ("anon-30".to_string(), "u1".to_string()),
+    ]);
+    for i in (0..20).chain(23..30).chain(40..50) {
+        expected_live.insert(format!("anon-{i}"), "u1".into());
+    }
+    assert_eq!(
+        live_mappings(&client, &project).await,
+        expected_live,
+        "stored identity mappings"
+    );
+    let mut expected_dictionary: Vec<(String, &str)> = expected_live
+        .iter()
+        .map(|(id, target)| (id.clone(), target.as_str()))
+        .collect();
+    expected_dictionary.push(("guest".into(), "guest"));
+    expected_dictionary.push(("ignored".into(), "ignored"));
+    #[derive(clickhouse::Row, Deserialize)]
+    struct Person {
+        value: String,
+    }
+    // Dictionaries are eventually visible; force a reload and then poll
+    // instead of assuming read-your-writes.
+    client
+        .query("SYSTEM RELOAD DICTIONARY turmeric.person_identity")
+        .execute()
+        .await
+        .unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let mut wrong = Vec::new();
+        for (id, target) in &expected_dictionary {
+            let resolved = client
+                .query("SELECT dictGetOrDefault('turmeric.person_identity', 'person_id', tuple(?, ?), ?) AS value")
+                .bind(&project)
+                .bind(id.as_str())
+                .bind(id.as_str())
+                .fetch_one::<Person>()
+                .await
+                .unwrap();
+            if resolved.value.as_str() != *target {
+                wrong.push((id.clone(), resolved.value));
+            }
+        }
+        if wrong.is_empty() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "dictionary did not resolve {wrong:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    // Each delivery re-scans the batch, so the placeholder attempt counts
+    // again even though no mapping row is written.
+    assert_eq!(
+        metrics
+            .snapshot()
+            .counter("turmeric.identity.rejected", &[("reason", "placeholder")]),
+        3,
+    );
+    stream.delete_consumer(&project).await.unwrap();
+}
+
+/// Expired mappings accepted earlier in one batch stay invisible to later
+/// guards, and repeated attempts keep their place in event order.
+#[tokio::test]
+async fn identity_ignores_expired_mappings_staged_earlier_in_the_batch() {
+    let (Some(client), Some(js)) = (clickhouse_client(), nats_context().await) else {
+        return;
+    };
+    let _serial = STREAM.lock().await;
+    turmeric_store::migrate(&client).await.unwrap();
+    ensure_stream(&js).await;
+    let project = unique_project("identity-expiry");
+    let metrics = turmeric_telemetry::Metrics::in_memory();
+    let settings = WriterSettings {
+        consumer_name: project.clone(),
+        projects: project_retention_days(&project, 1).await,
+        metrics: metrics.clone(),
+        object_storage: None,
+        symbolicator: test_symbolicator(),
+    };
+    let stream = js.get_stream(STREAM_NAME).await.unwrap();
+    let created = stream.cached_info().created.unix_timestamp_nanos();
+    let subject = ingest_subject(&project, SubjectKind::Events);
+    let consumer = stream
+        .create_consumer(jetstream::consumer::pull::Config {
+            durable_name: Some(project.clone()),
+            filter_subject: subject.clone(),
+            ack_policy: jetstream::consumer::AckPolicy::Explicit,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let mut messages = consumer.messages().await.unwrap();
+
+    let now = Utc::now();
+    let expired = now - chrono::TimeDelta::hours(24) - chrono::TimeDelta::minutes(30);
+    let live = now - chrono::TimeDelta::hours(23);
+    let mut payload = batch(&project, &project, 1);
+    payload.token_user = None;
+    let base = payload.events[0].clone();
+    let mut events = Vec::new();
+    for (person, alias, ts) in [
+        // P aliased X so long ago that the mapping expires at now - 30m.
+        ("p", Some("x"), expired),
+        // X must still be able to establish its own live self mapping.
+        ("x", None, now),
+        // An expired u1<-a attempt must not pre-empt a later live u2<-a.
+        ("u1", Some("a"), expired),
+        ("u2", Some("a"), live),
+        // The repeated u1<-a is now refused because a is already u2.
+        ("u1", Some("a"), now),
+    ] {
+        let mut event = base.clone();
+        event.uuid = Uuid::new_v4();
+        event.event = "$identify".into();
+        event.distinct_id = person.into();
+        event.ts = ts;
+        event.client_ts = ts;
+        event.properties.clear();
+        if let Some(alias) = alias {
+            event
+                .properties
+                .insert("$anon_distinct_id".into(), json!(alias));
+        }
+        events.push(event);
+    }
+    payload.events = events;
+    js.publish(subject, serde_json::to_vec(&payload).unwrap().into())
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+    let message = messages.next().await.unwrap().unwrap();
+    let before = active_parts(&client).await;
+    assert_eq!(
+        writer::store(&client, &settings, created, &message)
+            .await
+            .unwrap(),
+        writer::Disposition::Ack
+    );
+    assert!(
+        active_parts(&client).await <= before + 1,
+        "one batch must still add at most one person_distinct_id part"
+    );
+    message.ack().await.unwrap();
+
+    client
+        .query("SYSTEM RELOAD DICTIONARY turmeric.person_identity")
+        .execute()
+        .await
+        .unwrap();
+    #[derive(clickhouse::Row, Deserialize)]
+    struct Person {
+        value: String,
+    }
+    for (id, expected) in [
+        ("p", "p"),
+        ("x", "x"),
+        ("a", "u2"),
+        ("u1", "u1"),
+        ("u2", "u2"),
+    ] {
+        let resolved = client
+            .query("SELECT dictGetOrDefault('turmeric.person_identity', 'person_id', tuple(?, ?), ?) AS value")
+            .bind(&project)
+            .bind(id)
+            .bind(id)
+            .fetch_one::<Person>()
+            .await
+            .unwrap();
+        assert_eq!(resolved.value, expected, "resolution for {id}");
+    }
+    #[derive(clickhouse::Row, Deserialize)]
+    struct LivePerson {
+        person_id: String,
+    }
+    let live = client
+        .query("SELECT person_id FROM turmeric.person_distinct_id FINAL WHERE project_id = ? AND distinct_id = 'x' AND expire_at > now()")
+        .bind(&project)
+        .fetch_all::<LivePerson>()
+        .await
+        .unwrap();
+    assert_eq!(live.len(), 1, "x must have one live self mapping");
+    assert_eq!(live[0].person_id, "x");
+    assert_eq!(
+        metrics.snapshot().counter(
+            "turmeric.identity.rejected",
+            &[("reason", "already_person")]
+        ),
+        0
+    );
+    assert_eq!(
+        metrics.snapshot().counter(
+            "turmeric.identity.rejected",
+            &[("reason", "already_aliased")]
+        ),
+        1
+    );
+    stream.delete_consumer(&project).await.unwrap();
+}
+
+/// An attempt whose own expiry is already past writes no row, so redelivering
+/// its batch cannot add an identity part.
+#[tokio::test]
+async fn identity_redelivery_of_expired_attempt_writes_no_rows() {
+    let (Some(client), Some(js)) = (clickhouse_client(), nats_context().await) else {
+        return;
+    };
+    let _serial = STREAM.lock().await;
+    turmeric_store::migrate(&client).await.unwrap();
+    ensure_stream(&js).await;
+    let project = unique_project("identity-expired-redelivery");
+    let metrics = turmeric_telemetry::Metrics::in_memory();
+    let settings = WriterSettings {
+        consumer_name: project.clone(),
+        projects: project_retention_days(&project, 1).await,
+        metrics: metrics.clone(),
+        object_storage: None,
+        symbolicator: test_symbolicator(),
+    };
+    let stream = js.get_stream(STREAM_NAME).await.unwrap();
+    let created = stream.cached_info().created.unix_timestamp_nanos();
+    let subject = ingest_subject(&project, SubjectKind::Events);
+    let consumer = stream
+        .create_consumer(jetstream::consumer::pull::Config {
+            durable_name: Some(project.clone()),
+            filter_subject: subject.clone(),
+            ack_policy: jetstream::consumer::AckPolicy::Explicit,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let mut messages = consumer.messages().await.unwrap();
+    let now = Utc::now();
+    let mut payload = batch(&project, &project, 1);
+    payload.token_user = None;
+    let mut event = payload.events[0].clone();
+    event.uuid = Uuid::new_v4();
+    event.event = "$identify".into();
+    event.distinct_id = "expired-person".into();
+    event.ts = now - chrono::TimeDelta::hours(25);
+    event.client_ts = event.ts;
+    event.properties.clear();
+    event
+        .properties
+        .insert("$anon_distinct_id".into(), json!("expired-anon"));
+    payload.events = vec![event];
+    let payload_bytes = serde_json::to_vec(&payload).unwrap();
+    js.publish(subject.clone(), payload_bytes.clone().into())
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+    let message = messages.next().await.unwrap().unwrap();
+    let before = active_parts(&client).await;
+    assert_eq!(
+        writer::store(&client, &settings, created, &message)
+            .await
+            .unwrap(),
+        writer::Disposition::Ack
+    );
+    assert!(
+        active_parts(&client).await <= before,
+        "an already-expired attempt must write no identity row"
+    );
+    message.ack().await.unwrap();
+
+    js.publish(subject, payload_bytes.into())
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+    let message = messages.next().await.unwrap().unwrap();
+    assert_eq!(
+        writer::store(&client, &settings, created, &message)
+            .await
+            .unwrap(),
+        writer::Disposition::Ack
+    );
+    assert!(
+        active_parts(&client).await <= before,
+        "redelivering an already-expired attempt must add no identity part"
+    );
+    message.ack().await.unwrap();
+    stream.delete_consumer(&project).await.unwrap();
+}
+
+/// A valid large batch must not turn into an oversized identity SELECT. Both
+/// the 500-event / 300-byte case and the 50-event / 3000-byte case exceed the
+/// default 256 KiB query-size limit if raw IDs are bound into the IN lists.
+#[tokio::test]
+async fn identity_reads_long_and_numerous_candidates_by_hash() {
+    let (Some(client), Some(js)) = (clickhouse_client(), nats_context().await) else {
+        return;
+    };
+    let _serial = STREAM.lock().await;
+    turmeric_store::migrate(&client).await.unwrap();
+    ensure_stream(&js).await;
+    let project = unique_project("identity-large-ids");
+    let metrics = turmeric_telemetry::Metrics::in_memory();
+    let settings = WriterSettings {
+        consumer_name: project.clone(),
+        projects: project_retention(&project).await,
+        metrics: metrics.clone(),
+        object_storage: None,
+        symbolicator: test_symbolicator(),
+    };
+    let stream = js.get_stream(STREAM_NAME).await.unwrap();
+    let created = stream.cached_info().created.unix_timestamp_nanos();
+    let subject = ingest_subject(&project, SubjectKind::Events);
+    let consumer = stream
+        .create_consumer(jetstream::consumer::pull::Config {
+            durable_name: Some(project.clone()),
+            filter_subject: subject.clone(),
+            ack_policy: jetstream::consumer::AckPolicy::Explicit,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let mut messages = consumer.messages().await.unwrap();
+    let now = Utc::now();
+    let mut expected = BTreeMap::new();
+
+    // 1000 candidate IDs (2 hash chunks), valid under the 500-event limit.
+    let mut payload = batch(&project, &project, 1);
+    payload.token_user = Some("t".into());
+    let base = payload.events[0].clone();
+    let mut events = Vec::with_capacity(500);
+    for i in 0..500 {
+        let person = format!("p{i}-{}", "p".repeat(300));
+        let alias = format!("a{i}-{}", "a".repeat(300));
+        expected.insert(person.clone(), person.clone());
+        expected.insert(alias.clone(), person.clone());
+        let mut event = base.clone();
+        event.uuid = Uuid::new_v4();
+        event.event = "click".into();
+        event.distinct_id = person;
+        event.ts = now;
+        event.client_ts = now;
+        event.properties.clear();
+        event
+            .properties
+            .insert("$edge_anon_distinct_id".into(), json!(alias));
+        events.push(event);
+    }
+    payload.events = events;
+    let probe_person = payload.events[400].distinct_id.clone();
+    let payload_bytes = serde_json::to_vec(&payload).unwrap();
+    js.publish(subject.clone(), payload_bytes.clone().into())
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+    let message = messages.next().await.unwrap().unwrap();
+    assert_eq!(
+        writer::store(&client, &settings, created, &message)
+            .await
+            .unwrap(),
+        writer::Disposition::Ack
+    );
+    message.ack().await.unwrap();
+    let first_probe = stored_mapping(&client, &project, &probe_person).await;
+    // A fresh message has a different stream token, so a read failure cannot
+    // be hidden by ClickHouse insert deduplication. The probe is in the second
+    // hash chunk, proving both chunks read the stored mappings.
+    js.publish(subject.clone(), payload_bytes.into())
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+    let message = messages.next().await.unwrap().unwrap();
+    assert_eq!(
+        writer::store(&client, &settings, created, &message)
+            .await
+            .unwrap(),
+        writer::Disposition::Ack
+    );
+    message.ack().await.unwrap();
+    let second_probe = stored_mapping(&client, &project, &probe_person).await;
+    assert_eq!(
+        second_probe.version, first_probe.version,
+        "the second hash chunk must read the stored mapping"
+    );
+    // 3000-byte aliases: a single direct IN list would exceed 256 KiB.
+    let mut payload = batch(&project, &project, 1);
+    payload.token_user = Some("u2".into());
+    let base = payload.events[0].clone();
+    let mut events = Vec::with_capacity(50);
+    for i in 0..50 {
+        let alias = format!("b{i}-{}", "b".repeat(3000));
+        expected.insert(alias.clone(), "u2".to_string());
+        let mut event = base.clone();
+        event.uuid = Uuid::new_v4();
+        event.event = "click".into();
+        event.distinct_id = "u2".into();
+        event.ts = now;
+        event.client_ts = now;
+        event.properties.clear();
+        event
+            .properties
+            .insert("$edge_anon_distinct_id".into(), json!(alias));
+        events.push(event);
+    }
+    expected.insert("u2".into(), "u2".into());
+    payload.events = events;
+    js.publish(subject, serde_json::to_vec(&payload).unwrap().into())
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+    let message = messages.next().await.unwrap().unwrap();
+    assert_eq!(
+        writer::store(&client, &settings, created, &message)
+            .await
+            .unwrap(),
+        writer::Disposition::Ack
+    );
+    message.ack().await.unwrap();
+
+    assert_eq!(
+        live_mappings(&client, &project).await,
+        expected,
+        "long and numerous identity mappings"
     );
     stream.delete_consumer(&project).await.unwrap();
 }

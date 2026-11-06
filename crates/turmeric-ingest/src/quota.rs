@@ -14,8 +14,6 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    future::Future,
-    pin::Pin,
     sync::Arc,
 };
 
@@ -23,8 +21,8 @@ use anyhow::{Result, bail, ensure};
 use chrono::{DateTime, Days, Duration, NaiveDate, Utc};
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, RwLock};
-use turmeric_control::Control;
-use turmeric_store::usage::{self, Contribution, DayRange, Evidence, Quota, Usage};
+use turmeric_protocol::usage::{Contribution, DayRange, Evidence, Quota, Usage};
+pub use turmeric_protocol::usage::{ReadFuture, Source};
 use uuid::Uuid;
 
 /// Settings and usage are reused for at most this long. A refresh slower than
@@ -50,46 +48,29 @@ impl Clock for UtcClock {
     }
 }
 
-/// A future returned by [`Source`], which must stay object safe.
-pub type ReadFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
+/// An in-memory [`Source`]: every project is unlimited and recorded usage is
+/// empty. Tests install it on the real [`Evaluator`] so the production
+/// admission path runs without Postgres or ClickHouse.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Unlimited;
 
-/// The reads a decision needs. Neither is cached here: the evaluator owns
-/// caching and serialization.
-pub trait Source: Send + Sync {
-    fn settings(&self, project: Uuid) -> ReadFuture<'_, Quota>;
-
-    fn evidence<'a>(
-        &'a self,
-        ch_project: &'a str,
-        range: DayRange,
-        candidates: &'a [Contribution],
-    ) -> ReadFuture<'a, Evidence>;
-}
-
-/// Reads live `project_settings` (NULL means unlimited) and ClickHouse
-/// evidence. This is the production [`Source`].
-pub struct DatabaseSource {
-    pub control: Control,
-    pub clickhouse: clickhouse::Client,
-}
-
-impl Source for DatabaseSource {
-    fn settings(&self, project: Uuid) -> ReadFuture<'_, Quota> {
-        Box::pin(async move { Ok(Quota::from(&self.control.settings(project).await?)) })
+impl Source for Unlimited {
+    fn settings(&self, _project: Uuid) -> ReadFuture<'_, Quota> {
+        Box::pin(async { Ok(Quota::default()) })
     }
 
     fn evidence<'a>(
         &'a self,
-        ch_project: &'a str,
-        range: DayRange,
-        candidates: &'a [Contribution],
+        _ch_project: &'a str,
+        _range: DayRange,
+        _candidates: &'a [Contribution],
     ) -> ReadFuture<'a, Evidence> {
-        Box::pin(usage::read_evidence(
-            &self.clickhouse,
-            ch_project,
-            range,
-            candidates,
-        ))
+        Box::pin(async {
+            Ok(Evidence {
+                usage: Usage::default(),
+                visible: vec![],
+            })
+        })
     }
 }
 

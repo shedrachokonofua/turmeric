@@ -9,7 +9,8 @@ use std::sync::{
 };
 use turmeric_control::{Actor, Control, NewProject, ProjectPatch, ProjectSettings};
 use turmeric_ingest::quota::*;
-use turmeric_store::usage::Contribution;
+use turmeric_protocol::usage::Contribution;
+use turmeric_store::quota::DatabaseSource;
 use uuid::Uuid;
 
 struct TestClock(AtomicI64);
@@ -140,7 +141,9 @@ async fn quota_evaluator_uses_durable_evidence_and_settings() {
     let control = Control::connect(&database_url).await.unwrap();
     control.migrate().await.unwrap();
     let clickhouse = Client::default().with_url(clickhouse_url);
-    turmeric_store::migrate(&clickhouse).await.unwrap();
+    turmeric_store::migrate(&clickhouse, &control)
+        .await
+        .unwrap();
 
     let suffix = Uuid::new_v4().simple().to_string();
     let org = control

@@ -22,12 +22,10 @@ use anyhow::{Result, anyhow, bail, ensure};
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use tokio::sync::Mutex;
-use turmeric_objects::{ObjectMeta, Storage};
+use turmeric_objects::{ObjectMeta, Storage, replay};
+use turmeric_protocol::replay::{KekLookup, SessionKey, seal_chunk};
 use turmeric_protocol::replay_crypto::Kek;
-use turmeric_store::{
-    replay::{self, KekLookup, SessionKey},
-    usage::Contribution,
-};
+use turmeric_protocol::usage::Contribution;
 use uuid::Uuid;
 
 use crate::{
@@ -367,23 +365,6 @@ impl Adapter {
         Ok(proven)
     }
 
-    /// Storage after admission when no index can be published. Marks ambiguity
-    /// before the first write and settles proven ownership. Cancellation is no
-    /// longer possible; a later connected retry publishes the retained chunk.
-    pub async fn store(
-        &self,
-        project: Uuid,
-        prepared: &Prepared,
-        objects: &Storage,
-        active: &Kek,
-        lookup: &KekLookup,
-    ) -> Result<Stored> {
-        let _operation = prepared.operation.lock().await;
-        self.store_locked(project, prepared, objects, active, lookup)
-            .await
-            .map(|(stored, _)| stored)
-    }
-
     async fn store_locked(
         &self,
         project: Uuid,
@@ -533,7 +514,7 @@ pub(crate) async fn store_chunk(
             }
         }
     }
-    let sealed = turmeric_store::replay::seal_chunk(dek, object_key, &chunk.plaintext)?;
+    let sealed = seal_chunk(dek, object_key, &chunk.plaintext)?;
     let mut bytes = sealed.len() as u64;
     let chunk_written = match objects
         .put_if_absent_owned(
@@ -569,8 +550,7 @@ mod tests {
     use std::sync::atomic::{AtomicI64, Ordering};
 
     use super::*;
-    use crate::quota::{ReadFuture, Source};
-    use turmeric_store::usage::{DayRange, Evidence, Quota, Usage};
+    use crate::quota::Unlimited;
     use turmeric_telemetry::Metrics;
 
     struct Time(AtomicI64);
@@ -578,28 +558,6 @@ mod tests {
     impl Clock for Time {
         fn now(&self) -> DateTime<Utc> {
             DateTime::from_timestamp(self.0.load(Ordering::SeqCst), 0).unwrap()
-        }
-    }
-
-    struct Unlimited;
-
-    impl Source for Unlimited {
-        fn settings(&self, _: Uuid) -> ReadFuture<'_, Quota> {
-            Box::pin(async { Ok(Quota::default()) })
-        }
-
-        fn evidence<'a>(
-            &'a self,
-            _: &'a str,
-            _: DayRange,
-            _: &'a [Contribution],
-        ) -> ReadFuture<'a, Evidence> {
-            Box::pin(async {
-                Ok(Evidence {
-                    usage: Usage::default(),
-                    visible: vec![],
-                })
-            })
         }
     }
 

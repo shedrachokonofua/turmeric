@@ -144,16 +144,12 @@ fn policy_name(ch_project_id: &str) -> String {
     format!("turmeric_ro_{ch_project_id}")
 }
 
-/// `ch_project_id` is validated by `turmeric-control` as `^[a-z0-9_-]{1,64}$`;
-/// re-checking here means this crate never interpolates an unchecked value
-/// into DDL. The value is still single-quoted/escaped where it appears as a
-/// string literal, and backtick-quoted where it appears as an identifier.
+/// `ch_project_id` uses [`turmeric_protocol::valid_project_id`]; re-checking
+/// here means this crate never interpolates an unchecked value into DDL. The
+/// value is still single-quoted/escaped where it appears as a string literal,
+/// and backtick-quoted where it appears as an identifier.
 fn validate_ch_project_id(value: &str) -> Result<()> {
-    if (1..=64).contains(&value.len())
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"_-".contains(&byte))
-    {
+    if turmeric_protocol::valid_project_id(value) {
         Ok(())
     } else {
         Err(Error::InvalidProjectId(value.to_owned()))

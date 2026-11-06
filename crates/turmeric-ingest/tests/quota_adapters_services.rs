@@ -33,10 +33,11 @@ use turmeric_ingest::{
 use turmeric_objects::{Storage, StorageConfig};
 use turmeric_protocol::{
     STREAM_NAME, SubjectKind,
+    replay::KekLookup,
     replay_crypto::{DEK_LEN, Kek},
 };
 use turmeric_store::{
-    replay::KekLookup,
+    quota::DatabaseSource,
     writer::{self, WriterSettings},
 };
 use uuid::Uuid;
@@ -106,7 +107,8 @@ async fn services() -> Option<(Storage, jetstream::Context, Client, String)> {
     .await
     .expect("stream exists");
     let clickhouse = turmeric_store::client(&clickhouse, "default", "");
-    turmeric_store::migrate(&clickhouse)
+    let control = Control::connect(&database).await.expect("connects control");
+    turmeric_store::migrate(&clickhouse, &control)
         .await
         .expect("schema migrates");
     Some((storage, js, clickhouse, database))
