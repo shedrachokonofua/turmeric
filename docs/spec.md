@@ -1030,6 +1030,8 @@ scanners, scouts, insights, dashboards, cohorts and the LLM policy (M6–M8).
 
 Definitions are authoritative in Postgres (`003_definitions.sql`), with stable UUIDs and project/kind/name keys. `GET /api/v1/projects/{project UUID}/definitions/{kind}` lists active definitions; `GET`, `PUT`, and `DELETE` on `/{name}` read, replace, and tombstone a definition. Kinds are `virtual-events`, `property-rules`, `lookup-tables`, and `endpoint-patterns`; endpoint patterns use the pattern as the URL-encoded name and accept exactly `{}` as their definition. Reads require `definition:read` and viewer; writes require `definition:write` and member. Project resolution conceals tenant and token-pin mismatches. PUT accepts `{ "definition": { ... }, "rows": { "key": <typed value> } }`; rows default to empty and are only allowed for lookup tables. PUT validates the closed types and semantics described in §11, returning RFC 9457 `application/problem+json` with status 400 on invalid input. The generated `spec/definition.schema.json` describes document alternatives; the URL kind selects the permitted alternative. Expansion remains compiler work, not CRUD.
 
+A project keeps at most 32 live endpoint patterns (`MAX_ENDPOINT_PATTERNS` in `turmeric-control`). A PUT that would add a live name beyond that is refused with status 400, and a tombstone frees its slot; replacing a live name adds nothing. Every Paths query applies all live patterns, so the cap bounds each path statement, and the query side refuses a project over the cap too, for patterns stored before this rule.
+
 ClickHouse migration `006_definitions.sql` creates versioned mirror tables, including `lookup_rows`. Mirror workers must retain deleted rows, select the latest version before filtering tombstones, and use Postgres as the source of truth. Project-row locking serializes mutation commits; timestamps advance monotonically within each project. Poll each project in a fresh READ COMMITTED snapshot with an inclusive timestamp boundary and version deduplication (not a transaction-start timestamp or a cross-project timestamp cursor). Lookup row removals retain their keys and the parent mutation version; the parent timestamp is their polling watermark. Query-time resolution of the mirrors is specified in §11 ("Query-time definition resolution").
 
 The worker polls immediately at startup and every 60 seconds while telemetry consumers continue independently. Pages contain at most 128 parents and a coherent snapshot of each parent's retained lookup keys, under the same project lock as mutations. A `(updated_at, id)` cursor orders each scan; the next poll replays the last timestamp inclusively. Watermarks advance only after the parent and every lookup row have been acknowledged by ClickHouse. Failed or partially acknowledged inserts retry with the same PG versions; a worker restart rebuilds from retained PG state. ReplacingMergeTree versions make this replay idempotent. Mirror reads are eventually consistent, not read-your-writes: HTTP reads use PG, and ClickHouse readers must use `FINAL` (or equivalent latest-version aggregation) before testing `deleted = 0`. Parent and lookup tables are not atomically published together. Lookup replacement tombstones omitted keys at the new parent version, and deletion tombstones every retained key; recreation never resets versions. No `ALTER DELETE` or telemetry expiry is used. Bootstrap ClickHouse sync enumerates `system.tables` after migrations on every provision/re-provision, including `lookup_rows`; no definition table list controls row-policy coverage. Definitions and lookup values must not enter worker logs.
@@ -2233,10 +2235,14 @@ no native surface yet; a native descriptor never weakens or widens it.
   and an unknown one is `unknown-definition`. The statement never names the table.
   Definitions: the statement applies every live pattern the project saved, read
   from the same mirror (latest version with `FINAL`, tombstones excluded, project
-  guarded), whether or not the insight lists it. Each entry of `endpoint_patterns`
-  is also read: a tombstoned latest version retires the name and applies nothing;
-  a name with no row at all is its own pattern text and applies as written. A
-  saved or listed name that is not an absolute path is `invalid-definition`.
+  guarded), whether or not the insight lists it. A project keeps at most 32 live
+  saved patterns (§8); a project over that is refused with `saved-pattern-limit`,
+  and its mirror read returns at most one row past the limit. Each entry of
+  `endpoint_patterns` is also read: a tombstoned latest version retires the name
+  and applies nothing; a name with no row at all is its own pattern text and
+  applies as written. A saved name applies as its own text whether or not it
+  starts with `/`. A name the insight lists, or an endpoint anchor, must be an
+  absolute path, and any other name is `invalid-definition`.
   Filters, the date range, the project timezone and the structural guard are the
   shared helpers. Top-N, sampling, bot and test-account filtering are Unsupported.
   Result: `QueryResult::Paths(PathsResult)`, serialized without an envelope as
