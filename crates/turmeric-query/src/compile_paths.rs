@@ -226,10 +226,10 @@ fn applied_endpoints(
     definitions: &Definitions,
 ) -> Result<Vec<Endpoint>, InsightError> {
     let saved: Vec<&str> = definitions.live_endpoint_patterns().collect();
-    if saved.len() > turmeric_control::MAX_ENDPOINT_PATTERNS {
+    if saved.len() > turmeric_protocol::MAX_ENDPOINT_PATTERNS {
         return Err(InsightError::SavedPatternLimit {
             found: saved.len(),
-            max: turmeric_control::MAX_ENDPOINT_PATTERNS,
+            max: turmeric_protocol::MAX_ENDPOINT_PATTERNS,
         });
     }
     let mut applied = BTreeMap::new();

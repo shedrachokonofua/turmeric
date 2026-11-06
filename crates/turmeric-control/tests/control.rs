@@ -338,7 +338,14 @@ async fn endpoint_patterns_are_capped_per_project() {
     let rows = || std::collections::BTreeMap::new();
     for index in 0..32 {
         control
-            .put_definition(project, kind, &format!("/saved/{index}"), json!({}), rows(), &actor)
+            .put_definition(
+                project,
+                kind,
+                &format!("/saved/{index}"),
+                json!({}),
+                rows(),
+                &actor,
+            )
             .await
             .unwrap();
     }
@@ -351,7 +358,14 @@ async fn endpoint_patterns_are_capped_per_project() {
     );
     // Replacing a live name adds nothing, and a tombstone frees its slot.
     control
-        .put_definition(project, kind, "/saved/0", json!({"replaced": true}), rows(), &actor)
+        .put_definition(
+            project,
+            kind,
+            "/saved/0",
+            json!({"replaced": true}),
+            rows(),
+            &actor,
+        )
         .await
         .unwrap();
     control

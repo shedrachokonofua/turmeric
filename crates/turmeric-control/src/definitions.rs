@@ -6,12 +6,9 @@ use serde_json::Value;
 
 use serde::{Deserialize, Serialize};
 
-use crate::*;
+use turmeric_protocol::MAX_ENDPOINT_PATTERNS;
 
-/// Most live endpoint patterns one project keeps. Every Paths query applies all
-/// of them, so the count bounds each path statement. The query side refuses a
-/// project over the count too, which covers patterns stored before this rule.
-pub const MAX_ENDPOINT_PATTERNS: usize = 32;
+use crate::*;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 pub enum DefinitionKind {

@@ -1405,10 +1405,7 @@ async fn saved_pattern_limit_is_enforced_by_the_mirror_read() {
     assert!(
         matches!(
             refused,
-            turmeric_query::ResolveError::Insight(InsightError::SavedPatternLimit {
-                max: 32,
-                ..
-            })
+            turmeric_query::ResolveError::Insight(InsightError::SavedPatternLimit { max: 32, .. })
         ),
         "{refused:?}"
     );

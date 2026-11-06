@@ -23,6 +23,12 @@ pub mod wire;
 /// JetStream stream that carries accepted batches from ingest to the workers.
 pub const STREAM_NAME: &str = "TURMERIC_INGEST";
 
+/// Most live endpoint patterns one project keeps. Every Paths query applies all
+/// of them, so the count bounds each path statement. The control plane refuses
+/// the write that would exceed it, and the query side refuses a project over it
+/// too, which covers patterns stored before the rule.
+pub const MAX_ENDPOINT_PATTERNS: usize = 32;
+
 /// Durable consumer that writes events into ClickHouse.
 pub const CONSUMER_CH_WRITER: &str = "ch-writer";
 

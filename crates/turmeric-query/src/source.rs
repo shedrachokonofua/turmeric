@@ -163,7 +163,7 @@ impl Source {
                 // Listed tombstones are at most `names.len()`, so with live rows
                 // capped at the limit plus one, a truncated read holds more live
                 // rows than the limit exactly when the project is over it.
-                let limit = turmeric_control::MAX_ENDPOINT_PATTERNS + names.len() + 1;
+                let limit = turmeric_protocol::MAX_ENDPOINT_PATTERNS + names.len() + 1;
                 format!(
                     "SELECT name, definition, deleted FROM (SELECT pattern AS name, '{{}}' AS definition, deleted FROM turmeric.endpoint_patterns FINAL WHERE project_id = {{project:String}}) WHERE deleted = 0{listed} LIMIT {limit}"
                 )
