@@ -712,7 +712,11 @@ crossing one is `oversized_map`:
 - **475,000 mapping separators**, the `,` and `;` bytes of the top-level
   `mappings`. The pinned parser reserves a `RawToken` per separator before any
   token is valid, so the count is charged first; a segment yields at most one
-  token, so the same cap bounds the flattened tokens. Measured with a counting
+  token, so the same cap bounds the flattened tokens. A map whose lines carry no
+  empty segment holds one more mapping than separators, so `parse` also rejects a
+  decoded token count over the cap: 475,001 mappings on one line are
+  `oversized_map` although they carry only 475,000 separators. Measured with a
+  counting
   allocator on `Symbolicator::symbolicate`, one frame, a 16 MiB raw body padded to
   the cap: total = 25.15 MiB worker baseline + 8 MiB parsed cache + 16 MiB body +
   parse peak. The worst body is 149,900 names, each referenced by its own token,

@@ -83,6 +83,8 @@ pub const MAX_MAP_ELEMENTS: usize = 150_000;
 /// this bounds one parse's token allocation. Measured worst case (spec §8.2):
 /// 475,000 separators peak at 99.30 MiB total with a 16 MiB body, and 500,000 at
 /// 100.39 MiB, so 475,000 is the largest 25,000 step under the 100 MiB target.
+/// A map whose lines carry no empty segment holds one more mapping than
+/// separators, so `parse` also rejects a decoded token count over this cap.
 pub const MAX_MAP_TOKENS: usize = 475_000;
 /// Hard cap for the bytes of owned strings in one map body: the strings sourcemap
 /// copies (`sourceRoot`, `sources`, `names`, `sourcesContent`, `mappings`, `file`,
@@ -427,9 +429,13 @@ fn parse(key: String, bytes: &[u8]) -> Result<Entry, Reason> {
     // every element.
     check_map_elements(bytes)?;
     let mut map = sourcemap::SourceMap::from_slice(bytes).map_err(|_| Reason::InvalidMap)?;
-    // Each segment yields at most one token, and the root `mappings` member
-    // costs a unit, so the budget already bounds this count.
+    // The separator budget bounds what `from_slice` reserves, but a map whose
+    // lines carry no empty segment holds one more mapping than separators, so
+    // the decoded token count is checked here, before collection.
     let count = map.get_token_count() as usize;
+    if count > MAX_MAP_TOKENS {
+        return Err(Reason::OversizedMap);
+    }
     let mut lines: Vec<Line> = Vec::new();
     let mut tokens = Vec::with_capacity(count);
     let mut source_of: Vec<Option<u32>> = Vec::new();
@@ -1327,25 +1333,30 @@ mod tests {
         text
     }
 
-    /// The token budget is charged before sourcemap reserves a `RawToken` per
-    /// separator, so `MAX_MAP_TOKENS + 1` separators never reach `from_slice`.
+    /// The acceptance boundary: `MAX_MAP_TOKENS + 1` mappings on one line carry
+    /// only `MAX_MAP_TOKENS` separators, so the decoded token count, not the
+    /// separator budget, is what rejects them, before collection.
     #[test]
     fn parse_rejects_maps_over_token_cap() {
-        let bytes = format!(
-            r#"{{"version":3,"mappings":"{}"}}"#,
-            segments(MAX_MAP_TOKENS + 1)
-        );
+        let bytes = map_with_tokens(MAX_MAP_TOKENS + 1);
         assert!(bytes.len() < MAX_MAP_BYTES, "the map fits the raw byte cap");
         assert_eq!(
-            parse("sourcemaps/p/r/assets/app.js.map".into(), bytes.as_bytes()).err(),
+            parse("sourcemaps/p/r/assets/app.js.map".into(), &bytes).err(),
             Some(Reason::OversizedMap)
         );
     }
 
-    /// `version` and `mappings` are two members. The token budget counts only
-    /// separators, so exactly `MAX_MAP_TOKENS` of them pass and one more does not.
+    /// Exactly `MAX_MAP_TOKENS` mappings parse: the cap is not off by one.
     #[test]
-    fn token_check_accepts_exactly_the_cap() {
+    fn parse_accepts_exactly_the_token_cap() {
+        let bytes = map_with_tokens(MAX_MAP_TOKENS);
+        assert!(parse("sourcemaps/p/r/assets/app.js.map".into(), &bytes).is_ok());
+    }
+
+    /// The pre-pass counts separators only: exactly `MAX_MAP_TOKENS` of them
+    /// pass and one more does not, whatever the mapping count.
+    #[test]
+    fn separator_budget_accepts_exactly_the_cap() {
         let at_cap = format!(
             r#"{{"version":3,"mappings":"{}"}}"#,
             segments(MAX_MAP_TOKENS)
