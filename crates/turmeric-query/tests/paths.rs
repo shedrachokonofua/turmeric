@@ -1311,7 +1311,8 @@ fn pageview_totals() -> Insight {
         "interval": "day",
         "insight": {
             "kind": "trends",
-            "series": [{"source": "event", "name": "$pageview", "math": {"type": "total"}}]
+            "series": [{"source": "event", "name": "$pageview", "math": {"type": "total"}}],
+            "display": "line"
         },
     }))
     .unwrap()
@@ -1394,14 +1395,15 @@ async fn saved_pattern_limit_is_enforced_by_the_mirror_read() {
         })
         .collect();
     seed_endpoints(&admin, &rows).await;
-    let refused = compile_resolved(
+    let Err(refused) = compile_resolved(
         &reader,
         &insight(forward(url("/"), 2), json!([])),
         context(&project),
     )
     .await
-    .err()
-    .expect("a project over the saved-pattern limit is refused");
+    else {
+        panic!("a project over the saved-pattern limit is refused");
+    };
     assert!(
         matches!(
             refused,
