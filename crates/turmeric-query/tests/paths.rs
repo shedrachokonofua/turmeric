@@ -1365,11 +1365,13 @@ async fn an_over_long_page_label_fails_before_cleaning() {
     );
 }
 
-/// A minimal path (one step, no cleaning) reads the window's events exactly
-/// once; a fuller one — more steps, cleaning rules — must not read more event
-/// rows than that, so anything past the single scan shows up here. A Trends
-/// baseline would not: it reads only `$pageview` rows, while every event is a
-/// path step.
+/// A minimal path (one step, no cleaning) and a fuller one (more steps,
+/// cleaning rules) each read the window's events in one scan. The fuller runs
+/// first and may not read more rows than the minimal one measured right after:
+/// the events table is not pruned per project in the test environment, so an
+/// absolute row count would only measure table growth from concurrent tests,
+/// while a second scan in the fuller path would double its read against a
+/// table that grows by comparatively nothing between the two queries.
 #[tokio::test]
 async fn paths_read_the_window_once() {
     let clickhouse_url = match std::env::var("TURMERIC_CLICKHOUSE_URL") {
@@ -1390,6 +1392,17 @@ async fn paths_read_the_window_once() {
     rows.extend(project_a_landing(&a));
     seed(&admin, &rows).await;
 
+    let mut fuller = forward(url("/"), 3);
+    fuller["cleaning"] = user_cleaning();
+    let paths = compile_resolved(&reader, &insight(fuller, json!([])), context(&a))
+        .await
+        .unwrap();
+    let read = paths
+        .execute_measured(&reader, None, None, None)
+        .await
+        .unwrap()
+        .read_rows
+        .expect("the response carries a summary");
     let minimal = compile_resolved(
         &reader,
         &insight(forward(url("/"), 1), json!([])),
@@ -1398,17 +1411,6 @@ async fn paths_read_the_window_once() {
     .await
     .unwrap();
     let scanned = minimal
-        .execute_measured(&reader, None, None, None)
-        .await
-        .unwrap()
-        .read_rows
-        .expect("the response carries a summary");
-    let mut fuller = forward(url("/"), 3);
-    fuller["cleaning"] = user_cleaning();
-    let paths = compile_resolved(&reader, &insight(fuller, json!([])), context(&a))
-        .await
-        .unwrap();
-    let read = paths
         .execute_measured(&reader, None, None, None)
         .await
         .unwrap()
