@@ -632,6 +632,20 @@ fn check_segment<E: de::Error>(bytes: usize, fields: usize) -> Result<(), E> {
     Ok(())
 }
 
+/// Text one number takes once sourcemap copies it. `names` numbers become strings
+/// (`num.to_string()` in sourcemap 9.3.2's decoder), and serde_json writes the
+/// longest i64, u64 or f64 in 24 bytes, such as `-1.7976931348623157e308`.
+const MAX_NUMBER_TEXT_BYTES: usize = 24;
+
+/// Charges a number of an owned field its text, `MAX_NUMBER_TEXT_BYTES` at most.
+fn charge_number<E: de::Error>(budget: &mut Budget, owned: bool) -> Result<(), E> {
+    if owned {
+        spend(&mut budget.string_bytes, MAX_NUMBER_TEXT_BYTES, MAX_OWNED_STRING_BYTES)
+    } else {
+        Ok(())
+    }
+}
+
 /// Any JSON value, walked without being built. Each array element and object
 /// member at any depth costs an element unit. A string costs its bytes against
 /// the string budget only when `owned`, that is, when sourcemap copies it.
@@ -660,15 +674,15 @@ impl<'de> Visitor<'de> for Element<'_> {
     }
 
     fn visit_i64<E: de::Error>(self, _: i64) -> Result<(), E> {
-        Ok(())
+        charge_number(self.budget, self.owned)
     }
 
     fn visit_u64<E: de::Error>(self, _: u64) -> Result<(), E> {
-        Ok(())
+        charge_number(self.budget, self.owned)
     }
 
     fn visit_f64<E: de::Error>(self, _: f64) -> Result<(), E> {
-        Ok(())
+        charge_number(self.budget, self.owned)
     }
 
     fn visit_str<E: de::Error>(self, value: &str) -> Result<(), E> {
@@ -1419,6 +1433,26 @@ mod tests {
         );
         assert_eq!(
             check_map_elements(metro(MAX_OWNED_STRING_BYTES + 1).as_bytes()),
+            Err(Reason::OversizedMap)
+        );
+    }
+
+    /// `names` numbers become text in sourcemap, so each costs `MAX_NUMBER_TEXT_BYTES`
+    /// of the owned budget. 149,990 of them, the most the element budget allows beside
+    /// the root members, fill the budget to its last byte.
+    #[test]
+    fn owned_string_check_charges_numeric_names() {
+        let numbers = vec!["-1.7976931348623157e308"; 149_990].join(",");
+        let body = |file: usize| {
+            format!(
+                r#"{{"version":3,"file":"{}","names":[{numbers}],"mappings":""}}"#,
+                "f".repeat(file)
+            )
+        };
+        let fits = MAX_OWNED_STRING_BYTES - 149_990 * super::MAX_NUMBER_TEXT_BYTES;
+        assert_eq!(check_map_elements(body(fits).as_bytes()), Ok(()));
+        assert_eq!(
+            check_map_elements(body(fits + 1).as_bytes()),
             Err(Reason::OversizedMap)
         );
     }
