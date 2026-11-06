@@ -85,6 +85,11 @@ fn repeat_join(item: &str, count: usize, separator: &str) -> String {
     out
 }
 
+/// `n` tokens, one per generated line (`A;A;...`).
+fn tokens_lines(n: usize) -> String {
+    repeat_join("A", n, ";")
+}
+
 /// `referenced` tokens whose first id is 0 and each later one bumps the id by one
 /// (`first` is the zero-delta token, `step` the bump), then `n - referenced`
 /// plain tokens. The ids run 0..referenced, so every entry is referenced once.
@@ -114,19 +119,34 @@ fn room(used: usize) -> usize {
 /// The worst combined shape found so far: every name referenced by its own token,
 /// and a sourceRoot filling the rest of the owned budget (one source, so root x 1
 /// is the prefix product).
-fn body(n: usize) -> String {
+fn names_referenced_root(n: usize) -> String {
     let mappings = referencing("AAAAA", "AAAAC", 149_900, n);
     let short = repeat_join(r#""a""#, 149_900, ",");
     let r = room(149_900 + 4 + mappings.len());
-    let text = format!(
+    format!(
         r#"{{"version":3,"sourceRoot":"{}","sources":["a.js"],"names":[{short}],"mappings":"{mappings}"}}"#,
         "r".repeat(r)
-    );
-    pad(text)
+    )
 }
 
-async fn measure(n: usize) {
-    let text = body(n);
+/// Token-heavy body plus the largest unknown-value load the element budget allows:
+/// 74,995 one-member objects under an unknown key (149,990 units, with 6 root members
+/// and the one source that is 149,997). With `root`, a sourceRoot fills the owned
+/// budget that the mappings text leaves.
+fn tokens_unknown(n: usize, root: bool) -> String {
+    let m = tokens_lines(n);
+    let objects = repeat_join(r#"{"a":0}"#, 74_995, ",");
+    let root_member = if root {
+        format!(r#""sourceRoot":"{}","#, "r".repeat(room(4 + m.len())))
+    } else {
+        String::new()
+    };
+    format!(
+        r#"{{"version":3,{root_member}"x":[{objects}],"sources":["a.js"],"names":[],"mappings":"{m}"}}"#
+    )
+}
+
+async fn measure(label: &str, n: usize, text: String) {
     let len = text.len();
     let mut store = Store {
         bytes: text.into_bytes(),
@@ -158,7 +178,7 @@ async fn measure(n: usize) {
     let mib = |bytes: usize| bytes as f64 / 1048576.0;
     let total = 25.15 + 8.0 + mib(len) + mib(peak);
     println!(
-        "probe shape=names_referenced_root n={n} body_mib={:.2} peak_mib={:.2} total_mib={:.2} reason={:?} mapped={}",
+        "probe shape={label} n={n} body_mib={:.2} peak_mib={:.2} total_mib={:.2} reason={:?} mapped={}",
         mib(len),
         mib(peak),
         total,
@@ -169,7 +189,9 @@ async fn measure(n: usize) {
 
 #[tokio::test]
 async fn joint_peak() {
-    for n in [425_000, 450_000, 475_000, 500_000] {
-        measure(n).await;
+    for n in [400_000, 475_000] {
+        measure("tokens_unknown", n, pad(tokens_unknown(n, false))).await;
+        measure("tokens_unknown_root", n, pad(tokens_unknown(n, true))).await;
+        measure("names_referenced_root", n, pad(names_referenced_root(n))).await;
     }
 }
