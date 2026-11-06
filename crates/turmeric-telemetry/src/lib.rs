@@ -211,8 +211,11 @@ pub fn metrics() -> Metrics {
 /// With neither flag set nothing leaves the process: there is no tracer, so
 /// spans stay on stderr only, and metrics aggregate in memory. A second call
 /// replaces the process-wide metrics handle (so a restarted role records into
-/// the new one) but cannot replace the tracing subscriber or the global
-/// providers — those stay from the first call.
+/// the new one). The tracing subscriber is first-wins: `try_init` leaves the
+/// subscriber from the first call in place. An enabled initialization still
+/// calls `global::set_tracer_provider` and `global::set_meter_provider` on
+/// every call, including a repeat, so those globals follow the latest enabled
+/// init rather than staying on the first one.
 pub fn init(config: &Config) -> Guard {
     let resource = config.resource();
     let tracer_provider = config

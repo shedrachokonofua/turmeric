@@ -71,7 +71,7 @@ flowchart LR
 |---|---|---|
 | Browser SDK `@turmeric/browser` | TypeScript | Core plus a lazy-loaded recorder chunk plus a web worker |
 | UI | TypeScript, SvelteKit (`adapter-static`), Tailwind, ECharts, `rrweb-player` | Embedded in the binary and served at `/app` |
-| `turmeric` binary: roles `ingest`, `worker`, `api`, `migrate`, `check`, `bootstrap` | Rust (axum, sqlx, `clickhouse` crate, `rmcp`) | One image |
+| `turmeric` binary: roles `token`, `ingest`, `api`, `bootstrap`, `migrate`, `worker` | Rust (axum, sqlx, `clickhouse` crate, `rmcp`) | One image |
 | Caddy module `edge/caddy` | Go (required by Caddy) | Thin: no business logic |
 | Cloudflare helper `edge/cloudflare` | TypeScript | Token minting and the `/_turmeric/*` proxy for apps hosted on Workers |
 | OpenTofu provider `terraform-provider-turmeric` | Go (official plugin framework) | Client generated from `spec/openapi.json` |
@@ -786,15 +786,16 @@ counting aggregate input blocks. Session usage follows session retention;
 channel counters persist. Neither read requires OPTIMIZE.
 
 `turmeric_protocol::usage::Quota::from(&ProjectSettings)` maps the four
-`max_*_per_day` settings and `exceeded` reports every daily limit the recorded
-usage has reached, in the §8.1 degradation order replay → network bodies →
-console → events. A future admission check reads
-`turmeric_protocol::usage::DayRange::today(now)` before admitting data and
-blocks when recorded usage is at or over a limit (`usage >= limit`): equality
-blocks because the cap is already consumed. The evaluator compares counters,
-not the size of the request being admitted, so enforcement must still choose
-how a request that would cross a cap is handled. Limits are per UTC calendar
-day, not a rolling 24 hours; a project with no limit set is unlimited.
+`max_*_per_day` settings. Its `exceeded` helper reports every daily limit the
+recorded usage has reached, in the §8.1 degradation order replay → network
+bodies → console → events: equality (`usage >= limit`) is already reached
+because the cap is consumed. That helper only classifies a recorded snapshot.
+Ingest admission is implemented (§7). For each dimension and charge day the
+evaluator accepts a request when the durable baseline plus retained
+reservations plus the request's new charge amounts is `<=` the configured
+limit (`Counters::fits`); a NULL limit is unlimited. The comparison includes
+the new amounts, not only the counters already recorded. Limits are per UTC
+calendar day, not a rolling 24 hours.
 
 ### 8.3 Postgres (CNPG, sqlx)
 

@@ -11,6 +11,12 @@
 // first row that reaches each level inside its entry partition, and unordered
 // keeps its earliest-end window. Exclusions, the held value, attribution and
 // timing all read those located events.
+//
+// Unordered does not collect an unordered timestamp array. Each step keeps a
+// per-person running latest timestamp (`maxIf` of `step_ts + 1` over rows
+// from the start of the person through the current row), and the prefix at
+// the current event is how many of those latest timestamps still satisfy
+// `t + window > step_ts + 1` (docs/spec.md §11).
 
 use std::collections::BTreeSet;
 

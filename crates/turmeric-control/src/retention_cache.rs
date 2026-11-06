@@ -37,7 +37,9 @@ impl RetentionCache {
     }
 
     pub async fn resolve(&self, project: &str) -> Result<Option<Retention>> {
-        // Serialize misses and bound both positive and negative entries, as ingest does.
+        // One lock covers the hit check, the expiry sweep and the insert.
+        // Misses stay serialized on this map; that is this worker cache, not
+        // ingest's project cache.
         let mut entries = self.entries.lock().await;
         if let Some((expires, retention)) = entries.get(project)
             && *expires > Instant::now()
