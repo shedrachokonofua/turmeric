@@ -142,7 +142,9 @@ impl Source {
                 columns = crate::materialized::PROJECTION
             ),
             // An endpoint pattern's name is its `pattern` column and it carries
-            // no document: `{}` is the only accepted definition.
+            // no document: `{}` is the only accepted definition. The latest
+            // version of every saved pattern comes back, and tombstones only for
+            // the listed names, which need them to retire those names.
             Self::Table {
                 table:
                     Table::Mirror {
@@ -150,10 +152,16 @@ impl Source {
                         names,
                     },
                 ..
-            } => format!(
-                "SELECT pattern AS name, '{{}}' AS definition, deleted FROM turmeric.endpoint_patterns FINAL WHERE project_id = {{project:String}} AND pattern IN ({})",
-                names.join(", ")
-            ),
+            } => {
+                let listed = if names.is_empty() {
+                    String::new()
+                } else {
+                    format!(" OR name IN ({})", names.join(", "))
+                };
+                format!(
+                    "SELECT name, definition, deleted FROM (SELECT pattern AS name, '{{}}' AS definition, deleted FROM turmeric.endpoint_patterns FINAL WHERE project_id = {{project:String}}) WHERE deleted = 0{listed}"
+                )
+            }
             Self::Table {
                 table: Table::Mirror { table, names },
                 ..

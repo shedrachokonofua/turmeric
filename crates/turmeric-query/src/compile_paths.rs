@@ -204,16 +204,23 @@ impl Endpoint {
     }
 }
 
-/// The endpoint patterns one path applies, most specific first. A listed name
-/// whose latest mirrored version is a tombstone is retired and applies
-/// nothing; any other listed name is its own pattern text, saved or not. A
-/// pattern that serves as a start or end point is a saved definition and must
-/// be live.
+/// The endpoint patterns one path applies, most specific first. Every live
+/// pattern the project saved applies, listed or not. A listed name whose latest
+/// mirrored version is a tombstone is retired and applies nothing; any other
+/// listed name is its own pattern text, saved or not. A pattern that serves as
+/// a start or end point is a saved definition and must be live.
 fn applied_endpoints(
     paths: &Paths,
     definitions: &Definitions,
 ) -> Result<Vec<Endpoint>, InsightError> {
     let mut applied = BTreeMap::new();
+    // Every live pattern the project saved applies, listed or not. A saved name
+    // is held to the same rule as a listed one, so a name that is not an
+    // absolute path is refused by name.
+    for name in definitions.live_endpoint_patterns() {
+        let endpoint = Endpoint::new(name)?;
+        applied.insert(endpoint.pattern.clone(), endpoint);
+    }
     for name in &paths.endpoint_patterns {
         if definitions.endpoint_pattern(name) == Some(true) {
             continue;
@@ -412,7 +419,7 @@ fn compile_paths(
         "SELECT pos, label, leadInFrame(toNullable(label), 1) OVER (PARTITION BY session_id ORDER BY pos ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS next_label FROM (\n{path}\n)"
     );
     let sql = format!(
-        "WITH linked AS (\n{linked}\n), rows AS (SELECT toUInt32(pos) AS step_index, label, next_label AS target, count() AS sessions FROM linked WHERE pos < {max} GROUP BY pos, label, next_label UNION ALL SELECT toUInt32(pos) AS step_index, label, NULL AS target, count() AS sessions FROM linked WHERE pos = {max} AND next_label IS NULL GROUP BY pos, label UNION ALL SELECT toUInt32(pos) AS step_index, label, '' AS target, count() AS sessions FROM linked WHERE pos = {max} AND next_label IS NOT NULL GROUP BY pos, label) SELECT step_index, label, target, sessions FROM (SELECT *, throwIf(sum(length(label) + coalesce(length(target), 0)) OVER () > {budget}, 'path result exceeds the label byte budget; lower max_steps or add filters') FROM rows) ORDER BY step_index, label, target"
+        "WITH linked AS (\n{linked}\n), rows AS (SELECT toUInt32(pos) AS step_index, label, next_label AS target, count() AS sessions FROM linked WHERE pos < {max} GROUP BY pos, label, next_label UNION ALL SELECT toUInt32(pos) AS step_index, label, NULL AS target, count() AS sessions FROM linked WHERE pos = {max} AND next_label IS NULL GROUP BY pos, label UNION ALL SELECT toUInt32(pos) AS step_index, label, '' AS target, count() AS sessions FROM linked WHERE pos = {max} AND next_label IS NOT NULL GROUP BY pos, label) SELECT step_index, label, target, sessions FROM (SELECT *, throwIf(sum(length(label) + coalesce(length(target), 0)) OVER () > {budget}, 'path result exceeds the label byte budget; lower max_steps or add filters') AS over_budget FROM rows) WHERE over_budget = 0 ORDER BY step_index, label, target"
     );
     Ok(CompiledPaths {
         sql,

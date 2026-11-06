@@ -2231,10 +2231,12 @@ no native surface yet; a native descriptor never weakens or widens it.
   from `turmeric.endpoint_patterns` FINAL, guarded by the project, through the
   shared `References` / `resolve` path; a tombstoned anchor is `deleted-definition`
   and an unknown one is `unknown-definition`. The statement never names the table.
-  Definitions: every entry in `endpoint_patterns` is read from the same mirror.
-  A live latest version applies; a tombstoned latest version retires the name
-  and applies nothing; a name with no row at all is its own pattern text and
-  applies as written.
+  Definitions: the statement applies every live pattern the project saved, read
+  from the same mirror (latest version with `FINAL`, tombstones excluded, project
+  guarded), whether or not the insight lists it. Each entry of `endpoint_patterns`
+  is also read: a tombstoned latest version retires the name and applies nothing;
+  a name with no row at all is its own pattern text and applies as written. A
+  saved or listed name that is not an absolute path is `invalid-definition`.
   Filters, the date range, the project timezone and the structural guard are the
   shared helpers. Top-N, sampling, bot and test-account filtering are Unsupported.
   Result: `QueryResult::Paths(PathsResult)`, serialized without an envelope as
@@ -2250,16 +2252,18 @@ no native surface yet; a native descriptor never weakens or widens it.
   as two counted rows, never one row per continuation, so a wide tail cannot
   grow the result and every session that reached the position is counted. The
   edge counts and drop-offs are computed in ClickHouse and Rust only folds
-  them; a result above 100,000 rows, or above 256 KiB of decoded labels, fails
-  with a query error, as funnels do. Real-service acceptance is
+  them; a result above 100,000 rows fails with a query error, as funnels do. A
+  result above 256 KiB of decoded labels fails with a query error too: the
+  statement totals the labels of the whole result and names the budget in its
+  error, so no rows are returned. Real-service acceptance is
   `crates/turmeric-query/tests/paths.rs`: golden forward and reverse SQL, exact
   nodes and edges for forward, reverse, end and start stops, cleaning that
-  merges two user URLs, a mirrored live pattern applied and a tombstoned one
-  ignored beside an inline pattern with no saved row, a saved endpoint anchor,
-  cleaning of an endpoint label, `max_steps` truncation counting every session
-  that reached the last position, duplicate collapse, a hostile path value, an
-  empty anchor, project B isolation including its own endpoint rows, guard
-  inspection, and validation of hostile regexes and aliases.
+  merges two user URLs, a live saved pattern applied whether listed or not, a
+  tombstoned one ignored beside an inline pattern with no saved row, a saved
+  endpoint anchor, cleaning of an endpoint label, `max_steps` truncation counting
+  every session that reached the last position, duplicate collapse, a hostile path
+  value, an empty anchor, the label-budget refusal, project B isolation including its
+  endpoint rows, guard inspection, and validation of hostile regexes and aliases.
 
 - **Query execution** (M5-13b). The API role's `turmeric api` process runs the
   executor beside the HTTP server. A separate role was rejected: the worker

@@ -195,29 +195,30 @@ fn structural_project_guards_and_no_raw_values() {
 }
 
 #[test]
-fn endpoint_mirror_read_is_guarded_final_and_keeps_tombstones_for_classification() {
-    // Every listed pattern and every endpoint anchor is read from the mirror
-    // with FINAL, tombstones kept for classification, the project bound.
-    let references = References::of_insight(&insight(landing_paths(), json!([]))).unwrap();
-    let reads = mirror_reads(&references, "project-a");
-    let read = reads
-        .iter()
+fn endpoint_mirror_read_covers_saved_patterns_and_listed_names() {
+    // A Paths insight reads the project's saved patterns even when it lists
+    // none. The project and every listed name are bound, never written into
+    // the statement text, and the read is guarded by the project.
+    let unlisted =
+        References::of_insight(&insight(forward(url("/landing"), 2), json!([]))).unwrap();
+    let read = mirror_reads(&unlisted, "project-a")
+        .into_iter()
         .find(|read| read.table == "endpoint_patterns")
         .expect("endpoint read");
     assert!(
-        read.sql.contains(
-            "SELECT pattern AS name, '{}' AS definition, deleted FROM turmeric.endpoint_patterns FINAL WHERE project_id = {project:String} AND pattern IN ("
-        ),
+        read.sql.contains("project_id = {project:String}"),
         "{}",
         read.sql
     );
-    assert!(!read.sql.contains("deleted = 0"), "{}", read.sql);
-    assert!(
-        read.parameters
-            .iter()
-            .any(|(name, value)| name == "project"
-                && value == &Parameter::String("project-a".into()))
-    );
+    assert!(read.parameters.iter().any(
+        |(name, value)| name == "project" && value == &Parameter::String("project-a".into())
+    ));
+
+    let references = References::of_insight(&insight(landing_paths(), json!([]))).unwrap();
+    let read = mirror_reads(&references, "project-a")
+        .into_iter()
+        .find(|read| read.table == "endpoint_patterns")
+        .expect("endpoint read");
     for pattern in ["/orders/*", "/old/*", "/inline/*"] {
         assert!(
             read.parameters
@@ -230,8 +231,38 @@ fn endpoint_mirror_read_is_guarded_final_and_keeps_tombstones_for_classification
             "{pattern} entered the SQL text"
         );
     }
-    // The project is bound, never written into the text.
     assert!(!read.sql.contains("project-a"));
+}
+
+#[test]
+fn saved_patterns_apply_unlisted_and_a_saved_non_path_is_refused() {
+    // A live saved pattern applies to every pageview whether or not the insight
+    // lists it, and a tombstoned one applies to none.
+    let unlisted = compile_with(
+        &insight(forward(url("/landing"), 2), json!([])),
+        context("project-a"),
+        &landing_definitions(),
+    )
+    .unwrap();
+    let bound = |value: &str| {
+        unlisted
+            .parameters()
+            .iter()
+            .any(|(_, parameter)| parameter == &Parameter::String(value.into()))
+    };
+    assert!(bound("/orders/*"), "a live saved pattern must apply unlisted");
+    assert!(!bound("/old/*"), "a tombstoned pattern must not apply");
+    // A saved name must be an absolute path, as a listed name must be. It is
+    // refused by name rather than skipped.
+    let saved = Definitions::default().with_endpoint_pattern("checkout-api", false);
+    assert!(matches!(
+        compile_with(
+            &insight(forward(url("/"), 2), json!([])),
+            context("project-a"),
+            &saved,
+        ),
+        Err(InsightError::InvalidDefinition { name, .. }) if name == "checkout-api"
+    ));
 }
 
 #[test]
@@ -700,6 +731,8 @@ async fn real_clickhouse_paths_anchors_bounds_collapse_and_cleaning() {
         page(&b, "l1", 901, "/landing", 0),
         page(&b, "l1", 902, "/old/7", 10),
         page(&b, "l1", 903, "/pricing", 20),
+        page(&b, "m1", 904, "/mstart", 0),
+        page(&b, "m1", 905, "/orders/5", 10),
     ]);
     seed(&admin, &rows).await;
     // Project A: `/orders/*` is live; `/old/*` was live, then tombstoned.
@@ -918,6 +951,38 @@ async fn real_clickhouse_paths_anchors_bounds_collapse_and_cleaning() {
     };
     assert_eq!(run(&landing, &a, &reader_a).await, landing_expected);
 
+    // Unlisted, the project's saved patterns still apply: the live `/orders/*`
+    // collapses both orders, the tombstoned `/old/*` does not, and `/inline/x`
+    // has no saved row, so it stays as written.
+    let unlisted = insight(forward(url("/landing"), 2), json!([]));
+    assert_eq!(
+        run(&unlisted, &a, &reader_a).await,
+        PathsResult {
+            nodes: vec![
+                node(0, "/landing", 6, 0),
+                node(1, "/inline/x", 1, 0),
+                node(1, "/old/7", 1, 0),
+                node(1, "/orders/*", 2, 0),
+                node(1, "/user/1", 1, 0),
+                node(1, "/user/2", 1, 0),
+                node(2, "/checkout", 3, 3),
+                node(2, "/pricing", 3, 3),
+            ],
+            edges: vec![
+                edge((0, "/landing"), (1, "/inline/x"), 1),
+                edge((0, "/landing"), (1, "/old/7"), 1),
+                edge((0, "/landing"), (1, "/orders/*"), 2),
+                edge((0, "/landing"), (1, "/user/1"), 1),
+                edge((0, "/landing"), (1, "/user/2"), 1),
+                edge((1, "/inline/x"), (2, "/checkout"), 1),
+                edge((1, "/old/7"), (2, "/pricing"), 1),
+                edge((1, "/orders/*"), (2, "/checkout"), 2),
+                edge((1, "/user/1"), (2, "/pricing"), 1),
+                edge((1, "/user/2"), (2, "/pricing"), 1),
+            ],
+        }
+    );
+
     // The compiled statement for the resolved definitions returns the same
     // rows, so resolution is the only source of the patterns.
     let resolved = compile_resolved(&reader_a, &landing, context(&a))
@@ -995,6 +1060,16 @@ async fn real_clickhouse_paths_anchors_bounds_collapse_and_cleaning() {
             ],
         }
     );
+    // A session of its own in project B: project A's live `/orders/*` does not
+    // reach it, so its `/orders/5` stays as written.
+    assert_eq!(
+        run(&insight(forward(url("/mstart"), 1), json!([])), &b, &reader_b).await,
+        PathsResult {
+            nodes: vec![node(0, "/mstart", 1, 0), node(1, "/orders/5", 1, 1)],
+            edges: vec![edge((0, "/mstart"), (1, "/orders/5"), 1)],
+        }
+    );
+
     assert_eq!(run(&landing, &a, &reader_a).await, landing_expected);
 }
 
@@ -1120,5 +1195,51 @@ async fn continuations_at_max_steps_count_every_session() {
             nodes: vec![node(0, "/start", 3, 0), node(1, "/shared", 3, 1),],
             edges: vec![edge((0, "/start"), (1, "/shared"), 3)],
         }
+    );
+}
+
+#[tokio::test]
+async fn label_budget_refuses_an_over_budget_result() {
+    let clickhouse_url = match std::env::var("TURMERIC_CLICKHOUSE_URL") {
+        Ok(value) => value,
+        Err(_) if std::env::var("TURMERIC_REQUIRE_SERVICES").as_deref() == Ok("1") => {
+            panic!("ClickHouse required")
+        }
+        Err(_) => return,
+    };
+    let _services = SERVICES.lock().await;
+    let admin = turmeric_store::client(&clickhouse_url, "default", "");
+    let Some(control) = support::migration_control().await else {
+        return;
+    };
+    turmeric_store::migrate(&admin, &control).await.unwrap();
+    let (project, reader) = provision(&admin, &clickhouse_url, "paths-budget").await;
+    // Three hundred sessions each end on a distinct path of about 1 KB, so the
+    // labels total about 300 KB, above the 256 KiB budget. The query must fail
+    // with the budget error and must not return the rows.
+    let mut rows = Vec::new();
+    for index in 0..300_u128 {
+        let session = format!("big{index}");
+        let path = format!("/p/{index}/{}", "x".repeat(1000));
+        rows.push(page(&project, &session, 10_000 + index * 2, "/start", 0));
+        rows.push(page(&project, &session, 10_001 + index * 2, &path, 10));
+    }
+    seed(&admin, &rows).await;
+    let compiled = compile_resolved(
+        &reader,
+        &insight(forward(url("/start"), 5), json!([])),
+        context(&project),
+    )
+    .await
+    .unwrap();
+    let error = compiled
+        .execute(&reader)
+        .await
+        .expect_err("an over-budget result must fail");
+    assert!(
+        error
+            .to_string()
+            .contains("path result exceeds the label byte budget"),
+        "{error}"
     );
 }

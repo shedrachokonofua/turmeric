@@ -38,8 +38,8 @@ pub struct Definitions {
     virtual_events: BTreeMap<String, VirtualEvent>,
     rules: BTreeMap<String, PropertyRule>,
     lookups: BTreeMap<String, LookupTable>,
-    /// Endpoint pattern names the project defines, mapped to whether the
-    /// latest version is a tombstone. A name absent here is unknown.
+    /// Endpoint pattern rows the mirror returned, by name, mapped to whether
+    /// the latest version is a tombstone. A name absent here is unknown.
     endpoint_patterns: BTreeMap<String, bool>,
 }
 
@@ -66,6 +66,14 @@ impl Definitions {
     /// `Some(deleted)` for a pattern the project defines, `None` when unknown.
     pub(crate) fn endpoint_pattern(&self, pattern: &str) -> Option<bool> {
         self.endpoint_patterns.get(pattern).copied()
+    }
+
+    /// The live endpoint patterns the project saved, in name order.
+    pub(crate) fn live_endpoint_patterns(&self) -> impl Iterator<Item = &str> {
+        self.endpoint_patterns
+            .iter()
+            .filter(|(_, deleted)| !**deleted)
+            .map(|(name, _)| name.as_str())
     }
 
     /// Add one validated document under its name. A document that fails its
@@ -130,9 +138,13 @@ pub struct References {
     /// `derived:<name>` property names, prefix stripped exactly once.
     pub derived: BTreeSet<String>,
     /// Endpoint pattern names (the pattern text) used as a start or end point,
-    /// and every entry of `endpoint_patterns`. Each is read from the project's
-    /// mirror to classify live against tombstoned.
+    /// and every entry of `endpoint_patterns`. Each is classified against the
+    /// project's mirror: a tombstoned latest version retires the name.
     pub endpoint_patterns: BTreeSet<String>,
+    /// Whether every live endpoint pattern the project saved applies. A Paths
+    /// insight sets it: its labels use the saved patterns whether or not it
+    /// lists them.
+    pub live_endpoint_patterns: bool,
 }
 
 impl References {
@@ -224,6 +236,7 @@ impl References {
         }
         self.endpoint_patterns
             .extend(paths.endpoint_patterns.iter().cloned());
+        self.live_endpoint_patterns = true;
         Ok(())
     }
 
@@ -292,6 +305,7 @@ impl References {
         self.virtual_events.is_empty()
             && self.derived.is_empty()
             && self.endpoint_patterns.is_empty()
+            && !self.live_endpoint_patterns
     }
 }
 
@@ -329,30 +343,43 @@ pub struct MirrorRead {
 /// `project_id` (the ch_project_id from the compile context).
 pub fn mirror_reads(references: &References, project_id: &str) -> Vec<MirrorRead> {
     let mut reads = Vec::new();
-    let mut read = |table: MirrorTable, names: &BTreeSet<String>| {
-        if names.is_empty() {
-            return;
+    for (table, names) in [
+        (MirrorTable::VirtualEvents, &references.virtual_events),
+        (MirrorTable::PropertyRules, &references.derived),
+        (MirrorTable::LookupTables, &references.derived),
+    ] {
+        if !names.is_empty() {
+            reads.push(mirror_read(table, names, project_id));
         }
-        let mut parameters = vec![(
-            "project".to_owned(),
-            Parameter::String(project_id.to_owned()),
-        )];
-        let mut placeholders = Vec::with_capacity(names.len());
-        for (index, name) in names.iter().enumerate() {
-            placeholders.push(format!("{{n{index}:String}}"));
-            parameters.push((format!("n{index}"), Parameter::String(name.clone())));
-        }
-        reads.push(MirrorRead {
-            table: table.table(),
-            sql: Source::mirror(table, placeholders).render(),
-            parameters,
-        });
-    };
-    read(MirrorTable::VirtualEvents, &references.virtual_events);
-    read(MirrorTable::PropertyRules, &references.derived);
-    read(MirrorTable::LookupTables, &references.derived);
-    read(MirrorTable::EndpointPatterns, &references.endpoint_patterns);
+    }
+    // A Paths insight applies every live pattern the project saved, and each
+    // listed name still needs its tombstone, so one read serves both.
+    if references.live_endpoint_patterns || !references.endpoint_patterns.is_empty() {
+        reads.push(mirror_read(
+            MirrorTable::EndpointPatterns,
+            &references.endpoint_patterns,
+            project_id,
+        ));
+    }
     reads
+}
+
+/// One mirror read. Its names are bound parameters, never text.
+fn mirror_read(table: MirrorTable, names: &BTreeSet<String>, project_id: &str) -> MirrorRead {
+    let mut parameters = vec![(
+        "project".to_owned(),
+        Parameter::String(project_id.to_owned()),
+    )];
+    let mut placeholders = Vec::with_capacity(names.len());
+    for (index, name) in names.iter().enumerate() {
+        placeholders.push(format!("{{n{index}:String}}"));
+        parameters.push((format!("n{index}"), Parameter::String(name.clone())));
+    }
+    MirrorRead {
+        table: table.table(),
+        sql: Source::mirror(table, placeholders).render(),
+        parameters,
+    }
 }
 
 #[derive(clickhouse::Row, Deserialize, Debug, Clone)]
@@ -404,12 +431,12 @@ pub(crate) fn definitions_from_rows(
             }
         }
     }
-    // An endpoint pattern carries no document. A listed name with no row is
-    // unknown; a tombstoned latest version is kept as deleted for the caller.
-    for name in &references.endpoint_patterns {
-        if let Some(row) = find(&rows.endpoints, name) {
-            definitions = definitions.with_endpoint_pattern(name.clone(), row.deleted != 0);
-        }
+    // An endpoint pattern carries no document. Each row the mirror returned is
+    // recorded by name: a live row is a pattern the project saved and applies,
+    // and a tombstoned row (only listed names come back tombstoned) retires its
+    // name. A name with no row is unknown.
+    for row in &rows.endpoints {
+        definitions = definitions.with_endpoint_pattern(row.name.clone(), row.deleted != 0);
     }
     Ok(definitions)
 }
