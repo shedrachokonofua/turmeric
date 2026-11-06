@@ -11,18 +11,18 @@ The writer container has no `cargo`. Run checks in the pinned CI image with
 push first and test that head. That checkout is not a git repository, and any
 rewrite made there never reaches your commit.
 
-Gate the pushed head with one `ci_exec` call:
+Gate the pushed head with one `ci_exec` call, as a single `&&` chain. ci_exec
+runs the text with `sh -c` and no `set -e`, so only the last command's exit
+code is reported; separate lines let a failing `--check` pass.
 
 ```sh
-cargo fmt --all --check
-cargo metadata --locked --no-deps --format-version 1
-cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo fmt --all --check && cargo metadata --locked --no-deps --format-version 1 >/dev/null && cargo clippy --workspace --all-targets --locked -- -D warnings
 ```
 
 Do not run `cargo fmt --all` without `--check` in the gate. It rewrites the
 sandbox copy, so the check that follows passes on an unformatted head.
 
-If `--check` exits 1, stdout lists each unformatted hunk as
+If the gate exits 1 at `--check`, stdout lists each unformatted hunk as
 `Diff in <absolute path>:<line>:`, followed by `-` and `+` lines. Apply every
 hunk to the same file in the writer checkout with `edit`, commit, push, and
 rerun the gate on the new head. If the output tail is cut off, narrow it with
