@@ -7,14 +7,16 @@
 //! Event reads share one sampling boundary. Absent sampling and `factor = 1`
 //! render the unfiltered guarded events leaf. An explicit `factor` in `(0, 1)`
 //! keeps an actor, and therefore every event of that actor, when
-//! `cityHash64(project_id, actor) % 1_000_000 < round(factor × 1_000_000)`.
+//! `cityHash64(project_id, actor) % 1_000_000 < {sample_kept}`. The bound
+//! `sample_kept` is the `kept_slots` that [`crate::sampling`] computed once from
+//! the request, so the predicate and the extrapolation share one value.
 //! `actor` is the resolved identity (`dictGet` of `distinct_id`, the distinct
 //! id itself until a merge). Events with no distinct id resolve to the empty
 //! identity, which every person-based count already treats as one person, so
 //! the sample keeps or drops them together. The predicate is on the leaf, so
-//! person snapshots,
-//! derived joins and every insight kind see the same actors. Definition mirrors
-//! and lookup rows are not event populations and are never sampled.
+//! person snapshots, derived joins and every insight kind see the same actors.
+//! Definition mirrors and lookup rows are not event populations and are never
+//! sampled.
 
 /// Definition mirror parents. Their rows carry the document as JSON text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,8 +69,6 @@ pub(crate) enum Source {
     /// Guarded events restricted to one deterministic actor sample.
     SampledEvents {
         inner: Box<Source>,
-        /// Bound `{name:Float64}` placeholder for the requested factor.
-        factor: String,
         /// Identity SQL. A compiler expression, never a document value.
         actor: String,
     },
@@ -84,18 +84,18 @@ impl Source {
     }
 
     /// The events leaf every insight reads. `sampling` is the validated
-    /// request: `None` and `1` are exact, and only `(0, 1)` filters actors.
-    /// `actor` is the resolved-person expression the kind already uses.
+    /// request: an exact request (absent or `1`) renders the unfiltered leaf,
+    /// and an explicit `(0, 1)` factor filters actors by the bound
+    /// `sample_kept`. `actor` is the resolved-person expression the kind
+    /// already uses. The caller must bind `sample_kept` whenever this returns a
+    /// sampled leaf; [`crate::compile_common::bind_sampling`] does so for the
+    /// same request.
     pub(crate) fn sampled_events(sampling: Option<&crate::Sampling>, actor: &str) -> Self {
-        let Some(sampling) = sampling else {
-            return Self::events();
-        };
-        if sampling.factor >= 1.0 {
+        if crate::SamplingEstimate::from_request(sampling).is_none() {
             return Self::events();
         }
         Self::SampledEvents {
             inner: Box::new(Self::events()),
-            factor: "{sample_factor:Float64}".to_owned(),
             actor: actor.to_owned(),
         }
     }
@@ -142,13 +142,11 @@ impl Source {
             } => format!(
                 "SELECT key, value FROM turmeric.lookup_rows FINAL WHERE project_id = {{project:String}} AND name = {name} AND deleted = 0"
             ),
-            Self::SampledEvents {
-                inner,
-                factor,
-                actor,
-            } => format!(
-                "(SELECT * FROM {inner} WHERE cityHash64(project_id, {actor}) % 1000000 < toUInt32(round({factor} * 1000000)))",
+            Self::SampledEvents { inner, actor } => format!(
+                "(SELECT * FROM {inner} WHERE cityHash64(project_id, {actor}) % {slots} < {kept})",
                 inner = inner.render(),
+                slots = crate::sampling::SAMPLE_SLOTS,
+                kept = crate::sampling::kept_placeholder(),
             ),
             Self::Subquery(source) => format!("({})", source.render()),
         }

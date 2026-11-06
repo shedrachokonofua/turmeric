@@ -408,7 +408,7 @@ fn compile_funnels(
     }
     let DateWindows { since, until, .. } =
         date_windows(&insight.date_range, context.now, false, &mut parameters)?;
-    bind_sample_factor(&mut parameters, insight.sampling.as_ref());
+    bind_sampling(&mut parameters, insight.sampling.as_ref());
     let filters = predicates(&insight.filters, &identity, insight.sampling.as_ref(), &mut parameters)?;
     let source = plan.source(&identity, &mut parameters, insight.sampling.as_ref())?;
     // windowFunnel includes its upper bound. Passing one second less makes

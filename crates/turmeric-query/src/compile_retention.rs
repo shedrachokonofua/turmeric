@@ -496,7 +496,7 @@ fn compile_retention(
     }
     let now = context.now;
     let mut parameters = base_parameters(context.project_id, context.timezone);
-    bind_sample_factor(&mut parameters, insight.sampling.as_ref());
+    bind_sampling(&mut parameters, insight.sampling.as_ref());
     let DateWindows { since, until, .. } =
         date_windows(&insight.date_range, now, false, &mut parameters)?;
     let start = actor_query(&retention.start, definitions, &identity, &mut parameters)?;
@@ -550,7 +550,7 @@ fn compile_stickiness(
     require_person(&stickiness.aggregation)?;
     let now = context.now;
     let mut parameters = base_parameters(context.project_id, context.timezone);
-    bind_sample_factor(&mut parameters, insight.sampling.as_ref());
+    bind_sampling(&mut parameters, insight.sampling.as_ref());
     let DateWindows { since, until, .. } =
         date_windows(&insight.date_range, now, false, &mut parameters)?;
     let event = actor_query(&stickiness.event, definitions, &identity, &mut parameters)?;
@@ -592,7 +592,7 @@ fn compile_lifecycle(
     require_person(&lifecycle.aggregation)?;
     let now = context.now;
     let mut parameters = base_parameters(context.project_id, context.timezone);
-    bind_sample_factor(&mut parameters, insight.sampling.as_ref());
+    bind_sampling(&mut parameters, insight.sampling.as_ref());
     let DateWindows { since, until, .. } =
         date_windows(&insight.date_range, now, false, &mut parameters)?;
     let event = actor_query(&lifecycle.event, definitions, &identity, &mut parameters)?;

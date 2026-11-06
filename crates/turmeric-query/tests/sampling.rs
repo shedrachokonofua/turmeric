@@ -69,7 +69,7 @@ fn trends() -> Insight {
             {"source": "event", "name": "view", "math": {"type": "total"}},
             {"source": "event", "name": "view", "math": {"type": "unique_persons"}},
             {"source": "event", "name": "view", "math": {"type": "unique_sessions"}},
-            {"source": "event", "name": "view", "math": {"type": "sum", "key": "n"}},
+            {"source": "event", "name": "view", "math": {"type": "sum", "key": "x"}},
             {"source": "event", "name": "view", "math": {"type": "avg", "key": "n"}},
             {"source": "event", "name": "view", "math": {"type": "unique_property", "key": "n"}}
         ],
@@ -87,6 +87,51 @@ fn ratio() -> Insight {
         "formula": "A / B",
         "display": "line"
     }))
+}
+
+fn formula(text: &str, series: Value) -> Insight {
+    base(json!({
+        "kind": "trends",
+        "series": series,
+        "formula": text,
+        "display": "line"
+    }))
+}
+
+fn view_total() -> Value {
+    json!({"source": "event", "name": "view", "math": {"type": "total"}})
+}
+
+fn buy_total() -> Value {
+    json!({"source": "event", "name": "buy", "math": {"type": "total"}})
+}
+
+fn view_sessions() -> Value {
+    json!({"source": "event", "name": "view", "math": {"type": "unique_sessions"}})
+}
+
+fn total_views() -> Insight {
+    base(json!({
+        "kind": "trends",
+        "series": [view_total()],
+        "display": "line"
+    }))
+}
+
+/// What a formula's value is on one day, given the kept actors' tally and the
+/// `1 / effective_factor` scale that additive inputs carry.
+type Expect = fn(&Day, f64) -> f64;
+
+/// The formulas this file executes, with the value each one must return.
+fn formula_cases() -> Vec<(&'static str, Value, Expect)> {
+    let sum: Expect = |t, s| (t.views + t.buys) as f64 * s;
+    let times_hundred: Expect = |t, s| t.views as f64 * 100.0 * s;
+    let per_session: Expect = |t, s| t.views as f64 * s / t.sessions.len() as f64;
+    vec![
+        ("A + B", json!([view_total(), buy_total()]), sum),
+        ("A * 100", json!([view_total()]), times_hundred),
+        ("A / B", json!([view_total(), view_sessions()]), per_session),
+    ]
 }
 
 fn funnel() -> Insight {
@@ -228,6 +273,12 @@ fn kept_slots() -> u64 {
     (FACTOR * 1_000_000.0).round() as u64
 }
 
+/// The `x` property is fractional and negative per event, so the sum series
+/// reads values whose sum a rounded or integer-only scale would miss.
+fn x_value(n: i64) -> f64 {
+    2.5 * n as f64 - 9.0
+}
+
 fn seed_row(project: &str, id: u128, event: &Ev) -> Seed {
     let ts = SINCE.parse::<DateTime<Utc>>().unwrap() + chrono::Duration::hours(event.hours);
     Seed {
@@ -240,7 +291,7 @@ fn seed_row(project: &str, id: u128, event: &Ev) -> Seed {
         client_ts: ts,
         sent_at: ts,
         received_at: ts,
-        properties: json!({"n": event.n}).to_string(),
+        properties: json!({"n": event.n, "x": x_value(event.n)}).to_string(),
         person_properties: "{}".to_owned(),
         groups: std::collections::BTreeMap::new(),
         release: String::new(),
@@ -310,36 +361,42 @@ async fn membership(
         .collect()
 }
 
-/// A project id whose sample keeps the anonymous actor and between five and
-/// thirty-five identified actors, so every actor path is exercised. The id is
-/// random per run, so the search retries until a candidate qualifies.
-async fn pick_project(admin: &clickhouse::Client) -> String {
+/// A project id whose sample keeps the anonymous actor, between five and
+/// thirty-five identified actors, and day sums that include a fractional value
+/// and a negative one, so the sum series exercises both cases the scale must
+/// reach. The id is random per run, so the search retries until a candidate
+/// qualifies.
+async fn pick_project(admin: &clickhouse::Client, events: &[Ev]) -> String {
     let keys = population_keys();
-    for _ in 0..64 {
+    for _ in 0..256 {
         let id = format!("sample-{}", uuid::Uuid::new_v4().simple());
         let kept = membership(admin, &id, &keys).await;
         let people = kept.iter().filter(|key| key.starts_with('p')).count();
-        if (5..=35).contains(&people) && kept.contains("") {
+        let sums: Vec<f64> = (0..=1).map(|day| tally(events, &kept, day).x_sum).collect();
+        let fractional = sums.iter().any(|sum| sum.fract() != 0.0);
+        let negative = sums.iter().any(|sum| *sum < 0.0);
+        if (5..=35).contains(&people) && kept.contains("") && fractional && negative {
             return id;
         }
     }
-    panic!("no project id kept a usable sample in 64 tries");
+    panic!("no project id kept a usable sample in 256 tries");
 }
 
-/// The actors of the stored views that the predicate keeps, using the same
-/// actor expression and hash as the source leaf.
+/// The actors of the stored views that the predicate keeps. The SQL binds the
+/// kept slot count the test derives from the requested factor, so the oracle
+/// does not repeat the predicate's own rounding.
 async fn kept_actors(admin: &clickhouse::Client, project: &str) -> BTreeSet<String> {
     let sql = format!(
         "SELECT DISTINCT dictGetOrDefault('turmeric.person_identity_{project}', 'person_id', tuple(distinct_id), distinct_id) AS actor \
          FROM turmeric.events \
          WHERE project_id = {{project:String}} AND event = 'view' \
-         AND cityHash64(project_id, actor) % 1000000 < toUInt32(round({{factor:Float64}} * 1000000)) \
+         AND cityHash64(project_id, actor) % 1000000 < {{kept:UInt64}} \
          ORDER BY actor"
     );
     admin
         .query(&sql)
         .with_setting("param_project", project)
-        .with_setting("param_factor", FACTOR.to_string())
+        .with_setting("param_kept", kept_slots().to_string())
         .fetch_all::<Actor>()
         .await
         .unwrap()
@@ -401,7 +458,10 @@ struct Day {
     buys: u64,
     persons: BTreeSet<String>,
     sessions: BTreeSet<String>,
-    sum: i64,
+    /// The `n` property. An average is its sample mean.
+    n_sum: i64,
+    /// The `x` property, fractional and negative. A sum is scaled like any sum.
+    x_sum: f64,
     values: BTreeSet<i64>,
 }
 
@@ -416,7 +476,8 @@ fn tally(events: &[Ev], kept: &BTreeSet<String>, day: i64) -> Day {
                 out.views += 1;
                 out.persons.insert(event.actor().to_owned());
                 out.sessions.insert(event.session.clone());
-                out.sum += event.n;
+                out.n_sum += event.n;
+                out.x_sum += x_value(event.n);
                 out.values.insert(event.n);
             }
             "buy" => out.buys += 1,
@@ -478,12 +539,13 @@ fn expect_trends(series: &[SeriesResult], events: &[Ev], kept: &BTreeSet<String>
             got(2),
             t.sessions.len() as f64,
         );
-        assert_close(&format!("sum n {day}"), got(3), t.sum as f64 * scale);
+        // Fractional and negative sums are scaled like any other sum.
+        assert_close(&format!("sum x {day}"), got(3), t.x_sum * scale);
         // An average is the sample mean and is never multiplied by the scale.
         assert_close(
             &format!("avg n {day}"),
             got(4),
-            t.sum as f64 / t.views as f64,
+            t.n_sum as f64 / t.views as f64,
         );
         // Distinct values are not additive over actors: unscaled, a lower bound.
         assert_close(
@@ -501,6 +563,27 @@ fn expect_ratio(series: &SeriesResult, events: &[Ev], kept: &BTreeSet<String>) {
             &format!("buys over views {day}"),
             at_day(series, day_ms(day)),
             t.buys as f64 / t.views as f64,
+        );
+    }
+}
+
+fn expect_formula(
+    result: &QueryResult,
+    events: &[Ev],
+    kept: &BTreeSet<String>,
+    scale: f64,
+    expected: Expect,
+) {
+    let QueryResult::Trends(result) = result else {
+        panic!("a formula is a trends result")
+    };
+    assert_eq!(result.series.len(), 1, "a formula returns one series");
+    for day in 0..=1 {
+        let t = tally(events, kept, day);
+        assert_close(
+            &format!("formula day {day}"),
+            at_day(&result.series[0], day_ms(day)),
+            expected(&t, scale),
         );
     }
 }
@@ -673,7 +756,7 @@ async fn real_clickhouse_actor_sampling_extrapolates_every_kind() {
     };
     turmeric_store::migrate(&admin, &control).await.unwrap();
 
-    let project = pick_project(&admin).await;
+    let project = pick_project(&admin, &population()).await;
     let reader = provision(&admin, &url, &project).await;
     let other = format!("sample-b-{}", uuid::Uuid::new_v4().simple());
     let other_reader = provision(&admin, &url, &other).await;
@@ -751,6 +834,26 @@ async fn real_clickhouse_actor_sampling_extrapolates_every_kind() {
         check(name, &first, &events, &kept, scale);
     }
 
+    // Formulas evaluate over the estimates their inputs return: additive inputs
+    // carry `1 / p`, while an unscaled input (distinct sessions) is a sample count.
+    for (text, series, expected) in formula_cases() {
+        let exact = run(&formula(text, series.clone()), &project, &reader).await;
+        assert!(estimate_of(&exact).is_none(), "{text}: an omitted factor is exact");
+        expect_formula(&exact, &events, &everyone, 1.0, expected);
+        let sampled = run(
+            &with_factor(formula(text, series), Some(FACTOR)),
+            &project,
+            &reader,
+        )
+        .await;
+        assert_eq!(
+            estimate_of(&sampled).map(|estimate| estimate.kept_slots),
+            Some(kept_slots()),
+            "{text}: kept slots"
+        );
+        expect_formula(&sampled, &events, &kept, scale, expected);
+    }
+
     // Project B never reaches A's reader, sampled or not.
     let leaked = run(&with_factor(trends(), Some(FACTOR)), &other, &reader).await;
     let QueryResult::Trends(leaked) = leaked else {
@@ -769,4 +872,80 @@ async fn real_clickhouse_actor_sampling_extrapolates_every_kind() {
     };
     let expected = if kept_b.contains("p00") { scale } else { 0.0 };
     assert_close("B's own view", at_day(&own.series[0], day_ms(0)), expected);
+}
+
+/// A key whose `cityHash64(project, key) % 1_000_000` is `slot`. ClickHouse's
+/// own hash finds it, so the boundary test does not depend on this file.
+async fn key_in_slot(admin: &clickhouse::Client, project: &str, slot: u64) -> String {
+    #[derive(clickhouse::Row, serde::Deserialize)]
+    struct Key {
+        key: String,
+    }
+    admin
+        .query(
+            "SELECT key FROM (SELECT concat('probe-', toString(number)) AS key FROM numbers(20000000)) \
+             WHERE cityHash64({project:String}, key) % 1000000 = {slot:UInt64} LIMIT 1",
+        )
+        .with_setting("param_project", project)
+        .with_setting("param_slot", slot.to_string())
+        .fetch_one::<Key>()
+        .await
+        .unwrap()
+        .key
+}
+
+/// The sample at one end of the factor range. One probe actor sits in the last
+/// kept slot and one in the first dropped slot. The estimate counts only the
+/// first, scaled by `1_000_000 / kept`, which holds only if the predicate, the
+/// reported `kept_slots` and the extrapolation read the same value.
+async fn check_boundary(admin: &clickhouse::Client, url: &str, factor: f64, kept: u64) {
+    let project = format!("sample-edge-{}", uuid::Uuid::new_v4().simple());
+    let reader = provision(admin, url, &project).await;
+    let inside = key_in_slot(admin, &project, kept - 1).await;
+    let outside = key_in_slot(admin, &project, kept).await;
+    insert(
+        admin,
+        &[
+            seed_row(&project, 1, &ev(&inside, "inside", 1, "view", 1)),
+            seed_row(&project, 2, &ev(&outside, "outside", 1, "view", 1)),
+        ],
+    )
+    .await;
+
+    let result = run(&with_factor(total_views(), Some(factor)), &project, &reader).await;
+    let estimate = estimate_of(&result)
+        .unwrap_or_else(|| panic!("factor {factor}: sampled result has no estimate"))
+        .clone();
+    assert_eq!(estimate.kept_slots, kept, "factor {factor}: kept slots");
+    assert_close("effective factor", estimate.effective_factor, kept as f64 / 1_000_000.0);
+    let QueryResult::Trends(trends) = result else {
+        panic!("trends")
+    };
+    assert_close(
+        &format!("factor {factor}: views of the kept actor"),
+        at_day(&trends.series[0], day_ms(0)),
+        1_000_000.0 / kept as f64,
+    );
+}
+
+#[tokio::test]
+async fn real_clickhouse_sampling_boundary_factors_agree_with_kept_slots() {
+    let url = match std::env::var("TURMERIC_CLICKHOUSE_URL") {
+        Ok(url) => url,
+        Err(_) if std::env::var("TURMERIC_REQUIRE_SERVICES").as_deref() == Ok("1") => {
+            panic!("ClickHouse required")
+        }
+        Err(_) => return,
+    };
+    let _services = SERVICES.lock().await;
+    let admin = turmeric_store::client(&url, "default", "");
+    let Some(control) = support::migration_control().await else {
+        return;
+    };
+    turmeric_store::migrate(&admin, &control).await.unwrap();
+
+    // 1e-7 rounds to zero slots and is clamped to the one-slot minimum.
+    check_boundary(&admin, &url, 1e-7, 1).await;
+    // 0.9999996 rounds to 1_000_000 slots and is clamped to all but one.
+    check_boundary(&admin, &url, 0.9999996, 999_999).await;
 }

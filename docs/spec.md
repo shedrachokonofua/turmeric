@@ -1397,17 +1397,26 @@ Real-service acceptance for this path lives in `crates/turmeric-api/tests/defini
   have no store yet. Sampling whole actors keeps a funnel conversion, a
   retention return and a lifecycle transition together. Independently sampled
   event rows would not.
-  Additive counts are extrapolated by `1000000 / kept_slots`: event totals,
-  distinct persons, sums, and the actor counts of funnels, retention,
-  stickiness and lifecycle, including cohort size and the negative dormant
-  count. Each actor contributes independently, so these are unbiased for the
-  effective factor. Distinct sessions and distinct property values are not
-  additive over actors (a session can span actors; a value can be held by
-  several), so their sample counts are unscaled and are lower bounds. Averages,
-  extrema, quantiles, funnel conversion rates and conversion times are computed
-  on the kept actors and are not multiplied. A formula is the arithmetic of
-  those inputs, so a ratio of two extrapolated counts keeps the ratio and is
-  not scaled a second time.
+  Additive counts are extrapolated by `1000000 / kept_slots`, where
+  `p = kept_slots / 1000000` is the effective factor. Each actor is kept with
+  probability `p` over the hash, so an additive count `C = Σ c_a` over actors is
+  estimated by `C_S / p`, whose expectation is `C` over the hash salt; a fixed
+  project and factor select one deterministic sample. The additive counts are
+  event totals, distinct persons, sums (fractional and negative sums are scaled
+  too), and the actor counts of funnels, retention, stickiness and lifecycle,
+  including cohort size and the negative dormant count. Trends scales them in
+  SQL, so a formula or a cumulative total reads the estimates; funnel,
+  retention, stickiness and lifecycle integer counts are scaled in Rust and
+  rounded to the nearest integer, halves up. Distinct sessions and distinct
+  property values are not additive over actors (a session can span actors; a
+  value can be held by several), so their sample counts are unscaled and are
+  lower bounds. Averages, extrema, quantiles, funnel conversion rates and
+  conversion times are computed on the kept actors and are not multiplied.
+  A formula is evaluated over its inputs as the query returns them: an additive
+  input is already scaled and an unscaled input is its sample count. So `A + B`
+  and `A × 100` over totals are scaled by `1 / p`, a ratio of two additive
+  inputs keeps the sample ratio since `p` cancels, and `Total / UniqueSessions`
+  is `(C_A / p) / sessions_S`.
   A sampled result carries `sampling`: `requested_factor`, `effective_factor`
   (`kept_slots / 1000000`, the rate the counts were scaled by), `kept_slots`
   and `method: "actor"`. An exact result omits it. The UI and MCP label an
@@ -1677,9 +1686,11 @@ Real-service acceptance for this path lives in `crates/turmeric-api/tests/defini
   matched nothing, and the decoder emits all zero steps instead of omitting
   them. A zero-entry breakdown result omits the breakdown fields, and zero
   persons leave timing null. Persons without any event in the range do not
-  enter. Sampling, bot filtering, test-account filtering, group filters,
-  group/cohort breakdowns, person/group hold constants, top-N without a
-  breakdown and repeated ordered/strict steps remain explicit Unsupported
+  enter. Sampling applies to the entrant population, so a kept actor's steps and
+  conversion timing stay together and its counts are estimates as described
+  above. Bot filtering, test-account filtering, group filters, group/cohort
+  breakdowns, person/group hold constants, top-N without a breakdown and
+  repeated ordered/strict steps remain explicit Unsupported
   errors rather than ignored options. Funnel SQL reuses the Trends filters,
   person snapshots, guarded sources and typed named parameters; no event name,
   property key, dimension or filter value enters SQL text. Real-service
@@ -1923,8 +1934,10 @@ Real-service acceptance for this path lives in `crates/turmeric-api/tests/defini
   sources and typed named parameters. Virtual events and actions on
   `Retention.start`, `Retention.returning`, `Stickiness.event` and
   `Lifecycle.event` expand through the shared definition path; derived event
-  properties in the common filters follow the same typed rules. Sampling, bot
-  filtering, test-account filtering, a top-N limit and group aggregation are
+  properties in the common filters follow the same typed rules. Sampling keeps
+  the same actors across retention, stickiness and lifecycle, and their counts
+  are estimates as described above. Bot filtering, test-account filtering, a
+  top-N limit and group aggregation are
   explicit Unsupported errors. No event name, property key or filter value
   enters SQL text. Real-service acceptance lives in
   `crates/turmeric-query/tests/retention.rs`: Berlin DST week cohorts, custom

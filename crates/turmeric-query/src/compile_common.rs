@@ -61,22 +61,25 @@ pub(super) fn bind(parameters: &mut Vec<(String, Parameter)>, value: Parameter) 
     placeholder
 }
 
-/// Records `{sample_factor:Float64}` when the shared event leaf will filter
-/// actors. Exact requests bind nothing, so an unsampled statement has no
-/// unused parameter.
-pub(super) fn bind_sample_factor(
+/// Binds `{sample_kept:UInt64}`, the kept-slot count that the sampled leaf
+/// and every SQL extrapolation read. Exact requests bind nothing, so an
+/// unsampled statement has no unused parameter.
+pub(super) fn bind_sampling(
     parameters: &mut Vec<(String, Parameter)>,
     sampling: Option<&crate::Sampling>,
 ) {
-    if crate::SamplingEstimate::from_request(sampling).is_none() {
+    let Some(estimate) = crate::SamplingEstimate::from_request(sampling) else {
         return;
-    }
-    if parameters.iter().any(|(name, _)| name == "sample_factor") {
+    };
+    if parameters
+        .iter()
+        .any(|(name, _)| name == crate::sampling::KEPT_PARAMETER)
+    {
         return;
     }
     parameters.push((
-        "sample_factor".to_owned(),
-        Parameter::Float64(sampling.expect("opt-in factor").factor),
+        crate::sampling::KEPT_PARAMETER.to_owned(),
+        Parameter::UInt64(estimate.kept_slots),
     ));
 }
 

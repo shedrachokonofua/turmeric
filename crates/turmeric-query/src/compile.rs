@@ -4,7 +4,7 @@
 //! resolved by [`crate::resolve`] and expanded here by [`compile_with`], the
 //! single expansion path every insight kind shares.
 use super::compile_common::{
-    CompileContext, DateWindows, Parameter, bind, bind_sample_factor, bucket_key, date_windows,
+    CompileContext, DateWindows, Parameter, bind, bind_sampling, bucket_key, date_windows,
     fetch_measured, guarded_sql,
 };
 use serde::{Deserialize, Serialize};
@@ -197,10 +197,6 @@ pub struct CompiledTrends {
     /// Original formula text when the result is one computed series.
     formula: Option<String>,
     compare_previous: bool,
-    /// Additive series, in input order: event totals, distinct persons and sums.
-    /// Scaled by the sampling factor. A formula has no per-series flag: it is
-    /// extrapolated only as the arithmetic of already-scaled inputs.
-    additive: Vec<bool>,
     sampling: Option<crate::SamplingEstimate>,
 }
 
@@ -327,10 +323,10 @@ impl CompiledTrends {
                 });
             }
             return Ok((
-                self.extrapolate(TrendsResult {
+                TrendsResult {
                     series,
                     sampling: self.sampling.clone(),
-                }),
+                },
                 read_rows,
             ));
         }
@@ -360,10 +356,10 @@ impl CompiledTrends {
                 });
             }
             return Ok((
-                self.extrapolate(TrendsResult {
+                TrendsResult {
                     series: vec![result],
                     sampling: self.sampling.clone(),
-                }),
+                },
                 read_rows,
             ));
         }
@@ -392,40 +388,12 @@ impl CompiledTrends {
             });
         }
         Ok((
-            self.extrapolate(TrendsResult {
+            TrendsResult {
                 series,
                 sampling: self.sampling.clone(),
-            }),
+            },
             read_rows,
         ))
-    }
-
-    /// Scale count-like series by `1 / effective_factor`. Averages, extrema
-    /// and quantiles stay sample estimates. A formula is already the
-    /// arithmetic of those inputs, so it is not scaled again.
-    fn extrapolate(&self, mut result: TrendsResult) -> TrendsResult {
-        let Some(sampling) = &self.sampling else {
-            return result;
-        };
-        if self.formula.is_some() {
-            return result;
-        }
-        for series in &mut result.series {
-            if !self.additive.get(series.index).copied().unwrap_or(false) {
-                continue;
-            }
-            for buckets in [&mut series.buckets]
-                .into_iter()
-                .chain(series.previous.as_mut())
-            {
-                for bucket in buckets {
-                    if let Some(value) = bucket.value.as_ref().and_then(|value| value.as_u64()) {
-                        bucket.value = Some(sampling.scale_number(value));
-                    }
-                }
-            }
-        }
-        result
     }
 }
 include!("compile_properties.rs");
@@ -559,7 +527,9 @@ fn compile_trends(
     } else {
         vec![(0, since.as_str(), until.as_str())]
     };
-    bind_sample_factor(&mut parameters, insight.sampling.as_ref());
+    let estimate = crate::SamplingEstimate::from_request(insight.sampling.as_ref());
+    bind_sampling(&mut parameters, insight.sampling.as_ref());
+    let sampled = estimate.is_some();
     let source = plan.source(&identity, &mut parameters, insight.sampling.as_ref())?;
     let filters = predicates(
         &insight.filters,
@@ -569,7 +539,6 @@ fn compile_trends(
     )?;
     let mut queries = Vec::with_capacity(trends.series.len() * windows.len());
     let mut zero_fill = Vec::with_capacity(trends.series.len());
-    let mut additive = Vec::with_capacity(trends.series.len());
     let mut labels = Vec::with_capacity(trends.series.len());
     for (index, series) in trends.series.iter().enumerate() {
         let (name, math, is_virtual) = match series {
@@ -620,12 +589,16 @@ fn compile_trends(
             }
         };
         zero_fill.push(fills_zero);
-        // Distinct sessions and distinct property values are not additive over
-        // actors, so they are reported unscaled.
-        additive.push(matches!(
-            math,
-            Math::Total | Math::UniquePersons | Math::Sum { .. }
-        ));
+        // Additive counts are extrapolated here, in SQL, so a formula and a
+        // cumulative total read estimates. Distinct sessions and distinct
+        // property values are not additive over actors and stay unscaled.
+        let aggregation = if sampled
+            && matches!(math, Math::Total | Math::UniquePersons | Math::Sum { .. })
+        {
+            crate::sampling::extrapolate_sql(&aggregation)
+        } else {
+            aggregation
+        };
         let event_predicate = if is_virtual {
             derived::matcher_predicate(name, definitions, &identity, &mut parameters)?
         } else {
@@ -721,7 +694,6 @@ fn compile_trends(
         breakdown,
         formula: trends.formula.clone().filter(|_| formula.is_some()),
         compare_previous: trends.compare_previous,
-        additive,
-        sampling: crate::SamplingEstimate::from_request(insight.sampling.as_ref()),
+        sampling: estimate,
     })
 }
