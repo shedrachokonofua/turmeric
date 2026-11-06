@@ -89,6 +89,17 @@ fn tokens_lines(n: usize) -> String {
     repeat_join("A", n, ";")
 }
 
+/// `referenced` tokens with `step` (`ACAA` bumps the source id, `AAAAC` the
+/// name id), then `n - referenced` plain tokens.
+fn referencing(step: &str, referenced: usize, n: usize) -> String {
+    let head = repeat_join(step, referenced, ";");
+    if n > referenced {
+        format!("{head};{}", repeat_join("A", n - referenced, ";"))
+    } else {
+        head
+    }
+}
+
 const W: usize = 4 * 1024 * 1024;
 
 /// Pads with trailing spaces (JSON whitespace, no allocation) to exactly the raw cap.
@@ -103,7 +114,6 @@ fn body(shape: &str, n: usize) -> String {
     let m = tokens_lines(n);
     let ml = m.len();
     let text = match shape {
-        // Owned-copy shapes: one long string fills the rest of the budget.
         "content_fill" => {
             let c = (W - ml - 64) / 2;
             format!(
@@ -125,7 +135,6 @@ fn body(shape: &str, n: usize) -> String {
                 "s".repeat(s)
             )
         }
-        // Element-heavy shapes with tokens; the rest of the budget is content.
         "sources_short_plus_content" => {
             let short = repeat_join(r#""a""#, 149_900, ",");
             let c = (W - ml - 4 * 149_900 - 64) / 2;
@@ -144,7 +153,7 @@ fn body(shape: &str, n: usize) -> String {
         }
         "names_short_plus_content" => {
             let short = repeat_join(r#""a""#, 149_900, ",");
-            let c = (W - ml - 4 * 149_900 - 64) / 2;
+            let c = (W - ml - 2 * 149_900 - 64) / 2;
             format!(
                 r#"{{"version":3,"sources":["a.js"],"sourcesContent":["{}"],"names":[{short}],"mappings":"{m}"}}"#,
                 "c".repeat(c)
@@ -166,7 +175,34 @@ fn body(shape: &str, n: usize) -> String {
                 "s".repeat(s)
             )
         }
-        // Root with two sources: prefixed copies per source.
+        "content_nulls_plus_sources_fill" => {
+            let nulls = repeat_join("null", 149_900, ",");
+            let s = (W - ml - 64) / 4;
+            format!(
+                r#"{{"version":3,"sources":["{}"],"sourcesContent":[{nulls}],"names":[],"mappings":"{m}"}}"#,
+                "s".repeat(s)
+            )
+        }
+        // Every source is referenced by its own token, so the parser interns all.
+        "sources_referenced_all" => {
+            let mappings = referencing("ACAA", 149_900, n);
+            let short = repeat_join(r#""a""#, 149_900, ",");
+            let c = (W - mappings.len() - 4 * 149_900 - 64) / 2;
+            format!(
+                r#"{{"version":3,"sources":[{short}],"sourcesContent":["{}"],"names":[],"mappings":"{mappings}"}}"#,
+                "c".repeat(c)
+            )
+        }
+        // Every name is referenced by its own token.
+        "names_referenced_all" => {
+            let mappings = referencing("AAAAC", 149_900, n);
+            let short = repeat_join(r#""a""#, 149_900, ",");
+            let c = (W - mappings.len() - 2 * 149_900 - 64) / 2;
+            format!(
+                r#"{{"version":3,"sources":["a.js"],"sourcesContent":["{}"],"names":[{short}],"mappings":"{mappings}"}}"#,
+                "c".repeat(c)
+            )
+        }
         "root_two_sources" => {
             let r = 1024 * 1024 - 64;
             format!(
@@ -174,8 +210,7 @@ fn body(shape: &str, n: usize) -> String {
                 "r".repeat(r)
             )
         }
-        // Referenced name with name id 0.
-        "names_referenced" => {
+        "names_referenced_string" => {
             let s = 4 * 1024 * 1024 - 64;
             format!(
                 r#"{{"version":3,"sources":["a.js"],"names":["{}"],"mappings":"AAAAA"}}"#,
@@ -231,17 +266,16 @@ async fn measure(shape: &str, n: usize) {
 
 #[tokio::test]
 async fn joint_peak() {
-    measure("names_referenced", 1).await;
-    measure("root_two_sources", 1).await;
-    for n in [850_000, 800_000, 700_000, 600_000] {
+    for shape in ["names_referenced_string", "root_two_sources"] {
+        measure(shape, 1).await;
+    }
+    for n in [600_000, 500_000, 400_000] {
         for shape in [
-            "content_fill",
-            "root_fill",
-            "sources_fill",
-            "sources_short_plus_content",
+            "sources_referenced_all",
+            "names_referenced_all",
+            "content_nulls_plus_sources_fill",
             "names_numbers_plus_content",
-            "names_short_plus_content",
-            "objects_plus_content",
+            "sources_short_plus_content",
             "sourcesContent_short_plus_sources",
         ] {
             measure(shape, n).await;
