@@ -1361,7 +1361,10 @@ async fn an_over_long_page_label_fails_before_cleaning() {
         .execute(&reader)
         .await
         .expect_err("a pageview past the cleaning input limit fails the query");
-    assert!(error.to_string().contains("cleaning input limit"), "{error}");
+    assert!(
+        error.to_string().contains("cleaning input limit"),
+        "{error}"
+    );
 }
 
 /// Pageview totals over the window the path tests read: a plain scan of the

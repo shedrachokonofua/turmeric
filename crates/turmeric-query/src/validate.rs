@@ -302,8 +302,8 @@ fn check_cleaning(index: usize, rule: &PathCleaning) -> Result<u64, InsightError
             alias: rule.alias.clone(),
         });
     };
-    for group in references {
-        if group > groups {
+    for group in &references {
+        if *group > groups {
             return Err(InsightError::PathAliasGroup {
                 index,
                 alias: rule.alias.clone(),
