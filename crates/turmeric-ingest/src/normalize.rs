@@ -276,7 +276,6 @@ fn normalize_event(event: Event, ctx: &EventContext<'_>) -> Option<IngestedEvent
     let trace_id = normalize_hex_id(&props.trace_id.take().unwrap_or_default(), 32);
     let span_id = normalize_hex_id(&props.span_id.take().unwrap_or_default(), 16);
     redact_properties(&mut props);
-    redact_properties(&mut props);
     // Request facts win over anything the client sent under the same key,
     // including a forged `$bot`.
     props.extra.extend(ctx.request_props.clone());
