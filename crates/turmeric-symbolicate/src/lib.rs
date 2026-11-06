@@ -573,10 +573,24 @@ struct Budget {
     sources_count: usize,
 }
 
-/// Walks the top-level object. Every member costs an element unit. `mappings`
-/// is counted by [`MappingsValue`], `sections` and `x_facebook_sources` must be
-/// null, the owned keys are walked as owned strings, and any other key is
-/// walked by [`Element`] without string accounting.
+/// Keys whose values this pass charges. Each may appear at most once: a repeat would
+/// be charged twice while sourcemap keeps one value.
+const CHARGED_KEYS: [&str; 8] = [
+    "mappings",
+    "sourceRoot",
+    "sources",
+    "names",
+    "sourcesContent",
+    "file",
+    "rangeMappings",
+    "x_metro_module_paths",
+];
+
+/// Walks the top-level object. Every member costs an element unit. `mappings`,
+/// `sourceRoot` and `sources` have their own seeds, `names` and `file` take scalars
+/// only ([`NamesValue`], [`Scalar`]), `sourcesContent`, `rangeMappings` and
+/// `x_metro_module_paths` are owned strings, and `sections` and `x_facebook_sources`
+/// must be null. Any other member is walked by [`Element`].
 struct RootVisitor<'a>(&'a mut Budget);
 
 impl<'de> Visitor<'de> for RootVisitor<'_> {
@@ -588,13 +602,23 @@ impl<'de> Visitor<'de> for RootVisitor<'_> {
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
         let budget = self.0;
+        let mut seen = [false; CHARGED_KEYS.len()];
         while let Some(key) = map.next_key::<Cow<'de, str>>()? {
             spend::<A::Error>(&mut budget.elements, 1, MAX_MAP_ELEMENTS)?;
+            let repeated = CHARGED_KEYS
+                .iter()
+                .position(|charged| *charged == &*key)
+                .is_some_and(|index| std::mem::replace(&mut seen[index], true));
+            if repeated {
+                return Err(de::Error::custom("repeated charged key"));
+            }
             match &*key {
                 "mappings" => map.next_value_seed(MappingsValue(&mut *budget))?,
                 "sourceRoot" => map.next_value_seed(RootValue(&mut *budget))?,
                 "sources" => map.next_value_seed(SourcesValue(&mut *budget))?,
-                "names" | "sourcesContent" | "file" | "rangeMappings" | "x_metro_module_paths" => {
+                "names" => map.next_value_seed(NamesValue(&mut *budget))?,
+                "file" => map.next_value_seed(Scalar(&mut *budget))?,
+                "sourcesContent" | "rangeMappings" | "x_metro_module_paths" => {
                     map.next_value_seed(Element {
                         budget: &mut *budget,
                         owned: true,
@@ -737,6 +761,93 @@ impl<'de> Visitor<'de> for Element<'_> {
             })?;
         }
         Ok(())
+    }
+}
+
+/// The `names` value: an array of [`Scalar`]s, each costing an element unit. `null`
+/// reads as no names.
+struct NamesValue<'a>(&'a mut Budget);
+
+impl<'de> DeserializeSeed<'de> for NamesValue<'_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for NamesValue<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("a names array")
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        let budget = self.0;
+        while seq.next_element_seed(Scalar(&mut *budget))?.is_some() {
+            spend::<A::Error>(&mut budget.elements, 1, MAX_MAP_ELEMENTS)?;
+        }
+        Ok(())
+    }
+}
+
+/// A scalar that sourcemap keeps in a `Value`-typed field: `file`, and each element
+/// of `names`. sourcemap copies its text, so a string or a number's text is charged
+/// to the owned budget, while null and booleans cost nothing. An array or object is
+/// rejected: sourcemap would build a serde_json tree for it, a map node per object,
+/// outside every budget.
+struct Scalar<'a>(&'a mut Budget);
+
+impl<'de> DeserializeSeed<'de> for Scalar<'_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Scalar<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("a scalar JSON value")
+    }
+
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<(), E> {
+        charge_number(self.0, true)
+    }
+
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<(), E> {
+        charge_number(self.0, true)
+    }
+
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<(), E> {
+        charge_number(self.0, true)
+    }
+
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<(), E> {
+        spend(&mut self.0.string_bytes, value.len(), MAX_OWNED_STRING_BYTES)
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_none<E: de::Error>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_some<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
     }
 }
 
@@ -1459,5 +1570,45 @@ mod tests {
             check_map_elements(body(fits + 1).as_bytes()),
             Err(Reason::OversizedMap)
         );
+    }
+
+    /// `names` elements and `file` hold scalars in sourcemap. An object or array there
+    /// would become a serde_json tree outside every budget, so it is `InvalidMap`.
+    #[test]
+    fn names_and_file_take_scalars_only() {
+        for body in [
+            r#"{"version":3,"names":[{"":null}],"mappings":""}"#,
+            r#"{"version":3,"names":[[1]],"mappings":""}"#,
+            r#"{"version":3,"file":{"a":1},"mappings":""}"#,
+            r#"{"version":3,"file":["x"],"mappings":""}"#,
+        ] {
+            assert_eq!(
+                check_map_elements(body.as_bytes()),
+                Err(Reason::InvalidMap),
+                "{body}"
+            );
+        }
+        let scalars = r#"{"file":"f","names":["a",1,null,true],"mappings":""}"#;
+        assert_eq!(check_map_elements(scalars.as_bytes()), Ok(()));
+    }
+
+    /// A repeated charged key is `InvalidMap`: the budget would count both values
+    /// while sourcemap keeps one.
+    #[test]
+    fn repeated_charged_key_is_invalid() {
+        let body = r#"{"sourceRoot":"src","sourceRoot":"","sources":[],"mappings":""}"#;
+        assert_eq!(check_map_elements(body.as_bytes()), Err(Reason::InvalidMap));
+    }
+
+    /// sourcemap copies the root once per source, so the product bound rejects a root
+    /// that fills the whole owned budget beside 149,990 sources.
+    #[test]
+    fn root_times_sources_bounds_prefix_copies() {
+        let root = "r".repeat(MAX_OWNED_STRING_BYTES);
+        let sources = vec![r#""""#; 149_990].join(",");
+        let body = format!(
+            r#"{{"version":3,"sourceRoot":"{root}","sources":[{sources}],"mappings":""}}"#
+        );
+        assert_eq!(check_map_elements(body.as_bytes()), Err(Reason::OversizedMap));
     }
 }

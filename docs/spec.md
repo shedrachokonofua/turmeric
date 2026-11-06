@@ -720,6 +720,12 @@ crossing one is `oversized_map`:
   475,000 separators; that is why `file` is in the owned set. Numbers under `names`
   are copied as text too, 24 bytes each: 135,176 of them beside 475,000 separators
   measure 89.09 MiB, so they do not bind the cap.
+- **Scalars and keys.** `names` elements and `file` must be scalars (string, number,
+  boolean or null); an array or object there is `invalid_map`, because sourcemap
+  would build a serde_json tree for it outside every budget. `mappings`,
+  `sourceRoot`, `sources`, `sourcesContent`, `file`, `rangeMappings` and
+  `x_metro_module_paths` may each appear once; a repeated key is `invalid_map`, so
+  every charged value is the one sourcemap keeps.
 
 A non-null `sections` (index map) or `x_facebook_sources` (Hermes map) is
 `invalid_map` before the parser decodes any nested `mappings`, because sourcemap
