@@ -47,6 +47,17 @@ workflow:
 default:
   image: $CI_REGISTRY_IMAGE/ci:$CI_COMMIT_SHA
   interruptible: true
+  # Runner nodes on this fleet die under long jobs: pipelines 12396 and 12461
+  # lost runtime-budget, then e2e and rust-test, to "Node is not ready" /
+  # "cni plugin not initialized" / "Job failed (system failure)" exit 255
+  # mid-run, with tests passing up to the kill. Retry only those failure
+  # classifications; a script or test failure still fails on its first run.
+  retry:
+    max: 2
+    when:
+      - runner_system_failure
+      - scheduler_failure
+      - unknown_failure
 
 .buildah:
   image: quay.io/buildah/stable:latest
