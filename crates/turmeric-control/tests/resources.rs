@@ -295,3 +295,88 @@ async fn resolution_and_issuance_preserve_boundaries() {
     );
     assert_eq!(c.list_members(org.id).await.unwrap()[0].id, member.id);
 }
+
+#[tokio::test]
+async fn test_account_rules_survive_an_older_replica_replacing_settings() {
+    let Some(c) = control().await else { return };
+    let actor = Actor::Platform;
+    let suffix = Uuid::new_v4().simple().to_string();
+    let org = c.create_org(&suffix, "Org", &actor).await.unwrap();
+    let filters: Vec<turmeric_query::PropertyFilter> = serde_json::from_value(json!([{
+        "source": "person",
+        "key": "email",
+        "operator": "is",
+        "values": [{"type": "string", "value": "qa@example.test"}]
+    }]))
+    .unwrap();
+    let created = c
+        .create_project(
+            NewProject {
+                org_id: org.id,
+                slug: "app".into(),
+                name: "App".into(),
+                ch_project_id: format!("ch-{suffix}"),
+                origins: vec!["https://example.test".into()],
+                settings: ProjectSettings {
+                    timezone: "Europe/Zurich".into(),
+                    test_account_filters: filters.clone(),
+                    ..ProjectSettings::default()
+                },
+            },
+            &actor,
+        )
+        .await
+        .unwrap();
+    let id = created.project.id;
+    assert_eq!(
+        c.settings(id).await.unwrap().test_account_filters,
+        filters
+    );
+
+    // Creation records the initial settings, not an empty detail.
+    let rows = c
+        .list_audit(&AuditFilter {
+            org: Some(org.id),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let created_row = rows
+        .iter()
+        .find(|row| row.action == "project.create")
+        .expect("project.create audit row");
+    assert_eq!(created_row.details["timezone"], json!("Europe/Zurich"));
+    assert_eq!(created_row.details["test_account_filters"], json!(1));
+
+    // A version that predates the rules replaces the settings row with an
+    // INSERT that names no rules column. They live in their own table and
+    // survive, so a rolling upgrade cannot reset them.
+    sqlx::query(
+        "WITH old AS (
+             SELECT * FROM project_settings WHERE project_id = $1
+         ), removed AS (
+             DELETE FROM project_settings WHERE project_id = $1
+         )
+         INSERT INTO project_settings (
+             project_id, retention_days, network_retention_days, token_ttl_secs,
+             edge_config_max_age_secs, consent_mode, remote_config_version,
+             remote_config, max_events_per_day, max_replay_bytes_per_day,
+             max_network_body_bytes_per_day, max_console_records_per_day, timezone,
+             max_concurrent_queries
+         )
+         SELECT project_id, retention_days, network_retention_days, token_ttl_secs,
+                edge_config_max_age_secs, consent_mode, remote_config_version,
+                remote_config, max_events_per_day, max_replay_bytes_per_day,
+                max_network_body_bytes_per_day, max_console_records_per_day, timezone,
+                max_concurrent_queries
+           FROM old",
+    )
+    .bind(id)
+    .execute(c.pool())
+    .await
+    .expect("the old version's settings replacement");
+    assert_eq!(
+        c.settings(id).await.unwrap().test_account_filters,
+        filters
+    );
+}

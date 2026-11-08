@@ -2,7 +2,9 @@
 
 use uuid::Uuid;
 
-use crate::projects::{insert_settings, settings_from_row, validate_origins};
+use crate::projects::{
+    insert_settings, insert_test_account_filters, settings_from_row, validate_origins,
+};
 
 use crate::*;
 
@@ -189,6 +191,7 @@ impl Control {
                 .execute(&mut *tx)
                 .await?;
             insert_settings(&mut tx, id, &settings).await?;
+            insert_test_account_filters(&mut tx, id, &settings.test_account_filters).await?;
         }
         emit(
             &mut tx,

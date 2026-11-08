@@ -516,6 +516,27 @@ async fn bots_and_test_accounts_filter_the_guarded_event_read() {
         json!([])
     );
 
+    // A date-time value that cannot parse is refused too: compilation would
+    // otherwise reject every later opted-in query on the project.
+    let malformed = json!([{
+        "source": "event",
+        "key": "created",
+        "operator": "gte",
+        "values": [{"type": "date_time", "value": "not-a-date"}]
+    }]);
+    let rejected = patch_filters(&server, &a, malformed).await;
+    assert_eq!(rejected.status, 400, "{}", rejected.text());
+    assert_eq!(
+        rejected.header("content-type").as_deref(),
+        Some("application/problem+json"),
+        "{}",
+        rejected.text()
+    );
+    assert_eq!(
+        settings(&server, &a).await["test_account_filters"],
+        json!([])
+    );
+
     // A valid rule on A is stored and audited with its count.
     let rule = json!([person_email("ada@example.test")]);
     let stored = patch_filters(&server, &a, rule.clone()).await;

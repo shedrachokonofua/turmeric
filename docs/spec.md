@@ -1353,14 +1353,19 @@ Control resource library prerequisites:
   only when the remote-config document changes, under the project row lock.
   `test_account_filters` is a list of insight `PropertyFilter`s, validated by
   the same operator, value, key and `group_type` rules, and defaults to `[]`.
-  Group-sourced rules and person-position `derived:<name>` keys are refused at
-  save time, because no query can apply them. An event-source `derived:<name>`
-  rule resolves the project's stored definition as an insight filter does, and
-  a name with no definition fails the submit as an unknown definition.
-  An invalid list is `application/problem+json` with status 400. Creating or
-  patching settings records the filter count in the `project.update` audit
-  details next to the timezone. The compiler reads the stored list from the
-  authenticated project; the insight document never supplies it.
+  Group-sourced rules, person-position `derived:<name>` keys and `date_time`
+  values that do not parse as RFC 3339 are refused at save time, because no
+  query can apply them. An event-source `derived:<name>` rule resolves the
+  project's stored definition as an insight filter does, and a name with no
+  definition fails the submit as an unknown definition. An invalid list is
+  `application/problem+json` with status 400. The rules are stored in their own
+  table, not in `project_settings`, because a patch replaces the settings row
+  and a version that predates the rules would reset a column there during a
+  rolling upgrade; a project with no row has none. Creating a project records
+  its timezone and filter count in the `project.create` audit details, and
+  patching settings records them in `project.update`. The compiler reads the
+  stored list from the authenticated project; the insight document never
+  supplies it.
 - `resolve_project` and `resolve_ch_project` conceal cross-tenant and pinned
   project mismatches as not-found, then apply `require` for role/scope checks.
   Platform actors can list all orgs and cross org boundaries, but cannot bypass
@@ -1564,7 +1569,9 @@ Real-service acceptance for this path lives in `crates/turmeric-api/tests/defini
   `turmeric_protocol::bots::SIGNATURES`, or woothee reports the crawler
   category), and writes `$device_type` from the User-Agent category alone
   (`bot` for a crawler). It stores `$raw_user_agent` only for a row it
-  classifies automated, as evidence; no query reads it. At query time an event
+  classifies automated, as evidence; no query reads it, and it passes the same
+  text redaction floor as every other stored string, so a secret in a client's
+  User-Agent is not persisted. At query time an event
   is automated when `$bot` is true or `$device_type` is `bot`. Rows written
   before `$bot` existed have no flag and no stored agent, so they classify only
   by the `$device_type` ingest wrote then: woothee crawlers are caught with no

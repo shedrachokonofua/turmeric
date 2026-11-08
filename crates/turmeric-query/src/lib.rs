@@ -164,9 +164,11 @@ pub fn validate_property_filter(filter: &PropertyFilter) -> Result<(), InsightEr
 
 /// Whether one test-account rule can be applied to every event or person a
 /// query reads. Stricter than [`validate_property_filter`]: group filters are
-/// unsupported, and a person-position `derived:` key is refused by the walker
-/// insight filters use. Refusing both at write time keeps a stored rule from
-/// failing every `filter_test_accounts` query later.
+/// unsupported, a person-position `derived:` key is refused by the walker
+/// insight filters use, and a `date_time` value must parse as RFC 3339, which
+/// compilation would otherwise reject on every later query. Refusing all three
+/// at write time keeps a stored rule from failing every `filter_test_accounts`
+/// query.
 pub fn validate_test_account_filter(filter: &PropertyFilter) -> Result<(), InsightError> {
     validate_property_filter(filter)?;
     if filter.source == FilterSource::Group {
@@ -175,6 +177,12 @@ pub fn validate_test_account_filter(filter: &PropertyFilter) -> Result<(), Insig
         });
     }
     resolve::derived_name(filter.source, &filter.key)?;
+    for value in &filter.values {
+        if let FilterValue::DateTime(value) = value {
+            chrono::DateTime::parse_from_rfc3339(value)
+                .map_err(|_| InsightError::InvalidInstant { value: value.clone() })?;
+        }
+    }
     Ok(())
 }
 

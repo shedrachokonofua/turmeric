@@ -265,6 +265,12 @@ impl Control {
                 .await?;
         }
         insert_settings(&mut transaction, project_id, &new.settings).await?;
+        insert_test_account_filters(
+            &mut transaction,
+            project_id,
+            &new.settings.test_account_filters,
+        )
+        .await?;
         sqlx::query(
             "INSERT INTO signing_keys (project_id, kid, key_bytes, active)
              VALUES ($1, $2, $3, true)",
@@ -281,7 +287,10 @@ impl Control {
                 project: Some(project_id),
                 actor: actor.clone(),
                 resource_id: project_id,
-                details: AuditDetails::ProjectCreated,
+                details: AuditDetails::ProjectCreated {
+                    timezone: new.settings.timezone.clone(),
+                    test_account_filters: new.settings.test_account_filters.len(),
+                },
             },
         )
         .await?;
@@ -359,7 +368,7 @@ impl Control {
                     edge_config_max_age_secs, consent_mode, remote_config_version,
                     remote_config, max_events_per_day, max_replay_bytes_per_day,
                     max_network_body_bytes_per_day, max_console_records_per_day, timezone,
-                    max_concurrent_queries, test_account_filters
+                    max_concurrent_queries
              FROM project_settings WHERE project_id = $1",
         )
         .bind(project_id)
@@ -368,7 +377,34 @@ impl Control {
         let Some(row) = row else {
             return Err(Error::NotFound("project settings"));
         };
-        settings_from_row(&row)
+        let mut settings = settings_from_row(&row)?;
+        settings.test_account_filters = self.test_account_filters(project_id).await?;
+        Ok(settings)
+    }
+
+    /// The project's stored test-account rules; a project without a row has
+    /// none. They live in their own table so replacing `project_settings`
+    /// cannot reset them (see `009_test_account_filters_table.sql`).
+    pub async fn test_account_filters(
+        &self,
+        project_id: Uuid,
+    ) -> Result<Vec<turmeric_query::PropertyFilter>> {
+        let stored: Option<serde_json::Value> = sqlx::query_scalar(
+            "SELECT filters FROM project_test_account_filters WHERE project_id = $1",
+        )
+        .bind(project_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        stored
+            .map(|value| {
+                serde_json::from_value(value).map_err(|error| {
+                    invalid(format!(
+                        "stored test_account_filters are not the spec: {error}"
+                    ))
+                })
+            })
+            .transpose()
+            .map(Option::unwrap_or_default)
     }
 
     /// Starts the audit transaction for a project object mutation whose bytes
@@ -488,8 +524,8 @@ pub(crate) async fn insert_settings(
              edge_config_max_age_secs, consent_mode, remote_config_version,
              remote_config, max_events_per_day, max_replay_bytes_per_day,
              max_network_body_bytes_per_day, max_console_records_per_day, timezone,
-             max_concurrent_queries, test_account_filters
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
+             max_concurrent_queries
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
     )
     .bind(project_id)
     .bind(settings.retention_days as i32)
@@ -505,7 +541,32 @@ pub(crate) async fn insert_settings(
     .bind(settings.max_console_records_per_day)
     .bind(&settings.timezone)
     .bind(settings.max_concurrent_queries as i32)
-    .bind(serde_json::to_value(&settings.test_account_filters).expect("filters serialize"))
+    .execute(&mut **transaction)
+    .await?;
+    Ok(())
+}
+
+/// Stores the project's test-account rules, or removes the row when the list
+/// is empty. Kept out of `project_settings`: a version that predates the rules
+/// replaces that row wholesale and would reset them.
+pub(crate) async fn insert_test_account_filters(
+    transaction: &mut Transaction<'_, Postgres>,
+    project_id: Uuid,
+    filters: &[turmeric_query::PropertyFilter],
+) -> Result<()> {
+    if filters.is_empty() {
+        sqlx::query("DELETE FROM project_test_account_filters WHERE project_id = $1")
+            .bind(project_id)
+            .execute(&mut **transaction)
+            .await?;
+        return Ok(());
+    }
+    sqlx::query(
+        "INSERT INTO project_test_account_filters (project_id, filters) VALUES ($1, $2)
+         ON CONFLICT (project_id) DO UPDATE SET filters = EXCLUDED.filters",
+    )
+    .bind(project_id)
+    .bind(serde_json::to_value(filters).expect("filters serialize"))
     .execute(&mut **transaction)
     .await?;
     Ok(())
@@ -526,13 +587,8 @@ pub(crate) fn settings_from_row(row: &PgRow) -> Result<ProjectSettings> {
         max_network_body_bytes_per_day: row.get("max_network_body_bytes_per_day"),
         max_console_records_per_day: row.get("max_console_records_per_day"),
         max_concurrent_queries: u32_from(row, "max_concurrent_queries")?,
-        test_account_filters: serde_json::from_value(row.get("test_account_filters")).map_err(
-            |error| {
-                invalid(format!(
-                    "stored test_account_filters are not the spec: {error}"
-                ))
-            },
-        )?,
+        // Filled by `Control::settings` from `project_test_account_filters`.
+        test_account_filters: Vec::new(),
     })
 }
 

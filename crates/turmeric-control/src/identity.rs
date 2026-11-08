@@ -279,7 +279,10 @@ pub enum AuditDetails {
     TokenRevoked,
     OrgCreated,
     OrgUpdated,
-    ProjectCreated,
+    ProjectCreated {
+        timezone: String,
+        test_account_filters: usize,
+    },
     ProjectUpdated {
         timezone: Option<String>,
         test_account_filters: Option<usize>,
@@ -314,7 +317,7 @@ impl AuditDetails {
             Self::TokenRevoked => "token.revoke",
             Self::OrgCreated => "org.create",
             Self::OrgUpdated => "org.update",
-            Self::ProjectCreated => "project.create",
+            Self::ProjectCreated { .. } => "project.create",
             Self::ProjectUpdated { .. } => "project.update",
             Self::SigningKeyAdded => "signing_key.add",
             Self::SigningKeyRotated => "signing_key.rotate",
@@ -337,7 +340,7 @@ impl AuditDetails {
             Self::ServiceAccountCreated | Self::ServiceAccountDisabled { .. } => "service_account",
             Self::TokenCreated | Self::TokenRevoked => "api_token",
             Self::OrgCreated | Self::OrgUpdated => "org",
-            Self::ProjectCreated | Self::ProjectUpdated { .. } => "project",
+            Self::ProjectCreated { .. } | Self::ProjectUpdated { .. } => "project",
             Self::SigningKeyAdded | Self::SigningKeyRotated | Self::SigningKeyRevoked => {
                 "signing_key"
             }
@@ -354,6 +357,13 @@ impl AuditDetails {
                 json!({ "role": role.as_str() })
             }
             Self::ServiceAccountDisabled { disabled } => json!({ "disabled": disabled }),
+            Self::ProjectCreated {
+                timezone,
+                test_account_filters,
+            } => json!({
+                "timezone": timezone,
+                "test_account_filters": test_account_filters,
+            }),
             Self::ProjectUpdated {
                 timezone,
                 test_account_filters,

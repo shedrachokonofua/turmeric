@@ -291,10 +291,12 @@ fn normalize_event(event: Event, ctx: &EventContext<'_>) -> Option<IngestedEvent
         .extra
         .insert(bots::BOT_PROPERTY.to_owned(), json!(automated));
     props.extra.remove(bots::RAW_USER_AGENT_PROPERTY);
+    // The stored agent is evidence only, and it is client text: apply the
+    // same redaction floor as every other stored string.
     if automated && let Some(agent) = ctx.user_agent {
         props
             .extra
-            .insert(bots::RAW_USER_AGENT_PROPERTY.to_owned(), json!(agent));
+            .insert(bots::RAW_USER_AGENT_PROPERTY.to_owned(), json!(redact_text(agent)));
     }
     props
         .extra
@@ -821,6 +823,24 @@ mod tests {
         );
         assert_eq!(event.properties["$bot"], json!(true));
         assert_eq!(event.properties["$raw_user_agent"], json!(headless));
+
+        // The stored agent passes the redaction floor: a client that puts a
+        // secret in a crawler User-Agent does not store it.
+        let tagged = "Mozilla/5.0 (compatible; Googlebot/2.1; alice@example.test)";
+        let event = normalize_one(
+            json!({}),
+            None,
+            RequestFacts {
+                user_agent: Some(tagged),
+                country: None,
+            },
+        );
+        assert_eq!(event.properties["$bot"], json!(true));
+        assert_eq!(event.properties["$raw_user_agent"], json!(redact_text(tagged)));
+        assert!(!event.properties["$raw_user_agent"]
+            .as_str()
+            .unwrap()
+            .contains("alice@"));
 
         let human = normalize_one(json!({"$bot": true}), None, RequestFacts::default());
         assert_eq!(human.properties["$bot"], json!(false));
