@@ -2213,8 +2213,10 @@ no native surface yet; a native descriptor never weakens or widens it.
   most 64, or the insight is refused as `path-expansion` before any query runs.
   At query time every Paths statement reads at most 1024 bytes of each pageview
   label, cleaning or not: a pageview whose path (or matched endpoint pattern) is
-  longer fails the query, so one cleaned label is at most 64 times 1025 bytes. An
-  event whose name is longer than 1024 bytes is not a step. A session with more
+  longer fails the query — its raw path or its substituted label, so an endpoint
+  match cannot carry a megabyte path through the windows — and so does an event
+  whose name is longer than 1024 bytes, since the name is that step's label.
+  Nothing is dropped silently. A session with more
   than 1000 steps in the window fails the query: the window stages hold one
   session partition in memory at a time, and any event sender can fill a session
   id of its choosing, so an uncapped session would hold the query's memory. The

@@ -1345,10 +1345,12 @@ async fn an_over_long_page_label_fails_before_cleaning() {
     };
     turmeric_store::migrate(&admin, &control).await.unwrap();
     let (a, reader) = provision(&admin, &clickhouse_url, "paths-long").await;
-    // One pageview past the cleaning input cap: the chain must fail the query
-    // rather than read a megabyte label into its replacements. A long
-    // `$pathname` on any other event must not: the SDK sets it on every event,
-    // and such an event's step is its name, never a cleaned path.
+    // A pageview past the label cap fails the query, with or without cleaning
+    // and whether or not an endpoint pattern substitutes for the raw path; an
+    // event name past the cap fails it too, since the name is that step's
+    // label verbatim and must not be dropped silently. A long `$pathname` on
+    // any other event is fine: the SDK sets it on every event, and such an
+    // event's step is its name.
     let mut rows = project_a_base(&a);
     rows.push(event(
         &a,
@@ -1358,7 +1360,6 @@ async fn an_over_long_page_label_fails_before_cleaning() {
         4,
         json!({"$pathname": "c".repeat(1025)}),
     ));
-    rows.push(event(&a, "name-long", 95, &"n".repeat(1025), 3, json!({})));
     seed(&admin, &rows).await;
     let mut over = forward(url("/"), 3);
     over["cleaning"] = user_cleaning();
@@ -1377,10 +1378,18 @@ async fn an_over_long_page_label_fails_before_cleaning() {
     bare.execute(&reader)
         .await
         .expect("a long non-pageview pathname is not a label, cleaning or not");
-    seed(&admin, &[page(&a, "long", 99, &"a".repeat(1025), 5)]).await;
-    let compiled = compile_resolved(&reader, &input, context(&a))
+    seed(&admin, &[event(&a, "name-long", 95, &"n".repeat(1025), 3, json!({}))]).await;
+    let error = compiled
+        .execute(&reader)
         .await
-        .unwrap();
+        .expect_err("an event name past the label limit fails the query");
+    assert!(
+        error
+            .to_string()
+            .contains("an event name exceeds the 1024-byte step label limit"),
+        "{error}"
+    );
+    seed(&admin, &[page(&a, "long", 99, &"a".repeat(1025), 5)]).await;
     let error = compiled
         .execute(&reader)
         .await
@@ -1391,9 +1400,6 @@ async fn an_over_long_page_label_fails_before_cleaning() {
             .contains("path label exceeds the 1024-byte limit"),
         "{error}"
     );
-    let bare = compile_resolved(&reader, &bare_input, context(&a))
-        .await
-        .unwrap();
     let bare_error = bare
         .execute(&reader)
         .await
@@ -1403,6 +1409,29 @@ async fn an_over_long_page_label_fails_before_cleaning() {
             .to_string()
             .contains("path label exceeds the 1024-byte limit"),
         "{bare_error}"
+    );
+    // An endpoint pattern substitutes a short label for a long raw path; the
+    // raw path must still trip the cap.
+    seed_endpoints(
+        &admin,
+        &[EndpointRow {
+            project_id: a.clone(),
+            pattern: "/x/*".into(),
+            version: 1,
+            deleted: false,
+        }],
+    )
+    .await;
+    seed(&admin, &[page(&a, "bypass", 98, &format!("/x/{}", "b".repeat(1022)), 6)]).await;
+    let error = bare
+        .execute(&reader)
+        .await
+        .expect_err("an endpoint-matched long raw path fails the query");
+    assert!(
+        error
+            .to_string()
+            .contains("path label exceeds the 1024-byte limit"),
+        "{error}"
     );
 }
 
