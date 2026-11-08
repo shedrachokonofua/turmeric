@@ -294,9 +294,10 @@ fn normalize_event(event: Event, ctx: &EventContext<'_>) -> Option<IngestedEvent
     // The stored agent is evidence only, and it is client text: apply the
     // same redaction floor as every other stored string.
     if automated && let Some(agent) = ctx.user_agent {
-        props
-            .extra
-            .insert(bots::RAW_USER_AGENT_PROPERTY.to_owned(), json!(redact_text(agent)));
+        props.extra.insert(
+            bots::RAW_USER_AGENT_PROPERTY.to_owned(),
+            json!(redact_text(agent)),
+        );
     }
     props
         .extra
@@ -836,11 +837,16 @@ mod tests {
             },
         );
         assert_eq!(event.properties["$bot"], json!(true));
-        assert_eq!(event.properties["$raw_user_agent"], json!(redact_text(tagged)));
-        assert!(!event.properties["$raw_user_agent"]
-            .as_str()
-            .unwrap()
-            .contains("alice@"));
+        assert_eq!(
+            event.properties["$raw_user_agent"],
+            json!(redact_text(tagged))
+        );
+        assert!(
+            !event.properties["$raw_user_agent"]
+                .as_str()
+                .unwrap()
+                .contains("alice@")
+        );
 
         let human = normalize_one(json!({"$bot": true}), None, RequestFacts::default());
         assert_eq!(human.properties["$bot"], json!(false));

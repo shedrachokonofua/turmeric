@@ -179,8 +179,11 @@ pub fn validate_test_account_filter(filter: &PropertyFilter) -> Result<(), Insig
     resolve::derived_name(filter.source, &filter.key)?;
     for value in &filter.values {
         if let FilterValue::DateTime(value) = value {
-            chrono::DateTime::parse_from_rfc3339(value)
-                .map_err(|_| InsightError::InvalidInstant { value: value.clone() })?;
+            chrono::DateTime::parse_from_rfc3339(value).map_err(|_| {
+                InsightError::InvalidInstant {
+                    value: value.clone(),
+                }
+            })?;
         }
     }
     Ok(())

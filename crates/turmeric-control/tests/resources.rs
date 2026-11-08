@@ -328,10 +328,7 @@ async fn test_account_rules_survive_an_older_replica_replacing_settings() {
         .await
         .unwrap();
     let id = created.project.id;
-    assert_eq!(
-        c.settings(id).await.unwrap().test_account_filters,
-        filters
-    );
+    assert_eq!(c.settings(id).await.unwrap().test_account_filters, filters);
 
     // Creation records the initial settings, not an empty detail.
     let rows = c
@@ -375,8 +372,5 @@ async fn test_account_rules_survive_an_older_replica_replacing_settings() {
     .execute(c.pool())
     .await
     .expect("the old version's settings replacement");
-    assert_eq!(
-        c.settings(id).await.unwrap().test_account_filters,
-        filters
-    );
+    assert_eq!(c.settings(id).await.unwrap().test_account_filters, filters);
 }
