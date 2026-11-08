@@ -1378,7 +1378,11 @@ async fn an_over_long_page_label_fails_before_cleaning() {
     bare.execute(&reader)
         .await
         .expect("a long non-pageview pathname is not a label, cleaning or not");
-    seed(&admin, &[event(&a, "name-long", 95, &"n".repeat(1025), 3, json!({}))]).await;
+    seed(
+        &admin,
+        &[event(&a, "name-long", 95, &"n".repeat(1025), 3, json!({}))],
+    )
+    .await;
     let error = compiled
         .execute(&reader)
         .await
@@ -1418,11 +1422,22 @@ async fn an_over_long_page_label_fails_before_cleaning() {
             project_id: a.clone(),
             pattern: "/x/*".into(),
             version: 1,
-            deleted: false,
+            updated_at: at(0),
+            deleted: 0,
         }],
     )
     .await;
-    seed(&admin, &[page(&a, "bypass", 98, &format!("/x/{}", "b".repeat(1022)), 6)]).await;
+    seed(
+        &admin,
+        &[page(
+            &a,
+            "bypass",
+            98,
+            &format!("/x/{}", "b".repeat(1022)),
+            6,
+        )],
+    )
+    .await;
     let error = bare
         .execute(&reader)
         .await
