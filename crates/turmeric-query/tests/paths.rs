@@ -1457,7 +1457,10 @@ async fn a_session_past_the_step_cap_fails_the_query() {
         .execute(&reader)
         .await
         .expect_err("a session past the step cap fails the query");
-    assert!(error.to_string().contains("more than 1000 steps"), "{error}");
+    assert!(
+        error.to_string().contains("more than 1000 steps"),
+        "{error}"
+    );
 }
 
 /// A minimal path (one step, no cleaning) and a fuller one (more steps,
