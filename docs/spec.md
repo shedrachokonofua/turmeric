@@ -737,10 +737,72 @@ frame's release. URL-encode API path segments when uploading (the router decodes
 once). Hosts are not part of the key: one project/release must use distinct
 pathnames for distinct bundles across hosts. No arbitrary client URL, source
 URL or `sourceMappingURL` is ever fetched. Symbolication reads only this local
-project/release key with the same 16 MiB input cap; invalid maps remain raw
-frames, not failed event ingestion. SDK frame lines and columns are one-based;
-source-map lookup columns are zero-based (subtract one on lookup, add one on
-output); source-map lines remain one-based.
+project/release key with the same 16 MiB input cap and three per-body budgets,
+each charged while the body is walked and before the pinned parser decodes it;
+crossing one is `oversized_map`:
+
+- **150,000 JSON elements** outside `mappings`: array elements and object members
+  at any depth, the root's included, so `names`, `sources`, `sourcesContent` and
+  unknown values share one cap. Borrowable unknown strings add no copy (serde's
+  flatten buffer keeps them borrowed): 149,990 unknown top-level members and a
+  15 MB unknown string both measure 74.90 MiB at 475,000 separators. Escaped
+  unknown strings are copied once, at most their raw bytes, and the flatten buffer
+  costs about 64 bytes per element, so the element cap bounds it: 100,000 members
+  of 100-byte strings peak 8.00 MiB, 25,000 members of 600-byte escaped strings
+  4.67 MiB, 149,990 members of one-byte strings 16.00 MiB. The typed keys
+  `version`, `ignoreList`, `x_facebook_offsets`
+  and `debugId`/`debug_id` are checked by type here (a number, arrays of numbers, a
+  debug ID of at most 36 bytes), because the parser's error text quotes a string
+  value in full, escaping each 0x7F byte as six, so a 16 MiB string there would cost
+  about 96 MiB before the parser rejects the body; their array elements still cost
+  element units, so a typed array cannot build an unbounded vector in the parser.
+  A body whose first non-whitespace byte, after the optional `)]}'` header, is not
+  `{` is `invalid_map` before the walk, so a root-level string is never quoted into
+  an error either.
+- **475,000 mapping separators**, the `,` and `;` bytes of the top-level
+  `mappings`. The pinned parser reserves a `RawToken` per separator before any
+  token is valid, so the count is charged first; a segment yields at most one
+  token, so the same cap bounds the flattened tokens. A map whose lines carry no
+  empty segment holds one more mapping than separators, so `parse` also rejects a
+  decoded token count over the cap: 475,001 mappings on one line are
+  `oversized_map` although they carry only 475,000 separators. Measured with a
+  counting
+  allocator on `Symbolicator::symbolicate`, one frame, a 16 MiB raw body padded to
+  the cap: total = 25.15 MiB worker baseline + 8 MiB parsed cache + 16 MiB body +
+  parse peak. The worst body is 149,900 names, each referenced by its own token,
+  with a `sourceRoot` filling the owned budget: 99.30 MiB at 475,000 separators,
+  100.39 MiB at 500,000, so 475,000 is the largest 25,000 step under the 100 MiB
+  target. The same body at 1,000,000 separators measures 124.94 MiB without the
+  root. Other bodies at 475,000 separators: 74,995 one-member objects with tokens
+  74.90 MiB, with a root 81.10 MiB; `sourcesContent` strings with a root 92.25 MiB;
+  `x_metro_module_paths` strings with a root 85.13 MiB; numeric `names` with a root
+  93.67 MiB.
+- **4 MiB of copied string bytes** across `sourceRoot`, `sources`, `names`,
+  `sourcesContent`, `mappings`, `file`, `rangeMappings` and `x_metro_module_paths`,
+  and the product of the `sourceRoot` length and the `sources` count. sourcemap
+  copies each of these, and the parser prefixes every relative source with the
+  root before the symbolicator can clear it, so a 16 MiB root beside 149,000
+  sources would allocate about 550 GB without the product bound. Before `file` was
+  counted, a 14 MB `file` beside 149,900 referenced names measured 110.87 MiB at
+  475,000 separators; that is why `file` is in the owned set. Numbers under `names`
+  are copied as text too, 24 bytes each: 135,176 of them beside 475,000 separators
+  measure 89.09 MiB, so they do not bind the cap.
+- **Scalars and keys.** `names` elements and `file` must be scalars (string, number,
+  boolean or null); an array or object there is `invalid_map`, because sourcemap
+  would build a serde_json tree for it outside every budget. `mappings`,
+  `sourceRoot`, `sources`, `sourcesContent`, `file`, `rangeMappings` and
+  `x_metro_module_paths` may each appear once; a repeated key is `invalid_map`, so
+  every charged value is the one sourcemap keeps.
+
+A non-null `sections` (index map) or `x_facebook_sources` (Hermes map) is
+`invalid_map` before the parser decodes any nested `mappings`, because sourcemap
+would decode those first and reject the body afterwards. Every `mappings` segment
+must have 1, 4 or 5 fields, as the parser requires; any other count is
+`invalid_map` before the parser collects the segment's fields.
+
+Invalid maps remain raw frames, not failed event ingestion. SDK
+frame lines and columns are one-based; source-map lookup columns are zero-based
+(subtract one on lookup, add one on output); source-map lines remain one-based.
 
 `turmeric-symbolicate` is the algorithm; the errors worker in `turmeric-store`
 owns storage. On a cache miss or expiry it calls `Artifacts::load_map` (bounded
@@ -750,9 +812,16 @@ Thus API replacement/deletion becomes visible to every worker on its first
 lookup after expiry, without API-local invalidation. Failed reloads leave raw
 frames with a reason, never stale originals. Crate docs define the v1 hash and
 one-based coordinates. The parsed-token LRU defaults to 8 MiB of accounted
-retained allocations; oversized entries are used once, not cached. A stored
-build artifact may supply `sourceMappingURL`; only its local project/release
-key is read. Metrics: `turmeric.symbolicate.cache`
+retained allocations: flattened mappings are 20 bytes plus one shared 8-byte
+run per generated line, and they index per-entry interned source and name
+tables that hold only the raw strings a mapping references (copied once, both
+counted towards the entry), so a name repeated by mappings costs four bytes and
+an unreferenced source or name is never copied. A map's nonempty `sourceRoot`
+is retained once and joined onto those sources when a frame resolves, so
+original paths and their fingerprints keep the root. Oversized entries are used
+once, not cached.
+A stored build artifact may supply `sourceMappingURL`; only its local
+project/release key is read. Metrics: `turmeric.symbolicate.cache`
 (`result=hit|miss`) and `turmeric.symbolicate.duration` (seconds); no tenant
 or URL labels.
 

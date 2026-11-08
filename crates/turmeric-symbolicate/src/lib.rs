@@ -17,14 +17,33 @@
 //! then whitespace is collapsed. Output is `v1:` plus lowercase hex digest.
 //!
 //! Cache defaults to 8 MiB, leaving room in the worker's ~100 MiB RSS budget.
-//! It retains flattened parsed tokens, not source contents or the parser's map.
-//! Accounted bytes include entry/key storage and all vector/string capacities.
-//! Oversized entries are used once but never cached; zero disables caching.
-//! Raw input is capped at 16 MiB before parsing. Transient parser allocations
-//! are not part of the retained-cache budget. Only regular v3 maps are supported;
-//! indexed and Hermes maps are `InvalidMap` and stay raw. Entries expire 30 seconds
-//! after loading, independently of LRU hits. The next lookup reloads storage;
-//! replacement, deletion and storage failures never reuse an expired map.
+//! It retains flattened 20-byte tokens plus one 8-byte run per generated line,
+//! not source contents or the parser's map. Each token indexes per-entry
+//! `Arc<str>` source and name tables that hold only the raw strings its
+//! mappings reference, so a name repeated by tokens costs four bytes, not a
+//! string, and an unreferenced source or name is never copied. A map's nonempty
+//! `sourceRoot` is retained once and joined onto referenced sources at lookup,
+//! so original paths and fingerprints keep it. Accounted bytes include entry/key
+//! storage, all vector capacities, the root and those interned tables.
+//! Oversized entries are used once but never cached; zero disables caching. Raw
+//! input is capped at 16 MiB before parsing. Three budgets bound one body before
+//! sourcemap decodes it: [`MAX_MAP_ELEMENTS`] for JSON elements outside
+//! `mappings`, [`MAX_MAP_TOKENS`] for the `,` and `;` separators of `mappings`,
+//! and [`MAX_OWNED_STRING_BYTES`] for the strings sourcemap copies (`sourceRoot`,
+//! `sources`, `names`, `sourcesContent`, `mappings`, `file`, `rangeMappings` and
+//! `x_metro_module_paths`) and for the `sourceRoot`
+//! length times the `sources` count, its per-source prefix copies. The keys
+//! sourcemap types (`version`, `ignoreList`, `x_facebook_offsets`, `debugId` and
+//! `debug_id`) are checked by type, since its error text quotes a string in full.
+//! Crossing one
+//! is `OversizedMap`. A non-null `sections` (index) or `x_facebook_sources`
+//! (Hermes) is `InvalidMap` before sourcemap decodes any nested `mappings`, and
+//! each segment must have 1, 4 or 5 fields, as sourcemap requires. spec §8.2
+//! records the measured peak of one parse at these caps. Only regular v3 maps
+//! are supported; indexed and Hermes maps are `InvalidMap` and stay raw.
+//! Entries expire 30 seconds after loading,
+//! independently of LRU hits. The next lookup reloads storage; replacement,
+//! deletion and storage failures never reuse an expired map.
 //!
 //! The worker preloads bounded artifact bytes asynchronously through
 //! [`Artifacts::load_map`], implements [`Artifacts::map`] over that snapshot,
@@ -33,9 +52,20 @@
 //! Cache hits never call `load_map`.
 
 use regex::Regex;
-use serde::Serialize;
+use serde::{
+    Deserializer, Serialize,
+    de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor},
+};
 use sha2::{Digest, Sha256};
-use std::{collections::LinkedList, future::Future, mem::size_of, sync::LazyLock, time::Instant};
+use std::{
+    borrow::Cow,
+    collections::LinkedList,
+    fmt,
+    future::Future,
+    mem::size_of,
+    sync::{Arc, LazyLock},
+    time::Instant,
+};
 use turmeric_objects::sourcemap_key;
 use turmeric_protocol::ingested::IngestedStackFrame;
 use turmeric_telemetry::Metrics;
@@ -43,6 +73,25 @@ use url::Url;
 
 /// Hard cap for one map's raw bytes; larger maps stay raw (`OversizedMap`).
 pub const MAX_MAP_BYTES: usize = 16 * 1024 * 1024;
+/// Hard cap for one map body's JSON elements outside `mappings`: array elements
+/// and object members at any depth, root members included. `names`, `sources`,
+/// `sourcesContent` and unknown values share it. spec §8.2 records the measured
+/// peak at this cap.
+pub const MAX_MAP_ELEMENTS: usize = 150_000;
+/// Hard cap for one map's mapping separators: `,` and `;` in its `mappings`.
+/// sourcemap 9.3.2 reserves a `RawToken` per separator before it decodes, so
+/// this bounds one parse's token allocation. Measured worst case (spec §8.2):
+/// 475,000 separators peak at 99.30 MiB total with a 16 MiB body, and 500,000 at
+/// 100.39 MiB, so 475,000 is the largest 25,000 step under the 100 MiB target.
+/// A map whose lines carry no empty segment holds one more mapping than
+/// separators, so `parse` also rejects a decoded token count over this cap.
+pub const MAX_MAP_TOKENS: usize = 475_000;
+/// Hard cap for the bytes of owned strings in one map body: the strings sourcemap
+/// copies (`sourceRoot`, `sources`, `names`, `sourcesContent`, `mappings`, `file`,
+/// `rangeMappings`, `x_metro_module_paths`), and the product of the `sourceRoot`
+/// length and the `sources` count, because sourcemap prefixes every relative
+/// source with the root. spec §8.2 records the measured peak.
+pub const MAX_OWNED_STRING_BYTES: usize = 4 * 1024 * 1024;
 /// Default parsed-cache budget, sized to leave room in the worker's RSS target.
 pub const DEFAULT_CACHE_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum age of parsed maps before reloading shared object storage.
@@ -84,7 +133,8 @@ pub enum Reason {
     InvalidMap,
     /// Storage failed. The caller may retry the same record later.
     Unavailable,
-    /// Raw map exceeds `MAX_MAP_BYTES`; it was never parsed or cached.
+    /// Raw map exceeds `MAX_MAP_BYTES`, `MAX_MAP_ELEMENTS`, `MAX_MAP_TOKENS` or
+    /// `MAX_OWNED_STRING_BYTES`; it was never flattened or cached.
     OversizedMap,
     /// Frame URL or stored `sourceMappingURL` is not an absolute HTTP(S) URL.
     InvalidUrl,
@@ -133,18 +183,87 @@ pub struct SymbolicatedError {
     pub fingerprint: String,
 }
 
+/// Interned-table index meaning "absent", sourcemap's `!0` sentinel.
+const NO_INDEX: u32 = u32::MAX;
+
+/// One flattened mapping. The generated line lives in [`Entry::lines`], so a
+/// token is 20 bytes whatever its names are.
 struct Token {
+    /// Zero-based generated column; the frame column is compared as-is.
+    column: u32,
+    /// One-based original line; meaningful only when `source != NO_INDEX`.
+    src_line: u32,
+    /// One-based original column; meaningful only when `source != NO_INDEX`.
+    src_col: u32,
+    /// Dense index into `Entry::sources`, or `NO_INDEX` when the token maps
+    /// nowhere.
+    source: u32,
+    /// Dense index into `Entry::names`, or `NO_INDEX` when the token has no
+    /// name.
+    function: u32,
+}
+/// The account of a token's own storage in [`Entry::bytes`].
+const _: () = assert!(size_of::<Token>() == 20);
+
+/// First token of one generated line; that line's tokens follow until the next
+/// run. Tokens arrive sorted by generated position, so runs ascend.
+struct Line {
     /// One-based generated line; the frame line is compared as-is.
     line: u32,
-    /// Zero-based generated column; lookups subtract one from the frame column.
-    column: u32,
-    original: Option<Original>,
+    /// Index of this line's first token in `Entry::tokens`.
+    start: u32,
 }
 struct Entry {
     key: String,
+    /// One run per generated line, in ascending line order.
+    lines: Vec<Line>,
     tokens: Vec<Token>,
+    /// Raw source paths referenced by a mapping, interned once. Indices are
+    /// dense, not the map's own source ids.
+    sources: Vec<Arc<str>>,
+    /// Symbol names referenced by a mapping, interned once. Indices are dense,
+    /// not the map's own name ids.
+    names: Vec<Arc<str>>,
+    /// The map's nonempty `sourceRoot`, retained once and joined onto
+    /// referenced sources at lookup so original paths keep it.
+    source_root: Option<Arc<str>>,
     bytes: usize,
     loaded_at: Instant,
+}
+
+impl Entry {
+    /// Original position of `token`, resolving the interned tables; `None` when
+    /// the token maps nowhere.
+    fn original(&self, token: &Token) -> Option<Original> {
+        let source = self.sources.get(token.source as usize)?;
+        Some(Original {
+            source: match &self.source_root {
+                Some(root) => rooted_source(root, source),
+                None => source.to_string(),
+            },
+            function: self
+                .names
+                .get(token.function as usize)
+                .map(|name| name.to_string()),
+            line: token.src_line,
+            column: token.src_col,
+        })
+    }
+}
+
+/// `sourceRoot` semantics of the pinned parser: a relative source joins the
+/// root (one trailing slash removed), while an absolute path or URL keeps
+/// itself. Applying it at lookup keeps original paths and fingerprints
+/// unchanged without copying the root onto every source.
+fn rooted_source(root: &str, source: &str) -> String {
+    let root = root.strip_suffix('/').unwrap_or(root);
+    let absolute = !source.is_empty()
+        && (source.starts_with('/') || source.starts_with("http:") || source.starts_with("https:"));
+    if absolute {
+        source.to_owned()
+    } else {
+        format!("{root}/{source}")
+    }
 }
 
 /// Borrowed fields from an error record plus its tenant scope.
@@ -285,7 +404,7 @@ impl Symbolicator {
             entry.loaded_at = loaded_at;
             entry
         };
-        let original = lookup(&entry.tokens, line, column - 1);
+        let original = lookup(&entry, line, column - 1);
         if entry.bytes <= self.budget {
             while entry.bytes > self.budget - self.used {
                 let evicted = self.entries.pop_front().expect("budget holds an entry");
@@ -306,56 +425,826 @@ fn http_url(value: &str) -> Result<Url, Reason> {
 }
 
 fn parse(key: String, bytes: &[u8]) -> Result<Entry, Reason> {
-    let map = sourcemap::SourceMap::from_slice(bytes).map_err(|_| Reason::InvalidMap)?;
-    let mut tokens: Vec<_> = map
-        .tokens()
-        .filter_map(|t| {
-            Some(Token {
-                line: t.get_dst_line().checked_add(1)?,
-                column: t.get_dst_col(),
-                original: t.get_source().and_then(|source| {
-                    Some(Original {
-                        source: source.to_owned(),
-                        function: t.get_name().map(str::to_owned),
-                        line: t.get_src_line().checked_add(1)?,
-                        column: t.get_src_col().checked_add(1)?,
-                    })
-                }),
-            })
-        })
+    // Before `from_slice`, which reserves a `RawToken` per separator and decodes
+    // every element.
+    check_map_elements(bytes)?;
+    let mut map = sourcemap::SourceMap::from_slice(bytes).map_err(|_| Reason::InvalidMap)?;
+    // The separator budget bounds what `from_slice` reserves, but a map whose
+    // lines carry no empty segment holds one more mapping than separators, so
+    // the decoded token count is checked here, before collection.
+    let count = map.get_token_count() as usize;
+    if count > MAX_MAP_TOKENS {
+        return Err(Reason::OversizedMap);
+    }
+    let mut lines: Vec<Line> = Vec::new();
+    let mut tokens = Vec::with_capacity(count);
+    let mut source_of: Vec<Option<u32>> = Vec::new();
+    let mut name_of: Vec<Option<u32>> = Vec::new();
+    let mut sources_used = 0u32;
+    let mut names_used = 0u32;
+    for token in map.tokens() {
+        let Some(line) = token.get_dst_line().checked_add(1) else {
+            continue;
+        };
+        // The parser sorts tokens by generated position, so a new line starts
+        // only after every earlier line, and columns within a run ascend.
+        debug_assert!(lines.last().is_none_or(|run| run.line <= line));
+        if lines.last().is_none_or(|run| run.line != line) {
+            lines.push(Line {
+                line,
+                start: tokens.len() as u32,
+            });
+        }
+        let mut flattened = Token {
+            column: token.get_dst_col(),
+            src_line: 0,
+            src_col: 0,
+            source: NO_INDEX,
+            function: NO_INDEX,
+        };
+        // Unmapped tokens and range endpoints carry sourcemap's `!0` sentinel;
+        // an original position that overflows u32 leaves the token unmapped.
+        if token.get_src_id() != NO_INDEX
+            && let (Some(src_line), Some(src_col)) = (
+                token.get_src_line().checked_add(1),
+                token.get_src_col().checked_add(1),
+            )
+        {
+            flattened.source = dense_id(&mut source_of, token.get_src_id(), &mut sources_used);
+            if token.get_name_id() != NO_INDEX {
+                flattened.function = dense_id(&mut name_of, token.get_name_id(), &mut names_used);
+            }
+            flattened.src_line = src_line;
+            flattened.src_col = src_col;
+        }
+        tokens.push(flattened);
+    }
+    let source_ids = referenced_ids(&source_of, sources_used);
+    let name_ids = referenced_ids(&name_of, names_used);
+    // A nonempty `sourceRoot` makes the parser keep a prefixed copy of every
+    // source, referenced or not. Retain the root once, drop that table, and
+    // join the root onto referenced sources at lookup. A map with no mapped
+    // token keeps no root; either way an entry over the cache budget is used
+    // once, not cached.
+    let source_root = if source_ids.is_empty() {
+        None
+    } else {
+        map.get_source_root()
+            .filter(|root| !root.is_empty())
+            .map(Arc::<str>::from)
+    };
+    map.set_source_root(None::<&str>);
+    // Only ids a mapping references are copied; unreferenced sources and names
+    // are never interned.
+    let sources: Vec<Arc<str>> = source_ids
+        .iter()
+        .map(|index| Arc::<str>::from(map.get_source(*index).unwrap_or("")))
         .collect();
-    tokens.sort_by_key(|t| (t.line, t.column));
+    let names: Vec<Arc<str>> = name_ids
+        .iter()
+        .map(|index| Arc::<str>::from(map.get_name(*index).unwrap_or("")))
+        .collect();
+    drop(map);
     let bytes = size_of::<Entry>()
         + 2 * size_of::<usize>()
         + key.capacity()
+        + lines.capacity() * size_of::<Line>()
         + tokens.capacity() * size_of::<Token>()
-        + tokens
-            .iter()
-            .filter_map(|t| t.original.as_ref())
-            .map(|o| o.source.capacity() + o.function.as_ref().map_or(0, String::capacity))
-            .sum::<usize>();
+        + interned_bytes(&sources, sources.capacity())
+        + interned_bytes(&names, names.capacity())
+        + source_root
+            .as_ref()
+            .map_or(0, |root| 2 * size_of::<usize>() + root.len());
     Ok(Entry {
         key,
+        lines,
         tokens,
+        sources,
+        names,
+        source_root,
         bytes,
         loaded_at: Instant::now(),
     })
 }
 
-fn lookup(tokens: &[Token], line: u32, column: u32) -> Result<Original, Reason> {
-    let index = tokens.partition_point(|t| (t.line, t.column) <= (line, column));
-    let token = index
+/// Rejects a body over one of its three budgets, and any body that is an index
+/// or Hermes map, before `SourceMap::from_slice` decodes it.
+///
+/// The budgets are charged while the body is walked, never built:
+/// - [`MAX_MAP_ELEMENTS`]: array elements and object members outside `mappings`;
+/// - [`MAX_MAP_TOKENS`]: `,` and `;` separators in the top-level `mappings`;
+/// - [`MAX_OWNED_STRING_BYTES`]: bytes of the strings sourcemap copies, which are
+///   `sourceRoot`, `sources`, `names`, `sourcesContent`, `mappings`, `file`,
+///   `rangeMappings` and `x_metro_module_paths`, and the product of the
+///   `sourceRoot` length and the `sources` count, because sourcemap prefixes
+///   every relative source with the root before `parse` can clear it.
+///
+/// sourcemap 9.3.2's `decode_regular` reserves `matches(',' or ';').count() + 10`
+/// `RawToken`s (28 bytes) before any segment is validated, and its serde pass
+/// copies every string it keeps. Unknown values are skipped without copies, and
+/// the typed keys are checked by type before the parser quotes them in an error.
+/// This reads the
+/// body with serde_json, the JSON layer sourcemap uses, so the key `mappings`
+/// and its escapes mean what the decoder reads. The walk stops as soon as a
+/// budget is passed.
+///
+/// A non-null `sections` makes sourcemap decode each nested map with
+/// `decode_regular`, and a non-null `x_facebook_sources` decodes its nested
+/// mappings with `decode_hermes`. Both keys are rejected where they appear,
+/// before any nested value is walked.
+///
+/// The keys sourcemap types as a number, arrays of numbers or a debug ID
+/// (`version`, `ignoreList`, `x_facebook_offsets`, `debugId` and `debug_id`) are
+/// checked by type here, because its error text quotes the offending value in
+/// full. Their array elements still cost element units. A body whose first
+/// non-whitespace byte is not `{` is `InvalidMap` before the walk, so a root string
+/// is never quoted into an error.
+fn check_map_elements(bytes: &[u8]) -> Result<(), Reason> {
+    let mut budget = Budget::default();
+    let body = strip_junk_header(bytes);
+    if !body
+        .iter()
+        .find(|byte| !byte.is_ascii_whitespace())
+        .is_some_and(|byte| *byte == b'{')
+    {
+        return Err(Reason::InvalidMap);
+    }
+    let parsed =
+        serde_json::Deserializer::from_slice(body).deserialize_map(RootVisitor(&mut budget));
+    if budget.elements > MAX_MAP_ELEMENTS
+        || budget.separators > MAX_MAP_TOKENS
+        || budget.string_bytes > MAX_OWNED_STRING_BYTES
+        || budget.root_bytes.saturating_mul(budget.sources_count) > MAX_OWNED_STRING_BYTES
+    {
+        return Err(Reason::OversizedMap);
+    }
+    parsed.map_err(|_| Reason::InvalidMap)
+}
+
+/// What one body has spent so far. A counter may pass its cap by one unit
+/// before the walk stops, so the caller compares it against the cap.
+#[derive(Default)]
+struct Budget {
+    /// Array elements and object members outside `mappings`.
+    elements: usize,
+    /// `,` and `;` separators in the top-level `mappings`.
+    separators: usize,
+    /// Bytes of owned strings: `sourceRoot`, `sources`, `names`,
+    /// `sourcesContent` and `mappings`.
+    string_bytes: usize,
+    /// Bytes of `sourceRoot`, and the number of `sources` elements. sourcemap
+    /// prefixes every relative source with the root before `parse` can clear
+    /// it, so their product is bounded too.
+    root_bytes: usize,
+    sources_count: usize,
+}
+
+/// Keys whose values this pass charges or types. Each may appear at most once: a
+/// repeat would be charged twice while sourcemap keeps one value.
+const CHARGED_KEYS: [&str; 13] = [
+    "mappings",
+    "sourceRoot",
+    "sources",
+    "names",
+    "sourcesContent",
+    "file",
+    "rangeMappings",
+    "x_metro_module_paths",
+    "version",
+    "ignoreList",
+    "x_facebook_offsets",
+    "debugId",
+    "debug_id",
+];
+
+/// Walks the top-level object. Every member costs an element unit. `mappings`,
+/// `sourceRoot` and `sources` have their own seeds, `names` and `file` take scalars
+/// only ([`NamesValue`], [`Scalar`]), `sourcesContent`, `rangeMappings` and
+/// `x_metro_module_paths` are owned strings, and `sections` and `x_facebook_sources`
+/// must be null. Any other member is walked by [`Element`].
+struct RootVisitor<'a>(&'a mut Budget);
+
+impl<'de> Visitor<'de> for RootVisitor<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("a source map object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        let budget = self.0;
+        let mut seen = [false; CHARGED_KEYS.len()];
+        while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+            spend::<A::Error>(&mut budget.elements, 1, MAX_MAP_ELEMENTS)?;
+            let repeated = CHARGED_KEYS
+                .iter()
+                .position(|charged| *charged == &*key)
+                .is_some_and(|index| std::mem::replace(&mut seen[index], true));
+            if repeated {
+                return Err(de::Error::custom("repeated charged key"));
+            }
+            match &*key {
+                "mappings" => map.next_value_seed(MappingsValue(&mut *budget))?,
+                "sourceRoot" => map.next_value_seed(RootValue(&mut *budget))?,
+                "sources" => map.next_value_seed(SourcesValue(&mut *budget))?,
+                "names" => map.next_value_seed(NamesValue(&mut *budget))?,
+                "file" => map.next_value_seed(Scalar(&mut *budget))?,
+                "sourcesContent" | "rangeMappings" | "x_metro_module_paths" => map
+                    .next_value_seed(Element {
+                        budget: &mut *budget,
+                        owned: true,
+                    })?,
+                "sections" | "x_facebook_sources" => map.next_value_seed(MustBeNull)?,
+                "version" => map.next_value_seed(NumberValue)?,
+                "ignoreList" | "x_facebook_offsets" => {
+                    map.next_value_seed(NumbersValue(&mut *budget))?
+                }
+                "debugId" | "debug_id" => map.next_value_seed(DebugIdValue)?,
+                _ => map.next_value_seed(Element {
+                    budget: &mut *budget,
+                    owned: false,
+                })?,
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Adds `units` to `total` and fails once it passes `cap`, so the walk stops at
+/// the first excess unit.
+fn spend<E: de::Error>(total: &mut usize, units: usize, cap: usize) -> Result<(), E> {
+    *total = total.saturating_add(units);
+    if *total > cap {
+        return Err(E::custom("map budget exceeded"));
+    }
+    Ok(())
+}
+
+/// sourcemap 9.3.2 collects every field of a segment before it checks the count,
+/// so a segment with any count but 1, 4 or 5 is rejected here instead, which
+/// bounds that list to five fields. Empty segments are skipped, as the decoder
+/// skips them.
+fn check_segment<E: de::Error>(bytes: usize, fields: usize) -> Result<(), E> {
+    if bytes > 0 && !matches!(fields, 1 | 4 | 5) {
+        return Err(E::custom("mapping segments have 1, 4 or 5 fields"));
+    }
+    Ok(())
+}
+
+/// Text one number takes once sourcemap copies it. `names` numbers become strings
+/// (`num.to_string()` in sourcemap 9.3.2's decoder), and serde_json writes the
+/// longest i64, u64 or f64 in 24 bytes, such as `-1.7976931348623157e308`.
+const MAX_NUMBER_TEXT_BYTES: usize = 24;
+/// Longest text a debug ID can have (`debugId`, `debug_id`); anything longer is
+/// rejected before sourcemap can quote it in an error.
+const MAX_DEBUG_ID_BYTES: usize = 36;
+
+/// Charges a number of an owned field its text, `MAX_NUMBER_TEXT_BYTES` at most.
+fn charge_number<E: de::Error>(budget: &mut Budget, owned: bool) -> Result<(), E> {
+    if owned {
+        spend(
+            &mut budget.string_bytes,
+            MAX_NUMBER_TEXT_BYTES,
+            MAX_OWNED_STRING_BYTES,
+        )
+    } else {
+        Ok(())
+    }
+}
+
+/// Any JSON value, walked without being built. Each array element and object
+/// member at any depth costs an element unit. A string costs its bytes against
+/// the string budget only when `owned`, that is, when sourcemap copies it.
+struct Element<'a> {
+    budget: &'a mut Budget,
+    owned: bool,
+}
+
+impl<'de> DeserializeSeed<'de> for Element<'_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Element<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("a JSON value")
+    }
+
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<(), E> {
+        charge_number(self.budget, self.owned)
+    }
+
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<(), E> {
+        charge_number(self.budget, self.owned)
+    }
+
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<(), E> {
+        charge_number(self.budget, self.owned)
+    }
+
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<(), E> {
+        if self.owned {
+            spend(
+                &mut self.budget.string_bytes,
+                value.len(),
+                MAX_OWNED_STRING_BYTES,
+            )
+        } else {
+            Ok(())
+        }
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_none<E: de::Error>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_some<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        let Element { budget, owned } = self;
+        while seq
+            .next_element_seed(Element {
+                budget: &mut *budget,
+                owned,
+            })?
+            .is_some()
+        {
+            spend::<A::Error>(&mut budget.elements, 1, MAX_MAP_ELEMENTS)?;
+        }
+        Ok(())
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        let Element { budget, owned } = self;
+        while map.next_key::<IgnoredAny>()?.is_some() {
+            spend::<A::Error>(&mut budget.elements, 1, MAX_MAP_ELEMENTS)?;
+            map.next_value_seed(Element {
+                budget: &mut *budget,
+                owned,
+            })?;
+        }
+        Ok(())
+    }
+}
+
+/// The `names` value: an array of [`Scalar`]s, each costing an element unit. `null`
+/// reads as no names.
+struct NamesValue<'a>(&'a mut Budget);
+
+impl<'de> DeserializeSeed<'de> for NamesValue<'_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for NamesValue<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("a names array")
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_str<E: de::Error>(self, _: &str) -> Result<(), E> {
+        Err(E::custom("names is not a string"))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        let budget = self.0;
+        while seq.next_element_seed(Scalar(&mut *budget))?.is_some() {
+            spend::<A::Error>(&mut budget.elements, 1, MAX_MAP_ELEMENTS)?;
+        }
+        Ok(())
+    }
+}
+
+/// A scalar that sourcemap keeps in a `Value`-typed field: `file`, and each element
+/// of `names`. sourcemap copies its text, so a string or a number's text is charged
+/// to the owned budget, while null and booleans cost nothing. An array or object is
+/// rejected: sourcemap would build a serde_json tree for it, a map node per object,
+/// outside every budget.
+struct Scalar<'a>(&'a mut Budget);
+
+impl<'de> DeserializeSeed<'de> for Scalar<'_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Scalar<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("a scalar JSON value")
+    }
+
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<(), E> {
+        charge_number(self.0, true)
+    }
+
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<(), E> {
+        charge_number(self.0, true)
+    }
+
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<(), E> {
+        charge_number(self.0, true)
+    }
+
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<(), E> {
+        spend(
+            &mut self.0.string_bytes,
+            value.len(),
+            MAX_OWNED_STRING_BYTES,
+        )
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_none<E: de::Error>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_some<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+/// The `version` value: sourcemap types it as a number. Its error text quotes the
+/// value it was given, so a string is rejected here with a short message instead of
+/// being escaped into an error.
+struct NumberValue;
+
+impl<'de> DeserializeSeed<'de> for NumberValue {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for NumberValue {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("a number")
+    }
+
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_str<E: de::Error>(self, _: &str) -> Result<(), E> {
+        Err(E::custom("a number is not a string"))
+    }
+}
+
+/// An array of numbers, or nulls, for `ignoreList` and `x_facebook_offsets`. `null`
+/// reads as none.
+struct NumbersValue<'a>(&'a mut Budget);
+
+impl<'de> DeserializeSeed<'de> for NumbersValue<'_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for NumbersValue<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("an array of numbers")
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        let budget = self.0;
+        while seq.next_element_seed(NumberValue)?.is_some() {
+            spend::<A::Error>(&mut budget.elements, 1, MAX_MAP_ELEMENTS)?;
+        }
+        Ok(())
+    }
+
+    fn visit_str<E: de::Error>(self, _: &str) -> Result<(), E> {
+        Err(E::custom("an array of numbers is not a string"))
+    }
+}
+
+/// A debug ID string for `debugId` and `debug_id`. sourcemap keeps only a short form
+/// and quotes anything longer in its error, so the length is bounded before it sees
+/// the value.
+struct DebugIdValue;
+
+impl<'de> DeserializeSeed<'de> for DebugIdValue {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for DebugIdValue {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("a debug ID string")
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<(), E> {
+        if value.len() <= MAX_DEBUG_ID_BYTES {
+            Ok(())
+        } else {
+            Err(E::custom("a debug ID is at most 36 bytes"))
+        }
+    }
+}
+
+/// A value that must be `null`. Anything else is an index or Hermes body,
+/// which sourcemap rejects only after decoding its nested mappings.
+struct MustBeNull;
+
+impl<'de> DeserializeSeed<'de> for MustBeNull {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for MustBeNull {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("null")
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_str<E: de::Error>(self, _: &str) -> Result<(), E> {
+        Err(E::custom("this value is not a string"))
+    }
+}
+
+/// The `sourceRoot` value: its bytes are owned, and its length is recorded so
+/// the per-source prefix copies can be bounded. `null` reads as no root.
+struct RootValue<'a>(&'a mut Budget);
+
+impl<'de> DeserializeSeed<'de> for RootValue<'_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for RootValue<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("a sourceRoot string")
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<(), E> {
+        let budget = self.0;
+        budget.root_bytes = value.len();
+        spend(
+            &mut budget.string_bytes,
+            value.len(),
+            MAX_OWNED_STRING_BYTES,
+        )
+    }
+}
+
+/// The `sources` value: each element is an owned string and counts towards the
+/// `sourceRoot` prefix bound. `null` reads as no sources.
+struct SourcesValue<'a>(&'a mut Budget);
+
+impl<'de> DeserializeSeed<'de> for SourcesValue<'_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for SourcesValue<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("a sources array")
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_str<E: de::Error>(self, _: &str) -> Result<(), E> {
+        Err(E::custom("sources is not a string"))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        let budget = self.0;
+        while seq
+            .next_element_seed(Element {
+                budget: &mut *budget,
+                owned: true,
+            })?
+            .is_some()
+        {
+            budget.sources_count += 1;
+            spend::<A::Error>(&mut budget.elements, 1, MAX_MAP_ELEMENTS)?;
+        }
+        Ok(())
+    }
+}
+
+/// The `mappings` value. Its bytes are owned, and each `,` and `;` separator
+/// costs a unit of the token budget. Each segment must have 1, 4 or 5 fields.
+/// `null` reads as empty; anything else fails the decode anyway.
+struct MappingsValue<'a>(&'a mut Budget);
+
+impl<'de> DeserializeSeed<'de> for MappingsValue<'_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for MappingsValue<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("a mappings string")
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<(), E> {
+        let budget = self.0;
+        spend::<E>(
+            &mut budget.string_bytes,
+            value.len(),
+            MAX_OWNED_STRING_BYTES,
+        )?;
+        let mut separators = 0usize;
+        let (mut segment_bytes, mut fields) = (0usize, 0usize);
+        for byte in value.bytes() {
+            if matches!(byte, b',' | b';') {
+                separators += 1;
+                check_segment::<E>(segment_bytes, fields)?;
+                (segment_bytes, fields) = (0, 0);
+            } else {
+                segment_bytes += 1;
+                // sourcemap counts a field per byte below 32 in its base64
+                // table: `A` to `Z` and `a` to `f`.
+                fields += usize::from(matches!(byte, b'A'..=b'Z' | b'a'..=b'f'));
+            }
+        }
+        check_segment::<E>(segment_bytes, fields)?;
+        spend(&mut budget.separators, separators, MAX_MAP_TOKENS)
+    }
+}
+
+/// sourcemap 9.3.2 `strip_junk_header`: a leading `)]}'` line is skipped.
+fn strip_junk_header(slice: &[u8]) -> &[u8] {
+    if slice
+        .first()
+        .is_none_or(|byte| !matches!(byte, b')' | b']' | b'}' | b'\''))
+    {
+        return slice;
+    }
+    let mut need_newline = false;
+    for (index, &byte) in slice.iter().enumerate() {
+        if need_newline && byte != b'\n' {
+            return &[];
+        } else if matches!(byte, b')' | b']' | b'}' | b'\'') {
+            continue;
+        } else if byte == b'\r' {
+            need_newline = true;
+        } else if byte == b'\n' {
+            return &slice[index..];
+        }
+    }
+    &[]
+}
+
+/// Dense index of `raw`, recording it in `seen` the first time it appears.
+/// `seen[raw]` is that dense index and `used` counts how many are assigned.
+/// `NO_INDEX` is never a raw id here: callers filter sourcemap's sentinel, and
+/// a `raw` that large cannot be a table index.
+fn dense_id(seen: &mut Vec<Option<u32>>, raw: u32, used: &mut u32) -> u32 {
+    let index = raw as usize;
+    if seen.len() <= index {
+        seen.resize(index + 1, None);
+    }
+    if let Some(dense) = seen[index] {
+        return dense;
+    }
+    let dense = *used;
+    *used += 1;
+    seen[index] = Some(dense);
+    dense
+}
+
+/// Parser ids that `dense_id` assigned, in dense order.
+fn referenced_ids(seen: &[Option<u32>], used: u32) -> Vec<u32> {
+    let mut ids = vec![0; used as usize];
+    for (raw, dense) in seen.iter().enumerate() {
+        if let Some(dense) = dense {
+            ids[*dense as usize] = raw as u32;
+        }
+    }
+    ids
+}
+
+/// Accounted bytes of one interned table: its slots plus each `Arc` header and
+/// text, so a source or name referenced by many tokens is counted once.
+fn interned_bytes(table: &[Arc<str>], capacity: usize) -> usize {
+    capacity * size_of::<Arc<str>>()
+        + table
+            .iter()
+            .map(|value| 2 * size_of::<usize>() + value.len())
+            .sum::<usize>()
+}
+
+fn lookup(entry: &Entry, line: u32, column: u32) -> Result<Original, Reason> {
+    let run = entry.lines.partition_point(|run| run.line <= line);
+    let Some(index) = run.checked_sub(1) else {
+        return Err(Reason::NoMapping);
+    };
+    let first = &entry.lines[index];
+    if first.line != line {
+        return Err(Reason::NoMapping);
+    }
+    let start = first.start as usize;
+    let end = entry
+        .lines
+        .get(index + 1)
+        .map_or(entry.tokens.len(), |next| next.start as usize);
+    let tokens = &entry.tokens[start..end];
+    tokens
+        .partition_point(|token| token.column <= column)
         .checked_sub(1)
-        .and_then(|i| tokens.get(i))
-        .filter(|t| t.line == line)
-        .ok_or(Reason::NoMapping)?;
-    let o = token.original.as_ref().ok_or(Reason::NoMapping)?;
-    Ok(Original {
-        source: o.source.clone(),
-        function: o.function.clone(),
-        line: o.line,
-        column: o.column,
-    })
+        .and_then(|index| tokens.get(index))
+        .and_then(|token| entry.original(token))
+        .ok_or(Reason::NoMapping)
 }
 
 fn normalize_source(source: &str) -> String {
@@ -409,4 +1298,540 @@ fn fingerprint(exception_type: &str, message: &str, frames: &[Frame]) -> String 
         write!(&mut output, "{byte:02x}").expect("string write");
     }
     output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        DEFAULT_CACHE_BYTES, Frame, IngestedStackFrame, MAX_MAP_BYTES, MAX_MAP_ELEMENTS,
+        MAX_MAP_TOKENS, MAX_OWNED_STRING_BYTES, Reason, check_map_elements, fingerprint, parse,
+    };
+
+    /// A regular v3 map with `count` mappings on generated line 0, one column
+    /// apart, all at the same original position and name. Each segment is
+    /// `[dst col +1, source 0, source line 0, source col 0, name 0]`.
+    fn map_with_tokens(count: usize) -> Vec<u8> {
+        let mut mappings = String::with_capacity(count * 6);
+        for index in 0..count {
+            if index > 0 {
+                mappings.push(',');
+            }
+            mappings.push_str("CAAAA");
+        }
+        format!(
+            r#"{{"version":3,"sources":["src/app.js"],"names":["fn"],"mappings":"{mappings}"}}"#
+        )
+        .into_bytes()
+    }
+
+    /// `separators` `,` separators between `separators + 1` one-field segments
+    /// (`A,A,...`). sourcemap 9.3.2 accepts them and reserves a `RawToken` per
+    /// separator before it validates anything else.
+    fn segments(separators: usize) -> String {
+        let mut text = "A,".repeat(separators);
+        text.push('A');
+        text
+    }
+
+    /// The acceptance boundary: `MAX_MAP_TOKENS + 1` mappings on one line carry
+    /// only `MAX_MAP_TOKENS` separators, so the decoded token count, not the
+    /// separator budget, is what rejects them, before collection.
+    #[test]
+    fn parse_rejects_maps_over_token_cap() {
+        let bytes = map_with_tokens(MAX_MAP_TOKENS + 1);
+        assert!(bytes.len() < MAX_MAP_BYTES, "the map fits the raw byte cap");
+        assert_eq!(
+            parse("sourcemaps/p/r/assets/app.js.map".into(), &bytes).err(),
+            Some(Reason::OversizedMap)
+        );
+    }
+
+    /// Exactly `MAX_MAP_TOKENS` mappings parse: the cap is not off by one.
+    #[test]
+    fn parse_accepts_exactly_the_token_cap() {
+        let bytes = map_with_tokens(MAX_MAP_TOKENS);
+        assert!(parse("sourcemaps/p/r/assets/app.js.map".into(), &bytes).is_ok());
+    }
+
+    /// The pre-pass counts separators only: exactly `MAX_MAP_TOKENS` of them
+    /// pass and one more does not, whatever the mapping count.
+    #[test]
+    fn separator_budget_accepts_exactly_the_cap() {
+        let at_cap = format!(
+            r#"{{"version":3,"mappings":"{}"}}"#,
+            segments(MAX_MAP_TOKENS)
+        );
+        assert_eq!(check_map_elements(at_cap.as_bytes()), Ok(()));
+        let over = format!(
+            r#"{{"version":3,"mappings":"{}"}}"#,
+            segments(MAX_MAP_TOKENS + 1)
+        );
+        assert_eq!(
+            check_map_elements(over.as_bytes()),
+            Err(Reason::OversizedMap)
+        );
+    }
+
+    /// Unknown values count at any depth. Three root members, two elements of
+    /// `x` plus `pad` zeros, two elements of `[0,0]`, two members of the object
+    /// and one element of `[0]` make `pad + 10` units. `mappings` has no
+    /// separators, so only the element budget moves.
+    #[test]
+    fn element_check_counts_nested_values() {
+        let body = |pad: usize| {
+            format!(
+                r#"{{"version":3,"x":[[0,0],{{"a":0,"b":[0]}}{}],"mappings":"AAAA"}}"#,
+                ",0".repeat(pad)
+            )
+        };
+        assert_eq!(
+            check_map_elements(body(MAX_MAP_ELEMENTS - 10).as_bytes()),
+            Ok(())
+        );
+        assert_eq!(
+            check_map_elements(body(MAX_MAP_ELEMENTS - 9).as_bytes()),
+            Err(Reason::OversizedMap)
+        );
+    }
+
+    /// `names` is an array like any other: each element costs a unit, so
+    /// `MAX + 1` empty names are over the budget with no mappings at all.
+    #[test]
+    fn element_check_counts_array_elements() {
+        let names = vec![r#""""#; MAX_MAP_ELEMENTS + 1].join(",");
+        let bytes = format!(r#"{{"version":3,"names":[{names}],"mappings":""}}"#);
+        assert!(bytes.len() < MAX_MAP_BYTES, "the map fits the raw byte cap");
+        assert_eq!(
+            check_map_elements(bytes.as_bytes()),
+            Err(Reason::OversizedMap)
+        );
+    }
+
+    /// The key is read after JSON unescaping, as the decoder reads it, so an
+    /// escaped spelling of `mappings` is counted too.
+    #[test]
+    fn element_check_counts_an_escaped_mappings_key() {
+        let bytes = format!(
+            r#"{{"version":3,"\u006dappings":"{}"}}"#,
+            segments(MAX_MAP_TOKENS + 1)
+        );
+        assert_eq!(
+            check_map_elements(bytes.as_bytes()),
+            Err(Reason::OversizedMap)
+        );
+    }
+
+    /// Separators in other values are not `mappings` separators: a
+    /// `sourcesContent` string full of them is one element.
+    #[test]
+    fn element_check_ignores_separators_in_other_values() {
+        let commas = ",".repeat(MAX_MAP_TOKENS + 5);
+        let bytes = format!(
+            r#"{{"version":3,"sourcesContent":["{commas}"],"names":[],"mappings":"AAAA"}}"#
+        );
+        assert_eq!(check_map_elements(bytes.as_bytes()), Ok(()));
+    }
+
+    /// Escaped quotes and backslashes, and brackets inside a string, must not
+    /// move the count out of step with the decoder.
+    #[test]
+    fn element_check_stays_in_step_across_escapes_and_brackets() {
+        let bytes = format!(
+            r#"{{"version":3,"sourcesContent":["x\\\"]}}\\"],"names":[],"mappings":"{}"}}"#,
+            segments(MAX_MAP_TOKENS + 1)
+        );
+        assert_eq!(
+            check_map_elements(bytes.as_bytes()),
+            Err(Reason::OversizedMap)
+        );
+    }
+
+    /// A non-null `sections` is an index map. sourcemap would decode the nested
+    /// `mappings` before rejecting the body, so the check rejects it at the key.
+    #[test]
+    fn element_check_rejects_index_maps_before_decode() {
+        let nested = segments(MAX_MAP_ELEMENTS + 2);
+        let bytes = format!(
+            r#"{{"version":3,"sections":[{{"offset":{{"line":0,"column":0}},"map":{{"version":3,"sources":["a.js"],"names":[],"mappings":"{nested}"}}}}]}}"#
+        );
+        assert_eq!(
+            check_map_elements(bytes.as_bytes()),
+            Err(Reason::InvalidMap)
+        );
+    }
+
+    /// A non-null `x_facebook_sources` is a Hermes map; its nested mappings are
+    /// decoded per segment before sourcemap rejects the body.
+    #[test]
+    fn element_check_rejects_hermes_maps_before_decode() {
+        let bytes = r#"{"version":3,"sources":["a.js"],"names":[],"mappings":"AAAA","x_facebook_sources":[[{"names":[],"mappings":"A"}]]}"#;
+        assert_eq!(
+            check_map_elements(bytes.as_bytes()),
+            Err(Reason::InvalidMap)
+        );
+    }
+
+    /// `null` index and Hermes fields are ordinary: sourcemap decodes the body as
+    /// a regular map, so the check accepts it and `parse` succeeds.
+    #[test]
+    fn element_check_accepts_null_index_and_hermes_fields() {
+        let bytes = r#"{"version":3,"sources":["a.js"],"names":[],"sections":null,"x_facebook_sources":null,"mappings":"AAAA"}"#;
+        assert_eq!(check_map_elements(bytes.as_bytes()), Ok(()));
+        assert!(parse("sourcemaps/p/r/assets/app.js.map".into(), bytes.as_bytes()).is_ok());
+    }
+
+    /// sourcemap accepts segments with 1, 4 or 5 fields and skips empty ones. Any
+    /// other field count fails its decode, so the check rejects it first.
+    #[test]
+    fn element_check_limits_segment_fields() {
+        for mappings in ["A", "AAAA", "AAAAA", "A,,AAAA;;AAAAA"] {
+            let bytes = format!(r#"{{"version":3,"mappings":"{mappings}"}}"#);
+            assert_eq!(check_map_elements(bytes.as_bytes()), Ok(()), "{mappings}");
+        }
+        let long = "A".repeat(1 << 20);
+        for mappings in ["AA", "AAA", "AAAAAA", "AAAAAA,A", "!", long.as_str()] {
+            let bytes = format!(r#"{{"version":3,"mappings":"{mappings}"}}"#);
+            assert_eq!(
+                check_map_elements(bytes.as_bytes()),
+                Err(Reason::InvalidMap),
+                "{mappings:.12}"
+            );
+        }
+    }
+
+    #[test]
+    fn parsed_entry_bytes_per_token_is_bounded() {
+        const TOKENS: usize = 100_000;
+        let entry = parse(
+            "sourcemaps/p/r/assets/app.js.map".into(),
+            &map_with_tokens(TOKENS),
+        )
+        .expect("fixture parses");
+        assert_eq!(entry.tokens.len(), TOKENS);
+        assert_eq!(entry.lines.len(), 1);
+        assert_eq!((entry.sources.len(), entry.names.len()), (1, 1));
+        assert!(
+            entry.bytes / TOKENS <= 24,
+            "{} accounted bytes for {TOKENS} tokens",
+            entry.bytes
+        );
+        // The acceptance's exact ratio, not a rounded one.
+        assert!(
+            entry.bytes <= 24 * TOKENS,
+            "{} accounted bytes for {TOKENS} tokens",
+            entry.bytes
+        );
+    }
+
+    /// `names` holds half the element budget and `mappings` is empty, so no token
+    /// references one. The raw map stays under 16 MiB.
+    fn map_with_unused_names(count: usize) -> Vec<u8> {
+        let mut names = String::with_capacity(count * 3);
+        for index in 0..count {
+            if index > 0 {
+                names.push(',');
+            }
+            names.push_str("\"\"");
+        }
+        format!(r#"{{"version":3,"sources":["src/app.js"],"names":[{names}],"mappings":""}}"#)
+            .into_bytes()
+    }
+
+    #[test]
+    fn parse_ignores_unreferenced_names() {
+        let bytes = map_with_unused_names(MAX_MAP_ELEMENTS / 2);
+        assert!(bytes.len() < MAX_MAP_BYTES, "the map fits the raw byte cap");
+        let entry = parse("sourcemaps/p/r/assets/app.js.map".into(), &bytes).expect("parses");
+        assert!(entry.tokens.is_empty());
+        assert!(entry.lines.is_empty());
+        assert!(entry.names.is_empty());
+        assert!(entry.sources.is_empty());
+        assert!(entry.source_root.is_none());
+        assert!(
+            entry.bytes < 4096,
+            "{} bytes retained for no mappings",
+            entry.bytes
+        );
+    }
+
+    /// One mapping, one short source, and `sourceRoot` long enough that the
+    /// parser's prefixed copy of every source (the root times 128) dominates
+    /// memory while the root itself stays small.
+    fn map_with_bloated_source_root() -> Vec<u8> {
+        let root = "x".repeat(32_768);
+        let mut sources = String::from(r#""app.js""#);
+        for _ in 0..127 {
+            sources.push_str(r#","""#);
+        }
+        format!(
+            r#"{{"version":3,"sourceRoot":"{root}","sources":[{sources}],"names":[],"mappings":"AAAA"}}"#
+        )
+        .into_bytes()
+    }
+
+    #[test]
+    fn parse_keeps_only_the_referenced_source() {
+        let bytes = map_with_bloated_source_root();
+        assert!(bytes.len() < MAX_MAP_BYTES, "the map fits the raw byte cap");
+        let entry = parse("sourcemaps/p/r/assets/app.js.map".into(), &bytes).expect("parses");
+        assert_eq!(entry.tokens.len(), 1);
+        assert_eq!(entry.sources.len(), 1);
+        assert_eq!(&*entry.sources[0], "app.js");
+        assert!(entry.names.is_empty());
+        let original = entry.original(&entry.tokens[0]).expect("mapped");
+        assert_eq!(original.source, format!("{}/app.js", "x".repeat(32_768)));
+        assert_eq!((original.line, original.column), (1, 1));
+        assert!(original.function.is_none());
+        // The root is retained once, not once per source.
+        assert!(
+            entry.bytes < 32_768 + 4096,
+            "{} accounted bytes",
+            entry.bytes
+        );
+    }
+
+    fn map_with_source_root(root: &str) -> Vec<u8> {
+        format!(
+            r#"{{"version":3,"sourceRoot":"{root}","sources":["index.ts"],"names":["render"],"mappings":"AAAAA"}}"#
+        )
+        .into_bytes()
+    }
+
+    #[test]
+    fn parse_keeps_source_root_in_original_paths() {
+        let mut originals = Vec::new();
+        for root in ["src/checkout", "src/receipt/"] {
+            let entry = parse(
+                "sourcemaps/p/r/assets/index.js.map".into(),
+                &map_with_source_root(root),
+            )
+            .expect("parses");
+            let original = entry.original(&entry.tokens[0]).expect("mapped");
+            assert_eq!(original.function.as_deref(), Some("render"));
+            originals.push(original);
+        }
+        let sources: Vec<&str> = originals.iter().map(|o| o.source.as_str()).collect();
+        assert_eq!(sources, ["src/checkout/index.ts", "src/receipt/index.ts"]);
+        // The v1 fingerprint hashes original sources, so the roots keep
+        // otherwise identical errors in distinct groups.
+        let frames: Vec<Frame> = originals
+            .into_iter()
+            .map(|original| Frame {
+                raw: IngestedStackFrame {
+                    url: "https://app.test/assets/index.js".into(),
+                    function: "minified".into(),
+                    line: Some(1),
+                    column: Some(1),
+                },
+                in_app: true,
+                original: Some(original),
+                reason: None,
+            })
+            .collect();
+        assert_ne!(
+            fingerprint("TypeError", "", std::slice::from_ref(&frames[0])),
+            fingerprint("TypeError", "", std::slice::from_ref(&frames[1]))
+        );
+    }
+
+    /// A map of `MAX_MAP_TOKENS` tokens (about 2.9 MB of raw text) flattens to more than the
+    /// cache budget. It resolves and is used once, not cached.
+    #[test]
+    fn oversized_entries_are_used_once() {
+        let bytes = map_with_tokens(MAX_MAP_TOKENS);
+        assert!(bytes.len() < MAX_MAP_BYTES, "the map fits the raw byte cap");
+        let entry = parse("sourcemaps/p/r/assets/app.js.map".into(), &bytes)
+            .expect("oversized entries still resolve");
+        assert!(entry.bytes > DEFAULT_CACHE_BYTES);
+        let original = entry.original(&entry.tokens[0]).expect("mapped");
+        assert_eq!(original.source, "src/app.js");
+    }
+
+    /// Owned strings share one budget. A `sources` entry that fills it passes;
+    /// one more byte is `OversizedMap` before sourcemap copies it.
+    #[test]
+    fn owned_string_check_bounds_copied_text() {
+        let body = |len: usize| {
+            format!(
+                r#"{{"version":3,"sources":["{}"],"mappings":""}}"#,
+                "s".repeat(len)
+            )
+        };
+        assert_eq!(
+            check_map_elements(body(MAX_OWNED_STRING_BYTES).as_bytes()),
+            Ok(())
+        );
+        assert_eq!(
+            check_map_elements(body(MAX_OWNED_STRING_BYTES + 1).as_bytes()),
+            Err(Reason::OversizedMap)
+        );
+    }
+
+    /// sourcemap prefixes every relative source with `sourceRoot` before `parse`
+    /// can clear it, so a root that fits can still overflow when multiplied by
+    /// the sources count.
+    #[test]
+    fn owned_string_check_bounds_root_prefix_copies() {
+        let body = |root: usize, sources: usize| {
+            let list = vec![r#""a""#; sources].join(",");
+            format!(
+                r#"{{"version":3,"sourceRoot":"{}","sources":[{list}],"mappings":""}}"#,
+                "r".repeat(root)
+            )
+        };
+        // 1,024 sources times a 4,096-byte root is exactly the string budget.
+        assert_eq!(check_map_elements(body(4096, 1024).as_bytes()), Ok(()));
+        assert_eq!(
+            check_map_elements(body(4097, 1024).as_bytes()),
+            Err(Reason::OversizedMap)
+        );
+    }
+
+    /// `file`, `rangeMappings` and `x_metro_module_paths` are copied by sourcemap
+    /// too, so they count against the same owned-string budget.
+    #[test]
+    fn owned_string_check_counts_file_and_metro_paths() {
+        let file = |len: usize| {
+            format!(
+                r#"{{"version":3,"file":"{}","mappings":""}}"#,
+                "f".repeat(len)
+            )
+        };
+        assert_eq!(
+            check_map_elements(file(MAX_OWNED_STRING_BYTES).as_bytes()),
+            Ok(())
+        );
+        assert_eq!(
+            check_map_elements(file(MAX_OWNED_STRING_BYTES + 1).as_bytes()),
+            Err(Reason::OversizedMap)
+        );
+        let metro = |len: usize| {
+            format!(
+                r#"{{"version":3,"x_metro_module_paths":["{}"],"mappings":""}}"#,
+                "m".repeat(len)
+            )
+        };
+        assert_eq!(
+            check_map_elements(metro(MAX_OWNED_STRING_BYTES).as_bytes()),
+            Ok(())
+        );
+        assert_eq!(
+            check_map_elements(metro(MAX_OWNED_STRING_BYTES + 1).as_bytes()),
+            Err(Reason::OversizedMap)
+        );
+    }
+
+    /// `names` numbers become text in sourcemap, so each costs `MAX_NUMBER_TEXT_BYTES`
+    /// of the owned budget. 149,990 of them, the most the element budget allows beside
+    /// the root members, fill the budget to its last byte.
+    #[test]
+    fn owned_string_check_charges_numeric_names() {
+        let numbers = vec!["-1.7976931348623157e308"; 149_990].join(",");
+        let body = |file: usize| {
+            format!(
+                r#"{{"version":3,"file":"{}","names":[{numbers}],"mappings":""}}"#,
+                "f".repeat(file)
+            )
+        };
+        let fits = MAX_OWNED_STRING_BYTES - 149_990 * super::MAX_NUMBER_TEXT_BYTES;
+        assert_eq!(check_map_elements(body(fits).as_bytes()), Ok(()));
+        assert_eq!(
+            check_map_elements(body(fits + 1).as_bytes()),
+            Err(Reason::OversizedMap)
+        );
+    }
+
+    /// `names` elements and `file` hold scalars in sourcemap. An object or array there
+    /// would become a serde_json tree outside every budget, so it is `InvalidMap`.
+    #[test]
+    fn names_and_file_take_scalars_only() {
+        for body in [
+            r#"{"version":3,"names":[{"":null}],"mappings":""}"#,
+            r#"{"version":3,"names":[[1]],"mappings":""}"#,
+            r#"{"version":3,"file":{"a":1},"mappings":""}"#,
+            r#"{"version":3,"file":["x"],"mappings":""}"#,
+        ] {
+            assert_eq!(
+                check_map_elements(body.as_bytes()),
+                Err(Reason::InvalidMap),
+                "{body}"
+            );
+        }
+        let scalars = r#"{"file":"f","names":["a",1,null,true],"mappings":""}"#;
+        assert_eq!(check_map_elements(scalars.as_bytes()), Ok(()));
+    }
+
+    /// A repeated charged key is `InvalidMap`: the budget would count both values
+    /// while sourcemap keeps one.
+    #[test]
+    fn repeated_charged_key_is_invalid() {
+        let body = r#"{"sourceRoot":"src","sourceRoot":"","sources":[],"mappings":""}"#;
+        assert_eq!(check_map_elements(body.as_bytes()), Err(Reason::InvalidMap));
+    }
+
+    /// sourcemap copies the root once per source, so the product bound rejects a root
+    /// that fills the whole owned budget beside 149,990 sources.
+    #[test]
+    fn root_times_sources_bounds_prefix_copies() {
+        let root = "r".repeat(MAX_OWNED_STRING_BYTES);
+        let sources = vec![r#""""#; 149_990].join(",");
+        let body =
+            format!(r#"{{"version":3,"sourceRoot":"{root}","sources":[{sources}],"mappings":""}}"#);
+        assert_eq!(
+            check_map_elements(body.as_bytes()),
+            Err(Reason::OversizedMap)
+        );
+    }
+
+    /// sourcemap types these keys, and its error text quotes the value it was given.
+    /// A string there is rejected here with a short message, so a 16 MiB string is
+    /// never escaped into an error by either pass.
+    #[test]
+    fn typed_keys_reject_strings() {
+        let long = "s".repeat(1024);
+        let body = format!(r#"{{"version":"{long}","mappings":""}}"#);
+        assert_eq!(check_map_elements(body.as_bytes()), Err(Reason::InvalidMap));
+        for key in ["ignoreList", "x_facebook_offsets", "debugId", "debug_id"] {
+            let body = format!(r#"{{"version":3,"{key}":"{long}","mappings":""}}"#);
+            assert_eq!(
+                check_map_elements(body.as_bytes()),
+                Err(Reason::InvalidMap),
+                "{key}"
+            );
+        }
+        let ok = r#"{"version":3,"ignoreList":[0,2],"debugId":"00000000-0000-0000-0000-000000000000","mappings":""}"#;
+        assert_eq!(check_map_elements(ok.as_bytes()), Ok(()));
+    }
+
+    /// A typed array still costs element units, so a huge `ignoreList` cannot make
+    /// the parser build an unbounded vector of numbers.
+    #[test]
+    fn typed_arrays_still_cost_elements() {
+        let zeros = "0,".repeat(MAX_MAP_ELEMENTS + 1);
+        let body = format!(r#"{{"version":3,"ignoreList":[{zeros}],"mappings":""}}"#);
+        assert_eq!(
+            check_map_elements(body.as_bytes()),
+            Err(Reason::OversizedMap)
+        );
+    }
+
+    /// A root that is not an object would make serde_json quote it in its
+    /// `invalid_type` error, so the walk requires `{` first.
+    #[test]
+    fn root_must_be_an_object() {
+        for body in [
+            r#""a string""#,
+            "[1,2]",
+            "3",
+            "null",
+            ")]}'\n\"a string\"",
+            "  \n\t \"a string\"",
+        ] {
+            assert_eq!(check_map_elements(body.as_bytes()), Err(Reason::InvalidMap));
+        }
+        assert_eq!(
+            check_map_elements(r#"{"version":3,"mappings":""}"#.as_bytes()),
+            Ok(())
+        );
+    }
 }
