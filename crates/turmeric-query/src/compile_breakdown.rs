@@ -7,6 +7,7 @@ struct BreakdownQuery<'a> {
     aggregation: &'a str,
     source: &'a str,
     identity: &'a str,
+    sampling: Option<&'a crate::Sampling>,
     since: &'a str,
     until: &'a str,
     filters: &'a str,
@@ -24,6 +25,7 @@ impl BreakdownQuery<'_> {
             aggregation,
             source,
             identity,
+            sampling: _,
             since,
             until,
             filters,
@@ -37,7 +39,7 @@ impl BreakdownQuery<'_> {
             crate::Breakdown::Person { key } => {
                 // A `derived:` key is an error here: derived properties are event properties.
                 let (_, key) = property_ref(FilterSource::Person, key)?;
-                let snapshots = Source::events().render();
+                let snapshots = Source::sampled_events(self.sampling, self.identity).render();
                 ("breakdown_properties", key, format!(" AS breakdown_events LEFT JOIN (SELECT {identity} AS breakdown_person, argMax(person_properties, tuple(ts, uuid)) AS breakdown_properties FROM {snapshots} WHERE person_properties != '{{}}' GROUP BY breakdown_person) AS snapshots ON {identity} = snapshots.breakdown_person"))
             }
             _ => unreachable!(),

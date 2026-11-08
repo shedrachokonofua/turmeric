@@ -4,7 +4,7 @@ fn numeric(json: &str, key: &str) -> String {
     format!("if(toString(JSONType({json}, {key})) IN ('Int64', 'UInt64', 'Double'), JSONExtract({json}, {key}, 'Nullable(Float64)'), NULL)")
 }
 
-fn predicates(filters: &[PropertyFilter], identity: &str, parameters: &mut Vec<(String, Parameter)>) -> Result<String, InsightError> {
+fn predicates(filters: &[PropertyFilter], identity: &str, sampling: Option<&crate::Sampling>, parameters: &mut Vec<(String, Parameter)>) -> Result<String, InsightError> {
     let mut result = String::new();
     for filter in filters {
         if filter.source == FilterSource::Group {
@@ -18,7 +18,7 @@ fn predicates(filters: &[PropertyFilter], identity: &str, parameters: &mut Vec<(
         let predicate = predicate(&effective, parameters)?;
         if filter.source == FilterSource::Person {
             // Resolve both sides so anonymous snapshots follow identity merges.
-            let source = Source::events().render();
+            let source = Source::sampled_events(sampling, identity).render();
             let membership = if missing_person { "NOT IN" } else { "IN" };
             result.push_str(&format!(" AND {identity} {membership} (SELECT person FROM (SELECT {identity} AS person, argMax(person_properties, tuple(ts, uuid)) AS properties FROM {source} WHERE person_properties != '{{}}' GROUP BY person) WHERE {predicate})"));
         } else {

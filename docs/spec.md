@@ -1383,6 +1383,44 @@ Real-service acceptance for this path lives in `crates/turmeric-api/tests/defini
 - **Insight spec** (`spec/insight.schema.json`, versioned): the contract for every chart type. The UI edits specs, OpenTofu stores them, MCP agents fill them in, alerts and scouts evaluate them. v1 lives in `turmeric-query` as a tagged `insight.kind` of `trends`, `funnels`, `retention`, `paths`, `stickiness` or `lifecycle` (the §12 chart kinds; correlation and the other rows are not this document). Common fields are `version` (1), `date_range` (`absolute` or `relative`), `interval`, typed `filters` (operator plus typed values; the values are data and are never SQL), `filter_test_accounts`, `bots` (`include`, `exclude`, `only`), optional `sampling.factor` in `(0, 1]`, and optional top-N `limit` whose remainder bucket is the literal `other`. `validate` rejects a document that cannot mean a query: unknown version, a range that does not move forward or is empty, an interval finer than 1000 buckets, a formula that names a missing series letter or is not arithmetic over the series, a funnel with fewer than two steps or an exclusion outside them, retention brackets that are not strictly ascending, a path with no anchor for its direction, and a path-cleaning alias whose `\1`..`\9` names a group the pattern does not define. Failures are [`InsightError`](../crates/turmeric-query/src/error.rs), mapped to an RFC 9457 problem (`urn:turmeric:insight:<code>`, status 400) whose schema is `$defs/InsightProblem` in the same file. `spec/examples/insight-*.json` is one valid document per kind. The schema is generated from the types and fails CI when stale (`UPDATE_SPEC=1 cargo test -p turmeric-query insight_schema_is_current` rewrites it). This crate does not compile SQL.
   Trend formulas accept series letters (`A` through `Z`), decimal literals (`12`, `1.25`, `.25`), binary `+ - * /`, unary signs and nonempty parenthesized expressions. Whitespace separates tokens; implicit multiplication, exponent notation and trailing decimal points are not accepted. Validation checks complete operand/operator syntax without evaluating the expression.
 - **`turmeric-query`** compiles a spec to ClickHouse SQL. It adds the project guard, resolves identity via `dictGet`, expands virtual events, property rules and lookup tables, applies the bot taxonomy, buckets in the project's timezone, uses `windowFunnel` / `retention` / `sequenceMatch`, applies top-N with "other", substitutes materialized columns, and applies opt-in sampling with extrapolation (labelled in the UI). Compilation is not part of the spec contract above.
+  Sampling is opt-in and lives on the shared guarded event source, so every
+  compiled kind uses it and Paths will when it compiles. Absence and
+  `sampling.factor = 1` are exact: no predicate and no sampling metadata.
+  An explicit factor in `(0, 1)` keeps an actor, and therefore all of that
+  actor's events, when `cityHash64(project_id, actor) % 1000000` is below
+  `round(factor × 1000000)`. The actor is the resolved identity: the distinct id
+  until an identity merge, so a merged person is one actor across every device
+  that resolves to it. Events with no distinct id share the empty identity, which
+  every person-based count already treats as one person, so that anonymous
+  traffic is kept or dropped as one unit.
+  Group keys are not the sample unit; group aggregation and group breakdowns
+  have no store yet. Sampling whole actors keeps a funnel conversion, a
+  retention return and a lifecycle transition together. Independently sampled
+  event rows would not.
+  Additive counts are extrapolated by `1000000 / kept_slots`, where
+  `p = kept_slots / 1000000` is the effective factor. Each actor is kept with
+  probability `p` over the hash, so an additive count `C = Σ c_a` over actors is
+  estimated by `C_S / p`, whose expectation is `C` over the hash salt; a fixed
+  project and factor select one deterministic sample. The additive counts are
+  event totals, distinct persons, sums (fractional and negative sums are scaled
+  too), and the actor counts of funnels, retention, stickiness and lifecycle,
+  including cohort size and the negative dormant count. Trends scales them in
+  SQL, so a formula or a cumulative total reads the estimates; funnel,
+  retention, stickiness and lifecycle integer counts are scaled in Rust and
+  rounded to the nearest integer, halves up. Distinct sessions and distinct
+  property values are not additive over actors (a session can span actors; a
+  value can be held by several), so their sample counts are unscaled and are
+  lower bounds. Averages, extrema, quantiles, funnel conversion rates and
+  conversion times are computed on the kept actors and are not multiplied.
+  A formula is evaluated over its inputs as the query returns them: an additive
+  input is already scaled and an unscaled input is its sample count. So `A + B`
+  and `A × 100` over totals are scaled by `1 / p`, a ratio of two additive
+  inputs keeps the sample ratio since `p` cancels, and `Total / UniqueSessions`
+  is `(C_A / p) / sessions_S`.
+  A sampled result carries `sampling`: `requested_factor`, `effective_factor`
+  (`kept_slots / 1000000`, the rate the counts were scaled by), `kept_slots`
+  and `method: "actor"`. An exact result omits it. The UI and MCP label an
+  estimate from that object.
   The public `compile(&Insight, CompileContext) -> Result<Compiled, InsightError>`
   boundary revalidates the document and dispatches by insight kind. Currently
   `Compiled::Trends(CompiledTrends)` supports event Trends counts, exact unique
@@ -1648,9 +1686,11 @@ Real-service acceptance for this path lives in `crates/turmeric-api/tests/defini
   matched nothing, and the decoder emits all zero steps instead of omitting
   them. A zero-entry breakdown result omits the breakdown fields, and zero
   persons leave timing null. Persons without any event in the range do not
-  enter. Sampling, bot filtering, test-account filtering, group filters,
-  group/cohort breakdowns, person/group hold constants, top-N without a
-  breakdown and repeated ordered/strict steps remain explicit Unsupported
+  enter. Sampling applies to the entrant population, so a kept actor's steps and
+  conversion timing stay together and its counts are estimates as described
+  above. Bot filtering, test-account filtering, group filters, group/cohort
+  breakdowns, person/group hold constants, top-N without a breakdown and
+  repeated ordered/strict steps remain explicit Unsupported
   errors rather than ignored options. Funnel SQL reuses the Trends filters,
   person snapshots, guarded sources and typed named parameters; no event name,
   property key, dimension or filter value enters SQL text. Real-service
@@ -1894,8 +1934,10 @@ Real-service acceptance for this path lives in `crates/turmeric-api/tests/defini
   sources and typed named parameters. Virtual events and actions on
   `Retention.start`, `Retention.returning`, `Stickiness.event` and
   `Lifecycle.event` expand through the shared definition path; derived event
-  properties in the common filters follow the same typed rules. Sampling, bot
-  filtering, test-account filtering, a top-N limit and group aggregation are
+  properties in the common filters follow the same typed rules. Sampling keeps
+  the same actors across retention, stickiness and lifecycle, and their counts
+  are estimates as described above. Bot filtering, test-account filtering, a
+  top-N limit and group aggregation are
   explicit Unsupported errors. No event name, property key or filter value
   enters SQL text. Real-service acceptance lives in
   `crates/turmeric-query/tests/retention.rs`: Berlin DST week cohorts, custom

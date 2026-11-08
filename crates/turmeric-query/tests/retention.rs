@@ -189,7 +189,6 @@ fn unsupported_options_fail_explicitly() {
             "test account filtering",
         ),
         ("bots", json!("exclude"), "bot filtering"),
-        ("sampling", json!({"factor": 0.5}), "sampling"),
         (
             "limit",
             json!({"n": 3, "other": "other"}),
@@ -315,6 +314,7 @@ fn result_wire_shapes() {
                 },
             ],
         }],
+        sampling: None,
     });
     assert_eq!(
         serde_json::to_value(&retention).unwrap(),
@@ -330,6 +330,7 @@ fn result_wire_shapes() {
             periods: 2,
             persons: 5,
         }],
+        sampling: None,
     });
     assert_eq!(
         serde_json::to_value(&stickiness).unwrap(),
@@ -343,6 +344,7 @@ fn result_wire_shapes() {
             resurrecting: 4,
             dormant: -5,
         }],
+        sampling: None,
     });
     assert_eq!(
         serde_json::to_value(&lifecycle).unwrap(),

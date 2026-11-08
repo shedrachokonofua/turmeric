@@ -61,7 +61,28 @@ pub(super) fn bind(parameters: &mut Vec<(String, Parameter)>, value: Parameter) 
     placeholder
 }
 
-/// Rows the lease guard reads: its scalar subquery has no `FROM`, which
+/// Binds `{sample_kept:UInt64}`, the kept-slot count that the sampled leaf
+/// and every SQL extrapolation read. Exact requests bind nothing, so an
+/// unsampled statement has no unused parameter.
+pub(super) fn bind_sampling(
+    parameters: &mut Vec<(String, Parameter)>,
+    sampling: Option<&crate::Sampling>,
+) {
+    let Some(estimate) = crate::SamplingEstimate::from_request(sampling) else {
+        return;
+    };
+    if parameters
+        .iter()
+        .any(|(name, _)| name == crate::sampling::KEPT_PARAMETER)
+    {
+        return;
+    }
+    parameters.push((
+        crate::sampling::KEPT_PARAMETER.to_owned(),
+        Parameter::UInt64(estimate.kept_slots),
+    ));
+}
+
 /// ClickHouse counts as one row of `system.one`. The summary includes it.
 const LEASE_GUARD_ROWS: u64 = 1;
 

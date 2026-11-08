@@ -85,14 +85,15 @@ impl DerivedPlan {
         &self,
         identity: &str,
         parameters: &mut Vec<(String, Parameter)>,
+        sampling: Option<&crate::Sampling>,
     ) -> Result<String, InsightError> {
-        let events = Source::events().render();
+        let events = Source::sampled_events(sampling, identity).render();
         if self.items.is_empty() {
             return Ok(events);
         }
         let mut from = format!("{events} AS base");
         if self.items.iter().any(|(_, derived)| derived.reads_person()) {
-            let snapshots = Source::events().render();
+            let snapshots = Source::sampled_events(sampling, identity).render();
             from.push_str(&format!(" LEFT JOIN (SELECT {identity} AS dp_person, argMax(person_properties, tuple(ts, uuid)) AS dp_props FROM {snapshots} WHERE person_properties != '{{}}' GROUP BY dp_person) AS dp ON {identity} = dp.dp_person"));
         }
         let mut fragments = Vec::with_capacity(self.items.len());
@@ -254,7 +255,7 @@ pub(super) fn matcher_predicate(
     let mut matchers = Vec::with_capacity(definition.matchers.len());
     for matcher in &definition.matchers {
         let event = bind(parameters, Parameter::String(matcher.event.clone()));
-        let filters = predicates(&matcher.filters, identity, parameters)?;
+        let filters = predicates(&matcher.filters, identity, None, parameters)?;
         matchers.push(format!("(event = {event}{filters})"));
     }
     Ok(format!("({})", matchers.join(" OR ")))
