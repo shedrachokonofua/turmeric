@@ -1358,6 +1358,7 @@ async fn an_over_long_page_label_fails_before_cleaning() {
         4,
         json!({"$pathname": "c".repeat(1025)}),
     ));
+    rows.push(event(&a, "name-long", 95, &"n".repeat(1025), 3, json!({})));
     seed(&admin, &rows).await;
     let mut over = forward(url("/"), 3);
     over["cleaning"] = user_cleaning();
@@ -1406,7 +1407,7 @@ async fn an_over_long_page_label_fails_before_cleaning() {
 }
 
 #[tokio::test]
-async fn a_session_contributes_at_most_the_step_cap() {
+async fn a_session_past_the_step_cap_fails_the_query() {
     let clickhouse_url = match std::env::var("TURMERIC_CLICKHOUSE_URL") {
         Ok(value) => value,
         Err(_) if std::env::var("TURMERIC_REQUIRE_SERVICES").as_deref() == Ok("1") => {
@@ -1421,8 +1422,25 @@ async fn a_session_contributes_at_most_the_step_cap() {
     };
     turmeric_store::migrate(&admin, &control).await.unwrap();
     let (a, reader) = provision(&admin, &clickhouse_url, "paths-cap").await;
-    // One session fills the step cap before its anchor, so the anchor step is
-    // past what the statement keeps; a control session anchors at step two.
+    // A normal session anchors at step two and counts.
+    let normal = [
+        page(&a, "ok", 41_003, "/f/first", 0),
+        page(&a, "ok", 41_005, "/start", 1),
+    ];
+    seed(&admin, &normal).await;
+    let compiled = compile_resolved(
+        &reader,
+        &insight(forward(url("/start"), 2), json!([])),
+        context(&a),
+    )
+    .await
+    .unwrap();
+    let QueryResult::Paths(result) = compiled.execute(&reader).await.unwrap() else {
+        panic!("expected paths");
+    };
+    assert_eq!(result.nodes.first().map(|node| node.sessions), Some(1));
+    // More than the cap in one session fails the query explicitly: shortening
+    // the session silently would change its counts and drop-offs.
     let mut rows = Vec::new();
     for index in 0..1000_u128 {
         rows.push(page(
@@ -1434,24 +1452,12 @@ async fn a_session_contributes_at_most_the_step_cap() {
         ));
     }
     rows.push(page(&a, "cap", 41_001, "/start", 1000));
-    rows.push(page(&a, "ok", 41_003, "/f/first", 0));
-    rows.push(page(&a, "ok", 41_005, "/start", 1));
     seed(&admin, &rows).await;
-    let compiled = compile_resolved(
-        &reader,
-        &insight(forward(url("/start"), 2), json!([])),
-        context(&a),
-    )
-    .await
-    .unwrap();
-    let QueryResult::Paths(result) = compiled.execute(&reader).await.unwrap() else {
-        panic!("expected paths");
-    };
-    assert_eq!(
-        result.nodes.first().map(|node| node.sessions),
-        Some(1),
-        "only the control session's anchor survives the step cap: {result:?}"
-    );
+    let error = compiled
+        .execute(&reader)
+        .await
+        .expect_err("a session past the step cap fails the query");
+    assert!(error.to_string().contains("more than 1000 steps"), "{error}");
 }
 
 /// A minimal path (one step, no cleaning) and a fuller one (more steps,

@@ -408,7 +408,7 @@ fn compile_paths(
     // reason: the window stages keep a session partition whole.
     let input_guard = format!(" AND (event != '$pageview' OR length(page_base) <= {label_cap} OR throwIf(event = '$pageview' AND length(page_base) > {label_cap}, 'path label exceeds the 1024-byte limit; add filters') = 1)");
     let pages = format!(
-        "SELECT session_id, ts, uuid, event, page_path, page_base FROM (SELECT session_id, ts, uuid, event, page_path, page_base, row_number() OVER (PARTITION BY session_id ORDER BY ts, uuid) AS step_seq FROM (SELECT session_id, ts, uuid, event, JSONExtractString(properties, '$pathname') AS page_path, {base} AS page_base FROM {source} WHERE ts >= {since} AND ts < {until} AND session_id != '' AND (event != '$pageview' OR JSONType(properties, '$pathname') = 'String'){filters}{input_guard})) WHERE step_seq <= {steps_cap}"
+        "SELECT session_id, ts, uuid, event, page_path, page_base FROM (SELECT session_id, ts, uuid, event, page_path, page_base, row_number() OVER (PARTITION BY session_id ORDER BY ts, uuid) AS step_seq FROM (SELECT session_id, ts, uuid, event, JSONExtractString(properties, '$pathname') AS page_path, {base} AS page_base FROM {source} WHERE ts >= {since} AND ts < {until} AND session_id != '' AND (event != '$pageview' OR JSONType(properties, '$pathname') = 'String'){filters}{input_guard} AND (event = '$pageview' OR length(event) <= {label_cap})) WHERE step_seq <= {steps_cap} OR throwIf(step_seq > {steps_cap}, 'a session has more than 1000 steps in the window; narrow the date range or add filters') = 1"
     );
     let steps = format!(
         "SELECT session_id, ts, uuid, if(event = '$pageview', {label}, event) AS step_label, if({anchor}, 1, 0) AS anchor_flag, {stop_flag} AS stop_flag FROM (\n{pages}\n)"
@@ -466,7 +466,7 @@ fn compile_paths(
         "SELECT pos, label, leadInFrame(toNullable(label), 1) OVER (PARTITION BY session_id ORDER BY pos ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS next_label FROM (\n{path}\n)"
     );
     let sql = format!(
-        "WITH linked AS (\n{linked}\n), rows AS (SELECT toUInt32(pos) AS step_index, label, target, count() AS sessions FROM (SELECT pos, label, multiIf(pos < {max}, next_label, next_label IS NULL, NULL, '') AS target FROM linked WHERE pos <= {max}) GROUP BY pos, label, target) SELECT step_index, label, target, sessions FROM (SELECT *, throwIf((SELECT sum(length(label) + coalesce(length(target), 0)) FROM rows) > {budget}, 'path result exceeds the label byte budget; lower max_steps or add filters') AS over_budget FROM rows) WHERE over_budget = 0 ORDER BY step_index, label, target"
+        "WITH linked AS (\n{linked}\n), rows AS (SELECT toUInt32(pos) AS step_index, label, target, count() AS sessions FROM (SELECT pos, label, multiIf(pos < {max}, next_label, next_label IS NULL, NULL, '') AS target FROM linked WHERE pos <= {max}) GROUP BY pos, label, target) SELECT step_index, label, target, sessions FROM (SELECT *, throwIf(sum(length(label) + coalesce(length(target), 0)) OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) > {budget}, 'path result exceeds the label byte budget; lower max_steps or add filters') AS over_budget FROM rows) WHERE over_budget = 0 ORDER BY step_index, label, target"
     );
     Ok(CompiledPaths {
         sql,

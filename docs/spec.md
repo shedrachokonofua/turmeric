@@ -2213,12 +2213,13 @@ no native surface yet; a native descriptor never weakens or widens it.
   most 64, or the insight is refused as `path-expansion` before any query runs.
   At query time every Paths statement reads at most 1024 bytes of each pageview
   label, cleaning or not: a pageview whose path (or matched endpoint pattern) is
-  longer fails the query, so one cleaned label is at most 64 times 1025 bytes. A
-  session contributes at most 1000 steps to a window: the window stages hold one
+  longer fails the query, so one cleaned label is at most 64 times 1025 bytes. An
+  event whose name is longer than 1024 bytes is not a step. A session with more
+  than 1000 steps in the window fails the query: the window stages hold one
   session partition in memory at a time, and any event sender can fill a session
   id of its choosing, so an uncapped session would hold the query's memory. The
-  label budget is a streamed total over the grouped rows, computed before any
-  result row is returned.
+  label budget is a running total over the grouped rows, streamed, so a query
+  fails as soon as the result passes it, before any row is returned.
   Validation (`validate`, before any query) refuses an empty pattern and any pattern
   outside the RE2 subset in `crates/turmeric-query/src/re2.rs`: the `x`, `u` and `R`
   flags; `\u` and `\U` escapes; `\<` and `\>`, which RE2 reads as literal `<` and `>`;
