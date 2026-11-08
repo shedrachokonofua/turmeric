@@ -2,6 +2,7 @@
 //! shutdown signal. Takes plain values rather than the deployment config, so
 //! the binary owns config parsing and this crate owns the running service.
 
+use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -45,7 +46,7 @@ pub async fn serve(
         .await
         .with_context(|| format!("connecting to NATS at {}", settings.nats_url))?;
     let max_payload = client.server_info().max_payload;
-    let js = jetstream::new(client);
+    let js = jetstream::new(client.clone());
     stream::ensure_stream(&js, &settings.stream)
         .await
         .context("ensuring the ingest stream")?;
@@ -69,6 +70,14 @@ pub async fn serve(
     let replay_quota = Arc::new(crate::replay_quota::Adapter::new(
         evaluator, clock, retention,
     ));
+    // The API role publishes shreds; this process drops its own retained
+    // replay entries. The task ends with the HTTP server.
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let shreds = tokio::spawn(crate::replay_shred::listen(
+        client,
+        Arc::clone(&replay_quota),
+        shutdown_rx,
+    ));
     let state = AppState {
         limits: Arc::new(settings.limits),
         projects: settings.projects,
@@ -85,8 +94,11 @@ pub async fn serve(
     let listener = tokio::net::TcpListener::bind(settings.listen)
         .await
         .with_context(|| format!("binding {}", settings.listen))?;
-    axum::serve(listener, handler::router(state))
+    let served = axum::serve(listener, handler::router(state))
         .with_graceful_shutdown(shutdown)
         .await
-        .context("serving HTTP")
+        .context("serving HTTP");
+    let _ = shutdown_tx.send(true);
+    let _ = shreds.await;
+    served
 }

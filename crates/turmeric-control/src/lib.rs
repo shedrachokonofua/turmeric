@@ -1,5 +1,5 @@
 //! The Postgres control plane: orgs, projects, signing keys, edge credentials
-//! and the project settings the edge config endpoint serves.
+//! and the project settings the edge config endpoint serves, and durable query jobs.
 //!
 //! Runtime queries only: the binary must build offline, so there are no
 //! compile-time SQLx macros and no checked-in `.sqlx` metadata.
@@ -28,6 +28,9 @@ mod project_cache;
 pub use project_cache::{ProjectCache, ProjectVerification};
 mod projects;
 pub use projects::*;
+mod query_jobs;
+pub use query_jobs::*;
+pub use sqlx::postgres::PgListener;
 mod resources;
 pub use resources::*;
 mod retention_cache;
@@ -49,6 +52,8 @@ pub enum Error {
     Unauthorized,
     #[error("unavailable")]
     Unavailable,
+    #[error("the query lease is no longer held")]
+    LeaseLost,
 }
 
 impl From<sqlx::Error> for Error {

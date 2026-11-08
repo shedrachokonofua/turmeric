@@ -38,6 +38,21 @@ const MIGRATIONS: &[Migration] = &[
         name: "004_project_timezone.sql",
         sql: include_str!("../migrations/004_project_timezone.sql"),
     },
+    Migration {
+        version: 5,
+        name: "005_query_jobs.sql",
+        sql: include_str!("../migrations/005_query_jobs.sql"),
+    },
+    Migration {
+        version: 6,
+        name: "006_orphan_fence.sql",
+        sql: include_str!("../migrations/006_orphan_fence.sql"),
+    },
+    Migration {
+        version: 7,
+        name: "007_query_scopes.sql",
+        sql: include_str!("../migrations/007_query_scopes.sql"),
+    },
 ];
 
 // Any constant is fine; this one is arbitrary but fixed. The ClickHouse
@@ -204,7 +219,7 @@ fn verify_checksums(applied: &[(i64, String)], migrations: &[Migration]) -> Resu
     Ok(())
 }
 
-fn checksum(sql: &str) -> String {
+pub(crate) fn checksum(sql: &str) -> String {
     Sha256::digest(sql.as_bytes())
         .iter()
         .map(|byte| format!("{byte:02x}"))

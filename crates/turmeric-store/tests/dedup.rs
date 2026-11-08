@@ -1873,9 +1873,6 @@ async fn identity_writes_one_part_per_authenticated_batch() {
         return;
     };
     let _serial = STREAM.lock().await;
-    // Out-of-scope repair carried by item 177's merge of main: `migrate` gained a
-    // `&Control` argument for the advisory lock, and these four sites still called
-    // the old one-arg form; the file's `migrate` helper is the current call.
     migrate(&client).await;
     ensure_stream(&js).await;
     let project = unique_project("identity-batch");

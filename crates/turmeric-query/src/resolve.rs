@@ -141,7 +141,36 @@ impl References {
                 references.breakdown(breakdown)?;
             }
         }
+        match &insight.insight {
+            InsightKind::Retention(retention) => {
+                references.retention_event(&retention.start)?;
+                references.retention_event(&retention.returning)?;
+            }
+            InsightKind::Stickiness(stickiness) => {
+                references.retention_event(&stickiness.event)?;
+            }
+            InsightKind::Lifecycle(lifecycle) => {
+                references.retention_event(&lifecycle.event)?;
+            }
+            _ => {}
+        }
         Ok(references)
+    }
+
+    pub fn retention_event(&mut self, event: &crate::RetentionEvent) -> Result<(), InsightError> {
+        match event {
+            crate::RetentionEvent::Event { name } => {
+                if name.starts_with("virtual:") {
+                    return Err(InsightError::ReservedEventName { name: name.clone() });
+                }
+                Ok(())
+            }
+            crate::RetentionEvent::VirtualEvent { name }
+            | crate::RetentionEvent::Action { name } => {
+                self.virtual_events.insert(name.clone());
+                Ok(())
+            }
+        }
     }
 
     pub fn filters(&mut self, filters: &[PropertyFilter]) -> Result<(), InsightError> {

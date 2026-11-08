@@ -6,9 +6,13 @@ pub mod control;
 mod definitions;
 pub mod edge;
 pub mod events;
+mod queries;
 pub mod replay;
+mod replay_shred;
+pub mod runner;
 pub mod sourcemaps;
 
+use std::future::Future;
 use std::net::SocketAddr;
 use std::time::Instant;
 
@@ -28,7 +32,14 @@ use turmeric_telemetry::Metrics;
 pub struct AppState {
     pub control: turmeric_control::Control,
     pub sdk: Option<(String, String)>,
+    /// The writer/admin ClickHouse client. Usage reads and other operator
+    /// queries use it. Project event, replay and insight reads do not: those
+    /// go through [`Self::readers`] and fail closed when it is absent.
     pub clickhouse: clickhouse::Client,
+    /// Project-reader clients built from aether's mounted manifest. `None`
+    /// until that manifest is configured; a project query then fails closed
+    /// instead of using [`Self::clickhouse`].
+    pub readers: Option<turmeric_chaccess::ReaderFactory>,
     /// HTTP metrics (spec §18); injected so tests assert recordings from a
     /// fresh in-memory handle instead of the process-global one.
     pub metrics: Metrics,
@@ -38,6 +49,29 @@ pub struct AppState {
     /// Project KEKs that unwrap session DEKs. `None` when replay is off.
     /// Lookups run per request; unwrapped DEKs are not retained.
     pub kek_lookup: Option<turmeric_protocol::replay::KekLookup>,
+    /// Core NATS client that publishes a shred notice to every ingest replica.
+    /// `None` in tests that do not exercise replay deletion; production always
+    /// connects, because the API role and the ingest role do not share a process.
+    pub nats: Option<async_nats::Client>,
+}
+
+impl AppState {
+    /// The ClickHouse client for one authenticated project.
+    ///
+    /// `ch_project_id` is the id authorization already resolved. The factory
+    /// derives `turmeric_ro_<ch_project_id>` and uses only the mounted
+    /// password. A missing factory, a missing entry, or an invalid id is an
+    /// internal problem whose body contains no secret and no writer client.
+    pub fn project_reader(&self, ch_project_id: &str) -> Result<clickhouse::Client, Problem> {
+        let Some(readers) = &self.readers else {
+            tracing::error!("api: project-reader credentials are not configured");
+            return Err(Problem::internal());
+        };
+        readers.reader(ch_project_id).map_err(|error| {
+            tracing::error!(error = %error, "api: project-reader credential rejected");
+            Problem::internal()
+        })
+    }
 }
 
 /// Everything the API role needs to start.
@@ -46,8 +80,11 @@ pub struct ServeSettings {
     pub control: turmeric_control::Control,
     pub sdk: Option<(String, String)>,
     pub clickhouse: clickhouse::Client,
+    pub readers: Option<turmeric_chaccess::ReaderFactory>,
     pub objects: Option<turmeric_objects::Storage>,
     pub kek_lookup: Option<turmeric_protocol::replay::KekLookup>,
+    /// NATS url from `[nats]`. Shred notices go here; ingest subscribes.
+    pub nats_url: String,
 }
 
 /// Binds `listen` and serves until `shutdown` resolves. The bind is the first
@@ -58,21 +95,50 @@ pub async fn serve(
 ) -> anyhow::Result<()> {
     use anyhow::Context as _;
     let listen = settings.listen;
+    let nats = async_nats::connect(&settings.nats_url)
+        .await
+        .with_context(|| format!("connecting to NATS at {}", settings.nats_url))?;
     let state = AppState {
-        control: settings.control,
+        control: settings.control.clone(),
         sdk: settings.sdk,
-        clickhouse: settings.clickhouse,
+        clickhouse: settings.clickhouse.clone(),
+        readers: settings.readers.clone(),
         metrics: turmeric_telemetry::metrics(),
         objects: settings.objects,
         kek_lookup: settings.kek_lookup,
+        nats: Some(nats),
     };
+    let jobs = settings.readers.clone().map(|readers| {
+        let runner = runner::Runner::new(
+            settings.control,
+            settings.clickhouse,
+            readers,
+            turmeric_telemetry::metrics(),
+            format!("api-{}", listen),
+            runner::DEFAULT_LEASE_TTL,
+        );
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let handle = tokio::spawn(async move {
+            runner
+                .run(async move {
+                    let _ = shutdown_rx.clone().changed().await;
+                })
+                .await;
+        });
+        (shutdown_tx, handle)
+    });
     let listener = tokio::net::TcpListener::bind(listen)
         .await
         .with_context(|| format!("binding {listen}"))?;
-    axum::serve(listener, router(state))
+    let server = axum::serve(listener, router(state))
         .with_graceful_shutdown(shutdown)
         .await
-        .context("serving the read API")
+        .context("serving the read API");
+    if let Some((shutdown_tx, handle)) = jobs {
+        let _ = shutdown_tx.send(true);
+        let _ = handle.await;
+    }
+    server
 }
 
 pub fn router(state: AppState) -> Router {
@@ -237,16 +303,24 @@ impl IntoResponse for Problem {
             "status": self.status.as_u16(),
             "detail": self.detail,
         });
-        let mut response = (self.status, axum::Json(body)).into_response();
-        response.headers_mut().insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/problem+json"),
-        );
-        if self.status == StatusCode::UNAUTHORIZED {
+        let unauthorized = self.status == StatusCode::UNAUTHORIZED;
+        let mut response = problem_document(self.status, body);
+        if unauthorized {
             response
                 .headers_mut()
                 .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
         }
         response
     }
+}
+
+/// An `application/problem+json` response whose body is already a complete
+/// RFC 9457 document: an insight problem, or a failed job's stored problem.
+pub(crate) fn problem_document(status: StatusCode, body: serde_json::Value) -> Response {
+    let mut response = (status, axum::Json(body)).into_response();
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/problem+json"),
+    );
+    response
 }

@@ -12,8 +12,12 @@
 //!
 //! `GET …/replay/assets/{hash}` serves one content-addressed object only when
 //! this session's index references it. `DELETE …/replay` calls
-//! [`turmeric_objects::replay::shred_session`] (tombstone, then key delete) and
-//! is idempotent. The DEK is unwrapped per request and never cached.
+//! [`turmeric_objects::replay::shred_session`] (tombstone, then key delete),
+//! commits its audit row, and then publishes a bounded
+//! [`turmeric_protocol::replay_shred::ReplayShredded`] so every ingest replica
+//! drops that session's retained quota metadata. The route is idempotent. The
+//! DEK is unwrapped per request and never cached. The notice names the session
+//! only; plaintext stays out of it.
 
 use std::collections::BTreeSet;
 use std::io;
@@ -113,7 +117,7 @@ pub async fn asset(
         found: u8,
     }
     let matched = state
-        .clickhouse
+        .project_reader(&project)?
         .query(
             "SELECT 1 AS found FROM turmeric.replay_index WHERE project_id = ? \
          AND session_id = ? AND has(asset_refs, ?) LIMIT 1",
@@ -182,7 +186,23 @@ pub async fn shred(
             tracing::error!(error = %error, "api: replay shred failed");
             map_replay(&error)
         })?;
+    // Commit the audit row before any NATS wait: the notice is best-effort,
+    // and holding the audit transaction's row lock and pooled connection
+    // across a disconnected NATS would block every other request on the
+    // project and, eight requests in, the whole API.
     crate::access::commit_audit(audit).await?;
+    // Tombstone and key delete already succeeded. A replica that misses the
+    // notice keeps its entries until they expire, the same as an eviction.
+    // Failing the route here would make a retry rewrite the tombstone while
+    // the session is already unreadable, so a publish failure or timeout is
+    // logged and the delete still returns success.
+    if let Some(nats) = &state.nats {
+        if let Err(error) = crate::replay_shred::publish(nats, &project, &session_id).await {
+            tracing::error!(error = %error, "api: replay shred notice failed");
+        }
+    } else {
+        tracing::error!("api: replay shred has no NATS client");
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -262,7 +282,11 @@ async fn load_index(
         sql.push_str(" AND (seq > ? OR (seq = ? AND object_key > ?))");
     }
     sql.push_str(" ORDER BY seq, object_key LIMIT ?");
-    let mut query = state.clickhouse.query(&sql).bind(project).bind(session_id);
+    let mut query = state
+        .project_reader(project)?
+        .query(&sql)
+        .bind(project)
+        .bind(session_id);
     if let Some((seq, key)) = after {
         query = query.bind(seq).bind(seq).bind(key);
     }
@@ -307,7 +331,7 @@ struct Gaps {
 /// extra row to distinguish an exact list from a truncated one.
 async fn load_gaps(state: &AppState, project: &str, session_id: &str) -> Result<Gaps, Problem> {
     let rows = state
-        .clickhouse
+        .project_reader(project)?
         .query(concat!(
             "SELECT toUInt64(if(rn = 1, 0, prev + 1)) AS first, ",
             "toUInt64(seq - 1) AS last FROM (",

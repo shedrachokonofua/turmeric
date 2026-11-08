@@ -104,6 +104,8 @@ pub struct ProjectSettings {
     pub max_replay_bytes_per_day: Option<i64>,
     pub max_network_body_bytes_per_day: Option<i64>,
     pub max_console_records_per_day: Option<i64>,
+    /// Leases, running or orphaned, this project may hold at once (`query_jobs`).
+    pub max_concurrent_queries: u32,
 }
 
 impl Default for ProjectSettings {
@@ -121,6 +123,7 @@ impl Default for ProjectSettings {
             max_replay_bytes_per_day: None,
             max_network_body_bytes_per_day: None,
             max_console_records_per_day: None,
+            max_concurrent_queries: DEFAULT_PROJECT_QUERY_CONCURRENCY,
         }
     }
 }
@@ -156,6 +159,11 @@ impl ProjectSettings {
             ));
         }
         validate_remote_config(&self.remote_config)?;
+        if !(1..=MAX_PROJECT_QUERY_CONCURRENCY).contains(&self.max_concurrent_queries) {
+            return Err(invalid(format!(
+                "project settings max_concurrent_queries must be between 1 and {MAX_PROJECT_QUERY_CONCURRENCY}"
+            )));
+        }
         for (name, value) in [
             ("max_events_per_day", self.max_events_per_day),
             ("max_replay_bytes_per_day", self.max_replay_bytes_per_day),
@@ -338,7 +346,8 @@ impl Control {
             "SELECT retention_days, network_retention_days, token_ttl_secs,
                     edge_config_max_age_secs, consent_mode, remote_config_version,
                     remote_config, max_events_per_day, max_replay_bytes_per_day,
-                    max_network_body_bytes_per_day, max_console_records_per_day, timezone
+                    max_network_body_bytes_per_day, max_console_records_per_day, timezone,
+                    max_concurrent_queries
              FROM project_settings WHERE project_id = $1",
         )
         .bind(project_id)
@@ -466,8 +475,9 @@ pub(crate) async fn insert_settings(
              project_id, retention_days, network_retention_days, token_ttl_secs,
              edge_config_max_age_secs, consent_mode, remote_config_version,
              remote_config, max_events_per_day, max_replay_bytes_per_day,
-             max_network_body_bytes_per_day, max_console_records_per_day, timezone
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
+             max_network_body_bytes_per_day, max_console_records_per_day, timezone,
+             max_concurrent_queries
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
     )
     .bind(project_id)
     .bind(settings.retention_days as i32)
@@ -482,6 +492,7 @@ pub(crate) async fn insert_settings(
     .bind(settings.max_network_body_bytes_per_day)
     .bind(settings.max_console_records_per_day)
     .bind(&settings.timezone)
+    .bind(settings.max_concurrent_queries as i32)
     .execute(&mut **transaction)
     .await?;
     Ok(())
@@ -501,6 +512,7 @@ pub(crate) fn settings_from_row(row: &PgRow) -> Result<ProjectSettings> {
         max_replay_bytes_per_day: row.get("max_replay_bytes_per_day"),
         max_network_body_bytes_per_day: row.get("max_network_body_bytes_per_day"),
         max_console_records_per_day: row.get("max_console_records_per_day"),
+        max_concurrent_queries: u32_from(row, "max_concurrent_queries")?,
     })
 }
 

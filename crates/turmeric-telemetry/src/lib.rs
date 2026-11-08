@@ -33,9 +33,9 @@
 //! Recording methods on [`Metrics`] are cheap no-ops until a recorder is
 //! installed, so call sites never branch on whether telemetry is enabled.
 //!
-//! Later milestones add query-job latency, scanner spend and MCP tool
-//! calls through this same [`Metrics`] handle; no new exporter setup is
-//! needed for them.
+//! Query jobs record lifecycle through the same handle: queued and run
+//! duration, rows read, and cancellations. Labels are the bounded outcome
+//! only. Project, principal, insight and query id never become labels.
 //!
 //! | Instrument | Kind | Labels | Recorded by |
 //! |---|---|---|---|
@@ -50,7 +50,10 @@
 //! | `turmeric.clickhouse.insert_duration` | histogram (s) | — | worker: one `insert_batch` call |
 //! | `turmeric.clickhouse.insert_errors` | counter | — | worker: failed `insert_batch` calls |
 //! | `turmeric.worker.dead_lettered` | counter | `channel` | worker: batches that failed every delivery and were terminated |
-//! | `turmeric.http.request_duration` | histogram (s) | `route`, `status` | api: every HTTP request, route template not raw path |
+//! | `turmeric.query.job.queued_duration` | histogram (s) | `outcome` = `succeeded`\|`failed`\|`cancelled`\|`lease_lost` | api runner: enqueue to the attempt's start |
+//! | `turmeric.query.job.run_duration` | histogram (s) | `outcome` | api runner: the attempt's start to its end |
+//! | `turmeric.query.job.rows_read` | counter | — | api runner: ClickHouse `read_rows` of a succeeded attempt's insight query; failed and cancelled attempts add nothing |
+//! | `turmeric.query.job.cancelled` | counter | — | api runner: an attempt stopped by cancellation or expiry |
 //!
 //! Tests record against [`Snapshot`] instead of an exporter: build
 //! [`Metrics::in_memory`] (or `init` with `Config::in_memory()` in the
@@ -208,8 +211,11 @@ pub fn metrics() -> Metrics {
 /// With neither flag set nothing leaves the process: there is no tracer, so
 /// spans stay on stderr only, and metrics aggregate in memory. A second call
 /// replaces the process-wide metrics handle (so a restarted role records into
-/// the new one) but cannot replace the tracing subscriber or the global
-/// providers — those stay from the first call.
+/// the new one). The tracing subscriber is first-wins: `try_init` leaves the
+/// subscriber from the first call in place. An enabled initialization still
+/// calls `global::set_tracer_provider` and `global::set_meter_provider` on
+/// every call, including a repeat, so those globals follow the latest enabled
+/// init rather than staying on the first one.
 pub fn init(config: &Config) -> Guard {
     let resource = config.resource();
     let tracer_provider = config
@@ -346,6 +352,10 @@ struct Instruments {
     http_request_duration: Histogram<f64>,
     symbolication_cache: Counter<u64>,
     symbolication_duration: Histogram<f64>,
+    query_job_queued_duration: Histogram<f64>,
+    query_job_run_duration: Histogram<f64>,
+    query_job_rows_read: Counter<u64>,
+    query_job_cancelled: Counter<u64>,
     /// The gauge handles; the meter provider owns their callbacks.
     _consumer_lag: ObservableGauge<u64>,
     lag: Arc<Mutex<BTreeMap<String, u64>>>,
@@ -454,6 +464,22 @@ impl Instruments {
             symbolication_duration: meter
                 .f64_histogram("turmeric.symbolicate.duration")
                 .with_unit("s")
+                .build(),
+            query_job_queued_duration: meter
+                .f64_histogram("turmeric.query.job.queued_duration")
+                .with_unit("s")
+                .build(),
+            query_job_run_duration: meter
+                .f64_histogram("turmeric.query.job.run_duration")
+                .with_unit("s")
+                .build(),
+            query_job_rows_read: meter
+                .u64_counter("turmeric.query.job.rows_read")
+                .with_unit("{row}")
+                .build(),
+            query_job_cancelled: meter
+                .u64_counter("turmeric.query.job.cancelled")
+                .with_unit("{query}")
                 .build(),
             _consumer_lag: consumer_lag,
             lag,
@@ -877,6 +903,51 @@ impl Metrics {
             &instruments.http_request_duration,
             duration,
             labels(&[("route", route), ("status", status.as_str())]),
+        );
+    }
+
+    /// One query-job attempt that reached a terminal observation.
+    ///
+    /// `outcome` is one of `succeeded`, `failed`, `cancelled`, `lease_lost`.
+    /// `queued` is enqueue to the attempt's start; `ran` is that start to the
+    /// observation. Neither duration nor `rows_read` carries a project,
+    /// principal, insight or query id.
+    pub fn record_query_job(&self, outcome: &str, queued: Duration, ran: Duration, rows_read: u64) {
+        let Some(instruments) = self.recorder.instruments() else {
+            return;
+        };
+        let outcome_labels = labels(&[("outcome", outcome)]);
+        self.histogram(
+            "turmeric.query.job.queued_duration",
+            &instruments.query_job_queued_duration,
+            queued,
+            outcome_labels.clone(),
+        );
+        self.histogram(
+            "turmeric.query.job.run_duration",
+            &instruments.query_job_run_duration,
+            ran,
+            outcome_labels,
+        );
+        self.counter(
+            "turmeric.query.job.rows_read",
+            &instruments.query_job_rows_read,
+            rows_read,
+            Vec::new(),
+        );
+    }
+
+    /// One attempt stopped because it was cancelled or its lease expired.
+    /// Counted without labels: the query id is not a metric dimension.
+    pub fn record_query_cancelled(&self) {
+        let Some(instruments) = self.recorder.instruments() else {
+            return;
+        };
+        self.counter(
+            "turmeric.query.job.cancelled",
+            &instruments.query_job_cancelled,
+            1,
+            Vec::new(),
         );
     }
 }

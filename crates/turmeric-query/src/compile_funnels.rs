@@ -11,6 +11,12 @@
 // first row that reaches each level inside its entry partition, and unordered
 // keeps its earliest-end window. Exclusions, the held value, attribution and
 // timing all read those located events.
+//
+// Unordered does not collect an unordered timestamp array. Each step keeps a
+// per-person running latest timestamp (`maxIf` of `step_ts + 1` over rows
+// from the start of the person through the current row), and the prefix at
+// the current event is how many of those latest timestamps still satisfy
+// `t + window > step_ts + 1` (docs/spec.md §11).
 
 use std::collections::BTreeSet;
 
@@ -148,15 +154,19 @@ impl CompiledFunnels {
     async fn execute(
         &self,
         reader: &clickhouse::Client,
-    ) -> Result<FunnelsResult, clickhouse::error::Error> {
+        lease_not_after: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Result<(FunnelsResult, Option<u64>), clickhouse::error::Error> {
         // One row past the bound is enough to prove the result too large, so
         // the client never materializes more than that. The query is read-only
         // for the project reader, so the bound is a trailing LIMIT, not a setting.
-        let mut query = reader.query(&format!("{} LIMIT {}", self.sql, MAX_RESULT_ENTRIES + 1));
+        let bounded = format!("{} LIMIT {}", self.sql, MAX_RESULT_ENTRIES + 1);
+        let sql = guarded_sql(&bounded, lease_not_after);
+        let lease_guarded = lease_not_after.is_some();
+        let mut query = reader.query(&sql);
         for (name, value) in &self.parameters {
             query = query.with_setting(format!("param_{name}"), value.transport());
         }
-        let rows = query.fetch_all::<FunnelRow>().await?;
+        let (rows, read_rows) = fetch_measured::<FunnelRow>(query, lease_guarded).await?;
         if rows.len() as u64 > MAX_RESULT_ENTRIES {
             return Err(too_large());
         }
@@ -234,7 +244,7 @@ impl CompiledFunnels {
                 });
             }
         }
-        Ok(FunnelsResult { steps })
+        Ok((FunnelsResult { steps }, read_rows))
     }
 }
 

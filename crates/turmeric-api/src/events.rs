@@ -139,7 +139,10 @@ pub async fn list(
         filters.join(" AND "),
         limit + 1,
     );
-    let mut query = state.clickhouse.query(&sql).bind(project.as_str());
+    let mut query = state
+        .project_reader(&project)?
+        .query(&sql)
+        .bind(project.as_str());
     if let Some(event) = &params.event {
         query = query.bind(event.as_str());
     }
@@ -265,7 +268,7 @@ pub async fn counts(
         bucket = interval.bucket_sql(),
     );
     let rows: Vec<CountRow> = state
-        .clickhouse
+        .project_reader(&project)?
         .query(&sql)
         .bind(project.as_str())
         .bind(from.timestamp_millis())

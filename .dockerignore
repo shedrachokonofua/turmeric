@@ -12,4 +12,6 @@ playwright-report/
 *.log
 .DS_Store
 .env
+# Dev reader manifest: project passwords and seed.sh's staging copy.
+deploy/dev/readers.json*
 docs/

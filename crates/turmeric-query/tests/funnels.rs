@@ -427,7 +427,7 @@ async fn run(input: &Insight, project: &str, reader: &clickhouse::Client) -> Fun
     let compiled = compile(input, context(project)).unwrap();
     match compiled.execute(reader).await.unwrap() {
         QueryResult::Funnels(result) => result,
-        QueryResult::Trends(result) => panic!("expected funnels, got trends: {result:?}"),
+        other => panic!("expected funnels, got {other:?}"),
     }
 }
 
@@ -844,9 +844,8 @@ async fn services() -> Option<(String, clickhouse::Client)> {
         Err(_) => return None,
     };
     let admin = turmeric_store::client(&url, "default", "");
-    // Out-of-scope repair carried by item 177's merge of main: `migrate` gained a
-    // `&Control` argument for the advisory lock; this site still called the old
-    // one-arg form, as breakdown.rs and compare.rs now pass it too.
+    // `migrate` takes the control plane since R11, and the clippy gate compiles
+    // this target. Resolve it the way the other migrate call in this file does.
     let control = support::migration_control().await?;
     turmeric_store::migrate(&admin, &control).await.unwrap();
     Some((url, admin))

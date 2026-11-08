@@ -3,14 +3,18 @@
 //! Definitions (virtual events, actions, property rules, lookup tables) are
 //! resolved by [`crate::resolve`] and expanded here by [`compile_with`], the
 //! single expansion path every insight kind shares.
-use super::compile_common::{CompileContext, DateWindows, Parameter, bind, date_windows};
+use super::compile_common::{
+    CompileContext, DateWindows, Parameter, bind, bucket_key, date_windows, fetch_measured,
+    guarded_sql,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::resolve::{Definitions, References};
 use crate::source::Source;
 use crate::{
-    DateRange, DurationUnit, FilterOperator, FilterSource, FilterValue, FunnelOrder, FunnelStep,
-    Funnels, Insight, InsightError, InsightKind, Math, PropertyFilter, Series, Trends,
+    Aggregation, DateRange, DurationUnit, FilterOperator, FilterSource, FilterValue, FunnelOrder,
+    FunnelStep, Funnels, Insight, InsightError, InsightKind, Math, PropertyFilter, RetentionEvent,
+    Series, Trends,
 };
 
 /// Immutable per-kind compiler product. Each variant owns its SQL and decoder.
@@ -18,15 +22,32 @@ use crate::{
 pub enum Compiled {
     Trends(CompiledTrends),
     Funnels(CompiledFunnels),
+    Retention(CompiledRetention),
+    Stickiness(CompiledStickiness),
+    Lifecycle(CompiledLifecycle),
 }
 
 /// Per-kind execution result. The wire shape has no envelope or kind tag:
-/// Trends returns `series`, Funnels returns `steps`.
+/// Trends returns `series`, Funnels returns `steps`, Retention returns
+/// `cohorts`, Stickiness returns `intervals` plus `buckets`, and Lifecycle
+/// returns `intervals`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum QueryResult {
     Trends(TrendsResult),
     Funnels(FunnelsResult),
+    Retention(RetentionResult),
+    Stickiness(StickinessResult),
+    Lifecycle(LifecycleResult),
+}
+
+/// A compiled insight's result and the rows ClickHouse read to produce it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Measured {
+    pub result: QueryResult,
+    /// ClickHouse `read_rows` from the response summary. `None` when the
+    /// response carried no summary.
+    pub read_rows: Option<u64>,
 }
 
 impl Compiled {
@@ -34,6 +55,9 @@ impl Compiled {
         match self {
             Self::Trends(compiled) => compiled.sql(),
             Self::Funnels(compiled) => compiled.sql(),
+            Self::Retention(compiled) => compiled.sql(),
+            Self::Stickiness(compiled) => compiled.sql(),
+            Self::Lifecycle(compiled) => compiled.sql(),
         }
     }
 
@@ -41,18 +65,77 @@ impl Compiled {
         match self {
             Self::Trends(compiled) => compiled.parameters(),
             Self::Funnels(compiled) => compiled.parameters(),
+            Self::Retention(compiled) => compiled.parameters(),
+            Self::Stickiness(compiled) => compiled.parameters(),
+            Self::Lifecycle(compiled) => compiled.parameters(),
         }
     }
 
-    /// Execute with the authenticated project's existing reader client.
+    /// Execute with the authenticated project's existing reader client and
+    /// keep only the result. The statement is unguarded and uses the reader's
+    /// own settings. See [`Compiled::execute_measured`].
     pub async fn execute(
         &self,
         reader: &clickhouse::Client,
     ) -> Result<QueryResult, clickhouse::error::Error> {
-        match self {
-            Self::Trends(compiled) => compiled.execute(reader).await.map(QueryResult::Trends),
-            Self::Funnels(compiled) => compiled.execute(reader).await.map(QueryResult::Funnels),
+        self.execute_measured(reader, None, None, None)
+            .await
+            .map(|measured| measured.result)
+    }
+
+    /// As [`Compiled::execute`], and also returns the rows ClickHouse read for
+    /// the insight query, from its response summary. The count is `None` when
+    /// the response carried no summary, which an error response never does.
+    ///
+    /// `query_id`, when set, is this attempt's stable ClickHouse id
+    /// (`turmeric-` plus the lease token). `max_execution_time` is the
+    /// server-side cap in seconds; `None` leaves the reader's own profile. A
+    /// `readonly = 1` reader refuses any value that differs from its profile
+    /// (ClickHouse code 164), so the API runner sends `None`. Both are client
+    /// settings, so every compiled kind sends them without the caller matching
+    /// on the kind.
+    ///
+    /// `lease_not_after` is the lease deadline the attempt holds. ClickHouse
+    /// refuses to start the statement after it, before any scan, and the rows
+    /// reported exclude the guard's own read. `None` sends the statement
+    /// unguarded, as [`Compiled::execute`] does.
+    pub async fn execute_measured(
+        &self,
+        reader: &clickhouse::Client,
+        query_id: Option<&str>,
+        max_execution_time: Option<u64>,
+        lease_not_after: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Result<Measured, clickhouse::error::Error> {
+        let mut reader = reader.clone();
+        if let Some(query_id) = query_id {
+            reader = reader.with_setting("query_id", query_id);
         }
+        if let Some(seconds) = max_execution_time {
+            reader = reader.with_setting("max_execution_time", seconds.to_string());
+        }
+        let (result, read_rows) = match self {
+            Self::Trends(compiled) => {
+                let (result, read_rows) = compiled.execute(&reader, lease_not_after).await?;
+                (QueryResult::Trends(result), read_rows)
+            }
+            Self::Funnels(compiled) => {
+                let (result, read_rows) = compiled.execute(&reader, lease_not_after).await?;
+                (QueryResult::Funnels(result), read_rows)
+            }
+            Self::Retention(compiled) => {
+                let (result, read_rows) = compiled.execute(&reader, lease_not_after).await?;
+                (QueryResult::Retention(result), read_rows)
+            }
+            Self::Stickiness(compiled) => {
+                let (result, read_rows) = compiled.execute(&reader, lease_not_after).await?;
+                (QueryResult::Stickiness(result), read_rows)
+            }
+            Self::Lifecycle(compiled) => {
+                let (result, read_rows) = compiled.execute(&reader, lease_not_after).await?;
+                (QueryResult::Lifecycle(result), read_rows)
+            }
+        };
+        Ok(Measured { result, read_rows })
     }
 }
 
@@ -161,10 +244,13 @@ impl CompiledTrends {
     async fn execute(
         &self,
         reader: &clickhouse::Client,
-    ) -> Result<TrendsResult, clickhouse::error::Error> {
+        lease_not_after: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Result<(TrendsResult, Option<u64>), clickhouse::error::Error> {
         // toJSONString must preserve UInt64 aggregates as JSON numbers, not strings.
+        let sql = guarded_sql(&self.sql, lease_not_after);
+        let lease_guarded = lease_not_after.is_some();
         let mut query = reader
-            .query(&self.sql)
+            .query(&sql)
             .with_setting("output_format_json_quote_64bit_integers", "0");
         for (name, value) in &self.parameters {
             query = query.with_setting(format!("param_{name}"), value.transport());
@@ -175,7 +261,7 @@ impl CompiledTrends {
                     .map_err(|e| clickhouse::error::Error::Custom(e.to_string()))
             };
         if self.breakdown {
-            let rows = query.fetch_all::<BreakdownRow>().await?;
+            let (rows, read_rows) = fetch_measured::<BreakdownRow>(query, lease_guarded).await?;
             let mut series: Vec<SeriesResult> = Vec::new();
             for row in rows {
                 let value = parse_value(&row.value)?;
@@ -231,9 +317,9 @@ impl CompiledTrends {
                     value,
                 });
             }
-            return Ok(TrendsResult { series });
+            return Ok((TrendsResult { series }, read_rows));
         }
-        let rows = query.fetch_all::<Row>().await?;
+        let (rows, read_rows) = fetch_measured::<Row>(query, lease_guarded).await?;
         if let Some(formula) = &self.formula {
             let mut result = SeriesResult {
                 index: 0,
@@ -258,9 +344,12 @@ impl CompiledTrends {
                     value,
                 });
             }
-            return Ok(TrendsResult {
-                series: vec![result],
-            });
+            return Ok((
+                TrendsResult {
+                    series: vec![result],
+                },
+                read_rows,
+            ));
         }
         let mut series: Vec<_> = self
             .labels
@@ -286,13 +375,14 @@ impl CompiledTrends {
                 value: parse_value(&row.value)?,
             });
         }
-        Ok(TrendsResult { series })
+        Ok((TrendsResult { series }, read_rows))
     }
 }
 
 include!("compile_properties.rs");
 include!("compile_breakdown.rs");
 include!("compile_funnels.rs");
+include!("compile_retention.rs");
 #[path = "compile_formula.rs"]
 mod compile_formula;
 #[path = "derived.rs"]
@@ -312,8 +402,8 @@ pub fn compile(insight: &Insight, context: CompileContext<'_>) -> Result<Compile
 }
 
 /// Validate even publicly constructed Insights, then compile the supported
-/// Trends and Funnels against already-resolved `definitions`, including
-/// event, virtual-event and action funnel steps.
+/// Trends, Funnels, Retention, Stickiness and Lifecycle insights against
+/// already-resolved `definitions`, including virtual-event and action events.
 /// Unsupported semantics fail explicitly. Absolute bounds are instants;
 /// relative count N begins at the local calendar start of the current unit
 /// minus N-1 units, ending at `now` (weeks start Monday). `toStartOfInterval`
@@ -339,7 +429,19 @@ pub fn compile_with(
             compile_funnels(insight, funnels, context, identity, definitions, &plan)
                 .map(Compiled::Funnels)
         }
-        _ => Err(unsupported("non-Trends, non-Funnels insights")),
+        InsightKind::Retention(retention) => {
+            compile_retention(insight, retention, context, identity, definitions, &plan)
+                .map(Compiled::Retention)
+        }
+        InsightKind::Stickiness(stickiness) => {
+            compile_stickiness(insight, stickiness, context, identity, definitions, &plan)
+                .map(Compiled::Stickiness)
+        }
+        InsightKind::Lifecycle(lifecycle) => {
+            compile_lifecycle(insight, lifecycle, context, identity, definitions, &plan)
+                .map(Compiled::Lifecycle)
+        }
+        InsightKind::Paths(_) => Err(unsupported("paths insights")),
     }
 }
 
@@ -471,9 +573,7 @@ fn compile_trends(
         };
         labels.push(name.clone());
         for (window, since, until) in &windows {
-            let bucket = format!(
-                "toUnixTimestamp64Milli(toDateTime64(toStartOfInterval(ts, INTERVAL 1 {interval}, {{timezone:String}}), 3))"
-            );
+            let bucket = bucket_key("ts", &interval);
             if let Some(breakdown) = &trends.breakdown {
                 queries.push(
                     BreakdownQuery {

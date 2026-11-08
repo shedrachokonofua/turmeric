@@ -60,6 +60,11 @@ impl From<Error> for Problem {
                 detail,
             },
             Error::Unavailable => Self::unavailable(),
+            Error::LeaseLost => Self {
+                status: StatusCode::CONFLICT,
+                title: "Conflict",
+                detail: "the query lease is no longer held".into(),
+            },
             Error::Database(_) => Self::internal(),
         }
     }
@@ -82,6 +87,7 @@ fn identity_access(p: &Principal, org: Uuid, scope: Scope) -> Result<(), Problem
 pub fn routes() -> Router<AppState> {
     Router::new()
         .merge(crate::definitions::routes())
+        .merge(crate::queries::routes())
         .route("/api/v1/orgs", get(orgs).post(create_org))
         .route("/api/v1/orgs/{org}", get(read_org).patch(update_org))
         .route("/api/v1/orgs/{org}/members", get(members).post(add_member))

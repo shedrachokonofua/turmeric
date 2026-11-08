@@ -50,10 +50,13 @@ mod source;
 mod validate;
 
 pub use compile::{
-    BreakdownDimension, Bucket, Compiled, CompiledFunnels, CompiledTrends, FunnelStepResult,
-    FunnelTiming, FunnelsResult, QueryResult, SeriesResult, TrendsResult, compile, compile_with,
+    BreakdownDimension, Bucket, Compiled, CompiledFunnels, CompiledLifecycle, CompiledRetention,
+    CompiledStickiness, CompiledTrends, FunnelStepResult, FunnelTiming, FunnelsResult,
+    LifecycleInterval, LifecycleResult, Measured, QueryResult, RetentionCohort, RetentionResult,
+    RetentionValue, SeriesResult, StickinessBucket, StickinessResult, TrendsResult, compile,
+    compile_with,
 };
-pub use compile_common::{CompileContext, Parameter};
+pub use compile_common::{CompileContext, Parameter, is_lease_expired};
 pub use definition::*;
 pub use error::{InsightError, InsightProblem};
 pub use insight::*;

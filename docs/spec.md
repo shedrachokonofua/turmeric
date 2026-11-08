@@ -71,7 +71,7 @@ flowchart LR
 |---|---|---|
 | Browser SDK `@turmeric/browser` | TypeScript | Core plus a lazy-loaded recorder chunk plus a web worker |
 | UI | TypeScript, SvelteKit (`adapter-static`), Tailwind, ECharts, `rrweb-player` | Embedded in the binary and served at `/app` |
-| `turmeric` binary: roles `ingest`, `worker`, `api`, `migrate`, `check`, `bootstrap` | Rust (axum, sqlx, `clickhouse` crate, `rmcp`) | One image |
+| `turmeric` binary: roles `token`, `ingest`, `api`, `bootstrap`, `migrate`, `worker` | Rust (axum, sqlx, `clickhouse` crate, `rmcp`) | One image |
 | Caddy module `edge/caddy` | Go (required by Caddy) | Thin: no business logic |
 | Cloudflare helper `edge/cloudflare` | TypeScript | Token minting and the `/_turmeric/*` proxy for apps hosted on Workers |
 | OpenTofu provider `terraform-provider-turmeric` | Go (official plugin framework) | Client generated from `spec/openapi.json` |
@@ -486,7 +486,32 @@ Replay lifecycle:
   it. An evicted or expired entry is a new admission; durable accounting-owner
   metadata and the evaluator's retained request decision still keep a changed
   payload a conflict, and neither eviction nor expiry releases an outstanding
-  accounting reservation.
+  accounting reservation. `DELETE …/replay` runs in the API role and cannot
+  see this budget. After the tombstone and key delete it commits its audit
+  row, then publishes `turmeric.replay.shred` (core NATS, not the ingest
+  stream) naming the ClickHouse project and session; the publish is bounded
+  by a short timeout, so a disconnected NATS cannot hold the route, its
+  pooled connection or the audit transaction. Each ingest replica subscribes
+  and drops that session's retained replay entries from its own budget,
+  including entries admitted while the notice is in flight, and reports
+  `turmeric.ingest.quota_retained_bytes`. To catch an admission already
+  preparing, each replica counts in-flight admissions per session — ids-only
+  coordination state bounded by live admissions, like the per-chunk publication
+  locks, not retained metadata; a cancelled admission (client disconnect)
+  releases its registration when its future is dropped, including any flagged
+  eviction — and a notice flags the admissions
+  registered at that moment. An admission that was flagged drops the
+  session's retained entries after inserting its own, so neither the shared
+  budget nor LRU order can lose the shred; the flag disappears when the last
+  registered admission finishes and a notice leaves no state of its own. The
+  notice carries no fingerprint, chunk body or key. A replica that misses it
+  keeps the entries until they expire; that is the same admission as an
+  ordinary eviction, and the evaluator's reservation is not released.
+  The same holds for an admission that starts after the notice: it is not
+  flagged, so the storage check that finds the tombstone drops the session's
+  entries, including its own. A chunk refused by its quota decision never
+  reaches storage and keeps its decision record until expiry; it holds no
+  plaintext or key. Batch and record entries are not removed.
 - Before writes, HEAD recovers the exact ciphertext size and assets whose
   accounting-owner metadata names this chunk. Reserve ciphertext (plaintext
   length + 28 when absent), owned assets, and every absent asset. This is an
@@ -830,15 +855,16 @@ counting aggregate input blocks. Session usage follows session retention;
 channel counters persist. Neither read requires OPTIMIZE.
 
 `turmeric_protocol::usage::Quota::from(&ProjectSettings)` maps the four
-`max_*_per_day` settings and `exceeded` reports every daily limit the recorded
-usage has reached, in the §8.1 degradation order replay → network bodies →
-console → events. A future admission check reads
-`turmeric_protocol::usage::DayRange::today(now)` before admitting data and
-blocks when recorded usage is at or over a limit (`usage >= limit`): equality
-blocks because the cap is already consumed. The evaluator compares counters,
-not the size of the request being admitted, so enforcement must still choose
-how a request that would cross a cap is handled. Limits are per UTC calendar
-day, not a rolling 24 hours; a project with no limit set is unlimited.
+`max_*_per_day` settings. Its `exceeded` helper reports every daily limit the
+recorded usage has reached, in the §8.1 degradation order replay → network
+bodies → console → events: equality (`usage >= limit`) is already reached
+because the cap is consumed. That helper only classifies a recorded snapshot.
+Ingest admission is implemented (§7). For each dimension and charge day the
+evaluator accepts a request when the durable baseline plus retained
+reservations plus the request's new charge amounts is `<=` the configured
+limit (`Counters::fits`); a NULL limit is unlimited. The comparison includes
+the new amounts, not only the counters already recorded. Limits are per UTC
+calendar day, not a rolling 24 hours.
 
 ### 8.3 Postgres (CNPG, sqlx)
 
@@ -869,16 +895,22 @@ queries remain valid, and passes its project UUID and edge credential to the
 same way, with its own signing key, edge credential and pinned API token, and
 reaches Caddy only through `TURMERIC_E2E_PROJECT_B_ID` and
 `TURMERIC_E2E_PROJECT_B_EDGE_CREDENTIAL`. The Caddyfile carries no static
-project, token, signing key or credential. `turmeric bootstrap clickhouse-sync`
-provisions `turmeric_ro_<ch_project_id>` for every project; the harness keeps
-only the latest returned passwords in the worker process.
+project, token, signing key or credential. `turmeric bootstrap clickhouse-sync
+--rotate --project <ch_project_id>` provisions and prints a fresh password for
+each project. The harness starts the API with an empty reader manifest in a
+private temporary directory (directory mode 0700, file mode 0600), points
+`TURMERIC_CLICKHOUSE_READERS` at it, then replaces the file with the latest
+passwords; the running API reloads it before the next project read, so mounted
+credentials reach the event and replay routes (§10). Teardown removes the
+directory after the API stops; no manifest is written under the checkout or the
+Docker build context.
 
 Implemented in M4: orgs, members and the four roles, hashed API tokens,
 signing keys with rotation and explicit revocation, database edge credentials,
 per-project settings (retention, quotas, token TTL), the audit log, daily
-usage, and the ClickHouse read-only users. Still ahead, each named with the
-milestone that owns it: OIDC login (M6), SCIM (M6), property-level access and
-data views (M5), fair worker scheduling (M5), async query jobs (M5), and
+usage, the ClickHouse read-only users, and the query-job queue, HTTP routes and
+executor (§8.3, §11). Still ahead, each named with the milestone that owns it:
+OIDC login (M6), SCIM (M6), property-level access and data views (M5), and
 scanners, scouts, insights, dashboards, cohorts and the LLM policy (M6–M8).
 
 Definitions are authoritative in Postgres (`003_definitions.sql`), with stable UUIDs and project/kind/name keys. `GET /api/v1/projects/{project UUID}/definitions/{kind}` lists active definitions; `GET`, `PUT`, and `DELETE` on `/{name}` read, replace, and tombstone a definition. Kinds are `virtual-events`, `property-rules`, `lookup-tables`, and `endpoint-patterns`; endpoint patterns use the pattern as the URL-encoded name and accept exactly `{}` as their definition. Reads require `definition:read` and viewer; writes require `definition:write` and member. Project resolution conceals tenant and token-pin mismatches. PUT accepts `{ "definition": { ... }, "rows": { "key": <typed value> } }`; rows default to empty and are only allowed for lookup tables. PUT validates the closed types and semantics described in §11, returning RFC 9457 `application/problem+json` with status 400 on invalid input. The generated `spec/definition.schema.json` describes document alternatives; the URL kind selects the permitted alternative. Expansion remains compiler work, not CRUD.
@@ -891,6 +923,105 @@ Mirror JSONEachRow inserts send the statement and the row as separate request pa
 The worker writes each complete serialized row before ending the insert, including rows larger than the client's insert buffer.
 
 Mirrors are the only definition source the query compiler reads, so definition changes are eventually consistent in queries, not read-your-writes: a PUT or DELETE answered by the API becomes visible to insights after the next worker poll (up to 60 seconds plus ClickHouse scheduling), and a query running in between uses the previous version. Because definitions are applied at query time to stored events, a new version or a tombstone changes the meaning of already-ingested events retroactively; nothing is rewritten in `events`.
+
+**Query jobs (M5-13a).** The durable queue behind async insight queries is a
+`turmeric-control` library in `query_jobs.rs`. Its executor is the API role
+(below, "Query execution"); its HTTP routes are in "Query-job HTTP API" below.
+Migration `005_query_jobs.sql`
+adds `query_jobs`, `query_scheduler` (a singleton holding the global cap and a
+lease-grant counter), `query_project_turns` (each project's last grant) and
+`project_settings.max_concurrent_queries`.
+
+- *Rows.* A job stores its principal, insight document, `spec_hash` (SHA-256
+  of the insight's compact JSON with sorted keys), state, `attempts`, lease
+  owner, lease token and expiry, `ch_query_id`, `orphan_query_id`,
+  `orphan_not_before`, `result` (succeeded only), `error` (failed only: an
+  RFC 9457 document whose `type` is `urn:turmeric:query-job:<code>`),
+  `created_at`, `started_at` (latest lease), `finished_at` (terminal only) and
+  `updated_at`. The lease columns are set exactly while the job is `running`.
+  `orphan_not_before` is set exactly while `orphan_query_id` is (migration
+  `006_orphan_fence.sql`). Deleting a project deletes its jobs.
+- *States.* `queued` becomes `running` on a lease grant; `running` becomes
+  `succeeded` or `failed` on completion; `queued` or `running` becomes
+  `cancelled`. The three finished states are terminal.
+- *Serialization.* Lease grants, expiry recovery, cancellations and global-cap
+  changes take the transaction-scoped advisory lock `turmquer`
+  (`0x7475726d71756572`). Caps are counted under it, so claimers in different
+  processes cannot overshoot them. Renewal and completion take no lock: their
+  updates are fenced by their predicate.
+- *Grant.* A claim first recovers expired leases, then grants at most one
+  lease, and only when both caps have room. Lease TTL is 1 to 3600 seconds. A
+  grant sets a fresh random `lease_token`, increments `attempts`, sets
+  `started_at`, and sets `ch_query_id` to `turmeric-` followed by the token's
+  32 hex digits. The executor sends that value as the ClickHouse `query_id`.
+- *Fencing.* Renewal and completion apply only while the job is `running`, its
+  token matches and `lease_expires_at > now()`. Otherwise they return
+  `LeaseLost`, which the API maps to 409. Completion consumes the lease. A
+  holder that gets `LeaseLost` stops and records nothing further.
+- *Expiry.* The next claim recovers a running job whose lease has expired. It
+  returns to `queued` with its `ch_query_id` moved to `orphan_query_id`. Once
+  `attempts` reaches 3, it becomes `failed` with problem code `lease_expired`,
+  and its query is still set as the orphan. Lease expiry itself sends no
+  notification; the claim that recovers it notifies when it changed a row.
+- *Orphans.* An orphan is the query of an abandoned attempt, which may still be
+  running. Expiry recovery and cancelling a running job both set one. While
+  `orphan_query_id` is set the job is not leasable and its slot is occupied.
+  `orphan_not_before` is the fence before which the orphan may not be killed
+  or acknowledged. Expiry recovery sets it to `now() + ORPHAN_FENCE` (10
+  seconds, `turmeric_control::ORPHAN_FENCE`). Cancelling a running job sets it
+  to `greatest(lease_expires_at, now()) + ORPHAN_FENCE`: a holder can still
+  start a query until the deadline its last renewal recorded, so the fence
+  runs from that deadline, at most one lease TTL after the cancel.
+  `next_orphan_query` lists an orphan only once `orphan_not_before <= now()`.
+  A runner MUST kill that `query_id` in ClickHouse and then call
+  `acknowledge_orphan_query`, which applies only after the fence and is
+  idempotent. An acknowledgement before the fence changes nothing. Runners
+  drain orphans with `next_orphan_query` before claiming.
+- *Caps.* An occupied slot is a `running` job or a job with an orphan, in any
+  project. A grant needs occupied slots below the global cap, and occupied
+  slots of its project below `project_settings.max_concurrent_queries`. The
+  project cap is an integer from 1 to 1000; new projects default to 4, and
+  existing rows get the same default. Settings PATCH replaces it like the
+  other settings. The global cap is `query_scheduler.max_concurrent_queries`:
+  an integer from 1 to 10000, default 16, changed with
+  `set_global_query_concurrency`. Lowering a cap never revokes a lease.
+- *Fairness.* Among projects with an eligible job and room under their caps,
+  the least-recently-served one is chosen: the smallest `last_claim`, with a
+  project never served counting as 0. Its oldest eligible job is granted. A
+  saturated project is skipped, so the other projects progress.
+- *Cancellation.* Cancelling a queued or running job sets it to `cancelled` in
+  one statement, and a running attempt's query becomes its orphan. Cancelling a
+  cancelled job returns it unchanged. Cancelling a succeeded or failed job is
+  `Conflict`. A job outside the given project is `NotFound`.
+- *Bounds.* An insight over 64 KiB of compact JSON is `Invalid`, and so is one
+  containing U+0000, which `jsonb` cannot store. A success whose compact JSON
+  exceeds 1 MiB (1,048,576 bytes) completes as `failed` with
+  `result_too_large`; one containing U+0000 completes as `failed` with
+  `result_not_storable`. Problem details replace U+0000 with U+FFFD. Principal
+  and lease-owner strings are 1 to 256 bytes.
+- *Notifications.* Enqueue, completion, cancellation, orphan acknowledgement,
+  recovery that changed a row, and cap changes each `NOTIFY
+  turmeric_query_jobs` in their transaction. Runners wait on
+  `query_job_listener` with a poll timeout, because notifications are not
+  delivered while the listener's connection is down.
+- *Late start.* The executor sends the lease deadline with the insight query
+  (the start guard in §11). ClickHouse refuses to start that statement after
+  the deadline, before any scan, so a query that arrives after its lease ended
+  never registers. The fence then keeps the slot occupied until that deadline
+  plus `ORPHAN_FENCE`, and the drain kills anything that did start. A successor
+  attempt is not leased while the orphan is set. The fence also covers the
+  clocks: ClickHouse must not lag Postgres by more than `ORPHAN_FENCE` minus
+  the time from the guard's check to the query appearing in `system.processes`,
+  and must not lead Postgres by more than the lease TTL (a leading clock
+  refuses a still-valid start). The profile's `max_execution_time` of 120
+  seconds still bounds a query that started while its lease was valid.
+- *Executor.* The API role runs the executor, in the same process as the HTTP
+  server. That process already holds the mounted project-reader factory and
+  the writer client. The worker role has only the writer, so running jobs
+  there would add a second credential consumer. The executor, the credential
+  path, the scan cap and cancellation are specified in §11 ("Query execution").
+- *Audit.* Job lifecycle is not written to `audit_log`; the API that enqueues
+  and cancels decides what it audits.
 
 ## 9. Identity
 
@@ -990,23 +1121,69 @@ and needs a real IdP (M6). Usage storage, the quota evaluator and ingest
 enforcement are implemented (M4-09). Spike detection remains future work. Hard
 caps are the four `max_*_per_day` settings enforced at ingest. The
 query-compiler guard, property-level access and data views (M5), scanners and
-the LLM policy (M6–M8), fair worker scheduling (M5) and async query jobs (M5)
-land with their milestones.
+the LLM policy (M6–M8). The query-job queue, with fair scheduling across
+projects, leases and caps, is in §8.3; its HTTP API and executor are in §11.
 
 
 `turmeric bootstrap clickhouse-sync` applies the ClickHouse schema and provisions
 every Postgres project through `turmeric-chaccess`. Run after `turmeric migrate`
-with an admin ClickHouse connection and `[control]` configured. It prints each
-project's user and fresh password to stdout once; capture directly into aether's
-secret store, not application logs or Postgres. Re-running rotates passwords.
+with an admin ClickHouse connection and `[control]` configured. Existing reader
+passwords are preserved, so onboarding a project or covering a new table does
+not interrupt running reads; a newly created user's password is printed once.
+Capture it directly into aether's secret store, not application logs or
+Postgres. `--rotate --project <ch_project_id>` replaces exactly one project's
+password; rotation is always per project. ClickHouse retires the old password
+in the same ALTER; publish the new one to the mounted file immediately (the
+API reloads it before the next project read). Queries in the gap between the
+ALTER and publication fail closed.
 `rotate_password` and `deprovision` are also library operations. Provisioning is
 sequential; concurrent sync processes require external serialization.
+
+Project queries never use that admin connection. Aether stores the printed
+passwords and mounts one JSON file the API validates at start and reloads when
+its metadata changes:
+
+```json
+{"projects":{"<ch_project_id>":{"password":"<password printed once>"}}}
+```
+
+`ch_project_id` is the authenticated project id (`^[a-z0-9_-]{1,64}$`). The
+ClickHouse user is derived as `turmeric_ro_<ch_project_id>` by `user_name`;
+the file cannot name a user, a URL, a path, or which project a request
+selects. A password is a nonempty string of at most 4096 bytes. The file
+holds at most 10,000 projects and 1 MiB, the latter checked before parsing
+(the Kubernetes Secret payload limit; deployments above it must split the
+document outside this contract). `turmeric-chaccess::ReaderManifest` loads it;
+`ReaderFactory::reader` builds that project's client. A missing file, an
+invalid document, an unknown project, or a project removed from the file
+fails closed. A malformed replacement also fails closed until repaired; it
+does not fall back to stale credentials. The error text contains no password.
+There is no fallback to the writer client, and query execution does not call
+`ensure_project` or `rotate_password`. A query already running keeps the client
+it was given until it ends; removing the ClickHouse user is `deprovision`'s job.
+
+The API path comes from `clickhouse.readers` or
+`TURMERIC_CLICKHOUSE_READERS`; requests cannot choose another path. Replacing,
+adding, or removing a password takes effect before that project's next query
+without a process restart. The chart mounts an aether-owned Secret
+(`projectReaders.existingSecret`, key `credentials.json`) at
+`/etc/turmeric/readers/credentials.json` on the API role only. It creates no
+Secret. Ingest, worker, and migrate keep the writer password and do not
+mount the file. `Debug`, logs, API responses, and the ConfigMap omit the
+passwords.
 
 The shared `turmeric_ro` profile sets readonly=1, 120-second execution, 10 GB
 memory, one billion scanned rows, ten million result rows and overflow=throw.
 The hourly quota bounds read_rows (ten billion), read_bytes (100 GB) and
-query_selects (10,000). Aether tunes the constants in `turmeric-chaccess`, or
-applies overrides after sync (the next sync reasserts constants). Only SELECT
+query_selects (100,000) per project reader. The quota is keyed by user name, so
+each project's reader has its own counters: one project's exhausted budget does
+not fail another project's reads. Readers of one project share that project's
+budget, which is the per-tenant hard cap in the platform rules above. Project
+reads run as this user, so the live UI's polling (events every 2 seconds, counts
+every 10) costs about 2,160 selects per open dashboard per hour; 100,000 admits
+roughly 46 such dashboards per project per hour. Aether tunes the constants in
+`turmeric-chaccess`, or applies overrides after sync (the next sync reasserts
+constants and re-keys an existing quota). Only SELECT
 on enumerated `turmeric` tables is granted, never `person_distinct_id` or
 `turmeric.*`; source privileges are explicitly revoked. Base
 tables are enumerated at every provision; synchronize before exposing newly
@@ -1059,6 +1236,8 @@ All paths below are relative to `/api/v1`; identifiers are UUIDs except member
 | `/projects/{project}/edge-credentials/{id}` | DELETE revoke immediately |
 | `/projects/{project}/usage` | GET daily usage (`metering:read`) |
 | `/orgs/{org}/audit` | GET JSON array or `format=ocsf` JSONL |
+| `/projects/{project}/queries` | POST insight (`query:read`): 202 with the job, or the 400 insight problem |
+| `/projects/{project}/queries/{id}` | GET state, result, or the failed job's problem (`query:read`); DELETE cancels (`query:write`) |
 
 Lists are JSON arrays; creates return 201, updates and revocations return 204
 (org PATCH returns the updated org). Project GET/create return `project`,
@@ -1133,7 +1312,11 @@ parallel quota route.
 `deploy/acceptance/api.sh` is the full HTTP acceptance for this surface:
 bootstrap, org/project/member/edge-credential creation, edge-config and signing
 rotation, the two-org isolation matrix, viewer 403, revoked 401, replay
-`DELETE` 403 versus 204, and audit coverage.
+`DELETE` 403 versus 204, and audit coverage. Each project it creates gets its
+reader provisioned by `clickhouse-sync`; the password is merged into
+`TURMERIC_READERS`, the mounted manifest the API loads, before the first
+project read. The API must already be running with that file present;
+`{"projects":{}}` is valid.
 
 `TURMERIC_REQUIRE_SERVICES=1 bun run e2e/data-path.ts` composes the M4 data
 path against real Postgres, JetStream and ClickHouse. It launches API, ingest
@@ -1195,6 +1378,8 @@ Property-rule and lookup-table names are derived event-property names, reference
 
 **Query-time definition resolution.** `turmeric-query` collects every definition an insight names in one place (`References::of_insight`, covering filters, series, breakdowns and math keys), reads them from the ClickHouse mirrors with `resolve`, and compiles with `compile_with`; `compile_resolved` composes both for callers holding the project's reader client. Every insight kind compiled later MUST add its walkers to `References` and call this path rather than resolving definitions on its own. Each mirror read (`virtual_events`, `property_rules`, `lookup_tables`, and `lookup_rows` inside derived-property expansion) selects the latest version per key with `FINAL`, excludes tombstones (`deleted = 0`) only after that selection, and carries the authenticated project's `project_id = {project:String}` guard on its own leaf; the compiler refuses unguarded mirror sources. Definition names, keys and values are bound parameters; only the closed expression grammar is expanded into compiler-owned SQL text. Resolution is retroactive: a definition version applies to all stored events in the queried range, and mirror reads are eventually consistent (§8.3), not read-your-writes. Failures are typed: `unknown-definition` (no mirror row), `deleted-definition` (latest version is a tombstone), `ambiguous-definition` (a derived name live as both rule and lookup), `invalid-definition` (a mirrored document that fails its kind's validation), `invalid-derived-reference` (person/group position or empty name) and `reserved-event-name`. Derived properties are materialized per event as a `derived_properties` JSON object and read exactly as `properties` is, so they work in filters, breakdowns and math; a null derived value is absent. Number values, including fractional ones, are read as numbers whether ClickHouse types the stored JSON number as `Int64`, `UInt64` or `Double`.
 
+Real-service acceptance for this path lives in `crates/turmeric-api/tests/definition_trends_services.rs`. Definitions are PUT through the authenticated API, the mirror worker's poll reconciles them, and the project's provisioned reader compiles and executes Trends. It asserts exact results over events stored before the definitions, for virtual, action, rule and lookup filters and breakdowns, derived math, typed numeric lookups, the `unknown-definition`, `deleted-definition` and `ambiguous-definition` errors, hostile names and values, invalid documents as problem+json, a cross-project token's 404, and project B's same-named definitions never applying to A.
+
 - **Insight spec** (`spec/insight.schema.json`, versioned): the contract for every chart type. The UI edits specs, OpenTofu stores them, MCP agents fill them in, alerts and scouts evaluate them. v1 lives in `turmeric-query` as a tagged `insight.kind` of `trends`, `funnels`, `retention`, `paths`, `stickiness` or `lifecycle` (the §12 chart kinds; correlation and the other rows are not this document). Common fields are `version` (1), `date_range` (`absolute` or `relative`), `interval`, typed `filters` (operator plus typed values; the values are data and are never SQL), `filter_test_accounts`, `bots` (`include`, `exclude`, `only`), optional `sampling.factor` in `(0, 1]`, and optional top-N `limit` whose remainder bucket is the literal `other`. `validate` rejects a document that cannot mean a query: unknown version, a range that does not move forward or is empty, an interval finer than 1000 buckets, a formula that names a missing series letter or is not arithmetic over the series, a funnel with fewer than two steps or an exclusion outside them, retention brackets that are not strictly ascending, a path with no anchor for its direction, and a path-cleaning alias whose `\1`..`\9` names a group the pattern does not define. Failures are [`InsightError`](../crates/turmeric-query/src/error.rs), mapped to an RFC 9457 problem (`urn:turmeric:insight:<code>`, status 400) whose schema is `$defs/InsightProblem` in the same file. `spec/examples/insight-*.json` is one valid document per kind. The schema is generated from the types and fails CI when stale (`UPDATE_SPEC=1 cargo test -p turmeric-query insight_schema_is_current` rewrites it). This crate does not compile SQL.
   Trend formulas accept series letters (`A` through `Z`), decimal literals (`12`, `1.25`, `.25`), binary `+ - * /`, unary signs and nonempty parenthesized expressions. Whitespace separates tokens; implicit multiplication, exponent notation and trailing decimal points are not accepted. Validation checks complete operand/operator syntax without evaluating the expression.
 - **`turmeric-query`** compiles a spec to ClickHouse SQL. It adds the project guard, resolves identity via `dictGet`, expands virtual events, property rules and lookup tables, applies the bot taxonomy, buckets in the project's timezone, uses `windowFunnel` / `retention` / `sequenceMatch`, applies top-N with "other", substitutes materialized columns, and applies opt-in sampling with extrapolation (labelled in the UI). Compilation is not part of the spec contract above.
@@ -1202,10 +1387,11 @@ Property-rule and lookup-table names are derived event-property names, reference
   boundary revalidates the document and dispatches by insight kind. Currently
   `Compiled::Trends(CompiledTrends)` supports event Trends counts, exact unique
   persons/sessions, numeric sum/avg/min/max/median/percentile and exact unique
-  property values, and `Compiled::Funnels(CompiledFunnels)` supports Funnels
-  with event, virtual-event and action steps, exclusions, a held property,
-  event/person breakdowns and conversion timing. Other kinds remain explicitly
-  Unsupported.
+  property values, `Compiled::Funnels(CompiledFunnels)` supports Funnels with
+  event, virtual-event and action steps, and
+  `Compiled::Retention`/`Compiled::Stickiness`/`Compiled::Lifecycle` support
+  those three charts for event, virtual-event and action actors. Paths remains
+  explicitly Unsupported.
   Context validation, typed parameter binding and absolute/relative date-window
   expressions are shared; each compiled kind owns its SQL and result decoder.
   Unsupported features return `InsightError::Unsupported`, never partial
@@ -1218,8 +1404,25 @@ Property-rule and lookup-table names are derived event-property names, reference
   Relative N-unit windows start at the current local calendar unit boundary
   minus N-1 units and end at the supplied clock instant (Monday-start weeks).
   Buckets use `toStartOfInterval` in the project timezone, preserving DST days.
-  `Compiled::execute` takes the existing authenticated project's reader
-  client; it does not provision credentials, cache, or create async jobs.
+  Week and month keys are the project-timezone midnight of the bucket start: a
+  Date is zoned, not read as UTC midnight.
+  `Compiled::execute(reader)` takes the existing authenticated project's
+  reader client from `ReaderFactory` and returns the result only. It sends
+  the statement unguarded, with the reader's own settings.
+  `Compiled::execute_measured(reader, query_id, max_execution_time,
+  lease_not_after)` is the same call and also returns the insight query's
+  `read_rows`. `query_id` is the attempt's stable ClickHouse id, or absent
+  for a direct execution; `max_execution_time` is the server-side cap in
+  seconds, or absent to leave the reader profile's own cap. Both are client
+  settings, applied before the kind-specific query, so a caller does not
+  match on kind to set them. `lease_not_after` is the attempt's lease
+  deadline: set, it wraps the statement in the start guard (§11, "Query
+  execution") and subtracts the guard's own row from the count; absent, the
+  statement is sent as `execute` sends it. The API runner uses
+  `execute_measured` and passes the deadline. A `readonly = 1` reader refuses
+  a `max_execution_time` that differs from its profile, so the runner passes
+  none.
+  Execution does not provision credentials, cache, or create async jobs.
   It returns `QueryResult::Trends(TrendsResult)` for Trends. The result boundary
   serializes without an envelope or kind tag, preserving the Trends wire shape.
   `TrendsResult` returns input-ordered series with zero-based index, original
@@ -1458,9 +1661,254 @@ Property-rule and lookup-table names are derived event-property names, reference
   identity merge after a dictionary reload, project isolation, zero entrants,
   guarded physical sources, and hostile event names, keys and filter values.
 
+- **Query execution** (M5-13b). The API role's `turmeric api` process runs the
+  executor beside the HTTP server. A separate role was rejected: the worker
+  has the writer client only, and project reads must use the mounted
+  `ReaderFactory` the API already loads (`[clickhouse] readers`, spec §10,
+  §19). With no manifest the API still serves, and it claims no jobs.
+  Credentials are not stored in Postgres and are not rotated per job. The
+  factory derives `turmeric_ro_<ch_project_id>` from the project's id and the
+  mounted password. A missing entry fails that job as `reader_unavailable`
+  and never falls back to the writer.
+  Each attempt is `compile_resolved(reader, insight, CompileContext)` then
+  `Compiled::execute_measured`. `CompileContext` carries the project's `ch_project_id`,
+  its stored IANA timezone and one UTC instant captured for that attempt.
+  The runner does not match on insight kind, so a kind compiled later is
+  executed by this same path. Kinds that are still `Unsupported` fail the job
+  through that path, with the insight problem's code. Definition versions
+  stay inside resolution: each mirror read uses `FINAL` and the latest
+  version. The stored `result` is the `QueryResult` JSON only, so a later
+  cache keys off the same compiler rather than a version copied here.
+  The attempt's `ch_query_id` (`turmeric-` plus the lease token's 32 hex
+  digits) is sent as ClickHouse `query_id`, with `wait_end_of_query=1` so the
+  response summary is final. The attempt sends no `max_execution_time`: the
+  `turmeric_ro` profile's 120 seconds is the time limit for a query that
+  started while its lease was valid. A `readonly = 1` reader refuses any
+  per-query value that differs from its profile (ClickHouse code 164, checked
+  on 26.6), so the runner sends none. The profile also sets
+  `max_rows_to_read` to 1,000,000,000. That is the scan cap. The profile is
+  `readonly = 1`, so an attempt cannot raise or lower it, and the executor
+  does not change the shared profile per job. A scan violation fails the job
+  with problem code `scan_limit` (HTTP 422); exceeding the time limit fails
+  it with `execution_time`. Neither problem quotes the insight or the SQL.
+  The start guard is the lease deadline the holder holds when it sends the
+  query (`lease.expires_at`). `Compiled::execute_measured` wraps the statement
+  as `WITH (SELECT throwIf(toUnixTimestamp64Milli(now64(3)) > <deadline ms>,
+  'lease expired')) AS lease_guard SELECT * FROM (<sql>) WHERE lease_guard = 0`.
+  The check is a scalar subquery, which ClickHouse evaluates during analysis,
+  before any scan, so a start after the deadline fails in milliseconds with
+  code 395 and never appears in `system.processes`. A bare `WITH throwIf(...)`
+  without the scalar subquery does not: on an aggregated scan it is not
+  evaluated up front (observed to run for more than 90 seconds on 26.6). The
+  outer `WHERE` references the alias, because an unreferenced `WITH` alias is
+  never evaluated. The wrapper keeps the inner columns, rows and order. The
+  scalar subquery has no `FROM`, which ClickHouse counts as one row of
+  `system.one`; the reported `read_rows` subtracts that one row, so a guarded
+  run counts the same rows as the same statement unguarded. A refused start
+  ends the attempt as lost only when the error is a ClickHouse `BadResponse`
+  whose body begins `Code: 395. DB::Exception: lease expired: while executing
+  'FUNCTION throwIf(` (ClickHouse 26.6). The match is anchored to the start of
+  the body because a value is bound into the statement, and an analysis error
+  echoes the substituted statement anywhere in its text. A substring match
+  would let an insight value that carries the guard's words, or that carries
+  the whole refusal line inside a different error, end a live attempt as lost.
+  The real error would then be discarded and the job retried until it failed
+  as `lease_expired`. The lease is gone, so the attempt records nothing
+  further.
+  The deadline is the value copied before the query, so a renewal during the
+  query does not move it.
+  The lease TTL is 30 seconds (inside the 1 to 3600 second grant range). The
+  holder renews at half that interval. One missed renewal still leaves the
+  lease valid; a second misses it and the next claim recovers the attempt.
+  The claim loop itself waits on `query_job_listener`, not on a timer: an
+  enqueue, a completion, a cancellation, an orphan acknowledgement, a recovery
+  and a cap change each wake it at once, so a freed slot is refilled and an
+  idle job starts immediately. `POLL_INTERVAL` (2 seconds) is only the wait
+  timeout: the listener is reconnected whenever its connection is lost, and
+  while it cannot connect the timeout alone bounds the wait, so the loop
+  degrades to polling and never stalls. Before every claim the executor
+  drains `next_orphan_query`, which lists an orphan only once
+  `orphan_not_before` has passed (§8.3). It runs
+  `KILL QUERY WHERE query_id = '<orphan>' SYNC` on the writer client (a
+  reader cannot, because `readonly = 1`), then reads `system.processes`. Only
+  an empty read acknowledges the orphan with `acknowledge_orphan_query`. The
+  kill is retried until that read is empty. A denied kill, an unreadable list
+  or a query still listed after the retries leaves the orphan in place: its
+  job stays unleasable, and the drain stops there and retries it on the next
+  pass. An acknowledgement before the fence changes nothing. An id that is
+  not `turmeric-` plus 32 hex digits is never killed and never acknowledged.
+  The writer therefore needs `KILL QUERY ON *.*` and
+  `SELECT ON system.processes`, granted by aether (§19). Checked on 26.6: a
+  user without `KILL QUERY` gets `ACCESS_DENIED` and the query keeps running;
+  with `KILL QUERY` the statement reports `finished` and the query leaves the
+  list. Without `KILL QUERY` an orphan is acknowledged only after its own
+  query ends, which the profile bounds at 120 seconds.
+  Cancellation of a running attempt drops the lease, sets `orphan_query_id`
+  and sets `orphan_not_before` to `greatest(lease_expires_at, now())` plus
+  the 10 second fence, because the holder may still start a query until that
+  deadline. The holder's next renewal returns `LeaseLost`; it kills the query
+  and records nothing further, and the orphan drain acknowledges the kill
+  once the fence has passed. A cancel that wins before the insight query is
+  sent never sends it: the executor renews immediately before
+  `Compiled::execute_measured`, and a lost lease returns without contacting
+  ClickHouse. A query that does get sent carries the deadline, so one that
+  arrives after it is refused before it registers. Completion that loses the
+  race gets `LeaseLost`, discards the result and kills the query id.
+  Shutdown stops claiming, kills every query id the process still has in
+  flight, and does not complete those leases. The next claim's expiry
+  recovery requeues them, or fails them at `attempts = 3` with
+  `lease_expired`, and the orphan drain kills anything still running once
+  the fence has passed.
+  A result over 1 MiB or containing U+0000 is stored as the failure
+  `result_too_large` or `result_not_storable`, by the completion call.
+  Lifecycle telemetry, through `turmeric-telemetry`, is
+  `turmeric.query.job.queued_duration` and `turmeric.query.job.run_duration`
+  (histograms, seconds, label `outcome` of `succeeded`, `failed`,
+  `cancelled` or `lease_lost`), `turmeric.query.job.rows_read` (counter: the
+  insight query's `read_rows` from its `X-ClickHouse-Summary`, counted for
+  succeeded attempts only, because the client cannot read an error response's
+  headers; resolution's mirror reads are not counted, and a guarded run does
+  not count the guard's own row; `system.query_log` is not read, since it can
+  be disabled and flushes asynchronously) and `turmeric.query.job.cancelled`
+  (counter). The cancellation counter is incremented once, when an orphan is
+  acknowledged, not when the holder observes the lost lease, so two runners
+  draining the same orphan count it once. A shutdown that abandons a lease
+  records `lease_lost` and is counted as cancelled only when recovery's drain
+  later acknowledges its orphan. A span `query.job` records the same outcome
+  and nothing else. It instruments the attempt future, so it is current only
+  while that future runs and it closes when the future finishes, including
+  when the task resumes on another worker. A span entered for the duration of
+  the attempt would stay entered across its awaits. No label or span field
+  carries the project, the principal, the insight or the query id. This item
+  does not add the result cache.
+- **Query-job HTTP API** (M5-13c). Three routes under `/api/v1/projects/{project}`,
+  where `{project}` is the database UUID resolved like the other project routes:
+  `POST /queries`, `GET /queries/{id}` and `DELETE /queries/{id}`. Scopes are
+  `query:read` (viewer) for submit and read, and `query:write` (member) for
+  cancel, both added by `007_query_scopes.sql`. A missing scope is 403; a
+  cross-tenant or pin mismatch is 404, and so is a job of another project, as for
+  definitions.
+  - Submit takes the body as an insight, parses it with `turmeric_query::parse` and
+    compiles it with `compile_resolved` against the project's reader, stored
+    timezone and one UTC instant. A malformed document, a version or validation
+    failure, an unsupported kind or an unknown definition is 400 with the insight
+    problem (`type` `urn:turmeric:insight:<code>`), and nothing is queued. A
+    project with no mounted reader, or a definition mirror that cannot be read, is
+    500 with the generic query failure. Otherwise the job is queued and the 202
+    carries its `Location` and the envelope `{id, state, created_at, started_at,
+    finished_at}`, where `state` is `queued`.
+  - GET answers 200 with that envelope while the job is queued or running. A
+    succeeded job adds `result`, the `QueryResult` JSON unchanged. A cancelled job
+    has no result. A failed job answers with its stored RFC 9457 problem as the
+    body, under the problem's own status: `scan_limit` and `execution_time` are 422,
+    `lease_expired` is 500, and the content type is `application/problem+json`.
+  - DELETE cancels a queued or running job and returns 204. Cancelling a cancelled
+    job changes nothing. A succeeded or failed job is 409. When the job still has
+    an orphan, the request runs `KILL QUERY` for that id through the writer at
+    once (`runner::kill_on`), so the query stops without waiting for its holder's
+    next heartbeat. The orphan drain still acknowledges the kill after the fence,
+    so the slot is released only once the kill is confirmed.
+  - Execution stays in the runner of the same API process. The routes dispatch on
+    nothing but `compile_resolved`, so an insight kind compiled later is accepted
+    and run without change.
+  - Real-service acceptance is `crates/turmeric-api/tests/queries_services.rs`. It
+    starts `turmeric_api::serve` on a TCP port and checks each response above:
+    submit against the library result, the 400 problems with no job row, a
+    cancelled ClickHouse query that leaves `system.processes` and stays cancelled,
+    the per-project cap with another project served, a crashed lease recovered
+    after expiry, cross-project 404s, a scan-limit failed problem, and scope
+    gating.
+- **Retention**: cohorts are recurring, not first-time. Each start occurrence
+  inside the selected window opens the cohort of the project-timezone unit it
+  falls in (`day`, `week` or `month`; weeks start Monday), so one person can
+  belong to several cohorts. The anchor is that person's earliest start in the
+  unit. The returning event is counted at an exact `dateDiff` of the retention unit from that anchor. ClickHouse 26.6 rejects `retention()` with an array of conditions (`NUMBER_OF_ARGUMENTS_DOESNT_MATCH`), so each offset is tested with `has` over the return offsets collected per actor, which is the same predicate `retention()` would apply. A returning event
+  before the anchor does not count, including one earlier in the same unit.
+  Bracket 0 is the start unit and counts every anchored actor. Empty `brackets`
+  reports every later unit up to the cohort's horizon, so a cohort near the end
+  of the window has fewer brackets than an earlier one. Counts exist only for
+  offsets through 63, so empty brackets over a window longer than 63 units are
+  an explicit Unsupported error, and the executor refuses a horizon past 63
+  rather than return a truncated matrix. Custom
+  brackets are the validated strictly ascending offsets of at least 1, reported
+  after bracket 0 and measured from the cohort unit rather than from the first
+  custom offset; an offset nobody returned on is present with zero persons.
+  Offsets beyond 63 units are an explicit Unsupported error because the SQL
+  builds a fixed 64-entry offset array per person (`range(0, 64)`), and that
+  width is the cap. A window spans at most 1000 retention units, counted as the
+  interval cap counts them (a month is 28 days); a longer window is a
+  `retention-window` validation error, since each unit is one cohort row. A
+  partial trailing unit is a
+  real cohort when a start falls in it. DST changes the unit's elapsed length
+  and not its calendar boundary. `Aggregation::Person` resolves the actor with
+  `turmeric_protocol::identity::resolution_sql`. `Aggregation::Group` is an
+  explicit Unsupported error: there is no group store yet.
+
+  The result is `QueryResult::Retention(RetentionResult)`, serialized without an
+  envelope or kind tag as `{"cohorts":[...]}`. Cohorts ascend by `start_ms`,
+  the UTC epoch milliseconds of the unit start. Each has `size` (anchored
+  actors) and `values` of `{bracket, persons}` in bracket order. An empty
+  window has an empty `cohorts` list.
+
+- **Stickiness**: the histogram counts persons by how many distinct intervals
+  inside the selected window contained the event. The interval is the insight's
+  `interval` (minute through month), bucketed with `toStartOfInterval` in the
+  project timezone, not a separate stickiness unit. `intervals` is how many
+  such intervals begin before `until`, including a partial current interval, so
+  a relative window that ends mid-interval still counts that interval.
+  A person active in none of them is omitted: there is no `0 of N` bucket, and
+  a period count of zero persons is omitted. The same identity resolution and
+  group-aggregation error apply as for retention.
+
+  The result is `QueryResult::Stickiness(StickinessResult)`, serialized without
+  an envelope as `{"intervals": N, "buckets":[{"periods": k, "persons": n}]}`.
+  Buckets ascend by `periods`. An empty window has `intervals` from the same
+  calendar count and an empty `buckets` list; a window with no events still
+  reports that interval count.
+
+- **Lifecycle**: each actor has exactly one status in each interval that begins
+  inside the selected window. The interval is the insight's `interval`. `new`
+  means the person's first matching event in the whole project, not merely the
+  chart window, falls in that interval: lookback is unbounded. `returning`
+  means the person is active in this interval and in the immediately previous
+  one. `resurrecting` means the person is active now, was seen before the
+  previous interval, and was absent then. `dormant` means the person was active
+  in the previous interval and is absent now; its count is stored negative, so
+  the four signed counts of an interval sum to the net change. The interval
+  before the window is read so the first displayed interval can be dormant or
+  returning; activity only before that classifies a later appearance as
+  resurrecting rather than new. When `since` is not an interval boundary, the
+  interval holding it begins before the window: it is never displayed, and its
+  events, including those before `since`, are the previous interval of the first
+  displayed one. A partial trailing interval is included. An
+  interval nobody occupied is present with every count zero. Identity and the
+  group-aggregation error match retention. Buckets are the Trends keys: an hour
+  is an elapsed hour across DST, and a day, week or month is a project-timezone
+  calendar unit, so a DST gap at local midnight does not shift a day.
+
+  The result is `QueryResult::Lifecycle(LifecycleResult)`, serialized without an
+  envelope as `{"intervals":[{"start_ms", "new", "returning", "resurrecting",
+  "dormant"}]}`, ordered by `start_ms`. `dormant` is zero or negative.
+
+  All three reuse the Trends filters, date windows, timezone buckets, guarded
+  sources and typed named parameters. Virtual events and actions on
+  `Retention.start`, `Retention.returning`, `Stickiness.event` and
+  `Lifecycle.event` expand through the shared definition path; derived event
+  properties in the common filters follow the same typed rules. Sampling, bot
+  filtering, test-account filtering, a top-N limit and group aggregation are
+  explicit Unsupported errors. No event name, property key or filter value
+  enters SQL text. Real-service acceptance lives in
+  `crates/turmeric-query/tests/retention.rs`: Berlin DST week cohorts, custom
+  brackets, identity merge after a dictionary reload, the stickiness histogram,
+  all four lifecycle statuses, Berlin Monday-midnight and Los Angeles day
+  cohort offsets, DST and lookback lifecycle, stickiness bounds, project
+  isolation, virtual and action actors, guarded physical sources and bound
+  hostile values.
+
 - **Execution**: async jobs that can be cancelled (`KILL QUERY`); results cached by spec hash, project and data watermark (ClickHouse query cache plus in-process); per-tenant concurrency and scan limits.
 - **API rules for IaC**: every UI action is an API resource; stable IDs plus slugs; idempotent `PUT`; `If-Match` ETags; import by ID; write-only secrets; `managed_by` (resources owned by IaC are read-only in the UI); OpenAPI generated with `utoipa` into `spec/openapi.json`; RFC 9457 errors.
-- **Raw SQL** (editor, Grafana datasource): runs as the tenant's ClickHouse user.
+- **Raw SQL** (editor, Grafana datasource): runs as the tenant's ClickHouse user
+  from the same mounted `ReaderFactory`, never the writer.
 
 ## 12. Exploration UI (v1)
 
@@ -1554,7 +2002,7 @@ quota_retention_bytes` bound applies to the same accounting.
 
 | Turmeric repo provides | Aether owns |
 |---|---|
-| Image (by digest), Helm chart (Turmeric + NATS subchart), `schema/001_initial.sql`, Caddy module (module path or a source tarball pinned by SHA), Cloudflare helper, Grafana dashboards for Turmeric operations | `tofu/home/kubernetes/turmeric.tf` (namespace contract, `helm_release`, CiliumNetworkPolicies, HTTPRoute), the CNPG `Cluster` and its connection secret, the schema copy as `monitoring_stack/clickhouse/21-turmeric-schema.sql` with its checksum, ClickHouse writer/worker roles, the `--with` line in the home Caddy build, the `t.shdr.ch` site block and AppSec exemption, OpenBao secrets (HMAC keys, ClickHouse, RGW, NATS), the Keycloak client, the Turmeric provider configuration |
+| Image (by digest), Helm chart (Turmeric + NATS subchart), `schema/001_initial.sql`, Caddy module (module path or a source tarball pinned by SHA), Cloudflare helper, Grafana dashboards for Turmeric operations | `tofu/home/kubernetes/turmeric.tf` (namespace contract, `helm_release`, CiliumNetworkPolicies, HTTPRoute), the CNPG `Cluster` and its connection secret, the schema copy as `monitoring_stack/clickhouse/21-turmeric-schema.sql` with its checksum, ClickHouse writer/worker roles, the project-reader Secret (`credentials.json`, the manifest in §10), the `--with` line in the home Caddy build, the `t.shdr.ch` site block and AppSec exemption, OpenBao secrets (HMAC keys, ClickHouse, RGW, NATS), the Keycloak client, the Turmeric provider configuration |
 
 The chart renders no `Secret`, `Cluster` or other PostgreSQL resource and has
 no CNPG subchart. Its required `control.existingSecret` holds the key
@@ -1563,9 +2011,15 @@ aether-owned CNPG Cluster's read-write service
 (`turmeric-db-rw.<namespace>.svc.cluster.local:5432`); every runtime role
 receives that key as its environment. `objectStorage.existingSecret` follows
 the same rule for RGW credentials. Project identity, signing keys and edge
-credentials come from Postgres, never from the chart's ConfigMap.
-`deploy/dev/seed.sh` (also `task dev:seed`) applies migrations and seeds the
-dev org, project and credentials; a second run is a no-op.
+credentials come from Postgres, never from the chart's ConfigMap. The API
+role requires `projectReaders.existingSecret` (key `credentials.json`) and
+mounts it; the chart does not render that Secret.
+`deploy/dev/seed.sh` (also `task dev:seed`) applies migrations, seeds the dev
+org, project, credentials and ClickHouse reader, and merges the dev project's
+entry into the gitignored `deploy/dev/readers.json` manifest the dev API loads,
+keeping every other project's entry. A second run is a no-op
+for identity and reader passwords; a running dev API reloads a changed file
+before its next project read.
 
 ## 20. Repository layout
 

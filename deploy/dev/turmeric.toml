@@ -11,6 +11,7 @@ stream_replicas = 1
 [clickhouse]
 url = "http://127.0.0.1:8123"
 user = "default"
+readers = "deploy/dev/readers.json"
 
 [object_storage]
 endpoint = "http://127.0.0.1:9002"
