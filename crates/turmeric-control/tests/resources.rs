@@ -347,14 +347,24 @@ async fn test_account_rules_survive_an_older_replica_replacing_settings() {
 
     // A version that predates the rules replaces the settings row with an
     // INSERT that names no rules column. They live in their own table and
-    // survive, so a rolling upgrade cannot reset them.
+    // survive, so a rolling upgrade cannot reset them. One connection: a
+    // temporary table is connection-local, and the delete must be visible to
+    // the insert (a single statement cannot see its own delete).
+    let mut connection = c.pool().acquire().await.unwrap();
     sqlx::query(
-        "WITH old AS (
-             SELECT * FROM project_settings WHERE project_id = $1
-         ), removed AS (
-             DELETE FROM project_settings WHERE project_id = $1
-         )
-         INSERT INTO project_settings (
+        "CREATE TEMP TABLE old_settings AS SELECT * FROM project_settings WHERE project_id = $1",
+    )
+    .bind(id)
+    .execute(&mut *connection)
+    .await
+    .unwrap();
+    sqlx::query("DELETE FROM project_settings WHERE project_id = $1")
+        .bind(id)
+        .execute(&mut *connection)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO project_settings (
              project_id, retention_days, network_retention_days, token_ttl_secs,
              edge_config_max_age_secs, consent_mode, remote_config_version,
              remote_config, max_events_per_day, max_replay_bytes_per_day,
@@ -366,10 +376,9 @@ async fn test_account_rules_survive_an_older_replica_replacing_settings() {
                 remote_config, max_events_per_day, max_replay_bytes_per_day,
                 max_network_body_bytes_per_day, max_console_records_per_day, timezone,
                 max_concurrent_queries
-           FROM old",
+           FROM old_settings",
     )
-    .bind(id)
-    .execute(c.pool())
+    .execute(&mut *connection)
     .await
     .expect("the old version's settings replacement");
     assert_eq!(c.settings(id).await.unwrap().test_account_filters, filters);
