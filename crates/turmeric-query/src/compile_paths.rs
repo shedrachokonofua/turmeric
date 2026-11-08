@@ -466,7 +466,7 @@ fn compile_paths(
         "SELECT pos, label, leadInFrame(toNullable(label), 1) OVER (PARTITION BY session_id ORDER BY pos ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS next_label FROM (\n{path}\n)"
     );
     let sql = format!(
-        "WITH linked AS (\n{linked}\n), rows AS (SELECT toUInt32(pos) AS step_index, label, target, count() AS sessions FROM (SELECT pos, label, multiIf(pos < {max}, next_label, next_label IS NULL, NULL, '') AS target FROM linked WHERE pos <= {max}) GROUP BY pos, label, target) SELECT step_index, label, target, sessions FROM (SELECT *, throwIf(sum(length(label) + coalesce(length(target), 0)) OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) > {budget}, 'path result exceeds the label byte budget; lower max_steps or add filters') AS over_budget FROM rows) WHERE over_budget = 0 ORDER BY step_index, label, target"
+        "WITH linked AS (\n{linked}\n), rows AS (SELECT toUInt32(pos) AS step_index, label, target, count() AS sessions FROM (SELECT pos, label, multiIf(pos < {max}, next_label, next_label IS NULL, NULL, '') AS target FROM linked WHERE pos <= {max}) GROUP BY pos, label, target) SELECT step_index, label, target, sessions FROM (SELECT *, throwIf(sum(length(label) + coalesce(length(target), 0)) OVER (ORDER BY step_index, label, target ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) > {budget}, 'path result exceeds the label byte budget; lower max_steps or add filters') AS over_budget FROM rows) WHERE over_budget = 0 ORDER BY step_index, label, target"
     );
     Ok(CompiledPaths {
         sql,
