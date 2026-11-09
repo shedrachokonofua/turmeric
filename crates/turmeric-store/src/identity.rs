@@ -106,7 +106,7 @@ async fn read_mappings(client: &Client, project: &str, hashes: &[String]) -> Res
     let placeholders = vec!["?"; hashes.len()].join(", ");
     let mut query = client
         .query(&format!(
-            "SELECT distinct_id, person_id, expire_at FROM turmeric.person_distinct_id FINAL \
+            "SELECT distinct_id, person_id, version, expire_at FROM turmeric.person_distinct_id FINAL \
              WHERE project_id = ? AND expire_at > now() \
              AND (hex(SHA256(distinct_id)) IN ({placeholders}) OR hex(SHA256(person_id)) IN ({placeholders}))"
         ))
@@ -416,8 +416,8 @@ pub async fn erase_mappings(
     if live.is_empty() {
         return Ok(0);
     }
-    let version = u64::try_from(Utc::now().timestamp_micros())?;
-    let expire_at = Utc::now().with_nanosecond(0).unwrap_or_else(Utc::now);
+    let stored = live.iter().map(|mapping| mapping.version).max().unwrap_or(0);
+    let version = u64::try_from(Utc::now().timestamp_micros())?.max(stored.saturating_add(1));
     let mut insert = client
         .insert_unescaped::<Row<'_>>("turmeric.person_distinct_id")
         .await?
@@ -445,7 +445,7 @@ async fn read_person_aliases(
     let placeholders = vec!["?"; hashes.len()].join(", ");
     let mut query = client
         .query(&format!(
-            "SELECT distinct_id, person_id, expire_at FROM turmeric.person_distinct_id FINAL \
+            "SELECT distinct_id, person_id, version, expire_at FROM turmeric.person_distinct_id FINAL \
              WHERE project_id = ? AND expire_at > now() \
              AND hex(SHA256(person_id)) IN ({placeholders})"
         ))
@@ -460,7 +460,7 @@ async fn read_exact(client: &Client, project: &str, hashes: &[String]) -> Result
     let placeholders = vec!["?"; hashes.len()].join(", ");
     let mut query = client
         .query(&format!(
-            "SELECT distinct_id, person_id, expire_at FROM turmeric.person_distinct_id FINAL \
+            "SELECT distinct_id, person_id, version, expire_at FROM turmeric.person_distinct_id FINAL \
              WHERE project_id = ? AND hex(SHA256(distinct_id)) IN ({placeholders})"
         ))
         .bind(project);
