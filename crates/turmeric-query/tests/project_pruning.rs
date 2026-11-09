@@ -62,6 +62,10 @@ const SINCE: &str = "2026-03-01T00:00:00Z";
 const UNTIL: &str = "2026-04-01T00:00:00Z";
 const DIRECT: &str = "SELECT count() FROM turmeric.events WHERE project_id = {project:String}";
 
+/// The private-server pattern of `turmeric-store`'s migration test. The
+/// migrator and compiler hardcode database `turmeric`, so an isolated instance
+/// is the only way to get a controlled part layout without touching the shared
+/// CI database.
 struct PrivateClickHouse {
     child: Child,
     directory: PathBuf,
