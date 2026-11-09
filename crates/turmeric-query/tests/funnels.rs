@@ -2060,12 +2060,12 @@ async fn real_clickhouse_strict_recurring_and_overlapping_steps() {
         json!({"time_to_convert": true}),
     );
     let adjacent = run(&adjacent, &project, &reader).await;
-    // aab, retry, inside, tie and heavy reach a repeated A inside one window.
-    // window's repeated A is 70s out. Only aab continues to B.
-    assert_eq!(adjacent.steps[0].persons, 9);
-    assert_eq!(adjacent.steps[1].persons, 5);
+    // Ten entrants. aab, tie and heavy reach the repeated A. Only aab
+    // continues to B. Times are aab 10s, tie 0s and heavy 2s.
+    assert_eq!(adjacent.steps[0].persons, 10);
+    assert_eq!(adjacent.steps[1].persons, 3);
     assert_eq!(adjacent.steps[2].persons, 1);
-    close(adjacent.steps[1].average_time_seconds, 49.0 / 5.0);
+    close(adjacent.steps[1].average_time_seconds, 4.0);
     close(adjacent.steps[2].average_time_seconds, 20.0);
 
     let repeated_middle = funnel_document(
@@ -2079,7 +2079,7 @@ async fn real_clickhouse_strict_recurring_and_overlapping_steps() {
     );
     assert_eq!(
         persons(&run(&repeated_middle, &project, &reader).await),
-        [9, 4, 2, 1]
+        [10, 8, 2, 1]
     );
 
     let excluded = funnel_document(
@@ -2093,10 +2093,10 @@ async fn real_clickhouse_strict_recurring_and_overlapping_steps() {
             {"step": {"source": "event", "name": "X"}, "after_step": 2}
         ], "hold_constant": {"source": "event", "key": "acct"}}),
     );
-    // Only `inside` reaches the repeated A with a constant acct, and its X
-    // sits strictly inside that gap, so the exclusion ends the chain at B.
-    // `abac` and `retry` change or omit acct, so they stop at the entry.
-    assert_eq!(persons(&run(&excluded, &project, &reader).await), [1, 1, 0]);
+    // X breaks `inside` before its repeated A, so the chain stops at B and
+    // the exclusion has no completed gap to close. `retry`'s later chain is
+    // A, B, A with one acct and no X inside it, so it completes.
+    assert_eq!(persons(&run(&excluded, &project, &reader).await), [2, 2, 1]);
 
     let isolated = run(&recur, &other, &other_reader).await;
     assert_eq!(
@@ -2121,7 +2121,7 @@ async fn real_clickhouse_strict_recurring_and_overlapping_steps() {
     )
     .await;
     let before = run(&recur, &merged_project, &merged_reader).await;
-    assert_eq!(persons(&before), [2, 1, 1, 0]);
+    assert_eq!(persons(&before), [2, 1, 0, 0]);
     admin
         .query("INSERT INTO turmeric.person_distinct_id (project_id, distinct_id, person_id, version, expire_at) VALUES (?, 'anon', 'identified', 1, now() + INTERVAL 1 DAY)")
         .bind(&merged_project)
