@@ -836,8 +836,9 @@ fn sql_path(tenant: &Tenant) -> String {
 
 /// Raw SQL runs as the mounted project reader (spec §11). Project A counts only
 /// its own rows, a write is ClickHouse's readonly refusal, a second statement
-/// never reaches ClickHouse, a missing scope is 403, and another project's id
-/// is 404. The refusal body quotes neither the statement nor a literal in it.
+/// never reaches ClickHouse, a missing scope is 403, another project's id is
+/// 404, and a statement past the reader profile's execution time is a problem.
+/// The refusal body quotes neither the statement nor a literal in it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn raw_sql_runs_as_the_project_reader() {
     let Some(world) = world().await else { return };
@@ -922,6 +923,24 @@ async fn raw_sql_runs_as_the_project_reader() {
     assert_eq!(
         foreign.status, 404,
         "a pinned token cannot read another project"
+    );
+
+    // The profile's max_execution_time is 120s. A sleep past it is the limit
+    // the reader enforces; the route does not impose its own timer.
+    let timed_out = send(
+        server.addr,
+        "POST",
+        &sql_path(&a),
+        Some(&a.token),
+        &format!(r#"{{"sql":"SELECT sleep(130) WHERE '{hostile}' != ''"}}"#),
+    )
+    .await;
+    assert_eq!(timed_out.status, 422, "{}", timed_out.text());
+    assert_eq!(timed_out.json()["code"], "timeout");
+    assert_eq!(timed_out.json()["type"], "urn:turmeric:sql:timeout");
+    assert!(
+        !timed_out.text().contains(hostile),
+        "the timeout problem quotes neither the statement nor the literal"
     );
 
     let still = send(
