@@ -1145,10 +1145,16 @@ fn strict_chain_sql(
     let initial = format!(
         "tuple(toUInt16(0), toUInt64(0), CAST([] AS Array(UInt64)), {empty_held}, '', toUInt16(0), toUInt64(0), CAST([] AS Array(UInt64)), {empty_held}, '')"
     );
-    // One sentinel after the history closes the last open chain. Its step is
-    // 0, so it never starts an attempt.
+    // `groupArray` does not keep the scan order. Number the rows in the
+    // canonical order and sort them back, then append one sentinel so the
+    // last open chain is closed.
+    let extra = usize::from(held) + usize::from(event_breakdown) + exclusions.len();
+    let tail = (2..=3 + extra)
+        .map(|field| format!("tupleElement(event, {field})"))
+        .collect::<Vec<_>>()
+        .join(", ");
     let events = format!(
-        "arrayPushBack(groupArray(tuple(step_ts, toUInt16(step_idx){held}{dimension}{exclusions})), tuple(toUInt64(0), toUInt16(0){held_tail}{dimension_tail}{exclusion_tail}))",
+        "arrayPushBack(arrayMap(event -> tuple({tail}), arraySort(row -> tupleElement(row, 1), groupArray(tuple(ordinal, step_ts, toUInt16(step_idx){held}{dimension}{exclusions})))), tuple(toUInt64(0), toUInt16(0){held_tail}{dimension_tail}{exclusion_tail}))",
         held = if held { ", held" } else { "" },
         dimension = if event_breakdown { ", raw_dim" } else { "" },
         exclusions = exclusion_columns(exclusions),
@@ -1157,7 +1163,7 @@ fn strict_chain_sql(
         exclusion_tail = exclusion_tail(exclusions),
     );
     let grouped = format!(
-        "SELECT person, {events} AS events\nFROM (\n{scan}\n)\nGROUP BY person"
+        "SELECT person, {events} AS events\nFROM (\nSELECT *, row_number() OVER (PARTITION BY person ORDER BY step_ts, step_idx, uuid) AS ordinal\nFROM (\n{scan}\n)\n)\nGROUP BY person"
     );
     let folded = format!(
         "SELECT person, arrayFold((state, event) -> {transition}, events, {initial}) AS chain, events\nFROM (\n{grouped}\n)"

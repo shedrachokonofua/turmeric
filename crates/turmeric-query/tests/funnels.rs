@@ -1457,7 +1457,6 @@ async fn real_clickhouse_funnel_winning_attempt_boundaries() {
         json!({"breakdown": {"by": "event", "key": "plan"}}),
     );
     let groups = grouped(&run(&strict_by_plan, &project, &reader).await);
-    panic!("winning strict groups: {groups:?}");
     assert_eq!(
         group_for(
             &groups,
@@ -1886,7 +1885,6 @@ async fn real_clickhouse_strict_same_second_attempt_order() {
     );
     let result = run(&attributed, &project, &reader).await;
     let steps = grouped(&result);
-    panic!("{}", compile(&attributed, context(&project)).unwrap().sql());
     assert_eq!(
         group_for(
             &steps,
@@ -2011,7 +2009,6 @@ async fn real_clickhouse_strict_recurring_and_overlapping_steps() {
     // abac and retry reach every step under their own plan. heavy does too
     // and is the missing-plan conversion. window and inside reach B. aab,
     // back, clean, tie and gap stop at the entry.
-    panic!("recur groups: {groups:?}");
     assert_eq!(
         group_for(&groups, &BreakdownDimension::Value { value: json!("one") }),
         [1, 1, 1, 1]
