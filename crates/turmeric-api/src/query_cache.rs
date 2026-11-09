@@ -86,16 +86,19 @@ impl Cache {
     /// The stored result when `key` was admitted under `marks`.
     pub fn get(&self, key: &CacheKey, marks: DataMarks) -> Lookup {
         let mut state = self.inner.lock().expect("cache lock");
-        let Some(entry) = state.entries.get_mut(&key.digest) else {
-            return Lookup::Miss;
+        let stale = match state.entries.get(&key.digest) {
+            None => return Lookup::Miss,
+            Some(entry) if entry.marks != marks => Some(entry.project),
+            Some(_) => None,
         };
-        if entry.marks != marks {
-            let project = entry.project;
+        if let Some(project) = stale {
             state.drop_project(project);
             return Lookup::Miss;
         }
         state.clock += 1;
-        entry.used = state.clock;
+        let used = state.clock;
+        let entry = state.entries.get_mut(&key.digest).expect("present");
+        entry.used = used;
         Lookup::Hit(entry.result.clone())
     }
 

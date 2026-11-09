@@ -108,6 +108,7 @@ pub async fn serve(
         clickhouse: settings.clickhouse.clone(),
         readers: settings.readers.clone(),
         metrics: turmeric_telemetry::metrics(),
+        objects: settings.objects,
         query_cache: query_cache::Cache::new(),
         kek_lookup: settings.kek_lookup,
         nats: Some(nats),
