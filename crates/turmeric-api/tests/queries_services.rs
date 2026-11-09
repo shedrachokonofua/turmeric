@@ -829,3 +829,107 @@ async fn submit_with(server: &Server, tenant: &Tenant, token: &str, insight: &Va
         .expect("the 202 names the job")
         .to_owned()
 }
+
+fn sql_path(tenant: &Tenant) -> String {
+    format!("/api/v1/projects/{}/sql", tenant.id)
+}
+
+/// Raw SQL runs as the mounted project reader (spec §11). Project A counts only
+/// its own rows, a write is ClickHouse's readonly refusal, a second statement
+/// never reaches ClickHouse, a missing scope is 403, and another project's id
+/// is 404. The refusal body quotes neither the statement nor a literal in it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn raw_sql_runs_as_the_project_reader() {
+    let Some(world) = world().await else { return };
+    let a = tenant(&world, ProjectSettings::default()).await;
+    let b = tenant(&world, ProjectSettings::default()).await;
+    seed_views(&world.admin, &a.ch, 3).await;
+    seed_views(&world.admin, &b.ch, 7).await;
+    let readers = readers(&world, &[&a, &b]).await;
+    let server = start(&world, readers).await;
+
+    let counted = send(
+        server.addr,
+        "POST",
+        &sql_path(&a),
+        Some(&a.token),
+        r#"{"sql":"SELECT count() AS n FROM turmeric.events"}"#,
+    )
+    .await;
+    assert_eq!(counted.status, 200, "{}", counted.text());
+    let body = counted.json();
+    assert_eq!(body["columns"][0]["name"], "n");
+    assert_eq!(body["rows"][0]["n"], "3", "A sees only its own events");
+
+    let hostile = "secret-literal-9f3a";
+    let written = send(
+        server.addr,
+        "POST",
+        &sql_path(&a),
+        Some(&a.token),
+        &format!(r#"{{"sql":"INSERT INTO turmeric.events (project_id) VALUES ('{hostile}')"}}"#),
+    )
+    .await;
+    assert_eq!(written.status, 400, "{}", written.text());
+    let problem = written.json();
+    assert_eq!(problem["code"], "readonly");
+    assert_eq!(problem["type"], "urn:turmeric:sql:readonly");
+    assert_eq!(
+        written.header("content-type").as_deref(),
+        Some("application/problem+json")
+    );
+    assert!(
+        !written.text().contains(hostile),
+        "the refusal quotes neither the statement nor the literal"
+    );
+
+    let doubled = send(
+        server.addr,
+        "POST",
+        &sql_path(&a),
+        Some(&a.token),
+        r#"{"sql":"SELECT 1; SELECT 2"}"#,
+    )
+    .await;
+    assert_eq!(doubled.status, 400, "{}", doubled.text());
+    assert_eq!(doubled.json()["title"], "Bad Request");
+
+    let without = issue(
+        &world,
+        a.org,
+        Some(a.id),
+        vec![Scope::QueryRead, Scope::EventsRead],
+    )
+    .await;
+    let refused = send(
+        server.addr,
+        "POST",
+        &sql_path(&a),
+        Some(&without),
+        r#"{"sql":"SELECT 1"}"#,
+    )
+    .await;
+    assert_eq!(refused.status, 403, "raw sql needs sql:read");
+
+    let foreign = send(
+        server.addr,
+        "POST",
+        &sql_path(&b),
+        Some(&a.token),
+        r#"{"sql":"SELECT count() AS n FROM turmeric.events"}"#,
+    )
+    .await;
+    assert_eq!(foreign.status, 404, "a pinned token cannot read another project");
+
+    let still = send(
+        server.addr,
+        "POST",
+        &sql_path(&a),
+        Some(&a.token),
+        r#"{"sql":"SELECT count() AS n FROM turmeric.events"}"#,
+    )
+    .await;
+    assert_eq!(still.status, 200, "{}", still.text());
+    assert_eq!(still.json()["rows"][0]["n"], "3", "the refused insert wrote nothing");
+    server.finish().await;
+}

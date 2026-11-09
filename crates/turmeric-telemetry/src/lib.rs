@@ -54,6 +54,7 @@
 //! | `turmeric.query.job.run_duration` | histogram (s) | `outcome` | api runner: the attempt's start to its end |
 //! | `turmeric.query.job.rows_read` | counter | — | api runner: ClickHouse `read_rows` of a succeeded attempt's insight query; failed and cancelled attempts add nothing |
 //! | `turmeric.query.job.cancelled` | counter | — | api runner: an attempt stopped by cancellation or expiry |
+//! | `turmeric.sql.duration` | histogram (s) | `outcome` = `ok`\|`readonly`\|`timeout`\|`too_many_rows`\|`memory_limit`\|`quota`\|`query_failed` | api: one raw SQL statement. No project, principal or statement text |
 //!
 //! Tests record against [`Snapshot`] instead of an exporter: build
 //! [`Metrics::in_memory`] (or `init` with `Config::in_memory()` in the
@@ -356,6 +357,7 @@ struct Instruments {
     query_job_run_duration: Histogram<f64>,
     query_job_rows_read: Counter<u64>,
     query_job_cancelled: Counter<u64>,
+    sql_duration: Histogram<f64>,
     /// The gauge handles; the meter provider owns their callbacks.
     _consumer_lag: ObservableGauge<u64>,
     lag: Arc<Mutex<BTreeMap<String, u64>>>,
@@ -480,6 +482,10 @@ impl Instruments {
             query_job_cancelled: meter
                 .u64_counter("turmeric.query.job.cancelled")
                 .with_unit("{query}")
+                .build(),
+            sql_duration: meter
+                .f64_histogram("turmeric.sql.duration")
+                .with_unit("s")
                 .build(),
             _consumer_lag: consumer_lag,
             lag,
@@ -948,6 +954,20 @@ impl Metrics {
             &instruments.query_job_cancelled,
             1,
             Vec::new(),
+        );
+    }
+
+    /// One raw SQL statement. `outcome` is the bounded class in the crate
+    /// table. The statement, the project and the principal are not labels.
+    pub fn record_sql(&self, duration: Duration, outcome: &str) {
+        let Some(instruments) = self.recorder.instruments() else {
+            return;
+        };
+        self.histogram(
+            "turmeric.sql.duration",
+            &instruments.sql_duration,
+            duration,
+            labels(&[("outcome", outcome)]),
         );
     }
 }

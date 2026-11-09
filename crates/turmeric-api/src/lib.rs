@@ -7,6 +7,7 @@ mod definitions;
 pub mod edge;
 pub mod events;
 mod queries;
+mod sql;
 pub mod replay;
 mod replay_shred;
 pub mod runner;
@@ -161,6 +162,7 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/projects/{project}/releases/{release}/sourcemaps/{*path}",
             axum::routing::put(sourcemaps::put).delete(sourcemaps::delete),
         );
+    let api = api.merge(sql::routes());
     let api = api
         .merge(control::routes())
         .route_layer(middleware::from_fn_with_state(
