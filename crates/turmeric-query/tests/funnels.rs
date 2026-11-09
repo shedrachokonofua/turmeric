@@ -2060,12 +2060,12 @@ async fn real_clickhouse_strict_recurring_and_overlapping_steps() {
         json!({"time_to_convert": true}),
     );
     let adjacent = run(&adjacent, &project, &reader).await;
-    // Ten entrants. aab, tie and heavy reach the repeated A. Only aab
-    // continues to B. Times are aab 10s, tie 0s and heavy 2s.
+    // Ten entrants. aab and tie reach the repeated A. heavy's B breaks the
+    // chain before its later A. Only aab continues to B. Times are 10s and 0s.
     assert_eq!(adjacent.steps[0].persons, 10);
-    assert_eq!(adjacent.steps[1].persons, 3);
+    assert_eq!(adjacent.steps[1].persons, 2);
     assert_eq!(adjacent.steps[2].persons, 1);
-    close(adjacent.steps[1].average_time_seconds, 4.0);
+    close(adjacent.steps[1].average_time_seconds, 5.0);
     close(adjacent.steps[2].average_time_seconds, 20.0);
 
     let repeated_middle = funnel_document(
