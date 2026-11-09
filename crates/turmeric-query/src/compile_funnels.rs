@@ -1143,12 +1143,12 @@ fn strict_chain_sql(
     let transition = strict_fold_transition(count, held, event_breakdown);
     let empty_held = "CAST([] AS Array(Nullable(String)))";
     let initial = format!(
-        "tuple(toUInt8(0), toUInt64(0), CAST([] AS Array(UInt64)), {empty_held}, '', toUInt8(0), toUInt64(0), CAST([] AS Array(UInt64)), {empty_held}, '')"
+        "tuple(toUInt16(0), toUInt64(0), CAST([] AS Array(UInt64)), {empty_held}, '', toUInt16(0), toUInt64(0), CAST([] AS Array(UInt64)), {empty_held}, '')"
     );
     // One sentinel after the history closes the last open chain. Its step is
     // 0, so it never starts an attempt.
     let events = format!(
-        "arrayPushBack(groupArray(tuple(step_ts, step_idx{held}{dimension}{exclusions})), tuple(toUInt64(0), toUInt8(0){held_tail}{dimension_tail}{exclusion_tail}))",
+        "arrayPushBack(groupArray(tuple(step_ts, toUInt16(step_idx){held}{dimension}{exclusions})), tuple(toUInt64(0), toUInt16(0){held_tail}{dimension_tail}{exclusion_tail}))",
         held = if held { ", held" } else { "" },
         dimension = if event_breakdown { ", raw_dim" } else { "" },
         exclusions = exclusion_columns(exclusions),
@@ -1218,11 +1218,11 @@ fn strict_fold_transition(steps: usize, held: bool, event_breakdown: bool) -> St
     };
     let ts = "tupleElement(event, 1)";
     let step = "tupleElement(event, 2)";
-    let entry = "if(state.1 = toUInt8(0), ts, state.2)".replace("ts", ts);
-    let in_window = format!("(state.1 = toUInt8(0) OR {ts} < {entry} + {{funnel_window:UInt64}} + 1)");
-    let continues = format!("({step} = toUInt8(state.1 + 1) AND {in_window})");
-    let restarts = format!("{step} = toUInt8(1)");
-    let level = format!("if({continues}, toUInt8(state.1 + 1), if({restarts}, toUInt8(1), toUInt8(0)))");
+    let entry = "if(state.1 = toUInt16(0), ts, state.2)".replace("ts", ts);
+    let in_window = format!("(state.1 = toUInt16(0) OR {ts} < {entry} + {{funnel_window:UInt64}} + 1)");
+    let continues = format!("({step} = toUInt16(state.1 + 1) AND {in_window})");
+    let restarts = format!("{step} = toUInt16(1)");
+    let level = format!("if({continues}, toUInt16(state.1 + 1), if({restarts}, toUInt16(1), toUInt16(0)))");
     let entry_ts = format!("if({continues}, {entry}, if({restarts}, {ts}, toUInt64(0)))");
     let matched = format!(
         "if({continues}, arrayPushBack(state.3, {ts}), if({restarts}, [{ts}], CAST([] AS Array(UInt64))))"
@@ -1239,12 +1239,12 @@ fn strict_fold_transition(steps: usize, held: bool, event_breakdown: bool) -> St
     } else {
         "state.5".to_owned()
     };
-    let better = "(state.1 > state.6 OR (state.1 = state.6 AND state.1 > toUInt8(0) AND state.2 < state.7))";
+    let better = "(state.1 > state.6 OR (state.1 = state.6 AND state.1 > toUInt16(0) AND state.2 < state.7))";
     let best = |keep: &str, take: &str| format!("if({better}, {take}, {keep})");
     // A non-step row with no open chain leaves the state untouched, so the
     // sentinel and unrelated events before the first entry allocate nothing.
     format!(
-        "if({step} = toUInt8(0) AND state.1 = toUInt8(0), state, tuple({level}, {entry_ts}, {matched}, {held_next}, {dimension}, {best_level}, {best_entry}, {best_seconds}, {best_held}, {best_dimension}))",
+        "if({step} = toUInt16(0) AND state.1 = toUInt16(0), state, tuple({level}, {entry_ts}, {matched}, {held_next}, {dimension}, {best_level}, {best_entry}, {best_seconds}, {best_held}, {best_dimension}))",
         best_level = best("state.6", "state.1"),
         best_entry = best("state.7", "state.2"),
         best_seconds = best("state.8", "state.3"),
