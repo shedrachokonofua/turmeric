@@ -62,6 +62,7 @@ service user (`turmeric`, from `initdb -U turmeric`) has that privilege.
 Without `TURMERIC_DATABASE_URL` the binary skips unless
 `TURMERIC_REQUIRE_SERVICES` is set, in which case the missing database is a
 failure. See `.gitlab-ci.yml` (`.services`).
+
 Focused `project_services` and store `dedup` tests cover key lifecycle and
 retention cache refresh.
 
