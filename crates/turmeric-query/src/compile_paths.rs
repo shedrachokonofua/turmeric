@@ -433,8 +433,22 @@ fn compile_paths(
     // ran. The step number caps what one session contributes, for the same
     // reason: the window stages keep a session partition whole.
     let input_guard = format!(" AND (event != '$pageview' OR (length(page_path) <= {label_cap} AND length(page_base) <= {label_cap}) OR throwIf(event = '$pageview' AND (length(page_path) > {label_cap} OR length(page_base) > {label_cap}), 'path label exceeds the 1024-byte limit; add filters') = 1) AND (length(event) <= {label_cap} OR throwIf(length(event) > {label_cap}, 'an event name exceeds the 1024-byte step label limit; add filters') = 1)");
+    // A session is one sequence. When sampling, the leaf keeps or drops whole
+    // actors, so a session that also holds a dropped actor would lose that
+    // actor's steps and the path would close across the gap. Such a session is
+    // left out entirely: it counts only when every actor in it was kept. An
+    // exact query has no sample, so it has no exclusion.
+    let complete = if crate::SamplingEstimate::from_request(insight.sampling.as_ref()).is_some() {
+        format!(
+            " AND session_id NOT IN (SELECT session_id FROM {source} WHERE ts >= {since} AND ts < {until} AND session_id != '' AND cityHash64(project_id, {identity}) % {slots} >= {kept})",
+            slots = crate::sampling::SAMPLE_SLOTS,
+            kept = crate::sampling::kept_placeholder(),
+        )
+    } else {
+        String::new()
+    };
     let pages = format!(
-        "SELECT session_id, ts, uuid, event, page_path, page_base FROM (SELECT session_id, ts, uuid, event, page_path, page_base, row_number() OVER (PARTITION BY session_id ORDER BY ts, uuid) AS step_seq FROM (SELECT session_id, ts, uuid, event, JSONExtractString(properties, '$pathname') AS page_path, {base} AS page_base FROM {source} WHERE ts >= {since} AND ts < {until} AND session_id != '' AND (event != '$pageview' OR JSONType(properties, '$pathname') = 'String'){filters}{input_guard})) WHERE step_seq <= {steps_cap} OR throwIf(step_seq > {steps_cap}, 'a session has more than 1000 steps in the window; narrow the date range or add filters') = 1"
+        "SELECT session_id, ts, uuid, event, page_path, page_base FROM (SELECT session_id, ts, uuid, event, page_path, page_base, row_number() OVER (PARTITION BY session_id ORDER BY ts, uuid) AS step_seq FROM (SELECT session_id, ts, uuid, event, JSONExtractString(properties, '$pathname') AS page_path, {base} AS page_base FROM {source} WHERE ts >= {since} AND ts < {until} AND session_id != '' AND (event != '$pageview' OR JSONType(properties, '$pathname') = 'String'){complete}{filters}{input_guard})) WHERE step_seq <= {steps_cap} OR throwIf(step_seq > {steps_cap}, 'a session has more than 1000 steps in the window; narrow the date range or add filters') = 1"
     );
     let steps = format!(
         "SELECT session_id, ts, uuid, if(event = '$pageview', {label}, event) AS step_label, if({anchor}, 1, 0) AS anchor_flag, {stop_flag} AS stop_flag FROM (\n{pages}\n)"
