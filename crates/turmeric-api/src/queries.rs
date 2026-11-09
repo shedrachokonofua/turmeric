@@ -215,32 +215,34 @@ async fn cache_key_for(
     now: chrono::DateTime<Utc>,
 ) -> Result<turmeric_query::CacheKey, turmeric_control::Error> {
     let references = turmeric_query::References::of_insight(insight).unwrap_or_default();
-    let mut definitions = turmeric_query::DefinitionVersions::default();
-    definitions.virtual_events = state
-        .control
-        .definition_versions(
-            project,
-            turmeric_control::DefinitionKind::VirtualEvents,
-            &references.virtual_events.iter().cloned().collect::<Vec<_>>(),
-        )
-        .await?;
+    let virtual_events = references.virtual_events.iter().cloned().collect::<Vec<_>>();
     let derived = references.derived.iter().cloned().collect::<Vec<_>>();
-    definitions.property_rules = state
-        .control
-        .definition_versions(
-            project,
-            turmeric_control::DefinitionKind::PropertyRules,
-            &derived,
-        )
-        .await?;
-    definitions.lookup_tables = state
-        .control
-        .definition_versions(
-            project,
-            turmeric_control::DefinitionKind::LookupTables,
-            &derived,
-        )
-        .await?;
+    let definitions = turmeric_query::DefinitionVersions {
+        virtual_events: state
+            .control
+            .definition_versions(
+                project,
+                turmeric_control::DefinitionKind::VirtualEvents,
+                &virtual_events,
+            )
+            .await?,
+        property_rules: state
+            .control
+            .definition_versions(
+                project,
+                turmeric_control::DefinitionKind::PropertyRules,
+                &derived,
+            )
+            .await?,
+        lookup_tables: state
+            .control
+            .definition_versions(
+                project,
+                turmeric_control::DefinitionKind::LookupTables,
+                &derived,
+            )
+            .await?,
+    };
     Ok(crate::query_cache::key_for(
         insight,
         project,

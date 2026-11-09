@@ -1012,11 +1012,12 @@ fn the_byte_cap_evicts_the_least_recently_used_entry() {
     let project = Uuid::new_v4();
     let marks = turmeric_control::DataMarks::default();
     let filler = json!({"value": "a".repeat(turmeric_api::query_cache::CAPACITY_BYTES / 2)});
+    let small = json!({"value": "kept"});
     let oldest = cache_key("oldest");
     let recent = cache_key("recent");
     let incoming = cache_key("incoming");
     assert!(cache.insert(&oldest, project, marks, &filler));
-    assert!(cache.insert(&recent, project, marks, &filler));
+    assert!(cache.insert(&recent, project, marks, &small));
     assert!(matches!(
         cache.get(&recent, marks),
         turmeric_api::query_cache::Lookup::Hit(_)

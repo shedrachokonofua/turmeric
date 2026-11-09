@@ -271,16 +271,19 @@ mod tests {
         let kept = key("kept");
         let evicted = key("evicted");
         let filler = json!({"value": "a".repeat(MAX_RESULT_BYTES / 2)});
+        let small = json!({"value": "kept"});
         let filler_bytes = compact_len(&filler).expect("encodes");
-        assert!(filler_bytes <= CAPACITY_BYTES && 2 * filler_bytes > CAPACITY_BYTES);
+        let small_bytes = compact_len(&small).expect("encodes");
+        assert!(filler_bytes + small_bytes <= CAPACITY_BYTES);
+        assert!(2 * filler_bytes > CAPACITY_BYTES);
         assert!(cache.insert(&evicted, project_a, marks(0), &filler));
-        assert!(cache.insert(&kept, project_a, marks(0), &filler));
+        assert!(cache.insert(&kept, project_a, marks(0), &small));
         // Touch `kept` so `evicted` is the least recent.
         assert!(matches!(cache.get(&kept, marks(0)), Lookup::Hit(_)));
         let third = key("third");
         assert!(cache.insert(&third, project_b, marks(0), &filler));
-        assert_eq!(cache.get(&evicted, marks(0)), Lookup::Miss);
         assert!(matches!(cache.get(&kept, marks(0)), Lookup::Hit(_)));
+        assert_eq!(cache.get(&evicted, marks(0)), Lookup::Miss);
         cache.invalidate(project_b);
         assert_eq!(cache.get(&third, marks(0)), Lookup::Miss);
         assert!(matches!(cache.get(&kept, marks(0)), Lookup::Hit(_)));

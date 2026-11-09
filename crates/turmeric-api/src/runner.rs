@@ -495,35 +495,37 @@ impl Runner {
     ) -> Option<turmeric_query::CacheKey> {
         self.cache.as_ref()?;
         let references = turmeric_query::References::of_insight(insight).ok()?;
-        let mut definitions = turmeric_query::DefinitionVersions::default();
-        definitions.virtual_events = self
-            .control
-            .definition_versions(
-                project_id,
-                turmeric_control::DefinitionKind::VirtualEvents,
-                &references.virtual_events.iter().cloned().collect::<Vec<_>>(),
-            )
-            .await
-            .ok()?;
+        let virtual_events = references.virtual_events.iter().cloned().collect::<Vec<_>>();
         let derived = references.derived.iter().cloned().collect::<Vec<_>>();
-        definitions.property_rules = self
-            .control
-            .definition_versions(
-                project_id,
-                turmeric_control::DefinitionKind::PropertyRules,
-                &derived,
-            )
-            .await
-            .ok()?;
-        definitions.lookup_tables = self
-            .control
-            .definition_versions(
-                project_id,
-                turmeric_control::DefinitionKind::LookupTables,
-                &derived,
-            )
-            .await
-            .ok()?;
+        let definitions = turmeric_query::DefinitionVersions {
+            virtual_events: self
+                .control
+                .definition_versions(
+                    project_id,
+                    turmeric_control::DefinitionKind::VirtualEvents,
+                    &virtual_events,
+                )
+                .await
+                .ok()?,
+            property_rules: self
+                .control
+                .definition_versions(
+                    project_id,
+                    turmeric_control::DefinitionKind::PropertyRules,
+                    &derived,
+                )
+                .await
+                .ok()?,
+            lookup_tables: self
+                .control
+                .definition_versions(
+                    project_id,
+                    turmeric_control::DefinitionKind::LookupTables,
+                    &derived,
+                )
+                .await
+                .ok()?,
+        };
         Some(crate::query_cache::key_for(
             insight,
             project_id,
