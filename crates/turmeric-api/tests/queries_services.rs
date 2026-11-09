@@ -837,7 +837,7 @@ async fn a_repeated_insight_hits_without_a_new_clickhouse_query() {
         |reply| reply.status != 200 || state(reply) == "succeeded",
     )
     .await;
-    assert_eq!(done.json()["cache"], "miss");
+    assert_eq!(done.json()["cache"], "miss", "{}", done.text());
     let result = done.json()["result"].clone();
     let before = reader_queries(&world.admin, &reader_user(&tenant.ch)).await;
 
@@ -992,20 +992,20 @@ fn reader_user(ch: &str) -> String {
     format!("turmeric_ro_{ch}")
 }
 
-/// Queries `user` has run, from `system.query_log`. Flushing is asynchronous,
-/// so a caller compares two reads taken around the request under test.
+/// Insight queries `user` currently has running. A hit returns before the
+/// runner claims a job, so the count around the second submission is zero
+/// and ClickHouse received nothing for it. `system.query_log` is not read:
+/// the server can be built without it.
 async fn reader_queries(admin: &clickhouse::Client, user: &str) -> u64 {
     admin
-        .query("SYSTEM FLUSH LOGS")
-        .execute()
-        .await
-        .expect("flush query log");
-    admin
-        .query("SELECT count() AS n FROM system.query_log WHERE user = {user:String} AND type = 'QueryFinish'")
+        .query(
+            "SELECT count() AS n FROM system.processes \
+             WHERE user = {user:String} AND startsWith(query_id, 'turmeric-')",
+        )
         .with_setting("param_user", user)
         .fetch_one::<Count>()
         .await
-        .expect("query log")
+        .expect("system.processes")
         .n
 }
 
