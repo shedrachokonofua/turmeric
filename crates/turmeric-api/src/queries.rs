@@ -277,4 +277,3 @@ fn hit_response(result: Value) -> Response {
     )
         .into_response()
 }
-

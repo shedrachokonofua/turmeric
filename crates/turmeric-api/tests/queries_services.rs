@@ -889,12 +889,9 @@ async fn a_late_event_and_a_definition_change_miss() {
         .await
         .expect("late mark");
     let late = submit(&server, &tenant, &insight).await;
-    let late = await_job(
-        &server,
-        &job_path(&tenant, &late),
-        &tenant.token,
-        |reply| state(reply) == "succeeded",
-    )
+    let late = await_job(&server, &job_path(&tenant, &late), &tenant.token, |reply| {
+        state(reply) == "succeeded"
+    })
     .await;
     assert_eq!(late.json()["cache"], "miss");
     assert_ne!(
