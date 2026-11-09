@@ -456,11 +456,12 @@ mod tests {
         let mut state = CacheState::default();
         let ttl = Duration::from_secs(60);
         let start = Instant::now();
-        let kept = Uuid::new_v4();
-        let refreshed = Uuid::new_v4();
-        // Fill the positive map. `kept` is the oldest; `refreshed` is next.
-        state.insert_positive_at("kept".into(), verification(kept), ttl, start);
-        state.insert_positive_at("refreshed".into(), verification(refreshed), ttl, start);
+        let refreshed_id = Uuid::new_v4();
+        let second_id = Uuid::new_v4();
+        // `refreshed` is the oldest slot. The old queue left a refresh there,
+        // so the next newcomer evicted it and kept `second`.
+        state.insert_positive_at("refreshed".into(), verification(refreshed_id), ttl, start);
+        state.insert_positive_at("second".into(), verification(second_id), ttl, start);
         for index in 0..POSITIVE_CAPACITY - 2 {
             state.insert_positive_at(
                 format!("other-{index}"),
@@ -471,18 +472,18 @@ mod tests {
         }
         assert_eq!(state.positive.len(), POSITIVE_CAPACITY);
 
-        // Refreshing a resident key must not evict anyone, and its new expiry
-        // makes it newer than `kept`.
+        // Refreshing a resident key must not evict anyone. Its new expiry is
+        // later than every entry that still carries `start`.
         let later = start + Duration::from_secs(30);
-        state.insert_positive_at("refreshed".into(), verification(refreshed), ttl, later);
+        state.insert_positive_at("refreshed".into(), verification(refreshed_id), ttl, later);
         assert_eq!(state.positive.len(), POSITIVE_CAPACITY);
         assert_eq!(
             state
-                .get_at("kept", later)
-                .expect("kept stays")
+                .get_at("second", later)
+                .expect("second stays through the refresh")
                 .expect("positive")
                 .id,
-            kept
+            second_id
         );
         assert_eq!(
             state
@@ -490,17 +491,22 @@ mod tests {
                 .expect("refreshed stays")
                 .expect("positive")
                 .id,
-            refreshed
+            refreshed_id
         );
         assert_index_bounded(&state);
 
-        // One new key evicts `kept` (earliest expiry) and leaves the refresh.
+        // One new key evicts `second`, the earliest expiry left. A refresh
+        // that kept its old slot would be evicted instead, and `second`
+        // would survive.
         state.insert_positive_at("newcomer".into(), verification(Uuid::new_v4()), ttl, later);
         assert!(
-            state.get_at("kept", later).is_none(),
-            "oldest expiry leaves"
+            state.get_at("second", later).is_none(),
+            "the unrefreshed expiry leaves"
         );
-        assert!(state.get_at("refreshed", later).is_some());
+        assert!(
+            state.get_at("refreshed", later).is_some(),
+            "the refreshed entry is newer than second"
+        );
         assert!(state.get_at("newcomer", later).is_some());
         assert_eq!(state.positive.len(), POSITIVE_CAPACITY);
         assert_index_bounded(&state);
