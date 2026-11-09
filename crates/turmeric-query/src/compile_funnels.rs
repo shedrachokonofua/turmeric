@@ -1211,7 +1211,7 @@ fn strict_fold_transition(steps: usize, held: bool, event_breakdown: bool) -> St
         "CAST(NULL AS Nullable(String))".to_owned()
     };
     let dimension_expr = if event_breakdown {
-        let field = 2 + usize::from(held) + 1;
+        let field = 3 + usize::from(held);
         format!("tupleElement(event, {field})")
     } else {
         "''".to_owned()
@@ -1262,7 +1262,7 @@ fn strict_exclusion_mask(
     held: bool,
     event_breakdown: bool,
 ) -> String {
-    let base = 3 + usize::from(held) + usize::from(event_breakdown);
+    let base = 2 + usize::from(held) + usize::from(event_breakdown);
     exclusions
         .iter()
         .enumerate()
