@@ -303,7 +303,9 @@ fn seed_row(project: &str, id: u128, event: &Ev) -> Seed {
         client_ts: ts,
         sent_at: ts,
         received_at: ts,
-        properties: json!({"n": event.n, "x": x_value(event.n), "$pathname": format!("/{}", event.event)}).to_string(),
+        properties:
+            json!({"n": event.n, "x": x_value(event.n), "$pathname": format!("/{}", event.event)})
+                .to_string(),
         person_properties: "{}".to_owned(),
         groups: std::collections::BTreeMap::new(),
         release: String::new(),
@@ -737,9 +739,9 @@ fn complete_sessions(events: &[Ev], kept: &BTreeSet<String>) -> BTreeSet<String>
         if !kept.contains(event.actor()) {
             continue;
         }
-        let mixed = events.iter().any(|other| {
-            other.session == event.session && !kept.contains(other.actor())
-        });
+        let mixed = events
+            .iter()
+            .any(|other| other.session == event.session && !kept.contains(other.actor()));
         if !mixed {
             out.insert(event.session.clone());
         }
@@ -782,20 +784,33 @@ fn expect_paths(nodes: &[PathNode], edges: &[PathEdge], events: &[Ev], kept: &BT
                 node.1 += 1;
             } else if index < 2 {
                 *edge_counts
-                    .entry((index as u32, (*label).to_owned(), labels[index + 1].to_owned()))
+                    .entry((
+                        index as u32,
+                        (*label).to_owned(),
+                        labels[index + 1].to_owned(),
+                    ))
                     .or_insert(0) += 1;
             }
         }
     }
     let got_nodes: BTreeMap<(u32, String), (u64, u64)> = nodes
         .iter()
-        .map(|node| ((node.index, node.label.clone()), (node.sessions, node.drop_off)))
+        .map(|node| {
+            (
+                (node.index, node.label.clone()),
+                (node.sessions, node.drop_off),
+            )
+        })
         .collect();
     let got_edges: BTreeMap<(u32, String, String), u64> = edges
         .iter()
         .map(|edge| {
             (
-                (edge.source.index, edge.source.label.clone(), edge.target.label.clone()),
+                (
+                    edge.source.index,
+                    edge.source.label.clone(),
+                    edge.target.label.clone(),
+                ),
                 edge.sessions,
             )
         })

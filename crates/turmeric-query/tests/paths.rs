@@ -347,7 +347,11 @@ fn unsupported_options_fail_explicitly() {
     assert_eq!(feature(accounts), "test account filtering");
     let mut exact = base();
     exact["sampling"] = json!({"factor": 1});
-    compile(&serde_json::from_value(exact).unwrap(), context("project-a")).unwrap();
+    compile(
+        &serde_json::from_value(exact).unwrap(),
+        context("project-a"),
+    )
+    .unwrap();
     let mut limited = base();
     limited["limit"] = json!({"n": 3, "other": "other"});
     assert_eq!(feature(limited), "top-N paths");
@@ -1699,11 +1703,12 @@ async fn sampled_paths_keep_a_mixed_session_whole_and_do_not_scale() {
             .unwrap();
     }
 
-    let page_as = |project: &str, session: &str, uuid: u128, person: &str, path: &str, offset: i64| {
-        let mut row = page(project, session, uuid, path, offset);
-        row.distinct_id = person.to_owned();
-        row
-    };
+    let page_as =
+        |project: &str, session: &str, uuid: u128, person: &str, path: &str, offset: i64| {
+            let mut row = page(project, session, uuid, path, offset);
+            row.distinct_id = person.to_owned();
+            row
+        };
     // `whole` is one kept actor: /a -> /b -> /c. `shared` puts the dropped
     // actor's /b between the kept actor's /a and /c. `anon` has no distinct id,
     // so its two pageviews are the empty identity, kept here as one actor.
@@ -1724,7 +1729,10 @@ async fn sampled_paths_keep_a_mixed_session_whole_and_do_not_scale() {
     let mut sampled = insight(forward(url("/a"), 2), json!([]));
     sampled.sampling = Some(turmeric_query::Sampling { factor });
     let result = run(&sampled, &project, &reader).await;
-    let estimate = result.sampling.clone().expect("a sampled path carries its estimate");
+    let estimate = result
+        .sampling
+        .clone()
+        .expect("a sampled path carries its estimate");
     assert_eq!(estimate.method, "actor");
     assert_eq!(estimate.kept_slots, kept_slots);
     // Two complete sessions, counted once each. The shared session is absent:
@@ -1738,10 +1746,7 @@ async fn sampled_paths_keep_a_mixed_session_whole_and_do_not_scale() {
                 node(1, "/b", 2, 1),
                 node(2, "/c", 1, 0),
             ],
-            edges: vec![
-                edge((0, "/a"), (1, "/b"), 2),
-                edge((1, "/b"), (2, "/c"), 1),
-            ],
+            edges: vec![edge((0, "/a"), (1, "/b"), 2), edge((1, "/b"), (2, "/c"), 1),],
             sampling: Some(estimate.clone()),
         }
     );
@@ -1760,10 +1765,7 @@ async fn sampled_paths_keep_a_mixed_session_whole_and_do_not_scale() {
                 node(1, "/b", 3, 1),
                 node(2, "/c", 2, 0),
             ],
-            edges: vec![
-                edge((0, "/a"), (1, "/b"), 3),
-                edge((1, "/b"), (2, "/c"), 2),
-            ],
+            edges: vec![edge((0, "/a"), (1, "/b"), 3), edge((1, "/b"), (2, "/c"), 2),],
             sampling: None,
         }
     );
@@ -1775,11 +1777,12 @@ async fn sampled_paths_keep_a_mixed_session_whole_and_do_not_scale() {
     assert_eq!(
         run(&reversed, &project, &reader).await,
         PathsResult {
-            nodes: vec![node(0, "/c", 1, 0), node(1, "/b", 1, 0), node(2, "/a", 1, 1)],
-            edges: vec![
-                edge((0, "/c"), (1, "/b"), 1),
-                edge((1, "/b"), (2, "/a"), 1),
+            nodes: vec![
+                node(0, "/c", 1, 0),
+                node(1, "/b", 1, 0),
+                node(2, "/a", 1, 1)
             ],
+            edges: vec![edge((0, "/c"), (1, "/b"), 1), edge((1, "/b"), (2, "/a"), 1),],
             sampling: Some(estimate),
         }
     );
