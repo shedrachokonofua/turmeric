@@ -229,7 +229,11 @@ fn unsupported_funnel_options_fail_explicitly() {
         // Strict matches a repeated label. One occurrence still fills one
         // sequential position, so the shape compiles instead of hiding behind
         // the temporary ordered guard.
-        compile(&insight(steps, "strict", 1, "minute", SINCE, UNTIL), context("project-a")).unwrap();
+        compile(
+            &insight(steps, "strict", 1, "minute", SINCE, UNTIL),
+            context("project-a"),
+        )
+        .unwrap();
     }
 }
 
@@ -1930,13 +1934,61 @@ async fn real_clickhouse_strict_recurring_and_overlapping_steps() {
         seeded(&project, "aab", 13, "B", 20, &json!({"plan": "two"}), &none),
         // Failed [A, B], then a converting attempt. The abandoned entry must
         // not supply the timestamp or the breakdown.
-        seeded(&project, "retry", 21, "A", 0, &json!({"plan": "stale", "acct": "old"}), &none),
-        seeded(&project, "retry", 22, "B", 10, &json!({"plan": "stale", "acct": "old"}), &none),
+        seeded(
+            &project,
+            "retry",
+            21,
+            "A",
+            0,
+            &json!({"plan": "stale", "acct": "old"}),
+            &none,
+        ),
+        seeded(
+            &project,
+            "retry",
+            22,
+            "B",
+            10,
+            &json!({"plan": "stale", "acct": "old"}),
+            &none,
+        ),
         seeded(&project, "retry", 23, "X", 15, &none, &none),
-        seeded(&project, "retry", 24, "A", 40, &json!({"plan": "fresh", "acct": "new"}), &none),
-        seeded(&project, "retry", 25, "B", 50, &json!({"plan": "fresh", "acct": "new"}), &none),
-        seeded(&project, "retry", 26, "A", 60, &json!({"plan": "fresh", "acct": "new"}), &none),
-        seeded(&project, "retry", 27, "C", 70, &json!({"plan": "fresh", "acct": "new"}), &none),
+        seeded(
+            &project,
+            "retry",
+            24,
+            "A",
+            40,
+            &json!({"plan": "fresh", "acct": "new"}),
+            &none,
+        ),
+        seeded(
+            &project,
+            "retry",
+            25,
+            "B",
+            50,
+            &json!({"plan": "fresh", "acct": "new"}),
+            &none,
+        ),
+        seeded(
+            &project,
+            "retry",
+            26,
+            "A",
+            60,
+            &json!({"plan": "fresh", "acct": "new"}),
+            &none,
+        ),
+        seeded(
+            &project,
+            "retry",
+            27,
+            "C",
+            70,
+            &json!({"plan": "fresh", "acct": "new"}),
+            &none,
+        ),
         // [A, B, C, B, D] against [A, B, C, D] stops at C. The repeated B is
         // not the expected D, and the following D belongs to no open chain.
         seeded(&project, "back", 31, "A", 0, &none, &none),
@@ -1954,11 +2006,35 @@ async fn real_clickhouse_strict_recurring_and_overlapping_steps() {
         seeded(&project, "window", 51, "A", 0, &none, &none),
         seeded(&project, "window", 52, "B", 10, &none, &none),
         seeded(&project, "window", 53, "A", 70, &none, &none),
-        // 59s is inside. The exclusion in that gap drops the conversion.
-        seeded(&project, "inside", 61, "A", 0, &json!({"acct": "held"}), &none),
-        seeded(&project, "inside", 62, "B", 10, &json!({"acct": "held"}), &none),
+        // 59s is inside the window. The later X breaks the chain before that A.
+        seeded(
+            &project,
+            "inside",
+            61,
+            "A",
+            0,
+            &json!({"acct": "held"}),
+            &none,
+        ),
+        seeded(
+            &project,
+            "inside",
+            62,
+            "B",
+            10,
+            &json!({"acct": "held"}),
+            &none,
+        ),
         seeded(&project, "inside", 63, "X", 20, &none, &none),
-        seeded(&project, "inside", 64, "A", 59, &json!({"acct": "held"}), &none),
+        seeded(
+            &project,
+            "inside",
+            64,
+            "A",
+            59,
+            &json!({"acct": "held"}),
+            &none,
+        ),
         // Same second, reverse UUID: step order still converts A then A.
         seeded(&project, "tie", 72, "A", 0, &json!({"plan": "tie"}), &none),
         seeded(&project, "tie", 71, "A", 0, &json!({"plan": "tie"}), &none),
@@ -2014,14 +2090,27 @@ async fn real_clickhouse_strict_recurring_and_overlapping_steps() {
     // the missing-plan conversion. back, clean, window and inside reach B.
     // aab restarts on its second A and reaches B. tie and gap stop at entry.
     assert_eq!(
-        group_for(&groups, &BreakdownDimension::Value { value: json!("one") }),
+        group_for(
+            &groups,
+            &BreakdownDimension::Value {
+                value: json!("one")
+            }
+        ),
         [1, 1, 1, 1]
     );
     assert_eq!(
-        group_for(&groups, &BreakdownDimension::Value { value: json!("fresh") }),
+        group_for(
+            &groups,
+            &BreakdownDimension::Value {
+                value: json!("fresh")
+            }
+        ),
         [1, 1, 1, 1]
     );
-    assert_eq!(group_for(&groups, &BreakdownDimension::Missing), [6, 5, 1, 1]);
+    assert_eq!(
+        group_for(&groups, &BreakdownDimension::Missing),
+        [6, 5, 1, 1]
+    );
     let totals: Vec<u64> = (0..4)
         .map(|step| groups.iter().map(|(_, counts)| counts[step]).sum())
         .collect();
@@ -2100,10 +2189,7 @@ async fn real_clickhouse_strict_recurring_and_overlapping_steps() {
 
     let isolated = run(&recur, &other, &other_reader).await;
     assert_eq!(
-        group_for(
-            &grouped(&isolated),
-            &BreakdownDimension::Missing
-        ),
+        group_for(&grouped(&isolated), &BreakdownDimension::Missing),
         [1, 1, 1, 1]
     );
 
@@ -2113,10 +2199,42 @@ async fn real_clickhouse_strict_recurring_and_overlapping_steps() {
     seed(
         &admin,
         &[
-            seeded(&merged_project, "anon", 201, "A", 0, &none, &json!({"plan": "paid"})),
-            seeded(&merged_project, "anon", 202, "B", 10, &none, &json!({"plan": "paid"})),
-            seeded(&merged_project, "identified", 203, "A", 20, &none, &json!({"plan": "paid"})),
-            seeded(&merged_project, "identified", 204, "C", 30, &none, &json!({"plan": "paid"})),
+            seeded(
+                &merged_project,
+                "anon",
+                201,
+                "A",
+                0,
+                &none,
+                &json!({"plan": "paid"}),
+            ),
+            seeded(
+                &merged_project,
+                "anon",
+                202,
+                "B",
+                10,
+                &none,
+                &json!({"plan": "paid"}),
+            ),
+            seeded(
+                &merged_project,
+                "identified",
+                203,
+                "A",
+                20,
+                &none,
+                &json!({"plan": "paid"}),
+            ),
+            seeded(
+                &merged_project,
+                "identified",
+                204,
+                "C",
+                30,
+                &none,
+                &json!({"plan": "paid"}),
+            ),
         ],
     )
     .await;
@@ -2450,7 +2568,15 @@ fn overlapping_definition_steps_are_unsupported() {
             {"source": "event", "name": "B"}
         ]),
     ] {
-        let ordered = funnel_document(steps.clone(), "ordered", 1, "minute", SINCE, UNTIL, json!({}));
+        let ordered = funnel_document(
+            steps.clone(),
+            "ordered",
+            1,
+            "minute",
+            SINCE,
+            UNTIL,
+            json!({}),
+        );
         assert!(matches!(
             compile_with(&ordered, context("project-a"), &signup),
             Err(InsightError::Unsupported { feature })
