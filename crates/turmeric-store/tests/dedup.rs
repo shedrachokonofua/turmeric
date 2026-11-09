@@ -905,6 +905,23 @@ async fn starting_the_writer_updates_an_existing_consumer_to_its_settings() {
         .expect("writer task joins")
         .expect("writer exits cleanly");
     assert_eq!(filter, expected);
+    // The converged filter is the production wildcard. Left in place, this
+    // durable pull keeps acking every project's events after the process
+    // exits, so the next run in the same NATS stores nothing.
+    stream
+        .delete_consumer(&consumer_name)
+        .await
+        .expect("deletes the converged consumer");
+    let mut names = stream.consumer_names();
+    while let Some(found) = names.next().await {
+        let found = found.expect("lists consumers");
+        if found.starts_with(&format!("{consumer_name}-")) {
+            stream
+                .delete_consumer(&found)
+                .await
+                .expect("deletes a generation consumer");
+        }
+    }
 }
 
 #[tokio::test]
