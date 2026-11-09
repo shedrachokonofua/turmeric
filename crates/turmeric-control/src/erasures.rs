@@ -449,6 +449,21 @@ impl Control {
         }
         Ok(())
     }
+    /// Records an attempt's error without ending the request. The lease stays
+    /// held; recovery retries it. The detail is bounded and secret-free.
+    pub async fn note_erasure_error(&self, id: Uuid, error: &str) -> Result<()> {
+        let error: String = error.chars().take(256).collect();
+        sqlx::query(
+            "UPDATE erasures SET counts = counts || jsonb_build_object('last_error', $2::text), \
+             updated_at = now() WHERE id = $1 AND state = 'running'",
+        )
+        .bind(id)
+        .bind(error)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
 
 
     /// Marks the request failed. `error` is a bounded, secret-free detail.
