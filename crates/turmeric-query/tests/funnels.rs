@@ -229,7 +229,7 @@ fn unsupported_funnel_options_fail_explicitly() {
         // Strict matches a repeated label. One occurrence still fills one
         // sequential position, so the shape compiles instead of hiding behind
         // the temporary ordered guard.
-        compile(&insight(steps, "strict", 1, "minute", SINCE, UNTIL)).unwrap();
+        compile(&insight(steps, "strict", 1, "minute", SINCE, UNTIL), context("project-a")).unwrap();
     }
 }
 
@@ -2201,7 +2201,7 @@ async fn real_clickhouse_strict_recurring_and_overlapping_steps() {
     // is the whole result.
     let (sample_project, sample_reader) = provision(&admin, &url, "funnel-strict-sample").await;
     let factor = 0.5;
-    let kept_slots = ((factor * 1_000_000.0).round() as u64).clamp(1, 999_999);
+    let kept_slots = ((factor * 1_000_000.0_f64).round() as u64).clamp(1, 999_999);
     let mut sampled_rows = Vec::new();
     let mut kept_converters = 0_u64;
     let mut kept_entrants = 0_u64;
