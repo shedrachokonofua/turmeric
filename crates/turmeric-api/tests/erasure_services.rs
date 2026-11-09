@@ -273,12 +273,20 @@ struct VitalInsert {
     expire_at: chrono::DateTime<Utc>,
 }
 
-async fn insert_one<T: serde::Serialize + clickhouse::Row>(
-    ch: &clickhouse::Client,
-    table: &str,
-    row: &T,
-) {
-    let mut insert = ch.insert_unescaped::<T>(table).await.unwrap();
+async fn insert_network(ch: &clickhouse::Client, row: &NetworkInsert) {
+    let mut insert = ch.insert_unescaped::<NetworkInsert>("turmeric.network").await.unwrap();
+    insert.write(row).await.unwrap();
+    insert.end().await.unwrap();
+}
+
+async fn insert_error(ch: &clickhouse::Client, row: &ErrorInsert) {
+    let mut insert = ch.insert_unescaped::<ErrorInsert>("turmeric.errors").await.unwrap();
+    insert.write(row).await.unwrap();
+    insert.end().await.unwrap();
+}
+
+async fn insert_vital(ch: &clickhouse::Client, row: &VitalInsert) {
+    let mut insert = ch.insert_unescaped::<VitalInsert>("turmeric.vitals").await.unwrap();
     insert.write(row).await.unwrap();
     insert.end().await.unwrap();
 }
@@ -346,9 +354,8 @@ async fn erasure_removes_one_project_and_resumes() {
     }
     let now = Utc::now();
     let expire = now + chrono::TimeDelta::days(30);
-    insert_one(
+    insert_network(
         &ch,
-        "turmeric.network",
         &NetworkInsert {
             project_id: a.ch.clone(),
             uuid: Uuid::new_v4(),
@@ -374,9 +381,8 @@ async fn erasure_removes_one_project_and_resumes() {
         },
     )
     .await;
-    insert_one(
+    insert_error(
         &ch,
-        "turmeric.errors",
         &ErrorInsert {
             project_id: a.ch.clone(),
             uuid: Uuid::new_v4(),
@@ -398,9 +404,8 @@ async fn erasure_removes_one_project_and_resumes() {
         },
     )
     .await;
-    insert_one(
+    insert_vital(
         &ch,
-        "turmeric.vitals",
         &VitalInsert {
             project_id: a.ch.clone(),
             uuid: Uuid::new_v4(),
