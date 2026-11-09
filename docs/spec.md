@@ -1955,8 +1955,9 @@ Real-service acceptance for this path lives in `crates/turmeric-api/tests/defini
   `008_sql_scope.sql`). It runs as that project's ClickHouse user from the same
   mounted `ReaderFactory` as every other project read, never the writer, and it
   does not mint, store or rotate a password. Read-only is the `turmeric_ro`
-  profile's `readonly = 1`: an `INSERT`, `ALTER` or `SETTINGS` change is
-  ClickHouse code 164 and comes back as a 400 problem with code `readonly`.
+  profile's `readonly = 1`. An `ALTER` or `SETTINGS` change is ClickHouse code
+  164, and an `INSERT` the reader was never granted is code 497. Both come back
+  as a 400 problem with code `readonly`.
   The route itself only rejects an empty body and more than one statement. The
   profile's limits surface as RFC 9457 problems: `timeout` (159, 422),
   `too_many_rows` (158 or 396, 422), `memory_limit` (241, 422) and `quota`

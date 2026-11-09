@@ -294,9 +294,10 @@ fn classify(body: &str) -> SqlClass {
         .and_then(|rest| rest.split(['.', ' ', ':']).next())
         .unwrap_or("");
     match code {
-        // readonly=1 refuses a write, a setting change, and a multi-statement
-        // that is not a pure select. ClickHouse, not this parser, decides.
-        "164" => SqlClass {
+        // readonly=1 refuses a setting change (164). An INSERT the reader was
+        // never granted is 497 before the profile is consulted. Both are the
+        // reader's read-only refusal; ClickHouse, not this parser, decides.
+        "164" | "497" => SqlClass {
             code: "readonly",
             title: "Read-only query required",
             status: StatusCode::BAD_REQUEST,
