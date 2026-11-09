@@ -109,7 +109,9 @@ fn app(control: Control, clickhouse: clickhouse::Client, objects: Storage) -> ax
         readers: None,
         metrics: turmeric_telemetry::Metrics::in_memory(),
         objects: Some(objects),
-        kek_lookup: Some(Arc::new(|kid: &str| (kid == "rk1").then_some(KEK_KEY))),
+        kek_lookup: Some(
+            Arc::new(|kid: &str| (kid == "rk1").then_some(KEK_KEY)) as turmeric_protocol::replay::KekLookup
+        ),
         nats: None,
         erasure_start: 0,
         erasure_end: 24 * 60,
@@ -271,12 +273,12 @@ struct VitalInsert {
     expire_at: chrono::DateTime<Utc>,
 }
 
-async fn write_row<T: clickhouse::Row + serde::Serialize>(
+async fn insert_one<T: serde::Serialize + clickhouse::Row>(
     ch: &clickhouse::Client,
     table: &str,
     row: &T,
 ) {
-    let mut insert = ch.insert_unescaped::<T>(table).await.unwrap();
+    let mut insert = ch.insert_unescaped(table).await.unwrap();
     insert.write(row).await.unwrap();
     insert.end().await.unwrap();
 }
@@ -344,7 +346,7 @@ async fn erasure_removes_one_project_and_resumes() {
     }
     let now = Utc::now();
     let expire = now + chrono::TimeDelta::days(30);
-    write_row(
+    insert_one(
         &ch,
         "turmeric.network",
         &NetworkInsert {
@@ -372,7 +374,7 @@ async fn erasure_removes_one_project_and_resumes() {
         },
     )
     .await;
-    write_row(
+    insert_one(
         &ch,
         "turmeric.errors",
         &ErrorInsert {
@@ -396,7 +398,7 @@ async fn erasure_removes_one_project_and_resumes() {
         },
     )
     .await;
-    write_row(
+    insert_one(
         &ch,
         "turmeric.vitals",
         &VitalInsert {
@@ -426,7 +428,8 @@ async fn erasure_removes_one_project_and_resumes() {
         kid: "rk1".into(),
         key: KEK_KEY,
     };
-    let lookup = Arc::new(|kid: &str| (kid == "rk1").then_some(KEK_KEY));
+    let lookup: turmeric_protocol::replay::KekLookup =
+        Arc::new(|kid: &str| (kid == "rk1").then_some(KEK_KEY));
     let opened = replay::open_session(&storage, &a.ch, &session, &active, &lookup)
         .await
         .unwrap();
