@@ -33,3 +33,5 @@ fn main() {
     eprintln!("depth {depth} min {min} at {at} len {}", sql.len());
     let from = at.saturating_sub(120);
     eprintln!("around: {}", &sql[from..at.saturating_add(40).min(sql.len())]);
+    println!("{sql}");
+}
