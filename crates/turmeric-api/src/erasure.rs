@@ -355,21 +355,13 @@ impl Runner {
                  WHERE project_id = ? AND distinct_id IN ({placeholders}) AND session_id != '' \
                  UNION DISTINCT \
                  SELECT DISTINCT session_id FROM turmeric.vitals \
-                 WHERE project_id = ? AND distinct_id IN ({placeholders}) AND session_id != '' \
-                 UNION DISTINCT \
-                 SELECT DISTINCT session_id FROM turmeric.replay_index \
-                 WHERE project_id = ? AND session_id IN ( \
-                     SELECT session_id FROM turmeric.events \
-                     WHERE project_id = ? AND distinct_id IN ({placeholders}) AND session_id != '' \
-                 )"
+                 WHERE project_id = ? AND distinct_id IN ({placeholders}) AND session_id != ''"
             );
             let mut query = self.writer.query(&sql);
-            // events, network, errors, vitals, replay_index, and the replay
-            // arm's inner events scan: six project binds, five id lists.
-            for _ in 0..6 {
+            for _ in 0..4 {
                 query = query.bind(project);
             }
-            for _ in 0..5 {
+            for _ in 0..4 {
                 for id in chunk {
                     query = query.bind(id.as_str());
                 }

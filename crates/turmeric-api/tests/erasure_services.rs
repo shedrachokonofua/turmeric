@@ -505,6 +505,7 @@ async fn erasure_removes_one_project_and_resumes() {
             .await;
     });
     let mut saw_events = false;
+    let mut last = serde_json::Value::Null;
     for _ in 0..50 {
         let (status, body) = send(
             &app,
@@ -515,13 +516,14 @@ async fn erasure_removes_one_project_and_resumes() {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        if body["phase"] == "events" || body["state"] == "done" {
-            saw_events = true;
+        last = body;
+        if last["phase"] == "events" || last["state"] == "done" || last["state"] == "failed" {
+            saw_events = last["state"] != "failed";
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert!(saw_events, "replay phase did not finish");
+    assert!(saw_events, "replay phase did not finish: {last}");
     let loaded = replay::load_chunk(&storage, &a.ch, &session, "00000000-chunk", &lookup).await;
     assert!(
         matches!(loaded, Err(turmeric_objects::replay::ReplayError::Crypto(_))),
