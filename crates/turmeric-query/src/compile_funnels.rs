@@ -1096,15 +1096,6 @@ fn ordered_rows(
     }
 }
 
-/// Strict walks one ordered history. The next expected step consumes the
-/// first matching occurrence inside the attempt window; any other row breaks
-/// the chain, and the next entry starts another attempt. A repeated entry
-/// therefore continues a live chain only when it is the expected step. One
-/// event fills one position: its step index is the lowest matching predicate,
-/// the same order an equal-second `windowFunnel` uses. The winning chain is
-/// the farthest level and, on a tie, the earliest entry second. History order
-/// is whole second, then step index, then UUID.
-
 /// Events in canonical order, with one flag per step predicate. Strict keeps
 /// non-matching rows: an unrelated event between two steps breaks the chain.
 fn strict_event_scan(
@@ -1128,10 +1119,12 @@ fn strict_event_scan(
     )
 }
 
-/// The winning strict chain of one person: farthest level, then earliest
-/// entry second. `step_at[k]` is that chain's matched second of step `k`, or
-/// zero when the chain never reached it. `hold_at` and `entry_dim` are
-/// present only when the caller asked for them.
+/// The winning strict chain of one person. Each event carries one flag per
+/// step. The expected flag consumes the event even when an earlier step would
+/// also match, and any other event closes the chain. The kept chain is the
+/// farthest level and, on a tie, the earliest entry second. `step_at[k]` is
+/// that chain's matched second of step `k`, or zero when it never reached it.
+/// `hold_at` and `entry_dim` are present only when the caller asked for them.
 fn strict_chain_sql(
     steps: &[StepQuery],
     held: bool,
