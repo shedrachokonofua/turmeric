@@ -457,7 +457,6 @@ impl Runner {
                 }
                 self.finish_error(&text)
             }
-
         }
     }
     async fn finish_measured(
@@ -510,7 +509,6 @@ impl Runner {
             cancelled,
         })
     }
-
 
     fn fail(&self, problem: QueryProblem) -> AttemptEnd {
         AttemptEnd::Finished(Finished {
