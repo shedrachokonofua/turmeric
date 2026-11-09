@@ -919,7 +919,10 @@ async fn raw_sql_runs_as_the_project_reader() {
         r#"{"sql":"SELECT count() AS n FROM turmeric.events"}"#,
     )
     .await;
-    assert_eq!(foreign.status, 404, "a pinned token cannot read another project");
+    assert_eq!(
+        foreign.status, 404,
+        "a pinned token cannot read another project"
+    );
 
     let still = send(
         server.addr,
@@ -930,6 +933,10 @@ async fn raw_sql_runs_as_the_project_reader() {
     )
     .await;
     assert_eq!(still.status, 200, "{}", still.text());
-    assert_eq!(still.json()["rows"][0]["n"], "3", "the refused insert wrote nothing");
+    assert_eq!(
+        still.json()["rows"][0]["n"],
+        "3",
+        "the refused insert wrote nothing"
+    );
     server.finish().await;
 }

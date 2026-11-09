@@ -7,11 +7,11 @@ mod definitions;
 pub mod edge;
 pub mod events;
 mod queries;
-mod sql;
 pub mod replay;
 mod replay_shred;
 pub mod runner;
 pub mod sourcemaps;
+mod sql;
 
 use std::future::Future;
 use std::net::SocketAddr;

@@ -69,10 +69,7 @@ async fn execute(
             // The exception text can echo the statement. Classify it, then
             // log only the class, never the body.
             let class = classify(&error);
-            tracing::warn!(
-                class = class.code,
-                "api: raw sql refused by clickhouse"
-            );
+            tracing::warn!(class = class.code, "api: raw sql refused by clickhouse");
             state.metrics.record_sql(started.elapsed(), class.code);
             Ok(problem_document(
                 class.status,
@@ -86,9 +83,7 @@ async fn execute(
             ))
         }
         Err(SqlFailure::Problem(problem)) => {
-            state
-                .metrics
-                .record_sql(started.elapsed(), "query_failed");
+            state.metrics.record_sql(started.elapsed(), "query_failed");
             Err(problem)
         }
     };
@@ -183,14 +178,11 @@ fn single_statement(sql: &str) -> bool {
             }
             b'$' => {
                 let rest = &sql[index..];
-                let end = rest[1..]
-                    .find('$')
-                    .map(|offset| offset + 1)
-                    .filter(|end| {
-                        rest[1..*end]
-                            .bytes()
-                            .all(|item| item.is_ascii_alphanumeric() || item == b'_')
-                    });
+                let end = rest[1..].find('$').map(|offset| offset + 1).filter(|end| {
+                    rest[1..*end]
+                        .bytes()
+                        .all(|item| item.is_ascii_alphanumeric() || item == b'_')
+                });
                 match end {
                     Some(end) => {
                         dollar = Some(&rest[..=end]);
@@ -219,7 +211,6 @@ fn single_statement(sql: &str) -> bool {
     }
     true
 }
-
 
 enum SqlFailure {
     ClickHouse(String),
@@ -263,10 +254,12 @@ async fn run(reader: &clickhouse::Client, statement: &str) -> Result<Value, SqlF
             "Code: 396. DB::Exception: Limit for result exceeded".to_owned(),
         ));
     }
-    let columns: Vec<Value> = names.into_iter().map(|name| json!({"name": name})).collect();
+    let columns: Vec<Value> = names
+        .into_iter()
+        .map(|name| json!({"name": name}))
+        .collect();
     Ok(json!({ "columns": columns, "rows": rows }))
 }
-
 
 fn clickhouse_failure(error: clickhouse::error::Error) -> SqlFailure {
     match error {
