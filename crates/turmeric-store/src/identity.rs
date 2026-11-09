@@ -25,6 +25,7 @@ fn placeholder(id: &str) -> bool {
 struct Mapping {
     distinct_id: String,
     person_id: String,
+    version: u64,
     #[serde(with = "clickhouse::serde::chrono::datetime")]
     expire_at: DateTime<Utc>,
 }
@@ -418,6 +419,7 @@ pub async fn erase_mappings(
     }
     let stored = live.iter().map(|mapping| mapping.version).max().unwrap_or(0);
     let version = u64::try_from(Utc::now().timestamp_micros())?.max(stored.saturating_add(1));
+    let expire_at = Utc::now().with_nanosecond(0).unwrap_or_else(Utc::now);
     let mut insert = client
         .insert_unescaped::<Row<'_>>("turmeric.person_distinct_id")
         .await?
