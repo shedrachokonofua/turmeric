@@ -881,8 +881,9 @@ async fn a_late_event_and_a_definition_change_miss() {
     .await;
     let cached = done.json()["result"].clone();
 
-    // Older than the seeded row, so a max-timestamp watermark would not move.
-    seed_one(&world.admin, &tenant.ch, "2026-01-01 00:00:00").await;
+    // Earlier than the seeded row, still inside the absolute window, so a
+    // watermark of the maximum timestamp would not move and the total does.
+    seed_one(&world.admin, &tenant.ch, "2026-03-29 00:00:00").await;
     world
         .control
         .advance_data_mark(tenant.id, turmeric_control::DataMark::Events)
