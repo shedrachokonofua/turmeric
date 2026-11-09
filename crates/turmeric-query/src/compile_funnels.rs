@@ -1241,7 +1241,7 @@ fn strict_fold_transition(steps: usize, held: bool, event_breakdown: bool) -> St
         "state.4".to_owned()
     };
     let dimension = if event_breakdown {
-        format!("if({continues}, state.5, if({restarts}, {dimension_expr}, ''))")
+        format!("if({continues} AND state.1 != toUInt16(0), state.5, if({restarts}, {dimension_expr}, ''))")
     } else {
         "state.5".to_owned()
     };
