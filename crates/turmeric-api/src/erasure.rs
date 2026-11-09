@@ -124,21 +124,23 @@ impl Runner {
         if listener.is_none() {
             *listener = self.control.erasure_listener().await.ok();
         }
-        let notified = async {
+        let failed = async {
             if let Some(listener) = listener.as_mut() {
                 match listener.recv().await {
-                    Ok(_) => {}
-                    Err(_) => {
-                        *listener = None;
-                    }
+                    Ok(_) => false,
+                    Err(_) => true,
                 }
             } else {
-                std::future::pending::<()>().await;
+                std::future::pending::<bool>().await
             }
         };
         tokio::select! {
             _ = stop.changed() => {}
-            _ = notified => {}
+            failed = failed => {
+                if failed {
+                    *listener = None;
+                }
+            }
             _ = tokio::time::sleep(POLL_INTERVAL) => {}
         }
     }
