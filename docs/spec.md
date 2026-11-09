@@ -2148,10 +2148,10 @@ no native surface yet; a native descriptor never weakens or widens it.
   a stale result. Erasure of events or identity (item 132) advances the
   same mark through `Control::advance_data_mark`; there is no second
   invalidation path.
-  The in-process map retains at most 8 MiB of compact result JSON and
-  evicts the least recently used entry. A result over 1 MiB is not
-  admitted, the same cap as `MAX_RESULT_BYTES`, and the byte count stops
-  at that cap. Entries do not cross projects. A hit is HTTP 200
+  The in-process map retains at most 1 MiB of compact result JSON, the same
+  cap as one stored result (`MAX_RESULT_BYTES`), and evicts the least
+  recently used entry. A larger result is not admitted. Entries do not
+  cross projects. A hit is HTTP 200
   `{"state":"succeeded","cache":"hit","result":...}` with no job id. A
   completed job's envelope carries `"cache":"miss"`. Telemetry is
   `turmeric.query.cache` with label `result` of `hit` or `miss`.

@@ -493,9 +493,7 @@ impl Runner {
         timezone: &str,
         now: DateTime<Utc>,
     ) -> Option<turmeric_query::CacheKey> {
-        if self.cache.is_none() {
-            return None;
-        }
+        self.cache.as_ref()?;
         let references = turmeric_query::References::of_insight(insight).ok()?;
         let mut definitions = turmeric_query::DefinitionVersions::default();
         definitions.virtual_events = self

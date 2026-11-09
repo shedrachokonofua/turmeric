@@ -913,8 +913,10 @@ async fn a_late_event_and_a_definition_change_miss() {
     .await;
     assert_eq!(untouched.json()["cache"], "hit");
 
-    let mut settings = ProjectSettings::default();
-    settings.timezone = "Europe/Berlin".into();
+    let settings = ProjectSettings {
+        timezone: "Europe/Berlin".into(),
+        ..ProjectSettings::default()
+    };
     world
         .control
         .patch_project(
@@ -1009,7 +1011,7 @@ fn the_byte_cap_evicts_the_least_recently_used_entry() {
     let cache = turmeric_api::query_cache::Cache::new();
     let project = Uuid::new_v4();
     let marks = turmeric_control::DataMarks::default();
-    let filler = json!({"value": "a".repeat(turmeric_control::MAX_RESULT_BYTES - 16)});
+    let filler = json!({"value": "a".repeat(turmeric_api::query_cache::CAPACITY_BYTES / 2)});
     let oldest = cache_key("oldest");
     let recent = cache_key("recent");
     let incoming = cache_key("incoming");

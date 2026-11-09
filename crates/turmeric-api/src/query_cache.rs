@@ -20,10 +20,11 @@ use turmeric_control::{DataMarks, MAX_RESULT_BYTES};
 use turmeric_query::{AccessContext, CacheKey, DefinitionVersions, Insight, cache_key};
 use uuid::Uuid;
 
-/// Retained result bytes. Eight mebibytes is the symbolication cache's budget
-/// and sits inside the API role's ~100 MiB idle RSS (§23): the map stores the
-/// JSON already returned to a client, not a second copy of the scan.
-pub const CAPACITY_BYTES: usize = 8 * 1024 * 1024;
+/// Retained result bytes. A result is already capped at 1 MiB, and the
+/// process keeps one: a second admission evicts the least recently used.
+/// That sits inside the API role's ~100 MiB idle RSS (§23). The map stores
+/// the JSON already returned to a client, not a second copy of the scan.
+pub const CAPACITY_BYTES: usize = MAX_RESULT_BYTES;
 
 /// What a lookup found, or why it did not.
 #[derive(Debug, Clone, PartialEq)]
@@ -107,7 +108,7 @@ impl Cache {
     /// Replacing an existing key frees its previous bytes first.
     pub fn insert(&self, key: &CacheKey, project: Uuid, marks: DataMarks, result: &Value) -> bool {
         let bytes = match compact_len(result) {
-            Some(bytes) if bytes <= MAX_RESULT_BYTES && bytes <= CAPACITY_BYTES => bytes,
+            Some(bytes) if bytes <= CAPACITY_BYTES => bytes,
             _ => return false,
         };
         let mut state = self.inner.lock().expect("cache lock");
@@ -269,9 +270,9 @@ mod tests {
         let project_b = Uuid::from_u128(1);
         let kept = key("kept");
         let evicted = key("evicted");
-        let filler = json!({"value": "a".repeat(MAX_RESULT_BYTES - 16)});
+        let filler = json!({"value": "a".repeat(MAX_RESULT_BYTES / 2)});
         let filler_bytes = compact_len(&filler).expect("encodes");
-        assert!(filler_bytes <= MAX_RESULT_BYTES && 3 * filler_bytes > CAPACITY_BYTES);
+        assert!(filler_bytes <= CAPACITY_BYTES && 2 * filler_bytes > CAPACITY_BYTES);
         assert!(cache.insert(&evicted, project_a, marks(0), &filler));
         assert!(cache.insert(&kept, project_a, marks(0), &filler));
         // Touch `kept` so `evicted` is the least recent.
