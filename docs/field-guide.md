@@ -59,6 +59,31 @@ the service URLs in `AGENTS.md`: `TURMERIC_DATABASE_URL`, `TURMERIC_NATS_URL`,
 fail instead of returning. Those guards already enforce strict mode, so a
 blanket skip lint is not warranted.
 
+## ClickHouse `read_rows` is granule resolution
+
+`read_rows` in `X-ClickHouse-Summary` counts every row in each granule the
+primary-key index selects. A CI-size `turmeric.events` (a few thousand rows) is
+one `index_granularity` (8192 rows) granule, so a project equality selects that
+whole granule and reports the table size, including an absent project that
+sorts between two present keys. That is the resolution of the index, not a lost
+`project_id` predicate or a row-policy wrap.
+
+Measure pruning on a private ClickHouse instance, never by dropping or
+optimizing the shared CI database. Seed one part larger than a granule with
+contiguous project ranges in one month, then compare selected parts and
+granules with `EXPLAIN indexes=1`. A present project reads its boundary
+granules, an absent id between keys reads at most one boundary granule, and an
+absent id outside every key reads none. Clear both query caches before every
+measured statement: `use_query_condition_cache` defaults on even though
+`use_query_cache` defaults off, and a warm condition cache can report zero
+reads without the index being involved.
+
+`crates/turmeric-query/tests/project_pruning.rs` is the regression. Do not
+change the table's `ORDER BY`, add a skip index, or weaken the row policy from
+a CI-size measurement; those measurements cannot distinguish granule
+resolution from a real loss of key extraction.
+
+
 ## TTL and day-boundary tests
 
 Temporal correctness (expiry, UTC day rollover, cache TTL) uses a controlled
