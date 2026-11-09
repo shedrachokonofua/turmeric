@@ -556,23 +556,15 @@ mod tests {
         let ttl = Duration::from_secs(60);
         let start = Instant::now();
         let id = Uuid::new_v4();
-        // Neighbours fill both maps so a stale slot would have a victim.
-        for index in 0..8 {
-            state.insert_positive_at(
-                format!("positive-{index}"),
-                verification(Uuid::new_v4()),
-                ttl,
-                start,
-            );
-            state.insert_negative_at(format!("negative-{index}"), ttl, start);
-        }
+        // The whole alternation stays inside one TTL, so a neighbour that
+        // disappears was evicted by a stale slot, not by expiry.
         let mut now = start;
-        for round in 0..64 {
-            now += Duration::from_secs(1);
+        for round in 0..20 {
+            now += Duration::from_millis(1);
             state.insert_positive_at("mover".into(), verification(id), ttl, now);
-            now += Duration::from_secs(1);
+            now += Duration::from_millis(1);
             state.insert_negative_at("mover".into(), ttl, now);
-            now += Duration::from_secs(1);
+            now += Duration::from_millis(1);
             state.insert_positive_at("mover".into(), verification(id), ttl, now);
             assert!(
                 state.get_at("mover", now).expect("current value").is_some(),
@@ -580,24 +572,43 @@ mod tests {
             );
             assert_index_bounded(&state);
         }
-        // A stale slot on the negative side would pop `mover` on the next
-        // negative insert. It must survive, and the index stays at one record
-        // per live entry after the whole alternation.
-        state.insert_negative_at("one-more".into(), ttl, now);
+        assert_eq!(state.positive.len(), 1, "only mover is live so far");
+        assert_eq!(state.negative.len(), 0, "the last transition was positive");
+
+        // Fill both maps up to the resident key. A stale slot left by the
+        // alternation would evict `mover` before the maps are full.
+        for index in 0..POSITIVE_CAPACITY - 1 {
+            state.insert_positive_at(
+                format!("positive-{index}"),
+                verification(Uuid::new_v4()),
+                ttl,
+                now,
+            );
+        }
+        for index in 0..NEGATIVE_CAPACITY {
+            state.insert_negative_at(format!("negative-{index}"), ttl, now);
+        }
         assert_eq!(
             state
                 .get_at("mover", now)
-                .expect("mover stays after a later negative insert")
+                .expect("mover survives a full positive map")
                 .expect("positive")
                 .id,
             id
         );
-        for index in 0..8 {
-            assert!(state.get_at(&format!("positive-{index}"), now).is_some());
-            assert!(state.get_at(&format!("negative-{index}"), now).is_some());
-        }
-        assert!(state.get_at("mover", now).unwrap().is_some());
         assert_eq!(state.negative.get_at("mover", now), None);
+        assert_eq!(state.positive.len(), POSITIVE_CAPACITY);
+        assert_eq!(state.negative.len(), NEGATIVE_CAPACITY);
+        assert_index_bounded(&state);
+
+        // One more positive insert evicts the earliest expiry. Every entry
+        // shares `now`, so that is the oldest generation: `mover`, not a
+        // neighbour inserted after it.
+        state.insert_positive_at("one-more".into(), verification(Uuid::new_v4()), ttl, now);
+        assert!(state.get_at("mover", now).is_none());
+        assert!(state.get_at("positive-0", now).is_some());
+        assert!(state.get_at("one-more", now).is_some());
+        assert_eq!(state.positive.len(), POSITIVE_CAPACITY);
         assert_index_bounded(&state);
     }
 }
