@@ -54,9 +54,9 @@ const PROJECTS: u64 = 20;
 const ROWS_PER_PROJECT: u64 = 10_000;
 const TOTAL_ROWS: u64 = PROJECTS * ROWS_PER_PROJECT;
 const INDEX_GRANULARITY: u64 = 8192;
-const TOTAL_GRANULES: u64 = (TOTAL_ROWS + INDEX_GRANULARITY - 1) / INDEX_GRANULARITY;
+const TOTAL_GRANULES: u64 = TOTAL_ROWS.div_ceil(INDEX_GRANULARITY);
 /// A project range can touch one partial granule at each end.
-const MAX_PRESENT_GRANULES: u64 = (ROWS_PER_PROJECT + INDEX_GRANULARITY - 1) / INDEX_GRANULARITY + 1;
+const MAX_PRESENT_GRANULES: u64 = ROWS_PER_PROJECT.div_ceil(INDEX_GRANULARITY) + 1;
 const MAX_PRESENT_ROWS: u64 = MAX_PRESENT_GRANULES * INDEX_GRANULARITY;
 const SINCE: &str = "2026-03-01T00:00:00Z";
 const UNTIL: &str = "2026-04-01T00:00:00Z";
@@ -291,10 +291,6 @@ async fn assert_layout(admin: &clickhouse::Client) {
         .await
         .expect("reads index_granularity");
     assert_eq!(granularity, INDEX_GRANULARITY.to_string());
-    assert!(
-        ROWS_PER_PROJECT > INDEX_GRANULARITY,
-        "the fixture must exceed one granule"
-    );
 }
 
 async fn provision(
@@ -399,18 +395,13 @@ fn pair(section: &str, label: &str) -> (u64, u64) {
     )
 }
 
-fn assert_project_plan(
-    plan: &str,
-    project: &str,
-    expected_parts: (u64, u64),
-    max_granules: u64,
-) {
+fn assert_project_plan(plan: &str, project: &str, expected_parts: (u64, u64), max_granules: u64) {
     let blocks = events_blocks(plan);
     assert!(!blocks.is_empty(), "no events leaf in plan:\n{plan}");
     for block in blocks {
         let key = primary_key(block);
         assert!(
-            key.contains(&format!("(project_id in ['{project}', '{project}'])" )),
+            key.contains(&format!("(project_id in ['{project}', '{project}'])")),
             "project predicate absent from the primary key:\n{block}"
         );
         assert_eq!(
@@ -449,10 +440,7 @@ async fn direct_count(client: &clickhouse::Client, project: &str) -> u64 {
 }
 
 fn direct_parameters(project: &str) -> Vec<(String, Parameter)> {
-    vec![(
-        "project".to_owned(),
-        Parameter::String(project.to_owned()),
-    )]
+    vec![("project".to_owned(), Parameter::String(project.to_owned()))]
 }
 
 async fn execute_cold(
