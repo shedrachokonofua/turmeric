@@ -52,8 +52,11 @@
 //! funnels, retention, stickiness and lifecycle, including a negative dormant
 //! count) are multiplied by `1_000_000 / kept_slots`: Trends scales them in SQL,
 //! and funnel-style integer counts are scaled and rounded to the nearest integer.
-//! Distinct sessions and distinct property values are unscaled lower bounds.
-//! Averages, extrema, quantiles, conversion rates and conversion times stay
+//! Distinct sessions, distinct property values and Paths session counts are
+//! unscaled lower bounds: a session can span actors, so a Paths sample keeps a
+//! session only when every actor in it is kept, and reports that session count
+//! rather than dividing it by the factor. Averages, extrema, quantiles,
+//! conversion rates and conversion times stay
 //! estimates computed on the sample. A formula is evaluated over its inputs as
 //! returned: additive inputs are already scaled, unscaled inputs are not. The
 //! result carries `sampling` with the requested factor, the effective factor

@@ -13,6 +13,13 @@
 // continuation past `max_steps` is one row per label: only whether it exists
 // is used, so its distinct next labels never add rows. One statement keeps
 // one lease guard and one `read_rows` count.
+//
+// Sampling, when requested, filters the event leaf by resolved actor, the same
+// predicate every other kind uses. A session is one sequence, so the filter
+// keeps a session whole: every event of a kept actor stays, and a session that
+// also holds a dropped actor is left out rather than closed across the gap.
+// Session counts are not additive over actors (one session can span several),
+// so the counts stay the sample's own counts and are not divided by the factor.
 
 use std::collections::BTreeMap;
 
@@ -62,11 +69,17 @@ pub struct PathEdge {
 
 /// Paths result. The wire shape has no envelope: `{"nodes": [...], "edges": [...]}`.
 /// Nodes sort by position then label; edges by source position, source label,
-/// then target label.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// then target label. Session counts are the sample's own counts: a session can
+/// span actors, so they are not divided by the sampling factor.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PathsResult {
     pub nodes: Vec<PathNode>,
     pub edges: Vec<PathEdge>,
+    /// Present only when an explicit factor below 1 sampled actors.
+    /// Absence is an exact, unsampled result. The counts beside it are the
+    /// sample's session counts, not an extrapolation.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub sampling: Option<crate::SamplingEstimate>,
 }
 
 /// An immutable compiled path query. Its parameters carry every user value.
@@ -75,6 +88,7 @@ pub struct CompiledPaths {
     sql: String,
     parameters: Vec<(String, Parameter)>,
     max_steps: u32,
+    sampling: Option<crate::SamplingEstimate>,
 }
 
 #[derive(clickhouse::Row, Deserialize)]
@@ -150,7 +164,14 @@ impl CompiledPaths {
                 drop_off,
             })
             .collect();
-        Ok((PathsResult { nodes, edges }, read_rows))
+        Ok((
+            PathsResult {
+                nodes,
+                edges,
+                sampling: self.sampling.clone(),
+            },
+            read_rows,
+        ))
     }
 }
 
@@ -352,7 +373,6 @@ fn compile_paths(
     for (present, name) in [
         (insight.filter_test_accounts, "test account filtering"),
         (!insight.bots.is_include(), "bot filtering"),
-        (insight.sampling.is_some(), "sampling"),
         (insight.limit.is_some(), "top-N paths"),
     ] {
         if present {
@@ -378,8 +398,14 @@ fn compile_paths(
     }
     let DateWindows { since, until, .. } =
         date_windows(&insight.date_range, context.now, false, &mut parameters)?;
-    let filters = predicates(&insight.filters, &identity, &mut parameters)?;
-    let source = plan.source(&identity, &mut parameters)?;
+    bind_sampling(&mut parameters, insight.sampling.as_ref());
+    let filters = predicates(
+        &insight.filters,
+        &identity,
+        insight.sampling.as_ref(),
+        &mut parameters,
+    )?;
+    let source = plan.source(&identity, &mut parameters, insight.sampling.as_ref())?;
     let endpoints = applied_endpoints(paths, definitions)?;
     let base = page_base(&endpoints, &mut parameters);
     let label_cap = bind(&mut parameters, Parameter::UInt64(MAX_CLEANING_INPUT_BYTES));
@@ -472,5 +498,6 @@ fn compile_paths(
         sql,
         parameters,
         max_steps: paths.max_steps,
+        sampling: crate::SamplingEstimate::from_request(insight.sampling.as_ref()),
     })
 }

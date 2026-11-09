@@ -345,9 +345,9 @@ fn unsupported_options_fail_explicitly() {
     let mut accounts = base();
     accounts["filter_test_accounts"] = json!(true);
     assert_eq!(feature(accounts), "test account filtering");
-    let mut sampled = base();
-    sampled["sampling"] = json!({"factor": 0.5});
-    assert_eq!(feature(sampled), "sampling");
+    let mut exact = base();
+    exact["sampling"] = json!({"factor": 1});
+    compile(&serde_json::from_value(exact).unwrap(), context("project-a")).unwrap();
     let mut limited = base();
     limited["limit"] = json!({"n": 3, "other": "other"});
     assert_eq!(feature(limited), "top-N paths");
@@ -875,6 +875,7 @@ async fn real_clickhouse_paths_anchors_bounds_collapse_and_cleaning() {
             edge((1, "/blog"), (2, "/blog/post-1"), 1),
             edge((1, "/pricing"), (2, "/checkout"), 1),
         ],
+        sampling: None,
     };
     assert_eq!(run(&forward_two, &a, &reader_a).await, expected);
 
@@ -895,6 +896,7 @@ async fn real_clickhouse_paths_anchors_bounds_collapse_and_cleaning() {
                 edge((0, "/"), (1, "/checkout"), 1),
                 edge((0, "/"), (1, "/pricing"), 2),
             ],
+            sampling: None,
         }
     );
 
@@ -920,6 +922,7 @@ async fn real_clickhouse_paths_anchors_bounds_collapse_and_cleaning() {
                 edge((1, "/blog"), (2, "/blog/post-1"), 1),
                 edge((1, "/pricing"), (2, "/checkout"), 1),
             ],
+            sampling: None,
         }
     );
 
@@ -951,6 +954,7 @@ async fn real_clickhouse_paths_anchors_bounds_collapse_and_cleaning() {
                 edge((1, "/orders/*"), (2, "/landing"), 2),
                 edge((1, "/pricing"), (2, "/"), 1),
             ],
+            sampling: None,
         }
     );
 
@@ -978,6 +982,7 @@ async fn real_clickhouse_paths_anchors_bounds_collapse_and_cleaning() {
                 edge((1, "/inline/x"), (2, "/landing"), 1),
                 edge((1, "/orders/*"), (2, "/landing"), 2),
             ],
+            sampling: None,
         }
     );
 
@@ -999,6 +1004,7 @@ async fn real_clickhouse_paths_anchors_bounds_collapse_and_cleaning() {
                 edge((0, "/"), (1, "/pricing"), 1),
                 edge((1, "/pricing"), (2, "/checkout"), 1),
             ],
+            sampling: None,
         }
     );
 
@@ -1028,6 +1034,7 @@ async fn real_clickhouse_paths_anchors_bounds_collapse_and_cleaning() {
             edge((1, "/purchases/*"), (2, "/checkout"), 2),
             edge((1, "/user/:id"), (2, "/pricing"), 2),
         ],
+        sampling: None,
     };
     assert_eq!(run(&landing, &a, &reader_a).await, landing_expected);
 
@@ -1060,6 +1067,7 @@ async fn real_clickhouse_paths_anchors_bounds_collapse_and_cleaning() {
                 edge((1, "/user/1"), (2, "/pricing"), 1),
                 edge((1, "/user/2"), (2, "/pricing"), 1),
             ],
+            sampling: None,
         }
     );
 
@@ -1080,6 +1088,7 @@ async fn real_clickhouse_paths_anchors_bounds_collapse_and_cleaning() {
         PathsResult {
             nodes: vec![node(0, "/o'brien", 1, 1)],
             edges: vec![],
+            sampling: None,
         }
     );
 
@@ -1094,6 +1103,7 @@ async fn real_clickhouse_paths_anchors_bounds_collapse_and_cleaning() {
         PathsResult {
             nodes: vec![],
             edges: vec![],
+            sampling: None,
         }
     );
 
@@ -1138,6 +1148,7 @@ async fn real_clickhouse_paths_anchors_bounds_collapse_and_cleaning() {
                 edge((0, "/landing"), (1, "/old/*"), 1),
                 edge((1, "/old/*"), (2, "/pricing"), 1),
             ],
+            sampling: None,
         }
     );
     // A session of its own in project B: project A's live `/orders/*` does not
@@ -1152,6 +1163,7 @@ async fn real_clickhouse_paths_anchors_bounds_collapse_and_cleaning() {
         PathsResult {
             nodes: vec![node(0, "/mstart", 1, 0), node(1, "/orders/5", 1, 1)],
             edges: vec![edge((0, "/mstart"), (1, "/orders/5"), 1)],
+            sampling: None,
         }
     );
 
@@ -1208,6 +1220,7 @@ async fn sdk_events_are_steps_and_can_anchor() {
                 edge((3, "/pricing"), (4, "$pageleave"), 1),
                 edge((4, "$pageleave"), (5, "/pricing"), 1),
             ],
+            sampling: None,
         }
     );
 
@@ -1232,6 +1245,7 @@ async fn sdk_events_are_steps_and_can_anchor() {
                 edge((0, "$autocapture"), (1, "$pageleave"), 1),
                 edge((1, "$pageleave"), (2, "/pricing"), 1),
             ],
+            sampling: None,
         }
     );
 }
@@ -1279,6 +1293,7 @@ async fn continuations_at_max_steps_count_every_session() {
         PathsResult {
             nodes: vec![node(0, "/start", 3, 0), node(1, "/shared", 3, 1),],
             edges: vec![edge((0, "/start"), (1, "/shared"), 3)],
+            sampling: None,
         }
     );
 }
@@ -1607,4 +1622,170 @@ async fn saved_pattern_limit_is_enforced_by_the_mirror_read() {
         ),
         "{refused:?}"
     );
+}
+
+/// Sampling keeps a session whole. A session shared by a kept actor and a
+/// dropped one contributes nothing: dropping the dropped actor's middle step
+/// and counting the edge across it would invent a path the session never took.
+/// A session of one kept actor counts, and its count is the sample's own count,
+/// not that count divided by the factor. Factor 1 is the unsampled result.
+#[tokio::test]
+async fn sampled_paths_keep_a_mixed_session_whole_and_do_not_scale() {
+    let clickhouse_url = match std::env::var("TURMERIC_CLICKHOUSE_URL") {
+        Ok(value) => value,
+        Err(_) if std::env::var("TURMERIC_REQUIRE_SERVICES").as_deref() == Ok("1") => {
+            panic!("ClickHouse required")
+        }
+        Err(_) => return,
+    };
+    let _services = SERVICES.lock().await;
+    let admin = turmeric_store::client(&clickhouse_url, "default", "");
+    let Some(control) = support::migration_control().await else {
+        return;
+    };
+    turmeric_store::migrate(&admin, &control).await.unwrap();
+
+    let factor = 0.25;
+    let kept_slots = (factor * 1_000_000.0).round() as u64;
+    let project = loop {
+        let candidate = format!("paths-sample-{}", uuid::Uuid::new_v4().simple());
+        #[derive(clickhouse::Row, serde::Deserialize)]
+        struct Actor {
+            actor: String,
+        }
+        let kept: std::collections::BTreeSet<String> = admin
+            .query(
+                "SELECT actor FROM (SELECT arrayJoin(['kept', 'dropped', '']) AS actor) \
+                 WHERE cityHash64({project:String}, actor) % 1000000 < {kept:UInt64}",
+            )
+            .with_setting("param_project", &candidate)
+            .with_setting("param_kept", kept_slots.to_string())
+            .fetch_all::<Actor>()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.actor)
+            .collect();
+        if kept.contains("kept") && !kept.contains("dropped") && kept.contains("") {
+            break candidate;
+        }
+    };
+    let reader = {
+        let record = turmeric_control::Project {
+            id: uuid::Uuid::new_v4(),
+            org_id: uuid::Uuid::new_v4(),
+            slug: project.clone(),
+            name: project.clone(),
+            ch_project_id: project.clone(),
+            created_at: Utc::now(),
+        };
+        let credentials = turmeric_chaccess::ensure_project(&admin, &record)
+            .await
+            .unwrap();
+        turmeric_store::client(&clickhouse_url, &credentials.user, &credentials.password)
+    };
+    let other = format!("paths-sample-b-{}", uuid::Uuid::new_v4().simple());
+    let other_reader = {
+        let record = turmeric_control::Project {
+            id: uuid::Uuid::new_v4(),
+            org_id: uuid::Uuid::new_v4(),
+            slug: other.clone(),
+            name: other.clone(),
+            ch_project_id: other.clone(),
+            created_at: Utc::now(),
+        };
+        let credentials = turmeric_chaccess::ensure_project(&admin, &record)
+            .await
+            .unwrap();
+        turmeric_store::client(&clickhouse_url, &credentials.user, &credentials.password)
+    };
+
+    let page_as = |project: &str, session: &str, uuid: u128, person: &str, path: &str, offset: i64| {
+        let mut row = page(project, session, uuid, path, offset);
+        row.distinct_id = person.to_owned();
+        row
+    };
+    // `whole` is one kept actor: /a -> /b -> /c. `shared` puts the dropped
+    // actor's /b between the kept actor's /a and /c. `anon` has no distinct id,
+    // so its two pageviews are the empty identity, kept here as one actor.
+    let rows = vec![
+        page_as(&project, "whole", 1, "kept", "/a", 0),
+        page_as(&project, "whole", 2, "kept", "/b", 10),
+        page_as(&project, "whole", 3, "kept", "/c", 20),
+        page_as(&project, "shared", 4, "kept", "/a", 0),
+        page_as(&project, "shared", 5, "dropped", "/b", 10),
+        page_as(&project, "shared", 6, "kept", "/c", 20),
+        page_as(&project, "anon", 7, "", "/a", 0),
+        page_as(&project, "anon", 8, "", "/b", 10),
+        page_as(&other, "foreign", 9, "kept", "/a", 0),
+        page_as(&other, "foreign", 10, "kept", "/z", 10),
+    ];
+    seed(&admin, &rows).await;
+
+    let mut sampled = insight(forward(url("/a"), 2), json!([]));
+    sampled.sampling = Some(turmeric_query::Sampling { factor });
+    let result = run(&sampled, &project, &reader).await;
+    let estimate = result.sampling.clone().expect("a sampled path carries its estimate");
+    assert_eq!(estimate.method, "actor");
+    assert_eq!(estimate.kept_slots, kept_slots);
+    // Two complete sessions, counted once each. The shared session is absent:
+    // neither its /b nor an invented /a -> /c edge appears, and nothing is
+    // multiplied by 1 / 0.25.
+    assert_eq!(
+        result,
+        PathsResult {
+            nodes: vec![
+                node(0, "/a", 2, 0),
+                node(1, "/b", 2, 1),
+                node(2, "/c", 1, 0),
+            ],
+            edges: vec![
+                edge((0, "/a"), (1, "/b"), 2),
+                edge((1, "/b"), (2, "/c"), 1),
+            ],
+            sampling: Some(estimate.clone()),
+        }
+    );
+
+    // The same insight at factor 1 is the unsampled result: the shared session
+    // is back, and there is no estimate.
+    let mut exact = insight(forward(url("/a"), 2), json!([]));
+    exact.sampling = Some(turmeric_query::Sampling { factor: 1.0 });
+    let exact_result = run(&exact, &project, &reader).await;
+    assert!(exact_result.sampling.is_none(), "factor 1 is exact");
+    assert_eq!(
+        exact_result,
+        PathsResult {
+            nodes: vec![
+                node(0, "/a", 3, 0),
+                node(1, "/b", 3, 1),
+                node(2, "/c", 2, 0),
+            ],
+            edges: vec![
+                edge((0, "/a"), (1, "/b"), 3),
+                edge((1, "/b"), (2, "/c"), 2),
+            ],
+            sampling: None,
+        }
+    );
+
+    // Reverse reads the same complete sessions backwards and still leaves the
+    // shared session out.
+    let mut reversed = insight(reverse(url("/c"), 2), json!([]));
+    reversed.sampling = Some(turmeric_query::Sampling { factor });
+    assert_eq!(
+        run(&reversed, &project, &reader).await,
+        PathsResult {
+            nodes: vec![node(0, "/c", 1, 0), node(1, "/b", 1, 0), node(2, "/a", 1, 1)],
+            edges: vec![
+                edge((0, "/c"), (1, "/b"), 1),
+                edge((1, "/b"), (2, "/a"), 1),
+            ],
+            sampling: Some(estimate),
+        }
+    );
+
+    // Project B's session never reaches A's reader.
+    let leaked = run(&sampled, &other, &reader).await;
+    assert!(leaked.nodes.is_empty(), "A's reader saw project B");
 }

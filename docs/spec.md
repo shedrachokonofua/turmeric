@@ -1823,7 +1823,7 @@ no native surface yet; a native descriptor never weakens or widens it.
   table carries it and the policy is evaluated before the surface mask.
 
   Sampling is opt-in and lives on the shared guarded event source, so every
-  compiled kind uses it and Paths will when it compiles. Absence and
+  compiled kind uses it. Absence and
   `sampling.factor = 1` are exact: no predicate and no sampling metadata.
   An explicit factor in `(0, 1)` keeps an actor, and therefore all of that
   actor's events, when `cityHash64(project_id, actor) % 1000000` is below
@@ -1849,7 +1849,11 @@ no native surface yet; a native descriptor never weakens or widens it.
   rounded to the nearest integer, halves up. Distinct sessions and distinct
   property values are not additive over actors (a session can span actors; a
   value can be held by several), so their sample counts are unscaled and are
-  lower bounds. Averages, extrema, quantiles, funnel conversion rates and
+  lower bounds. Paths counts sessions, which are not additive over actors either,
+  so a sampled path keeps a session only when every actor in it is kept and
+  reports that session count unscaled: dividing it by `p`, or dropping one
+  actor's events and closing the sequence across the gap, would invent an edge.
+  Averages, extrema, quantiles, funnel conversion rates and
   conversion times are computed on the kept actors and are not multiplied.
   A formula is evaluated over its inputs as the query returns them: an additive
   input is already scaled and an unscaled input is its sample count. So `A + B`
@@ -2264,7 +2268,14 @@ no native surface yet; a native descriptor never weakens or widens it.
   starts with `/`. A name the insight lists, or an endpoint anchor, must be an
   absolute path, and any other name is `invalid-definition`.
   Filters, the date range, the project timezone and the structural guard are the
-  shared helpers. Top-N, sampling, bot and test-account filtering are Unsupported.
+  shared helpers. Sampling uses the shared actor predicate on the event leaf.
+  A path is one sequence per session, so the sample keeps a session only when
+  every actor in it is kept: dropping one actor's events would remove an
+  intermediate step and invent the edge across it. Session counts are not
+  additive over actors, so the node, edge and drop-off counts stay the sample's
+  own counts and are not divided by the factor; the result still carries the
+  sampling estimate so the UI can label them as a lower bound. Absence and
+  `factor = 1` are exact and omit it. Top-N, bot and test-account filtering are Unsupported.
   Result: `QueryResult::Paths(PathsResult)`, serialized without an envelope as
   `{"nodes": [...], "edges": [...]}`. A node is `{index, label, sessions, drop_off}`:
   `sessions` is the sessions whose path includes that position, and `drop_off` is
