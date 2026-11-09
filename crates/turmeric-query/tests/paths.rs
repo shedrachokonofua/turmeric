@@ -1645,7 +1645,7 @@ async fn sampled_paths_keep_a_mixed_session_whole_and_do_not_scale() {
     };
     turmeric_store::migrate(&admin, &control).await.unwrap();
 
-    let factor = 0.25;
+    let factor = 0.25_f64;
     let kept_slots = (factor * 1_000_000.0).round() as u64;
     let project = loop {
         let candidate = format!("paths-sample-{}", uuid::Uuid::new_v4().simple());
