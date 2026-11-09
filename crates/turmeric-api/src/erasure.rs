@@ -426,9 +426,12 @@ impl Runner {
                  SELECT DISTINCT session_id FROM turmeric.vitals \
                  WHERE project_id = ? AND distinct_id IN ({placeholders}) AND session_id != '' \
                  UNION DISTINCT \
-                 SELECT session_id FROM turmeric.sessions \
-                 WHERE project_id = ? AND session_id != '' \
-                   AND argMaxMerge(distinct_id) IN ({placeholders})"
+                 SELECT session_id FROM (
+                     SELECT session_id, argMaxMerge(distinct_id) AS distinct_id
+                     FROM turmeric.sessions
+                     WHERE project_id = ? AND session_id != ''
+                     GROUP BY session_id
+                 ) WHERE distinct_id IN ({placeholders})"
             );
             let mut query = self.writer.query(&sql);
             for _ in 0..5 {
