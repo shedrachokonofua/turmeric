@@ -126,10 +126,7 @@ impl Runner {
         }
         let failed = async {
             if let Some(listener) = listener.as_mut() {
-                match listener.recv().await {
-                    Ok(_) => false,
-                    Err(_) => true,
-                }
+                listener.recv().await.is_err()
             } else {
                 std::future::pending::<bool>().await
             }
