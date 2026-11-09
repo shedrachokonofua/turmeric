@@ -130,4 +130,3 @@ fn erasure_json(erasure: &Erasure) -> Value {
         "error": erasure.error,
     })
 }
-
