@@ -7,6 +7,11 @@
 //! sorts between existing keys. That is granule resolution, not a lost
 //! predicate: this fixture is deliberately larger than one granule.
 //!
+//! The derived source subquery, the `String` transport parameter compared with
+//! the `LowCardinality(String)` key, and the reader row-policy wrapper all keep
+//! the equality in the primary-key condition; the EXPLAIN assertions below pin
+//! the condition text for each.
+//!
 //! The fixture is a private ClickHouse instance with the shipped migrations and
 //! one insert of 20 contiguous project ranges in one month, 10,000 rows each
 //! (200,000 rows, 25 granules, 26 marks, one active part). The project is the

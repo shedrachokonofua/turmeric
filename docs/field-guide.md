@@ -83,7 +83,6 @@ change the table's `ORDER BY`, add a skip index, or weaken the row policy from
 a CI-size measurement; those measurements cannot distinguish granule
 resolution from a real loss of key extraction.
 
-
 ## TTL and day-boundary tests
 
 Temporal correctness (expiry, UTC day rollover, cache TTL) uses a controlled
