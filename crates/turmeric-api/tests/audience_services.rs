@@ -901,10 +901,7 @@ async fn sampled_audience_filters_match_the_exact_query_at_factor_one() {
     // with the same hash the compiler uses, and each one's extrapolated count
     // is one event: a kept core, crawler or ada row would put someone else in
     // the result.
-    let reader = readers(&world, &[&project])
-        .await
-        .reader(&project.ch)
-        .expect("reader");
+    let reader = readers.reader(&project.ch).expect("reader");
     let insight = turmeric_query::parse(sampled(&filtered, 0.5).to_string().as_bytes())
         .expect("sampled insight");
     let stored_rules = world
