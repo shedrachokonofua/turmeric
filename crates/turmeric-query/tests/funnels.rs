@@ -1972,23 +1972,27 @@ async fn real_clickhouse_strict_recurring_and_overlapping_steps() {
         seeded(&other, "foreign", 93, "A", 20, &none, &none),
         seeded(&other, "foreign", 94, "C", 30, &none, &none),
     ];
-    // One identity and 4,000 events, folded once. Timestamps stay inside one
-    // minute (`index % 50`), and UUIDs increase, so canonical order is A, B,
-    // C, A, …. C is not the expected third step after A, B, which closes that
-    // chain; the following A opens another. A later group still completes
-    // [A, B, A, C] inside the window, and that farthest chain wins.
+    // One identity and 4,004 events, folded once. The first four rows convert.
+    // The rest match no step, so they must not split that chain or add
+    // another candidate history.
+    for (index, name) in ["A", "B", "A", "C"].into_iter().enumerate() {
+        rows.push(seeded(
+            &project,
+            "heavy",
+            1_000 + index as u128,
+            name,
+            index as i64,
+            &none,
+            &none,
+        ));
+    }
     for index in 0..4_000_u128 {
         rows.push(seeded(
             &project,
             "heavy",
-            1_000 + index,
-            match index % 4 {
-                0 => "A",
-                1 => "B",
-                2 => "C",
-                _ => "A",
-            },
-            (index % 50) as i64,
+            2_000 + index,
+            "X",
+            10 + index as i64,
             &none,
             &none,
         ));
@@ -2006,9 +2010,9 @@ async fn real_clickhouse_strict_recurring_and_overlapping_steps() {
     );
     let result = run(&recur, &project, &reader).await;
     let groups = grouped(&result);
-    // abac and retry reach every step under their own plan. heavy does too
-    // and is the missing-plan conversion. window and inside reach B. aab,
-    // back, clean, tie and gap stop at the entry.
+    // abac and retry finish under their own plan. heavy finishes too and is
+    // the missing-plan conversion. back, clean, window and inside reach B.
+    // aab restarts on its second A and reaches B. tie and gap stop at entry.
     assert_eq!(
         group_for(&groups, &BreakdownDimension::Value { value: json!("one") }),
         [1, 1, 1, 1]
@@ -2017,11 +2021,11 @@ async fn real_clickhouse_strict_recurring_and_overlapping_steps() {
         group_for(&groups, &BreakdownDimension::Value { value: json!("fresh") }),
         [1, 1, 1, 1]
     );
-    assert_eq!(group_for(&groups, &BreakdownDimension::Missing), [6, 3, 1, 1]);
+    assert_eq!(group_for(&groups, &BreakdownDimension::Missing), [6, 5, 1, 1]);
     let totals: Vec<u64> = (0..4)
         .map(|step| groups.iter().map(|(_, counts)| counts[step]).sum())
         .collect();
-    assert_eq!(totals, [9, 5, 3, 3]);
+    assert_eq!(totals, [10, 8, 3, 3]);
     let one: Vec<_> = result
         .steps
         .iter()

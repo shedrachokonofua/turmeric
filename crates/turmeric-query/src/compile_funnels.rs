@@ -1153,8 +1153,15 @@ fn strict_chain_sql(
         .map(|field| format!("tupleElement(event, {field})"))
         .collect::<Vec<_>>()
         .join(", ");
+    let flags = format!(
+        "[{}]",
+        (1..=count)
+            .map(|index| format!("toUInt8(m{index})"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
     let events = format!(
-        "arrayPushBack(arrayMap(event -> tuple({tail}), arraySort(row -> tupleElement(row, 1), groupArray(tuple(ordinal, step_ts, toUInt16(step_idx){held}{dimension}{exclusions})))), tuple(toUInt64(0), toUInt16(0){held_tail}{dimension_tail}{exclusion_tail}))",
+        "arrayPushBack(arrayMap(event -> tuple({tail}), arraySort(row -> tupleElement(row, 1), groupArray(tuple(ordinal, step_ts, {flags}{held}{dimension}{exclusions})))), tuple(toUInt64(0), CAST([] AS Array(UInt8)){held_tail}{dimension_tail}{exclusion_tail}))",
         held = if held { ", held" } else { "" },
         dimension = if event_breakdown { ", raw_dim" } else { "" },
         exclusions = exclusion_columns(exclusions),
@@ -1223,11 +1230,15 @@ fn strict_fold_transition(steps: usize, held: bool, event_breakdown: bool) -> St
         "''".to_owned()
     };
     let ts = "tupleElement(event, 1)";
-    let step = "tupleElement(event, 2)";
+    let flags = "tupleElement(event, 2)";
     let entry = "if(state.1 = toUInt16(0), ts, state.2)".replace("ts", ts);
     let in_window = format!("(state.1 = toUInt16(0) OR {ts} < {entry} + {{funnel_window:UInt64}} + 1)");
-    let continues = format!("({step} = toUInt16(state.1 + 1) AND {in_window})");
-    let restarts = format!("{step} = toUInt16(1)");
+    // The expected step wins when this event matches it, even if an earlier
+    // step's predicate matches too. One event still fills one position.
+    let continues = format!(
+        "(arrayElement({flags}, toUInt32(state.1 + 1)) = 1 AND {in_window})"
+    );
+    let restarts = format!("(arrayElement({flags}, 1) = 1 AND NOT {continues})");
     let level = format!("if({continues}, toUInt16(state.1 + 1), if({restarts}, toUInt16(1), toUInt16(0)))");
     let entry_ts = format!("if({continues}, {entry}, if({restarts}, {ts}, toUInt64(0)))");
     let matched = format!(
@@ -1250,7 +1261,7 @@ fn strict_fold_transition(steps: usize, held: bool, event_breakdown: bool) -> St
     // A non-step row with no open chain leaves the state untouched, so the
     // sentinel and unrelated events before the first entry allocate nothing.
     format!(
-        "if({step} = toUInt16(0) AND state.1 = toUInt16(0), state, tuple({level}, {entry_ts}, {matched}, {held_next}, {dimension}, {best_level}, {best_entry}, {best_seconds}, {best_held}, {best_dimension}))",
+        "if(arrayElement({flags}, 1) = 0 AND state.1 = toUInt16(0), state, tuple({level}, {entry_ts}, {matched}, {held_next}, {dimension}, {best_level}, {best_entry}, {best_seconds}, {best_held}, {best_dimension}))",
         best_level = best("state.6", "state.1"),
         best_entry = best("state.7", "state.2"),
         best_seconds = best("state.8", "state.3"),

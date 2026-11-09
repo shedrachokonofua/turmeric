@@ -1993,9 +1993,10 @@ no native surface yet; a native descriptor never weakens or widens it.
   start an attempt and the farthest reached level wins per person. `strict`
   walks each person's events once in canonical order (whole second, then the
   lowest matching step index, then UUID). The walk expects step 1, then each
-  next step in order. The first event whose lowest matching predicate is the
-  expected step, and whose whole second is inside `[entry, entry + W)`,
-  advances the chain and is the only occurrence that step consumes. Any other
+  next step in order. The first event whose predicate matches the expected
+  step, and whose whole second is inside `[entry, entry + W)`,
+  advances the chain and is the only occurrence that step consumes. An event
+  that also matches an earlier step still fills the expected one. Any other
   event, including an unrelated event and a repeated label that is not the
   expected step, breaks the chain. The next event that matches step 1 starts
   another attempt, so a repeated entry continues a live chain when step 1 is
