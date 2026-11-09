@@ -60,7 +60,7 @@ async fn execute(
     let statement = statement(&body)?;
     let reader = state.project_reader(&project.ch_project_id)?;
     let started = Instant::now();
-    let outcome = match run(&reader, &statement).await {
+    match run(&reader, &statement).await {
         Ok(result) => {
             state.metrics.record_sql(started.elapsed(), "ok");
             Ok(Json(result).into_response())
@@ -86,8 +86,7 @@ async fn execute(
             state.metrics.record_sql(started.elapsed(), "query_failed");
             Err(problem)
         }
-    };
-    outcome
+    }
 }
 
 fn statement(body: &Bytes) -> Result<String, Problem> {
