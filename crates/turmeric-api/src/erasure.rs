@@ -332,8 +332,6 @@ impl Runner {
         Ok(())
     }
 
-
-
     /// Lightweight delete, synchronous, of one table's rows for these ids.
     /// Counted before the delete so the stored count is the rows erasure
     /// removed, not a later read that would already be zero. A resumed attempt
