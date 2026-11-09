@@ -1775,6 +1775,8 @@ async fn sampled_paths_keep_a_mixed_session_whole_and_do_not_scale() {
             )
         })
         .collect();
+    assert_eq!(got_nodes, nodes, "kept {kept:?}");
+    assert_eq!(got_edges, edges, "kept {kept:?}");
     assert!(
         !result
             .edges
