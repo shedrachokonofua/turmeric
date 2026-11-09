@@ -53,7 +53,6 @@ fn storage_from_env(endpoint: String) -> Storage {
 const KEK_KEY: [u8; DEK_LEN] = [9u8; DEK_LEN];
 
 struct Tenant {
-    control: Control,
     ch: String,
     project: Uuid,
     token: String,
@@ -62,7 +61,7 @@ struct Tenant {
 async fn tenant(control: &Control, slug: &str) -> Tenant {
     let ch = format!("e{}", &Uuid::new_v4().simple().to_string()[..8]);
     let org = control
-        .create_org(&format!("org-{slug}-{}", &ch), "Erasure", &Actor::Platform)
+        .create_org(&format!("org-{slug}-{ch}"), "Erasure", &Actor::Platform)
         .await
         .unwrap();
     let project = control
@@ -94,7 +93,6 @@ async fn tenant(control: &Control, slug: &str) -> Tenant {
         .await
         .unwrap();
     Tenant {
-        control: control.clone(),
         ch,
         project: project.project.id,
         token: token.plaintext,
