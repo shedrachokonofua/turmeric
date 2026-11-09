@@ -104,11 +104,8 @@ impl Runner {
             }
             match self.control.claim_erasure(&self.owner, self.lease_ttl).await {
                 Ok(Some(lease)) => {
-                    let id = lease.id;
                     if let Err(error) = self.execute(lease).await {
-                        let detail = error.to_string();
-                        tracing::warn!(error = %detail, %id, "erasure: attempt failed");
-                        let _ = self.control.note_erasure_error(id, &detail).await;
+                        tracing::warn!(error = %error, "erasure: attempt failed");
                     }
                 }
                 Ok(None) => self.idle(&mut stop, &mut listener).await,

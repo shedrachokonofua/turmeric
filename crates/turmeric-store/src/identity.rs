@@ -25,7 +25,6 @@ fn placeholder(id: &str) -> bool {
 struct Mapping {
     distinct_id: String,
     person_id: String,
-    version: u64,
     #[serde(with = "clickhouse::serde::chrono::datetime")]
     expire_at: DateTime<Utc>,
 }
@@ -107,7 +106,7 @@ async fn read_mappings(client: &Client, project: &str, hashes: &[String]) -> Res
     let placeholders = vec!["?"; hashes.len()].join(", ");
     let mut query = client
         .query(&format!(
-            "SELECT distinct_id, person_id, version, expire_at FROM turmeric.person_distinct_id FINAL \
+            "SELECT distinct_id, person_id, expire_at FROM turmeric.person_distinct_id FINAL \
              WHERE project_id = ? AND expire_at > now() \
              AND (hex(SHA256(distinct_id)) IN ({placeholders}) OR hex(SHA256(person_id)) IN ({placeholders}))"
         ))
@@ -441,7 +440,7 @@ async fn read_person_aliases(
     let placeholders = vec!["?"; hashes.len()].join(", ");
     let mut query = client
         .query(&format!(
-            "SELECT distinct_id, person_id, version, expire_at FROM turmeric.person_distinct_id FINAL \
+            "SELECT distinct_id, person_id, expire_at FROM turmeric.person_distinct_id FINAL \
              WHERE project_id = ? AND expire_at > now() \
              AND hex(SHA256(person_id)) IN ({placeholders})"
         ))
@@ -456,7 +455,7 @@ async fn read_exact(client: &Client, project: &str, hashes: &[String]) -> Result
     let placeholders = vec!["?"; hashes.len()].join(", ");
     let mut query = client
         .query(&format!(
-            "SELECT distinct_id, person_id, version, expire_at FROM turmeric.person_distinct_id FINAL \
+            "SELECT distinct_id, person_id, expire_at FROM turmeric.person_distinct_id FINAL \
              WHERE project_id = ? AND hex(SHA256(distinct_id)) IN ({placeholders})"
         ))
         .bind(project);
