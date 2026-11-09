@@ -1685,7 +1685,7 @@ async fn sampled_paths_keep_a_mixed_session_whole_and_do_not_scale() {
         turmeric_store::client(&clickhouse_url, &credentials.user, &credentials.password)
     };
     let other = format!("paths-sample-b-{}", uuid::Uuid::new_v4().simple());
-    let other_reader = {
+    {
         let record = turmeric_control::Project {
             id: uuid::Uuid::new_v4(),
             org_id: uuid::Uuid::new_v4(),
@@ -1694,11 +1694,10 @@ async fn sampled_paths_keep_a_mixed_session_whole_and_do_not_scale() {
             ch_project_id: other.clone(),
             created_at: Utc::now(),
         };
-        let credentials = turmeric_chaccess::ensure_project(&admin, &record)
+        turmeric_chaccess::ensure_project(&admin, &record)
             .await
             .unwrap();
-        turmeric_store::client(&clickhouse_url, &credentials.user, &credentials.password)
-    };
+    }
 
     let page_as = |project: &str, session: &str, uuid: u128, person: &str, path: &str, offset: i64| {
         let mut row = page(project, session, uuid, path, offset);
