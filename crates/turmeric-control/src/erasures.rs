@@ -122,7 +122,7 @@ impl ErasureSubjectKind {
 
 /// Closed progress object. Absent keys are zero; the status route returns these
 /// names and no others.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ErasureCounts {
     pub distinct_ids: u32,
     pub sessions: u32,
@@ -165,21 +165,6 @@ impl ErasureCounts {
     }
 }
 
-impl Default for ErasureCounts {
-    fn default() -> Self {
-        Self {
-            distinct_ids: 0,
-            sessions: 0,
-            replay_keys: 0,
-            events: 0,
-            network: 0,
-            errors: 0,
-            vitals: 0,
-            identity: 0,
-            query_results: 0,
-        }
-    }
-}
 
 fn count(value: &Value, key: &str) -> Result<u32> {
     match value.get(key) {
