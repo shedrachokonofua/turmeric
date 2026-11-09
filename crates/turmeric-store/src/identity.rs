@@ -312,6 +312,7 @@ pub(crate) async fn process(
 
     let wrote = !writes.is_empty();
     if wrote {
+        let version = u64::try_from(Utc::now().timestamp_micros())?;
         let mut insert = client
             .insert_unescaped::<Row<'_>>("turmeric.person_distinct_id")
             .await?
