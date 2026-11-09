@@ -77,10 +77,6 @@ impl<V> BoundedMap<V> {
         }
     }
 
-    fn get(&self, key: &str) -> Option<&V> {
-        self.get_at(key, Instant::now())
-    }
-
     fn unindex(&mut self, key: &str) -> Option<(Instant, u64, V)> {
         let removed = self.entries.remove(key)?;
         self.by_expiry
