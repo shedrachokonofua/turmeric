@@ -548,6 +548,25 @@ async fn notify_erasures(tx: &mut Transaction<'_, Postgres>) -> Result<()> {
     Ok(())
 }
 
+/// An expired running lease returns to pending. A later phase is kept, so the
+/// next claim resumes instead of rediscovering identity. The last expired
+/// attempt fails the request.
+async fn recover_expired(tx: &mut Transaction<'_, Postgres>) -> Result<()> {
+    sqlx::query(
+        "UPDATE erasures SET
+             state = CASE WHEN attempts < $1 THEN 'pending' ELSE 'failed' END,
+             error = CASE WHEN attempts < $1 THEN NULL ELSE 'lease expired' END,
+             finished_at = CASE WHEN attempts < $1 THEN NULL ELSE now() END,
+             lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL,
+             updated_at = now()
+         WHERE state = 'running' AND lease_expires_at <= now()",
+    )
+    .bind(MAX_ERASURE_ATTEMPTS)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 async fn grant(
     tx: &mut Transaction<'_, Postgres>,
     owner: &str,
