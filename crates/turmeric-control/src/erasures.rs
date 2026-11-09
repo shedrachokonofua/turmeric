@@ -169,7 +169,6 @@ impl ErasureCounts {
     }
 }
 
-
 fn count(value: &Value, key: &str) -> Result<u32> {
     match value.get(key) {
         None | Some(Value::Null) => Ok(0),

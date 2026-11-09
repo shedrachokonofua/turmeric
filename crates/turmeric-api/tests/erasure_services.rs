@@ -651,5 +651,4 @@ async fn erasure_removes_one_project_and_resumes() {
     .await;
     assert_eq!(problem["code"], "result_invalidated", "{problem}");
     assert!(problem.get("result").is_none(), "{problem}");
-
 }
