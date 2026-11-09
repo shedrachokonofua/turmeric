@@ -180,7 +180,7 @@ fn paths() -> Insight {
     base(json!({
         "kind": "paths",
         "direction": "forward",
-        "start": {"source": "url", "path": "/view"},
+        "start": {"source": "event", "name": "view"},
         "max_steps": 2
     }))
 }
@@ -754,19 +754,15 @@ fn complete_sessions(events: &[Ev], kept: &BTreeSet<String>) -> BTreeSet<String>
 fn expect_paths(nodes: &[PathNode], edges: &[PathEdge], events: &[Ev], kept: &BTreeSet<String>) {
     let sessions = complete_sessions(events, kept);
     let steps = |session: &str| -> Vec<&str> {
-        let mut labels: Vec<&str> = events
-            .iter()
-            .filter(|event| event.session == session && event.event == "view")
-            .map(|_| "/view")
-            .collect();
-        // The seeded view and the buy an hour later are different labels, so
-        // consecutive views of one session collapse to one run and the buy,
-        // when it shares the session, is the next run.
+        // The events are not pageviews, so a step is the event name. The two
+        // views of one session are consecutive and collapse to one run; the
+        // buy, when it shares the session, is the next run.
+        let mut labels = vec!["view"];
         if events
             .iter()
             .any(|event| event.session == session && event.event == "buy")
         {
-            labels.push("/buy");
+            labels.push("buy");
         }
         labels
     };
