@@ -44,7 +44,7 @@ CREATE TABLE erasures (
     CONSTRAINT erasures_error_only_when_failed CHECK ((error IS NOT NULL) = (state = 'failed')),
     CONSTRAINT erasures_started_when_attempted CHECK ((attempts = 0) = (started_at IS NULL)),
     CONSTRAINT erasures_phase_matches_state CHECK (
-        (state = 'pending' AND phase = 'pending')
+        (state = 'pending' AND phase IN ('pending', 'replay_keys', 'events', 'identity'))
         OR (state = 'running' AND phase IN ('replay_keys', 'events', 'identity'))
         OR (state = 'done' AND phase = 'done')
         OR state = 'failed'
