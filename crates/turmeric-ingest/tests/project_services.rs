@@ -3,6 +3,7 @@ use axum::{
     body::{Body, to_bytes},
     http::{Request, StatusCode, header},
 };
+use futures_util::FutureExt as _;
 use std::{
     future::Future,
     panic::{AssertUnwindSafe, resume_unwind},
@@ -70,8 +71,8 @@ async fn post(
 async fn with_isolated_database<T, F, Fut>(body: F) -> T
 where
     T: Send,
-    F: FnOnce(Control, sqlx::PgPool, String) -> Fut + Send,
-    Fut: Future<Output = T> + Send,
+    F: FnOnce(Control, sqlx::PgPool, String) -> Fut,
+    Fut: Future<Output = T>,
 {
     with_isolated_database_prepared(body, |_| async {}).await
 }
@@ -79,13 +80,18 @@ where
 /// Same owner as [`with_isolated_database`], with a hook after `CREATE DATABASE`
 /// and before connect/migrate. The hook is the setup-failure regression point;
 /// the three cache tests pass an empty hook.
+///
+/// Panics are caught on this task. `Control::connect` borrows its URL for the
+/// whole future, so the setup future is not `Send` and cannot move to
+/// `tokio::spawn`. `catch_unwind` still lets cleanup finish before the panic
+/// resumes.
 async fn with_isolated_database_prepared<T, F, Fut, P, PFut>(body: F, prepare: P) -> T
 where
     T: Send,
-    F: FnOnce(Control, sqlx::PgPool, String) -> Fut + Send,
-    Fut: Future<Output = T> + Send,
-    P: FnOnce(String) -> PFut + Send,
-    PFut: Future<Output = ()> + Send,
+    F: FnOnce(Control, sqlx::PgPool, String) -> Fut,
+    Fut: Future<Output = T>,
+    P: FnOnce(String) -> PFut,
+    PFut: Future<Output = ()>,
 {
     let url = match std::env::var("TURMERIC_DATABASE_URL") {
         Ok(url) => url,
@@ -110,9 +116,8 @@ where
 
     let mut isolated = url::Url::parse(&url).expect("parse TURMERIC_DATABASE_URL");
     isolated.set_path(&format!("/{database}"));
-    let database_for_setup = database.clone();
-    let prepared = AssertUnwindSafe(async move {
-        prepare(database_for_setup).await;
+    let setup = AssertUnwindSafe(async {
+        prepare(database.clone()).await;
         let control = Control::connect(isolated.as_str())
             .await
             .expect("connect to the isolated database");
@@ -121,11 +126,14 @@ where
             .await
             .expect("migrate the isolated database");
         control
-    });
-    let outcome = match tokio::spawn(async move { prepared.await }).await {
+    })
+    .catch_unwind()
+    .await;
+    let outcome = match setup {
         Ok(control) => {
-            let body = AssertUnwindSafe(body(control, admin.clone(), database.clone()));
-            tokio::spawn(async move { body.await }).await
+            AssertUnwindSafe(body(control, admin.clone(), database.clone()))
+                .catch_unwind()
+                .await
         }
         Err(setup) => Err(setup),
     };
@@ -133,19 +141,11 @@ where
     match (outcome, cleanup) {
         (Ok(value), Ok(())) => value,
         (Ok(_), Err(cleanup)) => panic!("isolated database cleanup failed: {cleanup}"),
-        (Err(failure), Ok(())) => match failure.try_into_panic() {
-            Ok(payload) => resume_unwind(payload),
-            Err(failure) => panic!("isolated database task ended without a panic: {failure}"),
-        },
-        (Err(failure), Err(cleanup)) => match failure.try_into_panic() {
-            Ok(payload) => panic!(
-                "isolated database cleanup failed after {}: {cleanup}",
-                panic_payload(&payload)
-            ),
-            Err(failure) => {
-                panic!("isolated database cleanup failed after {failure}: {cleanup}")
-            }
-        },
+        (Err(payload), Ok(())) => resume_unwind(payload),
+        (Err(payload), Err(cleanup)) => panic!(
+            "isolated database cleanup failed after {}: {cleanup}",
+            panic_payload(&payload)
+        ),
     }
 }
 
@@ -169,10 +169,7 @@ async fn blocked_lookups(admin: &sqlx::PgPool, database: &str) -> i64 {
     .unwrap()
 }
 
-async fn drop_owned_database(
-    admin: &sqlx::PgPool,
-    database: &str,
-) -> Result<(), sqlx::Error> {
+async fn drop_owned_database(admin: &sqlx::PgPool, database: &str) -> Result<(), sqlx::Error> {
     sqlx::query(&format!("DROP DATABASE \"{database}\" WITH (FORCE)"))
         .execute(admin)
         .await
@@ -565,9 +562,7 @@ fn database_name(payload: &str) -> String {
         .find(marker)
         .expect("failure names the generated database")
         + marker.len();
-    let end = payload[start..]
-        .find('"')
-        .expect("database name is quoted");
+    let end = payload[start..].find('"').expect("database name is quoted");
     payload[start..start + end].to_owned()
 }
 
@@ -580,18 +575,16 @@ async fn isolated_database_is_dropped_after_setup_and_body_failures() {
         return;
     };
 
-    let setup = tokio::spawn(async {
-        with_isolated_database_prepared(
-            |_control, _admin, _database| async move {},
-            |database| async move {
-                panic!("setup failed after creating database \"{database}\"");
-            },
-        )
-        .await
-    })
+    let setup = AssertUnwindSafe(with_isolated_database_prepared(
+        |_control, _admin, _database| async move {},
+        |database| async move {
+            panic!("setup failed after creating database \"{database}\"");
+        },
+    ))
+    .catch_unwind()
     .await
     .expect_err("setup panic must escape the fixture");
-    let setup_message = setup.to_string();
+    let setup_message = panic_payload(&setup);
     assert!(
         setup_message.contains("setup failed after creating database"),
         "cleanup replaced the setup failure: {setup_message}"
@@ -602,15 +595,15 @@ async fn isolated_database_is_dropped_after_setup_and_body_failures() {
         "{setup_database} survived a setup failure"
     );
 
-    let body = tokio::spawn(async {
-        with_isolated_database(|_control, _admin, database| async move {
+    let body = AssertUnwindSafe(with_isolated_database(
+        |_control, _admin, database| async move {
             panic!("body failed while using database \"{database}\"");
-        })
-        .await
-    })
+        },
+    ))
+    .catch_unwind()
     .await
     .expect_err("body panic must escape the fixture");
-    let body_message = body.to_string();
+    let body_message = panic_payload(&body);
     assert!(
         body_message.contains("body failed while using database"),
         "cleanup replaced the body failure: {body_message}"
