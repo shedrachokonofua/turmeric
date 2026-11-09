@@ -278,7 +278,7 @@ async fn insert_one<T: serde::Serialize + clickhouse::Row>(
     table: &str,
     row: &T,
 ) {
-    let mut insert = ch.insert_unescaped(table).await.unwrap();
+    let mut insert = ch.insert_unescaped::<T>(table).await.unwrap();
     insert.write(row).await.unwrap();
     insert.end().await.unwrap();
 }
