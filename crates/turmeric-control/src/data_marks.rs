@@ -68,7 +68,7 @@ impl Control {
         else {
             return Ok(DataMarks::default());
         };
-        Ok(marks_from_row(&row)?)
+        marks_from_row(&row)
     }
 
     /// Advances `mark` by one and notifies listeners. A project that does not

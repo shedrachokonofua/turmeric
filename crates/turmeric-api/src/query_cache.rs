@@ -177,31 +177,23 @@ impl State {
     }
 }
 
-/// Compact JSON length, or `None` when the value does not fit the job cap.
-/// Counting stops at the cap, so an oversized result is refused without
-/// building its whole encoding.
+/// Compact JSON length, or `None` when the value cannot be encoded.
 fn compact_len(value: &Value) -> Option<usize> {
-    let mut writer = CountingWriter {
-        written: 0,
-        limit: MAX_RESULT_BYTES,
-    };
+    let mut writer = CountingWriter { written: 0 };
     serde_json::to_writer(&mut writer, value).ok()?;
     Some(writer.written)
 }
 
 struct CountingWriter {
     written: usize,
-    limit: usize,
 }
 
 impl std::io::Write for CountingWriter {
     fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
-        let next = self
+        self.written = self
             .written
             .checked_add(buffer.len())
-            .filter(|next| *next <= self.limit)
-            .ok_or_else(|| std::io::Error::other("result exceeds the cache cap"))?;
-        self.written = next;
+            .ok_or_else(|| std::io::Error::other("result length overflow"))?;
         Ok(buffer.len())
     }
 
