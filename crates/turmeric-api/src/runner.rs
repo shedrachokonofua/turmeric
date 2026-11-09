@@ -499,36 +499,13 @@ where
     F: FnMut() -> Fut,
     Fut: Future<Output = ()>,
 {
-    if let Some(listener) = listener.as_mut() {
-        tokio::select! {
-            result = stop.changed() => {
-                let _ = result;
-                Wake::Stopped
-            }
-            result = listener.recv() => match result {
-                Ok(_) => Wake::Notified,
-                Err(error) => {
-                    tracing::warn!(
-                        error = %error,
-                        "query runner: listener failed; polling until it reconnects"
-                    );
-                    // The connection is gone, so no notification can arrive.
-                    // Keep this wait to the poll interval rather than
-                    // returning at once and busy-looping the claim.
-                    tokio::time::sleep(POLL_INTERVAL).await;
-                    Wake::ListenerFailed
-                }
-            },
-            () = fallback() => Wake::Polled,
+    let _ = listener;
+    tokio::select! {
+        result = stop.changed() => {
+            let _ = result;
+            Wake::Stopped
         }
-    } else {
-        tokio::select! {
-            result = stop.changed() => {
-                let _ = result;
-                Wake::Stopped
-            }
-            () = fallback() => Wake::Polled,
-        }
+        () = fallback() => Wake::Polled,
     }
 }
 
