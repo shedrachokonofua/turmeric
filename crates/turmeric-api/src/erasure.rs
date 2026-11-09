@@ -145,7 +145,9 @@ impl Runner {
     async fn execute(&self, mut lease: ErasureLease) -> anyhow::Result<()> {
         let project = self.project(&lease.project_id).await?;
         let span = tracing::info_span!("erasure", id = %lease.id, project = %project.ch_project_id);
-        self.execute_project(&mut lease, &project).instrument(span).await
+        self.execute_project(&mut lease, &project)
+            .instrument(span)
+            .await
     }
 
     async fn execute_project(
@@ -177,9 +179,7 @@ impl Runner {
         self.delete_rows(lease, ch).await?;
         self.invalidate_results(lease).await?;
         self.erase_identity(lease, ch).await?;
-        self.control
-            .complete_erasure(lease, &lease.counts)
-            .await?;
+        self.control.complete_erasure(lease, &lease.counts).await?;
         Ok(())
     }
 
@@ -188,13 +188,15 @@ impl Runner {
             let seeds = vec![lease.subject.clone()];
             let mut tx = self.control.pool().begin().await?;
             turmeric_store::identity::lock_project(&mut tx, ch).await?;
-            let ids = turmeric_store::identity::linked_distinct_ids(&self.writer, ch, &seeds).await?;
+            let ids =
+                turmeric_store::identity::linked_distinct_ids(&self.writer, ch, &seeds).await?;
             // The lock is held only for the read. Writes of new mappings wait
             // until this transaction ends, so the id list is the closure a
             // concurrent identify cannot extend underneath.
             tx.commit().await?;
             lease.resolved_ids = ids;
-            lease.counts.distinct_ids = u32::try_from(lease.resolved_ids.len()).unwrap_or(u32::MAX);
+            lease.counts.distinct_ids =
+                u32::try_from(lease.resolved_ids.len()).unwrap_or(u32::MAX);
         }
         if lease.session_ids.is_empty() {
             lease.session_ids = self.sessions(ch, &lease.resolved_ids).await?;
@@ -211,7 +213,12 @@ impl Runner {
             .await?;
         self.renew(lease).await?;
         let already = lease.counts.replay_keys as usize;
-        let pending: Vec<String> = lease.session_ids.iter().skip(already).cloned().collect();
+        let pending: Vec<String> = lease
+            .session_ids
+            .iter()
+            .skip(already)
+            .cloned()
+            .collect();
         let mut shredded = lease.counts.replay_keys;
         for session in &pending {
             self.shred(ch, session).await?;
