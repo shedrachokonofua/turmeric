@@ -57,7 +57,7 @@ struct World {
     project_id: Uuid,
     ch_project: String,
     clickhouse: clickhouse::Client,
-    // Held so the control connection and JetStream context outlive the test.
+    // Held so the control connection outlives the test.
     _control: Control,
     metrics: turmeric_telemetry::Metrics,
     js: async_nats::jetstream::Context,
@@ -236,7 +236,6 @@ async fn world_with_capacity(
         clickhouse,
         _control: control,
         metrics,
-        js,
         evaluator,
         quota,
         retention,
