@@ -241,25 +241,11 @@ fn all_kinds() -> Vec<(&'static str, Insight)> {
     ]
 }
 
+const FIXTURE: &str = include_str!("project-pruning-fixture.sql");
+
 async fn seed(admin: &clickhouse::Client) {
-    let sql = format!(
-        "INSERT INTO turmeric.events \
-         (project_id, uuid, event, distinct_id, session_id, ts, client_ts, sent_at, received_at, properties, expire_at) \
-         SELECT concat('prune-', leftPad(toString(intDiv(number, {ROWS_PER_PROJECT})), 2, '0')), \
-                reinterpretAsUUID(toUInt128(number + 1)), \
-                'visit', \
-                concat('d', toString(number)), \
-                concat('s', leftPad(toString(intDiv(number, {ROWS_PER_PROJECT})), 2, '0')), \
-                toDateTime64('2026-03-15 12:00:00', 3, 'UTC'), \
-                toDateTime64('2026-03-15 12:00:00', 3, 'UTC'), \
-                toDateTime64('2026-03-15 12:00:00', 3, 'UTC'), \
-                toDateTime64('2026-03-15 12:00:00', 3, 'UTC'), \
-                '{{}}', \
-                toDateTime('2099-01-01 00:00:00', 'UTC') \
-         FROM numbers({TOTAL_ROWS})"
-    );
     admin
-        .query(&sql)
+        .query(FIXTURE)
         .execute()
         .await
         .expect("seeds the fixture");
