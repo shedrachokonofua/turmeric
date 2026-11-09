@@ -310,8 +310,8 @@ pub(crate) async fn process(
         }
     }
 
-    if !writes.is_empty() {
-        let version = u64::try_from(Utc::now().timestamp_micros())?;
+    let wrote = !writes.is_empty();
+    if wrote {
         let mut insert = client
             .insert_unescaped::<Row<'_>>("turmeric.person_distinct_id")
             .await?
@@ -330,7 +330,6 @@ pub(crate) async fn process(
         }
         insert.end().await?;
     }
-    let wrote = !writes.is_empty();
     tx.commit().await?;
     Ok(wrote)
 }
