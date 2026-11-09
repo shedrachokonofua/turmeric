@@ -76,6 +76,15 @@ cache with `Duration::from_millis(100)`. Do not fold those back together.
 The ingest quota evaluator's day boundaries are `TestClock` in
 `crates/turmeric-ingest/tests/quota.rs`, not wall-clock sleeps.
 
+A notification-wake assertion holds the poll fallback future pending and waits
+for the claim loop's idle readiness signal before enqueuing on real Postgres.
+The claim then proves the listener woke the wait, independent of job execution
+time. Prove the fallback separately by releasing a controlled future with no
+listener. Do not time claim, compile, ClickHouse and persist against the poll
+interval: `run_wakes_on_a_notification_instead_of_waiting_out_the_poll` in
+`crates/turmeric-api` did that and went red when a loaded workspace run delayed
+the job.
+
 ## Runtime-budget p99
 
 The target is the fixed 250 ms in `e2e/budgets.json` (`ingestP99MsTarget`).

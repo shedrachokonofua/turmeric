@@ -871,9 +871,11 @@ async fn a_value_shaped_like_the_guard_refusal_is_not_a_lost_lease() {
     assert_eq!(lost, 0, "a value cannot forge the guard's refusal");
 }
 
-/// Polls a job until it reaches `state`, failing after `deadline`.
+/// Polls a job until it reaches `state`, failing after a generous hang
+/// watchdog. This is not a latency bound: job execution time is measured
+/// nowhere here.
 async fn wait_until_state(world: &World, job_id: Uuid, state: QueryJobState) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let job = world
             .control
@@ -893,8 +895,12 @@ async fn wait_until_state(world: &World, job_id: Uuid, state: QueryJobState) {
     }
 }
 
+/// End-to-end smoke: the production loop claims and completes a real job.
+/// The notification wake itself is asserted in `runner`'s unit tests with the
+/// poll fallback held pending; this test only proves the loop does not stall,
+/// so it waits for success under a generous watchdog.
 #[tokio::test]
-async fn run_wakes_on_a_notification_instead_of_waiting_out_the_poll() {
+async fn run_claims_and_completes_a_real_job_from_the_queue() {
     let Some(world) = world().await else { return };
     seed(&world, "view").await;
     let first = enqueue(&world, trends("view")).await;
@@ -909,17 +915,10 @@ async fn run_wakes_on_a_notification_instead_of_waiting_out_the_poll() {
     });
     // The first job is claimed as the loop starts.
     wait_until_state(&world, first, QueryJobState::Succeeded).await;
-    // The loop is idle. Let one poll interval pass so its timer restarts from
-    // a known phase: without the listener, the next claim would then wait
-    // nearly the whole interval again.
-    tokio::time::sleep(runner::POLL_INTERVAL + Duration::from_millis(200)).await;
+    // The loop is idle. Whether the next enqueue is noticed by the listener or
+    // by the poll timeout is not this test's concern, only that it is claimed.
     let second = enqueue(&world, trends("view")).await;
-    let started = Instant::now();
     wait_until_state(&world, second, QueryJobState::Succeeded).await;
-    assert!(
-        started.elapsed() < Duration::from_secs(1),
-        "the notification wakes the claim loop, not the poll"
-    );
     let _ = stop.send(true);
     let _ = handle.await;
 }
