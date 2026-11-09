@@ -195,8 +195,7 @@ impl Runner {
             // concurrent identify cannot extend underneath.
             tx.commit().await?;
             lease.resolved_ids = ids;
-            lease.counts.distinct_ids =
-                u32::try_from(lease.resolved_ids.len()).unwrap_or(u32::MAX);
+            lease.counts.distinct_ids = u32::try_from(lease.resolved_ids.len()).unwrap_or(u32::MAX);
         }
         if lease.session_ids.is_empty() {
             lease.session_ids = self.sessions(ch, &lease.resolved_ids).await?;
@@ -213,12 +212,7 @@ impl Runner {
             .await?;
         self.renew(lease).await?;
         let already = lease.counts.replay_keys as usize;
-        let pending: Vec<String> = lease
-            .session_ids
-            .iter()
-            .skip(already)
-            .cloned()
-            .collect();
+        let pending: Vec<String> = lease.session_ids.iter().skip(already).cloned().collect();
         let mut shredded = lease.counts.replay_keys;
         for session in &pending {
             self.shred(ch, session).await?;
@@ -291,7 +285,12 @@ impl Runner {
     /// Counted before the delete so the stored count is the rows erasure
     /// removed, not a later read that would already be zero. A resumed attempt
     /// that already stored a nonzero count skips the table.
-    async fn delete_table(&self, table: &str, project: &str, ids: &[String]) -> anyhow::Result<u64> {
+    async fn delete_table(
+        &self,
+        table: &str,
+        project: &str,
+        ids: &[String],
+    ) -> anyhow::Result<u64> {
         if ids.is_empty() {
             return Ok(0);
         }
@@ -344,12 +343,9 @@ impl Runner {
         // and then sees the expired rows, so the guards refuse to resurrect a
         // distinct id that is already a person or an alias of one. Expiring
         // the row is what makes it invisible.
-        let live = turmeric_store::identity::linked_distinct_ids(
-            &self.writer,
-            ch,
-            &lease.resolved_ids,
-        )
-        .await?;
+        let live =
+            turmeric_store::identity::linked_distinct_ids(&self.writer, ch, &lease.resolved_ids)
+                .await?;
         let expired = turmeric_store::identity::erase_mappings(&self.writer, ch, &live).await?;
         tx.commit().await?;
         lease.counts.identity = expired;
@@ -462,11 +458,13 @@ pub fn next_window(now: DateTime<Utc>, timezone: &str, start: u16, end: u16) -> 
 }
 
 /// Subject the HTTP body named. Exactly one of the two is set.
-pub fn subject_of(distinct_id: Option<&str>, person_id: Option<&str>) -> Option<(ErasureSubjectKind, String)> {
+pub fn subject_of(
+    distinct_id: Option<&str>,
+    person_id: Option<&str>,
+) -> Option<(ErasureSubjectKind, String)> {
     match (distinct_id.map(str::trim), person_id.map(str::trim)) {
         (Some(id), None) if !id.is_empty() => Some((ErasureSubjectKind::DistinctId, id.to_owned())),
         (None, Some(id)) if !id.is_empty() => Some((ErasureSubjectKind::PersonId, id.to_owned())),
         _ => None,
     }
 }
-
