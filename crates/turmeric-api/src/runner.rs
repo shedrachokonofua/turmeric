@@ -122,8 +122,8 @@ impl Runner {
 
     /// The claim loop. `fallback` creates the future that bounds one idle
     /// wait when no notification arrives: the production loop passes
-    /// `POLL_INTERVAL`, and a test passes a held future to observe exactly
-    /// what woke the wait.
+    /// `POLL_INTERVAL`, and a test supplies its own future to observe
+    /// exactly what woke the wait.
     async fn serve_with<F, Fut>(
         self: Arc<Self>,
         mut stop: watch::Receiver<bool>,
