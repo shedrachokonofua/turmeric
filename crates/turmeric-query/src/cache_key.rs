@@ -126,7 +126,7 @@ fn referenced(definitions: &DefinitionVersions, references: &References) -> Valu
     let pick = |source: &BTreeMap<String, u64>, names: &std::collections::BTreeSet<String>| {
         names
             .iter()
-            .filter_map(|name| definitions.get_kind(source, name).map(|version| (name, version)))
+            .filter_map(|name| source.get(name).copied().map(|version| (name.clone(), version)))
             .collect::<BTreeMap<_, _>>()
     };
     json!({
@@ -136,15 +136,6 @@ fn referenced(definitions: &DefinitionVersions, references: &References) -> Valu
     })
 }
 
-impl DefinitionVersions {
-    fn get_kind<'a>(
-        &self,
-        source: &'a BTreeMap<String, u64>,
-        name: &str,
-    ) -> Option<&'a u64> {
-        source.get(name)
-    }
-}
 
 /// The instant a relative window is keyed by: the start of its unit in the
 /// project timezone. `None` for an absolute window, which does not move.
