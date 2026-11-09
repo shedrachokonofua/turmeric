@@ -584,7 +584,7 @@ async fn grant(
     // the window. A recovered later phase stays pending until delete_after.
     // Due rows sort first, so an open event-delete window is not starved by a
     // brand-new request.
-    let row = sqlx::query(&format!(
+    let Some(row) = sqlx::query(&format!(
         "SELECT {COLUMNS} FROM erasures
          WHERE state = 'pending'
            AND (phase = 'pending' OR delete_after <= now())
@@ -595,8 +595,8 @@ async fn grant(
          FOR UPDATE SKIP LOCKED"
     ))
     .fetch_optional(&mut **tx)
-    .await?;
-    let Some(row) = row else {
+    .await?
+    else {
         return Ok(None);
     };
     let current = erasure_from_row(&row)?;
@@ -607,15 +607,14 @@ async fn grant(
     };
     let updated = sqlx::query(&format!(
         "UPDATE erasures SET
-             state = 'running', phase = $3, attempts = attempts + 1,
-             lease_owner = $4, lease_token = $5,
-             lease_expires_at = now() + make_interval(secs => $6),
+             state = 'running', phase = $2, attempts = attempts + 1,
+             lease_owner = $3, lease_token = $4,
+             lease_expires_at = now() + make_interval(secs => $5),
              started_at = COALESCE(started_at, now()), updated_at = now()
          WHERE id = $1 AND state = 'pending'
          RETURNING {COLUMNS}"
     ))
     .bind(current.id)
-    .bind(current.project_id)
     .bind(phase.as_str())
     .bind(owner)
     .bind(token)
