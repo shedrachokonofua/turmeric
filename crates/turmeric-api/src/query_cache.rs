@@ -277,7 +277,8 @@ mod tests {
         let project_b = Uuid::from_u128(1);
         let kept = key("kept");
         let evicted = key("evicted");
-        let filler = json!({"value": "a".repeat(CAPACITY_BYTES / 2)});
+        let filler = json!({"value": "a".repeat(CAPACITY_BYTES / 2 - 16)});
+        assert!(compact_len(&filler).unwrap() <= CAPACITY_BYTES / 2);
         assert!(cache.insert(&evicted, project_a, marks(0), &filler));
         assert!(cache.insert(&kept, project_a, marks(0), &filler));
         // Touch `kept` so `evicted` is the least recent.
