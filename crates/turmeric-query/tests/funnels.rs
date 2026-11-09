@@ -2013,7 +2013,6 @@ async fn real_clickhouse_strict_recurring_and_overlapping_steps() {
     // abac and retry finish under their own plan. heavy finishes too and is
     // the missing-plan conversion. back, clean, window and inside reach B.
     // aab restarts on its second A and reaches B. tie and gap stop at entry.
-    panic!("recur groups: {groups:?}");
     assert_eq!(
         group_for(&groups, &BreakdownDimension::Value { value: json!("one") }),
         [1, 1, 1, 1]
