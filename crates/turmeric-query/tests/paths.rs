@@ -1659,16 +1659,25 @@ async fn sampled_paths_keep_a_mixed_session_whole_and_do_not_scale() {
     let kept_slots = (factor * 1_000_000.0).round() as u64;
     let mut probe = insight(forward(url("/a"), 2), json!([]));
     probe.sampling = Some(turmeric_query::Sampling { factor });
-    let predicate = turmeric_query::compile(&probe, context("probe"))
+    let sql = turmeric_query::compile(&probe, context("probe"))
         .unwrap()
         .sql()
-        .split("WHERE cityHash64")
-        .nth(1)
-        .unwrap()
-        .split(')')
-        .next()
-        .unwrap()
         .to_owned();
+    let start = sql.find("cityHash64(").expect("the sample predicate");
+    let mut depth = 0i32;
+    let mut end = start;
+    for (index, byte) in sql.bytes().enumerate().skip(start) {
+        if byte == b'(' {
+            depth += 1;
+        } else if byte == b')' {
+            depth -= 1;
+            if depth == 0 {
+                end = index + 1;
+                break;
+            }
+        }
+    }
+    let predicate = &sql[start..end];
     let project = loop {
         let candidate = format!("paths-sample-{}", uuid::Uuid::new_v4().simple());
         #[derive(clickhouse::Row, serde::Deserialize)]
@@ -1676,7 +1685,7 @@ async fn sampled_paths_keep_a_mixed_session_whole_and_do_not_scale() {
             actor: String,
         }
         let kept: std::collections::BTreeSet<String> = admin
-            .query(&("SELECT actor FROM (SELECT arrayJoin(['kept', 'dropped', '']) AS actor) WHERE cityHash64".to_owned() + &predicate))
+            .query(&format!("SELECT actor FROM (SELECT arrayJoin(['kept', 'dropped', '']) AS actor) WHERE {predicate}"))
             .with_setting("param_project", &candidate)
             .with_setting("param_sample_kept", kept_slots.to_string())
             .fetch_all::<Actor>()
