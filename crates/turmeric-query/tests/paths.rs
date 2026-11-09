@@ -1794,7 +1794,7 @@ async fn sampled_paths_keep_a_mixed_session_whole_and_do_not_scale() {
             nodes: vec![
                 node(0, "/a", 3, 0),
                 node(1, "/b", 3, 1),
-                node(2, "/c", 2, 0),
+                node(2, "/c", 2, 2),
             ],
             edges: vec![edge((0, "/a"), (1, "/b"), 3), edge((1, "/b"), (2, "/c"), 2),],
             sampling: None,
