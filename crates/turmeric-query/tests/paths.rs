@@ -1412,6 +1412,12 @@ async fn an_over_long_page_label_fails_before_cleaning() {
             .contains("an event name exceeds the 1024-byte step label limit"),
         "{error}"
     );
+    admin
+        .query("ALTER TABLE turmeric.events DELETE WHERE project_id = ? AND session_id = 'name-long' SETTINGS mutations_sync = 1")
+        .bind(&a)
+        .execute()
+        .await
+        .unwrap();
     seed(&admin, &[page(&a, "long", 99, &"a".repeat(1025), 5)]).await;
     let error = compiled
         .execute(&reader)
@@ -1651,6 +1657,18 @@ async fn sampled_paths_keep_a_mixed_session_whole_and_do_not_scale() {
 
     let factor = 0.25_f64;
     let kept_slots = (factor * 1_000_000.0).round() as u64;
+    let mut probe = insight(forward(url("/a"), 2), json!([]));
+    probe.sampling = Some(turmeric_query::Sampling { factor });
+    let predicate = turmeric_query::compile(&probe, context("probe"))
+        .unwrap()
+        .sql()
+        .split("WHERE cityHash64")
+        .nth(1)
+        .unwrap()
+        .split(')')
+        .next()
+        .unwrap()
+        .to_owned();
     let project = loop {
         let candidate = format!("paths-sample-{}", uuid::Uuid::new_v4().simple());
         #[derive(clickhouse::Row, serde::Deserialize)]
@@ -1658,12 +1676,9 @@ async fn sampled_paths_keep_a_mixed_session_whole_and_do_not_scale() {
             actor: String,
         }
         let kept: std::collections::BTreeSet<String> = admin
-            .query(
-                "SELECT actor FROM (SELECT arrayJoin(['kept', 'dropped', '']) AS actor) \
-                 WHERE cityHash64({project:String}, actor) % 1000000 < {kept:UInt64}",
-            )
+            .query(&("SELECT actor FROM (SELECT arrayJoin(['kept', 'dropped', '']) AS actor) WHERE cityHash64".to_owned() + &predicate))
             .with_setting("param_project", &candidate)
-            .with_setting("param_kept", kept_slots.to_string())
+            .with_setting("param_sample_kept", kept_slots.to_string())
             .fetch_all::<Actor>()
             .await
             .unwrap()
