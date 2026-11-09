@@ -10,6 +10,7 @@ mod queries;
 pub mod replay;
 mod replay_shred;
 pub mod runner;
+pub mod query_cache;
 pub mod sourcemaps;
 
 use std::future::Future;
@@ -43,6 +44,9 @@ pub struct AppState {
     /// HTTP metrics (spec §18); injected so tests assert recordings from a
     /// fresh in-memory handle instead of the process-global one.
     pub metrics: Metrics,
+    /// In-process query results. A hit never reads ClickHouse. Process-local:
+    /// another API process uses the ClickHouse query cache instead.
+    pub query_cache: query_cache::Cache,
     /// Object storage for replay chunks, assets and sourcemaps. `None` when
     /// this deployment stores no objects; object routes then answer 500.
     pub objects: Option<turmeric_objects::Storage>,
@@ -104,7 +108,7 @@ pub async fn serve(
         clickhouse: settings.clickhouse.clone(),
         readers: settings.readers.clone(),
         metrics: turmeric_telemetry::metrics(),
-        objects: settings.objects,
+        query_cache: query_cache::Cache::new(),
         kek_lookup: settings.kek_lookup,
         nats: Some(nats),
     };
@@ -116,7 +120,8 @@ pub async fn serve(
             turmeric_telemetry::metrics(),
             format!("api-{}", listen),
             runner::DEFAULT_LEASE_TTL,
-        );
+        )
+        .with_cache(state.query_cache.clone());
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let handle = tokio::spawn(async move {
             runner

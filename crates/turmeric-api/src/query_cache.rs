@@ -1,0 +1,298 @@
+//! In-process query result cache (spec §11, §23).
+//!
+//! One process holds at most [`CAPACITY_BYTES`] of result JSON. Entries are
+//! evicted least-recently-used, and a whole project's entries are dropped
+//! when its data mark moves, so a late event, a mapping write, a definition
+//! change or a settings change cannot be served from a stale result. A hit
+//! returns the stored JSON and does not compile or execute. A result larger
+//! than the job cap is not admitted. The ClickHouse query cache is separate
+//! and is enabled on the execution that misses here.
+//!
+//! The key is [`turmeric_query::cache_key`]. Access policy, when it lands,
+//! changes that key; this map does not grow a second one.
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+use chrono::{DateTime, Utc};
+use serde_json::Value;
+use turmeric_control::{DataMarks, MAX_RESULT_BYTES};
+use turmeric_query::{AccessContext, CacheKey, DefinitionVersions, Insight, cache_key};
+use uuid::Uuid;
+
+/// Retained result bytes. Eight mebibytes is the symbolication cache's budget
+/// and sits inside the API role's ~100 MiB idle RSS (§23): the map stores the
+/// JSON already returned to a client, not a second copy of the scan.
+pub const CAPACITY_BYTES: usize = 8 * 1024 * 1024;
+
+/// What a lookup found, or why it did not.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Lookup {
+    /// The stored result. Returning it contacts neither Postgres nor ClickHouse.
+    Hit(Value),
+    /// Nothing stored, or the project's mark has moved since it was stored.
+    Miss,
+}
+
+struct Entry {
+    project: Uuid,
+    /// Compact JSON bytes. The admission decision and the capacity both use it.
+    bytes: usize,
+    result: Value,
+    marks: DataMarks,
+    /// Position in [`Cache::order`]: lower was used less recently.
+    used: u64,
+}
+
+/// Process-local bounded cache. Cloning shares the map.
+#[derive(Clone)]
+pub struct Cache {
+    inner: std::sync::Arc<Mutex<State>>,
+}
+
+struct State {
+    entries: HashMap<String, Entry>,
+    /// Digest of each project, so a mark change drops that project only.
+    by_project: HashMap<Uuid, Vec<String>>,
+    retained: usize,
+    clock: u64,
+}
+
+impl Cache {
+    pub fn new() -> Self {
+        Self {
+            inner: std::sync::Arc::new(Mutex::new(State {
+                entries: HashMap::new(),
+                by_project: HashMap::new(),
+                retained: 0,
+                clock: 0,
+            })),
+        }
+    }
+
+    /// Bytes currently retained. A test reads this to prove eviction.
+    pub fn retained_bytes(&self) -> usize {
+        self.inner.lock().expect("cache lock").retained
+    }
+
+    /// Drops every entry of `project`. A data-mark notification calls this;
+    /// the next lookup also misses when the stored mark differs, so a lost
+    /// notification does not serve a stale result.
+    pub fn invalidate(&self, project: Uuid) {
+        let mut state = self.inner.lock().expect("cache lock");
+        state.drop_project(project);
+    }
+
+    /// The stored result when `key` was admitted under `marks`.
+    pub fn get(&self, key: &CacheKey, marks: DataMarks) -> Lookup {
+        let mut state = self.inner.lock().expect("cache lock");
+        let Some(entry) = state.entries.get_mut(&key.digest) else {
+            return Lookup::Miss;
+        };
+        if entry.marks != marks {
+            let project = entry.project;
+            state.drop_project(project);
+            return Lookup::Miss;
+        }
+        state.clock += 1;
+        entry.used = state.clock;
+        Lookup::Hit(entry.result.clone())
+    }
+
+    /// Stores `result` when its compact JSON fits the job cap and the budget.
+    /// A larger result is refused: the caller still returns it, uncached.
+    /// Replacing an existing key frees its previous bytes first.
+    pub fn insert(&self, key: &CacheKey, project: Uuid, marks: DataMarks, result: &Value) -> bool {
+        let bytes = match compact_len(result) {
+            Some(bytes) if bytes <= MAX_RESULT_BYTES && bytes <= CAPACITY_BYTES => bytes,
+            _ => return false,
+        };
+        let mut state = self.inner.lock().expect("cache lock");
+        if let Some(previous) = state.entries.remove(&key.digest) {
+            state.retained -= previous.bytes;
+            if let Some(digests) = state.by_project.get_mut(&previous.project) {
+                digests.retain(|digest| digest != &key.digest);
+            }
+        }
+        while state.retained + bytes > CAPACITY_BYTES {
+            let Some(oldest) = state
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.used)
+                .map(|(digest, _)| digest.clone())
+            else {
+                return false;
+            };
+            state.drop_digest(&oldest);
+        }
+        state.clock += 1;
+        let used = state.clock;
+        state.entries.insert(
+            key.digest.clone(),
+            Entry {
+                project,
+                bytes,
+                result: result.clone(),
+                marks,
+                used,
+            },
+        );
+        state
+            .by_project
+            .entry(project)
+            .or_default()
+            .push(key.digest.clone());
+        state.retained += bytes;
+        true
+    }
+}
+
+impl Default for Cache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl State {
+    fn drop_project(&mut self, project: Uuid) {
+        let Some(digests) = self.by_project.remove(&project) else {
+            return;
+        };
+        for digest in digests {
+            self.drop_digest(&digest);
+        }
+    }
+
+    fn drop_digest(&mut self, digest: &str) {
+        let Some(entry) = self.entries.remove(digest) else {
+            return;
+        };
+        self.retained -= entry.bytes;
+        if let Some(digests) = self.by_project.get_mut(&entry.project) {
+            digests.retain(|candidate| candidate != digest);
+        }
+    }
+}
+
+/// Compact JSON length, or `None` when the value does not fit the job cap.
+/// Counting stops at the cap, so an oversized result is refused without
+/// building its whole encoding.
+fn compact_len(value: &Value) -> Option<usize> {
+    let mut writer = CountingWriter {
+        written: 0,
+        limit: MAX_RESULT_BYTES,
+    };
+    serde_json::to_writer(&mut writer, value).ok()?;
+    Some(writer.written)
+}
+
+struct CountingWriter {
+    written: usize,
+    limit: usize,
+}
+
+impl std::io::Write for CountingWriter {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        let next = self
+            .written
+            .checked_add(buffer.len())
+            .filter(|next| *next <= self.limit)
+            .ok_or_else(|| std::io::Error::other("result exceeds the cache cap"))?;
+        self.written = next;
+        Ok(buffer.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The key an attempt uses. `project` is the control-plane id.
+pub fn key_for(
+    insight: &Insight,
+    project: Uuid,
+    timezone: &str,
+    definitions: &DefinitionVersions,
+    now: DateTime<Utc>,
+) -> CacheKey {
+    cache_key(
+        insight,
+        project,
+        timezone,
+        definitions,
+        &AccessContext::unrestricted(),
+        now,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use turmeric_query::{AccessContext, DefinitionVersions, cache_key};
+
+    fn key(name: &str) -> CacheKey {
+        let insight = serde_json::from_value(json!({
+            "version": 1,
+            "date_range": {"type": "absolute", "since": "2026-03-28T00:00:00Z", "until": "2026-03-31T00:00:00Z"},
+            "interval": "day",
+            "insight": {"kind": "trends", "series": [{"source": "event", "name": name, "math": {"type": "total"}}], "display": "line"}
+        }))
+        .unwrap();
+        cache_key(
+            &insight,
+            Uuid::nil(),
+            "UTC",
+            &DefinitionVersions::default(),
+            &AccessContext::unrestricted(),
+            Utc::now(),
+        )
+    }
+
+    fn marks(events: u64) -> DataMarks {
+        DataMarks {
+            events,
+            ..DataMarks::default()
+        }
+    }
+
+    #[test]
+    fn a_hit_returns_the_stored_result_and_a_moved_mark_misses() {
+        let cache = Cache::new();
+        let key = key("view");
+        let result = json!({"series": []});
+        assert!(cache.insert(&key, Uuid::nil(), marks(1), &result));
+        assert_eq!(cache.get(&key, marks(1)), Lookup::Hit(result));
+        assert_eq!(cache.get(&key, marks(2)), Lookup::Miss);
+        assert_eq!(cache.retained_bytes(), 0);
+    }
+
+    #[test]
+    fn projects_do_not_share_and_eviction_drops_the_least_recent() {
+        let cache = Cache::new();
+        let project_a = Uuid::nil();
+        let project_b = Uuid::from_u128(1);
+        let kept = key("kept");
+        let evicted = key("evicted");
+        let filler = json!({"value": "a".repeat(CAPACITY_BYTES / 2)});
+        assert!(cache.insert(&evicted, project_a, marks(0), &filler));
+        assert!(cache.insert(&kept, project_a, marks(0), &filler));
+        // Touch `kept` so `evicted` is the least recent.
+        assert!(matches!(cache.get(&kept, marks(0)), Lookup::Hit(_)));
+        let third = key("third");
+        assert!(cache.insert(&third, project_b, marks(0), &filler));
+        assert_eq!(cache.get(&evicted, marks(0)), Lookup::Miss);
+        assert!(matches!(cache.get(&kept, marks(0)), Lookup::Hit(_)));
+        cache.invalidate(project_b);
+        assert_eq!(cache.get(&third, marks(0)), Lookup::Miss);
+        assert!(matches!(cache.get(&kept, marks(0)), Lookup::Hit(_)));
+    }
+
+    #[test]
+    fn a_result_over_the_job_cap_is_not_admitted() {
+        let cache = Cache::new();
+        let huge = json!("a".repeat(MAX_RESULT_BYTES));
+        assert!(!cache.insert(&key("huge"), Uuid::nil(), marks(0), &huge));
+        assert_eq!(cache.retained_bytes(), 0);
+    }
+}

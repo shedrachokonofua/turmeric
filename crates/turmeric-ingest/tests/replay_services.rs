@@ -1270,6 +1270,7 @@ async fn shred_evicts_retained_replay_on_every_ingest_replica() {
         objects: Some(storage.clone()),
         kek_lookup: Some(kek),
         nats: Some(api_nats),
+        query_cache: turmeric_api::query_cache::Cache::new(),
     });
     let racing = Uuid::new_v4();
     let racing_chunk = accept(&session, racing);

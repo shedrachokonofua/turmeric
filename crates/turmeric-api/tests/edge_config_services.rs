@@ -38,6 +38,7 @@ fn app(control: Control) -> Router {
         objects: None,
         kek_lookup: None,
         nats: None,
+        query_cache: turmeric_api::query_cache::Cache::new(),
     })
 }
 

@@ -2065,8 +2065,9 @@ no native surface yet; a native descriptor never weakens or widens it.
   while that future runs and it closes when the future finishes, including
   when the task resumes on another worker. A span entered for the duration of
   the attempt would stay entered across its awaits. No label or span field
-  carries the project, the principal, the insight or the query id. This item
-  does not add the result cache.
+  carries the project, the principal, the insight or the query id. The result
+  cache is specified under "Query result cache" below.
+
 - **Query-job HTTP API** (M5-13c). Three routes under `/api/v1/projects/{project}`,
   where `{project}` is the database UUID resolved like the other project routes:
   `POST /queries`, `GET /queries/{id}` and `DELETE /queries/{id}`. Scopes are
@@ -2104,6 +2105,57 @@ no native surface yet; a native descriptor never weakens or widens it.
     the per-project cap with another project served, a crashed lease recovered
     after expiry, cross-project 404s, a scan-limit failed problem, and scope
     gating.
+
+- **Query result cache** (M5-14). A repeated insight is answered from the
+  API process's in-process cache when the canonical key and the project's
+  data mark still match, and that answer does not compile and does not
+  contact ClickHouse. A miss still runs through the query job. The same
+  execution also sets ClickHouse `use_query_cache=1` with
+  `query_cache_ttl=60`, `query_cache_share_between_users=0` and
+  `query_cache_nondeterministic_function_handling=save`, tagged by the
+  canonical key, so a second API process can reuse the statement. A reader
+  is `readonly=1`; on ClickHouse 26.6 that refuses the cache's own write
+  (code 164), and the query then runs uncached. Sharing stays off, so one
+  project's reader cannot read another's entry.
+  The canonical key is `turmeric_query::cache_key`: SHA-256 of the compact
+  JSON of compiler version (`COMPILER_VERSION`, currently 1), the
+  control-plane project id, the project timezone, the access context, the
+  validated insight, the versions of the definitions the insight names, and,
+  for a relative date range only, the attempt's `now` truncated to the start
+  of the range unit in the project timezone. An absolute range omits `now`.
+  The insight is the validated document, so `sampling.factor` is the
+  requested factor: two factors that round to the same `kept_slots` do not
+  share an entry, because their `SamplingEstimate.requested_factor` differs.
+  Object keys are sorted by `serde_json`. The access context is
+  `AccessContext::Unrestricted { revision: 0 }` until a principal-scoped
+  policy exists; that one value is the only place the context enters the
+  key, and a client cannot supply it.
+  Definition versions come from Postgres (`definitions.version`), including
+  a tombstone, and only for names the insight references. An unused
+  definition does not change the key. Virtual events and actions share the
+  `virtual-events` version; a derived name carries both its property-rule
+  and lookup-table version when both exist.
+  The data mark is `project_data_marks`: four monotonic generations,
+  `events`, `identity`, `definitions` and `settings`, absent meaning zero.
+  `events` advances after an event insert is durable and before the ingest
+  message is acked, including an event older than every event already
+  stored. `identity` advances only when a person-mapping row is written.
+  `definitions` advances in the same transaction as a definition put or
+  delete. `settings` advances when project settings are replaced, timezone
+  included. Each advance notifies `turmeric_data_marks` with the project
+  id; the process drops that project's entries, and a lookup also misses
+  when the stored generations differ, so a lost notification cannot serve
+  a stale result. Erasure of events or identity (item 132) advances the
+  same mark through `Control::advance_data_mark`; there is no second
+  invalidation path.
+  The in-process map retains at most 8 MiB of compact result JSON and
+  evicts the least recently used entry. A result over 1 MiB is not
+  admitted, the same cap as `MAX_RESULT_BYTES`, and the byte count stops
+  at that cap. Entries do not cross projects. A hit is HTTP 200
+  `{"state":"succeeded","cache":"hit","result":...}` with no job id. A
+  completed job's envelope carries `"cache":"miss"`. Telemetry is
+  `turmeric.query.cache` with label `result` of `hit` or `miss`.
+
 - **Retention**: cohorts are recurring, not first-time. Each start occurrence
   inside the selected window opens the cohort of the project-timezone unit it
   falls in (`day`, `week` or `month`; weeks start Monday), so one person can

@@ -225,6 +225,7 @@ async fn world_with_capacity(
         objects: None,
         kek_lookup: None,
         nats: None,
+        query_cache: turmeric_api::query_cache::Cache::new(),
     });
     Some(World {
         api,

@@ -591,7 +591,13 @@ pub async fn store(
             let (batch, retention) = decode!(IngestedBatch);
             match insert_batch(client, &batch, &token, retention.retention_days).await {
                 Ok(()) => {
-                    crate::identity::process(
+                    // The event rows are durable. Advance the mark before the
+                    // identity work and before the ack, so a crash retries the
+                    // batch (deduped) and the mark again rather than leaving a
+                    // stored row invisible to the cache.
+                    advance_mark(&settings, &batch.project_id, turmeric_control::DataMark::Events)
+                        .await?;
+                    let wrote_identity = crate::identity::process(
                         client,
                         settings.projects.pool(),
                         &batch,
@@ -599,7 +605,16 @@ pub async fn store(
                         retention.retention_days,
                         &settings.metrics,
                     )
-                    .await
+                    .await?;
+                    if wrote_identity {
+                        advance_mark(
+                            &settings,
+                            &batch.project_id,
+                            turmeric_control::DataMark::Identity,
+                        )
+                        .await?;
+                    }
+                    Ok(())
                 }
                 Err(err) => Err(err),
             }
@@ -653,6 +668,33 @@ pub async fn store(
         &token,
         &settings.metrics,
     ))
+}
+
+/// Moves `mark` for the project the batch named. An unknown project is not a
+/// failure here: the caller already stored the rows, and a missing control
+/// row cannot be advanced. A database error is a failure, so the message is
+/// redelivered and the mark is retried.
+async fn advance_mark(
+    settings: &WriterSettings,
+    ch_project_id: &str,
+    mark: turmeric_control::DataMark,
+) -> Result<()> {
+    let Some(project) = settings
+        .projects
+        .control()
+        .ingest_project_id(ch_project_id)
+        .await
+        .context("reading the project for its data mark")?
+    else {
+        return Ok(());
+    };
+    settings
+        .projects
+        .control()
+        .advance_data_mark(project, mark)
+        .await
+        .context("advancing the project data mark")?;
+    Ok(())
 }
 
 /// Backoff for the nth delivery: 1 s, then doubling, capped at 60 s.

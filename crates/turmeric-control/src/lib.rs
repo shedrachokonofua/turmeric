@@ -32,6 +32,8 @@ mod projects;
 pub use projects::*;
 mod query_jobs;
 pub use query_jobs::*;
+mod data_marks;
+pub use data_marks::*;
 pub use sqlx::postgres::PgListener;
 mod resources;
 pub use resources::*;

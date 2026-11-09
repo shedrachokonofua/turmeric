@@ -73,13 +73,14 @@ mod resolve;
 mod sampling;
 mod source;
 mod validate;
+mod cache_key;
 
 pub use compile::{
     BreakdownDimension, Bucket, Compiled, CompiledFunnels, CompiledLifecycle, CompiledRetention,
     CompiledStickiness, CompiledTrends, FunnelStepResult, FunnelTiming, FunnelsResult,
-    LifecycleInterval, LifecycleResult, Measured, QueryResult, RetentionCohort, RetentionResult,
-    RetentionValue, SeriesResult, StickinessBucket, StickinessResult, TrendsResult, compile,
-    compile_with,
+    LifecycleInterval, LifecycleResult, Measured, QUERY_CACHE_TTL_SECS, QueryResult,
+    RetentionCohort, RetentionResult, RetentionValue, SeriesResult, StickinessBucket,
+    StickinessResult, TrendsResult, compile, compile_with,
 };
 pub use compile_common::{CompileContext, Parameter, is_lease_expired};
 pub use definition::*;
@@ -95,6 +96,9 @@ pub use resolve::{
     Definitions, MirrorRead, References, ResolveError, compile_resolved, mirror_reads, resolve,
 };
 pub use sampling::SamplingEstimate;
+pub use cache_key::{
+    AccessContext, COMPILER_VERSION, CacheKey, DefinitionVersions, cache_key, canonical_insight,
+};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};

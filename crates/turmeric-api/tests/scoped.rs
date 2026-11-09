@@ -60,6 +60,7 @@ fn test_app(
         objects,
         kek_lookup: None,
         nats: None,
+        query_cache: turmeric_api::query_cache::Cache::new(),
     })
 }
 

@@ -54,6 +54,7 @@
 //! | `turmeric.query.job.run_duration` | histogram (s) | `outcome` | api runner: the attempt's start to its end |
 //! | `turmeric.query.job.rows_read` | counter | — | api runner: ClickHouse `read_rows` of a succeeded attempt's insight query; failed and cancelled attempts add nothing |
 //! | `turmeric.query.job.cancelled` | counter | — | api runner: an attempt stopped by cancellation or expiry |
+//! | `turmeric.query.cache` | counter | `result` = `hit`\|`miss` | api: an insight submission served from the in-process result cache, or not |
 //!
 //! Tests record against [`Snapshot`] instead of an exporter: build
 //! [`Metrics::in_memory`] (or `init` with `Config::in_memory()` in the
@@ -356,6 +357,7 @@ struct Instruments {
     query_job_run_duration: Histogram<f64>,
     query_job_rows_read: Counter<u64>,
     query_job_cancelled: Counter<u64>,
+    query_cache: Counter<u64>,
     /// The gauge handles; the meter provider owns their callbacks.
     _consumer_lag: ObservableGauge<u64>,
     lag: Arc<Mutex<BTreeMap<String, u64>>>,
@@ -480,6 +482,10 @@ impl Instruments {
             query_job_cancelled: meter
                 .u64_counter("turmeric.query.job.cancelled")
                 .with_unit("{query}")
+                .build(),
+            query_cache: meter
+                .u64_counter("turmeric.query.cache")
+                .with_unit("{lookup}")
                 .build(),
             _consumer_lag: consumer_lag,
             lag,
@@ -948,6 +954,21 @@ impl Metrics {
             &instruments.query_job_cancelled,
             1,
             Vec::new(),
+        );
+    }
+
+    /// One in-process query-result lookup. `hit` served the stored JSON and
+    /// did not compile; `miss` continued to compilation. The label is only
+    /// that outcome: no project, insight or principal.
+    pub fn record_query_cache(&self, hit: bool) {
+        let Some(instruments) = self.recorder.instruments() else {
+            return;
+        };
+        self.counter(
+            "turmeric.query.cache",
+            &instruments.query_cache,
+            1,
+            labels(&[("result", if hit { "hit" } else { "miss" })]),
         );
     }
 }

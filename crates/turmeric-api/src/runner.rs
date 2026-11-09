@@ -50,12 +50,14 @@ pub struct Runner {
     writer: clickhouse::Client,
     readers: ReaderFactory,
     metrics: Metrics,
+    /// In-process results. `None` in a test that does not exercise the cache;
+    /// production sets it to the process cache.
+    cache: Option<crate::query_cache::Cache>,
     /// Name stored as `lease_owner`. Not a secret and not a metric label.
     owner: String,
     lease_ttl: Duration,
 }
 
-/// One running attempt, addressed by the id ClickHouse was given.
 struct Inflight {
     query_id: String,
     /// Set when this process is shutting down. The attempt then kills its
@@ -79,9 +81,17 @@ impl Runner {
             writer,
             readers,
             metrics,
+            cache: None,
             owner: owner.into(),
             lease_ttl,
         }
+    }
+
+    /// Results this process serves without ClickHouse, shared with the HTTP
+    /// routes. A hit there never reaches this runner.
+    pub fn with_cache(mut self, cache: crate::query_cache::Cache) -> Self {
+        self.cache = Some(cache);
+        self
     }
 
     /// Claim and run until `shutdown` resolves, then kill every query this
@@ -390,11 +400,13 @@ impl Runner {
         // was lost. The lease deadline is the start guard: ClickHouse refuses a
         // start after `lease.expires_at`, so a lost lease cannot start a query
         // late. The deadline is copied, so the heartbeat can still renew.
-        let executed = compiled.execute_measured(
+        let cache_key = self.cache_key(lease.project_id, &insight, &project.timezone, now).await;
+        let executed = compiled.execute_cached(
             &reader,
             Some(query_id.as_str()),
             None,
             Some(lease.expires_at),
+            cache_key.as_ref().map(|key| key.tag.as_str()),
         );
         tokio::pin!(executed);
         let mut renew_at = tokio::time::interval(heartbeat(self.lease_ttl));
@@ -413,7 +425,17 @@ impl Runner {
         match executed {
             Ok(measured) => {
                 let outcome = match serde_json::to_value(&measured.result) {
-                    Ok(value) => QueryOutcome::Succeeded(value),
+                    Ok(value) => {
+                        if let (Some(cache), Some(key)) = (&self.cache, cache_key.as_ref()) {
+                            let marks = self
+                                .control
+                                .data_marks(lease.project_id)
+                                .await
+                                .unwrap_or_default();
+                            cache.insert(key, lease.project_id, marks, &value);
+                        }
+                        QueryOutcome::Succeeded(value)
+                    }
                     Err(_) => QueryOutcome::Failed(problem(
                         "result_not_storable",
                         "Query result not storable",
@@ -461,6 +483,58 @@ impl Runner {
             timezone: details.settings.timezone,
         })
     }
+    /// The canonical key, when the cache is on and the insight's definition
+    /// versions can be read. A failure leaves the execution untagged: the
+    /// result is still stored on the job, just not reused.
+    async fn cache_key(
+        &self,
+        project_id: Uuid,
+        insight: &Insight,
+        timezone: &str,
+        now: DateTime<Utc>,
+    ) -> Option<turmeric_query::CacheKey> {
+        if self.cache.is_none() {
+            return None;
+        }
+        let references = turmeric_query::References::of_insight(insight).ok()?;
+        let mut definitions = turmeric_query::DefinitionVersions::default();
+        definitions.virtual_events = self
+            .control
+            .definition_versions(
+                project_id,
+                turmeric_control::DefinitionKind::VirtualEvents,
+                &references.virtual_events.iter().cloned().collect::<Vec<_>>(),
+            )
+            .await
+            .ok()?;
+        let derived = references.derived.iter().cloned().collect::<Vec<_>>();
+        definitions.property_rules = self
+            .control
+            .definition_versions(
+                project_id,
+                turmeric_control::DefinitionKind::PropertyRules,
+                &derived,
+            )
+            .await
+            .ok()?;
+        definitions.lookup_tables = self
+            .control
+            .definition_versions(
+                project_id,
+                turmeric_control::DefinitionKind::LookupTables,
+                &derived,
+            )
+            .await
+            .ok()?;
+        Some(crate::query_cache::key_for(
+            insight,
+            project_id,
+            timezone,
+            &definitions,
+            now,
+        ))
+    }
+
 
     async fn created_at(&self, project_id: Uuid, job_id: Uuid) -> DateTime<Utc> {
         self.control

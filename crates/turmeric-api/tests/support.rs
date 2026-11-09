@@ -105,6 +105,7 @@ pub async fn project_state(
             objects,
             kek_lookup,
             nats: None,
+            query_cache: turmeric_api::query_cache::Cache::new(),
         },
         token.plaintext,
         project.project.id,

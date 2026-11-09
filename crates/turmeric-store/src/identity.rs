@@ -127,7 +127,7 @@ pub(crate) async fn process(
     token: &str,
     retention_days: u32,
     metrics: &Metrics,
-) -> Result<()> {
+) -> Result<bool> {
     let retention = TimeDelta::try_days(i64::from(retention_days))
         .context("project.retention_days is out of range")?;
     // Walk every attempt in event order: one lock, chunked FINAL reads and
@@ -179,7 +179,7 @@ pub(crate) async fn process(
         }
     }
     if pairs.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
 
     let mut ids: Vec<&str> = Vec::with_capacity(pairs.len() * 2);
@@ -330,9 +330,9 @@ pub(crate) async fn process(
         }
         insert.end().await?;
     }
-
+    let wrote = !writes.is_empty();
     tx.commit().await?;
-    Ok(())
+    Ok(wrote)
 }
 
 #[cfg(test)]

@@ -185,6 +185,7 @@ impl Control {
                 .execute(&mut *tx)
                 .await?;
             insert_settings(&mut tx, id, &settings).await?;
+            crate::data_marks::advance_mark(&mut tx, id, crate::DataMark::Settings).await?;
         }
         emit(
             &mut tx,

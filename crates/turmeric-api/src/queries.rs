@@ -53,10 +53,19 @@ async fn submit(
     };
     let reader = state.project_reader(&project.ch_project_id)?;
     let details = control.read_project(project.id).await?;
+    let now = Utc::now();
+    // A hit returns the stored result and does not compile or queue, so
+    // ClickHouse is not contacted. The marks are read first: a write that
+    // landed before this read changes them and misses.
+    if let Some(hit) = cached(&state, project.id, &details.settings.timezone, &insight, now).await? {
+        state.metrics.record_query_cache(true);
+        return Ok(hit_response(hit));
+    }
+    state.metrics.record_query_cache(false);
     let context = CompileContext {
         project_id: &project.ch_project_id,
         timezone: &details.settings.timezone,
-        now: Utc::now(),
+        now,
     };
     if let Err(error) = compile_resolved(&reader, &insight, context).await {
         return match error {
@@ -161,8 +170,97 @@ fn job_json(job: QueryJob) -> Value {
         "started_at": job.started_at,
         "finished_at": job.finished_at,
     });
+    if job.state == QueryJobState::Succeeded {
+        body["cache"] = json!("miss");
+    }
     if let Some(result) = job.result {
         body["result"] = result;
     }
     body
 }
+
+/// The stored result for this insight, when the project's data mark still
+/// matches the entry. `Ok(None)` is a miss, including versions that cannot be
+/// read: the caller then compiles and queues. A data mark that cannot be read
+/// fails the request rather than serve a result that may be stale.
+async fn cached(
+    state: &crate::AppState,
+    project: Uuid,
+    timezone: &str,
+    insight: &turmeric_query::Insight,
+    now: chrono::DateTime<Utc>,
+) -> Result<Option<Value>, Problem> {
+    let key = match cache_key_for(state, project, timezone, insight, now).await {
+        Ok(key) => key,
+        Err(error) => {
+            tracing::warn!(error = %error, "query cache: definition versions unread");
+            return Ok(None);
+        }
+    };
+    let marks = state.control.data_marks(project).await.map_err(|error| {
+        tracing::error!(error = %error, "query cache: data mark unread");
+        Problem::internal()
+    })?;
+    Ok(match state.query_cache.get(&key, marks) {
+        crate::query_cache::Lookup::Hit(result) => Some(result),
+        crate::query_cache::Lookup::Miss => None,
+    })
+}
+
+async fn cache_key_for(
+    state: &crate::AppState,
+    project: Uuid,
+    timezone: &str,
+    insight: &turmeric_query::Insight,
+    now: chrono::DateTime<Utc>,
+) -> Result<turmeric_query::CacheKey, turmeric_control::Error> {
+    let references = turmeric_query::References::of_insight(insight).unwrap_or_default();
+    let mut definitions = turmeric_query::DefinitionVersions::default();
+    definitions.virtual_events = state
+        .control
+        .definition_versions(
+            project,
+            turmeric_control::DefinitionKind::VirtualEvents,
+            &references.virtual_events.iter().cloned().collect::<Vec<_>>(),
+        )
+        .await?;
+    let derived = references.derived.iter().cloned().collect::<Vec<_>>();
+    definitions.property_rules = state
+        .control
+        .definition_versions(
+            project,
+            turmeric_control::DefinitionKind::PropertyRules,
+            &derived,
+        )
+        .await?;
+    definitions.lookup_tables = state
+        .control
+        .definition_versions(
+            project,
+            turmeric_control::DefinitionKind::LookupTables,
+            &derived,
+        )
+        .await?;
+    Ok(crate::query_cache::key_for(
+        insight,
+        project,
+        timezone,
+        &definitions,
+        now,
+    ))
+}
+
+/// A completed result served from the cache. There is no job id: nothing was
+/// queued, and ClickHouse was not contacted.
+fn hit_response(result: Value) -> Response {
+    (
+        StatusCode::OK,
+        Json(json!({
+            "state": "succeeded",
+            "cache": "hit",
+            "result": result,
+        })),
+    )
+        .into_response()
+}
+
