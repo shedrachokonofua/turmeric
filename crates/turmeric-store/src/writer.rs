@@ -595,8 +595,12 @@ pub async fn store(
                     // identity work and before the ack, so a crash retries the
                     // batch (deduped) and the mark again rather than leaving a
                     // stored row invisible to the cache.
-                    advance_mark(settings, &batch.project_id, turmeric_control::DataMark::Events)
-                        .await?;
+                    advance_mark(
+                        settings,
+                        &batch.project_id,
+                        turmeric_control::DataMark::Events,
+                    )
+                    .await?;
                     let wrote_identity = crate::identity::process(
                         client,
                         settings.projects.pool(),

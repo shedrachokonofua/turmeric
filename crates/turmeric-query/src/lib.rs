@@ -60,6 +60,7 @@
 //! (`kept_slots / 1_000_000`), `kept_slots` and method `actor`; an exact result
 //! omits it.
 
+mod cache_key;
 mod compile;
 mod compile_common;
 mod definition;
@@ -73,8 +74,10 @@ mod resolve;
 mod sampling;
 mod source;
 mod validate;
-mod cache_key;
 
+pub use cache_key::{
+    AccessContext, COMPILER_VERSION, CacheKey, DefinitionVersions, cache_key, canonical_insight,
+};
 pub use compile::{
     BreakdownDimension, Bucket, Compiled, CompiledFunnels, CompiledLifecycle, CompiledRetention,
     CompiledStickiness, CompiledTrends, FunnelStepResult, FunnelTiming, FunnelsResult,
@@ -96,9 +99,6 @@ pub use resolve::{
     Definitions, MirrorRead, References, ResolveError, compile_resolved, mirror_reads, resolve,
 };
 pub use sampling::SamplingEstimate;
-pub use cache_key::{
-    AccessContext, COMPILER_VERSION, CacheKey, DefinitionVersions, cache_key, canonical_insight,
-};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
