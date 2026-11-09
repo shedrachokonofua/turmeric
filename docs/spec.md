@@ -1587,7 +1587,11 @@ Real-service acceptance for this path lives in `crates/turmeric-api/tests/defini
   identity-resolved snapshot as other person filters; event filters read the
   row. An empty list matches nobody, so the flag excludes nothing until the
   project sets its own rules. One project's filters never apply to another.
-  Sampling remains unsupported.
+  Sampling is the opt-in actor sample described above. `bots` and
+  `filter_test_accounts` are applied on that same sampled leaf, including the
+  person snapshot a test-account rule reads, so turning either off never
+  widens the sample and turning either on never reads an unsampled snapshot.
+  Factor `1` and a missing factor stay exact.
   Definition series and derived properties are
   resolved and expanded as specified under "Query-time definition resolution".
   An outer query orders the entire

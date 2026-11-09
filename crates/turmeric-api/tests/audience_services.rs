@@ -7,7 +7,10 @@
 //! and rejects an invalid list as `application/problem+json`. A Trends query
 //! with `filter_test_accounts` excludes exactly the matching persons of the
 //! authenticated project when the flag is true, and keeps them when false.
-//! Each project's rules apply only to that project.
+//! Each project's rules apply only to that project. A sampled query applies
+//! the same rules and the bot taxonomy on the sampled leaf: factor 1 matches
+//! the exact filtered count, and a smaller factor still drops the matching
+//! rows instead of reading an unsampled snapshot.
 //!
 //! Skips unless the service URLs are set. `TURMERIC_REQUIRE_SERVICES=1` turns
 //! a missing URL into a failure.
@@ -710,6 +713,183 @@ async fn test_account_rules_resolve_derived_definitions() {
         settings(&server, &c).await["test_account_filters"],
         team_rule("derived:team_missing")
     );
+
+    server.finish().await;
+}
+
+/// `insight` with an explicit sampling factor. Factor 1 is exact.
+fn sampled(insight: &Value, factor: f64) -> Value {
+    let mut document = insight.clone();
+    document["sampling"] = json!({"factor": factor});
+    document
+}
+
+/// The distinct ids a factor of 0.5 keeps, hashed the way the compiler hashes
+/// an actor. Only the humans are eligible; the query returns the ones it kept.
+async fn kept_people(admin: &clickhouse::Client, project: &str) -> Vec<String> {
+    #[derive(clickhouse::Row, serde::Deserialize)]
+    struct Actor { actor: String }
+    let listed = (0..16).map(|index| format!("('{project}', 'human-{index:02}')")).collect::<Vec<_>>().join(", ");
+    admin
+        .query(&format!(
+            "SELECT actor FROM (SELECT arrayJoin([{listed}]) AS pair, tupleElement(pair, 2) AS actor) \
+             WHERE cityHash64(tupleElement(pair, 1), actor) % 1000000 < 500000"
+        ))
+        .fetch_all::<Actor>()
+        .await
+        .expect("kept actors")
+        .into_iter()
+        .map(|row| row.actor)
+        .collect()
+}
+
+/// One event an hour after the rows `insert` writes, so its person properties
+/// are that person's latest snapshot.
+async fn insert_later(
+    admin: &clickhouse::Client,
+    project: &str,
+    person: &str,
+    properties: Value,
+    person_properties: Value,
+) {
+    admin
+        .query(
+            "INSERT INTO turmeric.events \
+             (project_id, uuid, event, distinct_id, session_id, ts, properties, person_properties, expire_at) \
+             SELECT ?, generateUUIDv4(), 'page_view', ?, ?, \
+                    toDateTime64('2026-03-29 13:00:00', 3, 'UTC'), ?, ?, \
+                    toDateTime('2099-01-01 00:00:00')",
+        )
+        .bind(project)
+        .bind(person)
+        .bind(format!("s-{person}-later"))
+        .bind(properties.to_string())
+        .bind(person_properties.to_string())
+        .execute()
+        .await
+        .expect("seed later event");
+}
+
+/// A derived test-account rule and the bot taxonomy apply on the sampled leaf.
+/// Factor 1 equals the exact filtered count and carries no estimate. A person
+/// rule reads the latest snapshot: an older non-matching profile does not keep
+/// a person whose latest profile matches. A real factor reports the actor
+/// estimate and its executed count stays inside the filtered population.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sampled_audience_filters_match_the_exact_query_at_factor_one() {
+    let Some(world) = world().await else { return };
+    let project = tenant(&world).await;
+    for (person, properties, person_properties) in [
+        ("core-1", json!({"team": "Core"}), json!({})),
+        ("core-2", json!({"team": "core"}), json!({})),
+        ("crawler", json!({"$bot": true, "$device_type": "bot"}), json!({})),
+        ("ada", json!({}), json!({"email": "earlier@example.test"})),
+    ] {
+        insert(&world.admin, &project.ch, person, properties, person_properties).await;
+    }
+    for index in 0..16 {
+        insert(&world.admin, &project.ch, &format!("human-{index:02}"), json!({"team": "Design"}), json!({})).await;
+    }
+    insert_later(
+        &world.admin,
+        &project.ch,
+        "ada",
+        json!({}),
+        json!({"email": "ada@example.test"}),
+    )
+    .await;
+
+    let readers = readers(&world, &[&project]).await;
+    let server = start(&world, readers).await;
+    let stored = send(
+        server.addr,
+        "PUT",
+        &format!(
+            "/api/v1/projects/{}/definitions/property-rules/team_lower",
+            project.id
+        ),
+        &project.token,
+        &json!({"definition": team_lower_rule(), "rows": {}}).to_string(),
+    )
+    .await;
+    assert_eq!(stored.status, 200, "{}", stored.text());
+    let mut mirror = Mirror::default();
+    mirror
+        .poll(&world.control, &world.admin)
+        .await
+        .expect("mirror sync");
+    let mut rules = team_rule("derived:team_lower");
+    rules.as_array_mut().expect("rules").push(person_email("ada@example.test"));
+    let applied = patch_filters(&server, &project, rules).await;
+    assert_eq!(applied.status, 204, "{}", applied.text());
+
+    let filtered = trends(Some("exclude"), true);
+    // Twenty-one rows. Both core rows, the crawler and both of ada's rows
+    // drop, leaving the sixteen humans.
+    let exact = count(&server, &project, &filtered).await;
+    assert_eq!(exact, 16.0);
+    // Without the flag only the crawler drops.
+    assert_eq!(count(&server, &project, &trends(Some("exclude"), false)).await, 20.0);
+    let one = send(
+        server.addr,
+        "POST",
+        &format!("/api/v1/projects/{}/queries", project.id),
+        &project.token,
+        &sampled(&filtered, 1.0).to_string(),
+    )
+    .await;
+    assert_eq!(one.status, 202, "{}", one.text());
+    let one_id = one.json()["id"].as_str().expect("job id").to_owned();
+    let one_path = format!("/api/v1/projects/{}/queries/{one_id}", project.id);
+    let started = Instant::now();
+    let one_body = loop {
+        let reply = send(server.addr, "GET", &one_path, &project.token, "").await;
+        let state = reply.json()["state"].as_str().unwrap_or_default().to_owned();
+        if reply.status != 200 || state == "succeeded" || state == "failed" {
+            assert_eq!(state, "succeeded", "{}", reply.text());
+            break reply.json();
+        }
+        assert!(started.elapsed() < JOB_WAIT, "query did not settle");
+        tokio::time::sleep(POLL).await;
+    };
+    let one_total: f64 = one_body["result"]["series"][0]["buckets"]
+        .as_array()
+        .expect("buckets")
+        .iter()
+        .map(|bucket| bucket["value"].as_f64().expect("numeric bucket"))
+        .sum();
+    assert_eq!(one_total, exact, "factor 1 equals the exact filtered count");
+    assert!(
+        one_body["result"]["sampling"].is_null(),
+        "factor 1 carries no estimate: {}",
+        one_body
+    );
+
+    // A real factor reports the actor estimate. The kept actors are read back
+    // with the same hash the compiler uses, and each one's extrapolated count
+    // is one event: a kept core, crawler or ada row would put someone else in
+    // the result.
+    let reader = readers(&world, &[&project]).await.reader(&project.ch).expect("reader");
+    let insight = turmeric_query::parse(sampled(&filtered, 0.5).to_string().as_bytes()).expect("sampled insight");
+    let stored_rules = world.control.settings(project.id).await.expect("settings").test_account_filters;
+    let context = turmeric_query::CompileContext {
+        project_id: &project.ch,
+        timezone: "UTC",
+        now: chrono::Utc::now(),
+        test_account_filters: &stored_rules,
+    };
+    let compiled = turmeric_query::compile_resolved(&reader, &insight, context).await.expect("compile");
+    let result = compiled.execute(&reader).await.expect("execute");
+    let turmeric_query::QueryResult::Trends(trends) = result else { panic!("trends"); };
+    let estimate = trends.sampling.as_ref().expect("a real factor reports an estimate");
+    assert_eq!(estimate.method, "actor");
+    assert_eq!(estimate.requested_factor, 0.5);
+    let kept = kept_people(&world.admin, &project.ch).await;
+    assert!(!kept.is_empty(), "factor 0.5 kept nobody out of sixteen humans");
+    let scale = 1_000_000.0 / estimate.kept_slots as f64;
+    let sampled_total: f64 = trends.series[0].buckets.iter().map(|bucket| bucket.value.as_ref().and_then(|value| value.as_f64()).unwrap_or(0.0)).sum();
+    let expected = kept.len() as f64 * scale;
+    assert!((sampled_total - expected).abs() < 1e-6, "sample {sampled_total} is not the {kept:?} humans scaled by {scale}");
 
     server.finish().await;
 }
