@@ -78,7 +78,7 @@ where
 
 /// Same owner as [`with_isolated_database`], with a hook after `CREATE DATABASE`
 /// and before connect/migrate. The hook is the setup-failure regression point;
-/// production callers pass an empty hook.
+/// the three cache tests pass an empty hook.
 async fn with_isolated_database_prepared<T, F, Fut, P, PFut>(body: F, prepare: P) -> T
 where
     T: Send,
