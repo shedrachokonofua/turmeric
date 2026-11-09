@@ -500,7 +500,10 @@ mod tests {
 
         // One new key evicts `kept` (earliest expiry) and leaves the refresh.
         state.insert_positive_at("newcomer".into(), verification(Uuid::new_v4()), ttl, later);
-        assert!(state.get_at("kept", later).is_none(), "oldest expiry leaves");
+        assert!(
+            state.get_at("kept", later).is_none(),
+            "oldest expiry leaves"
+        );
         assert!(state.get_at("refreshed", later).is_some());
         assert!(state.get_at("newcomer", later).is_some());
         assert_eq!(state.positive.len(), POSITIVE_CAPACITY);
