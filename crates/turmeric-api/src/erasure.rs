@@ -207,7 +207,7 @@ impl Runner {
             self.shred(ch, session).await?;
             shredded = shredded.saturating_add(1);
             lease.counts.replay_keys = shredded;
-            if shredded % 32 == 0 {
+            if shredded.is_multiple_of(32) {
                 self.checkpoint(lease).await?;
             }
         }
@@ -234,10 +234,10 @@ impl Runner {
             return Ok(());
         };
         turmeric_objects::replay::shred_session(objects, project, session).await?;
-        if let Some(nats) = &self.nats {
-            if let Err(error) = replay_shred::publish(nats, project, session).await {
-                tracing::error!(error = %error, "erasure: replay shred notice failed");
-            }
+        if let Some(nats) = &self.nats
+            && let Err(error) = replay_shred::publish(nats, project, session).await
+        {
+            tracing::error!(error = %error, "erasure: replay shred notice failed");
         }
         Ok(())
     }
@@ -431,7 +431,7 @@ pub fn next_window(now: DateTime<Utc>, timezone: &str, start: u16, end: u16) -> 
     // stored; this crate does not take a chrono-tz dependency for one window.
     // Tests pass delete_after and do not call this.
     let _ = timezone;
-    let minute = u16::try_from((now.timestamp().rem_euclid(86_400) / 60) as u16).unwrap_or(0);
+    let minute = u16::try_from(now.timestamp().rem_euclid(86_400) / 60).unwrap_or(0);
     let inside = if start <= end {
         minute >= start && minute < end
     } else {
