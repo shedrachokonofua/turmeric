@@ -88,6 +88,7 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .merge(crate::definitions::routes())
         .merge(crate::queries::routes())
+        .merge(crate::erasures_http::routes())
         .route("/api/v1/orgs", get(orgs).post(create_org))
         .route("/api/v1/orgs/{org}", get(read_org).patch(update_org))
         .route("/api/v1/orgs/{org}/members", get(members).post(add_member))

@@ -58,6 +58,16 @@ const MIGRATIONS: &[Migration] = &[
         name: "008_access_policies.sql",
         sql: include_str!("../migrations/008_access_policies.sql"),
     },
+    Migration {
+        version: 9,
+        name: "009_erasures.sql",
+        sql: include_str!("../migrations/009_erasures.sql"),
+    },
+    Migration {
+        version: 10,
+        name: "010_erasure_scope.sql",
+        sql: include_str!("../migrations/010_erasure_scope.sql"),
+    },
 ];
 
 // Any constant is fine; this one is arbitrary but fixed. The ClickHouse

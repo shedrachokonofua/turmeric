@@ -1210,7 +1210,50 @@ its own ID but not a known B-only ID, and checks authorization denies the
 global dictionary, B's dictionary and the source table. Re-run project
 provisioning after migration, as for every new protected table.
 
-- Erasure API: delete a person's events (off-peak lightweight deletes) and replays (destroy the keys), with status tracking.
+- **Erasure API.** `POST /api/v1/projects/{project}/erasures` takes exactly one
+  of `distinct_id` or `person_id`. The caller needs `erasure:write` and role
+  admin or above. The response is the request: `pending`, `running`, `done` or
+  `failed`, plus `phase` (`pending`, `replay_keys`, `events`, `identity`,
+  `done`), `delete_after`, `counts` and timestamps. `GET
+  /api/v1/projects/{project}/erasures/{id}` reads the same document. A repeated
+  POST for a subject that already has a non-terminal request returns that
+  request instead of creating another. The create is audited as
+  `erasure.request` (resource type `erasure`, OCSF API Activity class 6003,
+  activity 99) in the same transaction as the row. The subject string itself
+  is not copied into the audit details.
+
+  Linked distinct ids are resolved from `person_distinct_id` FINAL under the
+  identity writer's project lock (`hashtextextended(ch_project_id, 127)`), never
+  from the dictionary. Sessions are the distinct non-empty `session_id` values
+  on `events`, `network`, `errors` and `vitals` for those ids, plus
+  `replay_index` rows of those sessions. Replay keys are destroyed on the
+  first lease, before `delete_after`, by `shred_session` (tombstone, then key
+  delete). Event, network, error and vital rows are removed by a
+  project-guarded lightweight `DELETE` only once `now() >= delete_after`.
+  Identity mappings are expired last, still under that project lock, by a
+  newer `person_distinct_id` row whose `expire_at` is now, so a concurrent
+  `$identify` cannot resurrect a link the job has not seen.
+
+  `delete_after` is the next off-peak window in the project timezone. The API
+  role uses 02:00–06:00 local, end exclusive (`AppState.erasure_start` /
+  `erasure_end`, minutes from midnight). A body may set `delete_after`
+  explicitly; tests do, so they do not wait for the clock. The request is
+  leased with a Postgres advisory lock and `NOTIFY turmeric_erasures`, the
+  same shape as a query job (§8.3). `phase` is kept when a lease expires, so
+  a restarted runner resumes there: it does not rediscover sessions and does
+  not reshred a session already listed. Eight expired leases fail the request.
+
+  **Result invalidation.** When the event phase changes observable rows, the
+  runner drops persisted successful query results for that project: each
+  `query_jobs` row in `succeeded` becomes `failed` with
+  `urn:turmeric:query-job:result_invalidated` and a null `result`, so a later
+  read cannot return the erased person's rows from a job that already
+  succeeded. `counts.query_results` is how many were dropped. Item 147's
+  result cache, when it lands, must consume this same hook: invalidate on the
+  `events` phase of an erasure (project id, and the erasure id), including
+  when a resumed erasure re-enters that phase. This item does not add another
+  cache. A project with no successful query jobs records `query_results: 0`
+  and still completes.
 
 ## 10. Tenancy and access
 

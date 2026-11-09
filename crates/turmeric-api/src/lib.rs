@@ -7,6 +7,8 @@ mod definitions;
 pub mod edge;
 pub mod events;
 mod queries;
+mod erasure;
+mod erasures_http;
 pub mod replay;
 mod replay_shred;
 pub mod runner;
@@ -53,6 +55,12 @@ pub struct AppState {
     /// `None` in tests that do not exercise replay deletion; production always
     /// connects, because the API role and the ingest role do not share a process.
     pub nats: Option<async_nats::Client>,
+    /// Off-peak window for event deletes, minutes from local midnight in the
+    /// project timezone, `erasure_end` exclusive. Replay keys are destroyed as
+    /// soon as the request is leased, before this window. Defaults are 02:00
+    /// and 06:00; tests set a window that is already open.
+    pub erasure_start: u16,
+    pub erasure_end: u16,
 }
 
 impl AppState {
@@ -221,12 +229,14 @@ pub async fn serve(
         metrics: turmeric_telemetry::metrics(),
         objects: settings.objects,
         kek_lookup: settings.kek_lookup,
-        nats: Some(nats),
+        nats: Some(nats.clone()),
+        erasure_start: 2 * 60,
+        erasure_end: 6 * 60,
     };
     let jobs = settings.readers.clone().map(|readers| {
         let runner = runner::Runner::new(
-            settings.control,
-            settings.clickhouse,
+            settings.control.clone(),
+            settings.clickhouse.clone(),
             readers,
             turmeric_telemetry::metrics(),
             format!("api-{}", listen),
@@ -242,6 +252,22 @@ pub async fn serve(
         });
         (shutdown_tx, handle)
     });
+    let erasures = erasure::Runner::new(
+        settings.control,
+        settings.clickhouse,
+        settings.objects.clone(),
+        Some(nats),
+        format!("api-{}", listen),
+        erasure::DEFAULT_LEASE_TTL,
+    );
+    let (erasure_tx, erasure_rx) = tokio::sync::watch::channel(false);
+    let erasure_handle = tokio::spawn(async move {
+        erasures
+            .run(async move {
+                let _ = erasure_rx.clone().changed().await;
+            })
+            .await;
+    });
     let listener = tokio::net::TcpListener::bind(listen)
         .await
         .with_context(|| format!("binding {listen}"))?;
@@ -253,7 +279,25 @@ pub async fn serve(
         let _ = shutdown_tx.send(true);
         let _ = handle.await;
     }
+    let _ = erasure_tx.send(true);
+    let _ = erasure_handle.await;
     server
+}
+/// Builds the erasure runner the API role and the service test share.
+pub fn erasure_runner(
+    control: turmeric_control::Control,
+    clickhouse: clickhouse::Client,
+    objects: Option<turmeric_objects::Storage>,
+    owner: impl Into<String>,
+) -> erasure::Runner {
+    erasure::Runner::new(
+        control,
+        clickhouse,
+        objects,
+        None,
+        owner,
+        erasure::DEFAULT_LEASE_TTL,
+    )
 }
 
 pub fn router(state: AppState) -> Router {

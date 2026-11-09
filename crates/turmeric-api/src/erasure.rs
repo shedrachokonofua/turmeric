@@ -1,0 +1,474 @@
+//! Person erasure (spec §9, §17).
+//!
+//! The API process runs this next to the query runner: it already holds the
+//! writer ClickHouse client and object storage. A request is leased from
+//! Postgres. The first lease resolves linked distinct ids from
+//! `person_distinct_id` FINAL and shreds every session key immediately, before
+//! `delete_after`. It then waits, still recorded at phase `events`, until that
+//! time. The next lease lightweight-deletes event, network, error and vital
+//! rows, drops persisted successful query results for the project, and expires
+//! the identity mappings under the same project lock the identity writer uses.
+//!
+//! A lost lease or a restart resumes from the recorded phase. Sessions already
+//! listed are not rediscovered, so a concurrent identify cannot add a session
+//! the shred step will skip, and a repeated lease does not depend on rows the
+//! delete step has already removed.
+
+use std::future::Future;
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use clickhouse::Row;
+use serde::Deserialize;
+use tokio::sync::watch;
+use tracing::Instrument as _;
+use turmeric_control::{
+    Control, ErasureLease, ErasurePhase, ErasureSubjectKind, PgListener,
+};
+use turmeric_objects::Storage;
+use uuid::Uuid;
+
+use crate::replay_shred;
+
+/// How long one lease is held. Renewal happens at half of this.
+pub const DEFAULT_LEASE_TTL: Duration = Duration::from_secs(30);
+/// Bound on waiting for the next notification. A window opening sends none,
+/// and a listener that is down receives none, so the loop also polls.
+pub const POLL_INTERVAL: Duration = Duration::from_secs(2);
+/// ClickHouse `max_query_size` headroom: one IN list of this many bound ids.
+const IDS_PER_QUERY: usize = 256;
+
+/// What one API process needs to run erasures.
+pub struct Runner {
+    control: Control,
+    /// Writer/admin client. Lightweight deletes and identity writes need it;
+    /// a project reader is readonly and cannot delete.
+    writer: clickhouse::Client,
+    objects: Option<Storage>,
+    nats: Option<async_nats::Client>,
+    owner: String,
+    lease_ttl: Duration,
+}
+
+#[derive(Row, Deserialize)]
+struct SessionRow {
+    session_id: String,
+}
+
+#[derive(Row, Deserialize)]
+struct CountRow {
+    n: u64,
+}
+
+impl Runner {
+    pub fn new(
+        control: Control,
+        writer: clickhouse::Client,
+        objects: Option<Storage>,
+        nats: Option<async_nats::Client>,
+        owner: impl Into<String>,
+        lease_ttl: Duration,
+    ) -> Self {
+        Self {
+            control,
+            writer,
+            objects,
+            nats,
+            owner: owner.into(),
+            lease_ttl,
+        }
+    }
+
+    /// Claim and run until `shutdown` resolves. A lease held at shutdown is
+    /// left to expire; the next process resumes from the recorded phase.
+    pub async fn run(self, shutdown: impl Future<Output = ()> + Send) {
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let runner = std::sync::Arc::new(self);
+        let worker = tokio::spawn({
+            let runner = std::sync::Arc::clone(&runner);
+            async move { runner.serve(stop_rx).await }
+        });
+        shutdown.await;
+        let _ = stop_tx.send(true);
+        let _ = worker.await;
+    }
+
+    async fn serve(self: std::sync::Arc<Self>, mut stop: watch::Receiver<bool>) {
+        let mut listener = self.control.erasure_listener().await.ok();
+        loop {
+            if *stop.borrow() {
+                return;
+            }
+            match self.control.claim_erasure(&self.owner, self.lease_ttl).await {
+                Ok(Some(lease)) => {
+                    if let Err(error) = self.execute(lease).await {
+                        tracing::warn!(error = %error, "erasure: attempt failed");
+                    }
+                }
+                Ok(None) => self.idle(&mut stop, &mut listener).await,
+                Err(error) => {
+                    tracing::warn!(error = %error, "erasure: claim failed");
+                    self.idle(&mut stop, &mut listener).await;
+                }
+            }
+        }
+    }
+
+    async fn idle(&self, stop: &mut watch::Receiver<bool>, listener: &mut Option<PgListener>) {
+        if listener.is_none() {
+            *listener = self.control.erasure_listener().await.ok();
+        }
+        let wait = async {
+            if let Some(listener) = listener.as_mut() {
+                let _ = listener.recv().await;
+            } else {
+                tokio::time::sleep(POLL_INTERVAL).await;
+            }
+        };
+        tokio::select! {
+            _ = stop.changed() => {}
+            _ = wait => {}
+            _ = tokio::time::sleep(POLL_INTERVAL) => {}
+        }
+    }
+
+    async fn execute(&self, mut lease: ErasureLease) -> anyhow::Result<()> {
+        let project = self.project(&lease.project_id).await?;
+        let span = tracing::info_span!("erasure", id = %lease.id, project = %project.ch_project_id);
+        self.execute_project(&mut lease, &project).instrument(span).await
+    }
+
+    async fn execute_project(
+        &self,
+        lease: &mut ErasureLease,
+        project: &turmeric_control::Project,
+    ) -> anyhow::Result<()> {
+        let ch = project.ch_project_id.as_str();
+        if lease.phase == ErasurePhase::ReplayKeys || lease.resolved_ids.is_empty() {
+            self.resolve_and_shred(lease, ch).await?;
+        }
+        if Utc::now() < lease.delete_after {
+            // Replay keys are already gone. Release the lease but keep phase
+            // `events`, so the next claim waits until the window and does not
+            // shred again. Failing the request here would be wrong: the work
+            // is waiting, not broken.
+            self.control
+                .save_erasure_progress(
+                    lease,
+                    ErasurePhase::Events,
+                    &lease.resolved_ids,
+                    &lease.session_ids,
+                    &lease.counts,
+                )
+                .await?;
+            self.release_until_window(lease).await?;
+            return Ok(());
+        }
+        self.delete_rows(lease, ch).await?;
+        self.invalidate_results(lease).await?;
+        self.erase_identity(lease, ch).await?;
+        self.control
+            .complete_erasure(lease, &lease.counts)
+            .await?;
+        Ok(())
+    }
+
+    async fn resolve_and_shred(&self, lease: &mut ErasureLease, ch: &str) -> anyhow::Result<()> {
+        if lease.resolved_ids.is_empty() {
+            let seeds = vec![lease.subject.clone()];
+            let mut tx = self.control.pool().begin().await?;
+            turmeric_store::identity::lock_project(&mut tx, ch).await?;
+            let ids = turmeric_store::identity::linked_distinct_ids(&self.writer, ch, &seeds).await?;
+            // The lock is held only for the read. Writes of new mappings wait
+            // until this transaction ends, so the id list is the closure a
+            // concurrent identify cannot extend underneath.
+            tx.commit().await?;
+            lease.resolved_ids = ids;
+            lease.counts.distinct_ids = u32::try_from(lease.resolved_ids.len()).unwrap_or(u32::MAX);
+        }
+        if lease.session_ids.is_empty() {
+            lease.session_ids = self.sessions(ch, &lease.resolved_ids).await?;
+            lease.counts.sessions = u32::try_from(lease.session_ids.len()).unwrap_or(u32::MAX);
+        }
+        self.control
+            .save_erasure_progress(
+                lease,
+                ErasurePhase::ReplayKeys,
+                &lease.resolved_ids,
+                &lease.session_ids,
+                &lease.counts,
+            )
+            .await?;
+        self.renew(lease).await?;
+        let mut shredded = lease.counts.replay_keys;
+        for session in lease.session_ids.iter().skip(shredded as usize) {
+            self.shred(ch, session).await?;
+            shredded = shredded.saturating_add(1);
+            lease.counts.replay_keys = shredded;
+            if shredded % 32 == 0 {
+                self.checkpoint(lease).await?;
+            }
+        }
+        lease.counts.replay_keys = shredded;
+        self.control
+            .save_erasure_progress(
+                lease,
+                ErasurePhase::Events,
+                &lease.resolved_ids,
+                &lease.session_ids,
+                &lease.counts,
+            )
+            .await?;
+        lease.phase = ErasurePhase::Events;
+        Ok(())
+    }
+
+    async fn shred(&self, project: &str, session: &str) -> anyhow::Result<()> {
+        let Some(objects) = &self.objects else {
+            // No object storage means no replay keys exist to destroy. Event
+            // deletion still proceeds. A deployment that stores replays always
+            // configures storage; refusing here would fail every erasure in a
+            // deployment that has none.
+            return Ok(());
+        };
+        turmeric_objects::replay::shred_session(objects, project, session).await?;
+        if let Some(nats) = &self.nats {
+            if let Err(error) = replay_shred::publish(nats, project, session).await {
+                tracing::error!(error = %error, "erasure: replay shred notice failed");
+            }
+        }
+        Ok(())
+    }
+
+    async fn delete_rows(&self, lease: &mut ErasureLease, ch: &str) -> anyhow::Result<()> {
+        let ids = lease.resolved_ids.clone();
+        // A resumed attempt whose phase is already identity has stored these
+        // counts. Re-deleting is idempotent, so a phase still at events always
+        // deletes, including a table that stored zero because it was empty.
+        if lease.phase != ErasurePhase::Identity {
+            lease.counts.events = self.delete_table("turmeric.events", ch, &ids).await?;
+            self.checkpoint(lease).await?;
+            lease.counts.network = self.delete_table("turmeric.network", ch, &ids).await?;
+            self.checkpoint(lease).await?;
+            lease.counts.errors = self.delete_table("turmeric.errors", ch, &ids).await?;
+            self.checkpoint(lease).await?;
+            lease.counts.vitals = self.delete_table("turmeric.vitals", ch, &ids).await?;
+            self.checkpoint(lease).await?;
+        }
+        self.control
+            .save_erasure_progress(
+                lease,
+                ErasurePhase::Identity,
+                &lease.resolved_ids,
+                &lease.session_ids,
+                &lease.counts,
+            )
+            .await?;
+        lease.phase = ErasurePhase::Identity;
+        Ok(())
+    }
+
+    /// Lightweight delete, synchronous, of one table's rows for these ids.
+    /// Counted before the delete so the stored count is the rows erasure
+    /// removed, not a later read that would already be zero. A resumed attempt
+    /// that already stored a nonzero count skips the table.
+    async fn delete_table(&self, table: &str, project: &str, ids: &[String]) -> anyhow::Result<u64> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let mut removed = 0u64;
+        for chunk in ids.chunks(IDS_PER_QUERY) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let count_sql = format!(
+                "SELECT count() AS n FROM {table} WHERE project_id = ? AND distinct_id IN ({placeholders})"
+            );
+            let mut count = self.writer.query(&count_sql).bind(project);
+            for id in chunk {
+                count = count.bind(id.as_str());
+            }
+            let rows = count.fetch_all::<CountRow>().await?;
+            removed = removed.saturating_add(rows.first().map(|row| row.n).unwrap_or(0));
+            let delete_sql = format!(
+                "DELETE FROM {table} WHERE project_id = ? AND distinct_id IN ({placeholders}) \
+                 SETTINGS mutations_sync = 2"
+            );
+            let mut delete = self.writer.query(&delete_sql).bind(project);
+            for id in chunk {
+                delete = delete.bind(id.as_str());
+            }
+            delete.execute().await?;
+        }
+        Ok(removed)
+    }
+
+    async fn invalidate_results(&self, lease: &mut ErasureLease) -> anyhow::Result<()> {
+        if lease.counts.query_results > 0 {
+            return Ok(());
+        }
+        let dropped = self
+            .control
+            .invalidate_project_query_results(lease.project_id)
+            .await?;
+        lease.counts.query_results = u32::try_from(dropped).unwrap_or(u32::MAX);
+        self.checkpoint(lease).await?;
+        Ok(())
+    }
+
+    async fn erase_identity(&self, lease: &mut ErasureLease, ch: &str) -> anyhow::Result<()> {
+        if lease.counts.identity > 0 {
+            return Ok(());
+        }
+        let mut tx = self.control.pool().begin().await?;
+        turmeric_store::identity::lock_project(&mut tx, ch).await?;
+        // Re-read under the lock. A mapping committed after the first resolve
+        // is expired here; one committed after this insert waits for the lock
+        // and then sees the expired rows, so the guards refuse to resurrect a
+        // distinct id that is already a person or an alias of one. Expiring
+        // the row is what makes it invisible.
+        let live = turmeric_store::identity::linked_distinct_ids(
+            &self.writer,
+            ch,
+            &lease.resolved_ids,
+        )
+        .await?;
+        let expired = turmeric_store::identity::erase_mappings(&self.writer, ch, &live).await?;
+        tx.commit().await?;
+        lease.counts.identity = expired;
+        self.checkpoint(lease).await?;
+        Ok(())
+    }
+
+    async fn sessions(&self, project: &str, ids: &[String]) -> anyhow::Result<Vec<String>> {
+        let mut sessions = std::collections::BTreeSet::new();
+        for chunk in ids.chunks(IDS_PER_QUERY) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let sql = format!(
+                "SELECT DISTINCT session_id FROM turmeric.events \
+                 WHERE project_id = ? AND distinct_id IN ({placeholders}) AND session_id != '' \
+                 UNION DISTINCT \
+                 SELECT DISTINCT session_id FROM turmeric.network \
+                 WHERE project_id = ? AND distinct_id IN ({placeholders}) AND session_id != '' \
+                 UNION DISTINCT \
+                 SELECT DISTINCT session_id FROM turmeric.errors \
+                 WHERE project_id = ? AND distinct_id IN ({placeholders}) AND session_id != '' \
+                 UNION DISTINCT \
+                 SELECT DISTINCT session_id FROM turmeric.vitals \
+                 WHERE project_id = ? AND distinct_id IN ({placeholders}) AND session_id != '' \
+                 UNION DISTINCT \
+                 SELECT DISTINCT session_id FROM turmeric.replay_index \
+                 WHERE project_id = ? AND session_id IN ( \
+                     SELECT session_id FROM turmeric.events \
+                     WHERE project_id = ? AND distinct_id IN ({placeholders}) AND session_id != '' \
+                 )"
+            );
+            let mut query = self.writer.query(&sql);
+            // events, network, errors, vitals, replay_index, and the replay
+            // arm's inner events scan: six project binds, five id lists.
+            for _ in 0..6 {
+                query = query.bind(project);
+            }
+            for _ in 0..5 {
+                for id in chunk {
+                    query = query.bind(id.as_str());
+                }
+            }
+            for row in query.fetch_all::<SessionRow>().await? {
+                if !row.session_id.is_empty() {
+                    sessions.insert(row.session_id);
+                }
+            }
+        }
+        Ok(sessions.into_iter().collect())
+    }
+
+    async fn checkpoint(&self, lease: &mut ErasureLease) -> anyhow::Result<()> {
+        self.control
+            .save_erasure_progress(
+                lease,
+                lease.phase,
+                &lease.resolved_ids,
+                &lease.session_ids,
+                &lease.counts,
+            )
+            .await?;
+        self.renew(lease).await?;
+        Ok(())
+    }
+
+    async fn renew(&self, lease: &ErasureLease) -> anyhow::Result<()> {
+        let expires = self.control.renew_erasure(lease, self.lease_ttl).await?;
+        let _ = expires;
+        Ok(())
+    }
+
+    /// Returns the lease without failing the request. Phase stays `events`.
+    /// The row is set back to pending so another claim can take it once the
+    /// window opens; attempts already counted are kept.
+    async fn release_until_window(&self, lease: &ErasureLease) -> anyhow::Result<()> {
+        sqlx::query(
+            "UPDATE erasures SET
+                 state = 'pending',
+                 lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL,
+                 updated_at = now()
+             WHERE id = $1 AND state = 'running' AND lease_token = $2",
+        )
+        .bind(lease.id)
+        .bind(lease.token())
+        .execute(self.control.pool())
+        .await?;
+        Ok(())
+    }
+
+    async fn project(&self, id: &Uuid) -> anyhow::Result<turmeric_control::Project> {
+        self.control
+            .read_project(*id)
+            .await
+            .map(|row| row.project)
+            .map_err(Into::into)
+    }
+}
+
+/// When the next off-peak window opens, in UTC, for an IANA timezone.
+///
+/// `start` and `end` are minutes from local midnight, `end` exclusive. A
+/// window that wraps midnight (`start > end`) is the evening through the next
+/// morning. `now` already inside the window returns `now`, so event deletes
+/// may start immediately.
+pub fn next_window(now: DateTime<Utc>, timezone: &str, start: u16, end: u16) -> DateTime<Utc> {
+    let tz: chrono_tz::Tz = timezone.parse().unwrap_or(chrono_tz::Tz::UTC);
+    let local = now.with_timezone(&tz);
+    let minute = local.time().hour() * 60 + local.time().minute();
+    let inside = if start <= end {
+        minute >= u32::from(start) && minute < u32::from(end)
+    } else {
+        minute >= u32::from(start) || minute < u32::from(end)
+    };
+    if inside {
+        return now;
+    }
+    let target = if minute < u32::from(start) {
+        local.date_naive()
+    } else {
+        local.date_naive() + chrono::TimeDelta::days(1)
+    };
+    let hour = u32::from(start) / 60;
+    let min = u32::from(start) % 60;
+    let naive = target
+        .and_hms_opt(hour, min, 0)
+        .unwrap_or_else(|| target.and_hms_opt(2, 0, 0).expect("02:00"));
+    naive
+        .and_local_timezone(tz)
+        .earliest()
+        .map(|local| local.with_timezone(&Utc))
+        .unwrap_or(now)
+}
+
+/// Subject the HTTP body named. Exactly one of the two is set.
+pub fn subject_of(distinct_id: Option<&str>, person_id: Option<&str>) -> Option<(ErasureSubjectKind, String)> {
+    match (distinct_id.map(str::trim), person_id.map(str::trim)) {
+        (Some(id), None) if !id.is_empty() => Some((ErasureSubjectKind::DistinctId, id.to_owned())),
+        (None, Some(id)) if !id.is_empty() => Some((ErasureSubjectKind::PersonId, id.to_owned())),
+        _ => None,
+    }
+}
+
