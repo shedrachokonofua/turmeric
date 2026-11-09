@@ -470,7 +470,6 @@ fn compile_trends(
     definitions: &Definitions,
     plan: &derived::DerivedPlan,
 ) -> Result<CompiledTrends, InsightError> {
-
     let formula = trends
         .formula
         .as_deref()

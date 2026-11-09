@@ -317,7 +317,6 @@ fn compile_funnels(
     definitions: &Definitions,
     plan: &derived::DerivedPlan,
 ) -> Result<CompiledFunnels, InsightError> {
-
     if !(2..=26).contains(&funnels.steps.len()) {
         return Err(unsupported("funnel step count outside 2..=26"));
     }
