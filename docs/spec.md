@@ -1230,9 +1230,11 @@ provisioning after migration, as for every new protected table.
   first lease, before `delete_after`, by `shred_session` (tombstone, then key
   delete). Event, network, error and vital rows are removed by a
   project-guarded lightweight `DELETE` only once `now() >= delete_after`.
-  Identity mappings are expired last, still under that project lock, by a
-  newer `person_distinct_id` row whose `expire_at` is now, so a concurrent
-  `$identify` cannot resurrect a link the job has not seen.
+  Identity mappings are removed last, still under that project lock, by the
+  same synchronous lightweight `DELETE`. An expiring insert does not work:
+  the table TTL drops a row whose `expire_at` is already past when it is
+  inserted, so the old version would stay. A concurrent `$identify` waits on
+  the lock and then reads the deleted rows.
 
   `delete_after` is the next off-peak window, computed in UTC. The API role
   uses 02:00–06:00, end exclusive (`AppState.erasure_start` / `erasure_end`,

@@ -389,12 +389,11 @@ pub async fn lock_project(
     Ok(())
 }
 
-/// Expires every live mapping of `distinct_ids` by inserting a newer row with
-/// `expire_at` at the column's second precision of now. ReplacingMergeTree
-/// keeps the highest version, and both the writer and the dictionary source
-/// exclude `expire_at <= now()`, so the link cannot be resurrected by a merge
-/// of the older row. Returns how many rows were expired. Empty input writes
-/// nothing.
+/// Removes every live mapping of `distinct_ids` with a synchronous lightweight
+/// delete. An expiring insert cannot: the table TTL drops a row whose
+/// `expire_at` is already past when it is inserted, so the replacement never
+/// lands and the previous version stays. The delete matches the project and
+/// the exact ids and finishes before it returns. Empty input deletes nothing.
 pub async fn erase_mappings(
     client: &Client,
     project: &str,
@@ -410,32 +409,27 @@ pub async fn erase_mappings(
             if mapping.expire_at > Utc::now()
                 && distinct_ids.iter().any(|id| id == &mapping.distinct_id)
             {
-                live.push(mapping);
+                live.push(mapping.distinct_id);
             }
         }
     }
     if live.is_empty() {
         return Ok(0);
     }
-    let stored = live.iter().map(|mapping| mapping.version).max().unwrap_or(0);
-    let version = u64::try_from(Utc::now().timestamp_micros())?.max(stored.saturating_add(1));
-    let expire_at = Utc::now().with_nanosecond(0).unwrap_or_else(Utc::now);
-    let mut insert = client
-        .insert_unescaped::<Row<'_>>("turmeric.person_distinct_id")
-        .await?
-        .with_setting("async_insert", "0");
-    for mapping in &live {
-        insert
-            .write(&Row {
-                project_id: project,
-                distinct_id: &mapping.distinct_id,
-                person_id: &mapping.person_id,
-                version,
-                expire_at,
-            })
-            .await?;
+    for chunk in live.chunks(HASHES_PER_QUERY) {
+        let placeholders = vec!["?"; chunk.len()].join(", ");
+        let mut delete = client
+            .query(&format!(
+                "DELETE FROM turmeric.person_distinct_id \
+                 WHERE project_id = ? AND distinct_id IN ({placeholders}) \
+                 SETTINGS mutations_sync = 2"
+            ))
+            .bind(project);
+        for id in chunk {
+            delete = delete.bind(id.as_str());
+        }
+        delete.execute().await?;
     }
-    insert.end().await?;
     u32::try_from(live.len()).context("too many identity rows to erase")
 }
 
