@@ -60,7 +60,6 @@ struct World {
     // Held so the control connection outlives the test.
     _control: Control,
     metrics: turmeric_telemetry::Metrics,
-    js: async_nats::jetstream::Context,
     evaluator: Arc<Evaluator>,
     quota: Arc<Adapter>,
     retention: Arc<turmeric_ingest::retention::Retention>,
