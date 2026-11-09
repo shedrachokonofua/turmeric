@@ -1886,7 +1886,7 @@ async fn real_clickhouse_strict_same_second_attempt_order() {
     );
     let result = run(&attributed, &project, &reader).await;
     let steps = grouped(&result);
-    panic!("same-second groups: {steps:?}");
+    panic!("{}", compile(&attributed, context(&project)).unwrap().sql());
     assert_eq!(
         group_for(
             &steps,
