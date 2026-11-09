@@ -426,9 +426,51 @@ impl Runner {
         };
         match executed {
             Ok(measured) => {
+                self.finish_measured(lease, Ok(measured), cache_key.as_ref())
+                    .await
+            }
+            Err(error) => {
+                // The guard refused a start after the lease deadline. The lease
+                // is gone, so the attempt ends as lost and records nothing more.
+                if is_lease_expired(&error) {
+                    return AttemptEnd::Lost;
+                }
+                // A readonly reader refuses the query cache's write (code 164).
+                // The statement itself is fine, so run it once more without the
+                // cache. The in-process cache still stores the result.
+                let text = error.to_string();
+                if cache_key.is_some() && text.contains("Code: 164") {
+                    return self
+                        .finish_measured(
+                            lease,
+                            compiled
+                                .execute_measured(
+                                    &reader,
+                                    Some(query_id.as_str()),
+                                    None,
+                                    Some(lease.expires_at),
+                                )
+                                .await,
+                            cache_key.as_ref(),
+                        )
+                        .await;
+                }
+                self.finish_error(&text)
+            }
+
+        }
+    }
+    async fn finish_measured(
+        &self,
+        lease: &QueryLease,
+        executed: Result<turmeric_query::Measured, clickhouse::error::Error>,
+        cache_key: Option<&turmeric_query::CacheKey>,
+    ) -> AttemptEnd {
+        match executed {
+            Ok(measured) => {
                 let outcome = match serde_json::to_value(&measured.result) {
                     Ok(value) => {
-                        if let (Some(cache), Some(key)) = (&self.cache, cache_key.as_ref()) {
+                        if let (Some(cache), Some(key)) = (&self.cache, cache_key) {
                             let marks = self
                                 .control
                                 .data_marks(lease.project_id)
@@ -452,23 +494,23 @@ impl Runner {
                 })
             }
             Err(error) => {
-                // The guard refused a start after the lease deadline. The lease
-                // is gone, so the attempt ends as lost and records nothing more.
                 if is_lease_expired(&error) {
                     return AttemptEnd::Lost;
                 }
-                // An error response carries no summary the client can read,
-                // so a failed or cancelled attempt reports no rows read.
-                let text = error.to_string();
-                let (problem, cancelled) = classify_clickhouse(&text);
-                AttemptEnd::Finished(Finished {
-                    outcome: QueryOutcome::Failed(problem),
-                    rows_read: 0,
-                    cancelled,
-                })
+                self.finish_error(&error.to_string())
             }
         }
     }
+
+    fn finish_error(&self, text: &str) -> AttemptEnd {
+        let (problem, cancelled) = classify_clickhouse(text);
+        AttemptEnd::Finished(Finished {
+            outcome: QueryOutcome::Failed(problem),
+            rows_read: 0,
+            cancelled,
+        })
+    }
+
 
     fn fail(&self, problem: QueryProblem) -> AttemptEnd {
         AttemptEnd::Finished(Finished {
