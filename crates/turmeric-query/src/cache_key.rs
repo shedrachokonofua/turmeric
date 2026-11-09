@@ -126,7 +126,12 @@ fn referenced(definitions: &DefinitionVersions, references: &References) -> Valu
     let pick = |source: &BTreeMap<String, u64>, names: &std::collections::BTreeSet<String>| {
         names
             .iter()
-            .filter_map(|name| source.get(name).copied().map(|version| (name.clone(), version)))
+            .filter_map(|name| {
+                source
+                    .get(name)
+                    .copied()
+                    .map(|version| (name.clone(), version))
+            })
             .collect::<BTreeMap<_, _>>()
     };
     json!({
@@ -135,7 +140,6 @@ fn referenced(definitions: &DefinitionVersions, references: &References) -> Valu
         "lookup_tables": pick(&definitions.lookup_tables, &references.derived),
     })
 }
-
 
 /// The instant a relative window is keyed by: the start of its unit in the
 /// project timezone. `None` for an absolute window, which does not move.
@@ -251,7 +255,13 @@ mod tests {
 
     #[test]
     fn a_relative_window_is_stable_inside_its_unit_and_moves_after() {
-        let insight = trends(DateRange::Relative { count: 1, unit: RangeUnit::Day }, None);
+        let insight = trends(
+            DateRange::Relative {
+                count: 1,
+                unit: RangeUnit::Day,
+            },
+            None,
+        );
         let morning = DateTime::parse_from_rfc3339("2026-03-29T01:00:00Z")
             .unwrap()
             .with_timezone(&Utc);

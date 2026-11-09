@@ -96,7 +96,6 @@ impl Control {
         Ok(versions)
     }
 
-
     /// PUT replaces the document and lookup rows. Deletion retains tombstones.
     pub async fn put_definition(
         &self,

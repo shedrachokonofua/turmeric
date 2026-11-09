@@ -57,7 +57,15 @@ async fn submit(
     // A hit returns the stored result and does not compile or queue, so
     // ClickHouse is not contacted. The marks are read first: a write that
     // landed before this read changes them and misses.
-    if let Some(hit) = cached(&state, project.id, &details.settings.timezone, &insight, now).await? {
+    if let Some(hit) = cached(
+        &state,
+        project.id,
+        &details.settings.timezone,
+        &insight,
+        now,
+    )
+    .await?
+    {
         state.metrics.record_query_cache(true);
         return Ok(hit_response(hit));
     }
@@ -215,7 +223,11 @@ async fn cache_key_for(
     now: chrono::DateTime<Utc>,
 ) -> Result<turmeric_query::CacheKey, turmeric_control::Error> {
     let references = turmeric_query::References::of_insight(insight).unwrap_or_default();
-    let virtual_events = references.virtual_events.iter().cloned().collect::<Vec<_>>();
+    let virtual_events = references
+        .virtual_events
+        .iter()
+        .cloned()
+        .collect::<Vec<_>>();
     let derived = references.derived.iter().cloned().collect::<Vec<_>>();
     let definitions = turmeric_query::DefinitionVersions {
         virtual_events: state

@@ -7,10 +7,10 @@ mod definitions;
 pub mod edge;
 pub mod events;
 mod queries;
+pub mod query_cache;
 pub mod replay;
 mod replay_shred;
 pub mod runner;
-pub mod query_cache;
 pub mod sourcemaps;
 
 use std::future::Future;

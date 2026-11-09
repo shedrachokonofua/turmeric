@@ -400,7 +400,9 @@ impl Runner {
         // was lost. The lease deadline is the start guard: ClickHouse refuses a
         // start after `lease.expires_at`, so a lost lease cannot start a query
         // late. The deadline is copied, so the heartbeat can still renew.
-        let cache_key = self.cache_key(lease.project_id, &insight, &project.timezone, now).await;
+        let cache_key = self
+            .cache_key(lease.project_id, &insight, &project.timezone, now)
+            .await;
         let executed = compiled.execute_cached(
             &reader,
             Some(query_id.as_str()),
@@ -495,7 +497,11 @@ impl Runner {
     ) -> Option<turmeric_query::CacheKey> {
         self.cache.as_ref()?;
         let references = turmeric_query::References::of_insight(insight).ok()?;
-        let virtual_events = references.virtual_events.iter().cloned().collect::<Vec<_>>();
+        let virtual_events = references
+            .virtual_events
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>();
         let derived = references.derived.iter().cloned().collect::<Vec<_>>();
         let definitions = turmeric_query::DefinitionVersions {
             virtual_events: self
@@ -534,7 +540,6 @@ impl Runner {
             now,
         ))
     }
-
 
     async fn created_at(&self, project_id: Uuid, job_id: Uuid) -> DateTime<Utc> {
         self.control

@@ -830,9 +830,12 @@ async fn a_repeated_insight_hits_without_a_new_clickhouse_query() {
 
     let insight = trends("view");
     let first = submit(&server, &tenant, &insight).await;
-    let done = await_job(&server, &job_path(&tenant, &first), &tenant.token, |reply| {
-        reply.status != 200 || state(reply) == "succeeded"
-    })
+    let done = await_job(
+        &server,
+        &job_path(&tenant, &first),
+        &tenant.token,
+        |reply| reply.status != 200 || state(reply) == "succeeded",
+    )
     .await;
     assert_eq!(done.json()["cache"], "miss");
     let result = done.json()["result"].clone();
@@ -869,9 +872,12 @@ async fn a_late_event_and_a_definition_change_miss() {
     let server = start(&world, readers).await;
     let insight = trends("view");
     let first = submit(&server, &tenant, &insight).await;
-    let done = await_job(&server, &job_path(&tenant, &first), &tenant.token, |reply| {
-        state(reply) == "succeeded"
-    })
+    let done = await_job(
+        &server,
+        &job_path(&tenant, &first),
+        &tenant.token,
+        |reply| state(reply) == "succeeded",
+    )
     .await;
     let cached = done.json()["result"].clone();
 
@@ -883,12 +889,19 @@ async fn a_late_event_and_a_definition_change_miss() {
         .await
         .expect("late mark");
     let late = submit(&server, &tenant, &insight).await;
-    let late = await_job(&server, &job_path(&tenant, &late), &tenant.token, |reply| {
-        state(reply) == "succeeded"
-    })
+    let late = await_job(
+        &server,
+        &job_path(&tenant, &late),
+        &tenant.token,
+        |reply| state(reply) == "succeeded",
+    )
     .await;
     assert_eq!(late.json()["cache"], "miss");
-    assert_ne!(late.json()["result"], cached, "the late event changes the total");
+    assert_ne!(
+        late.json()["result"],
+        cached,
+        "the late event changes the total"
+    );
 
     // A definition the insight does not name leaves the key, and the hit, alone.
     world
@@ -930,11 +943,19 @@ async fn a_late_event_and_a_definition_change_miss() {
         .await
         .expect("timezone");
     let moved = submit(&server, &tenant, &insight).await;
-    let moved = await_job(&server, &job_path(&tenant, &moved), &tenant.token, |reply| {
-        state(reply) == "succeeded"
-    })
+    let moved = await_job(
+        &server,
+        &job_path(&tenant, &moved),
+        &tenant.token,
+        |reply| state(reply) == "succeeded",
+    )
     .await;
-    assert_eq!(moved.json()["cache"], "miss", "a timezone change is a new key");
+    assert_eq!(
+        moved.json()["cache"],
+        "miss",
+        "a timezone change is a new key"
+    );
+
     server.finish().await;
 }
 
@@ -1045,7 +1066,6 @@ fn cache_key(name: &str) -> turmeric_query::CacheKey {
         Utc::now(),
     )
 }
-
 
 async fn submit_with(server: &Server, tenant: &Tenant, token: &str, insight: &Value) -> String {
     let reply = send(
