@@ -470,6 +470,7 @@ impl Runner {
             .unwrap_or_else(|_| Utc::now())
     }
 }
+
 /// What ended one idle wait. Production only needs to know whether the
 /// listener must be dropped; the other outcomes let a test hold the fallback
 /// future and assert which branch woke the wait.
