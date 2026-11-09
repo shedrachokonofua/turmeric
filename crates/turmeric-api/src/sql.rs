@@ -24,7 +24,7 @@ use axum::{
     routing::post,
 };
 use bytes::Bytes;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use turmeric_control::{Principal, Role, Scope};
 use uuid::Uuid;
 
@@ -225,34 +225,50 @@ struct SqlClass {
 }
 
 async fn run(reader: &clickhouse::Client, statement: &str) -> Result<Value, SqlFailure> {
-    // FORMAT JSONEachRow is appended as a separate query parameter by the
-    // client, so a statement that already names a format is a ClickHouse
-    // error rather than something this function has to detect. The statement
-    // itself is not rewritten.
+    // `fetch_bytes` asks ClickHouse for JSONEachRow without appending the
+    // format to the statement, and without requiring a typed row. An arbitrary
+    // SELECT has no row type this crate can name. The statement is not rewritten.
     let mut cursor = reader
         .query(statement)
-        .fetch::<Map<String, Value>>()
+        .fetch_bytes("JSONEachRow")
         .map_err(clickhouse_failure)?;
-    let mut rows = Vec::new();
-    let mut names: Vec<String> = Vec::new();
-    while rows.len() <= MAX_RESPONSE_ROWS {
+    let mut raw = Vec::new();
+    let mut rows_seen = 0usize;
+    while rows_seen <= MAX_RESPONSE_ROWS {
         match cursor.next().await {
-            Ok(Some(row)) => {
-                // JSONEachRow names every selected column on each row, including
-                // nulls. The first row fixes the order.
-                if names.is_empty() {
-                    names.extend(row.keys().cloned());
-                }
-                rows.push(Value::Object(row));
+            Ok(Some(chunk)) => {
+                rows_seen += chunk.iter().filter(|byte| *byte == b'\n').count();
+                raw.extend_from_slice(&chunk);
             }
             Ok(None) => break,
             Err(error) => return Err(clickhouse_failure(error)),
         }
     }
-    if rows.len() > MAX_RESPONSE_ROWS {
+    if rows_seen > MAX_RESPONSE_ROWS {
         return Err(SqlFailure::ClickHouse(
             "Code: 396. DB::Exception: Limit for result exceeded".to_owned(),
         ));
+    }
+    let mut names: Vec<String> = Vec::new();
+    let mut rows = Vec::new();
+    for line in raw.split(|byte| *byte == b'\n') {
+        if line.is_empty() {
+            continue;
+        }
+        let value: Value = serde_json::from_slice(line).map_err(|error| {
+            tracing::error!(error = %error, "api: raw sql row is not JSON");
+            SqlFailure::Problem(Problem::internal())
+        })?;
+        let Value::Object(object) = value else {
+            tracing::error!("api: raw sql row is not a JSON object");
+            return Err(SqlFailure::Problem(Problem::internal()));
+        };
+        // JSONEachRow names every selected column on each row, including nulls.
+        // The first row fixes the order.
+        if names.is_empty() {
+            names.extend(object.keys().cloned());
+        }
+        rows.push(Value::Object(object));
     }
     let columns: Vec<Value> = names
         .into_iter()
