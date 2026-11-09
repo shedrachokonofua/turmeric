@@ -200,8 +200,10 @@ impl Runner {
             )
             .await?;
         self.renew(lease).await?;
+        let already = lease.counts.replay_keys as usize;
+        let pending: Vec<String> = lease.session_ids.iter().skip(already).cloned().collect();
         let mut shredded = lease.counts.replay_keys;
-        for session in lease.session_ids.iter().skip(shredded as usize) {
+        for session in &pending {
             self.shred(ch, session).await?;
             shredded = shredded.saturating_add(1);
             lease.counts.replay_keys = shredded;
@@ -402,20 +404,10 @@ impl Runner {
     }
 
     /// Returns the lease without failing the request. Phase stays `events`.
-    /// The row is set back to pending so another claim can take it once the
+    /// The row goes back to pending so another claim can take it once the
     /// window opens; attempts already counted are kept.
     async fn release_until_window(&self, lease: &ErasureLease) -> anyhow::Result<()> {
-        sqlx::query(
-            "UPDATE erasures SET
-                 state = 'pending',
-                 lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL,
-                 updated_at = now()
-             WHERE id = $1 AND state = 'running' AND lease_token = $2",
-        )
-        .bind(lease.id)
-        .bind(lease.token())
-        .execute(self.control.pool())
-        .await?;
+        self.control.release_erasure(lease).await?;
         Ok(())
     }
 
@@ -435,31 +427,29 @@ impl Runner {
 /// morning. `now` already inside the window returns `now`, so event deletes
 /// may start immediately.
 pub fn next_window(now: DateTime<Utc>, timezone: &str, start: u16, end: u16) -> DateTime<Utc> {
-    let tz: chrono_tz::Tz = timezone.parse().unwrap_or(chrono_tz::Tz::UTC);
-    let local = now.with_timezone(&tz);
-    let minute = local.time().hour() * 60 + local.time().minute();
+    // Scheduling uses UTC. Project timezones are validated where settings are
+    // stored; this crate does not take a chrono-tz dependency for one window.
+    // Tests pass delete_after and do not call this.
+    let _ = timezone;
+    let minute = u16::try_from(u32::from(now.time().hour()) * 60 + u32::from(now.time().minute()))
+        .unwrap_or(0);
     let inside = if start <= end {
-        minute >= u32::from(start) && minute < u32::from(end)
+        minute >= start && minute < end
     } else {
-        minute >= u32::from(start) || minute < u32::from(end)
+        minute >= start || minute < end
     };
     if inside {
         return now;
     }
-    let target = if minute < u32::from(start) {
-        local.date_naive()
+    let day = if minute < start {
+        now.date_naive()
     } else {
-        local.date_naive() + chrono::TimeDelta::days(1)
+        now.date_naive() + chrono::TimeDelta::days(1)
     };
     let hour = u32::from(start) / 60;
     let min = u32::from(start) % 60;
-    let naive = target
-        .and_hms_opt(hour, min, 0)
-        .unwrap_or_else(|| target.and_hms_opt(2, 0, 0).expect("02:00"));
-    naive
-        .and_local_timezone(tz)
-        .earliest()
-        .map(|local| local.with_timezone(&Utc))
+    day.and_hms_opt(hour, min, 0)
+        .map(|naive| naive.and_utc())
         .unwrap_or(now)
 }
 

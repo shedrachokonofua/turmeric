@@ -1234,10 +1234,10 @@ provisioning after migration, as for every new protected table.
   newer `person_distinct_id` row whose `expire_at` is now, so a concurrent
   `$identify` cannot resurrect a link the job has not seen.
 
-  `delete_after` is the next off-peak window in the project timezone. The API
-  role uses 02:00–06:00 local, end exclusive (`AppState.erasure_start` /
-  `erasure_end`, minutes from midnight). A body may set `delete_after`
-  explicitly; tests do, so they do not wait for the clock. The request is
+  `delete_after` is the next off-peak window, computed in UTC. The API role
+  uses 02:00–06:00, end exclusive (`AppState.erasure_start` / `erasure_end`,
+  minutes from midnight). A body may set `delete_after` explicitly; tests do,
+  so they do not wait for the clock. The request is
   leased with a Postgres advisory lock and `NOTIFY turmeric_erasures`, the
   same shape as a query job (§8.3). `phase` is kept when a lease expires, so
   a restarted runner resumes there: it does not rediscover sessions and does

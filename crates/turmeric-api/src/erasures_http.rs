@@ -8,7 +8,10 @@
 
 use axum::{
     Extension, Json,
-    extract::{JsonRejection, Path, PathRejection},
+    extract::{
+        Path,
+        rejection::{JsonRejection, PathRejection},
+    },
     http::StatusCode,
     response::{IntoResponse, Response},
 };

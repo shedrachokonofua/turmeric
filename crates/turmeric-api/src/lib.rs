@@ -227,7 +227,7 @@ pub async fn serve(
         clickhouse: settings.clickhouse.clone(),
         readers: settings.readers.clone(),
         metrics: turmeric_telemetry::metrics(),
-        objects: settings.objects,
+        objects: settings.objects.clone(),
         kek_lookup: settings.kek_lookup,
         nats: Some(nats.clone()),
         erasure_start: 2 * 60,
@@ -255,7 +255,7 @@ pub async fn serve(
     let erasures = erasure::Runner::new(
         settings.control,
         settings.clickhouse,
-        settings.objects.clone(),
+        settings.objects,
         Some(nats),
         format!("api-{}", listen),
         erasure::DEFAULT_LEASE_TTL,

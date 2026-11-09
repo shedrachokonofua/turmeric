@@ -443,6 +443,29 @@ impl Control {
         Ok(())
     }
 
+    /// Returns a held lease to `pending` without failing it. Used when replay
+    /// keys are gone and the event-delete window has not opened. The phase is
+    /// kept, so the next claim waits for `delete_after` and does not shred again.
+    pub async fn release_erasure(&self, lease: &ErasureLease) -> Result<()> {
+        let updated = sqlx::query(
+            "UPDATE erasures SET
+                 state = 'pending',
+                 lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL,
+                 updated_at = now()
+             WHERE id = $1 AND state = 'running' AND lease_token = $2
+               AND lease_expires_at > now()",
+        )
+        .bind(lease.id)
+        .bind(lease.token)
+        .execute(&self.pool)
+        .await?;
+        if updated.rows_affected() == 0 {
+            return Err(Error::LeaseLost);
+        }
+        Ok(())
+    }
+
+
     /// Marks the request failed. `error` is a bounded, secret-free detail.
     pub async fn fail_erasure(&self, lease: &ErasureLease, error: &str) -> Result<()> {
         validate_text(error, "erasure error")?;
