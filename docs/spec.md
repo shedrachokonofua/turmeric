@@ -1991,24 +1991,38 @@ no native surface yet; a native descriptor never weakens or widens it.
   identity dictionary's resolved person. `ordered` uses default `windowFunnel`
   mode, allowing intervening events and repeated occurrences. Each entry can
   start an attempt and the farthest reached level wins per person. `strict`
-  uses `strict_order` and `strict_deduplication`, partitioned at every entry
-  event so a repeated entry cannot bridge an older partial sequence. Repeated
-  non-entry steps interrupt the chain. Ordered and strict funnels reject any
-  two steps whose expanded predicates can match the same raw event name:
+  walks each person's events once in canonical order (whole second, then the
+  lowest matching step index, then UUID). The walk expects step 1, then each
+  next step in order. The first event whose lowest matching predicate is the
+  expected step, and whose whole second is inside `[entry, entry + W)`,
+  advances the chain and is the only occurrence that step consumes. Any other
+  event, including an unrelated event and a repeated label that is not the
+  expected step, breaks the chain. The next event that matches step 1 starts
+  another attempt, so a repeated entry continues a live chain when step 1 is
+  expected and otherwise restarts. One physical event fills one sequential
+  position even when its predicate also matches a later step. The person keeps
+  the farthest chain and, on a tie, the chain with the earliest entry in that
+  order. A repeated non-entry label is a step like any other: `[A, B, A, C]`
+  converts when the second `A` is the expected step, and `[A, B, C, B, D]`
+  against `[A, B, C, D]` stops at `C` because the repeated `B` is not `D`.
+  Virtual-event and action steps use the same predicates, so two steps that
+  can match one raw event still take two occurrences. Ordered funnels reject
+  any two steps whose expanded predicates can match the same raw event name:
   repeated labels, the same definition behind a virtual event and an action,
   and a virtual event or action whose matcher covers another step's event are
-  all Unsupported. Native `windowFunnel` can otherwise match one occurrence to
-  multiple ordered steps (and the detailed path would locate only the first),
-  or stop strict sequences early while strict partitioning confuses repeated
-  entry steps with retries. The overlap test is conservative: two definitions
+  Unsupported for ordered mode. Native `windowFunnel` can otherwise match one
+  occurrence to multiple ordered steps (and the detailed path would locate
+  only the first). The overlap test is conservative: two ordered definitions
   that can match the same event name are rejected even when their filters
   happen to be disjoint. Unrelated events break a strict chain; repeated
-  entries start new attempts.
-  With options, the compiler evaluates the same `windowFunnel` aggregate as a
-  prefix window and uses one canonical row order, whole second then step index
-  then UUID, both for the level and for locating each matched step, so adding
-  an option never changes which persons converted. Native windowFunnel sorts
-  equal-second conditions by step index, so same-second steps convert in step
+  entries start new attempts when they are not the expected step.
+  With options, ordered mode evaluates the same `windowFunnel` aggregate as a
+  prefix window. Strict mode uses the chain walk above for both the plain and
+  the option path, so adding an option never changes which persons converted.
+  Both modes use one canonical row order, whole second then step index then
+  UUID, both for the level and for locating each matched step. Native
+  windowFunnel sorts equal-second conditions by step index, and the strict
+  walk uses that same lowest step index, so same-second steps convert in step
   order without increasing timestamps; an equal-second unrelated event sorts
   before the step matches and so only interrupts a strict chain that was
   already live. Neither mode changes reader settings. `unordered` ignores
@@ -2087,12 +2101,14 @@ no native surface yet; a native descriptor never weakens or widens it.
   the last matching occurrence before the next match, which identifies the
   latest-starting (shortest) attempt that completes there. A stale entry that
   never completes therefore supplies neither a timestamp nor a gap boundary.
-  Strict funnels partition attempts at every entry in the same canonical row
-  order (whole second, then step index, then UUID), keep the farthest level
-  and, on a tie, the earliest entry by that order; the winner's level, step
-  timestamps, held values, dimension and exclusion mask all come from one
-  attempt. Inside the attempt each level's first row
-  is the matched step, and every row must continue the expected step sequence.
+  Strict funnels walk that same canonical order once per person. The expected
+  step takes the first matching occurrence inside the window; any other event
+  closes the attempt and the next entry opens another. The kept attempt is the
+  farthest level and, on a tie, the earliest entry second. Its level, step
+  timestamps, held values, dimension and exclusion mask all come from that one
+  chain. A repeated label, including a repeated entry and an overlapping
+  virtual or action predicate, is an ordinary predicate match and still
+  consumes a distinct occurrence.
   Unordered funnels take the earliest event reaching the maximum prefix and,
   inside its half-open window, the earliest occurrence of each step, ordered
   by whole second and then UUID. Ordered and strict funnels measure from
@@ -2118,8 +2134,9 @@ no native surface yet; a native descriptor never weakens or widens it.
   conversion timing stay together and its counts are estimates as described
   above. Bot filtering, test-account filtering, group filters, group/cohort
   breakdowns, person/group hold constants, top-N without a breakdown and
-  repeated ordered/strict steps remain explicit Unsupported
-  errors rather than ignored options. Funnel SQL reuses the Trends filters,
+  repeated ordered steps remain explicit Unsupported
+  errors rather than ignored options. Strict repeated and overlapping steps
+  are matched by the chain walk. Funnel SQL reuses the Trends filters,
   person snapshots, guarded sources and typed named parameters; no event name,
   property key, dimension or filter value enters SQL text. Real-service
   acceptance lives in `crates/turmeric-query/tests/funnels.rs`, covering all

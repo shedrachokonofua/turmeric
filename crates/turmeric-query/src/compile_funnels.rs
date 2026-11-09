@@ -1,14 +1,18 @@
 // Event funnel compilation. All modes resolve identity and reuse guarded
-// sources, typed filters and the shared definition expansion. Ordered and
-// strict use windowFunnel; unordered matches a step prefix inside one
-// conversion window. Exclusions, a held property, an event breakdown and
-// conversion timing read the same winning attempt.
+// sources, typed filters and the shared definition expansion. Ordered uses
+// windowFunnel. Strict walks each person's canonical history once, taking the
+// first matching occurrence of the next step and restarting at the next entry
+// after a break. Unordered matches a step prefix inside one conversion
+// window. Exclusions, a held property, an event breakdown and conversion
+// timing read the same winning attempt.
 //
-// A funnel without those options keeps the landed `windowFunnel` / unordered
-// shape. The option path orders rows by whole second and then step index (the
-// order windowFunnel applies inside one second) and locates the winning
-// attempt: ordered walks back from the earliest completion, strict reads the
-// first row that reaches each level inside its entry partition, and unordered
+// A funnel without those options keeps the landed aggregate shape: ordered
+// stays `windowFunnel`, unordered stays its running-prefix matcher, and strict
+// uses the same chain walk as the option path so a repeated step does not
+// change who converted. The option path orders rows by whole second and then
+// step index (the order windowFunnel applies inside one second) and locates
+// the winning attempt: ordered walks back from the earliest completion, strict
+// keeps the farthest chain and, on a tie, the earliest entry, and unordered
 // keeps its earliest-end window. Exclusions, the held value, attribution and
 // timing all read those located events.
 //
@@ -461,22 +465,28 @@ fn compile_funnels(
         ));
     }
     let steps = step_queries(&funnels.steps, definitions, &identity, &mut parameters)?;
-    if matches!(funnels.order, FunnelOrder::Ordered | FunnelOrder::Strict)
+    // Repeated labels are a temporary Ordered restriction. Strict matches
+    // them: one physical event still fills only one sequential position, and
+    // a later entry starts the next attempt rather than continuing the one
+    // it broke. Ordered keeps the landed rejection until its own matcher
+    // (item 189) lands.
+    if funnels.order == FunnelOrder::Ordered
         && steps.iter().enumerate().any(|(index, step)| {
             steps[..index]
                 .iter()
                 .any(|earlier| earlier.label == step.label)
         })
     {
-        return Err(unsupported("ordered or strict funnels with repeated steps"));
+        return Err(unsupported("ordered funnels with repeated steps"));
     }
-    // One occurrence must not satisfy two sequential steps. Any two steps
-    // that can match the same raw event name qualify (a repeated label, the
-    // same definition, or a virtual event/action whose matcher covers
-    // another step's event). The repeated/overlapping matcher owns that
-    // shape; unordered funnels keep the landed contract that repeated
-    // definitions may share an occurrence.
-    if matches!(funnels.order, FunnelOrder::Ordered | FunnelOrder::Strict)
+    // One occurrence must not satisfy two sequential ordered steps. Any two
+    // steps that can match the same raw event name qualify (a repeated label,
+    // the same definition, or a virtual event/action whose matcher covers
+    // another step's event). Ordered rejects that shape; strict matches it by
+    // predicate, one occurrence per sequential position. Unordered funnels
+    // keep the landed contract that repeated definitions may share an
+    // occurrence.
+    if funnels.order == FunnelOrder::Ordered
         && steps.iter().enumerate().any(|(index, step)| {
             steps[..index]
                 .iter()
@@ -742,11 +752,7 @@ fn fast_sql(
     filters: &str,
 ) -> String {
     match funnels.order {
-        FunnelOrder::Ordered | FunnelOrder::Strict => {
-            let mode = match funnels.order {
-                FunnelOrder::Strict => ", 'strict_order', 'strict_deduplication'",
-                _ => "",
-            };
+        FunnelOrder::Ordered => {
             // The plain path uses the same whole-second, step-index, UUID
             // order as windowFunnel and the option path, so an equal-second
             // step 2 cannot be seen before step 1.
@@ -764,22 +770,22 @@ fn fast_sql(
             let rows = format!(
                 "SELECT {identity} AS person, toDateTime(ts) AS funnel_ts, uuid, {matches}, {step_idx} AS step_idx, event, properties, distinct_id\nFROM {source}\nWHERE ts >= {since} AND ts < {until}{filters}\nORDER BY person, funnel_ts, step_idx, uuid"
             );
-            let (rows, grouping) = if funnels.order == FunnelOrder::Strict {
-                (
-                    format!(
-                        "SELECT *, sum(m1) OVER (PARTITION BY person ORDER BY funnel_ts, step_idx, uuid ROWS UNBOUNDED PRECEDING) AS attempt\nFROM (\n{rows}\n)"
-                    ),
-                    "person, attempt",
-                )
-            } else {
-                (rows, "person")
-            };
             let conditions = (1..=steps.len())
                 .map(|index| format!("m{index}"))
                 .collect::<Vec<_>>()
                 .join(", ");
             format!(
-                "SELECT '' AS dimension, toUInt32(step) AS step, count() AS persons, CAST(NULL AS Nullable(Float64)) AS average_time, CAST(NULL AS Nullable(Float64)) AS median_time\nFROM (\nSELECT person, max(level) AS level\nFROM (\nSELECT person, windowFunnel({{funnel_window:UInt64}}{mode})(funnel_ts, {conditions}) AS level\nFROM (\n{rows}\n)\nGROUP BY {grouping}\n)\nGROUP BY person\n)\nARRAY JOIN range(1, level + 1) AS step\nGROUP BY dimension, step\nORDER BY dimension, step"
+                "SELECT '' AS dimension, toUInt32(step) AS step, count() AS persons, CAST(NULL AS Nullable(Float64)) AS average_time, CAST(NULL AS Nullable(Float64)) AS median_time\nFROM (\nSELECT person, max(level) AS level\nFROM (\nSELECT person, windowFunnel({{funnel_window:UInt64}})(funnel_ts, {conditions}) AS level\nFROM (\n{rows}\n)\nGROUP BY person\n)\nGROUP BY person\n)\nARRAY JOIN range(1, level + 1) AS step\nGROUP BY dimension, step\nORDER BY dimension, step"
+            )
+        }
+        FunnelOrder::Strict => {
+            // Same chain walk as the option path. Partitioning native
+            // windowFunnel on every entry event restarts an in-progress
+            // match, so a later repeated step can never complete it.
+            let scan = strict_event_scan(steps, identity, source, since, until, filters);
+            let chain = strict_chain_sql(steps, false, false, &[], &scan);
+            format!(
+                "SELECT '' AS dimension, toUInt32(step) AS step, count() AS persons, CAST(NULL AS Nullable(Float64)) AS average_time, CAST(NULL AS Nullable(Float64)) AS median_time\nFROM (\nSELECT person, level\nFROM (\n{chain}\n)\nWHERE level > 0\n)\nARRAY JOIN range(1, level + 1) AS step\nGROUP BY dimension, step\nORDER BY dimension, step"
             )
         }
         FunnelOrder::Unordered => {
@@ -1090,11 +1096,193 @@ fn ordered_rows(
     }
 }
 
-/// Strict detail. Attempts are the landed cumulative entry partitions; inside
-/// one attempt native `windowFunnel` reaches each level exactly once, along
-/// the consecutive chain, so the first row carrying level `k` is that step's
-/// match. Rows are ordered by whole second, then step index, then UUID, which
-/// is the order `windowFunnel` itself applies inside equal seconds.
+/// Strict walks one ordered history. The next expected step consumes the
+/// first matching occurrence inside the attempt window; any other row breaks
+/// the chain, and the next entry starts another attempt. A repeated entry
+/// therefore continues a live chain only when it is the expected step. One
+/// event fills one position: its step index is the lowest matching predicate,
+/// the same order an equal-second `windowFunnel` uses. The winning chain is
+/// the farthest level and, on a tie, the earliest entry second. History order
+/// is whole second, then step index, then UUID.
+
+/// Events in canonical order, with one flag per step predicate. Strict keeps
+/// non-matching rows: an unrelated event between two steps breaks the chain.
+fn strict_event_scan(
+    steps: &[StepQuery],
+    identity: &str,
+    source: &str,
+    since: &str,
+    until: &str,
+    filters: &str,
+) -> String {
+    let matches = (1..=steps.len())
+        .map(|index| format!("({}) AS m{index}", steps[index - 1].predicate))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut step_idx = "0".to_owned();
+    for index in (1..=steps.len()).rev() {
+        step_idx = format!("if(m{index}, {index}, {step_idx})");
+    }
+    format!(
+        "SELECT {identity} AS person, toUInt64(toUnixTimestamp(toDateTime(ts))) AS step_ts, uuid, {matches}, {step_idx} AS step_idx\nFROM {source}\nWHERE ts >= {since} AND ts < {until}{filters}\nORDER BY person, step_ts, step_idx, uuid"
+    )
+}
+
+/// The winning strict chain of one person: farthest level, then earliest
+/// entry second. `step_at[k]` is that chain's matched second of step `k`, or
+/// zero when the chain never reached it. `hold_at` and `entry_dim` are
+/// present only when the caller asked for them.
+fn strict_chain_sql(
+    steps: &[StepQuery],
+    held: bool,
+    event_breakdown: bool,
+    exclusions: &[ExclusionQuery],
+    scan: &str,
+) -> String {
+    let count = steps.len();
+    let transition = strict_fold_transition(count, held, event_breakdown);
+    let empty_held = "CAST([] AS Array(Nullable(String)))";
+    let initial = format!(
+        "tuple(toUInt8(0), toUInt64(0), CAST([] AS Array(UInt64)), {empty_held}, '', toUInt8(0), toUInt64(0), CAST([] AS Array(UInt64)), {empty_held}, '')"
+    );
+    // One sentinel after the history closes the last open chain. Its step is
+    // 0, so it never starts an attempt.
+    let events = format!(
+        "arrayPushBack(groupArray(tuple(step_ts, step_idx{held}{dimension}{exclusions})), tuple(toUInt64(0), toUInt8(0){held_tail}{dimension_tail}{exclusion_tail}))",
+        held = if held { ", held" } else { "" },
+        dimension = if event_breakdown { ", raw_dim" } else { "" },
+        exclusions = exclusion_columns(exclusions),
+        held_tail = if held { ", CAST(NULL AS Nullable(String))" } else { "" },
+        dimension_tail = if event_breakdown { ", ''" } else { "" },
+        exclusion_tail = exclusion_tail(exclusions),
+    );
+    let grouped = format!(
+        "SELECT person, {events} AS events\nFROM (\n{scan}\n)\nGROUP BY person"
+    );
+    let folded = format!(
+        "SELECT person, arrayFold((state, event) -> {transition}, events, {initial}) AS chain, events\nFROM (\n{grouped}\n)"
+    );
+    let mut outputs = vec![
+        "person".to_owned(),
+        "tupleElement(chain, 6) AS level".to_owned(),
+        format!(
+            "arrayResize(tupleElement(chain, 8), {count}, toUInt64(0)) AS step_at"
+        ),
+        "tupleElement(chain, 7) AS entry_ts".to_owned(),
+    ];
+    if held {
+        outputs.push(format!(
+            "arrayResize(tupleElement(chain, 9), {count}, CAST(NULL AS Nullable(String))) AS hold_at"
+        ));
+    }
+    if event_breakdown {
+        outputs.push("tupleElement(chain, 10) AS entry_dim".to_owned());
+    }
+    if !exclusions.is_empty() {
+        outputs.push(format!(
+            "{} AS excluded_mask",
+            strict_exclusion_mask(count, exclusions, held, event_breakdown)
+        ));
+    }
+    format!(
+        "SELECT {}\nFROM (\n{folded}\n)",
+        outputs.join(", ")
+    )
+}
+
+fn exclusion_columns(exclusions: &[ExclusionQuery]) -> String {
+    (1..=exclusions.len())
+        .map(|index| format!(", x{index}"))
+        .collect()
+}
+
+fn exclusion_tail(exclusions: &[ExclusionQuery]) -> String {
+    (0..exclusions.len()).map(|_| ", 0").collect()
+}
+
+/// `arrayFold` lambda. Event fields follow the tuple built above: second,
+/// step index, then the optional held value, entry dimension and exclusion
+/// flags. State fields are the open chain and then the best chain so far.
+fn strict_fold_transition(steps: usize, held: bool, event_breakdown: bool) -> String {
+    let _ = steps;
+    let held_expr = if held {
+        "tupleElement(event, 3)".to_owned()
+    } else {
+        "CAST(NULL AS Nullable(String))".to_owned()
+    };
+    let dimension_expr = if event_breakdown {
+        let field = 2 + usize::from(held) + 1;
+        format!("tupleElement(event, {field})")
+    } else {
+        "''".to_owned()
+    };
+    let ts = "tupleElement(event, 1)";
+    let step = "tupleElement(event, 2)";
+    let entry = "if(state.1 = toUInt8(0), ts, state.2)".replace("ts", ts);
+    let in_window = format!("(state.1 = toUInt8(0) OR {ts} < {entry} + {{funnel_window:UInt64}} + 1)");
+    let continues = format!("({step} = toUInt8(state.1 + 1) AND {in_window})");
+    let restarts = format!("{step} = toUInt8(1)");
+    let level = format!("if({continues}, toUInt8(state.1 + 1), if({restarts}, toUInt8(1), toUInt8(0)))");
+    let entry_ts = format!("if({continues}, {entry}, if({restarts}, {ts}, toUInt64(0)))");
+    let matched = format!(
+        "if({continues}, arrayPushBack(state.3, {ts}), if({restarts}, [{ts}], CAST([] AS Array(UInt64))))"
+    );
+    let held_next = if held {
+        format!(
+            "if({continues}, arrayPushBack(state.4, {held_expr}), if({restarts}, [{held_expr}], CAST([] AS Array(Nullable(String)))))"
+        )
+    } else {
+        "state.4".to_owned()
+    };
+    let dimension = if event_breakdown {
+        format!("if({continues}, state.5, if({restarts}, {dimension_expr}, ''))")
+    } else {
+        "state.5".to_owned()
+    };
+    let better = "(state.1 > state.6 OR (state.1 = state.6 AND state.1 > toUInt8(0) AND state.2 < state.7))";
+    let best = |keep: &str, take: &str| format!("if({better}, {take}, {keep})");
+    // A non-step row with no open chain leaves the state untouched, so the
+    // sentinel and unrelated events before the first entry allocate nothing.
+    format!(
+        "if({step} = toUInt8(0) AND state.1 = toUInt8(0), state, tuple({level}, {entry_ts}, {matched}, {held_next}, {dimension}, {best_level}, {best_entry}, {best_seconds}, {best_held}, {best_dimension}))",
+        best_level = best("state.6", "state.1"),
+        best_entry = best("state.7", "state.2"),
+        best_seconds = best("state.8", "state.3"),
+        best_held = best("state.9", "state.4"),
+        best_dimension = best("state.10", "state.5"),
+    )
+}
+
+/// Exclusion bits of the winning chain. Bit `after` is set when an exclusion
+/// event of that gap is strictly between the chain's matched seconds. The
+/// event tuple's exclusion flags begin after the optional held value and
+/// dimension, and the sentinel row carries zeros, so it never sets a bit.
+fn strict_exclusion_mask(
+    steps: usize,
+    exclusions: &[ExclusionQuery],
+    held: bool,
+    event_breakdown: bool,
+) -> String {
+    let base = 3 + usize::from(held) + usize::from(event_breakdown);
+    exclusions
+        .iter()
+        .enumerate()
+        .fold("toUInt64(0)".to_owned(), |mask, (index, exclusion)| {
+            let after = exclusion.after;
+            let next = after + 1;
+            let field = base + index + 1;
+            format!(
+                "bitOr({mask}, if({next} < {steps} AND arrayExists(event -> tupleElement(event, {field}) != 0 AND tupleElement(event, 1) > arrayElement(tupleElement(chain, 8), {left}) AND tupleElement(event, 1) < arrayElement(tupleElement(chain, 8), {right}), events), toUInt64({bit}), toUInt64(0)))",
+                left = after + 1,
+                right = next + 1,
+                bit = 1_u64 << after,
+            )
+        })
+}
+
+/// Strict detail. The chain walk, not an entry-partitioned `windowFunnel`,
+/// owns both the level and the matched events, so repeated and overlapping
+/// steps use the same attempt the plain path counts.
 fn strict_rows(
     steps: &[StepQuery],
     exclusions: &[ExclusionQuery],
@@ -1102,152 +1290,12 @@ fn strict_rows(
     event_breakdown: bool,
     scan: &str,
 ) -> PersonRows {
-    let count = steps.len();
-    let order = "PARTITION BY person, attempt ORDER BY funnel_ts, step_idx, uuid";
-    let matches = (1..=count)
-        .map(|index| format!("m{index}"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    // Attempts start at entry events in the same canonical order as the
-    // window: an equal-second step 1 must not be preceded by a later step's
-    // event, or a plain and an optioned strict funnel would disagree.
-    let source = format!(
-        "SELECT *, sum(m1) OVER (PARTITION BY person ORDER BY funnel_ts, step_idx, uuid ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS attempt\nFROM (\n{scan}\n)"
-    );
-    let windowed = format!(
-        "SELECT *, windowFunnel({{funnel_window:UInt64}}, 'strict_order', 'strict_deduplication')(funnel_ts, {matches}) OVER ({order} ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS window_level\nFROM (\n{source}\n)"
-    );
-    let advanced = format!(
-        "SELECT *, window_level > ifNull(lagInFrame(toNullable(window_level), 1, NULL) OVER ({order}), 0) AS advanced\nFROM (\n{windowed}\n)"
-    );
-    let mut needed = BTreeSet::new();
-    for exclusion in exclusions {
-        needed.insert(exclusion.after + 1);
-        needed.insert(exclusion.after + 2);
-    }
-    let detailed = if needed.is_empty() {
-        advanced
-    } else {
-        let windows = needed
-            .iter()
-            .map(|level| {
-                format!(
-                    ", minIf(step_ts, advanced AND window_level = {level}) OVER (PARTITION BY person, attempt) AS w{level}"
-                )
-            })
-            .collect::<String>();
-        format!("SELECT *{windows}\nFROM (\n{advanced}\n)")
-    };
-    let mut aggregate = vec![
-        "max(window_level) AS level".to_owned(),
-        format!(
-            "[{}] AS step_at",
-            (1..=count)
-                .map(|level| format!("minIf(step_ts, advanced AND window_level = {level})"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-    ];
-    if held {
-        aggregate.push(format!(
-            "[{}] AS hold_at",
-            (1..=count)
-                .map(|level| format!("anyIf(held, advanced AND window_level = {level})"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ));
-    }
-    if event_breakdown {
-        aggregate.push("anyIf(raw_dim, advanced AND window_level = 1) AS entry_dim".to_owned());
-    }
-    if !exclusions.is_empty() {
-        aggregate.push(format!(
-            "groupBitOr({}) AS excluded_mask",
-            exclusion_mask(exclusions)
-        ));
-    }
-    let attempts = format!(
-        "SELECT person, attempt, {}\nFROM (\n{detailed}\n)\nGROUP BY person, attempt",
-        aggregate.join(", ")
-    );
-    let mut carried = vec![
-        "person".to_owned(),
-        "level".to_owned(),
-        "step_at".to_owned(),
-        "step_at[1] AS entry_ts".to_owned(),
-    ];
-    if held {
-        carried.push("hold_at".to_owned());
-    }
-    if event_breakdown {
-        carried.push("entry_dim".to_owned());
-    }
-    if !exclusions.is_empty() {
-        carried.push("excluded_mask".to_owned());
-    }
-    // Ties keep the earliest entry by canonical order, and one tuple argMax
-    // keeps every winner field from the same attempt.
-    carried.push("tuple(level, -toInt64(step_at[1]), -toInt64(attempt)) AS rank".to_owned());
-    let with_entry = format!("SELECT {}\nFROM (\n{attempts}\n)", carried.join(", "));
-    let mut packed = vec!["level", "step_at", "entry_ts"];
-    if held {
-        packed.push("hold_at");
-    }
-    if event_breakdown {
-        packed.push("entry_dim");
-    }
-    if !exclusions.is_empty() {
-        packed.push("excluded_mask");
-    }
-    let winners = format!(
-        "SELECT person, argMax(tuple({}), rank) AS winner\nFROM (\n{with_entry}\n)\nGROUP BY person",
-        packed.join(", ")
-    );
-    let mut renamed = vec![
-        "person".to_owned(),
-        "tupleElement(winner, 1) AS level".to_owned(),
-        "tupleElement(winner, 2) AS step_at".to_owned(),
-        "tupleElement(winner, 3) AS entry_ts".to_owned(),
-    ];
-    let mut field = 3;
-    if held {
-        field += 1;
-        renamed.push(format!("tupleElement(winner, {field}) AS hold_at"));
-    }
-    if event_breakdown {
-        field += 1;
-        renamed.push(format!("tupleElement(winner, {field}) AS entry_dim"));
-    }
-    if !exclusions.is_empty() {
-        field += 1;
-        renamed.push(format!("tupleElement(winner, {field}) AS excluded_mask"));
-    }
-    let ranked = format!("SELECT {}\nFROM (\n{winners}\n)", renamed.join(", "));
     PersonRows {
-        sql: format!("SELECT *\nFROM (\n{ranked}\n)"),
+        sql: strict_chain_sql(steps, held, event_breakdown, exclusions, scan),
         hold_entry: held.then(|| "hold_at[1]".to_owned()),
         dimension: event_breakdown.then(|| "entry_dim".to_owned()),
         mask: (!exclusions.is_empty()).then(|| "excluded_mask".to_owned()),
     }
-}
-
-/// Bit `after` is set when an exclusion event is strictly between the matched
-/// timestamps of step `after` and step `after + 1`.
-fn exclusion_mask(exclusions: &[ExclusionQuery]) -> String {
-    exclusions
-        .iter()
-        .enumerate()
-        .fold("toUInt64(0)".to_owned(), |mask, (index, exclusion)| {
-            let after = exclusion.after;
-            format!(
-                "bitOr({mask}, if(x{} AND step_ts > w{} AND w{} > 0 AND step_ts < w{}, toUInt64({}), toUInt64(0)))",
-                index + 1,
-                after + 1,
-                after + 2,
-                after + 2,
-                1_u64 << after,
-            )
-        })
 }
 
 fn unordered_rows(
