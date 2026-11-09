@@ -921,7 +921,10 @@ mod tests {
         .await
         .expect("the attempt task finishes");
         let _ = stop_tx.send(true);
-        handle.await.expect("claim loop");
+        tokio::time::timeout(WATCHDOG, handle)
+            .await
+            .expect("the claim loop stops")
+            .expect("claim loop");
     }
 
     #[tokio::test]
@@ -950,6 +953,9 @@ mod tests {
             "without a listener and before its release, only the fallback can wake the wait"
         );
         release_tx.send(()).expect("release the fallback");
-        assert_eq!(waiting.await, Wake::Polled);
+        let wake = tokio::time::timeout(WATCHDOG, waiting)
+            .await
+            .expect("releasing the fallback must wake the wait");
+        assert_eq!(wake, Wake::Polled);
     }
 }
