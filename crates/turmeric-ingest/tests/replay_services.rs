@@ -246,7 +246,8 @@ async fn consume_index(js: &jetstream::Context, clickhouse: &Client, project: &s
         clickhouse,
         &WriterSettings {
             consumer_name: "replay-it".into(),
-            projects: Arc::new(turmeric_control::RetentionCache::new(
+            project: None,
+            projects: std::sync::Arc::new(turmeric_control::RetentionCache::new(
                 turmeric_control::Control::connect(
                     &required("TURMERIC_DATABASE_URL").expect("database configured"),
                 )

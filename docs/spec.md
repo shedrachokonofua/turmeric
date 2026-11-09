@@ -661,7 +661,9 @@ zero `pageview_count` they already stored; events received afterwards add to
 those rows.
 
 Capture storage uses migration `002_capture.sql`. The ClickHouse writer has a
-durable wildcard consumer per channel (`turmeric.ingest.*.<channel>`). The
+durable wildcard consumer per channel (`turmeric.ingest.*.<channel>`). A test
+writer may narrow that filter to its own project so the consumer it leaves
+behind cannot acknowledge another test's messages. The
 worker resolves each batch's project to its database `retention_days` and
 `network_retention_days` through a 60-second positive/negative cache; unknown
 projects are terminated without insertion, and lookup failures are retried.

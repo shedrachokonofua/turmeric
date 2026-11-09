@@ -47,6 +47,10 @@ const RETRY_DELAY: Duration = Duration::from_secs(1);
 #[derive(Clone)]
 pub struct WriterSettings {
     pub consumer_name: String,
+    /// `None` consumes every project on the channel, which is what the
+    /// production worker does. A test sets this to its own project id so the
+    /// durable consumer it leaves behind cannot ack another test's messages.
+    pub project: Option<String>,
     pub projects: std::sync::Arc<turmeric_control::RetentionCache>,
     pub metrics: Metrics,
     pub object_storage: Option<turmeric_objects::Storage>,
@@ -82,7 +86,11 @@ pub fn dedup_token(stream_created_unix_nanos: i128, first_seq: u64, last_seq: u6
     format!("{STREAM_NAME}@{stream_created_unix_nanos}:{first_seq}-{last_seq}")
 }
 
-/// Consumes all projects on one durable pull consumer per channel.
+/// Consumes one durable pull consumer per channel. With [`WriterSettings::project`]
+/// unset, each consumer filters `turmeric.ingest.*.<channel>` and is left in
+/// place: its ack cursor is the production worker's progress. A set project
+/// filters only that project's subject, and the consumer is deleted once
+/// `shutdown` fires so a test cannot leave a pull that acks the next run.
 pub async fn run(
     js: jetstream::Context,
     client: Client,
@@ -90,6 +98,8 @@ pub async fn run(
     shutdown: impl Future<Output = ()>,
 ) -> Result<()> {
     let shutdown = shutdown.shared();
+    let project = settings.project.clone();
+    let base = settings.consumer_name.clone();
     futures_util::future::try_join_all(
         [
             SubjectKind::Events,
@@ -115,7 +125,46 @@ pub async fn run(
         }),
     )
     .await?;
+    if project.is_some() {
+        delete_consumers(&js, &base).await;
+    }
     Ok(())
+}
+
+/// Removes the six channel consumers this writer created, bare name and
+/// generation suffix alike. A missing consumer is already gone.
+async fn delete_consumers(js: &jetstream::Context, base: &str) {
+    let Ok(stream) = js.get_stream(STREAM_NAME).await else {
+        return;
+    };
+    for channel in [
+        SubjectKind::Events,
+        SubjectKind::Network,
+        SubjectKind::Errors,
+        SubjectKind::Vitals,
+        SubjectKind::ReplayIndex,
+        SubjectKind::Warnings,
+    ] {
+        let name = if channel == SubjectKind::Events {
+            base.to_owned()
+        } else {
+            format!("{base}-{}", channel.as_str())
+        };
+        let prefix = format!("{name}-");
+        stream.delete_consumer(&name).await.ok();
+        let mut names = stream.consumer_names();
+        let mut matched = Vec::new();
+        while let Some(found) = names.next().await {
+            if let Ok(found) = found {
+                if found.starts_with(&prefix) {
+                    matched.push(found);
+                }
+            }
+        }
+        for found in matched {
+            stream.delete_consumer(&found).await.ok();
+        }
+    }
 }
 
 async fn run_channel(
@@ -125,8 +174,12 @@ async fn run_channel(
     channel: SubjectKind,
     shutdown: impl Future<Output = ()>,
 ) -> Result<()> {
+    let filter_subject = match &settings.project {
+        Some(project) => ingest_subject(project, channel),
+        None => ingest_subject("*", channel),
+    };
     let config = pull::Config {
-        filter_subject: ingest_subject("*", channel),
+        filter_subject,
         ack_policy: AckPolicy::Explicit,
         ack_wait: ACK_WAIT,
         max_deliver: MAX_DELIVER,
