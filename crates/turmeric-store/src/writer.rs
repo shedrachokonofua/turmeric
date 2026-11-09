@@ -155,10 +155,10 @@ async fn delete_consumers(js: &jetstream::Context, base: &str) {
         let mut names = stream.consumer_names();
         let mut matched = Vec::new();
         while let Some(found) = names.next().await {
-            if let Ok(found) = found {
-                if found.starts_with(&prefix) {
-                    matched.push(found);
-                }
+            if let Ok(found) = found
+                && found.starts_with(&prefix)
+            {
+                matched.push(found);
             }
         }
         for found in matched {
