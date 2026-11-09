@@ -94,7 +94,10 @@ impl Runner {
     }
 
     async fn serve(self: std::sync::Arc<Self>, mut stop: watch::Receiver<bool>) {
-        let mut listener = self.control.erasure_listener().await.ok();
+        // Claim before subscribing. A request created before this process
+        // started has already sent its notification, and a listener opened
+        // first would consume a notification for a claim that has not run.
+        let mut listener = None;
         loop {
             if *stop.borrow() {
                 return;
@@ -115,19 +118,27 @@ impl Runner {
     }
 
     async fn idle(&self, stop: &mut watch::Receiver<bool>, listener: &mut Option<PgListener>) {
+        // A notification sent before this process subscribed is gone, and a
+        // window opening sends none. The poll bounds both, the same way the
+        // query runner's fallback does. The listener only wakes sooner.
         if listener.is_none() {
             *listener = self.control.erasure_listener().await.ok();
         }
-        let wait = async {
+        let notified = async {
             if let Some(listener) = listener.as_mut() {
-                let _ = listener.recv().await;
+                match listener.recv().await {
+                    Ok(_) => {}
+                    Err(_) => {
+                        *listener = None;
+                    }
+                }
             } else {
-                tokio::time::sleep(POLL_INTERVAL).await;
+                std::future::pending::<()>().await;
             }
         };
         tokio::select! {
             _ = stop.changed() => {}
-            _ = wait => {}
+            _ = notified => {}
             _ = tokio::time::sleep(POLL_INTERVAL) => {}
         }
     }
