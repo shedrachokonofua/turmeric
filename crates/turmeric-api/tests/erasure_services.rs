@@ -43,7 +43,8 @@ fn storage_from_env(endpoint: String) -> Storage {
         bucket: std::env::var("TURMERIC_S3_BUCKET").unwrap_or_else(|_| "turmeric-ci".into()),
         region: std::env::var("TURMERIC_S3_REGION").unwrap_or_else(|_| "us-east-1".into()),
         path_style: true,
-        access_key_id: std::env::var("TURMERIC_S3_ACCESS_KEY_ID").unwrap_or_else(|_| "minio".into()),
+        access_key_id: std::env::var("TURMERIC_S3_ACCESS_KEY_ID")
+            .unwrap_or_else(|_| "minio".into()),
         secret_access_key: std::env::var("TURMERIC_S3_SECRET_ACCESS_KEY")
             .unwrap_or_else(|_| "minio-secret".into()),
     })
@@ -107,9 +108,8 @@ fn app(control: Control, clickhouse: clickhouse::Client, objects: Storage) -> ax
         readers: None,
         metrics: turmeric_telemetry::Metrics::in_memory(),
         objects: Some(objects),
-        kek_lookup: Some(
-            Arc::new(|kid: &str| (kid == "rk1").then_some(KEK_KEY)) as turmeric_protocol::replay::KekLookup
-        ),
+        kek_lookup: Some(Arc::new(|kid: &str| (kid == "rk1").then_some(KEK_KEY))
+            as turmeric_protocol::replay::KekLookup),
         nats: None,
         erasure_start: 0,
         erasure_end: 24 * 60,
@@ -277,19 +277,28 @@ struct VitalInsert {
 }
 
 async fn insert_network(ch: &clickhouse::Client, row: &NetworkInsert) {
-    let mut insert = ch.insert_unescaped::<NetworkInsert>("turmeric.network").await.unwrap();
+    let mut insert = ch
+        .insert_unescaped::<NetworkInsert>("turmeric.network")
+        .await
+        .unwrap();
     insert.write(row).await.unwrap();
     insert.end().await.unwrap();
 }
 
 async fn insert_error(ch: &clickhouse::Client, row: &ErrorInsert) {
-    let mut insert = ch.insert_unescaped::<ErrorInsert>("turmeric.errors").await.unwrap();
+    let mut insert = ch
+        .insert_unescaped::<ErrorInsert>("turmeric.errors")
+        .await
+        .unwrap();
     insert.write(row).await.unwrap();
     insert.end().await.unwrap();
 }
 
 async fn insert_vital(ch: &clickhouse::Client, row: &VitalInsert) {
-    let mut insert = ch.insert_unescaped::<VitalInsert>("turmeric.vitals").await.unwrap();
+    let mut insert = ch
+        .insert_unescaped::<VitalInsert>("turmeric.vitals")
+        .await
+        .unwrap();
     insert.write(row).await.unwrap();
     insert.end().await.unwrap();
 }
@@ -451,7 +460,10 @@ async fn erasure_removes_one_project_and_resumes() {
     };
     let key = chunk_key(&a.ch, &session, 0, "chunk").unwrap();
     let sealed = turmeric_protocol::replay::seal_chunk(&dek, &key, b"tape").unwrap();
-    storage.put(&key, bytes::Bytes::from(sealed), None).await.unwrap();
+    storage
+        .put(&key, bytes::Bytes::from(sealed), None)
+        .await
+        .unwrap();
     let plaintext = replay::load_chunk(&storage, &a.ch, &session, "00000000-chunk", &lookup)
         .await
         .unwrap();
@@ -526,7 +538,10 @@ async fn erasure_removes_one_project_and_resumes() {
     assert!(saw_events, "replay phase did not finish: {last}");
     let loaded = replay::load_chunk(&storage, &a.ch, &session, "00000000-chunk", &lookup).await;
     assert!(
-        matches!(loaded, Err(turmeric_objects::replay::ReplayError::Crypto(_))),
+        matches!(
+            loaded,
+            Err(turmeric_objects::replay::ReplayError::Crypto(_))
+        ),
         "replay still readable: {loaded:?}"
     );
     let _ = stop_tx.send(true);
@@ -577,9 +592,15 @@ async fn erasure_removes_one_project_and_resumes() {
     assert!(done["counts"]["network"].as_u64().unwrap() >= 1, "{done}");
     assert!(done["counts"]["errors"].as_u64().unwrap() >= 1, "{done}");
     assert!(done["counts"]["vitals"].as_u64().unwrap() >= 1, "{done}");
-    assert!(done["counts"]["replay_keys"].as_u64().unwrap() >= 1, "{done}");
+    assert!(
+        done["counts"]["replay_keys"].as_u64().unwrap() >= 1,
+        "{done}"
+    );
     assert!(done["counts"]["identity"].as_u64().unwrap() >= 1, "{done}");
-    assert!(done["counts"]["query_results"].as_u64().unwrap() >= 1, "{done}");
+    assert!(
+        done["counts"]["query_results"].as_u64().unwrap() >= 1,
+        "{done}"
+    );
 
     for id in [anon, person] {
         assert_eq!(count(&ch, "turmeric.events", &a.ch, id).await, 0, "{id}");

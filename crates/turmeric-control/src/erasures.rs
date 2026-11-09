@@ -115,7 +115,11 @@ impl ErasureSubjectKind {
         Ok(match value {
             "distinct_id" => Self::DistinctId,
             "person_id" => Self::PersonId,
-            other => return Err(invalid(format!("database column subject_kind is {other:?}"))),
+            other => {
+                return Err(invalid(format!(
+                    "database column subject_kind is {other:?}"
+                )));
+            }
         })
     }
 }
@@ -259,11 +263,7 @@ impl Control {
     /// Records a request and its audit row in one transaction. A live request
     /// for the same subject is returned instead of inserting another; `created`
     /// says which happened.
-    pub async fn create_erasure(
-        &self,
-        new: NewErasure,
-        actor: &Actor,
-    ) -> Result<(Erasure, bool)> {
+    pub async fn create_erasure(&self, new: NewErasure, actor: &Actor) -> Result<(Erasure, bool)> {
         validate_text(&new.principal, "principal")?;
         validate_subject(&new.subject)?;
         let mut tx = self.pool.begin().await?;
@@ -325,11 +325,7 @@ impl Control {
     /// (its replay keys are done and it was waiting). An expired lease is
     /// returned to `pending` first, keeping its phase once replay keys have
     /// started, and failed once [`MAX_ERASURE_ATTEMPTS`] have expired.
-    pub async fn claim_erasure(
-        &self,
-        owner: &str,
-        ttl: Duration,
-    ) -> Result<Option<ErasureLease>> {
+    pub async fn claim_erasure(&self, owner: &str, ttl: Duration) -> Result<Option<ErasureLease>> {
         validate_text(owner, "lease owner")?;
         let ttl_seconds = lease_ttl_seconds(ttl)?;
         let mut tx = self.pool.begin().await?;
@@ -345,7 +341,11 @@ impl Control {
 
     /// Extends the lease. Fails with [`Error::LeaseLost`] when the token no
     /// longer matches or the lease has already expired.
-    pub async fn renew_erasure(&self, lease: &ErasureLease, ttl: Duration) -> Result<DateTime<Utc>> {
+    pub async fn renew_erasure(
+        &self,
+        lease: &ErasureLease,
+        ttl: Duration,
+    ) -> Result<DateTime<Utc>> {
         let ttl_seconds = lease_ttl_seconds(ttl)?;
         let expires: Option<DateTime<Utc>> = sqlx::query_scalar(
             "UPDATE erasures SET
@@ -512,7 +512,10 @@ impl Control {
     }
 }
 
-async fn live_erasure(tx: &mut Transaction<'_, Postgres>, new: &NewErasure) -> Result<Option<Erasure>> {
+async fn live_erasure(
+    tx: &mut Transaction<'_, Postgres>,
+    new: &NewErasure,
+) -> Result<Option<Erasure>> {
     let row = sqlx::query(&format!(
         "SELECT {COLUMNS} FROM erasures
          WHERE project_id = $1 AND subject_kind = $2 AND subject = $3
@@ -527,7 +530,11 @@ async fn live_erasure(tx: &mut Transaction<'_, Postgres>, new: &NewErasure) -> R
     row.map(|row| erasure_from_row(&row)).transpose()
 }
 
-async fn read_in_tx(tx: &mut Transaction<'_, Postgres>, project: Uuid, id: Uuid) -> Result<Erasure> {
+async fn read_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    project: Uuid,
+    id: Uuid,
+) -> Result<Erasure> {
     let row = sqlx::query(&format!(
         "SELECT {COLUMNS} FROM erasures WHERE project_id = $1 AND id = $2"
     ))

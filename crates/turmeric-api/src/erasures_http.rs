@@ -51,23 +51,29 @@ async fn create(
     path: Result<Path<Uuid>, PathRejection>,
     body: Result<Json<CreateBody>, JsonRejection>,
 ) -> Result<Response, Problem> {
-    let project_id = path.map_err(|_| Problem::bad_request("project must be a UUID"))?.0;
+    let project_id = path
+        .map_err(|_| Problem::bad_request("project must be a UUID"))?
+        .0;
     let project = state
         .control
         .resolve_project(project_id, &principal, Role::Admin, Scope::ErasureWrite)
         .await?;
     let Json(body) = body.map_err(|error| Problem::bad_request(error.body_text()))?;
-    let Some((kind, subject)) = crate::erasure::subject_of(
-        body.distinct_id.as_deref(),
-        body.person_id.as_deref(),
-    ) else {
+    let Some((kind, subject)) =
+        crate::erasure::subject_of(body.distinct_id.as_deref(), body.person_id.as_deref())
+    else {
         return Err(Problem::bad_request(
             "body must set exactly one of distinct_id or person_id",
         ));
     };
     let settings = state.control.read_project(project.id).await?.settings;
     let delete_after = body.delete_after.unwrap_or_else(|| {
-        crate::erasure::next_window(Utc::now(), &settings.timezone, state.erasure_start, state.erasure_end)
+        crate::erasure::next_window(
+            Utc::now(),
+            &settings.timezone,
+            state.erasure_start,
+            state.erasure_end,
+        )
     });
     let (erasure, created) = state
         .control
@@ -95,7 +101,9 @@ async fn read(
     Extension(principal): Extension<Principal>,
     path: Result<Path<(Uuid, Uuid)>, PathRejection>,
 ) -> Result<Response, Problem> {
-    let (project_id, id) = path.map_err(|_| Problem::bad_request("project and erasure must be UUIDs"))?.0;
+    let (project_id, id) = path
+        .map_err(|_| Problem::bad_request("project and erasure must be UUIDs"))?
+        .0;
     state
         .control
         .resolve_project(project_id, &principal, Role::Admin, Scope::ErasureWrite)

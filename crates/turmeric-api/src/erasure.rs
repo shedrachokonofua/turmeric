@@ -22,9 +22,7 @@ use clickhouse::Row;
 use serde::Deserialize;
 use tokio::sync::watch;
 use tracing::Instrument as _;
-use turmeric_control::{
-    Control, ErasureLease, ErasurePhase, ErasureSubjectKind, PgListener,
-};
+use turmeric_control::{Control, ErasureLease, ErasurePhase, ErasureSubjectKind, PgListener};
 use turmeric_objects::Storage;
 use uuid::Uuid;
 
@@ -102,7 +100,11 @@ impl Runner {
             if *stop.borrow() {
                 return;
             }
-            match self.control.claim_erasure(&self.owner, self.lease_ttl).await {
+            match self
+                .control
+                .claim_erasure(&self.owner, self.lease_ttl)
+                .await
+            {
                 Ok(Some(lease)) => {
                     if let Err(error) = self.execute(lease).await {
                         tracing::warn!(error = %error, "erasure: attempt failed");
