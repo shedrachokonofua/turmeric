@@ -1223,13 +1223,19 @@ provisioning after migration, as for every new protected table.
   is not copied into the audit details.
 
   Linked distinct ids are resolved from `person_distinct_id` FINAL under the
-  identity writer's project lock (`hashtextextended(ch_project_id, 127)`), never
-  from the dictionary. Sessions are the distinct non-empty `session_id` values
-  on `events`, `network`, `errors` and `vitals` for those ids, plus
-  `replay_index` rows of those sessions. Replay keys are destroyed on the
-  first lease, before `delete_after`, by `shred_session` (tombstone, then key
-  delete). Event, network, error and vital rows are removed by a
-  project-guarded lightweight `DELETE` only once `now() >= delete_after`.
+  identity writer's project lock (`hashtextextended(ch_project_id, 127)`),
+  never from the dictionary. Sessions are the non-empty `session_id` values
+  on `events`, `network`, `errors` and `vitals` for those ids, plus the
+  `sessions` aggregate whose merged `distinct_id` is one of them. Each lookup
+  binds its project and then its ids. The closure is read again under the
+  identity lock when the delete window opens, and any session added since the
+  first lease is shredded before the rows are deleted. Replay keys are
+  destroyed on the first lease, before `delete_after`, by `shred_session`
+  (tombstone, then key delete). Event, network, error and vital rows are
+  removed by a project-guarded lightweight `DELETE` only once
+  `now() >= delete_after`. The `sessions` aggregate for those sessions is
+  deleted in the same phase: it keeps the distinct id and the entry and exit
+  URLs, and deleting the source rows does not retract it.
   Identity mappings are removed last, still under that project lock, by the
   same synchronous lightweight `DELETE`. An expiring insert does not work:
   the table TTL drops a row whose `expire_at` is already past when it is

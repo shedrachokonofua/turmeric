@@ -364,6 +364,10 @@ async fn erasure_removes_one_project_and_resumes() {
     for (project, id) in [(&a.ch, anon), (&a.ch, person), (&b.ch, anon)] {
         insert_event(&ch, project, id, &session).await;
     }
+    // One event, one session, one distinct id. Binding the project id into
+    // the distinct-id slot does not find this session, so its key would stay.
+    let lone = format!("lone-{}", Uuid::new_v4().simple());
+    insert_event(&ch, &a.ch, person, &lone).await;
     let now = Utc::now();
     let expire = now + chrono::TimeDelta::days(30);
     insert_network(
@@ -468,6 +472,18 @@ async fn erasure_removes_one_project_and_resumes() {
         .await
         .unwrap();
     assert_eq!(plaintext.as_deref(), Some(&b"tape"[..]));
+    let lone_open = replay::open_session(&storage, &a.ch, &lone, &active, &lookup)
+        .await
+        .unwrap();
+    let SessionKey::Open { dek: lone_dek, .. } = lone_open else {
+        panic!("lone session did not open");
+    };
+    let lone_key = chunk_key(&a.ch, &lone, 0, "chunk").unwrap();
+    let lone_sealed = turmeric_protocol::replay::seal_chunk(&lone_dek, &lone_key, b"lone").unwrap();
+    storage
+        .put(&lone_key, bytes::Bytes::from(lone_sealed), None)
+        .await
+        .unwrap();
 
     // A succeeded query job whose result names the person. Erasure must make
     // this result unreadable.
@@ -543,6 +559,14 @@ async fn erasure_removes_one_project_and_resumes() {
             Err(turmeric_objects::replay::ReplayError::Crypto(_))
         ),
         "replay still readable: {loaded:?}"
+    );
+    let lone_loaded = replay::load_chunk(&storage, &a.ch, &lone, "00000000-chunk", &lookup).await;
+    assert!(
+        matches!(
+            lone_loaded,
+            Err(turmeric_objects::replay::ReplayError::Crypto(_))
+        ),
+        "lone replay still readable: {lone_loaded:?}"
     );
     let _ = stop_tx.send(true);
     let _ = handle.await;

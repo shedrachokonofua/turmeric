@@ -17,7 +17,7 @@ CREATE TABLE erasures (
     project_id uuid NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
     principal text NOT NULL CHECK (length(btrim(principal)) BETWEEN 1 AND 256),
     subject_kind text NOT NULL CHECK (subject_kind IN ('distinct_id', 'person_id')),
-    subject text NOT NULL CHECK (length(subject) BETWEEN 1 AND 200),
+    subject text NOT NULL CHECK (length(subject) BETWEEN 1 AND 4096),
     state text NOT NULL CHECK (state IN ('pending', 'running', 'done', 'failed')),
     phase text NOT NULL CHECK (phase IN ('pending', 'replay_keys', 'events', 'identity', 'done')),
     resolved_ids text[] NOT NULL DEFAULT '{}',

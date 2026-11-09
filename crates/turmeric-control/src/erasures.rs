@@ -247,7 +247,7 @@ pub struct NewErasure {
     pub delete_after: DateTime<Utc>,
 }
 
-const SUBJECT_MAX: usize = 200;
+const SUBJECT_MAX: usize = 4096;
 
 fn validate_subject(subject: &str) -> Result<()> {
     if subject.is_empty() || subject.len() > SUBJECT_MAX || subject.contains('\0') {
@@ -591,7 +591,7 @@ async fn grant(
     let Some(row) = sqlx::query(&format!(
         "SELECT {COLUMNS} FROM erasures
          WHERE state = 'pending'
-           AND (phase = 'pending' OR delete_after <= now())
+           AND (phase IN ('pending', 'replay_keys') OR delete_after <= now())
          ORDER BY
              CASE WHEN delete_after <= now() THEN 0 ELSE 1 END,
              delete_after, created_at, id

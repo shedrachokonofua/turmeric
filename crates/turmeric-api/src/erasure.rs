@@ -178,6 +178,9 @@ impl Runner {
             self.release_until_window(lease).await?;
             return Ok(());
         }
+        // The wait released the identity lock. Resolve again and shred any
+        // session a link or a late upload added, then delete the closure.
+        self.resolve_and_shred(lease, ch).await?;
         self.delete_rows(lease, ch).await?;
         self.invalidate_results(lease).await?;
         self.erase_identity(lease, ch).await?;
@@ -186,23 +189,27 @@ impl Runner {
     }
 
     async fn resolve_and_shred(&self, lease: &mut ErasureLease, ch: &str) -> anyhow::Result<()> {
-        if lease.resolved_ids.is_empty() {
-            let seeds = vec![lease.subject.clone()];
-            let mut tx = self.control.pool().begin().await?;
-            turmeric_store::identity::lock_project(&mut tx, ch).await?;
-            let ids =
-                turmeric_store::identity::linked_distinct_ids(&self.writer, ch, &seeds).await?;
-            // The lock is held only for the read. Writes of new mappings wait
-            // until this transaction ends, so the id list is the closure a
-            // concurrent identify cannot extend underneath.
-            tx.commit().await?;
-            lease.resolved_ids = ids;
-            lease.counts.distinct_ids = u32::try_from(lease.resolved_ids.len()).unwrap_or(u32::MAX);
+        let seeds = if lease.resolved_ids.is_empty() {
+            vec![lease.subject.clone()]
+        } else {
+            lease.resolved_ids.clone()
+        };
+        let mut tx = self.control.pool().begin().await?;
+        turmeric_store::identity::lock_project(&mut tx, ch).await?;
+        let ids = turmeric_store::identity::linked_distinct_ids(&self.writer, ch, &seeds).await?;
+        // Hold the lock through the session read. A mapping committed after
+        // this transaction is the next pass's closure; one committed before
+        // it is in this list.
+        let found = self.sessions(ch, &ids).await?;
+        tx.commit().await?;
+        lease.resolved_ids = ids;
+        lease.counts.distinct_ids = u32::try_from(lease.resolved_ids.len()).unwrap_or(u32::MAX);
+        for session in found {
+            if !lease.session_ids.contains(&session) {
+                lease.session_ids.push(session);
+            }
         }
-        if lease.session_ids.is_empty() {
-            lease.session_ids = self.sessions(ch, &lease.resolved_ids).await?;
-            lease.counts.sessions = u32::try_from(lease.session_ids.len()).unwrap_or(u32::MAX);
-        }
+        lease.counts.sessions = u32::try_from(lease.session_ids.len()).unwrap_or(u32::MAX);
         self.control
             .save_erasure_progress(
                 lease,
@@ -220,9 +227,7 @@ impl Runner {
             self.shred(ch, session).await?;
             shredded = shredded.saturating_add(1);
             lease.counts.replay_keys = shredded;
-            if shredded.is_multiple_of(32) {
-                self.checkpoint(lease).await?;
-            }
+            self.checkpoint(lease).await?;
         }
         lease.counts.replay_keys = shredded;
         self.control
@@ -257,19 +262,27 @@ impl Runner {
 
     async fn delete_rows(&self, lease: &mut ErasureLease, ch: &str) -> anyhow::Result<()> {
         let ids = lease.resolved_ids.clone();
-        // A resumed attempt whose phase is already identity has stored these
-        // counts. Re-deleting is idempotent, so a phase still at events always
-        // deletes, including a table that stored zero because it was empty.
-        if lease.phase != ErasurePhase::Identity {
-            lease.counts.events = self.delete_table("turmeric.events", ch, &ids).await?;
-            self.checkpoint(lease).await?;
-            lease.counts.network = self.delete_table("turmeric.network", ch, &ids).await?;
-            self.checkpoint(lease).await?;
-            lease.counts.errors = self.delete_table("turmeric.errors", ch, &ids).await?;
-            self.checkpoint(lease).await?;
-            lease.counts.vitals = self.delete_table("turmeric.vitals", ch, &ids).await?;
-            self.checkpoint(lease).await?;
-        }
+        // A resumed attempt keeps a count it already stored. The table is
+        // empty because the previous attempt deleted it, so recounting would
+        // report zero for rows this request removed.
+        lease.counts.events = self
+            .delete_counted("turmeric.events", ch, &ids, lease.counts.events)
+            .await?;
+        self.checkpoint(lease).await?;
+        lease.counts.network = self
+            .delete_counted("turmeric.network", ch, &ids, lease.counts.network)
+            .await?;
+        self.checkpoint(lease).await?;
+        lease.counts.errors = self
+            .delete_counted("turmeric.errors", ch, &ids, lease.counts.errors)
+            .await?;
+        self.checkpoint(lease).await?;
+        lease.counts.vitals = self
+            .delete_counted("turmeric.vitals", ch, &ids, lease.counts.vitals)
+            .await?;
+        self.checkpoint(lease).await?;
+        self.delete_sessions(ch, &lease.session_ids).await?;
+        self.checkpoint(lease).await?;
         self.control
             .save_erasure_progress(
                 lease,
@@ -282,6 +295,44 @@ impl Runner {
         lease.phase = ErasurePhase::Identity;
         Ok(())
     }
+    /// Deletes the table and returns how many rows this request removed. A
+    /// recount of zero keeps `stored`: the previous attempt already deleted
+    /// them and checkpointed that count.
+    async fn delete_counted(
+        &self,
+        table: &str,
+        project: &str,
+        ids: &[String],
+        stored: u64,
+    ) -> anyhow::Result<u64> {
+        let removed = self.delete_table(table, project, ids).await?;
+        Ok(removed.max(stored))
+    }
+    /// Removes the session aggregate for the shredded sessions. It is a
+    /// separate table, so deleting the source rows does not retract it, and
+    /// it still holds the distinct id and the entry and exit URLs.
+    async fn delete_sessions(&self, project: &str, sessions: &[String]) -> anyhow::Result<()> {
+        for chunk in sessions.chunks(IDS_PER_QUERY) {
+            if chunk.is_empty() {
+                continue;
+            }
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let mut delete = self
+                .writer
+                .query(&format!(
+                    "DELETE FROM turmeric.sessions WHERE project_id = ? AND session_id IN ({placeholders}) \
+                     SETTINGS mutations_sync = 2"
+                ))
+                .bind(project);
+            for session in chunk {
+                delete = delete.bind(session.as_str());
+            }
+            delete.execute().await?;
+        }
+        Ok(())
+    }
+
+
 
     /// Lightweight delete, synchronous, of one table's rows for these ids.
     /// Counted before the delete so the stored count is the rows erasure
@@ -359,6 +410,9 @@ impl Runner {
         let mut sessions = std::collections::BTreeSet::new();
         for chunk in ids.chunks(IDS_PER_QUERY) {
             let placeholders = vec!["?"; chunk.len()].join(", ");
+            // Each branch is `project_id`, then its id list. Bind in that
+            // order: binding every project first puts the project id into the
+            // distinct-id list and the subject id into a later project slot.
             let sql = format!(
                 "SELECT DISTINCT session_id FROM turmeric.events \
                  WHERE project_id = ? AND distinct_id IN ({placeholders}) AND session_id != '' \
@@ -370,13 +424,15 @@ impl Runner {
                  WHERE project_id = ? AND distinct_id IN ({placeholders}) AND session_id != '' \
                  UNION DISTINCT \
                  SELECT DISTINCT session_id FROM turmeric.vitals \
-                 WHERE project_id = ? AND distinct_id IN ({placeholders}) AND session_id != ''"
+                 WHERE project_id = ? AND distinct_id IN ({placeholders}) AND session_id != '' \
+                 UNION DISTINCT \
+                 SELECT session_id FROM turmeric.sessions \
+                 WHERE project_id = ? AND session_id != '' \
+                   AND argMaxMerge(distinct_id) IN ({placeholders})"
             );
             let mut query = self.writer.query(&sql);
-            for _ in 0..4 {
+            for _ in 0..5 {
                 query = query.bind(project);
-            }
-            for _ in 0..4 {
                 for id in chunk {
                     query = query.bind(id.as_str());
                 }
@@ -464,7 +520,8 @@ pub fn subject_of(
     distinct_id: Option<&str>,
     person_id: Option<&str>,
 ) -> Option<(ErasureSubjectKind, String)> {
-    match (distinct_id.map(str::trim), person_id.map(str::trim)) {
+    // Ingest stores the id verbatim. Trimming would erase a different id.
+    match (distinct_id, person_id) {
         (Some(id), None) if !id.is_empty() => Some((ErasureSubjectKind::DistinctId, id.to_owned())),
         (None, Some(id)) if !id.is_empty() => Some((ErasureSubjectKind::PersonId, id.to_owned())),
         _ => None,
