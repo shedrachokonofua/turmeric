@@ -18,14 +18,18 @@ fn main() {
     let sql = compiled.sql();
     let mut depth = 0i32;
     let mut min = 0i32;
-    for byte in sql.bytes() {
+    let mut at = 0usize;
+    for (index, byte) in sql.bytes().enumerate() {
         if byte == b'(' {
             depth += 1;
         } else if byte == b')' {
             depth -= 1;
-            min = min.min(depth);
+            if depth < min {
+                min = depth;
+                at = index;
+            }
         }
     }
-    eprintln!("depth {depth} min {min} len {}", sql.len());
-    println!("{sql}");
-}
+    eprintln!("depth {depth} min {min} at {at} len {}", sql.len());
+    let from = at.saturating_sub(120);
+    eprintln!("around: {}", &sql[from..at.saturating_add(40).min(sql.len())]);
