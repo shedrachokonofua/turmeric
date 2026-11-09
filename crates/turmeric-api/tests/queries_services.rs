@@ -859,7 +859,7 @@ async fn raw_sql_runs_as_the_project_reader() {
     assert_eq!(counted.status, 200, "{}", counted.text());
     let body = counted.json();
     assert_eq!(body["columns"][0]["name"], "n");
-    assert_eq!(body["rows"][0]["n"], "3", "A sees only its own events");
+    assert_eq!(body["rows"][0]["n"], 3, "A sees only its own events");
 
     let hostile = "secret-literal-9f3a";
     let written = send(
@@ -935,7 +935,7 @@ async fn raw_sql_runs_as_the_project_reader() {
     assert_eq!(still.status, 200, "{}", still.text());
     assert_eq!(
         still.json()["rows"][0]["n"],
-        "3",
+        3,
         "the refused insert wrote nothing"
     );
     server.finish().await;
