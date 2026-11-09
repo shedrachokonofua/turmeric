@@ -184,7 +184,6 @@ fn unsupported_options_fail_explicitly() {
             json!({"by": "group", "group_type": "company"}),
             "group aggregation (no group store yet)",
         ),
-
         (
             "limit",
             json!({"n": 3, "other": "other"}),

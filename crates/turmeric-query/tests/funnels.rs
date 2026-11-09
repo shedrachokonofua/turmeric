@@ -176,7 +176,6 @@ fn unsupported_funnel_options_fail_explicitly() {
             json!({"n": 3, "other": "other"}),
             "top-N without breakdown",
         ),
-
     ] {
         let mut document = serde_json::to_value(main_funnel("ordered")).unwrap();
         let mut target = &mut document;
