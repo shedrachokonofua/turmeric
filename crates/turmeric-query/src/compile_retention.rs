@@ -309,10 +309,8 @@ fn reader_query(
 }
 
 fn reject_common(insight: &Insight) -> Result<(), InsightError> {
-    for (present, name) in [(insight.limit.is_some(), "top-N without breakdown")] {
-        if present {
-            return Err(unsupported(name));
-        }
+    if insight.limit.is_some() {
+        return Err(unsupported("top-N without breakdown"));
     }
     Ok(())
 }
