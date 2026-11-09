@@ -52,6 +52,16 @@ the current key after the ingest settings cache expires, then asserts HTTP 429
 and its persisted warning. The composed test allows five minutes for these
 real cache lifetimes.
 
+`cargo test -p turmeric-ingest --test project_services` is a service test, not
+part of the Playwright suite. It needs `TURMERIC_DATABASE_URL` and
+`TURMERIC_NATS_URL`. The database user must be allowed to `CREATE DATABASE`:
+the cache tests create a `turmeric_cache_*` database so an exclusive lock on
+`projects` cannot stall other tests on the shared CI database, and they drop
+that database when the test finishes, fails during setup, or panics. The CI
+service user (`turmeric`, from `initdb -U turmeric`) has that privilege.
+Without `TURMERIC_DATABASE_URL` the binary skips unless
+`TURMERIC_REQUIRE_SERVICES` is set, in which case the missing database is a
+failure. See `.gitlab-ci.yml` (`.services`).
 Focused `project_services` and store `dedup` tests cover key lifecycle and
 retention cache refresh.
 
