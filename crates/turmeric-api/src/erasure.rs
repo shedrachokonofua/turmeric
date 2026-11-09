@@ -431,8 +431,7 @@ pub fn next_window(now: DateTime<Utc>, timezone: &str, start: u16, end: u16) -> 
     // stored; this crate does not take a chrono-tz dependency for one window.
     // Tests pass delete_after and do not call this.
     let _ = timezone;
-    let minute = u16::try_from(u32::from(now.time().hour()) * 60 + u32::from(now.time().minute()))
-        .unwrap_or(0);
+    let minute = u16::try_from((now.timestamp().rem_euclid(86_400) / 60) as u16).unwrap_or(0);
     let inside = if start <= end {
         minute >= start && minute < end
     } else {
