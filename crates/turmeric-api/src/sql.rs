@@ -237,7 +237,7 @@ async fn run(reader: &clickhouse::Client, statement: &str) -> Result<Value, SqlF
     while rows_seen <= MAX_RESPONSE_ROWS {
         match cursor.next().await {
             Ok(Some(chunk)) => {
-                rows_seen += chunk.iter().filter(|byte| *byte == b'\n').count();
+                rows_seen += chunk.iter().filter(|byte| **byte == b'\n').count();
                 raw.extend_from_slice(&chunk);
             }
             Ok(None) => break,
