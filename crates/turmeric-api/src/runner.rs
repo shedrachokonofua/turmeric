@@ -113,9 +113,26 @@ impl Runner {
 
     async fn serve(
         self: Arc<Self>,
-        mut stop: watch::Receiver<bool>,
+        stop: watch::Receiver<bool>,
         running: Arc<tokio::sync::Mutex<Vec<Inflight>>>,
     ) {
+        self.serve_with(stop, running, || tokio::time::sleep(POLL_INTERVAL))
+            .await;
+    }
+
+    /// The claim loop. `fallback` creates the future that bounds one idle
+    /// wait when no notification arrives: the production loop passes
+    /// `POLL_INTERVAL`, and a test passes a held future to observe exactly
+    /// what woke the wait.
+    async fn serve_with<F, Fut>(
+        self: Arc<Self>,
+        mut stop: watch::Receiver<bool>,
+        running: Arc<tokio::sync::Mutex<Vec<Inflight>>>,
+        mut fallback: F,
+    ) where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = ()>,
+    {
         // A claim that finds nothing waits on the channel, not on the poll
         // interval. The listener is reconnected inside `idle` whenever it is
         // down, so a lost connection degrades to polling, never to a stall.
@@ -149,56 +166,35 @@ impl Runner {
                         table.lock().await.retain(|row| row.query_id != query_id);
                     });
                 }
-                Ok(None) => self.idle(&mut stop, &mut listener).await,
+                Ok(None) => self.idle(&mut stop, &mut listener, &mut fallback).await,
                 Err(error) => {
                     tracing::warn!(error = %error, "query runner: claim failed");
-                    self.idle(&mut stop, &mut listener).await;
+                    self.idle(&mut stop, &mut listener, &mut fallback).await;
                 }
             }
         }
     }
 
-    /// Waits for the next query-job notification, or for `POLL_INTERVAL`.
-    /// Enqueue, completion, cancellation, orphan acknowledgement, recovery
-    /// and cap changes all notify, so a freed slot or a new job is claimed at
-    /// once instead of after the poll. A listener that is down is reconnected
-    /// here; while it cannot connect, the timeout alone bounds the wait, which
-    /// is why the loop never stalls on a lost connection.
-    async fn idle(&self, stop: &mut watch::Receiver<bool>, listener: &mut Option<PgListener>) {
+    /// Waits for the next query-job notification, or for the fallback
+    /// (`POLL_INTERVAL` in production). Enqueue, completion, cancellation,
+    /// orphan acknowledgement, recovery and cap changes all notify, so a
+    /// freed slot or a new job is claimed at once instead of after the poll.
+    /// A listener that is down is reconnected here; while it cannot connect,
+    /// the fallback alone bounds the wait, which is why the loop never stalls
+    /// on a lost connection.
+    async fn idle<F, Fut>(
+        &self,
+        stop: &mut watch::Receiver<bool>,
+        listener: &mut Option<PgListener>,
+        fallback: &mut F,
+    ) where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = ()>,
+    {
         if listener.is_none() {
             *listener = self.control.query_job_listener().await.ok();
         }
-        let mut listener_failed = false;
-        if let Some(listener) = listener.as_mut() {
-            tokio::select! {
-                result = stop.changed() => {
-                    let _ = result;
-                }
-                result = listener.recv() => match result {
-                    Ok(_) => {}
-                    Err(error) => {
-                        tracing::warn!(
-                            error = %error,
-                            "query runner: listener failed; polling until it reconnects"
-                        );
-                        // The connection is gone, so no notification can
-                        // arrive. Keep this wait to the poll interval rather
-                        // than returning at once and busy-looping the claim.
-                        tokio::time::sleep(POLL_INTERVAL).await;
-                        listener_failed = true;
-                    }
-                },
-                () = tokio::time::sleep(POLL_INTERVAL) => {}
-            }
-        } else {
-            tokio::select! {
-                result = stop.changed() => {
-                    let _ = result;
-                }
-                () = tokio::time::sleep(POLL_INTERVAL) => {}
-            }
-        }
-        if listener_failed {
+        if wait_for_wake(stop, listener, fallback).await == Wake::ListenerFailed {
             // Drop it so the next wait reconnects, rather than recv-ing on a
             // dead connection forever.
             *listener = None;
@@ -474,6 +470,67 @@ impl Runner {
             .unwrap_or_else(|_| Utc::now())
     }
 }
+/// What ended one idle wait. Production only needs to know whether the
+/// listener must be dropped; the other outcomes let a test hold the fallback
+/// future and assert which branch woke the wait.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Wake {
+    /// Shutdown was requested.
+    Stopped,
+    /// The listener delivered a notification.
+    Notified,
+    /// The fallback future elapsed.
+    Polled,
+    /// The listener connection failed; the next wait reconnects.
+    ListenerFailed,
+}
+
+/// Wait for a notification, shutdown, or the fallback created by `fallback`.
+/// The fallback factory runs after the listener is in hand, so a notification
+/// committed after it returns is observed by this wait rather than the next
+/// poll. A listener failure is kept to `POLL_INTERVAL` here: the connection is
+/// gone, so returning at once would busy-loop the claim.
+async fn wait_for_wake<F, Fut>(
+    stop: &mut watch::Receiver<bool>,
+    listener: &mut Option<PgListener>,
+    fallback: &mut F,
+) -> Wake
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = ()>,
+{
+    if let Some(listener) = listener.as_mut() {
+        tokio::select! {
+            result = stop.changed() => {
+                let _ = result;
+                Wake::Stopped
+            }
+            result = listener.recv() => match result {
+                Ok(_) => Wake::Notified,
+                Err(error) => {
+                    tracing::warn!(
+                        error = %error,
+                        "query runner: listener failed; polling until it reconnects"
+                    );
+                    // The connection is gone, so no notification can arrive.
+                    // Keep this wait to the poll interval rather than
+                    // returning at once and busy-looping the claim.
+                    tokio::time::sleep(POLL_INTERVAL).await;
+                    Wake::ListenerFailed
+                }
+            },
+            () = fallback() => Wake::Polled,
+        }
+    } else {
+        tokio::select! {
+            result = stop.changed() => {
+                let _ = result;
+                Wake::Stopped
+            }
+            () = fallback() => Wake::Polled,
+        }
+    }
+}
 
 /// Records `outcome` on the `query.job` span this attempt is instrumented
 /// with. Recording the current span keeps the field on the span that closes
@@ -692,4 +749,206 @@ pub async fn query_running(runner: &Runner, query_id: &str) -> bool {
 /// confirmed stays unacknowledged, so this returns `Ok` with its job fenced.
 pub async fn acknowledge_orphans(runner: &Runner) -> Result<(), Error> {
     runner.drain_orphans().await
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use serde_json::json;
+    use sqlx::Connection as _;
+    use tokio::sync::{Mutex, mpsc, oneshot};
+    use turmeric_chaccess::{ReaderFactory, ReaderManifest};
+    use turmeric_control::{Actor, NewProject, NewQueryJob, ProjectSettings, QueryJobState};
+    use turmeric_telemetry::Metrics;
+    use uuid::Uuid;
+
+    use super::*;
+
+    const TTL: Duration = Duration::from_secs(30);
+    /// A hang watchdog, not a latency bound: the test's claim is proved by
+    /// the held fallback, so a loaded runner must not turn it red.
+    const WATCHDOG: Duration = Duration::from_secs(30);
+
+    struct World {
+        control: Control,
+        project_id: Uuid,
+    }
+
+    async fn world() -> Option<World> {
+        let database = match std::env::var("TURMERIC_DATABASE_URL") {
+            Ok(url) => url,
+            Err(_) if required() => panic!("TURMERIC_DATABASE_URL must be set"),
+            Err(_) => return None,
+        };
+        let name = format!("trun_{}", Uuid::new_v4().simple());
+        let mut admin = sqlx::PgConnection::connect(&database)
+            .await
+            .expect("postgres");
+        sqlx::query(&format!("CREATE DATABASE {name}"))
+            .execute(&mut admin)
+            .await
+            .expect("create database");
+        let mut url = url::Url::parse(&database).expect("database url");
+        url.set_path(&name);
+        let control = Control::connect(url.as_str()).await.expect("control");
+        control.migrate().await.expect("migrate");
+        let suffix = Uuid::new_v4().simple().to_string();
+        let org = control
+            .create_org(&format!("org-{suffix}"), "Runner", &Actor::Platform)
+            .await
+            .expect("org");
+        let created = control
+            .create_project(
+                NewProject {
+                    org_id: org.id,
+                    slug: format!("p-{suffix}"),
+                    name: "Runner".into(),
+                    ch_project_id: format!("qr{suffix}")[..16].to_string(),
+                    origins: vec!["https://a.test".into()],
+                    settings: ProjectSettings::default(),
+                },
+                &Actor::Platform,
+            )
+            .await
+            .expect("project");
+        Some(World {
+            control,
+            project_id: created.project.id,
+        })
+    }
+
+    fn required() -> bool {
+        std::env::var("TURMERIC_REQUIRE_SERVICES").as_deref() == Ok("1")
+    }
+
+    impl World {
+        /// The production wait and claim loop, with the writer and readers
+        /// never reached: an empty reader manifest fails the attempt closed
+        /// after the claim, before ClickHouse is contacted.
+        fn runner(&self) -> Runner {
+            Runner::new(
+                self.control.clone(),
+                turmeric_store::client("http://127.0.0.1:9", "default", ""),
+                ReaderFactory::new(
+                    "http://127.0.0.1:9",
+                    ReaderManifest::parse(b"{\"projects\":{}}").expect("empty manifest"),
+                ),
+                Metrics::in_memory(),
+                "api-test",
+                TTL,
+            )
+        }
+
+        async fn enqueue(&self) -> QueryJob {
+            self.control
+                .enqueue_query_job(NewQueryJob {
+                    project_id: self.project_id,
+                    principal: "member:runner".into(),
+                    insight: json!({"kind": "trends"}),
+                })
+                .await
+                .expect("enqueue")
+        }
+
+        async fn wait_for_state(&self, job_id: Uuid, state: QueryJobState) -> QueryJobState {
+            let deadline = Instant::now() + WATCHDOG;
+            loop {
+                let job = self
+                    .control
+                    .query_job(self.project_id, job_id)
+                    .await
+                    .expect("job");
+                if job.state == state {
+                    return job.state;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "job never reached {}; it is {}",
+                    state.as_str(),
+                    job.state.as_str()
+                );
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn run_wakes_on_a_notification_instead_of_waiting_out_the_poll() {
+        let Some(world) = world().await else { return };
+        let runner = Arc::new(world.runner());
+        let (ready_tx, mut ready_rx) = mpsc::unbounded_channel();
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let running = Arc::new(Mutex::new(Vec::new()));
+        let handle = tokio::spawn({
+            let running = Arc::clone(&running);
+            async move {
+                runner
+                    .serve_with(stop_rx, running, move || {
+                        // The future is polled only once LISTEN is established
+                        // and the idle select is waiting. Signal readiness
+                        // then, and hold the fallback pending: only a
+                        // notification can end this wait.
+                        let ready = ready_tx.clone();
+                        async move {
+                            let _ = ready.send(());
+                            std::future::pending().await
+                        }
+                    })
+                    .await;
+            }
+        });
+        tokio::time::timeout(WATCHDOG, ready_rx.recv())
+            .await
+            .expect("the claim loop must reach an idle wait")
+            .expect("the readiness channel stays open");
+        let job = world.enqueue().await;
+        // The fallback is still pending, so the claim that follows can only
+        // come from the listener's notification. The attempt then fails closed
+        // before ClickHouse because the manifest has no reader.
+        world.wait_for_state(job.id, QueryJobState::Failed).await;
+        // Let the attempt task leave the in-flight table, so stopping the loop
+        // has nothing to kill.
+        tokio::time::timeout(WATCHDOG, async {
+            loop {
+                if running.lock().await.is_empty() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the attempt task finishes");
+        let _ = stop_tx.send(true);
+        handle.await.expect("claim loop");
+    }
+
+    #[tokio::test]
+    async fn idle_wait_falls_back_to_the_poll_future_without_a_notification() {
+        let (_stop_tx, mut stop_rx) = watch::channel(false);
+        let mut listener = None;
+        let (release_tx, release_rx) = oneshot::channel();
+        let mut release_rx = Some(release_rx);
+        let mut fallback = move || {
+            let release = release_rx.take();
+            async move {
+                match release {
+                    Some(release) => {
+                        let _ = release.await;
+                    }
+                    None => std::future::pending().await,
+                }
+            }
+        };
+        let waiting = wait_for_wake(&mut stop_rx, &mut listener, &mut fallback);
+        tokio::pin!(waiting);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut waiting)
+                .await
+                .is_err(),
+            "without a listener and before its release, only the fallback can wake the wait"
+        );
+        release_tx.send(()).expect("release the fallback");
+        assert_eq!(waiting.await, Wake::Polled);
+    }
 }
