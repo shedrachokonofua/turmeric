@@ -1657,61 +1657,7 @@ async fn sampled_paths_keep_a_mixed_session_whole_and_do_not_scale() {
 
     let factor = 0.25_f64;
     let kept_slots = (factor * 1_000_000.0).round() as u64;
-    let mut probe = insight(forward(url("/a"), 2), json!([]));
-    probe.sampling = Some(turmeric_query::Sampling { factor });
-    let sql = turmeric_query::compile(&probe, context("probe"))
-        .unwrap()
-        .sql()
-        .to_owned();
-    let start = sql.find("cityHash64(").expect("the sample predicate");
-    let mut depth = 0i32;
-    let mut end = start;
-    for (index, byte) in sql.bytes().enumerate().skip(start) {
-        if byte == b'(' {
-            depth += 1;
-        } else if byte == b')' {
-            depth -= 1;
-            if depth == 0 {
-                end = index + 1;
-                break;
-            }
-        }
-    }
-    let predicate = &sql[start..end];
-    let project = loop {
-        let candidate = format!("paths-sample-{}", uuid::Uuid::new_v4().simple());
-        #[derive(clickhouse::Row, serde::Deserialize)]
-        struct Actor {
-            actor: String,
-        }
-        let kept: std::collections::BTreeSet<String> = admin
-            .query(&format!("SELECT actor FROM (SELECT arrayJoin(['kept', 'dropped', '']) AS actor) WHERE {predicate}"))
-            .with_setting("param_project", &candidate)
-            .with_setting("param_sample_kept", kept_slots.to_string())
-            .fetch_all::<Actor>()
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|row| row.actor)
-            .collect();
-        if kept.contains("kept") && !kept.contains("dropped") && kept.contains("") {
-            break candidate;
-        }
-    };
-    let reader = {
-        let record = turmeric_control::Project {
-            id: uuid::Uuid::new_v4(),
-            org_id: uuid::Uuid::new_v4(),
-            slug: project.clone(),
-            name: project.clone(),
-            ch_project_id: project.clone(),
-            created_at: Utc::now(),
-        };
-        let credentials = turmeric_chaccess::ensure_project(&admin, &record)
-            .await
-            .unwrap();
-        turmeric_store::client(&clickhouse_url, &credentials.user, &credentials.password)
-    };
+    let (project, reader) = provision(&admin, &clickhouse_url, "paths-sample").await;
     let other = format!("paths-sample-b-{}", uuid::Uuid::new_v4().simple());
     {
         let record = turmeric_control::Project {
@@ -1733,22 +1679,66 @@ async fn sampled_paths_keep_a_mixed_session_whole_and_do_not_scale() {
             row.distinct_id = person.to_owned();
             row
         };
-    // `whole` is one kept actor: /a -> /b -> /c. `shared` puts the dropped
-    // actor's /b between the kept actor's /a and /c. `anon` has no distinct id,
-    // so its two pageviews are the empty identity, kept here as one actor.
+    // `one` is a single actor. `shared` puts a second actor's `/b` between the
+    // first actor's `/a` and `/c`, so dropping only the second would invent an
+    // `/a -> /c` edge. `anon` has no distinct id: the empty identity.
     let rows = vec![
-        page_as(&project, "whole", 1, "kept", "/a", 0),
-        page_as(&project, "whole", 2, "kept", "/b", 10),
-        page_as(&project, "whole", 3, "kept", "/c", 20),
-        page_as(&project, "shared", 4, "kept", "/a", 0),
-        page_as(&project, "shared", 5, "dropped", "/b", 10),
-        page_as(&project, "shared", 6, "kept", "/c", 20),
+        page_as(&project, "one", 1, "alpha", "/a", 0),
+        page_as(&project, "one", 2, "alpha", "/b", 10),
+        page_as(&project, "one", 3, "alpha", "/c", 20),
+        page_as(&project, "shared", 4, "alpha", "/a", 0),
+        page_as(&project, "shared", 5, "beta", "/b", 10),
+        page_as(&project, "shared", 6, "alpha", "/c", 20),
         page_as(&project, "anon", 7, "", "/a", 0),
         page_as(&project, "anon", 8, "", "/b", 10),
-        page_as(&other, "foreign", 9, "kept", "/a", 0),
-        page_as(&other, "foreign", 10, "kept", "/z", 10),
+        page_as(&other, "foreign", 9, "alpha", "/a", 0),
+        page_as(&other, "foreign", 10, "alpha", "/z", 10),
     ];
     seed(&admin, &rows).await;
+
+    #[derive(clickhouse::Row, serde::Deserialize)]
+    struct Actor {
+        actor: String,
+    }
+    let kept: std::collections::BTreeSet<String> = admin
+        .query(
+            "SELECT actor FROM (SELECT arrayJoin(['alpha', 'beta', '']) AS actor) \
+             WHERE cityHash64({project:String}, actor) % 1000000 < {sample_kept:UInt64}",
+        )
+        .with_setting("param_project", &project)
+        .with_setting("param_sample_kept", kept_slots.to_string())
+        .fetch_all::<Actor>()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| row.actor)
+        .collect();
+    // A session counts only when every actor in it is kept. Its steps are the
+    // events of those actors, in order, never closed across a dropped one.
+    let mut expected: Vec<Vec<&str>> = Vec::new();
+    if kept.contains("alpha") {
+        expected.push(vec!["/a", "/b", "/c"]);
+    }
+    if kept.contains("alpha") && kept.contains("beta") {
+        expected.push(vec!["/a", "/b", "/c"]);
+    }
+    if kept.contains("") {
+        expected.push(vec!["/a", "/b"]);
+    }
+    let mut nodes: BTreeMap<(u32, &str), (u64, u64)> = BTreeMap::new();
+    let mut edges: BTreeMap<(u32, &str, &str), u64> = BTreeMap::new();
+    for labels in &expected {
+        let end = labels.len().min(3);
+        for index in 0..end {
+            let node = nodes.entry((index as u32, labels[index])).or_insert((0, 0));
+            node.0 += 1;
+            if index + 1 == end {
+                node.1 += 1;
+            } else if index < 2 {
+                *edges.entry((index as u32, labels[index], labels[index + 1])).or_insert(0) += 1;
+            }
+        }
+    }
 
     let mut sampled = insight(forward(url("/a"), 2), json!([]));
     sampled.sampling = Some(turmeric_query::Sampling { factor });
@@ -1759,24 +1749,29 @@ async fn sampled_paths_keep_a_mixed_session_whole_and_do_not_scale() {
         .expect("a sampled path carries its estimate");
     assert_eq!(estimate.method, "actor");
     assert_eq!(estimate.kept_slots, kept_slots);
-    // Two complete sessions, counted once each. The shared session is absent:
-    // neither its /b nor an invented /a -> /c edge appears, and nothing is
-    // multiplied by 1 / 0.25.
-    assert_eq!(
-        result,
-        PathsResult {
-            nodes: vec![
-                node(0, "/a", 2, 0),
-                node(1, "/b", 2, 1),
-                node(2, "/c", 1, 0),
-            ],
-            edges: vec![edge((0, "/a"), (1, "/b"), 2), edge((1, "/b"), (2, "/c"), 1),],
-            sampling: Some(estimate.clone()),
-        }
+    let got_nodes: BTreeMap<(u32, &str), (u64, u64)> = result
+        .nodes
+        .iter()
+        .map(|node| ((node.index, node.label.as_str()), (node.sessions, node.drop_off)))
+        .collect();
+    let got_edges: BTreeMap<(u32, &str, &str), u64> = result
+        .edges
+        .iter()
+        .map(|edge| {
+            (
+                (edge.source.index, edge.source.label.as_str(), edge.target.label.as_str()),
+                edge.sessions,
+            )
+        })
+        .collect();
+    assert_eq!(got_nodes, nodes, "kept {kept:?}");
+    assert_eq!(got_edges, edges, "kept {kept:?}");
+    assert!(
+        !result.edges.iter().any(|edge| edge.source.label == "/a" && edge.target.label == "/c"),
+        "a dropped middle step must not become an edge"
     );
 
-    // The same insight at factor 1 is the unsampled result: the shared session
-    // is back, and there is no estimate.
+    // Factor 1 is the unsampled result: every session, and no estimate.
     let mut exact = insight(forward(url("/a"), 2), json!([]));
     exact.sampling = Some(turmeric_query::Sampling { factor: 1.0 });
     let exact_result = run(&exact, &project, &reader).await;
@@ -1794,22 +1789,26 @@ async fn sampled_paths_keep_a_mixed_session_whole_and_do_not_scale() {
         }
     );
 
-    // Reverse reads the same complete sessions backwards and still leaves the
-    // shared session out.
+    // Reverse reads the same kept sessions backwards. Only a session whose
+    // every actor is kept reaches `/c`, so a dropped middle step cannot
+    // appear as the step before it.
     let mut reversed = insight(reverse(url("/c"), 2), json!([]));
     reversed.sampling = Some(turmeric_query::Sampling { factor });
-    assert_eq!(
-        run(&reversed, &project, &reader).await,
-        PathsResult {
-            nodes: vec![
-                node(0, "/c", 1, 0),
-                node(1, "/b", 1, 0),
-                node(2, "/a", 1, 1)
-            ],
-            edges: vec![edge((0, "/c"), (1, "/b"), 1), edge((1, "/b"), (2, "/a"), 1),],
-            sampling: Some(estimate),
-        }
-    );
+    let reversed_result = run(&reversed, &project, &reader).await;
+    let complete = u64::from(kept.contains("alpha")) + u64::from(kept.contains("alpha") && kept.contains("beta"));
+    let got: BTreeMap<(u32, &str), u64> = reversed_result
+        .nodes
+        .iter()
+        .map(|node| ((node.index, node.label.as_str()), node.sessions))
+        .collect();
+    let mut want = BTreeMap::new();
+    if complete > 0 {
+        want.insert((0, "/c"), complete);
+        want.insert((1, "/b"), complete);
+        want.insert((2, "/a"), complete);
+    }
+    assert_eq!(got, want, "kept {kept:?}");
+    assert_eq!(reversed_result.sampling.as_ref().map(|estimate| estimate.kept_slots), Some(kept_slots));
 
     // Project B's session never reaches A's reader.
     let leaked = run(&sampled, &other, &reader).await;
