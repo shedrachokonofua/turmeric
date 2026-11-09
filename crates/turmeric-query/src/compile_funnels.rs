@@ -1181,7 +1181,7 @@ fn strict_chain_sql(
     if !exclusions.is_empty() {
         outputs.push(format!(
             "{} AS excluded_mask",
-            strict_exclusion_mask(count, exclusions, held, event_breakdown)
+            strict_exclusion_mask(exclusions, held, event_breakdown)
         ));
     }
     format!(
@@ -1258,7 +1258,6 @@ fn strict_fold_transition(steps: usize, held: bool, event_breakdown: bool) -> St
 /// event tuple's exclusion flags begin after the optional held value and
 /// dimension, and the sentinel row carries zeros, so it never sets a bit.
 fn strict_exclusion_mask(
-    steps: usize,
     exclusions: &[ExclusionQuery],
     held: bool,
     event_breakdown: bool,
@@ -1272,7 +1271,8 @@ fn strict_exclusion_mask(
             let next = after + 1;
             let field = base + index + 1;
             format!(
-                "bitOr({mask}, if({next} < {steps} AND arrayExists(event -> tupleElement(event, {field}) != 0 AND tupleElement(event, 1) > arrayElement(tupleElement(chain, 8), {left}) AND tupleElement(event, 1) < arrayElement(tupleElement(chain, 8), {right}), events), toUInt64({bit}), toUInt64(0)))",
+                "bitOr({mask}, if(tupleElement(chain, 6) > {reached} AND arrayExists(event -> tupleElement(event, {field}) != 0 AND tupleElement(event, 1) > arrayElement(tupleElement(chain, 8), {left}) AND tupleElement(event, 1) < arrayElement(tupleElement(chain, 8), {right}), events), toUInt64({bit}), toUInt64(0)))",
+                reached = after + 1,
                 left = after + 1,
                 right = next + 1,
                 bit = 1_u64 << after,

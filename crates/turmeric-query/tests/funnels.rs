@@ -1972,11 +1972,11 @@ async fn real_clickhouse_strict_recurring_and_overlapping_steps() {
         seeded(&other, "foreign", 93, "A", 20, &none, &none),
         seeded(&other, "foreign", 94, "C", 30, &none, &none),
     ];
-    // One identity, 4,000 events, one second apart and inside one minute, so
-    // the fold sees a single window. The pattern is A,B,C,A. C is not the
-    // expected third step of [A,B,…], which breaks that chain; the following
-    // A starts another. The kept chain is the farthest, so this person still
-    // completes [A,B,A,C] from a later group whose four events fit the window.
+    // One identity and 4,000 events, folded once. Timestamps stay inside one
+    // minute (`index % 50`), and UUIDs increase, so canonical order is A, B,
+    // C, A, …. C is not the expected third step after A, B, which closes that
+    // chain; the following A opens another. A later group still completes
+    // [A, B, A, C] inside the window, and that farthest chain wins.
     for index in 0..4_000_u128 {
         rows.push(seeded(
             &project,
