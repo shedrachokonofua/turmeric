@@ -622,7 +622,10 @@ fn a_sampled_path_keeps_its_derived_filter_and_reads_the_window_once() {
     let rule = Definitions::default()
         .with(
             "plan",
-            serde_json::from_value(json!({"expression":{"op":"literal","value":{"type":"string","value":"paid"}}})).unwrap(),
+            serde_json::from_value(
+                json!({"expression":{"op":"literal","value":{"type":"string","value":"paid"}}}),
+            )
+            .unwrap(),
         )
         .unwrap();
     let mut sampled = insight(
