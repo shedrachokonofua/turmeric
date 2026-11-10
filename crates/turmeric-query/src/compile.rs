@@ -282,9 +282,7 @@ impl CompiledTrends {
         if self.breakdown {
             let mut series: Vec<SeriesResult> = Vec::new();
             let sampling = self.sampling.clone();
-            let suffix = sampling_suffix(&sampling);
-            let mut budget = budget;
-            let mut opened = false;
+            let mut charge = Charge::new(budget, "{\"series\":[", &sampling_suffix(&sampling));
             let read_rows = for_each_row(query, lease_guarded, |row: BreakdownRow| {
                 let value = parse_value(&row.value)?;
                 // A formula null in every bucket of a dimension is an absent
@@ -313,7 +311,7 @@ impl CompiledTrends {
                     // The series just finished. Charge it before another label,
                     // in particular a repeated formula, is kept.
                     if let Some(done) = series.last() {
-                        charge_element(&mut budget, &mut opened, "{\"series\":[", &suffix, done)?;
+                        charge.charge(done)?;
                     }
                     let label = match &dimension {
                         BreakdownDimension::Missing => "(missing)".to_owned(),
@@ -347,15 +345,13 @@ impl CompiledTrends {
             })
             .await?;
             if let Some(done) = series.last() {
-                charge_element(&mut budget, &mut opened, "{\"series\":[", &suffix, done)?;
+                charge.charge(done)?;
             }
             return Ok((TrendsResult { series, sampling }, read_rows));
         }
         if let Some(formula) = &self.formula {
             let sampling = self.sampling.clone();
-            let suffix = sampling_suffix(&sampling);
-            let mut budget = budget;
-            let mut opened = false;
+            let mut charge = Charge::new(budget, "{\"series\":[", &sampling_suffix(&sampling));
             let mut result = SeriesResult {
                 index: 0,
                 label: formula.clone(),
@@ -381,7 +377,7 @@ impl CompiledTrends {
                 Ok(())
             })
             .await?;
-            charge_element(&mut budget, &mut opened, "{\"series\":[", &suffix, &result)?;
+            charge.charge(&result)?;
             return Ok((
                 TrendsResult {
                     series: vec![result],
@@ -391,9 +387,7 @@ impl CompiledTrends {
             ));
         }
         let sampling = self.sampling.clone();
-        let suffix = sampling_suffix(&sampling);
-        let mut budget = budget;
-        let mut opened = false;
+        let mut charge = Charge::new(budget, "{\"series\":[", &sampling_suffix(&sampling));
         let mut series: Vec<_> = self
             .labels
             .iter()
@@ -421,30 +415,43 @@ impl CompiledTrends {
         })
         .await?;
         for item in &series {
-            charge_element(&mut budget, &mut opened, "{\"series\":[", &suffix, item)?;
+            charge.charge(item)?;
         }
         Ok((TrendsResult { series, sampling }, read_rows))
     }
 }
-/// Charges one finished element of a compact JSON array. The first call also
-/// charges `prefix` (through the `[`) and `suffix` (from the `]`). A direct
-/// execution passes no budget and charges nothing. The caller stores `element`
-/// only after this returns `Ok`, so a refusal does not keep the piece.
-fn charge_element<T: Serialize>(
-    budget: &mut Option<ResultBudget>,
-    opened: &mut bool,
-    prefix: &str,
-    suffix: &str,
-    element: &T,
-) -> Result<(), clickhouse::error::Error> {
-    let Some(budget) = budget.as_mut() else {
-        return Ok(());
-    };
-    if !*opened {
-        budget.begin(prefix, suffix).map_err(budget_error)?;
-        *opened = true;
+/// Compact-JSON cursor for one result array. A direct execution has no budget
+/// and charges nothing. The caller stores an element only after `charge`
+/// returns `Ok`.
+pub(super) struct Charge {
+    budget: Option<ResultBudget>,
+    opened: bool,
+    prefix: String,
+    suffix: String,
+}
+
+impl Charge {
+    fn new(budget: Option<ResultBudget>, prefix: &str, suffix: &str) -> Self {
+        Self {
+            budget,
+            opened: false,
+            prefix: prefix.to_owned(),
+            suffix: suffix.to_owned(),
+        }
     }
-    budget.charge(element).map_err(budget_error)
+
+    fn charge<T: Serialize>(&mut self, element: &T) -> Result<(), clickhouse::error::Error> {
+        let Some(budget) = self.budget.as_mut() else {
+            return Ok(());
+        };
+        if !self.opened {
+            budget
+                .begin(&self.prefix, &self.suffix)
+                .map_err(budget_error)?;
+            self.opened = true;
+        }
+        budget.charge(element).map_err(budget_error)
+    }
 }
 
 fn budget_error(error: BudgetError) -> clickhouse::error::Error {
@@ -589,12 +596,11 @@ mod budget_tests {
 
     /// Accounts `pieces` the way execution does and returns the charged length.
     fn account<T: Serialize>(prefix: &str, suffix: &str, pieces: &[T]) -> usize {
-        let mut budget = Some(ResultBudget::new(usize::MAX));
-        let mut opened = false;
+        let mut charge = Charge::new(Some(ResultBudget::new(usize::MAX)), prefix, suffix);
         for piece in pieces {
-            charge_element(&mut budget, &mut opened, prefix, suffix, piece).unwrap();
+            charge.charge(piece).unwrap();
         }
-        budget.unwrap().used()
+        charge.budget.unwrap().used()
     }
 
     #[test]

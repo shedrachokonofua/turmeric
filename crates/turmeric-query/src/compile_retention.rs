@@ -147,9 +147,7 @@ impl CompiledRetention {
         let sql = guarded_sql(&self.sql, lease_not_after);
         let lease_guarded = lease_not_after.is_some();
         let sampling = self.sampling.clone();
-        let suffix = sampling_suffix(&sampling);
-        let mut budget = budget;
-        let mut opened = false;
+        let mut charge = Charge::new(budget, "{\"cohorts\":[", &sampling_suffix(&sampling));
         let mut cohorts = Vec::new();
         let read_rows = for_each_row(
             reader_query(reader, &sql, &self.parameters),
@@ -190,7 +188,7 @@ impl CompiledRetention {
                     size,
                     values,
                 };
-                charge_element(&mut budget, &mut opened, "{\"cohorts\":[", &suffix, &cohort)?;
+                charge.charge(&cohort)?;
                 cohorts.push(cohort);
                 Ok(())
             },
@@ -219,9 +217,6 @@ impl CompiledStickiness {
         let sql = guarded_sql(&self.sql, lease_not_after);
         let lease_guarded = lease_not_after.is_some();
         let sampling = self.sampling.clone();
-        let suffix = sampling_suffix(&sampling);
-        let mut budget = budget;
-        let mut opened = false;
         let mut fetched: Option<StickinessRow> = None;
         let read_rows = for_each_row(
             reader_query(reader, &sql, &self.parameters),
@@ -238,6 +233,7 @@ impl CompiledStickiness {
             ));
         };
         let prefix = format!("{{\"intervals\":{},\"buckets\":[", row.intervals);
+        let mut charge = Charge::new(budget, &prefix, &sampling_suffix(&sampling));
         let mut buckets = Vec::new();
         for (periods, persons) in row.periods.into_iter().zip(row.persons) {
             let persons = sampling
@@ -248,7 +244,7 @@ impl CompiledStickiness {
                 periods: u32::try_from(periods).unwrap_or(u32::MAX),
                 persons,
             };
-            charge_element(&mut budget, &mut opened, &prefix, &suffix, &bucket)?;
+            charge.charge(&bucket)?;
             buckets.push(bucket);
         }
         let result = StickinessResult {
@@ -277,9 +273,7 @@ impl CompiledLifecycle {
         let sql = guarded_sql(&self.sql, lease_not_after);
         let lease_guarded = lease_not_after.is_some();
         let sampling = self.sampling.clone();
-        let suffix = sampling_suffix(&sampling);
-        let mut budget = budget;
-        let mut opened = false;
+        let mut charge = Charge::new(budget, "{\"intervals\":[", &sampling_suffix(&sampling));
         let mut intervals = Vec::new();
         let read_rows = for_each_row(
             reader_query(reader, &sql, &self.parameters),
@@ -298,13 +292,7 @@ impl CompiledLifecycle {
                     resurrecting: scale(row.resurrecting),
                     dormant: scale(row.dormant),
                 };
-                charge_element(
-                    &mut budget,
-                    &mut opened,
-                    "{\"intervals\":[",
-                    &suffix,
-                    &interval,
-                )?;
+                charge.charge(&interval)?;
                 intervals.push(interval);
                 Ok(())
             },

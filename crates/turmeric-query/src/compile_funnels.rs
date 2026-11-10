@@ -176,9 +176,7 @@ impl CompiledFunnels {
         let mut open: Option<(BreakdownDimension, Vec<StepAggregate>)> = None;
         let mut groups: u64 = 0;
         let sampling = self.sampling.clone();
-        let suffix = sampling_suffix(&sampling);
-        let mut budget = budget;
-        let mut opened = false;
+        let mut charge = Charge::new(budget, "{\"steps\":[", &sampling_suffix(&sampling));
         let read_rows = for_each_row(query, lease_guarded, |row: FunnelRow| {
             let dimension = decode_dimension(&row.dimension)?;
             let index = row
@@ -201,9 +199,7 @@ impl CompiledFunnels {
                 // the charge has to happen here rather than after all groups.
                 if let Some((done, counts)) = open.take() {
                     emit_funnel_group(
-                        &mut budget,
-                        &mut opened,
-                        &suffix,
+                        &mut charge,
                         &mut steps,
                         self,
                         &sampling,
@@ -230,9 +226,7 @@ impl CompiledFunnels {
         .await?;
         if let Some((done, counts)) = open.take() {
             emit_funnel_group(
-                &mut budget,
-                &mut opened,
-                &suffix,
+                &mut charge,
                 &mut steps,
                 self,
                 &sampling,
@@ -243,9 +237,7 @@ impl CompiledFunnels {
         } else if groups == 0 {
             let counts = vec![StepAggregate::default(); self.labels.len()];
             emit_funnel_group(
-                &mut budget,
-                &mut opened,
-                &suffix,
+                &mut charge,
                 &mut steps,
                 self,
                 &sampling,
@@ -258,9 +250,7 @@ impl CompiledFunnels {
     }
 }
 fn emit_funnel_group(
-    budget: &mut Option<ResultBudget>,
-    opened: &mut bool,
-    suffix: &str,
+    charge: &mut Charge,
     steps: &mut Vec<FunnelStepResult>,
     funnel: &CompiledFunnels,
     sampling: &Option<crate::SamplingEstimate>,
@@ -311,7 +301,7 @@ fn emit_funnel_group(
         };
         // Scale first: the capped JSON is the number the job stores. The step
         // is not kept when it does not fit, so later steps are not cloned.
-        charge_element(budget, opened, "{\"steps\":[", suffix, &step)?;
+        charge.charge(&step)?;
         steps.push(step);
     }
     Ok(())
@@ -362,14 +352,11 @@ mod expansion_tests {
             },
         ];
         let mut steps = Vec::new();
-        let mut budget = Some(ResultBudget::job());
-        let mut opened = false;
+        let mut charge = Charge::new(Some(ResultBudget::job()), "{\"steps\":[", "]}");
         let mut groups = 0_u32;
         let error = loop {
             if let Err(error) = emit_funnel_group(
-                &mut budget,
-                &mut opened,
-                "]}",
+                &mut charge,
                 &mut steps,
                 &funnel,
                 &None,
