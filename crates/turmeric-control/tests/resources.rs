@@ -416,5 +416,11 @@ async fn test_account_rules_survive_an_older_replica_replacing_settings() {
     )
     .await
     .unwrap();
-    assert!(c.settings(id).await.unwrap().test_account_filters.is_empty());
+    assert!(
+        c.settings(id)
+            .await
+            .unwrap()
+            .test_account_filters
+            .is_empty()
+    );
 }

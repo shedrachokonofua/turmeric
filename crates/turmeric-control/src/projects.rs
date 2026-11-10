@@ -164,7 +164,8 @@ impl<'de> serde::Deserialize<'de> for ProjectSettings {
         let present = value
             .as_object()
             .is_some_and(|object| object.contains_key("test_account_filters"));
-        let body: ProjectSettingsBody = serde_json::from_value(value).map_err(D::Error::custom)?;
+        let body: ProjectSettingsBody =
+            serde_json::from_value(value).map_err(serde::de::Error::custom)?;
         Ok(Self {
             timezone: body.timezone,
             retention_days: body.retention_days,

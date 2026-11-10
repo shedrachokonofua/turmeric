@@ -159,7 +159,9 @@ fn normalize(
     // The agent and the verdict are the same for every event in the batch, so
     // the signature scan and the redaction run once. `redact_url` strips URL
     // userinfo before the text floor.
-    let stored_agent = automated.then(|| facts.user_agent.map(redact_url)).flatten();
+    let stored_agent = automated
+        .then(|| facts.user_agent.map(redact_url))
+        .flatten();
     let ctx = EventContext {
         claims,
         attempt: batch.attempt,
@@ -299,7 +301,8 @@ fn normalize_event(event: Event, ctx: &EventContext<'_>) -> Option<IngestedEvent
         .insert(bots::BOT_PROPERTY.to_owned(), json!(ctx.automated));
     props.extra.remove(bots::RAW_USER_AGENT_PROPERTY);
     if let Some(agent) = ctx.stored_agent {
-        props.extra
+        props
+            .extra
             .insert(bots::RAW_USER_AGENT_PROPERTY.to_owned(), json!(agent));
     }
     props
