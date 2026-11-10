@@ -380,13 +380,41 @@ mod tests {
         // The code is only the prefix. A later echo of the statement, or of
         // another code, must not change the class.
         let cases = [
-            ("Code: 159. DB::Exception: Timeout exceeded: SELECT sleep(130)", "timeout", 422),
-            ("Code: 158. DB::Exception: Limit for rows to read exceeded", "too_many_rows", 422),
-            ("Code: 396. DB::Exception: Limit for result exceeded", "too_many_rows", 422),
-            ("Code: 241. DB::Exception: Memory limit exceeded", "memory_limit", 422),
-            ("Code: 201. DB::Exception: Quota for user exceeded", "quota", 429),
-            ("Code: 164. DB::Exception: Cannot modify 'readonly'", "readonly", 400),
-            ("Code: 497. DB::Exception: Not enough privileges. INSERT", "readonly", 400),
+            (
+                "Code: 159. DB::Exception: Timeout exceeded: SELECT sleep(130)",
+                "timeout",
+                422,
+            ),
+            (
+                "Code: 158. DB::Exception: Limit for rows to read exceeded",
+                "too_many_rows",
+                422,
+            ),
+            (
+                "Code: 396. DB::Exception: Limit for result exceeded",
+                "too_many_rows",
+                422,
+            ),
+            (
+                "Code: 241. DB::Exception: Memory limit exceeded",
+                "memory_limit",
+                422,
+            ),
+            (
+                "Code: 201. DB::Exception: Quota for user exceeded",
+                "quota",
+                429,
+            ),
+            (
+                "Code: 164. DB::Exception: Cannot modify 'readonly'",
+                "readonly",
+                400,
+            ),
+            (
+                "Code: 497. DB::Exception: Not enough privileges. INSERT",
+                "readonly",
+                400,
+            ),
         ];
         for (body, code, status) in cases {
             let class = classify(body);
@@ -395,9 +423,8 @@ mod tests {
             assert!(!class.detail.contains("SELECT"), "{body}");
             assert!(!class.detail.contains("sleep"), "{body}");
         }
-        let echoed = classify(
-            "Code: 62. DB::Exception: Syntax error: Code: 159 inside 'SELECT sleep(130)'",
-        );
+        let echoed =
+            classify("Code: 62. DB::Exception: Syntax error: Code: 159 inside 'SELECT sleep(130)'");
         assert_eq!(echoed.code, "query_failed");
     }
 }
