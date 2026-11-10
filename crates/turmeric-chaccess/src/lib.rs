@@ -303,10 +303,16 @@ async fn ensure_shared(admin: &Client, limits: Limits) -> Result<()> {
     // Source SELECT can authorize dictGet in ClickHouse 26.6, bypassing source
     // row policies. Only explicit grants on project-filtered dictionaries are
     // safe; deny both dictionary tables and their shared identity source.
+    // Materialized views are excluded with dictionaries. A view's row policy
+    // is the policy of the view name, not of its TO target, so SELECT on the
+    // view would read the target without the tenant's project policy. The
+    // target table keeps its own grant and policy. No reader query names an
+    // `_mv`; the compiler and the fixed API statements use the targets.
     let tables = admin
         .query(
             "SELECT name FROM system.tables \
-             WHERE database = ? AND engine != 'Dictionary' AND name != 'person_distinct_id'",
+             WHERE database = ? AND engine NOT IN ('Dictionary', 'MaterializedView') \
+             AND name != 'person_distinct_id'",
         )
         .bind(DATABASE)
         .fetch_all::<TableName>()

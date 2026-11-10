@@ -289,6 +289,14 @@ impl Problem {
         }
     }
 
+    pub fn too_many(detail: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            title: "Too Many Requests",
+            detail: detail.into(),
+        }
+    }
+
     pub fn unavailable() -> Self {
         Self {
             status: StatusCode::SERVICE_UNAVAILABLE,

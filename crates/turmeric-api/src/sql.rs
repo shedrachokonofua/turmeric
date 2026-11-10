@@ -14,6 +14,7 @@
 //! materialized views. Until that contract lands, this route keeps the
 //! general project reader and does not pretend the result is column-masked.
 
+use std::sync::LazyLock;
 use std::time::Instant;
 
 use axum::{
@@ -25,6 +26,7 @@ use axum::{
 };
 use bytes::Bytes;
 use serde_json::{Value, json};
+use tokio::sync::Semaphore;
 use turmeric_control::{Principal, Role, Scope};
 use uuid::Uuid;
 
@@ -40,6 +42,13 @@ const MAX_RESPONSE_ROWS: usize = 10_000;
 /// Bytes copied from the ClickHouse response before it is parsed. One wide
 /// row has no newline, so a row cap alone does not bound the allocation.
 const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+/// Statements in flight in this process. The insight scheduler's global
+/// default is the same number; this counter is separate because that
+/// scheduler only admits a queued job. A full cap rejects. It does not queue
+/// and it does not change this route's 200 response.
+const MAX_CONCURRENT: usize = 16;
+
+static ADMISSION: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(MAX_CONCURRENT));
 
 pub fn routes() -> Router<AppState> {
     Router::new().route("/api/v1/projects/{project}/sql", post(execute))
@@ -64,7 +73,8 @@ async fn execute(
     let statement = statement(&body)?;
     let reader = state.project_reader(&project.ch_project_id)?;
     let started = Instant::now();
-    match run(&reader, &statement).await {
+    let permit = ADMISSION.try_acquire().map_err(|_| too_many())?;
+    let response = match run(&reader, &statement).await {
         Ok(result) => {
             state.metrics.record_sql(started.elapsed(), "ok");
             Ok(Json(result).into_response())
@@ -90,7 +100,15 @@ async fn execute(
             state.metrics.record_sql(started.elapsed(), "query_failed");
             Err(problem)
         }
-    }
+    };
+    drop(permit);
+    response
+}
+
+fn too_many() -> Problem {
+    Problem::too_many(format!(
+        "at most {MAX_CONCURRENT} raw SQL statements run at once"
+    ))
 }
 
 fn statement(body: &Bytes) -> Result<String, Problem> {
@@ -406,6 +424,7 @@ mod tests {
             "SELECT $$ a ; b $$",
             "SELECT $tag$ a ; b $tag$",
             "SELECT $$ésecret$$",
+            "SELECT [']', ';']",
             "SELECT 1; -- explanation",
             "SELECT 1; /* done */",
         ] {

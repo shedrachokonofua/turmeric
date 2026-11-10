@@ -1965,6 +1965,10 @@ Real-service acceptance for this path lives in `crates/turmeric-api/tests/defini
   (201, 429). The route copies at most 10,000 rows and 8 MiB of the response;
   past either it is a 422 problem titled `Query result too large`, which is
   this route's cap and not the profile's ten million `max_result_rows`.
+  At most 16 statements run in one API process; another is 429 and is not
+  queued. The reader role has no SELECT on materialized views: a view's row
+  policy is the view's, not its target's, so the grant would read the target
+  without the project policy. The target table stays granted and policy-bound.
   Any other ClickHouse refusal is `query_failed` (400). The problem
   detail and `turmeric.sql.duration` (label `outcome` only) carry neither the
   statement nor the exception text, so a literal in the SQL is not logged.

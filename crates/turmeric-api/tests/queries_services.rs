@@ -903,7 +903,27 @@ async fn raw_sql_runs_as_the_project_reader() {
     .await;
     assert_eq!(marked.status, 200, "{}", marked.text());
     assert_eq!(marked.json()["rows"][0]["url"], literal);
-    let hostile = "secret-literal-9f3a";
+
+    let array = send(
+        server.addr,
+        "POST",
+        &sql_path(&a),
+        Some(&a.token),
+        r#"{"sql":"SELECT [']', ';'] AS items"}"#,
+    )
+    .await;
+    assert_eq!(array.status, 200, "{}", array.text());
+
+    let view = send(
+        server.addr,
+        "POST",
+        &sql_path(&a),
+        Some(&a.token),
+        r#"{"sql":"SELECT project_id FROM turmeric.usage_events_mv"}"#,
+    )
+    .await;
+    assert_eq!(view.status, 400, "{}", view.text());
+    assert_eq!(view.json()["code"], "readonly");
     let written = send(
         server.addr,
         "POST",
