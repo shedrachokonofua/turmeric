@@ -1282,7 +1282,8 @@ role checks, takes one repeatable-read snapshot, and returns
 scope, intersected mandatory predicates, unioned hidden selectors, the active
 policy ids and versions, and an opaque `Authority { id, revision }`.
 `revision` is the highest binding-event sequence for that subject in the
-project; `id` is a SHA-256 over the project, subject, revision and every active
+project (a high-water mark, not a count: the sequence is shared, so gaps are
+normal); `id` is a SHA-256 over the project, subject, revision and every active
 policy version, document and binding id. Changing a policy updates the
 context of already-issued tokens without reminting them. Resolving another
 project yields another context: no assignments is the existing project

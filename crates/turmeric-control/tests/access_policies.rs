@@ -104,7 +104,7 @@ async fn fixture() -> Option<Fixture> {
             org,
             &format!("second-{suffix}"),
             "second@example.test",
-            Role::Member,
+            Role::Admin,
             &Actor::Platform,
         )
         .await
@@ -259,6 +259,41 @@ async fn empty_assignments_are_unrestricted_only_within_authorized_projects() {
         service_access.subject,
         AccessSubject::ServiceAccount(f.service_account)
     );
+
+    let service_policy = f
+        .control
+        .create_access_policy(
+            f.project,
+            policy(
+                &["events.release"],
+                &[],
+                json!([event_is("environment", "production")]),
+            ),
+            &Actor::Platform,
+        )
+        .await
+        .expect("create service policy");
+    f.control
+        .assign_access_policy(
+            f.project,
+            AccessSubject::ServiceAccount(f.service_account),
+            service_policy.id,
+            &Actor::Platform,
+        )
+        .await
+        .expect("assign service policy");
+    let service = f
+        .control
+        .authenticate(&f.service_token)
+        .await
+        .expect("the same service token still authenticates");
+    let service_restricted = f
+        .control
+        .resolve_effective_access(&service, f.project)
+        .await
+        .expect("resolve restricted service account");
+    assert!(!service_restricted.is_unrestricted());
+    assert_eq!(service_restricted.policies[0].version, 1);
 
     let platform = Principal {
         org: f.org,
@@ -630,6 +665,7 @@ async fn assignment_is_idempotent_and_order_does_not_change_semantics() {
         .authenticate(&token.plaintext)
         .await
         .expect("authenticate second member");
+    assert_eq!(second_principal.role, Role::Admin);
     let reverse = f
         .control
         .resolve_effective_access(&second_principal, f.project)
@@ -732,6 +768,13 @@ async fn cross_tenant_references_cannot_persist() {
         .await
         .expect("create foreign policy");
 
+
+    let audit_before_assign: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE org_id = $1")
+            .bind(f.org)
+            .fetch_one(f.control.pool())
+            .await
+            .expect("count audit before failed assignments");
     assert!(matches!(
         f.control
             .assign_access_policy(
@@ -765,6 +808,13 @@ async fn cross_tenant_references_cannot_persist() {
             .await,
         Err(Error::NotFound("access policy"))
     ));
+    let audit_after_assign: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE org_id = $1")
+            .bind(f.org)
+            .fetch_one(f.control.pool())
+            .await
+            .expect("count audit after failed assignments");
+    assert_eq!(audit_before_assign, audit_after_assign);
 
     let before: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM access_policy_bindings WHERE project_id = $1 AND policy_id = $2",
