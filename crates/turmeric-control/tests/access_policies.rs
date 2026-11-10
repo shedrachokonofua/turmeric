@@ -85,7 +85,7 @@ async fn fixture() -> Option<Fixture> {
         .expect("create other org")
         .id;
     let project = make_project(&control, org, &suffix[..20]).await;
-    let other_project = make_project(&control, org, &suffix[20..40]).await;
+    let other_project = make_project(&control, org, &suffix[20..]).await;
     let foreign_project =
         make_project(&control, other_org, &format!("foreign-{}", &suffix[..12])).await;
     let member = control
