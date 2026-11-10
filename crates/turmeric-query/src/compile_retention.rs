@@ -170,7 +170,15 @@ impl CompiledRetention {
                 if let Some(sampling) = &sampling {
                     size = sampling.scale_count(size);
                 }
-                let mut values = Vec::with_capacity(brackets.len());
+                let mut cohort = RetentionCohort {
+                    start_ms: row.start_ms,
+                    size,
+                    values: Vec::new(),
+                };
+                // The shell is reserved before it is stored, and each scaled
+                // value is reserved before it is appended. A value that does
+                // not fit is not in the cohort.
+                charge.open_cohort(&cohort)?;
                 for bracket in brackets {
                     let mut persons = row
                         .offsets
@@ -181,14 +189,11 @@ impl CompiledRetention {
                     if let Some(sampling) = &sampling {
                         persons = sampling.scale_count(persons);
                     }
-                    values.push(RetentionValue { bracket, persons });
+                    let value = RetentionValue { bracket, persons };
+                    charge.cohort_value(&mut cohort, &value)?;
+                    cohort.values.push(value);
                 }
-                let cohort = RetentionCohort {
-                    start_ms: row.start_ms,
-                    size,
-                    values,
-                };
-                charge.charge(&cohort)?;
+                charge.finish_cohort(&cohort)?;
                 cohorts.push(cohort);
                 Ok(())
             },
@@ -232,7 +237,8 @@ impl CompiledStickiness {
                 "stickiness query returned no row".to_owned(),
             ));
         };
-        let prefix = format!("{{\"intervals\":{},\"buckets\":[", row.intervals);
+        let intervals = row.intervals;
+        let prefix = format!("{{\"intervals\":{intervals},\"buckets\":[");
         let mut charge = Charge::new(budget, &prefix, &sampling_suffix(&sampling));
         let mut buckets = Vec::new();
         for (periods, persons) in row.periods.into_iter().zip(row.persons) {
@@ -248,7 +254,7 @@ impl CompiledStickiness {
             buckets.push(bucket);
         }
         let result = StickinessResult {
-            intervals: row.intervals,
+            intervals,
             buckets,
             sampling,
         };

@@ -3,12 +3,14 @@
 //! [`crate::Compiled::execute`] passes no budget, so a direct compiler result
 //! is unchanged. The API runner passes [`ResultBudget::job`], the same 1 MiB
 //! of compact `QueryResult` JSON that job completion stores. Each kind charges
-//! that JSON as it appends a bucket, step, cohort or interval, and drops the
-//! piece when the charge fails, so the tree never holds a result past the cap.
-//! The same account stops the row read. Completion still checks the stored
-//! value. There is no separate wire cap: a breakdown dimension is repeated on
-//! every bucket row and then stored once, so a wire bound either rejects a
-//! legal result or fails to bound the expanded one.
+//! that JSON as it appends a bucket, step, cohort or interval. A trends series
+//! and a retention cohort reserve their compact JSON before the piece or its
+//! next bucket or value is stored, and replace that reservation with the
+//! finished element's charge, so the tree never holds the piece that crossed
+//! the cap. The same account stops the row read. Completion still checks the
+//! stored value. There is no separate wire cap: a breakdown dimension is
+//! repeated on every bucket row and then stored once, so a wire bound either
+//! rejects a legal result or fails to bound the expanded one.
 
 use serde::Serialize;
 
@@ -90,6 +92,26 @@ impl ResultBudget {
         Ok(())
     }
 
+    /// Reserves `bytes` that are not yet a finished element. Used while a
+    /// trends series or a retention cohort is still open, so its label or
+    /// values are counted before they are stored. [`ResultBudget::release`]
+    /// returns the reservation when the piece is charged as one element.
+    pub fn reserve(&mut self, bytes: usize) -> Result<(), BudgetError> {
+        let next = self.pieces.saturating_add(bytes);
+        if self.open.saturating_add(next).saturating_add(self.close) > self.limit {
+            return Err(BudgetError::ResultTooLarge);
+        }
+        self.pieces = next;
+        Ok(())
+    }
+
+    /// Returns bytes reserved by [`ResultBudget::reserve`]. A release larger
+    /// than the reservation clears it; the caller charges the finished piece
+    /// next.
+    pub fn release(&mut self, bytes: usize) {
+        self.pieces = self.pieces.saturating_sub(bytes);
+    }
+
     /// Charges the compact JSON of a finished value. Used when a result is one
     /// object rather than a list built piece by piece, and by tests that check
     /// a whole document against the cap.
@@ -114,7 +136,7 @@ impl ResultBudget {
     }
 }
 
-fn json_len<T: Serialize>(value: &T) -> Result<usize, BudgetError> {
+pub(super) fn json_len<T: Serialize>(value: &T) -> Result<usize, BudgetError> {
     let mut writer = LengthWriter { written: 0 };
     serde_json::to_writer(&mut writer, value).map_err(|_| BudgetError::ResultTooLarge)?;
     Ok(writer.written)

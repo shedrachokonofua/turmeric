@@ -1467,9 +1467,12 @@ Real-service acceptance for this path lives in `crates/turmeric-api/tests/defini
   statement is sent as `execute` sends it. `budget`, when set, is the compact
   JSON cap of the `QueryResult`. Every kind charges that JSON as it appends a
   series, step, cohort, bucket or interval, including the sampling object and
-  counts scaled after the read, and drops the piece that does not fit. The read
-  stops, so the tree never holds the oversized piece. A dimension repeated on
-  every input row is charged once, with the series or step that stores it.
+  counts scaled after the read, and drops the piece that does not fit. A trends
+  series and a retention cohort are reserved as their compact JSON before the
+  series, cohort or next bucket or value is stored, and that reservation is
+  replaced by the finished element's charge. The read stops, so the tree never
+  holds the oversized piece. A dimension repeated on every input row is stored
+  once, inside the series or step, and is reserved with that piece.
   `None` is the direct compiler path and adds no limit. The API runner passes
   the 1 MiB job cap (`ResultBudget::job`).
   A local refusal is `is_result_too_large` and the runner records
@@ -1822,9 +1825,11 @@ Real-service acceptance for this path lives in `crates/turmeric-api/tests/defini
   `result_too_large` or `result_not_storable`, by the completion call. The
   runner also refuses before that call: `execute_measured` is given the same
   1 MiB compact-JSON cap. Every kind charges it as the result is assembled,
-  after scaling, and drops the piece that would pass it; the read stops, so an
-  expanded funnel or breakdown is not retained past the cap. A dimension
-  repeated on every bucket row is charged once. That refusal is the same
+  after scaling, and drops the piece that would pass it. A trends series and a
+  retention cohort are reserved before each bucket or value is stored, so the
+  piece that crosses the cap is not kept and the read stops. A dimension
+  repeated on every bucket row is stored once and reserved with its series.
+  That refusal is the same
   `result_too_large` problem. The completion check remains, so a result that
   fits the decode account and then fails to store still fails the job. Direct
   `Compiled::execute` passes no budget. The funnel step-entry cap of 100,000

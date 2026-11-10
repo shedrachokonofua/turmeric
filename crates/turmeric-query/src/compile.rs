@@ -7,7 +7,7 @@ use super::compile_common::{
     CompileContext, DateWindows, Parameter, bind, bind_sampling, bucket_key, date_windows,
     for_each_row, guarded_sql, result_too_large,
 };
-use super::result_budget::{BudgetError, ResultBudget, sampling_suffix};
+use super::result_budget::{BudgetError, ResultBudget, json_len, sampling_suffix};
 use serde::{Deserialize, Serialize};
 
 use crate::resolve::{Definitions, References};
@@ -103,9 +103,10 @@ impl Compiled {
     ///
     /// `budget`, when set, is the compact JSON cap of the result. Each kind
     /// charges that JSON as it appends a series, step, cohort or interval and
-    /// drops the piece that does not fit, so the tree never holds a result past
-    /// the cap. The same charge stops the row read. `None` is the direct
-    /// compiler path: no extra limit.
+    /// drops the piece that does not fit. A trends series and a retention
+    /// cohort are reserved before their next bucket or value is stored. The
+    /// same charge stops the row read, so the tree never holds the piece that
+    /// crossed the cap. `None` is the direct compiler path: no extra limit.
     pub async fn execute_measured(
         &self,
         reader: &clickhouse::Client,
@@ -308,17 +309,17 @@ impl CompiledTrends {
                     current.index != index || current.breakdown.as_ref() != Some(&dimension)
                 });
                 if starts {
-                    // The series just finished. Charge it before another label,
+                    // The series just finished. Close it before another label,
                     // in particular a repeated formula, is kept.
-                    if let Some(done) = series.last() {
-                        charge.charge(done)?;
+                    if let Some(done) = series.last_mut() {
+                        charge.finish(done)?;
                     }
                     let label = match &dimension {
                         BreakdownDimension::Missing => "(missing)".to_owned(),
                         BreakdownDimension::Other => "other".to_owned(),
                         BreakdownDimension::Value { value } => value.to_string(),
                     };
-                    series.push(SeriesResult {
+                    let shell = SeriesResult {
                         index,
                         label: if let Some(formula) = &self.formula {
                             formula.clone()
@@ -329,23 +330,32 @@ impl CompiledTrends {
                         breakdown_label: Some(label),
                         buckets: Vec::new(),
                         previous: self.compare_previous.then(Vec::new),
-                    });
+                    };
+                    // The label is charged before the series is stored, so a
+                    // shell that does not fit is dropped with the row.
+                    charge.open_series(&shell)?;
+                    series.push(shell);
                 }
+                let window = row.window;
+                let bucket = Bucket {
+                    start_ms: row.bucket,
+                    value,
+                };
                 let target = series.last_mut().unwrap();
-                let buckets = if row.window == 0 {
+                // The bucket is charged before it is stored. A repeated
+                // dimension stays in the shell and is not charged again.
+                charge.bucket(target, window, &bucket)?;
+                let buckets = if window == 0 {
                     &mut target.buckets
                 } else {
                     target.previous.as_mut().unwrap()
                 };
-                buckets.push(Bucket {
-                    start_ms: row.bucket,
-                    value,
-                });
+                buckets.push(bucket);
                 Ok(())
             })
             .await?;
-            if let Some(done) = series.last() {
-                charge.charge(done)?;
+            if let Some(done) = series.last_mut() {
+                charge.finish(done)?;
             }
             return Ok((TrendsResult { series, sampling }, read_rows));
         }
@@ -360,24 +370,27 @@ impl CompiledTrends {
                 buckets: Vec::new(),
                 previous: self.compare_previous.then(Vec::new),
             };
+            charge.open_series(&result)?;
             let read_rows = for_each_row(query, lease_guarded, |row: Row| {
                 let value = parse_value(&row.value)?;
                 if value.is_none() {
                     return Ok(());
                 }
+                let bucket = Bucket {
+                    start_ms: row.bucket,
+                    value,
+                };
+                charge.bucket(&mut result, row.window, &bucket)?;
                 let buckets = if row.window == 0 {
                     &mut result.buckets
                 } else {
                     result.previous.as_mut().unwrap()
                 };
-                buckets.push(Bucket {
-                    start_ms: row.bucket,
-                    value,
-                });
+                buckets.push(bucket);
                 Ok(())
             })
             .await?;
-            charge.charge(&result)?;
+            charge.finish(&mut result)?;
             return Ok((
                 TrendsResult {
                     series: vec![result],
@@ -388,46 +401,58 @@ impl CompiledTrends {
         }
         let sampling = self.sampling.clone();
         let mut charge = Charge::new(budget, "{\"series\":[", &sampling_suffix(&sampling));
-        let mut series: Vec<_> = self
-            .labels
-            .iter()
-            .enumerate()
-            .map(|(index, label)| SeriesResult {
+        let mut series: Vec<_> = Vec::with_capacity(self.labels.len());
+        for (index, label) in self.labels.iter().enumerate() {
+            let shell = SeriesResult {
                 index,
                 label: label.clone(),
                 breakdown: None,
                 breakdown_label: None,
                 buckets: Vec::new(),
                 previous: self.compare_previous.then(Vec::new),
-            })
-            .collect();
-        let read_rows = for_each_row(query, lease_guarded, |row: Row| {
-            let buckets = if row.window == 0 {
-                &mut series[row.series as usize].buckets
-            } else {
-                series[row.series as usize].previous.as_mut().unwrap()
             };
-            buckets.push(Bucket {
+            // An insight of many empty series still has to fit. Each shell is
+            // stored only after its compact JSON is charged.
+            charge.open_series(&shell)?;
+            series.push(shell);
+        }
+        let read_rows = for_each_row(query, lease_guarded, |row: Row| {
+            let bucket = Bucket {
                 start_ms: row.bucket,
                 value: parse_value(&row.value)?,
-            });
+            };
+            let target = series
+                .get_mut(row.series as usize)
+                .ok_or_else(|| clickhouse::error::Error::Custom("trends series index".to_owned()))?;
+            charge.bucket(target, row.window, &bucket)?;
+            let buckets = if row.window == 0 {
+                &mut target.buckets
+            } else {
+                target.previous.as_mut().unwrap()
+            };
+            buckets.push(bucket);
             Ok(())
         })
         .await?;
-        for item in &series {
-            charge.charge(item)?;
+        for item in &mut series {
+            charge.finish(item)?;
         }
         Ok((TrendsResult { series, sampling }, read_rows))
     }
 }
 /// Compact-JSON cursor for one result array. A direct execution has no budget
 /// and charges nothing. The caller stores an element only after `charge`
-/// returns `Ok`.
+/// returns `Ok`. A trends series is reserved as its compact JSON before the
+/// series or its next bucket is stored, and that reservation is replaced by
+/// the finished element's charge.
 pub(super) struct Charge {
     budget: Option<ResultBudget>,
     opened: bool,
     prefix: String,
     suffix: String,
+    /// Compact bytes reserved for the piece that is still open: a trends
+    /// series or a retention cohort. `None` once that piece is charged.
+    open_piece: Option<usize>,
 }
 
 impl Charge {
@@ -437,6 +462,7 @@ impl Charge {
             opened: false,
             prefix: prefix.to_owned(),
             suffix: suffix.to_owned(),
+            open_piece: None,
         }
     }
 
@@ -452,6 +478,134 @@ impl Charge {
         }
         budget.charge(element).map_err(budget_error)
     }
+
+    /// Reserves the compact JSON of a trends series that has no buckets yet.
+    /// The caller stores the shell only after this returns `Ok`.
+    fn open_series(&mut self, shell: &SeriesResult) -> Result<(), clickhouse::error::Error> {
+        debug_assert!(shell.buckets.is_empty());
+        debug_assert!(shell.previous.as_ref().is_none_or(Vec::is_empty));
+        self.hold(shell)
+    }
+
+    /// Reserves the series with `bucket` appended, before the caller stores
+    /// the bucket. The previous reservation is released first, so the series
+    /// is counted once. A refusal leaves the stored series unchanged.
+    fn bucket(
+        &mut self,
+        series: &mut SeriesResult,
+        window: u8,
+        bucket: &Bucket,
+    ) -> Result<(), clickhouse::error::Error> {
+        if self.budget.is_none() {
+            return Ok(());
+        }
+        let buckets = if window == 0 {
+            &mut series.buckets
+        } else {
+            series
+                .previous
+                .as_mut()
+                .ok_or_else(|| clickhouse::error::Error::Custom("trends window".to_owned()))?
+        };
+        buckets.push(bucket.clone());
+        let reserved = self.hold(series);
+        buckets.pop();
+        reserved
+    }
+
+    /// Replaces the open reservation with the finished series, charged once
+    /// as a result element.
+    fn finish(&mut self, series: &SeriesResult) -> Result<(), clickhouse::error::Error> {
+        self.finish_piece(series)
+    }
+
+    /// Reserves a retention cohort that has no values yet. The caller stores
+    /// the cohort only after this returns `Ok`.
+    fn open_cohort(
+        &mut self,
+        cohort: &crate::RetentionCohort,
+    ) -> Result<(), clickhouse::error::Error> {
+        debug_assert!(cohort.values.is_empty());
+        self.hold(cohort)
+    }
+
+    /// Reserves the cohort with `value` appended, before the caller stores it.
+    /// A refusal leaves the stored cohort unchanged.
+    fn cohort_value(
+        &mut self,
+        cohort: &mut crate::RetentionCohort,
+        value: &crate::RetentionValue,
+    ) -> Result<(), clickhouse::error::Error> {
+        if self.budget.is_none() {
+            return Ok(());
+        }
+        cohort.values.push(value.clone());
+        let reserved = self.hold(cohort);
+        cohort.values.pop();
+        reserved
+    }
+
+    /// Replaces the open reservation with the finished cohort.
+    fn finish_cohort(
+        &mut self,
+        cohort: &crate::RetentionCohort,
+    ) -> Result<(), clickhouse::error::Error> {
+        self.finish_piece(cohort)
+    }
+
+    fn finish_piece<T: Serialize>(
+        &mut self,
+        piece: &T,
+    ) -> Result<(), clickhouse::error::Error> {
+        if self.budget.is_none() {
+            return Ok(());
+        }
+        if let Some(reserved) = self.open_piece.take() {
+            self.release(reserved);
+        }
+        self.charge(piece)
+    }
+
+    /// Reserves `piece` as it would serialize now. The previous reservation
+    /// is released first, and put back when the new one does not fit.
+    fn hold<T: Serialize>(&mut self, piece: &T) -> Result<(), clickhouse::error::Error> {
+        if self.budget.is_none() {
+            return Ok(());
+        }
+        let len = json_len(piece).map_err(budget_error)?;
+        let previous = self.open_piece.take().unwrap_or(0);
+        self.release(previous);
+        if let Err(error) = self.reserve(len) {
+            if previous > 0 {
+                self.reserve(previous).map_err(|_| error)?;
+            }
+            self.open_piece = (previous > 0).then_some(previous);
+            return Err(error);
+        }
+        self.open_piece = Some(len);
+        Ok(())
+    }
+
+    /// Adds `bytes` to the open reservation. The result prefix is opened on
+    /// the first reservation, before any series is stored.
+    fn reserve(&mut self, bytes: usize) -> Result<(), clickhouse::error::Error> {
+        let Some(budget) = self.budget.as_mut() else {
+            return Ok(());
+        };
+        if !self.opened {
+            budget
+                .begin(&self.prefix, &self.suffix)
+                .map_err(budget_error)?;
+            self.opened = true;
+        }
+        budget.reserve(bytes).map_err(budget_error)
+    }
+
+    fn release(&mut self, bytes: usize) {
+        if let Some(budget) = self.budget.as_mut() {
+            budget.release(bytes);
+        }
+    }
 }
 
 fn budget_error(error: BudgetError) -> clickhouse::error::Error {
@@ -463,6 +617,7 @@ fn budget_error(error: BudgetError) -> clickhouse::error::Error {
 mod budget_tests {
     use super::*;
     use crate::SamplingEstimate;
+    use crate::is_result_too_large;
     use serde_json::json;
 
     fn estimate() -> SamplingEstimate {
@@ -743,6 +898,74 @@ mod budget_tests {
             len
         );
     }
+
+    #[test]
+    fn a_series_stops_before_the_bucket_that_crosses_the_cap() {
+        // The dimension is repeated on every input row and stored once. The
+        // series is reserved before each bucket is kept, so the bucket that
+        // crosses the cap is not in the tree and the kept buckets stay under it.
+        let dimension = "q".repeat(4 * 1024);
+        let mut charge = Charge::new(Some(ResultBudget::new(12 * 1024)), "{\"series\":[", "]}");
+        let mut series = Vec::new();
+        let mut shell = SeriesResult {
+            index: 0,
+            label: "view".into(),
+            breakdown: Some(BreakdownDimension::Value {
+                value: json!(dimension),
+            }),
+            breakdown_label: Some(format!("\"{dimension}\"")),
+            buckets: Vec::new(),
+            previous: None,
+        };
+        charge.open_series(&shell).unwrap();
+        series.push(shell);
+        let mut kept = 0_usize;
+        let error = loop {
+            let bucket = Bucket {
+                start_ms: kept as i64,
+                value: Some(1.into()),
+            };
+            let target = series.last_mut().unwrap();
+            if let Err(error) = charge.bucket(target, 0, &bucket) {
+                break error;
+            }
+            target.buckets.push(bucket);
+            kept += 1;
+            assert!(kept < 1_000, "the series did not stop");
+        };
+        assert!(is_result_too_large(&error), "{error:?}");
+        let stored = series.last().unwrap();
+        assert_eq!(stored.buckets.len(), kept);
+        assert!(kept > 0, "the shell itself fits, so some buckets are kept");
+        let refused = Bucket {
+            start_ms: kept as i64,
+            value: Some(1.into()),
+        };
+        assert!(
+            !stored.buckets.contains(&refused),
+            "the bucket that crossed the cap was stored"
+        );
+        let kept_json = serde_json::to_vec(&TrendsResult {
+            series: series.clone(),
+            sampling: None,
+        })
+        .unwrap()
+        .len();
+        assert!(kept_json <= 12 * 1024);
+        let mut over = stored.clone();
+        over.buckets.push(Bucket {
+            start_ms: kept as i64,
+            value: Some(1.into()),
+        });
+        let over_json = serde_json::to_vec(&TrendsResult {
+            series: vec![over],
+            sampling: None,
+        })
+        .unwrap()
+        .len();
+        assert!(over_json > 12 * 1024);
+    }
+
 
     #[test]
     fn the_funnel_entry_cap_cannot_fit_in_the_job_cap() {
