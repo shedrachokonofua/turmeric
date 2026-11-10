@@ -867,6 +867,42 @@ async fn raw_sql_runs_as_the_project_reader() {
     assert_eq!(body["columns"][0]["name"], "n");
     assert_eq!(body["rows"][0]["n"], 3, "A sees only its own events");
 
+    let empty = send(
+        server.addr,
+        "POST",
+        &sql_path(&a),
+        Some(&a.token),
+        r#"{"sql":"SELECT 1 AS z, 2 AS a WHERE 0"}"#,
+    )
+    .await;
+    assert_eq!(empty.status, 200, "{}", empty.text());
+    assert_eq!(empty.json()["columns"][0]["name"], "z");
+    assert_eq!(empty.json()["columns"][1]["name"], "a");
+    assert_eq!(empty.json()["rows"], json!([]));
+
+    let ordered = send(
+        server.addr,
+        "POST",
+        &sql_path(&a),
+        Some(&a.token),
+        r#"{"sql":"SELECT 1 AS z, 2 AS a"}"#,
+    )
+    .await;
+    assert_eq!(ordered.status, 200, "{}", ordered.text());
+    assert_eq!(ordered.json()["columns"][0]["name"], "z");
+    assert_eq!(ordered.json()["columns"][1]["name"], "a");
+
+    let literal = "https://example.test/?id=1";
+    let marked = send(
+        server.addr,
+        "POST",
+        &sql_path(&a),
+        Some(&a.token),
+        &format!(r#"{{"sql":"SELECT '{literal}' AS url"}}"#),
+    )
+    .await;
+    assert_eq!(marked.status, 200, "{}", marked.text());
+    assert_eq!(marked.json()["rows"][0]["url"], literal);
     let hostile = "secret-literal-9f3a";
     let written = send(
         server.addr,

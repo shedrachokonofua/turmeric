@@ -33,9 +33,13 @@ use crate::{AppState, Problem, problem_document};
 /// Statements longer than this are refused before they reach ClickHouse.
 /// The profile still bounds execution of anything under the cap.
 const MAX_STATEMENT_BYTES: usize = 256 * 1024;
-/// Rows returned to the caller. The `turmeric_ro` profile's
-/// `max_result_rows` remains the hard ceiling; this only bounds the JSON body.
+/// Rows copied into the response. The `turmeric_ro` profile's
+/// `max_result_rows` (ten million) remains the hard ceiling. This is the
+/// route's own bound, and a breach is not reported as that profile limit.
 const MAX_RESPONSE_ROWS: usize = 10_000;
+/// Bytes copied from the ClickHouse response before it is parsed. One wide
+/// row has no newline, so a row cap alone does not bound the allocation.
+const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
 pub fn routes() -> Router<AppState> {
     Router::new().route("/api/v1/projects/{project}/sql", post(execute))
@@ -119,13 +123,15 @@ fn statement(body: &Bytes) -> Result<String, Problem> {
 }
 
 /// `true` when `sql` holds one statement. A semicolon inside a quote, a
-/// comment, or a dollar-quoted body is not a separator. This is not a
-/// read-only check.
+/// comment, or a dollar-quoted body is not a separator. A trailing comment
+/// after the one semicolon is still one statement. This walks bytes: a
+/// dollar-quoted body may contain non-ASCII, and slicing the string inside
+/// such a character panics. This is not a read-only check.
 fn single_statement(sql: &str) -> bool {
     let bytes = sql.as_bytes();
     let mut index = 0;
     let mut quote: Option<u8> = None;
-    let mut dollar: Option<&str> = None;
+    let mut dollar: Option<(usize, usize)> = None;
     let mut line_comment = false;
     let mut block_comment = false;
     while index < bytes.len() {
@@ -146,9 +152,9 @@ fn single_statement(sql: &str) -> bool {
             index += 1;
             continue;
         }
-        if let Some(tag) = dollar {
-            if sql[index..].starts_with(tag) {
-                index += tag.len();
+        if let Some((tag_at, tag_len)) = dollar {
+            if bytes[index..].starts_with(&bytes[tag_at..tag_at + tag_len]) {
+                index += tag_len;
                 dollar = None;
                 continue;
             }
@@ -157,7 +163,7 @@ fn single_statement(sql: &str) -> bool {
         }
         if let Some(mark) = quote {
             if byte == b'\\' && mark != b']' {
-                index += 2;
+                index = (index + 2).min(bytes.len());
                 continue;
             }
             if byte == mark {
@@ -176,15 +182,19 @@ fn single_statement(sql: &str) -> bool {
                 index += 1;
             }
             b'$' => {
-                let rest = &sql[index..];
-                let end = rest[1..].find('$').map(|offset| offset + 1).filter(|end| {
-                    rest[1..*end]
-                        .bytes()
-                        .all(|item| item.is_ascii_alphanumeric() || item == b'_')
-                });
+                let rest = &bytes[index..];
+                let end = rest[1..]
+                    .iter()
+                    .position(|item| *item == b'$')
+                    .map(|offset| offset + 1)
+                    .filter(|end| {
+                        rest[1..*end]
+                            .iter()
+                            .all(|item| item.is_ascii_alphanumeric() || *item == b'_')
+                    });
                 match end {
                     Some(end) => {
-                        dollar = Some(&rest[..=end]);
+                        dollar = Some((index, end + 1));
                         index += end + 1;
                     }
                     None => index += 1,
@@ -199,16 +209,48 @@ fn single_statement(sql: &str) -> bool {
                 index += 2;
             }
             b';' => {
-                let rest = sql[index + 1..].trim();
-                if !rest.is_empty() {
+                if !trailing_is_comment(&bytes[index + 1..]) {
                     return false;
                 }
-                index += 1;
+                break;
             }
             _ => index += 1,
         }
     }
     true
+}
+
+/// `true` when `rest` is empty, whitespace, or a comment and nothing else.
+fn trailing_is_comment(mut rest: &[u8]) -> bool {
+    loop {
+        rest = trim_ascii_start(rest);
+        if rest.is_empty() {
+            return true;
+        }
+        if rest.starts_with(b"--") {
+            match rest.iter().position(|byte| *byte == b'\n') {
+                Some(at) => rest = &rest[at + 1..],
+                None => return true,
+            }
+            continue;
+        }
+        if rest.starts_with(b"/*") {
+            match rest.windows(2).position(|pair| pair == b"*/") {
+                Some(at) => rest = &rest[at + 2..],
+                None => return true,
+            }
+            continue;
+        }
+        return false;
+    }
+}
+
+fn trim_ascii_start(bytes: &[u8]) -> &[u8] {
+    let start = bytes
+        .iter()
+        .position(|byte| !byte.is_ascii_whitespace())
+        .unwrap_or(bytes.len());
+    &bytes[start..]
 }
 
 enum SqlFailure {
@@ -224,56 +266,59 @@ struct SqlClass {
 }
 
 async fn run(reader: &clickhouse::Client, statement: &str) -> Result<Value, SqlFailure> {
-    // `fetch_bytes` asks ClickHouse for JSONEachRow without appending the
-    // format to the statement, and without requiring a typed row. An arbitrary
-    // SELECT has no row type this crate can name. The statement is not rewritten.
+    // `query_raw` sends the statement verbatim: `query` treats `?` as a bind
+    // placeholder and rewrites `??`. FORMAT JSON names every column in `meta`,
+    // in projection order, including when `data` is empty. JSONEachRow cannot.
     let mut cursor = reader
-        .query(statement)
-        .fetch_bytes("JSONEachRow")
+        .query_raw(statement)
+        .fetch_bytes("JSON")
         .map_err(clickhouse_failure)?;
     let mut raw = Vec::new();
-    let mut rows_seen = 0usize;
-    while rows_seen <= MAX_RESPONSE_ROWS {
+    loop {
         match cursor.next().await {
             Ok(Some(chunk)) => {
-                rows_seen += chunk.iter().filter(|byte| **byte == b'\n').count();
+                if raw.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
+                    return Err(SqlFailure::Problem(response_too_large()));
+                }
                 raw.extend_from_slice(&chunk);
             }
             Ok(None) => break,
             Err(error) => return Err(clickhouse_failure(error)),
         }
     }
-    if rows_seen > MAX_RESPONSE_ROWS {
-        return Err(SqlFailure::ClickHouse(
-            "Code: 396. DB::Exception: Limit for result exceeded".to_owned(),
-        ));
-    }
-    let mut names: Vec<String> = Vec::new();
-    let mut rows = Vec::new();
-    for line in raw.split(|byte| *byte == b'\n') {
-        if line.is_empty() {
-            continue;
-        }
-        let value: Value = serde_json::from_slice(line).map_err(|error| {
-            tracing::error!(error = %error, "api: raw sql row is not JSON");
+    let parsed: Value = serde_json::from_slice(&raw).map_err(|error| {
+        tracing::error!(error = %error, "api: raw sql response is not JSON");
+        SqlFailure::Problem(Problem::internal())
+    })?;
+    let meta = parsed
+        .get("meta")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            tracing::error!("api: raw sql response has no meta");
             SqlFailure::Problem(Problem::internal())
         })?;
-        let Value::Object(object) = value else {
-            tracing::error!("api: raw sql row is not a JSON object");
-            return Err(SqlFailure::Problem(Problem::internal()));
-        };
-        // JSONEachRow names every selected column on each row, including nulls.
-        // The first row fixes the order.
-        if names.is_empty() {
-            names.extend(object.keys().cloned());
-        }
-        rows.push(Value::Object(object));
+    let data = parsed
+        .get("data")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            tracing::error!("api: raw sql response has no data");
+            SqlFailure::Problem(Problem::internal())
+        })?;
+    if data.len() > MAX_RESPONSE_ROWS {
+        return Err(SqlFailure::Problem(response_too_large()));
     }
-    let columns: Vec<Value> = names
-        .into_iter()
+    let columns: Vec<Value> = meta
+        .iter()
+        .filter_map(|column| column.get("name").and_then(Value::as_str))
         .map(|name| json!({"name": name}))
         .collect();
-    Ok(json!({ "columns": columns, "rows": rows }))
+    Ok(json!({ "columns": columns, "rows": data }))
+}
+
+fn response_too_large() -> Problem {
+    Problem::result_too_large(format!(
+        "the result exceeds {MAX_RESPONSE_ROWS} rows or {MAX_RESPONSE_BYTES} bytes"
+    ))
 }
 
 fn clickhouse_failure(error: clickhouse::error::Error) -> SqlFailure {
@@ -360,6 +405,9 @@ mod tests {
             "SELECT 1 /* ; */",
             "SELECT $$ a ; b $$",
             "SELECT $tag$ a ; b $tag$",
+            "SELECT $$ésecret$$",
+            "SELECT 1; -- explanation",
+            "SELECT 1; /* done */",
         ] {
             assert!(single_statement(sql.trim()), "{sql}");
         }
@@ -372,6 +420,7 @@ mod tests {
             "SELECT 1; DROP TABLE turmeric.events",
             "SELECT ';'; SELECT 2",
             "SELECT 1; -- comment\nSELECT 2",
+            "SELECT 1; /* one */ SELECT 2",
         ] {
             assert!(!single_statement(sql), "{sql}");
         }

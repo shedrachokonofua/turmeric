@@ -1962,7 +1962,10 @@ Real-service acceptance for this path lives in `crates/turmeric-api/tests/defini
   profile's limits surface as RFC 9457 problems: `timeout` (159, or 160 when
   `sleep` exceeds ClickHouse's own 3-second cap, 422),
   `too_many_rows` (158 or 396, 422), `memory_limit` (241, 422) and `quota`
-  (201, 429). Any other ClickHouse refusal is `query_failed` (400). The problem
+  (201, 429). The route copies at most 10,000 rows and 8 MiB of the response;
+  past either it is a 422 problem titled `Query result too large`, which is
+  this route's cap and not the profile's ten million `max_result_rows`.
+  Any other ClickHouse refusal is `query_failed` (400). The problem
   detail and `turmeric.sql.duration` (label `outcome` only) carry neither the
   statement nor the exception text, so a literal in the SQL is not logged.
   A missing reader manifest fails closed. Property-level restrictions and

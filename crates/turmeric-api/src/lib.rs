@@ -280,6 +280,15 @@ impl Problem {
         }
     }
 
+    /// The route's own response cap, distinct from a ClickHouse profile limit.
+    pub fn result_too_large(detail: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            title: "Query result too large",
+            detail: detail.into(),
+        }
+    }
+
     pub fn unavailable() -> Self {
         Self {
             status: StatusCode::SERVICE_UNAVAILABLE,
