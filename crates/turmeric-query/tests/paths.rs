@@ -582,7 +582,7 @@ fn validation_bounds_steps_rules_and_regexes_as_re2() {
     let whole = |refs: usize| json!({"pattern": "(.*)", "alias": "\\0".repeat(refs)});
     let vertical_tab = "\u{000B}".repeat(4);
     let re2_space =
-        |alias: &str| json!({"pattern": r"[^\x00-\x0A\x0C-\u{FFFF}\s]", "alias": alias});
+        |alias: &str| json!({"pattern": "[^\\x00-\\x0A\\x0C-\\xFF\\s]", "alias": alias});
     assert_eq!(chain(json!([dot(&"A".repeat(63))])), "valid");
     assert_eq!(chain(json!([dot(&"A".repeat(64))])), "path-expansion");
     assert_eq!(chain(json!([dot(&"A".repeat(1024))])), "path-expansion");
@@ -1706,31 +1706,30 @@ async fn sampled_paths_keep_a_mixed_session_whole_and_do_not_scale() {
     struct Actor {
         actor: String,
     }
-    let (project, reader) = 'salt: {
-        let mut found = None;
-        for _ in 0..64 {
-            let (candidate, candidate_reader) =
-                provision(&admin, &clickhouse_url, "paths-sample").await;
-            let kept: std::collections::BTreeSet<String> = admin
-                .query(
-                    "SELECT actor FROM (SELECT arrayJoin(['alpha', 'beta', '']) AS actor) \
-                     WHERE cityHash64({project:String}, actor) % 1000000 < {sample_kept:UInt64}",
-                )
-                .with_setting("param_project", &candidate)
-                .with_setting("param_sample_kept", kept_slots.to_string())
-                .fetch_all::<Actor>()
-                .await
-                .unwrap()
-                .into_iter()
-                .map(|row| row.actor)
-                .collect();
-            if kept.contains("alpha") && !kept.contains("beta") && kept.contains("") {
-                found = Some((candidate, candidate_reader));
-                break;
-            }
+    let mut found = None;
+    for _ in 0..64 {
+        let (candidate, candidate_reader) =
+            provision(&admin, &clickhouse_url, "paths-sample").await;
+        let kept: std::collections::BTreeSet<String> = admin
+            .query(
+                "SELECT actor FROM (SELECT arrayJoin(['alpha', 'beta', '']) AS actor) \
+                 WHERE cityHash64({project:String}, actor) % 1000000 < {sample_kept:UInt64}",
+            )
+            .with_setting("param_project", &candidate)
+            .with_setting("param_sample_kept", kept_slots.to_string())
+            .fetch_all::<Actor>()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.actor)
+            .collect();
+        if kept.contains("alpha") && !kept.contains("beta") && kept.contains("") {
+            found = Some((candidate, candidate_reader));
+            break;
         }
-        found.expect("no project salt kept alpha and the empty identity while dropping beta")
-    };
+    }
+    let (project, reader) =
+        found.expect("no project salt kept alpha and the empty identity while dropping beta");
     let other = format!("paths-sample-b-{}", uuid::Uuid::new_v4().simple());
     {
         let record = turmeric_control::Project {
