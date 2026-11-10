@@ -479,7 +479,7 @@ fn compile_paths(
             ")) WHERE session_kept = 1".to_owned(),
         )
     } else {
-        (String::new(), String::new())
+        ("(".to_owned(), ")".to_owned())
     };
     let pages = format!(
         "SELECT session_id, ts, uuid, event, page_path, page_base{decision} FROM (SELECT session_id, ts, uuid, event, page_path, page_base{decision}, row_number() OVER (PARTITION BY session_id ORDER BY ts, uuid) AS step_seq FROM {flagged}SELECT session_id, ts, uuid, event, JSONExtractString(properties, '$pathname') AS page_path, {base} AS page_base{decision} FROM {scan} WHERE ts >= {since} AND ts < {until} AND session_id != '' AND (event != '$pageview' OR JSONType(properties, '$pathname') = 'String'){complete}{filters}{input_guard}) WHERE step_seq <= {steps_cap} OR throwIf(step_seq > {steps_cap}, 'a session has more than 1000 steps in the window; narrow the date range or add filters') = 1"
