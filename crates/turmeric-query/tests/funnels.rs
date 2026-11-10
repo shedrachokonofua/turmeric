@@ -2529,9 +2529,9 @@ async fn real_clickhouse_strict_nested_window_and_history() {
         UNTIL,
         json!({}),
     );
-    // `triple` completes on its last three events. The others have no B after
-    // two contiguous A's, so they stop earlier.
-    assert_eq!(persons(&run(&repeated, &project, &reader).await), [5, 2, 1]);
+    // Only `triple` has two contiguous A's, and its last three events
+    // complete. Every other person stops at the entry.
+    assert_eq!(persons(&run(&repeated, &project, &reader).await), [5, 1, 1]);
 
     let window = funnel_document(
         event_steps(&["A", "B"]),

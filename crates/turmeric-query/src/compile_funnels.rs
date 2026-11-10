@@ -1269,10 +1269,13 @@ fn strict_level_transition(steps: usize, held: bool, event_breakdown: bool) -> S
         "arrayPushBack(if({extended}, arrayPushBack({kept}, arrayPushBack(arrayElement(state.4, {at}), {ts})), {kept}), if({entry_flag}, [{ts}], CAST([] AS Array(UInt64))))",
         kept = pick("state.4"),
     ));
-    let held_chains = aligned(format!(
-        "arrayPushBack(if({extended}, arrayPushBack({kept}, arrayPushBack(arrayElement(state.5, {at}), {held_expr})), {kept}), if({entry_flag}, [{held_expr}], CAST([] AS Array(String))))",
-        kept = pick("state.5"),
-    ));
+    let held_chains = format!(
+        "CAST({slots} AS Array(Array(String)))",
+        slots = aligned(format!(
+            "arrayPushBack(if({extended}, arrayPushBack({kept}, arrayPushBack(arrayElement(state.5, {at}), {held_expr})), {kept}), if({entry_flag}, [{held_expr}], CAST([] AS Array(String))))",
+            kept = pick("state.5"),
+        )),
+    );
     let dimensions = aligned(format!(
         "arrayPushBack(if({extended}, arrayPushBack({kept}, arrayElement(state.6, {at})), {kept}), if({entry_flag}, {dimension_expr}, ''))",
         kept = pick("state.6"),
@@ -1289,7 +1292,7 @@ fn strict_level_transition(steps: usize, held: bool, event_breakdown: bool) -> S
         "if({extended} AND ({grown}), arrayPushBack(arrayElement(state.4, {at}), {ts}), if({started}, [{ts}], state.9))"
     );
     let best_held = format!(
-        "if({extended} AND ({grown}), arrayPushBack(arrayElement(state.5, {at}), {held_expr}), if({started}, [{held_expr}], state.10))"
+        "CAST(if({extended} AND ({grown}), arrayPushBack(arrayElement(state.5, {at}), {held_expr}), if({started}, [{held_expr}], state.10)) AS Array(String))"
     );
     let best_dimension = format!(
         "if({extended} AND ({grown}), arrayElement(state.6, {at}), if({started}, {dimension_expr}, state.11))"
