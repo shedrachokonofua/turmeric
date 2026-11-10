@@ -1246,33 +1246,37 @@ fn strict_level_transition(steps: usize, held: bool, event_breakdown: bool) -> S
         "arrayFilter(i -> arrayElement(state.1, i) < toUInt16({steps}) AND {ts} < arrayElement(state.3, i) + {{funnel_window:UInt64}} + 1 AND (NOT ({extended}) OR arrayElement(state.2, i) < arrayElement(state.2, {at})), range(1, length(state.1) + 1))"
     );
     let pick = |source: &str| format!("arrayMap(i -> arrayElement({source}, i), {keep})");
-    let levels = format!(
-        "arrayPushBack(if({entry_flag}, arrayPushBack({kept}, toUInt16(1)), {kept}), if({extended}, {new_level}, toUInt16(0)))",
+    // The extension comes first and the new entry second, in every array.
+    // The unused action pushes a zero level so every array drops the same
+    // slot. One event can do both.
+    let level_slots = format!(
+        "arrayPushBack(if({extended}, arrayPushBack({kept}, {new_level}), {kept}), if({entry_flag}, toUInt16(1), toUInt16(0)))",
         kept = pick("state.1"),
     );
-    // The trailing zero from the unused branch is removed below. Building
-    // both branches inside arrayPushBack keeps one type for the fold.
-    let levels = format!("arrayFilter(level -> level > 0, {levels})");
-    let ends = format!(
-        "if({extended}, arrayPushBack({kept}, {ordinal}), if({entry_flag}, arrayPushBack({kept}, {ordinal}), {kept}))",
+    let aligned = |slots: String| {
+        format!("arrayFilter((value, level) -> level > 0, {slots}, {level_slots})")
+    };
+    let levels = format!("arrayFilter(level -> level > 0, {level_slots})");
+    let ends = aligned(format!(
+        "arrayPushBack(if({extended}, arrayPushBack({kept}, {ordinal}), {kept}), if({entry_flag}, {ordinal}, toUInt64(0)))",
         kept = pick("state.2"),
-    );
-    let entries = format!(
-        "if({extended}, arrayPushBack({kept}, arrayElement(state.3, {at})), if({entry_flag}, arrayPushBack({kept}, {ts}), {kept}))",
+    ));
+    let entries = aligned(format!(
+        "arrayPushBack(if({extended}, arrayPushBack({kept}, arrayElement(state.3, {at})), {kept}), if({entry_flag}, {ts}, toUInt64(0)))",
         kept = pick("state.3"),
-    );
-    let seconds = format!(
-        "if({extended}, arrayPushBack({kept}, arrayPushBack(arrayElement(state.4, {at}), {ts})), if({entry_flag}, arrayPushBack({kept}, [{ts}]), {kept}))",
+    ));
+    let seconds = aligned(format!(
+        "arrayPushBack(if({extended}, arrayPushBack({kept}, arrayPushBack(arrayElement(state.4, {at}), {ts})), {kept}), if({entry_flag}, [{ts}], CAST([] AS Array(UInt64))))",
         kept = pick("state.4"),
-    );
-    let held_chains = format!(
-        "if({extended}, arrayPushBack({kept}, arrayPushBack(arrayElement(state.5, {at}), {held_expr})), if({entry_flag}, arrayPushBack({kept}, [{held_expr}]), {kept}))",
+    ));
+    let held_chains = aligned(format!(
+        "arrayPushBack(if({extended}, arrayPushBack({kept}, arrayPushBack(arrayElement(state.5, {at}), {held_expr})), {kept}), if({entry_flag}, [{held_expr}], CAST([] AS Array(String))))",
         kept = pick("state.5"),
-    );
-    let dimensions = format!(
-        "if({extended}, arrayPushBack({kept}, arrayElement(state.6, {at})), if({entry_flag}, arrayPushBack({kept}, {dimension_expr}), {kept}))",
+    ));
+    let dimensions = aligned(format!(
+        "arrayPushBack(if({extended}, arrayPushBack({kept}, arrayElement(state.6, {at})), {kept}), if({entry_flag}, {dimension_expr}, ''))",
         kept = pick("state.6"),
-    );
+    ));
     let grown = format!("{new_level} > state.7 OR ({new_level} = state.7 AND {new_level} > 0 AND arrayElement(state.3, {at}) < state.8)");
     let started = format!("{entry_flag} AND (toUInt16(1) > state.7 OR (state.7 = 1 AND {ts} < state.8))");
     let best_level = format!(
