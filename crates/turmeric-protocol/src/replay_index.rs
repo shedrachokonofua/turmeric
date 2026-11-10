@@ -11,6 +11,10 @@ pub struct IngestedReplayIndex {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReplayChunk {
     pub session_id: String,
+    /// The token user the chunk was authenticated as. Empty for a chunk with
+    /// no token user, and for an index message queued before this field.
+    #[serde(default)]
+    pub distinct_id: String,
     pub seq: u64,
     pub object_key: String,
     pub first_ts: DateTime<Utc>,

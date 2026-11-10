@@ -272,7 +272,7 @@ impl Control {
             return Ok((existing, false));
         }
         let id = Uuid::new_v4();
-        sqlx::query(
+        let inserted = sqlx::query(
             "INSERT INTO erasures
                  (id, project_id, principal, subject_kind, subject, state, phase, delete_after)
              VALUES ($1, $2, $3, $4, $5, 'pending', 'pending', $6)",
@@ -284,8 +284,17 @@ impl Control {
         .bind(&new.subject)
         .bind(new.delete_after)
         .execute(&mut *tx)
-        .await
-        .map_err(conflict)?;
+        .await;
+        if let Err(error) = inserted {
+            if matches!(&error, sqlx::Error::Database(database) if database.code().as_deref() == Some("23505"))
+            {
+                if let Some(existing) = live_erasure(&mut tx, &new).await? {
+                    tx.commit().await?;
+                    return Ok((existing, false));
+                }
+            }
+            return Err(conflict(error));
+        }
         emit(
             &mut tx,
             AuditEvent {

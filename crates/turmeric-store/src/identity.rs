@@ -88,7 +88,7 @@ fn expiry(ts: DateTime<Utc>, retention: TimeDelta) -> Result<DateTime<Utc>> {
 /// ClickHouse `hex(SHA256(id))`, uppercase. The FINAL read binds hashes
 /// instead of raw IDs so a valid batch with long IDs cannot exceed
 /// ClickHouse's query-size limit.
-fn identity_hash(id: &str) -> String {
+pub fn identity_hash(id: &str) -> String {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut hash = String::with_capacity(64);
     for byte in Sha256::digest(id.as_bytes()) {
@@ -416,16 +416,17 @@ pub async fn erase_mappings(
         return Ok(0);
     }
     for chunk in live.chunks(HASHES_PER_QUERY) {
-        let placeholders = vec!["?"; chunk.len()].join(", ");
+        let hashes: Vec<String> = chunk.iter().map(|id| identity_hash(id)).collect();
+        let placeholders = vec!["?"; hashes.len()].join(", ");
         let mut delete = client
             .query(&format!(
                 "DELETE FROM turmeric.person_distinct_id \
-                 WHERE project_id = ? AND distinct_id IN ({placeholders}) \
+                 WHERE project_id = ? AND hex(SHA256(distinct_id)) IN ({placeholders}) \
                  SETTINGS mutations_sync = 2"
             ))
             .bind(project);
-        for id in chunk {
-            delete = delete.bind(id.as_str());
+        for hash in &hashes {
+            delete = delete.bind(hash.as_str());
         }
         delete.execute().await?;
     }

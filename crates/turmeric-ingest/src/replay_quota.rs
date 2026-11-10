@@ -98,6 +98,7 @@ impl Prepared {
         };
         Ok(Self {
             chunk: AcceptedChunk {
+                distinct_id: retained.distinct_id.clone(),
                 first_ts: retained.first_ts,
                 last_ts: retained.last_ts,
                 received_at: retained.received_at,
@@ -763,6 +764,7 @@ mod tests {
         AcceptedChunk {
             project_id: "p".into(),
             session_id: "s".into(),
+            distinct_id: String::new(),
             seq: 0,
             chunk_id: id,
             raw_bytes: plaintext.len() as u64,

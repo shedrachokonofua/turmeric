@@ -422,9 +422,9 @@ impl Control {
             Err(problem) => ("failed", None, Some(problem.to_json())),
         };
         let mut tx = self.pool.begin().await?;
-        // A result this attempt computed before the project's erasure started
-        // has read rows that erasure then removed. The update refuses that
-        // success. `started_at` is this attempt's lease time.
+        // A result this attempt computed while an erasure in this project was
+        // updating has read rows that erasure then removed. The update refuses
+        // that success. `updated_at` moves when the erasure changes phase.
         let invalidated = json!({
             "type": "urn:turmeric:query-job:result_invalidated",
             "title": "Unprocessable Entity",
@@ -436,15 +436,15 @@ impl Control {
             "UPDATE query_jobs AS q SET
                  state = CASE WHEN $3 = 'succeeded' AND EXISTS (
                      SELECT 1 FROM erasures e WHERE e.project_id = q.project_id
-                       AND e.started_at IS NOT NULL AND e.started_at >= q.started_at
+                       AND e.updated_at >= q.started_at
                  ) THEN 'failed' ELSE $3 END,
                  result = CASE WHEN $3 = 'succeeded' AND EXISTS (
                      SELECT 1 FROM erasures e WHERE e.project_id = q.project_id
-                       AND e.started_at IS NOT NULL AND e.started_at >= q.started_at
+                       AND e.updated_at >= q.started_at
                  ) THEN NULL ELSE $4 END,
                  error = CASE WHEN $3 = 'succeeded' AND EXISTS (
                      SELECT 1 FROM erasures e WHERE e.project_id = q.project_id
-                       AND e.started_at IS NOT NULL AND e.started_at >= q.started_at
+                       AND e.updated_at >= q.started_at
                  ) THEN $6 ELSE $5 END,
                  finished_at = now(), updated_at = now(),
                  lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL
