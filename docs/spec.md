@@ -1218,6 +1218,95 @@ M4 identity library and bootstrap:
 - OIDC login/config consumption waits for the M6 UI. SCIM remains tracked for a
   later milestone with a real IdP; neither is implemented by bootstrap.
 
+### Access policies (M5)
+
+The operator access contract is implemented as library types and storage; no
+HTTP or bootstrap route activates a policy yet. Read consumers move onto the
+resolved context before the later public assignment API owns activation. Tests
+use isolated fixture bindings; there is no allow-all mode.
+
+`turmeric-query::PolicyDocument` is the validated, closed document, generated
+as `spec/access-policy.schema.json` and version 1:
+
+```json
+{
+  "version": 1,
+  "hidden_columns": ["events.release"],
+  "hidden_keys": ["event.email", "person.plan"],
+  "data_view": [
+    {"source": "event", "key": "environment", "operator": "is",
+     "values": [{"type": "string", "value": "production"}]}
+  ]
+}
+```
+
+Selectors use explicit namespaces. `hidden_columns` accepts only
+`events.<column>` over the closed set the read surfaces expose
+(`uuid`, `event`, `distinct_id`, `session_id`, `ts`, `client_ts`,
+`received_at`, `properties`, `groups`, `person_properties`, `release`,
+`trace_id`, `span_id`); a hidden column reads as NULL. `hidden_keys` accepts
+`event.<key>` and `person.<key>`, where the exact, case-sensitive key is
+everything after the first dot, so dotted keys are preserved. The
+`group.<group_type>.<key>` namespace is reserved for the group store that does
+not exist yet and is rejected explicitly, as are `derived:<name>` keys:
+policies address stored raw data, and a definition edit cannot change their
+meaning. Unknown document fields, selector namespaces, columns, empty or
+oversized keys, duplicate hidden selectors, unknown filter fields and
+unsupported positions are rejected, never accepted and ignored.
+
+`data_view` is a list of mandatory typed row predicates. Each entry is the
+insight `PropertyFilter` type, so operators, typed values, presence and null
+behaviour, including the person latest-nonempty-profile rule, are exactly the
+query compiler's. `event` and `person` sources are supported; `group`
+predicates are reserved and rejected. Every predicate of every assigned policy
+must hold (intersection), while hidden columns and keys are unioned. An
+assigned policy with no restrictions is still `Restricted` with an empty
+restriction; only no assignments is `Unrestricted`.
+
+Postgres migration `008_access_policies.sql` stores policies in
+`access_policies` plus append-only `access_policy_versions`, and assignments
+as append-only `access_policy_bindings` events. A policy keeps one stable UUID
+and a stored version starting at 1; an update appends the next version, and a
+deletion appends a tombstone version with no document. An identical update is
+a no-op. No policy, version or binding row is updated or deleted; triggers
+enforce that against direct SQL. Policies belong to one project; bindings name
+one project, a member row or service account in that project's org, and a
+policy from the same project. Composite foreign keys and a trigger enforce
+those tenant relations, not only application checks. Security state is not
+kept in replaceable `ProjectSettings` or eventually consistent definition
+mirrors.
+
+`Control::resolve_effective_access` runs after the route's existing scope and
+role checks, takes one repeatable-read snapshot, and returns
+`turmeric-query::EffectiveAccess`: the explicit `Unrestricted` or `Restricted`
+scope, intersected mandatory predicates, unioned hidden selectors, the active
+policy ids and versions, and an opaque `Authority { id, revision }`.
+`revision` is the highest binding-event sequence for that subject in the
+project; `id` is a SHA-256 over the project, subject, revision and every active
+policy version, document and binding id. Changing a policy updates the
+context of already-issued tokens without reminting them. Resolving another
+project yields another context: no assignments is the existing project
+isolation, never a global reader. Empty → bound → empty changes `revision`, so
+an old authority id cannot be resurrected. Assignment and unassignment are
+idempotent: a repeated identical write returns the existing event and does not
+change the authority. Assignment order does not change the restriction
+semantics.
+
+Role is never consulted by the resolver, so owner, admin and member with an
+assignment are restricted alike. A platform token has neither a member row nor
+a service account to assign and is denied rather than treated as an implicit
+data reader. A missing project, subject, policy, stored version or document,
+a tombstone reached through an active binding, or a document that no longer
+validates fails closed with `AccessUnavailable`; nothing falls back to
+unrestricted. Deleting an assigned policy keeps the binding and fails
+resolution closed. Explicit audited unassignment restores the unassigned
+default, including after the policy tombstone. Removing a member keeps
+historical binding events, but the deleted subject cannot resolve and its
+tokens are already invalid. Every successful policy or binding mutation writes
+its typed audit row in the same transaction; audit details carry only ids,
+versions and subject kind, never policy literals, documents, tokens or
+credentials.
+
 ### Control resource HTTP API
 
 The API reuses the required control pool and authenticates database API tokens
@@ -1387,6 +1476,22 @@ Property-rule and lookup-table names are derived event-property names, reference
 **Query-time definition resolution.** `turmeric-query` collects every definition an insight names in one place (`References::of_insight`, covering filters, series, breakdowns and math keys), reads them from the ClickHouse mirrors with `resolve`, and compiles with `compile_with`; `compile_resolved` composes both for callers holding the project's reader client. Every insight kind compiled later MUST add its walkers to `References` and call this path rather than resolving definitions on its own. Each mirror read (`virtual_events`, `property_rules`, `lookup_tables`, and `lookup_rows` inside derived-property expansion) selects the latest version per key with `FINAL`, excludes tombstones (`deleted = 0`) only after that selection, and carries the authenticated project's `project_id = {project:String}` guard on its own leaf; the compiler refuses unguarded mirror sources. Definition names, keys and values are bound parameters; only the closed expression grammar is expanded into compiler-owned SQL text. Resolution is retroactive: a definition version applies to all stored events in the queried range, and mirror reads are eventually consistent (§8.3), not read-your-writes. Failures are typed: `unknown-definition` (no mirror row), `deleted-definition` (latest version is a tombstone), `ambiguous-definition` (a derived name live as both rule and lookup), `invalid-definition` (a mirrored document that fails its kind's validation), `invalid-derived-reference` (person/group position or empty name) and `reserved-event-name`. Derived properties are materialized per event as a `derived_properties` JSON object and read exactly as `properties` is, so they work in filters, breakdowns and math; a null derived value is absent. Number values, including fractional ones, are read as numbers whether ClickHouse types the stored JSON number as `Int64`, `UInt64` or `Double`.
 
 Real-service acceptance for this path lives in `crates/turmeric-api/tests/definition_trends_services.rs`. Definitions are PUT through the authenticated API, the mirror worker's poll reconciles them, and the project's provisioned reader compiles and executes Trends. It asserts exact results over events stored before the definitions, for virtual, action, rule and lookup filters and breakdowns, derived math, typed numeric lookups, the `unknown-definition`, `deleted-definition` and `ambiguous-definition` errors, hostile names and values, invalid documents as problem+json, a cross-project token's 404, and project B's same-named definitions never applying to A.
+
+**Effective access context.** A data-read route applies the §10 access context
+before it compiles or executes anything. After its existing scope/role check
+and project authorization, it calls `Control::resolve_effective_access` with
+the authenticated `Principal` and project. An `Unrestricted` context adds no
+subject restriction; the project guard still isolates the read. A `Restricted`
+context contributes every mandatory data-view predicate as an additional
+filter on the same guarded event source, with the existing typed, bound, null
+and person-latest-profile semantics, and hides every unioned column or JSON
+key from the result (NULL/omitted, never passed through). User-supplied filters
+may narrow the result further but cannot remove a mandatory predicate or
+reveal a hidden selector. The opaque authority id and revision are the cache
+and capability key: a context is not reused after any binding or active policy
+version changes. This boundary is shared by the API, MCP and other read paths;
+the compiler and route migrations consume it, and no read path may construct
+its own policy lookup or an unassigned fallback.
 
 - **Insight spec** (`spec/insight.schema.json`, versioned): the contract for every chart type. The UI edits specs, OpenTofu stores them, MCP agents fill them in, alerts and scouts evaluate them. v1 lives in `turmeric-query` as a tagged `insight.kind` of `trends`, `funnels`, `retention`, `paths`, `stickiness` or `lifecycle` (the §12 chart kinds; correlation and the other rows are not this document). Common fields are `version` (1), `date_range` (`absolute` or `relative`), `interval`, typed `filters` (operator plus typed values; the values are data and are never SQL), `filter_test_accounts`, `bots` (`include`, `exclude`, `only`), optional `sampling.factor` in `(0, 1]`, and optional top-N `limit` whose remainder bucket is the literal `other`. `validate` rejects a document that cannot mean a query: unknown version, a range that does not move forward or is empty, an interval finer than 1000 buckets, a formula that names a missing series letter or is not arithmetic over the series, a funnel with fewer than two steps or an exclusion outside them, retention brackets that are not strictly ascending, a path with no anchor for its direction, and a path-cleaning alias whose `\1`..`\9` names a group the pattern does not define. Failures are [`InsightError`](../crates/turmeric-query/src/error.rs), mapped to an RFC 9457 problem (`urn:turmeric:insight:<code>`, status 400) whose schema is `$defs/InsightProblem` in the same file. `spec/examples/insight-*.json` is one valid document per kind. The schema is generated from the types and fails CI when stale (`UPDATE_SPEC=1 cargo test -p turmeric-query insight_schema_is_current` rewrites it). This crate does not compile SQL.
   Trend formulas accept series letters (`A` through `Z`), decimal literals (`12`, `1.25`, `.25`), binary `+ - * /`, unary signs and nonempty parenthesized expressions. Whitespace separates tokens; implicit multiplication, exponent notation and trailing decimal points are not accepted. Validation checks complete operand/operator syntax without evaluating the expression.
@@ -2018,6 +2123,12 @@ Real-service acceptance for this path lives in `crates/turmeric-api/tests/defini
 3. **Safety**: read-only by default; write grants per object type per token; propose-then-confirm for definitions and metrics; row policies and property-level access apply; dry-run on writes.
 4. **Auth**: OIDC user tokens, API tokens, or daimyo task tokens.
 5. **Audit and measurement**: MCP-originated actions are flagged in the audit log; `$mcp_tool_call` events go into Turmeric's own project.
+6. **Effective access**: every data tool resolves the §10/§11 access context
+   for the authenticated subject. Mandatory data-view predicates, hidden
+   columns and JSON keys, and fail-closed resolution apply exactly as on the
+   HTTP path; a tool cannot construct its own policy lookup or fall back to an
+   unassigned reader. MCP is a read consumer and never activates or edits a
+   policy.
 
 ## 16. IaC (OpenTofu provider `turmeric`)
 
