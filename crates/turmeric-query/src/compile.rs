@@ -5,8 +5,9 @@
 //! single expansion path every insight kind shares.
 use super::compile_common::{
     CompileContext, DateWindows, Parameter, bind, bind_sampling, bucket_key, date_windows,
-    fetch_measured, guarded_sql,
+    fetch_rows, guarded_sql, result_too_large,
 };
+use super::result_budget::{BudgetError, ResultBudget, wire_allowance};
 use serde::{Deserialize, Serialize};
 
 use crate::resolve::{Definitions, References};
@@ -78,7 +79,7 @@ impl Compiled {
         &self,
         reader: &clickhouse::Client,
     ) -> Result<QueryResult, clickhouse::error::Error> {
-        self.execute_measured(reader, None, None, None)
+        self.execute_measured(reader, None, None, None, None)
             .await
             .map(|measured| measured.result)
     }
@@ -99,12 +100,19 @@ impl Compiled {
     /// refuses to start the statement after it, before any scan, and the rows
     /// reported exclude the guard's own read. `None` sends the statement
     /// unguarded, as [`Compiled::execute`] does.
+    ///
+    /// `budget`, when set, is the compact JSON cap of the result. Decoding
+    /// refuses with [`is_result_too_large`](crate::is_result_too_large) before
+    /// the result tree passes it, and the response body is refused once its
+    /// string bytes pass a conservative allowance of that cap. `None` is the
+    /// direct compiler path: no extra limit.
     pub async fn execute_measured(
         &self,
         reader: &clickhouse::Client,
         query_id: Option<&str>,
         max_execution_time: Option<u64>,
         lease_not_after: Option<chrono::DateTime<chrono::Utc>>,
+        budget: Option<ResultBudget>,
     ) -> Result<Measured, clickhouse::error::Error> {
         let mut reader = reader.clone();
         if let Some(query_id) = query_id {
@@ -115,23 +123,28 @@ impl Compiled {
         }
         let (result, read_rows) = match self {
             Self::Trends(compiled) => {
-                let (result, read_rows) = compiled.execute(&reader, lease_not_after).await?;
+                let (result, read_rows) =
+                    compiled.execute(&reader, lease_not_after, budget).await?;
                 (QueryResult::Trends(result), read_rows)
             }
             Self::Funnels(compiled) => {
-                let (result, read_rows) = compiled.execute(&reader, lease_not_after).await?;
+                let (result, read_rows) =
+                    compiled.execute(&reader, lease_not_after, budget).await?;
                 (QueryResult::Funnels(result), read_rows)
             }
             Self::Retention(compiled) => {
-                let (result, read_rows) = compiled.execute(&reader, lease_not_after).await?;
+                let (result, read_rows) =
+                    compiled.execute(&reader, lease_not_after, budget).await?;
                 (QueryResult::Retention(result), read_rows)
             }
             Self::Stickiness(compiled) => {
-                let (result, read_rows) = compiled.execute(&reader, lease_not_after).await?;
+                let (result, read_rows) =
+                    compiled.execute(&reader, lease_not_after, budget).await?;
                 (QueryResult::Stickiness(result), read_rows)
             }
             Self::Lifecycle(compiled) => {
-                let (result, read_rows) = compiled.execute(&reader, lease_not_after).await?;
+                let (result, read_rows) =
+                    compiled.execute(&reader, lease_not_after, budget).await?;
                 (QueryResult::Lifecycle(result), read_rows)
             }
         };
@@ -250,6 +263,7 @@ impl CompiledTrends {
         &self,
         reader: &clickhouse::Client,
         lease_not_after: Option<chrono::DateTime<chrono::Utc>>,
+        budget: Option<ResultBudget>,
     ) -> Result<(TrendsResult, Option<u64>), clickhouse::error::Error> {
         // toJSONString must preserve UInt64 aggregates as JSON numbers, not strings.
         let sql = guarded_sql(&self.sql, lease_not_after);
@@ -266,7 +280,13 @@ impl CompiledTrends {
                     .map_err(|e| clickhouse::error::Error::Custom(e.to_string()))
             };
         if self.breakdown {
-            let (rows, read_rows) = fetch_measured::<BreakdownRow>(query, lease_guarded).await?;
+            let (rows, read_rows) = fetch_rows(
+                query,
+                lease_guarded,
+                budget.map(|budget| wire_allowance(budget.limit())),
+                |row: &BreakdownRow| row.value.len() + row.dimension.len(),
+            )
+            .await?;
             let mut series: Vec<SeriesResult> = Vec::new();
             for row in rows {
                 let value = parse_value(&row.value)?;
@@ -322,15 +342,15 @@ impl CompiledTrends {
                     value,
                 });
             }
-            return Ok((
-                TrendsResult {
-                    series,
-                    sampling: self.sampling.clone(),
-                },
-                read_rows,
-            ));
+            return finish_trends(series, self.sampling.clone(), read_rows, budget);
         }
-        let (rows, read_rows) = fetch_measured::<Row>(query, lease_guarded).await?;
+        let (rows, read_rows) = fetch_rows(
+            query,
+            lease_guarded,
+            budget.map(|budget| wire_allowance(budget.limit())),
+            |row: &Row| row.value.len(),
+        )
+        .await?;
         if let Some(formula) = &self.formula {
             let mut result = SeriesResult {
                 index: 0,
@@ -355,13 +375,7 @@ impl CompiledTrends {
                     value,
                 });
             }
-            return Ok((
-                TrendsResult {
-                    series: vec![result],
-                    sampling: self.sampling.clone(),
-                },
-                read_rows,
-            ));
+            return finish_trends(vec![result], self.sampling.clone(), read_rows, budget);
         }
         let mut series: Vec<_> = self
             .labels
@@ -387,13 +401,162 @@ impl CompiledTrends {
                 value: parse_value(&row.value)?,
             });
         }
-        Ok((
-            TrendsResult {
-                series,
-                sampling: self.sampling.clone(),
-            },
-            read_rows,
-        ))
+        finish_trends(series, self.sampling.clone(), read_rows, budget)
+    }
+}
+fn finish_trends(
+    series: Vec<SeriesResult>,
+    sampling: Option<crate::SamplingEstimate>,
+    read_rows: Option<u64>,
+    budget: Option<ResultBudget>,
+) -> Result<(TrendsResult, Option<u64>), clickhouse::error::Error> {
+    let result = TrendsResult { series, sampling };
+    if let Some(mut budget) = budget {
+        budget
+            .charge_json(&QueryResult::Trends(result.clone()))
+            .map_err(budget_error)?;
+    }
+    Ok((result, read_rows))
+}
+
+fn budget_error(error: BudgetError) -> clickhouse::error::Error {
+    match error {
+        BudgetError::ResultTooLarge => result_too_large(),
+    }
+}
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+    use crate::SamplingEstimate;
+    use serde_json::json;
+
+    fn estimate() -> SamplingEstimate {
+        SamplingEstimate::from_request(Some(&crate::Sampling { factor: 0.5 })).unwrap()
+    }
+
+    fn charge(result: &QueryResult, limit: usize) -> Result<usize, BudgetError> {
+        let mut budget = ResultBudget::new(limit);
+        budget.charge_json(result)?;
+        Ok(budget.used())
+    }
+
+    #[test]
+    fn every_kind_charges_its_compact_json_and_refuses_one_byte_over() {
+        let sampling = Some(estimate());
+        let results = vec![
+            QueryResult::Trends(TrendsResult {
+                series: vec![SeriesResult {
+                    index: 0,
+                    label: "viewed \"x\"".into(),
+                    breakdown: Some(BreakdownDimension::Value {
+                        value: json!({"plan": "a\nb"}),
+                    }),
+                    breakdown_label: Some("{\"plan\":\"a\\nb\"}".into()),
+                    buckets: vec![
+                        Bucket {
+                            start_ms: -1,
+                            value: Some(1.into()),
+                        },
+                        Bucket {
+                            start_ms: 1_700_000_000_000,
+                            value: None,
+                        },
+                    ],
+                    previous: Some(vec![Bucket {
+                        start_ms: 0,
+                        value: serde_json::Number::from_f64(0.1),
+                    }]),
+                }],
+                sampling: sampling.clone(),
+            }),
+            QueryResult::Funnels(FunnelsResult {
+                steps: vec![FunnelStepResult {
+                    index: 0,
+                    label: "A\"B".into(),
+                    persons: u64::MAX,
+                    conversion_rate: Some(0.5),
+                    drop_off: 0,
+                    breakdown: Some(BreakdownDimension::Value {
+                        value: json!("x\u{0000}"),
+                    }),
+                    breakdown_label: Some("\"x\\u0000\"".into()),
+                    average_time_seconds: FunnelTiming::Seconds(1.5),
+                    median_time_seconds: FunnelTiming::Missing,
+                }],
+                sampling: sampling.clone(),
+            }),
+            QueryResult::Retention(RetentionResult {
+                cohorts: vec![RetentionCohort {
+                    start_ms: -1,
+                    size: u64::MAX,
+                    values: vec![RetentionValue {
+                        bracket: 0,
+                        persons: 1,
+                    }],
+                }],
+                sampling: sampling.clone(),
+            }),
+            QueryResult::Stickiness(StickinessResult {
+                intervals: 4,
+                buckets: vec![StickinessBucket {
+                    periods: 2,
+                    persons: 10,
+                }],
+                sampling: None,
+            }),
+            QueryResult::Lifecycle(LifecycleResult {
+                intervals: vec![LifecycleInterval {
+                    start_ms: 1,
+                    new: estimate().scale_signed(1),
+                    returning: 0,
+                    resurrecting: -3,
+                    dormant: i64::MIN,
+                }],
+                sampling: sampling.clone(),
+            }),
+        ];
+        for result in results {
+            let len = serde_json::to_vec(&result).unwrap().len();
+            assert_eq!(charge(&result, len).unwrap(), len);
+            assert_eq!(charge(&result, len - 1), Err(BudgetError::ResultTooLarge));
+        }
+    }
+
+    #[test]
+    fn a_scaled_count_crosses_the_unscaled_byte_bound() {
+        // factor 0.1 keeps 100_000 slots, so 1 scales to 10 and gains a digit.
+        // factor 0.5 scales 1 to 2, which is the same number of JSON bytes.
+        let sampling = SamplingEstimate::from_request(Some(&crate::Sampling { factor: 0.1 }));
+        let sampling = sampling.unwrap();
+        let unscaled = QueryResult::Lifecycle(LifecycleResult {
+            intervals: vec![LifecycleInterval {
+                start_ms: 0,
+                new: 1,
+                returning: 0,
+                resurrecting: 0,
+                dormant: 0,
+            }],
+            sampling: Some(sampling.clone()),
+        });
+        let scaled_count = sampling.scale_signed(1);
+        assert!(scaled_count > 9, "the scaled count must gain a digit");
+        let scaled = QueryResult::Lifecycle(LifecycleResult {
+            intervals: vec![LifecycleInterval {
+                start_ms: 0,
+                new: scaled_count,
+                returning: 0,
+                resurrecting: 0,
+                dormant: 0,
+            }],
+            sampling: Some(sampling),
+        });
+        let unscaled_len = serde_json::to_vec(&unscaled).unwrap().len();
+        let scaled_len = serde_json::to_vec(&scaled).unwrap().len();
+        assert!(scaled_len > unscaled_len);
+        assert_eq!(
+            charge(&scaled, unscaled_len),
+            Err(BudgetError::ResultTooLarge)
+        );
     }
 }
 include!("compile_properties.rs");

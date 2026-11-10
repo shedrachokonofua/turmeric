@@ -160,6 +160,7 @@ impl CompiledFunnels {
         &self,
         reader: &clickhouse::Client,
         lease_not_after: Option<chrono::DateTime<chrono::Utc>>,
+        budget: Option<ResultBudget>,
     ) -> Result<(FunnelsResult, Option<u64>), clickhouse::error::Error> {
         // One row past the bound is enough to prove the result too large, so
         // the client never materializes more than that. The query is read-only
@@ -171,7 +172,13 @@ impl CompiledFunnels {
         for (name, value) in &self.parameters {
             query = query.with_setting(format!("param_{name}"), value.transport());
         }
-        let (rows, read_rows) = fetch_measured::<FunnelRow>(query, lease_guarded).await?;
+        let (rows, read_rows) = fetch_rows(
+            query,
+            lease_guarded,
+            budget.map(|budget| wire_allowance(budget.limit())),
+            |row: &FunnelRow| row.dimension.len(),
+        )
+        .await?;
         if rows.len() as u64 > MAX_RESULT_ENTRIES {
             return Err(too_large());
         }
@@ -256,7 +263,13 @@ impl CompiledFunnels {
                 step.drop_off = sampling.scale_count(step.drop_off);
             }
         }
-        Ok((FunnelsResult { steps, sampling }, read_rows))
+        let result = FunnelsResult { steps, sampling };
+        if let Some(mut budget) = budget {
+            budget
+                .charge_json(&QueryResult::Funnels(result.clone()))
+                .map_err(budget_error)?;
+        }
+        Ok((result, read_rows))
     }
 }
 

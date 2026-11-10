@@ -620,7 +620,7 @@ async fn a_start_after_the_lease_deadline_is_refused_before_it_registers() {
     let compiled = compile_world(&world, trends("view")).await;
     let reader = world.readers.reader(&world.ch_project_id).expect("reader");
     let error = compiled
-        .execute_measured(&reader, Some(id.as_str()), None, Some(deadline))
+        .execute_measured(&reader, Some(id.as_str()), None, Some(deadline), None)
         .await
         .expect_err("a start after the deadline is refused");
     assert!(
@@ -644,15 +644,15 @@ async fn a_start_before_the_deadline_matches_an_unguarded_run() {
         let mut judged = false;
         for _ in 0..3 {
             let first = compiled
-                .execute_measured(&reader, None, None, None)
+                .execute_measured(&reader, None, None, None, None)
                 .await
                 .expect("unguarded");
             let guarded = compiled
-                .execute_measured(&reader, None, None, Some(deadline))
+                .execute_measured(&reader, None, None, Some(deadline), None)
                 .await
                 .expect("guarded");
             let second = compiled
-                .execute_measured(&reader, None, None, None)
+                .execute_measured(&reader, None, None, None, None)
                 .await
                 .expect("unguarded again");
             assert_eq!(guarded.result, first.result, "the guard changes no result");

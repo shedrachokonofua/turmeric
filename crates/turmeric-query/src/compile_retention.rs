@@ -142,12 +142,15 @@ impl CompiledRetention {
         &self,
         reader: &clickhouse::Client,
         lease_not_after: Option<chrono::DateTime<chrono::Utc>>,
+        budget: Option<ResultBudget>,
     ) -> Result<(RetentionResult, Option<u64>), clickhouse::error::Error> {
         let sql = guarded_sql(&self.sql, lease_not_after);
         let lease_guarded = lease_not_after.is_some();
-        let (rows, read_rows) = fetch_measured::<RetentionRow>(
+        let (rows, read_rows) = fetch_rows(
             reader_query(reader, &sql, &self.parameters),
             lease_guarded,
+            budget.map(|budget| wire_allowance(budget.limit())),
+            |row: &RetentionRow| row.offsets.len().saturating_add(row.counts.len()),
         )
         .await?;
         let mut cohorts = Vec::with_capacity(rows.len());
@@ -193,7 +196,13 @@ impl CompiledRetention {
                 }
             }
         }
-        Ok((RetentionResult { cohorts, sampling }, read_rows))
+        let result = RetentionResult { cohorts, sampling };
+        if let Some(mut budget) = budget {
+            budget
+                .charge_json(&QueryResult::Retention(result.clone()))
+                .map_err(budget_error)?;
+        }
+        Ok((result, read_rows))
     }
 }
 
@@ -209,14 +218,17 @@ impl CompiledStickiness {
         &self,
         reader: &clickhouse::Client,
         lease_not_after: Option<chrono::DateTime<chrono::Utc>>,
+        budget: Option<ResultBudget>,
     ) -> Result<(StickinessResult, Option<u64>), clickhouse::error::Error> {
         // The window aggregate always yields one row, so an empty window still
         // reports its interval count with no buckets.
         let sql = guarded_sql(&self.sql, lease_not_after);
         let lease_guarded = lease_not_after.is_some();
-        let (mut rows, read_rows) = fetch_measured::<StickinessRow>(
+        let (mut rows, read_rows) = fetch_rows(
             reader_query(reader, &sql, &self.parameters),
             lease_guarded,
+            budget.map(|budget| wire_allowance(budget.limit())),
+            |row: &StickinessRow| row.periods.len().saturating_add(row.persons.len()),
         )
         .await?;
         let Some(row) = rows.pop() else {
@@ -238,14 +250,17 @@ impl CompiledStickiness {
                 bucket.persons = sampling.scale_count(bucket.persons);
             }
         }
-        Ok((
-            StickinessResult {
-                intervals: row.intervals,
-                buckets,
-                sampling: self.sampling.clone(),
-            },
-            read_rows,
-        ))
+        let result = StickinessResult {
+            intervals: row.intervals,
+            buckets,
+            sampling: self.sampling.clone(),
+        };
+        if let Some(mut budget) = budget {
+            budget
+                .charge_json(&QueryResult::Stickiness(result.clone()))
+                .map_err(budget_error)?;
+        }
+        Ok((result, read_rows))
     }
 }
 
@@ -261,38 +276,43 @@ impl CompiledLifecycle {
         &self,
         reader: &clickhouse::Client,
         lease_not_after: Option<chrono::DateTime<chrono::Utc>>,
+        budget: Option<ResultBudget>,
     ) -> Result<(LifecycleResult, Option<u64>), clickhouse::error::Error> {
         let sql = guarded_sql(&self.sql, lease_not_after);
         let lease_guarded = lease_not_after.is_some();
-        let (rows, read_rows) = fetch_measured::<LifecycleRow>(
+        let (rows, read_rows) = fetch_rows(
             reader_query(reader, &sql, &self.parameters),
             lease_guarded,
+            budget.map(|budget| wire_allowance(budget.limit())),
+            |_row: &LifecycleRow| 8,
         )
         .await?;
-        Ok((
-            LifecycleResult {
-                intervals: rows
-                    .into_iter()
-                    .map(|row| {
-                        let scale = |count: i64| {
-                            self.sampling
-                                .as_ref()
-                                .map(|sampling| sampling.scale_signed(count))
-                                .unwrap_or(count)
-                        };
-                        LifecycleInterval {
-                            start_ms: row.start_ms,
-                            new: scale(row.new),
-                            returning: scale(row.returning),
-                            resurrecting: scale(row.resurrecting),
-                            dormant: scale(row.dormant),
-                        }
-                    })
-                    .collect(),
-                sampling: self.sampling.clone(),
-            },
-            read_rows,
-        ))
+        let sampling = self.sampling.clone();
+        let intervals: Vec<LifecycleInterval> = rows
+            .into_iter()
+            .map(|row| {
+                let scale = |count: i64| {
+                    sampling
+                        .as_ref()
+                        .map(|estimate| estimate.scale_signed(count))
+                        .unwrap_or(count)
+                };
+                LifecycleInterval {
+                    start_ms: row.start_ms,
+                    new: scale(row.new),
+                    returning: scale(row.returning),
+                    resurrecting: scale(row.resurrecting),
+                    dormant: scale(row.dormant),
+                }
+            })
+            .collect();
+        let result = LifecycleResult { intervals, sampling };
+        if let Some(mut budget) = budget {
+            budget
+                .charge_json(&QueryResult::Lifecycle(result.clone()))
+                .map_err(budget_error)?;
+        }
+        Ok((result, read_rows))
     }
 }
 
