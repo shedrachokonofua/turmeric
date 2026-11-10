@@ -170,9 +170,7 @@ impl FromStr for KeySelector {
         }
         if let Some(rest) = value.strip_prefix("group.") {
             let (group_type, key) = rest.split_once('.').ok_or_else(|| PolicyError::Invalid {
-                detail: format!(
-                    "group selector {value:?} must be group.<group_type>.<key>"
-                ),
+                detail: format!("group selector {value:?} must be group.<group_type>.<key>"),
             })?;
             check_key(group_type)?;
             check_key(key)?;
@@ -217,9 +215,7 @@ fn check_key(key: &str) -> Result<(), PolicyError> {
     }
     if key.len() > MAX_SELECTOR_LENGTH {
         return Err(PolicyError::Invalid {
-            detail: format!(
-                "selector key exceeds {MAX_SELECTOR_LENGTH} bytes"
-            ),
+            detail: format!("selector key exceeds {MAX_SELECTOR_LENGTH} bytes"),
         });
     }
     if key.contains('\0') {
@@ -285,9 +281,7 @@ impl PolicyDocument {
         }
         if self.hidden_columns.len() > MAX_POLICY_SELECTORS {
             return Err(PolicyError::Invalid {
-                detail: format!(
-                    "hidden_columns has more than {MAX_POLICY_SELECTORS} selectors"
-                ),
+                detail: format!("hidden_columns has more than {MAX_POLICY_SELECTORS} selectors"),
             });
         }
         if self.hidden_keys.len() > MAX_POLICY_SELECTORS {
@@ -412,9 +406,7 @@ impl Restrictions {
     /// context is still restricted; only the absence of assignments is
     /// unrestricted.
     pub fn is_empty(&self) -> bool {
-        self.predicates.is_empty()
-            && self.hidden_columns.is_empty()
-            && self.hidden_keys.is_empty()
+        self.predicates.is_empty() && self.hidden_columns.is_empty() && self.hidden_keys.is_empty()
     }
 }
 

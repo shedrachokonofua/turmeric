@@ -77,8 +77,9 @@ impl Control {
             .bind(project)
             .execute(&mut *tx)
             .await?;
-        let stored = serde_json::to_value(&document)
-            .map_err(|error| Error::Invalid(format!("access policy does not serialize: {error}")))?;
+        let stored = serde_json::to_value(&document).map_err(|error| {
+            Error::Invalid(format!("access policy does not serialize: {error}"))
+        })?;
         let row = sqlx::query(
             "INSERT INTO access_policy_versions
                  (policy_id, version, document, deleted)
@@ -120,8 +121,9 @@ impl Control {
         actor: &Actor,
     ) -> Result<AccessPolicy> {
         let document = valid_document(document)?;
-        let stored = serde_json::to_value(&document)
-            .map_err(|error| Error::Invalid(format!("access policy does not serialize: {error}")))?;
+        let stored = serde_json::to_value(&document).map_err(|error| {
+            Error::Invalid(format!("access policy does not serialize: {error}"))
+        })?;
         let mut tx = self.pool.begin().await?;
         let org = project_org(&mut tx, project).await?;
         lock_policy(&mut tx, project, id).await?;
@@ -262,17 +264,14 @@ impl Control {
 
     /// Reads the current version of one policy, tombstone included. Corrupt or
     /// missing stored state fails closed.
-    pub async fn access_policy(
-        &self,
-        project: Uuid,
-        id: Uuid,
-    ) -> Result<AccessPolicyVersion> {
-        let belongs: Option<Uuid> =
-            sqlx::query_scalar("SELECT project_id FROM access_policies WHERE id = $1 AND project_id = $2")
-                .bind(id)
-                .bind(project)
-                .fetch_optional(&self.pool)
-                .await?;
+    pub async fn access_policy(&self, project: Uuid, id: Uuid) -> Result<AccessPolicyVersion> {
+        let belongs: Option<Uuid> = sqlx::query_scalar(
+            "SELECT project_id FROM access_policies WHERE id = $1 AND project_id = $2",
+        )
+        .bind(id)
+        .bind(project)
+        .fetch_optional(&self.pool)
+        .await?;
         if belongs.is_none() {
             return Err(Error::NotFound("access policy"));
         }
@@ -482,7 +481,10 @@ impl Control {
         project: Uuid,
     ) -> Result<EffectiveAccess> {
         crate::require_project(principal, project)?;
-        let subject = principal.actor.access_subject().ok_or(Error::Unauthorized)?;
+        let subject = principal
+            .actor
+            .access_subject()
+            .ok_or(Error::Unauthorized)?;
 
         let mut tx = self.pool.begin().await?;
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
@@ -616,12 +618,13 @@ async fn lock_policy(
     project: Uuid,
     policy: Uuid,
 ) -> Result<()> {
-    let row: Option<Uuid> =
-        sqlx::query_scalar("SELECT id FROM access_policies WHERE project_id = $1 AND id = $2 FOR UPDATE")
-            .bind(project)
-            .bind(policy)
-            .fetch_optional(&mut **tx)
-            .await?;
+    let row: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM access_policies WHERE project_id = $1 AND id = $2 FOR UPDATE",
+    )
+    .bind(project)
+    .bind(policy)
+    .fetch_optional(&mut **tx)
+    .await?;
     row.map(|_| ()).ok_or(Error::NotFound("access policy"))
 }
 
@@ -785,7 +788,10 @@ fn authority(
         hasher.update(json);
     }
     let digest = hasher.finalize();
-    let id = digest.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+    let id = digest
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
     Ok(Authority {
         id: format!("sha256:{id}"),
         revision,

@@ -80,22 +80,14 @@ async fn fixture() -> Option<Fixture> {
         .expect("create org")
         .id;
     let other_org = control
-        .create_org(
-            &format!("other-{suffix}"),
-            "Other org",
-            &Actor::Platform,
-        )
+        .create_org(&format!("other-{suffix}"), "Other org", &Actor::Platform)
         .await
         .expect("create other org")
         .id;
     let project = make_project(&control, org, &suffix[..20]).await;
     let other_project = make_project(&control, org, &suffix[20..40]).await;
-    let foreign_project = make_project(
-        &control,
-        other_org,
-        &format!("foreign-{}", &suffix[..12]),
-    )
-    .await;
+    let foreign_project =
+        make_project(&control, other_org, &format!("foreign-{}", &suffix[..12])).await;
     let member = control
         .add_member(
             org,
@@ -361,10 +353,7 @@ async fn two_policies_intersect_predicates_and_union_hidden_selectors() {
     assert_eq!(restrictions.predicates.len(), 2);
     assert_eq!(
         restrictions.hidden_columns,
-        [
-            ColumnSelector::EventsRelease,
-            ColumnSelector::EventsTraceId
-        ]
+        [ColumnSelector::EventsRelease, ColumnSelector::EventsTraceId]
     );
     assert_eq!(
         restrictions.hidden_keys,
@@ -524,11 +513,7 @@ async fn updates_and_unassignment_change_authority_without_reminting() {
 
     eprintln!(
         "authority lifecycle: empty={:?} bound={:?} updated={:?} empty-again={:?} rebound={:?}",
-        before.authority,
-        first.authority,
-        second.authority,
-        after.authority,
-        reassigned.authority
+        before.authority, first.authority, second.authority, after.authority, reassigned.authority
     );
 }
 
@@ -612,7 +597,10 @@ async fn assignment_is_idempotent_and_order_does_not_change_semantics() {
         .resolve_effective_access(&principal, f.project)
         .await
         .expect("resolve forward order");
-    assert_eq!(forward.authority.revision, after_first.authority.revision + 1);
+    assert_eq!(
+        forward.authority.revision,
+        after_first.authority.revision + 1
+    );
 
     f.control
         .assign_access_policy(
@@ -858,12 +846,11 @@ async fn cross_tenant_references_cannot_persist() {
     .expect("count bindings");
     assert_eq!(before, after);
 
-    let audit_before: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE org_id = $1")
-            .bind(f.org)
-            .fetch_one(f.control.pool())
-            .await
-            .expect("count audit");
+    let audit_before: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE org_id = $1")
+        .bind(f.org)
+        .fetch_one(f.control.pool())
+        .await
+        .expect("count audit");
     assert!(matches!(
         f.control
             .create_access_policy(
@@ -874,12 +861,11 @@ async fn cross_tenant_references_cannot_persist() {
             .await,
         Err(Error::Invalid(_))
     ));
-    let audit_after: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE org_id = $1")
-            .bind(f.org)
-            .fetch_one(f.control.pool())
-            .await
-            .expect("count audit");
+    let audit_after: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE org_id = $1")
+        .bind(f.org)
+        .fetch_one(f.control.pool())
+        .await
+        .expect("count audit");
     assert_eq!(audit_before, audit_after);
 }
 
@@ -1205,9 +1191,8 @@ async fn changes_and_redacted_audit_commit_together() {
         );
     }
     assert!(
-        rows.iter()
-            .any(|row| row.action == "access_policy.assign"
-                && row.resource_type == "access_policy_binding")
+        rows.iter().any(|row| row.action == "access_policy.assign"
+            && row.resource_type == "access_policy_binding")
     );
 
     let dump: String = sqlx::query_scalar(
@@ -1225,13 +1210,12 @@ async fn changes_and_redacted_audit_commit_together() {
     }
     assert!(!dump.contains("\"document\""));
 
-    let versions: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM access_policy_versions WHERE policy_id = $1",
-    )
-    .bind(created.id)
-    .fetch_one(f.control.pool())
-    .await
-    .expect("count versions");
+    let versions: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM access_policy_versions WHERE policy_id = $1")
+            .bind(created.id)
+            .fetch_one(f.control.pool())
+            .await
+            .expect("count versions");
     assert_eq!(versions, 3, "create, update and tombstone versions");
 }
 
@@ -1318,24 +1302,24 @@ async fn migrations_repeat_preserve_rows_and_checksums() {
         )
         .await
         .expect("assign policy");
-    let before: Vec<(i64, String, String)> = sqlx::query_as(
-        "SELECT version, name, checksum FROM schema_migrations ORDER BY version",
-    )
-    .fetch_all(f.control.pool())
-    .await
-    .expect("read migration records");
-    assert!(before.iter().any(|(version, name, _)| {
-        *version == 8 && name == "008_access_policies.sql"
-    }));
+    let before: Vec<(i64, String, String)> =
+        sqlx::query_as("SELECT version, name, checksum FROM schema_migrations ORDER BY version")
+            .fetch_all(f.control.pool())
+            .await
+            .expect("read migration records");
+    assert!(
+        before
+            .iter()
+            .any(|(version, name, _)| { *version == 8 && name == "008_access_policies.sql" })
+    );
 
     f.control.migrate().await.expect("repeat migrate");
     f.control.migrate().await.expect("second repeat migrate");
-    let after: Vec<(i64, String, String)> = sqlx::query_as(
-        "SELECT version, name, checksum FROM schema_migrations ORDER BY version",
-    )
-    .fetch_all(f.control.pool())
-    .await
-    .expect("re-read migration records");
+    let after: Vec<(i64, String, String)> =
+        sqlx::query_as("SELECT version, name, checksum FROM schema_migrations ORDER BY version")
+            .fetch_all(f.control.pool())
+            .await
+            .expect("re-read migration records");
     assert_eq!(before, after);
     let policies = f
         .control
@@ -1343,13 +1327,12 @@ async fn migrations_repeat_preserve_rows_and_checksums() {
         .await
         .expect("policies survive migration");
     assert!(policies.iter().any(|policy| policy.id == created.id));
-    let bindings: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM access_policy_bindings WHERE policy_id = $1",
-    )
-    .bind(created.id)
-    .fetch_one(f.control.pool())
-    .await
-    .expect("bindings survive migration");
+    let bindings: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM access_policy_bindings WHERE policy_id = $1")
+            .bind(created.id)
+            .fetch_one(f.control.pool())
+            .await
+            .expect("bindings survive migration");
     assert_eq!(bindings, 1);
 
     sqlx::query("UPDATE access_policy_versions SET deleted = true WHERE policy_id = $1")
