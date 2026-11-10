@@ -386,6 +386,7 @@ impl AuditDetails {
                 "subject_type": subject.kind(),
                 "subject_id": subject.id(),
             }),
+            _ => json!({}),
         }
     }
 }
