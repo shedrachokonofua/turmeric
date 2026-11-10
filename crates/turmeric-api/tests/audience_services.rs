@@ -35,9 +35,6 @@ use uuid::Uuid;
 const JOB_WAIT: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_millis(50);
 
-const CRAWLER: &str = "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)";
-const HEADLESS: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/120.0.0.0 Safari/537.36";
-
 struct World {
     control: Control,
     admin: clickhouse::Client,
@@ -445,10 +442,7 @@ async fn bots_and_test_accounts_filter_the_guarded_event_read() {
     for (person, properties) in [
         ("human-1", json!({"$bot": false})),
         ("crawler", json!({"$bot": true, "$device_type": "bot"})),
-        (
-            "headless",
-            json!({"$bot": true, "$device_type": "desktop"}),
-        ),
+        ("headless", json!({"$bot": true, "$device_type": "desktop"})),
         ("legacy-crawler", json!({"$device_type": "bot"})),
         ("legacy-headless", json!({"$device_type": "desktop"})),
     ] {
