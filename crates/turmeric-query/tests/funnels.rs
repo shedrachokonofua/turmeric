@@ -109,28 +109,6 @@ fn golden_order_modes() {
 }
 
 #[test]
-fn print_nested_strict_sql() {
-    let input = serde_json::from_value::<Insight>(json!({
-        "version": 1,
-        "date_range": {"type": "absolute", "since": SINCE, "until": UNTIL},
-        "interval": "day",
-        "insight": {
-            "kind": "funnels",
-            "steps": [
-                {"source": "event", "name": "A"},
-                {"source": "event", "name": "B"},
-                {"source": "event", "name": "A"},
-                {"source": "event", "name": "C"}
-            ],
-            "order": "strict",
-            "conversion_window": {"count": 1, "unit": "minute"},
-        }
-    }))
-    .unwrap();
-    println!("{}", compile(&input, context("project-a")).unwrap().sql());
-}
-
-#[test]
 fn structural_project_guards() {
     for input in [
         main_funnel("ordered"),
