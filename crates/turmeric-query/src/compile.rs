@@ -421,9 +421,9 @@ impl CompiledTrends {
                 start_ms: row.bucket,
                 value: parse_value(&row.value)?,
             };
-            let target = series
-                .get_mut(row.series as usize)
-                .ok_or_else(|| clickhouse::error::Error::Custom("trends series index".to_owned()))?;
+            let target = series.get_mut(row.series as usize).ok_or_else(|| {
+                clickhouse::error::Error::Custom("trends series index".to_owned())
+            })?;
             charge.bucket(target, row.window, &bucket)?;
             let buckets = if row.window == 0 {
                 &mut target.buckets
@@ -488,8 +488,8 @@ impl Charge {
     }
 
     /// Reserves the series with `bucket` appended, before the caller stores
-    /// the bucket. The previous reservation is released first, so the series
-    /// is counted once. A refusal leaves the stored series unchanged.
+    /// the bucket. The added bytes are the bucket's compact JSON and a comma
+    /// after the first one. A refusal leaves the stored series unchanged.
     fn bucket(
         &mut self,
         series: &mut SeriesResult,
@@ -499,18 +499,21 @@ impl Charge {
         if self.budget.is_none() {
             return Ok(());
         }
-        let buckets = if window == 0 {
-            &mut series.buckets
+        let count = if window == 0 {
+            series.buckets.len()
         } else {
             series
                 .previous
-                .as_mut()
+                .as_ref()
                 .ok_or_else(|| clickhouse::error::Error::Custom("trends window".to_owned()))?
+                .len()
         };
-        buckets.push(bucket.clone());
-        let reserved = self.hold(series);
-        buckets.pop();
-        reserved
+        let mut added = json_len(bucket).map_err(budget_error)?;
+        if count > 0 {
+            added += 1;
+        }
+        let len = json_len(series).map_err(budget_error)?.saturating_add(added);
+        self.hold_len(len)
     }
 
     /// Replaces the open reservation with the finished series, charged once
@@ -539,10 +542,12 @@ impl Charge {
         if self.budget.is_none() {
             return Ok(());
         }
-        cohort.values.push(value.clone());
-        let reserved = self.hold(cohort);
-        cohort.values.pop();
-        reserved
+        let mut added = json_len(value).map_err(budget_error)?;
+        if !cohort.values.is_empty() {
+            added += 1;
+        }
+        let len = json_len(cohort).map_err(budget_error)?.saturating_add(added);
+        self.hold_len(len)
     }
 
     /// Replaces the open reservation with the finished cohort.
@@ -553,10 +558,7 @@ impl Charge {
         self.finish_piece(cohort)
     }
 
-    fn finish_piece<T: Serialize>(
-        &mut self,
-        piece: &T,
-    ) -> Result<(), clickhouse::error::Error> {
+    fn finish_piece<T: Serialize>(&mut self, piece: &T) -> Result<(), clickhouse::error::Error> {
         if self.budget.is_none() {
             return Ok(());
         }
@@ -573,11 +575,16 @@ impl Charge {
             return Ok(());
         }
         let len = json_len(piece).map_err(budget_error)?;
+        self.hold_len(len)
+    }
+
+    fn hold_len(&mut self, len: usize) -> Result<(), clickhouse::error::Error> {
         let previous = self.open_piece.take().unwrap_or(0);
         self.release(previous);
         if let Err(error) = self.reserve(len) {
             if previous > 0 {
-                self.reserve(previous).map_err(|_| error)?;
+                self.reserve(previous)
+                    .map_err(|_| result_too_large())?;
             }
             self.open_piece = (previous > 0).then_some(previous);
             return Err(error);
@@ -965,7 +972,6 @@ mod budget_tests {
         .len();
         assert!(over_json > 12 * 1024);
     }
-
 
     #[test]
     fn the_funnel_entry_cap_cannot_fit_in_the_job_cap() {
