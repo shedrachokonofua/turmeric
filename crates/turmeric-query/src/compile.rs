@@ -390,7 +390,7 @@ impl CompiledTrends {
                 Ok(())
             })
             .await?;
-            charge.finish(&mut result)?;
+            charge.finish(&result)?;
             return Ok((
                 TrendsResult {
                     series: vec![result],
@@ -512,7 +512,9 @@ impl Charge {
         if count > 0 {
             added += 1;
         }
-        let len = json_len(series).map_err(budget_error)?.saturating_add(added);
+        let len = json_len(series)
+            .map_err(budget_error)?
+            .saturating_add(added);
         self.hold_len(len)
     }
 
@@ -546,7 +548,9 @@ impl Charge {
         if !cohort.values.is_empty() {
             added += 1;
         }
-        let len = json_len(cohort).map_err(budget_error)?.saturating_add(added);
+        let len = json_len(cohort)
+            .map_err(budget_error)?
+            .saturating_add(added);
         self.hold_len(len)
     }
 
@@ -583,8 +587,7 @@ impl Charge {
         self.release(previous);
         if let Err(error) = self.reserve(len) {
             if previous > 0 {
-                self.reserve(previous)
-                    .map_err(|_| result_too_large())?;
+                self.reserve(previous).map_err(|_| result_too_large())?;
             }
             self.open_piece = (previous > 0).then_some(previous);
             return Err(error);
