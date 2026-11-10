@@ -597,6 +597,20 @@ async fn assignment_is_idempotent_and_order_does_not_change_semantics() {
         .resolve_effective_access(&principal, f.project)
         .await
         .expect("resolve forward order");
+    let seqs: Vec<(i64, Uuid, String)> = sqlx::query_as(
+        "SELECT sequence, policy_id, action FROM access_policy_bindings
+         WHERE project_id = $1 AND subject_type = 'member' AND subject_id = $2
+         ORDER BY sequence",
+    )
+    .bind(f.project)
+    .bind(f.member)
+    .fetch_all(f.control.pool())
+    .await
+    .expect("binding sequence debug");
+    eprintln!(
+        "idempotence debug: member={} after_first={:?} forward={:?} seqs={seqs:?}",
+        f.member, after_first.authority, forward.authority
+    );
     assert_eq!(
         forward.authority.revision,
         after_first.authority.revision + 1
