@@ -19,8 +19,10 @@
 //! [`Retention`] budget. A matching retry re-normalizes its own body against
 //! that projection; the normalized channels and payload are never retained.
 //! Eviction drops the adapter's copy only: while the evaluator still retains
-//! the request's decision, the retry rebuilds the same projection from it and
-//! is admitted again, so byte pressure never turns it into a conflict.
+//! the request's decision, the retry recovers the accepted or final-rejected
+//! projection without admitting again, so byte pressure never turns it into a
+//! conflict. An interrupted preparation resumes the degradation ladder; a
+//! plain new admission happens after that decision expires too.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -136,11 +138,13 @@ impl Adapter {
     /// record timestamps and reasons; a changed logical payload is a
     /// conflict.
     ///
-    /// Eviction ends the adapter's copy, not the projection: while the
-    /// evaluator still retains this request's decision (its own 48 h window),
-    /// the retry is admitted again with the charge set that decision named,
-    /// so byte pressure cannot turn an admitted batch into a conflict. Once
-    /// that decision is gone too, the retry is a plain new admission.
+    /// Eviction ends the adapter's copy, not the evaluator's decision: while
+    /// the evaluator still retains this request's decision (its own 48 h
+    /// window), the retry recovers the accepted or final-rejected projection
+    /// without admitting again, so byte pressure cannot turn an admitted batch
+    /// into a conflict or re-decide a rejection. An interrupted preparation
+    /// resumes the degradation ladder; once the evaluator's decision is gone
+    /// too, the retry is a plain new admission.
     pub async fn prepare(
         &self,
         project: Uuid,

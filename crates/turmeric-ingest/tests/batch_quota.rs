@@ -1153,11 +1153,11 @@ async fn a_request_decision_expires_at_48_hours() {
 }
 
 #[tokio::test]
-async fn byte_eviction_makes_a_matching_retry_a_new_admission() {
+async fn byte_eviction_recovers_the_evaluators_finished_decision() {
     let start: DateTime<Utc> = "2026-10-27T12:00:00Z".parse().unwrap();
     let clock = Arc::new(Time(AtomicI64::new(start.timestamp())));
     let evaluator = Arc::new(Evaluator::new(Arc::new(events_limited()), clock.clone()));
-    let retention = retention(4096);
+    let retention = retention(DEFAULT_RETENTION);
     let adapter = Adapter::new(evaluator.clone(), clock.clone(), retention.clone());
     let project = Uuid::new_v4();
     let id = Uuid::new_v4();
@@ -1174,34 +1174,14 @@ async fn byte_eviction_makes_a_matching_retry_a_new_admission() {
     assert_eq!(first.decision(), Decision::Accepted);
     let key = turmeric_ingest::retention::Key::batch(project, "p", "b");
     assert!(retention.batch(&key, start).is_some());
-    for n in 0..8 {
-        adapter
-            .prepare(
-                project,
-                validated(
-                    "p",
-                    &format!("other-{n}"),
-                    Uuid::new_v4(),
-                    "a",
-                    start,
-                    start,
-                    1,
-                ),
-                RequestFacts::default(),
-                start,
-                65536,
-            )
-            .await
-            .unwrap();
-    }
-    assert!(
-        retention.batch(&key, start).is_none(),
-        "byte pressure evicts the first request"
-    );
-    assert!(retention.retained_bytes() <= retention.capacity());
-    // Eviction drops the adapter's copy; the retry is admitted again with the
-    // charge set the evaluator still retains, so one logical record keeps one
-    // charge.
+    // Drop the adapter's metadata while the evaluator keeps the request
+    // decision and its reservation.
+    retention.shrink(0, start);
+    assert!(retention.batch(&key, start).is_none());
+    assert_eq!(retention.retained_bytes(), 0);
+    // Eviction drops only the adapter's copy; the retry recovers the
+    // evaluator's finished decision instead of admitting again, so one
+    // logical record keeps one charge.
     let retry = adapter
         .prepare(
             project,
