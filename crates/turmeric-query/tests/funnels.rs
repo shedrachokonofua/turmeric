@@ -2450,11 +2450,30 @@ async fn real_clickhouse_strict_nested_window_and_history() {
     let (project, reader) = provision(&admin, &url, "funnel-strict-nested").await;
     let none = json!({});
     let mut rows = Vec::new();
-    for (offset, name) in [0, 1, 2, 3, 4, 5].into_iter().zip(["A", "B", "A", "B", "A", "C"]) {
-        rows.push(seeded(&project, "inner", offset, name, offset as i64, &none, &none));
+    for (offset, name) in [0, 1, 2, 3, 4, 5]
+        .into_iter()
+        .zip(["A", "B", "A", "B", "A", "C"])
+    {
+        rows.push(seeded(
+            &project,
+            "inner",
+            offset,
+            name,
+            offset as i64,
+            &none,
+            &none,
+        ));
     }
     for (offset, name) in [0, 1, 2, 3].into_iter().zip(["A", "A", "A", "B"]) {
-        rows.push(seeded(&project, "triple", 10 + offset, name, offset as i64, &none, &none));
+        rows.push(seeded(
+            &project,
+            "triple",
+            10 + offset,
+            name,
+            offset as i64,
+            &none,
+            &none,
+        ));
     }
     rows.push(seeded(&project, "at59", 20, "A", 0, &none, &none));
     rows.push(seeded(&project, "at59", 21, "B", 59, &none, &none));
