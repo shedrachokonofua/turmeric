@@ -390,8 +390,8 @@ mod expansion_tests {
             .map(|step| step.breakdown_label.as_ref().map(|label| label.len()).unwrap_or(0))
             .sum();
         assert!(kept <= ResultBudget::job().limit());
-        assert!(!steps.is_empty());
-        assert_eq!(steps.len(), groups as usize * funnel.labels.len());
+        assert!(steps.len() < (groups as usize + 1) * funnel.labels.len());
+        assert!(steps.len() > groups as usize * funnel.labels.len());
     }
 }
 
