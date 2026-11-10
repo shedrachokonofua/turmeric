@@ -1147,8 +1147,10 @@ fn strict_chain_sql(
     let extra = usize::from(held) + usize::from(event_breakdown) + exclusions.len();
     // The mapped event keeps its ordinal so the next event can require
     // exact contiguity. The sentinel is appended after the sort.
-    let tail = (1..=2 + extra)
-        .map(|field| format!("tupleElement(event, {field})"))
+    let tail = std::iter::once("tupleElement(event, 1)".to_owned())
+        .chain(std::iter::once("tupleElement(event, 2)".to_owned()))
+        .chain(std::iter::once("tupleElement(event, 3)".to_owned()))
+        .chain((4..=3 + extra).map(|field| format!("tupleElement(event, {field})")))
         .collect::<Vec<_>>()
         .join(", ");
     let flags = format!(
