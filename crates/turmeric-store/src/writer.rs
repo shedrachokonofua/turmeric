@@ -591,16 +591,6 @@ pub async fn store(
             let (batch, retention) = decode!(IngestedBatch);
             match insert_batch(client, &batch, &token, retention.retention_days).await {
                 Ok(()) => {
-                    // The event rows are durable. Advance the mark before the
-                    // identity work and before the ack, so a crash retries the
-                    // batch (deduped) and the mark again rather than leaving a
-                    // stored row invisible to the cache.
-                    advance_mark(
-                        settings,
-                        &batch.project_id,
-                        turmeric_control::DataMark::Events,
-                    )
-                    .await?;
                     let wrote_identity = crate::identity::process(
                         client,
                         settings.projects.pool(),
@@ -610,7 +600,18 @@ pub async fn store(
                         &settings.metrics,
                     )
                     .await?;
+                    // An ordinary event batch does not take a Postgres round
+                    // trip: the cache entry expires, which is what bounds a
+                    // result the batch would change. A mapping write is the
+                    // change a dictionary reload exposes, so both marks move
+                    // before the ack and a redelivery retries them.
                     if wrote_identity {
+                        advance_mark(
+                            settings,
+                            &batch.project_id,
+                            turmeric_control::DataMark::Events,
+                        )
+                        .await?;
                         advance_mark(
                             settings,
                             &batch.project_id,
