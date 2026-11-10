@@ -2524,6 +2524,63 @@ async fn real_clickhouse_strict_nested_window_and_history() {
     // and `triple` also reach B inside the window.
     assert_eq!(persons(&run(&window, &project, &reader).await), [5, 3]);
 
+    let (fork_project, fork_reader) = provision(&admin, &url, "funnel-strict-fork").await;
+    let mut fork = Vec::new();
+    for (offset, name) in [0, 1, 2, 3, 4].into_iter().zip(["A", "A", "A", "A", "B"]) {
+        fork.push(seeded(
+            &fork_project,
+            "quad",
+            offset,
+            name,
+            offset as i64,
+            &none,
+            &none,
+        ));
+    }
+    for (offset, name) in [0, 1, 2, 3, 4, 5, 6]
+        .into_iter()
+        .zip(["A", "B", "A", "B", "A", "B", "C"])
+    {
+        fork.push(seeded(
+            &fork_project,
+            "shared",
+            10 + offset,
+            name,
+            offset as i64,
+            &none,
+            &none,
+        ));
+    }
+    seed(&admin, &fork).await;
+    let quad = funnel_document(
+        event_steps(&["A", "A", "A", "B"]),
+        "strict",
+        1,
+        "minute",
+        SINCE,
+        UNTIL,
+        json!({}),
+    );
+    // Events 2-5 are the contiguous conversion. The opening A is not in it.
+    assert_eq!(
+        persons(&run(&quad, &fork_project, &fork_reader).await),
+        [1, 1, 1, 1]
+    );
+    let shared = funnel_document(
+        event_steps(&["A", "B", "A", "B", "C"]),
+        "strict",
+        1,
+        "minute",
+        SINCE,
+        UNTIL,
+        json!({}),
+    );
+    // Events 3-7 are the contiguous conversion. The opening A,B fails.
+    assert_eq!(
+        persons(&run(&shared, &fork_project, &fork_reader).await),
+        [1, 1, 1, 1, 1]
+    );
+
     let (heavy_project, heavy_reader) = provision(&admin, &url, "funnel-strict-rows").await;
     let events = 2_000_u128;
     let mut heavy = Vec::with_capacity(events as usize);

@@ -1208,16 +1208,17 @@ fn exclusion_tail(exclusions: &[ExclusionQuery]) -> String {
     (0..exclusions.len()).map(|_| ", 0").collect()
 }
 
-/// Open chains are parallel arrays, at most one per step. A later event
-/// extends the earliest chain it follows immediately, inside that chain's
-/// window. Chains that ended earlier and are now behind this event close.
-/// An unused entry opens a new level-1 chain. One event fills one position.
+/// Open chains are parallel arrays, one per level. Every chain ends on the
+/// previous event: strict order admits no earlier open end. This event
+/// extends each chain whose next step it matches, and an entry it did not
+/// use that way starts level 1. A chain it does not extend closes. The
+/// person keeps the farthest chain and, on a tie, the earliest entry.
 fn strict_level_transition(steps: usize, held: bool, event_breakdown: bool) -> String {
     let ordinal = "tupleElement(event, 1)";
     let ts = "tupleElement(event, 2)";
     let flags = "tupleElement(event, 3)";
     let held_expr = if held {
-        "tupleElement(event, 4)".to_owned()
+        "CAST(tupleElement(event, 4) AS String)".to_owned()
     } else {
         "''".to_owned()
     };
@@ -1227,75 +1228,75 @@ fn strict_level_transition(steps: usize, held: bool, event_breakdown: bool) -> S
     } else {
         "''".to_owned()
     };
-    // `if` evaluates both arms, and arrayElement of an empty array at 0
-    // errors. The index is therefore at least 1, and every use is gated by
-    // `extended` so a miss does not read a chain.
-    let extend_at = format!(
-        "arrayFirstIndex(i -> arrayElement({flags}, toUInt32(arrayElement(state.1, i) + 1)) = 1 AND arrayElement(state.2, i) + 1 = {ordinal} AND {ts} < arrayElement(state.3, i) + {{funnel_window:UInt64}} + 1, range(1, length(state.1) + 1))"
+    // Every open chain ended on the previous event, so each is contiguous
+    // with this one. The window still belongs to that chain's own entry.
+    // `if` evaluates both arms, and an empty chain array has no slot 0, so
+    // the level read is clamped and then thrown away for a chain that does
+    // not extend.
+    let live = format!(
+        "arrayFilter(i -> arrayElement(state.1, i) < toUInt16({steps}) AND {ts} < arrayElement(state.3, i) + {{funnel_window:UInt64}} + 1 AND arrayElement({flags}, toUInt32(arrayElement(state.1, i) + 1)) = 1, range(1, length(state.1) + 1))"
     );
-    let at = format!("toUInt64(greatest({extend_at}, 1))");
-    let extended = format!("{extend_at} > 0");
-    let new_level = format!("toUInt16(arrayElement(state.1, {at}) + 1)");
+    let slot = "toUInt64(greatest(i, 1))";
+    let level_of = format!("toUInt16(arrayElement(state.1, {slot}) + 1)");
     let entry_flag = format!("arrayElement({flags}, 1) = 1");
-    // A finished chain and a chain whose window this event has already
-    // passed cannot extend, so they leave the open list. The best chain was
-    // copied first. Chains that ended strictly earlier than the chain this
-    // event extends are behind it and leave too. The extended chain itself
-    // stays: the next event is the first one that can pass it.
-    let keep = format!(
-        "arrayFilter(i -> arrayElement(state.1, i) < toUInt16({steps}) AND {ts} < arrayElement(state.3, i) + {{funnel_window:UInt64}} + 1 AND (NOT ({extended}) OR arrayElement(state.2, i) < arrayElement(state.2, {at})), range(1, length(state.1) + 1))"
+    // A chain this event extended is replaced by its longer form. Its old
+    // end is no longer open. An entry that extended some chain was consumed;
+    // an entry that extended nothing starts level 1.
+    let consumed = format!("arrayExists(i -> {level_of} = toUInt16(1), {live})");
+    let levels = format!(
+        "arrayPushBack(arrayMap(i -> {level_of}, {live}), if({entry_flag} AND NOT ({consumed}), toUInt16(1), toUInt16(0)))"
     );
-    let pick = |source: &str| format!("arrayMap(i -> arrayElement({source}, i), {keep})");
-    // The extension comes first and the new entry second, in every array.
-    // The unused action pushes a zero level so every array drops the same
-    // slot. One event can do both.
-    let level_slots = format!(
-        "arrayPushBack(if({extended}, arrayPushBack({kept}, {new_level}), {kept}), if({entry_flag}, toUInt16(1), toUInt16(0)))",
-        kept = pick("state.1"),
-    );
+    let unfiltered = levels;
+    let levels = format!("arrayFilter(level -> level > 0, {unfiltered})");
     let aligned = |slots: String| {
-        format!("arrayFilter((value, level) -> level > 0, {slots}, {level_slots})")
+        format!("arrayFilter((value, level) -> level > 0, {slots}, {unfiltered})")
     };
-    let levels = format!("arrayFilter(level -> level > 0, {level_slots})");
+    // The zero placeholders sit in the unused entry slot. Filtering by the
+    // unfiltered level list drops that slot from every array together.
     let ends = aligned(format!(
-        "arrayPushBack(if({extended}, arrayPushBack({kept}, {ordinal}), {kept}), if({entry_flag}, {ordinal}, toUInt64(0)))",
-        kept = pick("state.2"),
+        "arrayPushBack(arrayMap(i -> {ordinal}, {live}), if({entry_flag} AND NOT ({consumed}), {ordinal}, toUInt64(0)))"
     ));
     let entries = aligned(format!(
-        "arrayPushBack(if({extended}, arrayPushBack({kept}, arrayElement(state.3, {at})), {kept}), if({entry_flag}, {ts}, toUInt64(0)))",
-        kept = pick("state.3"),
+        "arrayPushBack(arrayMap(i -> arrayElement(state.3, {slot}), {live}), if({entry_flag} AND NOT ({consumed}), {ts}, toUInt64(0)))"
     ));
     let seconds = aligned(format!(
-        "arrayPushBack(if({extended}, arrayPushBack({kept}, arrayPushBack(arrayElement(state.4, {at}), {ts})), {kept}), if({entry_flag}, [{ts}], CAST([] AS Array(UInt64))))",
-        kept = pick("state.4"),
+        "arrayPushBack(arrayMap(i -> arrayPushBack(arrayElement(state.4, {slot}), {ts}), {live}), if({entry_flag} AND NOT ({consumed}), [{ts}], CAST([] AS Array(UInt64))))"
     ));
     let held_chains = format!(
         "CAST({slots} AS Array(Array(String)))",
         slots = aligned(format!(
-            "arrayPushBack(if({extended}, arrayPushBack({kept}, arrayPushBack(arrayElement(state.5, {at}), {held_expr})), {kept}), if({entry_flag}, [{held_expr}], CAST([] AS Array(String))))",
-            kept = pick("state.5"),
+            "arrayPushBack(arrayMap(i -> arrayPushBack(arrayElement(state.5, {slot}), {held_expr}), {live}), if({entry_flag} AND NOT ({consumed}), [{held_expr}], CAST([] AS Array(String))))"
         )),
     );
     let dimensions = aligned(format!(
-        "arrayPushBack(if({extended}, arrayPushBack({kept}, arrayElement(state.6, {at})), {kept}), if({entry_flag}, {dimension_expr}, ''))",
-        kept = pick("state.6"),
+        "arrayPushBack(arrayMap(i -> arrayElement(state.6, {slot}), {live}), if({entry_flag} AND NOT ({consumed}), {dimension_expr}, ''))"
     ));
-    let grown = format!("{new_level} > state.7 OR ({new_level} = state.7 AND {new_level} > 0 AND arrayElement(state.3, {at}) < state.8)");
-    let started = format!("{entry_flag} AND (toUInt16(1) > state.7 OR (state.7 = 1 AND {ts} < state.8))");
+    // The farthest extended chain wins. On a tie, the earlier entry does.
+    // A brand-new entry wins only when nothing farther is open and it is
+    // earlier than the stored level-1 chain.
+    let best_at = format!(
+        "arrayFirstIndex(i -> {level_of} > state.7 OR ({level_of} = state.7 AND arrayElement(state.3, {slot}) < state.8), {live})"
+    );
+    let best_slot = format!("toUInt64(greatest({best_at}, 1))");
+    let improved = format!("{best_at} > 0");
+    let best_level_of = format!("toUInt16(arrayElement(state.1, {best_slot}) + 1)");
+    let started = format!(
+        "{entry_flag} AND NOT ({consumed}) AND (toUInt16(1) > state.7 OR (state.7 = toUInt16(1) AND {ts} < state.8))"
+    );
     let best_level = format!(
-        "if({extended} AND ({grown}), {new_level}, if({started}, toUInt16(1), state.7))"
+        "if({improved}, {best_level_of}, if({started}, toUInt16(1), state.7))"
     );
     let best_entry = format!(
-        "if({extended} AND ({grown}), arrayElement(state.3, {at}), if({started}, {ts}, state.8))"
+        "if({improved}, arrayElement(state.3, {best_slot}), if({started}, {ts}, state.8))"
     );
     let best_seconds = format!(
-        "if({extended} AND ({grown}), arrayPushBack(arrayElement(state.4, {at}), {ts}), if({started}, [{ts}], state.9))"
+        "if({improved}, arrayPushBack(arrayElement(state.4, {best_slot}), {ts}), if({started}, [{ts}], state.9))"
     );
     let best_held = format!(
-        "CAST(if({extended} AND ({grown}), arrayPushBack(arrayElement(state.5, {at}), {held_expr}), if({started}, [{held_expr}], state.10)) AS Array(String))"
+        "CAST(if({improved}, arrayPushBack(arrayElement(state.5, {best_slot}), {held_expr}), if({started}, [{held_expr}], state.10)) AS Array(String))"
     );
     let best_dimension = format!(
-        "if({extended} AND ({grown}), arrayElement(state.6, {at}), if({started}, {dimension_expr}, state.11))"
+        "if({improved}, arrayElement(state.6, {best_slot}), if({started}, {dimension_expr}, state.11))"
     );
     format!(
         "if(length({flags}) = 0 AND length(state.1) = 0, state, tuple({levels}, {ends}, {entries}, {seconds}, {held_chains}, {dimensions}, {best_level}, {best_entry}, {best_seconds}, {best_held}, {best_dimension}))"

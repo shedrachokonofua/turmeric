@@ -1993,13 +1993,16 @@ no native surface yet; a native descriptor never weakens or widens it.
   start an attempt and the farthest reached level wins per person. `strict`
   walks each person's events once in canonical order (whole second, then the
   lowest matching step index, then UUID) and keeps the earliest open end of
-  every level. An entry starts level 1. A later event extends level `k` when
-  it matches step `k + 1`, it is the immediately following event, and its
-  whole second is inside that level's entry window `[entry, entry + W)`.
+  every level. An entry starts level 1. A later event extends every open
+  chain whose next step it matches, when it is the immediately following
+  event and its whole second is inside that chain's entry window
+  `[entry, entry + W)`.
   Extending consumes the event, so it fills one position even when an earlier
-  step's predicate also matches. An event that is not the next step closes
-  the chain it follows; an earlier open chain remains, so a contiguous match
-  that starts inside a failed attempt can still finish. The person keeps the
+  step's predicate also matches. An event that is not the next step of a
+  chain closes that chain. A chain that started inside the failed attempt
+  stays open while later events extend it, so that contiguous match can
+  still finish.
+  The person keeps the
   farthest chain and, on a tie, the chain with the earliest entry. A repeated
   label is a step like any other: `[A, B, A, B, A, C]` against `[A, B, A, C]`
   converts on the chain that starts at the second `A`, and `[A, A, A, B]`
