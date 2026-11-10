@@ -335,6 +335,8 @@ fn dimension_label(dimension: &BreakdownDimension) -> String {
 #[cfg(test)]
 mod expansion_tests {
     use super::*;
+    use crate::is_result_too_large;
+    use serde_json::json;
 
     #[test]
     fn a_funnel_stops_expanding_when_the_next_step_does_not_fit() {
@@ -389,7 +391,7 @@ mod expansion_tests {
             .sum();
         assert!(kept <= ResultBudget::job().limit());
         assert!(!steps.is_empty());
-        assert!(groups * funnel.labels.len() > steps.len());
+        assert!(groups as usize * funnel.labels.len() > steps.len());
     }
 }
 

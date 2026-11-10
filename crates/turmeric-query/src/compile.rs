@@ -737,7 +737,10 @@ mod budget_tests {
         assert!(len < ResultBudget::job().limit());
         assert!(len < dimension.len() * 600);
         assert_eq!(account("{\"series\":[", "]}", &[series]), len);
-        assert_eq!(charge(&result, ResultBudget::job().limit()).unwrap(), len);
+        assert_eq!(
+            charge(&QueryResult::Trends(result), ResultBudget::job().limit()).unwrap(),
+            len
+        );
     }
 
     #[test]
