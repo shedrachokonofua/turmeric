@@ -106,7 +106,18 @@ fn unknown_column_namespaces_and_names_are_rejected() {
 
 #[test]
 fn unknown_key_namespaces_and_empty_keys_are_rejected() {
-    for selector in ["email", "properties.email", "event.", "event.a\0b"] {
+    for selector in ["email", "properties.email"] {
+        let mut document = valid();
+        document["hidden_keys"] = json!([selector]);
+        assert!(
+            matches!(
+                PolicyDocument::parse_value(document),
+                Err(PolicyError::Json(_))
+            ),
+            "{selector:?} must be rejected as an unknown namespace"
+        );
+    }
+    for selector in ["event.", "event.a\0b"] {
         let mut document = valid();
         document["hidden_keys"] = json!([selector]);
         assert!(
@@ -114,7 +125,7 @@ fn unknown_key_namespaces_and_empty_keys_are_rejected() {
                 PolicyDocument::parse_value(document),
                 Err(PolicyError::Invalid { .. })
             ),
-            "{selector:?} must be rejected"
+            "{selector:?} must be rejected as an invalid key"
         );
     }
 }

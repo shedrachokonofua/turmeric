@@ -161,19 +161,15 @@ impl FromStr for KeySelector {
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         if let Some(key) = value.strip_prefix("event.") {
-            check_key(key)?;
             return Ok(Self::Event(key.to_owned()));
         }
         if let Some(key) = value.strip_prefix("person.") {
-            check_key(key)?;
             return Ok(Self::Person(key.to_owned()));
         }
         if let Some(rest) = value.strip_prefix("group.") {
             let (group_type, key) = rest.split_once('.').ok_or_else(|| PolicyError::Invalid {
                 detail: format!("group selector {value:?} must be group.<group_type>.<key>"),
             })?;
-            check_key(group_type)?;
-            check_key(key)?;
             return Ok(Self::Group {
                 group_type: group_type.to_owned(),
                 key: key.to_owned(),
@@ -221,11 +217,6 @@ fn check_key(key: &str) -> Result<(), PolicyError> {
     if key.contains('\0') {
         return Err(PolicyError::Invalid {
             detail: "selector keys must not contain NUL".to_owned(),
-        });
-    }
-    if key.starts_with(DERIVED_PREFIX) {
-        return Err(PolicyError::Unsupported {
-            feature: "derived property selectors; policies address raw JSON keys only".to_owned(),
         });
     }
     Ok(())
@@ -311,6 +302,13 @@ impl PolicyDocument {
                         .to_owned(),
                 });
             }
+            check_key(key.key())?;
+            if key.key().starts_with(DERIVED_PREFIX) {
+                return Err(PolicyError::Unsupported {
+                    feature: "derived property selectors; policies address raw JSON keys only"
+                        .to_owned(),
+                });
+            }
             if !keys.insert(key.clone()) {
                 return Err(PolicyError::Invalid {
                     detail: format!("duplicate hidden key {key:?}"),
@@ -331,6 +329,12 @@ impl PolicyDocument {
                 });
             }
             check_key(&filter.key)?;
+            if filter.key.starts_with(DERIVED_PREFIX) {
+                return Err(PolicyError::Unsupported {
+                    feature: "derived property selectors; policies address raw JSON keys only"
+                        .to_owned(),
+                });
+            }
             check_filter(filter)?;
         }
         Ok(())

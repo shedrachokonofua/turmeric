@@ -1346,4 +1346,3 @@ async fn migrations_repeat_preserve_rows_and_checksums() {
         .await
         .expect_err("bindings are append-only");
 }
-
