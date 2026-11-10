@@ -180,7 +180,7 @@ fn single_statement(sql: &str) -> bool {
             continue;
         }
         if let Some(mark) = quote {
-            if byte == b'\\' && mark != b']' {
+            if byte == b'\\' {
                 index = (index + 2).min(bytes.len());
                 continue;
             }
@@ -195,10 +195,7 @@ fn single_statement(sql: &str) -> bool {
                 quote = Some(byte);
                 index += 1;
             }
-            b'[' => {
-                quote = Some(b']');
-                index += 1;
-            }
+            b'[' | b']' => index += 1,
             b'$' => {
                 let rest = &bytes[index..];
                 let end = rest[1..]
