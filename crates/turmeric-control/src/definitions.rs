@@ -137,7 +137,7 @@ impl Control {
             },
         )
         .await?;
-        crate::data_marks::advance_mark(&mut tx, project, crate::DataMark::Definitions).await?;
+
         tx.commit().await?;
         Ok(Definition {
             id,
@@ -177,7 +177,7 @@ impl Control {
             },
         )
         .await?;
-        crate::data_marks::advance_mark(&mut tx, project, crate::DataMark::Definitions).await?;
+
         tx.commit().await?;
         Ok(())
     }

@@ -2135,14 +2135,16 @@ no native surface yet; a native descriptor never weakens or widens it.
   definition does not change the key. Virtual events and actions share the
   `virtual-events` version; a derived name carries both its property-rule
   and lookup-table version when both exist.
-  The data mark is `project_data_marks`: four monotonic generations,
-  `events`, `identity`, `definitions` and `settings`, absent meaning zero.
-  `events` advances after an event insert is durable and before the ingest
-  message is acked, including an event older than every event already
-  stored. `identity` advances only when a person-mapping row is written.
-  `definitions` advances in the same transaction as a definition put or
-  delete. `settings` advances when project settings are replaced, timezone
-  included. Each advance notifies `turmeric_data_marks` with the project
+  The data mark is `project_data_marks`: monotonic generations `events`,
+  `identity` and `settings`, absent meaning zero. `definitions` is reserved
+  and stays zero: a definition's own version is already in the key, so a
+  put or delete of one the insight does not name leaves a hit in place,
+  and one it names changes the key. `events` advances after an event
+  insert is durable and before the ingest message is acked, including an
+  event older than every event already stored. `identity` advances only
+  when a person-mapping row is written. `settings` advances when project
+  settings are replaced, timezone included. Each advance notifies
+  `turmeric_data_marks` with the project
   id; the process drops that project's entries, and a lookup also misses
   when the stored generations differ, so a lost notification cannot serve
   a stale result. Erasure of events or identity (item 132) advances the
