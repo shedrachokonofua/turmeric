@@ -1,9 +1,10 @@
 // Event funnel compilation. All modes resolve identity and reuse guarded
 // sources, typed filters and the shared definition expansion. Ordered uses
-// windowFunnel. Strict keeps the earliest end of every level: an entry starts
-// level 1, and a later event extends the earliest still-open end of the
-// previous level when it is the next contiguous event and inside that entry's
-// window. Unordered matches a step prefix inside one conversion window.
+// windowFunnel. Strict keeps at most one open chain per level: an entry
+// starts level 1, and a later event extends the earliest chain it follows
+// immediately, inside that chain's window. The event also opens a new entry
+// when it matches step 1. Unordered matches a step prefix inside one
+// conversion window.
 // Exclusions, a held property, an event breakdown and conversion timing read
 // the same winning attempt.
 //
@@ -855,21 +856,24 @@ fn detailed_sql(
     sampling: Option<&crate::Sampling>,
     parameters: &mut Vec<(String, Parameter)>,
 ) -> Result<String, InsightError> {
-    // Sequential modes compare step matches by whole second and, inside one
-    // second, in step order: native windowFunnel does the same, so the
-    // projected match flags and `step_idx` define one canonical row order for
-    // the aggregate, the prefix window and the attempt partitions.
+    // Ordered compares step matches by whole second and, inside one second,
+    // in step order: native windowFunnel does the same, so the projected
+    // match flags and `step_idx` define one canonical row order.
     let order = match funnels.order {
         FunnelOrder::Unordered => "person, funnel_ts, uuid",
-        FunnelOrder::Ordered | FunnelOrder::Strict => "person, funnel_ts, step_idx, uuid",
+        FunnelOrder::Ordered => "person, funnel_ts, step_idx, uuid",
+        FunnelOrder::Strict => "person, step_ts, step_idx, uuid",
     };
     let mut columns = match funnels.order {
         FunnelOrder::Unordered => format!(
             "{identity} AS person, toDateTime(ts) AS funnel_ts, toUInt64(toUnixTimestamp(toDateTime(ts))) AS step_ts, uuid, event, properties, distinct_id, {columns}",
             columns = crate::materialized::PROJECTION
         ),
-        FunnelOrder::Ordered | FunnelOrder::Strict => format!(
+        FunnelOrder::Ordered => format!(
             "{identity} AS person, toDateTime(ts) AS funnel_ts, toUInt64(toUnixTimestamp(toDateTime(ts))) AS step_ts, uuid"
+        ),
+        FunnelOrder::Strict => format!(
+            "{identity} AS person, toUInt64(toUnixTimestamp(toDateTime(ts))) AS step_ts, uuid"
         ),
     };
     let matches = (1..=steps.len())
@@ -895,7 +899,8 @@ fn detailed_sql(
         columns.push_str(&format!(", ({}) AS x{}", exclusion.predicate, index + 1));
     }
     // Ordered matching ignores rows that match no step and no exclusion, so
-    // the scan can drop all others before the window passes.
+    // the scan can drop all others before the window passes. Strict keeps
+    // them: an unrelated event between two steps closes the chain.
     let matching = steps
         .iter()
         .map(|step| step.predicate.clone())
@@ -910,15 +915,27 @@ fn detailed_sql(
         "SELECT {columns}\nFROM {source}\nWHERE ts >= {since} AND ts < {until}{filters}{restrict}\nORDER BY {order}"
     );
     let rows = match funnels.order {
-        FunnelOrder::Ordered => {
-            ordered_rows(steps, exclusions, held.is_some(), event_dimension.is_some(), &scan)
-        }
-        FunnelOrder::Strict => {
-            strict_rows(steps, exclusions, held.is_some(), event_dimension.is_some(), &scan)
-        }
-        FunnelOrder::Unordered => {
-            unordered_rows(steps, exclusions, held.is_some(), event_dimension.is_some(), &scan)
-        }
+        FunnelOrder::Ordered => ordered_rows(
+            steps,
+            exclusions,
+            held.is_some(),
+            event_dimension.is_some(),
+            &scan,
+        ),
+        FunnelOrder::Strict => strict_rows(
+            steps,
+            exclusions,
+            held.is_some(),
+            event_dimension.is_some(),
+            &scan,
+        ),
+        FunnelOrder::Unordered => unordered_rows(
+            steps,
+            exclusions,
+            held.is_some(),
+            event_dimension.is_some(),
+            &scan,
+        ),
     };
     let attributed = attribute(funnels, identity, sampling, &rows, parameters)?;
     Ok(aggregate(&attributed, funnels, limit, parameters))
@@ -1120,14 +1137,15 @@ fn strict_event_scan(
     )
 }
 
-/// The winning strict chain of one person. One forward pass records the
-/// earliest end of every level. Level 1 is the earliest entry. A later event
-/// extends level `k` when it matches step `k + 1`, it is the next event after
-/// that level's earliest end, and it is inside that end's entry window. An
-/// event that also matches an earlier step still fills the level it extends.
-/// The kept chain is the farthest level and, on a tie, the earliest entry.
-/// `step_at[k]` is that chain's matched second, or zero when it was not
-/// reached. `hold_at` and `entry_dim` are present only when requested.
+/// The winning strict chain of one person. One forward pass keeps at most one
+/// open chain per level. An entry starts level 1, and an event that matches
+/// step 1 also opens a new entry. A later event extends the earliest chain it
+/// follows immediately, when it matches that chain's next step and it is
+/// inside that chain's entry window. An event that also matches an earlier
+/// step still fills the position of the chain it extends. The kept chain is
+/// the farthest level and, on a tie, the earliest entry. `step_at[k]` is that
+/// chain's matched second, or zero when it was not reached. `hold_at` and
+/// `entry_dim` are present only when requested.
 fn strict_chain_sql(
     steps: &[StepQuery],
     held: bool,
@@ -1208,11 +1226,10 @@ fn exclusion_tail(exclusions: &[ExclusionQuery]) -> String {
     (0..exclusions.len()).map(|_| ", 0").collect()
 }
 
-/// Open chains are parallel arrays, one per level. Every chain ends on the
-/// previous event: strict order admits no earlier open end. This event
-/// extends each chain whose next step it matches, and an entry it did not
-/// use that way starts level 1. A chain it does not extend closes. The
-/// person keeps the farthest chain and, on a tie, the earliest entry.
+/// Open chains are parallel arrays, at most one per step. A later event
+/// extends the earliest chain it follows immediately, inside that chain's
+/// window. Chains that ended earlier and are now behind this event close.
+/// An unused entry opens a new level-1 chain. One event fills one position.
 fn strict_level_transition(steps: usize, held: bool, event_breakdown: bool) -> String {
     let ordinal = "tupleElement(event, 1)";
     let ts = "tupleElement(event, 2)";
@@ -1228,75 +1245,75 @@ fn strict_level_transition(steps: usize, held: bool, event_breakdown: bool) -> S
     } else {
         "''".to_owned()
     };
-    // Every open chain ended on the previous event, so each is contiguous
-    // with this one. The window still belongs to that chain's own entry.
-    // `if` evaluates both arms, and an empty chain array has no slot 0, so
-    // the level read is clamped and then thrown away for a chain that does
-    // not extend.
-    let live = format!(
-        "arrayFilter(i -> arrayElement(state.1, i) < toUInt16({steps}) AND {ts} < arrayElement(state.3, i) + {{funnel_window:UInt64}} + 1 AND arrayElement({flags}, toUInt32(arrayElement(state.1, i) + 1)) = 1, range(1, length(state.1) + 1))"
+    // `if` evaluates both arms, and arrayElement of an empty array at 0
+    // errors. The index is therefore at least 1, and every use is gated by
+    // `extended` so a miss does not read a chain.
+    let extend_at = format!(
+        "arrayFirstIndex(i -> arrayElement({flags}, toUInt32(arrayElement(state.1, i) + 1)) = 1 AND arrayElement(state.2, i) + 1 = {ordinal} AND {ts} < arrayElement(state.3, i) + {{funnel_window:UInt64}} + 1, range(1, length(state.1) + 1))"
     );
-    let slot = "toUInt64(greatest(i, 1))";
-    let level_of = format!("toUInt16(arrayElement(state.1, {slot}) + 1)");
+    let at = format!("toUInt64(greatest({extend_at}, 1))");
+    let extended = format!("{extend_at} > 0");
+    let new_level = format!("toUInt16(arrayElement(state.1, {at}) + 1)");
     let entry_flag = format!("arrayElement({flags}, 1) = 1");
-    // A chain this event extended is replaced by its longer form. Its old
-    // end is no longer open. An entry that extended some chain was consumed;
-    // an entry that extended nothing starts level 1.
-    let consumed = format!("arrayExists(i -> {level_of} = toUInt16(1), {live})");
-    let levels = format!(
-        "arrayPushBack(arrayMap(i -> {level_of}, {live}), if({entry_flag} AND NOT ({consumed}), toUInt16(1), toUInt16(0)))"
+    // A finished chain and a chain whose window this event has already
+    // passed cannot extend, so they leave the open list. The best chain was
+    // copied first. Chains that ended strictly earlier than the chain this
+    // event extends are behind it and leave too. The extended chain itself
+    // stays: the next event is the first one that can pass it.
+    let keep = format!(
+        "arrayFilter(i -> arrayElement(state.1, i) < toUInt16({steps}) AND {ts} < arrayElement(state.3, i) + {{funnel_window:UInt64}} + 1 AND (NOT ({extended}) OR arrayElement(state.2, i) < arrayElement(state.2, {at})), range(1, length(state.1) + 1))"
     );
-    let unfiltered = levels;
-    let levels = format!("arrayFilter(level -> level > 0, {unfiltered})");
+    let pick = |source: &str| format!("arrayMap(i -> arrayElement({source}, i), {keep})");
+    // The extension comes first and the new entry second, in every array.
+    // The unused action pushes a zero level so every array drops the same
+    // slot. One event can do both.
+    let level_slots = format!(
+        "arrayPushBack(if({extended}, arrayPushBack({kept}, {new_level}), {kept}), if({entry_flag}, toUInt16(1), toUInt16(0)))",
+        kept = pick("state.1"),
+    );
     let aligned = |slots: String| {
-        format!("arrayFilter((value, level) -> level > 0, {slots}, {unfiltered})")
+        format!("arrayFilter((value, level) -> level > 0, {slots}, {level_slots})")
     };
-    // The zero placeholders sit in the unused entry slot. Filtering by the
-    // unfiltered level list drops that slot from every array together.
+    let levels = format!("arrayFilter(level -> level > 0, {level_slots})");
     let ends = aligned(format!(
-        "arrayPushBack(arrayMap(i -> {ordinal}, {live}), if({entry_flag} AND NOT ({consumed}), {ordinal}, toUInt64(0)))"
+        "arrayPushBack(if({extended}, arrayPushBack({kept}, {ordinal}), {kept}), if({entry_flag}, {ordinal}, toUInt64(0)))",
+        kept = pick("state.2"),
     ));
     let entries = aligned(format!(
-        "arrayPushBack(arrayMap(i -> arrayElement(state.3, {slot}), {live}), if({entry_flag} AND NOT ({consumed}), {ts}, toUInt64(0)))"
+        "arrayPushBack(if({extended}, arrayPushBack({kept}, arrayElement(state.3, {at})), {kept}), if({entry_flag}, {ts}, toUInt64(0)))",
+        kept = pick("state.3"),
     ));
     let seconds = aligned(format!(
-        "arrayPushBack(arrayMap(i -> arrayPushBack(arrayElement(state.4, {slot}), {ts}), {live}), if({entry_flag} AND NOT ({consumed}), [{ts}], CAST([] AS Array(UInt64))))"
+        "arrayPushBack(if({extended}, arrayPushBack({kept}, arrayPushBack(arrayElement(state.4, {at}), {ts})), {kept}), if({entry_flag}, [{ts}], CAST([] AS Array(UInt64))))",
+        kept = pick("state.4"),
     ));
     let held_chains = format!(
         "CAST({slots} AS Array(Array(String)))",
         slots = aligned(format!(
-            "arrayPushBack(arrayMap(i -> arrayPushBack(arrayElement(state.5, {slot}), {held_expr}), {live}), if({entry_flag} AND NOT ({consumed}), [{held_expr}], CAST([] AS Array(String))))"
+            "arrayPushBack(if({extended}, arrayPushBack({kept}, arrayPushBack(arrayElement(state.5, {at}), {held_expr})), {kept}), if({entry_flag}, [{held_expr}], CAST([] AS Array(String))))",
+            kept = pick("state.5"),
         )),
     );
     let dimensions = aligned(format!(
-        "arrayPushBack(arrayMap(i -> arrayElement(state.6, {slot}), {live}), if({entry_flag} AND NOT ({consumed}), {dimension_expr}, ''))"
+        "arrayPushBack(if({extended}, arrayPushBack({kept}, arrayElement(state.6, {at})), {kept}), if({entry_flag}, {dimension_expr}, ''))",
+        kept = pick("state.6"),
     ));
-    // The farthest extended chain wins. On a tie, the earlier entry does.
-    // A brand-new entry wins only when nothing farther is open and it is
-    // earlier than the stored level-1 chain.
-    let best_at = format!(
-        "arrayFirstIndex(i -> {level_of} > state.7 OR ({level_of} = state.7 AND arrayElement(state.3, {slot}) < state.8), {live})"
-    );
-    let best_slot = format!("toUInt64(greatest({best_at}, 1))");
-    let improved = format!("{best_at} > 0");
-    let best_level_of = format!("toUInt16(arrayElement(state.1, {best_slot}) + 1)");
-    let started = format!(
-        "{entry_flag} AND NOT ({consumed}) AND (toUInt16(1) > state.7 OR (state.7 = toUInt16(1) AND {ts} < state.8))"
-    );
+    let grown = format!("{new_level} > state.7 OR ({new_level} = state.7 AND {new_level} > 0 AND arrayElement(state.3, {at}) < state.8)");
+    let started = format!("{entry_flag} AND (toUInt16(1) > state.7 OR (state.7 = 1 AND {ts} < state.8))");
     let best_level = format!(
-        "if({improved}, {best_level_of}, if({started}, toUInt16(1), state.7))"
+        "if({extended} AND ({grown}), {new_level}, if({started}, toUInt16(1), state.7))"
     );
     let best_entry = format!(
-        "if({improved}, arrayElement(state.3, {best_slot}), if({started}, {ts}, state.8))"
+        "if({extended} AND ({grown}), arrayElement(state.3, {at}), if({started}, {ts}, state.8))"
     );
     let best_seconds = format!(
-        "if({improved}, arrayPushBack(arrayElement(state.4, {best_slot}), {ts}), if({started}, [{ts}], state.9))"
+        "if({extended} AND ({grown}), arrayPushBack(arrayElement(state.4, {at}), {ts}), if({started}, [{ts}], state.9))"
     );
     let best_held = format!(
-        "CAST(if({improved}, arrayPushBack(arrayElement(state.5, {best_slot}), {held_expr}), if({started}, [{held_expr}], state.10)) AS Array(String))"
+        "CAST(if({extended} AND ({grown}), arrayPushBack(arrayElement(state.5, {at}), {held_expr}), if({started}, [{held_expr}], state.10)) AS Array(String))"
     );
     let best_dimension = format!(
-        "if({improved}, arrayElement(state.6, {best_slot}), if({started}, {dimension_expr}, state.11))"
+        "if({extended} AND ({grown}), arrayElement(state.6, {at}), if({started}, {dimension_expr}, state.11))"
     );
     format!(
         "if(length({flags}) = 0 AND length(state.1) = 0, state, tuple({levels}, {ends}, {entries}, {seconds}, {held_chains}, {dimensions}, {best_level}, {best_entry}, {best_seconds}, {best_held}, {best_dimension}))"

@@ -1992,16 +1992,16 @@ no native surface yet; a native descriptor never weakens or widens it.
   mode, allowing intervening events and repeated occurrences. Each entry can
   start an attempt and the farthest reached level wins per person. `strict`
   walks each person's events once in canonical order (whole second, then the
-  lowest matching step index, then UUID) and keeps the earliest open end of
-  every level. An entry starts level 1. A later event extends every open
-  chain whose next step it matches, when it is the immediately following
-  event and its whole second is inside that chain's entry window
-  `[entry, entry + W)`.
-  Extending consumes the event, so it fills one position even when an earlier
-  step's predicate also matches. An event that is not the next step of a
-  chain closes that chain. A chain that started inside the failed attempt
-  stays open while later events extend it, so that contiguous match can
-  still finish.
+  lowest matching step index, then UUID) and keeps at most one open chain per
+  level. An entry starts level 1, and an event that matches step 1 also opens
+  a new level-1 chain. A later event extends the earliest open chain it
+  follows immediately, when it matches that chain's next step and its whole
+  second is inside that chain's entry window `[entry, entry + W)`.
+  Extending consumes the event for that chain, so it fills one position even
+  when an earlier step's predicate also matches. Chains that ended on an
+  earlier event close. A chain that started inside the failed attempt stays
+  open while later events extend it, so that contiguous match can still
+  finish.
   The person keeps the
   farthest chain and, on a tie, the chain with the earliest entry. A repeated
   label is a step like any other: `[A, B, A, B, A, C]` against `[A, B, A, C]`
@@ -2105,14 +2105,16 @@ no native surface yet; a native descriptor never weakens or widens it.
   the last matching occurrence before the next match, which identifies the
   latest-starting (shortest) attempt that completes there. A stale entry that
   never completes therefore supplies neither a timestamp nor a gap boundary.
-  Strict funnels keep one open end per level and extend the earliest end the
-  event follows immediately, inside that end's window. A chain an event does
-  not extend stays open until its window passes or a later event steps over
-  it. The kept attempt is the farthest level and, on a tie, the earliest
-  entry second. Its level, step timestamps, held values, dimension and
-  exclusion mask all come from that one chain. A repeated label, including a
-  repeated entry and an overlapping virtual or action predicate, is an
-  ordinary predicate match and still consumes a distinct occurrence.
+  Strict funnels keep at most one open chain per level. An event extends the
+  earliest chain it follows immediately, inside that chain's window, and also
+  opens a new entry when it matches step 1. A chain an event does not extend,
+  and one that ended on an earlier event, stays open until its window passes
+  or a later event steps over it. The kept attempt is the farthest level and,
+  on a tie, the earliest entry second. Its level, step timestamps, held
+  values, dimension and exclusion mask all come from that one chain. A
+  repeated label, including a repeated entry and an overlapping virtual or
+  action predicate, is an ordinary predicate match and still consumes a
+  distinct occurrence.
   Unordered funnels take the earliest event reaching the maximum prefix and,
   inside its half-open window, the earliest occurrence of each step, ordered
   by whole second and then UUID. Ordered and strict funnels measure from

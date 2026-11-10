@@ -2494,9 +2494,11 @@ async fn real_clickhouse_strict_nested_window_and_history() {
     );
     let nested = run(&nested, &project, &reader).await;
     // Five entrants. `inner`, `triple` and the 59-second pair reach B.
-    // Only `inner` finishes, three seconds after its winning entry.
-    assert_eq!(persons(&nested), [5, 3, 1, 1]);
-    close(nested.steps[3].average_time_seconds, 3.0);
+    // `inner` and `triple` both finish: `triple`'s second A extends its
+    // first A and its third A is the repeated step. `inner` finishes three
+    // seconds after the second A, which is the winning entry.
+    assert_eq!(persons(&nested), [5, 3, 2, 2]);
+    close(nested.steps[3].average_time_seconds, 2.5);
 
     let repeated = funnel_document(
         event_steps(&["A", "A", "B"]),
@@ -2526,6 +2528,9 @@ async fn real_clickhouse_strict_nested_window_and_history() {
 
     let (fork_project, fork_reader) = provision(&admin, &url, "funnel-strict-fork").await;
     let mut fork = Vec::new();
+    // A A A A B against [A, A, A, B]. Each A extends the earliest open chain
+    // and opens the next entry, so the first four events are the conversion
+    // and the last A is the open entry the B does not follow.
     for (offset, name) in [0, 1, 2, 3, 4].into_iter().zip(["A", "A", "A", "A", "B"]) {
         fork.push(seeded(
             &fork_project,
@@ -2537,6 +2542,9 @@ async fn real_clickhouse_strict_nested_window_and_history() {
             &none,
         ));
     }
+    // A B A B A B C against [A, B, A, B, C]. The first A,B is followed by A,
+    // which is not its next step, so that chain stops at B. The chain that
+    // starts on the second A converts.
     for (offset, name) in [0, 1, 2, 3, 4, 5, 6]
         .into_iter()
         .zip(["A", "B", "A", "B", "A", "B", "C"])
@@ -2551,6 +2559,19 @@ async fn real_clickhouse_strict_nested_window_and_history() {
             &none,
         ));
     }
+    // A B X B C against [A, B, C]. The first B is the only event that follows
+    // A, and X closes it. The later B,C is not a chain that started at A.
+    for (offset, name) in [0, 1, 2, 3, 4].into_iter().zip(["A", "B", "X", "B", "C"]) {
+        fork.push(seeded(
+            &fork_project,
+            "closed",
+            20 + offset,
+            name,
+            offset as i64,
+            &none,
+            &none,
+        ));
+    }
     seed(&admin, &fork).await;
     let quad = funnel_document(
         event_steps(&["A", "A", "A", "B"]),
@@ -2559,13 +2580,13 @@ async fn real_clickhouse_strict_nested_window_and_history() {
         "minute",
         SINCE,
         UNTIL,
-        json!({}),
+        json!({"time_to_convert": true}),
     );
-    // Events 2-5 are the contiguous conversion. The opening A is not in it.
-    assert_eq!(
-        persons(&run(&quad, &fork_project, &fork_reader).await),
-        [1, 1, 1, 1]
-    );
+    let quad = run(&quad, &fork_project, &fork_reader).await;
+    // `quad` converts from its first A, three seconds later. `shared` and
+    // `closed` enter and stop.
+    assert_eq!(persons(&quad), [3, 1, 1, 1]);
+    close(quad.steps[3].average_time_seconds, 3.0);
     let shared = funnel_document(
         event_steps(&["A", "B", "A", "B", "C"]),
         "strict",
@@ -2573,12 +2594,27 @@ async fn real_clickhouse_strict_nested_window_and_history() {
         "minute",
         SINCE,
         UNTIL,
+        json!({"time_to_convert": true}),
+    );
+    let shared = run(&shared, &fork_project, &fork_reader).await;
+    // `shared` converts from its second A. `quad` reaches the first B only.
+    // `closed` reaches B and stops there.
+    assert_eq!(persons(&shared), [3, 3, 1, 1, 1]);
+    close(shared.steps[4].average_time_seconds, 4.0);
+    let interrupted = funnel_document(
+        event_steps(&["A", "B", "C"]),
+        "strict",
+        1,
+        "minute",
+        SINCE,
+        UNTIL,
         json!({}),
     );
-    // Events 3-7 are the contiguous conversion. The opening A,B fails.
+    // `shared` has no contiguous A,B,C. `closed` stops at B because X sits
+    // between its first B and C.
     assert_eq!(
-        persons(&run(&shared, &fork_project, &fork_reader).await),
-        [1, 1, 1, 1, 1]
+        persons(&run(&interrupted, &fork_project, &fork_reader).await),
+        [3, 2, 0]
     );
 
     let (heavy_project, heavy_reader) = provision(&admin, &url, "funnel-strict-rows").await;
