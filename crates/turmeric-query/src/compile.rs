@@ -914,7 +914,7 @@ mod budget_tests {
         let dimension = "q".repeat(4 * 1024);
         let mut charge = Charge::new(Some(ResultBudget::new(12 * 1024)), "{\"series\":[", "]}");
         let mut series = Vec::new();
-        let mut shell = SeriesResult {
+        let shell = SeriesResult {
             index: 0,
             label: "view".into(),
             breakdown: Some(BreakdownDimension::Value {
