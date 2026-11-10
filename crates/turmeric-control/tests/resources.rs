@@ -415,8 +415,5 @@ async fn test_account_rules_survive_an_older_replica_replacing_settings() {
     )
     .await
     .unwrap();
-    assert_eq!(
-        c.settings(id).await.unwrap().test_account_filters,
-        filters
-    );
+    assert_eq!(c.settings(id).await.unwrap().test_account_filters, filters);
 }
