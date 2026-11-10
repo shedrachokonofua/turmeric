@@ -391,7 +391,7 @@ mod expansion_tests {
             .sum();
         assert!(kept <= ResultBudget::job().limit());
         assert!(!steps.is_empty());
-        assert!(groups as usize * funnel.labels.len() > steps.len());
+        assert_eq!(steps.len(), groups as usize * funnel.labels.len());
     }
 }
 
