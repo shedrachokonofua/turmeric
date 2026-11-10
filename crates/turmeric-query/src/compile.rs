@@ -297,9 +297,8 @@ impl CompiledTrends {
                     "m" => BreakdownDimension::Missing,
                     "o" => BreakdownDimension::Other,
                     raw => BreakdownDimension::Value {
-                        value: serde_json::from_str(&raw[1..]).map_err(|error| {
-                            clickhouse::error::Error::Custom(error.to_string())
-                        })?,
+                        value: serde_json::from_str(&raw[1..])
+                            .map_err(|error| clickhouse::error::Error::Custom(error.to_string()))?,
                     },
                 };
                 let index = if self.formula.is_some() {
@@ -699,11 +698,7 @@ mod budget_tests {
             sampling: sampling.clone(),
         };
         assert_eq!(
-            account(
-                "{\"intervals\":4,\"buckets\":[",
-                &suffix,
-                &[bucket]
-            ),
+            account("{\"intervals\":4,\"buckets\":[", &suffix, &[bucket]),
             serde_json::to_vec(&stickiness).unwrap().len()
         );
     }
