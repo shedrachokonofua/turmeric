@@ -409,12 +409,11 @@ impl Runner {
         let cache_key = self
             .cache_key(lease.project_id, &insight, &project.timezone, now)
             .await;
-        let executed = compiled.execute_cached(
+        let executed = compiled.execute_measured(
             &reader,
             Some(query_id.as_str()),
             None,
             Some(lease.expires_at),
-            cache_key.as_ref().map(|key| key.tag.as_str()),
         );
         tokio::pin!(executed);
         let mut renew_at = tokio::time::interval(heartbeat(self.lease_ttl));
@@ -431,9 +430,7 @@ impl Runner {
             }
         };
         match executed {
-            Ok(measured) => {
-                self.finish_measured(Ok(measured), cache_key)
-            }
+            Ok(measured) => self.finish_measured(Ok(measured), cache_key),
             Err(error) => {
                 // The guard refused a start after the lease deadline. The lease
                 // is gone, so the attempt ends as lost and records nothing more.
@@ -461,12 +458,10 @@ impl Runner {
                     )),
                 };
                 let cached = match &outcome {
-                    QueryOutcome::Succeeded(value) => {
-                        cache_key.cloned().map(|key| CachedResult {
-                            key,
-                            value: value.clone(),
-                        })
-                    }
+                    QueryOutcome::Succeeded(value) => cache_key.map(|key| CachedResult {
+                        key,
+                        value: value.clone(),
+                    }),
                     QueryOutcome::Failed(_) => None,
                 };
                 AttemptEnd::Finished(Finished {
@@ -678,6 +673,7 @@ struct Finished {
     cached: Option<CachedResult>,
 }
 
+#[derive(Clone)]
 struct CachedResult {
     key: turmeric_query::CacheKey,
     value: serde_json::Value,

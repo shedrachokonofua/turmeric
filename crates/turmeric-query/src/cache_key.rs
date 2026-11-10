@@ -4,20 +4,18 @@
 //! policy extends [`AccessContext`]; it does not build a second key. The
 //! digest covers the validated insight, so two sampling requests that round
 //! to the same `kept_slots` stay distinct while their `requested_factor`
-//! differs. A relative window resolves `now` to the start of its unit, so a
-//! result is not reused after that unit moves and is not recomputed on every
-//! submission inside it. An absolute window does not include `now`.
+//! differs. A relative window includes the exact `now` the compiler binds,
+//! because the window ends at that instant. An absolute window does not.
 
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, Datelike, TimeZone, Timelike, Utc};
-use chrono_tz::Tz;
+use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::{DateRange, Insight, RangeUnit, References};
+use crate::{DateRange, Insight, References};
 
 /// Bumped when a compiler change can alter a result the key would otherwise
 /// treat as the same query. The stored result is the `QueryResult` JSON, so
