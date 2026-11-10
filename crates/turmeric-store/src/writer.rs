@@ -706,10 +706,7 @@ mod tests {
         let generation = 1_700_000_000_000_000_000_i128;
         for name in &owned {
             assert!(owned_consumer(name, name));
-            assert!(owned_consumer(
-                &generation_consumer(name, generation),
-                name
-            ));
+            assert!(owned_consumer(&generation_consumer(name, generation), name));
             assert!(owned_consumer(&format!("{name}--1"), name));
         }
         let events = channel_consumer("ch", SubjectKind::Events);
