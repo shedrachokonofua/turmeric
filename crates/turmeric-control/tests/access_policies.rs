@@ -52,7 +52,7 @@ fn token_for(org: Uuid, actor: Actor, project: Option<Uuid>) -> NewApiToken {
     }
 }
 
-async fn project(control: &Control, org: Uuid, suffix: &str) -> Uuid {
+async fn make_project(control: &Control, org: Uuid, suffix: &str) -> Uuid {
     control
         .create_project(
             NewProject {
@@ -88,9 +88,9 @@ async fn fixture() -> Option<Fixture> {
         .await
         .expect("create other org")
         .id;
-    let project = project(&control, org, &suffix[..20]).await;
-    let other_project = project(&control, org, &suffix[20..40]).await;
-    let foreign_project = project(
+    let project = make_project(&control, org, &suffix[..20]).await;
+    let other_project = make_project(&control, org, &suffix[20..40]).await;
+    let foreign_project = make_project(
         &control,
         other_org,
         &format!("foreign-{}", &suffix[..12]),
