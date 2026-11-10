@@ -15,10 +15,11 @@ schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync"] }
 turmeric-chaccess = { path = "../turmeric-chaccess" }
 turmeric-control = { path = "../turmeric-control" }
 turmeric-store = { path = "../turmeric-store" }
-uuid.workspace = true
+
