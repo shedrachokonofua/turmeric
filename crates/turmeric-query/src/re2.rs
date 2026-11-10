@@ -240,12 +240,12 @@ pub(crate) fn match_bound(node: &Ast) -> (bool, u64) {
         Ast::Repetition(repetition) => {
             let (inner_empty, inner_min) = match_bound(&repetition.ast);
             let (min_count, count_empty) = match &repetition.op.kind {
-                RepetitionKind::ZeroOrOne | RepetitionKind::ZeroOrMore => (0, true),
+                RepetitionKind::ZeroOrOne | RepetitionKind::ZeroOrMore => (0_u64, true),
                 RepetitionKind::OneOrMore => (1, false),
                 RepetitionKind::Range(range) => match range {
-                    RepetitionRange::Exactly(count) => (*count, *count == 0),
-                    RepetitionRange::AtLeast(count) => (*count, *count == 0),
-                    RepetitionRange::Bounded(from, _) => (*from, *from == 0),
+                    RepetitionRange::Exactly(count) => (u64::from(*count), *count == 0),
+                    RepetitionRange::AtLeast(count) => (u64::from(*count), *count == 0),
+                    RepetitionRange::Bounded(from, _) => (u64::from(*from), *from == 0),
                 },
             };
             let empty = count_empty || (inner_empty && min_count > 0);
@@ -256,13 +256,15 @@ pub(crate) fn match_bound(node: &Ast) -> (bool, u64) {
             let (child_empty, child_min) = match_bound(child);
             (empty && child_empty, bytes.saturating_add(child_min))
         }),
-        Ast::Alternation(alternation) => alternation.asts.iter().fold(
-            (false, u64::MAX),
-            |(empty, bytes), child| {
-                let (child_empty, child_min) = match_bound(child);
-                (empty || child_empty, bytes.min(child_min))
-            },
-        ),
+        Ast::Alternation(alternation) => {
+            alternation
+                .asts
+                .iter()
+                .fold((false, u64::MAX), |(empty, bytes), child| {
+                    let (child_empty, child_min) = match_bound(child);
+                    (empty || child_empty, bytes.min(child_min))
+                })
+        }
     }
 }
 

@@ -322,7 +322,6 @@ fn a_saved_endpoint_name_past_the_byte_cap_is_refused() {
     );
 }
 
-
 #[test]
 fn saved_patterns_are_capped_at_the_project_limit() {
     // Every path applies every saved pattern, so a project over the cap is
@@ -582,9 +581,8 @@ fn validation_bounds_steps_rules_and_regexes_as_re2() {
     let empty_match = |alias: &str| json!({"pattern": "x*", "alias": alias});
     let whole = |refs: usize| json!({"pattern": "(.*)", "alias": "\\0".repeat(refs)});
     let vertical_tab = "\u{000B}".repeat(4);
-    let re2_space = |alias: &str| {
-        json!({"pattern": r"[^\x00-\x0A\x0C-\u{FFFF}\s]", "alias": alias})
-    };
+    let re2_space =
+        |alias: &str| json!({"pattern": r"[^\x00-\x0A\x0C-\u{FFFF}\s]", "alias": alias});
     assert_eq!(chain(json!([dot(&"A".repeat(63))])), "valid");
     assert_eq!(chain(json!([dot(&"A".repeat(64))])), "path-expansion");
     assert_eq!(chain(json!([dot(&"A".repeat(1024))])), "path-expansion");
