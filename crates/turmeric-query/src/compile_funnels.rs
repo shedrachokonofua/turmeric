@@ -1239,10 +1239,11 @@ fn strict_level_transition(steps: usize, held: bool, event_breakdown: bool) -> S
     let entry_flag = format!("arrayElement({flags}, 1) = 1 AND NOT ({extended})");
     // A finished chain and a chain whose window this event has already
     // passed cannot extend, so they leave the open list. The best chain was
-    // copied first. While an event extends a chain, every chain it stepped
-    // over leaves too.
+    // copied first. Chains that ended strictly earlier than the chain this
+    // event extends are behind it and leave too. The extended chain itself
+    // stays: the next event is the first one that can pass it.
     let keep = format!(
-        "arrayFilter(i -> arrayElement(state.1, i) < toUInt16({steps}) AND {ts} < arrayElement(state.3, i) + {{funnel_window:UInt64}} + 1 AND (NOT ({extended}) OR arrayElement(state.1, i) < {new_level}), range(1, length(state.1) + 1))"
+        "arrayFilter(i -> arrayElement(state.1, i) < toUInt16({steps}) AND {ts} < arrayElement(state.3, i) + {{funnel_window:UInt64}} + 1 AND (NOT ({extended}) OR arrayElement(state.2, i) < arrayElement(state.2, {at})), range(1, length(state.1) + 1))"
     );
     let pick = |source: &str| format!("arrayMap(i -> arrayElement({source}, i), {keep})");
     let levels = format!(
