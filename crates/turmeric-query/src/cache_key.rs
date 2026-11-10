@@ -151,7 +151,7 @@ fn resolved_now(insight: &Insight, _timezone: &str, now: DateTime<Utc>) -> Optio
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{DateRange, Insight, InsightKind, Interval, Sampling};
+    use crate::{DateRange, Insight, InsightKind, Interval, RangeUnit, Sampling};
     use serde_json::json;
 
     fn project() -> Uuid {
