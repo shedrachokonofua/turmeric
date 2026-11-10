@@ -68,9 +68,8 @@ async fn post(
 /// including when connect or migrate fails and when `body` panics. Cleanup
 /// diagnostics are appended to that failure; they never replace it. `Drop` is
 /// not the cleanup path: a fire-and-forget drop would race the next test.
-async fn with_isolated_database<T, F, Fut>(body: F) -> T
+async fn with_isolated_database<T, F, Fut>(body: F) -> Option<T>
 where
-    T: Send,
     F: FnOnce(Control, sqlx::PgPool, String) -> Fut,
     Fut: Future<Output = T>,
 {
@@ -84,10 +83,14 @@ where
 /// Panics are caught on this task. `Control::connect` borrows its URL for the
 /// whole future, so the setup future is not `Send` and cannot move to
 /// `tokio::spawn`. `catch_unwind` still lets cleanup finish before the panic
-/// resumes.
-async fn with_isolated_database_prepared<T, F, Fut, P, PFut>(body: F, prepare: P) -> T
+/// resumes. A cleanup error is printed, then the original payload is resumed
+/// unchanged; it is not replaced by a new panic.
+///
+/// Returns `None` when `TURMERIC_DATABASE_URL` is unset and
+/// `TURMERIC_REQUIRE_SERVICES` is unset, so local runs skip. The strict flag
+/// still fails.
+async fn with_isolated_database_prepared<T, F, Fut, P, PFut>(body: F, prepare: P) -> Option<T>
 where
-    T: Send,
     F: FnOnce(Control, sqlx::PgPool, String) -> Fut,
     Fut: Future<Output = T>,
     P: FnOnce(String) -> PFut,
@@ -100,7 +103,7 @@ where
                 std::env::var_os("TURMERIC_REQUIRE_SERVICES").is_none(),
                 "TURMERIC_DATABASE_URL must be set when TURMERIC_REQUIRE_SERVICES is set"
             );
-            panic!("isolated database unavailable: TURMERIC_DATABASE_URL is not set");
+            return None;
         }
     };
     let database = format!("turmeric_cache_{}", Uuid::new_v4().simple());
@@ -139,13 +142,13 @@ where
     };
     let cleanup = drop_owned_database(&admin, &database).await;
     match (outcome, cleanup) {
-        (Ok(value), Ok(())) => value,
+        (Ok(value), Ok(())) => Some(value),
         (Ok(_), Err(cleanup)) => panic!("isolated database cleanup failed: {cleanup}"),
         (Err(payload), Ok(())) => resume_unwind(payload),
-        (Err(payload), Err(cleanup)) => panic!(
-            "isolated database cleanup failed after {}: {cleanup}",
-            panic_payload(&payload)
-        ),
+        (Err(payload), Err(cleanup)) => {
+            eprintln!("isolated database cleanup failed after the test failure: {cleanup}");
+            resume_unwind(payload)
+        }
     }
 }
 
@@ -374,7 +377,7 @@ async fn project_keys_origins_and_ttl() {
 /// every other control/ingest test that shares the CI database.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cache_hit_is_not_blocked_by_a_slow_miss() {
-    with_isolated_database(|c, admin, database| async move {
+    let Some(()) = with_isolated_database(|c, admin, database| async move {
         let suffix = Uuid::new_v4().simple().to_string();
         let actor = Actor::Platform;
         let org = c
@@ -437,13 +440,16 @@ async fn cache_hit_is_not_blocked_by_a_slow_miss() {
         drop(lock);
         assert!(slow.await.unwrap().unwrap().is_none());
     })
-    .await;
+    .await
+    else {
+        return;
+    };
 }
 
 /// One project's concurrent misses issue one query, not one per caller.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_misses_for_one_project_share_one_lookup() {
-    with_isolated_database(|c, admin, database| async move {
+    let Some(()) = with_isolated_database(|c, admin, database| async move {
         let cache = Arc::new(ProjectCache::new(c.clone()));
         let mut lock = c.pool().acquire().await.unwrap();
         sqlx::query("BEGIN").execute(&mut *lock).await.unwrap();
@@ -478,14 +484,17 @@ async fn concurrent_misses_for_one_project_share_one_lookup() {
             assert!(lookup.await.unwrap().unwrap().is_none());
         }
     })
-    .await;
+    .await
+    else {
+        return;
+    };
 }
 
 /// Cancelling the request that started a lookup must not start a second one:
 /// a bodiless request dropped by its client cannot split the flight.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cancelling_the_starting_caller_keeps_one_lookup() {
-    with_isolated_database(|c, admin, database| async move {
+    let Some(()) = with_isolated_database(|c, admin, database| async move {
         let cache = Arc::new(ProjectCache::new(c.clone()));
         let mut lock = c.pool().acquire().await.unwrap();
         sqlx::query("BEGIN").execute(&mut *lock).await.unwrap();
@@ -531,7 +540,10 @@ async fn cancelling_the_starting_caller_keeps_one_lookup() {
         assert!(waiter.await.unwrap().unwrap().is_none());
         assert!(late.await.unwrap().unwrap().is_none());
     })
-    .await;
+    .await
+    else {
+        return;
+    };
 }
 
 /// Connects to the server named by `TURMERIC_DATABASE_URL` without creating a
@@ -575,12 +587,15 @@ async fn isolated_database_is_dropped_after_setup_and_body_failures() {
         return;
     };
 
-    let setup = AssertUnwindSafe(with_isolated_database_prepared(
-        |_control, _admin, _database| async move {},
-        |database| async move {
-            panic!("setup failed after creating database \"{database}\"");
-        },
-    ))
+    let setup = AssertUnwindSafe(async {
+        with_isolated_database_prepared(
+            |_control, _admin, _database| async move {},
+            |database| async move {
+                panic!("setup failed after creating database \"{database}\"");
+            },
+        )
+        .await;
+    })
     .catch_unwind()
     .await
     .expect_err("setup panic must escape the fixture");
@@ -595,11 +610,12 @@ async fn isolated_database_is_dropped_after_setup_and_body_failures() {
         "{setup_database} survived a setup failure"
     );
 
-    let body = AssertUnwindSafe(with_isolated_database(
-        |_control, _admin, database| async move {
+    let body = AssertUnwindSafe(async {
+        with_isolated_database(|_control, _admin, database| async move {
             panic!("body failed while using database \"{database}\"");
-        },
-    ))
+        })
+        .await;
+    })
     .catch_unwind()
     .await
     .expect_err("body panic must escape the fixture");
@@ -622,11 +638,14 @@ async fn isolated_database_is_dropped_after_success() {
     let Some(admin) = admin_pool().await else {
         return;
     };
-    let database = with_isolated_database(|_control, _admin, database| async move {
+    let Some(database) = with_isolated_database(|_control, _admin, database| async move {
         assert!(database.starts_with("turmeric_cache_"));
         database
     })
-    .await;
+    .await
+    else {
+        return;
+    };
     assert!(
         !database_exists(&admin, &database).await,
         "{database} survived successful completion"
