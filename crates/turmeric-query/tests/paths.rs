@@ -646,8 +646,7 @@ fn a_sampled_path_keeps_its_derived_filter_and_reads_the_window_once() {
         json!([{"source": "person", "key": "plan", "operator": "is_set"}]),
     );
     person.sampling = Some(turmeric_query::Sampling { factor: 0.5 });
-    let person_sql = compile_with(&person, context("project-a"), &Definitions::default())
-        .unwrap();
+    let person_sql = compile_with(&person, context("project-a"), &Definitions::default()).unwrap();
     assert_eq!(
         person_sql.sql().matches("FROM turmeric.events").count(),
         2,
