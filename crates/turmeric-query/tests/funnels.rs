@@ -2438,6 +2438,115 @@ async fn real_clickhouse_strict_recurring_and_overlapping_steps() {
     close(unsampled.steps[3].median_time_seconds, 30.0);
 }
 
+/// A chain that starts inside an earlier attempt still completes, the strict
+/// window rejects 60 seconds, and a few thousand entries do not make the scan
+/// read a quadratic number of rows.
+#[tokio::test]
+async fn real_clickhouse_strict_nested_window_and_history() {
+    let Some((url, admin)) = services().await else {
+        return;
+    };
+    let _services = SERVICES.lock().await;
+    let (project, reader) = provision(&admin, &url, "funnel-strict-nested").await;
+    let none = json!({});
+    let mut rows = Vec::new();
+    for (offset, name) in [0, 1, 2, 3, 4, 5].into_iter().zip(["A", "B", "A", "B", "A", "C"]) {
+        rows.push(seeded(&project, "inner", offset, name, offset as i64, &none, &none));
+    }
+    for (offset, name) in [0, 1, 2, 3].into_iter().zip(["A", "A", "A", "B"]) {
+        rows.push(seeded(&project, "triple", 10 + offset, name, offset as i64, &none, &none));
+    }
+    rows.push(seeded(&project, "at59", 20, "A", 0, &none, &none));
+    rows.push(seeded(&project, "at59", 21, "B", 59, &none, &none));
+    rows.push(seeded(&project, "at60", 22, "A", 0, &none, &none));
+    rows.push(seeded(&project, "at60", 23, "B", 60, &none, &none));
+    rows.push(seeded(&project, "at61", 24, "A", 0, &none, &none));
+    rows.push(seeded(&project, "at61", 25, "B", 61, &none, &none));
+    seed(&admin, &rows).await;
+
+    let nested = funnel_document(
+        event_steps(&["A", "B", "A", "C"]),
+        "strict",
+        1,
+        "minute",
+        SINCE,
+        UNTIL,
+        json!({"time_to_convert": true}),
+    );
+    let nested = run(&nested, &project, &reader).await;
+    // Five entrants. `inner`, `triple` and the 59-second pair reach B.
+    // Only `inner` finishes, three seconds after its winning entry.
+    assert_eq!(persons(&nested), [5, 3, 1, 1]);
+    close(nested.steps[3].average_time_seconds, 3.0);
+
+    let repeated = funnel_document(
+        event_steps(&["A", "A", "B"]),
+        "strict",
+        1,
+        "minute",
+        SINCE,
+        UNTIL,
+        json!({}),
+    );
+    // `triple` completes on its last three events. The others have no B after
+    // two contiguous A's, so they stop earlier.
+    assert_eq!(persons(&run(&repeated, &project, &reader).await), [5, 2, 1]);
+
+    let window = funnel_document(
+        event_steps(&["A", "B"]),
+        "strict",
+        1,
+        "minute",
+        SINCE,
+        UNTIL,
+        json!({}),
+    );
+    // 59s converts. 60s and 61s are outside the half-open window. `inner`
+    // and `triple` also reach B inside the window.
+    assert_eq!(persons(&run(&window, &project, &reader).await), [5, 3]);
+
+    let (heavy_project, heavy_reader) = provision(&admin, &url, "funnel-strict-rows").await;
+    let events = 2_000_u128;
+    let mut heavy = Vec::with_capacity(events as usize);
+    for index in 0..events {
+        heavy.push(seeded(
+            &heavy_project,
+            "many",
+            100 + index,
+            "A",
+            index as i64,
+            &none,
+            &none,
+        ));
+    }
+    seed(&admin, &heavy).await;
+    let history = funnel_document(
+        event_steps(&["A", "A"]),
+        "strict",
+        1,
+        "minute",
+        SINCE,
+        UNTIL,
+        json!({}),
+    );
+    let compiled = compile(&history, context(&heavy_project)).unwrap();
+    let measured = compiled
+        .execute_measured(&heavy_reader, None, None, None)
+        .await
+        .unwrap();
+    let QueryResult::Funnels(result) = measured.result else {
+        panic!("expected funnels");
+    };
+    assert_eq!(persons(&result), [1, 1]);
+    let read = measured.read_rows.expect("read_rows summary");
+    // One pass over the events, not one candidate history per entry. The
+    // square of this history is four million rows.
+    assert!(
+        read < events as u64 * 100,
+        "read_rows {read} expanded with the entry count"
+    );
+}
+
 #[tokio::test]
 async fn real_clickhouse_funnel_unordered_occurrence_boundaries() {
     let Some((url, admin)) = services().await else {

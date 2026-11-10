@@ -1,18 +1,19 @@
 // Event funnel compilation. All modes resolve identity and reuse guarded
 // sources, typed filters and the shared definition expansion. Ordered uses
-// windowFunnel. Strict walks each person's canonical history once, taking the
-// first matching occurrence of the next step and restarting at the next entry
-// after a break. Unordered matches a step prefix inside one conversion
-// window. Exclusions, a held property, an event breakdown and conversion
-// timing read the same winning attempt.
+// windowFunnel. Strict keeps the earliest end of every level: an entry starts
+// level 1, and a later event extends the earliest still-open end of the
+// previous level when it is the next contiguous event and inside that entry's
+// window. Unordered matches a step prefix inside one conversion window.
+// Exclusions, a held property, an event breakdown and conversion timing read
+// the same winning attempt.
 //
 // A funnel without those options keeps the landed aggregate shape: ordered
 // stays `windowFunnel`, unordered stays its running-prefix matcher, and strict
-// uses the same chain walk as the option path so a repeated step does not
+// uses the same level ends as the option path so a repeated step does not
 // change who converted. The option path orders rows by whole second and then
 // step index (the order windowFunnel applies inside one second) and locates
 // the winning attempt: ordered walks back from the earliest completion, strict
-// keeps the farthest chain and, on a tie, the earliest entry, and unordered
+// keeps the farthest level and, on a tie, the earliest entry, and unordered
 // keeps its earliest-end window. Exclusions, the held value, attribution and
 // timing all read those located events.
 //
@@ -1119,12 +1120,14 @@ fn strict_event_scan(
     )
 }
 
-/// The winning strict chain of one person. Each event carries one flag per
-/// step. The expected flag consumes the event even when an earlier step would
-/// also match, and any other event closes the chain. The kept chain is the
-/// farthest level and, on a tie, the earliest entry second. `step_at[k]` is
-/// that chain's matched second of step `k`, or zero when it never reached it.
-/// `hold_at` and `entry_dim` are present only when the caller asked for them.
+/// The winning strict chain of one person. One forward pass records the
+/// earliest end of every level. Level 1 is the earliest entry. A later event
+/// extends level `k` when it matches step `k + 1`, it is the next event after
+/// that level's earliest end, and it is inside that end's entry window. An
+/// event that also matches an earlier step still fills the level it extends.
+/// The kept chain is the farthest level and, on a tie, the earliest entry.
+/// `step_at[k]` is that chain's matched second, or zero when it was not
+/// reached. `hold_at` and `entry_dim` are present only when requested.
 fn strict_chain_sql(
     steps: &[StepQuery],
     held: bool,
@@ -1133,16 +1136,18 @@ fn strict_chain_sql(
     scan: &str,
 ) -> String {
     let count = steps.len();
-    let transition = strict_fold_transition(count, held, event_breakdown);
-    let empty_held = "CAST([] AS Array(Nullable(String)))";
+    let transition = strict_level_transition(count, held, event_breakdown);
+    let empty_seconds = "CAST([] AS Array(Array(UInt64)))";
+    let empty_held = "CAST([] AS Array(Array(String)))";
     let initial = format!(
-        "tuple(toUInt16(0), toUInt64(0), CAST([] AS Array(UInt64)), {empty_held}, '', toUInt16(0), toUInt64(0), CAST([] AS Array(UInt64)), {empty_held}, '')"
+        "tuple(CAST([] AS Array(UInt16)), CAST([] AS Array(UInt64)), CAST([] AS Array(UInt64)), {empty_seconds}, {empty_held}, CAST([] AS Array(String)), toUInt16(0), toUInt64(0), CAST([] AS Array(UInt64)), CAST([] AS Array(String)), '')"
     );
-    // `groupArray` does not keep the scan order. Number the rows in the
-    // canonical order and sort them back, then append one sentinel so the
-    // last open chain is closed.
+    // One sentinel after the history closes the last open level. Its flags
+    // are empty, so it extends nothing.
     let extra = usize::from(held) + usize::from(event_breakdown) + exclusions.len();
-    let tail = (2..=3 + extra)
+    // The mapped event keeps its ordinal so the next event can require
+    // exact contiguity. The sentinel is appended after the sort.
+    let tail = (1..=2 + extra)
         .map(|field| format!("tupleElement(event, {field})"))
         .collect::<Vec<_>>()
         .join(", ");
@@ -1154,11 +1159,11 @@ fn strict_chain_sql(
             .join(", ")
     );
     let events = format!(
-        "arrayPushBack(arrayMap(event -> tuple({tail}), arraySort(row -> tupleElement(row, 1), groupArray(tuple(ordinal, step_ts, {flags}{held}{dimension}{exclusions})))), tuple(toUInt64(0), CAST([] AS Array(UInt8)){held_tail}{dimension_tail}{exclusion_tail}))",
-        held = if held { ", held" } else { "" },
+        "arrayPushBack(arrayMap(event -> tuple({tail}), arraySort(row -> tupleElement(row, 1), groupArray(tuple(ordinal, step_ts, {flags}{held}{dimension}{exclusions})))), tuple(toUInt64(0), toUInt64(0), CAST([] AS Array(UInt8)){held_tail}{dimension_tail}{exclusion_tail}))",
+        held = if held { ", if(held IS NULL, '', held)" } else { "" },
         dimension = if event_breakdown { ", raw_dim" } else { "" },
         exclusions = exclusion_columns(exclusions),
-        held_tail = if held { ", CAST(NULL AS Nullable(String))" } else { "" },
+        held_tail = if held { ", ''" } else { "" },
         dimension_tail = if event_breakdown { ", ''" } else { "" },
         exclusion_tail = exclusion_tail(exclusions),
     );
@@ -1170,19 +1175,17 @@ fn strict_chain_sql(
     );
     let mut outputs = vec![
         "person".to_owned(),
-        "tupleElement(chain, 6) AS level".to_owned(),
-        format!(
-            "arrayResize(tupleElement(chain, 8), {count}, toUInt64(0)) AS step_at"
-        ),
-        "tupleElement(chain, 7) AS entry_ts".to_owned(),
+        "tupleElement(chain, 7) AS level".to_owned(),
+        format!("arrayResize(tupleElement(chain, 9), {count}, toUInt64(0)) AS step_at"),
+        "tupleElement(chain, 8) AS entry_ts".to_owned(),
     ];
     if held {
         outputs.push(format!(
-            "arrayResize(tupleElement(chain, 9), {count}, CAST(NULL AS Nullable(String))) AS hold_at"
+            "arrayResize(arrayMap(value -> if(value = '', CAST(NULL AS Nullable(String)), value), tupleElement(chain, 10)), {count}, CAST(NULL AS Nullable(String))) AS hold_at"
         ));
     }
     if event_breakdown {
-        outputs.push("tupleElement(chain, 10) AS entry_dim".to_owned());
+        outputs.push("tupleElement(chain, 11) AS entry_dim".to_owned());
     }
     if !exclusions.is_empty() {
         outputs.push(format!(
@@ -1190,10 +1193,7 @@ fn strict_chain_sql(
             strict_exclusion_mask(exclusions, held, event_breakdown)
         ));
     }
-    format!(
-        "SELECT {}\nFROM (\n{folded}\n)",
-        outputs.join(", ")
-    )
+    format!("SELECT {}\nFROM (\n{folded}\n)", outputs.join(", "))
 }
 
 fn exclusion_columns(exclusions: &[ExclusionQuery]) -> String {
@@ -1206,60 +1206,88 @@ fn exclusion_tail(exclusions: &[ExclusionQuery]) -> String {
     (0..exclusions.len()).map(|_| ", 0").collect()
 }
 
-/// `arrayFold` lambda. Event fields follow the tuple built above: second,
-/// step index, then the optional held value, entry dimension and exclusion
-/// flags. State fields are the open chain and then the best chain so far.
-fn strict_fold_transition(steps: usize, held: bool, event_breakdown: bool) -> String {
-    let _ = steps;
+/// Open chains are parallel arrays, at most one per step. A later event
+/// extends the earliest chain it follows immediately, inside that chain's
+/// window. Chains that ended earlier and are now behind this event close.
+/// An unused entry opens a new level-1 chain. One event fills one position.
+fn strict_level_transition(steps: usize, held: bool, event_breakdown: bool) -> String {
+    let ordinal = "tupleElement(event, 1)";
+    let ts = "tupleElement(event, 2)";
+    let flags = "tupleElement(event, 3)";
     let held_expr = if held {
-        "tupleElement(event, 3)".to_owned()
+        "tupleElement(event, 4)".to_owned()
     } else {
-        "CAST(NULL AS Nullable(String))".to_owned()
+        "''".to_owned()
     };
     let dimension_expr = if event_breakdown {
-        let field = 3 + usize::from(held);
+        let field = 4 + usize::from(held);
         format!("tupleElement(event, {field})")
     } else {
         "''".to_owned()
     };
-    let ts = "tupleElement(event, 1)";
-    let flags = "tupleElement(event, 2)";
-    let entry = "if(state.1 = toUInt16(0), ts, state.2)".replace("ts", ts);
-    let in_window = format!("(state.1 = toUInt16(0) OR {ts} < {entry} + {{funnel_window:UInt64}} + 1)");
-    // The expected step wins when this event matches it, even if an earlier
-    // step's predicate matches too. One event still fills one position.
-    let continues = format!(
-        "(arrayElement({flags}, toUInt32(state.1 + 1)) = 1 AND {in_window})"
+    // First open chain whose next step is this event, immediately after its
+    // end, and inside its entry window. The arrays are in end order, so the
+    // first hit is the earliest such chain.
+    let extend_at = format!(
+        "arrayFirstIndex(i -> arrayElement({flags}, toUInt32(arrayElement(state.1, i) + 1)) = 1 AND arrayElement(state.2, i) + 1 = {ordinal} AND {ts} < arrayElement(state.3, i) + {{funnel_window:UInt64}} + 1, range(1, length(state.1) + 1))"
     );
-    let restarts = format!("(arrayElement({flags}, 1) = 1 AND NOT {continues})");
-    let level = format!("if({continues}, toUInt16(state.1 + 1), if({restarts}, toUInt16(1), toUInt16(0)))");
-    let entry_ts = format!("if({continues}, {entry}, if({restarts}, {ts}, toUInt64(0)))");
-    let matched = format!(
-        "if({continues}, arrayPushBack(state.3, {ts}), if({restarts}, [{ts}], CAST([] AS Array(UInt64))))"
+    let extended = format!("{extend_at} > 0");
+    let new_level = format!("toUInt16(arrayElement(state.1, {extend_at}) + 1)");
+    let entry_flag = format!("arrayElement({flags}, 1) = 1 AND NOT ({extended})");
+    // A finished chain and a chain whose window this event has already
+    // passed cannot extend, so they leave the open list. The best chain was
+    // copied first. While an event extends a chain, every chain it stepped
+    // over leaves too.
+    let keep = format!(
+        "arrayFilter(i -> arrayElement(state.1, i) < toUInt16({steps}) AND {ts} < arrayElement(state.3, i) + {{funnel_window:UInt64}} + 1 AND (NOT ({extended}) OR arrayElement(state.1, i) < {new_level}), range(1, length(state.1) + 1))"
     );
-    let held_next = if held {
-        format!(
-            "if({continues}, arrayPushBack(state.4, {held_expr}), if({restarts}, [{held_expr}], CAST([] AS Array(Nullable(String)))))"
-        )
-    } else {
-        "state.4".to_owned()
-    };
-    let dimension = if event_breakdown {
-        format!("if({continues}, if(state.1 = toUInt16(0), {dimension_expr}, state.5), if({restarts}, {dimension_expr}, ''))")
-    } else {
-        "state.5".to_owned()
-    };
-    let better = "(state.1 > state.6 OR (state.1 = state.6 AND state.1 > toUInt16(0) AND state.2 < state.7))";
-    let best = |keep: &str, take: &str| format!("if({better}, {take}, {keep})");
-    // A non-step row with no open chain leaves the state untouched, so the
-    // sentinel and unrelated events before the first entry allocate nothing.
+    let pick = |source: &str| format!("arrayMap(i -> arrayElement({source}, i), {keep})");
+    let levels = format!(
+        "arrayPushBack(if({entry_flag}, arrayPushBack({kept}, toUInt16(1)), {kept}), if({extended}, {new_level}, toUInt16(0)))",
+        kept = pick("state.1"),
+    );
+    // The trailing zero from the unused branch is removed below. Building
+    // both branches inside arrayPushBack keeps one type for the fold.
+    let levels = format!("arrayFilter(level -> level > 0, {levels})");
+    let ends = format!(
+        "if({extended}, arrayPushBack({kept}, {ordinal}), if({entry_flag}, arrayPushBack({kept}, {ordinal}), {kept}))",
+        kept = pick("state.2"),
+    );
+    let entries = format!(
+        "if({extended}, arrayPushBack({kept}, arrayElement(state.3, {extend_at})), if({entry_flag}, arrayPushBack({kept}, {ts}), {kept}))",
+        kept = pick("state.3"),
+    );
+    let seconds = format!(
+        "if({extended}, arrayPushBack({kept}, arrayPushBack(arrayElement(state.4, {extend_at}), {ts})), if({entry_flag}, arrayPushBack({kept}, [{ts}]), {kept}))",
+        kept = pick("state.4"),
+    );
+    let held_chains = format!(
+        "if({extended}, arrayPushBack({kept}, arrayPushBack(arrayElement(state.5, {extend_at}), {held_expr})), if({entry_flag}, arrayPushBack({kept}, [{held_expr}]), {kept}))",
+        kept = pick("state.5"),
+    );
+    let dimensions = format!(
+        "if({extended}, arrayPushBack({kept}, arrayElement(state.6, {extend_at})), if({entry_flag}, arrayPushBack({kept}, {dimension_expr}), {kept}))",
+        kept = pick("state.6"),
+    );
+    let grown = format!("{new_level} > state.7 OR ({new_level} = state.7 AND {new_level} > 0 AND arrayElement(state.3, {extend_at}) < state.8)");
+    let started = format!("{entry_flag} AND (toUInt16(1) > state.7 OR (state.7 = 1 AND {ts} < state.8))");
+    let best_level = format!(
+        "if({extended} AND ({grown}), {new_level}, if({started}, toUInt16(1), state.7))"
+    );
+    let best_entry = format!(
+        "if({extended} AND ({grown}), arrayElement(state.3, {extend_at}), if({started}, {ts}, state.8))"
+    );
+    let best_seconds = format!(
+        "if({extended} AND ({grown}), arrayPushBack(arrayElement(state.4, {extend_at}), {ts}), if({started}, [{ts}], state.9))"
+    );
+    let best_held = format!(
+        "if({extended} AND ({grown}), arrayPushBack(arrayElement(state.5, {extend_at}), {held_expr}), if({started}, [{held_expr}], state.10))"
+    );
+    let best_dimension = format!(
+        "if({extended} AND ({grown}), arrayElement(state.6, {extend_at}), if({started}, {dimension_expr}, state.11))"
+    );
     format!(
-        "if(arrayElement({flags}, 1) = 0 AND state.1 = toUInt16(0), state, tuple({level}, {entry_ts}, {matched}, {held_next}, {dimension}, {best_level}, {best_entry}, {best_seconds}, {best_held}, {best_dimension}))",
-        best_level = best("state.6", "state.1"),
-        best_entry = best("state.7", "state.2"),
-        best_seconds = best("state.8", "state.3"),
-        best_held = best("state.9", "state.4"),
-        best_dimension = best("state.10", "state.5"),
+        "if(length({flags}) = 0 AND length(state.1) = 0, state, tuple({levels}, {ends}, {entries}, {seconds}, {held_chains}, {dimensions}, {best_level}, {best_entry}, {best_seconds}, {best_held}, {best_dimension}))"
     )
 }
 
@@ -1272,7 +1300,7 @@ fn strict_exclusion_mask(
     held: bool,
     event_breakdown: bool,
 ) -> String {
-    let base = 2 + usize::from(held) + usize::from(event_breakdown);
+    let base = 3 + usize::from(held) + usize::from(event_breakdown);
     exclusions
         .iter()
         .enumerate()
@@ -1281,7 +1309,7 @@ fn strict_exclusion_mask(
             let next = after + 1;
             let field = base + index + 1;
             format!(
-                "bitOr({mask}, if(tupleElement(chain, 6) > {reached} AND arrayExists(event -> tupleElement(event, {field}) != 0 AND tupleElement(event, 1) > arrayElement(tupleElement(chain, 8), {left}) AND tupleElement(event, 1) < arrayElement(tupleElement(chain, 8), {right}), events), toUInt64({bit}), toUInt64(0)))",
+                "bitOr({mask}, if(tupleElement(chain, 7) > {reached} AND arrayExists(event -> tupleElement(event, {field}) != 0 AND tupleElement(event, 2) > arrayElement(tupleElement(chain, 9), {left}) AND tupleElement(event, 2) < arrayElement(tupleElement(chain, 9), {right}), events), toUInt64({bit}), toUInt64(0)))",
                 reached = after + 1,
                 left = after + 1,
                 right = next + 1,
