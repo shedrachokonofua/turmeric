@@ -595,6 +595,15 @@ fn validation_bounds_steps_rules_and_regexes_as_re2() {
         "path-expansion",
         "RE2's ASCII whitespace makes each rule quadruple the label"
     );
+    // `\b` and `\B` match the empty string, so a run of them before one byte
+    // still matches one byte. Counting an assertion as a byte would let six
+    // rules of this shape through the 64-fold cap while each quadruples.
+    let boundary = |alias: &str| json!({"pattern": "(?:\\b|\\B){4}.", "alias": alias});
+    assert_eq!(
+        chain(json!(vec![boundary("aaaa"); 6])),
+        "path-expansion",
+        "a zero-width assertion consumes no bytes"
+    );
     assert_eq!(
         chain(json!([
             {"pattern": "/user/([^/]+)", "alias": "/user/:id"},
@@ -602,6 +611,47 @@ fn validation_bounds_steps_rules_and_regexes_as_re2() {
         ])),
         "valid",
         "the documented cleaning example stays inside the bound"
+    );
+}
+
+#[test]
+fn a_sampled_path_keeps_its_derived_filter_and_reads_the_window_once() {
+    // A derived event filter names `derived_properties`, which only the
+    // derived source produces. Sampling marks that source; it must not
+    // replace it, and the marked scan is still read once.
+    let rule = Definitions::default()
+        .with(
+            "plan",
+            serde_json::from_value(json!({"expression":{"op":"literal","value":"paid"}})).unwrap(),
+        )
+        .unwrap();
+    let mut sampled = insight(
+        forward(url("/"), 2),
+        json!([{"source": "event", "key": "derived:plan", "operator": "is_set"}]),
+    );
+    sampled.sampling = Some(turmeric_query::Sampling { factor: 0.5 });
+    let compiled = compile_with(&sampled, context("project-a"), &rule).unwrap();
+    let sql = compiled.sql();
+    assert!(
+        sql.contains("derived_properties"),
+        "the derived column survives sampling"
+    );
+    assert_eq!(
+        sql.matches("FROM turmeric.events").count(),
+        1,
+        "a sampled path reads the event window once"
+    );
+    let mut person = insight(
+        forward(url("/"), 2),
+        json!([{"source": "person", "key": "plan", "operator": "is_set"}]),
+    );
+    person.sampling = Some(turmeric_query::Sampling { factor: 0.5 });
+    let person_sql = compile_with(&person, context("project-a"), &Definitions::default())
+        .unwrap();
+    assert_eq!(
+        person_sql.sql().matches("FROM turmeric.events").count(),
+        2,
+        "the person profile is its own read, and the page scan stays one"
     );
 }
 

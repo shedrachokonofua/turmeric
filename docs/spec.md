@@ -2216,8 +2216,10 @@ no native surface yet; a native descriptor never weakens or widens it.
   its references (at least one). That minimum length is RE2's, not the regex
   crate's: `\d`, `\w` and `\s` are ASCII there, so a class Rust's Unicode `\s`
   would call a four-byte match is one byte, and the factor uses the larger
-  number. The product of the rules' factors must be at
-  most 64, or the insight is refused as `path-expansion` before any query runs.
+  number. A zero-width assertion (`^`, `$`, `\b`, `\B`) consumes nothing, so a
+  run of them before one byte still matches one byte. The product of the rules'
+  factors must be at most 64, or the insight is refused as `path-expansion`
+  before any query runs.
   At query time every Paths statement reads at most 1024 bytes of each pageview
   label, cleaning or not: a pageview whose path (or matched endpoint pattern) is
   longer fails the query — its raw path or its substituted label, so an endpoint
@@ -2271,16 +2273,20 @@ no native surface yet; a native descriptor never weakens or widens it.
   starts with `/`. A name the insight lists, or an endpoint anchor, must be an
   absolute path, and any other name is `invalid-definition`.
   Filters, the date range, the project timezone and the structural guard are the
-  shared helpers. Sampling uses the shared actor predicate, and a sampled path
-  reads the window once: the leaf carries each row's sampling decision, the
-  steps keep the kept rows, and a session that same scan saw a dropped actor in
-  is left out. A path is one sequence per session, so the sample keeps a session
-  only when every actor in it is kept: dropping one actor's events would remove
-  an intermediate step and invent the edge across it. Session counts are not
-  additive over actors, so the node, edge and drop-off counts stay the sample's
-  own counts and are not divided by the factor; the result still carries the
-  sampling estimate so the UI can label them as a lower bound. Absence and
-  `factor = 1` are exact and omit it. Top-N, bot and test-account filtering are Unsupported.
+  shared helpers. A derived event filter reads the shared derived source, and
+  sampling marks that source rather than replacing it, so the filter's column
+  is still there. A person filter's profile is the unsampled leaf: sampling it
+  would drop one actor's events before the completeness check saw them. The
+  page scan itself is read once. It carries each row's sampling decision, a
+  window over that scan flags a session any dropped actor touches, and the
+  filters then run over the flagged rows. A path is one sequence per session,
+  so the sample keeps a session only when every actor in it is kept: dropping
+  one actor's events would remove an intermediate step and invent the edge
+  across it. Session counts are not additive over actors, so the node, edge
+  and drop-off counts stay the sample's own counts and are not divided by the
+  factor; the result still carries the sampling estimate so the UI can label
+  them as a lower bound. Absence and `factor = 1` are exact and omit it.
+  Top-N, bot and test-account filtering are Unsupported.
   Result: `QueryResult::Paths(PathsResult)`, serialized without an envelope as
   `{"nodes": [...], "edges": [...]}`. A node is `{index, label, sessions, drop_off}`:
   `sessions` is the sessions whose path includes that position, and `drop_off` is

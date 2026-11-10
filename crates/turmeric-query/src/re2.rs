@@ -229,12 +229,8 @@ fn range_count(range: &RepetitionRange) -> u64 {
 /// matches a one-byte character Rust's HIR says needs four.
 pub(crate) fn match_bound(node: &Ast) -> (bool, u64) {
     match node {
-        Ast::Empty(_) => (true, 0),
-        Ast::Literal(_)
-        | Ast::Dot(_)
-        | Ast::Assertion(_)
-        | Ast::ClassPerl(_)
-        | Ast::ClassUnicode(_) => (false, 1),
+        Ast::Empty(_) | Ast::Assertion(_) => (true, 0),
+        Ast::Literal(_) | Ast::Dot(_) | Ast::ClassPerl(_) | Ast::ClassUnicode(_) => (false, 1),
         Ast::Flags(_) => (true, 0),
         Ast::ClassBracketed(class) => class_bound(&class.kind, class.negated),
         Ast::Repetition(repetition) => {

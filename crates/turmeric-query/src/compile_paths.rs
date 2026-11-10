@@ -14,15 +14,14 @@
 // is used, so its distinct next labels never add rows. One statement keeps
 // one lease guard and one `read_rows` count.
 //
-// Sampling, when requested, filters the event leaf by resolved actor, the same
-// predicate every other kind uses. A session is one sequence, so the filter
-// keeps a session whole: every event of a kept actor stays, and a session that
-// also holds a dropped actor is left out rather than closed across the gap.
-// That comparison reads the same leaf as the steps. The leaf carries each row's
-// sampling decision beside the columns, so one scan of the window both builds
-// the steps and finds the sessions a dropped actor touches. Session counts are
-// not additive over actors (one session can span several), so the counts stay
-// the sample's own counts and are not divided by the factor.
+// Sampling, when requested, marks the event source the query already reads,
+// derived properties included, with each row's decision. A window over that one
+// scan flags a session any dropped actor touches, and the steps keep the rest.
+// The flag is computed before the filters: a person or derived filter can drop
+// one actor's events, and the window has to have seen that actor. A person
+// filter's own profile stays the unsampled leaf, for the same reason. Session
+// counts are not additive over actors (one session can span several), so the
+// counts stay the sample's own counts and are not divided by the factor.
 
 use std::collections::BTreeMap;
 
@@ -415,13 +414,12 @@ fn compile_paths(
     let DateWindows { since, until, .. } =
         date_windows(&insight.date_range, context.now, false, &mut parameters)?;
     bind_sampling(&mut parameters, insight.sampling.as_ref());
-    let filters = predicates(
-        &insight.filters,
-        &identity,
-        insight.sampling.as_ref(),
-        &mut parameters,
-    )?;
-    let source = plan.source(&identity, &mut parameters, insight.sampling.as_ref())?;
+    // Person filters read the unsampled leaf. The sample decision belongs to
+    // the page scan: filtering the profile lookup by actor would drop a
+    // session's middle actor before the completeness check saw it, and the
+    // path would close across the gap.
+    let filters = predicates(&insight.filters, &identity, None, &mut parameters)?;
+    let source = plan.source(&identity, &mut parameters, None)?;
     let endpoints = applied_endpoints(paths, definitions)?;
     let base = page_base(&endpoints, &mut parameters);
     let label_cap = bind(&mut parameters, Parameter::UInt64(MAX_CLEANING_INPUT_BYTES));
@@ -451,34 +449,36 @@ fn compile_paths(
     let input_guard = format!(" AND (event != '$pageview' OR (length(page_path) <= {label_cap} AND length(page_base) <= {label_cap}) OR throwIf(event = '$pageview' AND (length(page_path) > {label_cap} OR length(page_base) > {label_cap}), 'path label exceeds the 1024-byte limit; add filters') = 1) AND (length(event) <= {label_cap} OR throwIf(length(event) > {label_cap}, 'an event name exceeds the 1024-byte step label limit; add filters') = 1)");
     // A session is one sequence. The sample keeps or drops whole actors, so a
     // session that also holds a dropped actor would lose that actor's steps and
-    // the path would close across the gap. The page scan reads one marked
-    // leaf: every row carries its sampling decision, the steps keep only the
-    // kept rows, and a session that scan saw a dropped actor in is left out.
-    // An exact query samples nothing, so it compares nothing.
+    // the path would close across the gap. The page scan marks the source the
+    // query already reads, derived properties included, so every row carries
+    // its decision and the scan stays one. A window over that scan flags a
+    // session any dropped actor touches, and the steps keep the rest. An exact
+    // query samples nothing, so it compares nothing.
     let sampled = crate::SamplingEstimate::from_request(insight.sampling.as_ref()).is_some();
     let (scan, decision) = if sampled {
         (
-            crate::source::Source::marked_events(&identity).render(),
+            crate::source::Source::marked(source, &identity),
             ", kept",
         )
     } else {
         (source, "")
     };
-    let pages = format!(
-        "SELECT session_id, ts, uuid, event, page_path, page_base{decision} FROM (SELECT session_id, ts, uuid, event, page_path, page_base{decision}, row_number() OVER (PARTITION BY session_id ORDER BY ts, uuid) AS step_seq FROM (SELECT session_id, ts, uuid, event, JSONExtractString(properties, '$pathname') AS page_path, {base} AS page_base{decision} FROM {scan} WHERE ts >= {since} AND ts < {until} AND session_id != '' AND (event != '$pageview' OR JSONType(properties, '$pathname') = 'String'){filters}{input_guard})) WHERE step_seq <= {steps_cap} OR throwIf(step_seq > {steps_cap}, 'a session has more than 1000 steps in the window; narrow the date range or add filters') = 1"
-    );
-    // The mixed-session lookup names this scan, so a sampled query reads it
-    // once: the steps and the exclusion both reference the CTE. An exact query
-    // has no exclusion and reads the scan inline, as before.
-    let steps = if sampled {
-        format!(
-            "WITH pages AS (\n{pages}\n) SELECT session_id, ts, uuid, if(event = '$pageview', {label}, event) AS step_label, if({anchor}, 1, 0) AS anchor_flag, {stop_flag} AS stop_flag FROM pages WHERE kept = 1 AND session_id NOT IN (SELECT session_id FROM pages WHERE kept = 0)"
-        )
+    let counted = if sampled {
+        "min(kept) OVER (PARTITION BY session_id) AS session_kept, "
     } else {
-        format!(
-            "SELECT session_id, ts, uuid, if(event = '$pageview', {label}, event) AS step_label, if({anchor}, 1, 0) AS anchor_flag, {stop_flag} AS stop_flag FROM (\n{pages}\n)"
-        )
+        ""
     };
+    let complete = if sampled { " AND session_kept = 1" } else { "" };
+    // The completeness window runs before the filters. A person filter, or a
+    // filter on a derived property, can drop one actor's events, and the
+    // window has to have seen that actor to keep the session out. The filters
+    // then run over the flagged rows, so the scan is still read once.
+    let pages = format!(
+        "SELECT session_id, ts, uuid, event, page_path, page_base{decision} FROM (SELECT session_id, ts, uuid, event, page_path, page_base{decision}, row_number() OVER (PARTITION BY session_id ORDER BY ts, uuid) AS step_seq FROM (SELECT {counted}session_id, ts, uuid, event, page_path, page_base{decision} FROM (SELECT session_id, ts, uuid, event, JSONExtractString(properties, '$pathname') AS page_path, {base} AS page_base{decision} FROM {scan} WHERE ts >= {since} AND ts < {until} AND session_id != '' AND (event != '$pageview' OR JSONType(properties, '$pathname') = 'String')){complete}) WHERE 1 = 1{filters}{input_guard}) WHERE step_seq <= {steps_cap} OR throwIf(step_seq > {steps_cap}, 'a session has more than 1000 steps in the window; narrow the date range or add filters') = 1"
+    );
+    let steps = format!(
+        "SELECT session_id, ts, uuid, if(event = '$pageview', {label}, event) AS step_label, if({anchor}, 1, 0) AS anchor_flag, {stop_flag} AS stop_flag FROM (\n{pages}\n)"
+    );
     // Consecutive equal labels become one run. `new_run` marks where a run
     // starts, and the running sum numbers the runs from one per session.
     let sequenced = format!(

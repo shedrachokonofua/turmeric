@@ -82,14 +82,6 @@ pub(crate) enum Source {
         /// Identity SQL. A compiler expression, never a document value.
         actor: String,
     },
-    /// Guarded events with a `kept` column: 1 when the row's actor is in the
-    /// sample, 0 otherwise. Paths reads this once, so the steps and the
-    /// complete-session check share one scan of the window.
-    MarkedEvents {
-        inner: Box<Source>,
-        /// Identity SQL. A compiler expression, never a document value.
-        actor: String,
-    },
     Subquery(Box<Source>),
 }
 
@@ -118,15 +110,16 @@ impl Source {
         }
     }
 
-    /// The events leaf a sampled path reads. Every row of the guarded window
-    /// comes back with `kept`, so the caller can build steps from the kept
-    /// rows and still see which sessions a dropped actor touches, all from
-    /// one scan. The caller must bind `sample_kept`.
-    pub(crate) fn marked_events(actor: &str) -> Self {
-        Self::MarkedEvents {
-            inner: Box::new(Self::events()),
-            actor: actor.to_owned(),
-        }
+    /// `source` with a `kept` column: 1 when the row's actor is in the sample,
+    /// 0 otherwise. A sampled path marks the source it already reads, derived
+    /// properties included, so the steps and the complete-session check share
+    /// that one scan. The caller must bind `sample_kept`.
+    pub(crate) fn marked(source: String, actor: &str) -> String {
+        format!(
+            "(SELECT *, toUInt8(cityHash64(project_id, {actor}) % {slots} < {kept}) AS kept FROM {source})",
+            slots = crate::sampling::SAMPLE_SLOTS,
+            kept = crate::sampling::kept_placeholder(),
+        )
     }
 
     pub(crate) fn mirror(table: MirrorTable, names: Vec<String>) -> Self {
@@ -146,9 +139,7 @@ impl Source {
     fn guarded(&self) -> bool {
         match self {
             Self::Table { project_guard, .. } => *project_guard,
-            Self::SampledEvents { inner, .. }
-            | Self::MarkedEvents { inner, .. }
-            | Self::Subquery(inner) => inner.guarded(),
+            Self::SampledEvents { inner, .. } | Self::Subquery(inner) => inner.guarded(),
         }
     }
 
@@ -205,12 +196,6 @@ impl Source {
             ),
             Self::SampledEvents { inner, actor } => format!(
                 "(SELECT * FROM {inner} WHERE cityHash64(project_id, {actor}) % {slots} < {kept})",
-                inner = inner.render(),
-                slots = crate::sampling::SAMPLE_SLOTS,
-                kept = crate::sampling::kept_placeholder(),
-            ),
-            Self::MarkedEvents { inner, actor } => format!(
-                "(SELECT *, toUInt8(cityHash64(project_id, {actor}) % {slots} < {kept}) AS kept FROM {inner})",
                 inner = inner.render(),
                 slots = crate::sampling::SAMPLE_SLOTS,
                 kept = crate::sampling::kept_placeholder(),
