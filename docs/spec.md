@@ -2109,20 +2109,20 @@ no native surface yet; a native descriptor never weakens or widens it.
 - **Query result cache** (M5-14). A repeated insight is answered from the
   API process's in-process cache when the canonical key and the project's
   data mark still match, and that answer does not compile and does not
-  contact ClickHouse. A miss still runs through the query job. The same
-  execution also sets ClickHouse `use_query_cache=1` with
-  `query_cache_ttl=60`, `query_cache_share_between_users=0` and
-  `query_cache_nondeterministic_function_handling=save`, tagged by the
-  canonical key, so a second API process can reuse the statement. A reader
-  is `readonly=1`; on ClickHouse 26.6 that refuses the cache's own write
-  (code 164), and the query then runs uncached. Sharing stays off, so one
-  project's reader cannot read another's entry.
+  contact ClickHouse. A miss still runs through the query job. The
+  ClickHouse query cache is not enabled: the project reader is
+  `readonly = 1`, and on ClickHouse 26.6 that refuses the cache's own write
+  (code 164) and fails the statement, so `use_query_cache` cannot provide
+  cross-process reuse from this reader. A second API process runs the
+  statement itself.
   The canonical key is `turmeric_query::cache_key`: SHA-256 of the compact
   JSON of compiler version (`COMPILER_VERSION`, currently 1), the
   control-plane project id, the project timezone, the access context, the
   validated insight, the versions of the definitions the insight names, and,
-  for a relative date range only, the attempt's `now` truncated to the start
-  of the range unit in the project timezone. An absolute range omits `now`.
+  for a relative date range only, the exact UTC instant the attempt
+  compiled with. The compiled window ends at that instant, so two
+  submissions inside one unit do not share an entry. An absolute range
+  omits it.
   The insight is the validated document, so `sampling.factor` is the
   requested factor: two factors that round to the same `kept_slots` do not
   share an entry, because their `SamplingEstimate.requested_factor` differs.

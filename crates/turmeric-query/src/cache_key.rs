@@ -140,40 +140,16 @@ fn referenced(definitions: &DefinitionVersions, references: &References) -> Valu
         "lookup_tables": pick(&definitions.lookup_tables, &references.derived),
     })
 }
-
-/// The instant a relative window is keyed by: the start of its unit in the
-/// project timezone. `None` for an absolute window, which does not move.
-fn resolved_now(insight: &Insight, timezone: &str, now: DateTime<Utc>) -> Option<i64> {
-    let DateRange::Relative { unit, .. } = insight.date_range else {
-        return None;
-    };
-    let zone = timezone.parse::<Tz>().unwrap_or(chrono_tz::UTC);
-    let local = now.with_timezone(&zone);
-    let start = match unit {
-        RangeUnit::Hour => local
-            .timezone()
-            .with_ymd_and_hms(local.year(), local.month(), local.day(), local.hour(), 0, 0)
-            .single(),
-        RangeUnit::Day => local
-            .timezone()
-            .with_ymd_and_hms(local.year(), local.month(), local.day(), 0, 0, 0)
-            .single(),
-        RangeUnit::Week => {
-            let days = local.weekday().num_days_from_monday();
-            let monday = local.date_naive() - chrono::Duration::days(i64::from(days));
-            local
-                .timezone()
-                .with_ymd_and_hms(monday.year(), monday.month(), monday.day(), 0, 0, 0)
-                .single()
-        }
-        RangeUnit::Month => local
-            .timezone()
-            .with_ymd_and_hms(local.year(), local.month(), 1, 0, 0, 0)
-            .single(),
-    };
-    Some(start.unwrap_or(local).timestamp_millis())
+/// The instant a relative window is keyed by: the exact `now` the compiler
+/// binds. The window is `[unit start, now)`, and retention, stickiness and
+/// lifecycle count intervals up to that instant, so two submissions inside
+/// one unit are different results. An absolute window ignores `now`.
+fn resolved_now(insight: &Insight, _timezone: &str, now: DateTime<Utc>) -> Option<i64> {
+    match insight.date_range {
+        DateRange::Relative { .. } => Some(now.timestamp_millis()),
+        DateRange::Absolute { .. } => None,
+    }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -254,7 +230,7 @@ mod tests {
     }
 
     #[test]
-    fn a_relative_window_is_stable_inside_its_unit_and_moves_after() {
+    fn a_relative_window_moves_with_now() {
         let insight = trends(
             DateRange::Relative {
                 count: 1,
@@ -268,11 +244,7 @@ mod tests {
         let evening = DateTime::parse_from_rfc3339("2026-03-29T22:00:00Z")
             .unwrap()
             .with_timezone(&Utc);
-        let next = DateTime::parse_from_rfc3339("2026-03-30T00:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
-        assert_eq!(key(&insight, morning), key(&insight, evening));
-        assert_ne!(key(&insight, morning), key(&insight, next));
+        assert_ne!(key(&insight, morning), key(&insight, evening));
     }
 
     #[test]

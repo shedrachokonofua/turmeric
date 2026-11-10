@@ -112,43 +112,17 @@ impl Compiled {
         max_execution_time: Option<u64>,
         lease_not_after: Option<chrono::DateTime<chrono::Utc>>,
     ) -> Result<Measured, clickhouse::error::Error> {
-        self.execute_cached(reader, query_id, max_execution_time, lease_not_after, None)
-            .await
-    }
-
-    /// As [`Compiled::execute_measured`], and asks ClickHouse to reuse the
-    /// statement across processes when `cache_tag` is set.
-    ///
-    /// The tag is the canonical cache key. `use_query_cache` is on, the entry
-    /// lives [`QUERY_CACHE_TTL_SECS`], and `query_cache_share_between_users`
-    /// stays off: a reader credential cannot read another user's entry, so two
-    /// projects never share one even if a tag collided. The in-process cache
-    /// is separate and is the one a hit returns without contacting ClickHouse.
-    /// Writes, including the result cache's own `INSERT` of the entry, are
-    /// refused by `readonly = 1` on this server (code 164, checked on 26.6),
-    /// so a reader that cannot store an entry still runs the query.
-    pub async fn execute_cached(
-        &self,
-        reader: &clickhouse::Client,
-        query_id: Option<&str>,
-        max_execution_time: Option<u64>,
-        lease_not_after: Option<chrono::DateTime<chrono::Utc>>,
-        cache_tag: Option<&str>,
-    ) -> Result<Measured, clickhouse::error::Error> {
+        // The ClickHouse query cache is not enabled. The project reader is
+        // `readonly = 1`, and on ClickHouse 26.6 that refuses the cache's own
+        // write (code 164) and fails the statement, so a tagged entry cannot
+        // be stored or reused across processes. The in-process cache is the
+        // one a hit returns without contacting ClickHouse.
         let mut reader = reader.clone();
         if let Some(query_id) = query_id {
             reader = reader.with_setting("query_id", query_id);
         }
         if let Some(seconds) = max_execution_time {
             reader = reader.with_setting("max_execution_time", seconds.to_string());
-        }
-        if let Some(tag) = cache_tag {
-            reader = reader
-                .with_setting("use_query_cache", "1")
-                .with_setting("query_cache_tag", tag)
-                .with_setting("query_cache_ttl", QUERY_CACHE_TTL_SECS.to_string())
-                .with_setting("query_cache_share_between_users", "0")
-                .with_setting("query_cache_nondeterministic_function_handling", "save");
         }
         let (result, read_rows) = match self {
             Self::Trends(compiled) => {

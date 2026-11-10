@@ -280,12 +280,18 @@ impl Runner {
             AttemptEnd::Finished(finished) => {
                 let rows = finished.rows_read;
                 let label = finished.label();
+                let cached = finished.cached.clone();
                 match self
                     .control
                     .complete_query_job(lease, finished.outcome)
                     .await
                 {
-                    Ok(_) => {
+                    Ok(job) => {
+                        if job.state == turmeric_control::QueryJobState::Succeeded
+                            && let Some(cached) = cached
+                        {
+                            self.admit(job.project_id, cached).await;
+                        }
                         record_outcome(label);
                         self.metrics.record_query_job(label, queued, ran, rows);
                         if label == "cancelled" {
@@ -426,8 +432,7 @@ impl Runner {
         };
         match executed {
             Ok(measured) => {
-                self.finish_measured(lease, Ok(measured), cache_key.as_ref())
-                    .await
+                self.finish_measured(Ok(measured), cache_key)
             }
             Err(error) => {
                 // The guard refused a start after the lease deadline. The lease
@@ -435,50 +440,19 @@ impl Runner {
                 if is_lease_expired(&error) {
                     return AttemptEnd::Lost;
                 }
-                // A readonly reader refuses the query cache's write (code 164).
-                // The statement itself is fine, so run it once more without the
-                // cache. The in-process cache still stores the result.
-                let text = error.to_string();
-                if cache_key.is_some() && text.contains("Code: 164") {
-                    return self
-                        .finish_measured(
-                            lease,
-                            compiled
-                                .execute_measured(
-                                    &reader,
-                                    Some(query_id.as_str()),
-                                    None,
-                                    Some(lease.expires_at),
-                                )
-                                .await,
-                            cache_key.as_ref(),
-                        )
-                        .await;
-                }
-                self.finish_error(&text)
+                self.finish_error(&error.to_string())
             }
         }
     }
-    async fn finish_measured(
+    fn finish_measured(
         &self,
-        lease: &QueryLease,
         executed: Result<turmeric_query::Measured, clickhouse::error::Error>,
-        cache_key: Option<&turmeric_query::CacheKey>,
+        cache_key: Option<turmeric_query::CacheKey>,
     ) -> AttemptEnd {
         match executed {
             Ok(measured) => {
                 let outcome = match serde_json::to_value(&measured.result) {
-                    Ok(value) => {
-                        if let (Some(cache), Some(key)) = (&self.cache, cache_key) {
-                            let marks = self
-                                .control
-                                .data_marks(lease.project_id)
-                                .await
-                                .unwrap_or_default();
-                            cache.insert(key, lease.project_id, marks, &value);
-                        }
-                        QueryOutcome::Succeeded(value)
-                    }
+                    Ok(value) => QueryOutcome::Succeeded(value),
                     Err(_) => QueryOutcome::Failed(problem(
                         "result_not_storable",
                         "Query result not storable",
@@ -486,10 +460,20 @@ impl Runner {
                         "the result could not be encoded as JSON",
                     )),
                 };
+                let cached = match &outcome {
+                    QueryOutcome::Succeeded(value) => {
+                        cache_key.cloned().map(|key| CachedResult {
+                            key,
+                            value: value.clone(),
+                        })
+                    }
+                    QueryOutcome::Failed(_) => None,
+                };
                 AttemptEnd::Finished(Finished {
                     outcome,
                     rows_read: measured.read_rows.unwrap_or(0),
                     cancelled: false,
+                    cached,
                 })
             }
             Err(error) => {
@@ -507,7 +491,19 @@ impl Runner {
             outcome: QueryOutcome::Failed(problem),
             rows_read: 0,
             cancelled,
+            cached: None,
         })
+    }
+
+    /// Stores a result the job already accepted. The marks are read after the
+    /// completion, so a write that landed during the query is visible: the
+    /// entry then misses on the next lookup instead of hiding that write.
+    async fn admit(&self, project: Uuid, cached: CachedResult) {
+        let Some(cache) = &self.cache else {
+            return;
+        };
+        let marks = self.control.data_marks(project).await.unwrap_or_default();
+        cache.insert(&cached.key, project, marks, &cached.value);
     }
 
     fn fail(&self, problem: QueryProblem) -> AttemptEnd {
@@ -515,6 +511,7 @@ impl Runner {
             outcome: QueryOutcome::Failed(problem),
             rows_read: 0,
             cancelled: false,
+            cached: None,
         })
     }
 
@@ -677,6 +674,13 @@ struct Finished {
     outcome: QueryOutcome,
     rows_read: u64,
     cancelled: bool,
+    /// Present only for a success the job may store. Admitted after it does.
+    cached: Option<CachedResult>,
+}
+
+struct CachedResult {
+    key: turmeric_query::CacheKey,
+    value: serde_json::Value,
 }
 
 impl Finished {
