@@ -265,7 +265,11 @@ unknown projects. Negative entries live in a separate bounded map, so
 unauthenticated junk lookups cannot evict a cached project; concurrent misses
 for one project share a single-flight lookup that runs to completion even when
 the request that started it disconnects, and concurrent database misses are
-bounded. The cache lock is taken only for constant-time reads and writes, never
+bounded. Each map's expiry index holds one record per live entry, so its
+metadata is at most that map's capacity and does not grow when the same key
+is refreshed or moves between the positive and negative maps. The cache lock
+is taken only for a hit's constant-time read and for an insert or removal's
+logarithmic index update, never
 across a database round trip, so a stalled lookup cannot delay a cache hit. A
 miss that cannot start within a short timeout returns 503 without delaying
 cache hits. Rotation
