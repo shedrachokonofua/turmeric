@@ -2005,10 +2005,11 @@ no native surface yet; a native descriptor never weakens or widens it.
   The person keeps the
   farthest chain and, on a tie, the chain with the earliest entry. A repeated
   label is a step like any other: `[A, B, A, B, A, C]` against `[A, B, A, C]`
-  converts on the chain that starts at the second `A`, and `[A, A, A, B]`
-  against `[A, A, B]` converts on the last three events. `[A, B, C, B, D]`
-  against `[A, B, C, D]` stays at `C`, because the repeated `B` is not the
-  next event after `C` and `D` does not follow `C` either.
+  converts on events 3 through 6, and `[A, A, A, B]` against `[A, A, B]`
+  converts on the first three events. The third `A` opens the next entry; it
+  does not replace the repeated step of the chain that already reached it.
+  `[A, B, C, B, D]` against `[A, B, C, D]` stays at `C`, because the repeated
+  `B` is not the next event after `C` and `D` does not follow `C` either.
   Virtual-event and action steps use the same predicates, so two steps that
   can match one raw event still take two occurrences. Ordered funnels reject
   any two steps whose expanded predicates can match the same raw event name:
