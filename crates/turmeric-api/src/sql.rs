@@ -303,8 +303,10 @@ fn classify(body: &str) -> SqlClass {
             status: StatusCode::BAD_REQUEST,
             detail: "the project reader refused the statement",
         },
-        // max_execution_time (profile, 120s).
-        "159" => SqlClass {
+        // max_execution_time (profile, 120s) is 159. sleep() past ClickHouse's
+        // own 3s cap is 160 (TOO_SLOW) and never reaches the profile, so both
+        // are the time limit.
+        "159" | "160" => SqlClass {
             code: "timeout",
             title: "Query time limit exceeded",
             status: StatusCode::UNPROCESSABLE_ENTITY,
@@ -382,6 +384,11 @@ mod tests {
         let cases = [
             (
                 "Code: 159. DB::Exception: Timeout exceeded: SELECT sleep(130)",
+                "timeout",
+                422,
+            ),
+            (
+                "Code: 160. DB::Exception: The maximum sleep time is 3000000 microseconds",
                 "timeout",
                 422,
             ),

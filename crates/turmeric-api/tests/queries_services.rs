@@ -261,8 +261,13 @@ async fn send(
     request.push_str(body);
     let mut stream = TcpStream::connect(addr).await.expect("connect");
     stream.write_all(request.as_bytes()).await.expect("write");
+    // The reader profile allows 120s. A limit that fires at that bound still
+    // has to come back as a response; a hung connection must not hang the test.
     let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).await.expect("read");
+    tokio::time::timeout(Duration::from_secs(180), stream.read_to_end(&mut raw))
+        .await
+        .expect("the API answered within the reader profile plus headroom")
+        .expect("read");
     let split = raw
         .windows(4)
         .position(|window| window == b"\r\n\r\n")
@@ -925,14 +930,17 @@ async fn raw_sql_runs_as_the_project_reader() {
         "a pinned token cannot read another project"
     );
 
-    // The profile's max_execution_time is 120s. A sleep past it is the limit
-    // the reader enforces; the route does not impose its own timer.
+    // The profile's max_execution_time is 120s. sleep() cannot reach it:
+    // ClickHouse caps sleep at 3s and returns code 160. This cross join runs
+    // until the profile stops it with code 159.
     let timed_out = send(
         server.addr,
         "POST",
         &sql_path(&a),
         Some(&a.token),
-        &format!(r#"{{"sql":"SELECT sleep(130) WHERE '{hostile}' != ''"}}"#),
+        &format!(
+            r#"{{"sql":"SELECT sum(a.number) FROM numbers(100000000) AS a, numbers(100000000) AS b WHERE '{hostile}' != ''"}}"#
+        ),
     )
     .await;
     assert_eq!(timed_out.status, 422, "{}", timed_out.text());

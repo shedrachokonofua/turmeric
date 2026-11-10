@@ -1959,7 +1959,8 @@ Real-service acceptance for this path lives in `crates/turmeric-api/tests/defini
   164, and an `INSERT` the reader was never granted is code 497. Both come back
   as a 400 problem with code `readonly`.
   The route itself only rejects an empty body and more than one statement. The
-  profile's limits surface as RFC 9457 problems: `timeout` (159, 422),
+  profile's limits surface as RFC 9457 problems: `timeout` (159, or 160 when
+  `sleep` exceeds ClickHouse's own 3-second cap, 422),
   `too_many_rows` (158 or 396, 422), `memory_limit` (241, 422) and `quota`
   (201, 429). Any other ClickHouse refusal is `query_failed` (400). The problem
   detail and `turmeric.sql.duration` (label `outcome` only) carry neither the
