@@ -1236,7 +1236,7 @@ fn strict_level_transition(steps: usize, held: bool, event_breakdown: bool) -> S
     let at = format!("toUInt64(greatest({extend_at}, 1))");
     let extended = format!("{extend_at} > 0");
     let new_level = format!("toUInt16(arrayElement(state.1, {at}) + 1)");
-    let entry_flag = format!("arrayElement({flags}, 1) = 1 AND NOT ({extended})");
+    let entry_flag = format!("arrayElement({flags}, 1) = 1");
     // A finished chain and a chain whose window this event has already
     // passed cannot extend, so they leave the open list. The best chain was
     // copied first. Chains that ended strictly earlier than the chain this
