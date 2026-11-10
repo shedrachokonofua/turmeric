@@ -476,13 +476,13 @@ fn compile_paths(
     let (flagged, complete) = if sampled {
         (
             format!("(SELECT {counted}session_id, ts, uuid, event, page_path, page_base{decision} FROM ("),
-            ")) WHERE session_kept = 1".to_owned(),
+            ") WHERE session_kept = 1".to_owned(),
         )
     } else {
-        ("(".to_owned(), ")".to_owned())
+        ("(".to_owned(), String::new())
     };
     let pages = format!(
-        "SELECT session_id, ts, uuid, event, page_path, page_base{decision} FROM (SELECT session_id, ts, uuid, event, page_path, page_base{decision}, row_number() OVER (PARTITION BY session_id ORDER BY ts, uuid) AS step_seq FROM {flagged}SELECT session_id, ts, uuid, event, JSONExtractString(properties, '$pathname') AS page_path, {base} AS page_base{decision} FROM {scan} WHERE ts >= {since} AND ts < {until} AND session_id != '' AND (event != '$pageview' OR JSONType(properties, '$pathname') = 'String'){complete}{filters}{input_guard}) WHERE step_seq <= {steps_cap} OR throwIf(step_seq > {steps_cap}, 'a session has more than 1000 steps in the window; narrow the date range or add filters') = 1"
+        "SELECT session_id, ts, uuid, event, page_path, page_base{decision} FROM (SELECT session_id, ts, uuid, event, page_path, page_base{decision}, row_number() OVER (PARTITION BY session_id ORDER BY ts, uuid) AS step_seq FROM {flagged}SELECT session_id, ts, uuid, event, JSONExtractString(properties, '$pathname') AS page_path, {base} AS page_base{decision} FROM {scan} WHERE ts >= {since} AND ts < {until} AND session_id != '' AND (event != '$pageview' OR JSONType(properties, '$pathname') = 'String'){filters}{input_guard}){complete}) WHERE step_seq <= {steps_cap} OR throwIf(step_seq > {steps_cap}, 'a session has more than 1000 steps in the window; narrow the date range or add filters') = 1"
     );
     let steps = format!(
         "SELECT session_id, ts, uuid, if(event = '$pageview', {label}, event) AS step_label, if({anchor}, 1, 0) AS anchor_flag, {stop_flag} AS stop_flag FROM (\n{pages}\n)"
