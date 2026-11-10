@@ -374,7 +374,7 @@ impl Control {
             tx.commit().await?;
             return Ok(current);
         }
-        let binding = insert_binding(&mut tx, project, org, subject, policy, true).await?;
+        let binding = insert_binding(&mut tx, project, org, subject, policy, true, actor).await?;
         emit(
             &mut tx,
             AuditEvent {
@@ -411,7 +411,7 @@ impl Control {
             tx.commit().await?;
             return Ok(current);
         }
-        let binding = insert_binding(&mut tx, project, org, subject, policy, false).await?;
+        let binding = insert_binding(&mut tx, project, org, subject, policy, false, actor).await?;
         emit(
             &mut tx,
             AuditEvent {
@@ -715,13 +715,15 @@ async fn insert_binding(
     subject: AccessSubject,
     policy: Uuid,
     active: bool,
+    actor: &Actor,
 ) -> Result<PolicyBinding> {
     let id = Uuid::new_v4();
     let action = if active { "assign" } else { "unassign" };
     let row = sqlx::query(
         "INSERT INTO access_policy_bindings
-             (id, project_id, org_id, subject_type, subject_id, policy_id, action)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)
+             (id, project_id, org_id, subject_type, subject_id, policy_id, action,
+              actor_type, actor_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
          RETURNING sequence, created_at",
     )
     .bind(id)
@@ -731,6 +733,8 @@ async fn insert_binding(
     .bind(subject.id())
     .bind(policy)
     .bind(action)
+    .bind(actor.kind())
+    .bind(actor.id())
     .fetch_one(&mut **tx)
     .await?;
     Ok(PolicyBinding {
