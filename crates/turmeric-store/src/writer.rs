@@ -725,7 +725,7 @@ mod tests {
                 "{foreign} is not the events consumer of base ch"
             );
         }
-        assert!(owned.iter().all(|name| name != "ch-network"));
+        assert!(owned.iter().any(|name| name == "ch-network"));
         assert_eq!(
             channel_consumer("http-quota", SubjectKind::Network),
             "http-quota-network"
