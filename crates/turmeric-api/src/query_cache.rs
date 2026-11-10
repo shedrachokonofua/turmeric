@@ -25,6 +25,13 @@ use uuid::Uuid;
 /// That sits inside the API role's ~100 MiB idle RSS (§23). The map stores
 /// the JSON already returned to a client, not a second copy of the scan.
 pub const CAPACITY_BYTES: usize = MAX_RESULT_BYTES;
+/// How long an entry is served. Event TTL and identity expiry have no write,
+/// so this is the bound on a result those deletes would change. It is also
+/// the longest a result compiled from a lagging definition mirror is served.
+const ENTRY_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+/// Evictions one admission performs. Each scans the map, so an admission
+/// does not scan it once per victim.
+const EVICT_PER_ADMISSION: usize = 8;
 
 /// What a lookup found, or why it did not.
 #[derive(Debug, Clone, PartialEq)]
@@ -41,8 +48,11 @@ struct Entry {
     bytes: usize,
     result: Value,
     marks: DataMarks,
-    /// Position in [`Cache::order`]: lower was used less recently.
+    /// Monotonic use counter. Lower was used less recently.
     used: u64,
+    /// When the entry stops being served. Event and identity expiry have no
+    /// write of their own, so this is what drops a result they no longer match.
+    expires: std::time::Instant,
 }
 
 /// Process-local bounded cache. Cloning shares the map.
@@ -89,6 +99,7 @@ impl Cache {
         let mut state = self.inner.lock().expect("cache lock");
         let stale = match state.entries.get(&key.digest) {
             None => return Lookup::Miss,
+            Some(entry) if entry.expires <= std::time::Instant::now() => Some(entry.project),
             Some(entry) if entry.marks != marks => Some(entry.project),
             Some(_) => None,
         };
@@ -118,6 +129,7 @@ impl Cache {
                 digests.retain(|digest| digest != &key.digest);
             }
         }
+        let mut removed = 0;
         while state.retained + bytes > CAPACITY_BYTES {
             let Some(oldest) = state
                 .entries
@@ -128,6 +140,12 @@ impl Cache {
                 return false;
             };
             state.drop_digest(&oldest);
+            removed += 1;
+            // One admission does not scan the whole map repeatedly. What
+            // remains over the cap is refused rather than evicted here.
+            if removed == EVICT_PER_ADMISSION {
+                return false;
+            }
         }
         state.clock += 1;
         let used = state.clock;
@@ -139,6 +157,7 @@ impl Cache {
                 result: result.clone(),
                 marks,
                 used,
+                expires: std::time::Instant::now() + ENTRY_TTL,
             },
         );
         state
@@ -174,6 +193,9 @@ impl State {
         self.retained -= entry.bytes;
         if let Some(digests) = self.by_project.get_mut(&entry.project) {
             digests.retain(|candidate| candidate != digest);
+            if digests.is_empty() {
+                self.by_project.remove(&entry.project);
+            }
         }
     }
 }

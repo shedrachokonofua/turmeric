@@ -2152,8 +2152,14 @@ no native surface yet; a native descriptor never weakens or widens it.
   invalidation path.
   The in-process map retains at most 1 MiB of compact result JSON, the same
   cap as one stored result (`MAX_RESULT_BYTES`), and evicts the least
-  recently used entry. A larger result is not admitted. Entries do not
-  cross projects. A hit is HTTP 200
+  recently used entry, at most eight per admission. An entry is served for
+  60 seconds: event retention and identity expiry have no write of their
+  own, and a definition mirror can lag its Postgres version by a poll, so
+  this is how long a result of either can be served. A result is admitted
+  only when the project's data mark is still the one captured before the
+  scan, so a write during the scan is not labelled onto the result. A
+  larger result is not admitted. Entries do not cross projects. A hit is
+  HTTP 200
   `{"state":"succeeded","cache":"hit","result":...}` with no job id. A
   completed job's envelope carries `"cache":"miss"`. Telemetry is
   `turmeric.query.cache` with label `result` of `hit` or `miss`.

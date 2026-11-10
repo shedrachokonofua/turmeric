@@ -406,6 +406,7 @@ impl Runner {
         // was lost. The lease deadline is the start guard: ClickHouse refuses a
         // start after `lease.expires_at`, so a lost lease cannot start a query
         // late. The deadline is copied, so the heartbeat can still renew.
+        let marks_before = self.control.data_marks(lease.project_id).await.ok();
         let cache_key = self
             .cache_key(lease.project_id, &insight, &project.timezone, now)
             .await;
@@ -430,7 +431,7 @@ impl Runner {
             }
         };
         match executed {
-            Ok(measured) => self.finish_measured(Ok(measured), cache_key),
+            Ok(measured) => self.finish_measured(Ok(measured), cache_key, marks_before),
             Err(error) => {
                 // The guard refused a start after the lease deadline. The lease
                 // is gone, so the attempt ends as lost and records nothing more.
@@ -445,6 +446,7 @@ impl Runner {
         &self,
         executed: Result<turmeric_query::Measured, clickhouse::error::Error>,
         cache_key: Option<turmeric_query::CacheKey>,
+        marks: Option<turmeric_control::DataMarks>,
     ) -> AttemptEnd {
         match executed {
             Ok(measured) => {
@@ -458,10 +460,14 @@ impl Runner {
                     )),
                 };
                 let cached = match &outcome {
-                    QueryOutcome::Succeeded(value) => cache_key.map(|key| CachedResult {
-                        key,
-                        value: value.clone(),
-                    }),
+                    QueryOutcome::Succeeded(value) => match (cache_key, marks) {
+                        (Some(key), Some(marks)) => Some(CachedResult {
+                            key,
+                            value: value.clone(),
+                            marks,
+                        }),
+                        _ => None,
+                    },
                     QueryOutcome::Failed(_) => None,
                 };
                 AttemptEnd::Finished(Finished {
@@ -490,14 +496,19 @@ impl Runner {
         })
     }
 
-    /// Stores a result the job already accepted. The marks are read after the
-    /// completion, so a write that landed during the query is visible: the
-    /// entry then misses on the next lookup instead of hiding that write.
+    /// Stores a result the job accepted, and only when the project's data
+    /// mark is still the one captured before the scan. A write during the
+    /// scan is not in the result, so the result is not labelled with it.
     async fn admit(&self, project: Uuid, cached: CachedResult) {
         let Some(cache) = &self.cache else {
             return;
         };
-        let marks = self.control.data_marks(project).await.unwrap_or_default();
+        let Ok(marks) = self.control.data_marks(project).await else {
+            return;
+        };
+        if marks != cached.marks {
+            return;
+        }
         cache.insert(&cached.key, project, marks, &cached.value);
     }
 
@@ -677,6 +688,7 @@ struct Finished {
 struct CachedResult {
     key: turmeric_query::CacheKey,
     value: serde_json::Value,
+    marks: turmeric_control::DataMarks,
 }
 
 impl Finished {
