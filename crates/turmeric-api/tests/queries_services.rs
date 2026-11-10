@@ -924,6 +924,8 @@ async fn raw_sql_runs_as_the_project_reader() {
     .await;
     assert_eq!(view.status, 400, "{}", view.text());
     assert_eq!(view.json()["code"], "readonly");
+
+    let hostile = "secret-literal-9f3a";
     let written = send(
         server.addr,
         "POST",
