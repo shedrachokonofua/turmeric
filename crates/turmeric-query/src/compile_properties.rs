@@ -154,7 +154,11 @@ fn test_account_predicate(filters: &[PropertyFilter], identity: &str, sampling: 
             parts.push(format!("{identity} IN (SELECT person FROM {snapshot} WHERE {})", person_in.join(" OR ")));
         }
         if !person_out.is_empty() {
-            parts.push(format!("{identity} NOT IN (SELECT person FROM {snapshot} WHERE {})", person_out.join(" OR ")));
+            // `is_not_set` was rewritten to `is_set`, so the people missing the
+            // property are everyone outside that match. Several such rules
+            // combine with OR, which is the complement of ANDing the matches:
+            // a person missing exactly one property must be excluded.
+            parts.push(format!("{identity} NOT IN (SELECT person FROM {snapshot} WHERE {})", person_out.join(" AND ")));
         }
     }
     Ok(parts.join(" OR "))

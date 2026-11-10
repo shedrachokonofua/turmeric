@@ -508,18 +508,20 @@ async fn a_crawler_first_attempt_retries_with_a_browser_agent() {
         )
         .await
         .unwrap();
-    // The taxonomy inputs are request enrichment: the first attempt stored the
-    // agent and classified the row automated.
+    // The taxonomy verdict is request enrichment. The agent itself is client
+    // text and is not stored.
     assert_eq!(
         first.channels().events.events[0].properties["$bot"],
         json!(true)
     );
-    assert_eq!(
-        first.channels().events.events[0].properties["$raw_user_agent"],
-        json!(crawler)
+    assert!(
+        first.channels().events.events[0]
+            .properties
+            .get("$raw_user_agent")
+            .is_none()
     );
-    // A browser retry of the same record keeps the retained decision instead of
-    // failing to rebuild: `$bot` and `$raw_user_agent` are not payload.
+    // A browser retry of the same record keeps the retained decision: `$bot`
+    // is not payload.
     let browser = "Mozilla/5.0 (X11; Linux x86_64; rv:120.0) Gecko/20100101 Firefox/120.0";
     let retry = adapter
         .prepare(

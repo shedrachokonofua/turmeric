@@ -6,8 +6,10 @@
 //! - `$bot`: the boolean for every new row. It is true when the User-Agent
 //!   matches [`SIGNATURES`] or woothee reports the crawler category.
 //! - `$device_type`: the woothee category only. A crawler is `bot`.
-//! - `$raw_user_agent`: the agent, stored only for a row classified automated,
-//!   as evidence. No query reads it.
+//!
+//! The User-Agent is not stored. It is client text, and no query reads it, so
+//! persisting it would copy a credential or an arbitrary secret into every
+//! event of the batch. A client `$raw_user_agent` is dropped.
 //!
 //! Query time reads `$bot` and `$device_type`, and nothing else. A row with
 //! neither property is not automated.
@@ -31,7 +33,8 @@ pub const DEVICE_TYPE_PROPERTY: &str = "$device_type";
 /// The device-type value that marks a woothee crawler.
 pub const DEVICE_TYPE_BOT: &str = "bot";
 
-/// Raw User-Agent, stored only when this taxonomy classifies the row.
+/// The client property name ingest drops. The User-Agent is classified and
+/// then discarded; it is never stored.
 pub const RAW_USER_AGENT_PROPERTY: &str = "$raw_user_agent";
 
 /// Substrings of a User-Agent that identify a crawler or headless client.

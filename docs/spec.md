@@ -1568,10 +1568,10 @@ Real-service acceptance for this path lives in `crates/turmeric-api/tests/defini
   boolean (true when the User-Agent matches the closed list in
   `turmeric_protocol::bots::SIGNATURES`, or woothee reports the crawler
   category), and writes `$device_type` from the User-Agent category alone
-  (`bot` for a crawler). It stores `$raw_user_agent` only for a row it
-  classifies automated, as evidence; no query reads it. The stored value passes
-  the URL floor and then the text floor, so a credential in a URL authority and
-  any other secret in a client's User-Agent are not persisted. At query time an event
+  (`bot` for a crawler). The User-Agent is classified and then discarded: it is
+  client text, no query reads it, and storing it would copy a credential or an
+  arbitrary secret into every event of the batch. A client `$raw_user_agent` is
+  dropped. At query time an event
   is automated when `$bot` is true or `$device_type` is `bot`. Rows written
   before `$bot` existed have no flag and no stored agent, so they classify only
   by the `$device_type` ingest wrote then: woothee crawlers are caught with no

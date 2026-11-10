@@ -406,7 +406,7 @@ async fn bots_and_test_accounts_filter_the_guarded_event_read() {
         &world.admin,
         &a.ch,
         "crawler",
-        json!({"$bot": true, "$device_type": "bot", "$raw_user_agent": CRAWLER}),
+        json!({"$bot": true, "$device_type": "bot"}),
         json!({}),
     )
     .await;
@@ -414,7 +414,7 @@ async fn bots_and_test_accounts_filter_the_guarded_event_read() {
         &world.admin,
         &a.ch,
         "headless",
-        json!({"$bot": true, "$device_type": "desktop", "$raw_user_agent": HEADLESS}),
+        json!({"$bot": true, "$device_type": "desktop"}),
         json!({}),
     )
     .await;
@@ -447,7 +447,7 @@ async fn bots_and_test_accounts_filter_the_guarded_event_read() {
         ("crawler", json!({"$bot": true, "$device_type": "bot"})),
         (
             "headless",
-            json!({"$bot": true, "$raw_user_agent": HEADLESS}),
+            json!({"$bot": true, "$device_type": "desktop"}),
         ),
         ("legacy-crawler", json!({"$device_type": "bot"})),
         ("legacy-headless", json!({"$device_type": "desktop"})),

@@ -3,7 +3,8 @@
 use uuid::Uuid;
 
 use crate::projects::{
-    insert_settings, insert_test_account_filters, settings_from_row, validate_origins,
+    insert_settings, insert_test_account_filters, settings_from_row, test_account_filters_on,
+    validate_origins,
 };
 
 use crate::*;
@@ -185,7 +186,7 @@ impl Control {
             // An omitted key deserializes as an empty list. Keep the stored
             // rules unless the document named the key, including as `[]`.
             if !settings.test_account_filters_present {
-                settings.test_account_filters = self.test_account_filters(id).await?;
+                settings.test_account_filters = test_account_filters_on(&mut tx, id).await?;
             }
             settings.validate()?;
             sqlx::query("DELETE FROM project_settings WHERE project_id = $1")

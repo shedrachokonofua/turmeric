@@ -627,6 +627,30 @@ pub(crate) async fn insert_settings(
     Ok(())
 }
 
+/// The stored rules, read on `transaction` so a PATCH that already holds a
+/// pool connection does not take a second one.
+pub(crate) async fn test_account_filters_on(
+    transaction: &mut Transaction<'_, Postgres>,
+    project_id: Uuid,
+) -> Result<Vec<turmeric_query::PropertyFilter>> {
+    let stored: Option<serde_json::Value> = sqlx::query_scalar(
+        "SELECT filters FROM project_test_account_filters WHERE project_id = $1",
+    )
+    .bind(project_id)
+    .fetch_optional(&mut **transaction)
+    .await?;
+    stored
+        .map(|value| {
+            serde_json::from_value(value).map_err(|error| {
+                invalid(format!(
+                    "stored test_account_filters are not the spec: {error}"
+                ))
+            })
+        })
+        .transpose()
+        .map(Option::unwrap_or_default)
+}
+
 /// Stores the project's test-account rules, or removes the row when the list
 /// is empty. Kept out of `project_settings`: a version that predates the rules
 /// replaces that row wholesale and would reset them.
