@@ -130,44 +130,34 @@ pub fn is_lease_expired(error: &clickhouse::error::Error) -> bool {
     )
 }
 
-/// Runs `query` and returns its rows with ClickHouse's `read_rows`.
+/// Runs `query` and calls `on_row` with each row.
 ///
-/// `wire_limit` of `None` reads every row: direct compilation. A limit charges
-/// each row through `bytes` (its string fields, plus one byte) and refuses
-/// with [`result_too_large`] before the next row is kept. One row may still be
-/// decoded, because the client yields a whole row. The limit is a payload
-/// allowance, not the compact JSON of the result. `lease_guarded` removes the
-/// guard's own row from the count; see [`guarded_sql`].
-pub(super) async fn fetch_rows<T, F>(
+/// `on_row`'s error stops the read before the next row, including a compact-JSON
+/// budget refusal. One row may still be decoded, because the client yields a
+/// whole row. There is no separate byte cap on the response: a breakdown
+/// dimension is repeated on every bucket row and then stored once, so a wire
+/// cap either rejects a legal result or misses the expanded one. The callback
+/// charges the compact result instead. `lease_guarded` removes the guard's own
+/// row from the count; see [`guarded_sql`].
+pub(super) async fn for_each_row<T, F>(
     query: clickhouse::query::Query,
     lease_guarded: bool,
-    wire_limit: Option<usize>,
-    mut bytes: F,
-) -> Result<(Vec<T>, Option<u64>), clickhouse::error::Error>
+    mut on_row: F,
+) -> Result<Option<u64>, clickhouse::error::Error>
 where
     for<'a> T: clickhouse::Row<Value<'a> = T> + serde::Deserialize<'a>,
-    F: FnMut(&T) -> usize,
+    F: FnMut(T) -> Result<(), clickhouse::error::Error>,
 {
     let mut cursor = query.with_setting("wait_end_of_query", "1").fetch::<T>()?;
-    let mut rows = Vec::new();
-    let mut wire = 0usize;
     while let Some(row) = cursor.next().await? {
-        if let Some(limit) = wire_limit {
-            // One byte even for a row with no string, so a flood of small
-            // rows stops. A string field charges its own bytes on top.
-            wire = wire.saturating_add(1usize.saturating_add(bytes(&row)));
-            if wire > limit {
-                return Err(result_too_large());
-            }
-        }
-        rows.push(row);
+        on_row(row)?;
     }
     let read_rows = cursor.summary().and_then(|summary| summary.read_rows());
     let read_rows = match (read_rows, lease_guarded) {
         (Some(count), true) => Some(count.saturating_sub(LEASE_GUARD_ROWS)),
         (count, _) => count,
     };
-    Ok((rows, read_rows))
+    Ok(read_rows)
 }
 
 /// A local refusal: the compact result would exceed the API job cap. The

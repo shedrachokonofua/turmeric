@@ -172,19 +172,14 @@ impl CompiledFunnels {
         for (name, value) in &self.parameters {
             query = query.with_setting(format!("param_{name}"), value.transport());
         }
-        let (rows, read_rows) = fetch_rows(
-            query,
-            lease_guarded,
-            budget.map(|budget| wire_allowance(budget.limit())),
-            |row: &FunnelRow| row.dimension.len(),
-        )
-        .await?;
-        if rows.len() as u64 > MAX_RESULT_ENTRIES {
-            return Err(too_large());
-        }
-        let observed = !rows.is_empty();
-        let mut groups: Vec<(BreakdownDimension, Vec<StepAggregate>)> = Vec::new();
-        for row in rows {
+        let mut steps = Vec::new();
+        let mut open: Option<(BreakdownDimension, Vec<StepAggregate>)> = None;
+        let mut groups: u64 = 0;
+        let sampling = self.sampling.clone();
+        let suffix = sampling_suffix(&sampling);
+        let mut budget = budget;
+        let mut opened = false;
+        let read_rows = for_each_row(query, lease_guarded, |row: FunnelRow| {
             let dimension = decode_dimension(&row.dimension)?;
             let index = row
                 .step
@@ -197,80 +192,129 @@ impl CompiledFunnels {
                         row.step
                     ))
                 })?;
-            if groups.last().is_none_or(|(current, _)| current != &dimension) {
-                if (groups.len() as u64 + 1).saturating_mul(self.labels.len() as u64)
-                    > MAX_RESULT_ENTRIES
-                {
+            let starts = open
+                .as_ref()
+                .is_none_or(|(current, _)| current != &dimension);
+            if starts {
+                // Charge the group that just finished before keeping another
+                // dimension. Expansion clones the dimension into every step, so
+                // the charge has to happen here rather than after all groups.
+                if let Some((done, counts)) = open.take() {
+                    emit_funnel_group(
+                        &mut budget,
+                        &mut opened,
+                        &suffix,
+                        &mut steps,
+                        self,
+                        &sampling,
+                        true,
+                        &done,
+                        &counts,
+                    )?;
+                }
+                if (groups + 1).saturating_mul(self.labels.len() as u64) > MAX_RESULT_ENTRIES {
                     return Err(too_large());
                 }
-                groups.push((dimension, vec![StepAggregate::default(); self.labels.len()]));
+                groups += 1;
+                open = Some((
+                    dimension,
+                    vec![StepAggregate::default(); self.labels.len()],
+                ));
             }
-            let aggregate = &mut groups.last_mut().unwrap().1[index];
+            let aggregate = &mut open.as_mut().unwrap().1[index];
             aggregate.persons = row.persons;
             aggregate.average = row.average_time;
             aggregate.median = row.median_time;
+            Ok(())
+        })
+        .await?;
+        if let Some((done, counts)) = open.take() {
+            emit_funnel_group(
+                &mut budget,
+                &mut opened,
+                &suffix,
+                &mut steps,
+                self,
+                &sampling,
+                true,
+                &done,
+                &counts,
+            )?;
+        } else if groups == 0 {
+            let counts = vec![StepAggregate::default(); self.labels.len()];
+            emit_funnel_group(
+                &mut budget,
+                &mut opened,
+                &suffix,
+                &mut steps,
+                self,
+                &sampling,
+                false,
+                &BreakdownDimension::Missing,
+                &counts,
+            )?;
         }
-        if groups.is_empty() {
-            groups.push((
-                BreakdownDimension::Missing,
-                vec![StepAggregate::default(); self.labels.len()],
-            ));
-        }
-        let mut steps = Vec::new();
-        for (dimension, counts) in &groups {
-            let entry = counts[0].persons;
-            let (breakdown, breakdown_label) = if self.breakdown && observed {
-                (Some(dimension.clone()), Some(dimension_label(dimension)))
-            } else {
-                (None, None)
-            };
-            for (index, aggregate) in counts.iter().enumerate() {
-                // Requested timing is always present on the wire: a step
-                // nobody reached is an explicit null, while a plain funnel
-                // leaves the fields out entirely.
-                let timing = |value: Option<f64>| {
-                    if !self.time_to_convert {
-                        FunnelTiming::Unspecified
-                    } else if aggregate.persons == 0 {
-                        FunnelTiming::Missing
-                    } else {
-                        value
-                            .filter(|number| number.is_finite())
-                            .map_or(FunnelTiming::Missing, FunnelTiming::Seconds)
-                    }
-                };
-                steps.push(FunnelStepResult {
-                    index,
-                    label: self.labels[index].clone(),
-                    persons: aggregate.persons,
-                    conversion_rate: (entry > 0).then(|| aggregate.persons as f64 / entry as f64),
-                    drop_off: if index == 0 {
-                        0
-                    } else {
-                        counts[index - 1].persons.saturating_sub(aggregate.persons)
-                    },
-                    breakdown: breakdown.clone(),
-                    breakdown_label: breakdown_label.clone(),
-                    average_time_seconds: timing(aggregate.average),
-                    median_time_seconds: timing(aggregate.median),
-                });
-            }
-        }
-        let sampling = self.sampling.clone();
-        if let Some(sampling) = &sampling {
-            for step in &mut steps {
-                step.persons = sampling.scale_count(step.persons);
-                step.drop_off = sampling.scale_count(step.drop_off);
-            }
-        }
-        let result = FunnelsResult { steps, sampling };
-        if let Some(mut budget) = budget {
-            budget
-                .charge_json(&QueryResult::Funnels(result.clone()))
-                .map_err(budget_error)?;
-        }
-        Ok((result, read_rows))
+        Ok((FunnelsResult { steps, sampling }, read_rows))
     }
+}
+fn emit_funnel_group(
+    budget: &mut Option<ResultBudget>,
+    opened: &mut bool,
+    suffix: &str,
+    steps: &mut Vec<FunnelStepResult>,
+    funnel: &CompiledFunnels,
+    sampling: &Option<crate::SamplingEstimate>,
+    observed: bool,
+    dimension: &BreakdownDimension,
+    counts: &[StepAggregate],
+) -> Result<(), clickhouse::error::Error> {
+    let entry = counts.first().map(|count| count.persons).unwrap_or(0);
+    let (breakdown, breakdown_label) = if funnel.breakdown && observed {
+        (Some(dimension.clone()), Some(dimension_label(dimension)))
+    } else {
+        (None, None)
+    };
+    for (index, aggregate) in counts.iter().enumerate() {
+        let timing = |value: Option<f64>| {
+            if !funnel.time_to_convert {
+                FunnelTiming::Unspecified
+            } else if aggregate.persons == 0 {
+                FunnelTiming::Missing
+            } else {
+                value
+                    .filter(|number| number.is_finite())
+                    .map_or(FunnelTiming::Missing, FunnelTiming::Seconds)
+            }
+        };
+        let mut persons = aggregate.persons;
+        let mut drop_off = if index == 0 {
+            0
+        } else {
+            counts[index - 1]
+                .persons
+                .saturating_sub(aggregate.persons)
+        };
+        if let Some(sampling) = sampling {
+            persons = sampling.scale_count(persons);
+            drop_off = sampling.scale_count(drop_off);
+        }
+        let step = FunnelStepResult {
+            index,
+            label: funnel.labels[index].clone(),
+            persons,
+            conversion_rate: (entry > 0).then(|| aggregate.persons as f64 / entry as f64),
+            drop_off,
+            breakdown: breakdown.clone(),
+            breakdown_label: breakdown_label.clone(),
+            average_time_seconds: timing(aggregate.average),
+            median_time_seconds: timing(aggregate.median),
+        };
+        // Scale first: the capped JSON is the number the job stores. The step
+        // is not kept when it does not fit, so later steps are not cloned.
+        charge_element(budget, opened, "{\"steps\":[", suffix, &step)?;
+        steps.push(step);
+    }
+    Ok(())
 }
 
 #[derive(Clone, Default)]
@@ -285,6 +329,67 @@ fn dimension_label(dimension: &BreakdownDimension) -> String {
         BreakdownDimension::Missing => "(missing)".to_owned(),
         BreakdownDimension::Other => "other".to_owned(),
         BreakdownDimension::Value { value } => value.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod expansion_tests {
+    use super::*;
+
+    #[test]
+    fn a_funnel_stops_expanding_when_the_next_step_does_not_fit() {
+        let dimension = "y".repeat(8 * 1024);
+        let funnel = CompiledFunnels {
+            sql: String::new(),
+            parameters: Vec::new(),
+            labels: vec!["A".into(), "B".into()],
+            breakdown: true,
+            time_to_convert: false,
+            sampling: None,
+        };
+        let counts = vec![
+            StepAggregate {
+                persons: 4,
+                average: None,
+                median: None,
+            },
+            StepAggregate {
+                persons: 2,
+                average: None,
+                median: None,
+            },
+        ];
+        let mut steps = Vec::new();
+        let mut budget = Some(ResultBudget::job());
+        let mut opened = false;
+        let mut groups = 0_u32;
+        let error = loop {
+            if let Err(error) = emit_funnel_group(
+                &mut budget,
+                &mut opened,
+                "]}",
+                &mut steps,
+                &funnel,
+                &None,
+                true,
+                &BreakdownDimension::Value {
+                    value: json!(dimension),
+                },
+                &counts,
+            ) {
+                break error;
+            }
+            groups += 1;
+            assert!(groups < 100, "expansion did not stop");
+        };
+        assert!(is_result_too_large(&error), "{error:?}");
+        let kept: usize = steps
+            .iter()
+            .map(|step| step.breakdown_label.as_ref().map(|label| label.len()).unwrap_or(0))
+            .sum();
+        assert!(kept <= ResultBudget::job().limit());
+        assert!(!steps.is_empty());
+        assert!(groups * funnel.labels.len() > steps.len());
     }
 }
 

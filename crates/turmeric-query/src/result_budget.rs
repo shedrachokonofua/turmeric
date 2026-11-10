@@ -2,13 +2,13 @@
 //!
 //! [`crate::Compiled::execute`] passes no budget, so a direct compiler result
 //! is unchanged. The API runner passes [`ResultBudget::job`], the same 1 MiB
-//! of compact `QueryResult` JSON that job completion stores. After a kind
-//! decodes and scales its rows, [`ResultBudget::charge_json`] writes that JSON
-//! and stops at the cap, so an oversize result is refused before the runner
-//! serializes it again. Completion still checks the stored value.
-//!
-//! The response body is bounded separately, by [`wire_allowance`], before the
-//! row vector grows past what a legal result can contain.
+//! of compact `QueryResult` JSON that job completion stores. Each kind charges
+//! that JSON as it appends a bucket, step, cohort or interval, and drops the
+//! piece when the charge fails, so the tree never holds a result past the cap.
+//! The same account stops the row read. Completion still checks the stored
+//! value. There is no separate wire cap: a breakdown dimension is repeated on
+//! every bucket row and then stored once, so a wire bound either rejects a
+//! legal result or fails to bound the expanded one.
 
 use serde::Serialize;
 
@@ -20,16 +20,31 @@ pub enum BudgetError {
 }
 
 /// Running compact-JSON account for one result.
+///
+/// `open` is the structural prefix (`{"series":[` and so on). Each charged
+/// piece is one compact array element, with a comma after the first. `close`
+/// is the suffix, including an optional sampling object. `used` is
+/// `open + pieces + close`, which is the compact JSON length of the result
+/// those pieces form.
 #[derive(Debug, Clone, Copy)]
 pub struct ResultBudget {
     limit: usize,
-    used: usize,
+    open: usize,
+    pieces: usize,
+    close: usize,
+    count: usize,
 }
 
 impl ResultBudget {
     /// `limit` is compact JSON bytes. `0` refuses every result.
     pub fn new(limit: usize) -> Self {
-        Self { limit, used: 0 }
+        Self {
+            limit,
+            open: 0,
+            pieces: 0,
+            close: 0,
+            count: 0,
+        }
     }
 
     /// The async job success cap: 1 MiB of compact `QueryResult` JSON.
@@ -43,37 +58,77 @@ impl ResultBudget {
 
     /// Bytes charged so far. A fitting result's charge is its compact JSON length.
     pub fn used(self) -> usize {
-        self.used
+        self.open + self.pieces + self.close
     }
 
-    /// Charges the compact JSON of `value`, the `QueryResult` about to be
-    /// returned. Writing stops at the cap, so an oversize value is refused
-    /// without encoding the rest. A value that fits is exactly the size the
-    /// completion call stores.
-    pub fn charge_json<T: Serialize>(&mut self, value: &T) -> Result<(), BudgetError> {
-        let mut writer = CapWriter {
-            remaining: self.limit.saturating_sub(self.used),
-            written: 0,
-        };
-        serde_json::to_writer(&mut writer, value).map_err(|_| BudgetError::ResultTooLarge)?;
-        self.used += writer.written;
+    /// Opens the result. `prefix` is the compact text through the array's `[`.
+    /// `suffix` is the compact text from the array's `]` through the end.
+    pub fn begin(&mut self, prefix: &str, suffix: &str) -> Result<(), BudgetError> {
+        self.open = prefix.len();
+        self.close = suffix.len();
+        self.pieces = 0;
+        self.count = 0;
+        self.fits()
+    }
+
+    /// Replaces the suffix, for a sampling object learned after the rows.
+    pub fn set_suffix(&mut self, suffix: &str) -> Result<(), BudgetError> {
+        self.close = suffix.len();
+        self.fits()
+    }
+
+    /// Charges one compact array element. The caller adds it only after `Ok`.
+    pub fn charge<T: Serialize>(&mut self, piece: &T) -> Result<(), BudgetError> {
+        let len = json_len(piece)?;
+        let comma = usize::from(self.count > 0);
+        let next = self.pieces.saturating_add(len).saturating_add(comma);
+        if self.open.saturating_add(next).saturating_add(self.close) > self.limit {
+            return Err(BudgetError::ResultTooLarge);
+        }
+        self.pieces = next;
+        self.count += 1;
         Ok(())
+    }
+
+    /// Charges the compact JSON of a finished value. Used when a result is one
+    /// object rather than a list built piece by piece, and by tests that check
+    /// a whole document against the cap.
+    pub fn charge_json<T: Serialize>(&mut self, value: &T) -> Result<(), BudgetError> {
+        let len = json_len(value)?;
+        if len > self.limit {
+            return Err(BudgetError::ResultTooLarge);
+        }
+        self.open = 0;
+        self.pieces = len;
+        self.close = 0;
+        self.count = 1;
+        Ok(())
+    }
+
+    fn fits(self) -> Result<(), BudgetError> {
+        if self.used() > self.limit {
+            Err(BudgetError::ResultTooLarge)
+        } else {
+            Ok(())
+        }
     }
 }
 
-/// Writer that accepts at most `remaining` bytes.
-struct CapWriter {
-    remaining: usize,
+fn json_len<T: Serialize>(value: &T) -> Result<usize, BudgetError> {
+    let mut writer = LengthWriter { written: 0 };
+    serde_json::to_writer(&mut writer, value).map_err(|_| BudgetError::ResultTooLarge)?;
+    Ok(writer.written)
+}
+
+/// Counts bytes. Compact JSON has no early size signal, so a single piece is
+/// written fully; the caller has not stored it yet.
+struct LengthWriter {
     written: usize,
 }
 
-impl std::io::Write for CapWriter {
+impl std::io::Write for LengthWriter {
     fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
-        if buffer.len() > self.remaining {
-            return Err(std::io::Error::other("result exceeds the job result cap"));
-        }
-        self.remaining -= buffer.len();
-        self.written += buffer.len();
+        self.written = self.written.saturating_add(buffer.len());
         Ok(buffer.len())
     }
 
@@ -82,14 +137,17 @@ impl std::io::Write for CapWriter {
     }
 }
 
-/// Wire allowance for one RowBinary response whose compact JSON fits `limit`.
-///
-/// A JSON string of `n` bytes is at least `n` RowBinary bytes, and the rest of
-/// a result is structural. `4 * limit` covers a result whose JSON is mostly
-/// escaped control characters (six JSON bytes per payload byte) with margin
-/// for length prefixes. A larger body cannot become a success.
-pub fn wire_allowance(limit: usize) -> usize {
-    limit.saturating_mul(4).saturating_add(64 * 1024)
+/// Suffix of a result whose only extra field is an optional sampling object.
+pub fn sampling_suffix(sampling: &Option<crate::SamplingEstimate>) -> String {
+    match sampling {
+        Some(sampling) => {
+            let mut suffix = String::from("],\"sampling\":");
+            suffix.push_str(&serde_json::to_string(sampling).unwrap_or_default());
+            suffix.push('}');
+            suffix
+        }
+        None => "]}".to_owned(),
+    }
 }
 
 #[cfg(test)]
@@ -98,8 +156,30 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn charge_matches_compact_length_and_stops_one_byte_over() {
-        let value = json!({"label": "a\"b\n\u{0000}", "n": u64::MAX, "items": [1, null, true]});
+    fn pieces_match_the_compact_document_and_stop_one_byte_over() {
+        let pieces = [json!(1), json!("a\"b"), json!({"n": 1})];
+        let document = json!({"series": pieces});
+        let len = serde_json::to_vec(&document).unwrap().len();
+        let mut exact = ResultBudget::new(len);
+        exact.begin("{\"series\":[", "]}").unwrap();
+        for piece in &pieces {
+            exact.charge(piece).unwrap();
+        }
+        assert_eq!(exact.used(), len);
+        let mut over = ResultBudget::new(len - 1);
+        over.begin("{\"series\":[", "]}").unwrap();
+        over.charge(&pieces[0]).unwrap();
+        over.charge(&pieces[1]).unwrap();
+        assert_eq!(over.charge(&pieces[2]), Err(BudgetError::ResultTooLarge));
+        assert_eq!(over.used(), {
+            let partial = json!({"series": [pieces[0].clone(), pieces[1].clone()]});
+            serde_json::to_vec(&partial).unwrap().len()
+        });
+    }
+
+    #[test]
+    fn charge_json_matches_compact_length_and_stops_one_byte_over() {
+        let value = json!({"label": "a\nb", "n": u64::MAX});
         let len = serde_json::to_vec(&value).unwrap().len();
         let mut exact = ResultBudget::new(len);
         exact.charge_json(&value).unwrap();
@@ -107,13 +187,5 @@ mod tests {
         let mut over = ResultBudget::new(len - 1);
         assert_eq!(over.charge_json(&value), Err(BudgetError::ResultTooLarge));
         assert_eq!(over.used(), 0);
-    }
-
-    #[test]
-    fn wire_allowance_covers_an_escaped_body_and_stays_bounded() {
-        let limit = 1024 * 1024;
-        let allowance = wire_allowance(limit);
-        assert!(allowance > limit);
-        assert!(allowance < 8 * 1024 * 1024);
     }
 }
