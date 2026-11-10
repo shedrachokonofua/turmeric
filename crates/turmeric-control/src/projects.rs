@@ -86,8 +86,8 @@ pub struct ProjectDetails {
     pub signing_key: SigningKey,
 }
 
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[serde(default)]
 pub struct ProjectSettings {
     /// IANA timezone used for query buckets; quota and usage days remain UTC.
     pub timezone: String,
@@ -110,6 +110,79 @@ pub struct ProjectSettings {
     /// compiler applies their negation when an insight sets
     /// `filter_test_accounts`; the document never supplies the list.
     pub test_account_filters: Vec<turmeric_query::PropertyFilter>,
+    /// Whether the decoded document named `test_account_filters`. `#[serde(default)]`
+    /// fills an omitted key with an empty list, which a settings PATCH must not
+    /// treat as "delete the stored rules". Not serialized.
+    #[serde(default, skip)]
+    pub test_account_filters_present: bool,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct ProjectSettingsBody {
+    timezone: String,
+    retention_days: u32,
+    network_retention_days: u32,
+    token_ttl_secs: u32,
+    edge_config_max_age_secs: u32,
+    consent_mode: String,
+    remote_config_version: u32,
+    remote_config: Value,
+    max_events_per_day: Option<i64>,
+    max_replay_bytes_per_day: Option<i64>,
+    max_network_body_bytes_per_day: Option<i64>,
+    max_console_records_per_day: Option<i64>,
+    max_concurrent_queries: u32,
+    test_account_filters: Vec<turmeric_query::PropertyFilter>,
+}
+
+impl Default for ProjectSettingsBody {
+    fn default() -> Self {
+        let settings = ProjectSettings::default();
+        Self {
+            timezone: settings.timezone,
+            retention_days: settings.retention_days,
+            network_retention_days: settings.network_retention_days,
+            token_ttl_secs: settings.token_ttl_secs,
+            edge_config_max_age_secs: settings.edge_config_max_age_secs,
+            consent_mode: settings.consent_mode,
+            remote_config_version: settings.remote_config_version,
+            remote_config: settings.remote_config,
+            max_events_per_day: settings.max_events_per_day,
+            max_replay_bytes_per_day: settings.max_replay_bytes_per_day,
+            max_network_body_bytes_per_day: settings.max_network_body_bytes_per_day,
+            max_console_records_per_day: settings.max_console_records_per_day,
+            max_concurrent_queries: settings.max_concurrent_queries,
+            test_account_filters: settings.test_account_filters,
+        }
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for ProjectSettings {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        let present = value
+            .as_object()
+            .is_some_and(|object| object.contains_key("test_account_filters"));
+        let body: ProjectSettingsBody = serde_json::from_value(value).map_err(D::Error::custom)?;
+        Ok(Self {
+            timezone: body.timezone,
+            retention_days: body.retention_days,
+            network_retention_days: body.network_retention_days,
+            token_ttl_secs: body.token_ttl_secs,
+            edge_config_max_age_secs: body.edge_config_max_age_secs,
+            consent_mode: body.consent_mode,
+            remote_config_version: body.remote_config_version,
+            remote_config: body.remote_config,
+            max_events_per_day: body.max_events_per_day,
+            max_replay_bytes_per_day: body.max_replay_bytes_per_day,
+            max_network_body_bytes_per_day: body.max_network_body_bytes_per_day,
+            max_console_records_per_day: body.max_console_records_per_day,
+            max_concurrent_queries: body.max_concurrent_queries,
+            test_account_filters: body.test_account_filters,
+            test_account_filters_present: present,
+        })
+    }
 }
 
 impl Default for ProjectSettings {
@@ -129,6 +202,7 @@ impl Default for ProjectSettings {
             max_console_records_per_day: None,
             max_concurrent_queries: DEFAULT_PROJECT_QUERY_CONCURRENCY,
             test_account_filters: Vec::new(),
+            test_account_filters_present: false,
         }
     }
 }
@@ -196,6 +270,12 @@ impl ProjectSettings {
         ] {
             i32::try_from(value)
                 .map_err(|_| invalid(format!("project settings {name} is too large")))?;
+        }
+        if self.test_account_filters.len() > turmeric_query::MAX_TEST_ACCOUNT_FILTERS {
+            return Err(invalid(format!(
+                "project settings test_account_filters must hold at most {} rules",
+                turmeric_query::MAX_TEST_ACCOUNT_FILTERS
+            )));
         }
         for (index, filter) in self.test_account_filters.iter().enumerate() {
             if let Err(error) = turmeric_query::validate_test_account_filter(filter) {
@@ -589,6 +669,7 @@ pub(crate) fn settings_from_row(row: &PgRow) -> Result<ProjectSettings> {
         max_concurrent_queries: u32_from(row, "max_concurrent_queries")?,
         // Filled by `Control::settings` from `project_test_account_filters`.
         test_account_filters: Vec::new(),
+        test_account_filters_present: false,
     })
 }
 

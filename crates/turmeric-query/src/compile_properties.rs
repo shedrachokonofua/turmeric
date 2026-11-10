@@ -127,6 +127,10 @@ fn test_account_predicate(filters: &[PropertyFilter], identity: &str, sampling: 
         return Ok("0".to_owned());
     }
     let mut parts = Vec::with_capacity(filters.len());
+    // Every person rule reads the same latest snapshot. One scan serves them
+    // all; a rule each would rescan the project's retained history.
+    let mut person_in = Vec::new();
+    let mut person_out = Vec::new();
     for filter in filters {
         if filter.source == FilterSource::Group {
             return Err(unsupported("group property filters"));
@@ -138,11 +142,19 @@ fn test_account_predicate(filters: &[PropertyFilter], identity: &str, sampling: 
         }
         let predicate = predicate(&effective, parameters)?;
         if filter.source == FilterSource::Person {
-            let source = Source::sampled_events(sampling, identity).render();
-            let membership = if missing_person { "NOT IN" } else { "IN" };
-            parts.push(format!("{identity} {membership} (SELECT person FROM (SELECT {identity} AS person, argMax(person_properties, tuple(ts, uuid)) AS properties FROM {source} WHERE person_properties != '{{}}' GROUP BY person) WHERE {predicate})"));
+            if missing_person { person_out.push(predicate); } else { person_in.push(predicate); }
         } else {
             parts.push(format!("({predicate})"));
+        }
+    }
+    if !person_in.is_empty() || !person_out.is_empty() {
+        let source = Source::sampled_events(sampling, identity).render();
+        let snapshot = format!("(SELECT {identity} AS person, argMax(person_properties, tuple(ts, uuid)) AS properties FROM {source} WHERE person_properties != '{{}}' GROUP BY person)");
+        if !person_in.is_empty() {
+            parts.push(format!("{identity} IN (SELECT person FROM {snapshot} WHERE {})", person_in.join(" OR ")));
+        }
+        if !person_out.is_empty() {
+            parts.push(format!("{identity} NOT IN (SELECT person FROM {snapshot} WHERE {})", person_out.join(" OR ")));
         }
     }
     Ok(parts.join(" OR "))

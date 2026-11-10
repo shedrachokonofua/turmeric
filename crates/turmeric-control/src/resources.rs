@@ -151,10 +151,7 @@ impl Control {
             .settings
             .as_ref()
             .map(|settings| settings.timezone.clone());
-        let test_account_filters = patch
-            .settings
-            .as_ref()
-            .map(|settings| settings.test_account_filters.len());
+        let mut test_account_filters = None;
         let mut tx = self.pool.begin().await?;
         let org = project_org(&mut tx, id).await?;
         sqlx::query("UPDATE projects SET slug = COALESCE($2, slug), name = COALESCE($3, name) WHERE id = $1")
@@ -185,6 +182,11 @@ impl Control {
             } else {
                 old.remote_config_version
             };
+            // An omitted key deserializes as an empty list. Keep the stored
+            // rules unless the document named the key, including as `[]`.
+            if !settings.test_account_filters_present {
+                settings.test_account_filters = self.test_account_filters(id).await?;
+            }
             settings.validate()?;
             sqlx::query("DELETE FROM project_settings WHERE project_id = $1")
                 .bind(id)
@@ -192,6 +194,7 @@ impl Control {
                 .await?;
             insert_settings(&mut tx, id, &settings).await?;
             insert_test_account_filters(&mut tx, id, &settings.test_account_filters).await?;
+            test_account_filters = Some(settings.test_account_filters.len());
         }
         emit(
             &mut tx,

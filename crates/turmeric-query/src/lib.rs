@@ -162,6 +162,13 @@ pub fn validate_property_filter(filter: &PropertyFilter) -> Result<(), InsightEr
     validate::check_filter(filter)
 }
 
+/// A stored test-account list is applied to every opted-in query. The cap keeps
+/// that list from growing a snapshot predicate without bound.
+pub const MAX_TEST_ACCOUNT_FILTERS: usize = 8;
+
+/// Values inside one rule. Each becomes a bound comparison.
+pub const MAX_TEST_ACCOUNT_VALUES: usize = 16;
+
 /// Whether one test-account rule can be applied to every event or person a
 /// query reads. Stricter than [`validate_property_filter`]: group filters are
 /// unsupported, a person-position `derived:` key is refused by the walker
@@ -171,6 +178,11 @@ pub fn validate_property_filter(filter: &PropertyFilter) -> Result<(), InsightEr
 /// query.
 pub fn validate_test_account_filter(filter: &PropertyFilter) -> Result<(), InsightError> {
     validate_property_filter(filter)?;
+    if filter.values.len() > MAX_TEST_ACCOUNT_VALUES {
+        return Err(InsightError::Unsupported {
+            feature: format!("a test-account rule with more than {MAX_TEST_ACCOUNT_VALUES} values"),
+        });
+    }
     if filter.source == FilterSource::Group {
         return Err(InsightError::Unsupported {
             feature: "group test-account filters".to_owned(),

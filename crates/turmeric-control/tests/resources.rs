@@ -382,4 +382,39 @@ async fn test_account_rules_survive_an_older_replica_replacing_settings() {
     .await
     .expect("the old version's settings replacement");
     assert_eq!(c.settings(id).await.unwrap().test_account_filters, filters);
+
+    // A PATCH that names other settings but omits the key must not read the
+    // omitted key as an empty list and delete the stored rules.
+    let mut kept = c.settings(id).await.unwrap();
+    kept.timezone = "Europe/Berlin".into();
+    kept.test_account_filters_present = false;
+    c.patch_project(
+        id,
+        ProjectPatch {
+            settings: Some(kept),
+            ..ProjectPatch::default()
+        },
+        &actor,
+    )
+    .await
+    .unwrap();
+    let after = c.settings(id).await.unwrap();
+    assert_eq!(after.timezone, "Europe/Berlin");
+    assert_eq!(after.test_account_filters, filters);
+
+    // Naming the key as an empty list is the explicit clear.
+    let mut cleared = c.settings(id).await.unwrap();
+    cleared.test_account_filters.clear();
+    cleared.test_account_filters_present = true;
+    c.patch_project(
+        id,
+        ProjectPatch {
+            settings: Some(cleared),
+            ..ProjectPatch::default()
+        },
+        &actor,
+    )
+    .await
+    .unwrap();
+    assert!(c.settings(id).await.unwrap().test_account_filters.is_empty());
 }

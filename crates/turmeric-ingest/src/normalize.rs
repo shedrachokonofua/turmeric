@@ -152,14 +152,23 @@ fn normalize(
     let sent_at = parse_time(&batch.sent_at).ok_or(NormalizeError::SentAt)?;
     let skew_ms = batch_skew_ms(received_at, sent_at);
     let request_props = request_properties(facts);
+    let device_type = request_props
+        .get(bots::DEVICE_TYPE_PROPERTY)
+        .and_then(Value::as_str);
+    let automated = bots::classify(facts.user_agent, device_type);
+    // The agent and the verdict are the same for every event in the batch, so
+    // the signature scan and the redaction run once. `redact_url` strips URL
+    // userinfo before the text floor.
+    let stored_agent = automated.then(|| facts.user_agent.map(redact_url)).flatten();
     let ctx = EventContext {
         claims,
         attempt: batch.attempt,
         skew_ms,
         received_at,
         horizon,
-        user_agent: facts.user_agent,
         request_props: &request_props,
+        automated,
+        stored_agent: stored_agent.as_deref(),
     };
     let events = batch
         .events
@@ -259,7 +268,10 @@ struct EventContext<'a> {
     /// past the first-delivery horizon.
     horizon: Option<Duration>,
     request_props: &'a Map<String, Value>,
-    user_agent: Option<&'a str>,
+    /// The batch's bot verdict, computed once from the request User-Agent.
+    automated: bool,
+    /// The redacted agent, present only when the batch is automated.
+    stored_agent: Option<&'a str>,
 }
 
 /// Returns `None` for an event that cannot be stored: a bad UUID, an empty
@@ -282,22 +294,13 @@ fn normalize_event(event: Event, ctx: &EventContext<'_>) -> Option<IngestedEvent
     // client `$raw_user_agent` is removed.
     props.extra.remove(bots::DEVICE_TYPE_PROPERTY);
     props.extra.extend(ctx.request_props.clone());
-    let device_type = ctx
-        .request_props
-        .get(bots::DEVICE_TYPE_PROPERTY)
-        .and_then(Value::as_str);
-    let automated = bots::classify(ctx.user_agent, device_type);
     props
         .extra
-        .insert(bots::BOT_PROPERTY.to_owned(), json!(automated));
+        .insert(bots::BOT_PROPERTY.to_owned(), json!(ctx.automated));
     props.extra.remove(bots::RAW_USER_AGENT_PROPERTY);
-    // The stored agent is evidence only, and it is client text: apply the
-    // same redaction floor as every other stored string.
-    if automated && let Some(agent) = ctx.user_agent {
-        props.extra.insert(
-            bots::RAW_USER_AGENT_PROPERTY.to_owned(),
-            json!(redact_text(agent)),
-        );
+    if let Some(agent) = ctx.stored_agent {
+        props.extra
+            .insert(bots::RAW_USER_AGENT_PROPERTY.to_owned(), json!(agent));
     }
     props
         .extra
@@ -839,7 +842,7 @@ mod tests {
         assert_eq!(event.properties["$bot"], json!(true));
         assert_eq!(
             event.properties["$raw_user_agent"],
-            json!(redact_text(tagged))
+            json!(redact_url(tagged))
         );
         assert!(
             !event.properties["$raw_user_agent"]
@@ -847,6 +850,21 @@ mod tests {
                 .unwrap()
                 .contains("alice@")
         );
+
+        // A credential in the URL authority is not an email, so the text floor
+        // leaves it. The stored agent must not.
+        let credentialed = "Googlebot/2.1 (+https://alice:secret@localhost/bot)";
+        let event = normalize_one(
+            json!({}),
+            None,
+            RequestFacts {
+                user_agent: Some(credentialed),
+                country: None,
+            },
+        );
+        let stored = event.properties["$raw_user_agent"].as_str().unwrap();
+        assert!(!stored.contains("alice:secret"), "{stored}");
+        assert!(!stored.contains("secret@"), "{stored}");
 
         let human = normalize_one(json!({"$bot": true}), None, RequestFacts::default());
         assert_eq!(human.properties["$bot"], json!(false));
