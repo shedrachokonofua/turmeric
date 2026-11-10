@@ -14,7 +14,8 @@
 //! checked here. Every accepted pattern has one parse structure in both dialects,
 //! and a pattern `regex-syntax` itself rejects (for example `\Q..\E`, which RE2
 //! takes) is refused too, so the accepted set is narrower than RE2's. Matching is
-//! RE2's, so `\d`, `\w`, `\s` and `\b` are ASCII there. The check is syntactic;
+//! RE2's, so `\d`, `\w`, `\s` and `\b` are ASCII there, and [`match_bound`] counts
+//! a pattern's least match in those bytes. The check is syntactic;
 //! RE2's compiled-size cap is not modelled.
 
 use regex_syntax::ast::{self, Ast, RepetitionKind, RepetitionRange};
@@ -219,5 +220,82 @@ fn range_count(range: &RepetitionRange) -> u64 {
     match range {
         RepetitionRange::Exactly(n) | RepetitionRange::AtLeast(n) => u64::from(*n),
         RepetitionRange::Bounded(_, max) => u64::from(*max),
+    }
+}
+
+/// Whether `node` can match the empty string, and the least bytes one of its
+/// matches needs, under RE2. Perl classes are ASCII: `\s` is the six
+/// characters RE2 names, never Rust's Unicode whitespace, so a negated `\s`
+/// matches a one-byte character Rust's HIR says needs four.
+pub(crate) fn match_bound(node: &Ast) -> (bool, u64) {
+    match node {
+        Ast::Empty(_) => (true, 0),
+        Ast::Literal(_)
+        | Ast::Dot(_)
+        | Ast::Assertion(_)
+        | Ast::ClassPerl(_)
+        | Ast::ClassUnicode(_) => (false, 1),
+        Ast::Flags(_) => (true, 0),
+        Ast::ClassBracketed(class) => class_bound(&class.kind, class.negated),
+        Ast::Repetition(repetition) => {
+            let (inner_empty, inner_min) = match_bound(&repetition.ast);
+            let (min_count, count_empty) = match &repetition.op.kind {
+                RepetitionKind::ZeroOrOne | RepetitionKind::ZeroOrMore => (0, true),
+                RepetitionKind::OneOrMore => (1, false),
+                RepetitionKind::Range(range) => match range {
+                    RepetitionRange::Exactly(count) => (*count, *count == 0),
+                    RepetitionRange::AtLeast(count) => (*count, *count == 0),
+                    RepetitionRange::Bounded(from, _) => (*from, *from == 0),
+                },
+            };
+            let empty = count_empty || (inner_empty && min_count > 0);
+            (empty || min_count == 0, inner_min.saturating_mul(min_count))
+        }
+        Ast::Group(group) => match_bound(&group.ast),
+        Ast::Concat(concat) => concat.asts.iter().fold((true, 0), |(empty, bytes), child| {
+            let (child_empty, child_min) = match_bound(child);
+            (empty && child_empty, bytes.saturating_add(child_min))
+        }),
+        Ast::Alternation(alternation) => alternation.asts.iter().fold(
+            (false, u64::MAX),
+            |(empty, bytes), child| {
+                let (child_empty, child_min) = match_bound(child);
+                (empty || child_empty, bytes.min(child_min))
+            },
+        ),
+    }
+}
+
+/// The bound of a bracketed class. A negated class matches some byte outside
+/// it, and RE2's ASCII classes leave such a byte, so the match needs one.
+/// An unnegated class needs one byte when it holds anything, and nothing when
+/// it is empty.
+fn class_bound(set: &ast::ClassSet, negated: bool) -> (bool, u64) {
+    if negated || class_nonempty(set) {
+        (false, 1)
+    } else {
+        (true, 0)
+    }
+}
+
+/// Whether a class holds at least one character. An empty class matches
+/// nothing, which the growth bound reads as able to match empty.
+fn class_nonempty(set: &ast::ClassSet) -> bool {
+    match set {
+        ast::ClassSet::Item(item) => class_item_nonempty(item),
+        ast::ClassSet::BinaryOp(_) => true,
+    }
+}
+
+fn class_item_nonempty(item: &ast::ClassSetItem) -> bool {
+    match item {
+        ast::ClassSetItem::Empty(_) => false,
+        ast::ClassSetItem::Literal(_)
+        | ast::ClassSetItem::Range(_)
+        | ast::ClassSetItem::Ascii(_)
+        | ast::ClassSetItem::Unicode(_)
+        | ast::ClassSetItem::Perl(_)
+        | ast::ClassSetItem::Bracketed(_) => true,
+        ast::ClassSetItem::Union(union) => union.items.iter().any(class_item_nonempty),
     }
 }

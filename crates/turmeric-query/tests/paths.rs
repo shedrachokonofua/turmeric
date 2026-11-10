@@ -296,6 +296,34 @@ fn saved_names_apply_without_a_leading_slash_and_listed_or_anchor_names_must_hav
 }
 
 #[test]
+fn a_saved_endpoint_name_past_the_byte_cap_is_refused() {
+    // A saved name becomes a RE2 `match` in every later Paths query, so a name
+    // past the cap is refused by name rather than compiled.
+    let over = "a".repeat(turmeric_protocol::MAX_ENDPOINT_PATTERN_BYTES + 1);
+    let saved = Definitions::default().with_endpoint_pattern(&over, false);
+    assert!(matches!(
+        compile_with(
+            &insight(forward(url("/"), 2), json!([])),
+            context("project-a"),
+            &saved,
+        ),
+        Err(InsightError::InvalidDefinition { name, .. }) if name == over
+    ));
+    let at_cap = "b".repeat(turmeric_protocol::MAX_ENDPOINT_PATTERN_BYTES);
+    let capped = Definitions::default().with_endpoint_pattern(&at_cap, false);
+    assert!(
+        compile_with(
+            &insight(forward(url("/"), 2), json!([])),
+            context("project-a"),
+            &capped,
+        )
+        .is_ok(),
+        "a name at the cap compiles"
+    );
+}
+
+
+#[test]
 fn saved_patterns_are_capped_at_the_project_limit() {
     // Every path applies every saved pattern, so a project over the cap is
     // refused rather than compiled into an unbounded statement.
@@ -542,6 +570,9 @@ fn validation_bounds_steps_rules_and_regexes_as_re2() {
     // A cleaning chain multiplies a page label by its rules' growth factors: the
     // alias length (at least one) for a pattern that cannot match empty, and the
     // alias length plus one for one that can. A product above the limit is refused.
+    // The minimum match length is RE2's, so `\s` is the six ASCII whitespace
+    // bytes: Rust's Unicode `\s` would call the negated class below a four-byte
+    // match and accept six rules whose product RE2 multiplies by 4^6.
     let chain = |rules: Value| {
         let mut paths = forward(url("/"), 2);
         paths["cleaning"] = rules;
@@ -550,6 +581,10 @@ fn validation_bounds_steps_rules_and_regexes_as_re2() {
     let dot = |alias: &str| json!({"pattern": ".", "alias": alias});
     let empty_match = |alias: &str| json!({"pattern": "x*", "alias": alias});
     let whole = |refs: usize| json!({"pattern": "(.*)", "alias": "\\0".repeat(refs)});
+    let vertical_tab = "\u{000B}".repeat(4);
+    let re2_space = |alias: &str| {
+        json!({"pattern": r"[^\x00-\x0A\x0C-\u{FFFF}\s]", "alias": alias})
+    };
     assert_eq!(chain(json!([dot(&"A".repeat(63))])), "valid");
     assert_eq!(chain(json!([dot(&"A".repeat(64))])), "path-expansion");
     assert_eq!(chain(json!([dot(&"A".repeat(1024))])), "path-expansion");
@@ -557,6 +592,11 @@ fn validation_bounds_steps_rules_and_regexes_as_re2() {
     assert_eq!(chain(json!(vec![empty_match("A"); 7])), "path-expansion");
     assert_eq!(chain(json!([whole(4), whole(4)])), "valid");
     assert_eq!(chain(json!([whole(32), whole(33)])), "path-expansion");
+    assert_eq!(
+        chain(json!(vec![re2_space(&vertical_tab); 6])),
+        "path-expansion",
+        "RE2's ASCII whitespace makes each rule quadruple the label"
+    );
     assert_eq!(
         chain(json!([
             {"pattern": "/user/([^/]+)", "alias": "/user/:id"},
@@ -1655,9 +1695,44 @@ async fn sampled_paths_keep_a_mixed_session_whole_and_do_not_scale() {
     };
     turmeric_store::migrate(&admin, &control).await.unwrap();
 
+    // The project id is the sample salt, so it is chosen until the three
+    // actors land where the regression needs them: `alpha` kept, `beta`
+    // dropped, the empty identity kept. A random project can drop `alpha`,
+    // which removes the shared session's anchor even without the
+    // complete-session check, or keep both, which never removes the middle
+    // step. Either way the invented-edge assertion would pass without
+    // testing it.
     let factor = 0.25_f64;
     let kept_slots = (factor * 1_000_000.0).round() as u64;
-    let (project, reader) = provision(&admin, &clickhouse_url, "paths-sample").await;
+    #[derive(clickhouse::Row, serde::Deserialize)]
+    struct Actor {
+        actor: String,
+    }
+    let (project, reader) = 'salt: {
+        let mut found = None;
+        for _ in 0..64 {
+            let (candidate, candidate_reader) =
+                provision(&admin, &clickhouse_url, "paths-sample").await;
+            let kept: std::collections::BTreeSet<String> = admin
+                .query(
+                    "SELECT actor FROM (SELECT arrayJoin(['alpha', 'beta', '']) AS actor) \
+                     WHERE cityHash64({project:String}, actor) % 1000000 < {sample_kept:UInt64}",
+                )
+                .with_setting("param_project", &candidate)
+                .with_setting("param_sample_kept", kept_slots.to_string())
+                .fetch_all::<Actor>()
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|row| row.actor)
+                .collect();
+            if kept.contains("alpha") && !kept.contains("beta") && kept.contains("") {
+                found = Some((candidate, candidate_reader));
+                break;
+            }
+        }
+        found.expect("no project salt kept alpha and the empty identity while dropping beta")
+    };
     let other = format!("paths-sample-b-{}", uuid::Uuid::new_v4().simple());
     {
         let record = turmeric_control::Project {
@@ -1696,10 +1771,6 @@ async fn sampled_paths_keep_a_mixed_session_whole_and_do_not_scale() {
     ];
     seed(&admin, &rows).await;
 
-    #[derive(clickhouse::Row, serde::Deserialize)]
-    struct Actor {
-        actor: String,
-    }
     let kept: std::collections::BTreeSet<String> = admin
         .query(
             "SELECT actor FROM (SELECT arrayJoin(['alpha', 'beta', '']) AS actor) \
@@ -1713,8 +1784,10 @@ async fn sampled_paths_keep_a_mixed_session_whole_and_do_not_scale() {
         .into_iter()
         .map(|row| row.actor)
         .collect();
-    // A session counts only when every actor in it is kept. Its steps are the
-    // events of those actors, in order, never closed across a dropped one.
+    assert!(
+        kept.contains("alpha") && !kept.contains("beta") && kept.contains(""),
+        "the salt must partly sample the shared session, kept {kept:?}"
+    );
     let mut expected: Vec<Vec<&str>> = Vec::new();
     if kept.contains("alpha") {
         expected.push(vec!["/a", "/b", "/c"]);
@@ -1803,26 +1876,25 @@ async fn sampled_paths_keep_a_mixed_session_whole_and_do_not_scale() {
         }
     );
 
-    // Reverse reads the same kept sessions backwards. Only a session whose
-    // every actor is kept reaches `/c`, so a dropped middle step cannot
-    // appear as the step before it.
+    // Reverse reads the same kept sessions backwards. The shared session is
+    // only partly sampled, so it contributes neither the `/c` anchor nor an
+    // edge across its dropped middle step. `one` ends at `/a`, so that node
+    // drops off and the two edges each count one session.
     let mut reversed = insight(reverse(url("/c"), 2), json!([]));
     reversed.sampling = Some(turmeric_query::Sampling { factor });
     let reversed_result = run(&reversed, &project, &reader).await;
-    let complete = u64::from(kept.contains("alpha"))
-        + u64::from(kept.contains("alpha") && kept.contains("beta"));
-    let got: BTreeMap<(u32, &str), u64> = reversed_result
-        .nodes
-        .iter()
-        .map(|node| ((node.index, node.label.as_str()), node.sessions))
-        .collect();
-    let mut want = BTreeMap::new();
-    if complete > 0 {
-        want.insert((0, "/c"), complete);
-        want.insert((1, "/b"), complete);
-        want.insert((2, "/a"), complete);
-    }
-    assert_eq!(got, want, "kept {kept:?}");
+    assert_eq!(
+        reversed_result,
+        PathsResult {
+            nodes: vec![
+                node(0, "/c", 1, 0),
+                node(1, "/b", 1, 0),
+                node(2, "/a", 1, 1),
+            ],
+            edges: vec![edge((0, "/c"), (1, "/b"), 1), edge((1, "/b"), (2, "/a"), 1),],
+            sampling: reversed_result.sampling.clone(),
+        }
+    );
     assert_eq!(
         reversed_result
             .sampling

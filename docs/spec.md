@@ -1030,7 +1030,7 @@ scanners, scouts, insights, dashboards, cohorts and the LLM policy (M6–M8).
 
 Definitions are authoritative in Postgres (`003_definitions.sql`), with stable UUIDs and project/kind/name keys. `GET /api/v1/projects/{project UUID}/definitions/{kind}` lists active definitions; `GET`, `PUT`, and `DELETE` on `/{name}` read, replace, and tombstone a definition. Kinds are `virtual-events`, `property-rules`, `lookup-tables`, and `endpoint-patterns`; endpoint patterns use the pattern as the URL-encoded name and accept exactly `{}` as their definition. Reads require `definition:read` and viewer; writes require `definition:write` and member. Project resolution conceals tenant and token-pin mismatches. PUT accepts `{ "definition": { ... }, "rows": { "key": <typed value> } }`; rows default to empty and are only allowed for lookup tables. PUT validates the closed types and semantics described in §11, returning RFC 9457 `application/problem+json` with status 400 on invalid input. The generated `spec/definition.schema.json` describes document alternatives; the URL kind selects the permitted alternative. Expansion remains compiler work, not CRUD.
 
-A project keeps at most 32 live endpoint patterns (`MAX_ENDPOINT_PATTERNS` in `turmeric-protocol`). A PUT that would add a live name beyond that is refused with status 400, and a tombstone frees its slot; replacing a live name adds nothing. Every Paths query applies all live patterns, so the cap bounds each path statement, and the query side refuses a project over the cap too, for patterns stored before this rule.
+A project keeps at most 32 live endpoint patterns (`MAX_ENDPOINT_PATTERNS` in `turmeric-protocol`), and one name is at most 1024 bytes (`MAX_ENDPOINT_PATTERN_BYTES`). A PUT that would add a live name beyond the count, or whose name is longer than the byte cap, is refused with status 400, and a tombstone frees its slot; replacing a live name adds nothing but is still checked for length. Every Paths query applies all live patterns, so both caps bound each path statement, and the query side refuses a project over either cap too, for patterns stored before these rules.
 
 ClickHouse migration `006_definitions.sql` creates versioned mirror tables, including `lookup_rows`. Mirror workers must retain deleted rows, select the latest version before filtering tombstones, and use Postgres as the source of truth. Project-row locking serializes mutation commits; timestamps advance monotonically within each project. Poll each project in a fresh READ COMMITTED snapshot with an inclusive timestamp boundary and version deduplication (not a transaction-start timestamp or a cross-project timestamp cursor). Lookup row removals retain their keys and the parent mutation version; the parent timestamp is their polling watermark. Query-time resolution of the mirrors is specified in §11 ("Query-time definition resolution").
 
@@ -2213,7 +2213,10 @@ no native surface yet; a native descriptor never weakens or widens it.
   makes at most len/m matches in a label of len bytes, so its factor is the
   literal bytes divided by m (rounded up), plus the references, plus one; a
   pattern that can match the empty string instead counts its literal bytes plus
-  its references (at least one). The product of the rules' factors must be at
+  its references (at least one). That minimum length is RE2's, not the regex
+  crate's: `\d`, `\w` and `\s` are ASCII there, so a class Rust's Unicode `\s`
+  would call a four-byte match is one byte, and the factor uses the larger
+  number. The product of the rules' factors must be at
   most 64, or the insight is refused as `path-expansion` before any query runs.
   At query time every Paths statement reads at most 1024 bytes of each pageview
   label, cleaning or not: a pageview whose path (or matched endpoint pattern) is
@@ -2268,10 +2271,12 @@ no native surface yet; a native descriptor never weakens or widens it.
   starts with `/`. A name the insight lists, or an endpoint anchor, must be an
   absolute path, and any other name is `invalid-definition`.
   Filters, the date range, the project timezone and the structural guard are the
-  shared helpers. Sampling uses the shared actor predicate on the event leaf.
-  A path is one sequence per session, so the sample keeps a session only when
-  every actor in it is kept: dropping one actor's events would remove an
-  intermediate step and invent the edge across it. Session counts are not
+  shared helpers. Sampling uses the shared actor predicate, and a sampled path
+  reads the window once: the leaf carries each row's sampling decision, the
+  steps keep the kept rows, and a session that same scan saw a dropped actor in
+  is left out. A path is one sequence per session, so the sample keeps a session
+  only when every actor in it is kept: dropping one actor's events would remove
+  an intermediate step and invent the edge across it. Session counts are not
   additive over actors, so the node, edge and drop-off counts stay the sample's
   own counts and are not divided by the factor; the result still carries the
   sampling estimate so the UI can label them as a lower bound. Absence and

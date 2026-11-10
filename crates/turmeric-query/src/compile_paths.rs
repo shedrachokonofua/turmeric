@@ -18,8 +18,11 @@
 // predicate every other kind uses. A session is one sequence, so the filter
 // keeps a session whole: every event of a kept actor stays, and a session that
 // also holds a dropped actor is left out rather than closed across the gap.
-// Session counts are not additive over actors (one session can span several),
-// so the counts stay the sample's own counts and are not divided by the factor.
+// That comparison reads the same leaf as the steps. The leaf carries each row's
+// sampling decision beside the columns, so one scan of the window both builds
+// the steps and finds the sessions a dropped actor touches. Session counts are
+// not additive over actors (one session can span several), so the counts stay
+// the sample's own counts and are not divided by the factor.
 
 use std::collections::BTreeMap;
 
@@ -191,8 +194,20 @@ impl Endpoint {
     /// The pattern a saved name denotes. A segment of `*` or `:name` matches
     /// exactly one non-empty path segment; every other segment matches itself. A
     /// saved name needs no leading slash: `$pathname` is free text at ingest, so
-    /// a stored name must never make an unrelated query fail.
-    fn saved(pattern: &str) -> Self {
+    /// a stored name must never make an unrelated query fail. A name past the
+    /// byte cap is refused: its escaped form becomes a RE2 `match` that every
+    /// later Paths query of the project compiles and runs.
+    fn saved(pattern: &str) -> Result<Self, InsightError> {
+        if pattern.len() > turmeric_protocol::MAX_ENDPOINT_PATTERN_BYTES {
+            return Err(InsightError::InvalidDefinition {
+                kind: "endpoint-patterns".into(),
+                name: pattern.to_owned(),
+                detail: format!(
+                    "an endpoint pattern is at most {} bytes",
+                    turmeric_protocol::MAX_ENDPOINT_PATTERN_BYTES
+                ),
+            });
+        }
         let mut regex = String::from("^");
         let mut literals = 0;
         for (index, segment) in pattern.split('/').enumerate() {
@@ -207,11 +222,11 @@ impl Endpoint {
             }
         }
         regex.push('$');
-        Self {
+        Ok(Self {
             pattern: pattern.to_owned(),
             regex,
             literals,
-        }
+        })
     }
 
     /// The pattern an insight lists or anchors on. It must be an absolute path,
@@ -224,7 +239,7 @@ impl Endpoint {
                 detail: "an endpoint pattern is an absolute path such as /users/:id".into(),
             });
         }
-        Ok(Self::saved(pattern))
+        Self::saved(pattern)
     }
 
     /// The pattern when the project defines it live. Unknown and deleted names
@@ -244,6 +259,7 @@ impl Endpoint {
         }
     }
 }
+
 
 /// The endpoint patterns one path applies, most specific first. Every live
 /// pattern the project saved applies, listed or not, and a project keeps at most
@@ -265,7 +281,7 @@ fn applied_endpoints(
     }
     let mut applied = BTreeMap::new();
     for name in saved {
-        let endpoint = Endpoint::saved(name);
+        let endpoint = Endpoint::saved(name)?;
         applied.insert(endpoint.pattern.clone(), endpoint);
     }
     for name in &paths.endpoint_patterns {
@@ -435,27 +451,34 @@ fn compile_paths(
     let input_guard = format!(" AND (event != '$pageview' OR (length(page_path) <= {label_cap} AND length(page_base) <= {label_cap}) OR throwIf(event = '$pageview' AND (length(page_path) > {label_cap} OR length(page_base) > {label_cap}), 'path label exceeds the 1024-byte limit; add filters') = 1) AND (length(event) <= {label_cap} OR throwIf(length(event) > {label_cap}, 'an event name exceeds the 1024-byte step label limit; add filters') = 1)");
     // A session is one sequence. The sample keeps or drops whole actors, so a
     // session that also holds a dropped actor would lose that actor's steps and
-    // the path would close across the gap. The page scan reads the sampled
-    // leaf, which hides the columns the predicate hashed, so the comparison
-    // reads the unsampled leaf once: a session counts only when its kept
-    // actors are all of its actors. An exact query samples nothing, so it
-    // compares nothing.
-    let complete = if crate::SamplingEstimate::from_request(insight.sampling.as_ref()).is_some() {
-        let events = crate::source::Source::events().render();
-        format!(
-            " AND session_id IN (SELECT session_id FROM (SELECT session_id, groupUniqArray({identity}) AS everyone, groupUniqArrayIf({identity}, cityHash64(project_id, {identity}) % {slots} < {kept}) AS kept FROM {events} WHERE ts >= {since} AND ts < {until} AND session_id != '' GROUP BY session_id) WHERE arraySort(everyone) = arraySort(kept))",
-            slots = crate::sampling::SAMPLE_SLOTS,
-            kept = crate::sampling::kept_placeholder(),
+    // the path would close across the gap. The page scan reads one marked
+    // leaf: every row carries its sampling decision, the steps keep only the
+    // kept rows, and a session that scan saw a dropped actor in is left out.
+    // An exact query samples nothing, so it compares nothing.
+    let sampled = crate::SamplingEstimate::from_request(insight.sampling.as_ref()).is_some();
+    let (scan, decision) = if sampled {
+        (
+            crate::source::Source::marked_events(&identity).render(),
+            ", kept",
         )
     } else {
-        String::new()
+        (source, "")
     };
     let pages = format!(
-        "SELECT session_id, ts, uuid, event, page_path, page_base FROM (SELECT session_id, ts, uuid, event, page_path, page_base, row_number() OVER (PARTITION BY session_id ORDER BY ts, uuid) AS step_seq FROM (SELECT session_id, ts, uuid, event, JSONExtractString(properties, '$pathname') AS page_path, {base} AS page_base FROM {source} WHERE ts >= {since} AND ts < {until} AND session_id != '' AND (event != '$pageview' OR JSONType(properties, '$pathname') = 'String'){complete}{filters}{input_guard})) WHERE step_seq <= {steps_cap} OR throwIf(step_seq > {steps_cap}, 'a session has more than 1000 steps in the window; narrow the date range or add filters') = 1"
+        "SELECT session_id, ts, uuid, event, page_path, page_base{decision} FROM (SELECT session_id, ts, uuid, event, page_path, page_base{decision}, row_number() OVER (PARTITION BY session_id ORDER BY ts, uuid) AS step_seq FROM (SELECT session_id, ts, uuid, event, JSONExtractString(properties, '$pathname') AS page_path, {base} AS page_base{decision} FROM {scan} WHERE ts >= {since} AND ts < {until} AND session_id != '' AND (event != '$pageview' OR JSONType(properties, '$pathname') = 'String'){filters}{input_guard})) WHERE step_seq <= {steps_cap} OR throwIf(step_seq > {steps_cap}, 'a session has more than 1000 steps in the window; narrow the date range or add filters') = 1"
     );
-    let steps = format!(
-        "SELECT session_id, ts, uuid, if(event = '$pageview', {label}, event) AS step_label, if({anchor}, 1, 0) AS anchor_flag, {stop_flag} AS stop_flag FROM (\n{pages}\n)"
-    );
+    // The mixed-session lookup names this scan, so a sampled query reads it
+    // once: the steps and the exclusion both reference the CTE. An exact query
+    // has no exclusion and reads the scan inline, as before.
+    let steps = if sampled {
+        format!(
+            "WITH pages AS (\n{pages}\n) SELECT session_id, ts, uuid, if(event = '$pageview', {label}, event) AS step_label, if({anchor}, 1, 0) AS anchor_flag, {stop_flag} AS stop_flag FROM pages WHERE kept = 1 AND session_id NOT IN (SELECT session_id FROM pages WHERE kept = 0)"
+        )
+    } else {
+        format!(
+            "SELECT session_id, ts, uuid, if(event = '$pageview', {label}, event) AS step_label, if({anchor}, 1, 0) AS anchor_flag, {stop_flag} AS stop_flag FROM (\n{pages}\n)"
+        )
+    };
     // Consecutive equal labels become one run. `new_run` marks where a run
     // starts, and the running sum numbers the runs from one per session.
     let sequenced = format!(

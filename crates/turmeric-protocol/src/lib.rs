@@ -28,6 +28,12 @@ pub const STREAM_NAME: &str = "TURMERIC_INGEST";
 /// the write that would exceed it, and the query side refuses a project over it
 /// too, which covers patterns stored before the rule.
 pub const MAX_ENDPOINT_PATTERNS: usize = 32;
+/// Most bytes one endpoint-pattern name may hold. A saved name is compiled
+/// into a ClickHouse RE2 `match` on every Paths query of its project, so an
+/// uncapped name would stall the shared API compile and the shared ClickHouse
+/// process. The escaped form of a name this long stays far under the 1 MiB
+/// regex size cap the cleaning rules use.
+pub const MAX_ENDPOINT_PATTERN_BYTES: usize = 1024;
 
 /// Durable consumer that writes events into ClickHouse.
 pub const CONSUMER_CH_WRITER: &str = "ch-writer";

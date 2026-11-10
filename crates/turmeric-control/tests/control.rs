@@ -376,4 +376,14 @@ async fn endpoint_patterns_are_capped_per_project() {
         .put_definition(project, kind, "/saved/32", json!({}), rows(), &actor)
         .await
         .unwrap();
+    // A name becomes a RE2 `match` in every later Paths query, so one past
+    // the byte cap is refused even when the project has a free slot.
+    let oversized = "x".repeat(turmeric_protocol::MAX_ENDPOINT_PATTERN_BYTES + 1);
+    let too_long = control
+        .put_definition(project, kind, &oversized, json!({}), rows(), &actor)
+        .await;
+    assert!(
+        matches!(too_long, Err(Error::Invalid(_))),
+        "an endpoint name past the byte cap is refused"
+    );
 }

@@ -6,7 +6,7 @@ use serde_json::Value;
 
 use serde::{Deserialize, Serialize};
 
-use turmeric_protocol::MAX_ENDPOINT_PATTERNS;
+use turmeric_protocol::{MAX_ENDPOINT_PATTERN_BYTES, MAX_ENDPOINT_PATTERNS};
 
 use crate::*;
 
@@ -101,6 +101,15 @@ impl Control {
             if others >= MAX_ENDPOINT_PATTERNS as i64 {
                 return Err(invalid(format!(
                     "a project keeps at most {MAX_ENDPOINT_PATTERNS} endpoint patterns"
+                )));
+            }
+            // The name becomes a ClickHouse RE2 `match` in every later Paths
+            // query of the project, compiled on the API worker before the job
+            // is queued, so an uncapped name stalls that worker and the shared
+            // ClickHouse process. Replacing a stored name is checked too.
+            if name.len() > MAX_ENDPOINT_PATTERN_BYTES {
+                return Err(invalid(format!(
+                    "an endpoint pattern is at most {MAX_ENDPOINT_PATTERN_BYTES} bytes"
                 )));
             }
         }

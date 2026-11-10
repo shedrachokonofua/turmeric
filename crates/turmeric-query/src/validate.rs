@@ -346,22 +346,20 @@ fn check_path_pattern(index: usize, pattern: &str) -> Result<u32, InsightError> 
 }
 
 /// Whether a cleaning pattern can match the empty string, and the least bytes
-/// one of its matches needs, read from its parsed form. A pattern with no
-/// minimum length matches nothing, and is reported as able to match empty: the
-/// conservative answer for the growth bound.
+/// one of its matches needs. Both come from the pattern text under RE2's
+/// reading, not from the regex crate's HIR: that HIR treats `\s`, `\d`, `\w`
+/// and their capitals as Unicode, while ClickHouse's RE2 treats them as ASCII,
+/// and a Unicode minimum would under-count the bytes a replacement emits.
 fn pattern_shape(index: usize, pattern: &str) -> Result<(bool, u64), InsightError> {
     let invalid = |detail: String| InsightError::PathPattern {
         index,
         pattern: pattern.to_owned(),
         detail,
     };
-    let hir = regex_syntax::Parser::new()
+    let tree = regex_syntax::ast::parse::Parser::new()
         .parse(pattern)
         .map_err(|error| invalid(error.to_string()))?;
-    Ok(match hir.properties().minimum_len() {
-        None | Some(0) => (true, 0),
-        Some(len) => (false, len as u64),
-    })
+    Ok(re2::match_bound(&tree))
 }
 
 /// The group numbers ClickHouse's replacement names, or `None` when the alias
