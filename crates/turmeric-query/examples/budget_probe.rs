@@ -52,7 +52,7 @@ async fn main() {
         .and_then(|value| value.parse().ok())
         .unwrap_or(40_000);
     let admin = clickhouse::Client::default().with_url(&url);
-    for statement in include_str!("../../../../schema/001_initial.sql")
+    for statement in include_str!("../../../schema/001_initial.sql")
         .split(';')
         .map(str::trim)
         .filter(|statement| !statement.is_empty())
