@@ -1225,14 +1225,15 @@ fn strict_level_transition(steps: usize, held: bool, event_breakdown: bool) -> S
     } else {
         "''".to_owned()
     };
-    // First open chain whose next step is this event, immediately after its
-    // end, and inside its entry window. The arrays are in end order, so the
-    // first hit is the earliest such chain.
+    // `if` evaluates both arms, and arrayElement of an empty array at 0
+    // errors. The index is therefore at least 1, and every use is gated by
+    // `extended` so a miss does not read a chain.
     let extend_at = format!(
         "arrayFirstIndex(i -> arrayElement({flags}, toUInt32(arrayElement(state.1, i) + 1)) = 1 AND arrayElement(state.2, i) + 1 = {ordinal} AND {ts} < arrayElement(state.3, i) + {{funnel_window:UInt64}} + 1, range(1, length(state.1) + 1))"
     );
+    let at = format!("toUInt64(greatest({extend_at}, 1))");
     let extended = format!("{extend_at} > 0");
-    let new_level = format!("toUInt16(arrayElement(state.1, {extend_at}) + 1)");
+    let new_level = format!("toUInt16(arrayElement(state.1, {at}) + 1)");
     let entry_flag = format!("arrayElement({flags}, 1) = 1 AND NOT ({extended})");
     // A finished chain and a chain whose window this event has already
     // passed cannot extend, so they leave the open list. The best chain was
@@ -1254,37 +1255,37 @@ fn strict_level_transition(steps: usize, held: bool, event_breakdown: bool) -> S
         kept = pick("state.2"),
     );
     let entries = format!(
-        "if({extended}, arrayPushBack({kept}, arrayElement(state.3, {extend_at})), if({entry_flag}, arrayPushBack({kept}, {ts}), {kept}))",
+        "if({extended}, arrayPushBack({kept}, arrayElement(state.3, {at})), if({entry_flag}, arrayPushBack({kept}, {ts}), {kept}))",
         kept = pick("state.3"),
     );
     let seconds = format!(
-        "if({extended}, arrayPushBack({kept}, arrayPushBack(arrayElement(state.4, {extend_at}), {ts})), if({entry_flag}, arrayPushBack({kept}, [{ts}]), {kept}))",
+        "if({extended}, arrayPushBack({kept}, arrayPushBack(arrayElement(state.4, {at}), {ts})), if({entry_flag}, arrayPushBack({kept}, [{ts}]), {kept}))",
         kept = pick("state.4"),
     );
     let held_chains = format!(
-        "if({extended}, arrayPushBack({kept}, arrayPushBack(arrayElement(state.5, {extend_at}), {held_expr})), if({entry_flag}, arrayPushBack({kept}, [{held_expr}]), {kept}))",
+        "if({extended}, arrayPushBack({kept}, arrayPushBack(arrayElement(state.5, {at}), {held_expr})), if({entry_flag}, arrayPushBack({kept}, [{held_expr}]), {kept}))",
         kept = pick("state.5"),
     );
     let dimensions = format!(
-        "if({extended}, arrayPushBack({kept}, arrayElement(state.6, {extend_at})), if({entry_flag}, arrayPushBack({kept}, {dimension_expr}), {kept}))",
+        "if({extended}, arrayPushBack({kept}, arrayElement(state.6, {at})), if({entry_flag}, arrayPushBack({kept}, {dimension_expr}), {kept}))",
         kept = pick("state.6"),
     );
-    let grown = format!("{new_level} > state.7 OR ({new_level} = state.7 AND {new_level} > 0 AND arrayElement(state.3, {extend_at}) < state.8)");
+    let grown = format!("{new_level} > state.7 OR ({new_level} = state.7 AND {new_level} > 0 AND arrayElement(state.3, {at}) < state.8)");
     let started = format!("{entry_flag} AND (toUInt16(1) > state.7 OR (state.7 = 1 AND {ts} < state.8))");
     let best_level = format!(
         "if({extended} AND ({grown}), {new_level}, if({started}, toUInt16(1), state.7))"
     );
     let best_entry = format!(
-        "if({extended} AND ({grown}), arrayElement(state.3, {extend_at}), if({started}, {ts}, state.8))"
+        "if({extended} AND ({grown}), arrayElement(state.3, {at}), if({started}, {ts}, state.8))"
     );
     let best_seconds = format!(
-        "if({extended} AND ({grown}), arrayPushBack(arrayElement(state.4, {extend_at}), {ts}), if({started}, [{ts}], state.9))"
+        "if({extended} AND ({grown}), arrayPushBack(arrayElement(state.4, {at}), {ts}), if({started}, [{ts}], state.9))"
     );
     let best_held = format!(
-        "if({extended} AND ({grown}), arrayPushBack(arrayElement(state.5, {extend_at}), {held_expr}), if({started}, [{held_expr}], state.10))"
+        "if({extended} AND ({grown}), arrayPushBack(arrayElement(state.5, {at}), {held_expr}), if({started}, [{held_expr}], state.10))"
     );
     let best_dimension = format!(
-        "if({extended} AND ({grown}), arrayElement(state.6, {extend_at}), if({started}, {dimension_expr}, state.11))"
+        "if({extended} AND ({grown}), arrayElement(state.6, {at}), if({started}, {dimension_expr}, state.11))"
     );
     format!(
         "if(length({flags}) = 0 AND length(state.1) = 0, state, tuple({levels}, {ends}, {entries}, {seconds}, {held_chains}, {dimensions}, {best_level}, {best_entry}, {best_seconds}, {best_held}, {best_dimension}))"
