@@ -905,9 +905,9 @@ async fn starting_the_writer_updates_an_existing_consumer_to_its_settings() {
         .expect("writer task joins")
         .expect("writer exits cleanly");
     assert_eq!(filter, expected);
-    // The converged filter is the production wildcard. Left in place, this
-    // durable pull keeps acking every project's events after the process
-    // exits, so the next run in the same NATS stores nothing.
+    // The converged filter is the production wildcard. This process is done
+    // with the consumer; leaving it would make the next run's own writer wait
+    // behind every earlier project's events on the shared stream.
     stream
         .delete_consumer(&consumer_name)
         .await
@@ -915,7 +915,15 @@ async fn starting_the_writer_updates_an_existing_consumer_to_its_settings() {
     let mut names = stream.consumer_names();
     while let Some(found) = names.next().await {
         let found = found.expect("lists consumers");
-        if found.starts_with(&format!("{consumer_name}-")) {
+        let Some(suffix) = found.strip_prefix(&format!("{consumer_name}-")) else {
+            continue;
+        };
+        if !suffix.is_empty()
+            && suffix
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || byte == b'-')
+            && suffix.bytes().any(|byte| byte.is_ascii_digit())
+        {
             stream
                 .delete_consumer(&found)
                 .await
@@ -935,9 +943,9 @@ async fn the_writer_stores_a_published_batch_end_to_end() {
     let _serial = STREAM.lock().await;
     migrate(&client).await;
     ensure_stream(&js).await;
-    // This writer filters to its own project, so a backlog left by earlier
-    // tests is not its to ack, and purging it would drop messages those tests
-    // still read.
+    // This writer filters to its own project. A wildcard durable would also
+    // deliver every earlier project's events, and purging the stream would
+    // drop messages those tests still read.
     let project = unique_project("e2e");
     let payload = serde_json::to_vec(&batch(&project, "e2e-1", 4)).expect("encodes");
     js.publish(

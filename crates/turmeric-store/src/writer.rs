@@ -89,8 +89,9 @@ pub fn dedup_token(stream_created_unix_nanos: i128, first_seq: u64, last_seq: u6
 /// Consumes one durable pull consumer per channel. With [`WriterSettings::project`]
 /// unset, each consumer filters `turmeric.ingest.*.<channel>` and is left in
 /// place: its ack cursor is the production worker's progress. A set project
-/// filters only that project's subject, and the consumer is deleted once
-/// `shutdown` fires so a test cannot leave a pull that acks the next run.
+/// filters only that project's subject. Those consumers are deleted once
+/// `shutdown` fires, and only by their exact names, so the next test is not
+/// waiting behind this project's backlog and another writer's cursor stays.
 pub async fn run(
     js: jetstream::Context,
     client: Client,
@@ -113,7 +114,7 @@ pub async fn run(
         .map(|channel| {
             let mut settings = settings.clone();
             if channel != SubjectKind::Events {
-                settings.consumer_name = format!("{}-{}", settings.consumer_name, channel.as_str());
+                settings.consumer_name = channel_consumer(&settings.consumer_name, channel);
             }
             run_channel(
                 js.clone(),
@@ -132,39 +133,64 @@ pub async fn run(
 }
 
 /// Removes the six channel consumers this writer created, bare name and
-/// generation suffix alike. A missing consumer is already gone.
+/// generation suffix alike. A missing consumer is already gone. The generation
+/// suffix is the stream creation time, digits only, so a sibling channel or
+/// another writer whose name merely starts with this one is left in place.
 async fn delete_consumers(js: &jetstream::Context, base: &str) {
     let Ok(stream) = js.get_stream(STREAM_NAME).await else {
         return;
     };
-    for channel in [
-        SubjectKind::Events,
-        SubjectKind::Network,
-        SubjectKind::Errors,
-        SubjectKind::Vitals,
-        SubjectKind::ReplayIndex,
-        SubjectKind::Warnings,
-    ] {
-        let name = if channel == SubjectKind::Events {
-            base.to_owned()
-        } else {
-            format!("{base}-{}", channel.as_str())
-        };
-        let prefix = format!("{name}-");
-        stream.delete_consumer(&name).await.ok();
-        let mut names = stream.consumer_names();
-        let mut matched = Vec::new();
-        while let Some(found) = names.next().await {
-            if let Ok(found) = found
-                && found.starts_with(&prefix)
-            {
-                matched.push(found);
-            }
-        }
-        for found in matched {
-            stream.delete_consumer(&found).await.ok();
+    let names = consumer_names_for(base);
+    let mut found = Vec::new();
+    let mut listed = stream.consumer_names();
+    while let Some(name) = listed.next().await {
+        if let Ok(name) = name
+            && names.iter().any(|owned| owned_consumer(&name, owned))
+        {
+            found.push(name);
         }
     }
+    for name in found {
+        stream.delete_consumer(&name).await.ok();
+    }
+}
+
+/// The bare durable name `run_channel` binds for one channel.
+fn channel_consumer(base: &str, channel: SubjectKind) -> String {
+    if channel == SubjectKind::Events {
+        base.to_owned()
+    } else {
+        format!("{base}-{}", channel.as_str())
+    }
+}
+
+/// The six bare names this writer binds, one per channel.
+fn consumer_names_for(base: &str) -> [String; 6] {
+    [
+        channel_consumer(base, SubjectKind::Events),
+        channel_consumer(base, SubjectKind::Network),
+        channel_consumer(base, SubjectKind::Errors),
+        channel_consumer(base, SubjectKind::Vitals),
+        channel_consumer(base, SubjectKind::ReplayIndex),
+        channel_consumer(base, SubjectKind::Warnings),
+    ]
+}
+
+/// Whether `found` is `owned` or the generation consumer `bind` derives from
+/// it (`{owned}-{created_nanos}`). Anything else that only shares a prefix
+/// belongs to another channel or another writer.
+fn owned_consumer(found: &str, owned: &str) -> bool {
+    let Some(suffix) = found.strip_prefix(owned) else {
+        return false;
+    };
+    let Some(suffix) = suffix.strip_prefix('-') else {
+        return suffix.is_empty();
+    };
+    !suffix.is_empty()
+        && suffix
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte == b'-')
+        && suffix.bytes().any(|byte| byte.is_ascii_digit())
 }
 
 async fn run_channel(
@@ -671,6 +697,41 @@ mod tests {
         assert_ne!(
             first, recreated,
             "a recreated stream must not share the consumer its acks are addressed to"
+        );
+    }
+
+    #[test]
+    fn cleanup_deletes_only_this_writers_generation_consumers() {
+        let owned = consumer_names_for("ch");
+        let generation = 1_700_000_000_000_000_000_i128;
+        for name in &owned {
+            assert!(owned_consumer(name, name));
+            assert!(owned_consumer(
+                &generation_consumer(name, generation),
+                name
+            ));
+            assert!(owned_consumer(&format!("{name}--1"), name));
+        }
+        let events = channel_consumer("ch", SubjectKind::Events);
+        for foreign in [
+            "ch-writer",
+            "ch-writer-1700000000000000000",
+            &channel_consumer("ch", SubjectKind::Network),
+            &generation_consumer(&channel_consumer("ch", SubjectKind::Network), generation),
+            &generation_consumer(&channel_consumer("ch", SubjectKind::Warnings), generation),
+            "ch-events",
+            "ch-",
+            "channel",
+        ] {
+            assert!(
+                !owned_consumer(foreign, &events),
+                "{foreign} is not the events consumer of base ch"
+            );
+        }
+        assert!(owned.iter().all(|name| name != "ch-network"));
+        assert_eq!(
+            channel_consumer("http-quota", SubjectKind::Network),
+            "http-quota-network"
         );
     }
 

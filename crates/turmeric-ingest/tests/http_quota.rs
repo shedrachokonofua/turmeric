@@ -69,8 +69,8 @@ struct World {
 
 impl World {
     /// Stops the writer and waits until it has deleted its project consumers.
-    /// Drop only signals shutdown; the next test must not start while those
-    /// consumers can still ack its messages.
+    /// Drop only signals shutdown; joining waits until this world's consumers
+    /// are gone before the next test creates its own.
     async fn close(mut self) {
         if let Some(stop) = self.writer.take() {
             let _ = stop.send(());
@@ -415,9 +415,8 @@ async fn count(world: &World, table: &str) -> u64 {
 
 async fn wait_count(world: &World, table: &str, expected: u64) -> u64 {
     let mut seen = 0;
-    // Every test in this binary starts a writer whose consumer sees all
-    // projects, so a late test can have tens of foreign messages ahead of its
-    // own. This bound covers that fan-out; it is not a latency assertion.
+    // The writer filters to this project, so another test's batches are not
+    // in its deliveries. The bound covers insert lag, not a latency assertion.
     for _ in 0..200 {
         seen = count(world, table).await;
         if seen >= expected {
