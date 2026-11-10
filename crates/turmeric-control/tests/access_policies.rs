@@ -768,7 +768,6 @@ async fn cross_tenant_references_cannot_persist() {
         .await
         .expect("create foreign policy");
 
-
     let audit_before_assign: i64 =
         sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE org_id = $1")
             .bind(f.org)
