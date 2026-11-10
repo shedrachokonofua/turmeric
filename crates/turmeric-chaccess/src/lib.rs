@@ -332,6 +332,26 @@ async fn ensure_shared(admin: &Client, limits: Limits) -> Result<()> {
         ))
         .execute()
         .await?;
+    // A grant issued before materialized views were excluded stays until it is
+    // revoked. ClickHouse accepts a revoke of a privilege the role does not
+    // hold, so this is safe on a database that never had the grant.
+    let views = admin
+        .query(
+            "SELECT name FROM system.tables \
+             WHERE database = ? AND engine = 'MaterializedView'",
+        )
+        .bind(DATABASE)
+        .fetch_all::<TableName>()
+        .await?;
+    for view in views {
+        admin
+            .query(&format!(
+                "REVOKE SELECT ON {DATABASE}.{} FROM {ROLE}",
+                ident(&view.name)
+            ))
+            .execute()
+            .await?;
+    }
     // Source grants would let the role read outside `turmeric.*` through a
     // table function regardless of row policies. They are never granted; the
     // revokes make a hand-added grant visible as drift this call removes.
