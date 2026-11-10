@@ -383,11 +383,12 @@ async fn test_account_rules_survive_an_older_replica_replacing_settings() {
     .expect("the old version's settings replacement");
     assert_eq!(c.settings(id).await.unwrap().test_account_filters, filters);
 
-    // A PATCH that names other settings but omits the key must not read the
-    // omitted key as an empty list and delete the stored rules.
+    // A settings document replaces the whole document: omitted keys default,
+    // so a read-modify-write that leaves the list empty clears the stored
+    // rules and one that assigns a list stores that list.
     let mut kept = c.settings(id).await.unwrap();
     kept.timezone = "Europe/Berlin".into();
-    kept.test_account_filters_present = false;
+    kept.test_account_filters.clear();
     c.patch_project(
         id,
         ProjectPatch {
@@ -400,27 +401,22 @@ async fn test_account_rules_survive_an_older_replica_replacing_settings() {
     .unwrap();
     let after = c.settings(id).await.unwrap();
     assert_eq!(after.timezone, "Europe/Berlin");
-    assert_eq!(after.test_account_filters, filters);
+    assert!(after.test_account_filters.is_empty());
 
-    // Naming the key as an empty list is the explicit clear.
-    let mut cleared = c.settings(id).await.unwrap();
-    cleared.test_account_filters.clear();
-    cleared.test_account_filters_present = true;
+    let mut replaced = after;
+    replaced.test_account_filters = filters.clone();
     c.patch_project(
         id,
         ProjectPatch {
-            settings: Some(cleared),
+            settings: Some(replaced),
             ..ProjectPatch::default()
         },
         &actor,
     )
     .await
     .unwrap();
-    assert!(
-        c.settings(id)
-            .await
-            .unwrap()
-            .test_account_filters
-            .is_empty()
+    assert_eq!(
+        c.settings(id).await.unwrap().test_account_filters,
+        filters
     );
 }

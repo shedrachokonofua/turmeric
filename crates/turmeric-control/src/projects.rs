@@ -110,11 +110,6 @@ pub struct ProjectSettings {
     /// compiler applies their negation when an insight sets
     /// `filter_test_accounts`; the document never supplies the list.
     pub test_account_filters: Vec<turmeric_query::PropertyFilter>,
-    /// Whether the decoded document named `test_account_filters`. `#[serde(default)]`
-    /// fills an omitted key with an empty list, which a settings PATCH must not
-    /// treat as "delete the stored rules". Not serialized.
-    #[serde(default, skip)]
-    pub test_account_filters_present: bool,
 }
 
 #[derive(serde::Deserialize)]
@@ -161,9 +156,6 @@ impl Default for ProjectSettingsBody {
 impl<'de> serde::Deserialize<'de> for ProjectSettings {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let value = Value::deserialize(deserializer)?;
-        let present = value
-            .as_object()
-            .is_some_and(|object| object.contains_key("test_account_filters"));
         let body: ProjectSettingsBody =
             serde_json::from_value(value).map_err(serde::de::Error::custom)?;
         Ok(Self {
@@ -181,7 +173,6 @@ impl<'de> serde::Deserialize<'de> for ProjectSettings {
             max_console_records_per_day: body.max_console_records_per_day,
             max_concurrent_queries: body.max_concurrent_queries,
             test_account_filters: body.test_account_filters,
-            test_account_filters_present: present,
         })
     }
 }
@@ -203,7 +194,6 @@ impl Default for ProjectSettings {
             max_console_records_per_day: None,
             max_concurrent_queries: DEFAULT_PROJECT_QUERY_CONCURRENCY,
             test_account_filters: Vec::new(),
-            test_account_filters_present: false,
         }
     }
 }
@@ -627,30 +617,6 @@ pub(crate) async fn insert_settings(
     Ok(())
 }
 
-/// The stored rules, read on `transaction` so a PATCH that already holds a
-/// pool connection does not take a second one.
-pub(crate) async fn test_account_filters_on(
-    transaction: &mut Transaction<'_, Postgres>,
-    project_id: Uuid,
-) -> Result<Vec<turmeric_query::PropertyFilter>> {
-    let stored: Option<serde_json::Value> = sqlx::query_scalar(
-        "SELECT filters FROM project_test_account_filters WHERE project_id = $1",
-    )
-    .bind(project_id)
-    .fetch_optional(&mut **transaction)
-    .await?;
-    stored
-        .map(|value| {
-            serde_json::from_value(value).map_err(|error| {
-                invalid(format!(
-                    "stored test_account_filters are not the spec: {error}"
-                ))
-            })
-        })
-        .transpose()
-        .map(Option::unwrap_or_default)
-}
-
 /// Stores the project's test-account rules, or removes the row when the list
 /// is empty. Kept out of `project_settings`: a version that predates the rules
 /// replaces that row wholesale and would reset them.
@@ -694,7 +660,6 @@ pub(crate) fn settings_from_row(row: &PgRow) -> Result<ProjectSettings> {
         max_concurrent_queries: u32_from(row, "max_concurrent_queries")?,
         // Filled by `Control::settings` from `project_test_account_filters`.
         test_account_filters: Vec::new(),
-        test_account_filters_present: false,
     })
 }
 
