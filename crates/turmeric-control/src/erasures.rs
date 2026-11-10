@@ -287,11 +287,10 @@ impl Control {
         .await;
         if let Err(error) = inserted {
             if matches!(&error, sqlx::Error::Database(database) if database.code().as_deref() == Some("23505"))
+                && let Some(existing) = live_erasure(&mut tx, &new).await?
             {
-                if let Some(existing) = live_erasure(&mut tx, &new).await? {
-                    tx.commit().await?;
-                    return Ok((existing, false));
-                }
+                tx.commit().await?;
+                return Ok((existing, false));
             }
             return Err(conflict(error));
         }

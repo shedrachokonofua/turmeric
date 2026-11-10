@@ -395,12 +395,9 @@ impl Runner {
     async fn sessions(&self, project: &str, ids: &[String]) -> anyhow::Result<Vec<String>> {
         let mut sessions = std::collections::BTreeSet::new();
         for chunk in ids.chunks(IDS_PER_QUERY) {
-            let placeholders = vec!["?"; chunk.len()].join(", ");
-            // Each branch is `project_id`, then its id list. Bind in that
-            // order: binding every project first puts the project id into the
             let hashes: Vec<String> = chunk.iter().map(|id| identity_hash(id)).collect();
             let placeholders = vec!["?"; hashes.len()].join(", ");
-            let list = "hex(SHA256(distinct_id)) IN ({placeholders})";
+            let list = format!("hex(SHA256(distinct_id)) IN ({placeholders})");
             let sql = format!(
                 "SELECT DISTINCT session_id FROM turmeric.events \
                  WHERE project_id = ? AND {list} AND session_id != '' \

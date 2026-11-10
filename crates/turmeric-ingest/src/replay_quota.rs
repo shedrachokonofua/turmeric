@@ -98,7 +98,6 @@ impl Prepared {
         };
         Ok(Self {
             chunk: AcceptedChunk {
-                distinct_id: retained.distinct_id.clone(),
                 first_ts: retained.first_ts,
                 last_ts: retained.last_ts,
                 received_at: retained.received_at,
