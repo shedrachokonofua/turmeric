@@ -1101,12 +1101,12 @@ async fn restricted_readers() {
             "SELECT count() AS rows FROM system.dictionaries",
             "dictionary catalog",
         ),
-        (
-            "SELECT count() AS rows FROM system.quotas",
-            "quota catalog",
-        ),
+        ("SELECT count() AS rows FROM system.quotas", "quota catalog"),
         (policy_definition.as_str(), "row policy definition"),
-        (source_view_definition.as_str(), "hidden predicate source view"),
+        (
+            source_view_definition.as_str(),
+            "hidden predicate source view",
+        ),
     ] {
         expect_denied(&main_client, sql, what).await;
     }
@@ -1337,7 +1337,11 @@ async fn restricted_readers() {
         .fetch_all()
         .await
         .expect("surface roles");
-    assert!(roles.is_empty(), "no role membership: {roles:?}");
+    let role_names: Vec<&str> = roles
+        .iter()
+        .map(|role| role.granted_role_name.as_str())
+        .collect();
+    assert!(role_names.is_empty(), "no role membership: {role_names:?}");
     #[derive(Debug, clickhouse::Row, Deserialize)]
     struct ProfileRow {
         profile_name: Option<String>,
@@ -1375,11 +1379,17 @@ async fn restricted_readers() {
         .expect("project quota");
     let reader_name = format!("turmeric_ro_{}", a.ch_project_id);
     assert!(
-        project_quota.apply_to_list.iter().any(|user| user == &main_surface),
+        project_quota
+            .apply_to_list
+            .iter()
+            .any(|user| user == &main_surface),
         "the surface is charged by the project quota"
     );
     assert!(
-        project_quota.apply_to_list.iter().any(|user| user == &reader_name),
+        project_quota
+            .apply_to_list
+            .iter()
+            .any(|user| user == &reader_name),
         "the project reader shares the project quota"
     );
     let shared_quota: QuotaRow = admin
@@ -1389,11 +1399,17 @@ async fn restricted_readers() {
         .await
         .expect("shared quota");
     assert!(
-        !shared_quota.apply_to_list.iter().any(|user| user == &main_surface),
+        !shared_quota
+            .apply_to_list
+            .iter()
+            .any(|user| user == &main_surface),
         "the surface is not charged twice"
     );
     assert!(
-        !shared_quota.apply_to_list.iter().any(|user| user == &reader_name),
+        !shared_quota
+            .apply_to_list
+            .iter()
+            .any(|user| user == &reader_name),
         "the surfaced project reader left the shared quota"
     );
     // Definition mirrors are readable under the project guard only.
@@ -1599,10 +1615,7 @@ async fn restricted_readers() {
         "SELECT uniqExact(session_id) AS rows FROM turmeric.sessions",
     )
     .await;
-    assert_eq!(
-        sessions, 8,
-        "the project reader keeps its aggregate routes"
-    );
+    assert_eq!(sessions, 8, "the project reader keeps its aggregate routes");
 
     assert_eq!(
         count(
@@ -1789,11 +1802,7 @@ async fn restricted_readers() {
         "raw JSON after removing a table grant",
     )
     .await;
-    exec(
-        &admin,
-        &format!("GRANT turmeric_ro TO {main_surface}"),
-    )
-    .await;
+    exec(&admin, &format!("GRANT turmeric_ro TO {main_surface}")).await;
     assert!(
         restricted_descriptor(&admin, &a, &main_access)
             .await
