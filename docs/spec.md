@@ -1317,8 +1317,9 @@ rather than refunded. The service test
 `crates/turmeric-chaccess/tests/restricted_readers.rs` proves the semantics
 above against real ClickHouse on one serialized fixture, including native
 denials for routes whose objects exist (admin-visible sentinels), so a parser
-or missing-object error is never counted as a denial.
-
+or missing-object error is never counted as a denial, and it exercises the
+private registry's project-reader denial and the rolling materialization
+budget's refusal before hidden-key rows.
 
 M4 identity library and bootstrap:
 - `bootstrap member add --org SLUG --user SUBJECT --email EMAIL --role owner`
