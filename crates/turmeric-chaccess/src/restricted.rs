@@ -100,8 +100,8 @@ use turmeric_query::{
 
 use crate::{
     Credentials, DATABASE, Error, Limits, PROFILE, QUOTA_INTERVAL_SECS, Result, assign_quota,
-    generate_password, ident, identity_dictionary_ddl, identity_dictionary_name, literal, user_name,
-    validate_ch_project_id,
+    generate_password, ident, identity_dictionary_ddl, identity_dictionary_name, literal,
+    user_name, validate_ch_project_id,
 };
 
 /// The surface object layout this module provisions. Bump it whenever a view,
@@ -946,6 +946,7 @@ async fn assign_project_quota(admin: &Client, project: &Project, limits: Limits)
         ))
         .fetch_all()
         .await?;
+    let mut grantees: Vec<String> = surfaces.iter().map(|row| row.name.clone()).collect();
     let reader = user_name(&project.ch_project_id)?;
     if count(
         admin,
