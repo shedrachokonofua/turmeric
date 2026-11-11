@@ -316,14 +316,14 @@ impl Control {
         let rows = sqlx::query(
             "SELECT p.id, v.version, v.document, v.created_at
              FROM access_policies p
-             JOIN LATERAL (
-                 SELECT version, document, deleted, created_at
-                 FROM access_policy_versions
-                 WHERE policy_id = p.id
-                 ORDER BY version DESC
-                 LIMIT 1
-             ) v ON true
-             WHERE p.project_id = $1 AND NOT v.deleted
+            LEFT JOIN LATERAL (
+                SELECT version, document, deleted, created_at
+                FROM access_policy_versions
+                WHERE policy_id = p.id
+                ORDER BY version DESC
+                LIMIT 1
+            ) v ON true
+            WHERE p.project_id = $1 AND v.deleted IS NOT TRUE
              ORDER BY p.id",
         )
         .bind(project)
@@ -332,10 +332,15 @@ impl Control {
         rows.into_iter()
             .map(|row| {
                 let id: Uuid = row.get("id");
-                let version: i64 = row.get("version");
+                let version = row
+                    .get::<Option<i64>, _>("version")
+                    .ok_or_else(|| missing_version(id))?;
                 let value: Value = row
                     .get::<Option<Value>, _>("document")
                     .ok_or_else(|| missing_document(id, version))?;
+                let created_at = row
+                    .get::<Option<DateTime<Utc>>, _>("created_at")
+                    .ok_or_else(|| missing_version(id))?;
                 let document = PolicyDocument::parse_value(value)
                     .map_err(|error| invalid_stored_document(id, version, error))?;
                 Ok(AccessPolicy {
@@ -343,7 +348,7 @@ impl Control {
                     project,
                     version,
                     document,
-                    created_at: row.get("created_at"),
+                    created_at,
                 })
             })
             .collect()

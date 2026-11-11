@@ -1095,6 +1095,10 @@ async fn missing_or_corrupt_policy_versions_fail_closed() {
         .execute(f.control.pool())
         .await
         .expect("insert policy identity without a version");
+    assert!(matches!(
+        f.control.list_access_policies(f.project).await,
+        Err(Error::AccessUnavailable(_))
+    ));
     let token = f
         .control
         .create_api_token(
