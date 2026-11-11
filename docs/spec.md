@@ -1237,10 +1237,11 @@ Enforcement is native, split by what ClickHouse enforces:
   the reader cannot read it, and `system.tables.create_table_query` names only
   that table. The writer evaluates `joinGet` under its existing
   `SELECT ON turmeric.*`; it needs no `dictGet` on surface objects. The
-  expression is gated with `if(project_id = '<project>', sanitized, '')`, so
-  other tenants' inserts neither parse their JSON nor store a sanitized copy
-  for this surface, and the table-wide backfill writes empty values for their
-  rows. An operator-created materialized column over a hidden key is outside the
+  expression gates the JSON input with
+  `if(project_id = '<project>', <column>, '')`, so other tenants parse only the
+  empty string and store `{}` for this surface; the table-wide backfill also
+  writes only that empty document for their rows. An operator-created
+  materialized column over a hidden key is outside the
   provisioner's control and still prints that key in table metadata; the reader
   is not granted it, so its value stays unreachable. Existing parts are
   backfilled with `MATERIALIZE COLUMN` (`mutations_sync = 2`) before the surface

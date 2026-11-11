@@ -494,7 +494,7 @@ fn sanitizer_ready_comment(surface: &str, expression: &str) -> String {
 fn sanitized_json(column: &str, surface: &str, namespace: &str, project: &str) -> String {
     let prefix = literal(&format!("{surface}|{namespace}|"));
     format!(
-        "if(project_id = {project}, concat('{{', arrayStringConcat(arrayMap(t -> concat(toJSONString(t.1), ':', t.2), arrayFilter(t -> (NOT joinGet('{DATABASE}.hidden_keys', 'hidden', concat({prefix}, t.1))), JSONExtractKeysAndValuesRaw({column}))), ','), '}}'), '')",
+        "concat('{{', arrayStringConcat(arrayMap(t -> concat(toJSONString(t.1), ':', t.2), arrayFilter(t -> (NOT joinGet('{DATABASE}.hidden_keys', 'hidden', concat({prefix}, t.1))), JSONExtractKeysAndValuesRaw(if(project_id = {project}, {column}, '')))), ','), '}}')",
         project = literal(project)
     )
 }
