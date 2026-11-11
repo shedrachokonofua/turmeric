@@ -1670,6 +1670,28 @@ async fn restricted_readers() {
         "person membership enumeration",
     )
     .await;
+    expect_fetch_err(
+        &persons_client,
+        &format!(
+            "SELECT dictGetOrDefault('{persons_surface}.person_pass','allowed',\
+             tuple('alice'),0) AS rows"
+        ),
+        "a person lookup without the surface secret",
+    )
+    .await;
+    assert_eq!(
+        count(
+            &persons_client,
+            &format!(
+                "SELECT count() AS rows FROM {persons_surface}.events \
+                 WHERE dictGetOrDefault('{persons_surface}.person_pass','allowed',\
+                 tuple('alice','wrong-secret'),0) = 1"
+            ),
+        )
+        .await,
+        0,
+        "the membership bit needs the ungranted surface secret"
+    );
     assert_eq!(
         count(
             &persons_client,
@@ -1803,7 +1825,7 @@ async fn restricted_readers() {
     .await;
     assert_eq!(
         count(&main_client, &population).await,
-        9,
+        10,
         "the widened policy is observable drift"
     );
     assert!(

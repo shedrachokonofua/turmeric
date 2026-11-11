@@ -115,6 +115,13 @@ use crate::{
 pub const RESTRICTED_SCHEMA_REVISION: u64 = 4;
 /// Prefix of a restricted surface database, user and row policy.
 pub const SURFACE_PREFIX: &str = "turmeric_r_";
+
+/// Hard ceilings on provisioned restricted surfaces and shared-table sanitizer
+/// columns. They bound cross-tenant column growth and the frequency of
+/// table-wide materializations; a refused provision fails closed.
+const MAX_RESTRICTED_SURFACES: u64 = 64;
+const MAX_RESTRICTED_SURFACES_PER_PROJECT: u64 = 8;
+const MAX_SANITIZER_COLUMNS: u64 = 64;
 /// Prefix of the per-project shared quota restricted readers use.
 pub const PROJECT_QUOTA_PREFIX: &str = "turmeric_rq_";
 
@@ -525,6 +532,7 @@ fn events_policy_using(
     ch_project_id: &str,
     surface: &str,
     normalized: &Normalized,
+    person_secret: Option<&str>,
 ) -> Result<String> {
     let mut parts = vec![format!("project_id = {}", literal(ch_project_id))];
     for filter in normalized.event_predicates() {
@@ -533,11 +541,15 @@ fn events_policy_using(
     }
     let terms = person_terms(&normalized.person_predicates(), "properties")?;
     if !terms.is_empty() {
+        let secret = person_secret.ok_or_else(|| {
+            Error::UnsupportedRestriction("person predicate has no surface secret".to_owned())
+        })?;
         let identity = turmeric_protocol::identity::resolution_sql(ch_project_id, "distinct_id")
             .map_err(|error| Error::UnsupportedRestriction(error.to_string()))?;
         parts.push(format!(
-            "dictGetOrDefault({}, 'allowed', tuple({identity}), 0) = 1",
-            literal(&format!("{surface}.person_pass"))
+            "dictGetOrDefault({}, 'allowed', tuple({identity}, {}), 0) = 1",
+            literal(&format!("{surface}.person_pass")),
+            literal(secret)
         ));
     }
     Ok(parts.join(" AND "))
@@ -549,7 +561,7 @@ fn events_policy_using(
 /// predicates evaluated over its latest nonempty profile, or `{}` when it has
 /// none. This mirrors the compiler's `IN (SELECT person ... argMax(...))`
 /// membership server-side, without exposing a profile.
-fn person_pass_source(ch_project_id: &str, normalized: &Normalized) -> Result<String> {
+fn person_pass_source(ch_project_id: &str, normalized: &Normalized, secret: &str) -> Result<String> {
     let terms = person_terms(
         &normalized.person_predicates(),
         "ifNull(profiles.properties, '{}')",
@@ -560,7 +572,7 @@ fn person_pass_source(ch_project_id: &str, normalized: &Normalized) -> Result<St
         literal(ch_project_id)
     );
     Ok(format!(
-        "SELECT ids.person AS person, toUInt8({conjunction}) AS allowed \
+        "SELECT ids.person AS person, {secret} AS secret, toUInt8({conjunction}) AS allowed \
          FROM ( \
              SELECT DISTINCT distinct_id AS person \
              FROM {DATABASE}.person_distinct_id FINAL WHERE {ids} \
@@ -580,6 +592,7 @@ fn person_pass_source(ch_project_id: &str, normalized: &Normalized) -> Result<St
          ) AS profiles ON profiles.person = ids.person",
         identity = turmeric_protocol::identity::resolution_sql(ch_project_id, "e.distinct_id")
             .map_err(|error| Error::UnsupportedRestriction(error.to_string()))?,
+        secret = literal(secret),
         project = literal(ch_project_id)
     ))
 }
@@ -732,6 +745,11 @@ async fn count(admin: &Client, sql: &str, bind: &[&str]) -> Result<u64> {
 /// (privileged) source connection reads it, so `SHOW CREATE DICTIONARY` cannot
 /// expose the hidden predicate literals.
 const PERSON_PASS_SOURCE_VIEW: &str = "person_pass_source";
+
+/// The ungranted row holding the surface's person-lookup secret. The secret is
+/// a dictionary key component, so `dictGet` cannot test an arbitrary identity
+/// unless the caller also knows this value; it is not exposed in metadata.
+const PERSON_PASS_SECRET_ROWS: &str = "person_pass_secret";
 
 /// The surface's hidden-key rows and dictionary. Both are ungranted, so the
 /// reader can neither read the key names nor enumerate them; the shared
@@ -911,6 +929,42 @@ async fn ensure_hidden_keys(admin: &Client, surface: &str, normalized: &Normaliz
 /// (`mutations_sync = 2`) and only then is the ready marker written. New
 /// inserts and merges by the privileged writer store the value themselves.
 async fn ensure_sanitizers(admin: &Client, surface: &str, normalized: &Normalized) -> Result<()> {
+    let mut new_columns = 0u64;
+    for person in [false, true] {
+        let hidden = if person {
+            normalized.person_keys()
+        } else {
+            normalized.event_keys()
+        };
+        if hidden.is_empty() {
+            continue;
+        }
+        let column = sanitizer_column(surface, person);
+        let exists = count(
+            admin,
+            "SELECT count() AS rows FROM system.columns \
+             WHERE database = 'turmeric' AND table = 'events' AND name = ?",
+            &[&column],
+        )
+        .await?;
+        if exists == 0 {
+            new_columns += 1;
+        }
+    }
+    if new_columns > 0 {
+        let current = count(
+            admin,
+            "SELECT count() AS rows FROM system.columns \
+             WHERE database = 'turmeric' AND table = 'events' AND name LIKE 'trp_%'",
+            &[],
+        )
+        .await?;
+        if current + new_columns > MAX_SANITIZER_COLUMNS {
+            return Err(Error::Capacity(
+                "shared sanitizer-column ceiling reached".to_owned(),
+            ));
+        }
+    }
     for (person, hidden) in [
         (false, normalized.event_keys()),
         (true, normalized.person_keys()),
@@ -1011,6 +1065,11 @@ async fn ensure_view(
     Ok(())
 }
 
+#[derive(clickhouse::Row, serde::Deserialize)]
+struct SecretState {
+    secret: String,
+}
+
 /// Creates or re-asserts the `person_pass` dictionary when the restriction has
 /// person predicates, then reloads it so readiness observes a loaded value.
 ///
@@ -1018,16 +1077,50 @@ async fn ensure_view(
 /// with `dictGet` run `SHOW CREATE DICTIONARY`, so putting the restrictions in
 /// the dictionary's `SOURCE` would print their literals; the dictionary now
 /// names the view and the reader has no privilege that can inspect it.
+
 async fn ensure_person_pass(
     admin: &Client,
     ch_project_id: &str,
     surface: &str,
     normalized: &Normalized,
-) -> Result<()> {
+) -> Result<Option<String>> {
     if normalized.person_predicates().is_empty() {
-        return Ok(());
+        return Ok(None);
     }
-    let source = person_pass_source(ch_project_id, normalized)?;
+    admin
+        .query(&format!(
+            "CREATE TABLE IF NOT EXISTS {}.{} (secret String) \
+             ENGINE = MergeTree ORDER BY tuple()",
+            ident(surface),
+            ident(PERSON_PASS_SECRET_ROWS)
+        ))
+        .execute()
+        .await?;
+    let existing: Option<SecretState> = admin
+        .query(&format!(
+            "SELECT secret FROM {}.{} LIMIT 1",
+            ident(surface),
+            ident(PERSON_PASS_SECRET_ROWS)
+        ))
+        .fetch_optional()
+        .await?;
+    let secret = match existing {
+        Some(state) => state.secret,
+        None => {
+            let secret = Uuid::new_v4().simple().to_string();
+            admin
+                .query(&format!(
+                    "INSERT INTO {}.{} (secret) VALUES ({})",
+                    ident(surface),
+                    ident(PERSON_PASS_SECRET_ROWS),
+                    literal(&secret)
+                ))
+                .execute()
+                .await?;
+            secret
+        }
+    };
+    let source = person_pass_source(ch_project_id, normalized, &secret)?;
     admin
         .query(&format!(
             "CREATE OR REPLACE VIEW {}.{} AS {}",
@@ -1038,14 +1131,14 @@ async fn ensure_person_pass(
         .execute()
         .await?;
     let query = format!(
-        "SELECT person, allowed FROM {}.{}",
+        "SELECT person, secret, allowed FROM {}.{}",
         ident(surface),
         ident(PERSON_PASS_SOURCE_VIEW)
     );
     admin
         .query(&format!(
             "CREATE OR REPLACE DICTIONARY {}.person_pass \
-             (person String, allowed UInt8) PRIMARY KEY person \
+             (person String, secret String, allowed UInt8) PRIMARY KEY person, secret \
              SOURCE(CLICKHOUSE(QUERY {})) \
              LIFETIME(MIN {PERSON_PASS_LIFETIME_MIN} MAX {PERSON_PASS_LIFETIME_MAX}) \
              LAYOUT(COMPLEX_KEY_HASHED())",
@@ -1062,7 +1155,7 @@ async fn ensure_person_pass(
         ))
         .execute()
         .await?;
-    Ok(())
+    Ok(Some(secret))
 }
 
 /// Creates or re-asserts every row policy of the surface: the event policy
@@ -1072,8 +1165,9 @@ async fn ensure_policies(
     ch_project_id: &str,
     surface: &str,
     normalized: &Normalized,
+    person_secret: Option<&str>,
 ) -> Result<()> {
-    let events = events_policy_using(ch_project_id, surface, normalized)?;
+    let events = events_policy_using(ch_project_id, surface, normalized, person_secret)?;
     let project_only = format!("project_id = {}", literal(ch_project_id));
     for (table, using) in std::iter::once(("events", events.as_str()))
         .chain(MIRRORS.iter().map(|table| (*table, project_only.as_str())))
@@ -1320,6 +1414,35 @@ pub async fn ensure_restricted(
     ensure_restricted_with_limits(admin, project, access, Limits::default()).await
 }
 
+/// Refuses a new surface before any shared-table DDL when the hard global or
+/// per-project ceiling is reached. Existing surfaces may always be re-asserted.
+async fn ensure_surface_capacity(admin: &Client, ch_project_id: &str) -> Result<()> {
+    let total = count(
+        admin,
+        "SELECT count() AS rows FROM system.users WHERE startsWith(name, ?)",
+        &[SURFACE_PREFIX],
+    )
+    .await?;
+    if total >= MAX_RESTRICTED_SURFACES {
+        return Err(Error::Capacity(
+            "global restricted-surface ceiling reached".to_owned(),
+        ));
+    }
+    let prefix = format!("{SURFACE_PREFIX}{}", project_prefix(ch_project_id));
+    let project = count(
+        admin,
+        "SELECT count() AS rows FROM system.users WHERE startsWith(name, ?)",
+        &[&prefix],
+    )
+    .await?;
+    if project >= MAX_RESTRICTED_SURFACES_PER_PROJECT {
+        return Err(Error::Capacity(
+            "project restricted-surface ceiling reached".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 /// [`ensure_restricted`] with explicit quota limits. Test-only in practice: the
 /// restricted-reader suite proves the per-project quota actually trips and that
 /// a policy does not multiply the project's allowance.
@@ -1345,6 +1468,9 @@ pub async fn ensure_restricted_with_limits(
     )
     .await?;
     let created = existing == 0;
+    if created {
+        ensure_surface_capacity(admin, &project.ch_project_id).await?;
+    }
     let password = created.then(generate_password);
 
     let provisioned = async {
@@ -1359,7 +1485,8 @@ pub async fn ensure_restricted_with_limits(
             .execute()
             .await?;
         ensure_view(admin, &project.ch_project_id, &surface, &normalized).await?;
-        ensure_person_pass(admin, &project.ch_project_id, &surface, &normalized).await?;
+        let person_secret =
+            ensure_person_pass(admin, &project.ch_project_id, &surface, &normalized).await?;
         match password.as_deref() {
             Some(password) => admin
                 .query(&format!(
@@ -1381,7 +1508,14 @@ pub async fn ensure_restricted_with_limits(
             ))
             .execute()
             .await?;
-        ensure_policies(admin, &project.ch_project_id, &surface, &normalized).await?;
+        ensure_policies(
+            admin,
+            &project.ch_project_id,
+            &surface,
+            &normalized,
+            person_secret.as_deref(),
+        )
+        .await?;
         apply_grants(admin, &project.ch_project_id, &surface, &normalized).await?;
         assign_project_quota(admin, project, limits).await?;
         Ok::<(), Error>(())
@@ -1583,9 +1717,30 @@ pub async fn restricted_descriptor(
             _ => not_ready!("sanitizer"),
         }
     }
+    let person_secret = if normalized.person_predicates().is_empty() {
+        None
+    } else {
+        let state: Option<SecretState> = admin
+            .query(&format!(
+                "SELECT secret FROM {}.{} LIMIT 1",
+                ident(&surface),
+                ident(PERSON_PASS_SECRET_ROWS)
+            ))
+            .fetch_optional()
+            .await?;
+        match state {
+            Some(state) => Some(state.secret),
+            None => not_ready!("person secret"),
+        }
+    };
     let events_filter = formatted_where(
         admin,
-        &events_policy_using(&project.ch_project_id, &surface, &normalized)?,
+        &events_policy_using(
+            &project.ch_project_id,
+            &surface,
+            &normalized,
+            person_secret.as_deref(),
+        )?,
     )
     .await?;
     let mirror_filter = formatted_where(
@@ -1638,11 +1793,13 @@ pub async fn restricted_descriptor(
             Some(state) if state.status == "LOADED" => {}
             _ => not_ready!("dictionary"),
         }
-        let expected_source = formatted_query(
-            admin,
-            &person_pass_source(&project.ch_project_id, &normalized)?,
-        )
-        .await?;
+        let secret = match person_secret.as_deref() {
+            Some(secret) => secret,
+            None => not_ready!("person secret"),
+        };
+        let expected_source =
+            formatted_query(admin, &person_pass_source(&project.ch_project_id, &normalized, secret)?)
+                .await?;
         let source_view: Option<ViewState> = admin
             .query(
                 "SELECT as_select FROM system.tables \

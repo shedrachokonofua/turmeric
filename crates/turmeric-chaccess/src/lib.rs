@@ -189,6 +189,10 @@ pub enum Error {
     /// silently weakened.
     #[error("restricted surface restriction is not supported: {0}")]
     UnsupportedRestriction(String),
+    /// A hard provisioned-surface limit would be exceeded. Refusing before DDL
+    /// keeps one tenant from growing the shared table without bound.
+    #[error("restricted surface capacity exhausted: {0}")]
+    Capacity(String),
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
