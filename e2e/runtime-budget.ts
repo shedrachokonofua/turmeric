@@ -20,9 +20,10 @@ interface ExportEvidence { metrics: number; traces: number; cacheHit: number; ca
 interface CpuStatSnapshot { path: string; fields?: Record<string, number>; error?: string }
 interface CpuStatEvidence { path: string; error?: string; before?: Record<string, number>; after?: Record<string, number>; delta?: Record<string, number> }
 interface StallEvent { startedAtMs: number; endedAtMs: number; stallMs: number }
-interface RequestSample { latencyMs: number; startedAtMs: number; headersAtMs: number; endedAtMs: number; headersMs: number; bodyMs: number }
+interface RequestSample { batchId: string; latencyMs: number; startedAtMs: number; headersAtMs: number; endedAtMs: number; headersMs: number; bodyMs: number }
 type RequestAttribution = "cpu-throttled" | "scheduler-stall" | "client-event-loop" | "unexplained";
-interface SlowRequest extends RequestSample { attribution: RequestAttribution; stalls: StallEvent[]; clientStalls: StallEvent[] }
+interface ServerTiming { validateUs: number; prepareUs: number; publishUs: number }
+interface SlowRequest extends RequestSample { attribution: RequestAttribution; stalls: StallEvent[]; clientStalls: StallEvent[]; server?: ServerTiming }
 interface BurstEvidence {
   startedAt: string;
   endedAt: string;
@@ -176,6 +177,25 @@ function readProbe(log: string): { stalls: StallEvent[]; errors: string[] } {
   }
   return { stalls, errors };
 }
+function readIngestTimings(log: string): Map<string, ServerTiming> {
+  const timings = new Map<string, ServerTiming>();
+  for (const line of readFileSync(log, "utf8").split("\n")) {
+    if (!line.includes('"ingest.timing"')) continue;
+    try {
+      const value: unknown = JSON.parse(line);
+      if (!value || typeof value !== "object" || !("fields" in value)) continue;
+      const fields = value.fields;
+      if (!fields || typeof fields !== "object" || !("batch_id" in fields)) continue;
+      const batchId = fields.batch_id;
+      const validateUs = "validate_us" in fields ? fields.validate_us : undefined;
+      const prepareUs = "prepare_us" in fields ? fields.prepare_us : undefined;
+      const publishUs = "publish_us" in fields ? fields.publish_us : undefined;
+      if (typeof batchId !== "string" || typeof validateUs !== "number" || typeof prepareUs !== "number" || typeof publishUs !== "number") continue;
+      timings.set(batchId, { validateUs, prepareUs, publishUs });
+    } catch { /* other JSON log lines are not timings */ }
+  }
+  return timings;
+}
 // Minimal NATS request/reply client. JetStream API responses, not HTTP 200,
 // establish the retained channel contents and quorum topology.
 async function jsRequest(port: number, subject: string, body: object = {}) {
@@ -276,7 +296,7 @@ try {
   writeFileSync(config, readFileSync(resolve(import.meta.dir, "turmeric.e2e.toml"), "utf8")
     .replace('stream_replicas = 1', 'stream_replicas = 3')
     .replaceAll('8081', '8181').replaceAll('8082', '8182'));
-  const baseEnv: NodeJS.ProcessEnv = { ...process.env, TURMERIC_NATS_URL: "nats://127.0.0.1:4322", OTEL_METRIC_EXPORT_INTERVAL: "100", OTEL_BSP_SCHEDULE_DELAY: "100" };
+  const baseEnv: NodeJS.ProcessEnv = { ...process.env, TURMERIC_NATS_URL: "nats://127.0.0.1:4322", TURMERIC_INGEST_TIMING: "1", OTEL_METRIC_EXPORT_INTERVAL: "100", OTEL_BSP_SCHEDULE_DELAY: "100" };
   for (const key of Object.keys(baseEnv)) if (key.startsWith("OTEL_EXPORTER_OTLP")) delete baseEnv[key];
   const cli = (...args: string[]) => execFileSync(binary, ["--config", config, ...args], { env: baseEnv, encoding: "utf8" });
   execFileSync(binary, ["--config", config, "migrate"], { env: baseEnv, stdio: "inherit" });
@@ -314,7 +334,7 @@ try {
       const headersAtMs = Date.now(), headersMs = performance.now() - start;
       await response.text(); assert(response.status === 200, `ingest ${response.status}`);
       const latencyMs = performance.now() - start;
-      return { latencyMs, startedAtMs, headersAtMs, endedAtMs: Date.now(), headersMs, bodyMs: latencyMs - headersMs };
+      return { batchId: batch_id, latencyMs, startedAtMs, headersAtMs, endedAtMs: Date.now(), headersMs, bodyMs: latencyMs - headersMs };
     }
     for (let i = 0; i < budgets.runtime.warmBatches; i++) await send(1);
     const mapped = await poll(() => sql(`SELECT count() FROM turmeric.errors WHERE session_id='${session}' AND symbolicated_stack LIKE '%"original":{%'`), value => Number(value) === budgets.runtime.warmBatches);
@@ -400,6 +420,11 @@ try {
     mode.exporters = structuredClone(received);
     for (const role of Object.keys(roles)) mode.rssMiB[role] = Math.max(...mode.idleSamples[role]!);
     await Promise.all(Object.values(roles).map(stop));
+    const timings = readIngestTimings(resolve(out, `${telemetry}-ingest.log`));
+    for (const slow of mode.burst?.slowRequests ?? []) {
+      const server = timings.get(slow.batchId);
+      if (server) slow.server = server;
+    }
     if (!telemetry) assert(Object.keys(received).length === 0, "telemetry-off must export nothing");
   }
   const original = await topology();
