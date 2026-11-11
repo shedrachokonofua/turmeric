@@ -20,7 +20,7 @@ interface ExportEvidence { metrics: number; traces: number; cacheHit: number; ca
 interface CpuStatSnapshot { path: string; fields?: Record<string, number>; error?: string }
 interface CpuStatEvidence { path: string; error?: string; before?: Record<string, number>; after?: Record<string, number>; delta?: Record<string, number> }
 interface StallEvent { startedAtMs: number; endedAtMs: number; stallMs: number }
-interface RequestSample { latencyMs: number; startedAtMs: number; endedAtMs: number }
+interface RequestSample { latencyMs: number; startedAtMs: number; headersAtMs: number; endedAtMs: number; headersMs: number; bodyMs: number }
 type RequestAttribution = "cpu-throttled" | "scheduler-stall" | "unexplained";
 interface SlowRequest extends RequestSample { attribution: RequestAttribution; stalls: StallEvent[] }
 interface BurstEvidence {
@@ -291,8 +291,10 @@ try {
         errors: [{ ...base(), kind: "exception", type: "TypeError", message: "synthetic", args: [], release: "runtime", url: "https://app.test/", stack: [{ url: "https://app.test/assets/app.js", function: "checkout", line: 1, column }] }] });
       const startedAtMs = Date.now(), start = performance.now();
       const response = await fetch(`http://127.0.0.1:8181/_turmeric/e?t=${encodeURIComponent(token)}`, { method: "POST", headers: { Origin: "http://127.0.0.1:4173", "content-type": "application/json" }, body });
+      const headersAtMs = Date.now(), headersMs = performance.now() - start;
       await response.text(); assert(response.status === 200, `ingest ${response.status}`);
-      return { latencyMs: performance.now() - start, startedAtMs, endedAtMs: Date.now() };
+      const latencyMs = performance.now() - start;
+      return { latencyMs, startedAtMs, headersAtMs, endedAtMs: Date.now(), headersMs, bodyMs: latencyMs - headersMs };
     }
     for (let i = 0; i < budgets.runtime.warmBatches; i++) await send(1);
     const mapped = await poll(() => sql(`SELECT count() FROM turmeric.errors WHERE session_id='${session}' AND symbolicated_stack LIKE '%"original":{%'`), value => Number(value) === budgets.runtime.warmBatches);
