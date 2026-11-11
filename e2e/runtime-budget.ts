@@ -21,8 +21,8 @@ interface CpuStatSnapshot { path: string; fields?: Record<string, number>; error
 interface CpuStatEvidence { path: string; error?: string; before?: Record<string, number>; after?: Record<string, number>; delta?: Record<string, number> }
 interface StallEvent { startedAtMs: number; endedAtMs: number; stallMs: number }
 interface RequestSample { latencyMs: number; startedAtMs: number; headersAtMs: number; endedAtMs: number; headersMs: number; bodyMs: number }
-type RequestAttribution = "cpu-throttled" | "scheduler-stall" | "unexplained";
-interface SlowRequest extends RequestSample { attribution: RequestAttribution; stalls: StallEvent[] }
+type RequestAttribution = "cpu-throttled" | "scheduler-stall" | "client-event-loop" | "unexplained";
+interface SlowRequest extends RequestSample { attribution: RequestAttribution; stalls: StallEvent[]; clientStalls: StallEvent[] }
 interface BurstEvidence {
   startedAt: string;
   endedAt: string;
@@ -35,9 +35,12 @@ interface BurstEvidence {
   throttled: boolean;
   affinity: { roles: Record<string, string | null>; nats: (string | null)[]; load: string | null; probe: string | null };
   probe: { log: string; stalls: StallEvent[]; errors: string[] };
+  clientStalls: StallEvent[];
+  receiver: { parseStalls: StallEvent[]; parseMs: number; parseMaxMs: number };
   slowRequests: SlowRequest[];
   thresholds: { slowRequestMs: number; stallMs: number };
   throttlingAttributedSlowRequests: number;
+  clientEventLoopSlowRequests: number;
   unexplainedSlowRequests: number;
 }
 interface ModeEvidence {
@@ -142,6 +145,19 @@ async function stop(child: ChildProcess) {
   child.kill("SIGTERM"); const timer = setTimeout(() => child.kill("SIGKILL"), 5000);
   await exited; clearTimeout(timer);
 }
+function startClientProbe() {
+  const stalls: StallEvent[] = [];
+  let stopped = false;
+  const task = (async () => {
+    while (!stopped) {
+      const startedAtMs = Date.now(), startedAt = performance.now();
+      await delay(1);
+      const stallMs = performance.now() - startedAt - 1;
+      if (stallMs >= 10) stalls.push({ startedAtMs, endedAtMs: Date.now(), stallMs });
+    }
+  })();
+  return { stalls, stop: async () => { stopped = true; await task; } };
+}
 function startProbe(name: string) {
   const log = resolve(out, `${name}.log`);
   const fd = openSync(log, "w");
@@ -227,9 +243,11 @@ try {
   await Promise.all([8322, 8323, 8324].map(port => poll(async () => (await fetch(`http://127.0.0.1:${port}/healthz?js-enabled-only=true`)).ok, Boolean)));
   await poll(() => jsRequest(4322, "$JS.API.INFO"), value => !value.error);
   const received: Record<string, { metrics: number; traces: number; cacheHit: number; cacheMiss: number }> = {};
+  const receiverStalls: StallEvent[] = [];
   receiver = Bun.serve({ hostname: "127.0.0.1", port: 4318, async fetch(req) {
     const body = Buffer.from(await req.arrayBuffer());
     const signal = new URL(req.url).pathname.endsWith("metrics") ? "metrics" : "traces";
+    const parseStartedAtMs = Date.now(), parseStarted = performance.now();
     for (const resource of messages(body, 1)) {
       const resourceMessage = messages(resource, 1)[0]!;
       let name = "";
@@ -247,6 +265,8 @@ try {
         }
       }
     }
+    const parseMs = performance.now() - parseStarted;
+    if (parseMs >= 10) receiverStalls.push({ startedAtMs: parseStartedAtMs, endedAtMs: Date.now(), stallMs: parseMs });
     return new Response(null, { status: 200, headers: { "content-type": "application/x-protobuf" } });
   } });
   // The project is a database row. A unique slug and ClickHouse id keep repeat
@@ -303,6 +323,7 @@ try {
     // prove the shared worker cache in telemetry-on mode; off uses the same path.
     if (telemetry) await poll(async () => received["turmeric-worker"], row => (row?.cacheHit ?? 0) > 0 && (row?.cacheMiss ?? 0) > 0);
     if (telemetry) mode.warmup.cache = structuredClone(received["turmeric-worker"]!);
+    const clientProbe = startClientProbe();
     const probe = startProbe(`${telemetry}-stall-probe`);
     const before = await info();
     const cpuStatBefore = cpuStatSnapshot();
@@ -316,6 +337,9 @@ try {
     await Promise.all(Array.from({ length: budgets.runtime.concurrency }, async () => { while (next++ < budgets.runtime.batches) requests.push(await send(budgets.runtime.eventsPerBatch)); }));
     const endedAtMs = Date.now();
     const seconds = (performance.now() - started) / 1000;
+    await clientProbe.stop();
+    const clientStalls = clientProbe.stalls.filter(stall => stall.startedAtMs <= endedAtMs && stall.endedAtMs >= startedAtMs);
+    const receiverDuringBurst = receiverStalls.filter(stall => stall.startedAtMs <= endedAtMs && stall.endedAtMs >= startedAtMs);
     const cpuStat = cpuStatEvidence(cpuStatBefore, cpuStatSnapshot());
     const roleCpuSeconds: Record<string, number> = {};
     for (const [role, child] of Object.entries(roles)) roleCpuSeconds[role] = (ticks(child.pid!) - cpuBefore[role]!) / clockTicks;
@@ -331,8 +355,9 @@ try {
     const throttled = (cpuStat.delta?.nr_throttled ?? 0) > 0;
     const slowRequests: SlowRequest[] = requests.filter(request => request.latencyMs >= 50).map(request => {
       const stalls = probeEvidence.stalls.filter(stall => stall.startedAtMs <= request.endedAtMs && stall.endedAtMs >= request.startedAtMs);
-      const attribution: RequestAttribution = stalls.length ? (throttled ? "cpu-throttled" : "scheduler-stall") : "unexplained";
-      return { ...request, attribution, stalls };
+      const client = [...clientStalls, ...receiverDuringBurst].filter(stall => stall.startedAtMs <= request.endedAtMs && stall.endedAtMs >= request.startedAtMs);
+      const attribution: RequestAttribution = stalls.length ? (throttled ? "cpu-throttled" : "scheduler-stall") : client.length ? "client-event-loop" : "unexplained";
+      return { ...request, attribution, stalls, clientStalls: client };
     });
     const latencies = requests.map(request => request.latencyMs).sort((a, b) => a - b);
     const cpuSeconds = roleCpuSeconds.ingest!;
@@ -342,11 +367,15 @@ try {
       load: processAffinity(process.pid),
       probe: probeAffinity,
     };
+    const receiverParseMs = receiverDuringBurst.reduce((sum, stall) => sum + stall.stallMs, 0);
+    const receiverParseMaxMs = receiverDuringBurst.reduce((max, stall) => Math.max(max, stall.stallMs), 0);
     mode.burst = { startedAt: new Date(startedAtMs).toISOString(), endedAt: new Date(endedAtMs).toISOString(), durationMs: endedAtMs - startedAtMs,
       thresholds: { slowRequestMs: 50, stallMs: 50 },
       cpuStat, cpuSeconds: roleCpuSeconds, natsCpuSeconds, loadCpuSeconds, probeCpuSeconds, throttled,
       affinity, probe: { log: probe.log.slice(out.length + 1), stalls: probeEvidence.stalls, errors: probeEvidence.errors },
+      clientStalls, receiver: { parseStalls: receiverDuringBurst, parseMs: receiverParseMs, parseMaxMs: receiverParseMaxMs },
       slowRequests, throttlingAttributedSlowRequests: slowRequests.filter(request => request.attribution === "cpu-throttled").length,
+      clientEventLoopSlowRequests: slowRequests.filter(request => request.attribution === "client-event-loop").length,
       unexplainedSlowRequests: slowRequests.filter(request => request.attribution === "unexplained").length };
     mode.throughput = { batches: latencies.length, events: latencies.length * budgets.runtime.eventsPerBatch, seconds, ingestCpuSeconds: cpuSeconds,
       eventsPerSecond: latencies.length * budgets.runtime.eventsPerBatch / seconds, eventsPerCpuSecond: latencies.length * budgets.runtime.eventsPerBatch / cpuSeconds,
