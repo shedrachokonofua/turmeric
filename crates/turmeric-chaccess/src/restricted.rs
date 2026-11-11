@@ -1125,8 +1125,6 @@ pub async fn restricted_descriptor(
     let restrictions = restricted_scope(access)?;
     let normalized = Normalized::new(restrictions)?;
     let (surface, digest) = normalized.identity(&project.ch_project_id)?;
-
-
     if count(
         admin,
         "SELECT count() AS rows FROM system.users WHERE name = ?",
