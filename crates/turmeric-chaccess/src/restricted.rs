@@ -31,11 +31,12 @@
 //!   nulls while a direct read of the raw column is refused by the server.
 //! - **Hidden JSON keys** are removed by sanitizer `MATERIALIZED` columns on
 //!   `turmeric.events` (one per namespace in use). Key names live in the
-//!   global ungranted `turmeric.hidden_key_rows` table and `hidden_keys`
-//!   dictionary, never in the shared table definition, so
-//!   `create_table_query` names only the dictionary. The writer needs
+//!   private ungranted `turmeric_internal.hidden_key_rows` table and the
+//!   `turmeric.hidden_keys` dictionary, never in the shared table definition,
+//!   so `create_table_query` names only the dictionary. The writer needs
 //!   `dictGet ON turmeric.hidden_keys`; the restricted reader has no grant on
-//!   it. Parts written before the column
+//!   it.
+//!   Parts written before the column
 //!   existed are backfilled with `MATERIALIZE COLUMN` before the surface is
 //!   ready: ClickHouse otherwise
 //!   evaluates the expression on read with the reader's privileges, which lack
@@ -66,9 +67,12 @@
 //!   shared role quota while the project quota exists, so a policy does not
 //!   multiply (one bucket, not one per user) or silently reset the project
 //!   allowance (it moves, documented in spec §10). Provisioning is capped at
-//!   64 surfaces globally, 8 per project and 64 shared sanitizer columns; a new
-//!   surface beyond a cap fails closed before DDL rather than growing
-//!   shared-table state without bound.
+//!   64 surfaces globally, 8 per project and 64 shared sanitizer columns.
+//!   A full-table sanitizer materialization is further limited to 4 per project
+//!   and 16 cluster-wide in a rolling hour; the preflight checks both budgets
+//!   and the live-column ceiling before hidden-key rows or sanitizer DDL, and
+//!   the ledger survives deprovisioning. A surface beyond a cap fails closed
+//!   rather than growing shared-table state or I/O without bound.
 //!
 //! # Descriptor and readiness
 //!
@@ -487,11 +491,11 @@ fn sanitizer_ready_comment(surface: &str, expression: &str) -> String {
 /// runs before that parse, so other tenants parse only the empty string. Empty
 /// or unparseable input yields `{}` rather than an error.
 ///
-/// The key names are rows in `turmeric.hidden_key_rows`, never part of this
-/// expression: `create_table_query` is readable through `system.tables`, and
-/// shared sanitizer columns would otherwise print every project's hidden
-/// selectors. The dictionary is ungranted to the reader; the writer needs
-/// `dictGet ON turmeric.hidden_keys` for new inserts.
+/// The key names are rows in `turmeric_internal.hidden_key_rows`, never part
+/// of this expression: `create_table_query` is readable through
+/// `system.tables`, and shared sanitizer columns would otherwise print every
+/// project's hidden selectors. The dictionary is ungranted to the reader; the
+/// writer needs `dictGet ON turmeric.hidden_keys` for new inserts.
 fn sanitized_json(column: &str, surface: &str, namespace: &str, project: &str) -> String {
     let dictionary = literal(&format!("{DATABASE}.{HIDDEN_KEY_DICTIONARY}"));
     format!(
@@ -616,6 +620,21 @@ fn person_pass_source(
     ))
 }
 
+
+/// The dictionary's cheap change probe: event count/receipt watermark and
+/// identity mapping count/version. It reads no JSON and no profile, and the
+/// dictionary reloads the full source only when this value changes.
+fn person_pass_invalidate(ch_project_id: &str) -> String {
+    let project = literal(ch_project_id);
+    format!(
+        "SELECT concat( \
+           (SELECT concat(toString(count()), ':', toString(max(received_at))) \
+            FROM {DATABASE}.events WHERE project_id = {project}), ':', \
+           (SELECT concat(toString(count()), ':', toString(max(version))) \
+            FROM {DATABASE}.person_distinct_id FINAL \
+            WHERE project_id = {project} AND expire_at > now()))"
+    )
+}
 /// The surface view's `SELECT` list: the canonical fourteen-column projection
 /// (project guard included), hidden physical columns as typed NULL, and each
 /// JSON column sanitized under its own original name when keys are hidden.
@@ -770,12 +789,22 @@ const PERSON_PASS_SOURCE_VIEW: &str = "person_pass_source";
 /// unless the caller also knows this value; it is not exposed in metadata.
 const PERSON_PASS_SECRET_ROWS: &str = "person_pass_secret";
 
-/// The shared ungranted key registry and its dictionary. Key names are rows,
-/// keyed by `(surface, namespace, key)`, so they never appear in shared table
-/// metadata and survive a ClickHouse restart. The writer needs
-/// `dictGet ON turmeric.hidden_keys`; the restricted reader has no grant.
-const HIDDEN_KEY_ROWS: &str = "hidden_key_rows";
-const HIDDEN_KEY_DICTIONARY: &str = "hidden_keys";
+/// The private ungranted key registry and its tenant-visible dictionary. Key
+/// names are rows keyed by `(surface, namespace, key)`, so they never appear in
+/// shared table metadata and survive a ClickHouse restart. The table lives in
+/// [`INTERNAL_DATABASE`], outside both shared-role enumeration and project
+/// row-policy targets. The writer needs `dictGet ON turmeric.hidden_keys`; the
+/// restricted reader has no grant.
+pub(crate) const HIDDEN_KEY_ROWS: &str = "hidden_key_rows";
+pub(crate) const HIDDEN_KEY_DICTIONARY: &str = "hidden_keys";
+/// Internal, non-tenant objects created by the restricted provisioner. They
+/// are deliberately outside `turmeric`, so the shared role's table enumeration
+/// and the per-project row-policy loop cannot grant or target them.
+const INTERNAL_DATABASE: &str = "turmeric_internal";
+const MATERIALIZATION_BUDGET: &str = "sanitizer_materializations";
+const MATERIALIZATION_WINDOW_SECS: u64 = 3_600;
+const MAX_MATERIALIZATIONS: u64 = 16;
+const MAX_MATERIALIZATIONS_PER_PROJECT: u64 = 4;
 
 /// The server's canonical formatting of `expression` in a `WHERE` clause. Row
 /// policies store exactly this text, so readiness can compare a stored policy
@@ -852,6 +881,29 @@ async fn quota_apply_to(admin: &Client, name: &str) -> Result<Option<Vec<String>
     Ok(quota.map(|quota| quota.apply_to_list))
 }
 
+/// Creates the internal, non-tenant registry and materialization ledger. Both
+/// objects live outside `turmeric`, so neither the shared role nor a project
+/// row policy can reach them.
+async fn ensure_internal_registry(admin: &Client) -> Result<()> {
+    for statement in [
+        format!("CREATE DATABASE IF NOT EXISTS {INTERNAL_DATABASE}"),
+        format!(
+            "CREATE TABLE IF NOT EXISTS {INTERNAL_DATABASE}.{HIDDEN_KEY_ROWS} \
+             (surface String, namespace String, key String, hidden UInt8) \
+             ENGINE = ReplacingMergeTree ORDER BY (surface, namespace, key)"
+        ),
+        format!(
+            "CREATE TABLE IF NOT EXISTS {INTERNAL_DATABASE}.{MATERIALIZATION_BUDGET} \
+             (project_id String, surface String, at DateTime DEFAULT now()) \
+             ENGINE = MergeTree ORDER BY (project_id, at) \
+             TTL at + INTERVAL 1 DAY DELETE"
+        ),
+    ] {
+        admin.query(&statement).execute().await?;
+    }
+    Ok(())
+}
+
 /// Registers the surface's hidden key names in the shared ungranted registry.
 /// The sanitizer expressions call `dictGet`; the key names are rows, never part
 /// of the shared table definition.
@@ -872,17 +924,10 @@ async fn ensure_hidden_keys(admin: &Client, surface: &str, normalized: &Normaliz
     if rows.is_empty() {
         return Ok(());
     }
+    ensure_internal_registry(admin).await?;
     admin
         .query(&format!(
-            "CREATE TABLE IF NOT EXISTS {DATABASE}.{HIDDEN_KEY_ROWS} \
-             (surface String, namespace String, key String, hidden UInt8) \
-             ENGINE = ReplacingMergeTree ORDER BY (surface, namespace, key)"
-        ))
-        .execute()
-        .await?;
-    admin
-        .query(&format!(
-            "ALTER TABLE {DATABASE}.{HIDDEN_KEY_ROWS} DELETE WHERE surface = {}",
+            "ALTER TABLE {INTERNAL_DATABASE}.{HIDDEN_KEY_ROWS} DELETE WHERE surface = {}",
             literal(surface)
         ))
         .execute()
@@ -901,7 +946,7 @@ async fn ensure_hidden_keys(admin: &Client, surface: &str, normalized: &Normaliz
         .join(", ");
     admin
         .query(&format!(
-            "INSERT INTO {DATABASE}.{HIDDEN_KEY_ROWS} \
+            "INSERT INTO {INTERNAL_DATABASE}.{HIDDEN_KEY_ROWS} \
              (surface, namespace, key, hidden) VALUES {values}"
         ))
         .execute()
@@ -924,8 +969,10 @@ async fn ensure_hidden_keys(admin: &Client, surface: &str, normalized: &Normaliz
             .execute()
             .await?;
     }
-    let source =
-        format!("SELECT surface, namespace, key, hidden FROM {DATABASE}.{HIDDEN_KEY_ROWS} FINAL");
+    let source = format!(
+        "SELECT surface, namespace, key, hidden \
+         FROM {INTERNAL_DATABASE}.{HIDDEN_KEY_ROWS} FINAL"
+    );
     admin
         .query(&format!(
             "CREATE OR REPLACE DICTIONARY {DATABASE}.{HIDDEN_KEY_DICTIONARY} \
@@ -947,13 +994,13 @@ async fn ensure_hidden_keys(admin: &Client, surface: &str, normalized: &Normaliz
     Ok(())
 }
 
-/// Removes one surface's key rows when the shared registry exists. Idempotent
+/// Removes one surface's key rows when the private registry exists. Idempotent
 /// for a surface that failed before registering keys.
 async fn clear_hidden_keys(admin: &Client, surface: &str) -> Result<()> {
     let exists = count(
         admin,
         "SELECT count() AS rows FROM system.tables WHERE database = ? AND name = ?",
-        &[DATABASE, HIDDEN_KEY_ROWS],
+        &[INTERNAL_DATABASE, HIDDEN_KEY_ROWS],
     )
     .await?;
     if exists == 0 {
@@ -961,7 +1008,7 @@ async fn clear_hidden_keys(admin: &Client, surface: &str) -> Result<()> {
     }
     admin
         .query(&format!(
-            "ALTER TABLE {DATABASE}.{HIDDEN_KEY_ROWS} DELETE WHERE surface = {}",
+            "ALTER TABLE {INTERNAL_DATABASE}.{HIDDEN_KEY_ROWS} DELETE WHERE surface = {}",
             literal(surface)
         ))
         .execute()
@@ -1001,42 +1048,6 @@ async fn ensure_sanitizers(
     surface: &str,
     normalized: &Normalized,
 ) -> Result<()> {
-    let mut new_columns = 0u64;
-    for person in [false, true] {
-        let hidden = if person {
-            normalized.person_keys()
-        } else {
-            normalized.event_keys()
-        };
-        if hidden.is_empty() {
-            continue;
-        }
-        let column = sanitizer_column(surface, person);
-        let exists = count(
-            admin,
-            "SELECT count() AS rows FROM system.columns \
-             WHERE database = 'turmeric' AND table = 'events' AND name = ?",
-            &[&column],
-        )
-        .await?;
-        if exists == 0 {
-            new_columns += 1;
-        }
-    }
-    if new_columns > 0 {
-        let current = count(
-            admin,
-            "SELECT count() AS rows FROM system.columns \
-             WHERE database = 'turmeric' AND table = 'events' AND name LIKE 'trp_%'",
-            &[],
-        )
-        .await?;
-        if current + new_columns > MAX_SANITIZER_COLUMNS {
-            return Err(Error::Capacity(
-                "shared sanitizer-column ceiling reached".to_owned(),
-            ));
-        }
-    }
     for (person, hidden) in [
         (false, normalized.event_keys()),
         (true, normalized.person_keys()),
@@ -1206,15 +1217,17 @@ async fn ensure_person_pass(
         ident(surface),
         ident(PERSON_PASS_SOURCE_VIEW)
     );
+    let invalidate = person_pass_invalidate(ch_project_id);
     admin
         .query(&format!(
             "CREATE OR REPLACE DICTIONARY {}.person_pass \
              (person String, secret String, allowed UInt8) PRIMARY KEY person, secret \
-             SOURCE(CLICKHOUSE(QUERY {})) \
+             SOURCE(CLICKHOUSE(QUERY {} INVALIDATE_QUERY {})) \
              LIFETIME(MIN {PERSON_PASS_LIFETIME_MIN} MAX {PERSON_PASS_LIFETIME_MAX}) \
              LAYOUT(COMPLEX_KEY_HASHED())",
             ident(surface),
-            literal(&query)
+            literal(&query),
+            literal(&invalidate)
         ))
         .execute()
         .await?;
@@ -1534,6 +1547,132 @@ async fn ensure_surface_capacity(admin: &Client, ch_project_id: &str, surface: &
     Ok(())
 }
 
+#[derive(Debug, Default)]
+struct SanitizerPlan {
+    new_columns: u64,
+    materializations: u64,
+}
+
+/// Preflights the sanitizer columns before any surface-specific DDL. A column
+/// that is missing, drifted, or still pending needs one full-table
+/// materialization; a ready exact column is free. The live-column ceiling and
+/// the persistent materialization budget are checked here, so refusal happens
+/// before hidden-key rows or sanitizer columns are written.
+async fn sanitizer_plan(
+    admin: &Client,
+    ch_project_id: &str,
+    surface: &str,
+    normalized: &Normalized,
+) -> Result<SanitizerPlan> {
+    let mut plan = SanitizerPlan::default();
+    for person in [false, true] {
+        let hidden = if person {
+            normalized.person_keys()
+        } else {
+            normalized.event_keys()
+        };
+        if hidden.is_empty() {
+            continue;
+        }
+        let base = if person {
+            "person_properties"
+        } else {
+            "properties"
+        };
+        let namespace = if person { "person" } else { "event" };
+        let column = sanitizer_column(surface, person);
+        let expression = sanitized_json(base, surface, namespace, ch_project_id);
+        let ready = sanitizer_ready_comment(surface, &expression);
+        let existing: Option<ColumnState> = admin
+            .query(
+                "SELECT default_kind, default_expression, comment FROM system.columns \
+                 WHERE database = ? AND table = 'events' AND name = ?",
+            )
+            .bind(DATABASE)
+            .bind(&column)
+            .fetch_optional()
+            .await?;
+        let ready_state = existing.as_ref().is_some_and(|state| {
+            state.default_kind == "MATERIALIZED"
+                && state.default_expression == expression
+                && state.comment == ready
+        });
+        if ready_state {
+            continue;
+        }
+        plan.materializations += 1;
+        if existing.is_none() {
+            plan.new_columns += 1;
+        }
+    }
+    if plan.new_columns > 0 {
+        let current = count(
+            admin,
+            "SELECT count() AS rows FROM system.columns \
+             WHERE database = ? AND table = 'events' AND name LIKE 'trp_%'",
+            &[DATABASE],
+        )
+        .await?;
+        if current + plan.new_columns > MAX_SANITIZER_COLUMNS {
+            return Err(Error::Capacity(
+                "shared sanitizer-column ceiling reached".to_owned(),
+            ));
+        }
+    }
+    Ok(plan)
+}
+
+/// Records and checks full-table sanitizer materializations. The ledger is in
+/// the private database and is deliberately not cleaned with the surface: a
+/// deprovision must not refund the cross-tenant I/O a project already spent.
+async fn reserve_materializations(
+    admin: &Client,
+    ch_project_id: &str,
+    surface: &str,
+    needed: u64,
+) -> Result<()> {
+    if needed == 0 {
+        return Ok(());
+    }
+    ensure_internal_registry(admin).await?;
+    let window = format!("now() - INTERVAL {MATERIALIZATION_WINDOW_SECS} SECOND");
+    let project = count(
+        admin,
+        &format!(
+            "SELECT count() AS rows FROM {INTERNAL_DATABASE}.{MATERIALIZATION_BUDGET} \
+             WHERE project_id = ? AND at > {window}"
+        ),
+        &[ch_project_id],
+    )
+    .await?;
+    let global = count(
+        admin,
+        &format!(
+            "SELECT count() AS rows FROM {INTERNAL_DATABASE}.{MATERIALIZATION_BUDGET} \
+             WHERE at > {window}"
+        ),
+        &[],
+    )
+    .await?;
+    if project.saturating_add(needed) > MAX_MATERIALIZATIONS_PER_PROJECT
+        || global.saturating_add(needed) > MAX_MATERIALIZATIONS
+    {
+        return Err(Error::Capacity(
+            "sanitizer materialization budget exhausted".to_owned(),
+        ));
+    }
+    admin
+        .query(&format!(
+            "INSERT INTO {INTERNAL_DATABASE}.{MATERIALIZATION_BUDGET} (project_id, surface) \
+             SELECT {}, {}, now() FROM numbers({needed})",
+            literal(ch_project_id),
+            literal(surface)
+        ))
+        .execute()
+        .await?;
+    Ok(())
+}
+
 /// [`ensure_restricted`] with explicit quota limits. Test-only in practice: the
 /// restricted-reader suite proves the per-project quota actually trips and that
 /// a policy does not multiply the project's allowance.
@@ -1563,6 +1702,14 @@ pub async fn ensure_restricted_with_limits(
         ensure_surface_capacity(admin, &project.ch_project_id, &surface).await?;
     }
     let password = created.then(generate_password);
+    let plan = sanitizer_plan(admin, &project.ch_project_id, &surface, &normalized).await?;
+    reserve_materializations(
+        admin,
+        &project.ch_project_id,
+        &surface,
+        plan.materializations,
+    )
+    .await?;
 
     let provisioned = async {
         // The reader binds the same readonly profile as the project reader.
@@ -1774,7 +1921,7 @@ pub async fn restricted_descriptor(
             admin,
             &format!(
                 "SELECT count() AS rows FROM (SELECT DISTINCT surface, namespace, key \
-                 FROM {DATABASE}.{HIDDEN_KEY_ROWS} FINAL WHERE surface = ?)"
+                 FROM {INTERNAL_DATABASE}.{HIDDEN_KEY_ROWS} FINAL WHERE surface = ?)"
             ),
             &[&surface],
         )

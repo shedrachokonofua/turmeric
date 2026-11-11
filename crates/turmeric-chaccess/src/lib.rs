@@ -260,7 +260,14 @@ async fn turmeric_tables(admin: &Client) -> Result<Vec<String>> {
         .bind(DATABASE)
         .fetch_all()
         .await?;
-    Ok(rows.into_iter().map(|row| row.name).collect())
+    Ok(rows
+        .into_iter()
+        .map(|row| row.name)
+        .filter(|name| {
+            name.as_str() != restricted::HIDDEN_KEY_ROWS
+                && name.as_str() != restricted::HIDDEN_KEY_DICTIONARY
+        })
+        .collect())
 }
 
 /// Ensures the shared read-only settings profile: readonly, bounded execution,
@@ -353,9 +360,11 @@ async fn ensure_shared(admin: &Client, limits: Limits) -> Result<()> {
     let tables = admin
         .query(
             "SELECT name FROM system.tables \
-             WHERE database = ? AND engine != 'Dictionary' AND name != 'person_distinct_id'",
+             WHERE database = ? AND engine != 'Dictionary' \
+             AND name != 'person_distinct_id' AND name != ?",
         )
         .bind(DATABASE)
+        .bind(restricted::HIDDEN_KEY_ROWS)
         .fetch_all::<TableName>()
         .await?;
     for table in tables {
@@ -370,6 +379,24 @@ async fn ensure_shared(admin: &Client, limits: Limits) -> Result<()> {
     admin
         .query(&format!(
             "REVOKE SELECT ON {DATABASE}.person_distinct_id FROM {ROLE}"
+        ))
+        .execute()
+        .await?;
+    // A legacy release kept the hidden-key registry in this tenant database.
+    // Exclude and revoke it even though current provisioning uses the private
+    // internal database, so an upgraded or partially migrated cluster cannot
+    // expose other surfaces' key names through the shared role.
+    admin
+        .query(&format!(
+            "REVOKE SELECT ON {DATABASE}.{} FROM {ROLE}",
+            ident(restricted::HIDDEN_KEY_ROWS)
+        ))
+        .execute()
+        .await?;
+    admin
+        .query(&format!(
+            "REVOKE SELECT, dictGet ON {DATABASE}.{} FROM {ROLE}",
+            ident(restricted::HIDDEN_KEY_DICTIONARY)
         ))
         .execute()
         .await?;
