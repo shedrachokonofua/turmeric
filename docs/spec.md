@@ -2634,3 +2634,27 @@ Both proved current R3 peers, channel-specific `Nats-Msg-Id`, and readable
 acknowledged messages after leader SIGKILL and a new election. The SDK graph
 remains the M3 final graph above, with unchanged caps and measured bytes.
 
+### Runtime-budget CPU attribution evidence
+
+Head `f35310b` measured the cause on the four-logical-CPU, three-core-quota
+sandbox. The first two rows are a diagnostic with the earlier CI envelope
+(only the benchmark tree pinned to `0-3`, services unpinned); the last two
+are a fresh run with every job process on `0-2`. Each row is one mode of the
+same `e2e/benchmark-results/runtime/report.json` run; the workload, p99 target
+and RSS cap are unchanged.
+
+| Envelope | Mode | p90 ms | p99 ms | `nr_throttled` | `throttled_usec` | Requests >=50 ms | Probe stalls >=50 ms |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Benchmark `0-3`, services unpinned | OTLP off | 68.65 | 84.26 | 1 | 1,898 | 42 | 0 |
+| Benchmark `0-3`, services unpinned | OTLP on | 46.86 | 85.66 | 5 | 103,297 | 14 | 0 |
+| All job processes `0-2` | OTLP off | 29.31 | 40.34 | 0 | 0 | 0 | 0 |
+| All job processes `0-2` | OTLP on | 28.30 | 59.61 | 0 | 0 | 3 | 0 |
+
+The two pinned-CPU rows pass the 250 ms p99 and 100 MiB RSS gates with a
+`nr_throttled` delta of zero and no probe overshoot. The three on-mode
+requests of 55.7-79.3 ms overlap no probe stall and are reported as
+`unexplained`: the request path and its serial NATS PubAcks, not a descheduled
+cgroup. The probe's empty stall list is the claim that the 100 ms CFS-period
+bands are gone; the per-request list is the claim about the remaining tail.
+No target, workload or failure semantics changed.
+
