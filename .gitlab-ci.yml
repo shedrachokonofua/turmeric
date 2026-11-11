@@ -255,24 +255,26 @@ build:ci:
   before_script:
     - rm -rf /tmp/pg
     - deploy/ci/postgres.sh initdb -D /tmp/pg -U turmeric --auth=trust
-    # Every process the job starts gets the job's CPU envelope. Pinning only
-    # the benchmark tree left these servers able to size internal pools from
-    # the host's visible CPUs. runtime-budget sets TASKSET_CPUS; the other
-    # consumers leave it unset and keep the runner's default affinity.
+    # Every process the job starts gets a slice of the job's CPU envelope.
+    # Pinning only the benchmark tree left these servers able to size pools
+    # from the host's visible CPUs and compete with the measured request path.
+    # runtime-budget sets TASKSET_CPUS for the request path and SERVICES_CPUS
+    # for the storage/background servers; other jobs leave both unset.
     - pin=""; if [ -n "${TASKSET_CPUS:-}" ]; then pin="taskset -c $TASKSET_CPUS"; fi
+    - service_pin=""; if [ -n "${SERVICES_CPUS:-}" ]; then service_pin="taskset -c $SERVICES_CPUS"; fi
     # JIT is off: the tests never exercise it, so the copied server does not
     # depend on the base image's LLVM version.
-    - ($pin deploy/ci/postgres.sh postgres -D /tmp/pg -h 127.0.0.1 -p 5432 -k /tmp -c jit=off >/tmp/postgres.log 2>&1 &)
+    - ($service_pin deploy/ci/postgres.sh postgres -D /tmp/pg -h 127.0.0.1 -p 5432 -k /tmp -c jit=off >/tmp/postgres.log 2>&1 &)
     - for i in $(seq 1 30); do pg_isready -h 127.0.0.1 -p 5432 -U turmeric >/dev/null 2>&1 && break || sleep 1; done
     - pg_isready -h 127.0.0.1 -p 5432 -U turmeric || { cat /tmp/postgres.log; exit 1; }
     - createdb -h 127.0.0.1 -p 5432 -U turmeric turmeric || { cat /tmp/postgres.log; exit 1; }
-    - mkdir -p /tmp/nats-js && ($pin nats-server -js -sd /tmp/nats-js -a 127.0.0.1 -p 4222 -m 8222 >/tmp/nats.log 2>&1 &)
-    - mkdir -p /tmp/clickhouse && (cd /tmp/clickhouse && $pin clickhouse server >/tmp/clickhouse.log 2>&1 &)
+    - mkdir -p /tmp/nats-js && ($service_pin nats-server -js -sd /tmp/nats-js -a 127.0.0.1 -p 4222 -m 8222 >/tmp/nats.log 2>&1 &)
+    - mkdir -p /tmp/clickhouse && (cd /tmp/clickhouse && $service_pin clickhouse server >/tmp/clickhouse.log 2>&1 &)
     - for i in $(seq 1 30); do curl -fsS -o /dev/null "http://127.0.0.1:8222/healthz?js-enabled-only=true" && break || sleep 1; done
     - curl -fsS -o /dev/null "http://127.0.0.1:8222/healthz?js-enabled-only=true" || { cat /tmp/nats.log; exit 1; }
     - for i in $(seq 1 60); do curl -fsS -o /dev/null "http://127.0.0.1:8123/ping" && break || sleep 1; done
     - curl -fsS -o /dev/null "http://127.0.0.1:8123/ping" || { tail -50 /tmp/clickhouse.log; exit 1; }
-    - mkdir -p /tmp/minio && (MINIO_ROOT_USER=minio MINIO_ROOT_PASSWORD=minio-secret $pin minio server /tmp/minio --address 127.0.0.1:9002 --console-address 127.0.0.1:9001 >/tmp/minio.log 2>&1 &)
+    - mkdir -p /tmp/minio && (MINIO_ROOT_USER=minio MINIO_ROOT_PASSWORD=minio-secret $service_pin minio server /tmp/minio --address 127.0.0.1:9002 --console-address 127.0.0.1:9001 >/tmp/minio.log 2>&1 &)
     - for i in $(seq 1 30); do curl -fsS -o /dev/null "http://127.0.0.1:9002/minio/health/live" && break || sleep 1; done
     - curl -fsS -o /dev/null "http://127.0.0.1:9002/minio/health/live" || { tail -50 /tmp/minio.log; exit 1; }
     - mc alias set ci "http://127.0.0.1:9002" minio minio-secret >/dev/null
@@ -422,19 +424,22 @@ runtime-budget:
   resource_group: runtime-budget
   # The container sees the host's 16 CPUs and, on this runner, cannot read the
   # parent cgroup's quota files. Request/limit the three-core envelope the
-  # spec's accepted run used. Attribution in report.json showed the remaining
-  # tail: with four pinned CPUs under a three-core quota, Go and Rust sized
-  # worker pools to four and the cgroup was throttled for the rest of each
-  # 100 ms CFS period; request latency clustered at 60-120 ms and 180-240 ms.
-  # Pinning every process the job starts, including .services, to exactly the
-  # quota's three visible CPUs means no process exposes more CPUs than the
-  # quota; the target and workload are unchanged. The benchmark's own report
-  # records per-mode cgroup cpu.stat deltas, an independent 1 ms stall probe,
-  # CPU seconds per role, and an attribution for every request >=50 ms.
+  # spec's accepted run used. Attribution in report.json then identified the
+  # remaining tail: with every process on the same three CPUs, ClickHouse's
+  # inserts and background work used ~1.3 CPU-seconds per measured burst and
+  # competed with ingest and the R3 nodes; requests tailed at 50-80 ms with no
+  # CFS throttling and no 1 ms probe overshoot. Give the measured request path
+  # CPUs 0-2 and the storage/background servers CPU 2: the union is still the
+  # same three CPUs as the quota, no process sees more, and the topology,
+  # target and workload are unchanged. Each mode's report records cgroup
+  # cpu.stat deltas, per-process affinity and CPU seconds, the independent
+  # stall probe, server prepare/publish stage timings, and an attribution for
+  # every request >=50 ms.
   variables:
     KUBERNETES_CPU_REQUEST: "3"
     KUBERNETES_CPU_LIMIT: "3"
     TASKSET_CPUS: "0-2"
+    SERVICES_CPUS: "2"
   script:
     - (cd sdk/browser && bun install --frozen-lockfile && bun run build)
     - (cd ui && bun install --frozen-lockfile && bun run build)

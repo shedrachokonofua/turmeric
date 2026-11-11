@@ -21,9 +21,9 @@ interface CpuStatSnapshot { path: string; fields?: Record<string, number>; error
 interface CpuStatEvidence { path: string; error?: string; before?: Record<string, number>; after?: Record<string, number>; delta?: Record<string, number> }
 interface StallEvent { startedAtMs: number; endedAtMs: number; stallMs: number }
 interface RequestSample { batchId: string; latencyMs: number; startedAtMs: number; headersAtMs: number; endedAtMs: number; headersMs: number; bodyMs: number }
-type RequestAttribution = "cpu-throttled" | "scheduler-stall" | "client-event-loop" | "unexplained";
+type RequestAttribution = "cpu-throttled" | "scheduler-stall" | "client-event-loop" | "server-prepare" | "server-publish" | "server-validate" | "unexplained";
 interface ServerTiming { validateUs?: number; prepareUs?: number; publishUs?: number; fingerprintUs?: number; lockWaitUs?: number; lockedUs?: number }
-interface SlowRequest extends RequestSample { attribution: RequestAttribution; stalls: StallEvent[]; clientStalls: StallEvent[]; server?: ServerTiming }
+interface SlowRequest extends RequestSample { attribution: RequestAttribution; stalls: StallEvent[]; clientStalls: StallEvent[]; server?: ServerTiming; residualMs: number }
 interface BurstEvidence {
   startedAt: string;
   endedAt: string;
@@ -43,6 +43,7 @@ interface BurstEvidence {
   thresholds: { slowRequestMs: number; stallMs: number };
   throttlingAttributedSlowRequests: number;
   clientEventLoopSlowRequests: number;
+  serverAttributedSlowRequests: number;
   unexplainedSlowRequests: number;
 }
 interface ModeEvidence {
@@ -384,6 +385,7 @@ try {
     const seconds = (performance.now() - started) / 1000;
     await clientProbe.stop();
     const clientStalls = clientProbe.stalls.filter(stall => stall.startedAtMs <= endedAtMs && stall.endedAtMs >= startedAtMs);
+    const timings = readIngestTimings(resolve(out, `${telemetry}-ingest.log`));
     const receiverDuringBurst = receiverStalls.filter(stall => stall.startedAtMs <= endedAtMs && stall.endedAtMs >= startedAtMs);
     const cpuStat = cpuStatEvidence(cpuStatBefore, cpuStatSnapshot());
     const roleCpuSeconds: Record<string, number> = {};
@@ -406,8 +408,17 @@ try {
     const slowRequests: SlowRequest[] = requests.filter(request => request.latencyMs >= 50).map(request => {
       const stalls = probeEvidence.stalls.filter(stall => stall.startedAtMs <= request.endedAtMs && stall.endedAtMs >= request.startedAtMs);
       const client = [...clientStalls, ...receiverDuringBurst].filter(stall => stall.startedAtMs <= request.endedAtMs && stall.endedAtMs >= request.startedAtMs);
-      const attribution: RequestAttribution = stalls.length ? (throttled ? "cpu-throttled" : "scheduler-stall") : client.length ? "client-event-loop" : "unexplained";
-      return { ...request, attribution, stalls, clientStalls: client };
+      const server = timings.get(request.batchId);
+      const serverMs = server ? ((server.validateUs ?? 0) + (server.prepareUs ?? 0) + (server.publishUs ?? 0)) / 1000 : 0;
+      const clientMs = client.reduce((max, stall) => Math.max(max, stall.stallMs), 0);
+      const residualMs = Math.max(0, request.latencyMs - serverMs - clientMs);
+      const prepareUs = server?.prepareUs ?? 0, publishUs = server?.publishUs ?? 0, validateUs = server?.validateUs ?? 0;
+      const serverAttribution: RequestAttribution = publishUs >= prepareUs && publishUs >= validateUs ? "server-publish" : prepareUs >= validateUs ? "server-prepare" : "server-validate";
+      const attribution: RequestAttribution = stalls.length ? (throttled ? "cpu-throttled" : "scheduler-stall")
+        : serverMs >= 20 && serverMs + clientMs >= request.latencyMs / 2 ? serverAttribution
+        : client.length ? "client-event-loop"
+        : "unexplained";
+      return { ...request, attribution, stalls, clientStalls: client, server, residualMs };
     });
     const latencies = requests.map(request => request.latencyMs).sort((a, b) => a - b);
     const cpuSeconds = roleCpuSeconds.ingest!;
@@ -426,6 +437,7 @@ try {
       clientStalls, receiver: { parseStalls: receiverDuringBurst, parseMs: receiverParseMs, parseMaxMs: receiverParseMaxMs },
       slowRequests, throttlingAttributedSlowRequests: slowRequests.filter(request => request.attribution === "cpu-throttled").length,
       clientEventLoopSlowRequests: slowRequests.filter(request => request.attribution === "client-event-loop").length,
+      serverAttributedSlowRequests: slowRequests.filter(request => request.attribution.startsWith("server-")).length,
       unexplainedSlowRequests: slowRequests.filter(request => request.attribution === "unexplained").length };
     mode.throughput = { batches: latencies.length, events: latencies.length * budgets.runtime.eventsPerBatch, seconds, ingestCpuSeconds: cpuSeconds,
       eventsPerSecond: latencies.length * budgets.runtime.eventsPerBatch / seconds, eventsPerCpuSecond: latencies.length * budgets.runtime.eventsPerBatch / cpuSeconds,
@@ -450,9 +462,9 @@ try {
     mode.exporters = structuredClone(received);
     for (const role of Object.keys(roles)) mode.rssMiB[role] = Math.max(...mode.idleSamples[role]!);
     await Promise.all(Object.values(roles).map(stop));
-    const timings = readIngestTimings(resolve(out, `${telemetry}-ingest.log`));
+    const finalTimings = readIngestTimings(resolve(out, `${telemetry}-ingest.log`));
     for (const slow of mode.burst?.slowRequests ?? []) {
-      const server = timings.get(slow.batchId);
+      const server = finalTimings.get(slow.batchId);
       if (server) slow.server = server;
     }
     if (!telemetry) assert(Object.keys(received).length === 0, "telemetry-off must export nothing");
