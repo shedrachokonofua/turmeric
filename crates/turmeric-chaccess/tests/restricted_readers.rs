@@ -978,7 +978,7 @@ async fn restricted_readers() {
             "file()",
         ),
         (
-            "SELECT count() AS rows FROM s3('http://127.0.0.1:9002/b/k', 'CSV', 'x UInt8')",
+            "SELECT count() AS rows FROM s3('http://127.0.0.1:9002/turmeric-ci/k', 'CSV', 'x UInt8')",
             "s3()",
         ),
         (
