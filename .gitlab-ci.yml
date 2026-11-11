@@ -415,6 +415,17 @@ runtime-budget:
   # had the same fsync-bound p50 shift (92/84 ms against 9/8 ms). Serialize the
   # benchmark itself; the target and measurement stay unchanged.
   resource_group: runtime-budget
+  # The shared k8s runner defaults to 2 CPU / 4Gi; the container sees all 16
+  # host CPUs and cannot read the parent cgroup quota. Pipeline 13447's job
+  # 52899 failed at 277/385 ms with p50 89/88 ms and 1.30/1.32 ingest CPU
+  # seconds, while the parent commit's passing run measured p50 9/8 ms and
+  # 0.54/0.54 CPU seconds. The benchmark's three JetStream nodes, three roles,
+  # load generator and service stack oversubscribe that default. Request the
+  # three-core envelope the spec's accepted run used; the 250 ms target and
+  # workload are unchanged.
+  variables:
+    KUBERNETES_CPU_REQUEST: "3"
+    KUBERNETES_CPU_LIMIT: "3"
   script:
     - (cd sdk/browser && bun install --frozen-lockfile && bun run build)
     - (cd ui && bun install --frozen-lockfile && bun run build)
