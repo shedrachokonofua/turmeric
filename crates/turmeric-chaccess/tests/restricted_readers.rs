@@ -521,6 +521,34 @@ async fn restricted_readers() {
         2
     );
 
+    // Project B's reader and identity dictionary are real before a restricted
+    // credential claims B routes are denied: a missing object would not prove
+    // authorization.
+    let b_reader = ensure_project(&admin, &b)
+        .await
+        .expect("provision project B reader");
+    admin
+        .query(&format!(
+            "SYSTEM RELOAD DICTIONARY turmeric.`person_identity_{}`",
+            b.ch_project_id
+        ))
+        .execute()
+        .await
+        .expect("reload B identity dictionary");
+    assert_eq!(
+        text(
+            &admin,
+            &format!(
+                "SELECT dictGetOrDefault('turmeric.person_identity_{}', 'person_id', \
+                 tuple('anon-b-ob'), '') AS value",
+                b.ch_project_id
+            ),
+        )
+        .await,
+        "bob",
+        "project B's identity dictionary is real"
+    );
+
     // ------------------------------------------------------------------
     // Provision the five restriction shapes.
     // ------------------------------------------------------------------
@@ -1242,9 +1270,7 @@ async fn restricted_readers() {
             >= 9,
         "the project reader keeps its aggregate routes"
     );
-    let b_reader = ensure_project(&admin, &b)
-        .await
-        .expect("provision project B reader");
+
     assert_eq!(
         count(
             &as_user(&url, &b_reader),
