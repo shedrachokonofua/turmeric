@@ -1225,15 +1225,20 @@ Enforcement is native, split by what ClickHouse enforces:
   project as typed `NULL` in the surface view, so the credential returns SQL
   NULL for them while a direct read of the raw column is refused.
 - **Hidden JSON keys.** Hidden event keys sanitize `properties`, hidden person
-  keys sanitize `person_properties`; each uses a `MATERIALIZED` column on
-  `turmeric.events` that ClickHouse also evaluates on the fly for parts written
-  before the column existed (no backfill mutation). The surface view projects
-  the sanitized column under the original name, preserving the compiler's
-  single property-projection convention and the project-pruning invariant (the
-  project guard remains on every leaf). Sanitized JSON is value-faithful on
-  every visible key; ClickHouse's JSON parser may normalize number text exactly
-  as `JSONExtract` does for the project reader. Raw JSON, `JSONExtract*` and key
-  enumeration cannot recover a hidden key or its value.
+  keys sanitize `person_properties`; each uses a fresh `MATERIALIZED` column on
+  `turmeric.events`. Existing parts are backfilled with `MATERIALIZE COLUMN`
+  (`mutations_sync = 2`) before the surface can be ready: ClickHouse otherwise
+  evaluates the expression on read with the reader's privileges, which lack the
+  raw JSON grant and would yield an empty document. New inserts and merges are
+  computed by the privileged writer. A provision therefore rewrites the
+  existing parts once per new restriction set, an accepted cost of correctness.
+  The surface view projects the sanitized column under the original name,
+  preserving the compiler's single property-projection convention and the
+  project-pruning invariant (the project guard remains on every leaf). Sanitized
+  JSON is value-faithful on every visible key; ClickHouse's JSON parser may
+  normalize number text exactly as `JSONExtract` does for the project reader.
+  Raw JSON, `JSONExtract*` and key enumeration cannot recover a hidden key or
+  its value.
 - **Everything else is denied by privilege.** The reader holds column-level
   SELECT on the canonical fourteen-column event projection, full SELECT on the
   four definition mirrors under project row policies, SELECT on the surface

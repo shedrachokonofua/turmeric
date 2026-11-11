@@ -30,12 +30,14 @@
 //!   projected as typed `NULL` by the surface view, so `SELECT *` returns
 //!   nulls while a direct read of the raw column is refused by the server.
 //! - **Hidden JSON keys** are removed by sanitizer `MATERIALIZED` columns on
-//!   `turmeric.events` (one per namespace in use), which ClickHouse also
-//!   evaluates on the fly for parts written before the column existed. The
-//!   surface view projects the sanitized column under the original name, so the
-//!   compiler's single property projection and its `properties` /
-//!   `person_properties` contract are unchanged. A sanitized document is
-//!   value-faithful on every visible key (ClickHouse's JSON parser may
+//!   `turmeric.events` (one per namespace in use). Parts written before the
+//!   column existed are backfilled with `MATERIALIZE COLUMN` before the surface
+//!   is ready: ClickHouse otherwise evaluates the expression on read with the
+//!   reader's privileges, which lack the raw JSON grant and would yield an
+//!   empty document. The surface view projects the sanitized column under the
+//!   original name, so the compiler's single property projection and its
+//!   `properties` / `person_properties` contract are unchanged. A sanitized
+//!   document is value-faithful on every visible key (ClickHouse's JSON parser may
 //!   normalize number text, exactly as `JSONExtract` does for the project
 //!   reader) and contains no hidden key at all: raw JSON, `JSONExtract*`, and
 //!   key enumeration cannot recover the value or the key name.
