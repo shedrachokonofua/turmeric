@@ -69,13 +69,18 @@ fn instant(offset_seconds: i64) -> DateTime<Utc> {
 #[derive(Serialize, clickhouse::Row)]
 struct FixtureEvent {
     project_id: String,
+    #[serde(with = "clickhouse::serde::uuid")]
     uuid: Uuid,
     event: String,
     distinct_id: String,
     session_id: String,
+    #[serde(with = "clickhouse::serde::chrono::datetime64::millis")]
     ts: DateTime<Utc>,
+    #[serde(with = "clickhouse::serde::chrono::datetime64::millis")]
     client_ts: DateTime<Utc>,
+    #[serde(with = "clickhouse::serde::chrono::datetime64::millis")]
     sent_at: DateTime<Utc>,
+    #[serde(with = "clickhouse::serde::chrono::datetime64::millis")]
     received_at: DateTime<Utc>,
     properties: String,
     groups: BTreeMap<String, String>,
@@ -84,6 +89,7 @@ struct FixtureEvent {
     trace_id: String,
     span_id: String,
     batch_id: String,
+    #[serde(with = "clickhouse::serde::chrono::datetime")]
     expire_at: DateTime<Utc>,
 }
 
