@@ -1391,7 +1391,8 @@ async fn restricted_readers() {
             .apply_to_list
             .iter()
             .any(|user| user == &reader_name),
-        "the project reader shares the project quota"
+        "the project reader shares the project quota: {:?}, expected {reader_name}",
+        project_quota.apply_to_list
     );
     let shared_quota: QuotaRow = admin
         .query("SELECT apply_to_list FROM system.quotas WHERE name = ?")
