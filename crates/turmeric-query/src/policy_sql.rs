@@ -7,12 +7,15 @@
 //! exactly the same typed, bound, null and presence semantics.
 
 use chrono::DateTime;
+
 use crate::InsightError;
 use crate::compile_common::Parameter;
 use crate::insight::{FilterOperator, FilterValue, PropertyFilter};
 
-fn numeric(json: &str, key: &str) -> String {
-    format!("if(toString(JSONType({json}, {key})) IN ('Int64', 'UInt64', 'Double'), JSONExtract({json}, {key}, 'Nullable(Float64)'), NULL)")
+pub(crate) fn numeric(json: &str, key: &str) -> String {
+    format!(
+        "if(toString(JSONType({json}, {key})) IN ('Int64', 'UInt64', 'Double'), JSONExtract({json}, {key}, 'Nullable(Float64)'), NULL)"
+    )
 }
 
 /// Renders `filter` as one self-contained boolean SQL expression reading key

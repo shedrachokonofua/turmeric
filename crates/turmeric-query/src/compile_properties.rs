@@ -1,4 +1,4 @@
-use crate::policy_sql::predicate_on;
+use crate::policy_sql::{numeric, predicate_on};
 
 fn predicates(filters: &[PropertyFilter], identity: &str, sampling: Option<&crate::Sampling>, parameters: &mut Vec<(String, Parameter)>) -> Result<String, InsightError> {
     let mut result = String::new();

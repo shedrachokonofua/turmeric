@@ -93,8 +93,8 @@ pub use policy::{
 pub use resolve::{
     Definitions, MirrorRead, References, ResolveError, compile_resolved, mirror_reads, resolve,
 };
-pub use sampling::SamplingEstimate;
 pub use policy_sql::predicate_on;
+pub use sampling::SamplingEstimate;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
