@@ -1245,13 +1245,24 @@ async fn restricted_readers() {
             &hiding_client,
             &format!(
                 "SELECT count() AS rows FROM {hiding_surface}.events \
-                 WHERE properties LIKE '%EV-SENTRY%' OR person_properties LIKE '%PP-SENTRY%' \
-                 OR NOT isNull(release)"
+                 WHERE properties LIKE '%EV-SENTRY%' OR NOT isNull(release)"
             ),
         )
         .await,
         0,
-        "hiding alone masks keys and columns"
+        "hiding alone masks the hidden key and column"
+    );
+    assert_eq!(
+        count(
+            &hiding_client,
+            &format!(
+                "SELECT count() AS rows FROM {hiding_surface}.events \
+                 WHERE person_properties LIKE '%PP-SENTRY%'"
+            ),
+        )
+        .await,
+        5,
+        "hiding alone leaves unhidden person keys visible"
     );
     assert_eq!(
         count(
