@@ -199,8 +199,18 @@ test("runtime budgets retain real-service evidence independently of storage e2e"
   }
   expect(job.artifacts.when).toBe("always");
   expect(job.artifacts.paths).toContain("e2e/benchmark-results/runtime");
+  // Duplicate MR pipelines for one head must not run two three-replica
+  // JetStream bursts on the shared host at once.
+  expect(job.resource_group).toBe("runtime-budget");
+  // The runner default is 2 CPU and the container cannot see that quota, so
+  // the benchmark must state the three-core envelope it measures.
+  expect(job.variables.KUBERNETES_CPU_REQUEST).toBe("3");
+  expect(job.variables.KUBERNETES_CPU_LIMIT).toBe("3");
   expect(job.script).toContain("cargo build --release --locked -p turmeric");
-  expect(job.script).toContain("cd e2e && bun install --frozen-lockfile && bun run runtime-budget.ts");
+  expect(job.script).toContain("cd e2e && bun install --frozen-lockfile");
+  expect(job.script).toContain("bun run runtime-budget.ts");
+  // Flush the release build and the e2e install before the burst.
+  expect(job.script.filter((step: string) => step === "sync")).toHaveLength(2);
 });
 
 test("Taskfile e2e builds Caddy with local edge module when xcaddy is present", () => {

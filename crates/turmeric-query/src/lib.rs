@@ -67,6 +67,7 @@ mod error;
 mod filter_overlap;
 mod formula;
 mod insight;
+mod policy;
 mod resolve;
 mod sampling;
 mod source;
@@ -83,6 +84,11 @@ pub use compile_common::{CompileContext, Parameter, is_lease_expired};
 pub use definition::*;
 pub use error::{InsightError, InsightProblem};
 pub use insight::*;
+pub use policy::{
+    AccessSubject, Authority, ColumnSelector, EffectiveAccess, EffectivePolicy, EffectiveScope,
+    KeySelector, MAX_POLICY_PREDICATES, MAX_POLICY_SELECTORS, MAX_SELECTOR_LENGTH, POLICY_VERSION,
+    PolicyDocument, PolicyError, Restrictions,
+};
 pub use resolve::{
     Definitions, MirrorRead, References, ResolveError, compile_resolved, mirror_reads, resolve,
 };

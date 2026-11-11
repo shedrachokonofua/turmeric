@@ -125,3 +125,39 @@ candidate. Keep each failed `report.json` and job log unchanged. Before any
 diagnostic rerun, compare each job's `environment` block, its `runtime.toml`
 and its commit with the last green run. A rerun is evidence about the new run;
 it does not replace the failed one.
+
+### Duplicate MR pipelines on one head
+
+Pipeline 13444 failed at commit `e62ca6ab` with telemetry off 304.28 ms and on
+302.89 ms. The same commit also had pipeline 13443, created 0.5 s earlier and
+successful, whose runtime-budget job reported off 94.08 ms and on 92.49 ms.
+Both jobs ran on runner 108. Their execution overlapped from 02:36:15 to
+02:38:22, and the failed run had the earlier fsync-bound uniform-slowdown
+signature: p50 92.26/83.72 ms against 9.47/8.57 ms in the passing run, not a
+telemetry-only regression. The environment block and `runtime.toml` were
+identical.
+
+`runtime-budget` now sets `resource_group: runtime-budget`, so duplicate
+merge-request pipelines cannot run two three-replica JetStream bursts on the
+shared host at once, and it flushes the e2e dependency install with a second
+`sync`. The 250 ms target, the workload and the artifact evidence are
+unchanged. Keep the failed and passed reports as the comparison; do not turn
+this into a retry or a rebaseline.
+
+### Runtime-budget pod CPU
+
+Pipeline 13447 job 52899 (head `d1b881f`) failed at 277.52 ms off and
+385.83 ms on. Its p50 was 89.20/88.16 ms and ingest CPU was 1.30/1.32 seconds.
+No second runtime-budget job overlapped it. The parent commit's passing job
+52876 measured 94.08/92.49 ms, p50 9.47/8.57 ms and 0.54/0.54 CPU seconds.
+The report sees 16 host logical CPUs with `cgroupCpuMax: null`, but the shared
+k8s runner pod defaults to 2 CPU / 4Gi; the parent cgroup quota is not visible
+inside the container. The three JetStream nodes, three roles, load generator
+and service stack oversubscribe that default.
+
+Main pipeline 13150 job 52225 showed the other shape: off p50 8.41 ms but six
+requests at 281-400 ms, so a transient host stall alone can fail p99 even when
+the median is healthy. The job now requests and limits 3 CPU, the envelope of
+the spec's accepted three-core run, and records the target/workload unchanged.
+Keep the target and artifacts; do not turn either shape into a retry or a
+rebaseline.

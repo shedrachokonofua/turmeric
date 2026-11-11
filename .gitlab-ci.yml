@@ -407,6 +407,25 @@ runtime-budget:
   # Measure after the parallel build/service tests, not alongside their load.
   # Clear .cargo-job's needs so stage ordering actually applies.
   needs: null
+  # A merge request can have two pipelines for the same head (two
+  # merge_request_event pipelines, observed as #13443/#13444). Stage ordering
+  # does not coordinate across pipelines, so their three-replica JetStream
+  # bursts otherwise run on the shared host at once. Pipeline #13444 failed at
+  # 304/303 ms while #13443 passed the same commit at 94/92 ms; the failed run
+  # had the same fsync-bound p50 shift (92/84 ms against 9/8 ms). Serialize the
+  # benchmark itself; the target and measurement stay unchanged.
+  resource_group: runtime-budget
+  # The shared k8s runner defaults to 2 CPU / 4Gi; the container sees all 16
+  # host CPUs and cannot read the parent cgroup quota. Pipeline 13447's job
+  # 52899 failed at 277/385 ms with p50 89/88 ms and 1.30/1.32 ingest CPU
+  # seconds, while the parent commit's passing run measured p50 9/8 ms and
+  # 0.54/0.54 CPU seconds. The benchmark's three JetStream nodes, three roles,
+  # load generator and service stack oversubscribe that default. Request the
+  # three-core envelope the spec's accepted run used; the 250 ms target and
+  # workload are unchanged.
+  variables:
+    KUBERNETES_CPU_REQUEST: "3"
+    KUBERNETES_CPU_LIMIT: "3"
   script:
     - (cd sdk/browser && bun install --frozen-lockfile && bun run build)
     - (cd ui && bun install --frozen-lockfile && bun run build)
@@ -416,7 +435,11 @@ runtime-budget:
     # dirty gigabytes of page cache; letting their writeback land inside the
     # burst charges it to ingest.
     - sync
-    - cd e2e && bun install --frozen-lockfile && bun run runtime-budget.ts
+    # The e2e install writes its own dependency tree; flush that too, then run
+    # the benchmark as the only heavy work on this host.
+    - cd e2e && bun install --frozen-lockfile
+    - sync
+    - bun run runtime-budget.ts
   artifacts:
     when: always
     paths:

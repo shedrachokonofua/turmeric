@@ -3580,6 +3580,7 @@ dependencies = [
  "tokio",
  "tracing",
  "turmeric-protocol",
+ "turmeric-query",
  "url",
  "uuid",
 ]
