@@ -112,7 +112,7 @@ use crate::{
 /// The surface object layout this module provisions. Bump it whenever a view,
 /// policy, dictionary or grant shape changes so old and new enforcement never
 /// share a credential.
-pub const RESTRICTED_SCHEMA_REVISION: u64 = 3;
+pub const RESTRICTED_SCHEMA_REVISION: u64 = 4;
 /// Prefix of a restricted surface database, user and row policy.
 pub const SURFACE_PREFIX: &str = "turmeric_r_";
 /// Prefix of the per-project shared quota restricted readers use.
@@ -462,19 +462,21 @@ fn sanitizer_ready_comment(surface: &str, expression: &str) -> String {
     format!("{}:ready", sanitizer_comment(surface, expression))
 }
 
-/// A `MATERIALIZED` expression removing `hidden` keys from JSON column
-/// `column`, re-encoding each surviving key with proper JSON escaping. Values
-/// are the raw sub-documents, so visible values round-trip; ClickHouse's JSON
-/// parser may normalize number text, exactly as `JSONExtract` does for the
-/// project reader. Empty or unparseable input yields `{}` rather than an error.
-fn sanitized_json(column: &str, hidden: &[&str]) -> String {
-    let keys = hidden
-        .iter()
-        .map(|key| literal(key))
-        .collect::<Vec<_>>()
-        .join(", ");
+/// A `MATERIALIZED` expression removing the keys listed in the surface's
+/// ungranted hidden-key dictionary from JSON column `column`, re-encoding each
+/// surviving key with proper JSON escaping. Values are the raw sub-documents,
+/// so visible values round-trip; ClickHouse's JSON parser may normalize number
+/// text, exactly as `JSONExtract` does for the project reader. Empty or
+/// unparseable input yields `{}` rather than an error.
+///
+/// The key names live in `surface.hidden_key_rows`, not in this expression:
+/// `create_table_query` is readable through `system.tables`, and shared
+/// sanitizer columns would otherwise print every project's hidden selectors.
+fn sanitized_json(column: &str, surface: &str, namespace: &str) -> String {
+    let dictionary = literal(&format!("{surface}.{HIDDEN_KEY_DICTIONARY}"));
     format!(
-        "concat('{{', arrayStringConcat(arrayMap(t -> concat(toJSONString(t.1), ':', t.2), arrayFilter(t -> (NOT has([{keys}], t.1)), JSONExtractKeysAndValuesRaw({column}))), ','), '}}')"
+        "concat('{{', arrayStringConcat(arrayMap(t -> concat(toJSONString(t.1), ':', t.2), arrayFilter(t -> (NOT dictGetOrDefault({dictionary}, 'hidden', tuple({namespace}, t.1), toUInt8(0))), JSONExtractKeysAndValuesRaw({column}))), ','), '}}')",
+        namespace = literal(namespace)
     )
 }
 
@@ -569,17 +571,18 @@ fn person_pass_source(ch_project_id: &str, normalized: &Normalized) -> Result<St
              SELECT DISTINCT distinct_id AS person \
              FROM {DATABASE}.events WHERE project_id = {project} \
          ) AS ids \
-         LEFT JOIN ( \
-             SELECT coalesce(i.person_id, e.distinct_id) AS person, \
+        LEFT JOIN ( \
+             SELECT {identity} AS person, \
                     argMax(e.person_properties, tuple(e.ts, e.uuid)) AS properties \
              FROM {DATABASE}.events AS e \
-             LEFT JOIN ( \
-                 SELECT distinct_id, person_id FROM {DATABASE}.person_distinct_id FINAL \
-                 WHERE {ids} \
-             ) AS i ON i.distinct_id = e.distinct_id \
              WHERE e.project_id = {project} AND e.person_properties != '{{}}' \
              GROUP BY person \
          ) AS profiles ON profiles.person = ids.person",
+        identity = turmeric_protocol::identity::resolution_sql(
+            ch_project_id,
+            "e.distinct_id"
+        )
+        .map_err(|error| Error::UnsupportedRestriction(error.to_string()))?,
         project = literal(ch_project_id)
     ))
 }
@@ -733,6 +736,12 @@ async fn count(admin: &Client, sql: &str, bind: &[&str]) -> Result<u64> {
 /// expose the hidden predicate literals.
 const PERSON_PASS_SOURCE_VIEW: &str = "person_pass_source";
 
+/// The surface's hidden-key rows and dictionary. Both are ungranted, so the
+/// reader can neither read the key names nor enumerate them; the shared
+/// sanitizer expression names only the dictionary.
+const HIDDEN_KEY_ROWS: &str = "hidden_key_rows";
+const HIDDEN_KEY_DICTIONARY: &str = "hidden_keys";
+
 /// The server's canonical formatting of `expression` in a `WHERE` clause. Row
 /// policies store exactly this text, so readiness can compare a stored policy
 /// with what the current restrictions build instead of trusting its name.
@@ -808,6 +817,90 @@ async fn quota_apply_to(admin: &Client, name: &str) -> Result<Option<Vec<String>
     Ok(quota.map(|quota| quota.apply_to_list))
 }
 
+/// Creates or replaces the surface's ungranted hidden-key table and dictionary.
+/// The sanitizer expressions call this dictionary; the key names themselves
+/// are rows, never part of the shared table definition.
+async fn ensure_hidden_keys(
+    admin: &Client,
+    surface: &str,
+    normalized: &Normalized,
+) -> Result<()> {
+    let mut rows: Vec<(&str, &str)> = Vec::new();
+    rows.extend(normalized.event_keys().into_iter().map(|key| ("event", key)));
+    rows.extend(
+        normalized
+            .person_keys()
+            .into_iter()
+            .map(|key| ("person", key)),
+    );
+    if rows.is_empty() {
+        return Ok(());
+    }
+    admin
+        .query(&format!("CREATE DATABASE IF NOT EXISTS {}", ident(surface)))
+        .execute()
+        .await?;
+    admin
+        .query(&format!(
+            "CREATE TABLE IF NOT EXISTS {}.{} \
+             (namespace String, key String, hidden UInt8) \
+             ENGINE = MergeTree ORDER BY (namespace, key)",
+            ident(surface),
+            ident(HIDDEN_KEY_ROWS)
+        ))
+        .execute()
+        .await?;
+    admin
+        .query(&format!(
+            "TRUNCATE TABLE {}.{}",
+            ident(surface),
+            ident(HIDDEN_KEY_ROWS)
+        ))
+        .execute()
+        .await?;
+    let values = rows
+        .iter()
+        .map(|(namespace, key)| format!("({}, {}, toUInt8(1))", literal(namespace), literal(key)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    admin
+        .query(&format!(
+            "INSERT INTO {}.{} (namespace, key, hidden) VALUES {values}",
+            ident(surface),
+            ident(HIDDEN_KEY_ROWS)
+        ))
+        .execute()
+        .await?;
+    let source = format!(
+        "SELECT namespace, key, hidden FROM {}.{}",
+        ident(surface),
+        ident(HIDDEN_KEY_ROWS)
+    );
+    admin
+        .query(&format!(
+            "CREATE OR REPLACE DICTIONARY {}.{} \
+             (namespace String, key String, hidden UInt8) \
+             PRIMARY KEY namespace, key \
+             SOURCE(CLICKHOUSE(QUERY {})) \
+             LIFETIME(0) \
+             LAYOUT(COMPLEX_KEY_HASHED())",
+            ident(surface),
+            ident(HIDDEN_KEY_DICTIONARY),
+            literal(&source)
+        ))
+        .execute()
+        .await?;
+    admin
+        .query(&format!(
+            "SYSTEM RELOAD DICTIONARY {}.{}",
+            ident(surface),
+            ident(HIDDEN_KEY_DICTIONARY)
+        ))
+        .execute()
+        .await?;
+    Ok(())
+}
+
 /// Creates or re-creates the sanitizer columns the restriction needs. A column
 /// with the exact expected expression and ready marker is kept; anything else
 /// is dropped and re-created deliberately, never kept as `IF NOT EXISTS` drift.
@@ -832,8 +925,9 @@ async fn ensure_sanitizers(admin: &Client, surface: &str, normalized: &Normalize
         } else {
             "properties"
         };
+        let namespace = if person { "person" } else { "event" };
         let column = sanitizer_column(surface, person);
-        let expression = sanitized_json(base, &hidden);
+        let expression = sanitized_json(base, surface, namespace);
         let pending = sanitizer_comment(surface, &expression);
         let ready = sanitizer_ready_comment(surface, &expression);
         let existing: Option<ColumnState> = admin
@@ -1258,6 +1352,7 @@ pub async fn ensure_restricted_with_limits(
     let provisioned = async {
         // The reader binds the same readonly profile as the project reader.
         crate::ensure_profile(admin).await?;
+        ensure_hidden_keys(admin, &surface, &normalized).await?;
         ensure_sanitizers(admin, &surface, &normalized).await?;
         // The project identity dictionary is shared project infrastructure; a
         // surface re-asserts it so provisioning does not depend on ordering.
@@ -1441,6 +1536,21 @@ pub async fn restricted_descriptor(
         Some(view) if sql_tokens(&view.as_select) == sql_tokens(&expected_view) => {}
         _ => not_ready!("view"),
     }
+    if !normalized.event_keys().is_empty() || !normalized.person_keys().is_empty() {
+        let dictionary: Option<DictionaryState> = admin
+            .query(
+                "SELECT toString(status) AS status FROM system.dictionaries \
+                 WHERE database = ? AND name = ?",
+            )
+            .bind(&surface)
+            .bind(HIDDEN_KEY_DICTIONARY)
+            .fetch_optional()
+            .await?;
+        match dictionary {
+            Some(state) if state.status == "LOADED" => {}
+            _ => not_ready!("hidden-key dictionary"),
+        }
+    }
     for (person, hidden) in [
         (false, normalized.event_keys()),
         (true, normalized.person_keys()),
@@ -1455,7 +1565,8 @@ pub async fn restricted_descriptor(
             } else {
                 "properties"
             },
-            &hidden,
+            &surface,
+            if person { "person" } else { "event" },
         );
         let state: Option<ColumnState> = admin
             .query(
@@ -1659,10 +1770,6 @@ pub async fn deprovision_restricted(
         ))
         .execute()
         .await?;
-    admin
-        .query(&format!("DROP DATABASE IF EXISTS {}", ident(&surface)))
-        .execute()
-        .await?;
     for person in [false, true] {
         admin
             .query(&format!(
@@ -1672,6 +1779,10 @@ pub async fn deprovision_restricted(
             .execute()
             .await?;
     }
+    admin
+        .query(&format!("DROP DATABASE IF EXISTS {}", ident(&surface)))
+        .execute()
+        .await?;
     assign_project_quota_if_present(admin, project).await?;
     tracing::info!(
         event = "chaccess.restricted.deprovisioned",

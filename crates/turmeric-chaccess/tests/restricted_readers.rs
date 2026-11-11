@@ -437,6 +437,14 @@ async fn restricted_readers() {
                 person_properties: serde_json::json!({}),
                 release: "REL-9",
             },
+            Event {
+                distinct_id: "anon-u1",
+                session_id: "s-unmapped",
+                offset: 10,
+                properties: serde_json::json!({"env": "dev", "tier": 1}),
+                person_properties: serde_json::json!({"plan": "pro"}),
+                release: "REL-10",
+            },
         ],
     )
     .await;
@@ -1127,9 +1135,9 @@ async fn restricted_readers() {
     ] {
         assert_no_rows(&main_client, sql, what).await;
     }
-    // ClickHouse exposes object definitions implicitly. They may name hidden
-    // keys (the sanitizer expressions), but they must never carry a hidden
-    // value or the predicate literals moved into the ungranted source view.
+    // ClickHouse exposes object definitions implicitly. The shared table names
+    // only the surface's ungranted hidden-key dictionary, never a key name or a
+    // hidden value; the predicate literals live in the ungranted source view.
     let event_definition = text(
         &main_client,
         "SELECT create_table_query AS value FROM system.tables \
@@ -1137,8 +1145,12 @@ async fn restricted_readers() {
     )
     .await;
     assert!(
-        !event_definition.contains("EV-SENTRY") && !event_definition.contains("PP-SENTRY"),
-        "event metadata carries no hidden value"
+        !event_definition.contains("EV-SENTRY")
+            && !event_definition.contains("PP-SENTRY")
+            && !event_definition.contains("'email'")
+            && !event_definition.contains("'a.b'")
+            && !event_definition.contains("'ssn'"),
+        "event metadata carries no hidden value or key name"
     );
     let sanitizer_definition = text(
         &main_client,
@@ -1147,9 +1159,24 @@ async fn restricted_readers() {
     )
     .await;
     assert!(
-        !sanitizer_definition.contains("EV-SENTRY") && !sanitizer_definition.contains("PP-SENTRY"),
-        "sanitizer metadata carries no hidden value"
+        !sanitizer_definition.contains("EV-SENTRY")
+            && !sanitizer_definition.contains("PP-SENTRY")
+            && !sanitizer_definition.contains("'email'")
+            && !sanitizer_definition.contains("'a.b'")
+            && !sanitizer_definition.contains("'ssn'"),
+        "sanitizer metadata carries no hidden value or key name"
     );
+    for object in ["hidden_key_rows", "hidden_keys"] {
+        assert_no_rows(
+            &main_client,
+            &format!(
+                "SELECT count() AS rows FROM system.tables \
+                 WHERE database = '{main_surface}' AND name = '{object}'"
+            ),
+            "ungranted hidden-key object metadata",
+        )
+        .await;
+    }
     assert_no_rows(
         &persons_client,
         &format!(
@@ -1492,7 +1519,7 @@ async fn restricted_readers() {
             &format!("SELECT count() AS rows FROM {hiding_surface}.events")
         )
         .await,
-        9,
+        10,
         "hiding alone keeps every authorized row"
     );
     assert_eq!(
@@ -1547,7 +1574,7 @@ async fn restricted_readers() {
             &format!("SELECT count() AS rows FROM {persons_surface}.events")
         )
         .await,
-        7,
+        8,
         "alice's rows pass; bob's row and the absent profile are excluded"
     );
     assert_eq!(
@@ -1561,6 +1588,30 @@ async fn restricted_readers() {
         .await,
         0,
         "the free-plan identity is excluded"
+    );
+    assert_eq!(
+        count(
+            &persons_client,
+            &format!(
+                "SELECT count() AS rows FROM {persons_surface}.events \
+                 WHERE distinct_id = 'anon-u1'"
+            ),
+        )
+        .await,
+        1,
+        "an unmapped identity resolves to itself, as in the compiler"
+    );
+    assert_eq!(
+        count(
+            &absent_client,
+            &format!(
+                "SELECT count() AS rows FROM {absent_surface}.events \
+                 WHERE distinct_id = 'anon-u1'"
+            ),
+        )
+        .await,
+        0,
+        "is_not_set excludes an unmapped identity whose latest profile sets the key"
     );
     assert_eq!(
         count(
@@ -1586,7 +1637,7 @@ async fn restricted_readers() {
             "SELECT count() AS rows FROM turmeric.events WHERE NOT isNull(person_properties)",
         )
         .await,
-        7,
+        8,
         "an unmasked namespace stays readable and row-filtered on its surface"
     );
 
