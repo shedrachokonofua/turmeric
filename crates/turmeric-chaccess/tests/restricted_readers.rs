@@ -753,13 +753,13 @@ async fn restricted_readers() {
     let writer_client = turmeric_store::client(&url, &writer_user, "writer-pw");
     insert_events(
         &writer_client,
-        &format!("writer-{suffix}"),
+        &a.ch_project_id,
         &[Event {
             distinct_id: "writer-d1",
             session_id: "writer-s1",
             offset: 11,
-            properties: serde_json::json!({"env": "prod", "email": "WRITER"}),
-            person_properties: serde_json::json!({"plan": "pro"}),
+            properties: serde_json::json!({"env": "writer", "tier": 99}),
+            person_properties: serde_json::json!({"plan": "none"}),
             release: "writer-rel",
         }],
     )
@@ -1627,7 +1627,7 @@ async fn restricted_readers() {
             &format!("SELECT count() AS rows FROM {hiding_surface}.events")
         )
         .await,
-        10,
+        11,
         "hiding alone keeps every authorized row"
     );
     assert_eq!(
@@ -1791,14 +1791,14 @@ async fn restricted_readers() {
             "SELECT count() AS rows FROM turmeric.events"
         )
         .await,
-        10
+        11
     );
     let sessions = count(
         &a_reader_client,
         "SELECT uniqExact(session_id) AS rows FROM turmeric.sessions",
     )
     .await;
-    assert_eq!(sessions, 9, "the project reader keeps its aggregate routes");
+    assert_eq!(sessions, 10, "the project reader keeps its aggregate routes");
 
     assert_eq!(
         count(
