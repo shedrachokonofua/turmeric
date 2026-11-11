@@ -142,13 +142,14 @@ struct ColumnName {
 }
 
 /// The suite provisions and drops surfaces repeatedly. Clear sanitizer columns
-/// left by an earlier run so the metadata assertions observe only this run's
-/// fresh, dictionary-backed expressions.
+/// and fixture materialized aliases left by an earlier run so the metadata
+/// assertions observe only this run's fresh, dictionary-backed expressions.
 async fn drop_sanitizer_columns(admin: &Client) {
     let names: Vec<ColumnName> = admin
         .query(
             "SELECT name FROM system.columns \
-             WHERE database = 'turmeric' AND table = 'events' AND name LIKE 'trp_%'",
+             WHERE database = 'turmeric' AND table = 'events' \
+             AND (name LIKE 'trp_%' OR name LIKE 'alias_%')",
         )
         .fetch_all()
         .await
