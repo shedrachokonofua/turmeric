@@ -984,10 +984,7 @@ async fn restricted_readers() {
             "GRANT SELECT ON turmeric.events TO turmeric_ro".to_owned(),
             "GRANT without grant option".to_owned(),
         ),
-        (
-            "KILL QUERY WHERE 1".to_owned(),
-            "KILL QUERY".to_owned(),
-        ),
+        ("KILL QUERY WHERE 1".to_owned(), "KILL QUERY".to_owned()),
     ] {
         expect_err(&main_client, &sql, &what).await;
     }
@@ -1223,11 +1220,20 @@ async fn restricted_readers() {
         "the no-policy project reader remains unrestricted"
     );
     assert_eq!(
-        count(&a_reader_client, "SELECT count() AS rows FROM turmeric.events").await,
+        count(
+            &a_reader_client,
+            "SELECT count() AS rows FROM turmeric.events"
+        )
+        .await,
         9
     );
     assert!(
-        count(&a_reader_client, "SELECT count() AS rows FROM turmeric.sessions").await >= 9,
+        count(
+            &a_reader_client,
+            "SELECT count() AS rows FROM turmeric.sessions"
+        )
+        .await
+            >= 9,
         "the project reader keeps its aggregate routes"
     );
     let b_reader = ensure_project(&admin, &b)
@@ -1289,7 +1295,12 @@ async fn restricted_readers() {
     )
     .await;
     assert!(
-        count(&main_client, "SELECT count() AS rows FROM turmeric.sessions").await >= 1,
+        count(
+            &main_client,
+            "SELECT count() AS rows FROM turmeric.sessions"
+        )
+        .await
+            >= 1,
         "the injected grant is live"
     );
     assert!(
