@@ -1587,6 +1587,12 @@ async fn restricted_readers() {
             &format!("project {label} reader private hidden-key registry"),
         )
         .await;
+        expect_denied(
+            &as_user(&url, reader),
+            "SELECT dictGet('turmeric.hidden_keys', 'hidden', tuple('x', 'event', 'email'))",
+            &format!("project {label} reader hidden-key dictionary"),
+        )
+        .await;
     }
     let project_quota: QuotaRow = admin
         .query("SELECT apply_to_list FROM system.quotas WHERE name = ?")
