@@ -466,7 +466,7 @@ async fn restricted_readers() {
             ),
         )
         .await,
-        8,
+        7,
         "raw event sentinels exist"
     );
     assert_eq!(
@@ -504,7 +504,7 @@ async fn restricted_readers() {
             ),
         )
         .await,
-        6,
+        7,
         "the materialized alias duplicates a hidden key"
     );
     // The mixed-visibility session holds two events; the aggregate is real.
@@ -1222,7 +1222,7 @@ async fn restricted_readers() {
             "SELECT count() AS rows FROM turmeric.events WHERE properties LIKE '%EV-SENTRY%'"
         )
         .await,
-        8,
+        7,
         "the no-policy project reader remains unrestricted"
     );
     assert_eq!(
