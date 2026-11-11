@@ -968,7 +968,8 @@ async fn apply_grants(
         .await?;
     let leftovers: Vec<GrantState> = admin
         .query(
-            "SELECT access_type, database, table, column, is_partial_revoke, grant_option \
+            "SELECT toString(access_type) AS access_type, database, table, column, \
+             is_partial_revoke, grant_option \
              FROM system.grants WHERE user_name = ? ORDER BY access_type, database, table, column",
         )
         .bind(surface)
@@ -1482,7 +1483,8 @@ pub async fn restricted_descriptor(
     let expected = expected_grants(&project.ch_project_id, &surface, &normalized);
     let actual: Vec<GrantState> = admin
         .query(
-            "SELECT access_type, database, table, column, is_partial_revoke, grant_option \
+            "SELECT toString(access_type) AS access_type, database, table, column, \
+             is_partial_revoke, grant_option \
              FROM system.grants WHERE user_name = ?",
         )
         .bind(&surface)
