@@ -90,7 +90,7 @@
 //!   rather than masked: their aggregate states cannot be re-filtered by an
 //!   outer event predicate. Allowed analyses recompute from the surface events.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use clickhouse::Client;
 use sha2::{Digest, Sha256};
@@ -687,7 +687,6 @@ struct RoleGrant {
 /// One quota's grantee list.
 #[derive(clickhouse::Row, serde::Deserialize)]
 struct QuotaState {
-    name: String,
     apply_to_list: Vec<String>,
 }
 
@@ -756,7 +755,7 @@ async fn formatted_query(admin: &Client, sql: &str) -> Result<String> {
 /// The current grantee list of one quota, or `None` when it does not exist.
 async fn quota_apply_to(admin: &Client, name: &str) -> Result<Option<Vec<String>>> {
     let quota: Option<QuotaState> = admin
-        .query("SELECT name, apply_to_list FROM system.quotas WHERE name = ?")
+        .query("SELECT apply_to_list FROM system.quotas WHERE name = ?")
         .bind(name)
         .fetch_optional()
         .await?;
@@ -967,7 +966,10 @@ async fn apply_grants(
         .await?;
     for role in roles {
         admin
-            .query(&format!("REVOKE {} FROM {user}", ident(&role.granted_role_name)))
+            .query(&format!(
+                "REVOKE {} FROM {user}",
+                ident(&role.granted_role_name)
+            ))
             .execute()
             .await?;
     }
@@ -1066,7 +1068,11 @@ async fn set_quota_grantees(admin: &Client, quota: &str, grantees: &[String]) ->
         .into_iter()
         .collect();
     let wanted: BTreeSet<&str> = grantees.iter().map(String::as_str).collect();
-    if current.iter().map(String::as_str).eq(wanted.iter().copied()) {
+    if current
+        .iter()
+        .map(String::as_str)
+        .eq(wanted.iter().copied())
+    {
         return Ok(());
     }
     let list = if grantees.is_empty() {
