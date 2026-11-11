@@ -202,7 +202,11 @@ async fn drop_sanitizer_columns(admin: &Client) {
         .await
         .expect("restricted databases");
     for database in databases {
-        exec(admin, &format!("DROP DATABASE IF EXISTS `{}`", database.name)).await;
+        exec(
+            admin,
+            &format!("DROP DATABASE IF EXISTS `{}`", database.name),
+        )
+        .await;
     }
 }
 
@@ -2060,7 +2064,7 @@ async fn restricted_readers() {
             &format!("SELECT count() AS rows FROM {broken_surface}.events"),
         )
         .await,
-        4,
+        5,
         "tier < 2 intersects with the latest profile's plan"
     );
 

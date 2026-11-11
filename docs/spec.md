@@ -1219,20 +1219,34 @@ Enforcement is native, split by what ClickHouse enforces:
   dictionary whose source covers mapped ids, person ids and raw distinct ids:
   a row passes iff its resolved identity satisfies the conjunction, and a
   dictionary miss inside the 5–15 s latency window fails closed (the row is
-  excluded). Predicates are always evaluated before any mask, never on
-  sanitized output.
+  excluded). An unmapped distinct id resolves to itself, exactly as the
+  compiler's `dictGetOrDefault` does. The dictionary key includes an ungranted
+  per-surface secret supplied by the row policy, so a reader with only
+  `dictGet` cannot test an arbitrary identity; row visibility still reveals the
+  conjunction for identities that have events. The source query reads the
+  project prefix of `events`; the surface cap bounds how many such scans can
+  run, and the lifetime bounds freshness. Predicates are always evaluated before
+  any mask, never on sanitized output.
 - **Hidden physical columns** are absent from the reader's column grants and
   project as typed `NULL` in the surface view, so the credential returns SQL
   NULL for them while a direct read of the raw column is refused.
 - **Hidden JSON keys.** Hidden event keys sanitize `properties`, hidden person
   keys sanitize `person_properties`; each uses a fresh `MATERIALIZED` column on
-  `turmeric.events`. Existing parts are backfilled with `MATERIALIZE COLUMN`
-  (`mutations_sync = 2`) before the surface can be ready: ClickHouse otherwise
-  evaluates the expression on read with the reader's privileges, which lack the
-  raw JSON grant and would yield an empty document. New inserts and merges are
-  computed by the privileged writer. A provision therefore rewrites the
-  existing parts once per new restriction set, an accepted cost of correctness.
-  The surface view projects the sanitized column under the original name,
+  `turmeric.events`. The key names live in the surface's ungranted
+  `hidden_key_rows` table and `hidden_keys` dictionary, never in the shared
+  column definition: the reader cannot read those objects, and
+  `system.tables.create_table_query` therefore names only the dictionary. An
+  operator-created materialized column over a hidden key is outside the
+  provisioner's control and still prints that key in table metadata; the reader
+  is not granted it, so its value stays unreachable. Existing parts are
+  backfilled with `MATERIALIZE COLUMN` (`mutations_sync = 2`) before the surface
+  can be ready: ClickHouse otherwise evaluates the expression on read with the
+  reader's privileges, which lack the raw JSON grant and would yield an empty
+  document. New inserts and merges are computed by the privileged writer. A
+  provision therefore rewrites the existing parts once per new restriction set;
+  hard ceilings of 64 provisioned surfaces cluster-wide, 8 per project and 64
+  sanitizer columns bound that cost, and a refused provision fails closed. The
+  surface view projects the sanitized column under the original name,
   preserving the compiler's single property-projection convention and the
   project-pruning invariant (the project guard remains on every leaf). Sanitized
   JSON is value-faithful on every visible key; ClickHouse's JSON parser may

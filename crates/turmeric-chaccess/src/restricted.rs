@@ -30,11 +30,14 @@
 //!   projected as typed `NULL` by the surface view, so `SELECT *` returns
 //!   nulls while a direct read of the raw column is refused by the server.
 //! - **Hidden JSON keys** are removed by sanitizer `MATERIALIZED` columns on
-//!   `turmeric.events` (one per namespace in use). Parts written before the
-//!   column existed are backfilled with `MATERIALIZE COLUMN` before the surface
-//!   is ready: ClickHouse otherwise evaluates the expression on read with the
-//!   reader's privileges, which lack the raw JSON grant and would yield an
-//!   empty document. The surface view projects the sanitized column under the
+//!   `turmeric.events` (one per namespace in use). Key names live in the
+//!   surface's ungranted `hidden_key_rows` table and `hidden_keys` dictionary,
+//!   never in the shared table definition, so `create_table_query` names only
+//!   the dictionary. Parts written before the column existed are backfilled
+//!   with `MATERIALIZE COLUMN` before the surface is ready: ClickHouse otherwise
+//!   evaluates the expression on read with the reader's privileges, which lack
+//!   the raw JSON grant and would yield an empty document. The surface view
+//!   projects the sanitized column under the
 //!   original name, so the compiler's single property projection and its
 //!   `properties` / `person_properties` contract are unchanged. A sanitized
 //!   document is value-faithful on every visible key (ClickHouse's JSON parser may
@@ -42,7 +45,9 @@
 //!   reader) and contains no hidden key at all: raw JSON, `JSONExtract*`, and
 //!   key enumeration cannot recover the value or the key name.
 //! - **Everything else is denied by privilege.** The surface database contains
-//!   one view (`events`) and, when needed, one dictionary (`person_pass`). The
+//!   the `events` view plus ungranted support objects (`hidden_key_rows`,
+//!   `hidden_keys`, and when needed `person_pass_source`, `person_pass` and
+//!   `person_pass_secret`). The
 //!   reader is granted column-level `SELECT` on the canonical fourteen-column
 //!   event projection, full `SELECT` on the four definition mirrors it needs to
 //!   resolve definitions under the same project policies, `SELECT` on the
@@ -58,7 +63,10 @@
 //!   per project with that project's reader, and the project reader leaves the
 //!   shared role quota while the project quota exists, so a policy does not
 //!   multiply (one bucket, not one per user) or silently reset the project
-//!   allowance (it moves, documented in spec §10).
+//!   allowance (it moves, documented in spec §10). Provisioning is capped at
+//!   64 surfaces globally, 8 per project and 64 shared sanitizer columns; a new
+//!   surface beyond a cap fails closed before DDL rather than growing
+//!   shared-table state without bound.
 //!
 //! # Descriptor and readiness
 //!
