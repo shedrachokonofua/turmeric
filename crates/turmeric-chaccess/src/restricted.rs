@@ -466,7 +466,7 @@ fn sanitized_json(column: &str, hidden: &[&str]) -> String {
         .collect::<Vec<_>>()
         .join(", ");
     format!(
-        "concat('{{', arrayStringConcat(arrayMap(t -> concat(toJSONString(t.1), ':', t.2), arrayFilter(t -> NOT has([{keys}], t.1), JSONExtractKeysAndValuesRaw({column}))), ','), '}}')"
+        "concat('{{', arrayStringConcat(arrayMap(t -> concat(toJSONString(t.1), ':', t.2), arrayFilter(t -> (NOT has([{keys}], t.1)), JSONExtractKeysAndValuesRaw({column}))), ','), '}}')"
     )
 }
 
