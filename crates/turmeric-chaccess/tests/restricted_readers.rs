@@ -1825,6 +1825,11 @@ async fn restricted_readers() {
     // The hidden person predicate source view is enforced too.
     exec(
         &admin,
+        &format!("DROP DICTIONARY IF EXISTS {persons_surface}.person_pass"),
+    )
+    .await;
+    exec(
+        &admin,
         &format!("DROP VIEW {persons_surface}.person_pass_source"),
     )
     .await;
