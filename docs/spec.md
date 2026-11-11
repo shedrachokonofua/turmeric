@@ -1233,10 +1233,11 @@ Enforcement is native, split by what ClickHouse enforces:
 - **Hidden JSON keys.** Hidden event keys sanitize `properties`, hidden person
   keys sanitize `person_properties`; each uses a fresh `MATERIALIZED` column on
   `turmeric.events`. The key names live in the global ungranted
-  `turmeric.hidden_keys` Join table, never in the shared column definition:
-  the reader cannot read it, and `system.tables.create_table_query` names only
-  that table. The writer evaluates `joinGet` under its existing
-  `SELECT ON turmeric.*`; it needs no `dictGet` on surface objects. The
+  `turmeric.hidden_key_rows` table and `hidden_keys` dictionary, never in the
+  shared column definition: the reader cannot read them, and
+  `system.tables.create_table_query` names only the dictionary. The writer
+  needs `dictGet ON turmeric.hidden_keys` for new inserts; it needs no surface
+  `dictGet`. The
   expression gates the JSON input with
   `if(project_id = '<project>', <column>, '')`, so other tenants parse only the
   empty string and store `{}` for this surface; the table-wide backfill also
@@ -2013,9 +2014,9 @@ no native surface yet; a native descriptor never weakens or widens it.
   with `KILL QUERY` the statement reports `finished` and the query leaves the
   list. Without `KILL QUERY` an orphan is acknowledged only after its own
   query ends, which the profile bounds at 120 seconds.
-  The writer also needs `SELECT ON turmeric.hidden_keys`, covered by its
-  existing `SELECT ON turmeric.*`, so materialized sanitizer columns can
-  evaluate `joinGet` on insert; no surface `dictGet` is required.
+  The writer also needs `dictGet ON turmeric.hidden_keys`, granted by aether
+  (§19), so materialized sanitizer columns can evaluate `dictGet` on insert; no
+  surface `dictGet` is required.
   Cancellation of a running attempt drops the lease, sets `orphan_query_id`
   and sets `orphan_not_before` to `greatest(lease_expires_at, now())` plus
   the 10 second fence, because the holder may still start a query until that

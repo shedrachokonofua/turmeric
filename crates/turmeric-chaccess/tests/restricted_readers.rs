@@ -747,7 +747,7 @@ async fn restricted_readers() {
     .await;
     exec(
         &admin,
-        &format!("GRANT INSERT, SELECT ON turmeric.* TO `{writer_user}`"),
+        &format!("GRANT INSERT, SELECT, dictGet ON turmeric.* TO `{writer_user}`"),
     )
     .await;
     let writer_client = turmeric_store::client(&url, &writer_user, "writer-pw");
@@ -1278,13 +1278,17 @@ async fn restricted_readers() {
             && !sanitizer_definition.contains("'ssn'"),
         "sanitizer metadata carries no hidden value or key name"
     );
-    assert_no_rows(
-        &main_client,
-        "SELECT count() AS rows FROM system.tables \
-         WHERE database = 'turmeric' AND name = 'hidden_keys'",
-        "ungranted hidden-key object metadata",
-    )
-    .await;
+    for object in ["hidden_key_rows", "hidden_keys"] {
+        assert_no_rows(
+            &main_client,
+            &format!(
+                "SELECT count() AS rows FROM system.tables \
+                 WHERE database = 'turmeric' AND name = '{object}'"
+            ),
+            "ungranted hidden-key object metadata",
+        )
+        .await;
+    }
     assert_no_rows(
         &persons_client,
         &format!(

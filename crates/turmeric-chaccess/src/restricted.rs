@@ -31,10 +31,11 @@
 //!   nulls while a direct read of the raw column is refused by the server.
 //! - **Hidden JSON keys** are removed by sanitizer `MATERIALIZED` columns on
 //!   `turmeric.events` (one per namespace in use). Key names live in the
-//!   global ungranted `turmeric.hidden_keys` Join table, never in the shared
-//!   table definition, so `create_table_query` names only that table. The
-//!   writer's existing `SELECT ON turmeric.*` covers the `joinGet`; the
-//!   restricted reader has no grant on it. Parts written before the column
+//!   global ungranted `turmeric.hidden_key_rows` table and `hidden_keys`
+//!   dictionary, never in the shared table definition, so
+//!   `create_table_query` names only the dictionary. The writer needs
+//!   `dictGet ON turmeric.hidden_keys`; the restricted reader has no grant on
+//!   it. Parts written before the column
 //!   existed are backfilled with `MATERIALIZE COLUMN` before the surface is
 //!   ready: ClickHouse otherwise
 //!   evaluates the expression on read with the reader's privileges, which lack
@@ -479,22 +480,24 @@ fn sanitizer_ready_comment(surface: &str, expression: &str) -> String {
 }
 
 /// A `MATERIALIZED` expression removing the keys listed in the shared
-/// ungranted hidden-key join table from JSON column `column`, re-encoding each
+/// ungranted hidden-key dictionary from JSON column `column`, re-encoding each
 /// surviving key with proper JSON escaping. Values are the raw sub-documents,
 /// so visible values round-trip; ClickHouse's JSON parser may normalize number
-/// text, exactly as `JSONExtract` does for the project reader. Empty or
-/// unparseable input yields `{}` rather than an error.
+/// text, exactly as `JSONExtract` does for the project reader. The project gate
+/// runs before that parse, so other tenants parse only the empty string. Empty
+/// or unparseable input yields `{}` rather than an error.
 ///
-/// The key names are rows in `turmeric.hidden_keys`, not part of this
+/// The key names are rows in `turmeric.hidden_key_rows`, never part of this
 /// expression: `create_table_query` is readable through `system.tables`, and
 /// shared sanitizer columns would otherwise print every project's hidden
-/// selectors. `joinGet` needs `SELECT` on that table, which the documented
-/// writer has through its `turmeric` database grant; the restricted reader does
-/// not.
+/// selectors. The dictionary is ungranted to the reader; the writer needs
+/// `dictGet ON turmeric.hidden_keys` for new inserts.
 fn sanitized_json(column: &str, surface: &str, namespace: &str, project: &str) -> String {
-    let prefix = literal(&format!("{surface}|{namespace}|"));
+    let dictionary = literal(&format!("{DATABASE}.{HIDDEN_KEY_DICTIONARY}"));
     format!(
-        "concat('{{', arrayStringConcat(arrayMap(t -> concat(toJSONString(t.1), ':', t.2), arrayFilter(t -> (NOT joinGet('{DATABASE}.hidden_keys', 'hidden', concat({prefix}, t.1))), JSONExtractKeysAndValuesRaw(if(project_id = {project}, {column}, '')))), ','), '}}')",
+        "concat('{{', arrayStringConcat(arrayMap(t -> concat(toJSONString(t.1), ':', t.2), arrayFilter(t -> (NOT dictGetOrDefault({dictionary}, 'hidden', tuple({surface}, {namespace}, t.1), toUInt8(0))), JSONExtractKeysAndValuesRaw(if(project_id = {project}, {column}, '')))), ','), '}}')",
+        surface = literal(surface),
+        namespace = literal(namespace),
         project = literal(project)
     )
 }
@@ -767,11 +770,12 @@ const PERSON_PASS_SOURCE_VIEW: &str = "person_pass_source";
 /// unless the caller also knows this value; it is not exposed in metadata.
 const PERSON_PASS_SECRET_ROWS: &str = "person_pass_secret";
 
-/// The shared ungranted key registry. Key names are rows, keyed by
-/// `surface|namespace|key`, so they never appear in shared table metadata. The
-/// writer's `SELECT ON turmeric.*` covers the `joinGet`; the restricted reader
-/// has no grant on it.
-const HIDDEN_KEYS_TABLE: &str = "hidden_keys";
+/// The shared ungranted key registry and its dictionary. Key names are rows,
+/// keyed by `(surface, namespace, key)`, so they never appear in shared table
+/// metadata and survive a ClickHouse restart. The writer needs
+/// `dictGet ON turmeric.hidden_keys`; the restricted reader has no grant.
+const HIDDEN_KEY_ROWS: &str = "hidden_key_rows";
+const HIDDEN_KEY_DICTIONARY: &str = "hidden_keys";
 
 /// The server's canonical formatting of `expression` in a `WHERE` clause. Row
 /// policies store exactly this text, so readiness can compare a stored policy
@@ -848,8 +852,8 @@ async fn quota_apply_to(admin: &Client, name: &str) -> Result<Option<Vec<String>
     Ok(quota.map(|quota| quota.apply_to_list))
 }
 
-/// Registers the surface's hidden key names in the shared ungranted Join table.
-/// The sanitizer expressions call `joinGet`; the key names are rows, never part
+/// Registers the surface's hidden key names in the shared ungranted registry.
+/// The sanitizer expressions call `dictGet`; the key names are rows, never part
 /// of the shared table definition.
 async fn ensure_hidden_keys(admin: &Client, surface: &str, normalized: &Normalized) -> Result<()> {
     let mut rows: Vec<(&str, &str)> = Vec::new();
@@ -870,17 +874,16 @@ async fn ensure_hidden_keys(admin: &Client, surface: &str, normalized: &Normaliz
     }
     admin
         .query(&format!(
-            "CREATE TABLE IF NOT EXISTS {DATABASE}.{HIDDEN_KEYS_TABLE} \
-             (key String, hidden UInt8) ENGINE = Join(ANY, LEFT, key)"
+            "CREATE TABLE IF NOT EXISTS {DATABASE}.{HIDDEN_KEY_ROWS} \
+             (surface String, namespace String, key String, hidden UInt8) \
+             ENGINE = ReplacingMergeTree ORDER BY (surface, namespace, key)"
         ))
         .execute()
         .await?;
-    let prefix = format!("{surface}|");
     admin
         .query(&format!(
-            "ALTER TABLE {DATABASE}.{HIDDEN_KEYS_TABLE} \
-             DELETE WHERE startsWith(key, {})",
-            literal(&prefix)
+            "ALTER TABLE {DATABASE}.{HIDDEN_KEY_ROWS} DELETE WHERE surface = {}",
+            literal(surface)
         ))
         .execute()
         .await?;
@@ -888,28 +891,52 @@ async fn ensure_hidden_keys(admin: &Client, surface: &str, normalized: &Normaliz
         .iter()
         .map(|(namespace, key)| {
             format!(
-                "({}, toUInt8(1))",
-                literal(&format!("{prefix}{namespace}|{key}"))
+                "({}, {}, {}, toUInt8(1))",
+                literal(surface),
+                literal(namespace),
+                literal(key)
             )
         })
         .collect::<Vec<_>>()
         .join(", ");
     admin
         .query(&format!(
-            "INSERT INTO {DATABASE}.{HIDDEN_KEYS_TABLE} (key, hidden) VALUES {values}"
+            "INSERT INTO {DATABASE}.{HIDDEN_KEY_ROWS} \
+             (surface, namespace, key, hidden) VALUES {values}"
+        ))
+        .execute()
+        .await?;
+    let source = format!(
+        "SELECT surface, namespace, key, hidden FROM {DATABASE}.{HIDDEN_KEY_ROWS} FINAL"
+    );
+    admin
+        .query(&format!(
+            "CREATE OR REPLACE DICTIONARY {DATABASE}.{HIDDEN_KEY_DICTIONARY} \
+             (surface String, namespace String, key String, hidden UInt8) \
+             PRIMARY KEY surface, namespace, key \
+             SOURCE(CLICKHOUSE(QUERY {})) \
+             LIFETIME(0) \
+             LAYOUT(COMPLEX_KEY_HASHED())",
+            literal(&source)
+        ))
+        .execute()
+        .await?;
+    admin
+        .query(&format!(
+            "SYSTEM RELOAD DICTIONARY {DATABASE}.{HIDDEN_KEY_DICTIONARY}"
         ))
         .execute()
         .await?;
     Ok(())
 }
 
-/// Removes one surface's key rows when the shared Join table exists. Idempotent
+/// Removes one surface's key rows when the shared registry exists. Idempotent
 /// for a surface that failed before registering keys.
 async fn clear_hidden_keys(admin: &Client, surface: &str) -> Result<()> {
     let exists = count(
         admin,
         "SELECT count() AS rows FROM system.tables WHERE database = ? AND name = ?",
-        &[DATABASE, HIDDEN_KEYS_TABLE],
+        &[DATABASE, HIDDEN_KEY_ROWS],
     )
     .await?;
     if exists == 0 {
@@ -917,9 +944,23 @@ async fn clear_hidden_keys(admin: &Client, surface: &str) -> Result<()> {
     }
     admin
         .query(&format!(
-            "ALTER TABLE {DATABASE}.{HIDDEN_KEYS_TABLE} \
-             DELETE WHERE startsWith(key, {})",
-            literal(&format!("{surface}|"))
+            "ALTER TABLE {DATABASE}.{HIDDEN_KEY_ROWS} DELETE WHERE surface = {}",
+            literal(surface)
+        ))
+        .execute()
+        .await?;
+    let dictionary = count(
+        admin,
+        "SELECT count() AS rows FROM system.dictionaries WHERE database = ? AND name = ?",
+        &[DATABASE, HIDDEN_KEY_DICTIONARY],
+    )
+    .await?;
+    if dictionary == 0 {
+        return Ok(());
+    }
+    admin
+        .query(&format!(
+            "SYSTEM RELOAD DICTIONARY {DATABASE}.{HIDDEN_KEY_DICTIONARY}"
         ))
         .execute()
         .await?;
@@ -1698,15 +1739,27 @@ pub async fn restricted_descriptor(
         _ => not_ready!("view"),
     }
     if !normalized.event_keys().is_empty() || !normalized.person_keys().is_empty() {
-        let prefix = format!("{surface}|");
+        let dictionary: Option<DictionaryState> = admin
+            .query(
+                "SELECT toString(status) AS status FROM system.dictionaries \
+                 WHERE database = ? AND name = ?",
+            )
+            .bind(DATABASE)
+            .bind(HIDDEN_KEY_DICTIONARY)
+            .fetch_optional()
+            .await?;
+        match dictionary {
+            Some(state) if state.status == "LOADED" => {}
+            _ => not_ready!("hidden-key dictionary"),
+        }
         let expected_rows = (normalized.event_keys().len() + normalized.person_keys().len()) as u64;
         let actual_rows = count(
             admin,
             &format!(
-                "SELECT uniqExact(key) AS rows FROM {DATABASE}.{HIDDEN_KEYS_TABLE} \
-                 WHERE startsWith(key, ?)"
+                "SELECT count() AS rows FROM (SELECT DISTINCT surface, namespace, key \
+                 FROM {DATABASE}.{HIDDEN_KEY_ROWS} FINAL WHERE surface = ?)"
             ),
-            &[&prefix],
+            &[&surface],
         )
         .await?;
         if actual_rows != expected_rows {
