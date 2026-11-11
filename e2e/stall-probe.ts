@@ -11,5 +11,5 @@ for (;;) {
   const startedAtMs = Date.now(), startedAt = performance.now();
   await delay(INTERVAL_MS);
   const stallMs = performance.now() - startedAt - INTERVAL_MS;
-  if (stallMs >= STALL_MS) process.stdout.write(`${JSON.stringify({ startedAtMs, endedAtMs, stallMs })}\n`);
+  if (stallMs >= STALL_MS) process.stdout.write(`${JSON.stringify({ startedAtMs, endedAtMs: Date.now(), stallMs })}\n`);
 }
