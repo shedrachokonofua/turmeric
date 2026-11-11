@@ -742,9 +742,7 @@ async fn restricted_readers() {
     let writer_user = format!("writer_{suffix}");
     exec(
         &admin,
-        &format!(
-            "CREATE USER `{writer_user}` IDENTIFIED BY 'writer-pw'"
-        ),
+        &format!("CREATE USER `{writer_user}` IDENTIFIED BY 'writer-pw'"),
     )
     .await;
     exec(
@@ -767,7 +765,6 @@ async fn restricted_readers() {
     )
     .await;
     exec(&admin, &format!("DROP USER `{writer_user}`")).await;
-
 
     let hiding = Restrictions {
         hidden_columns: vec![ColumnSelector::EventsRelease],

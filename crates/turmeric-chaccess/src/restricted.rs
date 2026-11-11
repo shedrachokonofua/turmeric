@@ -1429,11 +1429,7 @@ pub async fn ensure_restricted(
 
 /// Refuses a new surface before any shared-table DDL when the hard global or
 /// per-project ceiling is reached. Existing surfaces may always be re-asserted.
-async fn ensure_surface_capacity(
-    admin: &Client,
-    ch_project_id: &str,
-    surface: &str,
-) -> Result<()> {
+async fn ensure_surface_capacity(admin: &Client, ch_project_id: &str, surface: &str) -> Result<()> {
     let total = count(
         admin,
         "SELECT count() AS rows FROM system.users WHERE startsWith(name, ?)",
