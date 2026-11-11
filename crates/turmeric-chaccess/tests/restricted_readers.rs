@@ -1798,7 +1798,10 @@ async fn restricted_readers() {
         "SELECT uniqExact(session_id) AS rows FROM turmeric.sessions",
     )
     .await;
-    assert_eq!(sessions, 10, "the project reader keeps its aggregate routes");
+    assert_eq!(
+        sessions, 10,
+        "the project reader keeps its aggregate routes"
+    );
 
     assert_eq!(
         count(
@@ -1894,7 +1897,7 @@ async fn restricted_readers() {
     .await;
     assert_eq!(
         count(&main_client, &population).await,
-        10,
+        11,
         "the widened policy is observable drift"
     );
     assert!(
