@@ -1066,13 +1066,13 @@ async fn restricted_readers() {
         access_type: String,
         database: Option<String>,
         table: Option<String>,
-        columns: Vec<String>,
+        column: Option<String>,
         is_partial_revoke: u8,
         grant_option: u8,
     }
     let grants: Vec<GrantRow> = admin
         .query(
-            "SELECT toString(access_type) AS access_type, database, table, column AS columns, \
+            "SELECT toString(access_type) AS access_type, database, table, column, \
              is_partial_revoke, grant_option \
              FROM system.grants WHERE user_name = ?",
         )
@@ -1110,7 +1110,7 @@ async fn restricted_readers() {
                 && grant.database.as_deref() == Some("turmeric")
                 && grant.table.as_deref() == Some("events")
         })
-        .flat_map(|grant| grant.columns.iter().map(String::as_str))
+        .filter_map(|grant| grant.column.as_deref())
         .collect();
     let sanitizer_properties = format!(
         "trp_{}_p",
