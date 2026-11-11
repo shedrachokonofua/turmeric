@@ -1066,12 +1066,13 @@ async fn restricted_readers() {
         access_type: String,
         database: Option<String>,
         table: Option<String>,
+        columns: Vec<String>,
         is_partial_revoke: u8,
         grant_option: u8,
     }
     let grants: Vec<GrantRow> = admin
         .query(
-            "SELECT toString(access_type) AS access_type, database, table, \
+            "SELECT toString(access_type) AS access_type, database, table, columns, \
              is_partial_revoke, grant_option \
              FROM system.grants WHERE user_name = ?",
         )
@@ -1087,6 +1088,7 @@ async fn restricted_readers() {
         .filter_map(|grant| grant.table.as_deref())
         .collect();
     table_selects.sort_unstable();
+    table_selects.dedup();
     assert_eq!(
         table_selects,
         vec![
@@ -1097,6 +1099,51 @@ async fn restricted_readers() {
             "virtual_events"
         ],
         "the surface user holds SELECT only on its view and the definition mirrors"
+    );
+    // The events grant is column-scoped: the raw JSON the surface sanitizes and
+    // the hidden physical columns are never named.
+    let event_columns: Vec<&str> = grants
+        .iter()
+        .filter(|grant| {
+            grant.access_type == "SELECT"
+                && grant.is_partial_revoke == 0
+                && grant.database.as_deref() == Some("turmeric")
+                && grant.table.as_deref() == Some("events")
+        })
+        .flat_map(|grant| grant.columns.iter().map(String::as_str))
+        .collect();
+    let sanitizer_properties = format!(
+        "trp_{}_p",
+        main_surface
+            .strip_prefix("turmeric_r_")
+            .expect("surface prefix")
+    );
+    let sanitizer_person = format!(
+        "trp_{}_pp",
+        main_surface
+            .strip_prefix("turmeric_r_")
+            .expect("surface prefix")
+    );
+    let mut event_columns = event_columns;
+    event_columns.sort_unstable();
+    let mut expected_columns = vec![
+        "distinct_id",
+        "event",
+        "groups",
+        "project_id",
+        "received_at",
+        "session_id",
+        "span_id",
+        "trace_id",
+        "ts",
+        "uuid",
+        sanitizer_properties.as_str(),
+        sanitizer_person.as_str(),
+    ];
+    expected_columns.sort_unstable();
+    assert_eq!(
+        event_columns, expected_columns,
+        "the events grant is exactly the visible projection"
     );
     for grant in &grants {
         assert_eq!(grant.grant_option, 0, "no grant option: {grant:?}");
