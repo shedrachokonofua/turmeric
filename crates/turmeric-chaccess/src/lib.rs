@@ -61,6 +61,16 @@
 //! changed mounted file before the next project read; query execution builds
 //! a per-project client from that manifest and never mints, rotates, or
 //! falls back to the writer. See the module docs on [`readers`].
+//!
+//! # Restricted native read surfaces
+//!
+//! [`ensure_restricted`] provisions a second, closed credential per normalized
+//! effective access restriction (spec §10, §11): row policies carry the typed
+//! predicates, sanitizer columns remove hidden JSON keys, column grants and a
+//! project-scoped view mask hidden physical columns, and everything else is
+//! denied. [`RestrictedDescriptor`] is the nonsecret interface for the
+//! operational bootstrap and the query compiler; see the module docs on
+//! [`restricted`].
 
 mod readers;
 mod restricted;

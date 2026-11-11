@@ -1197,6 +1197,91 @@ on enumerated `turmeric` tables is granted, never `person_distinct_id` or
 tables are enumerated at every provision; synchronize before exposing newly
 created tables to tenant SQL. Views rely on their underlying tables' policies.
 
+### Restricted native read surfaces (M5)
+
+`turmeric-chaccess` turns one normalized effective access context (§11's
+`turmeric-query::EffectiveAccess`) into a closed ClickHouse credential. An
+`Unrestricted` context is the project reader's deliberate context, never a
+fallback; `ensure_restricted` refuses it, and the project reader keeps its
+unrestricted-within-project behavior. The surface name derives
+from the project, the normalized restrictions and the provisioner schema
+revision; no document, caller or SQL text chooses it. Subjects with identical
+restrictions share one surface and credential.
+
+Enforcement is native, split by what ClickHouse enforces:
+
+- **Row population.** One row policy per (surface user, protected table)
+  carries `project_id = '<project>'` intersected with every mandatory data-view
+  predicate. Policies evaluate on the raw table columns without consulting the
+  reader's column grants, so predicates over `properties` stay exact even
+  though the reader never holds the raw JSON. Person predicates reuse the
+  compiler's latest-nonempty-profile rule through a per-surface `person_pass`
+  dictionary whose source covers mapped ids, person ids and raw distinct ids:
+  a row passes iff its resolved identity satisfies the conjunction, and a
+  dictionary miss inside the 5–15 s latency window fails closed (the row is
+  excluded). Predicates are always evaluated before any mask, never on
+  sanitized output.
+- **Hidden physical columns** are absent from the reader's column grants and
+  project as typed `NULL` in the surface view, so the credential returns SQL
+  NULL for them while a direct read of the raw column is refused.
+- **Hidden JSON keys.** Hidden event keys sanitize `properties`, hidden person
+  keys sanitize `person_properties`; each uses a `MATERIALIZED` column on
+  `turmeric.events` that ClickHouse also evaluates on the fly for parts written
+  before the column existed (no backfill mutation). The surface view projects
+  the sanitized column under the original name, preserving the compiler's
+  single property-projection convention and the project-pruning invariant (the
+  project guard remains on every leaf). Sanitized JSON is value-faithful on
+  every visible key; ClickHouse's JSON parser may normalize number text exactly
+  as `JSONExtract` does for the project reader. Raw JSON, `JSONExtract*` and key
+  enumeration cannot recover a hidden key or its value.
+- **Everything else is denied by privilege.** The reader holds column-level
+  SELECT on the canonical fourteen-column event projection, full SELECT on the
+  four definition mirrors under project row policies, SELECT on the surface
+  view, and `dictGet` on the project identity dictionary and (when the
+  restriction has person predicates) the surface membership dictionary. It
+  never receives the shared `turmeric_ro` role. `sessions`, `usage_daily` and
+  the channel tables are denied rather than masked, because a precomputed
+  aggregate over excluded rows cannot be made safe by an outer event predicate;
+  allowed session analyses recompute from the surface events. Materialized
+  aliases on `turmeric.events` are outside the closed projection, the global
+  and other-project dictionaries are unreachable, and every `system.*` table
+  (query logs, process list, parts, grants), settings manipulation and
+  `remote`/`url`/`file`/`s3`/`postgres`-class source remains refused.
+- **Limits.** The reader binds the shared `turmeric_ro` profile. Restricted
+  readers and the project reader share one per-project quota
+  (`turmeric_rq_<project>`, no key, the same limits), and a surfaced project's
+  reader leaves the shared role quota, so adding policy users joins one project
+  bucket instead of multiplying the allowance. Moving the reader to that bucket
+  resets its current counters once; the allowance is unchanged, and project and
+  restricted provisioning re-assert both grantee lists from server state.
+
+`RestrictedDescriptor` is the closed, nonsecret interface for the operational
+bootstrap and the query compiler: surface and credential selector, project,
+effective authority id and revision, restriction digest, provisioner schema
+revision, and the canonical `<surface>.events` / `person_identity_<project>`
+names. `restricted_descriptor` returns it only after re-checking the user,
+view, sanitizer columns, row policies, loaded dictionary and grants, so a
+failed or partial DDL provision never becomes ready; `matches` refuses a
+descriptor once the effective authority (binding, policy version or
+restriction set) changes. Provisioning is idempotent for an existing surface,
+keeps its password, re-asserts drifted views, policies and grants deliberately
+(not `IF NOT EXISTS`-only), rolls back a user created by a failed first
+provision, and re-provisions existing objects for a changed restriction set
+rather than mutating enforcement in place. `deprovision_restricted` removes the
+user, policies, dictionary, database and the surface's sanitizer columns; the
+per-project quota remains for the project reader.
+
+Limitations, stated as behavior: each distinct restriction set adds at most two
+materialized columns to `turmeric.events` and insert-time computation for them;
+person predicates pay a per-surface profile aggregation on the dictionary's
+reload interval; and the surface is per normalized restriction set, so a policy
+edit creates a new surface that the activation path moves readers to and the
+old one is deprovisioned after cutover. The service test
+`crates/turmeric-chaccess/tests/restricted_readers.rs` proves the semantics
+above against real ClickHouse on one serialized fixture, including native
+denials for routes whose objects exist (admin-visible sentinels), so a parser
+or missing-object error is never counted as a denial.
+
 
 M4 identity library and bootstrap:
 - `bootstrap member add --org SLUG --user SUBJECT --email EMAIL --role owner`
