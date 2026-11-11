@@ -199,9 +199,14 @@ fn as_user(url: &str, credentials: &Credentials) -> Client {
         .with_password(&credentials.password)
 }
 
-fn access(restrictions: Restrictions, authority: &str, revision: i64) -> EffectiveAccess {
+fn access(
+    project: &Project,
+    restrictions: Restrictions,
+    authority: &str,
+    revision: i64,
+) -> EffectiveAccess {
     EffectiveAccess {
-        project_id: Uuid::new_v4(),
+        project_id: project.id,
         subject: AccessSubject::Member(Uuid::new_v4()),
         authority: Authority {
             id: authority.to_owned(),
@@ -212,9 +217,9 @@ fn access(restrictions: Restrictions, authority: &str, revision: i64) -> Effecti
     }
 }
 
-fn unrestricted() -> EffectiveAccess {
+fn unrestricted(project: &Project) -> EffectiveAccess {
     EffectiveAccess {
-        project_id: Uuid::new_v4(),
+        project_id: project.id,
         subject: AccessSubject::Member(Uuid::new_v4()),
         authority: Authority {
             id: "sha256:unassigned".to_owned(),
@@ -563,13 +568,13 @@ async fn restricted_readers() {
     // ------------------------------------------------------------------
     let main = main_restrictions();
     let authority = "sha256:restricted-main";
-    let main_access = access(main.clone(), authority, 5);
+    let main_access = access(&a, main.clone(), authority, 5);
     let main_surface = restricted_surface_name(&a.ch_project_id, &main)
         .expect("surface name")
         .0;
     assert!(
         matches!(
-            ensure_restricted(&admin, &a, &unrestricted()).await,
+            ensure_restricted(&admin, &a, &unrestricted(&a)).await,
             Err(turmeric_chaccess::Error::Unrestricted)
         ),
         "an unassigned subject is a deliberate project-reader context, not a surface"
@@ -591,7 +596,7 @@ async fn restricted_readers() {
         hidden_keys: vec![KeySelector::Event("email".to_owned())],
         ..Restrictions::default()
     };
-    let hiding_access = access(hiding.clone(), "sha256:restricted-hiding", 1);
+    let hiding_access = access(&a, hiding.clone(), "sha256:restricted-hiding", 1);
     let hiding_credentials = ensure_restricted(&admin, &a, &hiding_access)
         .await
         .expect("provision hiding surface")
@@ -601,7 +606,7 @@ async fn restricted_readers() {
         predicates: vec![predicate_prod()],
         ..Restrictions::default()
     };
-    let rows_access = access(rows.clone(), "sha256:restricted-rows", 1);
+    let rows_access = access(&a, rows.clone(), "sha256:restricted-rows", 1);
     let rows_credentials = ensure_restricted(&admin, &a, &rows_access)
         .await
         .expect("provision row-only surface")
@@ -611,7 +616,7 @@ async fn restricted_readers() {
         predicates: vec![is_string(FilterSource::Person, "plan", "pro")],
         ..Restrictions::default()
     };
-    let persons_access = access(persons.clone(), "sha256:restricted-persons", 1);
+    let persons_access = access(&a, persons.clone(), "sha256:restricted-persons", 1);
     let persons_credentials = ensure_restricted(&admin, &a, &persons_access)
         .await
         .expect("provision person surface")
@@ -621,7 +626,7 @@ async fn restricted_readers() {
         predicates: vec![is_not_set(FilterSource::Person, "plan")],
         ..Restrictions::default()
     };
-    let absent_access = access(absent.clone(), "sha256:restricted-absent", 1);
+    let absent_access = access(&a, absent.clone(), "sha256:restricted-absent", 1);
     let absent_credentials = ensure_restricted(&admin, &a, &absent_access)
         .await
         .expect("provision person-absent surface")
@@ -1405,7 +1410,7 @@ async fn restricted_readers() {
     assert_eq!(descriptor.authority_revision, 5);
     assert_eq!(descriptor.sources.events, format!("{main_surface}.events"));
     assert!(descriptor.matches(&a.ch_project_id, &main_access));
-    let newer = access(main.clone(), authority, 6);
+    let newer = access(&a, main.clone(), authority, 6);
     assert!(
         !descriptor.matches(&a.ch_project_id, &newer),
         "a stale revision is refused"
@@ -1498,7 +1503,7 @@ async fn restricted_readers() {
         ],
         ..Restrictions::default()
     };
-    let broken_access = access(broken.clone(), "sha256:restricted-broken", 1);
+    let broken_access = access(&a, broken.clone(), "sha256:restricted-broken", 1);
     let broken_surface = restricted_surface_name(&a.ch_project_id, &broken)
         .expect("name")
         .0;
