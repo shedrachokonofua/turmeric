@@ -136,6 +136,35 @@ async fn insert_events(admin: &Client, project_id: &str, events: &[Event<'_>]) {
     insert.end().await.expect("insert fixture events");
 }
 
+#[derive(clickhouse::Row, Deserialize)]
+struct ColumnName {
+    name: String,
+}
+
+/// The suite provisions and drops surfaces repeatedly. Clear sanitizer columns
+/// left by an earlier run so the metadata assertions observe only this run's
+/// fresh, dictionary-backed expressions.
+async fn drop_sanitizer_columns(admin: &Client) {
+    let names: Vec<ColumnName> = admin
+        .query(
+            "SELECT name FROM system.columns \
+             WHERE database = 'turmeric' AND table = 'events' AND name LIKE 'trp_%'",
+        )
+        .fetch_all()
+        .await
+        .expect("sanitizer columns");
+    for column in names {
+        exec(
+            admin,
+            &format!(
+                "ALTER TABLE turmeric.events DROP COLUMN IF EXISTS {}",
+                column.name
+            ),
+        )
+        .await;
+    }
+}
+
 async fn exec(admin: &Client, sql: &str) {
     admin.query(sql).execute().await.unwrap_or_else(|error| {
         panic!("statement failed: {error}: {sql}");
@@ -342,6 +371,7 @@ async fn restricted_readers() {
     turmeric_store::migrate(&admin, &control)
         .await
         .expect("migrate schema");
+    drop_sanitizer_columns(&admin).await;
 
     let suffix = Uuid::new_v4().simple().to_string();
     let a = project(&format!("rsa-{suffix}"));
