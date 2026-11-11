@@ -211,7 +211,8 @@ fn restricted_scope(access: &EffectiveAccess) -> Result<&Restrictions> {
 pub fn restricted_restriction_digest(ch_project_id: &str, restrictions: &Restrictions) -> String {
     // Unsupported restrictions cannot be normalized; the digest then covers the
     // validated shape only, and provisioning reports the explicit error.
-    let normalized = Normalized::new(restrictions).unwrap_or_else(|_| Normalized::raw(restrictions));
+    let normalized =
+        Normalized::new(restrictions).unwrap_or_else(|_| Normalized::raw(restrictions));
     normalized.digest(ch_project_id)
 }
 
@@ -242,7 +243,7 @@ impl Normalized {
                     return Err(Error::UnsupportedRestriction(
                         "group data-view predicates; no group store exists in this version"
                             .to_owned(),
-                    ))
+                    ));
                 }
             }
             if filter.group_type.is_some() {
@@ -376,9 +377,8 @@ impl Normalized {
 /// (`is` compares a set), so they sort by their own JSON before digesting.
 fn canonical_filter(filter: &PropertyFilter) -> String {
     let mut copy = filter.clone();
-    copy.values.sort_by_cached_key(|value| {
-        serde_json::to_string(value).unwrap_or_else(|_| String::new())
-    });
+    copy.values
+        .sort_by_cached_key(|value| serde_json::to_string(value).unwrap_or_else(|_| String::new()));
     serde_json::to_string(&copy).unwrap_or_else(|_| String::new())
 }
 
@@ -466,10 +466,7 @@ fn literal_parameter(value: Parameter) -> String {
 /// One mandatory person predicate as a boolean expression over the latest
 /// nonempty profile `json`. `is_not_set` is the compiler's `NOT IN` membership,
 /// so it becomes `NOT (is_set)` over the same profile.
-fn person_terms(
-    predicates: &[&PropertyFilter],
-    json: &str,
-) -> Result<Vec<String>> {
+fn person_terms(predicates: &[&PropertyFilter], json: &str) -> Result<Vec<String>> {
     let mut terms = Vec::with_capacity(predicates.len());
     for filter in predicates {
         let negated = filter.operator == FilterOperator::IsNotSet;
