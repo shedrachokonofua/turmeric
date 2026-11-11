@@ -657,7 +657,7 @@ struct ColumnState {
 #[derive(clickhouse::Row, serde::Deserialize)]
 struct PolicyState {
     table: String,
-    select_filter: String,
+    select_filter: Option<String>,
     apply_to_list: Vec<String>,
 }
 
@@ -1439,7 +1439,11 @@ pub async fn restricted_descriptor(
         } else {
             not_ready!("policy table")
         };
-        if &policy.select_filter != expected {
+        if policy.select_filter.as_deref() != Some(expected.as_str()) {
+            if std::env::var_os("TURMERIC_READINESS_DEBUG").is_some() {
+                eprintln!("policy expected: {expected:?}");
+                eprintln!("policy actual:   {:?}", policy.select_filter);
+            }
             not_ready!("policy filter");
         }
         policy_tables.insert(policy.table.as_str());
