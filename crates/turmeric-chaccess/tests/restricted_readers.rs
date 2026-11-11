@@ -861,7 +861,8 @@ async fn restricted_readers() {
             &main_client,
             &format!(
                 "SELECT JSONExtractString(properties, 'a', 'b') AS value \
-                 FROM {surface_events} WHERE session_id = 's-mix' LIMIT 1"
+                 FROM {surface_events} WHERE session_id = 's-mix' \
+                 AND JSONHas(properties, 'a') LIMIT 1"
             ),
         )
         .await,
