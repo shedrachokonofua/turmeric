@@ -1661,7 +1661,7 @@ async fn restricted_readers() {
     }
     admin
         .query(&format!(
-            "DROP QUOTA IF EXISTS {}",
+            "DROP QUOTA IF EXISTS `{}`",
             turmeric_chaccess::project_quota_name(&a.ch_project_id)
         ))
         .execute()
