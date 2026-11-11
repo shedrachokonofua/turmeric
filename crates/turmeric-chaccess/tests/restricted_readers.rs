@@ -820,8 +820,8 @@ async fn restricted_readers() {
             ),
         )
         .await,
-        2,
-        "alice and bob; aliases resolve to one person"
+        3,
+        "alice's two aliases collapse; bob and the unmapped distinct id are distinct"
     );
     // The compiler's lease guard executes on the restricted credential and is
     // the only system-ish capability it needs.
