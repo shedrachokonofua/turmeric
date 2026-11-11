@@ -2418,21 +2418,27 @@ JetStream stores under `e2e/benchmark-results/runtime` on success and failure.
 It runs in a separate stage after check/test jobs, with the inherited DAG
 `needs` cleared, so parallel e2e and compilation do not compete with its latency
 measurement. This does not isolate it from other pipelines or host workloads.
-The job requests and limits three CPUs, then pins every process it starts,
-including the `.services` servers, to CPUs `0-2`: three visible logical CPUs
-for a three-core cgroup quota. The Kubernetes pod still reports the host's 16
-CPUs and cannot read the parent quota files. An attribution run measured why
-the earlier envelope failed: with only the benchmark tree pinned to `0-3`, the
-services kept sizing pools from the host's CPUs, four visible CPUs could use a
-fourth core until the kernel throttled the cgroup for the rest of a 100 ms CFS
-period, and request latency formed 60-120 ms and 180-240 ms bands. With every
-process on `0-2` the measured bursts showed zero `nr_throttled` and
-`throttled_usec` deltas. The pin changes neither the quota nor the workload or
-target. Each mode's `report.json` `burst` records the job cgroup's `cpu.stat`
-before/after/delta (or the attempted paths and their errors), per-process
-affinity, CPU seconds per role and JetStream node, an independent 1 ms probe's
-overshoots of at least 50 ms with timestamps, and every request of at least
-50 ms with a timestamp-overlap attribution or `unexplained`.
+The job requests and limits three CPUs. It gives the measured request path
+(load generator, three JetStream nodes, ingest/worker/api and the stall probe)
+CPUs `0-2`, and the `.services` servers (Postgres, shared NATS, ClickHouse,
+MinIO) CPU `2`. The union is the same three CPUs as the quota; no process sees
+more. The Kubernetes pod still reports the host's 16 CPUs and cannot read the
+parent quota files. An attribution run measured why the earlier envelope
+failed: with only the benchmark tree pinned to `0-3`, the services kept sizing
+pools from the host's CPUs, four visible CPUs could use a fourth core until
+the kernel throttled the cgroup for the rest of a 100 ms CFS period, and
+request latency formed 60-120 ms and 180-240 ms bands. With the quota held,
+ClickHouse's inserts and background work still used ~1.3 CPU-seconds of each
+measured burst and competed with ingest and the R3 nodes; requests tailed at
+50-80 ms with zero `nr_throttled` and no probe overshoot. Isolating the
+storage servers on CPU `2` cut that to 0.67-0.91 CPU-seconds and left CPUs
+`0-2` to the measured path. The pin changes neither the quota nor the workload
+or target. Each mode's `report.json` `burst` records the job cgroup's
+`cpu.stat` before/after/delta (or the attempted paths and their errors),
+per-process affinity, CPU seconds per role, JetStream node and service, an
+independent 1 ms probe's overshoots of at least 50 ms with timestamps, the
+ingest prepare/publish stage timings, and every request of at least 50 ms with
+a timestamp-overlap or stage attribution, otherwise `unexplained`.
 
 The centralized workload is 200 batches of 100 synthetic events plus one mapped
 exception each, four closed-loop concurrent HTTP requests, after four warmup
@@ -2636,25 +2642,28 @@ remains the M3 final graph above, with unchanged caps and measured bytes.
 
 ### Runtime-budget CPU attribution evidence
 
-Head `f35310b` measured the cause on the four-logical-CPU, three-core-quota
-sandbox. The first two rows are a diagnostic with the earlier CI envelope
-(only the benchmark tree pinned to `0-3`, services unpinned); the last two
-are a fresh run with every job process on `0-2`. Each row is one mode of the
-same `e2e/benchmark-results/runtime/report.json` run; the workload, p99 target
-and RSS cap are unchanged.
+Head `f35310b` measured the earlier envelopes on the four-logical-CPU,
+three-core-quota sandbox; the final split envelope was measured by three
+`ci_exec` runs at head `c84f8df` (the worst run is tabulated). Each row is one
+mode of its `e2e/benchmark-results/runtime/report.json`; the workload, p99
+target and RSS cap are unchanged.
 
-| Envelope | Mode | p90 ms | p99 ms | `nr_throttled` | `throttled_usec` | Requests >=50 ms | Probe stalls >=50 ms |
-|---|---|---:|---:|---:|---:|---:|---:|
-| Benchmark `0-3`, services unpinned | OTLP off | 68.65 | 84.26 | 1 | 1,898 | 42 | 0 |
-| Benchmark `0-3`, services unpinned | OTLP on | 46.86 | 85.66 | 5 | 103,297 | 14 | 0 |
-| All job processes `0-2` | OTLP off | 29.31 | 40.34 | 0 | 0 | 0 | 0 |
-| All job processes `0-2` | OTLP on | 28.30 | 59.61 | 0 | 0 | 3 | 0 |
+| Envelope | Mode | p90 ms | p99 ms | `nr_throttled` | `throttled_usec` | Requests >=50 ms | Unexplained | Probe stalls >=50 ms |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| Benchmark `0-3`, services unpinned | OTLP off | 68.65 | 84.26 | 1 | 1,898 | 42 | 42 | 0 |
+| Benchmark `0-3`, services unpinned | OTLP on | 46.86 | 85.66 | 5 | 103,297 | 14 | 14 | 0 |
+| All job processes `0-2` | OTLP off | 29.31 | 40.34 | 0 | 0 | 0 | 0 | 0 |
+| All job processes `0-2` | OTLP on | 28.30 | 59.61 | 0 | 0 | 3 | 3 | 0 |
+| Request path `0-2`, services `2` | OTLP off | 29.80 | 49.40 | 0 | 0 | 0 | 0 | 0 |
+| Request path `0-2`, services `2` | OTLP on | 29.01 | 48.35 | 0 | 0 | 1 | 0 | 0 |
 
-The two pinned-CPU rows pass the 250 ms p99 and 100 MiB RSS gates with a
-`nr_throttled` delta of zero and no probe overshoot. The three on-mode
-requests of 55.7-79.3 ms overlap no probe stall and are reported as
-`unexplained`: the request path and its serial NATS PubAcks, not a descheduled
-cgroup. The probe's empty stall list is the claim that the 100 ms CFS-period
-bands are gone; the per-request list is the claim about the remaining tail.
-No target, workload or failure semantics changed.
+All six `c84f8df` mode runs stayed at p90 21.6-34.3 ms and p99 29.3-49.4 ms
+with zero `nr_throttled`, zero `throttled_usec` and no probe overshoot. Two
+requests reached 50.2 ms and 56.8 ms; both carry server stage timings (publish
+35.8 ms; prepare 44.6 ms including 40.1 ms waiting for the per-project
+prepare lock) and neither is `unexplained`. The earlier pinned-CPU tail was
+the request path and serial NATS PubAcks, not a descheduled cgroup; the final
+table separates that path from the CPU-contention tail. The 250 ms p99,
+100 MiB RSS cap, workload, telemetry modes and failure semantics are
+unchanged.
 

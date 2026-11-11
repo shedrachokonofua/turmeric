@@ -171,12 +171,18 @@ and Rust runtime sizes its worker pool to 16. The accepted sandbox run had
 four visible CPUs under a three-core quota, which is the envelope the target
 was measured in.
 
-`runtime-budget` now requests and limits three CPUs and pins every process
-the job starts, including the `.services` servers, to `0-2`. The earlier
-`taskset -c 0-3` covered only the benchmark tree: Postgres, the shared NATS,
-ClickHouse and MinIO stayed unpinned, sized their pools from the host's CPUs,
-and four visible CPUs under the three-core quota let the cgroup use a fourth
-core until the kernel throttled it.
+`runtime-budget` requests and limits three CPUs. It gives the measured
+request path (load generator, three JetStream nodes, ingest/worker/api and the
+stall probe) CPUs `0-2`, and the `.services` servers (Postgres, shared NATS,
+ClickHouse, MinIO) CPU `2`. The union is still the quota's three CPUs. The
+earlier `taskset -c 0-3` covered only the benchmark tree: those services
+stayed unpinned, sized their pools from the host's CPUs, and four visible CPUs
+under the three-core quota let the cgroup use a fourth core until the kernel
+throttled it. With every process on the same three CPUs, ClickHouse's inserts
+and background work still used ~1.3 CPU-seconds of each measured burst and
+competed with ingest and the R3 nodes; requests tailed at 50-80 ms with zero
+`nr_throttled` and no probe overshoot. Isolating the storage servers on CPU
+`2` cut ClickHouse to 0.67-0.91 CPU-seconds of the burst.
 
 Each mode's `burst` in `report.json` records the attribution instead of
 inferring it:
@@ -184,25 +190,29 @@ inferring it:
 - `cpuStat`: the job cgroup's v2 `cpu.stat` path, before/after values and
   `delta` (`usage_usec`, `nr_periods`, `nr_throttled`, `throttled_usec`); when
   unreadable, the attempted paths and the error.
-- `cpuSeconds`, `natsCpuSeconds`, `loadCpuSeconds`, `probeCpuSeconds`:
-  `/proc/<pid>/stat` deltas across the burst.
+- `cpuSeconds`, `natsCpuSeconds`, `servicesCpuSeconds`, `loadCpuSeconds`,
+  `probeCpuSeconds`: `/proc/<pid>/stat` deltas across the burst.
 - `affinity`: `Cpus_allowed_list` for each role, NATS node, the load generator
   and the probe, proving the job's envelope reached every process.
 - `probe.stalls`: the independent 1 ms sleep loop's wake-ups that overshot by
   at least 50 ms, with start/end epoch milliseconds.
+- `slowRequests[*].server`: gated `TURMERIC_INGEST_TIMING=1` stage timings for
+  the accepted batch: `validate_us`, `prepare_us` (with `fingerprint_us`,
+  `lock_wait_us`, `locked_us`) and `publish_us`, joined by batch id.
 - `slowRequests` and the counters: every request of at least 50 ms with
-  `attribution` `cpu-throttled`, `scheduler-stall` or `unexplained`, the
-  overlapping probe stalls, and separate counts for the throttled and
-  unexplained classes.
+  `attribution` `cpu-throttled`, `scheduler-stall`, `client-event-loop`,
+  `server-prepare`, `server-publish`, `server-validate` or `unexplained`, its
+  overlapping probe/client stalls, `residualMs`, and separate counts for the
+  throttled, client, server and unexplained classes.
 
 At head `f35310b`, the old envelope (services unpinned, benchmark `0-3`)
 measured `nr_throttled` 1/5 and `throttled_usec` 1.9/103.3 ms in the off/on
-bursts, with 42/14 requests of at least 50 ms. The fixed envelope (every job
-process on `0-2`) on a fresh four-CPU/three-core sandbox measured
-`nr_throttled` 0/0, `throttled_usec` 0/0, no probe overshoot of at least
-50 ms, p90 29.3/28.3 ms and p99 40.3/59.6 ms. The pin is not a retry, an
-allow-failure, or a rebaseline; the quota, workload, 250 ms target and
-failure semantics are unchanged. A request of 50-80 ms can still occur
-without cgroup throttling or a probe overshoot (request-path or storage
-queueing); the report labels it `unexplained` rather than treating it as a
-stall or moving the target.
+bursts, with 42/14 requests of at least 50 ms. Three `ci_exec` runs at head
+`c84f8df` with the split envelope stayed at p90 21.6-34.3 ms and p99
+29.3-49.4 ms, `nr_throttled` 0/0, `throttled_usec` 0/0 and no probe
+overshoot; two requests reached 50.2/56.8 ms and are attributed to
+`server-publish` (35.8 ms publish) and `server-prepare` (44.6 ms prepare,
+40.1 ms of it waiting for the per-project prepare lock), with
+`unexplainedSlowRequests` 0. The pin is not a retry, an allow-failure, or a
+rebaseline; the quota, workload, 250 ms target and failure semantics are
+unchanged.
