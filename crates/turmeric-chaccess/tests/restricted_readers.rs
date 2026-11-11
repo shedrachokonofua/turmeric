@@ -1372,6 +1372,9 @@ async fn restricted_readers() {
     struct QuotaRow {
         apply_to_list: Vec<String>,
     }
+    let a_reader = ensure_project(&admin, &a)
+        .await
+        .expect("provision project A reader");
     let project_quota: QuotaRow = admin
         .query("SELECT apply_to_list FROM system.quotas WHERE name = ?")
         .bind(turmeric_chaccess::project_quota_name(&a.ch_project_id))
@@ -1591,9 +1594,6 @@ async fn restricted_readers() {
     // The same project's no-policy reader stays unrestricted; project B is
     // invisible to it only by project isolation, not by masking.
     // ------------------------------------------------------------------
-    let a_reader = ensure_project(&admin, &a)
-        .await
-        .expect("provision project A reader");
     let a_reader_client = as_user(&url, &a_reader);
     assert_eq!(
         count(
