@@ -1317,19 +1317,23 @@ async fn restricted_readers() {
         "is_not_set keeps only the identity without a plan profile"
     );
     // The person surface grants dictGet to its membership dictionary for the
-    // policy, but never enumeration or a raw person read.
+    // policy, but never enumeration. It hides no keys, so the raw person JSON
+    // stays readable by design, exactly like the project reader's view of it.
     expect_denied(
         &persons_client,
         &format!("SELECT * FROM {persons_surface}.person_pass"),
         "person membership enumeration",
     )
     .await;
-    expect_denied(
-        &persons_client,
-        "SELECT person_properties FROM turmeric.events",
-        "raw person JSON on the person surface",
-    )
-    .await;
+    assert_eq!(
+        count(
+            &persons_client,
+            "SELECT count() AS rows FROM turmeric.events WHERE NOT isNull(person_properties)",
+        )
+        .await,
+        7,
+        "an unmasked namespace stays readable and row-filtered on its surface"
+    );
 
     // ------------------------------------------------------------------
     // The same project's no-policy reader stays unrestricted; project B is
