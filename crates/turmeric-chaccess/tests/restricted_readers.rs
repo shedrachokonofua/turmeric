@@ -2314,6 +2314,19 @@ async fn restricted_readers() {
     deprovision_restricted(&admin, &a, &budget_one)
         .await
         .expect("deprovision the budgeted surface");
+    assert_eq!(
+        count(
+            &admin,
+            &format!(
+                "SELECT count() AS rows FROM turmeric_internal.sanitizer_materializations \
+                 WHERE project_id = '{}'",
+                a.ch_project_id
+            ),
+        )
+        .await,
+        4,
+        "the rolling ledger keeps every consumed materialization after deprovision"
+    );
     let budget_two = Restrictions {
         hidden_keys: vec![KeySelector::Event("budget-b".to_owned())],
         ..Restrictions::default()
