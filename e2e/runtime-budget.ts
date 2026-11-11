@@ -22,7 +22,7 @@ interface CpuStatEvidence { path: string; error?: string; before?: Record<string
 interface StallEvent { startedAtMs: number; endedAtMs: number; stallMs: number }
 interface RequestSample { batchId: string; latencyMs: number; startedAtMs: number; headersAtMs: number; endedAtMs: number; headersMs: number; bodyMs: number }
 type RequestAttribution = "cpu-throttled" | "scheduler-stall" | "client-event-loop" | "unexplained";
-interface ServerTiming { validateUs: number; prepareUs: number; publishUs: number }
+interface ServerTiming { validateUs?: number; prepareUs?: number; publishUs?: number; fingerprintUs?: number; lockWaitUs?: number; lockedUs?: number }
 interface SlowRequest extends RequestSample { attribution: RequestAttribution; stalls: StallEvent[]; clientStalls: StallEvent[]; server?: ServerTiming }
 interface BurstEvidence {
   startedAt: string;
@@ -181,18 +181,28 @@ function readProbe(log: string): { stalls: StallEvent[]; errors: string[] } {
 function readIngestTimings(log: string): Map<string, ServerTiming> {
   const timings = new Map<string, ServerTiming>();
   for (const line of readFileSync(log, "utf8").split("\n")) {
-    if (!line.includes('"ingest.timing"')) continue;
+    if (!line.includes('"ingest.')) continue;
     try {
       const value: unknown = JSON.parse(line);
       if (!value || typeof value !== "object" || !("fields" in value)) continue;
       const fields = value.fields;
-      if (!fields || typeof fields !== "object" || !("batch_id" in fields)) continue;
-      const batchId = fields.batch_id;
-      const validateUs = "validate_us" in fields ? fields.validate_us : undefined;
-      const prepareUs = "prepare_us" in fields ? fields.prepare_us : undefined;
-      const publishUs = "publish_us" in fields ? fields.publish_us : undefined;
-      if (typeof batchId !== "string" || typeof validateUs !== "number" || typeof prepareUs !== "number" || typeof publishUs !== "number") continue;
-      timings.set(batchId, { validateUs, prepareUs, publishUs });
+      if (!fields || typeof fields !== "object") continue;
+      // Tracing JSON is a flat object; each field is type-checked below.
+      const record = fields as Record<string, unknown>;
+      const batchId = record.batch_id, event = record.event;
+      if (typeof batchId !== "string" || typeof event !== "string") continue;
+      const timing = timings.get(batchId) ?? {};
+      const number = (key: string) => typeof record[key] === "number" ? record[key] as number : undefined;
+      if (event === "ingest.timing") {
+        timing.validateUs = number("validate_us") ?? timing.validateUs;
+        timing.prepareUs = number("prepare_us") ?? timing.prepareUs;
+        timing.publishUs = number("publish_us") ?? timing.publishUs;
+      } else if (event === "ingest.prepare.timing") {
+        timing.fingerprintUs = number("fingerprint_us") ?? timing.fingerprintUs;
+        timing.lockWaitUs = number("lock_wait_us") ?? timing.lockWaitUs;
+        timing.lockedUs = number("locked_us") ?? timing.lockedUs;
+      } else continue;
+      timings.set(batchId, timing);
     } catch { /* other JSON log lines are not timings */ }
   }
   return timings;
