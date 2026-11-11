@@ -249,14 +249,10 @@ async fn turmeric_tables(admin: &Client) -> Result<Vec<String>> {
     Ok(rows.into_iter().map(|row| row.name).collect())
 }
 
-/// Ensures the shared profile, quota and role with production limits.
-/// Idempotent: `IF NOT EXISTS` creates, then `ALTER` re-applies the exact
-/// definition so drift (or a test variant) is corrected on the next call.
-///
-/// The quota is created without grantees: `TO CURRENT_USER` would throttle the
-/// admin connection that runs ingestion, and `TO ALL` would throttle every
-/// other cluster user. [`assign_quota`] binds it to the project users instead.
-async fn ensure_shared(admin: &Client, limits: Limits) -> Result<()> {
+/// Ensures the shared read-only settings profile: readonly, bounded execution,
+/// memory and row caps, overflow throws. Idempotent: `IF NOT EXISTS` creates,
+/// then `ALTER` re-applies the exact definition so drift is corrected.
+pub(crate) async fn ensure_profile(admin: &Client) -> Result<()> {
     let profile_ddl = format!(
         "readonly = 1, \
          max_execution_time = {MAX_EXECUTION_TIME_SECS}, \
@@ -265,6 +261,24 @@ async fn ensure_shared(admin: &Client, limits: Limits) -> Result<()> {
          max_result_rows = {MAX_RESULT_ROWS}, \
          result_overflow_mode = 'throw'"
     );
+    for statement in [
+        format!("CREATE SETTINGS PROFILE IF NOT EXISTS {PROFILE} SETTINGS {profile_ddl}"),
+        format!("ALTER SETTINGS PROFILE {PROFILE} SETTINGS {profile_ddl}"),
+    ] {
+        admin.query(&statement).execute().await?;
+    }
+    Ok(())
+}
+
+/// Ensures the shared profile, quota and role with production limits.
+/// Idempotent: `IF NOT EXISTS` creates, then `ALTER` re-applies the exact
+/// definition so drift (or a test variant) is corrected on the next call.
+///
+/// The quota is created without grantees: `TO CURRENT_USER` would throttle the
+/// admin connection that runs ingestion, and `TO ALL` would throttle every
+/// other cluster user. [`assign_quota`] binds it to the project users instead.
+async fn ensure_shared(admin: &Client, limits: Limits) -> Result<()> {
+    ensure_profile(admin).await?;
     // Keyed by user name: each project reader gets its own counters. ClickHouse's
     // default key is none, which charges every grantee against one shared budget,
     // so one project's reads would exhaust every other project's.
@@ -274,8 +288,6 @@ async fn ensure_shared(admin: &Client, limits: Limits) -> Result<()> {
         limits.quota_max_read_rows, limits.quota_max_read_bytes, limits.quota_max_query_selects,
     );
     for statement in [
-        format!("CREATE SETTINGS PROFILE IF NOT EXISTS {PROFILE} SETTINGS {profile_ddl}"),
-        format!("ALTER SETTINGS PROFILE {PROFILE} SETTINGS {profile_ddl}"),
         format!("CREATE QUOTA IF NOT EXISTS {QUOTA} {quota_limits}"),
         format!("ALTER QUOTA {QUOTA} {quota_limits}"),
         format!("CREATE ROLE IF NOT EXISTS {ROLE}"),

@@ -1033,6 +1033,8 @@ pub async fn ensure_restricted_with_limits(
     let password = created.then(generate_password);
 
     let provisioned = async {
+        // The reader binds the same readonly profile as the project reader.
+        crate::ensure_profile(admin).await?;
         ensure_sanitizers(admin, &surface, &normalized).await?;
         // The project identity dictionary is shared project infrastructure; a
         // surface re-asserts it so provisioning does not depend on ordering.
