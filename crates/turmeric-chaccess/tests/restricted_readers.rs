@@ -1072,7 +1072,7 @@ async fn restricted_readers() {
     }
     let grants: Vec<GrantRow> = admin
         .query(
-            "SELECT toString(access_type) AS access_type, database, table, columns, \
+            "SELECT toString(access_type) AS access_type, database, table, column AS columns, \
              is_partial_revoke, grant_option \
              FROM system.grants WHERE user_name = ?",
         )
