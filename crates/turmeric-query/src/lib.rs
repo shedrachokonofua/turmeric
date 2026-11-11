@@ -68,6 +68,7 @@ mod filter_overlap;
 mod formula;
 mod insight;
 mod policy;
+mod policy_sql;
 mod resolve;
 mod sampling;
 mod source;
@@ -89,6 +90,7 @@ pub use policy::{
     KeySelector, MAX_POLICY_PREDICATES, MAX_POLICY_SELECTORS, MAX_SELECTOR_LENGTH, POLICY_VERSION,
     PolicyDocument, PolicyError, Restrictions,
 };
+pub use policy_sql::predicate_on;
 pub use resolve::{
     Definitions, MirrorRead, References, ResolveError, compile_resolved, mirror_reads, resolve,
 };

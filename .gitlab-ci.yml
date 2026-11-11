@@ -423,9 +423,18 @@ runtime-budget:
   # load generator and service stack oversubscribe that default. Request the
   # three-core envelope the spec's accepted run used; the 250 ms target and
   # workload are unchanged.
+  #
+  # Pipeline 13569 job 52958 (head ea28688) still failed at 196/297 ms with
+  # p50 10.6/27.6 ms, and main pipeline 13451 job 52925 failed at 218/290 ms
+  # with p50 6.5/9.8 ms. Both saw 16 host CPUs, so Go and Rust size their
+  # worker pools to 16 while the cgroup quota is 3. The accepted sandbox run
+  # had four visible CPUs and a three-core quota. Pin the benchmark and its
+  # children to four CPUs so the worker pools see that envelope; the quota,
+  # target and workload are unchanged.
   variables:
     KUBERNETES_CPU_REQUEST: "3"
     KUBERNETES_CPU_LIMIT: "3"
+    TASKSET_CPUS: "0-3"
   script:
     - (cd sdk/browser && bun install --frozen-lockfile && bun run build)
     - (cd ui && bun install --frozen-lockfile && bun run build)
@@ -439,7 +448,7 @@ runtime-budget:
     # the benchmark as the only heavy work on this host.
     - cd e2e && bun install --frozen-lockfile
     - sync
-    - bun run runtime-budget.ts
+    - taskset -c "$TASKSET_CPUS" bun run runtime-budget.ts
   artifacts:
     when: always
     paths:

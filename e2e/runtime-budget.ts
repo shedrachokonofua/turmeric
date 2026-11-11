@@ -41,13 +41,18 @@ function optionalCpuLimit(path: string): string | null {
   }
 }
 
+function cpuAffinity(): string | null {
+  try { return /^Cpus_allowed_list:\s*(\S+)/m.exec(readFileSync("/proc/self/status", "utf8"))?.[1] ?? null; }
+  catch { return null; }
+}
+
 const root = resolve(import.meta.dir, "..");
 const out = resolve(import.meta.dir, "benchmark-results/runtime");
 mkdirSync(out, { recursive: true });
 const binary = process.env.TURMERIC_BIN ?? resolve(root, process.env.CARGO_TARGET_DIR ?? "target", "release/turmeric");
 const children: ChildProcess[] = [];
 const report: { workload: typeof budgets.runtime; p99TargetMs: number; environment: object; modes: ModeEvidence[]; failover?: object; passed?: boolean; error?: string } = { workload: budgets.runtime, p99TargetMs: budgets.ingestP99MsTarget,
-  environment: { kernel: release(), cpu: cpus()[0]?.model, logicalCpus: cpus().length,
+  environment: { kernel: release(), cpu: cpus()[0]?.model, logicalCpus: cpus().length, cpuAffinity: cpuAffinity(),
     cgroupCpuMax: optionalCpuLimit("/sys/fs/cgroup/cpu.max"),
     cgroupV1CpuQuotaUs: optionalCpuLimit("/sys/fs/cgroup/cpu/cpu.cfs_quota_us"),
     cgroupV1CpuPeriodUs: optionalCpuLimit("/sys/fs/cgroup/cpu/cpu.cfs_period_us"),

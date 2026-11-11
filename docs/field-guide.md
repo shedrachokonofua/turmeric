@@ -161,3 +161,18 @@ the median is healthy. The job now requests and limits 3 CPU, the envelope of
 the spec's accepted three-core run, and records the target/workload unchanged.
 Keep the target and artifacts; do not turn either shape into a retry or a
 rebaseline.
+
+Pipeline 13569 job 52958 (head `ea28688`) failed at 196.10 ms off and
+296.81 ms on with p50 10.64/27.63 ms. Main pipeline 13451 job 52925 at the
+same host shape failed at 218.52/290.38 ms with p50 6.51/9.82 ms. Neither run
+was branch-specific and neither was a uniform slowdown: the cgroup quota is
+three cores while the container still reports the host's 16 CPUs, so each Go
+and Rust runtime sizes its worker pool to 16. The accepted sandbox run had
+four visible CPUs under a three-core quota, which is the envelope the target
+was measured in.
+
+`runtime-budget` now runs `taskset -c 0-3 bun run runtime-budget.ts`, so the
+benchmark and its child NATS/role processes inherit four visible CPUs; the
+cgroup quota, workload and 250 ms target are unchanged. `report.json` adds
+`environment.cpuAffinity` so a failure records the affinity actually in
+force. This is not a retry, an allow-failure, or a rebaseline.

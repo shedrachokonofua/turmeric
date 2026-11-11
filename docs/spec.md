@@ -1197,6 +1197,129 @@ on enumerated `turmeric` tables is granted, never `person_distinct_id` or
 tables are enumerated at every provision; synchronize before exposing newly
 created tables to tenant SQL. Views rely on their underlying tables' policies.
 
+### Restricted native read surfaces (M5)
+
+`turmeric-chaccess` turns one normalized effective access context (§11's
+`turmeric-query::EffectiveAccess`) into a closed ClickHouse credential. An
+`Unrestricted` context is the project reader's deliberate context, never a
+fallback; `ensure_restricted` refuses it, and the project reader keeps its
+unrestricted-within-project behavior. The surface name derives
+from the project, the normalized restrictions and the provisioner schema
+revision; no document, caller or SQL text chooses it. Subjects with identical
+restrictions share one surface and credential.
+
+Enforcement is native, split by what ClickHouse enforces:
+
+- **Row population.** One row policy per (surface user, protected table)
+  carries `project_id = '<project>'` intersected with every mandatory data-view
+  predicate. Policies evaluate on the raw table columns without consulting the
+  reader's column grants, so predicates over `properties` stay exact even
+  though the reader never holds the raw JSON. Person predicates reuse the
+  compiler's latest-nonempty-profile rule through a per-surface `person_pass`
+  dictionary whose source covers mapped ids, person ids and raw distinct ids:
+  a row passes iff its resolved identity satisfies the conjunction, and a
+  dictionary miss inside the 60–120 s latency window fails closed (the row is
+  excluded). An unmapped distinct id resolves to itself, exactly as the
+  compiler's `dictGetOrDefault` does. The dictionary key includes an ungranted
+  per-surface secret supplied by the row policy, so a reader with only
+  `dictGet` cannot test an arbitrary identity; row visibility still reveals the
+  conjunction for identities that have events. The source query reads the
+  project prefix of `events`; the surface cap bounds how many such scans can
+  run. Each dictionary reload scans that project prefix once per 60–120 s
+  lifetime; the longer lifetime reduces recurring profile scans while bounding
+  stale membership, and a miss fails closed. Predicates are always evaluated
+  before any mask, never on sanitized output.
+- **Hidden physical columns** are absent from the reader's column grants and
+  project as typed `NULL` in the surface view, so the credential returns SQL
+  NULL for them while a direct read of the raw column is refused.
+- **Hidden JSON keys.** Hidden event keys sanitize `properties`, hidden person
+  keys sanitize `person_properties`; each uses a fresh `MATERIALIZED` column on
+  `turmeric.events`. The key names live in the private ungranted
+  `turmeric_internal.hidden_key_rows` table and the `hidden_keys` dictionary,
+  never in the shared column definition: the internal database is outside the
+  shared role's enumeration and the project-policy targets, the reader cannot
+  read it, and `system.tables.create_table_query` names only the dictionary.
+  The writer needs `dictGet ON turmeric.hidden_keys` for new inserts; it needs
+  no surface `dictGet`. The expression gates the JSON input with
+  `if(project_id = '<project>', <column>, '')`, so other tenants parse only the
+  empty string and store `{}` for this surface; the table-wide backfill also
+  writes only that empty document for their rows. An operator-created
+  materialized column over a hidden key is outside the
+  provisioner's control and still prints that key in table metadata; the reader
+  is not granted it, so its value stays unreachable. Existing parts are
+  backfilled with `MATERIALIZE COLUMN` (`mutations_sync = 2`) before the surface
+  can be ready: ClickHouse otherwise evaluates the expression on read with the
+  reader's privileges, which lack the raw JSON grant and would yield an empty
+  document. New inserts and merges are computed by the writer. A provision
+  therefore rewrites the existing parts once per missing, drifted or pending
+  sanitizer column. Before hidden-key rows or sanitizer DDL, the provisioner
+  checks the 64-column ceiling and a persistent rolling-one-hour ledger in
+  `turmeric_internal.sanitizer_materializations`: at most four
+  materializations per project and sixteen cluster-wide. The ledger survives
+  deprovisioning, so policy-edit churn cannot repeatedly buy a full rewrite;
+  refusal is a `Capacity` error before the surface's hidden-key rows or
+  sanitizer columns are written. A failed provision removes every
+  surface object it created. The
+  surface view projects the sanitized column under the original name,
+  preserving the compiler's single property-projection convention and the
+  project-pruning invariant (the project guard remains on every leaf). Sanitized
+  JSON is value-faithful on every visible key; ClickHouse's JSON parser may
+  normalize number text exactly as `JSONExtract` does for the project reader.
+  Raw JSON, `JSONExtract*` and key enumeration cannot recover a hidden key or
+  its value.
+- **Everything else is denied by privilege.** The reader holds column-level
+  SELECT on the canonical fourteen-column event projection, full SELECT on the
+  four definition mirrors under project row policies, SELECT on the surface
+  view, and `dictGet` on the project identity dictionary and (when the
+  restriction has person predicates) the surface membership dictionary. It
+  never receives the shared `turmeric_ro` role. `sessions`, `usage_daily` and
+  the channel tables are denied rather than masked, because a precomputed
+  aggregate over excluded rows cannot be made safe by an outer event predicate;
+  allowed session analyses recompute from the surface events. Materialized
+  aliases on `turmeric.events` are outside the closed projection, the global
+  and other-project dictionaries are unreachable, and every `system.*` table
+  (query logs, process list, parts, grants), settings manipulation and
+  `remote`/`url`/`file`/`s3`/`postgres`-class source remains refused.
+- **Limits.** The reader binds the shared `turmeric_ro` profile. Restricted
+  readers and the project reader share one per-project quota
+  (`turmeric_rq_<project>`, no key, the same limits), and a surfaced project's
+  reader leaves the shared role quota, so adding policy users joins one project
+  bucket instead of multiplying the allowance. Moving the reader to that bucket
+  resets its current counters once; the allowance is unchanged, and project and
+  restricted provisioning re-assert both grantee lists from server state.
+
+`RestrictedDescriptor` is the closed, nonsecret interface for the operational
+bootstrap and the query compiler: surface and credential selector, project,
+effective authority id and revision, restriction digest, provisioner schema
+revision, and the canonical `<surface>.events` / `person_identity_<project>`
+names. `restricted_descriptor` returns it only after re-checking the user,
+view, sanitizer columns, row policies, loaded dictionary and grants, so a
+failed or partial DDL provision never becomes ready; `matches` refuses a
+descriptor once the effective authority (binding, policy version or
+restriction set) changes. Provisioning is idempotent for an existing surface,
+keeps its password, re-asserts drifted views, policies and grants deliberately
+(not `IF NOT EXISTS`-only), rolls back a user created by a failed first
+provision, and re-provisions existing objects for a changed restriction set
+rather than mutating enforcement in place. `deprovision_restricted` removes the
+user, policies, dictionary, database and the surface's sanitizer columns; the
+per-project quota remains for the project reader.
+
+Limitations, stated as behavior: each distinct restriction set adds at most two
+materialized columns to `turmeric.events` and insert-time computation for them.
+A hidden-key change consumes one of four per-project rolling-hour
+materialization slots (sixteen cluster-wide); person predicates pay one
+per-surface profile aggregation per 60–120 s reload, and that lifetime bounds
+stale profiles. The surface is per normalized restriction set,
+so a policy edit creates a new surface that the activation path moves readers
+to and the old one is deprovisioned after cutover; the materialization ledger
+is deliberately retained, so repeated edits within the window are refused
+rather than refunded. The service test
+`crates/turmeric-chaccess/tests/restricted_readers.rs` proves the semantics
+above against real ClickHouse on one serialized fixture, including native
+denials for routes whose objects exist (admin-visible sentinels), so a parser
+or missing-object error is never counted as a denial, and it exercises the
+private registry's project-reader denial and the rolling materialization
+budget's refusal before hidden-key rows.
 
 M4 identity library and bootstrap:
 - `bootstrap member add --org SLUG --user SUBJECT --email EMAIL --role owner`
@@ -1493,6 +1616,12 @@ and capability key: a context is not reused after any binding or active policy
 version changes. This boundary is shared by the API, MCP and other read paths;
 the compiler and route migrations consume it, and no read path may construct
 its own policy lookup or an unassigned fallback.
+`turmeric-chaccess` implements the same context natively as the restricted
+ClickHouse credential of §10 ("Restricted native read surfaces"): its
+`RestrictedDescriptor` carries the canonical event source and identity
+dictionary names, and the enforcement there is authoritative. The
+result-level hiding described here remains the contract for a caller that has
+no native surface yet; a native descriptor never weakens or widens it.
 
 - **Insight spec** (`spec/insight.schema.json`, versioned): the contract for every chart type. The UI edits specs, OpenTofu stores them, MCP agents fill them in, alerts and scouts evaluate them. v1 lives in `turmeric-query` as a tagged `insight.kind` of `trends`, `funnels`, `retention`, `paths`, `stickiness` or `lifecycle` (the §12 chart kinds; correlation and the other rows are not this document). Common fields are `version` (1), `date_range` (`absolute` or `relative`), `interval`, typed `filters` (operator plus typed values; the values are data and are never SQL), `filter_test_accounts`, `bots` (`include`, `exclude`, `only`), optional `sampling.factor` in `(0, 1]`, and optional top-N `limit` whose remainder bucket is the literal `other`. `validate` rejects a document that cannot mean a query: unknown version, a range that does not move forward or is empty, an interval finer than 1000 buckets, a formula that names a missing series letter or is not arithmetic over the series, a funnel with fewer than two steps or an exclusion outside them, retention brackets that are not strictly ascending, a path with no anchor for its direction, and a path-cleaning alias whose `\1`..`\9` names a group the pattern does not define. Failures are [`InsightError`](../crates/turmeric-query/src/error.rs), mapped to an RFC 9457 problem (`urn:turmeric:insight:<code>`, status 400) whose schema is `$defs/InsightProblem` in the same file. `spec/examples/insight-*.json` is one valid document per kind. The schema is generated from the types and fails CI when stale (`UPDATE_SPEC=1 cargo test -p turmeric-query insight_schema_is_current` rewrites it). This crate does not compile SQL.
   Trend formulas accept series letters (`A` through `Z`), decimal literals (`12`, `1.25`, `.25`), binary `+ - * /`, unary signs and nonempty parenthesized expressions. Whitespace separates tokens; implicit multiplication, exponent notation and trailing decimal points are not accepted. Validation checks complete operand/operator syntax without evaluating the expression.
@@ -1897,6 +2026,9 @@ its own policy lookup or an unassigned fallback.
   with `KILL QUERY` the statement reports `finished` and the query leaves the
   list. Without `KILL QUERY` an orphan is acknowledged only after its own
   query ends, which the profile bounds at 120 seconds.
+  The writer also needs `dictGet ON turmeric.hidden_keys`, granted by aether
+  (§19), so materialized sanitizer columns can evaluate `dictGet` on insert; no
+  surface `dictGet` is required.
   Cancellation of a running attempt drops the lease, sets `orphan_query_id`
   and sets `orphan_not_before` to `greatest(lease_expires_at, now())` plus
   the 10 second fence, because the holder may still start a query until that
@@ -2286,6 +2418,12 @@ JetStream stores under `e2e/benchmark-results/runtime` on success and failure.
 It runs in a separate stage after check/test jobs, with the inherited DAG
 `needs` cleared, so parallel e2e and compilation do not compete with its latency
 measurement. This does not isolate it from other pipelines or host workloads.
+The job pins the benchmark process tree to four visible CPUs
+(`taskset -c 0-3`). The Kubernetes pod reports the host's 16 CPUs while its
+cgroup quota is three cores; without the pin, Go and Rust size their worker
+pools to 16. The accepted baseline below used four visible logical CPUs under
+a three-core quota. The pin changes neither the quota nor the workload or
+target, and `report.json` records `environment.cpuAffinity`.
 The storage benchmark and its single-node service setup remain unchanged.
 
 The centralized workload is 200 batches of 100 synthetic events plus one mapped
