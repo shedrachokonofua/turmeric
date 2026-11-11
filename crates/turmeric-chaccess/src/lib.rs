@@ -417,15 +417,33 @@ async fn assign_quota(admin: &Client) -> Result<()> {
         .await?;
     let surfaced: std::collections::BTreeSet<&str> =
         surfaced.iter().map(|user| user.name.as_str()).collect();
-    let grantees = users
+    let wanted: std::collections::BTreeSet<String> = users
         .iter()
         .filter(|user| !surfaced.contains(user.name.as_str()))
-        .map(|user| ident(&user.name))
-        .collect::<Vec<_>>();
-    let grantees = if grantees.is_empty() {
+        .map(|user| user.name.clone())
+        .collect();
+    #[derive(clickhouse::Row, Deserialize)]
+    struct QuotaState {
+        apply_to_list: Vec<String>,
+    }
+    let current: std::collections::BTreeSet<String> = admin
+        .query("SELECT apply_to_list FROM system.quotas WHERE name = ?")
+        .bind(QUOTA)
+        .fetch_optional::<QuotaState>()
+        .await?
+        .map(|quota| quota.apply_to_list.into_iter().collect())
+        .unwrap_or_default();
+    if current == wanted {
+        return Ok(());
+    }
+    let grantees = if wanted.is_empty() {
         "NONE".to_string()
     } else {
-        grantees.join(", ")
+        wanted
+            .iter()
+            .map(|user| ident(user))
+            .collect::<Vec<_>>()
+            .join(", ")
     };
     admin
         .query(&format!("ALTER QUOTA IF EXISTS {QUOTA} TO {grantees}"))
@@ -544,10 +562,6 @@ async fn ensure_project_impl(
         }
         return Err(error);
     }
-    // A project that owns a restricted-surface quota keeps its reader on that
-    // one bucket (spec §10): project provisioning joins it there instead of
-    // creating a second allowance through the role quota.
-    crate::restricted::assign_project_quota_if_present(admin, project).await?;
     tracing::info!(
         event = "chaccess.project.ensured",
         user = %user,
@@ -638,6 +652,12 @@ async fn provision_project(
         ))
         .execute()
         .await?;
+    // A project that owns a restricted-surface quota keeps its reader on that
+    // one bucket (spec §10): project provisioning joins it there instead of
+    // creating a second allowance through the role quota. This runs before a
+    // rotation so a failure leaves the previous password valid, and it is
+    // covered by the created-user rollback.
+    crate::restricted::assign_project_quota_if_present(admin, project).await?;
     if let Some(password) = password.filter(|_| rotate && !created) {
         admin
             .query(&format!(

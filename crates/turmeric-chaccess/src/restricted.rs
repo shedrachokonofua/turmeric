@@ -90,6 +90,8 @@
 //!   rather than masked: their aggregate states cannot be re-filtered by an
 //!   outer event predicate. Allowed analyses recompute from the surface events.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use clickhouse::Client;
 use sha2::{Digest, Sha256};
 use turmeric_control::Project;
@@ -97,6 +99,7 @@ use turmeric_query::{
     ColumnSelector, EffectiveAccess, EffectiveScope, FilterOperator, FilterSource, FilterValue,
     KeySelector, Parameter, PropertyFilter, Restrictions, predicate_on,
 };
+use uuid::Uuid;
 
 use crate::{
     Credentials, DATABASE, Error, Limits, PROFILE, QUOTA_INTERVAL_SECS, Result, assign_quota,
@@ -107,7 +110,7 @@ use crate::{
 /// The surface object layout this module provisions. Bump it whenever a view,
 /// policy, dictionary or grant shape changes so old and new enforcement never
 /// share a credential.
-pub const RESTRICTED_SCHEMA_REVISION: u64 = 1;
+pub const RESTRICTED_SCHEMA_REVISION: u64 = 2;
 /// Prefix of a restricted surface database, user and row policy.
 pub const SURFACE_PREFIX: &str = "turmeric_r_";
 /// Prefix of the per-project shared quota restricted readers use.
@@ -148,6 +151,8 @@ pub struct RestrictedSources {
 pub struct RestrictedDescriptor {
     /// The authenticated project's `ch_project_id`.
     pub project: String,
+    /// The authorized control-plane project id.
+    pub project_id: Uuid,
     /// Surface database, row-policy name and credential selector.
     pub user: String,
     /// Authorized effective authority id at provision time.
@@ -174,6 +179,7 @@ impl RestrictedDescriptor {
     /// changed binding, policy version or restriction set makes it stale.
     pub fn matches(&self, ch_project_id: &str, access: &EffectiveAccess) -> bool {
         if self.project != ch_project_id
+            || self.project_id != access.project_id
             || self.authority_id != access.authority.id
             || self.authority_revision != access.authority.revision
             || self.schema_revision != RESTRICTED_SCHEMA_REVISION
@@ -263,20 +269,42 @@ impl Normalized {
         let mut predicates = restrictions.predicates.clone();
         predicates.sort_by_cached_key(canonical_filter);
         predicates.dedup_by(|left, right| canonical_filter(left) == canonical_filter(right));
+        let mut hidden_columns = restrictions.hidden_columns.clone();
+        hidden_columns.sort_by_key(|column| column.as_str());
+        hidden_columns.dedup_by(|left, right| left.as_str() == right.as_str());
+        let mut hidden_keys = restrictions.hidden_keys.clone();
+        for key in &hidden_keys {
+            if matches!(key, KeySelector::Group { .. }) {
+                return Err(Error::UnsupportedRestriction(
+                    "group hidden keys; no group store exists in this version".to_owned(),
+                ));
+            }
+        }
+        hidden_keys.sort_by_cached_key(ToString::to_string);
+        hidden_keys.dedup_by(|left, right| left.to_string() == right.to_string());
         Ok(Self {
             predicates,
-            hidden_columns: restrictions.hidden_columns.clone(),
-            hidden_keys: restrictions.hidden_keys.clone(),
+            hidden_columns,
+            hidden_keys,
         })
     }
 
-    /// Keeps the raw order for digesting a restriction set that cannot be
+    /// Order-independent form for digesting a restriction set that cannot be
     /// provisioned, so [`restricted_restriction_digest`] stays total.
     fn raw(restrictions: &Restrictions) -> Self {
+        let mut predicates = restrictions.predicates.clone();
+        predicates.sort_by_cached_key(canonical_filter);
+        predicates.dedup_by(|left, right| canonical_filter(left) == canonical_filter(right));
+        let mut hidden_columns = restrictions.hidden_columns.clone();
+        hidden_columns.sort_by_key(|column| column.as_str());
+        hidden_columns.dedup_by(|left, right| left.as_str() == right.as_str());
+        let mut hidden_keys = restrictions.hidden_keys.clone();
+        hidden_keys.sort_by_cached_key(ToString::to_string);
+        hidden_keys.dedup_by(|left, right| left.to_string() == right.to_string());
         Self {
-            predicates: restrictions.predicates.clone(),
-            hidden_columns: restrictions.hidden_columns.clone(),
-            hidden_keys: restrictions.hidden_keys.clone(),
+            predicates,
+            hidden_columns,
+            hidden_keys,
         }
     }
 
@@ -621,6 +649,7 @@ fn project_prefix(ch_project_id: &str) -> String {
 #[derive(clickhouse::Row, serde::Deserialize)]
 struct ColumnState {
     default_kind: String,
+    default_expression: String,
     comment: String,
 }
 
@@ -628,6 +657,7 @@ struct ColumnState {
 #[derive(clickhouse::Row, serde::Deserialize)]
 struct PolicyState {
     table: String,
+    select_filter: String,
     apply_to_list: Vec<String>,
 }
 
@@ -635,6 +665,46 @@ struct PolicyState {
 #[derive(clickhouse::Row, serde::Deserialize)]
 struct DictionaryState {
     status: String,
+}
+
+/// One explicit privilege of the surface user.
+#[derive(clickhouse::Row, serde::Deserialize)]
+struct GrantState {
+    access_type: String,
+    database: Option<String>,
+    table: Option<String>,
+    column: Option<String>,
+    is_partial_revoke: u8,
+    grant_option: u8,
+}
+
+/// One role granted to the surface user.
+#[derive(clickhouse::Row, serde::Deserialize)]
+struct RoleGrant {
+    granted_role_name: String,
+}
+
+/// One quota's grantee list.
+#[derive(clickhouse::Row, serde::Deserialize)]
+struct QuotaState {
+    name: String,
+    apply_to_list: Vec<String>,
+}
+
+/// The user's single settings-profile element.
+#[derive(clickhouse::Row, serde::Deserialize)]
+struct ProfileElement {
+    profile_name: Option<String>,
+    role_name: Option<String>,
+    setting_name: Option<String>,
+    inherit_profile: Option<String>,
+}
+
+/// The formatted text of one query, for comparing stored DDL to what this
+/// provisioner builds.
+#[derive(clickhouse::Row, serde::Deserialize)]
+struct Formatted {
+    query: String,
 }
 
 #[derive(clickhouse::Row, serde::Deserialize)]
@@ -648,6 +718,49 @@ async fn count(admin: &Client, sql: &str, bind: &[&str]) -> Result<u64> {
         query = query.bind(*value);
     }
     Ok(query.fetch_one::<Count>().await?.rows)
+}
+
+/// Name of the ungranted view that holds a surface's person-predicate source
+/// query. The reader has no privilege on it; only the dictionary's own
+/// (privileged) source connection reads it, so `SHOW CREATE DICTIONARY` cannot
+/// expose the hidden predicate literals.
+const PERSON_PASS_SOURCE_VIEW: &str = "person_pass_source";
+
+/// The server's canonical formatting of `expression` in a `WHERE` clause. Row
+/// policies store exactly this text, so readiness can compare a stored policy
+/// with what the current restrictions build instead of trusting its name.
+async fn formatted_where(admin: &Client, expression: &str) -> Result<String> {
+    let formatted = admin
+        .query("SELECT formatQuery(?) AS query")
+        .bind(format!("SELECT 1 WHERE {expression}"))
+        .fetch_one::<Formatted>()
+        .await?
+        .query;
+    Ok(formatted
+        .strip_prefix("SELECT 1\nWHERE ")
+        .unwrap_or(&formatted)
+        .to_owned())
+}
+
+/// The server's canonical formatting of one `SELECT`, for comparing a stored
+/// view's `as_select` with the projection this revision builds.
+async fn formatted_query(admin: &Client, sql: &str) -> Result<String> {
+    Ok(admin
+        .query("SELECT formatQuery(?) AS query")
+        .bind(sql)
+        .fetch_one::<Formatted>()
+        .await?
+        .query)
+}
+
+/// The current grantee list of one quota, or `None` when it does not exist.
+async fn quota_apply_to(admin: &Client, name: &str) -> Result<Option<Vec<String>>> {
+    let quota: Option<QuotaState> = admin
+        .query("SELECT name, apply_to_list FROM system.quotas WHERE name = ?")
+        .bind(name)
+        .fetch_optional()
+        .await?;
+    Ok(quota.map(|quota| quota.apply_to_list))
 }
 
 /// Creates or re-creates the sanitizer columns the restriction needs. A column
@@ -673,7 +786,7 @@ async fn ensure_sanitizers(admin: &Client, surface: &str, normalized: &Normalize
         let comment = sanitizer_comment(surface, &expression);
         let existing: Option<ColumnState> = admin
             .query(
-                "SELECT default_kind, comment FROM system.columns \
+                "SELECT default_kind, default_expression, comment FROM system.columns \
                  WHERE database = ? AND table = 'events' AND name = ?",
             )
             .bind(DATABASE)
@@ -681,7 +794,10 @@ async fn ensure_sanitizers(admin: &Client, surface: &str, normalized: &Normalize
             .fetch_optional()
             .await?;
         match existing {
-            Some(state) if state.default_kind == "MATERIALIZED" && state.comment == comment => {}
+            Some(state)
+                if state.default_kind == "MATERIALIZED"
+                    && state.default_expression == expression
+                    && state.comment == comment => {}
             Some(_) => {
                 admin
                     .query(&format!(
@@ -733,6 +849,11 @@ async fn ensure_view(
 
 /// Creates or re-asserts the `person_pass` dictionary when the restriction has
 /// person predicates, then reloads it so readiness observes a loaded value.
+///
+/// The predicate source lives in an ungranted view. ClickHouse lets any user
+/// with `dictGet` run `SHOW CREATE DICTIONARY`, so putting the restrictions in
+/// the dictionary's `SOURCE` would print their literals; the dictionary now
+/// names the view and the reader has no privilege that can inspect it.
 async fn ensure_person_pass(
     admin: &Client,
     ch_project_id: &str,
@@ -745,13 +866,27 @@ async fn ensure_person_pass(
     let source = person_pass_source(ch_project_id, normalized)?;
     admin
         .query(&format!(
+            "CREATE OR REPLACE VIEW {}.{} AS {}",
+            ident(surface),
+            ident(PERSON_PASS_SOURCE_VIEW),
+            source
+        ))
+        .execute()
+        .await?;
+    let query = format!(
+        "SELECT person, allowed FROM {}.{}",
+        ident(surface),
+        ident(PERSON_PASS_SOURCE_VIEW)
+    );
+    admin
+        .query(&format!(
             "CREATE OR REPLACE DICTIONARY {}.person_pass \
              (person String, allowed UInt8) PRIMARY KEY person \
              SOURCE(CLICKHOUSE(QUERY {})) \
              LIFETIME(MIN {PERSON_PASS_LIFETIME_MIN} MAX {PERSON_PASS_LIFETIME_MAX}) \
              LAYOUT(COMPLEX_KEY_HASHED())",
             ident(surface),
-            literal(&source)
+            literal(&query)
         ))
         .execute()
         .await?;
@@ -813,78 +948,46 @@ async fn apply_grants(
     normalized: &Normalized,
 ) -> Result<()> {
     let user = ident(surface);
-    // Table- and database-wide SELECT grants, role membership and dictionary
-    // grants are cleared first: a column grant does not override a wider one, so
-    // the exact column list below is only the reader's surface if nothing
-    // broader survives.
+    // `REVOKE ALL ON *.*` removes every explicit privilege, including a wider
+    // table, column, dictionary or source grant an administrator may have
+    // added. It is the only form that does not leave a broader privilege next
+    // to the exact grants below (and ClickHouse accepts it when nothing is
+    // held).
     admin
-        .query(&format!("REVOKE SELECT ON *.* FROM {user}"))
+        .query(&format!("REVOKE ALL ON *.* FROM {user}"))
         .execute()
         .await?;
-    admin
-        .query(&format!("REVOKE SELECT ON system.* FROM {user}"))
-        .execute()
-        .await?;
-    admin
-        .query(&format!("REVOKE SELECT ON {DATABASE}.* FROM {user}"))
-        .execute()
-        .await?;
-    // The shared role is never granted to a surface reader; the revoke makes a
-    // hand-added membership visible as drift this call removes. The role may not
-    // exist on a cluster that never provisioned a project reader, so make the
-    // revoke target exist first.
-    let role = crate::ROLE;
-    admin
-        .query(&format!("CREATE ROLE IF NOT EXISTS {role}"))
-        .execute()
-        .await?;
-    admin
-        .query(&format!("REVOKE {role} FROM {user}"))
-        .execute()
-        .await?;
-    for table in crate::turmeric_tables(admin).await? {
-        admin
-            .query(&format!(
-                "REVOKE SELECT ON {DATABASE}.{} FROM {user}",
-                ident(&table)
-            ))
-            .execute()
-            .await?;
-    }
-    // Identity dictionaries are grant-checked even inside a row policy, so the
-    // project dictionary and the surface's own membership dictionary are
-    // granted below. Every other dictionary stays unreadable and unprobeable.
-    #[derive(clickhouse::Row, serde::Deserialize)]
-    struct DictionaryName {
-        name: String,
-    }
-    let dictionaries: Vec<DictionaryName> = admin
-        .query("SELECT name FROM system.dictionaries WHERE database = ?")
-        .bind(DATABASE)
+    let roles: Vec<RoleGrant> = admin
+        .query(
+            "SELECT granted_role_name FROM system.role_grants \
+             WHERE user_name = ? AND role_name IS NULL ORDER BY granted_role_name",
+        )
+        .bind(surface)
         .fetch_all()
         .await?;
-    for dictionary in dictionaries {
+    for role in roles {
         admin
-            .query(&format!(
-                "REVOKE SELECT, dictGet ON {DATABASE}.{} FROM {user}",
-                ident(&dictionary.name)
-            ))
+            .query(&format!("REVOKE {} FROM {user}", ident(&role.granted_role_name)))
             .execute()
             .await?;
     }
-    // Source functions would reach outside `turmeric.*` regardless of row
-    // policies. Revoking an unheld privilege succeeds, so this is safe on every
-    // provision. These are the source privilege names ClickHouse accepts in
-    // REVOKE; `remoteSecure` and `mongodb` are not privilege tokens (the
-    // former rides the `remote` privilege), so naming them would be a syntax
-    // error.
-    for function in [
-        "remote", "url", "file", "s3", "postgres", "mysql", "jdbc", "odbc",
-    ] {
-        admin
-            .query(&format!("REVOKE {function} ON *.* FROM {user}"))
-            .execute()
-            .await?;
+    admin
+        .query(&format!("ALTER USER {user} DEFAULT ROLE NONE"))
+        .execute()
+        .await?;
+    let leftovers: Vec<GrantState> = admin
+        .query(
+            "SELECT access_type, database, table, column, is_partial_revoke, grant_option \
+             FROM system.grants WHERE user_name = ? ORDER BY access_type, database, table, column",
+        )
+        .bind(surface)
+        .fetch_all()
+        .await?;
+    if let Some(first) = leftovers.first() {
+        return Err(Error::UnsupportedRestriction(format!(
+            "cannot reset an existing ClickHouse privilege on {surface}: {}",
+            first.access_type
+        )));
     }
 
     let columns = granted_event_columns(surface, normalized)
@@ -921,23 +1024,9 @@ async fn apply_grants(
     Ok(())
 }
 
-/// Ensures the per-project quota (one bucket, no key, the same limits as the
-/// shared role quota), grants it to the project reader and every surface
-/// reader of that project, and removes surfaced readers from the shared role
-/// quota so the project allowance is one bucket rather than one per user.
-async fn assign_project_quota(admin: &Client, project: &Project, limits: Limits) -> Result<()> {
-    let quota = ident(&project_quota_name(&project.ch_project_id));
-    let definition = format!(
-        "FOR INTERVAL {QUOTA_INTERVAL_SECS} SECOND \
-         MAX read_rows = {}, read_bytes = {}, query_selects = {}",
-        limits.quota_max_read_rows, limits.quota_max_read_bytes, limits.quota_max_query_selects,
-    );
-    for statement in [
-        format!("CREATE QUOTA IF NOT EXISTS {quota} {definition}"),
-        format!("ALTER QUOTA {quota} {definition}"),
-    ] {
-        admin.query(&statement).execute().await?;
-    }
+/// The project reader and every surface user of one project: the grantees of
+/// the project's single quota bucket.
+async fn project_quota_grantees(admin: &Client, project: &Project) -> Result<Vec<String>> {
     #[derive(clickhouse::Row, serde::Deserialize)]
     struct UserName {
         name: String,
@@ -950,7 +1039,7 @@ async fn assign_project_quota(admin: &Client, project: &Project, limits: Limits)
         ))
         .fetch_all()
         .await?;
-    let mut grantees: Vec<String> = surfaces.iter().map(|row| row.name.clone()).collect();
+    let mut grantees: Vec<String> = surfaces.into_iter().map(|row| row.name).collect();
     let reader = user_name(&project.ch_project_id)?;
     if count(
         admin,
@@ -960,7 +1049,25 @@ async fn assign_project_quota(admin: &Client, project: &Project, limits: Limits)
     .await?
         > 0
     {
-        grantees.insert(0, reader);
+        grantees.push(reader);
+    }
+    grantees.sort();
+    grantees.dedup();
+    Ok(grantees)
+}
+
+/// Replaces a quota's grantee list only when it differs. `ALTER QUOTA ... TO`
+/// preserves the interval counters (verified on the pinned server), but an
+/// unchanged list does not need the transition either.
+async fn set_quota_grantees(admin: &Client, quota: &str, grantees: &[String]) -> Result<()> {
+    let current: BTreeSet<String> = quota_apply_to(admin, quota)
+        .await?
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    let wanted: BTreeSet<&str> = grantees.iter().map(String::as_str).collect();
+    if current.iter().map(String::as_str).eq(wanted.iter().copied()) {
+        return Ok(());
     }
     let list = if grantees.is_empty() {
         "NONE".to_owned()
@@ -972,14 +1079,50 @@ async fn assign_project_quota(admin: &Client, project: &Project, limits: Limits)
             .join(", ")
     };
     admin
-        .query(&format!("ALTER QUOTA {quota} TO {list}"))
+        .query(&format!("ALTER QUOTA {} TO {list}", ident(quota)))
         .execute()
         .await?;
+    Ok(())
+}
+
+/// Ensures the per-project quota (one bucket, no key, the same limits as the
+/// shared role quota), grants it to the project reader and every surface
+/// reader of that project, and removes surfaced readers from the shared role
+/// quota so the project allowance is one bucket rather than one per user.
+async fn assign_project_quota(admin: &Client, project: &Project, limits: Limits) -> Result<()> {
+    let quota = project_quota_name(&project.ch_project_id);
+    let definition = format!(
+        "FOR INTERVAL {QUOTA_INTERVAL_SECS} SECOND \
+         MAX read_rows = {}, read_bytes = {}, query_selects = {}",
+        limits.quota_max_read_rows, limits.quota_max_read_bytes, limits.quota_max_query_selects,
+    );
+    for statement in [
+        format!("CREATE QUOTA IF NOT EXISTS {} {definition}", ident(&quota)),
+        format!("ALTER QUOTA {} {definition}", ident(&quota)),
+    ] {
+        admin.query(&statement).execute().await?;
+    }
+    let grantees = project_quota_grantees(admin, project).await?;
+    set_quota_grantees(admin, &quota, &grantees).await?;
     // The shared role quota must stop charging a project that now has its own
     // bucket; otherwise its readers would carry two independent allowances.
     assign_quota(admin).await?;
     Ok(())
 }
+
+/// Rebuilds a project's quota grantees without touching a quota that does not
+/// exist: deprovision and failure paths never create or reset accounting.
+async fn refresh_project_quota_grantees(admin: &Client, project: &Project) -> Result<()> {
+    let quota = project_quota_name(&project.ch_project_id);
+    if quota_apply_to(admin, &quota).await?.is_none() {
+        return Ok(());
+    }
+    let grantees = project_quota_grantees(admin, project).await?;
+    set_quota_grantees(admin, &quota, &grantees).await?;
+    assign_quota(admin).await?;
+    Ok(())
+}
+
 /// Keeps a project's reader on its restricted-surface quota when that quota
 /// exists, so project provisioning and deprovisioning do not leave the reader
 /// either unaccounted or with a second allowance. A no-op for a project that
@@ -988,16 +1131,7 @@ pub(crate) async fn assign_project_quota_if_present(
     admin: &Client,
     project: &Project,
 ) -> Result<()> {
-    let exists = count(
-        admin,
-        "SELECT count() AS rows FROM system.quotas WHERE name = ?",
-        &[&project_quota_name(&project.ch_project_id)],
-    )
-    .await?;
-    if exists == 0 {
-        return Ok(());
-    }
-    assign_project_quota(admin, project, Limits::default()).await
+    refresh_project_quota_grantees(admin, project).await
 }
 
 /// Provisions (or re-asserts) the closed restricted surface for one effective
@@ -1023,6 +1157,11 @@ pub async fn ensure_restricted_with_limits(
     access: &EffectiveAccess,
     limits: Limits,
 ) -> Result<Option<Credentials>> {
+    if access.project_id != project.id {
+        return Err(Error::UnsupportedRestriction(
+            "effective access belongs to another project".to_owned(),
+        ));
+    }
     let restrictions = restricted_scope(access)?;
     let normalized = Normalized::new(restrictions)?;
     let (surface, _digest) = normalized.identity(&project.ch_project_id)?;
@@ -1088,7 +1227,7 @@ pub async fn ensure_restricted_with_limits(
                     error = %cleanup,
                     "failed to roll back a partially created ClickHouse user"
                 );
-            } else if let Err(cleanup) = assign_project_quota(admin, project, limits).await {
+            } else if let Err(cleanup) = assign_project_quota_if_present(admin, project).await {
                 tracing::warn!(
                     event = "chaccess.restricted.rollback_failed",
                     surface = %surface,
@@ -1113,6 +1252,56 @@ pub async fn ensure_restricted_with_limits(
     }))
 }
 
+type GrantKey = (String, Option<String>, Option<String>, Option<String>);
+
+/// The exactly closed explicit-grant set of a surface reader: column-level
+/// event reads, the four definition mirrors, the surface view, and only the
+/// two dictionary `dictGet` privileges its row policy and surface need.
+fn expected_grants(
+    ch_project_id: &str,
+    surface: &str,
+    normalized: &Normalized,
+) -> BTreeSet<GrantKey> {
+    let mut grants = BTreeSet::new();
+    for column in granted_event_columns(surface, normalized) {
+        grants.insert((
+            "SELECT".to_owned(),
+            Some(DATABASE.to_owned()),
+            Some("events".to_owned()),
+            Some(column),
+        ));
+    }
+    for mirror in MIRRORS {
+        grants.insert((
+            "SELECT".to_owned(),
+            Some(DATABASE.to_owned()),
+            Some(mirror.to_owned()),
+            None,
+        ));
+    }
+    grants.insert((
+        "SELECT".to_owned(),
+        Some(surface.to_owned()),
+        Some("events".to_owned()),
+        None,
+    ));
+    grants.insert((
+        "dictGet".to_owned(),
+        Some(DATABASE.to_owned()),
+        Some(identity_dictionary_name(ch_project_id)),
+        None,
+    ));
+    if !normalized.person_predicates().is_empty() {
+        grants.insert((
+            "dictGet".to_owned(),
+            Some(surface.to_owned()),
+            Some("person_pass".to_owned()),
+            None,
+        ));
+    }
+    grants
+}
+
 /// Verifies that the surface for `access` is fully provisioned and returns its
 /// closed descriptor. `None` means some object, policy, dictionary or grant is
 /// missing or stale: native DDL is not atomic, so nothing is published as ready
@@ -1122,6 +1311,11 @@ pub async fn restricted_descriptor(
     project: &Project,
     access: &EffectiveAccess,
 ) -> Result<Option<RestrictedDescriptor>> {
+    if access.project_id != project.id {
+        return Err(Error::UnsupportedRestriction(
+            "effective access belongs to another project".to_owned(),
+        ));
+    }
     let restrictions = restricted_scope(access)?;
     let normalized = Normalized::new(restrictions)?;
     let (surface, digest) = normalized.identity(&project.ch_project_id)?;
@@ -1135,21 +1329,30 @@ pub async fn restricted_descriptor(
     {
         return Ok(None);
     }
-    let view = count(
+    #[derive(clickhouse::Row, serde::Deserialize)]
+    struct ViewState {
+        as_select: String,
+    }
+    let expected_view = formatted_query(
         admin,
-        "SELECT count() AS rows FROM system.tables \
-         WHERE database = ? AND name = 'events' AND engine = 'View'",
-        &[&surface],
+        &format!(
+            "SELECT {} FROM {DATABASE}.events WHERE project_id = {}",
+            surface_projection(&surface, &normalized),
+            literal(&project.ch_project_id)
+        ),
     )
     .await?;
-    let view_columns = count(
-        admin,
-        "SELECT count() AS rows FROM system.columns WHERE database = ? AND table = 'events'",
-        &[&surface],
-    )
-    .await?;
-    if view == 0 || view_columns != (ColumnSelector::ALL.len() + 1) as u64 {
-        return Ok(None);
+    let view: Option<ViewState> = admin
+        .query(
+            "SELECT as_select FROM system.tables \
+             WHERE database = ? AND name = 'events' AND engine = 'View'",
+        )
+        .bind(&surface)
+        .fetch_optional()
+        .await?;
+    match view {
+        Some(view) if view.as_select == expected_view => {}
+        _ => return Ok(None),
     }
     for (person, hidden) in [
         (false, normalized.event_keys()),
@@ -1169,7 +1372,7 @@ pub async fn restricted_descriptor(
         );
         let state: Option<ColumnState> = admin
             .query(
-                "SELECT default_kind, comment FROM system.columns \
+                "SELECT default_kind, default_expression, comment FROM system.columns \
                  WHERE database = ? AND table = 'events' AND name = ?",
             )
             .bind(DATABASE)
@@ -1179,34 +1382,51 @@ pub async fn restricted_descriptor(
         match state {
             Some(state)
                 if state.default_kind == "MATERIALIZED"
+                    && state.default_expression == expression
                     && state.comment == sanitizer_comment(&surface, &expression) => {}
             _ => return Ok(None),
         }
     }
+    let events_filter = formatted_where(
+        admin,
+        &events_policy_using(&project.ch_project_id, &surface, &normalized)?,
+    )
+    .await?;
+    let mirror_filter = formatted_where(
+        admin,
+        &format!("project_id = {}", literal(&project.ch_project_id)),
+    )
+    .await?;
     let policies: Vec<PolicyState> = admin
         .query(
-            "SELECT table, apply_to_list FROM system.row_policies \
+            "SELECT table, select_filter, apply_to_list FROM system.row_policies \
              WHERE database = ? AND short_name = ?",
         )
         .bind(DATABASE)
         .bind(&surface)
         .fetch_all()
         .await?;
-    let mut policy_tables: Vec<&str> = policies
-        .iter()
-        .filter(|policy| {
-            policy
-                .apply_to_list
-                .iter()
-                .any(|grantee| grantee == &surface)
-        })
-        .map(|policy| policy.table.as_str())
-        .collect();
-    policy_tables.sort_unstable();
-    let mut expected = MIRRORS.to_vec();
-    expected.push("events");
-    expected.sort_unstable();
-    if policy_tables != expected {
+    if policies.len() != MIRRORS.len() + 1 {
+        return Ok(None);
+    }
+    let mut policy_tables = BTreeSet::new();
+    for policy in &policies {
+        if policy.apply_to_list.len() != 1 || policy.apply_to_list[0] != surface {
+            return Ok(None);
+        }
+        let expected = if policy.table == "events" {
+            &events_filter
+        } else if MIRRORS.contains(&policy.table.as_str()) {
+            &mirror_filter
+        } else {
+            return Ok(None);
+        };
+        if &policy.select_filter != expected {
+            return Ok(None);
+        }
+        policy_tables.insert(policy.table.as_str());
+    }
+    if policy_tables.len() != MIRRORS.len() + 1 {
         return Ok(None);
     }
     if !normalized.person_predicates().is_empty() {
@@ -1222,41 +1442,93 @@ pub async fn restricted_descriptor(
             Some(state) if state.status == "LOADED" => {}
             _ => return Ok(None),
         }
+        let expected_source = formatted_query(
+            admin,
+            &person_pass_source(&project.ch_project_id, &normalized)?,
+        )
+        .await?;
+        let source_view: Option<ViewState> = admin
+            .query(
+                "SELECT as_select FROM system.tables \
+                 WHERE database = ? AND name = ? AND engine = 'View'",
+            )
+            .bind(&surface)
+            .bind(PERSON_PASS_SOURCE_VIEW)
+            .fetch_optional()
+            .await?;
+        match source_view {
+            Some(view) if view.as_select == expected_source => {}
+            _ => return Ok(None),
+        }
     }
-    // The reader must hold the view and dictionary grants and must not hold a
-    // broader table- or database-wide privilege.
-    let broad = count(
+    let expected = expected_grants(&project.ch_project_id, &surface, &normalized);
+    let actual: Vec<GrantState> = admin
+        .query(
+            "SELECT access_type, database, table, column, is_partial_revoke, grant_option \
+             FROM system.grants WHERE user_name = ?",
+        )
+        .bind(&surface)
+        .fetch_all()
+        .await?;
+    if actual.len() != expected.len() {
+        return Ok(None);
+    }
+    let mut actual_grants = BTreeSet::new();
+    for grant in actual {
+        if grant.is_partial_revoke != 0 || grant.grant_option != 0 {
+            return Ok(None);
+        }
+        actual_grants.insert((grant.access_type, grant.database, grant.table, grant.column));
+    }
+    if actual_grants != expected {
+        return Ok(None);
+    }
+    if count(
         admin,
-        "SELECT count() AS rows FROM system.grants WHERE user_name = ? \
-         AND access_type = 'SELECT' AND is_partial_revoke = 0 \
-         AND (database IS NULL OR (database = ? AND table IS NULL))",
-        &[&surface, DATABASE],
+        "SELECT count() AS rows FROM system.role_grants \
+         WHERE user_name = ? AND role_name IS NULL",
+        &[&surface],
     )
-    .await?;
-    let view_grant = count(
-        admin,
-        "SELECT count() AS rows FROM system.grants WHERE user_name = ? \
-         AND access_type = 'SELECT' AND database = ? AND table = 'events'",
-        &[&surface, &surface],
-    )
-    .await?;
-    let identity_grant = count(
-        admin,
-        "SELECT count() AS rows FROM system.grants WHERE user_name = ? \
-         AND access_type = 'dictGet' AND database = ? AND table = ?",
-        &[
-            &surface,
-            DATABASE,
-            &identity_dictionary_name(&project.ch_project_id),
-        ],
-    )
-    .await?;
-    if broad > 0 || view_grant == 0 || identity_grant == 0 {
+    .await?
+        != 0
+    {
+        return Ok(None);
+    }
+    let profile: Vec<ProfileElement> = admin
+        .query(
+            "SELECT profile_name, role_name, setting_name, inherit_profile \
+             FROM system.settings_profile_elements WHERE user_name = ?",
+        )
+        .bind(&surface)
+        .fetch_all()
+        .await?;
+    match profile.as_slice() {
+        [element]
+            if element.profile_name.is_none()
+                && element.role_name.is_none()
+                && element.setting_name.is_none()
+                && element.inherit_profile.as_deref() == Some(PROFILE) => {}
+        _ => return Ok(None),
+    }
+    let project_grantees =
+        quota_apply_to(admin, &project_quota_name(&project.ch_project_id)).await?;
+    if !project_grantees
+        .as_ref()
+        .is_some_and(|list| list.iter().any(|grantee| grantee == &surface))
+    {
+        return Ok(None);
+    }
+    let shared_grantees = quota_apply_to(admin, crate::QUOTA).await?;
+    if shared_grantees
+        .as_ref()
+        .is_some_and(|list| list.iter().any(|grantee| grantee == &surface))
+    {
         return Ok(None);
     }
 
     Ok(Some(RestrictedDescriptor {
         project: project.ch_project_id.clone(),
+        project_id: project.id,
         user: surface.clone(),
         authority_id: access.authority.id.clone(),
         authority_revision: access.authority.revision,
@@ -1267,9 +1539,10 @@ pub async fn restricted_descriptor(
 }
 
 /// Drops the surface for one restriction set: the user, its row policies, the
-/// `person_pass` dictionary, the surface database, and the sanitizer columns
-/// only this surface used. Idempotent. The per-project quota object stays; its
-/// grantee list is rebuilt from the surfaces that remain.
+/// `person_pass` dictionary and source view, the surface database, and the
+/// sanitizer columns only this surface used. Idempotent. An existing project
+/// quota stays and its grantee list is rebuilt; a never-provisioned surface
+/// creates no quota and does not move the reader's accounting.
 pub async fn deprovision_restricted(
     admin: &Client,
     project: &Project,
@@ -1311,7 +1584,7 @@ pub async fn deprovision_restricted(
             .execute()
             .await?;
     }
-    assign_project_quota(admin, project, Limits::default()).await?;
+    assign_project_quota_if_present(admin, project).await?;
     tracing::info!(
         event = "chaccess.restricted.deprovisioned",
         surface = %surface,
