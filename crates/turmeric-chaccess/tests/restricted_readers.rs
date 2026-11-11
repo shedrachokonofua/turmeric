@@ -141,10 +141,42 @@ struct ColumnName {
     name: String,
 }
 
-/// The suite provisions and drops surfaces repeatedly. Clear sanitizer columns
-/// and fixture materialized aliases left by an earlier run so the metadata
-/// assertions observe only this run's fresh, dictionary-backed expressions.
+/// The suite provisions and drops surfaces repeatedly. Reset leftovers from an
+/// earlier run first: they count against hard caps and their materialized
+/// expressions would pollute the metadata assertions.
 async fn drop_sanitizer_columns(admin: &Client) {
+    #[derive(clickhouse::Row, Deserialize)]
+    struct PolicyName {
+        database: String,
+        table: String,
+        short_name: String,
+    }
+    let policies: Vec<PolicyName> = admin
+        .query(
+            "SELECT database, table, short_name FROM system.row_policies \
+             WHERE startsWith(short_name, 'turmeric_r_')",
+        )
+        .fetch_all()
+        .await
+        .expect("restricted policies");
+    for policy in policies {
+        exec(
+            admin,
+            &format!(
+                "DROP POLICY IF EXISTS `{}` ON `{}`.`{}`",
+                policy.short_name, policy.database, policy.table
+            ),
+        )
+        .await;
+    }
+    let users: Vec<ColumnName> = admin
+        .query("SELECT name FROM system.users WHERE startsWith(name, 'turmeric_r_')")
+        .fetch_all()
+        .await
+        .expect("restricted users");
+    for user in users {
+        exec(admin, &format!("DROP USER IF EXISTS `{}`", user.name)).await;
+    }
     let names: Vec<ColumnName> = admin
         .query(
             "SELECT name FROM system.columns \
@@ -163,6 +195,14 @@ async fn drop_sanitizer_columns(admin: &Client) {
             ),
         )
         .await;
+    }
+    let databases: Vec<ColumnName> = admin
+        .query("SELECT name FROM system.databases WHERE startsWith(name, 'turmeric_r_')")
+        .fetch_all()
+        .await
+        .expect("restricted databases");
+    for database in databases {
+        exec(admin, &format!("DROP DATABASE IF EXISTS `{}`", database.name)).await;
     }
 }
 
