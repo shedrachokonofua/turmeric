@@ -1082,7 +1082,6 @@ struct SecretState {
 /// with `dictGet` run `SHOW CREATE DICTIONARY`, so putting the restrictions in
 /// the dictionary's `SOURCE` would print their literals; the dictionary now
 /// names the view and the reader has no privilege that can inspect it.
-
 async fn ensure_person_pass(
     admin: &Client,
     ch_project_id: &str,
