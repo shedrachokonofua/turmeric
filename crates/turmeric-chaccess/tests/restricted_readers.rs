@@ -66,7 +66,7 @@ fn instant(offset_seconds: i64) -> DateTime<Utc> {
 
 /// One fixture event, written the same way the store writes events (named
 /// JSON columns), plus the person snapshot the SDK snapshot would carry.
-#[derive(Serialize)]
+#[derive(Serialize, clickhouse::Row)]
 struct FixtureEvent {
     project_id: String,
     uuid: Uuid,
@@ -408,10 +408,7 @@ async fn restricted_readers() {
 
     // Definition mirrors: one row per project. They are not restricted values,
     // but the surface must expose only the authorized project's rows.
-    for (project_id, name) in [
-        (&a.ch_project_id, "def-a"),
-        (&b.ch_project_id, "def-b"),
-    ] {
+    for (project_id, name) in [(&a.ch_project_id, "def-a"), (&b.ch_project_id, "def-b")] {
         admin
             .query(
                 "INSERT INTO turmeric.virtual_events \
@@ -887,8 +884,14 @@ async fn restricted_readers() {
             "SELECT count() AS rows FROM turmeric.network",
             "network channel",
         ),
-        ("SELECT count() AS rows FROM turmeric.errors", "errors channel"),
-        ("SELECT count() AS rows FROM turmeric.vitals", "vitals channel"),
+        (
+            "SELECT count() AS rows FROM turmeric.errors",
+            "errors channel",
+        ),
+        (
+            "SELECT count() AS rows FROM turmeric.vitals",
+            "vitals channel",
+        ),
         (
             "SELECT count() AS rows FROM turmeric.replay_index",
             "replay index",
@@ -913,10 +916,7 @@ async fn restricted_readers() {
             ),
             "another project's dictionary",
         ),
-        (
-            "SELECT count() AS rows FROM system.query_log",
-            "query log",
-        ),
+        ("SELECT count() AS rows FROM system.query_log", "query log"),
         (
             "SELECT count() AS rows FROM system.processes",
             "process list",
@@ -953,33 +953,43 @@ async fn restricted_readers() {
     // Settings manipulation and write classes are refused outright.
     for (sql, what) in [
         (
-            &format!("SELECT count() AS rows FROM {surface_events} SETTINGS readonly = 0"),
-            "SETTINGS readonly",
+            format!("SELECT count() AS rows FROM {surface_events} SETTINGS readonly = 0"),
+            "SETTINGS readonly".to_owned(),
         ),
         (
-            &format!(
-                "SELECT count() AS rows FROM {surface_events} SETTINGS max_rows_to_read = 0"
-            ),
-            "SETTINGS max_rows_to_read",
+            format!("SELECT count() AS rows FROM {surface_events} SETTINGS max_rows_to_read = 0"),
+            "SETTINGS max_rows_to_read".to_owned(),
         ),
         (
-            "INSERT INTO turmeric.events (project_id) VALUES ('x')",
-            "INSERT",
+            "INSERT INTO turmeric.events (project_id) VALUES ('x')".to_owned(),
+            "INSERT".to_owned(),
         ),
-        ("ALTER TABLE turmeric.events DELETE WHERE 1", "ALTER DELETE"),
         (
-            "CREATE TABLE turmeric.restricted_pwn (x UInt8)",
-            "CREATE TABLE",
+            "ALTER TABLE turmeric.events DELETE WHERE 1".to_owned(),
+            "ALTER DELETE".to_owned(),
         ),
-        ("DROP TABLE turmeric.events", "DROP TABLE"),
-        ("CREATE USER restricted_pwn", "CREATE USER"),
         (
-            "GRANT SELECT ON turmeric.events TO turmeric_ro",
-            "GRANT without grant option",
+            "CREATE TABLE turmeric.restricted_pwn (x UInt8)".to_owned(),
+            "CREATE TABLE".to_owned(),
         ),
-        ("KILL QUERY WHERE 1", "KILL QUERY"),
+        (
+            "DROP TABLE turmeric.events".to_owned(),
+            "DROP TABLE".to_owned(),
+        ),
+        (
+            "CREATE USER restricted_pwn".to_owned(),
+            "CREATE USER".to_owned(),
+        ),
+        (
+            "GRANT SELECT ON turmeric.events TO turmeric_ro".to_owned(),
+            "GRANT without grant option".to_owned(),
+        ),
+        (
+            "KILL QUERY WHERE 1".to_owned(),
+            "KILL QUERY".to_owned(),
+        ),
     ] {
-        expect_err(&main_client, sql, what).await;
+        expect_err(&main_client, &sql, &what).await;
     }
     // The surface user holds no source grant, no system grant and no
     // database-wide grant.
