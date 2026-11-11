@@ -1386,11 +1386,23 @@ pub async fn restricted_descriptor(
             .fetch_optional()
             .await?;
         match state {
-            Some(state)
-                if state.default_kind == "MATERIALIZED"
-                    && state.default_expression == expression
-                    && state.comment == sanitizer_comment(&surface, &expression) => {}
-            _ => not_ready!("sanitizer"),
+            Some(state) => {
+                let expected_comment = sanitizer_comment(&surface, &expression);
+                if state.default_kind != "MATERIALIZED"
+                    || state.default_expression != expression
+                    || state.comment != expected_comment
+                {
+                    if std::env::var_os("TURMERIC_READINESS_DEBUG").is_some() {
+                        eprintln!("sanitizer expected: {expression:?}");
+                        eprintln!(
+                            "sanitizer actual:   {:?} kind={} comment={:?}",
+                            state.default_expression, state.default_kind, state.comment
+                        );
+                    }
+                    not_ready!("sanitizer")
+                }
+            }
+            None => not_ready!("sanitizer"),
         }
     }
     let events_filter = formatted_where(
