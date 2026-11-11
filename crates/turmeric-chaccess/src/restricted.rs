@@ -1317,6 +1317,14 @@ pub async fn restricted_descriptor(
     project: &Project,
     access: &EffectiveAccess,
 ) -> Result<Option<RestrictedDescriptor>> {
+    macro_rules! not_ready {
+        ($what:expr) => {{
+            if std::env::var_os("TURMERIC_READINESS_DEBUG").is_some() {
+                eprintln!("restricted descriptor not ready: {}", $what);
+            }
+            return Ok(None)
+        }};
+    }
     if access.project_id != project.id {
         return Err(Error::UnsupportedRestriction(
             "effective access belongs to another project".to_owned(),
@@ -1333,7 +1341,7 @@ pub async fn restricted_descriptor(
     .await?
         == 0
     {
-        return Ok(None);
+        not_ready!("user");
     }
     #[derive(clickhouse::Row, serde::Deserialize)]
     struct ViewState {
@@ -1358,7 +1366,7 @@ pub async fn restricted_descriptor(
         .await?;
     match view {
         Some(view) if view.as_select == expected_view => {}
-        _ => return Ok(None),
+        _ => not_ready!("view"),
     }
     for (person, hidden) in [
         (false, normalized.event_keys()),
@@ -1390,7 +1398,7 @@ pub async fn restricted_descriptor(
                 if state.default_kind == "MATERIALIZED"
                     && state.default_expression == expression
                     && state.comment == sanitizer_comment(&surface, &expression) => {}
-            _ => return Ok(None),
+            _ => not_ready!("sanitizer"),
         }
     }
     let events_filter = formatted_where(
@@ -1413,27 +1421,27 @@ pub async fn restricted_descriptor(
         .fetch_all()
         .await?;
     if policies.len() != MIRRORS.len() + 1 {
-        return Ok(None);
+        not_ready!("policy count");
     }
     let mut policy_tables = BTreeSet::new();
     for policy in &policies {
         if policy.apply_to_list.len() != 1 || policy.apply_to_list[0] != surface {
-            return Ok(None);
+            not_ready!("policy grantees");
         }
         let expected = if policy.table == "events" {
             &events_filter
         } else if MIRRORS.contains(&policy.table.as_str()) {
             &mirror_filter
         } else {
-            return Ok(None);
+            not_ready!("policy table")
         };
         if &policy.select_filter != expected {
-            return Ok(None);
+            not_ready!("policy filter");
         }
         policy_tables.insert(policy.table.as_str());
     }
     if policy_tables.len() != MIRRORS.len() + 1 {
-        return Ok(None);
+        not_ready!("policy uniqueness");
     }
     if !normalized.person_predicates().is_empty() {
         let dictionary: Option<DictionaryState> = admin
@@ -1446,7 +1454,7 @@ pub async fn restricted_descriptor(
             .await?;
         match dictionary {
             Some(state) if state.status == "LOADED" => {}
-            _ => return Ok(None),
+            _ => not_ready!("dictionary"),
         }
         let expected_source = formatted_query(
             admin,
@@ -1464,7 +1472,7 @@ pub async fn restricted_descriptor(
             .await?;
         match source_view {
             Some(view) if view.as_select == expected_source => {}
-            _ => return Ok(None),
+            _ => not_ready!("source view"),
         }
     }
     let expected = expected_grants(&project.ch_project_id, &surface, &normalized);
@@ -1477,17 +1485,17 @@ pub async fn restricted_descriptor(
         .fetch_all()
         .await?;
     if actual.len() != expected.len() {
-        return Ok(None);
+        not_ready!("grant count");
     }
     let mut actual_grants = BTreeSet::new();
     for grant in actual {
         if grant.is_partial_revoke != 0 || grant.grant_option != 0 {
-            return Ok(None);
+            not_ready!("grant flags");
         }
         actual_grants.insert((grant.access_type, grant.database, grant.table, grant.column));
     }
     if actual_grants != expected {
-        return Ok(None);
+        not_ready!("grant set");
     }
     if count(
         admin,
@@ -1498,7 +1506,7 @@ pub async fn restricted_descriptor(
     .await?
         != 0
     {
-        return Ok(None);
+        not_ready!("role");
     }
     let profile: Vec<ProfileElement> = admin
         .query(
@@ -1514,7 +1522,7 @@ pub async fn restricted_descriptor(
                 && element.role_name.is_none()
                 && element.setting_name.is_none()
                 && element.inherit_profile.as_deref() == Some(PROFILE) => {}
-        _ => return Ok(None),
+        _ => not_ready!("profile"),
     }
     let project_grantees =
         quota_apply_to(admin, &project_quota_name(&project.ch_project_id)).await?;
@@ -1522,14 +1530,14 @@ pub async fn restricted_descriptor(
         .as_ref()
         .is_some_and(|list| list.iter().any(|grantee| grantee == &surface))
     {
-        return Ok(None);
+        not_ready!("project quota");
     }
     let shared_grantees = quota_apply_to(admin, crate::QUOTA).await?;
     if shared_grantees
         .as_ref()
         .is_some_and(|list| list.iter().any(|grantee| grantee == &surface))
     {
-        return Ok(None);
+        not_ready!("shared quota");
     }
 
     Ok(Some(RestrictedDescriptor {
