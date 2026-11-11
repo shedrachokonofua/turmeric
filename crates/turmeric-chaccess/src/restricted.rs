@@ -1366,7 +1366,14 @@ pub async fn restricted_descriptor(
         .await?;
     match view {
         Some(view) if view.as_select == expected_view => {}
-        _ => not_ready!("view"),
+        Some(view) => {
+            if std::env::var_os("TURMERIC_READINESS_DEBUG").is_some() {
+                eprintln!("view expected: {expected_view:?}");
+                eprintln!("view actual:   {:?}", view.as_select);
+            }
+            not_ready!("view")
+        }
+        None => not_ready!("view"),
     }
     for (person, hidden) in [
         (false, normalized.event_keys()),
