@@ -530,6 +530,9 @@ fn person_pass_source(ch_project_id: &str, normalized: &Normalized) -> Result<St
              UNION DISTINCT \
              SELECT DISTINCT person_id AS person \
              FROM {DATABASE}.person_distinct_id FINAL WHERE {ids} \
+             UNION DISTINCT \
+             SELECT DISTINCT distinct_id AS person \
+             FROM {DATABASE}.events WHERE project_id = {project} \
          ) AS ids \
          LEFT JOIN ( \
              SELECT coalesce(i.person_id, e.distinct_id) AS person, \
@@ -539,10 +542,10 @@ fn person_pass_source(ch_project_id: &str, normalized: &Normalized) -> Result<St
                  SELECT distinct_id, person_id FROM {DATABASE}.person_distinct_id FINAL \
                  WHERE {ids} \
              ) AS i ON i.distinct_id = e.distinct_id \
-             WHERE e.project_id = {} AND e.person_properties != '{{}}' \
+             WHERE e.project_id = {project} AND e.person_properties != '{{}}' \
              GROUP BY person \
          ) AS profiles ON profiles.person = ids.person",
-        literal(ch_project_id)
+        project = literal(ch_project_id)
     ))
 }
 
