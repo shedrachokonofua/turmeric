@@ -1149,6 +1149,14 @@ async fn restricted_readers() {
     ] {
         expect_denied(&main_client, sql, what).await;
     }
+    // The fixture alias is an operator-created object, not provisioner state.
+    // Its expression names a hidden key, so remove it before asserting that the
+    // provisioner's own shared-table definition carries no key names.
+    exec(
+        &admin,
+        &format!("ALTER TABLE turmeric.events DROP COLUMN IF EXISTS {alias}"),
+    )
+    .await;
     // Catalogue probes are filtered, not refused: a restricted credential sees
     // no object it cannot read, so neither the protected tables nor another
     // project can be discovered.
