@@ -1489,9 +1489,13 @@ async fn restricted_readers() {
         "the re-created view is ready"
     );
     // Partial DDL failure: a conflicting object in the surface database makes
-    // provisioning fail; no user is published and nothing becomes ready.
+    // provisioning fail after the view exists but before the reader is created;
+    // no user is published and nothing becomes ready.
     let broken = Restrictions {
-        predicates: vec![number_lt("tier", 2.0)],
+        predicates: vec![
+            number_lt("tier", 2.0),
+            is_string(FilterSource::Person, "plan", "pro"),
+        ],
         ..Restrictions::default()
     };
     let broken_access = access(broken.clone(), "sha256:restricted-broken", 1);
@@ -1501,7 +1505,7 @@ async fn restricted_readers() {
     exec(&admin, &format!("CREATE DATABASE {broken_surface}")).await;
     exec(
         &admin,
-        &format!("CREATE TABLE {broken_surface}.events (x UInt8) ENGINE = Memory"),
+        &format!("CREATE TABLE {broken_surface}.person_pass (x UInt8) ENGINE = Memory"),
     )
     .await;
     assert!(
@@ -1542,8 +1546,8 @@ async fn restricted_readers() {
             &format!("SELECT count() AS rows FROM {broken_surface}.events"),
         )
         .await,
-        6,
-        "tier < 2 keeps the numeric tier-1 rows only"
+        4,
+        "tier < 2 intersects with the latest profile's plan"
     );
 
     // ------------------------------------------------------------------
