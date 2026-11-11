@@ -872,20 +872,13 @@ async fn ensure_hidden_keys(admin: &Client, surface: &str, normalized: &Normaliz
         .query(&format!(
             "CREATE TABLE IF NOT EXISTS {}.{} \
              (namespace String, key String, hidden UInt8) \
-             ENGINE = MergeTree ORDER BY (namespace, key)",
+             ENGINE = ReplacingMergeTree ORDER BY (namespace, key)",
             ident(surface),
             ident(HIDDEN_KEY_ROWS)
         ))
         .execute()
         .await?;
-    admin
-        .query(&format!(
-            "TRUNCATE TABLE {}.{}",
-            ident(surface),
-            ident(HIDDEN_KEY_ROWS)
-        ))
-        .execute()
-        .await?;
+
     let values = rows
         .iter()
         .map(|(namespace, key)| format!("({}, {}, toUInt8(1))", literal(namespace), literal(key)))
@@ -900,7 +893,7 @@ async fn ensure_hidden_keys(admin: &Client, surface: &str, normalized: &Normaliz
         .execute()
         .await?;
     let source = format!(
-        "SELECT namespace, key, hidden FROM {}.{}",
+        "SELECT DISTINCT namespace, key, hidden FROM {}.{}",
         ident(surface),
         ident(HIDDEN_KEY_ROWS)
     );
@@ -1693,6 +1686,21 @@ pub async fn restricted_descriptor(
         match dictionary {
             Some(state) if state.status == "LOADED" => {}
             _ => not_ready!("hidden-key dictionary"),
+        }
+        let expected_rows =
+            (normalized.event_keys().len() + normalized.person_keys().len()) as u64;
+        let actual_rows = count(
+            admin,
+            &format!(
+                "SELECT count() AS rows FROM (SELECT DISTINCT namespace, key FROM {}.{})",
+                ident(&surface),
+                ident(HIDDEN_KEY_ROWS)
+            ),
+            &[],
+        )
+        .await?;
+        if actual_rows != expected_rows {
+            not_ready!("hidden-key rows");
         }
     }
     for (person, hidden) in [
