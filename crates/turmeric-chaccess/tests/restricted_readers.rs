@@ -1365,14 +1365,14 @@ async fn restricted_readers() {
         .await,
         9
     );
+    let sessions = count(
+        &a_reader_client,
+        "SELECT count() AS rows FROM turmeric.sessions",
+    )
+    .await;
     assert!(
-        count(
-            &a_reader_client,
-            "SELECT count() AS rows FROM turmeric.sessions"
-        )
-        .await
-            >= 9,
-        "the project reader keeps its aggregate routes"
+        sessions >= 9,
+        "the project reader keeps its aggregate routes: {sessions}"
     );
 
     assert_eq!(
