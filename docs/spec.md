@@ -2406,6 +2406,12 @@ JetStream stores under `e2e/benchmark-results/runtime` on success and failure.
 It runs in a separate stage after check/test jobs, with the inherited DAG
 `needs` cleared, so parallel e2e and compilation do not compete with its latency
 measurement. This does not isolate it from other pipelines or host workloads.
+The job pins the benchmark process tree to four visible CPUs
+(`taskset -c 0-3`). The Kubernetes pod reports the host's 16 CPUs while its
+cgroup quota is three cores; without the pin, Go and Rust size their worker
+pools to 16. The accepted baseline below used four visible logical CPUs under
+a three-core quota. The pin changes neither the quota nor the workload or
+target, and `report.json` records `environment.cpuAffinity`.
 The storage benchmark and its single-node service setup remain unchanged.
 
 The centralized workload is 200 batches of 100 synthetic events plus one mapped

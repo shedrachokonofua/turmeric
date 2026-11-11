@@ -203,12 +203,15 @@ test("runtime budgets retain real-service evidence independently of storage e2e"
   // JetStream bursts on the shared host at once.
   expect(job.resource_group).toBe("runtime-budget");
   // The runner default is 2 CPU and the container cannot see that quota, so
-  // the benchmark must state the three-core envelope it measures.
+  // the benchmark must state the three-core envelope it measures. The pod
+  // still sees the host's 16 CPUs; pinning to four visible CPUs matches the
+  // accepted sandbox and keeps Go/Rust worker pools out of CFS throttling.
   expect(job.variables.KUBERNETES_CPU_REQUEST).toBe("3");
   expect(job.variables.KUBERNETES_CPU_LIMIT).toBe("3");
+  expect(job.variables.TASKSET_CPUS).toBe("0-3");
   expect(job.script).toContain("cargo build --release --locked -p turmeric");
   expect(job.script).toContain("cd e2e && bun install --frozen-lockfile");
-  expect(job.script).toContain("bun run runtime-budget.ts");
+  expect(job.script).toContain('taskset -c "$TASKSET_CPUS" bun run runtime-budget.ts');
   // Flush the release build and the e2e install before the burst.
   expect(job.script.filter((step: string) => step === "sync")).toHaveLength(2);
 });
