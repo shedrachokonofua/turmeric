@@ -589,8 +589,8 @@ fn surface_projection(surface: &str, normalized: &Normalized) -> String {
                 columns.push(format!("NULL AS {name}"));
             } else {
                 columns.push(format!(
-                    "CAST(NULL AS Nullable({})) AS {name}",
-                    column_type(selector)
+                    "CAST(NULL, {}) AS {name}",
+                    literal(&format!("Nullable({})", column_type(selector)))
                 ));
             }
             continue;
