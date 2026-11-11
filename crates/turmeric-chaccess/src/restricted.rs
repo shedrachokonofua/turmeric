@@ -578,11 +578,8 @@ fn person_pass_source(ch_project_id: &str, normalized: &Normalized) -> Result<St
              WHERE e.project_id = {project} AND e.person_properties != '{{}}' \
              GROUP BY person \
          ) AS profiles ON profiles.person = ids.person",
-        identity = turmeric_protocol::identity::resolution_sql(
-            ch_project_id,
-            "e.distinct_id"
-        )
-        .map_err(|error| Error::UnsupportedRestriction(error.to_string()))?,
+        identity = turmeric_protocol::identity::resolution_sql(ch_project_id, "e.distinct_id")
+            .map_err(|error| Error::UnsupportedRestriction(error.to_string()))?,
         project = literal(ch_project_id)
     ))
 }
@@ -820,13 +817,14 @@ async fn quota_apply_to(admin: &Client, name: &str) -> Result<Option<Vec<String>
 /// Creates or replaces the surface's ungranted hidden-key table and dictionary.
 /// The sanitizer expressions call this dictionary; the key names themselves
 /// are rows, never part of the shared table definition.
-async fn ensure_hidden_keys(
-    admin: &Client,
-    surface: &str,
-    normalized: &Normalized,
-) -> Result<()> {
+async fn ensure_hidden_keys(admin: &Client, surface: &str, normalized: &Normalized) -> Result<()> {
     let mut rows: Vec<(&str, &str)> = Vec::new();
-    rows.extend(normalized.event_keys().into_iter().map(|key| ("event", key)));
+    rows.extend(
+        normalized
+            .event_keys()
+            .into_iter()
+            .map(|key| ("event", key)),
+    );
     rows.extend(
         normalized
             .person_keys()
