@@ -212,6 +212,9 @@ test("runtime budgets retain real-service evidence independently of storage e2e"
   expect(job.script).toContain("cargo build --release --locked -p turmeric");
   expect(job.script).toContain("cd e2e && bun install --frozen-lockfile");
   expect(job.script).toContain('taskset -c "$TASKSET_CPUS" bun run runtime-budget.ts');
+  expect(job.script.filter((step: string) => step.includes("runtime-budget.ts"))).toEqual([
+    'taskset -c "$TASKSET_CPUS" bun run runtime-budget.ts',
+  ]);
   // Flush the release build and the e2e install before the burst.
   expect(job.script.filter((step: string) => step === "sync")).toHaveLength(2);
 });
