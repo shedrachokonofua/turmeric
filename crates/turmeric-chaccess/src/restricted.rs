@@ -741,17 +741,6 @@ async fn formatted_where(admin: &Client, expression: &str) -> Result<String> {
         .to_owned())
 }
 
-/// The server's canonical formatting of one `SELECT`, for comparing a stored
-/// view's `as_select` with the projection this revision builds.
-async fn formatted_query(admin: &Client, sql: &str) -> Result<String> {
-    Ok(admin
-        .query("SELECT formatQuery(?) AS query")
-        .bind(sql)
-        .fetch_one::<Formatted>()
-        .await?
-        .query)
-}
-
 /// The current grantee list of one quota, or `None` when it does not exist.
 async fn quota_apply_to(admin: &Client, name: &str) -> Result<Option<Vec<String>>> {
     let quota: Option<QuotaState> = admin
@@ -1347,15 +1336,11 @@ pub async fn restricted_descriptor(
     struct ViewState {
         as_select: String,
     }
-    let expected_view = formatted_query(
-        admin,
-        &format!(
-            "SELECT {} FROM {DATABASE}.events WHERE project_id = {}",
-            surface_projection(&surface, &normalized),
-            literal(&project.ch_project_id)
-        ),
-    )
-    .await?;
+    let expected_view = format!(
+        "SELECT {} FROM {DATABASE}.events WHERE project_id = {}",
+        surface_projection(&surface, &normalized),
+        literal(&project.ch_project_id)
+    );
     let view: Option<ViewState> = admin
         .query(
             "SELECT as_select FROM system.tables \
@@ -1463,11 +1448,7 @@ pub async fn restricted_descriptor(
             Some(state) if state.status == "LOADED" => {}
             _ => not_ready!("dictionary"),
         }
-        let expected_source = formatted_query(
-            admin,
-            &person_pass_source(&project.ch_project_id, &normalized)?,
-        )
-        .await?;
+        let expected_source = person_pass_source(&project.ch_project_id, &normalized)?;
         let source_view: Option<ViewState> = admin
             .query(
                 "SELECT as_select FROM system.tables \
