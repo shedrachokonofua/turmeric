@@ -875,11 +875,13 @@ async fn apply_grants(
     }
     // Source functions would reach outside `turmeric.*` regardless of row
     // policies. Revoking an unheld privilege succeeds, so this is safe on every
-    // provision.
-    // These are the source privilege names ClickHouse accepts in REVOKE;
-    // `remoteSecure` and `mongodb` are not privilege tokens (the former rides
-    // the `remote` privilege), so naming them would be a syntax error.
-    for function in ["remote", "url", "file", "s3", "postgres", "mysql", "jdbc", "odbc"] {
+    // provision. These are the source privilege names ClickHouse accepts in
+    // REVOKE; `remoteSecure` and `mongodb` are not privilege tokens (the
+    // former rides the `remote` privilege), so naming them would be a syntax
+    // error.
+    for function in [
+        "remote", "url", "file", "s3", "postgres", "mysql", "jdbc", "odbc",
+    ] {
         admin
             .query(&format!("REVOKE {function} ON *.* FROM {user}"))
             .execute()
