@@ -1192,21 +1192,11 @@ async fn assign_project_quota(admin: &Client, project: &Project, limits: Limits)
 /// exist: deprovision and failure paths never create or reset accounting.
 async fn refresh_project_quota_grantees(admin: &Client, project: &Project) -> Result<()> {
     let quota = project_quota_name(&project.ch_project_id);
-    let existing = quota_apply_to(admin, &quota).await?;
-    if existing.is_none() {
+    if quota_apply_to(admin, &quota).await?.is_none() {
         return Ok(());
     }
     let grantees = project_quota_grantees(admin, project).await?;
-    if std::env::var_os("TURMERIC_QUOTA_DEBUG").is_some() {
-        eprintln!("refresh {quota}: existing={existing:?} computed={grantees:?}");
-    }
     set_quota_grantees(admin, &quota, &grantees).await?;
-    if std::env::var_os("TURMERIC_QUOTA_DEBUG").is_some() {
-        eprintln!(
-            "refresh {quota}: after={:?}",
-            quota_apply_to(admin, &quota).await?
-        );
-    }
     assign_quota(admin).await?;
     Ok(())
 }

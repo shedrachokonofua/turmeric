@@ -405,21 +405,23 @@ async fn assign_quota(admin: &Client) -> Result<()> {
     // A per-project quota is named `turmeric_rq_<ch_project_id>`; the matching
     // project reader is `turmeric_ro_<ch_project_id>`. Those readers are
     // charged by their project bucket instead.
-    let surfaced: Vec<UserName> = admin
-        .query(
-            "SELECT concat(?, substring(name, length(?) + 1)) AS name \
-             FROM system.quotas WHERE startsWith(name, ?) ORDER BY name",
-        )
-        .bind(format!("{ROLE}_"))
-        .bind(crate::restricted::PROJECT_QUOTA_PREFIX)
+    let quotas: Vec<UserName> = admin
+        .query("SELECT name FROM system.quotas WHERE startsWith(name, ?) ORDER BY name")
         .bind(crate::restricted::PROJECT_QUOTA_PREFIX)
         .fetch_all()
         .await?;
-    let surfaced: std::collections::BTreeSet<&str> =
-        surfaced.iter().map(|user| user.name.as_str()).collect();
+    let surfaced: std::collections::BTreeSet<String> = quotas
+        .iter()
+        .filter_map(|quota| {
+            quota
+                .name
+                .strip_prefix(crate::restricted::PROJECT_QUOTA_PREFIX)
+                .map(|project| format!("{ROLE}_{project}"))
+        })
+        .collect();
     let wanted: std::collections::BTreeSet<String> = users
         .iter()
-        .filter(|user| !surfaced.contains(user.name.as_str()))
+        .filter(|user| !surfaced.contains(&user.name))
         .map(|user| user.name.clone())
         .collect();
     #[derive(clickhouse::Row, Deserialize)]
@@ -433,11 +435,7 @@ async fn assign_quota(admin: &Client) -> Result<()> {
         .await?
         .map(|quota| quota.apply_to_list.into_iter().collect())
         .unwrap_or_default();
-    if std::env::var_os("TURMERIC_QUOTA_DEBUG").is_some() {
-        eprintln!(
-            "shared: surfaced={surfaced:?} wanted={wanted:?} current={current:?}"
-        );
-    }
+
     if current == wanted {
         return Ok(());
     }
