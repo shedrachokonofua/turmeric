@@ -2645,9 +2645,10 @@ remains the M3 final graph above, with unchanged caps and measured bytes.
 Head `f35310b` measured the earlier envelopes on the four-logical-CPU,
 three-core-quota sandbox; the final split envelope was measured by three
 `ci_exec` runs at head `c84f8df` (the worst run is tabulated) and by MR
-`runtime-budget` job 53055 on the 16-logical-CPU i9-13900H runner (pipeline
-13645, head `6c145f7`). Each row is one mode of its report.json; the workload,
-p99 target and RSS cap are unchanged.
+`runtime-budget` jobs 53055 (pipeline 13645, head `6c145f7`) and 53086
+(pipeline 13648, head `478f3cb`) on the 16-logical-CPU i9-13900H runner. Each
+row is one mode of its report.json; the workload, p99 target and RSS cap are
+unchanged.
 
 | Envelope | Mode | p90 ms | p99 ms | `nr_throttled` | `throttled_usec` | Requests >=50 ms | Unexplained | Probe stalls >=50 ms |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
@@ -2659,6 +2660,8 @@ p99 target and RSS cap are unchanged.
 | Request path `0-2`, services `2` | OTLP on | 29.01 | 48.35 | 0 | 0 | 1 | 0 | 0 |
 | Request path `0-2`, services `2` (MR 53055) | OTLP off | 19.63 | 26.59 | 0 | 0 | 0 | 0 | 0 |
 | Request path `0-2`, services `2` (MR 53055) | OTLP on | 15.40 | 20.99 | 0 | 0 | 0 | 0 | 0 |
+| Request path `0-2`, services `2` (MR 53086) | OTLP off | 17.36 | 22.94 | 0 | 0 | 0 | 0 | 0 |
+| Request path `0-2`, services `2` (MR 53086) | OTLP on | 15.70 | 32.11 | 0 | 0 | 0 | 0 | 0 |
 
 All six `c84f8df` mode runs stayed at p90 21.6-34.3 ms and p99 29.3-49.4 ms
 with zero `nr_throttled`, zero `throttled_usec` and no probe overshoot. Two
@@ -2670,12 +2673,16 @@ table separates that path from the CPU-contention tail. The 250 ms p99,
 100 MiB RSS cap, workload, telemetry modes and failure semantics are
 unchanged.
 
-MR job 53055 ran with `cgroupCpuMax: null`, the derived job-cgroup `cpu.stat`
-path, affinity `0-2` for every role, NATS node, load generator and probe, and
-ClickHouse 0.63/0.42 CPU-seconds. Both modes had zero requests >=50 ms, zero
-probe stalls, zero unexplained and zero throttling. Earlier jobs 53040/53027
-at head `57c2a2b` on the same runner (all processes on `0-2`) measured p90
-21.3/23.9 and 23.1/26.6 ms with 1/4 requests >=50 ms and ClickHouse ~1.3
-CPU-seconds; those are the tail the split removes. The 250 ms p99, 100 MiB
-RSS cap, workload, telemetry modes and failure semantics are unchanged.
+MR jobs 53055 and 53086 ran on the same 16-logical-CPU i9-13900H runner with
+`cgroupCpuMax: null`, the derived job-cgroup `cpu.stat` path, and affinity
+`0-2` for every role, NATS node, load generator and probe. Job 53055 measured
+p90 19.63/15.40 ms, p99 26.59/20.99 ms and ClickHouse 0.63/0.42
+CPU-seconds; job 53086 measured p90 17.36/15.70 ms, p99 22.94/32.11 ms and
+ClickHouse 0.55/0.52 CPU-seconds. Both jobs had zero requests >=50 ms, zero
+probe stalls, zero unexplained and zero throttling in both modes. Earlier
+jobs 53040/53027 at head `57c2a2b` on the same runner (all processes on `0-2`)
+measured p90 21.3/23.9 and 23.1/26.6 ms with 1/4 requests >=50 ms and
+ClickHouse ~1.3 CPU-seconds; those are the tail the split removes. The 250 ms
+p99, 100 MiB RSS cap, workload, telemetry modes and failure semantics are
+unchanged.
 
