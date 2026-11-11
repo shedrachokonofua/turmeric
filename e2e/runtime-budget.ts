@@ -17,6 +17,26 @@ interface StreamInfo {
 }
 interface StoredMessage { message: { data: string; hdrs: string; seq: number } }
 interface ExportEvidence { metrics: number; traces: number; cacheHit: number; cacheMiss: number }
+interface CpuStatSnapshot { path: string; fields?: Record<string, number>; error?: string }
+interface CpuStatEvidence { path: string; error?: string; before?: Record<string, number>; after?: Record<string, number>; delta?: Record<string, number> }
+interface StallEvent { startedAtMs: number; endedAtMs: number; stallMs: number }
+interface RequestSample { latencyMs: number; startedAtMs: number; endedAtMs: number }
+type RequestAttribution = "cpu-throttled" | "scheduler-stall" | "unexplained";
+interface SlowRequest extends RequestSample { attribution: RequestAttribution; stalls: StallEvent[] }
+interface BurstEvidence {
+  startedAt: string;
+  endedAt: string;
+  durationMs: number;
+  cpuStat: CpuStatEvidence;
+  cpuSeconds: Record<string, number>;
+  natsCpuSeconds: number[];
+  loadCpuSeconds: number;
+  probeCpuSeconds: number;
+  throttled: boolean;
+  probe: { log: string; stalls: StallEvent[]; errors: string[] };
+  slowRequests: SlowRequest[];
+  unexplainedSlowRequests: number;
+}
 interface ModeEvidence {
   telemetry: boolean;
   rssMiB: Record<string, number>;
@@ -26,6 +46,7 @@ interface ModeEvidence {
   topology?: StreamInfo;
   after?: StreamInfo;
   throughput?: { batches: number; events: number; seconds: number; ingestCpuSeconds: number; eventsPerSecond: number; eventsPerCpuSecond: number; p99Ms: number; latenciesMs: number[] };
+  burst?: BurstEvidence;
   channelProof: { channel: string; sequence: number; batchId: string; headers: string }[];
 }
 function object(value: unknown): Record<string, unknown> {
@@ -44,6 +65,47 @@ function optionalCpuLimit(path: string): string | null {
 function cpuAffinity(): string | null {
   try { return /^Cpus_allowed_list:\s*(\S+)/m.exec(readFileSync("/proc/self/status", "utf8"))?.[1] ?? null; }
   catch { return null; }
+}
+
+function cpuStatCandidates(): string[] {
+  const paths = ["/sys/fs/cgroup/cpu.stat"];
+  try {
+    for (const line of readFileSync("/proc/self/cgroup", "utf8").split("\n")) {
+      const path = /^0::(.+)$/.exec(line)?.[1];
+      if (path && path !== "/") paths.push(`/sys/fs/cgroup${path}/cpu.stat`);
+    }
+  } catch { /* the namespace-root path is still attempted */ }
+  return [...new Set(paths)];
+}
+
+function cpuStatSnapshot(): CpuStatSnapshot {
+  const attempts: string[] = [];
+  for (const path of cpuStatCandidates()) {
+    try {
+      const fields: Record<string, number> = {};
+      for (const line of readFileSync(path, "utf8").split("\n")) {
+        const [key, value] = line.trim().split(/\s+/);
+        if (key && value !== undefined && Number.isFinite(Number(value))) fields[key] = Number(value);
+      }
+      if (Object.keys(fields).length) return { path, fields };
+      attempts.push(`${path}: no numeric fields`);
+    } catch (error) {
+      attempts.push(`${path}: ${(error as Error).message}`);
+    }
+  }
+  return { path: "/sys/fs/cgroup/cpu.stat", error: attempts.join("; ") };
+}
+
+function cpuStatEvidence(before: CpuStatSnapshot, after: CpuStatSnapshot): CpuStatEvidence {
+  if (before.fields && after.fields) {
+    const delta: Record<string, number> = {};
+    for (const key of new Set([...Object.keys(before.fields), ...Object.keys(after.fields)])) {
+      const from = before.fields[key], to = after.fields[key];
+      if (from !== undefined && to !== undefined) delta[key] = to - from;
+    }
+    return { path: before.path, before: before.fields, after: after.fields, delta };
+  }
+  return { path: before.path, error: after.error ?? before.error ?? "cpu.stat unavailable" };
 }
 
 const root = resolve(import.meta.dir, "..");
@@ -75,6 +137,24 @@ async function stop(child: ChildProcess) {
   child.once("exit", () => done());
   child.kill("SIGTERM"); const timer = setTimeout(() => child.kill("SIGKILL"), 5000);
   await exited; clearTimeout(timer);
+}
+function startProbe(name: string) {
+  const log = resolve(out, `${name}.log`);
+  const fd = openSync(log, "w");
+  const child = spawn(process.execPath, [resolve(import.meta.dir, "stall-probe.ts")], { stdio: ["ignore", fd, fd] });
+  closeSync(fd); children.push(child); return { child, log };
+}
+function readProbe(log: string): { stalls: StallEvent[]; errors: string[] } {
+  const stalls: StallEvent[] = [], errors: string[] = [];
+  for (const line of readFileSync(log, "utf8").split("\n")) {
+    if (!line) continue;
+    try {
+      const value = JSON.parse(line) as Partial<StallEvent>;
+      if (typeof value.startedAtMs === "number" && typeof value.endedAtMs === "number" && typeof value.stallMs === "number") stalls.push(value as StallEvent);
+      else errors.push(line);
+    } catch { errors.push(line); }
+  }
+  return { stalls, errors };
 }
 // Minimal NATS request/reply client. JetStream API responses, not HTTP 200,
 // establish the retained channel contents and quorum topology.
@@ -127,6 +207,8 @@ const sql = async (query: string) => {
 };
 const rss = (pid: number) => Number(readFileSync(`/proc/${pid}/status`, "utf8").match(/^VmRSS:\s+(\d+)/m)![1]) / 1024;
 const ticks = (pid: number) => { const f = readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1]!.split(" "); return Number(f[11]) + Number(f[12]); };
+const clockTicks = Number(execFileSync("getconf", ["CLK_TCK"], { encoding: "utf8" }));
+const nats: ChildProcess[] = [];
 let receiver: Server<undefined> | undefined;
 try {
   assert(process.env.TURMERIC_CLICKHOUSE_URL && process.env.TURMERIC_S3_ENDPOINT, "real storage service environment required");
@@ -136,7 +218,7 @@ try {
     writeFileSync(nodeConfig, JSON.stringify({ server_name: `budget-${i}`, host: "127.0.0.1", port: 4322 + i, http_port: 8322 + i,
       jetstream: { store_dir: store }, cluster: { name: "budget", host: "127.0.0.1", port: 6322 + i, advertise: `127.0.0.1:${6322 + i}`, pool_size: -1,
         routes: [0, 1, 2].filter(n => n !== i).map(n => `nats://127.0.0.1:${6322 + n}`) } }));
-    start(`nats-${i}`, "nats-server", ["-c", nodeConfig]);
+    nats.push(start(`nats-${i}`, "nats-server", ["-c", nodeConfig]));
   }
   await Promise.all([8322, 8323, 8324].map(port => poll(async () => (await fetch(`http://127.0.0.1:${port}/healthz?js-enabled-only=true`)).ok, Boolean)));
   await poll(() => jsRequest(4322, "$JS.API.INFO"), value => !value.error);
@@ -197,15 +279,16 @@ try {
     assert(upload.status === 204, `map upload ${upload.status}`);
     const ids: string[] = [];
     const column = readFileSync(resolve(root, "crates/turmeric-symbolicate/tests/fixtures/a/app.js"), "utf8").indexOf("checkout") + 1;
-    async function send(count: number) {
+    async function send(count: number): Promise<RequestSample> {
       const batch_id = randomUUID(); ids.push(batch_id); const ts = new Date().toISOString();
       const base = () => ({ uuid: randomUUID(), ts, session_id: session, distinct_id: "synthetic-runtime" });
       const body = JSON.stringify({ batch_id, sent_at: ts, attempt: 1, sdk: { name: "runtime-budget", version: "1" },
         events: Array.from({ length: count }, () => ({ ...base(), event: "runtime-budget", properties: {} })),
         errors: [{ ...base(), kind: "exception", type: "TypeError", message: "synthetic", args: [], release: "runtime", url: "https://app.test/", stack: [{ url: "https://app.test/assets/app.js", function: "checkout", line: 1, column }] }] });
-      const start = performance.now();
+      const startedAtMs = Date.now(), start = performance.now();
       const response = await fetch(`http://127.0.0.1:8181/_turmeric/e?t=${encodeURIComponent(token)}`, { method: "POST", headers: { Origin: "http://127.0.0.1:4173", "content-type": "application/json" }, body });
-      await response.text(); assert(response.status === 200, `ingest ${response.status}`); return performance.now() - start;
+      await response.text(); assert(response.status === 200, `ingest ${response.status}`);
+      return { latencyMs: performance.now() - start, startedAtMs, endedAtMs: Date.now() };
     }
     for (let i = 0; i < budgets.runtime.warmBatches; i++) await send(1);
     const mapped = await poll(() => sql(`SELECT count() FROM turmeric.errors WHERE session_id='${session}' AND symbolicated_stack LIKE '%"original":{%'`), value => Number(value) === budgets.runtime.warmBatches);
@@ -214,12 +297,42 @@ try {
     // prove the shared worker cache in telemetry-on mode; off uses the same path.
     if (telemetry) await poll(async () => received["turmeric-worker"], row => (row?.cacheHit ?? 0) > 0 && (row?.cacheMiss ?? 0) > 0);
     if (telemetry) mode.warmup.cache = structuredClone(received["turmeric-worker"]!);
-    const before = await info(); const cpuBefore = ticks(roles.ingest!.pid!); const started = performance.now();
-    const latencies: number[] = []; let next = 0;
-    await Promise.all(Array.from({ length: budgets.runtime.concurrency }, async () => { while (next++ < budgets.runtime.batches) latencies.push(await send(budgets.runtime.eventsPerBatch)); }));
+    const probe = startProbe(`${telemetry}-stall-probe`);
+    const before = await info();
+    const cpuStatBefore = cpuStatSnapshot();
+    const cpuBefore: Record<string, number> = {};
+    for (const [role, child] of Object.entries(roles)) cpuBefore[role] = ticks(child.pid!);
+    const natsCpuBefore = nats.map(child => ticks(child.pid!));
+    const loadCpuBefore = ticks(process.pid);
+    const probeCpuBefore = ticks(probe.child.pid!);
+    const startedAtMs = Date.now(), started = performance.now();
+    const requests: RequestSample[] = []; let next = 0;
+    await Promise.all(Array.from({ length: budgets.runtime.concurrency }, async () => { while (next++ < budgets.runtime.batches) requests.push(await send(budgets.runtime.eventsPerBatch)); }));
+    const endedAtMs = Date.now();
     const seconds = (performance.now() - started) / 1000;
-    const cpuSeconds = (ticks(roles.ingest!.pid!) - cpuBefore) / Number(execFileSync("getconf", ["CLK_TCK"], { encoding: "utf8" }));
-    latencies.sort((a, b) => a - b);
+    const cpuStat = cpuStatEvidence(cpuStatBefore, cpuStatSnapshot());
+    const roleCpuSeconds: Record<string, number> = {};
+    for (const [role, child] of Object.entries(roles)) roleCpuSeconds[role] = (ticks(child.pid!) - cpuBefore[role]!) / clockTicks;
+    const natsCpuSeconds = nats.map((child, i) => (ticks(child.pid!) - natsCpuBefore[i]!) / clockTicks);
+    const loadCpuSeconds = (ticks(process.pid) - loadCpuBefore) / clockTicks;
+    const probeCpuSeconds = (ticks(probe.child.pid!) - probeCpuBefore) / clockTicks;
+    // Let an in-flight 1 ms probe sleep wake and record its overshoot before
+    // SIGTERM: a throttled process cannot take the signal while descheduled.
+    await delay(500);
+    await stop(probe.child);
+    const probeEvidence = readProbe(probe.log);
+    const throttled = (cpuStat.delta?.nr_throttled ?? 0) > 0;
+    const slowRequests: SlowRequest[] = requests.filter(request => request.latencyMs >= 50).map(request => {
+      const stalls = probeEvidence.stalls.filter(stall => stall.startedAtMs <= request.endedAtMs && stall.endedAtMs >= request.startedAtMs);
+      const attribution: RequestAttribution = stalls.length ? (throttled ? "cpu-throttled" : "scheduler-stall") : "unexplained";
+      return { ...request, attribution, stalls };
+    });
+    const latencies = requests.map(request => request.latencyMs).sort((a, b) => a - b);
+    const cpuSeconds = roleCpuSeconds.ingest!;
+    mode.burst = { startedAt: new Date(startedAtMs).toISOString(), endedAt: new Date(endedAtMs).toISOString(), durationMs: endedAtMs - startedAtMs,
+      cpuStat, cpuSeconds: roleCpuSeconds, natsCpuSeconds, loadCpuSeconds, probeCpuSeconds, throttled,
+      probe: { log: probe.log.slice(out.length + 1), stalls: probeEvidence.stalls, errors: probeEvidence.errors },
+      slowRequests, unexplainedSlowRequests: slowRequests.filter(request => request.attribution === "unexplained").length };
     mode.throughput = { batches: latencies.length, events: latencies.length * budgets.runtime.eventsPerBatch, seconds, ingestCpuSeconds: cpuSeconds,
       eventsPerSecond: latencies.length * budgets.runtime.eventsPerBatch / seconds, eventsPerCpuSecond: latencies.length * budgets.runtime.eventsPerBatch / cpuSeconds,
       p99Ms: latencies[Math.ceil(latencies.length * 0.99) - 1]!, latenciesMs: latencies };

@@ -255,19 +255,24 @@ build:ci:
   before_script:
     - rm -rf /tmp/pg
     - deploy/ci/postgres.sh initdb -D /tmp/pg -U turmeric --auth=trust
+    # Every process the job starts gets the job's CPU envelope. Pinning only
+    # the benchmark tree left these servers able to size internal pools from
+    # the host's visible CPUs. runtime-budget sets TASKSET_CPUS; the other
+    # consumers leave it unset and keep the runner's default affinity.
+    - pin=""; if [ -n "${TASKSET_CPUS:-}" ]; then pin="taskset -c $TASKSET_CPUS"; fi
     # JIT is off: the tests never exercise it, so the copied server does not
     # depend on the base image's LLVM version.
-    - (deploy/ci/postgres.sh postgres -D /tmp/pg -h 127.0.0.1 -p 5432 -k /tmp -c jit=off >/tmp/postgres.log 2>&1 &)
+    - ($pin deploy/ci/postgres.sh postgres -D /tmp/pg -h 127.0.0.1 -p 5432 -k /tmp -c jit=off >/tmp/postgres.log 2>&1 &)
     - for i in $(seq 1 30); do pg_isready -h 127.0.0.1 -p 5432 -U turmeric >/dev/null 2>&1 && break || sleep 1; done
     - pg_isready -h 127.0.0.1 -p 5432 -U turmeric || { cat /tmp/postgres.log; exit 1; }
     - createdb -h 127.0.0.1 -p 5432 -U turmeric turmeric || { cat /tmp/postgres.log; exit 1; }
-    - mkdir -p /tmp/nats-js && (nats-server -js -sd /tmp/nats-js -a 127.0.0.1 -p 4222 -m 8222 >/tmp/nats.log 2>&1 &)
-    - mkdir -p /tmp/clickhouse && (cd /tmp/clickhouse && clickhouse server >/tmp/clickhouse.log 2>&1 &)
+    - mkdir -p /tmp/nats-js && ($pin nats-server -js -sd /tmp/nats-js -a 127.0.0.1 -p 4222 -m 8222 >/tmp/nats.log 2>&1 &)
+    - mkdir -p /tmp/clickhouse && (cd /tmp/clickhouse && $pin clickhouse server >/tmp/clickhouse.log 2>&1 &)
     - for i in $(seq 1 30); do curl -fsS -o /dev/null "http://127.0.0.1:8222/healthz?js-enabled-only=true" && break || sleep 1; done
     - curl -fsS -o /dev/null "http://127.0.0.1:8222/healthz?js-enabled-only=true" || { cat /tmp/nats.log; exit 1; }
     - for i in $(seq 1 60); do curl -fsS -o /dev/null "http://127.0.0.1:8123/ping" && break || sleep 1; done
     - curl -fsS -o /dev/null "http://127.0.0.1:8123/ping" || { tail -50 /tmp/clickhouse.log; exit 1; }
-    - mkdir -p /tmp/minio && (MINIO_ROOT_USER=minio MINIO_ROOT_PASSWORD=minio-secret minio server /tmp/minio --address 127.0.0.1:9002 --console-address 127.0.0.1:9001 >/tmp/minio.log 2>&1 &)
+    - mkdir -p /tmp/minio && (MINIO_ROOT_USER=minio MINIO_ROOT_PASSWORD=minio-secret $pin minio server /tmp/minio --address 127.0.0.1:9002 --console-address 127.0.0.1:9001 >/tmp/minio.log 2>&1 &)
     - for i in $(seq 1 30); do curl -fsS -o /dev/null "http://127.0.0.1:9002/minio/health/live" && break || sleep 1; done
     - curl -fsS -o /dev/null "http://127.0.0.1:9002/minio/health/live" || { tail -50 /tmp/minio.log; exit 1; }
     - mc alias set ci "http://127.0.0.1:9002" minio minio-secret >/dev/null
@@ -415,26 +420,21 @@ runtime-budget:
   # had the same fsync-bound p50 shift (92/84 ms against 9/8 ms). Serialize the
   # benchmark itself; the target and measurement stay unchanged.
   resource_group: runtime-budget
-  # The shared k8s runner defaults to 2 CPU / 4Gi; the container sees all 16
-  # host CPUs and cannot read the parent cgroup quota. Pipeline 13447's job
-  # 52899 failed at 277/385 ms with p50 89/88 ms and 1.30/1.32 ingest CPU
-  # seconds, while the parent commit's passing run measured p50 9/8 ms and
-  # 0.54/0.54 CPU seconds. The benchmark's three JetStream nodes, three roles,
-  # load generator and service stack oversubscribe that default. Request the
-  # three-core envelope the spec's accepted run used; the 250 ms target and
-  # workload are unchanged.
-  #
-  # Pipeline 13569 job 52958 (head ea28688) still failed at 196/297 ms with
-  # p50 10.6/27.6 ms, and main pipeline 13451 job 52925 failed at 218/290 ms
-  # with p50 6.5/9.8 ms. Both saw 16 host CPUs, so Go and Rust size their
-  # worker pools to 16 while the cgroup quota is 3. The accepted sandbox run
-  # had four visible CPUs and a three-core quota. Pin the benchmark and its
-  # children to four CPUs so the worker pools see that envelope; the quota,
-  # target and workload are unchanged.
+  # The container sees the host's 16 CPUs and, on this runner, cannot read the
+  # parent cgroup's quota files. Request/limit the three-core envelope the
+  # spec's accepted run used. Attribution in report.json showed the remaining
+  # tail: with four pinned CPUs under a three-core quota, Go and Rust sized
+  # worker pools to four and the cgroup was throttled for the rest of each
+  # 100 ms CFS period; request latency clustered at 60-120 ms and 180-240 ms.
+  # Pinning every process the job starts, including .services, to exactly the
+  # quota's three visible CPUs means no process exposes more CPUs than the
+  # quota; the target and workload are unchanged. The benchmark's own report
+  # records per-mode cgroup cpu.stat deltas, an independent 1 ms stall probe,
+  # CPU seconds per role, and an attribution for every request >=50 ms.
   variables:
     KUBERNETES_CPU_REQUEST: "3"
     KUBERNETES_CPU_LIMIT: "3"
-    TASKSET_CPUS: "0-3"
+    TASKSET_CPUS: "0-2"
   script:
     - (cd sdk/browser && bun install --frozen-lockfile && bun run build)
     - (cd ui && bun install --frozen-lockfile && bun run build)
