@@ -1,0 +1,1319 @@
+//! Native restricted read surfaces (spec §10, §11): one closed credential per
+//! normalized effective access restriction.
+//!
+//! The project reader ([`crate::ensure_project`]) is restricted only by
+//! `project_id`. A subject with at least one access-policy assignment resolves
+//! to [`EffectiveAccess`] with a [`Restrictions`] value: mandatory typed
+//! data-view predicates, hidden physical event columns and hidden raw
+//! event/person JSON keys. This module provisions a second, closed ClickHouse
+//! credential that enforces exactly that restriction natively.
+//!
+//! # Chosen implementation
+//!
+//! ClickHouse has no column masks, and a view executes with the invoker's
+//! privileges, so a plain view over `turmeric.events` would force the reader to
+//! hold `SELECT` on the raw JSON columns it is meant to hide. The tested
+//! implementation therefore splits enforcement by what ClickHouse enforces
+//! natively:
+//!
+//! - **Row population** is a per-user row policy whose `USING` expression is
+//!   `project_id = '<project>'` intersected with every mandatory predicate.
+//!   Policies evaluate on the raw table columns without consulting the
+//!   invoker's column grants, so a predicate over `properties` stays exact even
+//!   though the reader never sees the raw JSON. Person predicates use the
+//!   compiler's latest-nonempty-profile rule through a per-surface
+//!   `person_pass` dictionary (a dictionary lookup inside a policy is
+//!   grant-checked, so the reader is granted `dictGet` on that dictionary and
+//!   nothing else). A predicate is evaluated on the intended raw input before
+//!   any mask, never on sanitized output.
+//! - **Hidden physical columns** are absent from the reader's column grants and
+//!   projected as typed `NULL` by the surface view, so `SELECT *` returns
+//!   nulls while a direct read of the raw column is refused by the server.
+//! - **Hidden JSON keys** are removed by sanitizer `MATERIALIZED` columns on
+//!   `turmeric.events` (one per namespace in use), which ClickHouse also
+//!   evaluates on the fly for parts written before the column existed. The
+//!   surface view projects the sanitized column under the original name, so the
+//!   compiler's single property projection and its `properties` /
+//!   `person_properties` contract are unchanged. A sanitized document is
+//!   value-faithful on every visible key (ClickHouse's JSON parser may
+//!   normalize number text, exactly as `JSONExtract` does for the project
+//!   reader) and contains no hidden key at all: raw JSON, `JSONExtract*`, and
+//!   key enumeration cannot recover the value or the key name.
+//! - **Everything else is denied by privilege.** The surface database contains
+//!   one view (`events`) and, when needed, one dictionary (`person_pass`). The
+//!   reader is granted column-level `SELECT` on the canonical fourteen-column
+//!   event projection, full `SELECT` on the four definition mirrors it needs to
+//!   resolve definitions under the same project policies, `SELECT` on the
+//!   surface view, and `dictGet` on the project identity dictionary plus the
+//!   surface person dictionary. The unrestricted shared role is never granted.
+//!   `sessions`, the channel tables, `usage_daily`, `person_distinct_id`, the
+//!   global/other-project dictionaries, every `system.*` table, settings
+//!   manipulation and `remote`/`url`/`file`/`s3`/`postgres`-class sources are
+//!   unreachable. A precomputed aggregate over excluded rows is therefore
+//!   never exposed; allowed session analyses recompute from the surface events.
+//! - **Limits are held.** The reader binds the shared `turmeric_ro` profile
+//!   (readonly, execution/memory/row caps). Restricted users share one quota
+//!   per project with that project's reader, and the project reader leaves the
+//!   shared role quota while the project quota exists, so a policy does not
+//!   multiply (one bucket, not one per user) or silently reset the project
+//!   allowance (it moves, documented in spec §10).
+//!
+//! # Descriptor and readiness
+//!
+//! [`RestrictedDescriptor`] is the closed, nonsecret interface shared with the
+//! operational bootstrap and the query compiler: the surface and its
+//! credential selector, the authorized project, the effective authority
+//! id+revision it was provisioned for, the restriction digest, the
+//! provisioner's schema revision, and the canonical safe source/identity
+//! names. No document, token, or password chooses or appears in it. The
+//! surface name is derived here from the project and normalized restrictions;
+//! callers cannot name it. Native DDL is not atomic, so
+//! [`restricted_descriptor`] returns `Some` only after every object, policy,
+//! dictionary and grant re-checks; a failed or partial provision never becomes
+//! ready, and [`RestrictedDescriptor::matches`] refuses a descriptor once the
+//! effective authority changes (stale revision).
+//!
+//! # Limitations
+//!
+//! - The sanitizer columns and the identity dictionary are shared-table objects:
+//!   each distinct restriction set adds at most two materialized columns to
+//!   `turmeric.events`, and inserts compute them. Surfaces are per normalized
+//!   restriction set, not per subject, so subjects with identical restrictions
+//!   share one credential.
+//! - Person predicates are served by a dictionary with `LIFETIME(MIN 5 MAX 15)`
+//!   whose source aggregates the latest nonempty profile per resolved identity.
+//!   Its reload scans the project's events; a surface without person predicates
+//!   pays none of that. Within the window a row's membership may lag identity
+//!   merges or profile changes, and a miss fails closed (the row is excluded),
+//!   matching the eventual consistency of the identity dictionaries.
+//! - `sessions`, `usage_daily` and the channel tables are deliberately denied
+//!   rather than masked: their aggregate states cannot be re-filtered by an
+//!   outer event predicate. Allowed analyses recompute from the surface events.
+
+use clickhouse::Client;
+use sha2::{Digest, Sha256};
+use turmeric_control::Project;
+use turmeric_query::{
+    ColumnSelector, EffectiveAccess, EffectiveScope, FilterOperator, FilterSource, FilterValue,
+    KeySelector, Parameter, PropertyFilter, Restrictions, predicate_on,
+};
+
+use crate::{
+    Credentials, DATABASE, Error, Limits, PROFILE, QUOTA_INTERVAL_SECS, QUOTA_MAX_QUERY_SELECTS,
+    QUOTA_MAX_READ_BYTES, QUOTA_MAX_READ_ROWS, Result, assign_quota, generate_password, ident,
+    identity_dictionary_ddl, identity_dictionary_name, literal, user_name, validate_ch_project_id,
+};
+
+/// The surface object layout this module provisions. Bump it whenever a view,
+/// policy, dictionary or grant shape changes so old and new enforcement never
+/// share a credential.
+pub const RESTRICTED_SCHEMA_REVISION: u64 = 1;
+/// Prefix of a restricted surface database, user and row policy.
+pub const SURFACE_PREFIX: &str = "turmeric_r_";
+/// Prefix of the per-project shared quota restricted readers use.
+pub const PROJECT_QUOTA_PREFIX: &str = "turmeric_rq_";
+
+/// Definition mirrors the compiler reads for definitions; they carry no
+/// restricted values, only the project guard applies.
+const MIRRORS: [&str; 4] = [
+    "virtual_events",
+    "property_rules",
+    "lookup_tables",
+    "lookup_rows",
+];
+
+/// How long a `person_pass` dictionary may serve a loaded value, in seconds.
+const PERSON_PASS_LIFETIME_MIN: u64 = 5;
+const PERSON_PASS_LIFETIME_MAX: u64 = 15;
+
+/// Canonical safe logical source and identity names for one surface. The
+/// compiler swaps only the table and dictionary names into otherwise unchanged
+/// compiled SQL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestrictedSources {
+    /// The event projection: `<surface>.events`.
+    pub events: String,
+    /// The identity dictionary to resolve distinct ids through.
+    pub identity: String,
+}
+
+/// The closed, nonsecret capability descriptor for one normalized restricted
+/// access context.
+///
+/// It couples the authorized project, the effective authority id and revision
+/// it was provisioned for, the restriction digest, the applied provisioner
+/// schema revision, the canonical source/identity mapping and the credential
+/// selector (the ClickHouse user). It never carries a password.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestrictedDescriptor {
+    /// The authenticated project's `ch_project_id`.
+    pub project: String,
+    /// Surface database, row-policy name and credential selector.
+    pub user: String,
+    /// Authorized effective authority id at provision time.
+    pub authority_id: String,
+    /// Authorized effective authority revision at provision time.
+    pub authority_revision: i64,
+    /// Digest of the normalized restrictions the surface enforces.
+    pub restriction_digest: String,
+    /// Provisioner schema revision the surface objects were built with.
+    pub schema_revision: u64,
+    /// Canonical safe source and identity mapping.
+    pub sources: RestrictedSources,
+}
+
+impl RestrictedDescriptor {
+    /// The surface database name (also the user and row-policy name).
+    pub fn surface(&self) -> &str {
+        &self.user
+    }
+
+    /// Whether this descriptor still describes `access` for `ch_project_id`:
+    /// the same project, the same normalized restrictions, the current
+    /// authority id and revision, and this provisioner's schema revision. A
+    /// changed binding, policy version or restriction set makes it stale.
+    pub fn matches(&self, ch_project_id: &str, access: &EffectiveAccess) -> bool {
+        if self.project != ch_project_id
+            || self.authority_id != access.authority.id
+            || self.authority_revision != access.authority.revision
+            || self.schema_revision != RESTRICTED_SCHEMA_REVISION
+        {
+            return false;
+        }
+        let Ok(scope) = restricted_scope(access) else {
+            return false;
+        };
+        let Ok(normalized) = Normalized::new(scope) else {
+            return false;
+        };
+        let Ok((surface, digest)) = normalized.identity(ch_project_id) else {
+            return false;
+        };
+        self.user == surface
+            && self.restriction_digest == digest
+            && self.sources == normalized.sources(&surface, ch_project_id)
+            && self.restriction_digest == restricted_restriction_digest(ch_project_id, scope)
+    }
+}
+
+/// The normalized restrictions of a restricted context, or a deliberate error
+/// for an unrestricted one. An unassigned subject is the existing project
+/// isolation: it reads through the project reader, not a restricted surface.
+fn restricted_scope(access: &EffectiveAccess) -> Result<&Restrictions> {
+    match &access.scope {
+        EffectiveScope::Restricted(restrictions) => Ok(restrictions),
+        EffectiveScope::Unrestricted => Err(Error::Unrestricted),
+    }
+}
+
+/// Canonical digest of one normalized restriction set, independent of the
+/// project. Order of selectors and predicates never changes the digest.
+pub fn restricted_restriction_digest(ch_project_id: &str, restrictions: &Restrictions) -> String {
+    // Unsupported restrictions cannot be normalized; the digest then covers the
+    // validated shape only, and provisioning reports the explicit error.
+    let normalized = Normalized::new(restrictions).unwrap_or_else(|_| Normalized::raw(restrictions));
+    normalized.digest(ch_project_id)
+}
+
+/// The surface name and restriction digest for one restricted context, without
+/// touching ClickHouse. Both are derived from trusted inputs only.
+pub fn restricted_surface_name(
+    ch_project_id: &str,
+    restrictions: &Restrictions,
+) -> Result<(String, String)> {
+    validate_ch_project_id(ch_project_id)?;
+    Normalized::new(restrictions)?.identity(ch_project_id)
+}
+
+/// Canonically ordered restrictions with the JSON-key namespaces split for the
+/// sanitizer and predicate builders.
+struct Normalized {
+    predicates: Vec<PropertyFilter>,
+    hidden_columns: Vec<ColumnSelector>,
+    hidden_keys: Vec<KeySelector>,
+}
+
+impl Normalized {
+    fn new(restrictions: &Restrictions) -> Result<Self> {
+        for filter in &restrictions.predicates {
+            match filter.source {
+                FilterSource::Event | FilterSource::Person => {}
+                FilterSource::Group => {
+                    return Err(Error::UnsupportedRestriction(
+                        "group data-view predicates; no group store exists in this version"
+                            .to_owned(),
+                    ))
+                }
+            }
+            if filter.group_type.is_some() {
+                return Err(Error::UnsupportedRestriction(
+                    "group data-view predicates; no group store exists in this version".to_owned(),
+                ));
+            }
+            for value in &filter.values {
+                if let FilterValue::Number(number) = value
+                    && !number.is_finite()
+                {
+                    return Err(Error::UnsupportedRestriction(
+                        "non-finite numeric predicate value".to_owned(),
+                    ));
+                }
+            }
+        }
+        let mut predicates = restrictions.predicates.clone();
+        predicates.sort_by_cached_key(canonical_filter);
+        predicates.dedup_by(|left, right| canonical_filter(left) == canonical_filter(right));
+        Ok(Self {
+            predicates,
+            hidden_columns: restrictions.hidden_columns.clone(),
+            hidden_keys: restrictions.hidden_keys.clone(),
+        })
+    }
+
+    /// Keeps the raw order for digesting a restriction set that cannot be
+    /// provisioned, so [`restricted_restriction_digest`] stays total.
+    fn raw(restrictions: &Restrictions) -> Self {
+        Self {
+            predicates: restrictions.predicates.clone(),
+            hidden_columns: restrictions.hidden_columns.clone(),
+            hidden_keys: restrictions.hidden_keys.clone(),
+        }
+    }
+
+    fn event_predicates(&self) -> Vec<&PropertyFilter> {
+        self.predicates
+            .iter()
+            .filter(|filter| filter.source == FilterSource::Event)
+            .collect()
+    }
+
+    fn person_predicates(&self) -> Vec<&PropertyFilter> {
+        self.predicates
+            .iter()
+            .filter(|filter| filter.source == FilterSource::Person)
+            .collect()
+    }
+
+    /// Hidden raw event-property keys, in canonical order.
+    fn event_keys(&self) -> Vec<&str> {
+        self.hidden_keys
+            .iter()
+            .filter_map(|key| match key {
+                KeySelector::Event(key) => Some(key.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Hidden raw person-property keys, in canonical order.
+    fn person_keys(&self) -> Vec<&str> {
+        self.hidden_keys
+            .iter()
+            .filter_map(|key| match key {
+                KeySelector::Person(key) => Some(key.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn hidden(&self, column: ColumnSelector) -> bool {
+        self.hidden_columns.contains(&column)
+    }
+
+    fn digest(&self, ch_project_id: &str) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(b"turmeric.restricted.restrictions.v1\n");
+        hasher.update(ch_project_id.as_bytes());
+        hasher.update(b"\n");
+        for column in &self.hidden_columns {
+            hasher.update(b"column\t");
+            hasher.update(column.as_str().as_bytes());
+            hasher.update(b"\n");
+        }
+        for key in &self.hidden_keys {
+            hasher.update(b"key\t");
+            hasher.update(key.to_string().as_bytes());
+            hasher.update(b"\n");
+        }
+        for filter in &self.predicates {
+            hasher.update(b"predicate\t");
+            hasher.update(canonical_filter(filter).as_bytes());
+            hasher.update(b"\n");
+        }
+        hex(&hasher.finalize())
+    }
+
+    /// The surface name and its restriction digest for one project.
+    fn identity(&self, ch_project_id: &str) -> Result<(String, String)> {
+        validate_ch_project_id(ch_project_id)?;
+        let digest = self.digest(ch_project_id);
+        let mut hasher = Sha256::new();
+        hasher.update(b"turmeric.restricted.surface.v1\n");
+        hasher.update(ch_project_id.as_bytes());
+        hasher.update(b"\n");
+        hasher.update(RESTRICTED_SCHEMA_REVISION.to_be_bytes());
+        hasher.update(b"\n");
+        hasher.update(digest.as_bytes());
+        let suffix = &hex(&hasher.finalize())[..12];
+        let project = &hex(&{
+            let mut hasher = Sha256::new();
+            hasher.update(b"turmeric.restricted.project.v1\n");
+            hasher.update(ch_project_id.as_bytes());
+            hasher.finalize()
+        })[..12];
+        Ok((format!("{SURFACE_PREFIX}{project}{suffix}"), digest))
+    }
+
+    fn sources(&self, surface: &str, ch_project_id: &str) -> RestrictedSources {
+        RestrictedSources {
+            events: format!("{surface}.events"),
+            identity: identity_dictionary_name(ch_project_id),
+        }
+    }
+}
+
+/// Canonical serialization of one predicate: values are order-insensitive
+/// (`is` compares a set), so they sort by their own JSON before digesting.
+fn canonical_filter(filter: &PropertyFilter) -> String {
+    let mut copy = filter.clone();
+    copy.values.sort_by_cached_key(|value| {
+        serde_json::to_string(value).unwrap_or_else(|_| String::new())
+    });
+    serde_json::to_string(&copy).unwrap_or_else(|_| String::new())
+}
+
+fn hex(bytes: &[u8]) -> String {
+    let mut text = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        text.push_str(&format!("{byte:02x}"));
+    }
+    text
+}
+
+/// The ClickHouse column a hidable physical selector names.
+fn physical(selector: ColumnSelector) -> &'static str {
+    selector
+        .as_str()
+        .strip_prefix("events.")
+        .expect("every column selector is namespaced under events")
+}
+
+/// The ClickHouse type a hidden column is projected as, for a typed NULL. A
+/// `Map` cannot be nullable, so it projects the bare NULL; both read as SQL
+/// NULL through the surface.
+fn column_type(selector: ColumnSelector) -> &'static str {
+    match selector {
+        ColumnSelector::EventsUuid => "UUID",
+        ColumnSelector::EventsTs
+        | ColumnSelector::EventsClientTs
+        | ColumnSelector::EventsReceivedAt => "DateTime64(3, 'UTC')",
+        _ => "String",
+    }
+}
+
+/// Sanitizer column name for one JSON namespace of a surface.
+fn sanitizer_column(surface: &str, person: bool) -> String {
+    let suffix = surface.strip_prefix(SURFACE_PREFIX).unwrap_or(surface);
+    format!("trp_{suffix}_{}", if person { "pp" } else { "p" })
+}
+
+/// The sanitizer comment: marks the object as this provisioner's and pins the
+/// expression so a changed definition is re-created rather than silently kept.
+fn sanitizer_comment(surface: &str, expression: &str) -> String {
+    format!(
+        "turmeric-restricted:{surface}:{}",
+        &hex(&{
+            let mut hasher = Sha256::new();
+            hasher.update(expression.as_bytes());
+            hasher.finalize()
+        })[..16]
+    )
+}
+
+/// A `MATERIALIZED` expression removing `hidden` keys from JSON column
+/// `column`, re-encoding each surviving key with proper JSON escaping. Values
+/// are the raw sub-documents, so visible values round-trip; ClickHouse's JSON
+/// parser may normalize number text, exactly as `JSONExtract` does for the
+/// project reader. Empty or unparseable input yields `{}` rather than an error.
+fn sanitized_json(column: &str, hidden: &[&str]) -> String {
+    let keys = hidden
+        .iter()
+        .map(|key| literal(key))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "concat('{{', arrayStringConcat(arrayMap(t -> concat(toJSONString(t.1), ':', t.2), arrayFilter(t -> NOT has([{keys}], t.1), JSONExtractKeysAndValuesRaw({column}))), ','), '}}')"
+    )
+}
+
+/// Renders one predicate value as an escaped ClickHouse literal. This is the
+/// provisioning transport only: predicate data is typed and validated, never
+/// SQL text.
+fn literal_parameter(value: Parameter) -> String {
+    match value {
+        Parameter::String(value) => literal(&value),
+        Parameter::Int64(value) => value.to_string(),
+        Parameter::UInt32(value) => value.to_string(),
+        Parameter::UInt64(value) => value.to_string(),
+        Parameter::Float64(value) => {
+            debug_assert!(value.is_finite(), "validated predicate numbers are finite");
+            format!("{value}")
+        }
+        Parameter::Bool(value) => u8::from(value).to_string(),
+    }
+}
+
+/// One mandatory person predicate as a boolean expression over the latest
+/// nonempty profile `json`. `is_not_set` is the compiler's `NOT IN` membership,
+/// so it becomes `NOT (is_set)` over the same profile.
+fn person_terms(
+    predicates: &[&PropertyFilter],
+    json: &str,
+) -> Result<Vec<String>> {
+    let mut terms = Vec::with_capacity(predicates.len());
+    for filter in predicates {
+        let negated = filter.operator == FilterOperator::IsNotSet;
+        let mut effective = (*filter).clone();
+        if negated {
+            effective.operator = FilterOperator::IsSet;
+        }
+        let predicate =
+            predicate_on(json, &effective.key, &effective, &mut literal_parameter)?;
+        terms.push(if negated {
+            format!("NOT ({predicate})")
+        } else {
+            format!("({predicate})")
+        });
+    }
+    Ok(terms)
+}
+
+/// The `USING` expression of the surface's event row policy: the project guard,
+/// every event predicate on the raw JSON, and the person-predicate membership
+/// check. Evaluated on the intended raw inputs, before any mask.
+fn events_policy_using(
+    ch_project_id: &str,
+    surface: &str,
+    normalized: &Normalized,
+) -> Result<String> {
+    let mut parts = vec![format!("project_id = {}", literal(ch_project_id))];
+    for filter in normalized.event_predicates() {
+        let predicate = predicate_on("properties", &filter.key, filter, &mut literal_parameter)?;
+        parts.push(format!("({predicate})"));
+    }
+    let terms = person_terms(&normalized.person_predicates(), "properties")?;
+    if !terms.is_empty() {
+        let identity = turmeric_protocol::identity::resolution_sql(ch_project_id, "distinct_id")
+            .map_err(|error| Error::UnsupportedRestriction(error.to_string()))?;
+        parts.push(format!(
+            "dictGetOrDefault({}, 'allowed', tuple({identity}), 0) = 1",
+            literal(&format!("{surface}.person_pass"))
+        ));
+    }
+    Ok(parts.join(" AND "))
+}
+
+/// The `SOURCE` query of the surface's `person_pass` dictionary: one row per
+/// identity in the project (mapped ids and raw distinct ids, so an unmapped
+/// identity is present too) with the conjunction of the normalized person
+/// predicates evaluated over its latest nonempty profile, or `{}` when it has
+/// none. This mirrors the compiler's `IN (SELECT person ... argMax(...))`
+/// membership server-side, without exposing a profile.
+fn person_pass_source(
+    ch_project_id: &str,
+    normalized: &Normalized,
+) -> Result<String> {
+    let terms = person_terms(
+        &normalized.person_predicates(),
+        "ifNull(profiles.properties, '{}')",
+    )?;
+    let conjunction = terms.join(" AND ");
+    let ids = format!(
+        "project_id = {} AND expire_at > now()",
+        literal(ch_project_id)
+    );
+    Ok(format!(
+        "SELECT ids.person AS person, toUInt8({conjunction}) AS allowed \
+         FROM ( \
+             SELECT DISTINCT distinct_id AS person \
+             FROM {DATABASE}.person_distinct_id FINAL WHERE {ids} \
+             UNION DISTINCT \
+             SELECT DISTINCT person_id AS person \
+             FROM {DATABASE}.person_distinct_id FINAL WHERE {ids} \
+         ) AS ids \
+         LEFT JOIN ( \
+             SELECT coalesce(i.person_id, e.distinct_id) AS person, \
+                    argMax(e.person_properties, tuple(e.ts, e.uuid)) AS properties \
+             FROM {DATABASE}.events AS e \
+             LEFT JOIN ( \
+                 SELECT distinct_id, person_id FROM {DATABASE}.person_distinct_id FINAL \
+                 WHERE {ids} \
+             ) AS i ON i.distinct_id = e.distinct_id \
+             WHERE e.project_id = {} AND e.person_properties != '{{}}' \
+             GROUP BY person \
+         ) AS profiles ON profiles.person = ids.person",
+        literal(ch_project_id)
+    ))
+}
+
+/// The surface view's `SELECT` list: the canonical fourteen-column projection
+/// (project guard included), hidden physical columns as typed NULL, and each
+/// JSON column sanitized under its own original name when keys are hidden.
+fn surface_projection(surface: &str, normalized: &Normalized) -> String {
+    let mut columns = Vec::with_capacity(ColumnSelector::ALL.len() + 1);
+    columns.push("project_id".to_owned());
+    for selector in ColumnSelector::ALL {
+        let name = physical(selector);
+        if normalized.hidden(selector) {
+            if selector == ColumnSelector::EventsGroups {
+                columns.push(format!("NULL AS {name}"));
+            } else {
+                columns.push(format!(
+                    "CAST(NULL AS Nullable({})) AS {name}",
+                    column_type(selector)
+                ));
+            }
+            continue;
+        }
+        match selector {
+            ColumnSelector::EventsProperties if !normalized.event_keys().is_empty() => {
+                columns.push(format!("{} AS {name}", sanitizer_column(surface, false)));
+            }
+            ColumnSelector::EventsPersonProperties
+                if !normalized.person_keys().is_empty() =>
+            {
+                columns.push(format!("{} AS {name}", sanitizer_column(surface, true)));
+            }
+            _ => columns.push(name.to_owned()),
+        }
+    }
+    columns.join(", ")
+}
+
+/// The columns the surface reader may `SELECT` on `turmeric.events`: the
+/// project guard, every visible physical column, and the sanitizer columns in
+/// place of raw JSON columns whose keys are hidden. Hidden columns, internal
+/// retention/batch columns and materialized aliases are deliberately absent.
+fn granted_event_columns(surface: &str, normalized: &Normalized) -> Vec<String> {
+    let mut columns = vec!["project_id".to_owned()];
+    for selector in ColumnSelector::ALL {
+        if normalized.hidden(selector) {
+            continue;
+        }
+        match selector {
+            ColumnSelector::EventsProperties if !normalized.event_keys().is_empty() => {
+                columns.push(sanitizer_column(surface, false));
+            }
+            ColumnSelector::EventsPersonProperties
+                if !normalized.person_keys().is_empty() =>
+            {
+                columns.push(sanitizer_column(surface, true));
+            }
+            _ => columns.push(physical(selector).to_owned()),
+        }
+    }
+    columns
+}
+
+/// The per-project quota name restricted readers share with the project
+/// reader.
+pub fn project_quota_name(ch_project_id: &str) -> String {
+    format!("{PROJECT_QUOTA_PREFIX}{ch_project_id}")
+}
+
+/// The project-attribution prefix of a surface name.
+fn project_prefix(ch_project_id: &str) -> String {
+    &hex(&{
+        let mut hasher = Sha256::new();
+        hasher.update(b"turmeric.restricted.project.v1\n");
+        hasher.update(ch_project_id.as_bytes());
+        hasher.finalize()
+    })[..12]
+}
+
+/// One row of `system.columns` for the sanitizer re-assertion.
+#[derive(clickhouse::Row, serde::Deserialize)]
+struct ColumnState {
+    default_kind: String,
+    comment: String,
+}
+
+/// Readiness row for one row policy.
+#[derive(clickhouse::Row, serde::Deserialize)]
+struct PolicyState {
+    table: String,
+    apply_to_list: Vec<String>,
+}
+
+/// Readiness row for one dictionary.
+#[derive(clickhouse::Row, serde::Deserialize)]
+struct DictionaryState {
+    status: String,
+}
+
+#[derive(clickhouse::Row, serde::Deserialize)]
+struct Count {
+    rows: u64,
+}
+
+async fn count(admin: &Client, sql: &str, bind: &[&str]) -> Result<u64> {
+    let mut query = admin.query(sql);
+    for value in bind {
+        query = query.bind(*value);
+    }
+    Ok(query.fetch_one::<Count>().await?.rows)
+}
+
+/// Creates or re-creates the sanitizer columns the restriction needs. A column
+/// with the exact expected expression (pinned by comment) is kept; anything
+/// else is dropped and re-created deliberately, never kept as `IF NOT EXISTS`
+/// drift. Existing parts compute the expression on read, so no mutation or
+/// backfill is needed; new inserts and merges store it.
+async fn ensure_sanitizers(
+    admin: &Client,
+    surface: &str,
+    normalized: &Normalized,
+) -> Result<()> {
+    for (person, hidden) in [
+        (false, normalized.event_keys()),
+        (true, normalized.person_keys()),
+    ] {
+        if hidden.is_empty() {
+            continue;
+        }
+        let base = if person {
+            "person_properties"
+        } else {
+            "properties"
+        };
+        let column = sanitizer_column(surface, person);
+        let expression = sanitized_json(base, &hidden);
+        let comment = sanitizer_comment(surface, &expression);
+        let existing: Option<ColumnState> = admin
+            .query(
+                "SELECT default_kind, comment FROM system.columns \
+                 WHERE database = ? AND table = 'events' AND name = ?",
+            )
+            .bind(DATABASE)
+            .bind(&column)
+            .fetch_optional()
+            .await?;
+        match existing {
+            Some(state) if state.default_kind == "MATERIALIZED" && state.comment == comment => {}
+            Some(_) => {
+                admin
+                    .query(&format!(
+                        "ALTER TABLE {DATABASE}.events DROP COLUMN IF EXISTS {}",
+                        ident(&column)
+                    ))
+                    .execute()
+                    .await?;
+            }
+            None => {}
+        }
+        admin
+            .query(&format!(
+                "ALTER TABLE {DATABASE}.events ADD COLUMN IF NOT EXISTS {} String MATERIALIZED {} COMMENT {}",
+                ident(&column),
+                expression,
+                literal(&comment)
+            ))
+            .execute()
+            .await?;
+    }
+    Ok(())
+}
+
+/// Creates or re-asserts the surface database and its event view. `CREATE OR
+/// REPLACE` deliberately rewrites a drifted definition on every provision.
+async fn ensure_view(
+    admin: &Client,
+    ch_project_id: &str,
+    surface: &str,
+    normalized: &Normalized,
+) -> Result<()> {
+    admin
+        .query(&format!("CREATE DATABASE IF NOT EXISTS {}", ident(surface)))
+        .execute()
+        .await?;
+    let projection = surface_projection(surface, normalized);
+    admin
+        .query(&format!(
+            "CREATE OR REPLACE VIEW {}.events AS SELECT {projection} \
+             FROM {DATABASE}.events WHERE project_id = {}",
+            ident(surface),
+            literal(ch_project_id)
+        ))
+        .execute()
+        .await?;
+    Ok(())
+}
+
+/// Creates or re-asserts the `person_pass` dictionary when the restriction has
+/// person predicates, then reloads it so readiness observes a loaded value.
+async fn ensure_person_pass(
+    admin: &Client,
+    ch_project_id: &str,
+    surface: &str,
+    normalized: &Normalized,
+) -> Result<()> {
+    if normalized.person_predicates().is_empty() {
+        return Ok(());
+    }
+    let source = person_pass_source(ch_project_id, normalized)?;
+    admin
+        .query(&format!(
+            "CREATE OR REPLACE DICTIONARY {}.person_pass \
+             (person String, allowed UInt8) PRIMARY KEY person \
+             SOURCE(CLICKHOUSE(QUERY {})) \
+             LIFETIME(MIN {PERSON_PASS_LIFETIME_MIN} MAX {PERSON_PASS_LIFETIME_MAX}) \
+             LAYOUT(COMPLEX_KEY_HASHED())",
+            ident(surface),
+            literal(&source)
+        ))
+        .execute()
+        .await?;
+    admin
+        .query(&format!(
+            "SYSTEM RELOAD DICTIONARY {}.{}",
+            ident(surface),
+            ident("person_pass")
+        ))
+        .execute()
+        .await?;
+    Ok(())
+}
+
+/// Creates or re-asserts every row policy of the surface: the event policy
+/// carries the whole restriction, the mirror policies only the project guard.
+async fn ensure_policies(
+    admin: &Client,
+    ch_project_id: &str,
+    surface: &str,
+    normalized: &Normalized,
+) -> Result<()> {
+    let events = events_policy_using(ch_project_id, surface, normalized)?;
+    let project_only = format!("project_id = {}", literal(ch_project_id));
+    for (table, using) in std::iter::once(("events", events.as_str())).chain(
+        MIRRORS
+            .iter()
+            .map(|table| (*table, project_only.as_str())),
+    ) {
+        for statement in [
+            format!(
+                "CREATE ROW POLICY IF NOT EXISTS {} ON {DATABASE}.{} FOR SELECT USING {} TO {}",
+                ident(surface),
+                ident(table),
+                using,
+                ident(surface)
+            ),
+            format!(
+                "ALTER ROW POLICY {} ON {DATABASE}.{} FOR SELECT USING {} TO {}",
+                ident(surface),
+                ident(table),
+                using,
+                ident(surface)
+            ),
+        ] {
+            admin.query(&statement).execute().await?;
+        }
+    }
+    Ok(())
+}
+
+/// Resets every table, dictionary, system and source privilege the surface
+/// reader might hold, then grants exactly the closed capability set. The reset
+/// makes an administrative drift grant (or a previous revision of this
+/// surface) visible as a transition this call removes; readers fail closed for
+/// the duration, as with the project role's own drift repair.
+async fn apply_grants(
+    admin: &Client,
+    ch_project_id: &str,
+    surface: &str,
+    normalized: &Normalized,
+) -> Result<()> {
+    let user = ident(surface);
+    // Table- and database-wide SELECT grants, role membership and dictionary
+    // grants are cleared first: a column grant does not override a wider one, so
+    // the exact column list below is only the reader's surface if nothing
+    // broader survives.
+    admin
+        .query(&format!("REVOKE SELECT ON *.* FROM {user}"))
+        .execute()
+        .await?;
+    admin
+        .query(&format!("REVOKE SELECT ON system.* FROM {user}"))
+        .execute()
+        .await?;
+    admin
+        .query(&format!("REVOKE SELECT ON {DATABASE}.* FROM {user}"))
+        .execute()
+        .await?;
+    admin
+        .query(&format!("REVOKE {crate::ROLE} FROM {user}"))
+        .execute()
+        .await?;
+    for table in crate::turmeric_tables(admin).await? {
+        admin
+            .query(&format!(
+                "REVOKE SELECT ON {DATABASE}.{} FROM {user}",
+                ident(&table)
+            ))
+            .execute()
+            .await?;
+    }
+    // Identity dictionaries are grant-checked even inside a row policy, so the
+    // project dictionary and the surface's own membership dictionary are
+    // granted below. Every other dictionary stays unreadable and unprobeable.
+    #[derive(clickhouse::Row, serde::Deserialize)]
+    struct DictionaryName {
+        name: String,
+    }
+    let dictionaries: Vec<DictionaryName> = admin
+        .query("SELECT name FROM system.dictionaries WHERE database = ?")
+        .bind(DATABASE)
+        .fetch_all()
+        .await?;
+    for dictionary in dictionaries {
+        admin
+            .query(&format!(
+                "REVOKE SELECT, dictGet ON {DATABASE}.{} FROM {user}",
+                ident(&dictionary.name)
+            ))
+            .execute()
+            .await?;
+    }
+    // Source functions would reach outside `turmeric.*` regardless of row
+    // policies. Revoking an unheld privilege succeeds, so this is safe on every
+    // provision.
+    for function in [
+        "remote",
+        "remoteSecure",
+        "url",
+        "file",
+        "s3",
+        "postgres",
+        "mysql",
+        "mongodb",
+        "jdbc",
+        "odbc",
+    ] {
+        admin
+            .query(&format!("REVOKE {function} ON *.* FROM {user}"))
+            .execute()
+            .await?;
+    }
+
+    let columns = granted_event_columns(surface, normalized)
+        .iter()
+        .map(|column| ident(column))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut statements = vec![format!(
+        "GRANT SELECT({columns}) ON {DATABASE}.events TO {user}"
+    )];
+    for mirror in MIRRORS {
+        statements.push(format!(
+            "GRANT SELECT ON {DATABASE}.{} TO {user}",
+            ident(mirror)
+        ));
+    }
+    statements.push(format!(
+        "GRANT SELECT ON {}.events TO {user}",
+        ident(surface)
+    ));
+    statements.push(format!(
+        "GRANT dictGet ON {DATABASE}.{} TO {user}",
+        ident(&identity_dictionary_name(ch_project_id))
+    ));
+    if !normalized.person_predicates().is_empty() {
+        statements.push(format!(
+            "GRANT dictGet ON {}.person_pass TO {user}",
+            ident(surface)
+        ));
+    }
+    for statement in statements {
+        admin.query(&statement).execute().await?;
+    }
+    Ok(())
+}
+
+/// Ensures the per-project quota (one bucket, no key, the same limits as the
+/// shared role quota), grants it to the project reader and every surface
+/// reader of that project, and removes surfaced readers from the shared role
+/// quota so the project allowance is one bucket rather than one per user.
+async fn assign_project_quota(
+    admin: &Client,
+    project: &Project,
+    limits: Limits,
+) -> Result<()> {
+    let quota = ident(&project_quota_name(&project.ch_project_id));
+    let definition = format!(
+        "FOR INTERVAL {QUOTA_INTERVAL_SECS} SECOND \
+         MAX read_rows = {}, read_bytes = {}, query_selects = {}",
+        limits.quota_max_read_rows, limits.quota_max_read_bytes, limits.quota_max_query_selects,
+    );
+    for statement in [
+        format!("CREATE QUOTA IF NOT EXISTS {quota} {definition}"),
+        format!("ALTER QUOTA {quota} {definition}"),
+    ] {
+        admin.query(&statement).execute().await?;
+    }
+    #[derive(clickhouse::Row, serde::Deserialize)]
+    struct UserName {
+        name: String,
+    }
+    let surfaces: Vec<UserName> = admin
+        .query("SELECT name FROM system.users WHERE startsWith(name, ?) ORDER BY name")
+        .bind(format!(
+            "{SURFACE_PREFIX}{}",
+            project_prefix(&project.ch_project_id)
+        ))
+        .fetch_all()
+        .await?;
+    let mut grantees: Vec<String> = surfaces.iter().map(|row| row.name.clone()).collect();
+    if let Some(reader) = user_name(&project.ch_project_id)?
+        && count(
+            admin,
+            "SELECT count() AS rows FROM system.users WHERE name = ?",
+            &[&reader],
+        )
+        .await?
+            > 0
+    {
+        grantees.insert(0, reader);
+    }
+    let list = if grantees.is_empty() {
+        "NONE".to_owned()
+    } else {
+        grantees
+            .iter()
+            .map(|grantee| ident(grantee))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    admin
+        .query(&format!("ALTER QUOTA {quota} TO {list}"))
+        .execute()
+        .await?;
+    // The shared role quota must stop charging a project that now has its own
+    // bucket; otherwise its readers would carry two independent allowances.
+    assign_quota(admin).await?;
+    Ok(())
+}
+
+/// Provisions (or re-asserts) the closed restricted surface for one effective
+/// access context, returning fresh credentials only when it created the user.
+///
+/// An existing surface user keeps its password, so a routine re-provision does
+/// not interrupt a running reader. A failure after creating the user drops it,
+/// so a retry provisions it freshly and never returns an unreachable password.
+pub async fn ensure_restricted(
+    admin: &Client,
+    project: &Project,
+    access: &EffectiveAccess,
+) -> Result<Option<Credentials>> {
+    ensure_restricted_with_limits(admin, project, access, Limits::default()).await
+}
+
+/// [`ensure_restricted`] with explicit quota limits. Test-only in practice: the
+/// restricted-reader suite proves the per-project quota actually trips and that
+/// a policy does not multiply the project's allowance.
+pub async fn ensure_restricted_with_limits(
+    admin: &Client,
+    project: &Project,
+    access: &EffectiveAccess,
+    limits: Limits,
+) -> Result<Option<Credentials>> {
+    let restrictions = restricted_scope(access)?;
+    let normalized = Normalized::new(restrictions)?;
+    let (surface, _digest) = normalized.identity(&project.ch_project_id)?;
+    let sql_user = ident(&surface);
+    let existing = count(
+        admin,
+        "SELECT count() AS rows FROM system.users WHERE name = ?",
+        &[&surface],
+    )
+    .await?;
+    let created = existing == 0;
+    let password = created.then(generate_password).flatten();
+
+    let provisioned = async {
+        ensure_sanitizers(admin, &surface, &normalized).await?;
+        // The project identity dictionary is shared project infrastructure; a
+        // surface re-asserts it so provisioning does not depend on ordering.
+        admin
+            .query(&identity_dictionary_ddl(&project.ch_project_id))
+            .execute()
+            .await?;
+        ensure_view(admin, &project.ch_project_id, &surface, &normalized).await?;
+        ensure_person_pass(admin, &project.ch_project_id, &surface, &normalized).await?;
+        match password.as_deref() {
+            Some(password) => admin
+                .query(&format!(
+                    "CREATE USER IF NOT EXISTS {sql_user} IDENTIFIED BY {} SETTINGS PROFILE {PROFILE}",
+                    literal(password)
+                ))
+                .execute()
+                .await?,
+            None => admin
+                .query(&format!(
+                    "CREATE USER IF NOT EXISTS {sql_user} SETTINGS PROFILE {PROFILE}"
+                ))
+                .execute()
+                .await?,
+        }
+        admin
+            .query(&format!(
+                "ALTER USER {sql_user} SETTINGS PROFILE {PROFILE}"
+            ))
+            .execute()
+            .await?;
+        ensure_policies(admin, &project.ch_project_id, &surface, &normalized).await?;
+        apply_grants(admin, &project.ch_project_id, &surface, &normalized).await?;
+        assign_project_quota(admin, project, limits).await?;
+        Ok::<(), Error>(())
+    }
+    .await;
+    if let Err(error) = provisioned {
+        if created {
+            if let Err(cleanup) = admin
+                .query(&format!("DROP USER IF EXISTS {sql_user}"))
+                .execute()
+                .await
+            {
+                tracing::warn!(
+                    event = "chaccess.restricted.rollback_failed",
+                    surface = %surface,
+                    error = %cleanup,
+                    "failed to roll back a partially created ClickHouse user"
+                );
+            } else if let Err(cleanup) = assign_project_quota(admin, project, limits).await {
+                tracing::warn!(
+                    event = "chaccess.restricted.rollback_failed",
+                    surface = %surface,
+                    error = %cleanup,
+                    "failed to remove a rolled-back ClickHouse user from the project quota"
+                );
+            }
+        }
+        return Err(error);
+    }
+    tracing::info!(
+        event = "chaccess.restricted.ensured",
+        surface = %surface,
+        ch_project_id = %project.ch_project_id,
+        revision = access.authority.revision,
+        created,
+        "ensured restricted ClickHouse read surface"
+    );
+    Ok(password.map(|password| Credentials {
+        user: surface,
+        password,
+    }))
+}
+
+/// Verifies that the surface for `access` is fully provisioned and returns its
+/// closed descriptor. `None` means some object, policy, dictionary or grant is
+/// missing or stale: native DDL is not atomic, so nothing is published as ready
+/// until every check passes.
+pub async fn restricted_descriptor(
+    admin: &Client,
+    project: &Project,
+    access: &EffectiveAccess,
+) -> Result<Option<RestrictedDescriptor>> {
+    let restrictions = restricted_scope(access)?;
+    let normalized = Normalized::new(restrictions)?;
+    let (surface, digest) = normalized.identity(&project.ch_project_id)?;
+    let sql_user = ident(&surface);
+
+    if count(
+        admin,
+        "SELECT count() AS rows FROM system.users WHERE name = ?",
+        &[&surface],
+    )
+    .await?
+        == 0
+    {
+        return Ok(None);
+    }
+    let view = count(
+        admin,
+        "SELECT count() AS rows FROM system.tables \
+         WHERE database = ? AND name = 'events' AND engine = 'View'",
+        &[&surface],
+    )
+    .await?;
+    let view_columns = count(
+        admin,
+        "SELECT count() AS rows FROM system.columns WHERE database = ? AND table = 'events'",
+        &[&surface],
+    )
+    .await?;
+    if view == 0 || view_columns != (ColumnSelector::ALL.len() + 1) as u64 {
+        return Ok(None);
+    }
+    for (person, hidden) in [
+        (false, normalized.event_keys()),
+        (true, normalized.person_keys()),
+    ] {
+        if hidden.is_empty() {
+            continue;
+        }
+        let column = sanitizer_column(&surface, person);
+        let expression = sanitized_json(
+            if person {
+                "person_properties"
+            } else {
+                "properties"
+            },
+            &hidden,
+        );
+        let state: Option<ColumnState> = admin
+            .query(
+                "SELECT default_kind, comment FROM system.columns \
+                 WHERE database = ? AND table = 'events' AND name = ?",
+            )
+            .bind(DATABASE)
+            .bind(&column)
+            .fetch_optional()
+            .await?;
+        match state {
+            Some(state)
+                if state.default_kind == "MATERIALIZED"
+                    && state.comment == sanitizer_comment(&surface, &expression) => {}
+            _ => return Ok(None),
+        }
+    }
+    let policies: Vec<PolicyState> = admin
+        .query(
+            "SELECT table, apply_to_list FROM system.row_policies \
+             WHERE database = ? AND short_name = ?",
+        )
+        .bind(DATABASE)
+        .bind(&surface)
+        .fetch_all()
+        .await?;
+    let mut policy_tables: Vec<&str> = policies
+        .iter()
+        .filter(|policy| policy.apply_to_list.iter().any(|grantee| grantee == &surface))
+        .map(|policy| policy.table.as_str())
+        .collect();
+    policy_tables.sort_unstable();
+    let mut expected = MIRRORS.to_vec();
+    expected.push("events");
+    expected.sort_unstable();
+    if policy_tables != expected {
+        return Ok(None);
+    }
+    if !normalized.person_predicates().is_empty() {
+        let dictionary: Option<DictionaryState> = admin
+            .query(
+                "SELECT status FROM system.dictionaries \
+                 WHERE database = ? AND name = 'person_pass'",
+            )
+            .bind(&surface)
+            .fetch_optional()
+            .await?;
+        match dictionary {
+            Some(state) if state.status == "LOADED" => {}
+            _ => return Ok(None),
+        }
+    }
+    // The reader must hold the view and dictionary grants and must not hold a
+    // broader table- or database-wide privilege.
+    let broad = count(
+        admin,
+        "SELECT count() AS rows FROM system.grants WHERE user_name = ? \
+         AND access_type = 'SELECT' AND is_partial_revoke = 0 \
+         AND (database IS NULL OR (database = ? AND table IS NULL))",
+        &[&surface, DATABASE],
+    )
+    .await?;
+    let view_grant = count(
+        admin,
+        "SELECT count() AS rows FROM system.grants WHERE user_name = ? \
+         AND access_type = 'SELECT' AND database = ? AND table = 'events'",
+        &[&surface, &surface],
+    )
+    .await?;
+    let identity_grant = count(
+        admin,
+        "SELECT count() AS rows FROM system.grants WHERE user_name = ? \
+         AND access_type = 'dictGet' AND database = ? AND table = ?",
+        &[
+            &surface,
+            DATABASE,
+            &identity_dictionary_name(&project.ch_project_id),
+        ],
+    )
+    .await?;
+    if broad > 0 || view_grant == 0 || identity_grant == 0 {
+        return Ok(None);
+    }
+    let _ = sql_user;
+    Ok(Some(RestrictedDescriptor {
+        project: project.ch_project_id.clone(),
+        user: surface.clone(),
+        authority_id: access.authority.id.clone(),
+        authority_revision: access.authority.revision,
+        restriction_digest: digest,
+        schema_revision: RESTRICTED_SCHEMA_REVISION,
+        sources: normalized.sources(&surface, &project.ch_project_id),
+    }))
+}
+
+/// Drops the surface for one restriction set: the user, its row policies, the
+/// `person_pass` dictionary, the surface database, and the sanitizer columns
+/// only this surface used. Idempotent. The per-project quota object stays; its
+/// grantee list is rebuilt from the surfaces that remain.
+pub async fn deprovision_restricted(
+    admin: &Client,
+    project: &Project,
+    restrictions: &Restrictions,
+) -> Result<()> {
+    let normalized = Normalized::new(restrictions)?;
+    let (surface, _digest) = normalized.identity(&project.ch_project_id)?;
+    admin
+        .query(&format!("DROP USER IF EXISTS {}", ident(&surface)))
+        .execute()
+        .await?;
+    for table in std::iter::once("events").chain(MIRRORS) {
+        admin
+            .query(&format!(
+                "DROP POLICY IF EXISTS {} ON {DATABASE}.{}",
+                ident(&surface),
+                ident(table)
+            ))
+            .execute()
+            .await?;
+    }
+    admin
+        .query(&format!(
+            "DROP DICTIONARY IF EXISTS {}.person_pass",
+            ident(&surface)
+        ))
+        .execute()
+        .await?;
+    admin
+        .query(&format!("DROP DATABASE IF EXISTS {}", ident(&surface)))
+        .execute()
+        .await?;
+    for person in [false, true] {
+        admin
+            .query(&format!(
+                "ALTER TABLE {DATABASE}.events DROP COLUMN IF EXISTS {}",
+                ident(&sanitizer_column(&surface, person))
+            ))
+            .execute()
+            .await?;
+    }
+    assign_project_quota(admin, project, Limits::default()).await?;
+    tracing::info!(
+        event = "chaccess.restricted.deprovisioned",
+        surface = %surface,
+        ch_project_id = %project.ch_project_id,
+        "dropped restricted ClickHouse read surface"
+    );
+    Ok(())
+}

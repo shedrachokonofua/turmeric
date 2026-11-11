@@ -68,6 +68,7 @@ mod filter_overlap;
 mod formula;
 mod insight;
 mod policy;
+mod policy_sql;
 mod resolve;
 mod sampling;
 mod source;
@@ -93,6 +94,7 @@ pub use resolve::{
     Definitions, MirrorRead, References, ResolveError, compile_resolved, mirror_reads, resolve,
 };
 pub use sampling::SamplingEstimate;
+pub use policy_sql::predicate_on;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};

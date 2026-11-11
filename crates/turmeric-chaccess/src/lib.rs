@@ -63,8 +63,15 @@
 //! falls back to the writer. See the module docs on [`readers`].
 
 mod readers;
+mod restricted;
 pub use readers::{
     MAX_MANIFEST_BYTES, MAX_PASSWORD_BYTES, MAX_PROJECTS, ReaderFactory, ReaderManifest,
+};
+pub use restricted::{
+    PROJECT_QUOTA_PREFIX, RESTRICTED_SCHEMA_REVISION, RestrictedDescriptor, RestrictedSources,
+    SURFACE_PREFIX, deprovision_restricted, ensure_restricted, ensure_restricted_with_limits,
+    project_quota_name, restricted_descriptor, restricted_restriction_digest,
+    restricted_surface_name,
 };
 
 use base64::Engine as _;
@@ -158,6 +165,15 @@ pub enum Error {
     /// The message is fixed and never carries a password, user, or path.
     #[error("{0}")]
     Readers(String),
+    /// The access context has no policy assignments. That is the deliberate
+    /// unrestricted-within-project context, not an error fallback: the caller
+    /// reads through the project reader and no restricted surface exists.
+    #[error("effective access is unrestricted; use the project reader")]
+    Unrestricted,
+    /// A restriction cannot be enforced natively and is refused rather than
+    /// silently weakened.
+    #[error("restricted surface restriction is not supported: {0}")]
+    UnsupportedRestriction(String),
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -341,11 +357,14 @@ async fn ensure_shared(admin: &Client, limits: Limits) -> Result<()> {
 }
 
 /// Binds the shared quota to exactly the project users that exist in
-/// ClickHouse. `ALTER QUOTA ... TO` replaces the grantee list, so the call is
-/// idempotent and drops a deprovisioned user from the quota. Bootstrap is one
-/// operator process walking projects in order (spec §10), which is what makes
-/// the read-modify-write of the list safe; a parallel bootstrap would need a
-/// lock this crate cannot get from ClickHouse.
+/// ClickHouse and do not have a per-project restricted quota. `ALTER QUOTA ...
+/// TO` replaces the grantee list, so the call is idempotent, drops a
+/// deprovisioned user from the quota, and keeps a project whose restricted
+/// surfaces introduced a per-project bucket on that one bucket instead of two
+/// independent allowances (spec §10). Bootstrap is one operator process
+/// walking projects in order (spec §10), which is what makes the
+/// read-modify-write of the list safe; a parallel bootstrap would need a lock
+/// this crate cannot get from ClickHouse.
 async fn assign_quota(admin: &Client) -> Result<()> {
     #[derive(clickhouse::Row, Deserialize)]
     struct UserName {
@@ -356,20 +375,58 @@ async fn assign_quota(admin: &Client) -> Result<()> {
         .bind(format!("{ROLE}_"))
         .fetch_all()
         .await?;
-    let grantees = if users.is_empty() {
+    // A per-project quota is named `turmeric_rq_<ch_project_id>`; the matching
+    // project reader is `turmeric_ro_<ch_project_id>`. Those readers are
+    // charged by their project bucket instead.
+    let surfaced: Vec<UserName> = admin
+        .query(
+            "SELECT concat(?, substring(name, length(?) + 1)) AS name \
+             FROM system.quotas WHERE startsWith(name, ?) ORDER BY name",
+        )
+        .bind(format!("{ROLE}_"))
+        .bind(crate::restricted::PROJECT_QUOTA_PREFIX)
+        .bind(crate::restricted::PROJECT_QUOTA_PREFIX)
+        .fetch_all()
+        .await?;
+    let surfaced: std::collections::BTreeSet<&str> =
+        surfaced.iter().map(|user| user.name.as_str()).collect();
+    let grantees = users
+        .iter()
+        .filter(|user| !surfaced.contains(user.name.as_str()))
+        .map(|user| ident(&user.name))
+        .collect::<Vec<_>>();
+    let grantees = if grantees.is_empty() {
         "NONE".to_string()
     } else {
-        users
-            .iter()
-            .map(|user| ident(&user.name))
-            .collect::<Vec<_>>()
-            .join(", ")
+        grantees.join(", ")
     };
     admin
         .query(&format!("ALTER QUOTA IF EXISTS {QUOTA} TO {grantees}"))
         .execute()
         .await?;
     Ok(())
+}
+
+/// The ClickHouse dictionary that resolves one project's distinct ids.
+pub(crate) fn identity_dictionary_name(ch_project_id: &str) -> String {
+    format!("person_identity_{ch_project_id}")
+}
+
+/// The shared project identity dictionary's `CREATE` statement. It is project
+/// infrastructure: project provisioning and restricted-surface provisioning
+/// both re-assert the same definition.
+pub(crate) fn identity_dictionary_ddl(ch_project_id: &str) -> String {
+    format!(
+        "CREATE DICTIONARY IF NOT EXISTS {DATABASE}.{} \
+         (distinct_id String, person_id String, project_id String) PRIMARY KEY distinct_id \
+         SOURCE(CLICKHOUSE(QUERY {})) LIFETIME(MIN 1 MAX 5) LAYOUT(COMPLEX_KEY_HASHED())",
+        ident(&identity_dictionary_name(ch_project_id)),
+        literal(&format!(
+            "SELECT distinct_id, person_id, project_id FROM {DATABASE}.person_distinct_id FINAL \
+             WHERE project_id = {} AND expire_at > now()",
+            literal(ch_project_id)
+        ))
+    )
 }
 
 /// Creates the per-project user if it is missing, and re-applies its row
@@ -497,11 +554,11 @@ async fn provision_project(
     assign_quota(admin).await?;
     // Dictionary lookups bypass row policies. Partial revokes on the shared
     // wildcard role deny every identity dictionary; only its owner gets SELECT.
-    let dictionary = ident(&format!("person_identity_{}", project.ch_project_id));
-    admin.query(&format!(
-        "CREATE DICTIONARY IF NOT EXISTS {DATABASE}.{dictionary} (distinct_id String, person_id String, project_id String) PRIMARY KEY distinct_id SOURCE(CLICKHOUSE(QUERY {})) LIFETIME(MIN 1 MAX 5) LAYOUT(COMPLEX_KEY_HASHED())",
-        literal(&format!("SELECT distinct_id, person_id, project_id FROM turmeric.person_distinct_id FINAL WHERE project_id = {} AND expire_at > now()", literal(&project.ch_project_id)))
-    )).execute().await?;
+    let dictionary = ident(&identity_dictionary_name(&project.ch_project_id));
+    admin
+        .query(&identity_dictionary_ddl(&project.ch_project_id))
+        .execute()
+        .await?;
     admin
         .query(&format!(
             "REVOKE SELECT, dictGet ON {DATABASE}.person_identity FROM {ROLE}"
@@ -607,7 +664,7 @@ pub async fn deprovision(admin: &Client, project: &Project) -> Result<()> {
     admin
         .query(&format!(
             "DROP DICTIONARY IF EXISTS {DATABASE}.{}",
-            ident(&format!("person_identity_{}", project.ch_project_id))
+            ident(&identity_dictionary_name(&project.ch_project_id))
         ))
         .execute()
         .await?;
