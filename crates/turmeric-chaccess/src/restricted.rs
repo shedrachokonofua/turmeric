@@ -741,6 +741,52 @@ async fn formatted_where(admin: &Client, expression: &str) -> Result<String> {
         .to_owned())
 }
 
+/// The server's canonical formatting of one `SELECT`, for comparing a stored
+/// view with the projection this revision builds.
+async fn formatted_query(admin: &Client, sql: &str) -> Result<String> {
+    Ok(admin
+        .query("SELECT formatQuery(?) AS query")
+        .bind(sql)
+        .fetch_one::<Formatted>()
+        .await?
+        .query)
+}
+
+/// Collapses whitespace outside single-quoted literals. Stored `as_select` is
+/// single-line canonical text while `formatQuery` pretty-prints the same
+/// tokens, so whitespace is the only difference readiness may ignore.
+fn sql_tokens(sql: &str) -> String {
+    let mut out = String::with_capacity(sql.len());
+    let mut quoted = false;
+    let mut escaped = false;
+    let mut spaced = false;
+    for character in sql.chars() {
+        if quoted {
+            out.push(character);
+            if escaped {
+                escaped = false;
+            } else if character == '\\' {
+                escaped = true;
+            } else if character == '\'' {
+                quoted = false;
+            }
+        } else if character == '\'' {
+            quoted = true;
+            spaced = false;
+            out.push(character);
+        } else if character.is_whitespace() {
+            if !spaced {
+                out.push(' ');
+                spaced = true;
+            }
+        } else {
+            spaced = false;
+            out.push(character);
+        }
+    }
+    out.trim().to_owned()
+}
+
 /// The current grantee list of one quota, or `None` when it does not exist.
 async fn quota_apply_to(admin: &Client, name: &str) -> Result<Option<Vec<String>>> {
     let quota: Option<QuotaState> = admin
@@ -1337,11 +1383,15 @@ pub async fn restricted_descriptor(
     struct ViewState {
         as_select: String,
     }
-    let expected_view = format!(
-        "SELECT {} FROM {DATABASE}.events WHERE project_id = {}",
-        surface_projection(&surface, &normalized),
-        literal(&project.ch_project_id)
-    );
+    let expected_view = formatted_query(
+        admin,
+        &format!(
+            "SELECT {} FROM {DATABASE}.events WHERE project_id = {}",
+            surface_projection(&surface, &normalized),
+            literal(&project.ch_project_id)
+        ),
+    )
+    .await?;
     let view: Option<ViewState> = admin
         .query(
             "SELECT as_select FROM system.tables \
@@ -1351,7 +1401,7 @@ pub async fn restricted_descriptor(
         .fetch_optional()
         .await?;
     match view {
-        Some(view) if view.as_select == expected_view => {}
+        Some(view) if sql_tokens(&view.as_select) == sql_tokens(&expected_view) => {}
         Some(view) => {
             if std::env::var_os("TURMERIC_READINESS_DEBUG").is_some() {
                 eprintln!("view expected: {expected_view:?}");
@@ -1465,7 +1515,11 @@ pub async fn restricted_descriptor(
             Some(state) if state.status == "LOADED" => {}
             _ => not_ready!("dictionary"),
         }
-        let expected_source = person_pass_source(&project.ch_project_id, &normalized)?;
+        let expected_source = formatted_query(
+            admin,
+            &person_pass_source(&project.ch_project_id, &normalized)?,
+        )
+        .await?;
         let source_view: Option<ViewState> = admin
             .query(
                 "SELECT as_select FROM system.tables \
@@ -1476,7 +1530,7 @@ pub async fn restricted_descriptor(
             .fetch_optional()
             .await?;
         match source_view {
-            Some(view) if view.as_select == expected_source => {}
+            Some(view) if sql_tokens(&view.as_select) == sql_tokens(&expected_source) => {}
             _ => not_ready!("source view"),
         }
     }
