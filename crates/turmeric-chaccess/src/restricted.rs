@@ -906,9 +906,8 @@ async fn ensure_hidden_keys(admin: &Client, surface: &str, normalized: &Normaliz
         ))
         .execute()
         .await?;
-    let source = format!(
-        "SELECT surface, namespace, key, hidden FROM {DATABASE}.{HIDDEN_KEY_ROWS} FINAL"
-    );
+    let source =
+        format!("SELECT surface, namespace, key, hidden FROM {DATABASE}.{HIDDEN_KEY_ROWS} FINAL");
     admin
         .query(&format!(
             "CREATE OR REPLACE DICTIONARY {DATABASE}.{HIDDEN_KEY_DICTIONARY} \
