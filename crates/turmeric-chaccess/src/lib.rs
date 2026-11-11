@@ -433,6 +433,11 @@ async fn assign_quota(admin: &Client) -> Result<()> {
         .await?
         .map(|quota| quota.apply_to_list.into_iter().collect())
         .unwrap_or_default();
+    if std::env::var_os("TURMERIC_QUOTA_DEBUG").is_some() {
+        eprintln!(
+            "shared: surfaced={surfaced:?} wanted={wanted:?} current={current:?}"
+        );
+    }
     if current == wanted {
         return Ok(());
     }
