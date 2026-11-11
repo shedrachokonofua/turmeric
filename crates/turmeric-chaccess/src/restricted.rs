@@ -1213,7 +1213,7 @@ pub async fn restricted_descriptor(
     if !normalized.person_predicates().is_empty() {
         let dictionary: Option<DictionaryState> = admin
             .query(
-                "SELECT status FROM system.dictionaries \
+                "SELECT toString(status) AS status FROM system.dictionaries \
                  WHERE database = ? AND name = 'person_pass'",
             )
             .bind(&surface)
