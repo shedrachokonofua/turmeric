@@ -2341,6 +2341,19 @@ async fn restricted_readers() {
         0,
         "a refused materialization creates no user"
     );
+    assert_eq!(
+        count(
+            &admin,
+            &format!(
+                "SELECT count() AS rows FROM turmeric_internal.hidden_key_rows \
+                 WHERE surface = '{}'",
+                budget_two_surface
+            ),
+        )
+        .await,
+        0,
+        "a refused materialization writes no hidden-key rows"
+    );
     // ------------------------------------------------------------------
     // Deprovision: objects, policies, columns and quota grantee are removed.
     // ------------------------------------------------------------------
