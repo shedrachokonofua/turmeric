@@ -31,10 +31,12 @@
 //!   nulls while a direct read of the raw column is refused by the server.
 //! - **Hidden JSON keys** are removed by sanitizer `MATERIALIZED` columns on
 //!   `turmeric.events` (one per namespace in use). Key names live in the
-//!   surface's ungranted `hidden_key_rows` table and `hidden_keys` dictionary,
-//!   never in the shared table definition, so `create_table_query` names only
-//!   the dictionary. Parts written before the column existed are backfilled
-//!   with `MATERIALIZE COLUMN` before the surface is ready: ClickHouse otherwise
+//!   global ungranted `turmeric.hidden_keys` Join table, never in the shared
+//!   table definition, so `create_table_query` names only that table. The
+//!   writer's existing `SELECT ON turmeric.*` covers the `joinGet`; the
+//!   restricted reader has no grant on it. Parts written before the column
+//!   existed are backfilled with `MATERIALIZE COLUMN` before the surface is
+//!   ready: ClickHouse otherwise
 //!   evaluates the expression on read with the reader's privileges, which lack
 //!   the raw JSON grant and would yield an empty document. The surface view
 //!   projects the sanitized column under the
@@ -45,10 +47,9 @@
 //!   reader) and contains no hidden key at all: raw JSON, `JSONExtract*`, and
 //!   key enumeration cannot recover the value or the key name.
 //! - **Everything else is denied by privilege.** The surface database contains
-//!   the `events` view plus ungranted support objects (`hidden_key_rows`,
-//!   `hidden_keys`, and when needed `person_pass_source`, `person_pass` and
-//!   `person_pass_secret`). The
-//!   reader is granted column-level `SELECT` on the canonical fourteen-column
+//!   the `events` view plus ungranted support objects (`person_pass_source`,
+//!   `person_pass` and `person_pass_secret` when needed). The reader is
+//!   granted column-level `SELECT` on the canonical fourteen-column
 //!   event projection, full `SELECT` on the four definition mirrors it needs to
 //!   resolve definitions under the same project policies, `SELECT` on the
 //!   surface view, and `dictGet` on the project identity dictionary plus the
@@ -120,7 +121,7 @@ use crate::{
 /// The surface object layout this module provisions. Bump it whenever a view,
 /// policy, dictionary or grant shape changes so old and new enforcement never
 /// share a credential.
-pub const RESTRICTED_SCHEMA_REVISION: u64 = 4;
+pub const RESTRICTED_SCHEMA_REVISION: u64 = 5;
 /// Prefix of a restricted surface database, user and row policy.
 pub const SURFACE_PREFIX: &str = "turmeric_r_";
 
@@ -477,21 +478,24 @@ fn sanitizer_ready_comment(surface: &str, expression: &str) -> String {
     format!("{}:ready", sanitizer_comment(surface, expression))
 }
 
-/// A `MATERIALIZED` expression removing the keys listed in the surface's
-/// ungranted hidden-key dictionary from JSON column `column`, re-encoding each
+/// A `MATERIALIZED` expression removing the keys listed in the shared
+/// ungranted hidden-key join table from JSON column `column`, re-encoding each
 /// surviving key with proper JSON escaping. Values are the raw sub-documents,
 /// so visible values round-trip; ClickHouse's JSON parser may normalize number
 /// text, exactly as `JSONExtract` does for the project reader. Empty or
 /// unparseable input yields `{}` rather than an error.
 ///
-/// The key names live in `surface.hidden_key_rows`, not in this expression:
-/// `create_table_query` is readable through `system.tables`, and shared
-/// sanitizer columns would otherwise print every project's hidden selectors.
-fn sanitized_json(column: &str, surface: &str, namespace: &str) -> String {
-    let dictionary = literal(&format!("{surface}.{HIDDEN_KEY_DICTIONARY}"));
+/// The key names are rows in `turmeric.hidden_keys`, not part of this
+/// expression: `create_table_query` is readable through `system.tables`, and
+/// shared sanitizer columns would otherwise print every project's hidden
+/// selectors. `joinGet` needs `SELECT` on that table, which the documented
+/// writer has through its `turmeric` database grant; the restricted reader does
+/// not.
+fn sanitized_json(column: &str, surface: &str, namespace: &str, project: &str) -> String {
+    let prefix = literal(&format!("{surface}|{namespace}|"));
     format!(
-        "concat('{{', arrayStringConcat(arrayMap(t -> concat(toJSONString(t.1), ':', t.2), arrayFilter(t -> (NOT dictGetOrDefault({dictionary}, 'hidden', tuple({namespace}, t.1), toUInt8(0))), JSONExtractKeysAndValuesRaw({column}))), ','), '}}')",
-        namespace = literal(namespace)
+        "if(project_id = {project}, concat('{{', arrayStringConcat(arrayMap(t -> concat(toJSONString(t.1), ':', t.2), arrayFilter(t -> (NOT joinGet('{DATABASE}.hidden_keys', 'hidden', concat({prefix}, t.1))), JSONExtractKeysAndValuesRaw({column}))), ','), '}}'), '')",
+        project = literal(project)
     )
 }
 
@@ -763,11 +767,11 @@ const PERSON_PASS_SOURCE_VIEW: &str = "person_pass_source";
 /// unless the caller also knows this value; it is not exposed in metadata.
 const PERSON_PASS_SECRET_ROWS: &str = "person_pass_secret";
 
-/// The surface's hidden-key rows and dictionary. Both are ungranted, so the
-/// reader can neither read the key names nor enumerate them; the shared
-/// sanitizer expression names only the dictionary.
-const HIDDEN_KEY_ROWS: &str = "hidden_key_rows";
-const HIDDEN_KEY_DICTIONARY: &str = "hidden_keys";
+/// The shared ungranted key registry. Key names are rows, keyed by
+/// `surface|namespace|key`, so they never appear in shared table metadata. The
+/// writer's `SELECT ON turmeric.*` covers the `joinGet`; the restricted reader
+/// has no grant on it.
+const HIDDEN_KEYS_TABLE: &str = "hidden_keys";
 
 /// The server's canonical formatting of `expression` in a `WHERE` clause. Row
 /// policies store exactly this text, so readiness can compare a stored policy
@@ -844,9 +848,9 @@ async fn quota_apply_to(admin: &Client, name: &str) -> Result<Option<Vec<String>
     Ok(quota.map(|quota| quota.apply_to_list))
 }
 
-/// Creates or replaces the surface's ungranted hidden-key table and dictionary.
-/// The sanitizer expressions call this dictionary; the key names themselves
-/// are rows, never part of the shared table definition.
+/// Registers the surface's hidden key names in the shared ungranted Join table.
+/// The sanitizer expressions call `joinGet`; the key names are rows, never part
+/// of the shared table definition.
 async fn ensure_hidden_keys(admin: &Client, surface: &str, normalized: &Normalized) -> Result<()> {
     let mut rows: Vec<(&str, &str)> = Vec::new();
     rows.extend(
@@ -865,57 +869,57 @@ async fn ensure_hidden_keys(admin: &Client, surface: &str, normalized: &Normaliz
         return Ok(());
     }
     admin
-        .query(&format!("CREATE DATABASE IF NOT EXISTS {}", ident(surface)))
-        .execute()
-        .await?;
-    admin
         .query(&format!(
-            "CREATE TABLE IF NOT EXISTS {}.{} \
-             (namespace String, key String, hidden UInt8) \
-             ENGINE = ReplacingMergeTree ORDER BY (namespace, key)",
-            ident(surface),
-            ident(HIDDEN_KEY_ROWS)
+            "CREATE TABLE IF NOT EXISTS {DATABASE}.{HIDDEN_KEYS_TABLE} \
+             (key String, hidden UInt8) ENGINE = Join(ANY, LEFT, key)"
         ))
         .execute()
         .await?;
-
+    let prefix = format!("{surface}|");
+    admin
+        .query(&format!(
+            "ALTER TABLE {DATABASE}.{HIDDEN_KEYS_TABLE} \
+             DELETE WHERE startsWith(key, {})",
+            literal(&prefix)
+        ))
+        .execute()
+        .await?;
     let values = rows
         .iter()
-        .map(|(namespace, key)| format!("({}, {}, toUInt8(1))", literal(namespace), literal(key)))
+        .map(|(namespace, key)| {
+            format!(
+                "({}, toUInt8(1))",
+                literal(&format!("{prefix}{namespace}|{key}"))
+            )
+        })
         .collect::<Vec<_>>()
         .join(", ");
     admin
         .query(&format!(
-            "INSERT INTO {}.{} (namespace, key, hidden) VALUES {values}",
-            ident(surface),
-            ident(HIDDEN_KEY_ROWS)
+            "INSERT INTO {DATABASE}.{HIDDEN_KEYS_TABLE} (key, hidden) VALUES {values}"
         ))
         .execute()
         .await?;
-    let source = format!(
-        "SELECT DISTINCT namespace, key, hidden FROM {}.{}",
-        ident(surface),
-        ident(HIDDEN_KEY_ROWS)
-    );
+    Ok(())
+}
+
+/// Removes one surface's key rows when the shared Join table exists. Idempotent
+/// for a surface that failed before registering keys.
+async fn clear_hidden_keys(admin: &Client, surface: &str) -> Result<()> {
+    let exists = count(
+        admin,
+        "SELECT count() AS rows FROM system.tables WHERE database = ? AND name = ?",
+        &[DATABASE, HIDDEN_KEYS_TABLE],
+    )
+    .await?;
+    if exists == 0 {
+        return Ok(());
+    }
     admin
         .query(&format!(
-            "CREATE OR REPLACE DICTIONARY {}.{} \
-             (namespace String, key String, hidden UInt8) \
-             PRIMARY KEY namespace, key \
-             SOURCE(CLICKHOUSE(QUERY {})) \
-             LIFETIME(0) \
-             LAYOUT(COMPLEX_KEY_HASHED())",
-            ident(surface),
-            ident(HIDDEN_KEY_DICTIONARY),
-            literal(&source)
-        ))
-        .execute()
-        .await?;
-    admin
-        .query(&format!(
-            "SYSTEM RELOAD DICTIONARY {}.{}",
-            ident(surface),
-            ident(HIDDEN_KEY_DICTIONARY)
+            "ALTER TABLE {DATABASE}.{HIDDEN_KEYS_TABLE} \
+             DELETE WHERE startsWith(key, {})",
+            literal(&format!("{surface}|"))
         ))
         .execute()
         .await?;
@@ -933,7 +937,12 @@ async fn ensure_hidden_keys(admin: &Client, surface: &str, normalized: &Normaliz
 /// (`MATERIALIZE COLUMN`) before the surface can be ready. The mutation waits
 /// (`mutations_sync = 2`) and only then is the ready marker written. New
 /// inserts and merges by the privileged writer store the value themselves.
-async fn ensure_sanitizers(admin: &Client, surface: &str, normalized: &Normalized) -> Result<()> {
+async fn ensure_sanitizers(
+    admin: &Client,
+    ch_project_id: &str,
+    surface: &str,
+    normalized: &Normalized,
+) -> Result<()> {
     let mut new_columns = 0u64;
     for person in [false, true] {
         let hidden = if person {
@@ -984,7 +993,7 @@ async fn ensure_sanitizers(admin: &Client, surface: &str, normalized: &Normalize
         };
         let namespace = if person { "person" } else { "event" };
         let column = sanitizer_column(surface, person);
-        let expression = sanitized_json(base, surface, namespace);
+        let expression = sanitized_json(base, surface, namespace, ch_project_id);
         let pending = sanitizer_comment(surface, &expression);
         let ready = sanitizer_ready_comment(surface, &expression);
         let existing: Option<ColumnState> = admin
@@ -1420,14 +1429,30 @@ pub async fn ensure_restricted(
 
 /// Refuses a new surface before any shared-table DDL when the hard global or
 /// per-project ceiling is reached. Existing surfaces may always be re-asserted.
-async fn ensure_surface_capacity(admin: &Client, ch_project_id: &str) -> Result<()> {
+async fn ensure_surface_capacity(
+    admin: &Client,
+    ch_project_id: &str,
+    surface: &str,
+) -> Result<()> {
     let total = count(
         admin,
         "SELECT count() AS rows FROM system.users WHERE startsWith(name, ?)",
         &[SURFACE_PREFIX],
     )
     .await?;
-    if total >= MAX_RESTRICTED_SURFACES {
+    let own_databases = count(
+        admin,
+        "SELECT count() AS rows FROM system.databases WHERE name = ?",
+        &[surface],
+    )
+    .await?;
+    let total_databases = count(
+        admin,
+        "SELECT count() AS rows FROM system.databases WHERE startsWith(name, ?)",
+        &[SURFACE_PREFIX],
+    )
+    .await?;
+    if total.max(total_databases.saturating_sub(own_databases)) >= MAX_RESTRICTED_SURFACES {
         return Err(Error::Capacity(
             "global restricted-surface ceiling reached".to_owned(),
         ));
@@ -1439,7 +1464,15 @@ async fn ensure_surface_capacity(admin: &Client, ch_project_id: &str) -> Result<
         &[&prefix],
     )
     .await?;
-    if project >= MAX_RESTRICTED_SURFACES_PER_PROJECT {
+    let project_databases = count(
+        admin,
+        "SELECT count() AS rows FROM system.databases WHERE startsWith(name, ?)",
+        &[&prefix],
+    )
+    .await?;
+    if project.max(project_databases.saturating_sub(own_databases))
+        >= MAX_RESTRICTED_SURFACES_PER_PROJECT
+    {
         return Err(Error::Capacity(
             "project restricted-surface ceiling reached".to_owned(),
         ));
@@ -1473,7 +1506,7 @@ pub async fn ensure_restricted_with_limits(
     .await?;
     let created = existing == 0;
     if created {
-        ensure_surface_capacity(admin, &project.ch_project_id).await?;
+        ensure_surface_capacity(admin, &project.ch_project_id, &surface).await?;
     }
     let password = created.then(generate_password);
 
@@ -1481,7 +1514,7 @@ pub async fn ensure_restricted_with_limits(
         // The reader binds the same readonly profile as the project reader.
         crate::ensure_profile(admin).await?;
         ensure_hidden_keys(admin, &surface, &normalized).await?;
-        ensure_sanitizers(admin, &surface, &normalized).await?;
+        ensure_sanitizers(admin, &project.ch_project_id, &surface, &normalized).await?;
         // The project identity dictionary is shared project infrastructure; a
         // surface re-asserts it so provisioning does not depend on ordering.
         admin
@@ -1527,23 +1560,19 @@ pub async fn ensure_restricted_with_limits(
     .await;
     if let Err(error) = provisioned {
         if created {
-            if let Err(cleanup) = admin
-                .query(&format!("DROP USER IF EXISTS {sql_user}"))
-                .execute()
-                .await
-            {
+            if let Err(cleanup) = cleanup_partial_surface(admin, &surface).await {
                 tracing::warn!(
                     event = "chaccess.restricted.rollback_failed",
                     surface = %surface,
                     error = %cleanup,
-                    "failed to roll back a partially created ClickHouse user"
+                    "failed to roll back a partially provisioned surface"
                 );
             } else if let Err(cleanup) = assign_project_quota_if_present(admin, project).await {
                 tracing::warn!(
                     event = "chaccess.restricted.rollback_failed",
                     surface = %surface,
                     error = %cleanup,
-                    "failed to remove a rolled-back ClickHouse user from the project quota"
+                    "failed to remove a rolled-back surface from the project quota"
                 );
             }
         }
@@ -1673,28 +1702,15 @@ pub async fn restricted_descriptor(
         _ => not_ready!("view"),
     }
     if !normalized.event_keys().is_empty() || !normalized.person_keys().is_empty() {
-        let dictionary: Option<DictionaryState> = admin
-            .query(
-                "SELECT toString(status) AS status FROM system.dictionaries \
-                 WHERE database = ? AND name = ?",
-            )
-            .bind(&surface)
-            .bind(HIDDEN_KEY_DICTIONARY)
-            .fetch_optional()
-            .await?;
-        match dictionary {
-            Some(state) if state.status == "LOADED" => {}
-            _ => not_ready!("hidden-key dictionary"),
-        }
+        let prefix = format!("{surface}|");
         let expected_rows = (normalized.event_keys().len() + normalized.person_keys().len()) as u64;
         let actual_rows = count(
             admin,
             &format!(
-                "SELECT count() AS rows FROM (SELECT DISTINCT namespace, key FROM {}.{})",
-                ident(&surface),
-                ident(HIDDEN_KEY_ROWS)
+                "SELECT uniqExact(key) AS rows FROM {DATABASE}.{HIDDEN_KEYS_TABLE} \
+                 WHERE startsWith(key, ?)"
             ),
-            &[],
+            &[&prefix],
         )
         .await?;
         if actual_rows != expected_rows {
@@ -1717,6 +1733,7 @@ pub async fn restricted_descriptor(
             },
             &surface,
             if person { "person" } else { "event" },
+            &project.ch_project_id,
         );
         let state: Option<ColumnState> = admin
             .query(
@@ -1912,6 +1929,41 @@ pub async fn restricted_descriptor(
     }))
 }
 
+/// Best-effort rollback for a surface that failed before it was published.
+/// ClickHouse DDL is not atomic, so remove every object the interrupted
+/// provision could have created, not just the user.
+async fn cleanup_partial_surface(admin: &Client, surface: &str) -> Result<()> {
+    for table in std::iter::once("events").chain(MIRRORS) {
+        admin
+            .query(&format!(
+                "DROP POLICY IF EXISTS {} ON {DATABASE}.{}",
+                ident(surface),
+                ident(table)
+            ))
+            .execute()
+            .await?;
+    }
+    admin
+        .query(&format!("DROP USER IF EXISTS {}", ident(surface)))
+        .execute()
+        .await?;
+    for person in [false, true] {
+        admin
+            .query(&format!(
+                "ALTER TABLE {DATABASE}.events DROP COLUMN IF EXISTS {}",
+                ident(&sanitizer_column(surface, person))
+            ))
+            .execute()
+            .await?;
+    }
+    clear_hidden_keys(admin, surface).await?;
+    admin
+        .query(&format!("DROP DATABASE IF EXISTS {}", ident(surface)))
+        .execute()
+        .await?;
+    Ok(())
+}
+
 /// Drops the surface for one restriction set: the user, its row policies, the
 /// `person_pass` dictionary and source view, the surface database, and the
 /// sanitizer columns only this surface used. Idempotent. An existing project
@@ -1945,6 +1997,7 @@ pub async fn deprovision_restricted(
         ))
         .execute()
         .await?;
+    clear_hidden_keys(admin, &surface).await?;
     for person in [false, true] {
         admin
             .query(&format!(

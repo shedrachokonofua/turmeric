@@ -736,6 +736,38 @@ async fn restricted_readers() {
             .is_none(),
         "a repeat call keeps the existing password"
     );
+    // The writer contract is INSERT/SELECT on turmeric.* (and its existing
+    // KILL/process privileges); no dictGet on surface objects. A nonempty JSON
+    // event must insert after a sanitizer column exists.
+    let writer_user = format!("writer_{suffix}");
+    exec(
+        &admin,
+        &format!(
+            "CREATE USER `{writer_user}` IDENTIFIED BY 'writer-pw'"
+        ),
+    )
+    .await;
+    exec(
+        &admin,
+        &format!("GRANT INSERT, SELECT ON turmeric.* TO `{writer_user}`"),
+    )
+    .await;
+    let writer_client = turmeric_store::client(&url, &writer_user, "writer-pw");
+    insert_events(
+        &writer_client,
+        &format!("writer-{suffix}"),
+        &[Event {
+            distinct_id: "writer-d1",
+            session_id: "writer-s1",
+            offset: 11,
+            properties: serde_json::json!({"env": "prod", "email": "WRITER"}),
+            person_properties: serde_json::json!({"plan": "pro"}),
+            release: "writer-rel",
+        }],
+    )
+    .await;
+    exec(&admin, &format!("DROP USER `{writer_user}`")).await;
+
 
     let hiding = Restrictions {
         hidden_columns: vec![ColumnSelector::EventsRelease],
@@ -1249,17 +1281,13 @@ async fn restricted_readers() {
             && !sanitizer_definition.contains("'ssn'"),
         "sanitizer metadata carries no hidden value or key name"
     );
-    for object in ["hidden_key_rows", "hidden_keys"] {
-        assert_no_rows(
-            &main_client,
-            &format!(
-                "SELECT count() AS rows FROM system.tables \
-                 WHERE database = '{main_surface}' AND name = '{object}'"
-            ),
-            "ungranted hidden-key object metadata",
-        )
-        .await;
-    }
+    assert_no_rows(
+        &main_client,
+        "SELECT count() AS rows FROM system.tables \
+         WHERE database = 'turmeric' AND name = 'hidden_keys'",
+        "ungranted hidden-key object metadata",
+    )
+    .await;
     assert_no_rows(
         &persons_client,
         &format!(
@@ -2046,7 +2074,17 @@ async fn restricted_readers() {
             .is_none(),
         "a failed provision is never ready"
     );
-    exec(&admin, &format!("DROP DATABASE {broken_surface}")).await;
+    assert_eq!(
+        count(
+            &admin,
+            &format!(
+                "SELECT count() AS rows FROM system.databases WHERE name = '{broken_surface}'"
+            ),
+        )
+        .await,
+        0,
+        "a failed provision leaves no partial surface objects"
+    );
     let broken_credentials = ensure_restricted(&admin, &a, &broken_access)
         .await
         .expect("provision after the conflict is removed")

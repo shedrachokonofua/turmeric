@@ -1232,20 +1232,25 @@ Enforcement is native, split by what ClickHouse enforces:
   NULL for them while a direct read of the raw column is refused.
 - **Hidden JSON keys.** Hidden event keys sanitize `properties`, hidden person
   keys sanitize `person_properties`; each uses a fresh `MATERIALIZED` column on
-  `turmeric.events`. The key names live in the surface's ungranted
-  `hidden_key_rows` table and `hidden_keys` dictionary, never in the shared
-  column definition: the reader cannot read those objects, and
-  `system.tables.create_table_query` therefore names only the dictionary. An
-  operator-created materialized column over a hidden key is outside the
+  `turmeric.events`. The key names live in the global ungranted
+  `turmeric.hidden_keys` Join table, never in the shared column definition:
+  the reader cannot read it, and `system.tables.create_table_query` names only
+  that table. The writer evaluates `joinGet` under its existing
+  `SELECT ON turmeric.*`; it needs no `dictGet` on surface objects. The
+  expression is gated with `if(project_id = '<project>', sanitized, '')`, so
+  other tenants' inserts neither parse their JSON nor store a sanitized copy
+  for this surface, and the table-wide backfill writes empty values for their
+  rows. An operator-created materialized column over a hidden key is outside the
   provisioner's control and still prints that key in table metadata; the reader
   is not granted it, so its value stays unreachable. Existing parts are
   backfilled with `MATERIALIZE COLUMN` (`mutations_sync = 2`) before the surface
   can be ready: ClickHouse otherwise evaluates the expression on read with the
   reader's privileges, which lack the raw JSON grant and would yield an empty
-  document. New inserts and merges are computed by the privileged writer. A
-  provision therefore rewrites the existing parts once per new restriction set;
-  hard ceilings of 64 provisioned surfaces cluster-wide, 8 per project and 64
-  sanitizer columns bound that cost, and a refused provision fails closed. The
+  document. New inserts and merges are computed by the writer. A provision
+  therefore rewrites the existing parts once per new restriction set; hard
+  ceilings of 64 provisioned surfaces cluster-wide, 8 per project and 64
+  sanitizer columns bound that cost, refusal happens before DDL, and a failed
+  provision removes every object it created. The
   surface view projects the sanitized column under the original name,
   preserving the compiler's single property-projection convention and the
   project-pruning invariant (the project guard remains on every leaf). Sanitized
