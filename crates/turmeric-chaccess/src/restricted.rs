@@ -775,11 +775,14 @@ fn sql_tokens(sql: &str) -> String {
             spaced = false;
             out.push(character);
         } else if character.is_whitespace() {
-            if !spaced {
+            if !spaced && !out.ends_with('(') {
                 out.push(' ');
-                spaced = true;
             }
+            spaced = true;
         } else {
+            if character == ')' && out.ends_with(' ') {
+                out.pop();
+            }
             spaced = false;
             out.push(character);
         }
