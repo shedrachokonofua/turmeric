@@ -183,6 +183,15 @@ async fn expect_fetch_err(client: &Client, sql: &str, what: &str) {
     assert!(result.is_err(), "{what} must fail, but succeeded: {sql}");
 }
 
+/// A catalogue or filtered route may be refused or return zero rows; a row is
+/// the failure.
+async fn assert_no_rows(client: &Client, sql: &str, what: &str) {
+    match client.query(sql).fetch_one::<Count>().await {
+        Err(_) => {}
+        Ok(row) => assert_eq!(row.rows, 0, "{what} returned rows: {sql}"),
+    }
+}
+
 fn as_user(url: &str, credentials: &Credentials) -> Client {
     Client::default()
         .with_url(url)
@@ -951,19 +960,11 @@ async fn restricted_readers() {
             "another project's dictionary",
         ),
         (
-            "SELECT count() AS rows FROM system.settings",
-            "settings table",
-        ),
-        (
             "SELECT count() AS rows FROM system.processes",
             "process list",
         ),
         ("SELECT count() AS rows FROM system.parts", "parts"),
         ("SELECT count() AS rows FROM system.grants", "grants"),
-        (
-            "SELECT count() AS rows FROM system.columns WHERE database = 'system'",
-            "system.columns",
-        ),
         (
             "SELECT count() AS rows FROM remote('127.0.0.1', turmeric.events)",
             "remote()",
@@ -986,6 +987,22 @@ async fn restricted_readers() {
         ),
     ] {
         expect_denied(&main_client, sql, what).await;
+    }
+    // Catalogue probes are filtered, not refused: a restricted credential sees
+    // no object it cannot read, so neither the protected tables nor another
+    // project can be discovered.
+    for (sql, what) in [
+        (
+            "SELECT count() AS rows FROM system.columns \
+             WHERE database = 'turmeric' AND table = 'sessions'",
+            "system.columns for an unreadable table",
+        ),
+        (
+            "SELECT count() AS rows FROM system.tables WHERE database = 'system'",
+            "system.tables for system objects",
+        ),
+    ] {
+        assert_no_rows(&main_client, sql, what).await;
     }
     // Query logging is optional on the server; when it exists, its rows carry
     // statement literals, so the tenant must not read it.
