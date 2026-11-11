@@ -1,5 +1,5 @@
 import { spawn, execFileSync, type ChildProcess } from "node:child_process";
-import { mkdirSync, readFileSync, writeFileSync, openSync, closeSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, writeFileSync, openSync, closeSync } from "node:fs";
 import { resolve } from "node:path";
 import { connect } from "node:net";
 import { randomUUID } from "node:crypto";
@@ -36,6 +36,7 @@ interface BurstEvidence {
   throttled: boolean;
   affinity: { roles: Record<string, string | null>; nats: (string | null)[]; load: string | null; probe: string | null };
   probe: { log: string; stalls: StallEvent[]; errors: string[] };
+  servicesCpuSeconds: Record<string, number>;
   clientStalls: StallEvent[];
   receiver: { parseStalls: StallEvent[]; parseMs: number; parseMaxMs: number };
   slowRequests: SlowRequest[];
@@ -247,6 +248,19 @@ const sql = async (query: string) => {
 };
 const rss = (pid: number) => Number(readFileSync(`/proc/${pid}/status`, "utf8").match(/^VmRSS:\s+(\d+)/m)![1]) / 1024;
 const ticks = (pid: number) => { const f = readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1]!.split(" "); return Number(f[11]) + Number(f[12]); };
+function serviceCpuTicks(): Record<string, number> {
+  const totals: Record<string, number> = {};
+  for (const entry of readdirSync("/proc")) {
+    if (!/^\d+$/.test(entry)) continue;
+    try {
+      const comm = readFileSync(`/proc/${entry}/comm`, "utf8").trim();
+      if (comm === "clickhouse" || comm === "postgres" || comm === "minio" || comm === "nats-server") {
+        totals[comm] = (totals[comm] ?? 0) + ticks(Number(entry));
+      }
+    } catch { /* process exited between readdir and read */ }
+  }
+  return totals;
+}
 const clockTicks = Number(execFileSync("getconf", ["CLK_TCK"], { encoding: "utf8" }));
 const nats: ChildProcess[] = [];
 let receiver: Server<undefined> | undefined;
@@ -351,6 +365,7 @@ try {
     for (const [role, child] of Object.entries(roles)) cpuBefore[role] = ticks(child.pid!);
     const natsCpuBefore = nats.map(child => ticks(child.pid!));
     const loadCpuBefore = ticks(process.pid);
+    const servicesCpuBefore = serviceCpuTicks();
     const probeCpuBefore = ticks(probe.child.pid!);
     const startedAtMs = Date.now(), started = performance.now();
     const requests: RequestSample[] = []; let next = 0;
@@ -364,6 +379,11 @@ try {
     const roleCpuSeconds: Record<string, number> = {};
     for (const [role, child] of Object.entries(roles)) roleCpuSeconds[role] = (ticks(child.pid!) - cpuBefore[role]!) / clockTicks;
     const natsCpuSeconds = nats.map((child, i) => (ticks(child.pid!) - natsCpuBefore[i]!) / clockTicks);
+    const servicesCpuSeconds: Record<string, number> = {};
+    const servicesCpuAfter = serviceCpuTicks();
+    for (const name of ["clickhouse", "postgres", "minio"]) servicesCpuSeconds[name] = ((servicesCpuAfter[name] ?? 0) - (servicesCpuBefore[name] ?? 0)) / clockTicks;
+    const nodeNatsSeconds = natsCpuSeconds.reduce((sum, seconds) => sum + seconds, 0);
+    servicesCpuSeconds.nats = Math.max(0, ((servicesCpuAfter["nats-server"] ?? 0) - (servicesCpuBefore["nats-server"] ?? 0)) / clockTicks - nodeNatsSeconds);
     const loadCpuSeconds = (ticks(process.pid) - loadCpuBefore) / clockTicks;
     const probeCpuSeconds = (ticks(probe.child.pid!) - probeCpuBefore) / clockTicks;
     const probeAffinity = processAffinity(probe.child.pid!);
@@ -391,7 +411,7 @@ try {
     const receiverParseMaxMs = receiverDuringBurst.reduce((max, stall) => Math.max(max, stall.stallMs), 0);
     mode.burst = { startedAt: new Date(startedAtMs).toISOString(), endedAt: new Date(endedAtMs).toISOString(), durationMs: endedAtMs - startedAtMs,
       thresholds: { slowRequestMs: 50, stallMs: 50 },
-      cpuStat, cpuSeconds: roleCpuSeconds, natsCpuSeconds, loadCpuSeconds, probeCpuSeconds, throttled,
+      cpuStat, cpuSeconds: roleCpuSeconds, natsCpuSeconds, servicesCpuSeconds, loadCpuSeconds, probeCpuSeconds, throttled,
       affinity, probe: { log: probe.log.slice(out.length + 1), stalls: probeEvidence.stalls, errors: probeEvidence.errors },
       clientStalls, receiver: { parseStalls: receiverDuringBurst, parseMs: receiverParseMs, parseMaxMs: receiverParseMaxMs },
       slowRequests, throttlingAttributedSlowRequests: slowRequests.filter(request => request.attribution === "cpu-throttled").length,
