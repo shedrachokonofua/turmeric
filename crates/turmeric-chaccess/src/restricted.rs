@@ -906,6 +906,24 @@ async fn ensure_hidden_keys(admin: &Client, surface: &str, normalized: &Normaliz
         ))
         .execute()
         .await?;
+    #[derive(clickhouse::Row, serde::Deserialize)]
+    struct EngineState {
+        engine: String,
+    }
+    let legacy: Option<EngineState> = admin
+        .query("SELECT engine FROM system.tables WHERE database = ? AND name = ?")
+        .bind(DATABASE)
+        .bind(HIDDEN_KEY_DICTIONARY)
+        .fetch_optional()
+        .await?;
+    if legacy.is_some_and(|state| state.engine != "Dictionary") {
+        admin
+            .query(&format!(
+                "DROP TABLE IF EXISTS {DATABASE}.{HIDDEN_KEY_DICTIONARY}"
+            ))
+            .execute()
+            .await?;
+    }
     let source =
         format!("SELECT surface, namespace, key, hidden FROM {DATABASE}.{HIDDEN_KEY_ROWS} FINAL");
     admin
