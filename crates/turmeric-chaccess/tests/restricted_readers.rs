@@ -170,24 +170,69 @@ async fn text(client: &Client, sql: &str) -> String {
         .value
 }
 
-/// A statement that must fail: an authorization denial, a readonly refusal or a
-/// parser refusal all count, because the value of the check is that the route
-/// is unreachable, never that a particular error code appears.
+/// The error text of a statement that must be refused for an authorization,
+/// readonly or quota reason. Parser and missing-object errors are never
+/// accepted: the fixture proves the target exists, so only enforcement may
+/// explain the refusal.
+async fn expect_refused(client: &Client, sql: &str, what: &str) -> String {
+    let error = match client.query(sql).execute().await {
+        Ok(()) => panic!("{what} must be refused, but succeeded: {sql}"),
+        Err(error) => error,
+    };
+    let message = error.to_string();
+    let refused = [
+        "ACCESS_DENIED",
+        "Not enough privileges",
+        "necessary to have the grant",
+        "READONLY",
+        "QUOTA_EXCEEDED",
+        "SETTING_CONSTRAINT_VIOLATION",
+    ]
+    .iter()
+    .any(|fragment| message.contains(fragment));
+    assert!(refused, "{what} was not refused by enforcement: {message}");
+    for parser in ["SYNTAX_ERROR", "UNKNOWN_IDENTIFIER", "UNKNOWN_TABLE"] {
+        assert!(
+            !message.contains(parser),
+            "{what} failed parsing or lookup, not enforcement: {message}"
+        );
+    }
+    message
+}
+
 async fn expect_err(client: &Client, sql: &str, what: &str) {
-    let result = client.query(sql).execute().await;
-    assert!(result.is_err(), "{what} must fail, but succeeded: {sql}");
+    expect_refused(client, sql, what).await;
 }
 
-async fn expect_fetch_err(client: &Client, sql: &str, what: &str) {
-    let result = client.query(sql).fetch_one::<Count>().await;
-    assert!(result.is_err(), "{what} must fail, but succeeded: {sql}");
+async fn expect_fetch_err(client: &Client, sql: &str, what: &str) -> String {
+    let error = match client.query(sql).fetch_one::<Count>().await {
+        Ok(_) => panic!("{what} must fail, but succeeded: {sql}"),
+        Err(error) => error,
+    };
+    let message = error.to_string();
+    for parser in ["SYNTAX_ERROR", "UNKNOWN_IDENTIFIER", "UNKNOWN_TABLE"] {
+        assert!(
+            !message.contains(parser),
+            "{what} failed parsing or lookup, not enforcement: {message}"
+        );
+    }
+    message
 }
 
-/// A catalogue or filtered route may be refused or return zero rows; a row is
-/// the failure.
+/// A catalogue or filtered route may be refused by authorization or return
+/// zero rows; a row is the failure, and an unrelated parser error is not a
+/// denial.
 async fn assert_no_rows(client: &Client, sql: &str, what: &str) {
     match client.query(sql).fetch_one::<Count>().await {
-        Err(_) => {}
+        Err(error) => {
+            let message = error.to_string();
+            assert!(
+                message.contains("ACCESS_DENIED")
+                    || message.contains("Not enough privileges")
+                    || message.contains("necessary to have the grant"),
+                "{what} failed for a non-authorization reason: {message}: {sql}"
+            );
+        }
         Ok(row) => assert_eq!(row.rows, 0, "{what} returned rows: {sql}"),
     }
 }
@@ -279,6 +324,7 @@ fn main_restrictions() -> Restrictions {
         ],
         hidden_keys: vec![
             KeySelector::Event("email".to_owned()),
+            KeySelector::Event("a.b".to_owned()),
             KeySelector::Person("ssn".to_owned()),
         ],
     }
@@ -314,7 +360,10 @@ async fn restricted_readers() {
                 distinct_id: "anon-a1",
                 session_id: "s-mix",
                 offset: 1,
-                properties: serde_json::json!({"env": "prod", "tier": 2, "email": "EV-SENTRY-1"}),
+                properties: serde_json::json!({
+                    "env": "prod", "tier": 2, "email": "EV-SENTRY-1",
+                    "a.b": "DOTTED-SENTRY", "a": {"b": "NESTED-VISIBLE"}
+                }),
                 person_properties: serde_json::json!({
                     "plan": "pro", "email": "PERSON-EMAIL-VISIBLE", "ssn": "PP-SENTRY"
                 }),
@@ -507,6 +556,20 @@ async fn restricted_readers() {
         )
         .await,
         "EV-SENTRY-1"
+    );
+    assert_eq!(
+        text(
+            &admin,
+            &format!(
+                "SELECT JSONExtractString(properties, 'a.b') AS value \
+                 FROM turmeric.events WHERE project_id = '{}' \
+                 AND JSONHas(properties, 'a.b') LIMIT 1",
+                a.ch_project_id
+            ),
+        )
+        .await,
+        "DOTTED-SENTRY",
+        "the literal dotted key exists in raw storage"
     );
     assert_eq!(
         count(
@@ -768,6 +831,43 @@ async fn restricted_readers() {
         0,
         "person keys hide independently"
     );
+    assert_eq!(
+        count(
+            &main_client,
+            &format!(
+                "SELECT count() AS rows FROM {surface_events} \
+                 WHERE JSONHas(properties, 'a.b') \
+                 OR has(JSONExtractKeys(properties), 'a.b')"
+            ),
+        )
+        .await,
+        0,
+        "a literal dotted key is removed, not just its value"
+    );
+    assert_eq!(
+        text(
+            &main_client,
+            &format!(
+                "SELECT JSONExtractString(properties, 'a.b') AS value \
+                 FROM {surface_events} LIMIT 1"
+            ),
+        )
+        .await,
+        "",
+        "a removed dotted key cannot be extracted"
+    );
+    assert_eq!(
+        text(
+            &main_client,
+            &format!(
+                "SELECT JSONExtractString(properties, 'a', 'b') AS value \
+                 FROM {surface_events} WHERE session_id = 's-mix' LIMIT 1"
+            ),
+        )
+        .await,
+        "NESTED-VISIBLE",
+        "dotted selectors are literal keys, so a nested object is a different key"
+    );
     // Same-name keys: only the event namespace hides `email`; the person
     // namespace keeps its own `email` value.
     assert_eq!(
@@ -878,7 +978,7 @@ async fn restricted_readers() {
         .await,
         4
     );
-    expect_fetch_err(
+    let lease = expect_fetch_err(
         &main_client,
         &format!(
             "WITH (SELECT throwIf(toUnixTimestamp64Milli(now64(3)) > 0, 'lease expired')) \
@@ -887,6 +987,7 @@ async fn restricted_readers() {
         "an expired lease guard",
     )
     .await;
+    assert!(lease.contains("lease expired"), "{lease}");
     // Project B is never visible, even with an explicit predicate.
     assert_eq!(
         count(
@@ -900,6 +1001,8 @@ async fn restricted_readers() {
     // ------------------------------------------------------------------
     // Denied routes: raw values, aggregates, dictionaries, sources, system.
     // ------------------------------------------------------------------
+    let policy_definition = format!("SHOW CREATE ROW POLICY {main_surface} ON turmeric.events");
+    let source_view_definition = format!("SHOW CREATE VIEW {persons_surface}.person_pass_source");
     for (sql, what) in [
         ("SELECT properties FROM turmeric.events", "raw event JSON"),
         (
@@ -990,6 +1093,20 @@ async fn restricted_readers() {
             "SELECT count() AS rows FROM postgresql('127.0.0.1:5432', 'turmeric', 't', 'u', 'p')",
             "postgresql()",
         ),
+        (
+            "SELECT count() AS rows FROM system.row_policies",
+            "row policy catalog",
+        ),
+        (
+            "SELECT count() AS rows FROM system.dictionaries",
+            "dictionary catalog",
+        ),
+        (
+            "SELECT count() AS rows FROM system.quotas",
+            "quota catalog",
+        ),
+        (policy_definition.as_str(), "row policy definition"),
+        (source_view_definition.as_str(), "hidden predicate source view"),
     ] {
         expect_denied(&main_client, sql, what).await;
     }
@@ -1009,6 +1126,38 @@ async fn restricted_readers() {
     ] {
         assert_no_rows(&main_client, sql, what).await;
     }
+    // ClickHouse exposes object definitions implicitly. They may name hidden
+    // keys (the sanitizer expressions), but they must never carry a hidden
+    // value or the predicate literals moved into the ungranted source view.
+    let event_definition = text(
+        &main_client,
+        "SELECT create_table_query AS value FROM system.tables \
+         WHERE database = 'turmeric' AND name = 'events'",
+    )
+    .await;
+    assert!(
+        !event_definition.contains("EV-SENTRY") && !event_definition.contains("PP-SENTRY"),
+        "event metadata carries no hidden value"
+    );
+    let sanitizer_definition = text(
+        &main_client,
+        "SELECT default_expression AS value FROM system.columns \
+         WHERE database = 'turmeric' AND table = 'events' AND name LIKE 'trp_%' LIMIT 1",
+    )
+    .await;
+    assert!(
+        !sanitizer_definition.contains("EV-SENTRY") && !sanitizer_definition.contains("PP-SENTRY"),
+        "sanitizer metadata carries no hidden value"
+    );
+    assert_no_rows(
+        &persons_client,
+        &format!(
+            "SELECT count() AS rows FROM system.tables \
+             WHERE database = '{persons_surface}' AND name = 'person_pass_source'"
+        ),
+        "ungranted person source view metadata",
+    )
+    .await;
     // Query logging is optional on the server; when it exists, its rows carry
     // statement literals, so the tenant must not read it.
     if count(
@@ -1167,6 +1316,86 @@ async fn restricted_readers() {
         ) && grant.is_partial_revoke == 0;
         assert!(!source, "no source grant: {grant:?}");
     }
+    assert!(
+        grants.iter().all(|grant| !(grant.access_type == "SELECT"
+            && grant.database.as_deref() == Some("turmeric")
+            && grant.table.as_deref() == Some("events")
+            && grant.column.is_none())),
+        "a table-wide events grant would bypass the column projection"
+    );
+    assert_eq!(grants.len(), 18, "the exact closed grant set");
+    #[derive(Debug, clickhouse::Row, Deserialize)]
+    struct RoleRow {
+        granted_role_name: String,
+    }
+    let roles: Vec<RoleRow> = admin
+        .query(
+            "SELECT granted_role_name FROM system.role_grants \
+             WHERE user_name = ? AND role_name IS NULL",
+        )
+        .bind(&main_surface)
+        .fetch_all()
+        .await
+        .expect("surface roles");
+    assert!(roles.is_empty(), "no role membership: {roles:?}");
+    #[derive(Debug, clickhouse::Row, Deserialize)]
+    struct ProfileRow {
+        profile_name: Option<String>,
+        role_name: Option<String>,
+        setting_name: Option<String>,
+        inherit_profile: Option<String>,
+    }
+    let profile: Vec<ProfileRow> = admin
+        .query(
+            "SELECT profile_name, role_name, setting_name, inherit_profile \
+             FROM system.settings_profile_elements WHERE user_name = ?",
+        )
+        .bind(&main_surface)
+        .fetch_all()
+        .await
+        .expect("surface profile");
+    assert_eq!(profile.len(), 1, "exactly one settings-profile element");
+    let element = &profile[0];
+    assert_eq!(element.inherit_profile.as_deref(), Some("turmeric_ro"));
+    assert!(
+        element.profile_name.is_none()
+            && element.role_name.is_none()
+            && element.setting_name.is_none(),
+        "no user-level setting overrides: {element:?}"
+    );
+    #[derive(Debug, clickhouse::Row, Deserialize)]
+    struct QuotaRow {
+        apply_to_list: Vec<String>,
+    }
+    let project_quota: QuotaRow = admin
+        .query("SELECT apply_to_list FROM system.quotas WHERE name = ?")
+        .bind(turmeric_chaccess::project_quota_name(&a.ch_project_id))
+        .fetch_one()
+        .await
+        .expect("project quota");
+    let reader_name = format!("turmeric_ro_{}", a.ch_project_id);
+    assert!(
+        project_quota.apply_to_list.iter().any(|user| user == &main_surface),
+        "the surface is charged by the project quota"
+    );
+    assert!(
+        project_quota.apply_to_list.iter().any(|user| user == &reader_name),
+        "the project reader shares the project quota"
+    );
+    let shared_quota: QuotaRow = admin
+        .query("SELECT apply_to_list FROM system.quotas WHERE name = ?")
+        .bind("turmeric_ro")
+        .fetch_one()
+        .await
+        .expect("shared quota");
+    assert!(
+        !shared_quota.apply_to_list.iter().any(|user| user == &main_surface),
+        "the surface is not charged twice"
+    );
+    assert!(
+        !shared_quota.apply_to_list.iter().any(|user| user == &reader_name),
+        "the surfaced project reader left the shared quota"
+    );
     // Definition mirrors are readable under the project guard only.
     assert_eq!(
         count(
@@ -1440,6 +1669,13 @@ async fn restricted_readers() {
         "the injected grant is live"
     );
     assert!(
+        restricted_descriptor(&admin, &a, &main_access)
+            .await
+            .expect("readiness")
+            .is_none(),
+        "an injected grant is not ready"
+    );
+    assert!(
         ensure_restricted(&admin, &a, &main_access)
             .await
             .expect("repair")
@@ -1464,6 +1700,13 @@ async fn restricted_readers() {
         count(&main_client, &population).await,
         9,
         "the widened policy is observable drift"
+    );
+    assert!(
+        restricted_descriptor(&admin, &a, &main_access)
+            .await
+            .expect("readiness")
+            .is_none(),
+        "a widened policy is not ready"
     );
     ensure_restricted(&admin, &a, &main_access)
         .await
@@ -1492,6 +1735,104 @@ async fn restricted_readers() {
             .expect("readiness")
             .is_some(),
         "the re-created view is ready"
+    );
+    // A drifted view with the same column count is not ready.
+    exec(
+        &admin,
+        &format!(
+            "CREATE OR REPLACE VIEW {main_surface}.events AS SELECT project_id, uuid, event, \
+             distinct_id, session_id, ts, client_ts, received_at, properties, groups, \
+             person_properties, release, trace_id, span_id FROM turmeric.events \
+             WHERE project_id = '{}'",
+            a.ch_project_id
+        ),
+    )
+    .await;
+    assert!(
+        restricted_descriptor(&admin, &a, &main_access)
+            .await
+            .expect("readiness")
+            .is_none(),
+        "a drifted projection is not ready"
+    );
+    ensure_restricted(&admin, &a, &main_access)
+        .await
+        .expect("restore projection");
+    assert!(
+        restricted_descriptor(&admin, &a, &main_access)
+            .await
+            .expect("readiness")
+            .is_some(),
+        "the exact projection is ready"
+    );
+    // A table-wide event grant and a role membership are both observed and
+    // removed by the next provision.
+    exec(
+        &admin,
+        &format!("GRANT SELECT ON turmeric.events TO {main_surface}"),
+    )
+    .await;
+    assert!(
+        restricted_descriptor(&admin, &a, &main_access)
+            .await
+            .expect("readiness")
+            .is_none(),
+        "a table-wide event grant is not ready"
+    );
+    ensure_restricted(&admin, &a, &main_access)
+        .await
+        .expect("remove table grant");
+    let fresh_main = as_user(&url, &main_credentials);
+    expect_denied(
+        &fresh_main,
+        "SELECT properties FROM turmeric.events",
+        "raw JSON after removing a table grant",
+    )
+    .await;
+    exec(
+        &admin,
+        &format!("GRANT turmeric_ro TO {main_surface}"),
+    )
+    .await;
+    assert!(
+        restricted_descriptor(&admin, &a, &main_access)
+            .await
+            .expect("readiness")
+            .is_none(),
+        "a role membership is not ready"
+    );
+    ensure_restricted(&admin, &a, &main_access)
+        .await
+        .expect("remove role");
+    let fresh_main = as_user(&url, &main_credentials);
+    expect_denied(
+        &fresh_main,
+        "SELECT count() AS rows FROM turmeric.sessions",
+        "sessions after removing a role",
+    )
+    .await;
+    // The hidden person predicate source view is enforced too.
+    exec(
+        &admin,
+        &format!("DROP VIEW {persons_surface}.person_pass_source"),
+    )
+    .await;
+    assert!(
+        restricted_descriptor(&admin, &a, &persons_access)
+            .await
+            .expect("readiness")
+            .is_none(),
+        "a missing predicate source view is not ready"
+    );
+    ensure_restricted(&admin, &a, &persons_access)
+        .await
+        .expect("restore predicate source view");
+    assert!(
+        restricted_descriptor(&admin, &a, &persons_access)
+            .await
+            .expect("readiness")
+            .is_some(),
+        "the predicate source view is ready"
     );
     // Partial DDL failure: a conflicting object in the surface database makes
     // provisioning fail after the view exists but before the reader is created;
@@ -1585,6 +1926,19 @@ async fn restricted_readers() {
         reader_error.to_string().contains("QUOTA_EXCEEDED"),
         "{reader_error}"
     );
+    // Re-applying the same limits must not reset the project's counters.
+    ensure_restricted_with_limits(&admin, &a, &main_access, tiny)
+        .await
+        .expect("re-apply the same tiny quota");
+    let quota_again = main_client
+        .query(&population)
+        .fetch_one::<Count>()
+        .await
+        .expect_err("re-provisioning must not reset the project quota");
+    assert!(
+        quota_again.to_string().contains("QUOTA_EXCEEDED"),
+        "{quota_again}"
+    );
     // Another tenant's budget is independent.
     assert_eq!(
         count(
@@ -1602,6 +1956,53 @@ async fn restricted_readers() {
         count(&main_client, &population).await,
         4,
         "the surface reads again after the limits are restored"
+    );
+    // Deprovisioning a restriction set that was never provisioned creates no
+    // project quota and leaves the plain reader on the shared bucket.
+    let never = Restrictions {
+        hidden_keys: vec![KeySelector::Event("never".to_owned())],
+        ..Restrictions::default()
+    };
+    let plain_quota = turmeric_chaccess::project_quota_name(&plain.ch_project_id);
+    assert_eq!(
+        count(
+            &admin,
+            &format!(
+                "SELECT count() AS rows FROM system.quotas WHERE name = '{}'",
+                plain_quota
+            ),
+        )
+        .await,
+        0,
+        "a plain project starts without a restricted quota"
+    );
+    deprovision_restricted(&admin, &plain, &never)
+        .await
+        .expect("deprovision a never-provisioned restriction");
+    assert_eq!(
+        count(
+            &admin,
+            &format!(
+                "SELECT count() AS rows FROM system.quotas WHERE name = '{}'",
+                plain_quota
+            ),
+        )
+        .await,
+        0,
+        "deprovision creates no project quota"
+    );
+    let shared_quota: QuotaRow = admin
+        .query("SELECT apply_to_list FROM system.quotas WHERE name = ?")
+        .bind("turmeric_ro")
+        .fetch_one()
+        .await
+        .expect("shared quota after a plain deprovision");
+    assert!(
+        shared_quota
+            .apply_to_list
+            .iter()
+            .any(|user| user == &format!("turmeric_ro_{}", plain.ch_project_id)),
+        "the plain reader stays on the shared quota"
     );
 
     // ------------------------------------------------------------------
@@ -1672,6 +2073,76 @@ async fn restricted_readers() {
         .execute()
         .await
         .expect("drop project quota");
+}
+
+#[test]
+fn group_hidden_keys_are_refused() {
+    let restrictions = Restrictions {
+        hidden_keys: vec![KeySelector::Group {
+            group_type: "organization".to_owned(),
+            key: "name".to_owned(),
+        }],
+        ..Restrictions::default()
+    };
+    let error = restricted_surface_name("group-check", &restrictions)
+        .expect_err("a group hidden key has no native store");
+    assert!(matches!(
+        error,
+        turmeric_chaccess::Error::UnsupportedRestriction(_)
+    ));
+}
+
+#[test]
+fn selector_order_does_not_change_the_surface() {
+    let ordered = Restrictions {
+        predicates: vec![predicate_prod(), predicate_low_tier()],
+        hidden_columns: vec![
+            ColumnSelector::EventsRelease,
+            ColumnSelector::EventsClientTs,
+        ],
+        hidden_keys: vec![
+            KeySelector::Event("email".to_owned()),
+            KeySelector::Person("ssn".to_owned()),
+        ],
+    };
+    let reversed = Restrictions {
+        predicates: vec![predicate_low_tier(), predicate_prod()],
+        hidden_columns: vec![
+            ColumnSelector::EventsClientTs,
+            ColumnSelector::EventsRelease,
+        ],
+        hidden_keys: vec![
+            KeySelector::Person("ssn".to_owned()),
+            KeySelector::Event("email".to_owned()),
+        ],
+    };
+    assert_eq!(
+        restricted_surface_name("order-check", &ordered).expect("ordered"),
+        restricted_surface_name("order-check", &reversed).expect("reversed"),
+        "the same restriction set always names one surface"
+    );
+}
+
+#[tokio::test]
+async fn mismatched_effective_project_is_refused() {
+    let project = project("mismatch-check");
+    let mut mismatched = access(
+        &project,
+        Restrictions {
+            hidden_keys: vec![KeySelector::Event("email".to_owned())],
+            ..Restrictions::default()
+        },
+        "sha256:mismatch",
+        1,
+    );
+    mismatched.project_id = Uuid::new_v4();
+    let error = ensure_restricted(&Client::default(), &project, &mismatched)
+        .await
+        .expect_err("an access context from another project is refused");
+    assert!(matches!(
+        error,
+        turmeric_chaccess::Error::UnsupportedRestriction(_)
+    ));
 }
 
 /// Native denial that also accepts a ClickHouse "unknown object" refusal only

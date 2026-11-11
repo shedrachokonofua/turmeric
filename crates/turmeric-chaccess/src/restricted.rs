@@ -1356,13 +1356,12 @@ pub async fn restricted_descriptor(
     project: &Project,
     access: &EffectiveAccess,
 ) -> Result<Option<RestrictedDescriptor>> {
+    // A missing or drifted piece makes readiness fail closed; the label keeps
+    // each site self-describing without building an error payload.
     macro_rules! not_ready {
-        ($what:expr) => {{
-            if std::env::var_os("TURMERIC_READINESS_DEBUG").is_some() {
-                eprintln!("restricted descriptor not ready: {}", $what);
-            }
+        ($($what:tt)*) => {
             return Ok(None)
-        }};
+        };
     }
     if access.project_id != project.id {
         return Err(Error::UnsupportedRestriction(
@@ -1405,14 +1404,7 @@ pub async fn restricted_descriptor(
         .await?;
     match view {
         Some(view) if sql_tokens(&view.as_select) == sql_tokens(&expected_view) => {}
-        Some(view) => {
-            if std::env::var_os("TURMERIC_READINESS_DEBUG").is_some() {
-                eprintln!("view expected: {expected_view:?}");
-                eprintln!("view actual:   {:?}", view.as_select);
-            }
-            not_ready!("view")
-        }
-        None => not_ready!("view"),
+        _ => not_ready!("view"),
     }
     for (person, hidden) in [
         (false, normalized.event_keys()),
@@ -1440,23 +1432,11 @@ pub async fn restricted_descriptor(
             .fetch_optional()
             .await?;
         match state {
-            Some(state) => {
-                let expected_comment = sanitizer_comment(&surface, &expression);
-                if state.default_kind != "MATERIALIZED"
-                    || state.default_expression != expression
-                    || state.comment != expected_comment
-                {
-                    if std::env::var_os("TURMERIC_READINESS_DEBUG").is_some() {
-                        eprintln!("sanitizer expected: {expression:?}");
-                        eprintln!(
-                            "sanitizer actual:   {:?} kind={} comment={:?}",
-                            state.default_expression, state.default_kind, state.comment
-                        );
-                    }
-                    not_ready!("sanitizer")
-                }
-            }
-            None => not_ready!("sanitizer"),
+            Some(state)
+                if state.default_kind == "MATERIALIZED"
+                    && state.default_expression == expression
+                    && state.comment == sanitizer_comment(&surface, &expression) => {}
+            _ => not_ready!("sanitizer"),
         }
     }
     let events_filter = formatted_where(
@@ -1494,10 +1474,6 @@ pub async fn restricted_descriptor(
             not_ready!("policy table")
         };
         if policy.select_filter.as_deref() != Some(expected.as_str()) {
-            if std::env::var_os("TURMERIC_READINESS_DEBUG").is_some() {
-                eprintln!("policy expected: {expected:?}");
-                eprintln!("policy actual:   {:?}", policy.select_filter);
-            }
             not_ready!("policy filter");
         }
         policy_tables.insert(policy.table.as_str());
@@ -1534,14 +1510,7 @@ pub async fn restricted_descriptor(
             .await?;
         match source_view {
             Some(view) if sql_tokens(&view.as_select) == sql_tokens(&expected_source) => {}
-            Some(view) => {
-                if std::env::var_os("TURMERIC_READINESS_DEBUG").is_some() {
-                    eprintln!("source expected: {:?}", sql_tokens(&expected_source));
-                    eprintln!("source actual:   {:?}", sql_tokens(&view.as_select));
-                }
-                not_ready!("source view")
-            }
-            None => not_ready!("source view"),
+            _ => not_ready!("source view"),
         }
     }
     let expected = expected_grants(&project.ch_project_id, &surface, &normalized);
