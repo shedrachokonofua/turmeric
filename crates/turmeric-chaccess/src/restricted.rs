@@ -1687,8 +1687,7 @@ pub async fn restricted_descriptor(
             Some(state) if state.status == "LOADED" => {}
             _ => not_ready!("hidden-key dictionary"),
         }
-        let expected_rows =
-            (normalized.event_keys().len() + normalized.person_keys().len()) as u64;
+        let expected_rows = (normalized.event_keys().len() + normalized.person_keys().len()) as u64;
         let actual_rows = count(
             admin,
             &format!(
