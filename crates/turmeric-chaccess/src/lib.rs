@@ -170,6 +170,11 @@ pub enum Error {
     /// reads through the project reader and no restricted surface exists.
     #[error("effective access is unrestricted; use the project reader")]
     Unrestricted,
+    /// A validated restriction did not render as SQL. The restriction was
+    /// already accepted by policy validation, so this is a provisioner defect,
+    /// never a silently weakened surface.
+    #[error("restricted surface predicate: {0}")]
+    Predicate(#[from] turmeric_query::InsightError),
     /// A restriction cannot be enforced natively and is refused rather than
     /// silently weakened.
     #[error("restricted surface restriction is not supported: {0}")]

@@ -99,9 +99,9 @@ use turmeric_query::{
 };
 
 use crate::{
-    Credentials, DATABASE, Error, Limits, PROFILE, QUOTA_INTERVAL_SECS, QUOTA_MAX_QUERY_SELECTS,
-    QUOTA_MAX_READ_BYTES, QUOTA_MAX_READ_ROWS, Result, assign_quota, generate_password, ident,
-    identity_dictionary_ddl, identity_dictionary_name, literal, user_name, validate_ch_project_id,
+    Credentials, DATABASE, Error, Limits, PROFILE, QUOTA_INTERVAL_SECS, Result, assign_quota,
+    generate_password, ident, identity_dictionary_ddl, identity_dictionary_name, literal, user_name,
+    validate_ch_project_id,
 };
 
 /// The surface object layout this module provisions. Bump it whenever a view,
@@ -355,14 +355,11 @@ impl Normalized {
         hasher.update(RESTRICTED_SCHEMA_REVISION.to_be_bytes());
         hasher.update(b"\n");
         hasher.update(digest.as_bytes());
-        let suffix = &hex(&hasher.finalize())[..12];
-        let project = &hex(&{
-            let mut hasher = Sha256::new();
-            hasher.update(b"turmeric.restricted.project.v1\n");
-            hasher.update(ch_project_id.as_bytes());
-            hasher.finalize()
-        })[..12];
-        Ok((format!("{SURFACE_PREFIX}{project}{suffix}"), digest))
+        let suffix = hex(&hasher.finalize())[..12].to_owned();
+        Ok((
+            format!("{SURFACE_PREFIX}{}{suffix}", project_prefix(ch_project_id)),
+            digest,
+        ))
     }
 
     fn sources(&self, surface: &str, ch_project_id: &str) -> RestrictedSources {
@@ -612,12 +609,10 @@ pub fn project_quota_name(ch_project_id: &str) -> String {
 
 /// The project-attribution prefix of a surface name.
 fn project_prefix(ch_project_id: &str) -> String {
-    &hex(&{
-        let mut hasher = Sha256::new();
-        hasher.update(b"turmeric.restricted.project.v1\n");
-        hasher.update(ch_project_id.as_bytes());
-        hasher.finalize()
-    })[..12]
+    let mut hasher = Sha256::new();
+    hasher.update(b"turmeric.restricted.project.v1\n");
+    hasher.update(ch_project_id.as_bytes());
+    hex(&hasher.finalize())[..12].to_owned()
 }
 
 /// One row of `system.columns` for the sanitizer re-assertion.
@@ -832,8 +827,9 @@ async fn apply_grants(
         .query(&format!("REVOKE SELECT ON {DATABASE}.* FROM {user}"))
         .execute()
         .await?;
+    let role = crate::ROLE;
     admin
-        .query(&format!("REVOKE {crate::ROLE} FROM {user}"))
+        .query(&format!("REVOKE {role} FROM {user}"))
         .execute()
         .await?;
     for table in crate::turmeric_tables(admin).await? {
@@ -950,15 +946,14 @@ async fn assign_project_quota(admin: &Client, project: &Project, limits: Limits)
         ))
         .fetch_all()
         .await?;
-    let mut grantees: Vec<String> = surfaces.iter().map(|row| row.name.clone()).collect();
-    if let Some(reader) = user_name(&project.ch_project_id)?
-        && count(
-            admin,
-            "SELECT count() AS rows FROM system.users WHERE name = ?",
-            &[&reader],
-        )
-        .await?
-            > 0
+    let reader = user_name(&project.ch_project_id)?;
+    if count(
+        admin,
+        "SELECT count() AS rows FROM system.users WHERE name = ?",
+        &[&reader],
+    )
+    .await?
+        > 0
     {
         grantees.insert(0, reader);
     }
@@ -1015,7 +1010,7 @@ pub async fn ensure_restricted_with_limits(
     )
     .await?;
     let created = existing == 0;
-    let password = created.then(generate_password).flatten();
+    let password = created.then(generate_password);
 
     let provisioned = async {
         ensure_sanitizers(admin, &surface, &normalized).await?;
