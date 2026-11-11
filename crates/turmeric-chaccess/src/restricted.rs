@@ -192,7 +192,6 @@ impl RestrictedDescriptor {
         self.user == surface
             && self.restriction_digest == digest
             && self.sources == normalized.sources(&surface, ch_project_id)
-            && self.restriction_digest == restricted_restriction_digest(ch_project_id, scope)
     }
 }
 
@@ -206,8 +205,8 @@ fn restricted_scope(access: &EffectiveAccess) -> Result<&Restrictions> {
     }
 }
 
-/// Canonical digest of one normalized restriction set, independent of the
-/// project. Order of selectors and predicates never changes the digest.
+/// Canonical digest of one project's normalized restriction set. Order of
+/// selectors and predicates never changes the digest; a changed project does.
 pub fn restricted_restriction_digest(ch_project_id: &str, restrictions: &Restrictions) -> String {
     // Unsupported restrictions cannot be normalized; the digest then covers the
     // validated shape only, and provisioning reports the explicit error.
@@ -1126,7 +1125,7 @@ pub async fn restricted_descriptor(
     let restrictions = restricted_scope(access)?;
     let normalized = Normalized::new(restrictions)?;
     let (surface, digest) = normalized.identity(&project.ch_project_id)?;
-    let sql_user = ident(&surface);
+
 
     if count(
         admin,
@@ -1257,7 +1256,7 @@ pub async fn restricted_descriptor(
     if broad > 0 || view_grant == 0 || identity_grant == 0 {
         return Ok(None);
     }
-    let _ = sql_user;
+
     Ok(Some(RestrictedDescriptor {
         project: project.ch_project_id.clone(),
         user: surface.clone(),
