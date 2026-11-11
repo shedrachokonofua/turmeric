@@ -834,6 +834,26 @@ async fn restricted_readers() {
     let persons_surface = restricted_surface_name(&a.ch_project_id, &persons)
         .expect("name")
         .0;
+
+    #[derive(clickhouse::Row, Deserialize)]
+    struct DictionaryLifetime {
+        lifetime_min: u64,
+        lifetime_max: u64,
+    }
+    let person_lifetime: DictionaryLifetime = admin
+        .query(
+            "SELECT lifetime_min, lifetime_max FROM system.dictionaries \
+             WHERE database = ? AND name = 'person_pass'",
+        )
+        .bind(&persons_surface)
+        .fetch_one()
+        .await
+        .expect("person dictionary lifetime");
+    assert_eq!(
+        (person_lifetime.lifetime_min, person_lifetime.lifetime_max),
+        (60, 120),
+        "person dictionary reloads are amortized over a bounded lifetime"
+    );
     let absent_surface = restricted_surface_name(&a.ch_project_id, &absent)
         .expect("name")
         .0;
