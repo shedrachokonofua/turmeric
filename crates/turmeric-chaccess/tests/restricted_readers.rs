@@ -687,7 +687,7 @@ async fn restricted_readers() {
     // Project B's reader and identity dictionary are real before a restricted
     // credential claims B routes are denied: a missing object would not prove
     // authorization.
-    let b_reader = ensure_project(&admin, &b)
+    ensure_project(&admin, &b)
         .await
         .expect("provision project B reader");
     admin

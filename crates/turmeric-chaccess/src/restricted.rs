@@ -1662,8 +1662,8 @@ async fn reserve_materializations(
     }
     admin
         .query(&format!(
-            "INSERT INTO {INTERNAL_DATABASE}.{MATERIALIZATION_BUDGET} (project_id, surface) \
-             SELECT {}, {}, now() FROM numbers({needed})",
+            "INSERT INTO {INTERNAL_DATABASE}.{MATERIALIZATION_BUDGET} \
+             (project_id, surface, at) SELECT {}, {}, now() FROM numbers({needed})",
             literal(ch_project_id),
             literal(surface)
         ))
