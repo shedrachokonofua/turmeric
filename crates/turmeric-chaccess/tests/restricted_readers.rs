@@ -177,6 +177,9 @@ async fn drop_sanitizer_columns(admin: &Client) {
     for user in users {
         exec(admin, &format!("DROP USER IF EXISTS `{}`", user.name)).await;
     }
+    exec(admin, "DROP DICTIONARY IF EXISTS turmeric.hidden_keys").await;
+    exec(admin, "DROP TABLE IF EXISTS turmeric.hidden_key_rows").await;
+    exec(admin, "DROP DATABASE IF EXISTS turmeric_internal").await;
     let names: Vec<ColumnName> = admin
         .query(
             "SELECT name FROM system.columns \
@@ -1278,17 +1281,57 @@ async fn restricted_readers() {
             && !sanitizer_definition.contains("'ssn'"),
         "sanitizer metadata carries no hidden value or key name"
     );
-    for object in ["hidden_key_rows", "hidden_keys"] {
-        assert_no_rows(
-            &main_client,
-            &format!(
-                "SELECT count() AS rows FROM system.tables \
-                 WHERE database = 'turmeric' AND name = '{object}'"
-            ),
-            "ungranted hidden-key object metadata",
+    assert_no_rows(
+        &main_client,
+        "SELECT count() AS rows FROM system.tables \
+         WHERE database = 'turmeric' AND name = 'hidden_keys'",
+        "ungranted hidden-key dictionary metadata",
+    )
+    .await;
+    assert_no_rows(
+        &main_client,
+        "SELECT count() AS rows FROM system.tables WHERE database = 'turmeric_internal'",
+        "private hidden-key registry metadata",
+    )
+    .await;
+    assert_eq!(
+        count(
+            &admin,
+            "SELECT count() AS rows FROM system.tables \
+             WHERE database = 'turmeric_internal' AND name = 'hidden_key_rows'"
         )
-        .await;
-    }
+        .await,
+        1,
+        "the private registry exists for the admin"
+    );
+    assert_eq!(
+        count(
+            &admin,
+            "SELECT count() AS rows FROM system.tables \
+             WHERE database = 'turmeric_internal' AND name = 'sanitizer_materializations'"
+        )
+        .await,
+        1,
+        "the private materialization ledger exists"
+    );
+    assert_eq!(
+        count(
+            &admin,
+            "SELECT count() AS rows FROM system.grants \
+             WHERE role_name = 'turmeric_ro' \
+             AND (database = 'turmeric_internal' \
+                  OR (database = 'turmeric' AND table = 'hidden_key_rows'))"
+        )
+        .await,
+        0,
+        "the shared role has no grant on the private or legacy registry"
+    );
+    expect_denied(
+        &main_client,
+        "SELECT count() AS rows FROM turmeric_internal.hidden_key_rows",
+        "restricted reader private hidden-key registry",
+    )
+    .await;
     assert_no_rows(
         &persons_client,
         &format!(
@@ -1514,6 +1557,17 @@ async fn restricted_readers() {
     let a_reader = ensure_project(&admin, &a)
         .await
         .expect("provision project A reader");
+    let b_reader = ensure_project(&admin, &b)
+        .await
+        .expect("re-provision project B reader after the registry exists");
+    for (label, reader) in [("A", &a_reader), ("B", &b_reader)] {
+        expect_denied(
+            &as_user(&url, reader),
+            "SELECT count() AS rows FROM turmeric_internal.hidden_key_rows",
+            &format!("project {label} reader private hidden-key registry"),
+        )
+        .await;
+    }
     let project_quota: QuotaRow = admin
         .query("SELECT apply_to_list FROM system.quotas WHERE name = ?")
         .bind(turmeric_chaccess::project_quota_name(&a.ch_project_id))
@@ -2219,6 +2273,48 @@ async fn restricted_readers() {
         "the plain reader stays on the shared quota"
     );
 
+    // A full-table MATERIALIZE rewrites every tenant's parts. The per-project
+    // materialization ledger must keep that cost bounded across policy edits,
+    // and deprovisioning the surface must not refund the spent budget.
+    let budget_one = Restrictions {
+        hidden_keys: vec![KeySelector::Event("budget-a".to_owned())],
+        ..Restrictions::default()
+    };
+    let budget_one_access = access(&a, budget_one.clone(), "sha256:restricted-budget-one", 1);
+    ensure_restricted(&admin, &a, &budget_one_access)
+        .await
+        .expect("provision the last budgeted surface")
+        .expect("credentials");
+    deprovision_restricted(&admin, &a, &budget_one)
+        .await
+        .expect("deprovision the budgeted surface");
+    let budget_two = Restrictions {
+        hidden_keys: vec![KeySelector::Event("budget-b".to_owned())],
+        ..Restrictions::default()
+    };
+    let budget_two_access = access(&a, budget_two.clone(), "sha256:restricted-budget-two", 1);
+    let error = ensure_restricted(&admin, &a, &budget_two_access)
+        .await
+        .expect_err("the materialization budget must survive deprovisioning");
+    assert!(
+        matches!(error, turmeric_chaccess::Error::Capacity(_)),
+        "expected a capacity refusal, got {error}"
+    );
+    let budget_two_surface = restricted_surface_name(&a.ch_project_id, &budget_two)
+        .expect("surface name")
+        .0;
+    assert_eq!(
+        count(
+            &admin,
+            &format!(
+                "SELECT count() AS rows FROM system.users WHERE name = '{}'",
+                budget_two_surface
+            ),
+        )
+        .await,
+        0,
+        "a refused materialization creates no user"
+    );
     // ------------------------------------------------------------------
     // Deprovision: objects, policies, columns and quota grantee are removed.
     // ------------------------------------------------------------------

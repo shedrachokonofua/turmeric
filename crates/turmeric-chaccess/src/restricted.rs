@@ -620,7 +620,6 @@ fn person_pass_source(
     ))
 }
 
-
 /// The dictionary's cheap change probe: event count/receipt watermark and
 /// identity mapping count/version. It reads no JSON and no profile, and the
 /// dictionary reloads the full source only when this value changes.
