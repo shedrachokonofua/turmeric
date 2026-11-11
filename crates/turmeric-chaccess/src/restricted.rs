@@ -1531,7 +1531,14 @@ pub async fn restricted_descriptor(
             .await?;
         match source_view {
             Some(view) if sql_tokens(&view.as_select) == sql_tokens(&expected_source) => {}
-            _ => not_ready!("source view"),
+            Some(view) => {
+                if std::env::var_os("TURMERIC_READINESS_DEBUG").is_some() {
+                    eprintln!("source expected: {:?}", sql_tokens(&expected_source));
+                    eprintln!("source actual:   {:?}", sql_tokens(&view.as_select));
+                }
+                not_ready!("source view")
+            }
+            None => not_ready!("source view"),
         }
     }
     let expected = expected_grants(&project.ch_project_id, &surface, &normalized);
