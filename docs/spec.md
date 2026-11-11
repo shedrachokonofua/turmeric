@@ -2012,6 +2012,9 @@ no native surface yet; a native descriptor never weakens or widens it.
   with `KILL QUERY` the statement reports `finished` and the query leaves the
   list. Without `KILL QUERY` an orphan is acknowledged only after its own
   query ends, which the profile bounds at 120 seconds.
+  The writer also needs `SELECT ON turmeric.hidden_keys`, covered by its
+  existing `SELECT ON turmeric.*`, so materialized sanitizer columns can
+  evaluate `joinGet` on insert; no surface `dictGet` is required.
   Cancellation of a running attempt drops the lease, sets `orphan_query_id`
   and sets `orphan_not_before` to `greatest(lease_expires_at, now())` plus
   the 10 second fence, because the holder may still start a query until that
