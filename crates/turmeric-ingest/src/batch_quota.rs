@@ -25,6 +25,7 @@
 use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, LazyLock},
+    time::Instant,
 };
 
 /// Diagnostic timing for the runtime budget: prepare lock and work split.
