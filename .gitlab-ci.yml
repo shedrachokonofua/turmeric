@@ -407,6 +407,14 @@ runtime-budget:
   # Measure after the parallel build/service tests, not alongside their load.
   # Clear .cargo-job's needs so stage ordering actually applies.
   needs: null
+  # A merge request can have two pipelines for the same head (two
+  # merge_request_event pipelines, observed as #13443/#13444). Stage ordering
+  # does not coordinate across pipelines, so their three-replica JetStream
+  # bursts otherwise run on the shared host at once. Pipeline #13444 failed at
+  # 304/303 ms while #13443 passed the same commit at 94/92 ms; the failed run
+  # had the same fsync-bound p50 shift (92/84 ms against 9/8 ms). Serialize the
+  # benchmark itself; the target and measurement stay unchanged.
+  resource_group: runtime-budget
   script:
     - (cd sdk/browser && bun install --frozen-lockfile && bun run build)
     - (cd ui && bun install --frozen-lockfile && bun run build)
@@ -416,7 +424,11 @@ runtime-budget:
     # dirty gigabytes of page cache; letting their writeback land inside the
     # burst charges it to ingest.
     - sync
-    - cd e2e && bun install --frozen-lockfile && bun run runtime-budget.ts
+    # The e2e install writes its own dependency tree; flush that too, then run
+    # the benchmark as the only heavy work on this host.
+    - cd e2e && bun install --frozen-lockfile
+    - sync
+    - bun run runtime-budget.ts
   artifacts:
     when: always
     paths:

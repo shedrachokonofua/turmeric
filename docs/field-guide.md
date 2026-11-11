@@ -125,3 +125,21 @@ candidate. Keep each failed `report.json` and job log unchanged. Before any
 diagnostic rerun, compare each job's `environment` block, its `runtime.toml`
 and its commit with the last green run. A rerun is evidence about the new run;
 it does not replace the failed one.
+
+### Duplicate MR pipelines on one head
+
+Pipeline 13444 failed at commit `e62ca6ab` with telemetry off 304.28 ms and on
+302.89 ms. The same commit also had pipeline 13443, created 0.5 s earlier and
+successful, whose runtime-budget job reported off 94.08 ms and on 92.49 ms.
+Both jobs ran on runner 108. Their execution overlapped from 02:36:15 to
+02:38:22, and the failed run had the earlier fsync-bound uniform-slowdown
+signature: p50 92.26/83.72 ms against 9.47/8.57 ms in the passing run, not a
+telemetry-only regression. The environment block and `runtime.toml` were
+identical.
+
+`runtime-budget` now sets `resource_group: runtime-budget`, so duplicate
+merge-request pipelines cannot run two three-replica JetStream bursts on the
+shared host at once, and it flushes the e2e dependency install with a second
+`sync`. The 250 ms target, the workload and the artifact evidence are
+unchanged. Keep the failed and passed reports as the comparison; do not turn
+this into a retry or a rebaseline.
