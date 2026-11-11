@@ -24,7 +24,9 @@
 //!   compiler's latest-nonempty-profile rule through a per-surface
 //!   `person_pass` dictionary (a dictionary lookup inside a policy is
 //!   grant-checked, so the reader is granted `dictGet` on that dictionary and
-//!   nothing else). A predicate is evaluated on the intended raw input before
+//!   nothing else). The dictionary reloads at its 60–120 s lifetime; each
+//!   reload scans the project's events once, and a miss inside that window
+//!   fails closed. A predicate is evaluated on the intended raw input before
 //!   any mask, never on sanitized output.
 //! - **Hidden physical columns** are absent from the reader's column grants and
 //!   projected as typed `NULL` by the surface view, so `SELECT *` returns
@@ -93,15 +95,19 @@
 //!
 //! - The sanitizer columns and the identity dictionary are shared-table objects:
 //!   each distinct restriction set adds at most two materialized columns to
-//!   `turmeric.events`, and inserts compute them. Surfaces are per normalized
-//!   restriction set, not per subject, so subjects with identical restrictions
-//!   share one credential.
-//! - Person predicates are served by a dictionary with `LIFETIME(MIN 5 MAX 15)`
+//!   `turmeric.events`, and inserts compute them. A full-table
+//!   `MATERIALIZE COLUMN` is limited by the private rolling-hour ledger (four
+//!   per project, sixteen cluster-wide) and the live-column ceiling, checked
+//!   before surface DDL; the ledger survives deprovisioning. Surfaces are per
+//!   normalized restriction set, not per subject, so subjects with identical
+//!   restrictions share one credential.
+//! - Person predicates are served by a dictionary with `LIFETIME(MIN 60 MAX 120)`
 //!   whose source aggregates the latest nonempty profile per resolved identity.
-//!   Its reload scans the project's events; a surface without person predicates
-//!   pays none of that. Within the window a row's membership may lag identity
-//!   merges or profile changes, and a miss fails closed (the row is excluded),
-//!   matching the eventual consistency of the identity dictionaries.
+//!   Its reload scans the project's events once per 60–120 s lifetime; a
+//!   surface without person predicates pays none of that. Within the window a
+//!   row's membership may lag identity merges or profile changes, and a miss
+//!   fails closed (the row is excluded), matching the eventual consistency of
+//!   the identity dictionaries.
 //! - `sessions`, `usage_daily` and the channel tables are deliberately denied
 //!   rather than masked: their aggregate states cannot be re-filtered by an
 //!   outer event predicate. Allowed analyses recompute from the surface events.
@@ -131,8 +137,9 @@ pub const RESTRICTED_SCHEMA_REVISION: u64 = 5;
 pub const SURFACE_PREFIX: &str = "turmeric_r_";
 
 /// Hard ceilings on provisioned restricted surfaces and shared-table sanitizer
-/// columns. They bound cross-tenant column growth and the frequency of
-/// table-wide materializations; a refused provision fails closed.
+/// columns. Together with the rolling materialization ledger they bound
+/// cross-tenant column growth, full-table rewrites and their frequency; a
+/// refused provision fails closed.
 const MAX_RESTRICTED_SURFACES: u64 = 64;
 const MAX_RESTRICTED_SURFACES_PER_PROJECT: u64 = 8;
 const MAX_SANITIZER_COLUMNS: u64 = 64;
@@ -149,8 +156,8 @@ const MIRRORS: [&str; 4] = [
 ];
 
 /// How long a `person_pass` dictionary may serve a loaded value, in seconds.
-const PERSON_PASS_LIFETIME_MIN: u64 = 5;
-const PERSON_PASS_LIFETIME_MAX: u64 = 15;
+const PERSON_PASS_LIFETIME_MIN: u64 = 60;
+const PERSON_PASS_LIFETIME_MAX: u64 = 120;
 
 /// Canonical safe logical source and identity names for one surface. The
 /// compiler swaps only the table and dictionary names into otherwise unchanged
@@ -620,20 +627,6 @@ fn person_pass_source(
     ))
 }
 
-/// The dictionary's cheap change probe: event count/receipt watermark and
-/// identity mapping count/version. It reads no JSON and no profile, and the
-/// dictionary reloads the full source only when this value changes.
-fn person_pass_invalidate(ch_project_id: &str) -> String {
-    let project = literal(ch_project_id);
-    format!(
-        "SELECT concat( \
-           (SELECT concat(toString(count()), ':', toString(max(received_at))) \
-            FROM {DATABASE}.events WHERE project_id = {project}), ':', \
-           (SELECT concat(toString(count()), ':', toString(max(version))) \
-            FROM {DATABASE}.person_distinct_id FINAL \
-            WHERE project_id = {project} AND expire_at > now()))"
-    )
-}
 /// The surface view's `SELECT` list: the canonical fourteen-column projection
 /// (project guard included), hidden physical columns as typed NULL, and each
 /// JSON column sanitized under its own original name when keys are hidden.
@@ -1216,17 +1209,15 @@ async fn ensure_person_pass(
         ident(surface),
         ident(PERSON_PASS_SOURCE_VIEW)
     );
-    let invalidate = person_pass_invalidate(ch_project_id);
     admin
         .query(&format!(
             "CREATE OR REPLACE DICTIONARY {}.person_pass \
              (person String, secret String, allowed UInt8) PRIMARY KEY person, secret \
-             SOURCE(CLICKHOUSE(QUERY {} INVALIDATE_QUERY {})) \
+             SOURCE(CLICKHOUSE(QUERY {})) \
              LIFETIME(MIN {PERSON_PASS_LIFETIME_MIN} MAX {PERSON_PASS_LIFETIME_MAX}) \
              LAYOUT(COMPLEX_KEY_HASHED())",
             ident(surface),
-            literal(&query),
-            literal(&invalidate)
+            literal(&query)
         ))
         .execute()
         .await?;

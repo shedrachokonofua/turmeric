@@ -1218,27 +1218,29 @@ Enforcement is native, split by what ClickHouse enforces:
   compiler's latest-nonempty-profile rule through a per-surface `person_pass`
   dictionary whose source covers mapped ids, person ids and raw distinct ids:
   a row passes iff its resolved identity satisfies the conjunction, and a
-  dictionary miss inside the 5–15 s latency window fails closed (the row is
+  dictionary miss inside the 60–120 s latency window fails closed (the row is
   excluded). An unmapped distinct id resolves to itself, exactly as the
   compiler's `dictGetOrDefault` does. The dictionary key includes an ungranted
   per-surface secret supplied by the row policy, so a reader with only
   `dictGet` cannot test an arbitrary identity; row visibility still reveals the
   conjunction for identities that have events. The source query reads the
   project prefix of `events`; the surface cap bounds how many such scans can
-  run, and the lifetime bounds freshness. Predicates are always evaluated before
-  any mask, never on sanitized output.
+  run. Each dictionary reload scans that project prefix once per 60–120 s
+  lifetime; the longer lifetime reduces recurring profile scans while bounding
+  stale membership, and a miss fails closed. Predicates are always evaluated
+  before any mask, never on sanitized output.
 - **Hidden physical columns** are absent from the reader's column grants and
   project as typed `NULL` in the surface view, so the credential returns SQL
   NULL for them while a direct read of the raw column is refused.
 - **Hidden JSON keys.** Hidden event keys sanitize `properties`, hidden person
   keys sanitize `person_properties`; each uses a fresh `MATERIALIZED` column on
-  `turmeric.events`. The key names live in the global ungranted
-  `turmeric.hidden_key_rows` table and `hidden_keys` dictionary, never in the
-  shared column definition: the reader cannot read them, and
-  `system.tables.create_table_query` names only the dictionary. The writer
-  needs `dictGet ON turmeric.hidden_keys` for new inserts; it needs no surface
-  `dictGet`. The
-  expression gates the JSON input with
+  `turmeric.events`. The key names live in the private ungranted
+  `turmeric_internal.hidden_key_rows` table and the `hidden_keys` dictionary,
+  never in the shared column definition: the internal database is outside the
+  shared role's enumeration and the project-policy targets, the reader cannot
+  read it, and `system.tables.create_table_query` names only the dictionary.
+  The writer needs `dictGet ON turmeric.hidden_keys` for new inserts; it needs
+  no surface `dictGet`. The expression gates the JSON input with
   `if(project_id = '<project>', <column>, '')`, so other tenants parse only the
   empty string and store `{}` for this surface; the table-wide backfill also
   writes only that empty document for their rows. An operator-created
@@ -1249,10 +1251,15 @@ Enforcement is native, split by what ClickHouse enforces:
   can be ready: ClickHouse otherwise evaluates the expression on read with the
   reader's privileges, which lack the raw JSON grant and would yield an empty
   document. New inserts and merges are computed by the writer. A provision
-  therefore rewrites the existing parts once per new restriction set; hard
-  ceilings of 64 provisioned surfaces cluster-wide, 8 per project and 64
-  sanitizer columns bound that cost, refusal happens before DDL, and a failed
-  provision removes every object it created. The
+  therefore rewrites the existing parts once per missing, drifted or pending
+  sanitizer column. Before hidden-key rows or sanitizer DDL, the provisioner
+  checks the 64-column ceiling and a persistent rolling-one-hour ledger in
+  `turmeric_internal.sanitizer_materializations`: at most four
+  materializations per project and sixteen cluster-wide. The ledger survives
+  deprovisioning, so policy-edit churn cannot repeatedly buy a full rewrite;
+  refusal is a `Capacity` error before the surface's hidden-key rows or
+  sanitizer columns are written. A failed provision removes every
+  surface object it created. The
   surface view projects the sanitized column under the original name,
   preserving the compiler's single property-projection convention and the
   project-pruning invariant (the project guard remains on every leaf). Sanitized
@@ -1298,11 +1305,15 @@ user, policies, dictionary, database and the surface's sanitizer columns; the
 per-project quota remains for the project reader.
 
 Limitations, stated as behavior: each distinct restriction set adds at most two
-materialized columns to `turmeric.events` and insert-time computation for them;
-person predicates pay a per-surface profile aggregation on the dictionary's
-reload interval; and the surface is per normalized restriction set, so a policy
-edit creates a new surface that the activation path moves readers to and the
-old one is deprovisioned after cutover. The service test
+materialized columns to `turmeric.events` and insert-time computation for them.
+A hidden-key change consumes one of four per-project rolling-hour
+materialization slots (sixteen cluster-wide); person predicates pay one
+per-surface profile aggregation per 60–120 s reload, and that lifetime bounds
+stale profiles. The surface is per normalized restriction set,
+so a policy edit creates a new surface that the activation path moves readers
+to and the old one is deprovisioned after cutover; the materialization ledger
+is deliberately retained, so repeated edits within the window are refused
+rather than refunded. The service test
 `crates/turmeric-chaccess/tests/restricted_readers.rs` proves the semantics
 above against real ClickHouse on one serialized fixture, including native
 denials for routes whose objects exist (admin-visible sentinels), so a parser
