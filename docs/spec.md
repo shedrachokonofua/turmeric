@@ -2418,13 +2418,21 @@ JetStream stores under `e2e/benchmark-results/runtime` on success and failure.
 It runs in a separate stage after check/test jobs, with the inherited DAG
 `needs` cleared, so parallel e2e and compilation do not compete with its latency
 measurement. This does not isolate it from other pipelines or host workloads.
-The job pins the benchmark process tree to four visible CPUs
-(`taskset -c 0-3`). The Kubernetes pod reports the host's 16 CPUs while its
-cgroup quota is three cores; without the pin, Go and Rust size their worker
-pools to 16. The accepted baseline below used four visible logical CPUs under
-a three-core quota. The pin changes neither the quota nor the workload or
-target, and `report.json` records `environment.cpuAffinity`.
-The storage benchmark and its single-node service setup remain unchanged.
+The job requests and limits three CPUs, then pins every process it starts,
+including the `.services` servers, to CPUs `0-2`: three visible logical CPUs
+for a three-core cgroup quota. The Kubernetes pod still reports the host's 16
+CPUs and cannot read the parent quota files. An attribution run measured why
+the earlier envelope failed: with only the benchmark tree pinned to `0-3`, the
+services kept sizing pools from the host's CPUs, four visible CPUs could use a
+fourth core until the kernel throttled the cgroup for the rest of a 100 ms CFS
+period, and request latency formed 60-120 ms and 180-240 ms bands. With every
+process on `0-2` the measured bursts showed zero `nr_throttled` and
+`throttled_usec` deltas. The pin changes neither the quota nor the workload or
+target. Each mode's `report.json` `burst` records the job cgroup's `cpu.stat`
+before/after/delta (or the attempted paths and their errors), per-process
+affinity, CPU seconds per role and JetStream node, an independent 1 ms probe's
+overshoots of at least 50 ms with timestamps, and every request of at least
+50 ms with a timestamp-overlap attribution or `unexplained`.
 
 The centralized workload is 200 batches of 100 synthetic events plus one mapped
 exception each, four closed-loop concurrent HTTP requests, after four warmup

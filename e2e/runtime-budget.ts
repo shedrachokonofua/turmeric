@@ -33,8 +33,11 @@ interface BurstEvidence {
   loadCpuSeconds: number;
   probeCpuSeconds: number;
   throttled: boolean;
+  affinity: { roles: Record<string, string | null>; nats: (string | null)[]; load: string | null; probe: string | null };
   probe: { log: string; stalls: StallEvent[]; errors: string[] };
   slowRequests: SlowRequest[];
+  thresholds: { slowRequestMs: number; stallMs: number };
+  throttlingAttributedSlowRequests: number;
   unexplainedSlowRequests: number;
 }
 interface ModeEvidence {
@@ -62,19 +65,20 @@ function optionalCpuLimit(path: string): string | null {
   }
 }
 
-function cpuAffinity(): string | null {
-  try { return /^Cpus_allowed_list:\s*(\S+)/m.exec(readFileSync("/proc/self/status", "utf8"))?.[1] ?? null; }
+function processAffinity(pid: number): string | null {
+  try { return /^Cpus_allowed_list:\s*(\S+)/m.exec(readFileSync(`/proc/${pid}/status`, "utf8"))?.[1] ?? null; }
   catch { return null; }
 }
 
 function cpuStatCandidates(): string[] {
-  const paths = ["/sys/fs/cgroup/cpu.stat"];
+  const paths: string[] = [];
   try {
     for (const line of readFileSync("/proc/self/cgroup", "utf8").split("\n")) {
       const path = /^0::(.+)$/.exec(line)?.[1];
       if (path && path !== "/") paths.push(`/sys/fs/cgroup${path}/cpu.stat`);
     }
   } catch { /* the namespace-root path is still attempted */ }
+  paths.push("/sys/fs/cgroup/cpu.stat");
   return [...new Set(paths)];
 }
 
@@ -114,7 +118,7 @@ mkdirSync(out, { recursive: true });
 const binary = process.env.TURMERIC_BIN ?? resolve(root, process.env.CARGO_TARGET_DIR ?? "target", "release/turmeric");
 const children: ChildProcess[] = [];
 const report: { workload: typeof budgets.runtime; p99TargetMs: number; environment: object; modes: ModeEvidence[]; failover?: object; passed?: boolean; error?: string } = { workload: budgets.runtime, p99TargetMs: budgets.ingestP99MsTarget,
-  environment: { kernel: release(), cpu: cpus()[0]?.model, logicalCpus: cpus().length, cpuAffinity: cpuAffinity(),
+  environment: { kernel: release(), cpu: cpus()[0]?.model, logicalCpus: cpus().length, cpuAffinity: processAffinity(process.pid),
     cgroupCpuMax: optionalCpuLimit("/sys/fs/cgroup/cpu.max"),
     cgroupV1CpuQuotaUs: optionalCpuLimit("/sys/fs/cgroup/cpu/cpu.cfs_quota_us"),
     cgroupV1CpuPeriodUs: optionalCpuLimit("/sys/fs/cgroup/cpu/cpu.cfs_period_us"),
@@ -316,6 +320,7 @@ try {
     const natsCpuSeconds = nats.map((child, i) => (ticks(child.pid!) - natsCpuBefore[i]!) / clockTicks);
     const loadCpuSeconds = (ticks(process.pid) - loadCpuBefore) / clockTicks;
     const probeCpuSeconds = (ticks(probe.child.pid!) - probeCpuBefore) / clockTicks;
+    const probeAffinity = processAffinity(probe.child.pid!);
     // Let an in-flight 1 ms probe sleep wake and record its overshoot before
     // SIGTERM: a throttled process cannot take the signal while descheduled.
     await delay(500);
@@ -329,10 +334,18 @@ try {
     });
     const latencies = requests.map(request => request.latencyMs).sort((a, b) => a - b);
     const cpuSeconds = roleCpuSeconds.ingest!;
+    const affinity = {
+      roles: Object.fromEntries(Object.entries(roles).map(([role, child]) => [role, processAffinity(child.pid!)])),
+      nats: nats.map(child => processAffinity(child.pid!)),
+      load: processAffinity(process.pid),
+      probe: probeAffinity,
+    };
     mode.burst = { startedAt: new Date(startedAtMs).toISOString(), endedAt: new Date(endedAtMs).toISOString(), durationMs: endedAtMs - startedAtMs,
+      thresholds: { slowRequestMs: 50, stallMs: 50 },
       cpuStat, cpuSeconds: roleCpuSeconds, natsCpuSeconds, loadCpuSeconds, probeCpuSeconds, throttled,
-      probe: { log: probe.log.slice(out.length + 1), stalls: probeEvidence.stalls, errors: probeEvidence.errors },
-      slowRequests, unexplainedSlowRequests: slowRequests.filter(request => request.attribution === "unexplained").length };
+      affinity, probe: { log: probe.log.slice(out.length + 1), stalls: probeEvidence.stalls, errors: probeEvidence.errors },
+      slowRequests, throttlingAttributedSlowRequests: slowRequests.filter(request => request.attribution === "cpu-throttled").length,
+      unexplainedSlowRequests: slowRequests.filter(request => request.attribution === "unexplained").length };
     mode.throughput = { batches: latencies.length, events: latencies.length * budgets.runtime.eventsPerBatch, seconds, ingestCpuSeconds: cpuSeconds,
       eventsPerSecond: latencies.length * budgets.runtime.eventsPerBatch / seconds, eventsPerCpuSecond: latencies.length * budgets.runtime.eventsPerBatch / cpuSeconds,
       p99Ms: latencies[Math.ceil(latencies.length * 0.99) - 1]!, latenciesMs: latencies };

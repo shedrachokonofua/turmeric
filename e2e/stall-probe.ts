@@ -8,9 +8,8 @@ import { setTimeout as delay } from "node:timers/promises";
 const INTERVAL_MS = 1;
 const STALL_MS = 50;
 for (;;) {
-  const startedAtMs = Date.now();
+  const startedAtMs = Date.now(), startedAt = performance.now();
   await delay(INTERVAL_MS);
-  const endedAtMs = Date.now();
-  const stallMs = endedAtMs - startedAtMs - INTERVAL_MS;
+  const stallMs = performance.now() - startedAt - INTERVAL_MS;
   if (stallMs >= STALL_MS) process.stdout.write(`${JSON.stringify({ startedAtMs, endedAtMs, stallMs })}\n`);
 }
