@@ -561,7 +561,11 @@ fn events_policy_using(
 /// predicates evaluated over its latest nonempty profile, or `{}` when it has
 /// none. This mirrors the compiler's `IN (SELECT person ... argMax(...))`
 /// membership server-side, without exposing a profile.
-fn person_pass_source(ch_project_id: &str, normalized: &Normalized, secret: &str) -> Result<String> {
+fn person_pass_source(
+    ch_project_id: &str,
+    normalized: &Normalized,
+    secret: &str,
+) -> Result<String> {
     let terms = person_terms(
         &normalized.person_predicates(),
         "ifNull(profiles.properties, '{}')",
@@ -1797,9 +1801,11 @@ pub async fn restricted_descriptor(
             Some(secret) => secret,
             None => not_ready!("person secret"),
         };
-        let expected_source =
-            formatted_query(admin, &person_pass_source(&project.ch_project_id, &normalized, secret)?)
-                .await?;
+        let expected_source = formatted_query(
+            admin,
+            &person_pass_source(&project.ch_project_id, &normalized, secret)?,
+        )
+        .await?;
         let source_view: Option<ViewState> = admin
             .query(
                 "SELECT as_select FROM system.tables \
