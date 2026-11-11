@@ -976,6 +976,25 @@ async fn assign_project_quota(admin: &Client, project: &Project, limits: Limits)
     assign_quota(admin).await?;
     Ok(())
 }
+/// Keeps a project's reader on its restricted-surface quota when that quota
+/// exists, so project provisioning and deprovisioning do not leave the reader
+/// either unaccounted or with a second allowance. A no-op for a project that
+/// never provisioned a restricted surface.
+pub(crate) async fn assign_project_quota_if_present(
+    admin: &Client,
+    project: &Project,
+) -> Result<()> {
+    let exists = count(
+        admin,
+        "SELECT count() AS rows FROM system.quotas WHERE name = ?",
+        &[&project_quota_name(&project.ch_project_id)],
+    )
+    .await?;
+    if exists == 0 {
+        return Ok(());
+    }
+    assign_project_quota(admin, project, Limits::default()).await
+}
 
 /// Provisions (or re-asserts) the closed restricted surface for one effective
 /// access context, returning fresh credentials only when it created the user.

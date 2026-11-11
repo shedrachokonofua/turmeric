@@ -63,12 +63,15 @@ pub fn predicate_on(
                 format!("JSONType({json}, {key}) = 'Bool'"),
             ),
             FilterValue::DateTime(value) => (
-                format!("parseDateTime64BestEffortOrNull(JSONExtractString({json}, {key}), 3, 'UTC')"),
+                format!(
+                    "parseDateTime64BestEffortOrNull(JSONExtractString({json}, {key}), 3, 'UTC')"
+                ),
                 Parameter::Int64(
-                    DateTime::parse_from_rfc3339(value).map_err(|_| InsightError::InvalidInstant {
-                        value: value.clone(),
-                    })?
-                    .timestamp_millis(),
+                    DateTime::parse_from_rfc3339(value)
+                        .map_err(|_| InsightError::InvalidInstant {
+                            value: value.clone(),
+                        })?
+                        .timestamp_millis(),
                 ),
                 format!("JSONType({json}, {key}) = 'String'"),
             ),

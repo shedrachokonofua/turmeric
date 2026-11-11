@@ -522,6 +522,10 @@ async fn ensure_project_impl(
         }
         return Err(error);
     }
+    // A project that owns a restricted-surface quota keeps its reader on that
+    // one bucket (spec §10): project provisioning joins it there instead of
+    // creating a second allowance through the role quota.
+    crate::restricted::assign_project_quota_if_present(admin, project).await?;
     tracing::info!(
         event = "chaccess.project.ensured",
         user = %user,
@@ -673,8 +677,10 @@ pub async fn deprovision(admin: &Client, project: &Project) -> Result<()> {
         ))
         .execute()
         .await?;
-    // A dropped user otherwise stays named in the quota's grantee list.
+    // A dropped user otherwise stays named in the quota's grantee list, in the
+    // shared role quota and in the project's restricted-surface quota.
     assign_quota(admin).await?;
+    crate::restricted::assign_project_quota_if_present(admin, project).await?;
     tracing::info!(
         event = "chaccess.project.deprovisioned",
         user = %user,
