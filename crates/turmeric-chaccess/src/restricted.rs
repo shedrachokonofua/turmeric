@@ -827,7 +827,15 @@ async fn apply_grants(
         .query(&format!("REVOKE SELECT ON {DATABASE}.* FROM {user}"))
         .execute()
         .await?;
+    // The shared role is never granted to a surface reader; the revoke makes a
+    // hand-added membership visible as drift this call removes. The role may not
+    // exist on a cluster that never provisioned a project reader, so make the
+    // revoke target exist first.
     let role = crate::ROLE;
+    admin
+        .query(&format!("CREATE ROLE IF NOT EXISTS {role}"))
+        .execute()
+        .await?;
     admin
         .query(&format!("REVOKE {role} FROM {user}"))
         .execute()
