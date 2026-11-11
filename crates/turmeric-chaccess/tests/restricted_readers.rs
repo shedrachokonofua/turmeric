@@ -917,7 +917,7 @@ async fn restricted_readers() {
         ),
         (
             &format!(
-                "SELECT count() AS rows FROM turmeric.person_identity_{}",
+                "SELECT count() AS rows FROM turmeric.`person_identity_{}`",
                 b.ch_project_id
             ),
             "another project's dictionary",
