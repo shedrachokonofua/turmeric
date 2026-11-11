@@ -509,16 +509,16 @@ async fn restricted_readers() {
     );
     // The mixed-visibility session holds two events; the aggregate is real.
     assert_eq!(
-        text(
+        count(
             &admin,
             &format!(
-                "SELECT toString(sumMerge(event_count)) AS value FROM turmeric.sessions \
+                "SELECT toUInt64(sumMerge(event_count)) AS rows FROM turmeric.sessions \
                  WHERE project_id = '{}' AND session_id = 's-mix'",
                 a.ch_project_id
             ),
         )
         .await,
-        "2"
+        2
     );
 
     // ------------------------------------------------------------------
