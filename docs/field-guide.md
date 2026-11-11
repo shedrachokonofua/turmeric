@@ -213,6 +213,14 @@ bursts, with 42/14 requests of at least 50 ms. Three `ci_exec` runs at head
 overshoot; two requests reached 50.2/56.8 ms and are attributed to
 `server-publish` (35.8 ms publish) and `server-prepare` (44.6 ms prepare,
 40.1 ms of it waiting for the per-project prepare lock), with
-`unexplainedSlowRequests` 0. The pin is not a retry, an allow-failure, or a
-rebaseline; the quota, workload, 250 ms target and failure semantics are
-unchanged.
+`unexplainedSlowRequests` 0.
+
+MR job 53055 (pipeline 13645, head `6c145f7`) on the 16-logical-CPU i9-13900H
+runner measured p90 19.6/15.4 ms and p99 26.6/21.0 ms, with zero requests of
+at least 50 ms, zero probe stalls, zero unexplained, zero throttling,
+`cgroupCpuMax: null` and affinity `0-2`; ClickHouse used 0.63/0.42
+CPU-seconds. Earlier jobs 53040/53027 on the same runner with all processes on
+`0-2` measured p90 21.3/23.9 and 23.1/26.6 ms but 1/4 requests of at least
+50 ms; the split removes that tail.
+The pin is not a retry, an allow-failure, or a rebaseline; the quota, workload,
+250 ms target and failure semantics are unchanged.
