@@ -110,7 +110,7 @@ use crate::{
 /// The surface object layout this module provisions. Bump it whenever a view,
 /// policy, dictionary or grant shape changes so old and new enforcement never
 /// share a credential.
-pub const RESTRICTED_SCHEMA_REVISION: u64 = 2;
+pub const RESTRICTED_SCHEMA_REVISION: u64 = 3;
 /// Prefix of a restricted surface database, user and row policy.
 pub const SURFACE_PREFIX: &str = "turmeric_r_";
 /// Prefix of the per-project shared quota restricted readers use.
@@ -452,6 +452,12 @@ fn sanitizer_comment(surface: &str, expression: &str) -> String {
             hasher.finalize()
         })[..16]
     )
+}
+
+/// The ready marker written only after the sanitizer has been materialized
+/// into existing parts. A pending column (base comment) is never ready.
+fn sanitizer_ready_comment(surface: &str, expression: &str) -> String {
+    format!("{}:ready", sanitizer_comment(surface, expression))
 }
 
 /// A `MATERIALIZED` expression removing `hidden` keys from JSON column
@@ -801,10 +807,16 @@ async fn quota_apply_to(admin: &Client, name: &str) -> Result<Option<Vec<String>
 }
 
 /// Creates or re-creates the sanitizer columns the restriction needs. A column
-/// with the exact expected expression (pinned by comment) is kept; anything
-/// else is dropped and re-created deliberately, never kept as `IF NOT EXISTS`
-/// drift. Existing parts compute the expression on read, so no mutation or
-/// backfill is needed; new inserts and merges store it.
+/// with the exact expected expression and ready marker is kept; anything else
+/// is dropped and re-created deliberately, never kept as `IF NOT EXISTS` drift.
+///
+/// ClickHouse evaluates a `MATERIALIZED` expression on read for parts written
+/// before the column existed, using the reader's column grants. The restricted
+/// reader has no grant on the raw JSON column, so that evaluation yields the
+/// empty document; the column must therefore be backfilled into existing parts
+/// (`MATERIALIZE COLUMN`) before the surface can be ready. The mutation waits
+/// (`mutations_sync = 2`) and only then is the ready marker written. New
+/// inserts and merges by the privileged writer store the value themselves.
 async fn ensure_sanitizers(admin: &Client, surface: &str, normalized: &Normalized) -> Result<()> {
     for (person, hidden) in [
         (false, normalized.event_keys()),
@@ -820,7 +832,8 @@ async fn ensure_sanitizers(admin: &Client, surface: &str, normalized: &Normalize
         };
         let column = sanitizer_column(surface, person);
         let expression = sanitized_json(base, &hidden);
-        let comment = sanitizer_comment(surface, &expression);
+        let pending = sanitizer_comment(surface, &expression);
+        let ready = sanitizer_ready_comment(surface, &expression);
         let existing: Option<ColumnState> = admin
             .query(
                 "SELECT default_kind, default_expression, comment FROM system.columns \
@@ -830,28 +843,48 @@ async fn ensure_sanitizers(admin: &Client, surface: &str, normalized: &Normalize
             .bind(&column)
             .fetch_optional()
             .await?;
-        match existing {
-            Some(state)
-                if state.default_kind == "MATERIALIZED"
-                    && state.default_expression == expression
-                    && state.comment == comment => {}
-            Some(_) => {
-                admin
-                    .query(&format!(
-                        "ALTER TABLE {DATABASE}.events DROP COLUMN IF EXISTS {}",
-                        ident(&column)
-                    ))
-                    .execute()
-                    .await?;
-            }
-            None => {}
+        let exact = existing.as_ref().is_some_and(|state| {
+            state.default_kind == "MATERIALIZED" && state.default_expression == expression
+        });
+        if existing
+            .as_ref()
+            .is_some_and(|state| exact && state.comment == ready)
+        {
+            continue;
+        }
+        let resumable = existing.as_ref().is_some_and(|state| {
+            exact && (state.comment == pending || state.comment == ready)
+        });
+        if existing.is_some() && !resumable {
+            admin
+                .query(&format!(
+                    "ALTER TABLE {DATABASE}.events DROP COLUMN IF EXISTS {}",
+                    ident(&column)
+                ))
+                .execute()
+                .await?;
         }
         admin
             .query(&format!(
                 "ALTER TABLE {DATABASE}.events ADD COLUMN IF NOT EXISTS {} String MATERIALIZED {} COMMENT {}",
                 ident(&column),
                 expression,
-                literal(&comment)
+                literal(&pending)
+            ))
+            .execute()
+            .await?;
+        admin
+            .query(&format!(
+                "ALTER TABLE {DATABASE}.events MATERIALIZE COLUMN {} SETTINGS mutations_sync = 2",
+                ident(&column)
+            ))
+            .execute()
+            .await?;
+        admin
+            .query(&format!(
+                "ALTER TABLE {DATABASE}.events COMMENT COLUMN {} {}",
+                ident(&column),
+                literal(&ready)
             ))
             .execute()
             .await?;
@@ -1435,7 +1468,7 @@ pub async fn restricted_descriptor(
             Some(state)
                 if state.default_kind == "MATERIALIZED"
                     && state.default_expression == expression
-                    && state.comment == sanitizer_comment(&surface, &expression) => {}
+                    && state.comment == sanitizer_ready_comment(&surface, &expression) => {}
             _ => not_ready!("sanitizer"),
         }
     }
