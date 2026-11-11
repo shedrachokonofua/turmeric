@@ -1,0 +1,10 @@
+DROP TABLE IF EXISTS t1.ev;
+CREATE TABLE t1.ev (project_id String, uuid UUID, ts DateTime64(3,'UTC'), properties String, person_properties String DEFAULT '{}', release LowCardinality(String)) ENGINE=MergeTree ORDER BY (project_id, ts);
+INSERT INTO t1.ev VALUES ('p1', generateUUIDv4(), '2026-01-01 00:00:00', '{"env":"prod","email":"a@x"}', '{"plan":"pro","email":"p@x"}', 'r1'), ('p1', generateUUIDv4(), '2026-01-02 00:00:00', '{"env":"dev","email":"b@x"}', '{"plan":"free"}', 'r2'), ('p2', generateUUIDv4(), '2026-01-03 00:00:00', '{"env":"prod"}', '{}', 'r3');
+ALTER TABLE t1.ev ADD COLUMN IF NOT EXISTS s_props String MATERIALIZED concat('{', arrayStringConcat(arrayMap(t -> concat(toJSONString(t.1), ':', t.2), arrayFilter(t -> NOT has(['email'], t.1), JSONExtractKeysAndValuesRaw(properties))), ','), '}');
+CREATE VIEW IF NOT EXISTS t1.v_ev AS SELECT project_id, uuid, ts, s_props AS properties, person_properties, NULL AS release FROM t1.ev;
+DROP USER IF EXISTS u2;
+CREATE USER u2 SETTINGS readonly = 1;
+GRANT SELECT(project_id, uuid, ts, s_props, person_properties) ON t1.ev TO u2;
+GRANT SELECT ON t1.v_ev TO u2;
+CREATE ROW POLICY IF NOT EXISTS pol_u2 ON t1.ev FOR SELECT USING project_id = 'p1' AND JSONHas(properties, 'env') AND JSONExtractString(properties, 'env') = 'prod' TO u2;
