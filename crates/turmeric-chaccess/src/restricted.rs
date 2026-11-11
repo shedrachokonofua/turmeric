@@ -852,9 +852,9 @@ async fn ensure_sanitizers(admin: &Client, surface: &str, normalized: &Normalize
         {
             continue;
         }
-        let resumable = existing.as_ref().is_some_and(|state| {
-            exact && (state.comment == pending || state.comment == ready)
-        });
+        let resumable = existing
+            .as_ref()
+            .is_some_and(|state| exact && (state.comment == pending || state.comment == ready));
         if existing.is_some() && !resumable {
             admin
                 .query(&format!(
