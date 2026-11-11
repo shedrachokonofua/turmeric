@@ -950,7 +950,10 @@ async fn restricted_readers() {
             ),
             "another project's dictionary",
         ),
-        ("SELECT count() AS rows FROM system.query_log", "query log"),
+        (
+            "SELECT count() AS rows FROM system.settings",
+            "settings table",
+        ),
         (
             "SELECT count() AS rows FROM system.processes",
             "process list",
@@ -983,6 +986,23 @@ async fn restricted_readers() {
         ),
     ] {
         expect_denied(&main_client, sql, what).await;
+    }
+    // Query logging is optional on the server; when it exists, its rows carry
+    // statement literals, so the tenant must not read it.
+    if count(
+        &admin,
+        "SELECT count() AS rows FROM system.tables \
+         WHERE database = 'system' AND name = 'query_log'",
+    )
+    .await
+        > 0
+    {
+        expect_denied(
+            &main_client,
+            "SELECT count() AS rows FROM system.query_log",
+            "query log",
+        )
+        .await;
     }
     // Settings manipulation and write classes are refused outright.
     for (sql, what) in [
