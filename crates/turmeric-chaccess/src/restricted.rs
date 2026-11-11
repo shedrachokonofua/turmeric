@@ -474,8 +474,7 @@ fn person_terms(predicates: &[&PropertyFilter], json: &str) -> Result<Vec<String
         if negated {
             effective.operator = FilterOperator::IsSet;
         }
-        let predicate =
-            predicate_on(json, &effective.key, &effective, &mut literal_parameter)?;
+        let predicate = predicate_on(json, &effective.key, &effective, &mut literal_parameter)?;
         terms.push(if negated {
             format!("NOT ({predicate})")
         } else {
@@ -516,10 +515,7 @@ fn events_policy_using(
 /// predicates evaluated over its latest nonempty profile, or `{}` when it has
 /// none. This mirrors the compiler's `IN (SELECT person ... argMax(...))`
 /// membership server-side, without exposing a profile.
-fn person_pass_source(
-    ch_project_id: &str,
-    normalized: &Normalized,
-) -> Result<String> {
+fn person_pass_source(ch_project_id: &str, normalized: &Normalized) -> Result<String> {
     let terms = person_terms(
         &normalized.person_predicates(),
         "ifNull(profiles.properties, '{}')",
@@ -576,9 +572,7 @@ fn surface_projection(surface: &str, normalized: &Normalized) -> String {
             ColumnSelector::EventsProperties if !normalized.event_keys().is_empty() => {
                 columns.push(format!("{} AS {name}", sanitizer_column(surface, false)));
             }
-            ColumnSelector::EventsPersonProperties
-                if !normalized.person_keys().is_empty() =>
-            {
+            ColumnSelector::EventsPersonProperties if !normalized.person_keys().is_empty() => {
                 columns.push(format!("{} AS {name}", sanitizer_column(surface, true)));
             }
             _ => columns.push(name.to_owned()),
@@ -601,9 +595,7 @@ fn granted_event_columns(surface: &str, normalized: &Normalized) -> Vec<String> 
             ColumnSelector::EventsProperties if !normalized.event_keys().is_empty() => {
                 columns.push(sanitizer_column(surface, false));
             }
-            ColumnSelector::EventsPersonProperties
-                if !normalized.person_keys().is_empty() =>
-            {
+            ColumnSelector::EventsPersonProperties if !normalized.person_keys().is_empty() => {
                 columns.push(sanitizer_column(surface, true));
             }
             _ => columns.push(physical(selector).to_owned()),
@@ -666,11 +658,7 @@ async fn count(admin: &Client, sql: &str, bind: &[&str]) -> Result<u64> {
 /// else is dropped and re-created deliberately, never kept as `IF NOT EXISTS`
 /// drift. Existing parts compute the expression on read, so no mutation or
 /// backfill is needed; new inserts and merges store it.
-async fn ensure_sanitizers(
-    admin: &Client,
-    surface: &str,
-    normalized: &Normalized,
-) -> Result<()> {
+async fn ensure_sanitizers(admin: &Client, surface: &str, normalized: &Normalized) -> Result<()> {
     for (person, hidden) in [
         (false, normalized.event_keys()),
         (true, normalized.person_keys()),
@@ -791,11 +779,9 @@ async fn ensure_policies(
 ) -> Result<()> {
     let events = events_policy_using(ch_project_id, surface, normalized)?;
     let project_only = format!("project_id = {}", literal(ch_project_id));
-    for (table, using) in std::iter::once(("events", events.as_str())).chain(
-        MIRRORS
-            .iter()
-            .map(|table| (*table, project_only.as_str())),
-    ) {
+    for (table, using) in std::iter::once(("events", events.as_str()))
+        .chain(MIRRORS.iter().map(|table| (*table, project_only.as_str())))
+    {
         for statement in [
             format!(
                 "CREATE ROW POLICY IF NOT EXISTS {} ON {DATABASE}.{} FOR SELECT USING {} TO {}",
@@ -939,11 +925,7 @@ async fn apply_grants(
 /// shared role quota), grants it to the project reader and every surface
 /// reader of that project, and removes surfaced readers from the shared role
 /// quota so the project allowance is one bucket rather than one per user.
-async fn assign_project_quota(
-    admin: &Client,
-    project: &Project,
-    limits: Limits,
-) -> Result<()> {
+async fn assign_project_quota(admin: &Client, project: &Project, limits: Limits) -> Result<()> {
     let quota = ident(&project_quota_name(&project.ch_project_id));
     let definition = format!(
         "FOR INTERVAL {QUOTA_INTERVAL_SECS} SECOND \
@@ -1193,7 +1175,12 @@ pub async fn restricted_descriptor(
         .await?;
     let mut policy_tables: Vec<&str> = policies
         .iter()
-        .filter(|policy| policy.apply_to_list.iter().any(|grantee| grantee == &surface))
+        .filter(|policy| {
+            policy
+                .apply_to_list
+                .iter()
+                .any(|grantee| grantee == &surface)
+        })
         .map(|policy| policy.table.as_str())
         .collect();
     policy_tables.sort_unstable();
