@@ -2418,13 +2418,27 @@ JetStream stores under `e2e/benchmark-results/runtime` on success and failure.
 It runs in a separate stage after check/test jobs, with the inherited DAG
 `needs` cleared, so parallel e2e and compilation do not compete with its latency
 measurement. This does not isolate it from other pipelines or host workloads.
-The job pins the benchmark process tree to four visible CPUs
-(`taskset -c 0-3`). The Kubernetes pod reports the host's 16 CPUs while its
-cgroup quota is three cores; without the pin, Go and Rust size their worker
-pools to 16. The accepted baseline below used four visible logical CPUs under
-a three-core quota. The pin changes neither the quota nor the workload or
-target, and `report.json` records `environment.cpuAffinity`.
-The storage benchmark and its single-node service setup remain unchanged.
+The job requests and limits three CPUs. It gives the measured request path
+(load generator, three JetStream nodes, ingest/worker/api and the stall probe)
+CPUs `0-2`, and the `.services` servers (Postgres, shared NATS, ClickHouse,
+MinIO) CPU `2`. The union is the same three CPUs as the quota; no process sees
+more. The Kubernetes pod still reports the host's 16 CPUs and cannot read the
+parent quota files. An attribution run measured why the earlier envelope
+failed: with only the benchmark tree pinned to `0-3`, the services kept sizing
+pools from the host's CPUs, four visible CPUs could use a fourth core until
+the kernel throttled the cgroup for the rest of a 100 ms CFS period, and
+request latency formed 60-120 ms and 180-240 ms bands. With the quota held,
+ClickHouse's inserts and background work still used ~1.3 CPU-seconds of each
+measured burst and competed with ingest and the R3 nodes; requests tailed at
+50-80 ms with zero `nr_throttled` and no probe overshoot. Isolating the
+storage servers on CPU `2` cut that to 0.67-0.91 CPU-seconds and left CPUs
+`0-2` to the measured path. The pin changes neither the quota nor the workload
+or target. Each mode's `report.json` `burst` records the job cgroup's
+`cpu.stat` before/after/delta (or the attempted paths and their errors),
+per-process affinity, CPU seconds per role, JetStream node and service, an
+independent 1 ms probe's overshoots of at least 50 ms with timestamps, the
+ingest prepare/publish stage timings, and every request of at least 50 ms with
+a timestamp-overlap or stage attribution, otherwise `unexplained`.
 
 The centralized workload is 200 batches of 100 synthetic events plus one mapped
 exception each, four closed-loop concurrent HTTP requests, after four warmup
@@ -2625,4 +2639,50 @@ worker traces when enabled (203 hits/one miss, then 202 hits/two misses).
 Both proved current R3 peers, channel-specific `Nats-Msg-Id`, and readable
 acknowledged messages after leader SIGKILL and a new election. The SDK graph
 remains the M3 final graph above, with unchanged caps and measured bytes.
+
+### Runtime-budget CPU attribution evidence
+
+Head `f35310b` measured the earlier envelopes on the four-logical-CPU,
+three-core-quota sandbox; the final split envelope was measured by three
+`ci_exec` runs at head `c84f8df` (the worst run is tabulated) and by MR
+`runtime-budget` jobs 53055 (pipeline 13645, head `6c145f7`) and 53086
+(pipeline 13648, head `478f3cb`) on the 16-logical-CPU i9-13900H runner. Each
+row is one mode of its report.json; the workload, p99 target and RSS cap are
+unchanged.
+
+| Envelope | Mode | p90 ms | p99 ms | `nr_throttled` | `throttled_usec` | Requests >=50 ms | Unexplained | Probe stalls >=50 ms |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| Benchmark `0-3`, services unpinned | OTLP off | 68.65 | 84.26 | 1 | 1,898 | 42 | 42 | 0 |
+| Benchmark `0-3`, services unpinned | OTLP on | 46.86 | 85.66 | 5 | 103,297 | 14 | 14 | 0 |
+| All job processes `0-2` | OTLP off | 29.31 | 40.34 | 0 | 0 | 0 | 0 | 0 |
+| All job processes `0-2` | OTLP on | 28.30 | 59.61 | 0 | 0 | 3 | 3 | 0 |
+| Request path `0-2`, services `2` | OTLP off | 29.80 | 49.40 | 0 | 0 | 0 | 0 | 0 |
+| Request path `0-2`, services `2` | OTLP on | 29.01 | 48.35 | 0 | 0 | 1 | 0 | 0 |
+| Request path `0-2`, services `2` (MR 53055) | OTLP off | 19.63 | 26.59 | 0 | 0 | 0 | 0 | 0 |
+| Request path `0-2`, services `2` (MR 53055) | OTLP on | 15.40 | 20.99 | 0 | 0 | 0 | 0 | 0 |
+| Request path `0-2`, services `2` (MR 53086) | OTLP off | 17.36 | 22.94 | 0 | 0 | 0 | 0 | 0 |
+| Request path `0-2`, services `2` (MR 53086) | OTLP on | 15.70 | 32.11 | 0 | 0 | 0 | 0 | 0 |
+
+All six `c84f8df` mode runs stayed at p90 21.6-34.3 ms and p99 29.3-49.4 ms
+with zero `nr_throttled`, zero `throttled_usec` and no probe overshoot. Two
+requests reached 50.2 ms and 56.8 ms; both carry server stage timings (publish
+35.8 ms; prepare 44.6 ms including 40.1 ms waiting for the per-project
+prepare lock) and neither is `unexplained`. The earlier pinned-CPU tail was
+the request path and serial NATS PubAcks, not a descheduled cgroup; the final
+table separates that path from the CPU-contention tail. The 250 ms p99,
+100 MiB RSS cap, workload, telemetry modes and failure semantics are
+unchanged.
+
+MR jobs 53055 and 53086 ran on the same 16-logical-CPU i9-13900H runner with
+`cgroupCpuMax: null`, the derived job-cgroup `cpu.stat` path, and affinity
+`0-2` for every role, NATS node, load generator and probe. Job 53055 measured
+p90 19.63/15.40 ms, p99 26.59/20.99 ms and ClickHouse 0.63/0.42
+CPU-seconds; job 53086 measured p90 17.36/15.70 ms, p99 22.94/32.11 ms and
+ClickHouse 0.55/0.52 CPU-seconds. Both jobs had zero requests >=50 ms, zero
+probe stalls, zero unexplained and zero throttling in both modes. Earlier
+jobs 53040/53027 at head `57c2a2b` on the same runner (all processes on `0-2`)
+measured p90 21.3/23.9 and 23.1/26.6 ms with 1/4 requests >=50 ms and
+ClickHouse ~1.3 CPU-seconds; those are the tail the split removes. The 250 ms
+p99, 100 MiB RSS cap, workload, telemetry modes and failure semantics are
+unchanged.
 
