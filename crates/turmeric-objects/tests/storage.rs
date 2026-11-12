@@ -156,7 +156,9 @@ async fn presigned_get_works_until_it_expires() {
     let client = reqwest::Client::new();
     // CI scheduling can delay the first request past a one-second signature
     // window. Keep the positive check wide and test expiry with its own URL.
-    let url = storage.presigned_get(&key, Duration::from_secs(60)).unwrap();
+    let url = storage
+        .presigned_get(&key, Duration::from_secs(60))
+        .unwrap();
     let response = client.get(url.clone()).send().await.unwrap();
     assert_eq!(response.status(), 200, "{url}");
     assert_eq!(response.bytes().await.unwrap(), Bytes::from_static(b"{}"));
