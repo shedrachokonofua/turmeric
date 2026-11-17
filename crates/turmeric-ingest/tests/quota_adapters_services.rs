@@ -305,6 +305,7 @@ async fn consume_index(js: &jetstream::Context, clickhouse: &Client, project: &s
         clickhouse,
         &WriterSettings {
             consumer_name: "quota-adapters-it".into(),
+            project: None,
             projects: Arc::new(turmeric_control::RetentionCache::new(
                 turmeric_control::Control::connect(
                     &required("TURMERIC_DATABASE_URL").expect("database configured"),

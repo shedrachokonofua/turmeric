@@ -61,10 +61,27 @@
 //! changed mounted file before the next project read; query execution builds
 //! a per-project client from that manifest and never mints, rotates, or
 //! falls back to the writer. See the module docs on [`readers`].
+//!
+//! # Restricted native read surfaces
+//!
+//! [`ensure_restricted`] provisions a second, closed credential per normalized
+//! effective access restriction (spec §10, §11): row policies carry the typed
+//! predicates, sanitizer columns remove hidden JSON keys, column grants and a
+//! project-scoped view mask hidden physical columns, and everything else is
+//! denied. [`RestrictedDescriptor`] is the nonsecret interface for the
+//! operational bootstrap and the query compiler; see the module docs on
+//! [`restricted`].
 
 mod readers;
+mod restricted;
 pub use readers::{
     MAX_MANIFEST_BYTES, MAX_PASSWORD_BYTES, MAX_PROJECTS, ReaderFactory, ReaderManifest,
+};
+pub use restricted::{
+    PROJECT_QUOTA_PREFIX, RESTRICTED_SCHEMA_REVISION, RestrictedDescriptor, RestrictedSources,
+    SURFACE_PREFIX, deprovision_restricted, ensure_restricted, ensure_restricted_with_limits,
+    project_quota_name, restricted_descriptor, restricted_restriction_digest,
+    restricted_surface_name,
 };
 
 use base64::Engine as _;
@@ -158,6 +175,24 @@ pub enum Error {
     /// The message is fixed and never carries a password, user, or path.
     #[error("{0}")]
     Readers(String),
+    /// The access context has no policy assignments. That is the deliberate
+    /// unrestricted-within-project context, not an error fallback: the caller
+    /// reads through the project reader and no restricted surface exists.
+    #[error("effective access is unrestricted; use the project reader")]
+    Unrestricted,
+    /// A validated restriction did not render as SQL. The restriction was
+    /// already accepted by policy validation, so this is a provisioner defect,
+    /// never a silently weakened surface.
+    #[error("restricted surface predicate: {0}")]
+    Predicate(#[from] turmeric_query::InsightError),
+    /// A restriction cannot be enforced natively and is refused rather than
+    /// silently weakened.
+    #[error("restricted surface restriction is not supported: {0}")]
+    UnsupportedRestriction(String),
+    /// A hard provisioned-surface limit would be exceeded. Refusing before DDL
+    /// keeps one tenant from growing the shared table without bound.
+    #[error("restricted surface capacity exhausted: {0}")]
+    Capacity(String),
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -225,7 +260,35 @@ async fn turmeric_tables(admin: &Client) -> Result<Vec<String>> {
         .bind(DATABASE)
         .fetch_all()
         .await?;
-    Ok(rows.into_iter().map(|row| row.name).collect())
+    Ok(rows
+        .into_iter()
+        .map(|row| row.name)
+        .filter(|name| {
+            name.as_str() != restricted::HIDDEN_KEY_ROWS
+                && name.as_str() != restricted::HIDDEN_KEY_DICTIONARY
+        })
+        .collect())
+}
+
+/// Ensures the shared read-only settings profile: readonly, bounded execution,
+/// memory and row caps, overflow throws. Idempotent: `IF NOT EXISTS` creates,
+/// then `ALTER` re-applies the exact definition so drift is corrected.
+pub(crate) async fn ensure_profile(admin: &Client) -> Result<()> {
+    let profile_ddl = format!(
+        "readonly = 1, \
+         max_execution_time = {MAX_EXECUTION_TIME_SECS}, \
+         max_memory_usage = {MAX_MEMORY_USAGE_BYTES}, \
+         max_rows_to_read = {MAX_ROWS_TO_READ}, \
+         max_result_rows = {MAX_RESULT_ROWS}, \
+         result_overflow_mode = 'throw'"
+    );
+    for statement in [
+        format!("CREATE SETTINGS PROFILE IF NOT EXISTS {PROFILE} SETTINGS {profile_ddl}"),
+        format!("ALTER SETTINGS PROFILE {PROFILE} SETTINGS {profile_ddl}"),
+    ] {
+        admin.query(&statement).execute().await?;
+    }
+    Ok(())
 }
 
 /// Ensures the shared profile, quota and role with production limits.
@@ -236,14 +299,7 @@ async fn turmeric_tables(admin: &Client) -> Result<Vec<String>> {
 /// admin connection that runs ingestion, and `TO ALL` would throttle every
 /// other cluster user. [`assign_quota`] binds it to the project users instead.
 async fn ensure_shared(admin: &Client, limits: Limits) -> Result<()> {
-    let profile_ddl = format!(
-        "readonly = 1, \
-         max_execution_time = {MAX_EXECUTION_TIME_SECS}, \
-         max_memory_usage = {MAX_MEMORY_USAGE_BYTES}, \
-         max_rows_to_read = {MAX_ROWS_TO_READ}, \
-         max_result_rows = {MAX_RESULT_ROWS}, \
-         result_overflow_mode = 'throw'"
-    );
+    ensure_profile(admin).await?;
     // Keyed by user name: each project reader gets its own counters. ClickHouse's
     // default key is none, which charges every grantee against one shared budget,
     // so one project's reads would exhaust every other project's.
@@ -253,8 +309,6 @@ async fn ensure_shared(admin: &Client, limits: Limits) -> Result<()> {
         limits.quota_max_read_rows, limits.quota_max_read_bytes, limits.quota_max_query_selects,
     );
     for statement in [
-        format!("CREATE SETTINGS PROFILE IF NOT EXISTS {PROFILE} SETTINGS {profile_ddl}"),
-        format!("ALTER SETTINGS PROFILE {PROFILE} SETTINGS {profile_ddl}"),
         format!("CREATE QUOTA IF NOT EXISTS {QUOTA} {quota_limits}"),
         format!("ALTER QUOTA {QUOTA} {quota_limits}"),
         format!("CREATE ROLE IF NOT EXISTS {ROLE}"),
@@ -306,9 +360,11 @@ async fn ensure_shared(admin: &Client, limits: Limits) -> Result<()> {
     let tables = admin
         .query(
             "SELECT name FROM system.tables \
-             WHERE database = ? AND engine != 'Dictionary' AND name != 'person_distinct_id'",
+             WHERE database = ? AND engine != 'Dictionary' \
+             AND name != 'person_distinct_id' AND name != ?",
         )
         .bind(DATABASE)
+        .bind(restricted::HIDDEN_KEY_ROWS)
         .fetch_all::<TableName>()
         .await?;
     for table in tables {
@@ -323,6 +379,24 @@ async fn ensure_shared(admin: &Client, limits: Limits) -> Result<()> {
     admin
         .query(&format!(
             "REVOKE SELECT ON {DATABASE}.person_distinct_id FROM {ROLE}"
+        ))
+        .execute()
+        .await?;
+    // A legacy release kept the hidden-key registry in this tenant database.
+    // Exclude and revoke it even though current provisioning uses the private
+    // internal database, so an upgraded or partially migrated cluster cannot
+    // expose other surfaces' key names through the shared role.
+    admin
+        .query(&format!(
+            "REVOKE SELECT ON {DATABASE}.{} FROM {ROLE}",
+            ident(restricted::HIDDEN_KEY_ROWS)
+        ))
+        .execute()
+        .await?;
+    admin
+        .query(&format!(
+            "REVOKE SELECT, dictGet ON {DATABASE}.{} FROM {ROLE}",
+            ident(restricted::HIDDEN_KEY_DICTIONARY)
         ))
         .execute()
         .await?;
@@ -341,11 +415,14 @@ async fn ensure_shared(admin: &Client, limits: Limits) -> Result<()> {
 }
 
 /// Binds the shared quota to exactly the project users that exist in
-/// ClickHouse. `ALTER QUOTA ... TO` replaces the grantee list, so the call is
-/// idempotent and drops a deprovisioned user from the quota. Bootstrap is one
-/// operator process walking projects in order (spec §10), which is what makes
-/// the read-modify-write of the list safe; a parallel bootstrap would need a
-/// lock this crate cannot get from ClickHouse.
+/// ClickHouse and do not have a per-project restricted quota. `ALTER QUOTA ...
+/// TO` replaces the grantee list, so the call is idempotent, drops a
+/// deprovisioned user from the quota, and keeps a project whose restricted
+/// surfaces introduced a per-project bucket on that one bucket instead of two
+/// independent allowances (spec §10). Bootstrap is one operator process
+/// walking projects in order (spec §10), which is what makes the
+/// read-modify-write of the list safe; a parallel bootstrap would need a lock
+/// this crate cannot get from ClickHouse.
 async fn assign_quota(admin: &Client) -> Result<()> {
     #[derive(clickhouse::Row, Deserialize)]
     struct UserName {
@@ -356,12 +433,49 @@ async fn assign_quota(admin: &Client) -> Result<()> {
         .bind(format!("{ROLE}_"))
         .fetch_all()
         .await?;
-    let grantees = if users.is_empty() {
+    // A per-project quota is named `turmeric_rq_<ch_project_id>`; the matching
+    // project reader is `turmeric_ro_<ch_project_id>`. Those readers are
+    // charged by their project bucket instead.
+    let quotas: Vec<UserName> = admin
+        .query("SELECT name FROM system.quotas WHERE startsWith(name, ?) ORDER BY name")
+        .bind(crate::restricted::PROJECT_QUOTA_PREFIX)
+        .fetch_all()
+        .await?;
+    let surfaced: std::collections::BTreeSet<String> = quotas
+        .iter()
+        .filter_map(|quota| {
+            quota
+                .name
+                .strip_prefix(crate::restricted::PROJECT_QUOTA_PREFIX)
+                .map(|project| format!("{ROLE}_{project}"))
+        })
+        .collect();
+    let wanted: std::collections::BTreeSet<String> = users
+        .iter()
+        .filter(|user| !surfaced.contains(&user.name))
+        .map(|user| user.name.clone())
+        .collect();
+    #[derive(clickhouse::Row, Deserialize)]
+    struct QuotaState {
+        apply_to_list: Vec<String>,
+    }
+    let current: std::collections::BTreeSet<String> = admin
+        .query("SELECT apply_to_list FROM system.quotas WHERE name = ?")
+        .bind(QUOTA)
+        .fetch_optional::<QuotaState>()
+        .await?
+        .map(|quota| quota.apply_to_list.into_iter().collect())
+        .unwrap_or_default();
+
+    if current == wanted {
+        return Ok(());
+    }
+    let grantees = if wanted.is_empty() {
         "NONE".to_string()
     } else {
-        users
+        wanted
             .iter()
-            .map(|user| ident(&user.name))
+            .map(|user| ident(user))
             .collect::<Vec<_>>()
             .join(", ")
     };
@@ -370,6 +484,28 @@ async fn assign_quota(admin: &Client) -> Result<()> {
         .execute()
         .await?;
     Ok(())
+}
+
+/// The ClickHouse dictionary that resolves one project's distinct ids.
+pub(crate) fn identity_dictionary_name(ch_project_id: &str) -> String {
+    format!("person_identity_{ch_project_id}")
+}
+
+/// The shared project identity dictionary's `CREATE` statement. It is project
+/// infrastructure: project provisioning and restricted-surface provisioning
+/// both re-assert the same definition.
+pub(crate) fn identity_dictionary_ddl(ch_project_id: &str) -> String {
+    format!(
+        "CREATE DICTIONARY IF NOT EXISTS {DATABASE}.{} \
+         (distinct_id String, person_id String, project_id String) PRIMARY KEY distinct_id \
+         SOURCE(CLICKHOUSE(QUERY {})) LIFETIME(MIN 1 MAX 5) LAYOUT(COMPLEX_KEY_HASHED())",
+        ident(&identity_dictionary_name(ch_project_id)),
+        literal(&format!(
+            "SELECT distinct_id, person_id, project_id FROM {DATABASE}.person_distinct_id FINAL \
+             WHERE project_id = {} AND expire_at > now()",
+            literal(ch_project_id)
+        ))
+    )
 }
 
 /// Creates the per-project user if it is missing, and re-applies its row
@@ -497,11 +633,11 @@ async fn provision_project(
     assign_quota(admin).await?;
     // Dictionary lookups bypass row policies. Partial revokes on the shared
     // wildcard role deny every identity dictionary; only its owner gets SELECT.
-    let dictionary = ident(&format!("person_identity_{}", project.ch_project_id));
-    admin.query(&format!(
-        "CREATE DICTIONARY IF NOT EXISTS {DATABASE}.{dictionary} (distinct_id String, person_id String, project_id String) PRIMARY KEY distinct_id SOURCE(CLICKHOUSE(QUERY {})) LIFETIME(MIN 1 MAX 5) LAYOUT(COMPLEX_KEY_HASHED())",
-        literal(&format!("SELECT distinct_id, person_id, project_id FROM turmeric.person_distinct_id FINAL WHERE project_id = {} AND expire_at > now()", literal(&project.ch_project_id)))
-    )).execute().await?;
+    let dictionary = ident(&identity_dictionary_name(&project.ch_project_id));
+    admin
+        .query(&identity_dictionary_ddl(&project.ch_project_id))
+        .execute()
+        .await?;
     admin
         .query(&format!(
             "REVOKE SELECT, dictGet ON {DATABASE}.person_identity FROM {ROLE}"
@@ -550,6 +686,12 @@ async fn provision_project(
         ))
         .execute()
         .await?;
+    // A project that owns a restricted-surface quota keeps its reader on that
+    // one bucket (spec §10): project provisioning joins it there instead of
+    // creating a second allowance through the role quota. This runs before a
+    // rotation so a failure leaves the previous password valid, and it is
+    // covered by the created-user rollback.
+    crate::restricted::assign_project_quota_if_present(admin, project).await?;
     if let Some(password) = password.filter(|_| rotate && !created) {
         admin
             .query(&format!(
@@ -607,12 +749,14 @@ pub async fn deprovision(admin: &Client, project: &Project) -> Result<()> {
     admin
         .query(&format!(
             "DROP DICTIONARY IF EXISTS {DATABASE}.{}",
-            ident(&format!("person_identity_{}", project.ch_project_id))
+            ident(&identity_dictionary_name(&project.ch_project_id))
         ))
         .execute()
         .await?;
-    // A dropped user otherwise stays named in the quota's grantee list.
+    // A dropped user otherwise stays named in the quota's grantee list, in the
+    // shared role quota and in the project's restricted-surface quota.
     assign_quota(admin).await?;
+    crate::restricted::assign_project_quota_if_present(admin, project).await?;
     tracing::info!(
         event = "chaccess.project.deprovisioned",
         user = %user,

@@ -12,6 +12,8 @@ use sqlx::{Postgres, Row as _, Transaction};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
+use turmeric_query::AccessSubject;
+
 use crate::{Control, DefinitionKind, Error, Result};
 
 /// Organisation roles, ordered viewer < member < admin < owner.
@@ -161,6 +163,16 @@ impl Actor {
             Self::Platform => "bootstrap".to_owned(),
         }
     }
+
+    /// The member row or service account an access policy can bind to.
+    /// `Platform` has neither, so it cannot carry an assignment.
+    pub fn access_subject(&self) -> Option<AccessSubject> {
+        match self {
+            Self::Member(id) => Some(AccessSubject::Member(*id)),
+            Self::ServiceAccount(id) => Some(AccessSubject::ServiceAccount(*id)),
+            Self::Platform => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -264,17 +276,25 @@ pub struct ApiTokenSummary {
 /// `audit_log.details`.
 #[derive(Clone, Debug)]
 pub enum AuditDetails {
-    MemberAdded { role: Role },
+    MemberAdded {
+        role: Role,
+    },
     MemberRemoved,
-    MemberRoleChanged { role: Role },
+    MemberRoleChanged {
+        role: Role,
+    },
     ServiceAccountCreated,
-    ServiceAccountDisabled { disabled: bool },
+    ServiceAccountDisabled {
+        disabled: bool,
+    },
     TokenCreated,
     TokenRevoked,
     OrgCreated,
     OrgUpdated,
     ProjectCreated,
-    ProjectUpdated { timezone: Option<String> },
+    ProjectUpdated {
+        timezone: Option<String>,
+    },
     SigningKeyAdded,
     SigningKeyRotated,
     SigningKeyRevoked,
@@ -283,10 +303,32 @@ pub enum AuditDetails {
     ReplayShredded,
     SourcemapStored,
     SourcemapDeleted,
-    DefinitionStored { kind: DefinitionKind, version: i64 },
-    DefinitionDeleted { kind: DefinitionKind, version: i64 },
+    DefinitionStored {
+        kind: DefinitionKind,
+        version: i64,
+    },
+    DefinitionDeleted {
+        kind: DefinitionKind,
+        version: i64,
+    },
+    AccessPolicyCreated {
+        version: i64,
+    },
+    AccessPolicyUpdated {
+        version: i64,
+    },
+    AccessPolicyDeleted {
+        version: i64,
+    },
+    AccessPolicyAssigned {
+        policy: Uuid,
+        subject: AccessSubject,
+    },
+    AccessPolicyUnassigned {
+        policy: Uuid,
+        subject: AccessSubject,
+    },
 }
-
 impl AuditDetails {
     fn action(&self) -> &'static str {
         match self {
@@ -311,9 +353,13 @@ impl AuditDetails {
             Self::SourcemapDeleted => "sourcemap.delete",
             Self::DefinitionStored { .. } => "definition.put",
             Self::DefinitionDeleted { .. } => "definition.delete",
+            Self::AccessPolicyCreated { .. } => "access_policy.create",
+            Self::AccessPolicyUpdated { .. } => "access_policy.update",
+            Self::AccessPolicyDeleted { .. } => "access_policy.delete",
+            Self::AccessPolicyAssigned { .. } => "access_policy.assign",
+            Self::AccessPolicyUnassigned { .. } => "access_policy.unassign",
         }
     }
-
     fn resource_type(&self) -> &'static str {
         match self {
             Self::MemberAdded { .. } | Self::MemberRemoved | Self::MemberRoleChanged { .. } => {
@@ -330,9 +376,14 @@ impl AuditDetails {
             Self::ReplayShredded => "replay",
             Self::SourcemapStored | Self::SourcemapDeleted => "sourcemap",
             Self::DefinitionStored { .. } | Self::DefinitionDeleted { .. } => "definition",
+            Self::AccessPolicyCreated { .. }
+            | Self::AccessPolicyUpdated { .. }
+            | Self::AccessPolicyDeleted { .. } => "access_policy",
+            Self::AccessPolicyAssigned { .. } | Self::AccessPolicyUnassigned { .. } => {
+                "access_policy_binding"
+            }
         }
     }
-
     fn json(&self) -> Value {
         match self {
             Self::MemberAdded { role } | Self::MemberRoleChanged { role } => {
@@ -346,6 +397,15 @@ impl AuditDetails {
             | Self::DefinitionDeleted { kind, version } => {
                 json!({"kind": kind.as_str(), "version": version})
             }
+            Self::AccessPolicyCreated { version }
+            | Self::AccessPolicyUpdated { version }
+            | Self::AccessPolicyDeleted { version } => json!({ "version": version }),
+            Self::AccessPolicyAssigned { policy, subject }
+            | Self::AccessPolicyUnassigned { policy, subject } => json!({
+                "policy": policy,
+                "subject_type": subject.kind(),
+                "subject_id": subject.id(),
+            }),
             _ => json!({}),
         }
     }

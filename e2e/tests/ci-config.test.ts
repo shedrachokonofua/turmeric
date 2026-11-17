@@ -199,8 +199,32 @@ test("runtime budgets retain real-service evidence independently of storage e2e"
   }
   expect(job.artifacts.when).toBe("always");
   expect(job.artifacts.paths).toContain("e2e/benchmark-results/runtime");
+  // Duplicate MR pipelines for one head must not run two three-replica
+  // JetStream bursts on the shared host at once.
+  expect(job.resource_group).toBe("runtime-budget");
+  // The runner default is 2 CPU and the container cannot see that quota, so
+  // the benchmark must state the three-core envelope it measures. The pod
+  // still sees the host's 16 CPUs; the request path gets CPUs 0-2 and the
+  // storage/background servers CPU 2, so the union is the quota's three CPUs
+  // and no process exposes more.
+  expect(job.variables.KUBERNETES_CPU_REQUEST).toBe("3");
+  expect(job.variables.KUBERNETES_CPU_LIMIT).toBe("3");
+  expect(job.variables.TASKSET_CPUS).toBe("0-2");
+  expect(job.variables.SERVICES_CPUS).toBe("2");
+  const services = (ci[".services"].before_script as string[]).join("\n");
+  expect(services).toContain('service_pin=""; if [ -n "${SERVICES_CPUS:-}" ]; then service_pin="taskset -c $SERVICES_CPUS"; fi');
+  for (const server of ["deploy/ci/postgres.sh postgres", "nats-server -js", "clickhouse server", "minio server"]) {
+    const command = (ci[".services"].before_script as string[]).find((entry: string) => entry.includes(server));
+    expect(command).toContain("$service_pin");
+  }
   expect(job.script).toContain("cargo build --release --locked -p turmeric");
-  expect(job.script).toContain("cd e2e && bun install --frozen-lockfile && bun run runtime-budget.ts");
+  expect(job.script).toContain("cd e2e && bun install --frozen-lockfile");
+  expect(job.script).toContain('taskset -c "$TASKSET_CPUS" bun run runtime-budget.ts');
+  expect(job.script.filter((step: string) => step.includes("runtime-budget.ts"))).toEqual([
+    'taskset -c "$TASKSET_CPUS" bun run runtime-budget.ts',
+  ]);
+  // Flush the release build and the e2e install before the burst.
+  expect(job.script.filter((step: string) => step === "sync")).toHaveLength(2);
 });
 
 test("Taskfile e2e builds Caddy with local edge module when xcaddy is present", () => {

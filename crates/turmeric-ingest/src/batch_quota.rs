@@ -24,8 +24,13 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::Arc,
+    sync::{Arc, LazyLock},
+    time::Instant,
 };
+
+/// Diagnostic timing for the runtime budget: prepare lock and work split.
+static TIMING_ENABLED: LazyLock<bool> =
+    LazyLock::new(|| std::env::var_os("TURMERIC_INGEST_TIMING").is_some());
 
 use anyhow::{Result, ensure};
 use chrono::{DateTime, Days, NaiveDate, NaiveTime, Utc};
@@ -146,7 +151,11 @@ impl Adapter {
     ) -> Result<Prepared> {
         let ch_project = input.claims.project.clone();
         let batch_id = input.batch.batch_id.clone();
+        let timing_batch_id = batch_id.clone();
+        let fingerprint_started = Instant::now();
         let fingerprint = logical_fingerprint(&input.batch, &input.claims)?;
+        let fingerprint_us =
+            u64::try_from(fingerprint_started.elapsed().as_micros()).unwrap_or(u64::MAX);
         let prepare = self
             .projects
             .lock()
@@ -154,9 +163,12 @@ impl Adapter {
             .entry((project, ch_project.clone()))
             .or_default()
             .clone();
+        let lock_started = Instant::now();
         let _prepare = prepare.lock().await;
+        let lock_wait_us = u64::try_from(lock_started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let locked_started = Instant::now();
         let now = self.clock.now();
-        let projection = match self
+        let result = match self
             .retention
             .batch(&Key::batch(project, &ch_project, &batch_id), now)
         {
@@ -165,7 +177,13 @@ impl Adapter {
                     retained.fingerprint == fingerprint,
                     "batch payload conflict"
                 );
-                Projection::Retained(retained)
+                self.rebuild(
+                    input,
+                    facts,
+                    received_at,
+                    max_payload,
+                    Projection::Retained(retained),
+                )
             }
             None => {
                 let request = RequestId::Batch(batch_id.clone());
@@ -174,34 +192,41 @@ impl Adapter {
                     .retained_variant(project, &ch_project, &request, fingerprint)
                     .await
                 {
-                    Some((charges, decision)) => {
-                        // A finished decision is recovered as stored. Admitting
-                        // it again would re-decide a rejected variant against
-                        // the current quota and prune a reservation whose
-                        // charge day has passed the two-day cutoff. An
-                        // unfinished rejection returns nothing, and the ladder
-                        // resumes below.
-                        Projection::Recovered { charges, decision }
-                    }
+                    Some((charges, decision)) => self.rebuild(
+                        input,
+                        facts,
+                        received_at,
+                        max_payload,
+                        Projection::Recovered { charges, decision },
+                    ),
                     None => {
-                        return self
-                            .admit_new(
-                                project,
-                                &ch_project,
-                                input,
-                                facts,
-                                received_at,
-                                max_payload,
-                                fingerprint,
-                                batch_id,
-                                now,
-                            )
-                            .await;
+                        self.admit_new(
+                            project,
+                            &ch_project,
+                            input,
+                            facts,
+                            received_at,
+                            max_payload,
+                            fingerprint,
+                            batch_id,
+                            now,
+                        )
+                        .await
                     }
                 }
             }
         };
-        self.rebuild(input, facts, received_at, max_payload, projection)
+        if *TIMING_ENABLED {
+            tracing::info!(
+                event = "ingest.prepare.timing",
+                batch_id = %timing_batch_id,
+                fingerprint_us,
+                lock_wait_us,
+                locked_us = u64::try_from(locked_started.elapsed().as_micros()).unwrap_or(u64::MAX),
+                "batch prepare timing"
+            );
+        }
+        result
     }
 
     /// A first preparation, or a retry whose retained projection and

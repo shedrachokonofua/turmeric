@@ -2,7 +2,7 @@
 //! check. A handler does I/O and maps outcomes to responses; every acceptance
 //! rule lives in [`crate::pipeline`].
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use axum::{
@@ -22,6 +22,11 @@ use turmeric_telemetry::Metrics;
 use crate::normalize::RequestFacts;
 use crate::pipeline::{self, KeyLookup, Limits, ProjectIdentity, Rejection};
 use crate::sdk_asset;
+
+/// Diagnostic timing for the runtime budget: one log line per accepted batch.
+/// The environment gate keeps production logs unchanged.
+static TIMING_ENABLED: LazyLock<bool> =
+    LazyLock::new(|| std::env::var_os("TURMERIC_INGEST_TIMING").is_some());
 
 pub use crate::sdk_asset::{SdkAsset, asset_response};
 
@@ -261,11 +266,14 @@ async fn admit(
     request: pipeline::Request<'_>,
 ) -> Response {
     let received_at = request.received_at;
+    let validate_started = Instant::now();
     let validated =
         match pipeline::validate(&state.limits, &resolved.project, &*resolved.keys, request) {
             Ok(validated) => validated,
             Err(rejection) => return reject(state, origins, origin, rejection),
         };
+    let validate_us = u64::try_from(validate_started.elapsed().as_micros()).unwrap_or(u64::MAX);
+    let prepare_started = Instant::now();
     let adapter = &state.quota;
     let prepared = match adapter
         .prepare(
@@ -287,18 +295,20 @@ async fn admit(
             return finish(state, origins, origin, StatusCode::SERVICE_UNAVAILABLE);
         }
     };
+    let prepare_us = u64::try_from(prepare_started.elapsed().as_micros()).unwrap_or(u64::MAX);
     let accepted = prepared.decision() == crate::quota::Decision::Accepted;
     if accepted {
         let started = Instant::now();
-        if let Err(error) = adapter
+        let published = adapter
             .publish(
                 resolved.project_id,
                 &prepared,
                 &state.jetstream,
                 state.max_payload,
             )
-            .await
-        {
+            .await;
+        let publish_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        if let Err(error) = published {
             // The adapter already marked every submitted channel Ambiguous and
             // left later channels unattempted. A 503 retries them; it must not
             // mark those later channels DefiniteFailure or the retained
@@ -314,6 +324,16 @@ async fn admit(
             .record_nats_publish("publish", started.elapsed());
         let events = u64::try_from(prepared.channels().events.events.len()).unwrap_or(u64::MAX);
         state.metrics.record_batch_accepted(events);
+        if *TIMING_ENABLED {
+            tracing::info!(
+                event = "ingest.timing",
+                batch_id = %prepared.batch_id(),
+                validate_us,
+                prepare_us,
+                publish_us,
+                "accepted ingest request timing"
+            );
+        }
     }
     let warnings = warning_records(&prepared);
     if warnings.is_empty() {
