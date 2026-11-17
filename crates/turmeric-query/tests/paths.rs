@@ -1624,11 +1624,14 @@ async fn a_session_past_the_step_cap_fails_the_query() {
 
 /// A minimal path (one step, no cleaning) and a fuller one (more steps,
 /// cleaning rules) each read the window's events in one scan. The fuller runs
-/// first and may not read more rows than the minimal one measured right after:
-/// the events table is not pruned per project in the test environment, so an
-/// absolute row count would only measure table growth from concurrent tests,
-/// while a second scan in the fuller path would double its read against a
-/// table that grows by comparatively nothing between the two queries.
+/// first and may not read more rows than the minimal one measured right after.
+/// On the shared CI table `read_rows` is granule resolution: a few thousand
+/// rows are one 8192-row granule, so a project equality reports the whole
+/// granule, not the project's rows, and an absolute count would only track
+/// table growth from concurrent tests. A second scan in the fuller path would
+/// still about double that read against a table that grows by comparatively
+/// nothing between the two queries. Key extraction at representative scale is
+/// `project_pruning.rs`, not this comparison.
 #[tokio::test]
 async fn paths_read_the_window_once() {
     let clickhouse_url = match std::env::var("TURMERIC_CLICKHOUSE_URL") {

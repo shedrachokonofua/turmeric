@@ -29,9 +29,11 @@
 //! row-policy predicate also selects the same ranges when it is the only
 //! project predicate. The measured Trends insight has no identity dictionary,
 //! person snapshot, duplicate scan or lease guard, so `read_rows` is the event
-//! table's project read alone. Query caches are emptied before every measured
-//! statement; `use_query_condition_cache` defaults on and a warm cache can
-//! report zero reads without the index being involved.
+//! table's project read alone. Funnels, retention, stickiness, lifecycle and
+//! paths are explained the same way: each events leaf carries the project
+//! equality, and paths reads that leaf once. Query caches are emptied before
+//! every measured statement; `use_query_condition_cache` defaults on and a
+//! warm cache can report zero reads without the index being involved.
 //!
 //! The shared CI ClickHouse is never touched: the private server has its own
 //! data directory and ports, and this test never drops or optimizes a table.
@@ -245,6 +247,15 @@ fn all_kinds() -> Vec<(&'static str, Insight)> {
                 "kind": "lifecycle",
                 "event": {"source": "event", "name": "visit"},
                 "aggregation": {"by": "person"}
+            })),
+        ),
+        (
+            "paths",
+            base(json!({
+                "kind": "paths",
+                "direction": "forward",
+                "start": {"source": "event", "name": "visit"},
+                "max_steps": 2
             })),
         ),
     ]

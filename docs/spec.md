@@ -2896,6 +2896,15 @@ map, not a full 8 MiB cache. After worker inserts complete, ten `/proc` RSS samp
 at 500 ms intervals gate each role's maximum at under 100 MiB. This measures
 warmed idle, not peak RSS or a long-running soak.
 
+Both error-row counts — the mapped-frame check before timing and the row count
+after both channels are PubAcked — wait up to `drainTimeoutMs` (180s). The error
+consumer symbolicates on its own pull, and a failed insert is redelivered with
+`nak_delay` starting at 1s and doubling through 2, 4, 8, 16, 32 and 60s, so the
+30s `pollTimeoutMs` used for the other readiness and exporter polls can expire
+while the backlog is still landing. `ACK_WAIT` is 30s; that is not the first
+NAK. Neither wait is part of the latency measurement, and neither changes the
+p99 target, the RSS cap or the workload.
+
 Observed passing `ci_exec` head `36dfa52409cb0d3f0e35bd39fe4a634484c0012e`:
 
 | Mode | Ingest / worker / API RSS MiB | Events/s | Events/ingest CPU-second | p99 ms |
