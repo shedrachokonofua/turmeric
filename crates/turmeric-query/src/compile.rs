@@ -13,10 +13,9 @@ use serde::{Deserialize, Serialize};
 use crate::resolve::{Definitions, References};
 use crate::source::Source;
 use crate::{
-    Aggregation, DateRange, DurationUnit, FilterOperator, FilterSource, FilterValue, FunnelOrder,
-    FunnelStep, Funnels, Insight, InsightError, InsightKind, Math, PathCleaning, PathDirection,
-    PathPoint, Paths, PropertyFilter, RetentionEvent, Series,
-    Trends,
+    Aggregation, DateRange, DurationUnit, FilterOperator, FilterSource, FunnelOrder, FunnelStep,
+    Funnels, Insight, InsightError, InsightKind, Math, PathCleaning, PathDirection, PathPoint,
+    Paths, PropertyFilter, RetentionEvent, Series, Trends,
 };
 
 /// Immutable per-kind compiler product. Each variant owns its SQL and decoder.
