@@ -25,7 +25,6 @@ const SETTINGS_WITH_RULES: &str = "SELECT settings.retention_days, settings.netw
    ON rules.project_id = settings.project_id
  WHERE settings.project_id = $1";
 
-
 #[derive(Debug, Default)]
 pub struct OrgPatch {
     pub slug: Option<String>,
