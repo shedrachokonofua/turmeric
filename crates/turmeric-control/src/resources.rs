@@ -190,26 +190,25 @@ impl Control {
                     .await?;
             }
         }
-        let settings = match (patch.settings, patch.remote_config) {
-            (None, None) => None,
-            (Some(settings), remote) | (None, Some(remote)) => {
-                // Read under the project lock taken by `project_org`, so a
-                // concurrent patch cannot commit between this read and the
-                // write below. The rules come from the join:
-                // `project_settings` has no rules column, and reading it
-                // alone would look like an empty list.
-                let row = sqlx::query(SETTINGS_WITH_RULES)
-                    .bind(id)
-                    .fetch_one(&mut *tx)
-                    .await?;
-                let stored = settings_from_row(&row)?;
-                Some((settings.unwrap_or(stored.clone()), stored, remote))
-            }
-        };
-        if let Some((mut settings, old, remote)) = settings {
-            if let Some(remote) = remote {
+        // Read under the project lock taken by `project_org`, so a concurrent
+        // patch cannot commit between this read and the write below. The
+        // rules come from the join: `project_settings` has no rules column,
+        // and reading it alone would look like an empty list.
+        let settings = if patch.settings.is_some() || patch.remote_config.is_some() {
+            let row = sqlx::query(SETTINGS_WITH_RULES)
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await?;
+            let stored = settings_from_row(&row)?;
+            let mut settings = patch.settings.unwrap_or_else(|| stored.clone());
+            if let Some(remote) = patch.remote_config {
                 settings.remote_config = remote;
             }
+            Some((settings, stored))
+        } else {
+            None
+        };
+        if let Some((mut settings, old)) = settings {
             // A document that omitted the key keeps the rules current under
             // this lock. An explicit list, including `[]`, replaces them.
             let replace_rules = settings.replace_test_account_filters;
