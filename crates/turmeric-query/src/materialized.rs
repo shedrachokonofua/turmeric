@@ -32,8 +32,7 @@ const COLUMNS: &[(&str, &str)] = &[
 /// includes a `DEFAULT` column, but the sampled wrapper and a derived
 /// `base.*` both drop a column that the inner select did not project, and a
 /// restricted surface view does not contain these columns at all.
-pub(crate) const PROJECTION: &str =
-    "prop_current_url, prop_pathname, prop_host, prop_event_type";
+pub(crate) const PROJECTION: &str = "prop_current_url, prop_pathname, prop_host, prop_event_type";
 
 /// The physical column for an exact raw-event key, if it is on the allowlist.
 pub(crate) fn column(json: &str, key: &str) -> Option<&'static str> {
@@ -72,7 +71,10 @@ mod tests {
 
     #[test]
     fn only_an_exact_raw_event_key_uses_a_column() {
-        assert_eq!(column("properties", "$current_url"), Some("prop_current_url"));
+        assert_eq!(
+            column("properties", "$current_url"),
+            Some("prop_current_url")
+        );
         assert_eq!(column("properties", "$pathname"), Some("prop_pathname"));
         assert_eq!(column("properties", "$host"), Some("prop_host"));
         assert_eq!(column("properties", "$event_type"), Some("prop_event_type"));
@@ -88,7 +90,10 @@ mod tests {
 
     #[test]
     fn string_extraction_keeps_json_for_every_other_read() {
-        assert_eq!(string_expr("properties", "$host", "{p1:String}"), "prop_host");
+        assert_eq!(
+            string_expr("properties", "$host", "{p1:String}"),
+            "prop_host"
+        );
         assert_eq!(
             string_expr("properties", "email", "{p1:String}"),
             "JSONExtractString(properties, {p1:String})"

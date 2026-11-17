@@ -122,8 +122,14 @@ fn allowlisted_event_keys_substitute_and_other_reads_do_not() {
     assert!(sql.contains("prop_pathname = {"), "{sql}");
     assert!(sql.contains("JSONExtractString(properties, {"), "{sql}");
     assert!(sql.contains("toJSONString(prop_host)"), "{sql}");
-    assert!(sql.contains("uniqExactIf(JSONExtractRaw(properties, {"), "{sql}");
-    assert!(sql.contains("concat('v', if(JSONType(properties, {"), "{sql}");
+    assert!(
+        sql.contains("uniqExactIf(JSONExtractRaw(properties, {"),
+        "{sql}"
+    );
+    assert!(
+        sql.contains("concat('v', if(JSONType(properties, {"),
+        "{sql}"
+    );
     assert!(
         sql.contains("argMax(person_properties, tuple(ts, uuid)) AS properties"),
         "{sql}"
@@ -131,6 +137,9 @@ fn allowlisted_event_keys_substitute_and_other_reads_do_not() {
     assert!(!sql.contains("prop_plan"), "{sql}");
     let predicate = sql.split("GROUP BY person) WHERE ").nth(1).unwrap();
     let predicate = predicate.split(" AND (JSONHas(properties").next().unwrap();
-    assert!(predicate.contains("JSONExtractString(properties,"), "{predicate}");
+    assert!(
+        predicate.contains("JSONExtractString(properties,"),
+        "{predicate}"
+    );
     assert!(!predicate.contains("prop_"), "{predicate}");
 }

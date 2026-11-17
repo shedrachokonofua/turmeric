@@ -25,7 +25,6 @@
 //! [`crate::materialized`] substitutes only when the caller says the leaf
 //! carries them.
 
-
 /// Definition mirror parents. Their rows carry the document as JSON text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MirrorTable {
