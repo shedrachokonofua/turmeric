@@ -116,7 +116,15 @@ fn allowlisted_event_keys_substitute_and_other_reads_do_not() {
     .unwrap();
     let sql = compiled.sql();
     assert!(
-        sql.contains("SELECT *, prop_current_url, prop_pathname, prop_host, prop_event_type FROM turmeric.events WHERE project_id = {project:String} AND cityHash64("),
+        sql.contains(
+            "SELECT *, prop_current_url, prop_pathname, prop_host, prop_event_type FROM turmeric.events WHERE project_id = {project:String}"
+        ),
+        "{sql}"
+    );
+    assert!(
+        sql.contains(
+            ") WHERE cityHash64(project_id, dictGetOrDefault('turmeric.person_identity_a', 'person_id', tuple(distinct_id), distinct_id)) % 1000000 < {sample_kept:UInt64}"
+        ),
         "{sql}"
     );
     assert!(sql.contains("prop_pathname = {"), "{sql}");
