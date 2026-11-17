@@ -533,33 +533,22 @@ impl Runner {
         let descriptor = match &access.scope {
             EffectiveScope::Unrestricted => None,
             EffectiveScope::Restricted(_) => {
-                match turmeric_chaccess::restricted_descriptor(&self.writer, project, &access).await
+                match self
+                    .readers
+                    .published_descriptor(&project.ch_project_id, &access)
                 {
-                    Ok(Some(descriptor)) => Some(descriptor),
-                    Ok(None) => {
+                    Some(descriptor) => Some(descriptor),
+                    None => {
                         tracing::warn!(
                             job_id = %lease.job_id,
                             project_id = %project.id,
-                            "query runner: restricted read surface is not ready"
+                            "query runner: restricted read surface is not published"
                         );
                         return Err(problem(
                             "reader_unavailable",
                             "Restricted reader unavailable",
                             503,
-                            "the restricted read surface is not ready",
-                        ));
-                    }
-                    Err(error) => {
-                        tracing::error!(
-                            error = %error,
-                            job_id = %lease.job_id,
-                            "query runner: restricted read surface verification failed"
-                        );
-                        return Err(problem(
-                            "reader_unavailable",
-                            "Restricted reader unavailable",
-                            503,
-                            "the restricted read surface could not be verified",
+                            "the restricted read surface is not published",
                         ));
                     }
                 }

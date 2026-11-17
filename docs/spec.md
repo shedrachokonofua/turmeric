@@ -1247,10 +1247,13 @@ split the document outside this contract). `turmeric-chaccess::ReaderManifest`
 loads and writes it; unknown fields are rejected.
 
 `ReaderFactory::capability(project, effective_access, descriptor)` is the one
-trusted selection path. `project` and `effective_access` are server-derived;
-for a restricted context `descriptor` is the nonsecret
-`restricted_descriptor` value returned after every enforcement object, policy,
-dictionary and grant re-checks. The factory accepts a manifest entry only when
+trusted selection path. `project` and `effective_access` are server-derived.
+Bootstrap is the only caller of `restricted_descriptor`: it re-checks every
+enforcement object, policy, dictionary and grant with its admin connection
+before it publishes the nonsecret descriptor. Runtime roles never call it.
+`ReaderFactory::published_descriptor` returns the descriptor the current
+mount carries for that exact access context, and fails closed when it is
+absent or stale. The factory accepts a manifest entry only when
 every descriptor field — project, project UUID, surface/user, authority id and
 revision, restriction digest, schema revision and safe sources — matches. An
 `Unrestricted` context passes no descriptor and deliberately uses the project
@@ -2072,8 +2075,10 @@ no native surface yet; a native descriptor never weakens or widens it.
   Credentials are not stored in Postgres and are not rotated per job. Each
   attempt resolves the recorded principal's effective access: an unrestricted
   context uses the explicit project reader, while a restricted context needs
-  the ready descriptor from `restricted_descriptor`. A missing, stale or
-  unready restricted context fails that job with `reader_unavailable` and never
+  the descriptor bootstrap published for that authority. The runner reads it
+  from the mounted document; it does not re-verify private ClickHouse objects
+  with the writer. A missing, stale or unpublished restricted context fails
+  that job with `reader_unavailable` and never
   falls back to the project reader or the writer. Before execution and again
   before delivering a result the runner calls `ReadCapability::check` (or
   `check_current` for the operator path), so a replaced document, revoked

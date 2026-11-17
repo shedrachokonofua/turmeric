@@ -104,24 +104,14 @@ impl AppState {
         let descriptor = match &access.scope {
             turmeric_query::EffectiveScope::Unrestricted => None,
             turmeric_query::EffectiveScope::Restricted(_) => {
-                match turmeric_chaccess::restricted_descriptor(&self.clickhouse, project, &access)
-                    .await
-                {
-                    Ok(Some(descriptor)) => Some(descriptor),
-                    Ok(None) => {
+                match readers.published_descriptor(&project.ch_project_id, &access) {
+                    Some(descriptor) => Some(descriptor),
+                    None => {
                         tracing::warn!(
                             project_id = %project.id,
                             ch_project_id = %project.ch_project_id,
                             authority = %access.authority.id,
-                            "api: restricted read surface is not ready"
-                        );
-                        return Err(Problem::restricted_reader_unavailable());
-                    }
-                    Err(error) => {
-                        tracing::error!(
-                            error = %error,
-                            project_id = %project.id,
-                            "api: restricted read surface verification failed"
+                            "api: restricted read surface is not published"
                         );
                         return Err(Problem::restricted_reader_unavailable());
                     }

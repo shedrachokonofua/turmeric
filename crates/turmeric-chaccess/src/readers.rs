@@ -629,6 +629,23 @@ impl ReaderManifest {
         }
     }
 
+    /// The nonsecret descriptor bootstrap published for this exact access
+    /// context, if the mounted document still carries its credential.
+    ///
+    /// Runtime roles use this instead of re-running the admin readiness
+    /// checks: the writer grant cannot see the private registry, and the API
+    /// must not gain bootstrap privileges. A missing entry is unready, not a
+    /// fallback.
+    pub fn published_descriptor(
+        &self,
+        ch_project_id: &str,
+        access: &EffectiveAccess,
+    ) -> Option<RestrictedDescriptor> {
+        self.restricted_descriptors(ch_project_id)
+            .into_iter()
+            .find(|descriptor| descriptor.matches(ch_project_id, access))
+    }
+
     fn check_total_bound(&self) -> Result<()> {
         if self.restricted_len() > MAX_RESTRICTED_ENTRIES {
             return Err(Error::Readers(format!(
@@ -892,6 +909,21 @@ impl ReaderFactory {
     /// or be the operator path for a platform token, which cannot carry a
     /// binding. Missing, revoked and invalid project ids fail closed. The error
     /// does not contain the password or the file path.
+    /// The descriptor bootstrap published for `access`, reloaded from the
+    /// current mount. `None` when the context is unready, stale or absent.
+    pub fn published_descriptor(
+        &self,
+        ch_project_id: &str,
+        access: &EffectiveAccess,
+    ) -> Option<RestrictedDescriptor> {
+        self.store
+            .lookup(|manifest, _| {
+                Ok(manifest.published_descriptor(ch_project_id, access))
+            })
+            .ok()
+            .flatten()
+    }
+
     pub fn project_capability(&self, ch_project_id: &str) -> Result<ReadCapability> {
         let user = user_name(ch_project_id)?;
         self.store.lookup(|manifest, generation| {
