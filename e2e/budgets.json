@@ -3,6 +3,7 @@
   "normalizationSessions": 1000,
   "settleMs": 500,
   "pollTimeoutMs": 30000,
+  "drainTimeoutMs": 180000,
   "benchmarkTimeoutMs": 180000,
   "sharedAssetMinBytes": 256,
   "storageTargetBytesPer1000": null,

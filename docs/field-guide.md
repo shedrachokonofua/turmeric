@@ -249,3 +249,21 @@ runner with all processes on `0-2` measured p90 21.3/23.9 and 23.1/26.6 ms but
 1/4 requests of at least 50 ms; the split removes that tail.
 The pin is not a retry, an allow-failure, or a rebaseline; the quota, workload,
 250 ms target and failure semantics are unchanged.
+
+### Error-row drain is not the p99 target
+
+Pipeline 13784 job 53651 (head `927c5e5`) failed with `poll timeout: "175\n"`
+after the telemetry-off burst. That is the post-burst
+`SELECT count() FROM turmeric.errors` poll, not `ingestP99MsTarget`. The burst
+itself was 1.66 s, p99 54.0 ms, 200 accepted requests, and JetStream held 408
+messages (200 event batches plus 200 error batches). Warmup had already mapped
+all 4 symbolicated rows. The worker spent 0.06 CPU-seconds of the burst; it
+inserts one channel message at a time and symbolicates errors behind the event
+inserts. ClickHouse used 1.66 CPU-seconds, about three times the 0.52 of the
+passing main job 53156 on the i9-13900H (burst 0.53 s, p99 30.8 ms). Job 53651
+ran on an AMD Ryzen 9 9950X reporting 32 logical CPUs, same three-CPU pin.
+Thirty seconds of the shared `pollTimeoutMs` ended at 175 of 204 rows, still
+rising. `drainTimeoutMs` waits only for those two error-count polls (warmup
+mapping and the post-burst count). It does not retry the job, raise the 250 ms
+target, or change the workload.
+
