@@ -1650,7 +1650,9 @@ no native surface yet; a native descriptor never weakens or widens it.
   distinct: the stored `''` is not presence. Arbitrary keys stay
   `JSONExtract`. Person snapshots and `derived:<name>` read their own JSON
   even when the key text matches an allowlisted event key, so they never see
-  the physical column. A request cannot name a column or supply SQL.
+  the physical column. A person filter's snapshot is aliased to `properties`,
+  so the accessor follows the filter source and substitutes only an event read.
+  A request cannot name a column or supply SQL.
   The guarded events leaf projects the four columns explicitly. A sampled
   wrapper's `SELECT *` and a derived `base.*` keep only columns the inner
   select projected. A restricted surface does not contain the columns: its
