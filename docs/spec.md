@@ -2000,9 +2000,9 @@ no native surface yet; a native descriptor never weakens or widens it.
   Extending consumes the event for that chain, so it fills one position even
   when an earlier step's predicate also matches. The chain it extended stays
   at its previous end, so the next event is the first one that can pass it.
-  Chains that ended on an earlier event close. A chain that started inside a
-  closed attempt stays open while later events extend it, so that contiguous
-  match can still finish.
+  A chain that ended on an earlier event stays open until its window passes
+  or a later event steps over it. A chain that started inside an earlier
+  attempt can therefore still finish.
   The person keeps the
   farthest chain and, on a tie, the chain with the earliest entry. A repeated
   label is a step like any other: `[A, B, A, B, A, C]` against `[A, B, A, C]`

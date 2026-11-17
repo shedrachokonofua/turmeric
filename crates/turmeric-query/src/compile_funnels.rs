@@ -1228,7 +1228,10 @@ fn exclusion_tail(exclusions: &[ExclusionQuery]) -> String {
 
 /// Open chains are parallel arrays, at most one per step. A later event
 /// extends the earliest chain it follows immediately, inside that chain's
-/// window. Chains that ended earlier and are now behind this event close.
+/// window. The chain it extended stays at its previous end, so the next
+/// event is the first one that can pass it. A finished chain and a chain
+/// whose window this event has already passed leave the open list. A chain
+/// that ended on an earlier event stays open until one of those happens.
 /// An unused entry opens a new level-1 chain. One event fills one position.
 fn strict_level_transition(steps: usize, held: bool, event_breakdown: bool) -> String {
     let ordinal = "tupleElement(event, 1)";
@@ -1257,11 +1260,11 @@ fn strict_level_transition(steps: usize, held: bool, event_breakdown: bool) -> S
     let entry_flag = format!("arrayElement({flags}, 1) = 1");
     // A finished chain and a chain whose window this event has already
     // passed cannot extend, so they leave the open list. The best chain was
-    // copied first. Chains that ended strictly earlier than the chain this
-    // event extends are behind it and leave too. The extended chain itself
-    // stays: the next event is the first one that can pass it.
+    // copied first. The extended chain itself stays at its previous end: the
+    // next event is the first one that can pass it, and a chain that ended
+    // earlier stays open too.
     let keep = format!(
-        "arrayFilter(i -> arrayElement(state.1, i) < toUInt16({steps}) AND {ts} < arrayElement(state.3, i) + {{funnel_window:UInt64}} + 1 AND (NOT ({extended}) OR arrayElement(state.2, i) < arrayElement(state.2, {at})), range(1, length(state.1) + 1))"
+        "arrayFilter(i -> arrayElement(state.1, i) < toUInt16({steps}) AND {ts} < arrayElement(state.3, i) + {{funnel_window:UInt64}} + 1, range(1, length(state.1) + 1))"
     );
     let pick = |source: &str| format!("arrayMap(i -> arrayElement({source}, i), {keep})");
     // The extension comes first and the new entry second, in every array.

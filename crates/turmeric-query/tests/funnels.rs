@@ -2564,8 +2564,9 @@ async fn real_clickhouse_strict_nested_window_and_history() {
             &none,
         ));
     }
-    // A B X B C against [A, B, C]. The first B is the only event that follows
-    // A, and X closes it. The later B,C is not a chain that started at A.
+    // A B X B C against [A, B, C]. The first B follows A. X does not extend
+    // that chain, and the later B does not follow it either, so the chain
+    // stays at B. The later B,C is not a chain that started at A.
     for (offset, name) in [0, 1, 2, 3, 4].into_iter().zip(["A", "B", "X", "B", "C"]) {
         fork.push(seeded(
             &fork_project,
