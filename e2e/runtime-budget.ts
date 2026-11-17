@@ -130,8 +130,8 @@ const report: { workload: typeof budgets.runtime; p99TargetMs: number; environme
     cgroupV1CpuPeriodUs: optionalCpuLimit("/sys/fs/cgroup/cpu/cpu.cfs_period_us"),
     build: "release", topology: "three local file-backed JetStream nodes; shared host/storage" }, modes: [] };
 const assert = (ok: unknown, message: string) => { if (!ok) throw new Error(message); };
-async function poll<T>(fn: () => Promise<T>, valid: (value: T) => boolean): Promise<T> {
-  const end = Date.now() + budgets.pollTimeoutMs;
+async function poll<T>(fn: () => Promise<T>, valid: (value: T) => boolean, timeoutMs = budgets.pollTimeoutMs): Promise<T> {
+  const end = Date.now() + timeoutMs;
   let last: unknown;
   do { try { const value = await fn(); if (valid(value)) return value; last = value; } catch (e) { last = e; } await delay(100); } while (Date.now() < end);
   throw new Error(`poll timeout: ${JSON.stringify(last)}`);
@@ -362,7 +362,7 @@ try {
       return { batchId: batch_id, latencyMs, startedAtMs, headersAtMs, endedAtMs: Date.now(), headersMs, bodyMs: latencyMs - headersMs };
     }
     for (let i = 0; i < budgets.runtime.warmBatches; i++) await send(1);
-    const mapped = await poll(() => sql(`SELECT count() FROM turmeric.errors WHERE session_id='${session}' AND symbolicated_stack LIKE '%"original":{%'`), value => Number(value) === budgets.runtime.warmBatches);
+    const mapped = await poll(() => sql(`SELECT count() FROM turmeric.errors WHERE session_id='${session}' AND symbolicated_stack LIKE '%"original":{%'`), value => Number(value) === budgets.runtime.warmBatches, budgets.drainTimeoutMs);
     mode.warmup = { session, mappedErrorRows: Number(mapped) };
     // A cache hit has no second storage GET. The exported hit/miss counters
     // prove the shared worker cache in telemetry-on mode; off uses the same path.
@@ -453,7 +453,7 @@ try {
       assert(ids.includes(payload.batch_id) && headers.includes(`${payload.batch_id}:${channel}`), "channel dedupe id");
       mode.channelProof.push({ channel, sequence: msg.message.seq, batchId: payload.batch_id, headers });
     }
-    await poll(() => sql(`SELECT count() FROM turmeric.errors WHERE session_id='${session}'`), value => Number(value) === ids.length);
+    await poll(() => sql(`SELECT count() FROM turmeric.errors WHERE session_id='${session}'`), value => Number(value) === ids.length, budgets.drainTimeoutMs);
     if (telemetry) await poll(async () => received, rows => ["turmeric-ingest", "turmeric-worker", "turmeric-api"].every(role => (rows[role]?.metrics ?? 0) > 0) && (rows["turmeric-worker"]?.traces ?? 0) > 0);
     for (let i = 0; i < budgets.runtime.idleSamples; i++) {
       await delay(budgets.runtime.idleSampleMs);
