@@ -1004,7 +1004,9 @@ lease-grant counter), `query_project_turns` (each project's last grant) and
 - *Bounds.* An insight over 64 KiB of compact JSON is `Invalid`, and so is one
   containing U+0000, which `jsonb` cannot store. A success whose compact JSON
   exceeds 1 MiB (1,048,576 bytes) completes as `failed` with
-  `result_too_large`; one containing U+0000 completes as `failed` with
+  `result_too_large`; the runner also refuses the result during execution when
+  the same compact-JSON account crosses that cap (§11), so the oversized result
+  is not built. One containing U+0000 completes as `failed` with
   `result_not_storable`. Problem details replace U+0000 with U+FFFD. Principal
   and lease-owner strings are 1 to 256 bytes.
 - *Notifications.* Enqueue, completion, cancellation, orphan acknowledgement,
