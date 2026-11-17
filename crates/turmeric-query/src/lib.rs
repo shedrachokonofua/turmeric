@@ -198,12 +198,27 @@ pub fn validate_test_account_filter(filter: &PropertyFilter) -> Result<(), Insig
     }
     resolve::derived_name(filter.source, &filter.key)?;
     for value in &filter.values {
-        if let FilterValue::DateTime(value) = value {
-            chrono::DateTime::parse_from_rfc3339(value).map_err(|_| {
-                InsightError::InvalidInstant {
-                    value: value.clone(),
-                }
-            })?;
+        match value {
+            FilterValue::DateTime(value) => {
+                chrono::DateTime::parse_from_rfc3339(value).map_err(|_| {
+                    InsightError::InvalidInstant {
+                        value: value.clone(),
+                    }
+                })?;
+            }
+            FilterValue::String(value)
+                if matches!(
+                    filter.operator,
+                    FilterOperator::Regex | FilterOperator::NotRegex
+                ) =>
+            {
+                // ClickHouse `match` uses re2. A pattern it rejects fails
+                // every later opted-in query, so it is refused here.
+                regex::Regex::new(value).map_err(|_| InsightError::Unsupported {
+                    feature: format!("test-account regex `{value}`"),
+                })?;
+            }
+            _ => {}
         }
     }
     Ok(())

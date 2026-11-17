@@ -1468,7 +1468,8 @@ PATCH accepts `slug`, `name`, `origins`, `settings` and/or `remote_config`;
 origins and settings replace their documents, omitted fields remain unchanged.
 Settings documents default omitted keys, except `test_account_filters`: a
 document that omits that key keeps the stored rules, and one that names the
-key replaces them, including an explicit `[]`. A top-level `remote_config`
+key replaces them, including an explicit `[]`. `null` is not a list and is a
+400. A top-level `remote_config`
 with no settings document is applied inside the project lock onto the stored
 settings, so it cannot rewrite rules from a snapshot read before the lock.
 Remote-config version is server-owned.
@@ -1579,8 +1580,9 @@ Control resource library prerequisites:
   only when the remote-config document changes, under the project row lock.
   `test_account_filters` is a list of insight `PropertyFilter`s, validated by
   the same operator, value, key and `group_type` rules, and defaults to `[]`.
-  Group-sourced rules, person-position `derived:<name>` keys and `date_time`
-  values that do not parse as RFC 3339 are refused at save time, because no
+  Group-sourced rules, person-position `derived:<name>` keys, `date_time`
+  values that do not parse as RFC 3339, and `regex` or `not_regex` patterns
+  that do not compile are refused at save time, because no
   query can apply them. An event-source `derived:<name>` rule resolves the
   project's stored definition as an insight filter does, and a name with no
   definition fails the submit as an unknown definition. An invalid list is
@@ -1820,11 +1822,16 @@ no native surface yet; a native descriptor never weakens or widens it.
   client text, no query reads it, and storing it would copy a credential or an
   arbitrary secret into every event of the batch. A client `$raw_user_agent` is
   dropped. At query time an event
-  is automated when `$bot` is true or `$device_type` is `bot`. Rows written
-  before `$bot` existed have no flag and no stored agent, so they classify only
-  by the `$device_type` ingest wrote then: woothee crawlers are caught with no
-  backfill, while a headless browser that woothee reported as desktop has no
-  remaining evidence and stays a human row. Ingest did not overwrite a client
+  is automated when `$bot` is a boolean true on a row that also carries
+  `$device_type`, or when `$device_type` is `bot`. Ingest writes the flag and
+  the device type together and drops a client `$bot`, so a flag beside a
+  device type is the server's classification. Rows written before `$bot`
+  existed could keep a client-supplied `$bot` next to any device type, so a
+  bare flag is not evidence: those rows classify only by the `$device_type`
+  ingest wrote then. Woothee crawlers are caught with no backfill, while a
+  headless browser that woothee reported as desktop has no remaining evidence
+  and stays a human row. A pre-change row that a client marked `$bot` true
+  and `$device_type` `desktop` stays human. Ingest did not overwrite a client
   `$device_type` before this change, so a pre-change row that a client marked
   `bot` without a categorized User-Agent cannot be told apart from a real
   crawler. `include` adds no predicate, `exclude` keeps the rows that are not

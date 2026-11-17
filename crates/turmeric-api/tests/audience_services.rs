@@ -434,6 +434,16 @@ async fn bots_and_test_accounts_filter_the_guarded_event_read() {
         json!({}),
     )
     .await;
+    // Stored before `$bot`, with a client-supplied flag ingest did not
+    // overwrite. The device type says desktop, so the flag is not evidence.
+    insert(
+        &world.admin,
+        &a.ch,
+        "forged-bot",
+        json!({"$bot": true, "$device_type": "desktop", "client": true}),
+        json!({}),
+    )
+    .await;
 
     // Project B: the same shapes, every person carrying ada's email except
     // `extra-human`, which carries eve's. Any rule of A's that leaked would
@@ -460,17 +470,18 @@ async fn bots_and_test_accounts_filter_the_guarded_event_read() {
     let readers = readers(&world, &[&a, &b]).await;
     let server = start(&world, readers).await;
 
-    // Bot modes: include keeps all six, exclude keeps the three humans, only
-    // keeps the three automated rows. The pre-`$bot` headless row carries no
-    // evidence, so it stays human in A and B alike.
-    assert_eq!(count(&server, &a, &trends(None, false)).await, 6.0);
+    // Bot modes: include keeps all seven, exclude keeps the four humans, only
+    // keeps the three automated rows. The pre-`$bot` headless row and the
+    // client-forged `$bot` beside a desktop device type carry no evidence, so
+    // both stay human.
+    assert_eq!(count(&server, &a, &trends(None, false)).await, 7.0);
     assert_eq!(
         count(&server, &a, &trends(Some("include"), false)).await,
-        6.0
+        7.0
     );
     assert_eq!(
         count(&server, &a, &trends(Some("exclude"), false)).await,
-        3.0
+        4.0
     );
     assert_eq!(count(&server, &a, &trends(Some("only"), false)).await, 3.0);
     assert_eq!(
@@ -532,6 +543,51 @@ async fn bots_and_test_accounts_filter_the_guarded_event_read() {
     assert_eq!(
         settings(&server, &a).await["test_account_filters"],
         json!([])
+    );
+
+    // `null` names the key but is not a list, so it is invalid rather than an
+    // omission. An uncompilable regex would fail every later opted-in query.
+    for filters in [
+        json!(null),
+        json!([{
+            "source": "event",
+            "key": "path",
+            "operator": "regex",
+            "values": [{"type": "string", "value": "["}]
+        }]),
+    ] {
+        let rejected = patch_filters(&server, &a, filters).await;
+        assert_eq!(rejected.status, 400, "{}", rejected.text());
+        assert_eq!(
+            rejected.header("content-type").as_deref(),
+            Some("application/problem+json"),
+            "{}",
+            rejected.text()
+        );
+        assert_eq!(
+            settings(&server, &a).await["test_account_filters"],
+            json!([])
+        );
+    }
+
+    // A misspelled settings key is a 400, not a silent default that would
+    // replace a stored quota with unlimited.
+    let mut document = settings(&server, &a).await;
+    document["max_event_per_day"] = json!(1);
+    let rejected = send(
+        server.addr,
+        "PATCH",
+        &format!("/api/v1/projects/{}", a.id),
+        &a.token,
+        &json!({"settings": document}).to_string(),
+    )
+    .await;
+    assert_eq!(rejected.status, 400, "{}", rejected.text());
+    assert_eq!(
+        rejected.header("content-type").as_deref(),
+        Some("application/problem+json"),
+        "{}",
+        rejected.text()
     );
 
     // A valid rule on A is stored and audited with its count.

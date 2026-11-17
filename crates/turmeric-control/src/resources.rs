@@ -8,6 +8,23 @@ use crate::projects::{
 };
 
 use crate::*;
+/// Settings columns plus the rules joined from their own table. Every read
+/// that may be written back uses this: `project_settings` has no rules
+/// column, so a bare `SELECT *` decodes as an empty list.
+const SETTINGS_WITH_RULES: &str = "SELECT settings.retention_days, settings.network_retention_days,
+        settings.token_ttl_secs, settings.edge_config_max_age_secs,
+        settings.consent_mode, settings.remote_config_version,
+        settings.remote_config, settings.max_events_per_day,
+        settings.max_replay_bytes_per_day,
+        settings.max_network_body_bytes_per_day,
+        settings.max_console_records_per_day, settings.timezone,
+        settings.max_concurrent_queries,
+        rules.filters AS test_account_filters
+ FROM project_settings settings
+ LEFT JOIN project_test_account_filters rules
+   ON rules.project_id = settings.project_id
+ WHERE settings.project_id = $1";
+
 
 #[derive(Debug, Default)]
 pub struct OrgPatch {
@@ -176,38 +193,21 @@ impl Control {
         }
         let settings = match (patch.settings, patch.remote_config) {
             (None, None) => None,
-            (Some(settings), remote) => Some((settings, remote)),
-            (None, Some(remote)) => {
+            (Some(settings), remote) | (None, Some(remote)) => {
                 // Read under the project lock taken by `project_org`, so a
-                // concurrent settings patch cannot commit between this read
-                // and the write below.
-                let row = sqlx::query(
-                    "SELECT settings.retention_days, settings.network_retention_days,
-                            settings.token_ttl_secs, settings.edge_config_max_age_secs,
-                            settings.consent_mode, settings.remote_config_version,
-                            settings.remote_config, settings.max_events_per_day,
-                            settings.max_replay_bytes_per_day,
-                            settings.max_network_body_bytes_per_day,
-                            settings.max_console_records_per_day, settings.timezone,
-                            settings.max_concurrent_queries,
-                            rules.filters AS test_account_filters
-                     FROM project_settings settings
-                     LEFT JOIN project_test_account_filters rules
-                       ON rules.project_id = settings.project_id
-                     WHERE settings.project_id = $1",
-                )
-                .bind(id)
-                .fetch_one(&mut *tx)
-                .await?;
-                Some((settings_from_row(&row)?, Some(remote)))
+                // concurrent patch cannot commit between this read and the
+                // write below. The rules come from the join:
+                // `project_settings` has no rules column, and reading it
+                // alone would look like an empty list.
+                let row = sqlx::query(SETTINGS_WITH_RULES)
+                    .bind(id)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                let stored = settings_from_row(&row)?;
+                Some((settings.unwrap_or(stored.clone()), stored, remote))
             }
         };
-        if let Some((mut settings, remote)) = settings {
-            let row = sqlx::query("SELECT * FROM project_settings WHERE project_id = $1")
-                .bind(id)
-                .fetch_one(&mut *tx)
-                .await?;
-            let old = settings_from_row(&row)?;
+        if let Some((mut settings, old, remote)) = settings {
             if let Some(remote) = remote {
                 settings.remote_config = remote;
             }

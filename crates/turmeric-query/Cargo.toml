@@ -11,6 +11,7 @@ chrono.workspace = true
 chrono-tz.workspace = true
 clickhouse.workspace = true
 turmeric-protocol.workspace = true
+regex.workspace = true
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true

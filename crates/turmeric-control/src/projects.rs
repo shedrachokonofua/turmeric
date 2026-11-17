@@ -119,13 +119,33 @@ pub struct ProjectSettings {
 }
 
 #[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ProjectSettingsBody {
     #[serde(default, flatten)]
     fields: ProjectSettingsFields,
     /// Present exactly when the document named `test_account_filters`, so an
-    /// omitted key is not the same as an explicit empty list.
-    #[serde(default)]
+    /// omitted key is not the same as an explicit empty list. `null` is not a
+    /// list, and the spec requires one.
+    #[serde(default, deserialize_with = "optional_filter_list")]
     test_account_filters: Option<Vec<turmeric_query::PropertyFilter>>,
+}
+
+fn optional_filter_list<'de, D>(
+    deserializer: D,
+) -> Result<Option<Vec<turmeric_query::PropertyFilter>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    match value {
+        None => Ok(None),
+        Some(serde_json::Value::Null) => Err(serde::de::Error::custom(
+            "test_account_filters must be a list",
+        )),
+        Some(value) => serde_json::from_value(value)
+            .map(Some)
+            .map_err(serde::de::Error::custom),
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -664,7 +684,9 @@ pub(crate) async fn insert_test_account_filters(
 }
 
 pub(crate) fn settings_from_row(row: &PgRow) -> Result<ProjectSettings> {
-    let filters: Option<serde_json::Value> = row.try_get("test_account_filters").unwrap_or(None);
+    // A missing column is a query bug, not "no rules": treating it as an
+    // empty list would delete the stored rules on the next write.
+    let filters: Option<serde_json::Value> = row.try_get("test_account_filters")?;
     Ok(ProjectSettings {
         timezone: row.get("timezone"),
         retention_days: u32_from(row, "retention_days")?,
