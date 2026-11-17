@@ -227,7 +227,9 @@ fn unsupported_options_fail_explicitly() {
                 .unwrap()
                 .parameters()
                 .iter()
-                .any(|(_, value)| matches!(value, Parameter::String(text) if text == "$device_type")),
+                .any(
+                    |(_, value)| matches!(value, Parameter::String(text) if text == "$device_type")
+                ),
             "{label} exclude must bind the device type"
         );
         let mut only = serde_json::to_value(document(
@@ -242,10 +244,9 @@ fn unsupported_options_fail_explicitly() {
         let only: Insight = serde_json::from_value(only).unwrap();
         let empty = compile(&only, berlin("project-a")).unwrap();
         assert!(
-            empty
-                .parameters()
-                .iter()
-                .any(|(_, value)| matches!(value, Parameter::String(text) if text == "$device_type")),
+            empty.parameters().iter().any(
+                |(_, value)| matches!(value, Parameter::String(text) if text == "$device_type")
+            ),
             "{label} only must bind the device type"
         );
         assert!(
