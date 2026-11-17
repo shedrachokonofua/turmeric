@@ -2007,8 +2007,9 @@ no native surface yet; a native descriptor never weakens or widens it.
   farthest chain and, on a tie, the chain with the earliest entry. A repeated
   label is a step like any other: `[A, B, A, B, A, C]` against `[A, B, A, C]`
   converts on events 3 through 6, and `[A, A, A, B]` against `[A, A, B]`
-  converts on the first three events. The third `A` opens the next entry; it
-  does not replace the repeated step of the chain that already reached it.
+  converts because the third `A` extends the level-1 chain the second `A`
+  opened and `B` follows that extension. The chain that already held the
+  repeated step stays at its previous end.
   `[A, B, C, B, D]` against `[A, B, C, D]` stays at `C`, because the repeated
   `B` is not the next event after `C` and `D` does not follow `C` either.
   Virtual-event and action steps use the same predicates, so two steps that
