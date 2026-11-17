@@ -2006,7 +2006,8 @@ async fn real_clickhouse_strict_recurring_and_overlapping_steps() {
         seeded(&project, "window", 51, "A", 0, &none, &none),
         seeded(&project, "window", 52, "B", 10, &none, &none),
         seeded(&project, "window", 53, "A", 70, &none, &none),
-        // 59s is inside the window. The later X breaks the chain before that A.
+        // 59s is inside the window. X sits between B and the later A, so that
+        // A does not extend the chain that reached B.
         seeded(
             &project,
             "inside",
