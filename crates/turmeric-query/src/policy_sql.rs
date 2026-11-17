@@ -32,14 +32,16 @@ pub(crate) fn numeric(json: &str, key: &str) -> String {
 /// be validated; `key` is data, never SQL text, and is transported through
 /// `bind` like every other value.
 ///
-/// Substitution happens inside [`crate::materialized`]: only an exact raw
-/// event key of the `properties` column uses a stored copy. A person snapshot
-/// aliased to `properties`, `derived_properties` and every other JSON column
-/// stay on `JSONExtract`, so a same-named key cannot reach a physical alias.
+/// Substitution happens inside [`crate::materialized`] and only for an event
+/// filter: a person snapshot is aliased back to `properties`, so the column
+/// name alone cannot tell the two reads apart. `source` is that filter's
+/// source. `derived_properties` and every other JSON column stay on
+/// `JSONExtract`.
 pub fn predicate_on(
     json: &str,
     key: &str,
     filter: &PropertyFilter,
+    source: crate::insight::FilterSource,
     bind: &mut dyn FnMut(Parameter) -> String,
 ) -> Result<String, InsightError> {
     let logical = key;
@@ -60,7 +62,7 @@ pub fn predicate_on(
     for value in &filter.values {
         let (expression, datum, guard) = match value {
             FilterValue::String(value) => (
-                crate::materialized::string_expr(json, logical, &key),
+                crate::materialized::string_expr(json, logical, &key, source),
                 Parameter::String(value.clone()),
                 format!("JSONType({json}, {key}) = 'String'"),
             ),
@@ -77,7 +79,7 @@ pub fn predicate_on(
             FilterValue::DateTime(value) => (
                 format!(
                     "parseDateTime64BestEffortOrNull({}, 3, 'UTC')",
-                    crate::materialized::string_expr(json, logical, &key)
+                    crate::materialized::string_expr(json, logical, &key, source)
                 ),
                 Parameter::Int64(
                     DateTime::parse_from_rfc3339(value)

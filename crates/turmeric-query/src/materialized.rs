@@ -35,8 +35,14 @@ const COLUMNS: &[(&str, &str)] = &[
 pub(crate) const PROJECTION: &str = "prop_current_url, prop_pathname, prop_host, prop_event_type";
 
 /// The physical column for an exact raw-event key, if it is on the allowlist.
-pub(crate) fn column(json: &str, key: &str) -> Option<&'static str> {
-    if json != "properties" {
+/// A person snapshot is aliased to `properties`, so `source` must be the
+/// event filter or the read stays on the JSON text.
+pub(crate) fn column(
+    json: &str,
+    key: &str,
+    source: crate::insight::FilterSource,
+) -> Option<&'static str> {
+    if json != "properties" || source != crate::insight::FilterSource::Event {
         return None;
     }
     COLUMNS
@@ -47,8 +53,13 @@ pub(crate) fn column(json: &str, key: &str) -> Option<&'static str> {
 
 /// String extraction: the stored column for an allowlisted event key,
 /// otherwise `JSONExtractString` of the bound key.
-pub(crate) fn string_expr(json: &str, key: &str, bound: &str) -> String {
-    match column(json, key) {
+pub(crate) fn string_expr(
+    json: &str,
+    key: &str,
+    bound: &str,
+    source: crate::insight::FilterSource,
+) -> String {
+    match column(json, key, source) {
         Some(physical) => physical.to_owned(),
         None => format!("JSONExtractString({json}, {bound})"),
     }
@@ -56,8 +67,13 @@ pub(crate) fn string_expr(json: &str, key: &str, bound: &str) -> String {
 
 /// Raw JSON of a present property. An allowlisted string uses the column;
 /// a present non-string stays `JSONExtractRaw`, so a number is not read as text.
-pub(crate) fn present_raw_expr(json: &str, key: &str, bound: &str) -> String {
-    match column(json, key) {
+pub(crate) fn present_raw_expr(
+    json: &str,
+    key: &str,
+    bound: &str,
+    source: crate::insight::FilterSource,
+) -> String {
+    match column(json, key, source) {
         Some(physical) => format!(
             "if(JSONType({json}, {bound}) = 'String', toJSONString({physical}), JSONExtractRaw({json}, {bound}))"
         ),
@@ -68,50 +84,62 @@ pub(crate) fn present_raw_expr(json: &str, key: &str, bound: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::insight::FilterSource;
+
+    const EVENT: FilterSource = FilterSource::Event;
+
 
     #[test]
     fn only_an_exact_raw_event_key_uses_a_column() {
         assert_eq!(
-            column("properties", "$current_url"),
+            column("properties", "$current_url", EVENT),
             Some("prop_current_url")
         );
-        assert_eq!(column("properties", "$pathname"), Some("prop_pathname"));
-        assert_eq!(column("properties", "$host"), Some("prop_host"));
-        assert_eq!(column("properties", "$event_type"), Some("prop_event_type"));
-        assert_eq!(column("properties", "prop_pathname"), None);
-        assert_eq!(column("properties", "$pathname "), None);
-        assert_eq!(column("properties", "n"), None);
-        assert_eq!(column("person_properties", "$pathname"), None);
-        assert_eq!(column("derived_properties", "$host"), None);
-        assert_eq!(column("dp_props", "$current_url"), None);
-        assert_eq!(column("breakdown_properties", "$event_type"), None);
-        assert_eq!(column("profile", "$pathname"), None);
+        assert_eq!(column("properties", "$pathname", EVENT), Some("prop_pathname"));
+        assert_eq!(column("properties", "$host", EVENT), Some("prop_host"));
+        assert_eq!(
+            column("properties", "$event_type", EVENT),
+            Some("prop_event_type")
+        );
+        assert_eq!(column("properties", "prop_pathname", EVENT), None);
+        assert_eq!(column("properties", "$pathname ", EVENT), None);
+        assert_eq!(column("properties", "n", EVENT), None);
+        assert_eq!(column("person_properties", "$pathname", EVENT), None);
+        assert_eq!(column("derived_properties", "$host", EVENT), None);
+        assert_eq!(column("dp_props", "$current_url", EVENT), None);
+        assert_eq!(column("breakdown_properties", "$event_type", EVENT), None);
+        assert_eq!(column("profile", "$pathname", EVENT), None);
+        assert_eq!(column("properties", "$pathname", FilterSource::Person), None);
     }
 
     #[test]
     fn string_extraction_keeps_json_for_every_other_read() {
         assert_eq!(
-            string_expr("properties", "$host", "{p1:String}"),
+            string_expr("properties", "$host", "{p1:String}", EVENT),
             "prop_host"
         );
         assert_eq!(
-            string_expr("properties", "email", "{p1:String}"),
+            string_expr("properties", "email", "{p1:String}", EVENT),
             "JSONExtractString(properties, {p1:String})"
         );
         assert_eq!(
-            string_expr("derived_properties", "$host", "{p1:String}"),
+            string_expr("properties", "$host", "{p1:String}", FilterSource::Person),
+            "JSONExtractString(properties, {p1:String})"
+        );
+        assert_eq!(
+            string_expr("derived_properties", "$host", "{p1:String}", EVENT),
             "JSONExtractString(derived_properties, {p1:String})"
         );
         assert_eq!(
-            present_raw_expr("properties", "n", "{p1:String}"),
+            present_raw_expr("properties", "n", "{p1:String}", EVENT),
             "JSONExtractRaw(properties, {p1:String})"
         );
         assert_eq!(
-            present_raw_expr("person_properties", "$pathname", "{p1:String}"),
+            present_raw_expr("person_properties", "$pathname", "{p1:String}", EVENT),
             "JSONExtractRaw(person_properties, {p1:String})"
         );
         assert_eq!(
-            present_raw_expr("properties", "$pathname", "{p1:String}"),
+            present_raw_expr("properties", "$pathname", "{p1:String}", EVENT),
             "if(JSONType(properties, {p1:String}) = 'String', toJSONString(prop_pathname), JSONExtractRaw(properties, {p1:String}))"
         );
     }

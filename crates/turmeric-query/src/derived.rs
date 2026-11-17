@@ -201,7 +201,7 @@ fn property(
     Ok(match value_type {
         ValueType::String => format!(
             "if(JSONType({json}, {key}) = 'String', {}, NULL)",
-            crate::materialized::string_expr(json, logical, &key)
+            crate::materialized::string_expr(json, logical, &key, source.source)
         ),
         ValueType::Number => numeric(json, &key),
         ValueType::Bool => {
@@ -209,8 +209,8 @@ fn property(
         }
         ValueType::DateTime => format!(
             "if(JSONType({json}, {key}) = 'String' AND parseDateTime64BestEffortOrNull({}, 3, 'UTC') IS NOT NULL, {}, NULL)",
-            crate::materialized::string_expr(json, logical, &key),
-            crate::materialized::string_expr(json, logical, &key)
+            crate::materialized::string_expr(json, logical, &key, source.source),
+            crate::materialized::string_expr(json, logical, &key, source.source)
         ),
     })
 }
