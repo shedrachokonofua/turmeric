@@ -364,7 +364,6 @@ async fn insert_writer(client: &clickhouse::Client, row: &Row) {
         .unwrap();
 }
 
-
 async fn run(
     reader: &clickhouse::Client,
     project: &str,
@@ -855,7 +854,11 @@ async fn materialized_columns_match_raw_json_across_upgrade() {
         &copied_result,
         &run(&reader, &a, &copied, &swap_definitions(&copied_defs)).await,
     );
-    assert_eq!(series_total(&copied_result, "visit"), 2.0, "derived pathname");
+    assert_eq!(
+        series_total(&copied_result, "visit"),
+        2.0,
+        "derived pathname"
+    );
 
     let mut tie = trends(
         json!({"type": "total"}),
@@ -949,7 +952,10 @@ async fn materialized_columns_match_raw_json_across_upgrade() {
         .fetch_one()
         .await
         .unwrap();
-    assert_eq!(written, "/home", "writer insert did not fill the stored column");
+    assert_eq!(
+        written, "/home",
+        "writer insert did not fill the stored column"
+    );
 
     // SQL inspection is supporting evidence, not the acceptance.
     let compiled = compile_with(&event, context(&a), &shared).unwrap();
