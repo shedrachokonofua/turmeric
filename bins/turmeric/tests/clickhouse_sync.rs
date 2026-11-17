@@ -14,7 +14,7 @@ use serde_json::json;
 use sqlx::Connection as _;
 use turmeric_chaccess::{
     MAX_MANIFEST_BYTES, ReaderFactory, ReaderManifest, RestrictedDescriptor,
-    deprovision_restricted_descriptor, restricted_descriptor,
+    deprovision_restricted_descriptor, release_test_materializations, restricted_descriptor,
 };
 use turmeric_control::{Actor, Control, NewProject, Project, ProjectSettings, Role};
 use turmeric_protocol::ingested::{IngestedBatch, IngestedEvent};
@@ -338,6 +338,12 @@ async fn bootstrap_restricted_manifest_lifecycle_and_cutover() {
         manifest.to_str().unwrap(),
     ];
     succeeded(&cli(&config.0, &routine));
+    let mut cleanup = LifecycleCleanup {
+        admin: admin.clone(),
+        project: project_a.clone(),
+        surfaces: Vec::new(),
+    };
+    cleanup.track(&document_surfaces(&manifest, ch));
 
     let document = ReaderManifest::load(&manifest).expect("versioned manifest");
     // The first run creates both the project reader and the restricted surface;
@@ -385,6 +391,7 @@ async fn bootstrap_restricted_manifest_lifecycle_and_cutover() {
         .unwrap()
         .to_owned();
     succeeded(&cli(&config.0, &routine));
+    cleanup.track(&document_surfaces(&manifest, ch));
     let repeated = ReaderManifest::load(&manifest).expect("repeated manifest");
     assert_eq!(repeated.project_password(ch), Some(before_project.as_str()));
     assert_eq!(
@@ -429,6 +436,7 @@ async fn bootstrap_restricted_manifest_lifecycle_and_cutover() {
             "--prune",
         ],
     ));
+    cleanup.track(&document_surfaces(&manifest, ch));
     let revised_descriptor =
         restricted_descriptor_present(&control, &admin, &project_a, member.id).await;
     assert_ne!(revised_descriptor.user, descriptor.user);
@@ -474,6 +482,7 @@ async fn bootstrap_restricted_manifest_lifecycle_and_cutover() {
             manifest.to_str().unwrap(),
         ],
     ));
+    cleanup.track(&document_surfaces(&manifest, ch));
     let rotated = ReaderManifest::load(&manifest).expect("rotated manifest");
     assert_ne!(rotated.project_password(ch), Some(before_project.as_str()));
     assert_ne!(
@@ -517,6 +526,7 @@ async fn bootstrap_restricted_manifest_lifecycle_and_cutover() {
         "an unready restricted context has no project-reader fallback"
     );
     succeeded(&cli(&config.0, &routine));
+    cleanup.track(&document_surfaces(&manifest, ch));
     let ready = restricted_descriptor_present(&control, &admin, &project_a, member.id).await;
     assert_eq!(ready.authority_id, revised_access.authority.id);
     let repaired_capability = factory
@@ -646,7 +656,6 @@ async fn bootstrap_restricted_manifest_lifecycle_and_cutover() {
             .client()
             .query("SELECT toUInt64(1) AS n")
             .fetch_one::<Count>()
-            .await
             .is_err(),
         "the cutover replaced the native project credential"
     );
@@ -657,9 +666,56 @@ async fn bootstrap_restricted_manifest_lifecycle_and_cutover() {
     deprovision_restricted_descriptor(&admin, &project_a, &cutover_descriptor)
         .await
         .expect("retire the lifecycle surface");
+    release_test_materializations(&admin, &cutover_descriptor.user)
+        .await
+        .expect("refund the lifecycle ledger");
 }
 
-/// Resolves the current effective access and returns its ready descriptor.
+/// Retires every surface this test provisioned and refunds its ledger rows,
+/// including when an assertion panics. Both operations are idempotent, so the
+/// explicit success path and this guard can run in either order.
+struct LifecycleCleanup {
+    admin: Client,
+    project: Project,
+    surfaces: Vec<RestrictedDescriptor>,
+}
+
+impl LifecycleCleanup {
+    fn track(&mut self, descriptors: &[RestrictedDescriptor]) {
+        for descriptor in descriptors {
+            if !self
+                .surfaces
+                .iter()
+                .any(|known| known.user == descriptor.user)
+            {
+                self.surfaces.push(descriptor.clone());
+            }
+        }
+    }
+}
+
+impl Drop for LifecycleCleanup {
+    fn drop(&mut self) {
+        let surfaces = std::mem::take(&mut self.surfaces);
+        if surfaces.is_empty() {
+            return;
+        }
+        let admin = self.admin.clone();
+        let project = self.project.clone();
+        let _ = tokio::runtime::Handle::current().block_on(async move {
+            for descriptor in surfaces {
+                let _ = deprovision_restricted_descriptor(&admin, &project, &descriptor).await;
+                let _ = release_test_materializations(&admin, &descriptor.user).await;
+            }
+        });
+    }
+}
+
+fn document_surfaces(path: &Path, project: &str) -> Vec<RestrictedDescriptor> {
+    ReaderManifest::load(path)
+        .map(|document| document.restricted_descriptors(project))
+        .unwrap_or_default()
+}
 async fn restricted_descriptor_present(
     control: &Control,
     admin: &Client,

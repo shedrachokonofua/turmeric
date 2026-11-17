@@ -136,6 +136,8 @@ struct RawManifest {
     projects: BTreeMap<String, ProjectEntry>,
     #[serde(default)]
     restricted: BTreeMap<String, BTreeMap<String, RestrictedEntry>>,
+    #[serde(default)]
+    retired: BTreeMap<String, BTreeMap<String, RetiredEntry>>,
 }
 
 #[derive(Deserialize, Serialize, Clone)]
@@ -182,11 +184,53 @@ impl RestrictedEntry {
     }
 }
 
+/// A restricted descriptor removed from the live map and waiting for
+/// `--prune`. It carries no password: retirement only needs the native
+/// surface identity.
+#[derive(Deserialize, Serialize, Clone)]
+#[serde(deny_unknown_fields)]
+struct RetiredEntry {
+    project_id: Uuid,
+    user: String,
+    authority_revision: i64,
+    restriction_digest: String,
+    schema_revision: u64,
+    sources: RestrictedSources,
+}
+
+impl RetiredEntry {
+    fn from_entry(entry: &RestrictedEntry) -> Self {
+        Self {
+            project_id: entry.project_id,
+            user: entry.user.clone(),
+            authority_revision: entry.authority_revision,
+            restriction_digest: entry.restriction_digest.clone(),
+            schema_revision: entry.schema_revision,
+            sources: entry.sources.clone(),
+        }
+    }
+
+    fn descriptor(&self, project: &str, authority_id: &str) -> RestrictedDescriptor {
+        RestrictedDescriptor {
+            project: project.to_owned(),
+            project_id: self.project_id,
+            user: self.user.clone(),
+            authority_id: authority_id.to_owned(),
+            authority_revision: self.authority_revision,
+            restriction_digest: self.restriction_digest.clone(),
+            schema_revision: self.schema_revision,
+            sources: self.sources.clone(),
+        }
+    }
+}
+
 #[derive(Serialize)]
 struct Document<'a> {
     version: u64,
     projects: &'a BTreeMap<String, ProjectEntry>,
     restricted: &'a BTreeMap<String, BTreeMap<String, RestrictedEntry>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    retired: &'a BTreeMap<String, BTreeMap<String, RetiredEntry>>,
 }
 
 /// Passwords for project readers and restricted surfaces, keyed by trusted
@@ -196,6 +240,9 @@ struct Document<'a> {
 pub struct ReaderManifest {
     projects: BTreeMap<String, ProjectEntry>,
     restricted: BTreeMap<String, BTreeMap<String, RestrictedEntry>>,
+    /// Descriptors removed from `restricted` that still need native
+    /// deprovisioning. Nonsecret; survives a later `--prune` invocation.
+    retired: BTreeMap<String, BTreeMap<String, RetiredEntry>>,
 }
 
 impl std::fmt::Debug for ReaderManifest {
@@ -213,6 +260,7 @@ impl ReaderManifest {
         Self {
             projects: BTreeMap::new(),
             restricted: BTreeMap::new(),
+            retired: BTreeMap::new(),
         }
     }
 
@@ -317,6 +365,7 @@ impl ReaderManifest {
         Ok(Self {
             projects: raw.projects,
             restricted: raw.restricted,
+            retired: raw.retired,
         })
     }
 
@@ -382,6 +431,7 @@ impl ReaderManifest {
             version: MANIFEST_VERSION,
             projects: &self.projects,
             restricted: &self.restricted,
+            retired: &self.retired,
         }) {
             Ok(bytes) => bytes,
             Err(_) => {
@@ -535,13 +585,48 @@ impl ReaderManifest {
         let removed: Vec<_> = entries
             .iter()
             .filter(|(authority_id, _)| !keep.contains(*authority_id))
-            .map(|(authority_id, entry)| entry.descriptor(ch_project_id, authority_id))
+            .map(|(authority_id, entry)| {
+                ((*authority_id).clone(), RetiredEntry::from_entry(entry))
+            })
             .collect();
         entries.retain(|authority_id, _| keep.contains(authority_id));
         if entries.is_empty() {
             self.restricted.remove(ch_project_id);
         }
-        removed
+        let retired = self.retired.entry(ch_project_id.to_owned()).or_default();
+        let mut descriptors = Vec::with_capacity(removed.len());
+        for (authority_id, entry) in removed {
+            descriptors.push(entry.descriptor(ch_project_id, &authority_id));
+            retired.insert(authority_id, entry);
+        }
+        if retired.is_empty() {
+            self.retired.remove(ch_project_id);
+        }
+        descriptors
+    }
+
+    /// Every descriptor still waiting for native deprovisioning, in project
+    /// and authority order.
+    pub fn retired_descriptors(&self) -> Vec<RestrictedDescriptor> {
+        self.retired
+            .iter()
+            .flat_map(|(project, entries)| {
+                entries
+                    .iter()
+                    .map(|(authority_id, entry)| entry.descriptor(project, authority_id))
+            })
+            .collect()
+    }
+
+    /// Drops one retired descriptor after its native surface was deprovisioned.
+    pub fn forget_retired(&mut self, descriptor: &RestrictedDescriptor) {
+        let Some(entries) = self.retired.get_mut(&descriptor.project) else {
+            return;
+        };
+        entries.remove(&descriptor.authority_id);
+        if entries.is_empty() {
+            self.retired.remove(&descriptor.project);
+        }
     }
 
     fn check_total_bound(&self) -> Result<()> {
@@ -619,8 +704,11 @@ fn valid_source(source: &str) -> bool {
 struct ReaderState {
     manifest: ReaderManifest,
     stamp: Option<(SystemTime, u64)>,
-    /// Incremented whenever a changed mounted document is published. A
-    /// capability from an older generation must not outlive the replacement.
+    /// SHA-256 of the bytes last published. A rewrite of identical bytes does
+    /// not move `generation`.
+    digest: Option<[u8; 32]>,
+    /// Incremented when the published bytes change. A capability from an older
+    /// generation must not outlive a credential replacement.
     generation: u64,
 }
 
@@ -640,6 +728,27 @@ fn stamp(path: &Path) -> Result<(SystemTime, u64)> {
     Ok((modified, metadata.len()))
 }
 
+fn digest_bytes(bytes: &[u8]) -> [u8; 32] {
+    use sha2::{Digest as _, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hasher.finalize().into()
+}
+
+/// The mounted bytes, bounded before they are parsed.
+fn read_bounded(path: &Path) -> Result<Vec<u8>> {
+    let file = std::fs::File::open(path).map_err(|_| {
+        Error::Readers("reader manifest is not readable; check the mounted document".into())
+    })?;
+    let mut bytes = Vec::new();
+    file.take((MAX_MANIFEST_BYTES as u64) + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| {
+            Error::Readers("reader manifest is not readable; check the mounted document".into())
+        })?;
+    Ok(bytes)
+}
+
 /// The error for a poisoned manifest lock. It names no path or password.
 fn unavailable() -> Error {
     Error::Readers("reader manifest is unavailable".into())
@@ -652,6 +761,7 @@ impl ReaderStore {
             state: RwLock::new(ReaderState {
                 manifest,
                 stamp: None,
+                digest: None,
                 generation: 0,
             }),
         }
@@ -662,12 +772,14 @@ impl ReaderStore {
         // place, so the next lookup reloads instead of serving stale
         // credentials under a new stamp.
         let stamp = stamp(&path)?;
-        let manifest = ReaderManifest::load(&path)?;
+        let bytes = read_bounded(&path)?;
+        let manifest = ReaderManifest::parse(&bytes)?;
         Ok(Self {
             path: Some(path),
             state: RwLock::new(ReaderState {
                 manifest,
                 stamp: Some(stamp),
+                digest: Some(digest_bytes(&bytes)),
                 generation: 0,
             }),
         })
@@ -679,9 +791,10 @@ impl ReaderStore {
     /// the write lock is held, and `lookup` runs under that same guard. Loads
     /// and publishes are serialized, so a read started before a replacement
     /// cannot publish over a newer document, and no request pairs a stamp check
-    /// from one generation with a lookup in another. A failed reload leaves the
-    /// previous document in memory but fails this request closed; the next
-    /// request retries.
+    /// from one generation with a lookup in another. Identical bytes, such as a
+    /// routine sync that changes nothing, keep the generation. A failed reload
+    /// leaves the previous document in memory but fails this request closed;
+    /// the next request retries.
     fn lookup<T>(&self, lookup: impl FnOnce(&ReaderManifest, u64) -> Result<T>) -> Result<T> {
         let Some(path) = &self.path else {
             let state = self.state.read().map_err(|_| unavailable())?;
@@ -699,8 +812,13 @@ impl ReaderStore {
         // below, and another request may already have published this generation.
         let current = stamp(path)?;
         if state.stamp != Some(current) {
-            state.manifest = ReaderManifest::load(path)?;
-            state.generation = state.generation.checked_add(1).ok_or_else(unavailable)?;
+            let bytes = read_bounded(path)?;
+            let digest = digest_bytes(&bytes);
+            state.manifest = ReaderManifest::parse(&bytes)?;
+            if state.digest != Some(digest) {
+                state.generation = state.generation.checked_add(1).ok_or_else(unavailable)?;
+                state.digest = Some(digest);
+            }
             state.stamp = Some(current);
         }
         lookup(&state.manifest, state.generation)

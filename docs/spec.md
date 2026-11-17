@@ -1193,12 +1193,16 @@ rotated credentials are printed as `key=value` lines. `--cutover` requires
 `--manifest`, processes every project, and replaces an obsolete or unversioned
 document by rotating every selected project's reader and restricted surfaces:
 the old document's passwords cannot be recovered, so this is the explicit
-upgrade. `--prune` drops the ClickHouse surfaces that this run removes from the
-document after the new document is written; in aether, run it after the new
-Secret is published. Removing a project or authority entry stops the API from
+upgrade. A routine sync that removes an authority records that descriptor,
+without its password, in the document's `retired` map instead of forgetting
+it. `--prune` deprovisions every retired descriptor whose surface no live
+entry still uses, then removes it from `retired`; a failure leaves the entry,
+so the next `--prune` retries it. In aether, publish the document first and
+run `--prune` in a later invocation. Removing an entry stops the API from
 selecting its credential at the next reload immediately; the native user,
-policies and database remain until a later `--prune`, and a removed credential
-is never silently reused. `rotate_password`, `rotate_restricted` and
+policies and database remain until that prune, and a removed credential is
+never silently reused. A routine sync that changes nothing does not rewrite
+the mounted file. `rotate_password`, `rotate_restricted` and
 `deprovision_restricted_descriptor` are also library operations. Provisioning is
 sequential; concurrent sync processes require external serialization.
 

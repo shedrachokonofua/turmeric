@@ -525,12 +525,14 @@ impl Control {
     }
 
     /// Resolves every recorded subject's effective context in one project.
-    ///
     /// `bootstrap clickhouse-sync` provisions the distinct restriction sets
     /// this returns; no request data selects a subject. The one snapshot keeps
     /// the bindings, policy versions and documents consistent. A subject whose
-    /// active binding reaches a missing or deleted policy fails the whole call
-    /// closed, so a partial artifact is never published as ready.
+    /// row was removed keeps its append-only history but is skipped: denying
+    /// that subject must not stop provisioning every remaining one. A live
+    /// subject whose active binding reaches a missing or deleted policy still
+    /// fails the whole call closed, so a partial artifact is never published
+    /// as ready.
     pub async fn project_access_contexts(&self, project: Uuid) -> Result<Vec<EffectiveAccess>> {
         let mut tx = self.pool.begin().await?;
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
@@ -538,12 +540,25 @@ impl Control {
             .await?;
         let org = project_org_read(&mut tx, project).await?;
         let rows = sqlx::query(
-            "SELECT DISTINCT subject_type, subject_id
-             FROM access_policy_bindings
-             WHERE project_id = $1
-             ORDER BY subject_type, subject_id",
+            "SELECT DISTINCT b.subject_type, b.subject_id
+             FROM access_policy_bindings b
+             WHERE b.project_id = $1
+               AND (
+                 (b.subject_type = 'member'
+                  AND EXISTS (
+                    SELECT 1 FROM members m
+                    WHERE m.id = b.subject_id AND m.org_id = $2
+                  ))
+                 OR (b.subject_type = 'service_account'
+                     AND EXISTS (
+                       SELECT 1 FROM service_accounts s
+                       WHERE s.id = b.subject_id AND s.org_id = $2
+                     ))
+               )
+             ORDER BY b.subject_type, b.subject_id",
         )
         .bind(project)
+        .bind(org)
         .fetch_all(&mut *tx)
         .await?;
         let mut contexts = Vec::with_capacity(rows.len());

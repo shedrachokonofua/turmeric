@@ -79,10 +79,13 @@ sync_reader() {
     elif printf '%s\n' "$output" | grep -q -- '--cutover'; then
         printf '%s\n' "$output" >&2
         turmeric bootstrap clickhouse-sync --cutover --manifest "$manifest"
-    else
+    elif printf '%s\n' "$output" | grep -q -- '--rotate --project'; then
         printf '%s\n' "$output" >&2
         turmeric bootstrap clickhouse-sync --rotate --project "$ch_project_id" \
             --manifest "$manifest"
+    else
+        printf '%s\n' "$output" >&2
+        return 1
     fi
 }
 sync_reader

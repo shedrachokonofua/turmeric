@@ -1679,6 +1679,34 @@ async fn reserve_materializations(
     Ok(())
 }
 
+
+/// Removes one test surface's ledger rows.
+///
+/// Production deprovision deliberately does not refund the I/O a project
+/// already spent. A service test that provisions a fresh surface on every run
+/// would otherwise exhaust the cluster-wide rolling budget, and a failure
+/// between provision and teardown would leave that spend behind. Tests call
+/// this for the surfaces they created; it changes no native object.
+pub async fn release_test_materializations(admin: &Client, surface: &str) -> Result<()> {
+    let exists = count(
+        admin,
+        "SELECT count() AS rows FROM system.tables WHERE database = ? AND name = ?",
+        &[INTERNAL_DATABASE, MATERIALIZATION_BUDGET],
+    )
+    .await?;
+    if exists == 0 {
+        return Ok(());
+    }
+    admin
+        .query(&format!(
+            "ALTER TABLE {INTERNAL_DATABASE}.{MATERIALIZATION_BUDGET} \
+             DELETE WHERE surface = {}",
+            literal(surface)
+        ))
+        .execute()
+        .await?;
+    Ok(())
+}
 /// [`ensure_restricted`] with explicit quota limits. Test-only in practice: the
 /// restricted-reader suite proves the per-project quota actually trips and that
 /// a policy does not multiply the project's allowance.

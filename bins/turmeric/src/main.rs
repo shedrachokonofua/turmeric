@@ -512,8 +512,8 @@ async fn clickhouse_sync(
     };
     let replace = rotate || cutover;
     let published = manifest.is_some();
+    let before = manifest.and_then(|path| document.to_bytes().ok());
     let mut failures = Vec::new();
-    let mut retired: Vec<(Project, RestrictedDescriptor)> = Vec::new();
     let mut restricted_total = 0usize;
     for project in &selected {
         match sync_project(&client, control, project, replace, published, &document).await {
@@ -548,12 +548,9 @@ async fn clickhouse_sync(
                         println!("restricted_password={}", credentials.password);
                     }
                 }
-                let removed = document.retain_restricted(&project.ch_project_id, &synced.keep);
-                retired.extend(
-                    removed
-                        .into_iter()
-                        .map(|descriptor| (project.clone(), descriptor)),
-                );
+                // Removed descriptors stay in the document's retired queue, so
+                // a later invocation with `--prune` still knows what to drop.
+                document.retain_restricted(&project.ch_project_id, &synced.keep);
             }
             Err(error) => {
                 eprintln!("project {}: {error:#}", project.ch_project_id);
@@ -561,43 +558,70 @@ async fn clickhouse_sync(
             }
         }
     }
-    if let Some(path) = manifest {
-        document
-            .write(path)
-            .with_context(|| format!("writing {}", path.display()))?;
-    }
     if prune {
-        let kept: BTreeSet<(String, String)> = selected
+        let kept: BTreeSet<(String, String)> = document
+            .retired_descriptors()
             .iter()
-            .flat_map(|project| {
+            .filter_map(|descriptor| {
                 document
-                    .restricted_descriptors(&project.ch_project_id)
-                    .into_iter()
-                    .map(|descriptor| (project.ch_project_id.clone(), descriptor.user))
+                    .restricted_descriptors(&descriptor.project)
+                    .iter()
+                    .any(|live| live.user == descriptor.user)
+                    .then(|| (descriptor.project.clone(), descriptor.user.clone()))
             })
             .collect();
-        for (project, descriptor) in retired {
-            if kept.contains(&(project.ch_project_id.clone(), descriptor.user.clone())) {
+        let pending = document.retired_descriptors();
+        for descriptor in pending {
+            if kept.contains(&(descriptor.project.clone(), descriptor.user.clone())) {
                 continue;
             }
-            if let Err(error) =
-                deprovision_restricted_descriptor(&client, &project, &descriptor).await
-            {
-                eprintln!("retiring restricted surface {}: {error:#}", descriptor.user);
+            let project = selected
+                .iter()
+                .find(|project| {
+                    project.ch_project_id == descriptor.project
+                        || project.id == descriptor.project_id
+                })
+                .cloned();
+            let Some(project) = project else {
                 failures.push(format!(
-                    "retiring restricted surface {}: {error}",
+                    "retiring restricted surface {}: its project was not selected",
                     descriptor.user
                 ));
+                continue;
+            };
+            match deprovision_restricted_descriptor(&client, &project, &descriptor).await {
+                Ok(()) => document.forget_retired(&descriptor),
+                Err(error) => {
+                    eprintln!("retiring restricted surface {}: {error:#}", descriptor.user);
+                    failures.push(format!(
+                        "retiring restricted surface {}: {error}",
+                        descriptor.user
+                    ));
+                }
             }
         }
     }
     if let Some(path) = manifest {
-        eprintln!(
-            "wrote {}: {} project reader(s), {} restricted credential(s)",
-            path.display(),
-            document.len(),
-            document.restricted_len()
-        );
+        let next = document.to_bytes()?;
+        if before.as_deref() != Some(next.as_slice()) {
+            document
+                .write(path)
+                .with_context(|| format!("writing {}", path.display()))?;
+            eprintln!(
+                "wrote {}: {} project reader(s), {} restricted credential(s), {} retired",
+                path.display(),
+                document.len(),
+                document.restricted_len(),
+                document.retired_descriptors().len()
+            );
+        } else {
+            eprintln!(
+                "{} unchanged: {} project reader(s), {} restricted credential(s)",
+                path.display(),
+                document.len(),
+                document.restricted_len()
+            );
+        }
     } else {
         eprintln!(
             "synced {} project(s), {} restricted credential(s)",
@@ -706,7 +730,6 @@ async fn sync_project(
                 }
             }
         };
-        let mut printed = None;
         for access in accesses {
             let Some(descriptor) = restricted_descriptor(admin, project, access)
                 .await
@@ -718,13 +741,10 @@ async fn sync_project(
                 );
             };
             keep.insert(descriptor.authority_id.clone());
-            if printed.is_none() {
-                printed = Some(descriptor.clone());
+            restricted.push((descriptor.clone(), password.clone()));
+            if let Some(credentials) = &credentials {
+                new_restricted.push((descriptor, credentials.clone()));
             }
-            restricted.push((descriptor, password.clone()));
-        }
-        if let (Some(descriptor), Some(credentials)) = (printed, credentials) {
-            new_restricted.push((descriptor, credentials));
         }
     }
     Ok(ProjectSync {
