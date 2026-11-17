@@ -110,11 +110,27 @@ pub struct ProjectSettings {
     /// compiler applies their negation when an insight sets
     /// `filter_test_accounts`; the document never supplies the list.
     pub test_account_filters: Vec<turmeric_query::PropertyFilter>,
+    /// Whether the decoded document named `test_account_filters`. A patch
+    /// that omits the key keeps the stored rules; one that names the key,
+    /// including an explicit empty list, replaces them. Not part of the
+    /// settings document, so it is never serialized back to a client.
+    #[serde(skip)]
+    pub replace_test_account_filters: bool,
+}
+
+#[derive(serde::Deserialize)]
+struct ProjectSettingsBody {
+    #[serde(default, flatten)]
+    fields: ProjectSettingsFields,
+    /// Present exactly when the document named `test_account_filters`, so an
+    /// omitted key is not the same as an explicit empty list.
+    #[serde(default)]
+    test_account_filters: Option<Vec<turmeric_query::PropertyFilter>>,
 }
 
 #[derive(serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
-struct ProjectSettingsBody {
+struct ProjectSettingsFields {
     timezone: String,
     retention_days: u32,
     network_retention_days: u32,
@@ -128,10 +144,9 @@ struct ProjectSettingsBody {
     max_network_body_bytes_per_day: Option<i64>,
     max_console_records_per_day: Option<i64>,
     max_concurrent_queries: u32,
-    test_account_filters: Vec<turmeric_query::PropertyFilter>,
 }
 
-impl Default for ProjectSettingsBody {
+impl Default for ProjectSettingsFields {
     fn default() -> Self {
         let settings = ProjectSettings::default();
         Self {
@@ -148,7 +163,6 @@ impl Default for ProjectSettingsBody {
             max_network_body_bytes_per_day: settings.max_network_body_bytes_per_day,
             max_console_records_per_day: settings.max_console_records_per_day,
             max_concurrent_queries: settings.max_concurrent_queries,
-            test_account_filters: settings.test_account_filters,
         }
     }
 }
@@ -158,21 +172,23 @@ impl<'de> serde::Deserialize<'de> for ProjectSettings {
         let value = Value::deserialize(deserializer)?;
         let body: ProjectSettingsBody =
             serde_json::from_value(value).map_err(serde::de::Error::custom)?;
+        let fields = body.fields;
         Ok(Self {
-            timezone: body.timezone,
-            retention_days: body.retention_days,
-            network_retention_days: body.network_retention_days,
-            token_ttl_secs: body.token_ttl_secs,
-            edge_config_max_age_secs: body.edge_config_max_age_secs,
-            consent_mode: body.consent_mode,
-            remote_config_version: body.remote_config_version,
-            remote_config: body.remote_config,
-            max_events_per_day: body.max_events_per_day,
-            max_replay_bytes_per_day: body.max_replay_bytes_per_day,
-            max_network_body_bytes_per_day: body.max_network_body_bytes_per_day,
-            max_console_records_per_day: body.max_console_records_per_day,
-            max_concurrent_queries: body.max_concurrent_queries,
-            test_account_filters: body.test_account_filters,
+            timezone: fields.timezone,
+            retention_days: fields.retention_days,
+            network_retention_days: fields.network_retention_days,
+            token_ttl_secs: fields.token_ttl_secs,
+            edge_config_max_age_secs: fields.edge_config_max_age_secs,
+            consent_mode: fields.consent_mode,
+            remote_config_version: fields.remote_config_version,
+            remote_config: fields.remote_config,
+            max_events_per_day: fields.max_events_per_day,
+            max_replay_bytes_per_day: fields.max_replay_bytes_per_day,
+            max_network_body_bytes_per_day: fields.max_network_body_bytes_per_day,
+            max_console_records_per_day: fields.max_console_records_per_day,
+            max_concurrent_queries: fields.max_concurrent_queries,
+            test_account_filters: body.test_account_filters.clone().unwrap_or_default(),
+            replace_test_account_filters: body.test_account_filters.is_some(),
         })
     }
 }
@@ -194,6 +210,7 @@ impl Default for ProjectSettings {
             max_console_records_per_day: None,
             max_concurrent_queries: DEFAULT_PROJECT_QUERY_CONCURRENCY,
             test_account_filters: Vec::new(),
+            replace_test_account_filters: false,
         }
     }
 }
@@ -435,12 +452,18 @@ impl Control {
 
     pub async fn settings(&self, project_id: Uuid) -> Result<ProjectSettings> {
         let row = sqlx::query(
-            "SELECT retention_days, network_retention_days, token_ttl_secs,
-                    edge_config_max_age_secs, consent_mode, remote_config_version,
-                    remote_config, max_events_per_day, max_replay_bytes_per_day,
-                    max_network_body_bytes_per_day, max_console_records_per_day, timezone,
-                    max_concurrent_queries
-             FROM project_settings WHERE project_id = $1",
+            "SELECT settings.retention_days, settings.network_retention_days,
+                    settings.token_ttl_secs, settings.edge_config_max_age_secs,
+                    settings.consent_mode, settings.remote_config_version,
+                    settings.remote_config, settings.max_events_per_day,
+                    settings.max_replay_bytes_per_day,
+                    settings.max_network_body_bytes_per_day,
+                    settings.max_console_records_per_day, settings.timezone,
+                    settings.max_concurrent_queries, rules.filters AS test_account_filters
+             FROM project_settings settings
+             LEFT JOIN project_test_account_filters rules
+               ON rules.project_id = settings.project_id
+             WHERE settings.project_id = $1",
         )
         .bind(project_id)
         .fetch_optional(&self.pool)
@@ -448,11 +471,8 @@ impl Control {
         let Some(row) = row else {
             return Err(Error::NotFound("project settings"));
         };
-        let mut settings = settings_from_row(&row)?;
-        settings.test_account_filters = self.test_account_filters(project_id).await?;
-        Ok(settings)
+        settings_from_row(&row)
     }
-
     /// The project's stored test-account rules; a project without a row has
     /// none. They live in their own table so replacing `project_settings`
     /// cannot reset them (see `010_test_account_filters_table.sql`).
@@ -644,6 +664,7 @@ pub(crate) async fn insert_test_account_filters(
 }
 
 pub(crate) fn settings_from_row(row: &PgRow) -> Result<ProjectSettings> {
+    let filters: Option<serde_json::Value> = row.try_get("test_account_filters").unwrap_or(None);
     Ok(ProjectSettings {
         timezone: row.get("timezone"),
         retention_days: u32_from(row, "retention_days")?,
@@ -658,8 +679,15 @@ pub(crate) fn settings_from_row(row: &PgRow) -> Result<ProjectSettings> {
         max_network_body_bytes_per_day: row.get("max_network_body_bytes_per_day"),
         max_console_records_per_day: row.get("max_console_records_per_day"),
         max_concurrent_queries: u32_from(row, "max_concurrent_queries")?,
-        // Filled by `Control::settings` from `project_test_account_filters`.
-        test_account_filters: Vec::new(),
+        test_account_filters: filters
+            .map(|value| {
+                serde_json::from_value(value).map_err(|error| {
+                    invalid(format!("stored test_account_filters are not the spec: {error}"))
+                })
+            })
+            .transpose()?
+            .unwrap_or_default(),
+        replace_test_account_filters: false,
     })
 }
 

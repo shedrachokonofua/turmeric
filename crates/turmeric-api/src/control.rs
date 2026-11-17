@@ -568,15 +568,7 @@ async fn update_project(
     db(&s)
         .resolve_project(id, &p, Role::Admin, Scope::ProjectsWrite)
         .await?;
-    let mut n = body(input)?;
-    if let Some(remote) = n.remote_config {
-        let mut settings = match n.settings {
-            Some(settings) => settings,
-            None => db(&s).settings(id).await?,
-        };
-        settings.remote_config = remote;
-        n.settings = Some(settings);
-    }
+    let n = body(input)?;
     db(&s)
         .patch_project(
             id,
@@ -585,6 +577,7 @@ async fn update_project(
                 name: n.name,
                 origins: n.origins,
                 settings: n.settings,
+                remote_config: n.remote_config,
             },
             &p.actor,
         )

@@ -383,12 +383,12 @@ async fn test_account_rules_survive_an_older_replica_replacing_settings() {
     .expect("the old version's settings replacement");
     assert_eq!(c.settings(id).await.unwrap().test_account_filters, filters);
 
-    // A settings document replaces the whole document: omitted keys default,
-    // so a read-modify-write that leaves the list empty clears the stored
-    // rules and one that assigns a list stores that list.
+    // A settings document that names the list replaces it, including an
+    // explicit empty list. One that omits the key keeps the stored rules,
+    // which is what a client of a replica that predates the field sends.
     let mut kept = c.settings(id).await.unwrap();
     kept.timezone = "Europe/Berlin".into();
-    kept.test_account_filters.clear();
+    kept.replace_test_account_filters = false;
     c.patch_project(
         id,
         ProjectPatch {
@@ -401,10 +401,26 @@ async fn test_account_rules_survive_an_older_replica_replacing_settings() {
     .unwrap();
     let after = c.settings(id).await.unwrap();
     assert_eq!(after.timezone, "Europe/Berlin");
-    assert!(after.test_account_filters.is_empty());
+    assert_eq!(after.test_account_filters, filters);
 
-    let mut replaced = after;
+    let mut cleared = after.clone();
+    cleared.test_account_filters.clear();
+    cleared.replace_test_account_filters = true;
+    c.patch_project(
+        id,
+        ProjectPatch {
+            settings: Some(cleared),
+            ..ProjectPatch::default()
+        },
+        &actor,
+    )
+    .await
+    .unwrap();
+    assert!(c.settings(id).await.unwrap().test_account_filters.is_empty());
+
+    let mut replaced = c.settings(id).await.unwrap();
     replaced.test_account_filters = filters.clone();
+    replaced.replace_test_account_filters = true;
     c.patch_project(
         id,
         ProjectPatch {
@@ -416,4 +432,38 @@ async fn test_account_rules_survive_an_older_replica_replacing_settings() {
     .await
     .unwrap();
     assert_eq!(c.settings(id).await.unwrap().test_account_filters, filters);
+
+    // A remote-config-only patch is applied under the project lock onto the
+    // stored document. A snapshot read before that lock, even one that still
+    // carries the previous rules, cannot write them back.
+    let stale = c.settings(id).await.unwrap();
+    let mut current = stale.clone();
+    current.test_account_filters.clear();
+    current.replace_test_account_filters = true;
+    c.patch_project(
+        id,
+        ProjectPatch {
+            settings: Some(current),
+            ..ProjectPatch::default()
+        },
+        &actor,
+    )
+    .await
+    .unwrap();
+    let mut remote = stale.remote_config.clone();
+    remote["sample_rate"] = json!(0.5);
+    c.patch_project(
+        id,
+        ProjectPatch {
+            remote_config: Some(remote),
+            ..ProjectPatch::default()
+        },
+        &actor,
+    )
+    .await
+    .unwrap();
+    let stored = c.settings(id).await.unwrap();
+    assert!(stored.test_account_filters.is_empty());
+    assert_eq!(stored.remote_config["sample_rate"], json!(0.5));
+    assert_eq!(stored.remote_config_version, stale.remote_config_version + 1);
 }

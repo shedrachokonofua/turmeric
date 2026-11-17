@@ -1466,7 +1466,12 @@ Lists are JSON arrays; creates return 201, updates and revocations return 204
 `name`, globally unique `ch_project_id`, optional `origins` and `settings`.
 PATCH accepts `slug`, `name`, `origins`, `settings` and/or `remote_config`;
 origins and settings replace their documents, omitted fields remain unchanged.
-Settings documents default omitted keys; remote-config version is server-owned.
+Settings documents default omitted keys, except `test_account_filters`: a
+document that omits that key keeps the stored rules, and one that names the
+key replaces them, including an explicit `[]`. A top-level `remote_config`
+with no settings document is applied inside the project lock onto the stored
+settings, so it cannot rewrite rules from a snapshot read before the lock.
+Remote-config version is server-owned.
 Top-level `remote_config` overrides the settings document's remote config.
 `settings.timezone` is an IANA timezone name validated against chrono-tz, default
 `UTC` for new and migrated projects. Creation and audited PATCH accept it in

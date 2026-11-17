@@ -1,5 +1,6 @@
 //! Resource operations used by the control REST surface.
 
+use serde_json::Value;
 use uuid::Uuid;
 
 use crate::projects::{
@@ -16,12 +17,16 @@ pub struct OrgPatch {
 
 /// Settings replace the settings document; its version is always server-owned.
 /// Origins replace the allowlist. Omitted fields remain unchanged.
+/// `remote_config` is applied inside the project lock onto the stored
+/// document, so a remote-config-only patch never rewrites test-account rules
+/// from a snapshot read before the lock.
 #[derive(Debug, Default)]
 pub struct ProjectPatch {
     pub slug: Option<String>,
     pub name: Option<String>,
     pub origins: Option<Vec<String>>,
     pub settings: Option<ProjectSettings>,
+    pub remote_config: Option<Value>,
 }
 
 impl Control {
@@ -169,12 +174,49 @@ impl Control {
                     .await?;
             }
         }
-        if let Some(mut settings) = patch.settings {
+        let settings = match (patch.settings, patch.remote_config) {
+            (None, None) => None,
+            (Some(settings), remote) => Some((settings, remote)),
+            (None, Some(remote)) => {
+                // Read under the project lock taken by `project_org`, so a
+                // concurrent settings patch cannot commit between this read
+                // and the write below.
+                let row = sqlx::query(
+                    "SELECT settings.retention_days, settings.network_retention_days,
+                            settings.token_ttl_secs, settings.edge_config_max_age_secs,
+                            settings.consent_mode, settings.remote_config_version,
+                            settings.remote_config, settings.max_events_per_day,
+                            settings.max_replay_bytes_per_day,
+                            settings.max_network_body_bytes_per_day,
+                            settings.max_console_records_per_day, settings.timezone,
+                            settings.max_concurrent_queries,
+                            rules.filters AS test_account_filters
+                     FROM project_settings settings
+                     LEFT JOIN project_test_account_filters rules
+                       ON rules.project_id = settings.project_id
+                     WHERE settings.project_id = $1",
+                )
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await?;
+                Some((settings_from_row(&row)?, Some(remote)))
+            }
+        };
+        if let Some((mut settings, remote)) = settings {
             let row = sqlx::query("SELECT * FROM project_settings WHERE project_id = $1")
                 .bind(id)
                 .fetch_one(&mut *tx)
                 .await?;
             let old = settings_from_row(&row)?;
+            if let Some(remote) = remote {
+                settings.remote_config = remote;
+            }
+            // A document that omitted the key keeps the rules current under
+            // this lock. An explicit list, including `[]`, replaces them.
+            let replace_rules = settings.replace_test_account_filters;
+            if !replace_rules {
+                settings.test_account_filters = old.test_account_filters.clone();
+            }
             settings.remote_config_version = if old.remote_config != settings.remote_config {
                 old.remote_config_version
                     .checked_add(1)
@@ -188,8 +230,10 @@ impl Control {
                 .execute(&mut *tx)
                 .await?;
             insert_settings(&mut tx, id, &settings).await?;
-            insert_test_account_filters(&mut tx, id, &settings.test_account_filters).await?;
-            test_account_filters = Some(settings.test_account_filters.len());
+            if replace_rules {
+                insert_test_account_filters(&mut tx, id, &settings.test_account_filters).await?;
+                test_account_filters = Some(settings.test_account_filters.len());
+            }
         }
         emit(
             &mut tx,
