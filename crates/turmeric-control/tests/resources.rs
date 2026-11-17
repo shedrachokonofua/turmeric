@@ -416,7 +416,13 @@ async fn test_account_rules_survive_an_older_replica_replacing_settings() {
     )
     .await
     .unwrap();
-    assert!(c.settings(id).await.unwrap().test_account_filters.is_empty());
+    assert!(
+        c.settings(id)
+            .await
+            .unwrap()
+            .test_account_filters
+            .is_empty()
+    );
 
     let mut replaced = c.settings(id).await.unwrap();
     replaced.test_account_filters = filters.clone();
@@ -465,5 +471,8 @@ async fn test_account_rules_survive_an_older_replica_replacing_settings() {
     let stored = c.settings(id).await.unwrap();
     assert!(stored.test_account_filters.is_empty());
     assert_eq!(stored.remote_config["sample_rate"], json!(0.5));
-    assert_eq!(stored.remote_config_version, stale.remote_config_version + 1);
+    assert_eq!(
+        stored.remote_config_version,
+        stale.remote_config_version + 1
+    );
 }

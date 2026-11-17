@@ -682,7 +682,9 @@ pub(crate) fn settings_from_row(row: &PgRow) -> Result<ProjectSettings> {
         test_account_filters: filters
             .map(|value| {
                 serde_json::from_value(value).map_err(|error| {
-                    invalid(format!("stored test_account_filters are not the spec: {error}"))
+                    invalid(format!(
+                        "stored test_account_filters are not the spec: {error}"
+                    ))
                 })
             })
             .transpose()?
