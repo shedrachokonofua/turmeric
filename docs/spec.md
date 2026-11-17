@@ -2150,8 +2150,8 @@ no native surface yet; a native descriptor never weakens or widens it.
   batch, including one older than every event already stored and one that
   writes no mapping. The advance is after the ack because the runtime
   budget measures the ingest response, which returns when NATS accepts the
-  publish; a failed advance is retried by the next events batch, and the
-  entry's 60 seconds bound a result no later batch moves.
+  publish. A failed advance is logged, and the entry's 60 seconds bound a
+  result no later batch moves.
   `settings` advances when project
   settings are replaced, timezone included. Each advance notifies
   `turmeric_data_marks` with the project

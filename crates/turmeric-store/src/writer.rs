@@ -305,19 +305,24 @@ async fn run_channel(
                 );
                 break;
             }
-            // After the ack. The ingest response the runtime budget measures
-            // returns when NATS accepts the publish, so this round trip is
-            // not on that path. A failure here is logged and the next batch
-            // retries the mark; the cached result of this batch expires at
-            // ENTRY_TTL if no later batch moves it.
-            if message.subject.rsplit('.').next() == Some("events")
-                && let Err(err) = advance_events_mark(&settings, &message.payload).await
-            {
-                tracing::warn!(
-                    consumer = %settings.consumer_name,
-                    error = %format!("{err:#}"),
-                    "ch-writer: the events mark was not advanced"
-                );
+            // After the ack, and off the pull loop. Waiting for the mark here
+            // holds the events consumer, and the worker shares one runtime
+            // with the errors consumer the runtime budget polls. The ingest
+            // response that budget measures returns when NATS accepts the
+            // publish, so this round trip is not on it either. A failed
+            // advance is logged; the entry TTL bounds a result no later
+            // batch moves.
+            if message.subject.rsplit('.').next() == Some("events") {
+                let settings = settings.clone();
+                let payload = message.payload.to_vec();
+                tokio::spawn(async move {
+                    if let Err(err) = advance_events_mark(&settings, &payload).await {
+                        tracing::warn!(
+                            error = %format!("{err:#}"),
+                            "ch-writer: the events mark was not advanced"
+                        );
+                    }
+                });
             }
         }
         tokio::select! {
