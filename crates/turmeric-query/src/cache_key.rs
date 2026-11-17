@@ -13,7 +13,6 @@
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
-use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -99,7 +98,6 @@ pub fn cache_key(
 /// An authority with no assignments, for tests that are not about access.
 /// Its id is not a resolved digest: a real admission uses the authority
 /// [`turmeric_control::Control::resolve_effective_access`] returns.
-#[cfg(test)]
 pub fn test_authority() -> crate::Authority {
     crate::Authority {
         id: "sha256:unrestricted".into(),

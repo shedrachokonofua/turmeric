@@ -236,14 +236,7 @@ pub fn key_for(
     authority: &Authority,
     now: DateTime<Utc>,
 ) -> CacheKey {
-    cache_key(
-        insight,
-        project,
-        timezone,
-        definitions,
-        authority,
-        now,
-    )
+    cache_key(insight, project, timezone, definitions, authority, now)
 }
 
 #[cfg(test)]

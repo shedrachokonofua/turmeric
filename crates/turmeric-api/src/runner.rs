@@ -606,7 +606,11 @@ impl Runner {
         label: &str,
         project_id: Uuid,
     ) -> Option<turmeric_query::Authority> {
-        let principal = self.control.principal_for_label(label, project_id).await.ok()?;
+        let principal = self
+            .control
+            .principal_for_label(label, project_id)
+            .await
+            .ok()?;
         self.control
             .resolve_effective_access(&principal, project_id)
             .await
