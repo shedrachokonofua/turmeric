@@ -95,7 +95,10 @@ mod tests {
             column("properties", "$current_url", EVENT),
             Some("prop_current_url")
         );
-        assert_eq!(column("properties", "$pathname", EVENT), Some("prop_pathname"));
+        assert_eq!(
+            column("properties", "$pathname", EVENT),
+            Some("prop_pathname")
+        );
         assert_eq!(column("properties", "$host", EVENT), Some("prop_host"));
         assert_eq!(
             column("properties", "$event_type", EVENT),
@@ -109,7 +112,10 @@ mod tests {
         assert_eq!(column("dp_props", "$current_url", EVENT), None);
         assert_eq!(column("breakdown_properties", "$event_type", EVENT), None);
         assert_eq!(column("profile", "$pathname", EVENT), None);
-        assert_eq!(column("properties", "$pathname", FilterSource::Person), None);
+        assert_eq!(
+            column("properties", "$pathname", FilterSource::Person),
+            None
+        );
     }
 
     #[test]
