@@ -664,8 +664,10 @@ async fn retroactive_definitions_through_api_mirror_and_reader() {
     let readers = support::readers(&[a.ch.as_str(), b.ch.as_str()])
         .await
         .expect("ClickHouse URL");
-    let reader_a = readers.reader(&a.ch).unwrap();
-    let reader_b = readers.reader(&b.ch).unwrap();
+    let capability_a = readers.project_capability(&a.ch).unwrap();
+    let capability_b = readers.project_capability(&b.ch).unwrap();
+    let reader_a = capability_a.client().clone();
+    let reader_b = capability_b.client().clone();
     let app = router(AppState {
         control: control.clone(),
         sdk: None,

@@ -75,13 +75,14 @@
 mod readers;
 mod restricted;
 pub use readers::{
-    MAX_MANIFEST_BYTES, MAX_PASSWORD_BYTES, MAX_PROJECTS, ReaderFactory, ReaderManifest,
+    MANIFEST_VERSION, MAX_MANIFEST_BYTES, MAX_PASSWORD_BYTES, MAX_PROJECTS, MAX_RESTRICTED_ENTRIES,
+    ReadCapability, ReaderFactory, ReaderManifest,
 };
 pub use restricted::{
     PROJECT_QUOTA_PREFIX, RESTRICTED_SCHEMA_REVISION, RestrictedDescriptor, RestrictedSources,
-    SURFACE_PREFIX, deprovision_restricted, ensure_restricted, ensure_restricted_with_limits,
-    project_quota_name, restricted_descriptor, restricted_restriction_digest,
-    restricted_surface_name,
+    SURFACE_PREFIX, deprovision_restricted, deprovision_restricted_descriptor, ensure_restricted,
+    ensure_restricted_with_limits, project_quota_name, restricted_descriptor,
+    restricted_restriction_digest, restricted_surface_name, rotate_restricted,
 };
 
 use base64::Engine as _;

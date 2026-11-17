@@ -172,7 +172,7 @@ async fn readers(world: &World, tenants: &[&Tenant]) -> ReaderFactory {
             .expect("reader user");
         projects.insert(tenant.ch.clone(), json!({"password": credentials.password}));
     }
-    let document = json!({"projects": projects}).to_string();
+    let document = json!({"version": 2, "projects": projects, "restricted": {}}).to_string();
     let manifest = ReaderManifest::parse(document.as_bytes()).expect("reader manifest");
     ReaderFactory::new(world.ch_url.clone(), manifest)
 }
@@ -427,16 +427,16 @@ async fn a_submitted_trends_job_succeeds_with_the_library_result() {
     assert_eq!(done.status, 200, "{}", done.text());
 
     let insight: Insight = serde_json::from_value(trends("view")).expect("insight");
-    let reader = readers.reader(&tenant.ch).expect("reader");
+    let reader = readers.project_capability(&tenant.ch).expect("reader");
     let context = CompileContext {
         project_id: &tenant.ch,
         timezone: "UTC",
         now: Utc::now(),
     };
-    let expected = compile_resolved(&reader, &insight, context)
+    let expected = compile_resolved(reader.client(), &insight, context)
         .await
         .expect("compile")
-        .execute(&reader)
+        .execute(reader.client())
         .await
         .expect("execute");
     assert_eq!(
@@ -637,11 +637,22 @@ async fn a_crashed_runners_lease_expires_and_its_job_recovers() {
     seed_views(&world.admin, &tenant.ch, 3).await;
     let readers = readers(&world, &[&tenant]).await;
 
+    let member = world
+        .control
+        .add_member(
+            tenant.org,
+            "crash",
+            "crash@example.test",
+            Role::Viewer,
+            &Actor::Platform,
+        )
+        .await
+        .expect("member");
     let job = world
         .control
         .enqueue_query_job(NewQueryJob {
             project_id: tenant.id,
-            principal: "member:crash".into(),
+            principal: format!("member:{}", member.id),
             insight: trends("view"),
         })
         .await

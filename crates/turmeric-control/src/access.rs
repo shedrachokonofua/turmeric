@@ -495,122 +495,227 @@ impl Control {
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
             .execute(&mut *tx)
             .await?;
-        let org: Option<Uuid> = sqlx::query_scalar("SELECT org_id FROM projects WHERE id = $1")
-            .bind(project)
-            .fetch_optional(&mut *tx)
-            .await?;
-        let org = org.ok_or(Error::NotFound("project"))?;
+        let org = project_org_read(&mut tx, project).await?;
         if principal.org != org {
             return Err(Error::NotFound("project"));
         }
-        let subject_exists: Option<Uuid> = match subject {
-            AccessSubject::Member(id) => {
-                sqlx::query_scalar("SELECT id FROM members WHERE org_id = $1 AND id = $2")
-                    .bind(org)
-                    .bind(id)
-                    .fetch_optional(&mut *tx)
-                    .await?
-            }
-            AccessSubject::ServiceAccount(id) => {
-                sqlx::query_scalar("SELECT id FROM service_accounts WHERE org_id = $1 AND id = $2")
-                    .bind(org)
-                    .bind(id)
-                    .fetch_optional(&mut *tx)
-                    .await?
-            }
-        };
-        if subject_exists.is_none() {
-            return Err(match subject {
-                AccessSubject::Member(_) => Error::NotFound("member"),
-                AccessSubject::ServiceAccount(_) => Error::NotFound("service account"),
-            });
-        }
+        let access = resolve_subject_in_snapshot(&mut tx, project, org, subject).await?;
+        tx.commit().await?;
+        Ok(access)
+    }
 
-        let revision: i64 = sqlx::query_scalar(
-            "SELECT COALESCE(max(sequence), 0)
-             FROM access_policy_bindings
-             WHERE project_id = $1 AND subject_type = $2 AND subject_id = $3",
-        )
-        .bind(project)
-        .bind(subject.kind())
-        .bind(subject.id())
-        .fetch_one(&mut *tx)
-        .await?;
+    /// Resolves one subject's effective context in a project without a live
+    /// request principal. Operational provisioning and the async executor use
+    /// this after the subject was already authorized at submission; the
+    /// repeatable-read resolution and tenant checks are the same as
+    /// [`Self::resolve_effective_access`].
+    pub async fn resolve_subject_access(
+        &self,
+        project: Uuid,
+        subject: AccessSubject,
+    ) -> Result<EffectiveAccess> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .execute(&mut *tx)
+            .await?;
+        let org = project_org_read(&mut tx, project).await?;
+        let access = resolve_subject_in_snapshot(&mut tx, project, org, subject).await?;
+        tx.commit().await?;
+        Ok(access)
+    }
 
+    /// Resolves every recorded subject's effective context in one project.
+    ///
+    /// `bootstrap clickhouse-sync` provisions the distinct restriction sets
+    /// this returns; no request data selects a subject. The one snapshot keeps
+    /// the bindings, policy versions and documents consistent. A subject whose
+    /// active binding reaches a missing or deleted policy fails the whole call
+    /// closed, so a partial artifact is never published as ready.
+    pub async fn project_access_contexts(&self, project: Uuid) -> Result<Vec<EffectiveAccess>> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .execute(&mut *tx)
+            .await?;
+        let org = project_org_read(&mut tx, project).await?;
         let rows = sqlx::query(
-            "WITH latest AS (
-                 SELECT DISTINCT ON (policy_id)
-                     policy_id, id, action, sequence
-                 FROM access_policy_bindings
-                 WHERE project_id = $1 AND subject_type = $2 AND subject_id = $3
-                 ORDER BY policy_id, sequence DESC
-             )
-             SELECT l.policy_id, l.id AS binding_id, l.sequence,
-                    p.id AS policy_row, v.version, v.document, v.deleted
-             FROM latest l
-             LEFT JOIN access_policies p
-                 ON p.id = l.policy_id AND p.project_id = $1
-             LEFT JOIN LATERAL (
-                 SELECT version, document, deleted
-                 FROM access_policy_versions
-                 WHERE policy_id = l.policy_id
-                 ORDER BY version DESC
-                 LIMIT 1
-             ) v ON true
-             WHERE l.action = 'assign'
-             ORDER BY l.policy_id",
+            "SELECT DISTINCT subject_type, subject_id
+             FROM access_policy_bindings
+             WHERE project_id = $1
+             ORDER BY subject_type, subject_id",
         )
         .bind(project)
-        .bind(subject.kind())
-        .bind(subject.id())
         .fetch_all(&mut *tx)
         .await?;
-
-        let mut policies = Vec::with_capacity(rows.len());
-        let mut documents = Vec::with_capacity(rows.len());
+        let mut contexts = Vec::with_capacity(rows.len());
         for row in rows {
-            let policy_id: Uuid = row.get("policy_id");
-            if row.get::<Option<Uuid>, _>("policy_row").is_none() {
-                return Err(Error::AccessUnavailable(format!(
-                    "access policy {policy_id} is referenced but missing"
-                )));
-            }
-            let Some(version) = row.get::<Option<i64>, _>("version") else {
-                return Err(missing_version(policy_id));
-            };
-            if row.get::<Option<bool>, _>("deleted") != Some(false) {
-                return Err(Error::AccessUnavailable(format!(
-                    "access policy {policy_id} version {version} is deleted"
-                )));
-            }
-            let Some(value) = row.get::<Option<Value>, _>("document") else {
-                return Err(missing_document(policy_id, version));
-            };
-            let document = PolicyDocument::parse_value(value)
-                .map_err(|error| invalid_stored_document(policy_id, version, error))?;
-            policies.push(EffectivePolicy {
-                policy_id,
-                version,
-                binding_id: row.get("binding_id"),
-                binding_sequence: row.get("sequence"),
-            });
-            documents.push(document);
+            let subject = access_subject_row(
+                row.get::<String, _>("subject_type").as_str(),
+                row.get("subject_id"),
+            )?;
+            contexts.push(resolve_subject_in_snapshot(&mut tx, project, org, subject).await?);
         }
-
-        let authority = authority(project, subject, revision, &policies, &documents)?;
-        let scope = if policies.is_empty() {
-            EffectiveScope::Unrestricted
-        } else {
-            EffectiveScope::Restricted(merge_restrictions(&documents))
-        };
         tx.commit().await?;
-        Ok(EffectiveAccess {
-            project_id: project,
-            subject,
-            authority,
-            scope,
-            policies,
-        })
+        Ok(contexts)
+    }
+
+    /// Resolves the context for a query job's recorded `kind:id` principal.
+    ///
+    /// The label was written by the API from the authenticated actor, so it is
+    /// server-derived input. A platform token has no assignable subject and
+    /// returns `None`; the executor then uses the explicit operator project
+    /// path. A malformed label is an error, never an implicit reader.
+    pub async fn resolve_recorded_access(
+        &self,
+        project: Uuid,
+        principal: &str,
+    ) -> Result<Option<EffectiveAccess>> {
+        let Some((kind, id)) = principal.split_once(':') else {
+            return Err(Error::Invalid(
+                "query job principal is not the recorded kind:id form".into(),
+            ));
+        };
+        if kind == "platform" {
+            return Ok(None);
+        }
+        let id = Uuid::parse_str(id)
+            .map_err(|_| Error::Invalid("query job principal has an invalid subject id".into()))?;
+        let subject = access_subject_row(kind, id)?;
+        self.resolve_subject_access(project, subject)
+            .await
+            .map(Some)
+    }
+}
+
+async fn resolve_subject_in_snapshot(
+    tx: &mut Transaction<'_, Postgres>,
+    project: Uuid,
+    org: Uuid,
+    subject: AccessSubject,
+) -> Result<EffectiveAccess> {
+    let subject_exists: Option<Uuid> = match subject {
+        AccessSubject::Member(id) => {
+            sqlx::query_scalar("SELECT id FROM members WHERE org_id = $1 AND id = $2")
+                .bind(org)
+                .bind(id)
+                .fetch_optional(&mut **tx)
+                .await?
+        }
+        AccessSubject::ServiceAccount(id) => {
+            sqlx::query_scalar("SELECT id FROM service_accounts WHERE org_id = $1 AND id = $2")
+                .bind(org)
+                .bind(id)
+                .fetch_optional(&mut **tx)
+                .await?
+        }
+    };
+    if subject_exists.is_none() {
+        return Err(match subject {
+            AccessSubject::Member(_) => Error::NotFound("member"),
+            AccessSubject::ServiceAccount(_) => Error::NotFound("service account"),
+        });
+    }
+
+    let revision: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(max(sequence), 0)
+         FROM access_policy_bindings
+         WHERE project_id = $1 AND subject_type = $2 AND subject_id = $3",
+    )
+    .bind(project)
+    .bind(subject.kind())
+    .bind(subject.id())
+    .fetch_one(&mut **tx)
+    .await?;
+
+    let rows = sqlx::query(
+        "WITH latest AS (
+             SELECT DISTINCT ON (policy_id)
+                 policy_id, id, action, sequence
+             FROM access_policy_bindings
+             WHERE project_id = $1 AND subject_type = $2 AND subject_id = $3
+             ORDER BY policy_id, sequence DESC
+         )
+         SELECT l.policy_id, l.id AS binding_id, l.sequence,
+                p.id AS policy_row, v.version, v.document, v.deleted
+         FROM latest l
+         LEFT JOIN access_policies p
+             ON p.id = l.policy_id AND p.project_id = $1
+         LEFT JOIN LATERAL (
+             SELECT version, document, deleted
+             FROM access_policy_versions
+             WHERE policy_id = l.policy_id
+             ORDER BY version DESC
+             LIMIT 1
+         ) v ON true
+         WHERE l.action = 'assign'
+         ORDER BY l.policy_id",
+    )
+    .bind(project)
+    .bind(subject.kind())
+    .bind(subject.id())
+    .fetch_all(&mut **tx)
+    .await?;
+
+    let mut policies = Vec::with_capacity(rows.len());
+    let mut documents = Vec::with_capacity(rows.len());
+    for row in rows {
+        let policy_id: Uuid = row.get("policy_id");
+        if row.get::<Option<Uuid>, _>("policy_row").is_none() {
+            return Err(Error::AccessUnavailable(format!(
+                "access policy {policy_id} is referenced but missing"
+            )));
+        }
+        let Some(version) = row.get::<Option<i64>, _>("version") else {
+            return Err(missing_version(policy_id));
+        };
+        if row.get::<Option<bool>, _>("deleted") != Some(false) {
+            return Err(Error::AccessUnavailable(format!(
+                "access policy {policy_id} version {version} is deleted"
+            )));
+        }
+        let Some(value) = row.get::<Option<Value>, _>("document") else {
+            return Err(missing_document(policy_id, version));
+        };
+        let document = PolicyDocument::parse_value(value)
+            .map_err(|error| invalid_stored_document(policy_id, version, error))?;
+        policies.push(EffectivePolicy {
+            policy_id,
+            version,
+            binding_id: row.get("binding_id"),
+            binding_sequence: row.get("sequence"),
+        });
+        documents.push(document);
+    }
+
+    let authority = authority(project, subject, revision, &policies, &documents)?;
+    let scope = if policies.is_empty() {
+        EffectiveScope::Unrestricted
+    } else {
+        EffectiveScope::Restricted(merge_restrictions(&documents))
+    };
+    Ok(EffectiveAccess {
+        project_id: project,
+        subject,
+        authority,
+        scope,
+        policies,
+    })
+}
+
+async fn project_org_read(tx: &mut Transaction<'_, Postgres>, project: Uuid) -> Result<Uuid> {
+    sqlx::query_scalar("SELECT org_id FROM projects WHERE id = $1")
+        .bind(project)
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or(Error::NotFound("project"))
+}
+
+fn access_subject_row(kind: &str, id: Uuid) -> Result<AccessSubject> {
+    match kind {
+        "member" => Ok(AccessSubject::Member(id)),
+        "service_account" => Ok(AccessSubject::ServiceAccount(id)),
+        other => Err(Error::Invalid(format!(
+            "access subject type {other:?} is not member or service_account"
+        ))),
     }
 }
 

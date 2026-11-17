@@ -8,12 +8,19 @@
 mod config;
 mod identity;
 
-use std::path::PathBuf;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
-use turmeric_control::{Actor, Control, NewProject, ProjectSettings};
+use turmeric_chaccess::{
+    Credentials, ReaderManifest, RestrictedDescriptor, deprovision_restricted_descriptor,
+    ensure_project, ensure_project_once, ensure_restricted, restricted_descriptor,
+    restricted_surface_name, rotate_restricted,
+};
+use turmeric_control::{Actor, Control, NewProject, Project, ProjectSettings};
+use turmeric_query::EffectiveScope;
 use turmeric_token::{Claims, mint};
 use uuid::Uuid;
 
@@ -126,14 +133,31 @@ enum BootstrapCommand {
     /// password is printed once. `--rotate --project` replaces one project's
     /// password instead (spec §10).
     ClickhouseSync {
-        /// Rotate one project's reader password instead of preserving it.
-        /// Requires `--project`, so a cutover is always bounded.
+        /// Rotate one project's reader and restricted-surface passwords instead
+        /// of preserving them. Requires `--project`, so a per-project cutover is
+        /// always bounded.
         #[arg(long, requires = "project")]
         rotate: bool,
         /// The `ch_project_id` to process; with `--rotate`, the only project
-        /// whose password is replaced.
+        /// whose credentials are replaced.
         #[arg(long, value_name = "CH_PROJECT_ID")]
         project: Option<String>,
+        /// Read, merge and atomically write the versioned mounted reader
+        /// document. Without it, new credentials are printed as `key=value`
+        /// lines for aether's secret store.
+        #[arg(long, value_name = "PATH")]
+        manifest: Option<PathBuf>,
+        /// Replace an obsolete or unversioned reader document with version 2 by
+        /// rotating every selected project's credentials. Requires
+        /// `--manifest` and processes every project, because the old document's
+        /// passwords cannot be recovered.
+        #[arg(long, requires = "manifest")]
+        cutover: bool,
+        /// Drop ClickHouse surfaces that the new document no longer carries.
+        /// Run after the new document is published; omission revokes the
+        /// mounted credential immediately but leaves the native objects.
+        #[arg(long, requires = "manifest")]
+        prune: bool,
     },
 }
 
@@ -403,8 +427,23 @@ fn run_bootstrap(config: &Config, command: BootstrapCommand) -> Result<()> {
                     );
                     println!("signing_kid={}", key.kid);
                 }
-                BootstrapCommand::ClickhouseSync { rotate, project } => {
-                    clickhouse_sync(config, &control, rotate, project.as_deref()).await?;
+                BootstrapCommand::ClickhouseSync {
+                    rotate,
+                    project,
+                    manifest,
+                    cutover,
+                    prune,
+                } => {
+                    clickhouse_sync(
+                        config,
+                        &control,
+                        rotate,
+                        project.as_deref(),
+                        manifest.as_deref(),
+                        cutover,
+                        prune,
+                    )
+                    .await?;
                 }
             }
             Ok(())
@@ -412,30 +451,39 @@ fn run_bootstrap(config: &Config, command: BootstrapCommand) -> Result<()> {
 }
 
 /// Applies the ClickHouse schema, then ensures each selected project's
-/// read-only user, row policies, profile and quota. The ClickHouse schema runs
-/// first so a table added by a migration is enumerated and covered in the same
-/// call.
+/// read-only user, row policies, profile and quota, and provisions every
+/// recorded restricted access context. The ClickHouse schema runs first so a
+/// table added by a migration is enumerated and covered in the same call.
 ///
 /// A routine run preserves every existing password: onboarding a project or
 /// covering a new table prints only the new user's password and leaves running
-/// readers valid. `--rotate --project` prints a fresh password for that one
-/// project instead, so the cutover aether performs is bounded.
+/// readers valid. `--rotate --project` replaces one project's reader and
+/// restricted-surface passwords instead, so the cutover aether performs is
+/// bounded. `--manifest` writes the versioned document the API mounts; without
+/// it, newly created or rotated credentials are printed once as `key=value`
+/// lines.
 async fn clickhouse_sync(
     config: &Config,
     control: &Control,
     rotate: bool,
     only: Option<&str>,
+    manifest: Option<&Path>,
+    cutover: bool,
+    prune: bool,
 ) -> Result<()> {
     if rotate && only.is_none() {
         bail!("clickhouse-sync --rotate requires --project <ch_project_id>");
+    }
+    if cutover && only.is_some() {
+        bail!("clickhouse-sync --cutover replaces the whole document; omit --project");
     }
     let client = clickhouse_client(config);
     turmeric_store::migrate(&client, control)
         .await
         .context("applying the ClickHouse schema")?;
     let projects = control.all_projects().await.context("listing projects")?;
-    let selected: Vec<_> = projects
-        .iter()
+    let selected: Vec<Project> = projects
+        .into_iter()
         .filter(|project| only.is_none_or(|id| project.ch_project_id == id))
         .collect();
     if selected.is_empty() {
@@ -444,34 +492,247 @@ async fn clickhouse_sync(
             only.unwrap_or_default()
         );
     }
+    let mut document = match manifest {
+        Some(path) if path.exists() => match ReaderManifest::load(path) {
+            Ok(document) => document,
+            Err(error) if cutover => {
+                eprintln!(
+                    "replacing the existing reader document because --cutover was requested: \
+                     {error}"
+                );
+                ReaderManifest::empty()
+            }
+            Err(error) => bail!(
+                "{error}; run `turmeric bootstrap clickhouse-sync --cutover --manifest {}` to \
+                 replace every reader credential",
+                path.display()
+            ),
+        },
+        _ => ReaderManifest::empty(),
+    };
+    let replace = rotate || cutover;
+    let published = manifest.is_some();
+    let mut failures = Vec::new();
+    let mut retired: Vec<(Project, RestrictedDescriptor)> = Vec::new();
+    let mut restricted_total = 0usize;
     for project in &selected {
-        let credentials = if rotate {
-            Some(
-                turmeric_chaccess::ensure_project(&client, project)
-                    .await
-                    .with_context(|| format!("rotating project {}", project.ch_project_id))?,
-            )
-        } else {
-            turmeric_chaccess::ensure_project_once(&client, project)
-                .await
-                .with_context(|| format!("provisioning project {}", project.ch_project_id))?
-        };
-        tracing::info!(
-            event = "bootstrap.clickhouse.synced",
-            project_id = %project.id,
-            ch_project_id = %project.ch_project_id,
-            rotated = credentials.is_some(),
-            "ensured ClickHouse read-only user"
-        );
-        if let Some(credentials) = credentials {
-            println!("project_id={}", project.id);
-            println!("ch_project_id={}", project.ch_project_id);
-            println!("clickhouse_user={}", credentials.user);
-            println!("clickhouse_password={}", credentials.password);
+        match sync_project(&client, control, project, replace, published, &document).await {
+            Ok(synced) => {
+                if let Some(credentials) = &synced.project_credentials {
+                    document.set_project(&project.ch_project_id, &credentials.password)?;
+                    if manifest.is_none() {
+                        println!("project_id={}", project.id);
+                        println!("ch_project_id={}", project.ch_project_id);
+                        println!("clickhouse_user={}", credentials.user);
+                        println!("clickhouse_password={}", credentials.password);
+                    }
+                }
+                for (descriptor, password) in &synced.restricted {
+                    document.set_restricted(descriptor, password)?;
+                }
+                restricted_total += synced.restricted.len();
+                if manifest.is_none() {
+                    for (descriptor, credentials) in &synced.new_restricted {
+                        println!("restricted_ch_project_id={}", project.ch_project_id);
+                        println!("restricted_authority_id={}", descriptor.authority_id);
+                        println!(
+                            "restricted_authority_revision={}",
+                            descriptor.authority_revision
+                        );
+                        println!(
+                            "restricted_restriction_digest={}",
+                            descriptor.restriction_digest
+                        );
+                        println!("restricted_schema_revision={}", descriptor.schema_revision);
+                        println!("restricted_user={}", credentials.user);
+                        println!("restricted_password={}", credentials.password);
+                    }
+                }
+                let removed = document.retain_restricted(&project.ch_project_id, &synced.keep);
+                retired.extend(
+                    removed
+                        .into_iter()
+                        .map(|descriptor| (project.clone(), descriptor)),
+                );
+            }
+            Err(error) => {
+                eprintln!("project {}: {error:#}", project.ch_project_id);
+                failures.push(format!("project {}: {error}", project.ch_project_id));
+            }
         }
     }
-    eprintln!("synced {} project(s)", selected.len());
+    if let Some(path) = manifest {
+        document
+            .write(path)
+            .with_context(|| format!("writing {}", path.display()))?;
+    }
+    if prune {
+        let kept: BTreeSet<(String, String)> = selected
+            .iter()
+            .flat_map(|project| {
+                document
+                    .restricted_descriptors(&project.ch_project_id)
+                    .into_iter()
+                    .map(|descriptor| (project.ch_project_id.clone(), descriptor.user))
+            })
+            .collect();
+        for (project, descriptor) in retired {
+            if kept.contains(&(project.ch_project_id.clone(), descriptor.user.clone())) {
+                continue;
+            }
+            if let Err(error) =
+                deprovision_restricted_descriptor(&client, &project, &descriptor).await
+            {
+                eprintln!("retiring restricted surface {}: {error:#}", descriptor.user);
+                failures.push(format!(
+                    "retiring restricted surface {}: {error}",
+                    descriptor.user
+                ));
+            }
+        }
+    }
+    if let Some(path) = manifest {
+        eprintln!(
+            "wrote {}: {} project reader(s), {} restricted credential(s)",
+            path.display(),
+            document.len(),
+            document.restricted_len()
+        );
+    } else {
+        eprintln!(
+            "synced {} project(s), {} restricted credential(s)",
+            selected.len(),
+            restricted_total
+        );
+    }
+    if !failures.is_empty() {
+        bail!(
+            "clickhouse-sync failed for {} step(s): {}",
+            failures.len(),
+            failures.join("; ")
+        );
+    }
     Ok(())
+}
+
+struct ProjectSync {
+    project_credentials: Option<Credentials>,
+    restricted: Vec<(RestrictedDescriptor, String)>,
+    new_restricted: Vec<(RestrictedDescriptor, Credentials)>,
+    keep: BTreeSet<String>,
+}
+
+/// Provisions one project's reader and every distinct restricted surface in
+/// its current access contexts. The returned entries are merged only when the
+/// whole project succeeded, so a failed or unready surface never publishes a
+/// partial binding.
+async fn sync_project(
+    admin: &clickhouse::Client,
+    control: &Control,
+    project: &Project,
+    replace: bool,
+    published: bool,
+    document: &ReaderManifest,
+) -> Result<ProjectSync> {
+    let project_credentials = if replace {
+        Some(
+            ensure_project(admin, project)
+                .await
+                .with_context(|| format!("rotating project {}", project.ch_project_id))?,
+        )
+    } else {
+        ensure_project_once(admin, project)
+            .await
+            .with_context(|| format!("provisioning project {}", project.ch_project_id))?
+    };
+    if published
+        && !replace
+        && project_credentials.is_none()
+        && document.project_password(&project.ch_project_id).is_none()
+    {
+        bail!(
+            "the existing project reader for {} has no password in the mounted document; rerun \
+             with --rotate --project {}",
+            project.ch_project_id,
+            project.ch_project_id
+        );
+    }
+
+    let contexts = control
+        .project_access_contexts(project.id)
+        .await
+        .with_context(|| {
+            format!(
+                "resolving effective access contexts for project {}",
+                project.ch_project_id
+            )
+        })?;
+    let mut groups: BTreeMap<String, Vec<&turmeric_query::EffectiveAccess>> = BTreeMap::new();
+    for access in &contexts {
+        let EffectiveScope::Restricted(restrictions) = &access.scope else {
+            continue;
+        };
+        let (surface, _) = restricted_surface_name(&project.ch_project_id, restrictions)?;
+        groups.entry(surface).or_default().push(access);
+    }
+
+    let mut restricted = Vec::new();
+    let mut new_restricted = Vec::new();
+    let mut keep = BTreeSet::new();
+    for (surface, accesses) in groups {
+        let representative = accesses[0];
+        let credentials = if replace {
+            Some(
+                rotate_restricted(admin, project, representative)
+                    .await
+                    .with_context(|| format!("rotating restricted surface {surface}"))?,
+            )
+        } else {
+            ensure_restricted(admin, project, representative)
+                .await
+                .with_context(|| format!("provisioning restricted surface {surface}"))?
+        };
+        let password = match &credentials {
+            Some(credentials) => credentials.password.clone(),
+            None => {
+                match document.restricted_password_for_surface(&project.ch_project_id, &surface) {
+                    Some(password) => password.to_owned(),
+                    None if !published => continue,
+                    None => bail!(
+                        "restricted surface {surface} has an existing credential but the mounted \
+                         document has no password for it; rerun with --rotate --project {}",
+                        project.ch_project_id
+                    ),
+                }
+            }
+        };
+        let mut printed = None;
+        for access in accesses {
+            let Some(descriptor) = restricted_descriptor(admin, project, access)
+                .await
+                .with_context(|| format!("verifying restricted surface {surface}"))?
+            else {
+                bail!(
+                    "restricted surface {surface} is not ready for authority {}",
+                    access.authority.id
+                );
+            };
+            keep.insert(descriptor.authority_id.clone());
+            if printed.is_none() {
+                printed = Some(descriptor.clone());
+            }
+            restricted.push((descriptor, password.clone()));
+        }
+        if let (Some(descriptor), Some(credentials)) = (printed, credentials) {
+            new_restricted.push((descriptor, credentials));
+        }
+    }
+    Ok(ProjectSync {
+        project_credentials,
+        restricted,
+        new_restricted,
+        keep,
+    })
 }
 
 /// Connects to NATS, makes sure the ingest stream exists with the configured

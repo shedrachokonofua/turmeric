@@ -169,7 +169,8 @@ pub struct QueryJob {
 pub struct QueryLease {
     pub job_id: Uuid,
     pub project_id: Uuid,
-    /// 1 for the job's first lease.
+    /// The authenticated actor recorded when the job was enqueued.
+    pub principal: String,
     pub attempt: u32,
     /// ClickHouse `query_id` the executor must send for this attempt.
     pub query_id: String,
@@ -628,6 +629,7 @@ async fn grant_lease(
     Ok(Some(QueryLease {
         job_id,
         project_id,
+        principal: job.principal,
         attempt: job.attempts,
         query_id,
         insight: job.insight,

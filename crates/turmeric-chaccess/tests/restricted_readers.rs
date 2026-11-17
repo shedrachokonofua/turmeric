@@ -177,9 +177,6 @@ async fn drop_sanitizer_columns(admin: &Client) {
     for user in users {
         exec(admin, &format!("DROP USER IF EXISTS `{}`", user.name)).await;
     }
-    exec(admin, "DROP DICTIONARY IF EXISTS turmeric.hidden_keys").await;
-    exec(admin, "DROP TABLE IF EXISTS turmeric.hidden_key_rows").await;
-    exec(admin, "DROP DATABASE IF EXISTS turmeric_internal").await;
     let names: Vec<ColumnName> = admin
         .query(
             "SELECT name FROM system.columns \
@@ -199,6 +196,9 @@ async fn drop_sanitizer_columns(admin: &Client) {
         )
         .await;
     }
+    exec(admin, "DROP DICTIONARY IF EXISTS turmeric.hidden_keys").await;
+    exec(admin, "DROP TABLE IF EXISTS turmeric.hidden_key_rows").await;
+    exec(admin, "DROP DATABASE IF EXISTS turmeric_internal").await;
     let databases: Vec<ColumnName> = admin
         .query("SELECT name FROM system.databases WHERE startsWith(name, 'turmeric_r_')")
         .fetch_all()

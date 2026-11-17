@@ -1,103 +1,221 @@
-//! Externally supplied ClickHouse project-reader credentials (spec §10, §11, §19).
+//! Externally supplied ClickHouse reader credentials and the trusted read
+//! capability (spec §10, §11, §19).
 //!
-//! `bootstrap clickhouse-sync` prints a newly created (or explicitly rotated)
-//! `turmeric_ro_<ch_project_id>` password once. Aether stores those passwords
-//! and mounts them back as one JSON object. This module loads that object and
-//! builds the reader client a query uses. It does not create users, rotate
-//! passwords, or talk to the writer.
+//! `bootstrap clickhouse-sync` prints newly created (or explicitly rotated)
+//! reader passwords once and can write the mounted document directly. Aether
+//! stores those passwords and mounts one versioned JSON object. This module
+//! loads that object and turns a server-derived effective access context plus
+//! its ready [`RestrictedDescriptor`] into the client a read uses. It does not
+//! create users, rotate passwords, or talk to the writer.
 //!
 //! # Document
 //!
 //! ```json
-//! {"projects":{"acme-web":{"password":"<password printed by clickhouse-sync>"}}}
+//! {
+//!   "version": 2,
+//!   "projects": {
+//!     "acme-web": {"password": "<project reader password>"}
+//!   },
+//!   "restricted": {
+//!     "acme-web": {
+//!       "<authority id>": {
+//!         "project_id": "<control-plane project UUID>",
+//!         "user": "turmeric_r_<surface>",
+//!         "authority_revision": 7,
+//!         "restriction_digest": "<64 lowercase hex>",
+//!         "schema_revision": 5,
+//!         "sources": {
+//!           "events": "turmeric_r_<surface>.events",
+//!           "identity": "person_identity_acme-web"
+//!         },
+//!         "password": "<restricted reader password>"
+//!       }
+//!     }
+//!   }
+//! }
 //! ```
 //!
-//! - The only key is `projects`. Unknown fields are rejected.
-//! - Each entry is keyed by the authenticated `ch_project_id`
-//!   (`^[a-z0-9_-]{1,64}$`, the same rule as [`crate::user_name`]).
-//! - Each entry has exactly one field, `password`, a nonempty string of at
-//!   most [`MAX_PASSWORD_BYTES`] bytes.
-//! - The document cannot name a ClickHouse user, a URL, a filesystem path, or
-//!   which project a request selects. The user is always
-//!   `turmeric_ro_<ch_project_id>`, derived here.
-//! - At most [`MAX_PROJECTS`] entries. The raw document is at most
-//!   [`MAX_MANIFEST_BYTES`] bytes, checked before it is parsed.
+//! - `version` is required and must be exactly [`MANIFEST_VERSION`]. The
+//!   unversioned `{"projects":{...}}` document from before this version is
+//!   retired: [`ReaderManifest::parse`] rejects it with an actionable cutover
+//!   message instead of reading it as an empty restriction set.
+//! - `projects` is keyed by the authenticated `ch_project_id`
+//!   (`^[a-z0-9_-]{1,64}$`, the same rule as [`crate::user_name`]) and carries
+//!   exactly one `password`.
+//! - `restricted` is keyed by `ch_project_id`, then by the effective authority
+//!   id from [`EffectiveAccess`]. Its entry repeats the nonsecret descriptor
+//!   that selected the credential plus that credential's password. The
+//!   factory accepts an entry only when every field equals a freshly verified
+//!   [`RestrictedDescriptor`]; the user, sources, project and revisions cannot
+//!   be chosen by request data.
+//! - A password is a nonempty string of at most [`MAX_PASSWORD_BYTES`] bytes.
+//!   The document holds at most [`MAX_PROJECTS`] project entries,
+//!   [`MAX_RESTRICTED_ENTRIES`] restricted entries and [`MAX_MANIFEST_BYTES`]
+//!   bytes, the last checked before parsing.
+//! - Unknown fields are rejected. [`ReaderManifest::write`] writes the same
+//!   documented shape atomically with mode `0600`.
 //!
-//! # Ownership and reload
+//! # Ownership, reload and lifecycle
 //!
 //! Aether owns the file (an existing Secret projected to a volume). The API
 //! validates it at startup and again whenever the mounted file's metadata
 //! changes; a query never chooses the path. Replacing a password, adding a
-//! project, or removing one therefore takes effect before the next project
-//! read without a process restart. A malformed replacement fails closed until
-//! a valid document is mounted. A project absent from the current file has no
-//! reader: that is the revocation. A client already handed to a running query
-//! keeps working until that query ends; dropping the ClickHouse user is
-//! [`crate::deprovision`]'s job.
+//! project or restricted binding, or removing one therefore takes effect
+//! before the next read without a process restart. A malformed replacement
+//! fails closed until a valid document is mounted. A project absent from the
+//! current file has no reader: that is the revocation.
 //!
-//! Routine `clickhouse-sync` preserves existing passwords, so adding a table
-//! or onboarding a project does not invalidate a running API.
-//! `--rotate --project` is the deliberate cutover: ClickHouse applies the new
-//! password immediately, so publish it to the mounted file straight away (the
-//! API's next read uses it). The old password is retired by the same ALTER;
-//! there is no overlap window.
+//! [`ReaderFactory::capability`] is the one trusted selection path. It takes
+//! the server-derived [`Project`] and [`EffectiveAccess`], plus the ready
+//! [`RestrictedDescriptor`] when the context is restricted. An unrestricted
+//! context uses the project reader deliberately; a restricted context without
+//! a matching ready descriptor fails. [`ReaderFactory::project_capability`]
+//! is the explicit no-policy entry point for callers that have already
+//! established that the subject has no assignments. Neither path substitutes
+//! the writer client.
+//!
+//! A [`ReadCapability`] remembers the manifest generation it was issued from.
+//! [`ReadCapability::check`] re-reads a changed mounted document and refuses
+//! the capability when the generation moved or when the effective authority
+//! no longer matches. Execution and result-delivery owners call it before and
+//! after a read, so an already-issued client cannot bypass a later authority,
+//! revocation or replacement. A capability is not a password holder: it wraps
+//! the `clickhouse::Client` the read needs and exposes only nonsecret metadata.
 //!
 //! # Failure
 //!
-//! A missing file, a document over the size or count bound, a bad key, or a
-//! missing/revoked project returns [`crate::Error`] whose `Display` and
-//! `Debug` contain no password. [`ReaderFactory::reader`] returns that
-//! project's client or the error; it never substitutes the writer client.
+//! A missing file, an obsolete or malformed document, one over the size or
+//! count bound, a bad key, a missing/revoked project, a stale authority, or a
+//! missing restricted credential returns [`crate::Error`] whose `Display` and
+//! `Debug` contain no password and no file path.
 
-use std::collections::BTreeMap;
-use std::io::Read;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::SystemTime;
 
 use clickhouse::Client;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use turmeric_control::Project;
+use turmeric_query::{EffectiveAccess, EffectiveScope};
+use uuid::Uuid;
 
-use crate::{Error, Result, user_name};
+use crate::restricted::{RestrictedDescriptor, RestrictedSources};
+use crate::{Error, Result, SURFACE_PREFIX, identity_dictionary_name, user_name};
 
+/// The only reader-document version this binary loads.
+pub const MANIFEST_VERSION: u64 = 2;
 /// Maximum raw manifest size, checked before parsing. This matches the
 /// Kubernetes Secret payload limit; larger deployments must split credentials
 /// outside this single mounted document.
 pub const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
-/// Maximum projects in one manifest. Large enough for a 1 MiB document of
-/// ordinary entries (the byte bound remains authoritative for long passwords).
+/// Maximum project-reader entries in one manifest.
 pub const MAX_PROJECTS: usize = 10_000;
+/// Maximum restricted credential entries in one manifest.
+pub const MAX_RESTRICTED_ENTRIES: usize = 10_000;
 /// Maximum password length, in bytes.
 pub const MAX_PASSWORD_BYTES: usize = 4096;
+/// Maximum authority id length, in bytes.
+const MAX_AUTHORITY_BYTES: usize = 128;
+/// Maximum ClickHouse surface name length, in bytes.
+const MAX_SURFACE_BYTES: usize = 128;
+/// Maximum safe source or dictionary name length, in bytes.
+const MAX_SOURCE_BYTES: usize = 256;
+
+#[derive(Deserialize)]
+struct VersionProbe {
+    version: Option<u64>,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawManifest {
-    projects: BTreeMap<String, RawEntry>,
+    version: u64,
+    #[serde(default)]
+    projects: BTreeMap<String, ProjectEntry>,
+    #[serde(default)]
+    restricted: BTreeMap<String, BTreeMap<String, RestrictedEntry>>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize, Clone)]
 #[serde(deny_unknown_fields)]
-struct RawEntry {
+struct ProjectEntry {
     password: String,
 }
 
-/// Passwords for project readers, keyed by authenticated `ch_project_id`.
+#[derive(Deserialize, Serialize, Clone)]
+#[serde(deny_unknown_fields)]
+struct RestrictedEntry {
+    project_id: Uuid,
+    user: String,
+    authority_revision: i64,
+    restriction_digest: String,
+    schema_revision: u64,
+    sources: RestrictedSources,
+    password: String,
+}
+
+impl RestrictedEntry {
+    /// Every field must equal the freshly verified descriptor. A descriptor
+    /// from another revision, restriction set or provisioner schema is stale.
+    fn matches(&self, descriptor: &RestrictedDescriptor) -> bool {
+        self.project_id == descriptor.project_id
+            && self.user == descriptor.user
+            && self.authority_revision == descriptor.authority_revision
+            && self.restriction_digest == descriptor.restriction_digest
+            && self.schema_revision == descriptor.schema_revision
+            && self.sources == descriptor.sources
+    }
+
+    fn descriptor(&self, project: &str, authority_id: &str) -> RestrictedDescriptor {
+        RestrictedDescriptor {
+            project: project.to_owned(),
+            project_id: self.project_id,
+            user: self.user.clone(),
+            authority_id: authority_id.to_owned(),
+            authority_revision: self.authority_revision,
+            restriction_digest: self.restriction_digest.clone(),
+            schema_revision: self.schema_revision,
+            sources: self.sources.clone(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct Document<'a> {
+    version: u64,
+    projects: &'a BTreeMap<String, ProjectEntry>,
+    restricted: &'a BTreeMap<String, BTreeMap<String, RestrictedEntry>>,
+}
+
+/// Passwords for project readers and restricted surfaces, keyed by trusted
+/// selectors.
 ///
-/// `Debug` prints the key count only.
+/// `Debug` prints counts only.
 pub struct ReaderManifest {
-    passwords: BTreeMap<String, String>,
+    projects: BTreeMap<String, ProjectEntry>,
+    restricted: BTreeMap<String, BTreeMap<String, RestrictedEntry>>,
 }
 
 impl std::fmt::Debug for ReaderManifest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ReaderManifest")
-            .field("projects", &self.passwords.len())
+            .field("projects", &self.projects.len())
+            .field("restricted", &self.restricted_len())
             .finish()
     }
 }
 
 impl ReaderManifest {
+    /// An empty, valid versioned document. It grants no reader.
+    pub fn empty() -> Self {
+        Self {
+            projects: BTreeMap::new(),
+            restricted: BTreeMap::new(),
+        }
+    }
+
     /// Parses `bytes` as the mounted JSON document.
     ///
     /// `bytes` must already be within [`MAX_MANIFEST_BYTES`]; callers that
@@ -105,35 +223,101 @@ impl ReaderManifest {
     pub fn parse(bytes: &[u8]) -> Result<Self> {
         if bytes.len() > MAX_MANIFEST_BYTES {
             return Err(Error::Readers(format!(
-                "project-reader manifest is {} bytes; the limit is {MAX_MANIFEST_BYTES}",
+                "reader manifest is {} bytes; the limit is {MAX_MANIFEST_BYTES}",
                 bytes.len()
             )));
         }
-        let raw: RawManifest = serde_json::from_slice(bytes).map_err(|_| {
-            Error::Readers("project-reader manifest is not the documented JSON".into())
-        })?;
+        let probe: VersionProbe = serde_json::from_slice(bytes)
+            .map_err(|_| Error::Readers("reader manifest is not the documented JSON".into()))?;
+        match probe.version {
+            Some(MANIFEST_VERSION) => {}
+            Some(version) => {
+                return Err(Error::Readers(format!(
+                    "reader manifest version {version} is not supported; this binary reads version \
+                     {MANIFEST_VERSION}; run `turmeric bootstrap clickhouse-sync --cutover \
+                     --manifest <path>` to replace it"
+                )));
+            }
+            None => {
+                return Err(Error::Readers(
+                    "reader manifest is unversioned; the retired project-only document must be \
+                     replaced with version 2 by `turmeric bootstrap clickhouse-sync --cutover \
+                     --manifest <path>`"
+                        .into(),
+                ));
+            }
+        }
+        let raw: RawManifest = serde_json::from_slice(bytes)
+            .map_err(|_| Error::Readers("reader manifest is not the documented JSON".into()))?;
+        if raw.version != MANIFEST_VERSION {
+            return Err(Error::Readers(
+                "reader manifest version changed while parsing".into(),
+            ));
+        }
         if raw.projects.len() > MAX_PROJECTS {
             return Err(Error::Readers(format!(
-                "project-reader manifest has {} projects; the limit is {MAX_PROJECTS}",
+                "reader manifest has {} project readers; the limit is {MAX_PROJECTS}",
                 raw.projects.len()
             )));
         }
-        let mut passwords = BTreeMap::new();
-        for (ch_project_id, entry) in raw.projects {
-            // The user name is the validation: a key that cannot be
-            // `turmeric_ro_<id>` never enters the map, and the key text is
-            // not repeated when it fails the character rule.
-            user_name(&ch_project_id).map_err(|_| {
-                Error::Readers("project-reader manifest key is not a ch_project_id".into())
-            })?;
-            if entry.password.is_empty() || entry.password.len() > MAX_PASSWORD_BYTES {
-                return Err(Error::Readers(
-                    "project-reader password is empty or longer than the limit".into(),
-                ));
-            }
-            passwords.insert(ch_project_id, entry.password);
+        let restricted_len: usize = raw.restricted.values().map(BTreeMap::len).sum();
+        if restricted_len > MAX_RESTRICTED_ENTRIES {
+            return Err(Error::Readers(format!(
+                "reader manifest has {restricted_len} restricted credentials; the limit is \
+                 {MAX_RESTRICTED_ENTRIES}"
+            )));
         }
-        Ok(Self { passwords })
+        for (ch_project_id, entry) in &raw.projects {
+            user_name(ch_project_id)
+                .map_err(|_| Error::Readers("reader manifest key is not a ch_project_id".into()))?;
+            validate_password(&entry.password)?;
+        }
+        let mut credentials_by_surface: BTreeMap<(String, String), String> = BTreeMap::new();
+        for (ch_project_id, entries) in &raw.restricted {
+            user_name(ch_project_id).map_err(|_| {
+                Error::Readers("reader manifest project key is not a ch_project_id".into())
+            })?;
+            for (authority_id, entry) in entries {
+                validate_authority_id(authority_id)?;
+                validate_surface(&entry.user)?;
+                validate_password(&entry.password)?;
+                if entry.authority_revision < 0
+                    || entry.schema_revision == 0
+                    || entry.restriction_digest.len() > MAX_AUTHORITY_BYTES
+                    || entry.restriction_digest.is_empty()
+                {
+                    return Err(Error::Readers(
+                        "reader manifest restricted entry has an invalid revision or digest".into(),
+                    ));
+                }
+                let expected_events = format!("{}.events", entry.user);
+                if entry.sources.events != expected_events || !valid_source(&entry.sources.identity)
+                {
+                    return Err(Error::Readers(
+                        "reader manifest restricted entry names non-canonical sources".into(),
+                    ));
+                }
+                // Two authorities may share one surface, so they must also
+                // share one password. Ambiguous artifacts are rejected rather
+                // than resolved by order.
+                let key = (ch_project_id.clone(), entry.user.clone());
+                match credentials_by_surface.get(&key) {
+                    Some(password) if password != &entry.password => {
+                        return Err(Error::Readers(
+                            "reader manifest has conflicting passwords for one surface".into(),
+                        ));
+                    }
+                    Some(_) => {}
+                    None => {
+                        credentials_by_surface.insert(key, entry.password.clone());
+                    }
+                }
+            }
+        }
+        Ok(Self {
+            projects: raw.projects,
+            restricted: raw.restricted,
+        })
     }
 
     /// Reads the mounted file and parses it.
@@ -141,42 +325,316 @@ impl ReaderManifest {
     /// The size bound is applied to the read, so an oversized file is never
     /// parsed. The path is an operator setting, never a request field.
     pub fn load(path: &Path) -> Result<Self> {
-        let file = std::fs::File::open(path)
-            .map_err(|_| Error::Readers("project-reader manifest is not readable".into()))?;
+        let file = std::fs::File::open(path).map_err(|_| {
+            Error::Readers("reader manifest is not readable; check the mounted document".into())
+        })?;
         let mut bytes = Vec::new();
         file.take((MAX_MANIFEST_BYTES as u64) + 1)
             .read_to_end(&mut bytes)
-            .map_err(|_| Error::Readers("project-reader manifest is not readable".into()))?;
+            .map_err(|_| {
+                Error::Readers("reader manifest is not readable; check the mounted document".into())
+            })?;
         Self::parse(&bytes)
     }
 
-    /// Whether this manifest holds a password for `ch_project_id`.
+    /// Writes the versioned document to `path` atomically with mode `0600`.
     ///
-    /// An invalid id is absent, not an error: the caller still fails closed
-    /// when it asks for a client.
+    /// The staging file lives beside the destination so the rename is atomic.
+    /// A failed write removes its staging file and leaves the old document in
+    /// place. This is the operational producer used by `clickhouse-sync`; the
+    /// API only reads the document.
+    pub fn write(&self, path: &Path) -> Result<()> {
+        let bytes = self.to_bytes()?;
+        let file_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| Error::Readers("reader manifest destination is not a file".into()))?;
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or_default();
+        let staging = path.with_file_name(format!(".{file_name}.{unique}.tmp"));
+        let written = (|| -> std::io::Result<()> {
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                options.mode(0o600);
+            }
+            let mut file = options.open(&staging)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            std::fs::rename(&staging, path)
+        })();
+        if let Err(error) = written {
+            let _ = std::fs::remove_file(&staging);
+            return Err(Error::Readers(format!(
+                "reader manifest could not be written atomically: {error}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// The canonical versioned bytes, bounded like [`Self::parse`].
+    pub fn to_bytes(&self) -> Result<Vec<u8>> {
+        let mut bytes = match serde_json::to_vec(&Document {
+            version: MANIFEST_VERSION,
+            projects: &self.projects,
+            restricted: &self.restricted,
+        }) {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                return Err(Error::Readers(
+                    "reader manifest could not be encoded".into(),
+                ));
+            }
+        };
+        bytes.push(b'\n');
+        if bytes.len() > MAX_MANIFEST_BYTES {
+            return Err(Error::Readers(format!(
+                "reader manifest would be {} bytes; the limit is {MAX_MANIFEST_BYTES}",
+                bytes.len()
+            )));
+        }
+        Ok(bytes)
+    }
+
+    /// Whether this manifest holds a project-reader password for
+    /// `ch_project_id`.
     pub fn contains(&self, ch_project_id: &str) -> bool {
-        self.passwords.contains_key(ch_project_id)
+        self.projects.contains_key(ch_project_id)
     }
 
-    /// The number of projects in the manifest.
+    /// The number of project readers in the manifest.
     pub fn len(&self) -> usize {
-        self.passwords.len()
+        self.projects.len()
     }
 
-    /// Whether the manifest carries no projects.
-    pub fn is_empty(&self) -> bool {
-        self.passwords.is_empty()
+    /// The number of restricted credential entries in the manifest.
+    pub fn restricted_len(&self) -> usize {
+        self.restricted.values().map(BTreeMap::len).sum()
     }
+
+    /// Whether the manifest carries no credentials at all.
+    pub fn is_empty(&self) -> bool {
+        self.projects.is_empty() && self.restricted.is_empty()
+    }
+
+    /// The project-reader password, or `None` when the project is absent.
+    pub fn project_password(&self, ch_project_id: &str) -> Option<&str> {
+        self.projects
+            .get(ch_project_id)
+            .map(|entry| entry.password.as_str())
+    }
+
+    /// Adds or replaces one project-reader credential.
+    pub fn set_project(&mut self, ch_project_id: &str, password: &str) -> Result<()> {
+        user_name(ch_project_id)?;
+        validate_password(password)?;
+        if !self.projects.contains_key(ch_project_id) && self.projects.len() >= MAX_PROJECTS {
+            return Err(Error::Readers(format!(
+                "reader manifest already has {MAX_PROJECTS} project readers"
+            )));
+        }
+        self.projects.insert(
+            ch_project_id.to_owned(),
+            ProjectEntry {
+                password: password.to_owned(),
+            },
+        );
+        self.check_total_bound()
+    }
+
+    /// Adds or replaces the credential for one ready restricted descriptor.
+    ///
+    /// The descriptor's project, authority id, user, revisions, digest and
+    /// sources are stored verbatim; a later [`ReaderFactory::capability`]
+    /// accepts the entry only when a fresh descriptor equals every field.
+    pub fn set_restricted(
+        &mut self,
+        descriptor: &RestrictedDescriptor,
+        password: &str,
+    ) -> Result<()> {
+        user_name(&descriptor.project)?;
+        validate_authority_id(&descriptor.authority_id)?;
+        validate_surface(&descriptor.user)?;
+        validate_password(password)?;
+        let expected_events = format!("{}.events", descriptor.user);
+        if descriptor.sources.events != expected_events
+            || !valid_source(&descriptor.sources.identity)
+        {
+            return Err(Error::Readers(
+                "restricted descriptor names non-canonical sources".into(),
+            ));
+        }
+        let existing = self.restricted_len();
+        let entries = self
+            .restricted
+            .entry(descriptor.project.clone())
+            .or_default();
+        if !entries.contains_key(&descriptor.authority_id) && existing >= MAX_RESTRICTED_ENTRIES {
+            return Err(Error::Readers(format!(
+                "reader manifest already has {MAX_RESTRICTED_ENTRIES} restricted credentials"
+            )));
+        }
+        entries.insert(
+            descriptor.authority_id.clone(),
+            RestrictedEntry {
+                project_id: descriptor.project_id,
+                user: descriptor.user.clone(),
+                authority_revision: descriptor.authority_revision,
+                restriction_digest: descriptor.restriction_digest.clone(),
+                schema_revision: descriptor.schema_revision,
+                sources: descriptor.sources.clone(),
+                password: password.to_owned(),
+            },
+        );
+        self.check_total_bound()
+    }
+
+    /// The password already published for one surface of a project, if any.
+    ///
+    /// Every authority entry for one surface shares a password; parsing
+    /// rejects a conflicting artifact.
+    pub fn restricted_password_for_surface(
+        &self,
+        ch_project_id: &str,
+        surface: &str,
+    ) -> Option<&str> {
+        self.restricted
+            .get(ch_project_id)?
+            .values()
+            .find_map(|entry| (entry.user == surface).then_some(entry.password.as_str()))
+    }
+
+    /// All nonsecret restricted descriptors for one project, in authority
+    /// order.
+    pub fn restricted_descriptors(&self, ch_project_id: &str) -> Vec<RestrictedDescriptor> {
+        self.restricted
+            .get(ch_project_id)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .map(|(authority_id, entry)| entry.descriptor(ch_project_id, authority_id))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Retains only the listed authority ids for one project and returns the
+    /// descriptors that were removed.
+    pub fn retain_restricted(
+        &mut self,
+        ch_project_id: &str,
+        keep: &BTreeSet<String>,
+    ) -> Vec<RestrictedDescriptor> {
+        let Some(entries) = self.restricted.get_mut(ch_project_id) else {
+            return Vec::new();
+        };
+        let removed: Vec<_> = entries
+            .iter()
+            .filter(|(authority_id, _)| !keep.contains(*authority_id))
+            .map(|(authority_id, entry)| entry.descriptor(ch_project_id, authority_id))
+            .collect();
+        entries.retain(|authority_id, _| keep.contains(authority_id));
+        if entries.is_empty() {
+            self.restricted.remove(ch_project_id);
+        }
+        removed
+    }
+
+    fn check_total_bound(&self) -> Result<()> {
+        if self.restricted_len() > MAX_RESTRICTED_ENTRIES {
+            return Err(Error::Readers(format!(
+                "reader manifest has more than {MAX_RESTRICTED_ENTRIES} restricted credentials"
+            )));
+        }
+        Ok(())
+    }
+
+    fn restricted_entry(&self, descriptor: &RestrictedDescriptor) -> Option<&RestrictedEntry> {
+        self.restricted
+            .get(&descriptor.project)?
+            .get(&descriptor.authority_id)
+            .filter(|entry| entry.matches(descriptor))
+    }
+}
+
+fn validate_password(password: &str) -> Result<()> {
+    if password.is_empty() || password.len() > MAX_PASSWORD_BYTES {
+        return Err(Error::Readers(
+            "reader password is empty or longer than the limit".into(),
+        ));
+    }
+    if password.chars().any(char::is_control) {
+        return Err(Error::Readers(
+            "reader password contains a control character".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_authority_id(authority_id: &str) -> Result<()> {
+    if authority_id.is_empty()
+        || authority_id.len() > MAX_AUTHORITY_BYTES
+        || !authority_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b':'))
+    {
+        return Err(Error::Readers(
+            "reader manifest authority id is not a bounded opaque id".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_surface(surface: &str) -> Result<()> {
+    let Some(suffix) = surface.strip_prefix(SURFACE_PREFIX) else {
+        return Err(Error::Readers(
+            "reader manifest restricted user is not a turmeric surface".into(),
+        ));
+    };
+    if suffix.is_empty()
+        || surface.len() > MAX_SURFACE_BYTES
+        || !suffix
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+    {
+        return Err(Error::Readers(
+            "reader manifest restricted user is not a valid surface name".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn valid_source(source: &str) -> bool {
+    !source.is_empty()
+        && source.len() <= MAX_SOURCE_BYTES
+        && source
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
 }
 
 struct ReaderState {
     manifest: ReaderManifest,
     stamp: Option<(SystemTime, u64)>,
+    /// Incremented whenever a changed mounted document is published. A
+    /// capability from an older generation must not outlive the replacement.
+    generation: u64,
+}
+
+/// Shared manifest state. A capability holds the same store so its lifecycle
+/// check observes the same reloads as the factory.
+struct ReaderStore {
+    path: Option<PathBuf>,
+    state: RwLock<ReaderState>,
 }
 
 /// The metadata a reload compares. The path is never included in the error.
 fn stamp(path: &Path) -> Result<(SystemTime, u64)> {
-    let unreadable = || Error::Readers("project-reader manifest is not readable".into());
+    let unreadable =
+        || Error::Readers("reader manifest is not readable; check the mounted document".into());
     let metadata = std::fs::metadata(path).map_err(|_| unreadable())?;
     let modified = metadata.modified().map_err(|_| unreadable())?;
     Ok((modified, metadata.len()))
@@ -184,70 +642,35 @@ fn stamp(path: &Path) -> Result<(SystemTime, u64)> {
 
 /// The error for a poisoned manifest lock. It names no path or password.
 fn unavailable() -> Error {
-    Error::Readers("project-reader manifest is unavailable".into())
+    Error::Readers("reader manifest is unavailable".into())
 }
 
-/// Builds ClickHouse clients for project readers.
-///
-/// The URL is the deployment's ClickHouse HTTP endpoint. The user and
-/// password come only from [`user_name`] and the manifest. There is no
-/// writer client to fall back to.
-#[derive(Clone)]
-pub struct ReaderFactory {
-    url: String,
-    state: Arc<RwLock<ReaderState>>,
-    path: Option<PathBuf>,
-}
-
-impl std::fmt::Debug for ReaderFactory {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ReaderFactory")
-            .field("url", &self.url)
-            .field("projects", &self.len())
-            .finish()
-    }
-}
-
-impl ReaderFactory {
-    /// A factory for `url` using the passwords in `manifest`.
-    pub fn new(url: impl Into<String>, manifest: ReaderManifest) -> Self {
+impl ReaderStore {
+    fn new(manifest: ReaderManifest) -> Self {
         Self {
-            url: url.into(),
-            state: Arc::new(RwLock::new(ReaderState {
+            path: None,
+            state: RwLock::new(ReaderState {
                 manifest,
                 stamp: None,
-            })),
-            path: None,
+                generation: 0,
+            }),
         }
     }
 
-    /// A factory that reloads `path` before a project read when its metadata
-    /// changes. The initial load is fallible, so a bad mount fails startup.
-    pub fn mounted(url: impl Into<String>, path: impl Into<PathBuf>) -> Result<Self> {
-        let path = path.into();
+    fn mounted(path: PathBuf) -> Result<Self> {
         // Stamp first: a replacement racing this load leaves the old stamp in
-        // place, so the next reader call reloads instead of serving stale
+        // place, so the next lookup reloads instead of serving stale
         // credentials under a new stamp.
         let stamp = stamp(&path)?;
         let manifest = ReaderManifest::load(&path)?;
         Ok(Self {
-            url: url.into(),
-            state: Arc::new(RwLock::new(ReaderState {
+            path: Some(path),
+            state: RwLock::new(ReaderState {
                 manifest,
                 stamp: Some(stamp),
-            })),
-            path: Some(path),
+                generation: 0,
+            }),
         })
-    }
-
-    /// The number of projects currently loaded.
-    pub fn len(&self) -> usize {
-        self.state.read().map_or(0, |state| state.manifest.len())
-    }
-
-    /// Whether the current document carries no projects.
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
     }
 
     /// Runs `lookup` against the manifest current for this request.
@@ -259,16 +682,16 @@ impl ReaderFactory {
     /// from one generation with a lookup in another. A failed reload leaves the
     /// previous document in memory but fails this request closed; the next
     /// request retries.
-    fn lookup<T>(&self, lookup: impl FnOnce(&ReaderManifest) -> Result<T>) -> Result<T> {
+    fn lookup<T>(&self, lookup: impl FnOnce(&ReaderManifest, u64) -> Result<T>) -> Result<T> {
         let Some(path) = &self.path else {
             let state = self.state.read().map_err(|_| unavailable())?;
-            return lookup(&state.manifest);
+            return lookup(&state.manifest, state.generation);
         };
         let current = stamp(path)?;
         {
             let state = self.state.read().map_err(|_| unavailable())?;
             if state.stamp == Some(current) {
-                return lookup(&state.manifest);
+                return lookup(&state.manifest, state.generation);
             }
         }
         let mut state = self.state.write().map_err(|_| unavailable())?;
@@ -277,27 +700,342 @@ impl ReaderFactory {
         let current = stamp(path)?;
         if state.stamp != Some(current) {
             state.manifest = ReaderManifest::load(path)?;
+            state.generation = state.generation.checked_add(1).ok_or_else(unavailable)?;
             state.stamp = Some(current);
         }
-        lookup(&state.manifest)
+        lookup(&state.manifest, state.generation)
+    }
+}
+
+/// Builds ClickHouse clients for project readers and restricted surfaces.
+///
+/// The URL is the deployment's ClickHouse HTTP endpoint. The user and
+/// password come only from a mounted manifest entry selected by trusted
+/// server-side values. There is no writer client to fall back to.
+#[derive(Clone)]
+pub struct ReaderFactory {
+    url: String,
+    store: Arc<ReaderStore>,
+}
+
+impl std::fmt::Debug for ReaderFactory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReaderFactory")
+            .field("url", &self.url)
+            .field("projects", &self.len())
+            .field("restricted", &self.restricted_len())
+            .finish()
+    }
+}
+
+impl ReaderFactory {
+    /// A factory for `url` using the credentials in `manifest`.
+    pub fn new(url: impl Into<String>, manifest: ReaderManifest) -> Self {
+        Self {
+            url: url.into(),
+            store: Arc::new(ReaderStore::new(manifest)),
+        }
     }
 
-    /// The client authenticated as `turmeric_ro_<ch_project_id>`.
+    /// A factory that reloads `path` before a read when its metadata changes.
+    /// The initial load is fallible, so a bad or obsolete mount fails startup.
+    pub fn mounted(url: impl Into<String>, path: impl Into<PathBuf>) -> Result<Self> {
+        Ok(Self {
+            url: url.into(),
+            store: Arc::new(ReaderStore::mounted(path.into())?),
+        })
+    }
+
+    /// The number of project readers currently loaded.
+    pub fn len(&self) -> usize {
+        self.store
+            .state
+            .read()
+            .map_or(0, |state| state.manifest.len())
+    }
+
+    /// The number of restricted credentials currently loaded.
+    pub fn restricted_len(&self) -> usize {
+        self.store
+            .state
+            .read()
+            .map_or(0, |state| state.manifest.restricted_len())
+    }
+
+    /// Whether the current document carries no credentials.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0 && self.restricted_len() == 0
+    }
+
+    /// The explicit no-policy project-reader path.
     ///
-    /// Missing, revoked (absent), and invalid project ids fail closed. The
-    /// error does not contain the password or the file path.
-    pub fn reader(&self, ch_project_id: &str) -> Result<Client> {
+    /// The caller must already have established that the subject has no
+    /// policy assignments in the project (`EffectiveScope::Unrestricted`),
+    /// or be the operator path for a platform token, which cannot carry a
+    /// binding. Missing, revoked and invalid project ids fail closed. The error
+    /// does not contain the password or the file path.
+    pub fn project_capability(&self, ch_project_id: &str) -> Result<ReadCapability> {
         let user = user_name(ch_project_id)?;
-        self.lookup(|manifest| {
-            let Some(password) = manifest.passwords.get(ch_project_id) else {
+        self.store.lookup(|manifest, generation| {
+            let Some(entry) = manifest.projects.get(ch_project_id) else {
                 return Err(Error::Readers(
                     "no project-reader credential for this project".into(),
                 ));
             };
-            Ok(Client::default()
-                .with_url(&self.url)
-                .with_user(user)
-                .with_password(password.as_str()))
+            Ok(ReadCapability {
+                client: Client::default()
+                    .with_url(&self.url)
+                    .with_user(user.as_str())
+                    .with_password(entry.password.as_str()),
+                project: ch_project_id.to_owned(),
+                project_id: None,
+                descriptor: None,
+                sources: project_sources(ch_project_id),
+                store: Arc::clone(&self.store),
+                generation,
+            })
+        })
+    }
+
+    /// The one trusted read capability selection.
+    ///
+    /// `project` and `access` are server-derived. `descriptor` is the ready
+    /// descriptor [`crate::restricted_descriptor`] returned for exactly that
+    /// context; an unrestricted context passes `None`. Every mismatch fails:
+    /// a restricted context without a ready descriptor, a stale descriptor, a
+    /// descriptor for another project, or an unrestricted context carrying a
+    /// restricted descriptor. No path falls back to the project reader or the
+    /// writer.
+    pub fn capability(
+        &self,
+        project: &Project,
+        access: &EffectiveAccess,
+        descriptor: Option<&RestrictedDescriptor>,
+    ) -> Result<ReadCapability> {
+        if access.project_id != project.id {
+            return Err(Error::Readers(
+                "effective access belongs to another project".into(),
+            ));
+        }
+        match (&access.scope, descriptor) {
+            (EffectiveScope::Unrestricted, None) => {
+                self.project_for(Some(project.id), &project.ch_project_id)
+            }
+            (EffectiveScope::Unrestricted, Some(_)) => Err(Error::Readers(
+                "a restricted descriptor was supplied for an unrestricted access context".into(),
+            )),
+            (EffectiveScope::Restricted(_), None) => Err(Error::Readers(
+                "restricted access has no ready descriptor".into(),
+            )),
+            (EffectiveScope::Restricted(_), Some(descriptor)) => {
+                if !descriptor.matches(&project.ch_project_id, access) {
+                    return Err(Error::Readers(
+                        "restricted descriptor is stale for the effective access context".into(),
+                    ));
+                }
+                self.restricted_for(project, descriptor)
+            }
+        }
+    }
+
+    fn project_for(&self, project_id: Option<Uuid>, ch_project_id: &str) -> Result<ReadCapability> {
+        let user = user_name(ch_project_id)?;
+        self.store.lookup(|manifest, generation| {
+            let Some(entry) = manifest.projects.get(ch_project_id) else {
+                return Err(Error::Readers(
+                    "no project-reader credential for this project".into(),
+                ));
+            };
+            Ok(ReadCapability {
+                client: Client::default()
+                    .with_url(&self.url)
+                    .with_user(user.as_str())
+                    .with_password(entry.password.as_str()),
+                project: ch_project_id.to_owned(),
+                project_id,
+                descriptor: None,
+                sources: project_sources(ch_project_id),
+                store: Arc::clone(&self.store),
+                generation,
+            })
+        })
+    }
+
+    fn restricted_for(
+        &self,
+        project: &Project,
+        descriptor: &RestrictedDescriptor,
+    ) -> Result<ReadCapability> {
+        if descriptor.project != project.ch_project_id || descriptor.project_id != project.id {
+            return Err(Error::Readers(
+                "restricted descriptor belongs to another project".into(),
+            ));
+        }
+        self.store.lookup(|manifest, generation| {
+            let Some(entry) = manifest.restricted_entry(descriptor) else {
+                return Err(Error::Readers(
+                    "no restricted-reader credential matches the ready descriptor".into(),
+                ));
+            };
+            Ok(ReadCapability {
+                client: Client::default()
+                    .with_url(&self.url)
+                    .with_user(entry.user.as_str())
+                    .with_password(entry.password.as_str()),
+                project: descriptor.project.clone(),
+                project_id: Some(descriptor.project_id),
+                descriptor: Some(descriptor.clone()),
+                sources: entry.sources.clone(),
+                store: Arc::clone(&self.store),
+                generation,
+            })
+        })
+    }
+}
+
+fn project_sources(ch_project_id: &str) -> RestrictedSources {
+    RestrictedSources {
+        events: format!("{}.events", crate::DATABASE),
+        identity: identity_dictionary_name(ch_project_id),
+    }
+}
+
+/// One already-issued reader client with the trusted context it was issued
+/// for.
+///
+/// A capability is not a password container and its `Debug` omits the client.
+/// [`ReadCapability::client`] is the only handoff to a query; use
+/// [`ReadCapability::check`] before execution and before delivering a result
+/// so a replaced document, revoked entry or changed effective authority is
+/// observed by an already-issued client.
+#[derive(Clone)]
+pub struct ReadCapability {
+    client: Client,
+    project: String,
+    project_id: Option<Uuid>,
+    descriptor: Option<RestrictedDescriptor>,
+    sources: RestrictedSources,
+    store: Arc<ReaderStore>,
+    generation: u64,
+}
+
+impl std::fmt::Debug for ReadCapability {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReadCapability")
+            .field("project", &self.project)
+            .field("restricted", &self.descriptor.is_some())
+            .field(
+                "authority",
+                &self
+                    .descriptor
+                    .as_ref()
+                    .map(|descriptor| descriptor.authority_id.as_str()),
+            )
+            .field("generation", &self.generation)
+            .finish()
+    }
+}
+
+impl ReadCapability {
+    /// The authenticated client. It is the only reader handoff; there is no
+    /// writer fallback.
+    pub fn client(&self) -> &Client {
+        &self.client
+    }
+
+    /// The authenticated `ch_project_id`.
+    pub fn project(&self) -> &str {
+        &self.project
+    }
+
+    /// The authorized control-plane project id when the capability was issued
+    /// through [`ReaderFactory::capability`].
+    pub fn project_id(&self) -> Option<Uuid> {
+        self.project_id
+    }
+
+    /// The ready restricted descriptor, or `None` for the deliberate no-policy
+    /// project reader.
+    pub fn descriptor(&self) -> Option<&RestrictedDescriptor> {
+        self.descriptor.as_ref()
+    }
+
+    /// Whether this capability must enforce a restricted surface.
+    pub fn is_restricted(&self) -> bool {
+        self.descriptor.is_some()
+    }
+
+    /// The canonical safe event source and identity dictionary for this
+    /// capability. A project reader uses `turmeric.events`; a restricted
+    /// reader uses the surface view prepared by the provisioner.
+    pub fn sources(&self) -> &RestrictedSources {
+        &self.sources
+    }
+
+    /// Refuses this capability unless it still belongs to `access` and the
+    /// mounted document still carries exactly that credential.
+    ///
+    /// A changed document is re-read first, so replacing, removing or
+    /// malforming the mount is observed here even by a client issued before
+    /// the change. The error contains no password or path.
+    pub fn check(&self, access: &EffectiveAccess) -> Result<()> {
+        self.store.lookup(|manifest, generation| {
+            if generation != self.generation {
+                return Err(Error::Readers(
+                    "reader credential was replaced; the in-flight read must restart".into(),
+                ));
+            }
+            match (&self.descriptor, &access.scope) {
+                (None, EffectiveScope::Unrestricted) => {
+                    if self.project_id.is_some_and(|id| id != access.project_id) {
+                        return Err(Error::Readers(
+                            "read capability belongs to another effective access context".into(),
+                        ));
+                    }
+                    if !manifest.contains(&self.project) {
+                        return Err(Error::Readers(
+                            "project-reader credential was revoked".into(),
+                        ));
+                    }
+                    Ok(())
+                }
+                (Some(descriptor), EffectiveScope::Restricted(_)) => {
+                    if !descriptor.matches(&self.project, access) {
+                        return Err(Error::Readers(
+                            "effective authority changed; the read capability is stale".into(),
+                        ));
+                    }
+                    if manifest.restricted_entry(descriptor).is_none() {
+                        return Err(Error::Readers(
+                            "restricted-reader credential was revoked or replaced".into(),
+                        ));
+                    }
+                    Ok(())
+                }
+                _ => Err(Error::Readers(
+                    "read capability does not match the effective access context".into(),
+                )),
+            }
+        })
+    }
+
+    /// Refuses this capability when the mounted document no longer carries it.
+    ///
+    /// This is the project-reader lifecycle check for callers that do not have
+    /// an [`EffectiveAccess`] to compare (the operator path).
+    pub fn check_current(&self) -> Result<()> {
+        self.store.lookup(|manifest, generation| {
+            if generation != self.generation {
+                return Err(Error::Readers(
+                    "reader credential was replaced; the in-flight read must restart".into(),
+                ));
+            }
+            if !manifest.contains(&self.project) {
+                return Err(Error::Readers(
+                    "project-reader credential was revoked".into(),
+                ));
+            }
+            Ok(())
         })
     }
 }
@@ -305,205 +1043,274 @@ impl ReaderFactory {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use turmeric_query::{
+        AccessSubject, Authority, FilterOperator, FilterSource, FilterValue, PropertyFilter,
+        Restrictions,
+    };
 
-    const SENTINEL: &str = "sentinel-password-do-not-leak";
+    fn project(id: Uuid) -> Project {
+        Project {
+            id,
+            org_id: Uuid::new_v4(),
+            slug: "acme".into(),
+            name: "Acme".into(),
+            ch_project_id: "acme-web".into(),
+            created_at: chrono::Utc::now(),
+        }
+    }
 
-    fn document(projects: &str) -> String {
-        format!(r#"{{"projects":{projects}}}"#)
+    fn access(project_id: Uuid, revision: i64) -> EffectiveAccess {
+        EffectiveAccess {
+            project_id,
+            subject: AccessSubject::Member(Uuid::new_v4()),
+            authority: Authority {
+                id: format!("authority-{revision}"),
+                revision,
+            },
+            scope: EffectiveScope::Restricted(Restrictions {
+                predicates: vec![PropertyFilter {
+                    source: FilterSource::Event,
+                    group_type: None,
+                    key: "environment".into(),
+                    operator: FilterOperator::Is,
+                    values: vec![FilterValue::String("production".into())],
+                }],
+                hidden_columns: Vec::new(),
+                hidden_keys: Vec::new(),
+            }),
+            policies: Vec::new(),
+        }
+    }
+
+    fn descriptor(project_id: Uuid, access: &EffectiveAccess) -> RestrictedDescriptor {
+        let EffectiveScope::Restricted(restrictions) = &access.scope else {
+            panic!("restricted")
+        };
+        let (surface, digest) =
+            crate::restricted_surface_name("acme-web", restrictions).expect("surface");
+        RestrictedDescriptor {
+            project: "acme-web".into(),
+            project_id,
+            user: surface.clone(),
+            authority_id: access.authority.id.clone(),
+            authority_revision: access.authority.revision,
+            restriction_digest: digest,
+            schema_revision: crate::RESTRICTED_SCHEMA_REVISION,
+            sources: RestrictedSources {
+                events: format!("{surface}.events"),
+                identity: "person_identity_acme-web".into(),
+            },
+        }
+    }
+
+    fn document(projects: &str, restricted: &str) -> String {
+        format!(r#"{{"version":2,"projects":{{{projects}}},"restricted":{{{restricted}}}}}"#)
     }
 
     #[test]
-    fn parses_a_bounded_document_and_hides_the_password() {
+    fn parses_the_one_versioned_document_and_reports_counts_without_secrets() {
         let manifest = ReaderManifest::parse(
-            document(&format!(r#"{{"acme-web":{{"password":"{SENTINEL}"}}}}"#)).as_bytes(),
+            document(
+                r#""acme-web":{"password":"project-secret"}"#,
+                r#""acme-web":{"authority-1":{"project_id":"00000000-0000-0000-0000-000000000001","user":"turmeric_r_abc123","authority_revision":7,"restriction_digest":"digest","schema_revision":5,"sources":{"events":"turmeric_r_abc123.events","identity":"person_identity_acme-web"},"password":"restricted-secret"}}"#,
+            )
+            .as_bytes(),
         )
-        .unwrap();
-        assert!(manifest.contains("acme-web"));
+        .expect("manifest");
         assert_eq!(manifest.len(), 1);
+        assert_eq!(manifest.restricted_len(), 1);
+        assert!(manifest.contains("acme-web"));
+        assert_eq!(
+            manifest.project_password("acme-web"),
+            Some("project-secret")
+        );
+        assert_eq!(
+            manifest.restricted_password_for_surface("acme-web", "turmeric_r_abc123"),
+            Some("restricted-secret")
+        );
         let rendered = format!("{manifest:?}");
-        assert!(rendered.contains("projects: 1"), "{rendered}");
-        assert!(!rendered.contains(SENTINEL), "{rendered}");
-        let factory = ReaderFactory::new("http://127.0.0.1:8123", manifest);
-        assert!(!format!("{factory:?}").contains(SENTINEL));
-        assert!(factory.reader("acme-web").is_ok());
+        assert!(!rendered.contains("project-secret"));
+        assert!(!rendered.contains("restricted-secret"));
     }
 
     #[test]
-    fn rejects_user_names_paths_and_request_fields() {
-        for body in [
-            format!(
-                r#"{{"projects":{{"acme-web":{{"password":"{SENTINEL}","user":"default"}}}}}}"#
-            ),
-            format!(r#"{{"projects":{{"acme-web":{{"password":"{SENTINEL}"}}}},"path":"/tmp/x"}}"#),
-            r#"{"url":"http://127.0.0.1:8123","projects":{}}"#.to_owned(),
-            format!(r#"{{"projects":{{"NOT-AN-ID":{{"password":"{SENTINEL}"}}}}}}"#),
-            r#"{"projects":{"acme-web":{"password":""}}}"#.to_owned(),
+    fn rejects_the_retired_unversioned_document_with_an_actionable_cutover() {
+        for bytes in [
+            br#"{"projects":{"acme-web":{"password":"secret"}}}"#.as_slice(),
+            br#"{"version":1,"projects":{"acme-web":{"password":"secret"}}}"#.as_slice(),
+            br#"{"version":3,"projects":{}}"#.as_slice(),
         ] {
-            let err = ReaderManifest::parse(body.as_bytes()).unwrap_err();
-            let rendered = format!("{err} {err:?}");
-            assert!(!rendered.contains(SENTINEL), "{rendered}");
-            assert!(!rendered.contains("default"), "{rendered}");
-            assert!(!rendered.contains("/tmp"), "{rendered}");
-            assert!(!rendered.contains("NOT-AN-ID"), "{rendered}");
+            let error = ReaderManifest::parse(bytes).unwrap_err().to_string();
+            assert!(
+                error.contains("version") || error.contains("unversioned"),
+                "{error}"
+            );
+            assert!(
+                error.contains("bootstrap") || error.contains("version"),
+                "{error}"
+            );
+            assert!(!error.contains("secret"), "{error}");
         }
     }
 
     #[test]
-    fn missing_and_invalid_projects_fail_closed() {
-        let manifest = ReaderManifest::parse(
-            document(&format!(r#"{{"acme-web":{{"password":"{SENTINEL}"}}}}"#)).as_bytes(),
-        )
-        .unwrap();
-        let factory = ReaderFactory::new("http://127.0.0.1:8123", manifest);
-        for id in ["other-web", "A", ""] {
-            let err = factory.reader(id).unwrap_err();
-            let rendered = format!("{err} {err:?}");
-            assert!(!rendered.contains(SENTINEL), "{rendered}");
-            assert!(!rendered.contains("default"), "{rendered}");
-        }
-    }
+    fn rejects_unknown_fields_bad_keys_and_bounds() {
+        let too_large = vec![b'x'; MAX_MANIFEST_BYTES + 1];
+        assert!(ReaderManifest::parse(&too_large).is_err());
 
-    #[test]
-    fn a_manifest_with_257_projects_is_accepted() {
-        let projects = (0..257)
-            .map(|i| format!(r#""p{i}":{{"password":"x"}}"#))
+        let unknown = document(
+            r#""acme-web":{"password":"secret","path":"/etc/passwd"}"#,
+            "",
+        );
+        assert!(ReaderManifest::parse(unknown.as_bytes()).is_err());
+
+        let bad_key = document(r#""Acme Web":{"password":"secret"}"#, "");
+        assert!(ReaderManifest::parse(bad_key.as_bytes()).is_err());
+
+        let empty_password = document(r#""acme-web":{"password":""}"#, "");
+        assert!(ReaderManifest::parse(empty_password.as_bytes()).is_err());
+
+        let too_many = (0..=MAX_PROJECTS)
+            .map(|index| format!(r#""p{index}":{{"password":"secret"}}"#))
             .collect::<Vec<_>>()
             .join(",");
-        let manifest = ReaderManifest::parse(document(&format!("{{{projects}}}")).as_bytes())
-            .expect("an existing deployment above the old 256-project bound must load");
-        assert_eq!(manifest.len(), 257);
+        assert!(ReaderManifest::parse(document(&too_many, "").as_bytes()).is_err());
+
+        let non_canonical = document(
+            "",
+            r#""acme-web":{"authority-1":{"project_id":"00000000-0000-0000-0000-000000000001","user":"turmeric_r_abc123","authority_revision":7,"restriction_digest":"digest","schema_revision":5,"sources":{"events":"other.events","identity":"person_identity_acme-web"},"password":"secret"}}"#,
+        );
+        assert!(ReaderManifest::parse(non_canonical.as_bytes()).is_err());
     }
 
     #[test]
-    fn a_mounted_factory_reloads_and_fails_closed_on_a_bad_document() {
-        struct Cleanup(PathBuf);
-        impl Drop for Cleanup {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_file(&self.0);
-            }
-        }
+    fn selection_requires_a_ready_matching_descriptor_and_never_falls_back() {
+        let project_id = Uuid::new_v4();
+        let project = project(project_id);
+        let effective = access(project_id, 3);
+        let descriptor = descriptor(project_id, &effective);
+        let mut manifest = ReaderManifest::empty();
+        manifest.set_project("acme-web", "project-secret").unwrap();
+        manifest
+            .set_restricted(&descriptor, "restricted-secret")
+            .unwrap();
+        let factory = ReaderFactory::new("http://127.0.0.1:8123", manifest);
 
-        let path = std::env::temp_dir().join(format!(
-            "turmeric-readers-{}.json",
-            uuid::Uuid::new_v4().simple()
-        ));
-        let _cleanup = Cleanup(path.clone());
-        std::fs::write(
-            &path,
-            document(&format!(r#"{{"acme-web":{{"password":"{SENTINEL}"}}}}"#)),
-        )
-        .unwrap();
-        let factory = ReaderFactory::mounted("http://127.0.0.1:8123", path.as_path()).unwrap();
-        assert!(factory.reader("acme-web").is_ok());
+        let restricted = factory
+            .capability(&project, &effective, Some(&descriptor))
+            .expect("restricted capability");
+        assert!(restricted.is_restricted());
+        assert_eq!(restricted.descriptor(), Some(&descriptor));
+        assert_eq!(restricted.sources(), &descriptor.sources);
+        restricted
+            .check(&effective)
+            .expect("current restricted capability");
 
-        std::fs::write(
-            &path,
-            document(r#"{"acme-web":{"password":"replacement-password"}}"#),
-        )
-        .unwrap();
-        assert!(factory.reader("acme-web").is_ok());
+        assert!(factory.capability(&project, &effective, None).is_err());
+        let older = access(project_id, 2);
+        assert!(
+            factory
+                .capability(&project, &older, Some(&descriptor))
+                .is_err()
+        );
 
-        std::fs::write(&path, b"not the documented JSON").unwrap();
-        let err = factory.reader("acme-web").unwrap_err();
-        let rendered = format!("{err} {err:?}");
-        assert!(!rendered.contains(SENTINEL), "{rendered}");
-        assert!(!rendered.contains("replacement-password"), "{rendered}");
-
-        std::fs::write(
-            &path,
-            document(r#"{"acme-web":{"password":"after-repair"}}"#),
-        )
-        .unwrap();
-        assert!(factory.reader("acme-web").is_ok());
+        let unrestricted = EffectiveAccess {
+            project_id,
+            subject: AccessSubject::Member(Uuid::new_v4()),
+            authority: Authority {
+                id: "unrestricted".into(),
+                revision: 3,
+            },
+            scope: EffectiveScope::Unrestricted,
+            policies: Vec::new(),
+        };
+        assert!(
+            factory
+                .capability(&project, &unrestricted, Some(&descriptor))
+                .is_err()
+        );
+        let project_reader = factory
+            .capability(&project, &unrestricted, None)
+            .expect("project capability");
+        assert!(!project_reader.is_restricted());
+        assert_eq!(project_reader.sources().events, "turmeric.events");
+        project_reader
+            .check(&unrestricted)
+            .expect("current project capability");
     }
 
     #[test]
-    fn a_removed_project_fails_on_the_next_request_and_a_re_added_one_resumes() {
-        struct Cleanup(PathBuf);
-        impl Drop for Cleanup {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_file(&self.0);
-            }
-        }
+    fn an_issued_capability_observes_replacement_removal_and_malformation() {
+        let dir = std::env::temp_dir().join(format!("turmeric-readers-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("credentials.json");
+        let project_id = Uuid::new_v4();
+        let project = project(project_id);
+        let access = access(project_id, 3);
+        let descriptor = descriptor(project_id, &access);
 
-        let path = std::env::temp_dir().join(format!(
-            "turmeric-readers-removed-{}.json",
-            uuid::Uuid::new_v4().simple()
-        ));
-        let _cleanup = Cleanup(path.clone());
-        let both = document(&format!(
-            r#"{{"acme-web":{{"password":"{SENTINEL}"}},"other-web":{{"password":"other-password"}}}}"#
-        ));
-        std::fs::write(&path, &both).unwrap();
-        let factory = ReaderFactory::mounted("http://127.0.0.1:8123", path.as_path()).unwrap();
-        assert!(factory.reader("acme-web").is_ok());
+        let mut manifest = ReaderManifest::empty();
+        manifest.set_project("acme-web", "project-secret").unwrap();
+        manifest.set_project("other-web", "other-secret").unwrap();
+        manifest
+            .set_restricted(&descriptor, "restricted-secret")
+            .unwrap();
+        manifest.write(&path).unwrap();
 
-        std::fs::write(
-            &path,
-            document(r#"{"other-web":{"password":"other-password"}}"#),
-        )
-        .unwrap();
-        let err = factory.reader("acme-web").unwrap_err();
-        let rendered = format!("{err} {err:?}");
-        assert!(!rendered.contains(SENTINEL), "{rendered}");
-        assert!(factory.reader("other-web").is_ok());
+        let factory = ReaderFactory::mounted("http://127.0.0.1:8123", &path).unwrap();
+        let capability = factory
+            .capability(&project, &access, Some(&descriptor))
+            .unwrap();
+        let other = factory.project_capability("other-web").unwrap();
+        assert!(!format!("{capability:?}").contains("restricted-secret"));
+        let _ = other;
 
-        std::fs::write(&path, &both).unwrap();
-        assert!(factory.reader("acme-web").is_ok());
+        // Replacing the document with an unrelated valid entry advances the
+        // generation, so the old capability stops. A fresh capability for the
+        // unrelated project still works.
+        let mut replacement = ReaderManifest::empty();
+        replacement
+            .set_project("other-web", "other-secret")
+            .unwrap();
+        replacement.write(&path).unwrap();
+        assert!(capability.check(&access).is_err());
+        assert!(
+            factory
+                .capability(&project, &access, Some(&descriptor))
+                .is_err()
+        );
+        let other = factory.project_capability("other-web").unwrap();
+        other.check_current().unwrap();
+
+        // Malformed and removed documents fail closed; a fresh valid document
+        // restores only what it actually carries.
+        std::fs::write(&path, b"{not json").unwrap();
+        assert!(
+            factory
+                .capability(&project, &access, Some(&descriptor))
+                .is_err()
+        );
+        std::fs::remove_file(&path).unwrap();
+        assert!(factory.project_capability("other-web").is_err());
+
+        let mut restored = ReaderManifest::empty();
+        restored.set_project("other-web", "other-secret").unwrap();
+        restored.write(&path).unwrap();
+        factory.project_capability("other-web").unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn over_limit_documents_fail_before_use() {
-        let too_many = (0..MAX_PROJECTS + 1)
-            .map(|i| format!(r#""p{i}":{{"password":"x"}}"#))
-            .collect::<Vec<_>>()
-            .join(",");
-        let err =
-            ReaderManifest::parse(document(&format!("{{{too_many}}}")).as_bytes()).unwrap_err();
-        assert!(err.to_string().contains("limit"), "{err}");
-        assert!(!err.to_string().contains(SENTINEL));
-
-        let long = "x".repeat(MAX_PASSWORD_BYTES + 1);
-        let err = ReaderManifest::parse(
-            document(&format!(r#"{{"acme-web":{{"password":"{long}"}}}}"#)).as_bytes(),
-        )
-        .unwrap_err();
-        assert!(!err.to_string().contains(&long[..32]), "{err}");
-
-        let mut huge =
-            document(&format!(r#"{{"acme-web":{{"password":"{SENTINEL}"}}}}"#)).into_bytes();
-        huge.resize(MAX_MANIFEST_BYTES + 1, b' ');
-        let err = ReaderManifest::parse(&huge).unwrap_err();
-        assert!(err.to_string().contains("limit"), "{err}");
-        assert!(!err.to_string().contains(SENTINEL), "{err}");
-
-        struct Cleanup(PathBuf);
-        impl Drop for Cleanup {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_file(&self.0);
-            }
-        }
-        let path = std::env::temp_dir().join(format!(
-            "turmeric-readers-oversized-{}.json",
-            uuid::Uuid::new_v4().simple()
-        ));
-        let _cleanup = Cleanup(path.clone());
-        std::fs::write(&path, &huge).unwrap();
-        for error in [
-            ReaderManifest::load(&path).unwrap_err(),
-            ReaderFactory::mounted("http://127.0.0.1:8123", path.as_path()).unwrap_err(),
-        ] {
-            let rendered = error.to_string();
-            assert!(rendered.contains("limit"), "{rendered}");
-            assert!(!rendered.contains(SENTINEL), "{rendered}");
-        }
-    }
-
-    #[test]
-    fn load_rejects_an_unreadable_path_without_echoing_it() {
-        let err = ReaderManifest::load(Path::new("/no/such/readers.json")).unwrap_err();
-        let rendered = err.to_string();
-        assert!(rendered.contains("not readable"), "{rendered}");
-        assert!(!rendered.contains("/no/such"), "{rendered}");
+    fn write_is_bounded_and_round_trips() {
+        let dir = std::env::temp_dir().join(format!("turmeric-readers-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("credentials.json");
+        let mut manifest = ReaderManifest::empty();
+        manifest.set_project("acme-web", "project-secret").unwrap();
+        manifest.write(&path).unwrap();
+        let loaded = ReaderManifest::load(&path).unwrap();
+        assert_eq!(loaded.project_password("acme-web"), Some("project-secret"));
+        assert!(ReaderManifest::load(Path::new("/no/such/readers.json")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

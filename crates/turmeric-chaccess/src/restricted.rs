@@ -162,7 +162,7 @@ const PERSON_PASS_LIFETIME_MAX: u64 = 120;
 /// Canonical safe logical source and identity names for one surface. The
 /// compiler swaps only the table and dictionary names into otherwise unchanged
 /// compiled SQL.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RestrictedSources {
     /// The event projection: `<surface>.events`.
     pub events: String,
@@ -177,7 +177,7 @@ pub struct RestrictedSources {
 /// it was provisioned for, the restriction digest, the applied provisioner
 /// schema revision, the canonical source/identity mapping and the credential
 /// selector (the ClickHouse user). It never carries a password.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RestrictedDescriptor {
     /// The authenticated project's `ch_project_id`.
     pub project: String,
@@ -1688,6 +1688,30 @@ pub async fn ensure_restricted_with_limits(
     access: &EffectiveAccess,
     limits: Limits,
 ) -> Result<Option<Credentials>> {
+    ensure_restricted_impl(admin, project, access, limits, false).await
+}
+
+/// Replaces one restricted surface's password after re-asserting every
+/// enforcement object. The new credential is returned exactly once; a failure
+/// before that point leaves the surface unready and the caller must rotate
+/// again. Routine [`ensure_restricted`] never calls this.
+pub async fn rotate_restricted(
+    admin: &Client,
+    project: &Project,
+    access: &EffectiveAccess,
+) -> Result<Credentials> {
+    ensure_restricted_impl(admin, project, access, Limits::default(), true)
+        .await?
+        .ok_or_else(|| Error::Readers("restricted surface rotation produced no credential".into()))
+}
+
+async fn ensure_restricted_impl(
+    admin: &Client,
+    project: &Project,
+    access: &EffectiveAccess,
+    limits: Limits,
+    rotate: bool,
+) -> Result<Option<Credentials>> {
     if access.project_id != project.id {
         return Err(Error::UnsupportedRestriction(
             "effective access belongs to another project".to_owned(),
@@ -1707,7 +1731,7 @@ pub async fn ensure_restricted_with_limits(
     if created {
         ensure_surface_capacity(admin, &project.ch_project_id, &surface).await?;
     }
-    let password = created.then(generate_password);
+    let password = (created || rotate).then(generate_password);
     let plan = sanitizer_plan(admin, &project.ch_project_id, &surface, &normalized).await?;
     reserve_materializations(
         admin,
@@ -1731,15 +1755,22 @@ pub async fn ensure_restricted_with_limits(
         ensure_view(admin, &project.ch_project_id, &surface, &normalized).await?;
         let person_secret =
             ensure_person_pass(admin, &project.ch_project_id, &surface, &normalized).await?;
-        match password.as_deref() {
-            Some(password) => admin
+        match (created, password.as_deref()) {
+            (true, Some(password)) => admin
                 .query(&format!(
                     "CREATE USER IF NOT EXISTS {sql_user} IDENTIFIED BY {} SETTINGS PROFILE {PROFILE}",
                     literal(password)
                 ))
                 .execute()
                 .await?,
-            None => admin
+            (false, Some(password)) => admin
+                .query(&format!(
+                    "ALTER USER {sql_user} IDENTIFIED BY {}",
+                    literal(password)
+                ))
+                .execute()
+                .await?,
+            (_, None) => admin
                 .query(&format!(
                     "CREATE USER IF NOT EXISTS {sql_user} SETTINGS PROFILE {PROFILE}"
                 ))
@@ -2195,15 +2226,48 @@ pub async fn deprovision_restricted(
 ) -> Result<()> {
     let normalized = Normalized::new(restrictions)?;
     let (surface, _digest) = normalized.identity(&project.ch_project_id)?;
+    deprovision_surface(admin, project, &surface).await
+}
+
+/// Retires one surface named by a previously published descriptor.
+///
+/// This is the artifact owner's removal primitive: after a new manifest no
+/// longer carries an authority, the old ClickHouse surface is dropped here.
+/// The descriptor must be for `project` and name a provisioner surface; the
+/// dropped objects are the same closed set as [`deprovision_restricted`].
+pub async fn deprovision_restricted_descriptor(
+    admin: &Client,
+    project: &Project,
+    descriptor: &RestrictedDescriptor,
+) -> Result<()> {
+    if descriptor.project != project.ch_project_id || descriptor.project_id != project.id {
+        return Err(Error::UnsupportedRestriction(
+            "restricted descriptor belongs to another project".to_owned(),
+        ));
+    }
+    if !descriptor.user.starts_with(SURFACE_PREFIX)
+        || descriptor.user.len() > 128
+        || !descriptor.user[SURFACE_PREFIX.len()..]
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+    {
+        return Err(Error::UnsupportedRestriction(
+            "restricted descriptor does not name a provisioner surface".to_owned(),
+        ));
+    }
+    deprovision_surface(admin, project, &descriptor.user).await
+}
+
+async fn deprovision_surface(admin: &Client, project: &Project, surface: &str) -> Result<()> {
     admin
-        .query(&format!("DROP USER IF EXISTS {}", ident(&surface)))
+        .query(&format!("DROP USER IF EXISTS {}", ident(surface)))
         .execute()
         .await?;
     for table in std::iter::once("events").chain(MIRRORS) {
         admin
             .query(&format!(
                 "DROP POLICY IF EXISTS {} ON {DATABASE}.{}",
-                ident(&surface),
+                ident(surface),
                 ident(table)
             ))
             .execute()
@@ -2212,22 +2276,22 @@ pub async fn deprovision_restricted(
     admin
         .query(&format!(
             "DROP DICTIONARY IF EXISTS {}.person_pass",
-            ident(&surface)
+            ident(surface)
         ))
         .execute()
         .await?;
-    clear_hidden_keys(admin, &surface).await?;
+    clear_hidden_keys(admin, surface).await?;
     for person in [false, true] {
         admin
             .query(&format!(
                 "ALTER TABLE {DATABASE}.events DROP COLUMN IF EXISTS {}",
-                ident(&sanitizer_column(&surface, person))
+                ident(&sanitizer_column(surface, person))
             ))
             .execute()
             .await?;
     }
     admin
-        .query(&format!("DROP DATABASE IF EXISTS {}", ident(&surface)))
+        .query(&format!("DROP DATABASE IF EXISTS {}", ident(surface)))
         .execute()
         .await?;
     assign_project_quota_if_present(admin, project).await?;
