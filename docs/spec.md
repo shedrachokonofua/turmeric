@@ -1998,10 +1998,11 @@ no native surface yet; a native descriptor never weakens or widens it.
   follows immediately, when it matches that chain's next step and its whole
   second is inside that chain's entry window `[entry, entry + W)`.
   Extending consumes the event for that chain, so it fills one position even
-  when an earlier step's predicate also matches. Chains that ended on an
-  earlier event close. A chain that started inside the failed attempt stays
-  open while later events extend it, so that contiguous match can still
-  finish.
+  when an earlier step's predicate also matches. The chain it extended stays
+  at its previous end, so the next event is the first one that can pass it.
+  Chains that ended on an earlier event close. A chain that started inside a
+  closed attempt stays open while later events extend it, so that contiguous
+  match can still finish.
   The person keeps the
   farthest chain and, on a tie, the chain with the earliest entry. A repeated
   label is a step like any other: `[A, B, A, B, A, C]` against `[A, B, A, C]`
@@ -2019,8 +2020,10 @@ no native surface yet; a native descriptor never weakens or widens it.
   occurrence to multiple ordered steps (and the detailed path would locate
   only the first). The overlap test is conservative: two ordered definitions
   that can match the same event name are rejected even when their filters
-  happen to be disjoint. An event that is not the next strict step closes
-  the chain it follows; an entry that is not consumed starts another attempt.
+  happen to be disjoint. An event that is not the next strict step does not
+  extend that chain. The chain stays open until its window passes or a later
+  event steps over it, and an entry that is not consumed starts another
+  attempt.
   With options, ordered mode evaluates the same `windowFunnel` aggregate as a
   prefix window. Strict mode uses the chain walk above for both the plain and
   the option path, so adding an option never changes which persons converted.
