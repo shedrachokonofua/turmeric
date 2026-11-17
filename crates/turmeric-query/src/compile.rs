@@ -557,12 +557,7 @@ fn compile_trends(
                 (
                     format!(
                         "uniqExactIf({}, JSONHas({json}, {bound}) AND JSONType({json}, {bound}) != 'Null')",
-                        crate::materialized::present_raw_expr(
-                            json,
-                            property,
-                            &bound,
-                            json == "properties"
-                        )
+                        crate::materialized::present_raw_expr(json, property, &bound)
                     ),
                     true,
                 )
