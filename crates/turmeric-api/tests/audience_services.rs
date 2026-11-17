@@ -619,7 +619,8 @@ async fn bots_and_test_accounts_filter_the_guarded_event_read() {
     );
 
     // The flag drops only A's ada person; the document cannot supply rules.
-    assert_eq!(count(&server, &a, &trends(None, false)).await, 6.0);
+    // The unfiltered total is every seeded row.
+    assert_eq!(count(&server, &a, &trends(None, false)).await, 7.0);
     assert_eq!(count(&server, &a, &trends(None, true)).await, 5.0);
 
     // B's settings are its own: its rule drops only eve, and A's ada rule
