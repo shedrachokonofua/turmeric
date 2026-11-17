@@ -1,0 +1,198 @@
+{
+  "$id": "https://turmeric.dev/spec/access-policy.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Project access policy",
+  "description": "A validated project access policy (spec §10, §11). Hidden physical columns use events.<column>; hidden JSON keys use event.<key> and person.<key>, with the remainder after the first dot as the exact key. The group.<group_type>.<key> namespace is reserved and rejected until a group store exists, as are derived:<name> keys. data_view entries are mandatory typed row predicates using the insight filter operator, value, null and presence semantics; every predicate applies while hidden selectors are unioned. Unknown fields and unsupported restrictions are rejected, never accepted and ignored.",
+  "type": "object",
+  "properties": {
+    "data_view": {
+      "description": "Mandatory row predicates. Every entry must hold, and null semantics\nare the insight filter's.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/PropertyFilter"
+      }
+    },
+    "hidden_columns": {
+      "description": "Physical columns to hide. Hidden columns read as NULL.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/ColumnSelector"
+      }
+    },
+    "hidden_keys": {
+      "description": "Event and person JSON keys to hide. Group selectors are reserved and\nrejected in this version.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "version": {
+      "description": "Document version. Only [`POLICY_VERSION`] is accepted.",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "version"
+  ],
+  "$defs": {
+    "ColumnSelector": {
+      "description": "A physical event column a policy may hide. The set is closed to the\ncolumns read surfaces expose today; `project_id` and internal retention\ncolumns are deliberately not selectable.",
+      "type": "string",
+      "enum": [
+        "events.uuid",
+        "events.event",
+        "events.distinct_id",
+        "events.session_id",
+        "events.ts",
+        "events.client_ts",
+        "events.received_at",
+        "events.properties",
+        "events.groups",
+        "events.person_properties",
+        "events.release",
+        "events.trace_id",
+        "events.span_id"
+      ]
+    },
+    "FilterOperator": {
+      "type": "string",
+      "enum": [
+        "is",
+        "is_not",
+        "contains",
+        "not_contains",
+        "regex",
+        "not_regex",
+        "gt",
+        "gte",
+        "lt",
+        "lte",
+        "is_set",
+        "is_not_set"
+      ]
+    },
+    "FilterSource": {
+      "type": "string",
+      "enum": [
+        "event",
+        "person",
+        "group"
+      ]
+    },
+    "FilterValue": {
+      "description": "One typed filter datum. The tag is the type the operator is checked against.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "string"
+            },
+            "value": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "value"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "number"
+            },
+            "value": {
+              "type": "number",
+              "format": "double"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "value"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "bool"
+            },
+            "value": {
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "value"
+          ]
+        },
+        {
+          "description": "RFC 3339 instant.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "date_time"
+            },
+            "value": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "value"
+          ]
+        }
+      ]
+    },
+    "PropertyFilter": {
+      "description": "A typed comparison. The operator must be legal for the value's type;\n[`crate::validate`] rejects the rest. `values` holds the comparison data\nand is never interpreted as SQL.",
+      "type": "object",
+      "properties": {
+        "group_type": {
+          "description": "Group type key, required when `source` is `group` and otherwise absent.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "key": {
+          "description": "Property key. A leading `$` is a reserved property (`$browser`, `$pathname`).",
+          "type": "string"
+        },
+        "operator": {
+          "$ref": "#/$defs/FilterOperator"
+        },
+        "source": {
+          "description": "`event` reads the event payload, `person` the resolved person, `group`\na group property of `group_type`.",
+          "$ref": "#/$defs/FilterSource"
+        },
+        "values": {
+          "description": "Comparison data. Empty for `is_set` / `is_not_set`.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/FilterValue"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "source",
+        "key",
+        "operator"
+      ]
+    }
+  }
+}

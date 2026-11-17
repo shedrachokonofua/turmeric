@@ -455,7 +455,7 @@ impl Control {
 
     /// The project's stored test-account rules; a project without a row has
     /// none. They live in their own table so replacing `project_settings`
-    /// cannot reset them (see `009_test_account_filters_table.sql`).
+    /// cannot reset them (see `010_test_account_filters_table.sql`).
     pub async fn test_account_filters(
         &self,
         project_id: Uuid,

@@ -11,6 +11,8 @@ use sqlx::postgres::{PgPool, PgPoolOptions};
 use sqlx::{Postgres, Row as _, Transaction};
 use uuid::Uuid;
 
+mod access;
+pub use access::*;
 mod definition_mirror;
 pub use definition_mirror::MirrorDefinition;
 mod definitions;
@@ -52,6 +54,8 @@ pub enum Error {
     Unauthorized,
     #[error("unavailable")]
     Unavailable,
+    #[error("access restrictions unavailable: {0}")]
+    AccessUnavailable(String),
     #[error("the query lease is no longer held")]
     LeaseLost,
 }

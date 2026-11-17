@@ -265,7 +265,11 @@ unknown projects. Negative entries live in a separate bounded map, so
 unauthenticated junk lookups cannot evict a cached project; concurrent misses
 for one project share a single-flight lookup that runs to completion even when
 the request that started it disconnects, and concurrent database misses are
-bounded. The cache lock is taken only for constant-time reads and writes, never
+bounded. Each map's expiry index holds one record per live entry, so its
+metadata is at most that map's capacity and does not grow when the same key
+is refreshed or moves between the positive and negative maps. The cache lock
+is taken only for a hit's constant-time read and for an insert or removal's
+logarithmic index update, never
 across a database round trip, so a stalled lookup cannot delay a cache hit. A
 miss that cannot start within a short timeout returns 503 without delaying
 cache hits. Rotation
@@ -657,7 +661,11 @@ zero `pageview_count` they already stored; events received afterwards add to
 those rows.
 
 Capture storage uses migration `002_capture.sql`. The ClickHouse writer has a
-durable wildcard consumer per channel (`turmeric.ingest.*.<channel>`). The
+durable wildcard consumer per channel (`turmeric.ingest.*.<channel>`). A test
+writer may narrow that filter to its own project and delete only the consumers
+it created, so a later test is not waiting behind that project's backlog. One
+durable's acknowledgements do not settle another durable's deliveries, and a
+stopped pull does not keep acknowledging. The
 worker resolves each batch's project to its database `retention_days` and
 `network_retention_days` through a 60-second positive/negative cache; unknown
 projects are terminated without insertion, and lookup failures are retried.
@@ -1189,6 +1197,129 @@ on enumerated `turmeric` tables is granted, never `person_distinct_id` or
 tables are enumerated at every provision; synchronize before exposing newly
 created tables to tenant SQL. Views rely on their underlying tables' policies.
 
+### Restricted native read surfaces (M5)
+
+`turmeric-chaccess` turns one normalized effective access context (§11's
+`turmeric-query::EffectiveAccess`) into a closed ClickHouse credential. An
+`Unrestricted` context is the project reader's deliberate context, never a
+fallback; `ensure_restricted` refuses it, and the project reader keeps its
+unrestricted-within-project behavior. The surface name derives
+from the project, the normalized restrictions and the provisioner schema
+revision; no document, caller or SQL text chooses it. Subjects with identical
+restrictions share one surface and credential.
+
+Enforcement is native, split by what ClickHouse enforces:
+
+- **Row population.** One row policy per (surface user, protected table)
+  carries `project_id = '<project>'` intersected with every mandatory data-view
+  predicate. Policies evaluate on the raw table columns without consulting the
+  reader's column grants, so predicates over `properties` stay exact even
+  though the reader never holds the raw JSON. Person predicates reuse the
+  compiler's latest-nonempty-profile rule through a per-surface `person_pass`
+  dictionary whose source covers mapped ids, person ids and raw distinct ids:
+  a row passes iff its resolved identity satisfies the conjunction, and a
+  dictionary miss inside the 60–120 s latency window fails closed (the row is
+  excluded). An unmapped distinct id resolves to itself, exactly as the
+  compiler's `dictGetOrDefault` does. The dictionary key includes an ungranted
+  per-surface secret supplied by the row policy, so a reader with only
+  `dictGet` cannot test an arbitrary identity; row visibility still reveals the
+  conjunction for identities that have events. The source query reads the
+  project prefix of `events`; the surface cap bounds how many such scans can
+  run. Each dictionary reload scans that project prefix once per 60–120 s
+  lifetime; the longer lifetime reduces recurring profile scans while bounding
+  stale membership, and a miss fails closed. Predicates are always evaluated
+  before any mask, never on sanitized output.
+- **Hidden physical columns** are absent from the reader's column grants and
+  project as typed `NULL` in the surface view, so the credential returns SQL
+  NULL for them while a direct read of the raw column is refused.
+- **Hidden JSON keys.** Hidden event keys sanitize `properties`, hidden person
+  keys sanitize `person_properties`; each uses a fresh `MATERIALIZED` column on
+  `turmeric.events`. The key names live in the private ungranted
+  `turmeric_internal.hidden_key_rows` table and the `hidden_keys` dictionary,
+  never in the shared column definition: the internal database is outside the
+  shared role's enumeration and the project-policy targets, the reader cannot
+  read it, and `system.tables.create_table_query` names only the dictionary.
+  The writer needs `dictGet ON turmeric.hidden_keys` for new inserts; it needs
+  no surface `dictGet`. The expression gates the JSON input with
+  `if(project_id = '<project>', <column>, '')`, so other tenants parse only the
+  empty string and store `{}` for this surface; the table-wide backfill also
+  writes only that empty document for their rows. An operator-created
+  materialized column over a hidden key is outside the
+  provisioner's control and still prints that key in table metadata; the reader
+  is not granted it, so its value stays unreachable. Existing parts are
+  backfilled with `MATERIALIZE COLUMN` (`mutations_sync = 2`) before the surface
+  can be ready: ClickHouse otherwise evaluates the expression on read with the
+  reader's privileges, which lack the raw JSON grant and would yield an empty
+  document. New inserts and merges are computed by the writer. A provision
+  therefore rewrites the existing parts once per missing, drifted or pending
+  sanitizer column. Before hidden-key rows or sanitizer DDL, the provisioner
+  checks the 64-column ceiling and a persistent rolling-one-hour ledger in
+  `turmeric_internal.sanitizer_materializations`: at most four
+  materializations per project and sixteen cluster-wide. The ledger survives
+  deprovisioning, so policy-edit churn cannot repeatedly buy a full rewrite;
+  refusal is a `Capacity` error before the surface's hidden-key rows or
+  sanitizer columns are written. A failed provision removes every
+  surface object it created. The
+  surface view projects the sanitized column under the original name,
+  preserving the compiler's single property-projection convention and the
+  project-pruning invariant (the project guard remains on every leaf). Sanitized
+  JSON is value-faithful on every visible key; ClickHouse's JSON parser may
+  normalize number text exactly as `JSONExtract` does for the project reader.
+  Raw JSON, `JSONExtract*` and key enumeration cannot recover a hidden key or
+  its value.
+- **Everything else is denied by privilege.** The reader holds column-level
+  SELECT on the canonical fourteen-column event projection, full SELECT on the
+  four definition mirrors under project row policies, SELECT on the surface
+  view, and `dictGet` on the project identity dictionary and (when the
+  restriction has person predicates) the surface membership dictionary. It
+  never receives the shared `turmeric_ro` role. `sessions`, `usage_daily` and
+  the channel tables are denied rather than masked, because a precomputed
+  aggregate over excluded rows cannot be made safe by an outer event predicate;
+  allowed session analyses recompute from the surface events. Materialized
+  aliases on `turmeric.events` are outside the closed projection, the global
+  and other-project dictionaries are unreachable, and every `system.*` table
+  (query logs, process list, parts, grants), settings manipulation and
+  `remote`/`url`/`file`/`s3`/`postgres`-class source remains refused.
+- **Limits.** The reader binds the shared `turmeric_ro` profile. Restricted
+  readers and the project reader share one per-project quota
+  (`turmeric_rq_<project>`, no key, the same limits), and a surfaced project's
+  reader leaves the shared role quota, so adding policy users joins one project
+  bucket instead of multiplying the allowance. Moving the reader to that bucket
+  resets its current counters once; the allowance is unchanged, and project and
+  restricted provisioning re-assert both grantee lists from server state.
+
+`RestrictedDescriptor` is the closed, nonsecret interface for the operational
+bootstrap and the query compiler: surface and credential selector, project,
+effective authority id and revision, restriction digest, provisioner schema
+revision, and the canonical `<surface>.events` / `person_identity_<project>`
+names. `restricted_descriptor` returns it only after re-checking the user,
+view, sanitizer columns, row policies, loaded dictionary and grants, so a
+failed or partial DDL provision never becomes ready; `matches` refuses a
+descriptor once the effective authority (binding, policy version or
+restriction set) changes. Provisioning is idempotent for an existing surface,
+keeps its password, re-asserts drifted views, policies and grants deliberately
+(not `IF NOT EXISTS`-only), rolls back a user created by a failed first
+provision, and re-provisions existing objects for a changed restriction set
+rather than mutating enforcement in place. `deprovision_restricted` removes the
+user, policies, dictionary, database and the surface's sanitizer columns; the
+per-project quota remains for the project reader.
+
+Limitations, stated as behavior: each distinct restriction set adds at most two
+materialized columns to `turmeric.events` and insert-time computation for them.
+A hidden-key change consumes one of four per-project rolling-hour
+materialization slots (sixteen cluster-wide); person predicates pay one
+per-surface profile aggregation per 60–120 s reload, and that lifetime bounds
+stale profiles. The surface is per normalized restriction set,
+so a policy edit creates a new surface that the activation path moves readers
+to and the old one is deprovisioned after cutover; the materialization ledger
+is deliberately retained, so repeated edits within the window are refused
+rather than refunded. The service test
+`crates/turmeric-chaccess/tests/restricted_readers.rs` proves the semantics
+above against real ClickHouse on one serialized fixture, including native
+denials for routes whose objects exist (admin-visible sentinels), so a parser
+or missing-object error is never counted as a denial, and it exercises the
+private registry's project-reader denial and the rolling materialization
+budget's refusal before hidden-key rows.
 
 M4 identity library and bootstrap:
 - `bootstrap member add --org SLUG --user SUBJECT --email EMAIL --role owner`
@@ -1209,6 +1340,96 @@ M4 identity library and bootstrap:
   UUID. Every identity mutation and its audit record commit together.
 - OIDC login/config consumption waits for the M6 UI. SCIM remains tracked for a
   later milestone with a real IdP; neither is implemented by bootstrap.
+
+### Access policies (M5)
+
+The operator access contract is implemented as library types and storage; no
+HTTP or bootstrap route activates a policy yet. Read consumers move onto the
+resolved context before the later public assignment API owns activation. Tests
+use isolated fixture bindings; there is no allow-all mode.
+
+`turmeric-query::PolicyDocument` is the validated, closed document, generated
+as `spec/access-policy.schema.json` and version 1:
+
+```json
+{
+  "version": 1,
+  "hidden_columns": ["events.release"],
+  "hidden_keys": ["event.email", "person.plan"],
+  "data_view": [
+    {"source": "event", "key": "environment", "operator": "is",
+     "values": [{"type": "string", "value": "production"}]}
+  ]
+}
+```
+
+Selectors use explicit namespaces. `hidden_columns` accepts only
+`events.<column>` over the closed set the read surfaces expose
+(`uuid`, `event`, `distinct_id`, `session_id`, `ts`, `client_ts`,
+`received_at`, `properties`, `groups`, `person_properties`, `release`,
+`trace_id`, `span_id`); a hidden column reads as NULL. `hidden_keys` accepts
+`event.<key>` and `person.<key>`, where the exact, case-sensitive key is
+everything after the first dot, so dotted keys are preserved. The
+`group.<group_type>.<key>` namespace is reserved for the group store that does
+not exist yet and is rejected explicitly, as are `derived:<name>` keys:
+policies address stored raw data, and a definition edit cannot change their
+meaning. Unknown document fields, selector namespaces, columns, empty or
+oversized keys, duplicate hidden selectors, unknown filter fields and
+unsupported positions are rejected, never accepted and ignored.
+
+`data_view` is a list of mandatory typed row predicates. Each entry is the
+insight `PropertyFilter` type, so operators, typed values, presence and null
+behaviour, including the person latest-nonempty-profile rule, are exactly the
+query compiler's. `event` and `person` sources are supported; `group`
+predicates are reserved and rejected. Every predicate of every assigned policy
+must hold (intersection), while hidden columns and keys are unioned. An
+assigned policy with no restrictions is still `Restricted` with an empty
+restriction; only no assignments is `Unrestricted`.
+
+Postgres migration `008_access_policies.sql` stores policies in
+`access_policies` plus append-only `access_policy_versions`, and assignments
+as append-only `access_policy_bindings` events. A policy keeps one stable UUID
+and a stored version starting at 1; an update appends the next version, and a
+deletion appends a tombstone version with no document. An identical update is
+a no-op. No policy, version or binding row is updated or deleted; triggers
+enforce that against direct SQL. Policies belong to one project; bindings name
+one project, a member row or service account in that project's org, and a
+policy from the same project. Composite foreign keys and a trigger enforce
+those tenant relations, not only application checks. Security state is not
+kept in replaceable `ProjectSettings` or eventually consistent definition
+mirrors.
+
+`Control::resolve_effective_access` runs after the route's existing scope and
+role checks, takes one repeatable-read snapshot, and returns
+`turmeric-query::EffectiveAccess`: the explicit `Unrestricted` or `Restricted`
+scope, intersected mandatory predicates, unioned hidden selectors, the active
+policy ids and versions, and an opaque `Authority { id, revision }`.
+`revision` is the highest binding-event sequence for that subject in the
+project (a high-water mark, not a count: the sequence is shared, so gaps are
+normal); `id` is a SHA-256 over the project, subject, revision and every active
+policy version, document and binding id. Changing a policy updates the
+context of already-issued tokens without reminting them. Resolving another
+project yields another context: no assignments is the existing project
+isolation, never a global reader. Empty → bound → empty changes `revision`, so
+an old authority id cannot be resurrected. Assignment and unassignment are
+idempotent: a repeated identical write returns the existing event and does not
+change the authority. Assignment order does not change the restriction
+semantics.
+
+Role is never consulted by the resolver, so owner, admin and member with an
+assignment are restricted alike. A platform token has neither a member row nor
+a service account to assign and is denied rather than treated as an implicit
+data reader. A missing project, subject, policy, stored version or document,
+a tombstone reached through an active binding, or a document that no longer
+validates fails closed with `AccessUnavailable`; nothing falls back to
+unrestricted. Deleting an assigned policy keeps the binding and fails
+resolution closed. Explicit audited unassignment restores the unassigned
+default, including after the policy tombstone. Removing a member keeps
+historical binding events, but the deleted subject cannot resolve and its
+tokens are already invalid. Every successful policy or binding mutation writes
+its typed audit row in the same transaction; audit details carry only ids,
+versions and subject kind, never policy literals, documents, tokens or
+credentials.
 
 ### Control resource HTTP API
 
@@ -1396,6 +1617,28 @@ Property-rule and lookup-table names are derived event-property names, reference
 Test-account rules (§10) join the same collection. When an insight sets `filter_test_accounts`, `References::of_insight` also walks the project's stored `test_account_filters`, so an event-source `derived:<name>` rule resolves through the same mirrors as an insight filter. Unapplied rules add no references, so a rule that names a deleted definition does not fail an unrelated query.
 
 Real-service acceptance for this path lives in `crates/turmeric-api/tests/definition_trends_services.rs`. Definitions are PUT through the authenticated API, the mirror worker's poll reconciles them, and the project's provisioned reader compiles and executes Trends. It asserts exact results over events stored before the definitions, for virtual, action, rule and lookup filters and breakdowns, derived math, typed numeric lookups, the `unknown-definition`, `deleted-definition` and `ambiguous-definition` errors, hostile names and values, invalid documents as problem+json, a cross-project token's 404, and project B's same-named definitions never applying to A.
+
+**Effective access context.** A data-read route applies the §10 access context
+before it compiles or executes anything. After its existing scope/role check
+and project authorization, it calls `Control::resolve_effective_access` with
+the authenticated `Principal` and project. An `Unrestricted` context adds no
+subject restriction; the project guard still isolates the read. A `Restricted`
+context contributes every mandatory data-view predicate as an additional
+filter on the same guarded event source, with the existing typed, bound, null
+and person-latest-profile semantics, and hides every unioned column or JSON
+key from the result (NULL/omitted, never passed through). User-supplied filters
+may narrow the result further but cannot remove a mandatory predicate or
+reveal a hidden selector. The opaque authority id and revision are the cache
+and capability key: a context is not reused after any binding or active policy
+version changes. This boundary is shared by the API, MCP and other read paths;
+the compiler and route migrations consume it, and no read path may construct
+its own policy lookup or an unassigned fallback.
+`turmeric-chaccess` implements the same context natively as the restricted
+ClickHouse credential of §10 ("Restricted native read surfaces"): its
+`RestrictedDescriptor` carries the canonical event source and identity
+dictionary names, and the enforcement there is authoritative. The
+result-level hiding described here remains the contract for a caller that has
+no native surface yet; a native descriptor never weakens or widens it.
 
 - **Insight spec** (`spec/insight.schema.json`, versioned): the contract for every chart type. The UI edits specs, OpenTofu stores them, MCP agents fill them in, alerts and scouts evaluate them. v1 lives in `turmeric-query` as a tagged `insight.kind` of `trends`, `funnels`, `retention`, `paths`, `stickiness` or `lifecycle` (the §12 chart kinds; correlation and the other rows are not this document). Common fields are `version` (1), `date_range` (`absolute` or `relative`), `interval`, typed `filters` (operator plus typed values; the values are data and are never SQL), `filter_test_accounts`, `bots` (`include`, `exclude`, `only`), optional `sampling.factor` in `(0, 1]`, and optional top-N `limit` whose remainder bucket is the literal `other`. `validate` rejects a document that cannot mean a query: unknown version, a range that does not move forward or is empty, an interval finer than 1000 buckets, a formula that names a missing series letter or is not arithmetic over the series, a funnel with fewer than two steps or an exclusion outside them, retention brackets that are not strictly ascending, a path with no anchor for its direction, and a path-cleaning alias whose `\1`..`\9` names a group the pattern does not define. Failures are [`InsightError`](../crates/turmeric-query/src/error.rs), mapped to an RFC 9457 problem (`urn:turmeric:insight:<code>`, status 400) whose schema is `$defs/InsightProblem` in the same file. `spec/examples/insight-*.json` is one valid document per kind. The schema is generated from the types and fails CI when stale (`UPDATE_SPEC=1 cargo test -p turmeric-query insight_schema_is_current` rewrites it). This crate does not compile SQL.
   Trend formulas accept series letters (`A` through `Z`), decimal literals (`12`, `1.25`, `.25`), binary `+ - * /`, unary signs and nonempty parenthesized expressions. Whitespace separates tokens; implicit multiplication, exponent notation and trailing decimal points are not accepted. Validation checks complete operand/operator syntax without evaluating the expression.
@@ -1833,6 +2076,9 @@ Real-service acceptance for this path lives in `crates/turmeric-api/tests/defini
   with `KILL QUERY` the statement reports `finished` and the query leaves the
   list. Without `KILL QUERY` an orphan is acknowledged only after its own
   query ends, which the profile bounds at 120 seconds.
+  The writer also needs `dictGet ON turmeric.hidden_keys`, granted by aether
+  (§19), so materialized sanitizer columns can evaluate `dictGet` on insert; no
+  surface `dictGet` is required.
   Cancellation of a running attempt drops the lease, sets `orphan_query_id`
   and sets `orphan_not_before` to `greatest(lease_expires_at, now())` plus
   the 10 second fence, because the holder may still start a query until that
@@ -2061,6 +2307,12 @@ Real-service acceptance for this path lives in `crates/turmeric-api/tests/defini
 3. **Safety**: read-only by default; write grants per object type per token; propose-then-confirm for definitions and metrics; row policies and property-level access apply; dry-run on writes.
 4. **Auth**: OIDC user tokens, API tokens, or daimyo task tokens.
 5. **Audit and measurement**: MCP-originated actions are flagged in the audit log; `$mcp_tool_call` events go into Turmeric's own project.
+6. **Effective access**: every data tool resolves the §10/§11 access context
+   for the authenticated subject. Mandatory data-view predicates, hidden
+   columns and JSON keys, and fail-closed resolution apply exactly as on the
+   HTTP path; a tool cannot construct its own policy lookup or fall back to an
+   unassigned reader. MCP is a read consumer and never activates or edits a
+   policy.
 
 ## 16. IaC (OpenTofu provider `turmeric`)
 
@@ -2217,7 +2469,27 @@ JetStream stores under `e2e/benchmark-results/runtime` on success and failure.
 It runs in a separate stage after check/test jobs, with the inherited DAG
 `needs` cleared, so parallel e2e and compilation do not compete with its latency
 measurement. This does not isolate it from other pipelines or host workloads.
-The storage benchmark and its single-node service setup remain unchanged.
+The job requests and limits three CPUs. It gives the measured request path
+(load generator, three JetStream nodes, ingest/worker/api and the stall probe)
+CPUs `0-2`, and the `.services` servers (Postgres, shared NATS, ClickHouse,
+MinIO) CPU `2`. The union is the same three CPUs as the quota; no process sees
+more. The Kubernetes pod still reports the host's 16 CPUs and cannot read the
+parent quota files. An attribution run measured why the earlier envelope
+failed: with only the benchmark tree pinned to `0-3`, the services kept sizing
+pools from the host's CPUs, four visible CPUs could use a fourth core until
+the kernel throttled the cgroup for the rest of a 100 ms CFS period, and
+request latency formed 60-120 ms and 180-240 ms bands. With the quota held,
+ClickHouse's inserts and background work still used ~1.3 CPU-seconds of each
+measured burst and competed with ingest and the R3 nodes; requests tailed at
+50-80 ms with zero `nr_throttled` and no probe overshoot. Isolating the
+storage servers on CPU `2` cut that to 0.67-0.91 CPU-seconds and left CPUs
+`0-2` to the measured path. The pin changes neither the quota nor the workload
+or target. Each mode's `report.json` `burst` records the job cgroup's
+`cpu.stat` before/after/delta (or the attempted paths and their errors),
+per-process affinity, CPU seconds per role, JetStream node and service, an
+independent 1 ms probe's overshoots of at least 50 ms with timestamps, the
+ingest prepare/publish stage timings, and every request of at least 50 ms with
+a timestamp-overlap or stage attribution, otherwise `unexplained`.
 
 The centralized workload is 200 batches of 100 synthetic events plus one mapped
 exception each, four closed-loop concurrent HTTP requests, after four warmup
@@ -2418,4 +2690,50 @@ worker traces when enabled (203 hits/one miss, then 202 hits/two misses).
 Both proved current R3 peers, channel-specific `Nats-Msg-Id`, and readable
 acknowledged messages after leader SIGKILL and a new election. The SDK graph
 remains the M3 final graph above, with unchanged caps and measured bytes.
+
+### Runtime-budget CPU attribution evidence
+
+Head `f35310b` measured the earlier envelopes on the four-logical-CPU,
+three-core-quota sandbox; the final split envelope was measured by three
+`ci_exec` runs at head `c84f8df` (the worst run is tabulated) and by MR
+`runtime-budget` jobs 53055 (pipeline 13645, head `6c145f7`) and 53086
+(pipeline 13648, head `478f3cb`) on the 16-logical-CPU i9-13900H runner. Each
+row is one mode of its report.json; the workload, p99 target and RSS cap are
+unchanged.
+
+| Envelope | Mode | p90 ms | p99 ms | `nr_throttled` | `throttled_usec` | Requests >=50 ms | Unexplained | Probe stalls >=50 ms |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| Benchmark `0-3`, services unpinned | OTLP off | 68.65 | 84.26 | 1 | 1,898 | 42 | 42 | 0 |
+| Benchmark `0-3`, services unpinned | OTLP on | 46.86 | 85.66 | 5 | 103,297 | 14 | 14 | 0 |
+| All job processes `0-2` | OTLP off | 29.31 | 40.34 | 0 | 0 | 0 | 0 | 0 |
+| All job processes `0-2` | OTLP on | 28.30 | 59.61 | 0 | 0 | 3 | 3 | 0 |
+| Request path `0-2`, services `2` | OTLP off | 29.80 | 49.40 | 0 | 0 | 0 | 0 | 0 |
+| Request path `0-2`, services `2` | OTLP on | 29.01 | 48.35 | 0 | 0 | 1 | 0 | 0 |
+| Request path `0-2`, services `2` (MR 53055) | OTLP off | 19.63 | 26.59 | 0 | 0 | 0 | 0 | 0 |
+| Request path `0-2`, services `2` (MR 53055) | OTLP on | 15.40 | 20.99 | 0 | 0 | 0 | 0 | 0 |
+| Request path `0-2`, services `2` (MR 53086) | OTLP off | 17.36 | 22.94 | 0 | 0 | 0 | 0 | 0 |
+| Request path `0-2`, services `2` (MR 53086) | OTLP on | 15.70 | 32.11 | 0 | 0 | 0 | 0 | 0 |
+
+All six `c84f8df` mode runs stayed at p90 21.6-34.3 ms and p99 29.3-49.4 ms
+with zero `nr_throttled`, zero `throttled_usec` and no probe overshoot. Two
+requests reached 50.2 ms and 56.8 ms; both carry server stage timings (publish
+35.8 ms; prepare 44.6 ms including 40.1 ms waiting for the per-project
+prepare lock) and neither is `unexplained`. The earlier pinned-CPU tail was
+the request path and serial NATS PubAcks, not a descheduled cgroup; the final
+table separates that path from the CPU-contention tail. The 250 ms p99,
+100 MiB RSS cap, workload, telemetry modes and failure semantics are
+unchanged.
+
+MR jobs 53055 and 53086 ran on the same 16-logical-CPU i9-13900H runner with
+`cgroupCpuMax: null`, the derived job-cgroup `cpu.stat` path, and affinity
+`0-2` for every role, NATS node, load generator and probe. Job 53055 measured
+p90 19.63/15.40 ms, p99 26.59/20.99 ms and ClickHouse 0.63/0.42
+CPU-seconds; job 53086 measured p90 17.36/15.70 ms, p99 22.94/32.11 ms and
+ClickHouse 0.55/0.52 CPU-seconds. Both jobs had zero requests >=50 ms, zero
+probe stalls, zero unexplained and zero throttling in both modes. Earlier
+jobs 53040/53027 at head `57c2a2b` on the same runner (all processes on `0-2`)
+measured p90 21.3/23.9 and 23.1/26.6 ms with 1/4 requests >=50 ms and
+ClickHouse ~1.3 CPU-seconds; those are the tail the split removes. The 250 ms
+p99, 100 MiB RSS cap, workload, telemetry modes and failure semantics are
+unchanged.
 

@@ -55,13 +55,18 @@ const MIGRATIONS: &[Migration] = &[
     },
     Migration {
         version: 8,
-        name: "008_test_account_filters.sql",
-        sql: include_str!("../migrations/008_test_account_filters.sql"),
+        name: "008_access_policies.sql",
+        sql: include_str!("../migrations/008_access_policies.sql"),
     },
     Migration {
         version: 9,
-        name: "009_test_account_filters_table.sql",
-        sql: include_str!("../migrations/009_test_account_filters_table.sql"),
+        name: "009_test_account_filters.sql",
+        sql: include_str!("../migrations/009_test_account_filters.sql"),
+    },
+    Migration {
+        version: 10,
+        name: "010_test_account_filters_table.sql",
+        sql: include_str!("../migrations/010_test_account_filters_table.sql"),
     },
 ];
 

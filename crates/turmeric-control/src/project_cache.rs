@@ -1,6 +1,6 @@
 //! Bounded data-plane snapshots. Cache hits never read Postgres.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -47,12 +47,16 @@ fn joined(result: std::result::Result<Lookup, tokio::task::JoinError>) -> Lookup
     result.unwrap_or_else(|_| Err(Error::Unavailable))
 }
 
-/// A capacity-bounded map with a fixed TTL. Insertion order and expiry order
-/// are the same sequence, so a queue of keys evicts and expires the oldest
-/// entry in O(1); no lock holder ever scans the map.
+/// A capacity-bounded map with a fixed TTL. Each live entry has one record in
+/// an expiry index, so replacement and removal cannot leave a slot that
+/// evicts a newer value or stops cleanup. Index size is the live entry count,
+/// at most `capacity`. Hit reads are a single map lookup. Insertion and
+/// removal touch the index in O(log n); no lock holder scans the map.
 struct BoundedMap<V> {
-    entries: HashMap<String, (Instant, V)>,
-    order: VecDeque<String>,
+    entries: HashMap<String, (Instant, u64, V)>,
+    /// `(expiry, generation)` uniquely names the live value of one key.
+    by_expiry: BTreeMap<(Instant, u64), String>,
+    next_generation: u64,
     capacity: usize,
 }
 
@@ -60,51 +64,83 @@ impl<V> BoundedMap<V> {
     fn new(capacity: usize) -> Self {
         Self {
             entries: HashMap::new(),
-            order: VecDeque::new(),
+            by_expiry: BTreeMap::new(),
+            next_generation: 0,
             capacity,
         }
     }
 
-    fn get(&self, key: &str) -> Option<&V> {
+    fn get_at(&self, key: &str, now: Instant) -> Option<&V> {
         match self.entries.get(key) {
-            Some((expires, value)) if *expires > Instant::now() => Some(value),
+            Some((expires, _, value)) if *expires > now => Some(value),
             _ => None,
         }
     }
 
-    /// Inserts `value` with `ttl`, dropping the oldest entry when full. Every
-    /// queue slot is pushed and popped once, so the work here is amortized
-    /// O(1) and a lock holder never scans the map.
-    fn insert(&mut self, key: String, value: V, ttl: Duration) {
-        let now = Instant::now();
-        if self.entries.remove(&key).is_none() {
-            while let Some(oldest) = self.order.front() {
-                match self.entries.get(oldest) {
-                    Some((expires, _)) if *expires <= now => {
-                        let oldest = self.order.pop_front().expect("front exists");
-                        self.entries.remove(&oldest);
-                    }
-                    // A key that moved to the other map leaves its slot here.
-                    None => {
-                        self.order.pop_front();
-                    }
-                    _ => break,
-                }
+    fn unindex(&mut self, key: &str) -> Option<(Instant, u64, V)> {
+        let removed = self.entries.remove(key)?;
+        self.by_expiry
+            .remove(&(removed.0, removed.1))
+            .expect("every live entry has one expiry index record");
+        Some(removed)
+    }
+
+    /// Drops entries whose expiry is at or before `now`. Stops at the first
+    /// later expiry, which is the earliest one still live.
+    fn purge_expired(&mut self, now: Instant) {
+        while let Some((&(expires, generation), key)) = self.by_expiry.iter().next() {
+            if expires > now {
+                break;
             }
+            let key = key.clone();
+            self.by_expiry.remove(&(expires, generation));
+            self.entries.remove(&key);
+        }
+    }
+
+    /// Inserts `value` expiring at `now + ttl`. A key already present keeps
+    /// its slot: the old index record is replaced and nothing else is
+    /// evicted. A new key first drops expired entries, then the
+    /// earliest-expiring live entry when still at capacity.
+    fn insert_at(&mut self, key: String, value: V, ttl: Duration, now: Instant) {
+        let expires = now + ttl;
+        if self.unindex(&key).is_none() {
+            self.purge_expired(now);
             while self.entries.len() >= self.capacity {
-                let Some(oldest) = self.order.pop_front() else {
+                let Some((&(expires, generation), key)) = self.by_expiry.iter().next() else {
                     break;
                 };
-                self.entries.remove(&oldest);
+                let key = key.clone();
+                self.by_expiry.remove(&(expires, generation));
+                self.entries.remove(&key);
             }
-            self.order.push_back(key.clone());
         }
-        self.entries.insert(key, (now + ttl, value));
+        let generation = self.next_generation;
+        self.next_generation = self.next_generation.wrapping_add(1);
+        self.by_expiry.insert((expires, generation), key.clone());
+        self.entries.insert(key, (expires, generation, value));
+    }
+
+    fn insert(&mut self, key: String, value: V, ttl: Duration) {
+        self.insert_at(key, value, ttl, Instant::now());
+    }
+
+    /// Drops the entry and its index record. A key that is not present is a
+    /// no-op, so moving a key to the other map cannot leave a stale slot.
+    fn remove(&mut self, key: &str) {
+        self.unindex(key);
     }
 
     #[cfg(test)]
     fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    /// Live entries and index records are the same count, so metadata cannot
+    /// grow with refreshes or polarity changes.
+    #[cfg(test)]
+    fn index_len(&self) -> usize {
+        self.by_expiry.len()
     }
 }
 
@@ -135,21 +171,45 @@ struct CacheState {
 }
 
 impl CacheState {
-    fn get(&self, project: &str) -> Option<Option<Arc<ProjectVerification>>> {
-        if let Some(project) = self.positive.get(project) {
+    fn get_at(&self, project: &str, now: Instant) -> Option<Option<Arc<ProjectVerification>>> {
+        if let Some(project) = self.positive.get_at(project, now) {
             return Some(Some(project.clone()));
         }
-        self.negative.get(project).map(|()| None)
+        self.negative.get_at(project, now).map(|()| None)
+    }
+
+    fn get(&self, project: &str) -> Option<Option<Arc<ProjectVerification>>> {
+        self.get_at(project, Instant::now())
     }
 
     fn insert_positive(&mut self, project: String, value: Arc<ProjectVerification>, ttl: Duration) {
-        self.negative.entries.remove(&project);
+        self.negative.remove(&project);
         self.positive.insert(project, value, ttl);
     }
 
     fn insert_negative(&mut self, project: String, ttl: Duration) {
-        self.positive.entries.remove(&project);
+        self.positive.remove(&project);
         self.negative.insert(project, (), ttl);
+    }
+
+    /// Same as the insert pair, but expiry is measured from `now` so tests
+    /// can order entries without sleeping.
+    #[cfg(test)]
+    fn insert_positive_at(
+        &mut self,
+        project: String,
+        value: Arc<ProjectVerification>,
+        ttl: Duration,
+        now: Instant,
+    ) {
+        self.negative.remove(&project);
+        self.positive.insert_at(project, value, ttl, now);
+    }
+
+    #[cfg(test)]
+    fn insert_negative_at(&mut self, project: String, ttl: Duration, now: Instant) {
+        self.positive.remove(&project);
+        self.negative.insert_at(project, (), ttl, now);
     }
 }
 
@@ -369,13 +429,192 @@ mod tests {
     #[test]
     fn an_expired_entry_is_never_served_and_insert_evicts_it() {
         let mut map: BoundedMap<u8> = BoundedMap::new(2);
-        map.insert("a".into(), 1, Duration::ZERO);
-        assert!(map.get("a").is_none());
-        map.insert("b".into(), 2, Duration::from_secs(60));
-        map.insert("c".into(), 3, Duration::from_secs(60));
-        assert!(map.get("a").is_none());
-        assert!(map.get("b").is_some());
-        assert!(map.get("c").is_some());
+        let now = Instant::now();
+        map.insert_at("a".into(), 1, Duration::ZERO, now);
+        assert!(map.get_at("a", now).is_none());
+        map.insert_at("b".into(), 2, Duration::from_secs(60), now);
+        map.insert_at("c".into(), 3, Duration::from_secs(60), now);
+        assert!(map.get_at("a", now).is_none());
+        assert_eq!(map.get_at("b", now).copied(), Some(2));
+        assert_eq!(map.get_at("c", now).copied(), Some(3));
         assert_eq!(map.len(), 2);
+        assert_eq!(map.index_len(), map.len());
+    }
+
+    /// The expiry index holds one record per live entry. After refreshes and
+    /// polarity changes it is still exactly the live count, never more than
+    /// the map's capacity.
+    fn assert_index_bounded(state: &CacheState) {
+        assert_eq!(state.positive.index_len(), state.positive.len());
+        assert_eq!(state.negative.index_len(), state.negative.len());
+        assert!(state.positive.index_len() <= POSITIVE_CAPACITY);
+        assert!(state.negative.index_len() <= NEGATIVE_CAPACITY);
+    }
+
+    #[test]
+    fn refreshing_at_capacity_keeps_the_unrelated_entry_and_is_evicted_last() {
+        let mut state = CacheState::default();
+        let ttl = Duration::from_secs(60);
+        let start = Instant::now();
+        let refreshed_id = Uuid::new_v4();
+        let second_id = Uuid::new_v4();
+        // `refreshed` is the oldest slot. The old queue left a refresh there,
+        // so the next newcomer evicted it and kept `second`.
+        state.insert_positive_at("refreshed".into(), verification(refreshed_id), ttl, start);
+        state.insert_positive_at("second".into(), verification(second_id), ttl, start);
+        for index in 0..POSITIVE_CAPACITY - 2 {
+            state.insert_positive_at(
+                format!("other-{index}"),
+                verification(Uuid::new_v4()),
+                ttl,
+                start,
+            );
+        }
+        assert_eq!(state.positive.len(), POSITIVE_CAPACITY);
+
+        // Refreshing a resident key must not evict anyone. Its new expiry is
+        // later than every entry that still carries `start`.
+        let later = start + Duration::from_secs(30);
+        state.insert_positive_at("refreshed".into(), verification(refreshed_id), ttl, later);
+        assert_eq!(state.positive.len(), POSITIVE_CAPACITY);
+        assert_eq!(
+            state
+                .get_at("second", later)
+                .expect("second stays through the refresh")
+                .expect("positive")
+                .id,
+            second_id
+        );
+        assert_eq!(
+            state
+                .get_at("refreshed", later)
+                .expect("refreshed stays")
+                .expect("positive")
+                .id,
+            refreshed_id
+        );
+        assert_index_bounded(&state);
+
+        // One new key evicts `second`, the earliest expiry left. A refresh
+        // that kept its old slot would be evicted instead, and `second`
+        // would survive.
+        state.insert_positive_at("newcomer".into(), verification(Uuid::new_v4()), ttl, later);
+        assert!(
+            state.get_at("second", later).is_none(),
+            "the unrefreshed expiry leaves"
+        );
+        assert!(
+            state.get_at("refreshed", later).is_some(),
+            "the refreshed entry is newer than second"
+        );
+        assert!(state.get_at("newcomer", later).is_some());
+        assert_eq!(state.positive.len(), POSITIVE_CAPACITY);
+        assert_index_bounded(&state);
+    }
+
+    #[test]
+    fn refreshing_the_oldest_entry_does_not_block_expiry_of_the_rest() {
+        let mut state = CacheState::default();
+        let ttl = Duration::from_secs(60);
+        let start = Instant::now();
+        let refreshed = Uuid::new_v4();
+        let second = Uuid::new_v4();
+        state.insert_positive_at("oldest".into(), verification(refreshed), ttl, start);
+        state.insert_positive_at("second".into(), verification(second), ttl, start);
+        // The oldest slot is refreshed, so it now expires after `second`.
+        let refreshed_at = start + Duration::from_secs(30);
+        state.insert_positive_at("oldest".into(), verification(refreshed), ttl, refreshed_at);
+
+        // Past `second`'s original expiry, still inside the refresh's TTL.
+        let after_second = start + ttl + Duration::from_secs(1);
+        assert!(
+            after_second < refreshed_at + ttl,
+            "the refreshed entry is still inside its TTL"
+        );
+        assert!(state.get_at("second", after_second).is_none());
+        assert_eq!(
+            state
+                .get_at("oldest", after_second)
+                .expect("refreshed entry is served")
+                .expect("positive")
+                .id,
+            refreshed
+        );
+
+        // The next insert purges `second` even though `oldest` used to sit in
+        // front of it, and does not evict the still-fresh refresh.
+        state.insert_positive_at(
+            "newcomer".into(),
+            verification(Uuid::new_v4()),
+            ttl,
+            after_second,
+        );
+        assert!(state.get_at("second", after_second).is_none());
+        assert!(state.get_at("oldest", after_second).is_some());
+        assert!(state.get_at("newcomer", after_second).is_some());
+        assert_eq!(state.positive.len(), 2);
+        assert_index_bounded(&state);
+    }
+
+    #[test]
+    fn polarity_changes_do_not_evict_the_current_value_or_grow_the_index() {
+        let mut state = CacheState::default();
+        let ttl = Duration::from_secs(60);
+        let start = Instant::now();
+        let id = Uuid::new_v4();
+        // The whole alternation stays inside one TTL, so a neighbour that
+        // disappears was evicted by a stale slot, not by expiry.
+        let mut now = start;
+        for round in 0..20 {
+            now += Duration::from_millis(1);
+            state.insert_positive_at("mover".into(), verification(id), ttl, now);
+            now += Duration::from_millis(1);
+            state.insert_negative_at("mover".into(), ttl, now);
+            now += Duration::from_millis(1);
+            state.insert_positive_at("mover".into(), verification(id), ttl, now);
+            assert!(
+                state.get_at("mover", now).expect("current value").is_some(),
+                "round {round} lost the current positive value"
+            );
+            assert_index_bounded(&state);
+        }
+        assert_eq!(state.positive.len(), 1, "only mover is live so far");
+        assert_eq!(state.negative.len(), 0, "the last transition was positive");
+
+        // Fill both maps up to the resident key. A stale slot left by the
+        // alternation would evict `mover` before the maps are full.
+        for index in 0..POSITIVE_CAPACITY - 1 {
+            state.insert_positive_at(
+                format!("positive-{index}"),
+                verification(Uuid::new_v4()),
+                ttl,
+                now,
+            );
+        }
+        for index in 0..NEGATIVE_CAPACITY {
+            state.insert_negative_at(format!("negative-{index}"), ttl, now);
+        }
+        assert_eq!(
+            state
+                .get_at("mover", now)
+                .expect("mover survives a full positive map")
+                .expect("positive")
+                .id,
+            id
+        );
+        assert_eq!(state.negative.get_at("mover", now), None);
+        assert_eq!(state.positive.len(), POSITIVE_CAPACITY);
+        assert_eq!(state.negative.len(), NEGATIVE_CAPACITY);
+        assert_index_bounded(&state);
+
+        // One more positive insert evicts the earliest expiry. Every entry
+        // shares `now`, so that is the oldest generation: `mover`, not a
+        // neighbour inserted after it.
+        state.insert_positive_at("one-more".into(), verification(Uuid::new_v4()), ttl, now);
+        assert!(state.get_at("mover", now).is_none());
+        assert!(state.get_at("positive-0", now).is_some());
+        assert!(state.get_at("one-more", now).is_some());
+        assert_eq!(state.positive.len(), POSITIVE_CAPACITY);
+        assert_index_bounded(&state);
     }
 }
