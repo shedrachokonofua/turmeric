@@ -17,6 +17,14 @@
 //! person snapshots, derived joins and every insight kind see the same actors.
 //! Definition mirrors and lookup rows are not event populations and are never
 //! sampled.
+//! The events leaf names the compiler-owned stored property columns. A
+//! sampled wrapper's `SELECT *` and a derived `base.*` keep only columns the
+//! inner select projected, so those columns are named on the leaf itself.
+//! A restricted surface does not contain them. Its compiler reads the
+//! surface view's sanitized `properties` and must not name these columns;
+//! [`crate::materialized`] substitutes only when the caller says the leaf
+//! carries them.
+
 
 /// Definition mirror parents. Their rows carry the document as JSON text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,7 +135,10 @@ impl Source {
             Self::Table {
                 table: Table::Events,
                 ..
-            } => "SELECT * FROM turmeric.events WHERE project_id = {project:String}".to_owned(),
+            } => format!(
+                "SELECT *, {columns} FROM turmeric.events WHERE project_id = {{project:String}}",
+                columns = crate::materialized::PROJECTION
+            ),
             Self::Table {
                 table: Table::Mirror { table, names },
                 ..

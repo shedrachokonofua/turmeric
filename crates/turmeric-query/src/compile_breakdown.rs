@@ -44,12 +44,14 @@ impl BreakdownQuery<'_> {
             }
             _ => unreachable!(),
         };
-        let key = bind(parameters, Parameter::String(key.to_owned()));
+        let logical = key;
+        let bound = bind(parameters, Parameter::String(logical.to_owned()));
         // Prefixes distinguish absent keys, JSON values (including null), and
         // the synthetic remainder without reserving a user property value.
         // Ranking reads the same window as the grouped rows, so top-N is
         // computed independently for the current and previous periods.
-        let raw = format!("SELECT *, if(JSONHas({json}, {key}), concat('v', JSONExtractRaw({json}, {key})), 'm') AS raw_dimension FROM {source}{join} WHERE {event_predicate} AND ts >= {since} AND ts < {until}{filters}");
+        let raw_value = crate::materialized::present_raw_expr(json, logical, &bound);
+        let raw = format!("SELECT *, if(JSONHas({json}, {bound}), concat('v', {raw_value}), 'm') AS raw_dimension FROM {source}{join} WHERE {event_predicate} AND ts >= {since} AND ts < {until}{filters}");
         let dimension = if let Some(limit) = limit {
             let n = bind(parameters, Parameter::UInt32(limit.n));
             // Ranking uses the series math over this window. Fold original

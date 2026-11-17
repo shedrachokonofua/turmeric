@@ -67,6 +67,7 @@ mod error;
 mod filter_overlap;
 mod formula;
 mod insight;
+mod materialized;
 mod policy;
 mod policy_sql;
 mod resolve;

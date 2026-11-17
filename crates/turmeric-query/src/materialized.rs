@@ -1,0 +1,113 @@
+//! Fixed stored copies of frequently read captured event properties.
+//!
+//! The allowlist and the column names are compiler-owned. A request key is
+//! never a column name: only an exact match of one of these logical keys, and
+//! only when the read is the raw event `properties` column, uses the stored
+//! column. Person snapshots, `derived_properties` and any other JSON column
+//! keep the JSON functions even when the key text matches, so a same-named
+//! person or derived property cannot read the event column.
+//!
+//! The stored column holds the string value, or `''` when the JSON value is
+//! missing, null or not a string. That empty default is not presence.
+//! Presence, type and raw JSON text therefore still come from `properties`;
+//! the column replaces only the string extraction. `''` then means either an
+//! explicit empty string or a non-string, and the type guard keeps them apart.
+//!
+//! A restricted surface grants the canonical event projection and its
+//! sanitized `properties`, never these physical copies. No compiler source
+//! reads that view yet. When one lands it must keep these helpers on the JSON
+//! column the view exposes and must not name `prop_*`: a hidden logical key
+//! would otherwise be readable through its physical alias. `column` already
+//! refuses every JSON column other than the raw event `properties` column.
+
+/// Logical captured key and its physical column, in projection order.
+const COLUMNS: &[(&str, &str)] = &[
+    ("$current_url", "prop_current_url"),
+    ("$pathname", "prop_pathname"),
+    ("$host", "prop_host"),
+    ("$event_type", "prop_event_type"),
+];
+
+/// Physical columns the guarded events leaf must name. ClickHouse `SELECT *`
+/// includes a `DEFAULT` column, but the sampled wrapper and a derived
+/// `base.*` both drop a column that the inner select did not project, and a
+/// restricted surface view does not contain these columns at all.
+pub(crate) const PROJECTION: &str =
+    "prop_current_url, prop_pathname, prop_host, prop_event_type";
+
+/// The physical column for an exact raw-event key, if it is on the allowlist.
+pub(crate) fn column(json: &str, key: &str) -> Option<&'static str> {
+    if json != "properties" {
+        return None;
+    }
+    COLUMNS
+        .iter()
+        .find(|(logical, _)| *logical == key)
+        .map(|(_, physical)| *physical)
+}
+
+/// String extraction: the stored column for an allowlisted event key,
+/// otherwise `JSONExtractString` of the bound key.
+pub(crate) fn string_expr(json: &str, key: &str, bound: &str) -> String {
+    match column(json, key) {
+        Some(physical) => physical.to_owned(),
+        None => format!("JSONExtractString({json}, {bound})"),
+    }
+}
+
+/// Raw JSON of a present property. An allowlisted string uses the column;
+/// a present non-string stays `JSONExtractRaw`, so a number is not read as text.
+pub(crate) fn present_raw_expr(json: &str, key: &str, bound: &str) -> String {
+    match column(json, key) {
+        Some(physical) => format!(
+            "if(JSONType({json}, {bound}) = 'String', toJSONString({physical}), JSONExtractRaw({json}, {bound}))"
+        ),
+        None => format!("JSONExtractRaw({json}, {bound})"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_an_exact_raw_event_key_uses_a_column() {
+        assert_eq!(column("properties", "$current_url"), Some("prop_current_url"));
+        assert_eq!(column("properties", "$pathname"), Some("prop_pathname"));
+        assert_eq!(column("properties", "$host"), Some("prop_host"));
+        assert_eq!(column("properties", "$event_type"), Some("prop_event_type"));
+        assert_eq!(column("properties", "prop_pathname"), None);
+        assert_eq!(column("properties", "$pathname "), None);
+        assert_eq!(column("properties", "n"), None);
+        assert_eq!(column("person_properties", "$pathname"), None);
+        assert_eq!(column("derived_properties", "$host"), None);
+        assert_eq!(column("dp_props", "$current_url"), None);
+        assert_eq!(column("breakdown_properties", "$event_type"), None);
+        assert_eq!(column("profile", "$pathname"), None);
+    }
+
+    #[test]
+    fn string_extraction_keeps_json_for_every_other_read() {
+        assert_eq!(string_expr("properties", "$host", "{p1:String}"), "prop_host");
+        assert_eq!(
+            string_expr("properties", "email", "{p1:String}"),
+            "JSONExtractString(properties, {p1:String})"
+        );
+        assert_eq!(
+            string_expr("derived_properties", "$host", "{p1:String}"),
+            "JSONExtractString(derived_properties, {p1:String})"
+        );
+        assert_eq!(
+            present_raw_expr("properties", "n", "{p1:String}"),
+            "JSONExtractRaw(properties, {p1:String})"
+        );
+        assert_eq!(
+            present_raw_expr("person_properties", "$pathname", "{p1:String}"),
+            "JSONExtractRaw(person_properties, {p1:String})"
+        );
+        assert_eq!(
+            present_raw_expr("properties", "$pathname", "{p1:String}"),
+            "if(JSONType(properties, {p1:String}) = 'String', toJSONString(prop_pathname), JSONExtractRaw(properties, {p1:String}))"
+        );
+    }
+}

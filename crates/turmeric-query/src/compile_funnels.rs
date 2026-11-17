@@ -583,13 +583,14 @@ fn hold_columns(
     held: &crate::PropertyRef,
     parameters: &mut Vec<(String, Parameter)>,
 ) -> Result<String, InsightError> {
-    let (json, key) = property_ref(held.source, &held.key)?;
-    let key = bind(parameters, Parameter::String(key.to_owned()));
+    let (json, logical) = property_ref(held.source, &held.key)?;
+    let key = bind(parameters, Parameter::String(logical.to_owned()));
     let kind = format!("JSONType({json}, {key})");
     let number = format!("JSONExtractFloat({json}, {key})");
+    let raw = crate::materialized::present_raw_expr(json, logical, &key);
     let columns = [
         format!(
-            "if(JSONHas({json}, {key}) AND {kind} != 'Null', if({kind} = 'Double' AND floor({number}) = {number} AND abs({number}) < 18446744073709551616.0, toString(toInt128(greatest(least({number}, 18446744073709551616.0), -18446744073709551616.0))), JSONExtractRaw({json}, {key})), NULL) AS held_text"
+            "if(JSONHas({json}, {key}) AND {kind} != 'Null', if({kind} = 'Double' AND floor({number}) = {number} AND abs({number}) < 18446744073709551616.0, toString(toInt128(greatest(least({number}, 18446744073709551616.0), -18446744073709551616.0))), {raw}), NULL) AS held_text"
         ),
         // Groups: sign, integer digits, fraction with its dot, fraction digits,
         // exponent with its `e`. Alternation stands in for optional parts: the
@@ -616,10 +617,11 @@ fn json_dimension(
     key: &str,
     parameters: &mut Vec<(String, Parameter)>,
 ) -> Result<String, InsightError> {
-    let (json, name) = property_ref(source, key)?;
-    let key = bind(parameters, Parameter::String(name.to_owned()));
+    let (json, logical) = property_ref(source, key)?;
+    let bound = bind(parameters, Parameter::String(logical.to_owned()));
+    let raw = crate::materialized::present_raw_expr(json, logical, &bound);
     Ok(format!(
-        "if(JSONHas({json}, {key}), concat('v', JSONExtractRaw({json}, {key})), 'm')"
+        "if(JSONHas({json}, {bound}), concat('v', {raw}), 'm')"
     ))
 }
 
