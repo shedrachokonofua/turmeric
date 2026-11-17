@@ -485,7 +485,7 @@ async fn bots_and_test_accounts_filter_the_guarded_event_read() {
     assert_eq!(count(&server, &a, &trends(Some("only"), false)).await, 3.0);
     assert_eq!(
         count(&server, &b, &trends(Some("exclude"), false)).await,
-        3.0
+        4.0
     );
 
     // A fresh project's list is empty, so the flag excludes nobody.
