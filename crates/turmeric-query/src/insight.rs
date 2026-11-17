@@ -341,9 +341,12 @@ pub enum FunnelStep {
     Action { name: String },
 }
 
-/// `Ordered` requires the step sequence and allows other events between steps.
-/// `Unordered` ignores order. `Strict` requires the sequence with nothing else
-/// between steps.
+/// `Ordered` requires the step sequence and allows other events between steps;
+/// repeated and overlapping steps take distinct occurrences. `Unordered`
+/// ignores order and steps may share an occurrence. `Strict` requires the
+/// sequence with nothing else between steps; repeated and overlapping steps
+/// also take distinct occurrences. Ordered and strict order equal whole
+/// seconds by earliest matching step, then UUID.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum FunnelOrder {
