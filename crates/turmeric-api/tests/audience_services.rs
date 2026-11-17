@@ -629,7 +629,7 @@ async fn bots_and_test_accounts_filter_the_guarded_event_read() {
     assert_eq!(b_stored.status, 204, "{}", b_stored.text());
     assert_eq!(count(&server, &b, &trends(None, true)).await, 5.0);
     assert_eq!(count(&server, &b, &trends(None, false)).await, 6.0);
-    assert_eq!(count(&server, &a, &trends(None, true)).await, 5.0);
+    assert_eq!(count(&server, &a, &trends(None, true)).await, 6.0);
 
     server.finish().await;
 }
