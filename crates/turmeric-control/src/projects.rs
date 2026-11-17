@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 
 use chrono::{DateTime, Utc};
+use serde::Deserialize as _;
 use serde_json::{Value, json};
 use sqlx::{Postgres, Transaction, postgres::PgRow};
 use turmeric_protocol::usage::Quota;
