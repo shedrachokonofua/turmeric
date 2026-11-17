@@ -142,14 +142,28 @@ async fn tenant(world: &World, settings: ProjectSettings) -> Tenant {
     }
 }
 
-/// Issues a token of `org` pinned to `project` with exactly `scopes`.
+/// Issues a member token of `org` pinned to `project` with exactly `scopes`.
+/// A platform token has no access subject, so a result it queued would not be
+/// cached; the cache tests need a member.
 async fn issue(world: &World, org: Uuid, project: Option<Uuid>, scopes: Vec<Scope>) -> String {
+    let suffix = Uuid::new_v4().simple().to_string();
+    let member = world
+        .control
+        .add_member(
+            org,
+            &format!("user-{suffix}"),
+            &format!("user-{suffix}@queries.test"),
+            Role::Owner,
+            &Actor::Platform,
+        )
+        .await
+        .expect("member");
     world
         .control
         .create_api_token(
             NewApiToken {
                 org,
-                actor: Actor::Platform,
+                actor: Actor::Member(member.id),
                 scopes,
                 project,
                 min_role: Role::Owner,
@@ -857,6 +871,51 @@ async fn a_repeated_insight_hits_without_a_new_clickhouse_query() {
     assert_eq!(after, before, "a hit runs no new reader query");
     server.finish().await;
 }
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn another_member_of_the_same_project_does_not_hit() {
+    let Some(world) = world().await else { return };
+    let tenant = tenant(&world, ProjectSettings::default()).await;
+    seed_views(&world.admin, &tenant.ch, 3).await;
+    world
+        .control
+        .advance_data_mark(tenant.id, turmeric_control::DataMark::Events)
+        .await
+        .expect("mark");
+    let readers = readers(&world, &[&tenant]).await;
+    let server = start(&world, readers).await;
+    let insight = trends("view");
+    let first = submit(&server, &tenant, &insight).await;
+    let done = await_job(
+        &server,
+        &job_path(&tenant, &first),
+        &tenant.token,
+        |reply| reply.status != 200 || state(reply) == "succeeded",
+    )
+    .await;
+    assert_eq!(done.json()["cache"], "miss", "{}", done.text());
+
+    let other = issue(&world, tenant.org, Some(tenant.id), Scope::ALL.to_vec()).await;
+    let again = send(
+        server.addr,
+        "POST",
+        &queries(&tenant),
+        Some(&other),
+        &insight.to_string(),
+    )
+    .await;
+    assert_eq!(again.status, 202, "{}", again.text());
+    let id = again.json()["id"]
+        .as_str()
+        .expect("a miss queues a job")
+        .to_owned();
+    let second = await_job(&server, &job_path(&tenant, &id), &other, |reply| {
+        reply.status != 200 || state(reply) == "succeeded"
+    })
+    .await;
+    assert_eq!(second.json()["cache"], "miss");
+    assert_eq!(second.json()["result"], done.json()["result"]);
+    server.finish().await;
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_late_event_and_a_definition_change_miss() {
@@ -1060,7 +1119,7 @@ fn cache_key(name: &str) -> turmeric_query::CacheKey {
         Uuid::nil(),
         "UTC",
         &turmeric_query::DefinitionVersions::default(),
-        &turmeric_query::AccessContext::unrestricted(),
+        &turmeric_query::test_authority(),
         Utc::now(),
     )
 }

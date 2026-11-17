@@ -55,13 +55,25 @@ async fn submit(
     let details = control.read_project(project.id).await?;
     let now = Utc::now();
     // A hit returns the stored result and does not compile or queue, so
-    // ClickHouse is not contacted. The marks are read first: a write that
-    // landed before this read changes them and misses.
+    // ClickHouse is not contacted. The caller's authority is resolved first:
+    // an entry admitted under another actor, or under this actor before a
+    // binding or policy change, does not match. A mark or authority that
+    // cannot be read fails the request rather than serve a result that may
+    // be stale or broader.
+    let authority = control
+        .resolve_effective_access(&principal, project.id)
+        .await
+        .map_err(|error| {
+            tracing::error!(error = %error, "query cache: access unresolved");
+            Problem::internal()
+        })?
+        .authority;
     if let Some(hit) = cached(
         &state,
         project.id,
         &details.settings.timezone,
         &insight,
+        &authority,
         now,
     )
     .await?
@@ -188,17 +200,19 @@ fn job_json(job: QueryJob) -> Value {
 }
 
 /// The stored result for this insight, when the project's data mark still
-/// matches the entry. `Ok(None)` is a miss, including versions that cannot be
-/// read: the caller then compiles and queues. A data mark that cannot be read
-/// fails the request rather than serve a result that may be stale.
+/// matches the entry and `authority` is the one it was admitted under.
+/// `Ok(None)` is a miss, including versions that cannot be read: the caller
+/// then compiles and queues. A data mark that cannot be read fails the
+/// request rather than serve a result that may be stale.
 async fn cached(
     state: &crate::AppState,
     project: Uuid,
     timezone: &str,
     insight: &turmeric_query::Insight,
+    authority: &turmeric_query::Authority,
     now: chrono::DateTime<Utc>,
 ) -> Result<Option<Value>, Problem> {
-    let key = match cache_key_for(state, project, timezone, insight, now).await {
+    let key = match cache_key_for(state, project, timezone, insight, authority, now).await {
         Ok(key) => key,
         Err(error) => {
             tracing::warn!(error = %error, "query cache: definition versions unread");
@@ -220,6 +234,7 @@ async fn cache_key_for(
     project: Uuid,
     timezone: &str,
     insight: &turmeric_query::Insight,
+    authority: &turmeric_query::Authority,
     now: chrono::DateTime<Utc>,
 ) -> Result<turmeric_query::CacheKey, turmeric_control::Error> {
     let references = turmeric_query::References::of_insight(insight).unwrap_or_default();
@@ -260,6 +275,7 @@ async fn cache_key_for(
         project,
         timezone,
         &definitions,
+        authority,
         now,
     ))
 }

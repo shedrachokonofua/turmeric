@@ -17,7 +17,7 @@ use std::sync::Mutex;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use turmeric_control::{DataMarks, MAX_RESULT_BYTES};
-use turmeric_query::{AccessContext, CacheKey, DefinitionVersions, Insight, cache_key};
+use turmeric_query::{Authority, CacheKey, DefinitionVersions, Insight, cache_key};
 use uuid::Uuid;
 
 /// Retained result bytes. A result is already capped at 1 MiB, and the
@@ -225,12 +225,14 @@ impl std::io::Write for CountingWriter {
     }
 }
 
-/// The key an attempt uses. `project` is the control-plane id.
+/// The key an attempt uses. `project` is the control-plane id and `authority`
+/// is the one the control plane resolved for the actor who asked.
 pub fn key_for(
     insight: &Insight,
     project: Uuid,
     timezone: &str,
     definitions: &DefinitionVersions,
+    authority: &Authority,
     now: DateTime<Utc>,
 ) -> CacheKey {
     cache_key(
@@ -238,7 +240,7 @@ pub fn key_for(
         project,
         timezone,
         definitions,
-        &AccessContext::unrestricted(),
+        authority,
         now,
     )
 }
@@ -247,7 +249,7 @@ pub fn key_for(
 mod tests {
     use super::*;
     use serde_json::json;
-    use turmeric_query::{AccessContext, DefinitionVersions, cache_key};
+    use turmeric_query::{DefinitionVersions, cache_key, test_authority};
 
     fn key(name: &str) -> CacheKey {
         let insight = serde_json::from_value(json!({
@@ -262,7 +264,7 @@ mod tests {
             Uuid::nil(),
             "UTC",
             &DefinitionVersions::default(),
-            &AccessContext::unrestricted(),
+            &test_authority(),
             Utc::now(),
         )
     }

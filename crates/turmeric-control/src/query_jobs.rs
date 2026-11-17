@@ -174,6 +174,10 @@ pub struct QueryLease {
     /// ClickHouse `query_id` the executor must send for this attempt.
     pub query_id: String,
     pub insight: Value,
+    /// Who queued the job, in the `kind:id` form. The runner resolves that
+    /// actor's effective access before it admits a result, so a result is
+    /// never stored under an authority the client named.
+    pub principal: String,
     pub expires_at: DateTime<Utc>,
     pub owner: String,
     token: Uuid,
@@ -630,6 +634,7 @@ async fn grant_lease(
         project_id,
         attempt: job.attempts,
         query_id,
+        principal: job.principal,
         insight: job.insight,
         expires_at: job
             .lease_expires_at

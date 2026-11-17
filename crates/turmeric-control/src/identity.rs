@@ -779,6 +779,57 @@ impl Control {
         }
         Err(Error::Unauthorized)
     }
+    /// The actor a query job recorded, resolved in `project`'s org.
+    ///
+    /// The label is `kind:id`, written by the API from the authenticated
+    /// principal. A member's role is the one stored now, so a demotion is
+    /// visible; a service account resolves as a member, which is its ceiling.
+    /// The result carries every scope and no project pin: the job was already
+    /// authorized for this project, and [`Control::resolve_effective_access`]
+    /// is what the cache needs. `Platform` has no access subject. An unknown
+    /// label, actor or project is `NotFound`.
+    pub async fn principal_for_label(&self, label: &str, project: Uuid) -> Result<Principal> {
+        let (kind, id) = label
+            .split_once(':')
+            .ok_or_else(|| Error::NotFound("principal"))?;
+        let actor_id: Uuid = id.parse().map_err(|_| Error::NotFound("principal"))?;
+        let org: Option<Uuid> = sqlx::query_scalar("SELECT org_id FROM projects WHERE id = $1")
+            .bind(project)
+            .fetch_optional(&self.pool)
+            .await?;
+        let org = org.ok_or(Error::NotFound("project"))?;
+        let (actor, role) = match kind {
+            "member" => {
+                let role: Option<String> =
+                    sqlx::query_scalar("SELECT role FROM members WHERE org_id = $1 AND id = $2")
+                        .bind(org)
+                        .bind(actor_id)
+                        .fetch_optional(&self.pool)
+                        .await?;
+                let role = role.ok_or(Error::NotFound("member"))?;
+                (Actor::Member(actor_id), role.parse()?)
+            }
+            "service_account" => {
+                let found: Option<Uuid> = sqlx::query_scalar(
+                    "SELECT id FROM service_accounts WHERE org_id = $1 AND id = $2 AND disabled = false",
+                )
+                .bind(org)
+                .bind(actor_id)
+                .fetch_optional(&self.pool)
+                .await?;
+                found.ok_or(Error::NotFound("service account"))?;
+                (Actor::ServiceAccount(actor_id), Role::Member)
+            }
+            _ => return Err(Error::NotFound("principal")),
+        };
+        Ok(Principal {
+            org,
+            actor,
+            role,
+            scopes: Scope::ALL.to_vec(),
+            project: None,
+        })
+    }
 
     pub async fn revoke_api_token(&self, org: Uuid, id: Uuid, actor: &Actor) -> Result<()> {
         let mut tx = self.pool.begin().await?;

@@ -1,11 +1,14 @@
 //! The one cache key for an insight result (spec §11).
 //!
-//! Every admission, hit and publication uses [`cache_key`]. A later access
-//! policy extends [`AccessContext`]; it does not build a second key. The
-//! digest covers the validated insight, so two sampling requests that round
-//! to the same `kept_slots` stay distinct while their `requested_factor`
-//! differs. A relative window includes the exact `now` the compiler binds,
-//! because the window ends at that instant. An absolute window does not.
+//! Every admission and hit uses [`cache_key`]. The digest covers the validated
+//! insight, so two sampling requests that round to the same `kept_slots` stay
+//! distinct while their `requested_factor` differs. A relative window includes
+//! the exact `now` the compiler binds, because the window ends at that instant.
+//! An absolute window does not. `authority` is the server-resolved
+//! [`crate::Authority`]: its id changes when the subject's bindings, an active
+//! policy version or an active document changes, and its revision is monotonic
+//! across empty, bound and empty again. A caller must not pass an authority
+//! the client supplied.
 
 use std::collections::BTreeMap;
 
@@ -22,35 +25,6 @@ use crate::{DateRange, Insight, References};
 /// this is the version a cache entry carries instead of copying one onto the
 /// job row.
 pub const COMPILER_VERSION: u32 = 1;
-
-/// The access context a result was computed under.
-///
-/// Today every project read is unrestricted within the project: row policies
-/// already confine the reader to that project, and no principal-scoped view
-/// exists. [`CACHE_CONTEXT_REVISION`] moves when that changes. Items 606 and
-/// 608 replace [`AccessContext::Unrestricted`] with the effective policy and
-/// view identity they derive; the key function is the only place that value
-/// is folded in. A caller must not pass a context the client supplied.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum AccessContext {
-    /// No principal restriction beyond the project. `revision` is
-    /// [`CACHE_CONTEXT_REVISION`].
-    Unrestricted { revision: u32 },
-}
-
-/// Revision of [`AccessContext::Unrestricted`]. A future effective-policy
-/// context uses its own version and does not reuse this one.
-pub const CACHE_CONTEXT_REVISION: u32 = 0;
-
-impl AccessContext {
-    /// The context every current reader has: the project, and nothing narrower.
-    pub fn unrestricted() -> Self {
-        Self::Unrestricted {
-            revision: CACHE_CONTEXT_REVISION,
-        }
-    }
-}
 
 /// Definition versions the insight expands, keyed by kind then name.
 ///
@@ -84,19 +58,21 @@ pub fn canonical_insight(insight: &Insight) -> Value {
     serde_json::to_value(insight).expect("an insight serializes")
 }
 
-/// The key for `insight` as `context` compiled it.
+/// The key for `insight` as `authority` compiled it.
 ///
 /// `project` is the control-plane project id, not the ClickHouse id: two
 /// projects never share an entry even when their ClickHouse ids or insights
 /// match. `definitions` are the versions the insight names. `now` is the
-/// instant the attempt captured; a relative range folds it to the start of
-/// its unit in `timezone`, and an absolute range ignores it.
+/// instant the attempt captured; a relative range includes that exact instant,
+/// and an absolute range ignores it. `authority` is resolved by the control
+/// plane for the actor who asked. Two actors in one project, and one actor
+/// before and after a binding or policy change, do not share an entry.
 pub fn cache_key(
     insight: &Insight,
     project: Uuid,
     timezone: &str,
     definitions: &DefinitionVersions,
-    context: &AccessContext,
+    authority: &crate::Authority,
     now: DateTime<Utc>,
 ) -> CacheKey {
     let references = References::of_insight(insight).unwrap_or_default();
@@ -104,7 +80,10 @@ pub fn cache_key(
         "compiler": COMPILER_VERSION,
         "project": project,
         "timezone": timezone,
-        "access": context,
+        "access": {
+            "id": authority.id,
+            "revision": authority.revision,
+        },
         "insight": canonical_insight(insight),
         "definitions": referenced(definitions, &references),
         "now": resolved_now(insight, timezone, now),
@@ -116,6 +95,16 @@ pub fn cache_key(
         .collect::<String>();
     let tag = format!("t{digest}");
     CacheKey { digest, tag }
+}
+/// An authority with no assignments, for tests that are not about access.
+/// Its id is not a resolved digest: a real admission uses the authority
+/// [`turmeric_control::Control::resolve_effective_access`] returns.
+#[cfg(test)]
+pub fn test_authority() -> crate::Authority {
+    crate::Authority {
+        id: "sha256:unrestricted".into(),
+        revision: 0,
+    }
 }
 
 /// Versions of the names the insight actually expands. An unused definition,
@@ -181,7 +170,7 @@ mod tests {
             project(),
             "UTC",
             &DefinitionVersions::default(),
-            &AccessContext::unrestricted(),
+            &test_authority(),
             now,
         )
         .digest
@@ -266,10 +255,55 @@ mod tests {
             Uuid::from_u128(1),
             "UTC",
             &DefinitionVersions::default(),
-            &AccessContext::unrestricted(),
+            &test_authority(),
             first,
         );
         assert_ne!(key(&insight, first), other.digest);
+    }
+
+    #[test]
+    fn a_different_authority_does_not_share_the_entry() {
+        let insight = trends(
+            DateRange::Absolute {
+                since: "2026-03-28T00:00:00Z".into(),
+                until: "2026-03-31T00:00:00Z".into(),
+            },
+            None,
+        );
+        let now = Utc::now();
+        let revised = crate::Authority {
+            id: test_authority().id,
+            revision: test_authority().revision + 1,
+        };
+        let rebound = crate::Authority {
+            id: "sha256:rebound".into(),
+            revision: test_authority().revision,
+        };
+        let first = key(&insight, now);
+        assert_ne!(
+            first,
+            cache_key(
+                &insight,
+                project(),
+                "UTC",
+                &DefinitionVersions::default(),
+                &revised,
+                now,
+            )
+            .digest
+        );
+        assert_ne!(
+            first,
+            cache_key(
+                &insight,
+                project(),
+                "UTC",
+                &DefinitionVersions::default(),
+                &rebound,
+                now,
+            )
+            .digest
+        );
     }
 
     #[test]
@@ -289,7 +323,7 @@ mod tests {
             project(),
             "UTC",
             &versions,
-            &AccessContext::unrestricted(),
+            &test_authority(),
             now,
         );
         assert_eq!(key(&insight, now), with_unused.digest);
@@ -301,7 +335,7 @@ mod tests {
             project(),
             "UTC",
             &versions,
-            &AccessContext::unrestricted(),
+            &test_authority(),
             now,
         );
         assert_eq!(key(&insight, now), still.digest);

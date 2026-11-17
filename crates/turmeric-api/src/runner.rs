@@ -407,9 +407,19 @@ impl Runner {
         // start after `lease.expires_at`, so a lost lease cannot start a query
         // late. The deadline is copied, so the heartbeat can still renew.
         let marks_before = self.control.data_marks(lease.project_id).await.ok();
-        let cache_key = self
-            .cache_key(lease.project_id, &insight, &project.timezone, now)
-            .await;
+        let cache_key = match self.authority_for(&lease.principal, lease.project_id).await {
+            Some(authority) => {
+                self.cache_key(
+                    lease.project_id,
+                    &insight,
+                    &project.timezone,
+                    &authority,
+                    now,
+                )
+                .await
+            }
+            None => None,
+        };
         let executed = compiled.execute_measured(
             &reader,
             Some(query_id.as_str()),
@@ -529,13 +539,15 @@ impl Runner {
         })
     }
     /// The canonical key, when the cache is on and the insight's definition
-    /// versions can be read. A failure leaves the execution untagged: the
-    /// result is still stored on the job, just not reused.
+    /// versions can be read. A failure leaves the execution uncached: the
+    /// result is still stored on the job, just not reused. `authority` is the
+    /// one resolved for the actor who queued the job.
     async fn cache_key(
         &self,
         project_id: Uuid,
         insight: &Insight,
         timezone: &str,
+        authority: &turmeric_query::Authority,
         now: DateTime<Utc>,
     ) -> Option<turmeric_query::CacheKey> {
         self.cache.as_ref()?;
@@ -580,8 +592,26 @@ impl Runner {
             project_id,
             timezone,
             &definitions,
+            authority,
             now,
         ))
+    }
+
+    /// The authority the job's actor has now. `None` when the label does not
+    /// name a member or service account, or when the control plane cannot
+    /// resolve it: the result is then not cached, so a failed read cannot
+    /// label a result with an authority it did not see.
+    async fn authority_for(
+        &self,
+        label: &str,
+        project_id: Uuid,
+    ) -> Option<turmeric_query::Authority> {
+        let principal = self.control.principal_for_label(label, project_id).await.ok()?;
+        self.control
+            .resolve_effective_access(&principal, project_id)
+            .await
+            .ok()
+            .map(|access| access.authority)
     }
 
     async fn created_at(&self, project_id: Uuid, job_id: Uuid) -> DateTime<Utc> {
