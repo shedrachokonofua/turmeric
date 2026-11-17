@@ -120,7 +120,13 @@ pub struct ProjectSettings {
 
 fn project_settings_body<'de, D>(
     deserializer: D,
-) -> Result<(ProjectSettingsFields, Option<Vec<turmeric_query::PropertyFilter>>), D::Error>
+) -> Result<
+    (
+        ProjectSettingsFields,
+        Option<Vec<turmeric_query::PropertyFilter>>,
+    ),
+    D::Error,
+>
 where
     D: serde::Deserializer<'de>,
 {
@@ -132,15 +138,12 @@ where
                 "test_account_filters must be a list",
             ));
         }
-        Some(value) => Some(
-            serde_json::from_value(value).map_err(serde::de::Error::custom)?,
-        ),
+        Some(value) => Some(serde_json::from_value(value).map_err(serde::de::Error::custom)?),
     };
     let fields = serde_json::from_value(serde_json::Value::Object(document))
         .map_err(serde::de::Error::custom)?;
     Ok((fields, filters))
 }
-
 #[derive(serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct ProjectSettingsFields {
