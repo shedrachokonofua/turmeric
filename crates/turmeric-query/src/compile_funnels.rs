@@ -1264,7 +1264,7 @@ fn strict_level_transition(steps: usize, held: bool, event_breakdown: bool) -> S
     // next event is the first one that can pass it, and a chain that ended
     // earlier stays open too.
     let keep = format!(
-        "arrayFilter(i -> arrayElement(state.1, i) < toUInt16({steps}) AND {ts} < arrayElement(state.3, i) + {{funnel_window:UInt64}} + 1, range(1, length(state.1) + 1))"
+        "arrayFilter(i -> arrayElement(state.1, i) < toUInt16({steps}) AND {ts} < arrayElement(state.3, i) + {{funnel_window:UInt64}} + 1 AND (NOT ({extended}) OR arrayElement(state.2, i) < arrayElement(state.2, {at})), range(1, length(state.1) + 1))"
     );
     let pick = |source: &str| format!("arrayMap(i -> arrayElement({source}, i), {keep})");
     // The extension comes first and the new entry second, in every array.
