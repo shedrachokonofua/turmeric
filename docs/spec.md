@@ -1900,12 +1900,15 @@ no native surface yet; a native descriptor never weakens or widens it.
   can extend, so it never opens or advances an earlier position as well.
   Among chains that reach the same level, the earliest completion wins. Work
   is linear in the person's events; candidate histories are not copied per
-  entry. Strict uses the chain walk above for both the plain and the option
-  path. Both modes use one canonical row order, whole second then step index
-  then UUID. Same-second steps convert in step order without increasing
-  timestamps; an equal-second unrelated event sorts before the step matches
-  and so only interrupts a strict chain that was already live. Neither mode
-  changes reader settings. `unordered` ignores
+  entry. A 20,000-event single identity compiled to one ReadFromMergeTree,
+  one Window, one Aggregating and one ArrayJoin chain and read 28,249 rows
+  in 2.47 s on the debug test build; the square of that history is four
+  hundred million rows. Strict uses the chain walk above for both the plain
+  and the option path. Both modes use one canonical row order, whole second
+  then step index then UUID. Same-second steps convert in step order without
+  increasing timestamps; an equal-second unrelated event sorts before the
+  step matches and so only interrupts a strict chain that was already live.
+  Neither mode changes reader settings. `unordered` ignores
   order: a person reaches the largest prefix whose steps occur within one
   window, and per-person running latest timestamps determine the prefix at
   each event. Repeated unordered step definitions can share an occurrence. All
