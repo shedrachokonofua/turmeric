@@ -129,15 +129,11 @@ fn allowlisted_event_keys_substitute_and_other_reads_do_not() {
     );
     assert!(sql.contains("prop_pathname = {"), "{sql}");
     assert!(sql.contains("JSONExtractString(properties, {"), "{sql}");
-    assert!(sql.contains("toJSONString(prop_host)"), "{sql}");
     assert!(
-        sql.contains("uniqExactIf(JSONExtractRaw(properties, {"),
+        sql.contains("concat('v', JSONExtractRaw(properties, {"),
         "{sql}"
     );
-    assert!(
-        sql.contains("concat('v', if(JSONType(properties, {"),
-        "{sql}"
-    );
+    assert!(!sql.contains("toJSONString(prop_"), "{sql}");
     assert!(
         sql.contains("argMax(person_properties, tuple(ts, uuid)) AS properties"),
         "{sql}"

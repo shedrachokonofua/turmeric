@@ -226,6 +226,16 @@ fn definitions() -> Definitions {
             .unwrap(),
         )
         .unwrap()
+        .with(
+            "path_copy",
+            serde_json::from_value::<DefinitionDocument>(json!({"expression": {
+                "op": "property",
+                "property": {"source": "event", "key": "$pathname"},
+                "value_type": "string"
+            }}))
+            .unwrap(),
+        )
+        .unwrap()
 }
 
 /// One stored event. `properties` is the JSON object. The twin keys are added
@@ -234,6 +244,7 @@ fn definitions() -> Definitions {
 struct Row {
     project: String,
     person: String,
+    event: String,
     properties: Value,
     person_properties: Value,
 }
@@ -249,9 +260,15 @@ fn paired(project: &str, person: &str, properties: Value, person_properties: Val
     Row {
         project: project.to_owned(),
         person: person.to_owned(),
+        event: "visit".to_owned(),
         properties,
         person_properties,
     }
+}
+
+fn with_event(mut row: Row, event: &str) -> Row {
+    row.event = event.to_owned();
+    row
 }
 
 async fn insert_rows(client: &clickhouse::Client, rows: &[Row]) {
@@ -292,7 +309,7 @@ async fn insert_rows(client: &clickhouse::Client, rows: &[Row]) {
             .write(&Seed {
                 project_id: row.project.clone(),
                 uuid: Uuid::new_v4(),
-                event: "visit".into(),
+                event: row.event.clone(),
                 distinct_id: row.person.clone(),
                 session_id: format!("s-{}", row.person),
                 ts,
@@ -313,6 +330,40 @@ async fn insert_rows(client: &clickhouse::Client, rows: &[Row]) {
     }
     insert.end().await.unwrap();
 }
+
+/// The post-migration row goes through the production column list, which
+/// omits `person_properties` and the stored property copies.
+async fn insert_writer(client: &clickhouse::Client, row: &Row) {
+    let ts: DateTime<Utc> = "2026-03-29T12:00:00Z".parse().unwrap();
+    let properties = row.properties.as_object().expect("properties").clone();
+    let batch = turmeric_protocol::ingested::IngestedBatch {
+        batch_id: format!("writer-{}", row.person),
+        project_id: row.project.clone(),
+        received_at: ts,
+        sent_at: ts,
+        skew_ms: 0,
+        attempt: 1,
+        token_session_id: format!("s-{}", row.person),
+        token_user: None,
+        events: vec![turmeric_protocol::ingested::IngestedEvent {
+            uuid: Uuid::new_v4(),
+            event: row.event.clone(),
+            distinct_id: row.person.clone(),
+            session_id: format!("s-{}", row.person),
+            client_ts: ts,
+            ts,
+            properties,
+            groups: BTreeMap::new(),
+            release: String::new(),
+            trace_id: String::new(),
+            span_id: String::new(),
+        }],
+    };
+    turmeric_store::insert_batch(client, &batch, &format!("writer-{}", row.person), 365)
+        .await
+        .unwrap();
+}
+
 
 async fn run(
     reader: &clickhouse::Client,
@@ -368,6 +419,14 @@ fn swap_definitions(definitions: &Definitions) -> Definitions {
         (
             "country",
             json!({"source": {"source": "event", "key": "twin_host"}, "value_type": "string"}),
+        ),
+        (
+            "path_copy",
+            json!({"expression": {
+                "op": "property",
+                "property": {"source": "event", "key": "twin_pathname"},
+                "value_type": "string"
+            }}),
         ),
     ] {
         swapped = swapped
@@ -501,6 +560,14 @@ async fn materialized_columns_match_raw_json_across_upgrade() {
             ]),
             props(&[("$pathname", json!("/pricing"))]),
         ),
+        with_event(
+            paired(&a, "ivy", props(&[("$pathname", json!("/a/"))]), json!({})),
+            "tie",
+        ),
+        with_event(
+            paired(&a, "joe", props(&[("$pathname", json!("/aA"))]), json!({})),
+            "tie",
+        ),
     ];
     insert_rows(&admin, &before).await;
     let before_count: u64 = admin
@@ -508,7 +575,7 @@ async fn materialized_columns_match_raw_json_across_upgrade() {
         .fetch_one()
         .await
         .unwrap();
-    assert_eq!(before_count, 5, "pre-upgrade insert did not land on {url}");
+    assert_eq!(before_count, 7, "pre-upgrade insert did not land on {url}");
 
     // The upgrade fills the columns from properties. The shared database is
     // untouched: this server exists only for the test.
@@ -526,7 +593,7 @@ async fn materialized_columns_match_raw_json_across_upgrade() {
         ]),
         props(&[("$pathname", json!("/home"))]),
     )];
-    insert_rows(&admin, &after).await;
+    insert_writer(&admin, &after[0]).await;
     let all: u64 = admin
         .query("SELECT count() FROM turmeric.events")
         .fetch_one()
@@ -538,7 +605,7 @@ async fn materialized_columns_match_raw_json_across_upgrade() {
         .fetch_one()
         .await
         .unwrap();
-    assert_eq!((all, seeded), (6, 5), "seed missing on {url}; project {a}");
+    assert_eq!((all, seeded), (8, 7), "seed missing on {url}; project {a}");
 
     let project = turmeric_control::Project {
         id: Uuid::new_v4(),
@@ -768,6 +835,88 @@ async fn materialized_columns_match_raw_json_across_upgrade() {
         "derived read returned nothing"
     );
 
+    let copied = trends(
+        json!({"type": "total"}),
+        json!([
+            {
+                "source": "event",
+                "key": "derived:path_copy",
+                "operator": "is",
+                "values": [{"type": "string", "value": "/pricing"}]
+            }
+        ]),
+        Value::Null,
+        None,
+    );
+    let copied_defs = definitions();
+    let copied_result = run(&reader, &a, &copied, &copied_defs).await;
+    assert_same(
+        "derived input",
+        &copied_result,
+        &run(&reader, &a, &copied, &swap_definitions(&copied_defs)).await,
+    );
+    assert_eq!(series_total(&copied_result, "visit"), 2.0, "derived pathname");
+
+    let mut tie = trends(
+        json!({"type": "total"}),
+        json!([]),
+        json!({"by": "event", "key": "$pathname"}),
+        None,
+    );
+    tie.insight = serde_json::from_value(json!({
+        "kind": "trends",
+        "series": [{"source": "event", "name": "tie", "math": {"type": "total"}}],
+        "breakdown": {"by": "event", "key": "$pathname"},
+        "display": "line"
+    }))
+    .unwrap();
+    tie.limit = Some(turmeric_query::TopLimit {
+        n: 1,
+        other: turmeric_query::OtherBucket::Other,
+    });
+    let tie_raw = swap(&tie, "$pathname", "twin_pathname");
+    let tie_result = run(&reader, &a, &tie, &shared).await;
+    assert_same(
+        "slash tie",
+        &tie_result,
+        &run(&reader, &a, &tie_raw, &shared).await,
+    );
+    let tie_json = serde_json::to_string(&tie_result).unwrap();
+    assert!(
+        tie_json.contains("\"/a/\""),
+        "slash bytes lost the tie: {tie_json}"
+    );
+    assert!(
+        !tie_json.contains("\"/aA\""),
+        "escaped slash won the tie: {tie_json}"
+    );
+
+    let funnel: Insight = serde_json::from_value(json!({
+        "version": 1,
+        "date_range": {"type": "absolute", "since": SINCE, "until": UNTIL},
+        "interval": "day",
+        "insight": {
+            "kind": "funnels",
+            "steps": [
+                {"source": "virtual_event", "name": "priced"},
+                {"source": "event", "name": "tie"}
+            ],
+            "order": "unordered",
+            "conversion_window": {"count": 1, "unit": "day"}
+        }
+    }))
+    .unwrap();
+    let funnel_defs = definitions();
+    let substituted = compile_with(&funnel, context(&a), &funnel_defs).unwrap();
+    let raw_funnel = compile_with(&funnel, context(&a), &swap_definitions(&funnel_defs)).unwrap();
+    let substituted = substituted.execute(&reader).await.unwrap();
+    let raw_funnel = raw_funnel.execute(&reader).await.unwrap();
+    assert_eq!(
+        serde_json::to_value(&substituted).unwrap(),
+        serde_json::to_value(&raw_funnel).unwrap(),
+        "unordered virtual matcher"
+    );
+
     // Project B's rows are invisible to A's reader, substituted or not.
     let foreign = run(&reader, &b, &event, &shared).await;
     assert_eq!(
@@ -791,6 +940,16 @@ async fn materialized_columns_match_raw_json_across_upgrade() {
         .await
         .unwrap();
     assert!(filled.rows >= 2, "pre-migration rows were not materialized");
+    let written: String = admin
+        .query(
+            "SELECT prop_pathname FROM turmeric.events \
+             WHERE project_id = ? AND distinct_id = 'ed'",
+        )
+        .bind(&a)
+        .fetch_one()
+        .await
+        .unwrap();
+    assert_eq!(written, "/home", "writer insert did not fill the stored column");
 
     // SQL inspection is supporting evidence, not the acceptance.
     let compiled = compile_with(&event, context(&a), &shared).unwrap();

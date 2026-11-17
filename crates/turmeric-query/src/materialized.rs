@@ -65,20 +65,13 @@ pub(crate) fn string_expr(
     }
 }
 
-/// Raw JSON of a present property. An allowlisted string uses the column;
-/// a present non-string stays `JSONExtractRaw`, so a number is not read as text.
-pub(crate) fn present_raw_expr(
-    json: &str,
-    key: &str,
-    bound: &str,
-    source: crate::insight::FilterSource,
-) -> String {
-    match column(json, key, source) {
-        Some(physical) => format!(
-            "if(JSONType({json}, {bound}) = 'String', toJSONString({physical}), JSONExtractRaw({json}, {bound}))"
-        ),
-        None => format!("JSONExtractRaw({json}, {bound})"),
-    }
+/// Raw JSON of a present property. This stays `JSONExtractRaw` even for an
+/// allowlisted string. `toJSONString` of the stored column escapes forward
+/// slashes under the default format settings, and `JSONExtractRaw` does not;
+/// breakdown and top-N order ties by those raw bytes, so the two encodings
+/// are not equivalent. String comparisons use [`string_expr`].
+pub(crate) fn present_raw_expr(json: &str, bound: &str) -> String {
+    format!("JSONExtractRaw({json}, {bound})")
 }
 
 #[cfg(test)]
@@ -136,16 +129,12 @@ mod tests {
             "JSONExtractString(derived_properties, {p1:String})"
         );
         assert_eq!(
-            present_raw_expr("properties", "n", "{p1:String}", EVENT),
+            present_raw_expr("properties", "{p1:String}"),
             "JSONExtractRaw(properties, {p1:String})"
         );
         assert_eq!(
-            present_raw_expr("person_properties", "$pathname", "{p1:String}", EVENT),
+            present_raw_expr("person_properties", "{p1:String}"),
             "JSONExtractRaw(person_properties, {p1:String})"
-        );
-        assert_eq!(
-            present_raw_expr("properties", "$pathname", "{p1:String}", EVENT),
-            "if(JSONType(properties, {p1:String}) = 'String', toJSONString(prop_pathname), JSONExtractRaw(properties, {p1:String}))"
         );
     }
 }

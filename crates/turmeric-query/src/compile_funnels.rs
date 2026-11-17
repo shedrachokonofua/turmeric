@@ -583,11 +583,11 @@ fn hold_columns(
     held: &crate::PropertyRef,
     parameters: &mut Vec<(String, Parameter)>,
 ) -> Result<String, InsightError> {
-    let (json, logical) = property_ref(held.source, &held.key)?;
-    let key = bind(parameters, Parameter::String(logical.to_owned()));
+    let (json, name) = property_ref(held.source, &held.key)?;
+    let key = bind(parameters, Parameter::String(name.to_owned()));
     let kind = format!("JSONType({json}, {key})");
     let number = format!("JSONExtractFloat({json}, {key})");
-    let raw = crate::materialized::present_raw_expr(json, logical, &key, held.source);
+    let raw = crate::materialized::present_raw_expr(json, &key);
     let columns = [
         format!(
             "if(JSONHas({json}, {key}) AND {kind} != 'Null', if({kind} = 'Double' AND floor({number}) = {number} AND abs({number}) < 18446744073709551616.0, toString(toInt128(greatest(least({number}, 18446744073709551616.0), -18446744073709551616.0))), {raw}), NULL) AS held_text"
@@ -617,9 +617,9 @@ fn json_dimension(
     key: &str,
     parameters: &mut Vec<(String, Parameter)>,
 ) -> Result<String, InsightError> {
-    let (json, logical) = property_ref(source, key)?;
-    let bound = bind(parameters, Parameter::String(logical.to_owned()));
-    let raw = crate::materialized::present_raw_expr(json, logical, &bound, source);
+    let (json, name) = property_ref(source, key)?;
+    let bound = bind(parameters, Parameter::String(name.to_owned()));
+    let raw = crate::materialized::present_raw_expr(json, &bound);
     Ok(format!(
         "if(JSONHas({json}, {bound}), concat('v', {raw}), 'm')"
     ))
@@ -682,7 +682,8 @@ fn fast_sql(
                 .collect::<Vec<_>>()
                 .join(" OR ");
             let rows = format!(
-                "SELECT {identity} AS person, toUInt64(toUnixTimestamp(toDateTime(ts))) AS step_ts, uuid, event, properties, distinct_id\nFROM {source}\nWHERE ts >= {since} AND ts < {until}{filters} AND ({disjunction})"
+                "SELECT {identity} AS person, toUInt64(toUnixTimestamp(toDateTime(ts))) AS step_ts, uuid, event, properties, distinct_id, {columns}\nFROM {source}\nWHERE ts >= {since} AND ts < {until}{filters} AND ({disjunction})",
+                columns = crate::materialized::PROJECTION
             );
             let latest = steps
                 .iter()
@@ -750,7 +751,8 @@ fn detailed_sql(
     };
     let mut columns = match funnels.order {
         FunnelOrder::Unordered => format!(
-            "{identity} AS person, toDateTime(ts) AS funnel_ts, toUInt64(toUnixTimestamp(toDateTime(ts))) AS step_ts, uuid, event, properties, distinct_id"
+            "{identity} AS person, toDateTime(ts) AS funnel_ts, toUInt64(toUnixTimestamp(toDateTime(ts))) AS step_ts, uuid, event, properties, distinct_id, {columns}",
+            columns = crate::materialized::PROJECTION
         ),
         FunnelOrder::Ordered | FunnelOrder::Strict => format!(
             "{identity} AS person, toDateTime(ts) AS funnel_ts, toUInt64(toUnixTimestamp(toDateTime(ts))) AS step_ts, uuid"
@@ -1170,7 +1172,8 @@ fn unordered_rows(
         .map(|index| format!(", x{index}"))
         .collect::<String>();
     let scanned = format!(
-        "SELECT person, step_ts, uuid, event, properties, distinct_id{held}{dimension}{exclusions_projection}, {latest}\nFROM (\n{scan}\n) AS s",
+        "SELECT person, step_ts, uuid, event, properties, distinct_id, {columns}{held}{dimension}{exclusions_projection}, {latest}\nFROM (\n{scan}\n) AS s",
+        columns = crate::materialized::PROJECTION,
         held = if held { ", held" } else { "" },
         dimension = if event_breakdown { ", raw_dim" } else { "" },
     );
