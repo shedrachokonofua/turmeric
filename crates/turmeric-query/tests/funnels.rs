@@ -2551,9 +2551,9 @@ async fn real_clickhouse_strict_nested_window_and_history() {
         ));
     }
     // A B A B A B C against [A, B, A, B, C]. The first chain reaches the
-    // third step and stays there: the fourth event follows an earlier step
-    // of that chain, so it extends the level-1 chain instead. The final C
-    // does not follow the third step.
+    // fourth step and stays there: the later A follows an earlier step of
+    // that chain, so it extends the level-1 chain instead of replacing the
+    // longer one. The final C does not follow the fourth step.
     for (offset, name) in [0, 1, 2, 3, 4, 5, 6]
         .into_iter()
         .zip(["A", "B", "A", "B", "A", "B", "C"])
@@ -2609,11 +2609,11 @@ async fn real_clickhouse_strict_nested_window_and_history() {
         json!({"time_to_convert": true}),
     );
     let shared = run(&shared, &fork_project, &fork_reader).await;
-    // `shared` reaches the third step from its first A. The fourth event
-    // extends the level-1 chain the second A opened, and the longer chain
-    // stays where it ended, so C never follows it. `quad` and `closed`
-    // reach B.
-    assert_eq!(persons(&shared), [3, 3, 1, 0, 0]);
+    // `shared` reaches the fourth step from its first A and stops: the later
+    // A follows an earlier step of that chain, so the chain that already
+    // reached the fourth step stays there and C does not follow it. `quad`
+    // and `closed` reach B.
+    assert_eq!(persons(&shared), [3, 3, 1, 1, 0]);
     let interrupted = funnel_document(
         event_steps(&["A", "B", "C"]),
         "strict",
@@ -2623,10 +2623,9 @@ async fn real_clickhouse_strict_nested_window_and_history() {
         UNTIL,
         json!({}),
     );
-    // `shared` reaches B only: the A at event 5 extends the level-1 chain
-    // the second A opened, and the chain that reached the third step stays
-    // there, so C does not follow it. `quad` reaches B on its second A.
-    // `closed` stops at its first B because X sits between that B and C.
+    // `shared` converts: its last B follows the A at event 5, and C follows
+    // that B. `quad` reaches B on its second A. `closed` stops at its first
+    // B because X sits between that B and C.
     assert_eq!(
         persons(&run(&interrupted, &fork_project, &fork_reader).await),
         [3, 3, 1]
