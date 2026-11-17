@@ -88,7 +88,6 @@ mod tests {
 
     const EVENT: FilterSource = FilterSource::Event;
 
-
     #[test]
     fn only_an_exact_raw_event_key_uses_a_column() {
         assert_eq!(
