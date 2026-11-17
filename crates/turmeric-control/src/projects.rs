@@ -3,7 +3,6 @@
 use std::collections::BTreeSet;
 
 use chrono::{DateTime, Utc};
-use serde::Deserialize as _;
 use serde_json::{Value, json};
 use sqlx::{Postgres, Transaction, postgres::PgRow};
 use turmeric_protocol::usage::Quota;
@@ -119,34 +118,27 @@ pub struct ProjectSettings {
     pub replace_test_account_filters: bool,
 }
 
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ProjectSettingsBody {
-    #[serde(default, flatten)]
-    fields: ProjectSettingsFields,
-    /// Present exactly when the document named `test_account_filters`, so an
-    /// omitted key is not the same as an explicit empty list. `null` is not a
-    /// list, and the spec requires one.
-    #[serde(default, deserialize_with = "optional_filter_list")]
-    test_account_filters: Option<Vec<turmeric_query::PropertyFilter>>,
-}
-
-fn optional_filter_list<'de, D>(
+fn project_settings_body<'de, D>(
     deserializer: D,
-) -> Result<Option<Vec<turmeric_query::PropertyFilter>>, D::Error>
+) -> Result<(ProjectSettingsFields, Option<Vec<turmeric_query::PropertyFilter>>), D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
-    match value {
-        None => Ok(None),
-        Some(serde_json::Value::Null) => Err(serde::de::Error::custom(
-            "test_account_filters must be a list",
-        )),
-        Some(value) => serde_json::from_value(value)
-            .map(Some)
-            .map_err(serde::de::Error::custom),
-    }
+    let mut document = serde_json::Map::<String, serde_json::Value>::deserialize(deserializer)?;
+    let filters = match document.remove("test_account_filters") {
+        None => None,
+        Some(serde_json::Value::Null) => {
+            return Err(serde::de::Error::custom(
+                "test_account_filters must be a list",
+            ));
+        }
+        Some(value) => Some(
+            serde_json::from_value(value).map_err(serde::de::Error::custom)?,
+        ),
+    };
+    let fields = serde_json::from_value(serde_json::Value::Object(document))
+        .map_err(serde::de::Error::custom)?;
+    Ok((fields, filters))
 }
 
 #[derive(serde::Deserialize)]
@@ -190,10 +182,7 @@ impl Default for ProjectSettingsFields {
 
 impl<'de> serde::Deserialize<'de> for ProjectSettings {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = Value::deserialize(deserializer)?;
-        let body: ProjectSettingsBody =
-            serde_json::from_value(value).map_err(serde::de::Error::custom)?;
-        let fields = body.fields;
+        let (fields, filters) = project_settings_body(deserializer)?;
         Ok(Self {
             timezone: fields.timezone,
             retention_days: fields.retention_days,
@@ -208,8 +197,8 @@ impl<'de> serde::Deserialize<'de> for ProjectSettings {
             max_network_body_bytes_per_day: fields.max_network_body_bytes_per_day,
             max_console_records_per_day: fields.max_console_records_per_day,
             max_concurrent_queries: fields.max_concurrent_queries,
-            test_account_filters: body.test_account_filters.clone().unwrap_or_default(),
-            replace_test_account_filters: body.test_account_filters.is_some(),
+            test_account_filters: filters.clone().unwrap_or_default(),
+            replace_test_account_filters: filters.is_some(),
         })
     }
 }
