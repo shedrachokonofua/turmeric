@@ -57,22 +57,18 @@ fn audience(insight: &Insight, test_accounts: &[PropertyFilter], identity: &str,
 
 /// The bot taxonomy as a ClickHouse predicate over one event row.
 ///
-/// `$bot` counts only when the row also carries `$device_type`. Ingest writes
-/// both together and drops a client-supplied `$bot`; rows stored before that
-/// change could keep a client `$bot` beside any device type, so a bare flag
-/// is not evidence. Those rows classify by the `$device_type` ingest wrote
-/// then, and `bot` marks a woothee crawler. The stored agent is evidence
-/// only, so it is not read here. A missing property is not a bot.
+/// An event is automated when `$device_type` is `bot`. Ingest writes that
+/// from the User-Agent category for every new row and wrote the same value
+/// before `$bot` existed, so both generations classify without a backfill.
+/// `$bot` is not read: ingest now derives it from this same category, and a
+/// row stored earlier could keep a client-supplied `$bot` that no request
+/// fact supports. A headless browser woothee reported as desktop has no
+/// remaining evidence and stays human. A missing property is not a bot.
 fn bot_predicate(parameters: &mut Vec<(String, Parameter)>) -> String {
-    use turmeric_protocol::bots::{BOT_PROPERTY, DEVICE_TYPE_BOT, DEVICE_TYPE_PROPERTY};
-    let bot = bind(parameters, Parameter::String(BOT_PROPERTY.to_owned()));
+    use turmeric_protocol::bots::{DEVICE_TYPE_BOT, DEVICE_TYPE_PROPERTY};
     let device_key = bind(parameters, Parameter::String(DEVICE_TYPE_PROPERTY.to_owned()));
     let device_bot = bind(parameters, Parameter::String(DEVICE_TYPE_BOT.to_owned()));
-    let flag = format!(
-        "JSONExtractBool(properties, {bot}) AND JSONType(properties, {bot}) = 'Bool' AND JSONHas(properties, {device_key})"
-    );
-    let device = format!("JSONExtractString(properties, {device_key}) = {device_bot}");
-    format!("({flag}) OR ({device})")
+    format!("JSONExtractString(properties, {device_key}) = {device_bot}")
 }
 
 /// OR of the project's test-account filters. An empty list matches nothing,

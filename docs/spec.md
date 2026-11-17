@@ -1821,22 +1821,18 @@ no native surface yet; a native descriptor never weakens or widens it.
   (`bot` for a crawler). The User-Agent is classified and then discarded: it is
   client text, no query reads it, and storing it would copy a credential or an
   arbitrary secret into every event of the batch. A client `$raw_user_agent` is
-  dropped. At query time an event
-  is automated when `$bot` is a boolean true on a row that also carries
-  `$device_type`, or when `$device_type` is `bot`. Ingest writes the flag and
-  the device type together and drops a client `$bot`, so a flag beside a
-  device type is the server's classification. Rows written before `$bot`
-  existed could keep a client-supplied `$bot` next to any device type, so a
-  bare flag is not evidence: those rows classify only by the `$device_type`
-  ingest wrote then. Woothee crawlers are caught with no backfill, while a
-  headless browser that woothee reported as desktop has no remaining evidence
-  and stays a human row. A pre-change row that a client marked `$bot` true
-  and `$device_type` `desktop` stays human. Ingest did not overwrite a client
-  `$device_type` before this change, so a pre-change row that a client marked
-  `bot` without a categorized User-Agent cannot be told apart from a real
-  crawler. `include` adds no predicate, `exclude` keeps the rows that are not
-  automated, and `only` keeps the rows that are. A missing property is not a
-  bot.
+  dropped. At query time an event is automated when `$device_type` is `bot`.
+  Ingest writes that value from the User-Agent category for every new row and
+  wrote the same value before `$bot` existed, so both generations classify
+  with no backfill. `$bot` is not read: ingest now derives it from this same
+  category, and a row stored earlier could keep a client-supplied `$bot` that
+  no request fact supports. A headless browser that woothee reported as
+  desktop has no remaining evidence and stays a human row. Ingest did not
+  overwrite a client `$device_type` before this change, so a pre-change row
+  that a client marked `bot` without a categorized User-Agent cannot be told
+  apart from a real crawler. `include` adds no predicate, `exclude` keeps the
+  rows that are not automated, and `only` keeps the rows that are. A missing
+  property is not a bot.
   `filter_test_accounts` ANDs the negation of the project's stored
   `test_account_filters`, which combine with OR. Person filters use the same
   identity-resolved snapshot as other person filters; event filters read the

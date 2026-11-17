@@ -411,7 +411,7 @@ async fn bots_and_test_accounts_filter_the_guarded_event_read() {
         &world.admin,
         &a.ch,
         "headless",
-        json!({"$bot": true, "$device_type": "desktop"}),
+        json!({"$bot": true, "$device_type": "bot"}),
         json!({}),
     )
     .await;
@@ -435,12 +435,12 @@ async fn bots_and_test_accounts_filter_the_guarded_event_read() {
     )
     .await;
     // Stored before `$bot`, with a client-supplied flag ingest did not
-    // overwrite. The device type says desktop, so the flag is not evidence.
+    // overwrite and no device type. No request fact supports the flag.
     insert(
         &world.admin,
         &a.ch,
         "forged-bot",
-        json!({"$bot": true, "$device_type": "desktop", "client": true}),
+        json!({"$bot": true}),
         json!({}),
     )
     .await;
@@ -471,9 +471,8 @@ async fn bots_and_test_accounts_filter_the_guarded_event_read() {
     let server = start(&world, readers).await;
 
     // Bot modes: include keeps all seven, exclude keeps the four humans, only
-    // keeps the three automated rows. The pre-`$bot` headless row and the
-    // client-forged `$bot` beside a desktop device type carry no evidence, so
-    // both stay human.
+    // keeps the three crawler rows. The pre-`$bot` headless row and the
+    // client-forged `$bot` carry no device type of `bot`, so both stay human.
     assert_eq!(count(&server, &a, &trends(None, false)).await, 7.0);
     assert_eq!(
         count(&server, &a, &trends(Some("include"), false)).await,

@@ -197,8 +197,8 @@ fn unsupported_funnel_options_fail_explicitly() {
         compiled
             .parameters()
             .iter()
-            .any(|(_, value)| matches!(value, Parameter::String(text) if text == "$bot")),
-        "exclude must bind the bot flag"
+            .any(|(_, value)| matches!(value, Parameter::String(text) if text == "$device_type")),
+        "exclude must bind the device type"
     );
     let mut only = serde_json::to_value(main_funnel("ordered")).unwrap();
     only["bots"] = json!("only");
@@ -208,7 +208,7 @@ fn unsupported_funnel_options_fail_explicitly() {
             .unwrap()
             .parameters()
             .iter()
-            .any(|(_, value)| matches!(value, Parameter::String(text) if text == "$bot"))
+            .any(|(_, value)| matches!(value, Parameter::String(text) if text == "$device_type"))
     );
     let mut filter = serde_json::to_value(main_funnel("ordered")).unwrap();
     filter["filter_test_accounts"] = json!(true);

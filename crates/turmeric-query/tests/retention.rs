@@ -227,8 +227,8 @@ fn unsupported_options_fail_explicitly() {
                 .unwrap()
                 .parameters()
                 .iter()
-                .any(|(_, value)| matches!(value, Parameter::String(text) if text == "$bot")),
-            "{label} exclude must bind the bot flag"
+                .any(|(_, value)| matches!(value, Parameter::String(text) if text == "$device_type")),
+            "{label} exclude must bind the device type"
         );
         let mut only = serde_json::to_value(document(
             kind,
@@ -245,8 +245,8 @@ fn unsupported_options_fail_explicitly() {
             empty
                 .parameters()
                 .iter()
-                .any(|(_, value)| matches!(value, Parameter::String(text) if text == "$bot")),
-            "{label} only must bind the bot flag"
+                .any(|(_, value)| matches!(value, Parameter::String(text) if text == "$device_type")),
+            "{label} only must bind the device type"
         );
         assert!(
             !empty
