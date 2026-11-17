@@ -2144,11 +2144,14 @@ no native surface yet; a native descriptor never weakens or widens it.
   `identity` and `settings`, absent meaning zero. `definitions` is reserved
   and stays zero: a definition's own version is already in the key, so a
   put or delete of one the insight does not name leaves a hit in place,
-  and one it names changes the key. `events` and `identity` advance together
-  after a person-mapping row is written and before that ingest message is
-  acked, including an event older than every event already stored. An
-  ordinary event batch, which writes no mapping, does not take that Postgres
-  round trip; its result is not served past the entry's 60 seconds.
+  and one it names changes the key. `identity` advances after a
+  person-mapping row is written and before that ingest message is acked.
+  `events` advances after the events message is acked, for every stored
+  batch, including one older than every event already stored and one that
+  writes no mapping. The advance is after the ack because the runtime
+  budget measures the ingest response, which returns when NATS accepts the
+  publish; a failed advance is retried by the next events batch, and the
+  entry's 60 seconds bound a result no later batch moves.
   `settings` advances when project
   settings are replaced, timezone included. Each advance notifies
   `turmeric_data_marks` with the project

@@ -305,6 +305,20 @@ async fn run_channel(
                 );
                 break;
             }
+            // After the ack. The ingest response the runtime budget measures
+            // returns when NATS accepts the publish, so this round trip is
+            // not on that path. A failure here is logged and the next batch
+            // retries the mark; the cached result of this batch expires at
+            // ENTRY_TTL if no later batch moves it.
+            if message.subject.rsplit('.').next() == Some("events")
+                && let Err(err) = advance_events_mark(&settings, &message.payload).await
+            {
+                tracing::warn!(
+                    consumer = %settings.consumer_name,
+                    error = %format!("{err:#}"),
+                    "ch-writer: the events mark was not advanced"
+                );
+            }
         }
         tokio::select! {
             biased;
@@ -600,18 +614,12 @@ pub async fn store(
                         &settings.metrics,
                     )
                     .await?;
-                    // An ordinary event batch does not take a Postgres round
-                    // trip: the cache entry expires, which is what bounds a
-                    // result the batch would change. A mapping write is the
-                    // change a dictionary reload exposes, so both marks move
-                    // before the ack and a redelivery retries them.
+                    // A mapping write is the change a dictionary reload
+                    // exposes, so the identity mark moves before the ack and
+                    // a redelivery retries it. The events mark moves after
+                    // the ack, for this batch and for one that writes no
+                    // mapping.
                     if wrote_identity {
-                        advance_mark(
-                            settings,
-                            &batch.project_id,
-                            turmeric_control::DataMark::Events,
-                        )
-                        .await?;
                         advance_mark(
                             settings,
                             &batch.project_id,
@@ -700,6 +708,15 @@ async fn advance_mark(
         .await
         .context("advancing the project data mark")?;
     Ok(())
+}
+/// Moves the events mark for the project this acked payload names. Decoding
+/// it again is not a delivery failure: the rows are stored and the message
+/// is already acked, so a failure here only logs.
+async fn advance_events_mark(settings: &WriterSettings, payload: &[u8]) -> Result<()> {
+    let project_id = serde_json::from_slice::<IngestedBatch>(payload)
+        .context("reading the acked events batch")?
+        .project_id;
+    advance_mark(settings, &project_id, turmeric_control::DataMark::Events).await
 }
 
 /// Backoff for the nth delivery: 1 s, then doubling, capped at 60 s.

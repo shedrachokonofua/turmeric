@@ -5,11 +5,12 @@
 //! when its data mark moves, so a late event, a mapping write, a definition
 //! change or a settings change cannot be served from a stale result. A hit
 //! returns the stored JSON and does not compile or execute. A result larger
-//! than the job cap is not admitted. The ClickHouse query cache is separate
-//! and is enabled on the execution that misses here.
+//! than the job cap is not admitted. The key is [`turmeric_query::cache_key`].
 //!
-//! The key is [`turmeric_query::cache_key`]. Access policy, when it lands,
-//! changes that key; this map does not grow a second one.
+//! The ClickHouse query cache is not set on the reader statement. The
+//! shipped `turmeric_ro` profile is `readonly = 1`, and the CI ClickHouse
+//! refuses that statement's cache write. Whether a reader-safe setting
+//! exists is still open; this map is the reuse that is proven.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
