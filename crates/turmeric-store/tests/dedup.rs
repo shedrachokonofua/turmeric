@@ -967,11 +967,7 @@ async fn the_writer_stores_a_published_batch_end_to_end() {
         .expect("control lookup")
         .expect("the project exists");
     assert_eq!(
-        control
-            .data_marks(project_id)
-            .await
-            .expect("marks")
-            .events,
+        control.data_marks(project_id).await.expect("marks").events,
         0,
         "no batch is stored yet"
     );
@@ -1007,11 +1003,7 @@ async fn the_writer_stores_a_published_batch_end_to_end() {
     // The writer commits the events mark before it acks the batch, so a
     // cached query result cannot survive the write.
     assert_eq!(
-        control
-            .data_marks(project_id)
-            .await
-            .expect("marks")
-            .events,
+        control.data_marks(project_id).await.expect("marks").events,
         1,
         "the stored events batch advanced the mark"
     );

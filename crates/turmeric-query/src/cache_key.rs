@@ -355,10 +355,7 @@ mod tests {
         };
         assert_ne!(
             key(base),
-            key(DataMarks {
-                events: 1,
-                ..base
-            }),
+            key(DataMarks { events: 1, ..base }),
             "a late event changes the key"
         );
         assert_ne!(

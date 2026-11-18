@@ -1307,8 +1307,15 @@ async fn the_native_query_cache_is_reused_by_a_second_connection() {
 
     assert_eq!(run(tag.clone(), 5).await, 5, "the first run stores the entry");
     let before = hits().await;
-    assert_eq!(run(tag.clone(), 5).await, 5, "the second connection reuses it");
-    assert!(hits().await > before, "the second run was a native query cache hit, not a scan");
+    assert_eq!(
+        run(tag.clone(), 5).await,
+        5,
+        "the second connection reuses it"
+    );
+    assert!(
+        hits().await > before,
+        "the second run was a native query cache hit, not a scan"
+    );
     assert_eq!(
         run(format!("{tag}-other"), 7).await,
         7,
@@ -1320,5 +1327,8 @@ async fn the_native_query_cache_is_reused_by_a_second_connection() {
         .with_setting("query_cache_share_between_users", "1")
         .execute()
         .await;
-    assert!(refused.is_err(), "cross-user sharing is not changeable under readonly");
+    assert!(
+        refused.is_err(),
+        "cross-user sharing is not changeable under readonly"
+    );
 }

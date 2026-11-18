@@ -1,5 +1,5 @@
-use chrono::{DateTime, Utc};
 use crate::{DateRange, InsightError, RangeUnit};
+use chrono::{DateTime, Utc};
 
 /// Trusted request context, never taken from the insight document. `project_id`
 /// is the authenticated project's ch_project_id, `timezone` its stored setting.

@@ -305,7 +305,6 @@ async fn run_channel(
                 );
                 break;
             }
-
         }
         tokio::select! {
             biased;
