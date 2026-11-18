@@ -11,7 +11,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use turmeric_objects::replay;
 use turmeric_protocol::replay::SessionKey;
-use turmeric_protocol::replay_assets::{self, DedupeOutcome};
+use turmeric_protocol::replay_assets::{self, DedupeOutcome, MAX_CHUNK_ASSETS};
 use turmeric_protocol::replay_index::{IngestedReplayIndex, ReplayChunk};
 use uuid::Uuid;
 
@@ -165,6 +165,9 @@ pub fn accept(
         return Err(ChunkRejection::Malformed);
     }
     let dedupe = replay_assets::dedupe(&project.project_id, &chunk.events, replay.asset_min_bytes);
+    if dedupe.assets.len() > MAX_CHUNK_ASSETS {
+        return Err(ChunkRejection::TooManyAssets);
+    }
     let plaintext = serde_json::to_vec(&dedupe.events).map_err(|_| ChunkRejection::Malformed)?;
     Ok(AcceptedChunk {
         project_id: claims.project,

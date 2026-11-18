@@ -24,12 +24,21 @@ const OAUTH_PARAMS: &[&str] = &[
 static EMAIL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}").expect("email"));
 
+/// A form-encoded `@` (`%40`). Bodies and query strings carry contacts this
+/// way, and the literal `@` rule above cannot match them.
+static EMAIL_ENCODED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"[A-Za-z0-9._%+-]+%40[A-Za-z0-9.-]+\.[A-Za-z]{2,}").expect("encoded email")
+});
+
 static JWT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+").expect("jwt")
 });
 
-static CARD: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\b\d(?:[ \t-]*\d){12,18}\b").expect("card"));
+static CARD: LazyLock<Regex> = LazyLock::new(|| {
+    // Spaces, tabs, hyphens, `+` and `%20` all encode a separator in a form
+    // body or query string.
+    Regex::new(r"\b\d(?:(?:[ \t+\-]|%20)*\d){12,18}\b").expect("card")
+});
 
 static DIGITS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\d{9,}").expect("digits"));
 
@@ -51,14 +60,16 @@ fn redact_json_oauth(input: &str) -> std::borrow::Cow<'_, str> {
     })
 }
 
-/// Replaces emails, JWTs, OAuth parameter values, Luhn-valid card numbers and
-/// digit runs of nine or more in `input`. OAuth runs first so a secret is
-/// replaced before the token rules see its parts. The rules after it run in
-/// that order, so a card number is not partially consumed by the digit rule.
+/// Replaces emails (literal or `%40`), JWTs, OAuth parameter values,
+/// Luhn-valid card numbers and digit runs of nine or more in `input`. OAuth
+/// runs first so a secret is replaced before the token rules see its parts.
+/// The rules after it run in that order, so a card number is not partially
+/// consumed by the digit rule.
 pub fn redact_text(input: &str) -> String {
     let json = redact_json_oauth(input);
     let text = redact_oauth_params(&json, true);
     let text = EMAIL.replace_all(&text, "[REDACTED:email]");
+    let text = EMAIL_ENCODED.replace_all(&text, "[REDACTED:email]");
     let text = JWT.replace_all(&text, "[REDACTED:jwt]");
     let text = CARD.replace_all(&text, |caps: &Captures| redact_if_card(&caps[0]));
     DIGITS.replace_all(&text, "[REDACTED:digits]").into_owned()
@@ -172,15 +183,36 @@ fn redact_key_at(input: &str, key_start: usize, text: bool, out: &mut String, co
     *copied = value_end;
 }
 
-/// A candidate that fails the Luhn check is returned unchanged: only
-/// consecutive digit runs are redacted, and the digit rule decides those.
+/// A card candidate may contain a PAN beside another digit group (an expiry,
+/// a CVV, a leading group). The whole candidate then fails Luhn even though a
+/// 13-19 digit window inside it is a valid card number. Scan the windows
+/// longest-first and redact only the matching span; a candidate with no valid
+/// window is unchanged, and the digit rule still decides consecutive runs.
 fn redact_if_card(candidate: &str) -> String {
-    let digits: String = candidate.chars().filter(char::is_ascii_digit).collect();
-    if luhn_valid(&digits) {
-        "[REDACTED:card]".to_owned()
-    } else {
-        candidate.to_owned()
+    let all: String = candidate.chars().filter(char::is_ascii_digit).collect();
+    if luhn_valid(&all) {
+        return "[REDACTED:card]".to_owned();
     }
+    let positions: Vec<(usize, char)> = candidate
+        .char_indices()
+        .filter(|(_, character)| character.is_ascii_digit())
+        .collect();
+    for length in (13..=19.min(positions.len())).rev() {
+        for start in 0..=positions.len() - length {
+            let window = &positions[start..start + length];
+            let digits: String = window.iter().map(|(_, digit)| *digit).collect();
+            if luhn_valid(&digits) {
+                let begin = window[0].0;
+                let end = window[length - 1].0 + 1;
+                let mut out = String::with_capacity(candidate.len());
+                out.push_str(&candidate[..begin]);
+                out.push_str("[REDACTED:card]");
+                out.push_str(&candidate[end..]);
+                return out;
+            }
+        }
+    }
+    candidate.to_owned()
 }
 
 fn luhn_valid(digits: &str) -> bool {

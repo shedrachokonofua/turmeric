@@ -824,6 +824,24 @@ impl Evaluator {
         })
     }
 
+    /// The recorded outcome of one contribution/day. The replay store uses it
+    /// to distinguish a first publish attempt, which a shred can prove
+    /// unattempted, from a retry whose earlier attempt may have published.
+    pub(crate) async fn reservation_outcome(
+        &self,
+        id: Uuid,
+        ch_project: &str,
+        identity: &Contribution,
+        day: NaiveDate,
+    ) -> Option<Outcome> {
+        let project = self.project(id, ch_project).await;
+        let state = project.state.lock().await;
+        state
+            .reservations
+            .get(&(identity.clone(), day))
+            .and_then(|reservation| reservation.outcome)
+    }
+
     /// The charge variant a retry must rebuild after its adapter entry was
     /// evicted, while the evaluator still retains the request and its logical
     /// payload. That is the accepted variant when one was decided. A rejection

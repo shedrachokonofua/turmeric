@@ -652,7 +652,7 @@ fn compile_trends(
     // those values before a previous bucket is shifted onto the current
     // timeline, so a gap inside one window still carries the running total.
     let base = if let Some(formula) = &formula {
-        let expression = compile_formula::render(formula, &mut parameters);
+        let expression = compile_formula::render(formula, &mut parameters)?;
         let columns = (0..trends.series.len())
             .map(|index| {
                 let absent = if zero_fill[index] { "0" } else { "NULL" };

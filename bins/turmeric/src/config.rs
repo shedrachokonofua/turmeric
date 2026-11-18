@@ -434,9 +434,12 @@ fn apply_env(config: &mut RawConfig, env: &dyn Fn(&str) -> Option<String>) {
     if let Some(list) = env(REPLAY_KEKS_ENV) {
         config.replay.keks = list
             .split(',')
-            .map(|pair| match pair.split_once('=') {
+            .enumerate()
+            .map(|(index, pair)| match pair.split_once('=') {
                 Some((kid, key)) => (kid.trim().to_owned(), key.trim().to_owned()),
-                None => (format!("<malformed {pair:?}>"), pair.to_owned()),
+                // Never format the raw entry: a missing `kid=` can be the key
+                // material itself, and this value reaches config errors.
+                None => (format!("<malformed entry {}>", index + 1), pair.to_owned()),
             })
             .collect();
     }

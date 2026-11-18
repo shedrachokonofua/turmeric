@@ -523,6 +523,18 @@ impl Adapter {
                     .await,
             "replay not publishable"
         );
+        // A previous attempt may already have published this chunk. The
+        // shredded branch may release the reservation only when this store
+        // attempt is the first one to reach storage.
+        let prior = self
+            .evaluator
+            .reservation_outcome(
+                project,
+                &prepared.chunk.project_id,
+                &prepared.charge.identity,
+                prepared.charge.day,
+            )
+            .await;
         self.outcome(project, prepared, Outcome::Ambiguous).await?;
         let chunk = &prepared.chunk;
         let SessionKey::Open { dek, key_ref } = replay::open_session(
@@ -543,6 +555,13 @@ impl Adapter {
                 &chunk.session_id,
                 self.clock.now(),
             );
+            if prior.is_none() {
+                // The tombstone precedes any object write, so this chunk was
+                // never attempted: release the reservation instead of leaving
+                // an ambiguous residual on the project's replay quota.
+                self.outcome(project, prepared, Outcome::DefiniteFailure)
+                    .await?;
+            }
             anyhow::bail!("session shredded")
         };
         let stored = store_chunk(objects, chunk, &prepared.object_key, &dek).await?;

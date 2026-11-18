@@ -123,30 +123,39 @@ pub const MAX_SYMBOLICATED_BYTES_PER_BATCH: usize = 512 * 1024;
 /// process-wide symbolicator's shared read fan-out per errors batch.
 pub const MAX_MAP_READS_PER_BATCH: usize = 128;
 
-/// Shared cap for the owned string bytes one errors batch may retain.
+/// Shared cap for the owned string bytes one errors batch may retain, plus the
+/// sourcemap reads it may trigger.
 ///
 /// [`Symbolicator::symbolicate`] takes one per batch and charges each frame
 /// before it allocates that frame's [`Original`]. A charge that does not fit
 /// spends the rest of the budget: that frame and every later frame of the
-/// batch keep their raw fields with [`Reason::BudgetExhausted`]. The store
-/// creates it with [`MAX_SYMBOLICATED_BYTES_PER_BATCH`].
+/// batch keep their raw fields with [`Reason::BudgetExhausted`]. The batch may
+/// also trigger at most [`MAX_MAP_READS_PER_BATCH`] object-storage reads; a
+/// miss that needs another stops the batch the same way, so one record with
+/// thousands of distinct frame URLs cannot multiply storage work on the shared
+/// symbolicator. The store creates it with
+/// [`MAX_SYMBOLICATED_BYTES_PER_BATCH`].
 #[derive(Debug)]
 pub struct SymbolicationBudget {
     remaining: usize,
+    reads_remaining: usize,
 }
 
 impl SymbolicationBudget {
-    /// Creates a budget of `bytes` owned string bytes.
+    /// Creates a budget of `bytes` owned string bytes and one batch's map reads.
     pub const fn new(bytes: usize) -> Self {
-        Self { remaining: bytes }
+        Self {
+            remaining: bytes,
+            reads_remaining: MAX_MAP_READS_PER_BATCH,
+        }
     }
     /// Bytes still available to resolved frames.
     pub const fn remaining(&self) -> usize {
         self.remaining
     }
-    /// Whether a charge has already exhausted the budget.
+    /// Whether a charge or a map read has already exhausted the budget.
     pub const fn spent(&self) -> bool {
-        self.remaining == 0
+        self.remaining == 0 || self.reads_remaining == 0
     }
     /// Charges `bytes`; a charge that does not fit spends the rest so the
     /// batch stops resolving.
@@ -156,6 +165,15 @@ impl SymbolicationBudget {
             false
         } else {
             self.remaining -= bytes;
+            true
+        }
+    }
+    /// Takes one sourcemap read from the batch allowance.
+    fn read(&mut self) -> bool {
+        if self.reads_remaining == 0 {
+            false
+        } else {
+            self.reads_remaining -= 1;
             true
         }
     }
@@ -521,6 +539,9 @@ impl Symbolicator {
             entry
         } else {
             self.metrics.record_symbolication_cache(false);
+            if !budget.read() {
+                return Err(Reason::BudgetExhausted);
+            }
             let loaded_at = Instant::now();
             artifacts.load_map(&key, MAX_MAP_BYTES).await?;
             let bytes = artifacts.map(&key, MAX_MAP_BYTES)?;

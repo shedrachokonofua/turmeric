@@ -56,3 +56,20 @@ describe("redactUrl percent-encoded emails", () => {
     });
   }
 });
+
+describe("redactText form-encoded contacts", () => {
+  const cases: Array<[string, string]> = [
+    ["email=alice%40example.com", "email=[REDACTED:email]"],
+    ["card=4111+1111+1111+1111", "card=[REDACTED:card]"],
+    ["card=4111%201111%201111%201111", "card=[REDACTED:card]"],
+    ["4111 1111 1111 1111 12/25", "[REDACTED:card] 12/25"],
+  ];
+  for (const [input, output] of cases) {
+    test(`${input} -> ${output}`, () => {
+      expect(redactText(input)).toBe(output);
+    });
+    test(`is idempotent on ${output}`, () => {
+      expect(redactText(output)).toBe(output);
+    });
+  }
+});

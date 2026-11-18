@@ -21,8 +21,13 @@ const OAUTH_PARAMS: Record<string, true> = {
 // Network bodies can contain 150 KB unbroken tokens. Do not retry the same
 // address candidate at every character when it has no @ delimiter.
 const EMAIL = /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
+// A form-encoded `@` (`%40`). The URL path already handled this; bodies now
+// match the Rust floor.
+const EMAIL_ENCODED = /[A-Za-z0-9._%+-]+%40[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
 const JWT = /eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g;
-const CARD = /\b\d(?:[ \t-]*\d){12,18}\b/g;
+// Spaces, tabs, hyphens, `+` and `%20` all encode a separator in a form body
+// or query string.
+const CARD = /\b\d(?:(?:[ \t+-]|%20)*\d){12,18}\b/g;
 const DIGITS = /\d{9,}/g;
 const JSON_FIELD = /("(?:[^"\\]|\\.)*")(\s*:\s*)"(?:[^"\\]|\\.)*"/g;
 
@@ -43,6 +48,7 @@ const SCHEME_CHAR = /[A-Za-z0-9+.-]/;
 export function redactText(input: string): string {
   return redactOAuthParams(redactJsonOAuth(input), true)
     .replace(EMAIL, "[REDACTED:email]")
+    .replace(EMAIL_ENCODED, "[REDACTED:email]")
     .replace(JWT, "[REDACTED:jwt]")
     .replace(CARD, redactIfCard)
     .replace(DIGITS, "[REDACTED:digits]");
@@ -185,11 +191,35 @@ function isOAuthParam(rawKey: string): boolean {
   return Object.hasOwn(OAUTH_PARAMS, name);
 }
 
-// A candidate that fails the Luhn check is returned unchanged: the digit rule
-// then decides whether its digit runs are redacted.
+// A card candidate may contain a PAN beside another digit group (an expiry,
+// a CVV, a leading group). The whole candidate then fails Luhn even though a
+// 13-19 digit window inside it is a valid card number. Scan the windows
+// longest-first and redact only the matching span.
 function redactIfCard(candidate: string): string {
-  const digits = candidate.replace(/\D/g, "");
-  return luhnValid(digits) ? "[REDACTED:card]" : candidate;
+  if (luhnValid(candidate.replace(/\D/g, ""))) {
+    return "[REDACTED:card]";
+  }
+  const positions: number[] = [];
+  for (let index = 0; index < candidate.length; index++) {
+    const code = candidate.charCodeAt(index);
+    if (code >= 48 && code <= 57) {
+      positions.push(index);
+    }
+  }
+  for (let length = Math.min(19, positions.length); length >= 13; length--) {
+    for (let start = 0; start + length <= positions.length; start++) {
+      const digits = positions
+        .slice(start, start + length)
+        .map((index) => candidate[index])
+        .join("");
+      if (luhnValid(digits)) {
+        const begin = positions[start]!;
+        const end = positions[start + length - 1]! + 1;
+        return candidate.slice(0, begin) + "[REDACTED:card]" + candidate.slice(end);
+      }
+    }
+  }
+  return candidate;
 }
 
 function luhnValid(digits: string): boolean {
