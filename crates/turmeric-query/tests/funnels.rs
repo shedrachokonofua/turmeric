@@ -2777,6 +2777,163 @@ async fn real_clickhouse_funnel_unordered_occurrence_boundaries() {
     }
 }
 
+/// Item 185's guarded leaf names the projected `prop_*` columns. A virtual
+/// matcher, a held constant and an event breakdown that read `$pathname` must
+/// use that stored value, not JSON the writer never put in `properties`.
+#[tokio::test]
+async fn real_clickhouse_funnel_unordered_materialized_property() {
+    let Some((url, admin)) = services().await else {
+        return;
+    };
+    let _services = SERVICES.lock().await;
+    let (project, reader) = provision(&admin, &url, "funnel-materialized").await;
+    let none = json!({});
+    let rows = vec![
+        seeded(
+            &project,
+            "same",
+            1,
+            "visit",
+            0,
+            &json!({"$pathname": "/pricing"}),
+            &none,
+        ),
+        seeded(
+            &project,
+            "same",
+            2,
+            "buy",
+            10,
+            &json!({"$pathname": "/pricing"}),
+            &none,
+        ),
+        // The virtual matcher reads the buy's stored pathname, not the visit's.
+        seeded(
+            &project,
+            "diff",
+            3,
+            "visit",
+            0,
+            &json!({"$pathname": "/pricing"}),
+            &none,
+        ),
+        seeded(
+            &project,
+            "diff",
+            4,
+            "buy",
+            10,
+            &json!({"$pathname": "/docs"}),
+            &none,
+        ),
+        seeded(
+            &project,
+            "docs",
+            5,
+            "visit",
+            0,
+            &json!({"$pathname": "/docs"}),
+            &none,
+        ),
+        seeded(
+            &project,
+            "docs",
+            6,
+            "buy",
+            10,
+            &json!({"$pathname": "/docs"}),
+            &none,
+        ),
+        // The matching second step carries a different value from the entry,
+        // so a held `$pathname` cuts this chain to step 1.
+        seeded(
+            &project,
+            "switch",
+            7,
+            "visit",
+            0,
+            &json!({"$pathname": "/docs"}),
+            &none,
+        ),
+        seeded(
+            &project,
+            "switch",
+            8,
+            "buy",
+            10,
+            &json!({"$pathname": "/pricing"}),
+            &none,
+        ),
+    ];
+    seed(&admin, &rows).await;
+    let definitions = definitions(&[(
+        "priced",
+        json!({"matchers": [{"event": "buy", "filters": [
+            {"source": "event", "key": "$pathname", "operator": "is",
+             "values": [{"type": "string", "value": "/pricing"}]}
+        ]}]}),
+    )]);
+    let steps = json!([
+        {"source": "event", "name": "visit"},
+        {"source": "virtual_event", "name": "priced"},
+    ]);
+    let input = |options: serde_json::Value| {
+        funnel_document(
+            steps.clone(),
+            "unordered",
+            1,
+            "minute",
+            SINCE,
+            UNTIL,
+            options,
+        )
+    };
+    assert_eq!(
+        persons(&run_with(&input(json!({})), &project, &reader, &definitions).await),
+        [4, 2]
+    );
+    let held = run_with(
+        &input(json!({"hold_constant": {"source": "event", "key": "$pathname"}})),
+        &project,
+        &reader,
+        &definitions,
+    )
+    .await;
+    assert_eq!(persons(&held), [4, 1]);
+    // `switch` converts without the hold, so its entry is /docs; `same` is
+    // the only /pricing entrant that reaches the virtual step.
+    let groups = grouped(
+        &run_with(
+            &input(json!({
+                "hold_constant": {"source": "event", "key": "$pathname"},
+                "breakdown": {"by": "event", "key": "$pathname"},
+            })),
+            &project,
+            &reader,
+            &definitions,
+        )
+        .await,
+    );
+    assert_eq!(
+        group_for(
+            &groups,
+            &BreakdownDimension::Value {
+                value: json!("/pricing")
+            }
+        ),
+        [2, 1]
+    );
+    assert_eq!(
+        group_for(
+            &groups,
+            &BreakdownDimension::Value {
+                value: json!("/docs")
+            }
+        ),
+        [2, 0]
+    );
+}
+
 #[test]
 fn overlapping_ordered_definitions_compile() {
     let signup = definitions(&[("signup", json!({"matchers": [{"event": "A"}]}))]);
