@@ -644,11 +644,7 @@ async fn materialized_columns_match_raw_json_across_upgrade() {
         .fetch_one()
         .await
         .unwrap();
-    assert_eq!(
-        (all, seeded),
-        (10, 9),
-        "seed missing on {url}; project {a}"
-    );
+    assert_eq!((all, seeded), (10, 9), "seed missing on {url}; project {a}");
 
     let project = turmeric_control::Project {
         id: Uuid::new_v4(),
