@@ -6,7 +6,7 @@
 - Method: the `security-audit` skill. A coverage ledger enumerated every boundary and attack class; eight first-wave hunters and four second-wave hunters reviewed the uncovered seams. Every candidate was re-read against the source and, where executable, reproduced with a failing test. A separate verifier judged each confirmed finding (severity, confidence, exploitability). Fixes are on this MR with a regression that fails on the audited commit and passes on the MR head.
 - Environment: Linux x64; Rust 1.99.0 and bun 1.3.14 (CI image); Postgres, NATS JetStream, ClickHouse and MinIO for service tests. Commands were run through `ci_exec` on the pushed branch. Service tests use `TURMERIC_REQUIRE_SERVICES=1`.
 
-This report is the item's central deliverable. Findings are fixed in this MR, split to a filed proposal, tracked by another in-flight item, rejected with evidence, or accepted as a documented risk. The spec sections named under "accepted risk" are the record. Q1 is fixed in code and the contract is updated; Q2 is split because the evaluator ledger has no byte bound; Q3 is rejected after tracing the recovery paths; Q4 remains the documented permit trade-off.
+This report is the item's central deliverable. Findings are fixed in this MR, split to a filed proposal, tracked by another in-flight item, rejected with evidence, accepted as a documented risk, or confirmed open when a proposed fix was dropped. The spec sections named under "accepted risk" are the record. Q1 is fixed in code and the contract is updated; Q2 is confirmed open pending policy question 427; Q3's batch path is rejected and its replay midnight residual is accepted; Q4 remains the documented permit trade-off.
 
 ## Summary
 
@@ -30,7 +30,7 @@ This report is the item's central deliverable. Findings are fixed in this MR, sp
 | A-16 | medium | The SDK renews queued batches under the next browser identity | split — proposal 655 |
 | A-17 | medium | CI image promotion retags without binding the digest | split — proposal 656 |
 | A-18 | low | Sourcemap listing and active batch lifecycles have no process bound | split — proposals 661, 662 |
-| A-19 | low | Edge stale cache can mint with a rotated key for up to 600 s | fixed by contract — `spec/edge.md:23` |
+| A-19 | low | Edge stale cache can mint with a rotated key for up to 600 s | accepted risk — `spec/edge.md:23` |
 | A-20 | low | Edge identity headers rely on a preceding `forward_auth` | accepted risk — `spec/edge.md:69` |
 | A-21 | low | Insight person/funnel predicates multiply per-row work | accepted risk — `docs/spec.md:1668-1681` |
 | A-22 | low | A token keeps its minted actor role after the issuer is demoted | rejected — bearer-token contract |
@@ -40,8 +40,8 @@ This report is the item's central deliverable. Findings are fixed in this MR, sp
 | A-26 | low | Dev compose publishes services on all interfaces | rejected — local dev artifact |
 | A-27 | low | Usage reads accept an arbitrary date span | rejected — one grouped row per day, bound by stored dates |
 | Q1 | low | A retained retry re-derives `client_ts` from the retry body | fixed — `a_retained_retry_keeps_the_first_client_ts`; contract updated |
-| Q2 | medium | Evaluator request decisions and replay reservations are outside the byte budget | split — proposal 669 |
-| Q3 | medium | Cross-tenant retention churn changes a finished decision or retry outcome | rejected — recovery path and eviction tests |
+| Q2 | medium | Evaluator request decisions and replay reservations are outside the byte budget | confirmed open — proposal 669 dropped; policy question 427 |
+| Q3 | medium | Cross-tenant retention churn changes a finished batch decision or retry outcome | rejected — recovery path and eviction tests; replay midnight residual accepted at `docs/spec.md:580-585` |
 | Q3b | low | Retention accounting excludes allocator/hash-index overhead | accepted risk — `docs/spec.md:450-452` |
 | Q4 | low | Project-cache misses can starve on eight shared permits | accepted risk — `docs/spec.md:273-282` |
 
@@ -114,7 +114,7 @@ This report is the item's central deliverable. Findings are fixed in this MR, sp
 
 ## Other dispositions
 
-Each item below is confirmed on the audited commit unless the disposition says otherwise. Split items name their proposal; one item is tracked by another goal; Q1 is fixed in this MR and its contract is updated; Q2 is split; Q3 is rejected after tracing the recovery path.
+Each item below is confirmed on the audited commit unless the disposition says otherwise. Split items name their proposal; one item is tracked by another goal; Q1 is fixed in this MR and its contract is updated; Q2 is confirmed open; Q3's batch effects are rejected and its replay residual is accepted.
 
 ### A-10 — effective access is never applied (high) — tracked by item 608
 
@@ -181,26 +181,26 @@ Each item below is confirmed on the audited commit unless the disposition says o
 
 ### Q1 — retry `client_ts` (low) — fixed
 
-- Evidence: `crates/turmeric-ingest/src/quota.rs:99-120` now carries both the first attempt's corrected `ts` (`retained_ts`) and its raw `client_ts` on `Charge`; `crates/turmeric-ingest/src/batch_quota.rs:309-325` pins both when it finds a retained charge, and `apply_projection` (`batch_quota.rs:713-792`) pins `client_ts` after the network body lookup. The retry body's timestamp is only used to find a body in that attempt.
+- Evidence: `crates/turmeric-ingest/src/quota.rs:99-120` now carries both the first attempt's corrected `ts` (`retained_ts`) and its raw `client_ts` on `Charge`. `admit_new` measures a network body through `delivery_ts` (`crates/turmeric-ingest/src/batch_quota.rs:265-326,381-404`) before pinning the retained `client_ts`; `apply_projection` (`batch_quota.rs:713-792`) pins `client_ts` after its body lookup. The retry body's timestamp is only used to find a body in that attempt.
 - Preconditions: a matching logical retry of a retained batch whose record was already admitted; the retry body carries a different raw timestamp.
 - Downstream: ClickHouse `MergeTree` deduplication is block-hash based for these inserts, so a changed `client_ts` changed the stored block and defeated dedup. Pinning both columns keeps the stored row identical.
-- Fix and regression: `a_retained_retry_keeps_the_first_client_ts` sends a different wire `ts` on the retry and asserts both `ts` and `client_ts` equal the first attempt. The spec contract at `docs/spec.md:414-421` and `:434-449` now promises both timestamps unchanged.
+- Fix and regression: `a_retained_retry_keeps_the_first_client_ts` sends a different wire `ts` on an event retry and asserts both `ts` and `client_ts` equal the first attempt. `evicted_record_metadata_keeps_the_reserved_network_charge` does the same for a repacked network record and asserts its body is still published without another charge. The spec contract at `docs/spec.md:414-421` and `:434-449` now promises both timestamps unchanged.
 
-### Q2 — evaluator ledger memory outside the byte budget (medium) — proposal 669
+### Q2 — evaluator ledger memory outside the byte budget (medium) — confirmed open
 
 - Evidence: `[ingest] quota_retention_bytes` (`bins/turmeric/src/config.rs:165`, default 64 MiB) accounts only the adapter's `Retention` entries (`crates/turmeric-ingest/src/retention.rs:431-473`). The evaluator keeps a separate `State` (`crates/turmeric-ingest/src/quota.rs:279-297`): `requests` holds every unique `batch_id` decision for 48 h, including quota-rejected variants (`admit` at `:620-631`), and `reservations` holds accepted batch charges through charge day + 2 plus every accepted replay charge for the process lifetime. `State::prune` (`:981-1010`) is time-based; it has no byte or cardinality cap. There is no request-rate limit in the ingest path.
 - Per-entry cost measured in the CI image by a temporary `size_of` probe: `Charge` 120 B, `Request` 96 B, `RequestId` 24 B, `Reservation` 168 B, plus owned key/charge vectors and HashMap/BTreeMap nodes. A first decision stores the charge vector twice (the request's `charges` and its `decisions` entry), so a 500-record channel costs about 120 KiB in charges per variant before the key and index overhead; the pipeline allows up to 500 records in each of events, network, errors and vitals, so one request can carry up to 2,000 charges. Replay adds a 168 B reservation plus the chunk key and `reservation_days` vector per accepted chunk.
 - Rate controls that exist: raw body 512 KiB, decompressed body 4 MiB, 500 records per channel, JSON depth 32, and body/HTTP timeouts. These bound one request, not cumulative unique ids. A token holder can create unique batch ids (including ones that quota rejects) at request rate for 48 h, and unique accepted replay chunk ids for the process lifetime. This is shared ingest process memory on one replica.
-- Disposition: split — proposal 669. A finite admission quota does not cap rejected-id or replay metadata. The spec no longer claims admission rate bounds growth (`docs/spec.md:576-584`). Severity is medium: availability/memory pressure on the shared replica, no cross-tenant data read.
+- Disposition: confirmed open. Proposal 669 was dropped: a finite eviction of the evaluator ledger would break the retained-decision and replay-reservation semantics at `docs/spec.md:426-443`. No child item exists. The remaining policy choice is operator question 427. A finite admission quota does not cap rejected-id or replay metadata, and the spec no longer claims admission rate bounds growth (`docs/spec.md:576-584`). Severity is medium: availability/memory pressure on the shared replica, no cross-tenant data read.
 
-### Q3 — cross-tenant retention churn (medium) — rejected
+### Q3 — cross-tenant retention churn (medium) — rejected, with one accepted residual
 
 - Evidence: the adapter's process-wide LRU (`crates/turmeric-ingest/src/retention.rs`) holds only adapter copies. A retry first checks its own batch entry, then `Evaluator::retained_variant` (`crates/turmeric-ingest/src/quota.rs:889-919`) and `retained_reservation` (`:848-863`). Retention eviction does not touch evaluator state; the only release path is a proven-unattempted shredded replay (`Evaluator::release`, `quota.rs:781-805`), which another project's churn cannot call.
-- Finished decisions: `byte_eviction_recovers_the_evaluators_finished_decision` and `an_evicted_rejected_batch_stays_rejected_after_the_quota_rises` evict the adapter entry with `retention.shrink(0)` and assert the accepted/final-rejected decision is unchanged. `evicted_record_metadata_keeps_the_reserved_network_charge` covers the record entry; `a_changed_network_payload_after_eviction_is_a_conflict` shows the only conflict is a changed logical payload, which is the sender's own change. `an_evicted_degraded_batch_is_accepted_again_with_new_skew` is the body-free retry the lens claimed would 503: it is accepted with the retained decision and charges.
+- Finished batch decisions: `byte_eviction_recovers_the_evaluators_finished_decision` and `an_evicted_rejected_batch_stays_rejected_after_the_quota_rises` evict the adapter entry with `retention.shrink(0)` and assert the accepted/final-rejected decision is unchanged. `evicted_record_metadata_keeps_the_reserved_network_charge` covers the record entry, including a retry whose raw timestamp differs from the first attempt; `a_changed_network_payload_after_eviction_is_a_conflict` shows the only conflict is a changed logical payload, which is the sender's own change. `an_evicted_degraded_batch_is_accepted_again_with_new_skew` is the body-free retry the lens claimed would 503: it is accepted with the retained decision and charges.
 - Interrupted preparation: an earlier rejection is not a final variant. `retained_variant` returns `None`, the retry resumes the ladder through `admit_new`, and rejected variants never inserted a reservation. `an_unfinished_degradation_resumes_on_retry` covers the failed read between variants. An unfinished step may be re-decided against the current quota, but it is not a finished decision and cannot double-charge; no reservation exists for the rejected variant.
-- Replay: adapter eviction makes the retry a new admission, but `open_session`/HEAD recovers object ownership and the evaluator's reservation still blocks a second charge; a shredded first attempt releases, and the retry admits and releases again (A-06/A-09). A restamped `sent_at` can move the corrected `first_ts` across UTC midnight and reserve on both days; replay reservations are not pruned, so that narrow overcount remains (item 170 lens). It cannot change the victim's finished decision.
-- Boundaries: adapter request/replay entries and evaluator request decisions expire 48 h after first preparation; record identities at charge day + 3; batch reservations at charge day + 2; replay reservations last for the process lifetime except released shreds. Cross-tenant churn can evict the adapter copy earlier, causing re-normalization and CPU work, but not a decision, charge, reservation drop, 503 or conflict for an identical logical retry. The metadata/CPU cost is Q2/Q3b.
-- Disposition: rejected with the source path and the named tests. The earlier lens claim that a victim's degraded retry returns 503 is contradicted by `an_evicted_degraded_batch_is_accepted_again_with_new_skew`.
+- Replay residual: adapter eviction makes the retry a new admission. `open_session`/HEAD recovers object ownership, and the evaluator's reservation still blocks a second charge on the same day; a shredded first attempt releases, and the retry admits and releases again (A-06/A-09). A restamped `sent_at` can move the corrected `first_ts` across UTC midnight and reserve on both days. Replay reservations are not pruned, so both entries remain. This is a narrow same-tenant overcount, not a change to another tenant's finished decision, but it is a charge effect of eviction and is therefore not rejected.
+- Boundaries: adapter request/replay entries and evaluator request decisions expire 48 h after first preparation; record identities at charge day + 3; batch reservations at charge day + 2; replay reservations last for the process lifetime except released shreds. Cross-tenant churn can evict the adapter copy earlier, causing re-normalization and CPU work. For an identical logical batch retry it does not change a decision, drop a reservation, return 503, or create a conflict. The metadata/CPU cost is Q2/Q3b.
+- Disposition: the batch claim is rejected with the source path and the named tests. The earlier lens claim that a victim's degraded batch retry returns 503 is contradicted by `an_evicted_degraded_batch_is_accepted_again_with_new_skew`. The replay midnight double reservation is an accepted risk, documented at `docs/spec.md:580-585`.
 
 ### Q3b — retention accounting overhead (low) — accepted risk
 
@@ -220,7 +220,7 @@ Each item below is confirmed on the audited commit unless the disposition says o
 
 - Evidence: `edge/caddy/edgeconfig.go:106` sets `staleUntil = freshUntil + 600s` and serves that snapshot on any refresh failure. `spec/edge.md:23` said rotation becomes visible within `max_age_secs`, which is only true while the API is reachable.
 - Preconditions: a signing key is rotated during an edge refresh outage; the edge keeps minting tokens with the old key until the next successful fetch (at most 600 s past freshness).
-- Disposition: contract corrected in `spec/edge.md:23` — rotation is visible within `max_age_secs` while the API is reachable, and within the 600 s stale bound if the rotation lands during an outage. Ingest still verifies the previous key until it is explicitly revoked (`docs/spec.md` §7), so the stale edge does not widen token acceptance.
+- Disposition: accepted risk, documented at `spec/edge.md:23`. Rotation is visible within `max_age_secs` while the API is reachable, and within the 600 s stale bound if the rotation lands during an outage. The serving code is unchanged. Ingest still verifies the previous key until it is explicitly revoked (`docs/spec.md` §7), so the stale edge does not widen token acceptance.
 
 ### A-20 — edge identity headers (low)
 

@@ -1421,7 +1421,7 @@ async fn evicted_record_metadata_keeps_the_reserved_network_charge() {
     let adapter = Adapter::new(evaluator.clone(), clock.clone(), retention.clone());
     let project = Uuid::new_v4();
     let id = Uuid::new_v4();
-    let body = |batch_id: &str| {
+    let body = |batch_id: &str, ts: DateTime<Utc>| {
         validated_json(
             "p",
             "s",
@@ -1431,13 +1431,13 @@ async fn evicted_record_metadata_keeps_the_reserved_network_charge() {
                 start,
                 1,
                 vec![],
-                vec![network(id, start, "https://q.test/api", Some("hello"))],
+                vec![network(id, ts, "https://q.test/api", Some("hello"))],
                 vec![],
             ),
         )
     };
     let first = adapter
-        .prepare(project, body("b"), RequestFacts::default(), start, 65536)
+        .prepare(project, body("b", start), RequestFacts::default(), start, 65536)
         .await
         .unwrap();
     assert_eq!(first.decision(), Decision::Accepted);
@@ -1453,11 +1453,14 @@ async fn evicted_record_metadata_keeps_the_reserved_network_charge() {
     // Evict the retained metadata while the evaluator's reservation survives.
     retention.shrink(0, start);
     assert_eq!(retention.retained_bytes(), 0);
-    // The record key is gone: the adapter must still honour the reservation.
+    // The record key is gone and the retry carries a different raw timestamp.
+    // The reserved body is still published, and both stored timestamps stay
+    // the first attempt's.
+    let retry_ts = start - Duration::minutes(5);
     let retry = adapter
         .prepare(
             project,
-            body("repacked"),
+            body("repacked", retry_ts),
             RequestFacts::default(),
             start,
             65536,
@@ -1473,6 +1476,11 @@ async fn evicted_record_metadata_keeps_the_reserved_network_charge() {
             .body
             .as_deref(),
         Some("hello")
+    );
+    assert_eq!(retry.channels().network.records[0].client_ts, start);
+    assert_eq!(
+        retry.channels().network.records[0].ts,
+        first.channels().network.records[0].ts
     );
     assert_eq!(
         evaluator

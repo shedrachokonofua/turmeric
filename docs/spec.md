@@ -577,6 +577,12 @@ never releases an evaluator reservation. Batch reservations survive through
 charge day + 2; replay reservations survive for the evaluator's lifetime,
 except a shredded first attempt proven unattempted is released. Each replay
 reservation holds a chunk key, fingerprint and counters, never plaintext.
+A replay retry whose retained adapter entry was evicted is a new admission.
+If its restamped `sent_at` moves the corrected `first_ts` across UTC midnight,
+that admission reserves the same chunk on the new day without releasing the
+old day's reservation. Both remain until restart. This is an accepted narrow
+overcount: it requires the first timestamp to be within the delivery-skew
+difference of midnight, and it does not change another tenant's decision.
 The evaluator's request map is pruned after 48 hours, but neither it nor the
 replay reservations are part of the byte budget: accepted and quota-rejected
 request entries and replay reservations are time-pruned only, so unique
