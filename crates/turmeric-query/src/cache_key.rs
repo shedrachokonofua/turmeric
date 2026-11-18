@@ -46,6 +46,7 @@ pub struct CacheKey {
     /// SHA-256 hex of the canonical document.
     pub digest: String,
 }
+
 /// The project's durable data generations (`project_data_marks`). A late or
 /// offline event advances `events` even when it is older than every stored
 /// row, and a mapping write advances `identity`, so both caches' keys move
