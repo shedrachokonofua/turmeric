@@ -261,7 +261,8 @@ function redactCards(input: string): string {
     while (first < runs.length) {
       let value = "";
       const ends: Array<[number, number]> = [];
-      for (const [start, length] of runs.slice(first)) {
+      for (let offset = first; offset < runs.length; offset++) {
+        const [start, length] = runs[offset]!;
         if (value.length + length > 19) {
           break;
         }

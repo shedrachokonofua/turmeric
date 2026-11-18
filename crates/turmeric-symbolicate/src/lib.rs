@@ -612,12 +612,22 @@ fn parse(key: String, bytes: &[u8]) -> Result<Entry, Reason> {
         };
         // Unmapped tokens and range endpoints carry sourcemap's `!0` sentinel;
         // an original position that overflows u32 leaves the token unmapped.
-        if token.get_src_id() != NO_INDEX
-            && let (Some(src_line), Some(src_col)) = (
+        // An id outside the source or name table is malformed: `dense_id`
+        // sizes its index by the id, so it must never see one the table
+        // cannot contain.
+        if token.get_src_id() != NO_INDEX {
+            if map.get_source(token.get_src_id()).is_none() {
+                return Err(Reason::InvalidMap);
+            }
+            if token.get_name_id() != NO_INDEX && map.get_name(token.get_name_id()).is_none() {
+                return Err(Reason::InvalidMap);
+            }
+            let (Some(src_line), Some(src_col)) = (
                 token.get_src_line().checked_add(1),
                 token.get_src_col().checked_add(1),
-            )
-        {
+            ) else {
+                continue;
+            };
             flattened.source = dense_id(&mut source_of, token.get_src_id(), &mut sources_used);
             if token.get_name_id() != NO_INDEX {
                 flattened.function = dense_id(&mut name_of, token.get_name_id(), &mut names_used);
@@ -1506,6 +1516,43 @@ mod tests {
     fn parse_accepts_exactly_the_token_cap() {
         let bytes = map_with_tokens(MAX_MAP_TOKENS);
         assert!(parse("sourcemaps/p/r/assets/app.js.map".into(), &bytes).is_ok());
+    }
+
+    fn vlq(value: i64) -> String {
+        const DIGITS: &[u8] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut value = if value < 0 {
+            ((value as u64) << 1) | 1
+        } else {
+            (value as u64) << 1
+        };
+        let mut out = String::new();
+        loop {
+            let mut digit = (value & 31) as usize;
+            value >>= 5;
+            if value > 0 {
+                digit |= 32;
+            }
+            out.push(DIGITS[digit] as char);
+            if value == 0 {
+                break;
+            }
+        }
+        out
+    }
+
+    /// One mapping whose source id is far past the one-entry source table.
+    /// The id must be rejected before `dense_id` sizes an index by it.
+    #[test]
+    fn parse_rejects_a_source_id_past_the_source_table() {
+        let mappings = format!("A{}AA", vlq(1_000_000));
+        let map = format!(
+            r#"{{"version":3,"sources":["a.js"],"names":[],"mappings":"{mappings}"}}"#
+        );
+        assert_eq!(
+            parse("sourcemaps/p/r/app.js.map".into(), map.as_bytes()).err(),
+            Some(Reason::InvalidMap)
+        );
     }
 
     /// The pre-pass counts separators only: exactly `MAX_MAP_TOKENS` of them

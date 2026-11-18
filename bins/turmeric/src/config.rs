@@ -818,7 +818,10 @@ mod tests {
             .unwrap_err();
             let text = format!("{err} {err:?}");
             assert!(!text.contains(secret), "entry {entry:?} leaked into {text}");
-            assert!(text.contains("replay kek entry 1"), "label missing in {text}");
+            assert!(
+                text.contains("replay kek entry 1"),
+                "label missing in {text}"
+            );
         }
     }
 

@@ -510,7 +510,10 @@ impl Adapter {
         active: &Kek,
         lookup: &KekLookup,
     ) -> Result<(Stored, turmeric_protocol::replay_index::IngestedReplayIndex)> {
-        ensure!(prepared.decision == Decision::Accepted, "replay not publishable");
+        ensure!(
+            prepared.decision == Decision::Accepted,
+            "replay not publishable"
+        );
         // A previous attempt may already have published this chunk. The
         // shredded branch may release the reservation only when this store
         // attempt is the first one to reach storage.
