@@ -1,6 +1,9 @@
 use std::{cell::Cell, collections::BTreeMap};
 use turmeric_protocol::ingested::IngestedStackFrame;
-use turmeric_symbolicate::{Artifacts, ErrorInput, MAX_MAP_BYTES, Reason, Symbolicator};
+use turmeric_symbolicate::{
+    Artifacts, ErrorInput, MAX_MAP_BYTES, MAX_OWNED_STRING_BYTES, MAX_SYMBOLICATED_BYTES_PER_BATCH,
+    Reason, SymbolicationBudget, Symbolicator,
+};
 use turmeric_telemetry::Metrics;
 
 const A: &[u8] = include_bytes!("fixtures/a/app.js.map");
@@ -53,6 +56,17 @@ async fn run(
     message: &str,
     stack: &[IngestedStackFrame],
 ) -> turmeric_symbolicate::SymbolicatedError {
+    let mut budget = SymbolicationBudget::new(usize::MAX);
+    run_with_budget(s, store, release, message, stack, &mut budget).await
+}
+async fn run_with_budget(
+    s: &mut Symbolicator,
+    store: &mut Store<'_>,
+    release: &str,
+    message: &str,
+    stack: &[IngestedStackFrame],
+    budget: &mut SymbolicationBudget,
+) -> turmeric_symbolicate::SymbolicatedError {
     s.symbolicate(
         store,
         ErrorInput {
@@ -63,6 +77,7 @@ async fn run(
             message,
             stack,
         },
+        budget,
     )
     .await
 }
@@ -258,4 +273,106 @@ async fn cache_bytes_eviction_and_oversized_bypass() {
     assert_eq!(store.reads.get(), 6);
     s.clear();
     assert_eq!(s.cache_bytes(), 0);
+}
+
+#[tokio::test]
+async fn batch_budget_bounds_resolved_output_for_a_near_cap_source() {
+    let source = "a".repeat(MAX_OWNED_STRING_BYTES - 1024);
+    let body = format!(r#"{{"version":3,"sources":["{source}"],"names":[],"mappings":"AAAA"}}"#);
+    let mut store = Store::default();
+    store
+        .maps
+        .insert("sourcemaps/p/a/assets/app.js.map".into(), body.as_bytes());
+    store
+        .maps
+        .insert("sourcemaps/p/b/assets/app.js.map".into(), B);
+    let mut s = Symbolicator::new(8 * 1024 * 1024, Metrics::in_memory());
+    let mut budget = SymbolicationBudget::new(MAX_SYMBOLICATED_BYTES_PER_BATCH);
+    let raw = IngestedStackFrame {
+        url: "https://app.test/assets/app.js".into(),
+        function: "minified".into(),
+        line: Some(1),
+        column: Some(1),
+    };
+    let stack = vec![raw.clone(); 4096];
+    let result = run_with_budget(&mut s, &mut store, "a", "", &stack, &mut budget).await;
+    let retained: usize = result
+        .frames
+        .iter()
+        .filter_map(|frame| frame.original.as_ref())
+        .map(|original| original.source.len() + original.function.as_ref().map_or(0, String::len))
+        .sum();
+    assert!(
+        retained <= MAX_SYMBOLICATED_BYTES_PER_BATCH,
+        "retained {retained} bytes must not exceed the batch budget"
+    );
+    assert_eq!(
+        retained, 0,
+        "a near-cap source does not fit the batch budget"
+    );
+    assert_eq!(budget.remaining(), 0);
+    assert!(result.frames.iter().all(|frame| {
+        frame.raw == raw
+            && frame.original.is_none()
+            && frame.reason == Some(Reason::BudgetExhausted)
+    }));
+    assert_eq!(
+        store.reads.get(),
+        1,
+        "the spent budget stops further map reads"
+    );
+
+    // A normal stack still resolves exactly as before under the same budget.
+    let mut budget = SymbolicationBudget::new(MAX_SYMBOLICATED_BYTES_PER_BATCH);
+    let normal = run_with_budget(
+        &mut s,
+        &mut store,
+        "b",
+        "",
+        &[frame(JS_B, "checkout")],
+        &mut budget,
+    )
+    .await;
+    let original = normal.frames[0].original.as_ref().unwrap();
+    assert_eq!(
+        (
+            &*original.source,
+            original.function.as_deref(),
+            original.line,
+            original.column
+        ),
+        ("app.js", Some("checkout"), 1, 17)
+    );
+    assert!(budget.remaining() < MAX_SYMBOLICATED_BYTES_PER_BATCH);
+
+    // A source that fits charges raw plus escaped bytes, then the next frame
+    // spends the rest; retained output is still at most the cap.
+    let fit_source = "a".repeat(MAX_SYMBOLICATED_BYTES_PER_BATCH / 2 - 64);
+    let fit_body =
+        format!(r#"{{"version":3,"sources":["{fit_source}"],"names":[],"mappings":"AAAA"}}"#);
+    let mut fit_store = Store::default();
+    fit_store.maps.insert(
+        "sourcemaps/p/c/assets/app.js.map".into(),
+        fit_body.as_bytes(),
+    );
+    let mut s = Symbolicator::new(8 * 1024 * 1024, Metrics::in_memory());
+    let mut budget = SymbolicationBudget::new(MAX_SYMBOLICATED_BYTES_PER_BATCH);
+    let fitted = run_with_budget(&mut s, &mut fit_store, "c", "", &stack, &mut budget).await;
+    let retained: usize = fitted
+        .frames
+        .iter()
+        .filter_map(|frame| frame.original.as_ref())
+        .map(|original| original.source.len() + original.function.as_ref().map_or(0, String::len))
+        .sum();
+    assert_eq!(retained, fit_source.len());
+    assert!(retained <= MAX_SYMBOLICATED_BYTES_PER_BATCH);
+    assert_eq!(budget.remaining(), 0, "the second frame spent the rest");
+    assert_eq!(
+        fitted.frames[0].original.as_ref().unwrap().source.len(),
+        fit_source.len()
+    );
+    assert!(fitted.frames[1..].iter().all(|frame| {
+        frame.original.is_none() && frame.reason == Some(Reason::BudgetExhausted)
+    }));
+    assert_eq!(fit_store.reads.get(), 1);
 }
