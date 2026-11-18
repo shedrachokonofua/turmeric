@@ -3666,7 +3666,6 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "clickhouse",
- "regex",
  "schemars",
  "serde",
  "serde_json",

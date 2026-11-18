@@ -1815,6 +1815,11 @@ no native surface yet; a native descriptor never weakens or widens it.
   comparisons parse RFC3339 strings as UTC instants at millisecond precision.
   Presence means an existing non-null JSON value. Group filters remain
   explicit unsupported errors; a group's test-account filter is refused on save.
+  A regex rule's pattern is verified by the engine that will run it: the
+  settings write probes ClickHouse `match` with the stored value, refuses a
+  pattern the engine cannot compile with a 400 and stores nothing, and
+  refuses the write (503) when the engine cannot be reached rather than
+  storing an unverified project-wide rule.
   `bots` applies the bot taxonomy at the same guarded event read, for every
   compiled kind. Ingest decides each new row from server-owned inputs: it drops
   any client `$bot`, `$device_type` or `$raw_user_agent`, writes `$bot` as a

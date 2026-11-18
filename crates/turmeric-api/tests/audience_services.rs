@@ -547,9 +547,10 @@ async fn bots_and_test_accounts_filter_the_guarded_event_read() {
     );
 
     // `null` names the key but is not a list, so it is invalid rather than an
-    // omission. An uncompilable regex would fail every later opted-in query.
-    // Rust's engine accepts `(?x)` and counts above 1000 but ClickHouse's re2
-    // does not, so a rule only one engine accepts is refused too.
+    // omission. An uncompilable regex would fail every later opted-in query,
+    // so each pattern is probed with the ClickHouse `match` engine the rule
+    // runs on. Rust's engine accepts stacked repetitions and `(?x)`, which
+    // that engine rejects, so these must be refused and stored nowhere.
     for filters in [
         json!(null),
         json!([{
@@ -570,6 +571,24 @@ async fn bots_and_test_accounts_filter_the_guarded_event_read() {
             "operator": "regex",
             "values": [{"type": "string", "value": "a{1001}"}]
         }]),
+        json!([{
+            "source": "event",
+            "key": "path",
+            "operator": "regex",
+            "values": [{"type": "string", "value": "a**"}]
+        }]),
+        json!([{
+            "source": "event",
+            "key": "path",
+            "operator": "regex",
+            "values": [{"type": "string", "value": "a{2}{3}"}]
+        }]),
+        json!([{
+            "source": "event",
+            "key": "path",
+            "operator": "regex",
+            "values": [{"type": "string", "value": "(a{100}){11}"}]
+        }]),
     ] {
         let rejected = patch_filters(&server, &a, filters).await;
         assert_eq!(rejected.status, 400, "{}", rejected.text());
@@ -584,6 +603,19 @@ async fn bots_and_test_accounts_filter_the_guarded_event_read() {
             json!([])
         );
     }
+
+    // The engine accepts an ordinary pattern, and the settings API stores it.
+    let accepted = json!([{
+        "source": "event",
+        "key": "path",
+        "operator": "regex",
+        "values": [{"type": "string", "value": "^/qa(/|$)"}]
+    }]);
+    let stored = patch_filters(&server, &a, accepted).await;
+    assert_eq!(stored.status, 204, "{}", stored.text());
+    assert_eq!(settings(&server, &a).await["test_account_filters"], accepted);
+    let cleared = patch_filters(&server, &a, json!([])).await;
+    assert_eq!(cleared.status, 204, "{}", cleared.text());
 
     // A misspelled settings key is a 400, not a silent default that would
     // replace a stored quota with unlimited.
