@@ -892,6 +892,29 @@ async fn raw_sql_runs_as_the_project_reader() {
     assert_eq!(ordered.json()["columns"][0]["name"], "z");
     assert_eq!(ordered.json()["columns"][1]["name"], "a");
 
+    let capped = send(
+        server.addr,
+        "POST",
+        &sql_path(&a),
+        Some(&a.token),
+        r#"{"sql":"SELECT number FROM numbers(10001)"}"#,
+    )
+    .await;
+    assert_eq!(capped.status, 422, "{}", capped.text());
+    assert_eq!(capped.json()["title"], "Query result too large");
+    assert_eq!(capped.json()["status"], 422);
+
+    let wide = send(
+        server.addr,
+        "POST",
+        &sql_path(&a),
+        Some(&a.token),
+        r#"{"sql":"SELECT repeat('x', 8388609) AS s"}"#,
+    )
+    .await;
+    assert_eq!(wide.status, 422, "{}", wide.text());
+    assert_eq!(wide.json()["title"], "Query result too large");
+
     let literal = "https://example.test/?id=1";
     let marked = send(
         server.addr,
@@ -946,6 +969,18 @@ async fn raw_sql_runs_as_the_project_reader() {
         !written.text().contains(hostile),
         "the refusal quotes neither the statement nor the literal"
     );
+
+    let altered = send(
+        server.addr,
+        "POST",
+        &sql_path(&a),
+        Some(&a.token),
+        r#"{"sql":"ALTER TABLE turmeric.events ADD COLUMN nope UInt8"}"#,
+    )
+    .await;
+    assert_eq!(altered.status, 400, "{}", altered.text());
+    assert_eq!(altered.json()["code"], "readonly");
+    assert_eq!(altered.json()["type"], "urn:turmeric:sql:readonly");
 
     let doubled = send(
         server.addr,
