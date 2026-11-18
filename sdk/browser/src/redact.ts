@@ -23,7 +23,7 @@ const OAUTH_PARAMS: Record<string, true> = {
 const EMAIL = /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
 // A form-encoded `@` (`%40`). The URL path already handled this; bodies now
 // match the Rust floor.
-const EMAIL_ENCODED = /[A-Za-z0-9._%+-]+%40[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
+
 const JWT = /eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g;
 // A card is a run of digits. The separators a form body puts between groups
 // (space, tab, hyphen, `+`, `%20`) are decided by `redactCards`, not by this
@@ -51,10 +51,11 @@ const SCHEME_CHAR = /[A-Za-z0-9+.-]/;
 
 export function redactText(input: string): string {
   return redactCards(
-    redactOAuthParams(redactJsonOAuth(input), true)
-      .replace(EMAIL, "[REDACTED:email]")
-      .replace(EMAIL_ENCODED, "[REDACTED:email]")
-      .replace(JWT, "[REDACTED:jwt]"),
+    redactEncodedEmails(
+      redactOAuthParams(redactJsonOAuth(input), true)
+        .replace(EMAIL, "[REDACTED:email]")
+        .replace(JWT, "[REDACTED:jwt]"),
+    ),
   ).replace(DIGITS, "[REDACTED:digits]");
 }
 
@@ -62,20 +63,21 @@ export function redactUrl(input: string): string {
   return redactText(redactEncodedEmails(redactOAuthParams(stripUserinfo(input), false)));
 }
 
-// `%40` is an encoded `@`, which EMAIL cannot match. The local part takes only
-// escapes that decode to an address character, so an encoded delimiter such as
-// `%2F` stays as written and the URL's structure is unchanged.
-const ENCODED_EMAIL = /(?:[A-Za-z0-9._+-]|%[0-9A-Fa-f]{2})+%40[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
+// `%40` is an encoded `@`. The marker is the only place a scan starts, so a
+// body with no encoded `@` never tries the local part. The local part takes
+// only escapes that decode to an address character, so an encoded delimiter
+// such as `%2F` stays as written.
+const ENCODED_EMAIL = /%40[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
 
 function redactEncodedEmails(input: string): string {
-  return input.replace(ENCODED_EMAIL, (candidate) => {
-    const local = candidate.slice(0, candidate.lastIndexOf("%40"));
-    const tokens = local.match(/%[0-9A-Fa-f]{2}|[\s\S]/g) ?? [];
+  return input.replace(ENCODED_EMAIL, (mark, offset: number) => {
+    const head = input.slice(0, offset);
+    const tokens = head.match(/%[0-9A-Fa-f]{2}|[\s\S]/g) ?? [];
     let localStart = tokens.length;
     while (localStart > 0 && isAddressToken(tokens[localStart - 1]!)) {
       localStart--;
     }
-    return tokens.slice(0, localStart).join("") + "[REDACTED:email]";
+    return tokens.slice(localStart).join("") + "[REDACTED:email]";
   });
 }
 
