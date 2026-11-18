@@ -541,7 +541,13 @@ fn person_terms(predicates: &[&PropertyFilter], json: &str) -> Result<Vec<String
         if negated {
             effective.operator = FilterOperator::IsSet;
         }
-        let predicate = predicate_on(json, &effective.key, &effective, &mut literal_parameter)?;
+        let predicate = predicate_on(
+            json,
+            &effective.key,
+            &effective,
+            FilterSource::Person,
+            &mut literal_parameter,
+        )?;
         terms.push(if negated {
             format!("NOT ({predicate})")
         } else {
@@ -562,7 +568,17 @@ fn events_policy_using(
 ) -> Result<String> {
     let mut parts = vec![format!("project_id = {}", literal(ch_project_id))];
     for filter in normalized.event_predicates() {
-        let predicate = predicate_on("properties", &filter.key, filter, &mut literal_parameter)?;
+        // The policy runs on turmeric.events, which carries the stored copies.
+        // A hidden allowlisted key is still absent from the surface view, so
+        // the reader's SELECT cannot name the column. The compiler has no
+        // source for that view yet; when it does, it must not name prop_*.
+        let predicate = predicate_on(
+            "properties",
+            &filter.key,
+            filter,
+            FilterSource::Event,
+            &mut literal_parameter,
+        )?;
         parts.push(format!("({predicate})"));
     }
     let terms = person_terms(&normalized.person_predicates(), "properties")?;

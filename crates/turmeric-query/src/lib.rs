@@ -68,9 +68,11 @@ mod error;
 mod filter_overlap;
 mod formula;
 mod insight;
+mod materialized;
 mod policy;
 mod policy_sql;
 mod resolve;
+mod result_budget;
 mod sampling;
 mod source;
 mod validate;
@@ -86,7 +88,7 @@ pub use compile::{
     RetentionCohort, RetentionResult, RetentionValue, SeriesResult, StickinessBucket,
     StickinessResult, TrendsResult, compile, compile_with,
 };
-pub use compile_common::{CompileContext, Parameter, is_lease_expired};
+pub use compile_common::{CompileContext, Parameter, is_lease_expired, is_result_too_large};
 pub use definition::*;
 pub use error::{InsightError, InsightProblem};
 pub use insight::*;
@@ -99,6 +101,7 @@ pub use policy_sql::predicate_on;
 pub use resolve::{
     Definitions, MirrorRead, References, ResolveError, compile_resolved, mirror_reads, resolve,
 };
+pub use result_budget::{BudgetError, ResultBudget};
 pub use sampling::SamplingEstimate;
 
 use schemars::JsonSchema;

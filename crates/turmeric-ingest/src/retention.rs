@@ -17,10 +17,13 @@
 //! 3), and expiry is swept from an ordered index, so neither the sweep nor an
 //! admission scans every retained entry.
 //!
-//! Eviction is a new admission: dropping retained metadata never touches the
-//! evaluator's request decisions or accounting reservations. A retry after an
-//! eviction re-normalizes and is admitted again against the evaluator, which
-//! still owns its own retention and reservations.
+//! Eviction drops the adapter's copy, not the evaluator's decision. While the
+//! evaluator still retains a finished batch request decision, a matching retry
+//! recovers that projection without admitting again; an interrupted
+//! preparation resumes the degradation ladder, and the retry becomes a plain
+//! new admission only after the evaluator's decision expires too. Replay
+//! eviction is a new admission, bounded by the evaluator's retained decisions
+//! and accounting reservations.
 //!
 //! A shred is the same drop, aimed at one session. Replay entries are also
 //! indexed by `(ch_project, session_id)`, taken from the chunk object key, so
@@ -259,8 +262,10 @@ impl Retention {
 
     /// Insert or replace `entries`, then evict the least recently used
     /// entries until the accounting fits [`Self::capacity`]. An entry larger
-    /// than the whole budget is not retained; the caller's admission still
-    /// stands and its retry is a new admission.
+    /// than the whole budget is not retained; a batch retry then recovers the
+    /// evaluator's finished decision or resumes its ladder, and becomes a new
+    /// admission only once that decision expires. A replay retry is a new
+    /// admission.
     pub fn retain(&self, entries: Vec<Entry>, now: DateTime<Utc>) {
         let mut state = self.lock();
         state.sweep(now);

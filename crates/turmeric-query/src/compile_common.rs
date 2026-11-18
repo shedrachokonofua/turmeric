@@ -1,5 +1,8 @@
-use crate::{DateRange, InsightError, RangeUnit};
+use std::borrow::Cow;
+
 use chrono::{DateTime, Utc};
+
+use crate::{DateRange, InsightError, RangeUnit};
 
 /// Trusted request context, never taken from the insight document. `project_id`
 /// is the authenticated project's ch_project_id, `timezone` its stored setting.
@@ -80,42 +83,41 @@ pub(super) fn bind_sampling(
     ));
 }
 
-/// Message of the lease probe's ClickHouse error.
+/// ClickHouse counts as one row of `system.one`. The summary includes it.
+const LEASE_GUARD_ROWS: u64 = 1;
+
+/// Message of the lease guard's ClickHouse error.
 const LEASE_EXPIRED_MESSAGE: &str = "lease expired";
 
-/// Refuses the attempt's start after `not_after`, as its own statement.
+/// Wraps `sql` so that ClickHouse refuses to start it after `not_after`. The
+/// check is a scalar subquery, which ClickHouse evaluates during analysis,
+/// before any scan, so a late start fails without reading. The outer `WHERE`
+/// references it, since an unreferenced `WITH` alias is never evaluated. The
+/// wrapper keeps the inner columns, rows and order. `None` returns `sql` as is.
 ///
-/// The insight statement stays byte-identical across attempts, so the
-/// ClickHouse query cache can share it between API processes. This probe is
-/// uncached (`use_query_cache = 0`) and is not part of any result: it can
-/// therefore carry the per-attempt deadline without changing a cache key.
-/// The deadline is not enforced by the analysis of the insight statement; a
-/// statement that is queued past it may still scan, and the runner refuses
-/// its result when the lease is gone before publication.
-pub(super) async fn probe_lease(
-    reader: &clickhouse::Client,
-    not_after: DateTime<Utc>,
-) -> Result<(), clickhouse::error::Error> {
-    reader
-        .query(&format!(
-            "SELECT throwIf(toUnixTimestamp64Milli(now64(3)) > {}, '{LEASE_EXPIRED_MESSAGE}')",
-            not_after.timestamp_millis()
-        ))
-        .with_setting("use_query_cache", "0")
-        .execute()
-        .await
+/// The message is a string literal in the wrapper, never a query parameter, so
+/// a value from the insight cannot change it. A refusal begins the body with
+/// [`LEASE_REFUSAL_PREFIX`]; [`is_lease_expired`] matches only that.
+pub(super) fn guarded_sql(sql: &str, not_after: Option<DateTime<Utc>>) -> Cow<'_, str> {
+    let Some(not_after) = not_after else {
+        return Cow::Borrowed(sql);
+    };
+    Cow::Owned(format!(
+        "WITH (SELECT throwIf(toUnixTimestamp64Milli(now64(3)) > {}, '{LEASE_EXPIRED_MESSAGE}')) AS lease_guard \
+         SELECT * FROM ({sql}) WHERE lease_guard = 0",
+        not_after.timestamp_millis()
+    ))
 }
 
-/// The first line of a refusal by the lease probe, as ClickHouse 26.6 writes
+/// The first line of a refusal by the lease guard, as ClickHouse 26.6 writes
 /// it: the code, then the exception text, then the function that threw. The
 /// body echoes the statement's values in later text, so only a body that
 /// begins with this line is the guard.
 const LEASE_REFUSAL_PREFIX: &str =
     "Code: 395. DB::Exception: lease expired: while executing 'FUNCTION throwIf(";
 
-/// Whether `error` is the lease probe refusing a start. The runner ends such
-/// an attempt as lost: its lease ended, so the job is recovered rather than
-/// failed.
+/// Whether `error` is the lease guard refusing a start. The runner ends such an
+/// attempt as lost: its lease ended, so the job is recovered rather than failed.
 ///
 /// Matches only a `BadResponse` body that begins with [`LEASE_REFUSAL_PREFIX`].
 /// Substring matching is not enough: a value bound into the statement can be
@@ -128,24 +130,47 @@ pub fn is_lease_expired(error: &clickhouse::error::Error) -> bool {
     )
 }
 
-/// Runs `query` and returns its rows with ClickHouse's `read_rows` for it.
-/// `wait_end_of_query` makes the server finish the response before it sends
-/// the summary header, so the count is final rather than a partial read. The
-/// count is `None` when the response carried no summary. An error response
-/// never does: the client does not expose its headers.
-pub(super) async fn fetch_measured<T>(
+/// Runs `query` and calls `on_row` with each row.
+///
+/// `on_row`'s error stops the read before the next row, including a compact-JSON
+/// budget refusal. One row may still be decoded, because the client yields a
+/// whole row. There is no separate byte cap on the response: a breakdown
+/// dimension is repeated on every bucket row and then stored once, so a wire
+/// cap either rejects a legal result or misses the expanded one. The callback
+/// charges the compact result instead. `lease_guarded` removes the guard's own
+/// row from the count; see [`guarded_sql`].
+pub(super) async fn for_each_row<T, F>(
     query: clickhouse::query::Query,
-) -> Result<(Vec<T>, Option<u64>), clickhouse::error::Error>
+    lease_guarded: bool,
+    mut on_row: F,
+) -> Result<Option<u64>, clickhouse::error::Error>
 where
     for<'a> T: clickhouse::Row<Value<'a> = T> + serde::Deserialize<'a>,
+    F: FnMut(T) -> Result<(), clickhouse::error::Error>,
 {
     let mut cursor = query.with_setting("wait_end_of_query", "1").fetch::<T>()?;
-    let mut rows = Vec::new();
     while let Some(row) = cursor.next().await? {
-        rows.push(row);
+        on_row(row)?;
     }
     let read_rows = cursor.summary().and_then(|summary| summary.read_rows());
-    Ok((rows, read_rows))
+    let read_rows = match (read_rows, lease_guarded) {
+        (Some(count), true) => Some(count.saturating_sub(LEASE_GUARD_ROWS)),
+        (count, _) => count,
+    };
+    Ok(read_rows)
+}
+
+/// A local refusal: the compact result would exceed the API job cap. The
+/// runner maps this error to `result_too_large` without reading ClickHouse's
+/// text. The message is stable and contains no query or tenant data.
+pub(super) fn result_too_large() -> clickhouse::error::Error {
+    clickhouse::error::Error::Custom("result exceeds the job result cap".to_owned())
+}
+
+/// Whether `error` is [`result_too_large`]. Matched on the custom message this
+/// crate emits, not on a ClickHouse code.
+pub fn is_result_too_large(error: &clickhouse::error::Error) -> bool {
+    matches!(error, clickhouse::error::Error::Custom(message) if message == "result exceeds the job result cap")
 }
 
 /// SQL expressions for adjacent half-open windows in the project timezone.

@@ -41,6 +41,7 @@ tower = { workspace = true, features = ["util"] }
 turmeric-protocol.workspace = true
 turmeric-store.workspace = true
 turmeric-symbolicate.workspace = true
+turmeric-ingest.workspace = true
 async-nats.workspace = true
 futures-util.workspace = true
 url.workspace = true

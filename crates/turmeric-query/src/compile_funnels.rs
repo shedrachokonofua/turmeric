@@ -159,22 +159,25 @@ impl CompiledFunnels {
     async fn execute(
         &self,
         reader: &clickhouse::Client,
+        lease_not_after: Option<chrono::DateTime<chrono::Utc>>,
+        budget: Option<ResultBudget>,
     ) -> Result<(FunnelsResult, Option<u64>), clickhouse::error::Error> {
         // One row past the bound is enough to prove the result too large, so
         // the client never materializes more than that. The query is read-only
         // for the project reader, so the bound is a trailing LIMIT, not a setting.
         let bounded = format!("{} LIMIT {}", self.sql, MAX_RESULT_ENTRIES + 1);
-        let mut query = reader.query(&bounded);
+        let sql = guarded_sql(&bounded, lease_not_after);
+        let lease_guarded = lease_not_after.is_some();
+        let mut query = reader.query(&sql);
         for (name, value) in &self.parameters {
             query = query.with_setting(format!("param_{name}"), value.transport());
         }
-        let (rows, read_rows) = fetch_measured::<FunnelRow>(query).await?;
-        if rows.len() as u64 > MAX_RESULT_ENTRIES {
-            return Err(too_large());
-        }
-        let observed = !rows.is_empty();
-        let mut groups: Vec<(BreakdownDimension, Vec<StepAggregate>)> = Vec::new();
-        for row in rows {
+        let mut steps = Vec::new();
+        let mut open: Option<(BreakdownDimension, Vec<StepAggregate>)> = None;
+        let mut groups: u64 = 0;
+        let sampling = self.sampling.clone();
+        let mut charge = Charge::new(budget, "{\"steps\":[", &sampling_suffix(&sampling));
+        let read_rows = for_each_row(query, lease_guarded, |row: FunnelRow| {
             let dimension = decode_dimension(&row.dimension)?;
             let index = row
                 .step
@@ -187,74 +190,121 @@ impl CompiledFunnels {
                         row.step
                     ))
                 })?;
-            if groups.last().is_none_or(|(current, _)| current != &dimension) {
-                if (groups.len() as u64 + 1).saturating_mul(self.labels.len() as u64)
-                    > MAX_RESULT_ENTRIES
-                {
+            let starts = open
+                .as_ref()
+                .is_none_or(|(current, _)| current != &dimension);
+            if starts {
+                // Charge the group that just finished before keeping another
+                // dimension. Expansion clones the dimension into every step, so
+                // the charge has to happen here rather than after all groups.
+                if let Some((done, counts)) = open.take() {
+                    emit_funnel_group(
+                        &mut charge,
+                        &mut steps,
+                        self,
+                        &sampling,
+                        true,
+                        &done,
+                        &counts,
+                    )?;
+                }
+                if (groups + 1).saturating_mul(self.labels.len() as u64) > MAX_RESULT_ENTRIES {
                     return Err(too_large());
                 }
-                groups.push((dimension, vec![StepAggregate::default(); self.labels.len()]));
+                groups += 1;
+                open = Some((
+                    dimension,
+                    vec![StepAggregate::default(); self.labels.len()],
+                ));
             }
-            let aggregate = &mut groups.last_mut().unwrap().1[index];
+            let aggregate = &mut open.as_mut().unwrap().1[index];
             aggregate.persons = row.persons;
             aggregate.average = row.average_time;
             aggregate.median = row.median_time;
-        }
-        if groups.is_empty() {
-            groups.push((
-                BreakdownDimension::Missing,
-                vec![StepAggregate::default(); self.labels.len()],
-            ));
-        }
-        let mut steps = Vec::new();
-        for (dimension, counts) in &groups {
-            let entry = counts[0].persons;
-            let (breakdown, breakdown_label) = if self.breakdown && observed {
-                (Some(dimension.clone()), Some(dimension_label(dimension)))
-            } else {
-                (None, None)
-            };
-            for (index, aggregate) in counts.iter().enumerate() {
-                // Requested timing is always present on the wire: a step
-                // nobody reached is an explicit null, while a plain funnel
-                // leaves the fields out entirely.
-                let timing = |value: Option<f64>| {
-                    if !self.time_to_convert {
-                        FunnelTiming::Unspecified
-                    } else if aggregate.persons == 0 {
-                        FunnelTiming::Missing
-                    } else {
-                        value
-                            .filter(|number| number.is_finite())
-                            .map_or(FunnelTiming::Missing, FunnelTiming::Seconds)
-                    }
-                };
-                steps.push(FunnelStepResult {
-                    index,
-                    label: self.labels[index].clone(),
-                    persons: aggregate.persons,
-                    conversion_rate: (entry > 0).then(|| aggregate.persons as f64 / entry as f64),
-                    drop_off: if index == 0 {
-                        0
-                    } else {
-                        counts[index - 1].persons.saturating_sub(aggregate.persons)
-                    },
-                    breakdown: breakdown.clone(),
-                    breakdown_label: breakdown_label.clone(),
-                    average_time_seconds: timing(aggregate.average),
-                    median_time_seconds: timing(aggregate.median),
-                });
-            }
-        }
-        let sampling = self.sampling.clone();
-        if let Some(sampling) = &sampling {
-            for step in &mut steps {
-                step.persons = sampling.scale_count(step.persons);
-                step.drop_off = sampling.scale_count(step.drop_off);
-            }
+            Ok(())
+        })
+        .await?;
+        if let Some((done, counts)) = open.take() {
+            emit_funnel_group(
+                &mut charge,
+                &mut steps,
+                self,
+                &sampling,
+                true,
+                &done,
+                &counts,
+            )?;
+        } else if groups == 0 {
+            let counts = vec![StepAggregate::default(); self.labels.len()];
+            emit_funnel_group(
+                &mut charge,
+                &mut steps,
+                self,
+                &sampling,
+                false,
+                &BreakdownDimension::Missing,
+                &counts,
+            )?;
         }
         Ok((FunnelsResult { steps, sampling }, read_rows))
     }
+}
+fn emit_funnel_group(
+    charge: &mut Charge,
+    steps: &mut Vec<FunnelStepResult>,
+    funnel: &CompiledFunnels,
+    sampling: &Option<crate::SamplingEstimate>,
+    observed: bool,
+    dimension: &BreakdownDimension,
+    counts: &[StepAggregate],
+) -> Result<(), clickhouse::error::Error> {
+    let entry = counts.first().map(|count| count.persons).unwrap_or(0);
+    let (breakdown, breakdown_label) = if funnel.breakdown && observed {
+        (Some(dimension.clone()), Some(dimension_label(dimension)))
+    } else {
+        (None, None)
+    };
+    for (index, aggregate) in counts.iter().enumerate() {
+        let timing = |value: Option<f64>| {
+            if !funnel.time_to_convert {
+                FunnelTiming::Unspecified
+            } else if aggregate.persons == 0 {
+                FunnelTiming::Missing
+            } else {
+                value
+                    .filter(|number| number.is_finite())
+                    .map_or(FunnelTiming::Missing, FunnelTiming::Seconds)
+            }
+        };
+        let mut persons = aggregate.persons;
+        let mut drop_off = if index == 0 {
+            0
+        } else {
+            counts[index - 1]
+                .persons
+                .saturating_sub(aggregate.persons)
+        };
+        if let Some(sampling) = sampling {
+            persons = sampling.scale_count(persons);
+            drop_off = sampling.scale_count(drop_off);
+        }
+        let step = FunnelStepResult {
+            index,
+            label: funnel.labels[index].clone(),
+            persons,
+            conversion_rate: (entry > 0).then(|| aggregate.persons as f64 / entry as f64),
+            drop_off,
+            breakdown: breakdown.clone(),
+            breakdown_label: breakdown_label.clone(),
+            average_time_seconds: timing(aggregate.average),
+            median_time_seconds: timing(aggregate.median),
+        };
+        // Scale first: the capped JSON is the number the job stores. The step
+        // is not kept when it does not fit, so later steps are not cloned.
+        charge.charge(&step)?;
+        steps.push(step);
+    }
+    Ok(())
 }
 
 #[derive(Clone, Default)]
@@ -269,6 +319,66 @@ fn dimension_label(dimension: &BreakdownDimension) -> String {
         BreakdownDimension::Missing => "(missing)".to_owned(),
         BreakdownDimension::Other => "other".to_owned(),
         BreakdownDimension::Value { value } => value.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod expansion_tests {
+    use super::*;
+    use crate::is_result_too_large;
+    use serde_json::json;
+
+    #[test]
+    fn a_funnel_stops_expanding_when_the_next_step_does_not_fit() {
+        let dimension = "y".repeat(8 * 1024);
+        let funnel = CompiledFunnels {
+            sql: String::new(),
+            parameters: Vec::new(),
+            labels: vec!["A".into(), "B".into()],
+            breakdown: true,
+            time_to_convert: false,
+            sampling: None,
+        };
+        let counts = vec![
+            StepAggregate {
+                persons: 4,
+                average: None,
+                median: None,
+            },
+            StepAggregate {
+                persons: 2,
+                average: None,
+                median: None,
+            },
+        ];
+        let mut steps = Vec::new();
+        let mut charge = Charge::new(Some(ResultBudget::job()), "{\"steps\":[", "]}");
+        let mut groups = 0_u32;
+        let error = loop {
+            if let Err(error) = emit_funnel_group(
+                &mut charge,
+                &mut steps,
+                &funnel,
+                &None,
+                true,
+                &BreakdownDimension::Value {
+                    value: json!(dimension),
+                },
+                &counts,
+            ) {
+                break error;
+            }
+            groups += 1;
+            assert!(groups < 100, "expansion did not stop");
+        };
+        assert!(is_result_too_large(&error), "{error:?}");
+        let kept: usize = steps
+            .iter()
+            .map(|step| step.breakdown_label.as_ref().map(|label| label.len()).unwrap_or(0))
+            .sum();
+        assert!(kept <= ResultBudget::job().limit());
+        assert!(steps.len() < (groups as usize + 1) * funnel.labels.len());
+        assert!(steps.len() > groups as usize * funnel.labels.len());
     }
 }
 
@@ -580,13 +690,14 @@ fn hold_columns(
     held: &crate::PropertyRef,
     parameters: &mut Vec<(String, Parameter)>,
 ) -> Result<String, InsightError> {
-    let (json, key) = property_ref(held.source, &held.key)?;
-    let key = bind(parameters, Parameter::String(key.to_owned()));
+    let (json, name) = property_ref(held.source, &held.key)?;
+    let key = bind(parameters, Parameter::String(name.to_owned()));
     let kind = format!("JSONType({json}, {key})");
     let number = format!("JSONExtractFloat({json}, {key})");
+    let raw = crate::materialized::present_raw_expr(json, name, &key, held.source);
     let columns = [
         format!(
-            "if(JSONHas({json}, {key}) AND {kind} != 'Null', if({kind} = 'Double' AND floor({number}) = {number} AND abs({number}) < 18446744073709551616.0, toString(toInt128(greatest(least({number}, 18446744073709551616.0), -18446744073709551616.0))), JSONExtractRaw({json}, {key})), NULL) AS held_text"
+            "if(JSONHas({json}, {key}) AND {kind} != 'Null', if({kind} = 'Double' AND floor({number}) = {number} AND abs({number}) < 18446744073709551616.0, toString(toInt128(greatest(least({number}, 18446744073709551616.0), -18446744073709551616.0))), {raw}), NULL) AS held_text"
         ),
         // Groups: sign, integer digits, fraction with its dot, fraction digits,
         // exponent with its `e`. Alternation stands in for optional parts: the
@@ -614,9 +725,10 @@ fn json_dimension(
     parameters: &mut Vec<(String, Parameter)>,
 ) -> Result<String, InsightError> {
     let (json, name) = property_ref(source, key)?;
-    let key = bind(parameters, Parameter::String(name.to_owned()));
+    let bound = bind(parameters, Parameter::String(name.to_owned()));
+    let raw = crate::materialized::present_raw_expr(json, name, &bound, source);
     Ok(format!(
-        "if(JSONHas({json}, {key}), concat('v', JSONExtractRaw({json}, {key})), 'm')"
+        "if(JSONHas({json}, {bound}), concat('v', {raw}), 'm')"
     ))
 }
 
@@ -677,7 +789,8 @@ fn fast_sql(
                 .collect::<Vec<_>>()
                 .join(" OR ");
             let rows = format!(
-                "SELECT {identity} AS person, toUInt64(toUnixTimestamp(toDateTime(ts))) AS step_ts, uuid, event, properties, distinct_id\nFROM {source}\nWHERE ts >= {since} AND ts < {until}{filters} AND ({disjunction})"
+                "SELECT {identity} AS person, toUInt64(toUnixTimestamp(toDateTime(ts))) AS step_ts, uuid, event, properties, distinct_id, {columns}\nFROM {source}\nWHERE ts >= {since} AND ts < {until}{filters} AND ({disjunction})",
+                columns = crate::materialized::PROJECTION
             );
             let latest = steps
                 .iter()
@@ -745,7 +858,8 @@ fn detailed_sql(
     };
     let mut columns = match funnels.order {
         FunnelOrder::Unordered => format!(
-            "{identity} AS person, toDateTime(ts) AS funnel_ts, toUInt64(toUnixTimestamp(toDateTime(ts))) AS step_ts, uuid, event, properties, distinct_id"
+            "{identity} AS person, toDateTime(ts) AS funnel_ts, toUInt64(toUnixTimestamp(toDateTime(ts))) AS step_ts, uuid, event, properties, distinct_id, {columns}",
+            columns = crate::materialized::PROJECTION
         ),
         FunnelOrder::Ordered | FunnelOrder::Strict => format!(
             "{identity} AS person, toDateTime(ts) AS funnel_ts, toUInt64(toUnixTimestamp(toDateTime(ts))) AS step_ts, uuid"
@@ -1165,7 +1279,8 @@ fn unordered_rows(
         .map(|index| format!(", x{index}"))
         .collect::<String>();
     let scanned = format!(
-        "SELECT person, step_ts, uuid, event, properties, distinct_id{held}{dimension}{exclusions_projection}, {latest}\nFROM (\n{scan}\n) AS s",
+        "SELECT person, step_ts, uuid, event, properties, distinct_id, {columns}{held}{dimension}{exclusions_projection}, {latest}\nFROM (\n{scan}\n) AS s",
+        columns = crate::materialized::PROJECTION,
         held = if held { ", held" } else { "" },
         dimension = if event_breakdown { ", raw_dim" } else { "" },
     );

@@ -5,8 +5,9 @@
 //! single expansion path every insight kind shares.
 use super::compile_common::{
     CompileContext, DateWindows, Parameter, bind, bind_sampling, bucket_key, date_windows,
-    fetch_measured, probe_lease,
+    for_each_row, guarded_sql, result_too_large,
 };
+use super::result_budget::{BudgetError, ResultBudget, json_len, sampling_suffix};
 use serde::{Deserialize, Serialize};
 
 use crate::resolve::{Definitions, References};
@@ -86,7 +87,7 @@ impl Compiled {
         &self,
         reader: &clickhouse::Client,
     ) -> Result<QueryResult, clickhouse::error::Error> {
-        self.execute_measured(reader, None, None, None, None)
+        self.execute_measured(reader, None, None, None, None, None)
             .await
             .map(|measured| measured.result)
     }
@@ -103,27 +104,31 @@ impl Compiled {
     /// settings, so every compiled kind sends them without the caller matching
     /// on the kind.
     ///
-    /// `lease_not_after` is the lease deadline the attempt holds. The
-    /// deadline is a separate, uncached probe statement ([`probe_lease`]), so
-    /// the insight statement below stays byte-identical across attempts and
-    /// the ClickHouse query cache can share it between API processes. `None`
-    /// skips the probe.
+    /// `lease_not_after` is the lease deadline the attempt holds. ClickHouse
+    /// refuses to start the statement after it, before any scan, and the rows
+    /// reported exclude the guard's own read. `None` sends the statement
+    /// unguarded, as [`Compiled::execute`] does.
     ///
-    /// `cache_tag` enables the ClickHouse query cache for the insight
-    /// statement: the canonical key as a `query_cache_tag`. The profile pins
-    /// the TTL (`QUERY_CACHE_TTL_SECS`) and forbids sharing between users, so
-    /// only the tag and the on/off setting travel with the statement.
+    /// `budget`, when set, is the compact JSON cap of the result. Each kind
+    /// charges that JSON as it appends a series, step, cohort or interval and
+    /// drops the piece that does not fit. A trends series and a retention
+    /// cohort are reserved before their next bucket or value is stored. The
+    /// same charge stops the row read, so the tree never holds the piece that
+    /// crossed the cap. `None` is the direct compiler path: no extra limit.
+    ///
+    /// `cache_tag`, when set, enables the ClickHouse query cache for the
+    /// insight statement with the canonical key as `query_cache_tag`. It is a
+    /// separate input from `budget`: the profile pins the TTL, forbids
+    /// cross-user sharing and admits only the on/off setting and the tag.
     pub async fn execute_measured(
         &self,
         reader: &clickhouse::Client,
         query_id: Option<&str>,
         max_execution_time: Option<u64>,
         lease_not_after: Option<chrono::DateTime<chrono::Utc>>,
+        budget: Option<ResultBudget>,
         cache_tag: Option<&str>,
     ) -> Result<Measured, clickhouse::error::Error> {
-        if let Some(not_after) = lease_not_after {
-            probe_lease(reader, not_after).await?;
-        }
         let mut reader = reader.clone();
         if let Some(query_id) = query_id {
             reader = reader.with_setting("query_id", query_id);
@@ -138,23 +143,28 @@ impl Compiled {
         }
         let (result, read_rows) = match self {
             Self::Trends(compiled) => {
-                let (result, read_rows) = compiled.execute(&reader).await?;
+                let (result, read_rows) =
+                    compiled.execute(&reader, lease_not_after, budget).await?;
                 (QueryResult::Trends(result), read_rows)
             }
             Self::Funnels(compiled) => {
-                let (result, read_rows) = compiled.execute(&reader).await?;
+                let (result, read_rows) =
+                    compiled.execute(&reader, lease_not_after, budget).await?;
                 (QueryResult::Funnels(result), read_rows)
             }
             Self::Retention(compiled) => {
-                let (result, read_rows) = compiled.execute(&reader).await?;
+                let (result, read_rows) =
+                    compiled.execute(&reader, lease_not_after, budget).await?;
                 (QueryResult::Retention(result), read_rows)
             }
             Self::Stickiness(compiled) => {
-                let (result, read_rows) = compiled.execute(&reader).await?;
+                let (result, read_rows) =
+                    compiled.execute(&reader, lease_not_after, budget).await?;
                 (QueryResult::Stickiness(result), read_rows)
             }
             Self::Lifecycle(compiled) => {
-                let (result, read_rows) = compiled.execute(&reader).await?;
+                let (result, read_rows) =
+                    compiled.execute(&reader, lease_not_after, budget).await?;
                 (QueryResult::Lifecycle(result), read_rows)
             }
         };
@@ -272,10 +282,14 @@ impl CompiledTrends {
     async fn execute(
         &self,
         reader: &clickhouse::Client,
+        lease_not_after: Option<chrono::DateTime<chrono::Utc>>,
+        budget: Option<ResultBudget>,
     ) -> Result<(TrendsResult, Option<u64>), clickhouse::error::Error> {
         // toJSONString must preserve UInt64 aggregates as JSON numbers, not strings.
+        let sql = guarded_sql(&self.sql, lease_not_after);
+        let lease_guarded = lease_not_after.is_some();
         let mut query = reader
-            .query(&self.sql)
+            .query(&sql)
             .with_setting("output_format_json_quote_64bit_integers", "0");
         for (name, value) in &self.parameters {
             query = query.with_setting(format!("param_{name}"), value.transport());
@@ -286,22 +300,23 @@ impl CompiledTrends {
                     .map_err(|e| clickhouse::error::Error::Custom(e.to_string()))
             };
         if self.breakdown {
-            let (rows, read_rows) = fetch_measured::<BreakdownRow>(query).await?;
             let mut series: Vec<SeriesResult> = Vec::new();
-            for row in rows {
+            let sampling = self.sampling.clone();
+            let mut charge = Charge::new(budget, "{\"series\":[", &sampling_suffix(&sampling));
+            let read_rows = for_each_row(query, lease_guarded, |row: BreakdownRow| {
                 let value = parse_value(&row.value)?;
                 // A formula null in every bucket of a dimension is an absent
                 // category, not a plotted series. Comparison keeps a dimension
                 // that is defined in either window.
                 if self.formula.is_some() && value.is_none() {
-                    continue;
+                    return Ok(());
                 }
                 let dimension = match row.dimension.as_str() {
                     "m" => BreakdownDimension::Missing,
                     "o" => BreakdownDimension::Other,
                     raw => BreakdownDimension::Value {
                         value: serde_json::from_str(&raw[1..])
-                            .map_err(|e| clickhouse::error::Error::Custom(e.to_string()))?,
+                            .map_err(|error| clickhouse::error::Error::Custom(error.to_string()))?,
                     },
                 };
                 let index = if self.formula.is_some() {
@@ -309,16 +324,21 @@ impl CompiledTrends {
                 } else {
                     row.series as usize
                 };
-                if series
-                    .last()
-                    .is_none_or(|s| s.index != index || s.breakdown.as_ref() != Some(&dimension))
-                {
+                let starts = series.last().is_none_or(|current| {
+                    current.index != index || current.breakdown.as_ref() != Some(&dimension)
+                });
+                if starts {
+                    // The series just finished. Close it before another label,
+                    // in particular a repeated formula, is kept.
+                    if let Some(done) = series.last_mut() {
+                        charge.finish(done)?;
+                    }
                     let label = match &dimension {
                         BreakdownDimension::Missing => "(missing)".to_owned(),
                         BreakdownDimension::Other => "other".to_owned(),
                         BreakdownDimension::Value { value } => value.to_string(),
                     };
-                    series.push(SeriesResult {
+                    let shell = SeriesResult {
                         index,
                         label: if let Some(formula) = &self.formula {
                             formula.clone()
@@ -329,29 +349,38 @@ impl CompiledTrends {
                         breakdown_label: Some(label),
                         buckets: Vec::new(),
                         previous: self.compare_previous.then(Vec::new),
-                    });
+                    };
+                    // The label is charged before the series is stored, so a
+                    // shell that does not fit is dropped with the row.
+                    charge.open_series(&shell)?;
+                    series.push(shell);
                 }
+                let window = row.window;
+                let bucket = Bucket {
+                    start_ms: row.bucket,
+                    value,
+                };
                 let target = series.last_mut().unwrap();
-                let buckets = if row.window == 0 {
+                // The bucket is charged before it is stored. A repeated
+                // dimension stays in the shell and is not charged again.
+                charge.bucket(target, window, &bucket)?;
+                let buckets = if window == 0 {
                     &mut target.buckets
                 } else {
                     target.previous.as_mut().unwrap()
                 };
-                buckets.push(Bucket {
-                    start_ms: row.bucket,
-                    value,
-                });
+                buckets.push(bucket);
+                Ok(())
+            })
+            .await?;
+            if let Some(done) = series.last_mut() {
+                charge.finish(done)?;
             }
-            return Ok((
-                TrendsResult {
-                    series,
-                    sampling: self.sampling.clone(),
-                },
-                read_rows,
-            ));
+            return Ok((TrendsResult { series, sampling }, read_rows));
         }
-        let (rows, read_rows) = fetch_measured::<Row>(query).await?;
         if let Some(formula) = &self.formula {
+            let sampling = self.sampling.clone();
+            let mut charge = Charge::new(budget, "{\"series\":[", &sampling_suffix(&sampling));
             let mut result = SeriesResult {
                 index: 0,
                 label: formula.clone(),
@@ -360,60 +389,627 @@ impl CompiledTrends {
                 buckets: Vec::new(),
                 previous: self.compare_previous.then(Vec::new),
             };
-            for row in rows {
+            charge.open_series(&result)?;
+            let read_rows = for_each_row(query, lease_guarded, |row: Row| {
                 let value = parse_value(&row.value)?;
                 if value.is_none() {
-                    continue;
+                    return Ok(());
                 }
+                let bucket = Bucket {
+                    start_ms: row.bucket,
+                    value,
+                };
+                charge.bucket(&mut result, row.window, &bucket)?;
                 let buckets = if row.window == 0 {
                     &mut result.buckets
                 } else {
                     result.previous.as_mut().unwrap()
                 };
-                buckets.push(Bucket {
-                    start_ms: row.bucket,
-                    value,
-                });
-            }
+                buckets.push(bucket);
+                Ok(())
+            })
+            .await?;
+            charge.finish(&result)?;
             return Ok((
                 TrendsResult {
                     series: vec![result],
-                    sampling: self.sampling.clone(),
+                    sampling,
                 },
                 read_rows,
             ));
         }
-        let mut series: Vec<_> = self
-            .labels
-            .iter()
-            .enumerate()
-            .map(|(index, label)| SeriesResult {
+        let sampling = self.sampling.clone();
+        let mut charge = Charge::new(budget, "{\"series\":[", &sampling_suffix(&sampling));
+        let mut series: Vec<_> = Vec::with_capacity(self.labels.len());
+        for (index, label) in self.labels.iter().enumerate() {
+            let shell = SeriesResult {
                 index,
                 label: label.clone(),
                 breakdown: None,
                 breakdown_label: None,
                 buckets: Vec::new(),
                 previous: self.compare_previous.then(Vec::new),
-            })
-            .collect();
-        for row in rows {
-            let buckets = if row.window == 0 {
-                &mut series[row.series as usize].buckets
-            } else {
-                series[row.series as usize].previous.as_mut().unwrap()
             };
-            buckets.push(Bucket {
+            // An insight of many empty series still has to fit. Each shell is
+            // stored only after its compact JSON is charged.
+            charge.open_series(&shell)?;
+            series.push(shell);
+        }
+        let read_rows = for_each_row(query, lease_guarded, |row: Row| {
+            let bucket = Bucket {
                 start_ms: row.bucket,
                 value: parse_value(&row.value)?,
-            });
+            };
+            let target = series.get_mut(row.series as usize).ok_or_else(|| {
+                clickhouse::error::Error::Custom("trends series index".to_owned())
+            })?;
+            charge.bucket(target, row.window, &bucket)?;
+            let buckets = if row.window == 0 {
+                &mut target.buckets
+            } else {
+                target.previous.as_mut().unwrap()
+            };
+            buckets.push(bucket);
+            Ok(())
+        })
+        .await?;
+        for item in &mut series {
+            charge.finish(item)?;
         }
-        Ok((
-            TrendsResult {
-                series,
-                sampling: self.sampling.clone(),
+        Ok((TrendsResult { series, sampling }, read_rows))
+    }
+}
+/// Compact-JSON cursor for one result array. A direct execution has no budget
+/// and charges nothing. The caller stores an element only after `charge`
+/// returns `Ok`. A trends series is reserved as its compact JSON before the
+/// series or its next bucket is stored, and that reservation is replaced by
+/// the finished element's charge.
+pub(super) struct Charge {
+    budget: Option<ResultBudget>,
+    opened: bool,
+    prefix: String,
+    suffix: String,
+    /// Compact bytes reserved for the piece that is still open: a trends
+    /// series or a retention cohort. `None` once that piece is charged.
+    open_piece: Option<usize>,
+}
+
+impl Charge {
+    fn new(budget: Option<ResultBudget>, prefix: &str, suffix: &str) -> Self {
+        Self {
+            budget,
+            opened: false,
+            prefix: prefix.to_owned(),
+            suffix: suffix.to_owned(),
+            open_piece: None,
+        }
+    }
+
+    fn charge<T: Serialize>(&mut self, element: &T) -> Result<(), clickhouse::error::Error> {
+        let Some(budget) = self.budget.as_mut() else {
+            return Ok(());
+        };
+        if !self.opened {
+            budget
+                .begin(&self.prefix, &self.suffix)
+                .map_err(budget_error)?;
+            self.opened = true;
+        }
+        budget.charge(element).map_err(budget_error)
+    }
+
+    /// Reserves the compact JSON of a trends series that has no buckets yet.
+    /// The caller stores the shell only after this returns `Ok`.
+    fn open_series(&mut self, shell: &SeriesResult) -> Result<(), clickhouse::error::Error> {
+        debug_assert!(shell.buckets.is_empty());
+        debug_assert!(shell.previous.as_ref().is_none_or(Vec::is_empty));
+        self.hold(shell)
+    }
+
+    /// Reserves the series with `bucket` appended, before the caller stores
+    /// the bucket. The added bytes are the bucket's compact JSON and a comma
+    /// after the first one. A refusal leaves the stored series unchanged.
+    fn bucket(
+        &mut self,
+        series: &mut SeriesResult,
+        window: u8,
+        bucket: &Bucket,
+    ) -> Result<(), clickhouse::error::Error> {
+        if self.budget.is_none() {
+            return Ok(());
+        }
+        let count = if window == 0 {
+            series.buckets.len()
+        } else {
+            series
+                .previous
+                .as_ref()
+                .ok_or_else(|| clickhouse::error::Error::Custom("trends window".to_owned()))?
+                .len()
+        };
+        let mut added = json_len(bucket).map_err(budget_error)?;
+        if count > 0 {
+            added += 1;
+        }
+        let len = json_len(series)
+            .map_err(budget_error)?
+            .saturating_add(added);
+        self.hold_len(len)
+    }
+
+    /// Replaces the open reservation with the finished series, charged once
+    /// as a result element.
+    fn finish(&mut self, series: &SeriesResult) -> Result<(), clickhouse::error::Error> {
+        self.finish_piece(series)
+    }
+
+    /// Reserves a retention cohort that has no values yet. The caller stores
+    /// the cohort only after this returns `Ok`.
+    fn open_cohort(
+        &mut self,
+        cohort: &crate::RetentionCohort,
+    ) -> Result<(), clickhouse::error::Error> {
+        debug_assert!(cohort.values.is_empty());
+        self.hold(cohort)
+    }
+
+    /// Reserves the cohort with `value` appended, before the caller stores it.
+    /// A refusal leaves the stored cohort unchanged.
+    fn cohort_value(
+        &mut self,
+        cohort: &mut crate::RetentionCohort,
+        value: &crate::RetentionValue,
+    ) -> Result<(), clickhouse::error::Error> {
+        if self.budget.is_none() {
+            return Ok(());
+        }
+        let mut added = json_len(value).map_err(budget_error)?;
+        if !cohort.values.is_empty() {
+            added += 1;
+        }
+        let len = json_len(cohort)
+            .map_err(budget_error)?
+            .saturating_add(added);
+        self.hold_len(len)
+    }
+
+    /// Replaces the open reservation with the finished cohort.
+    fn finish_cohort(
+        &mut self,
+        cohort: &crate::RetentionCohort,
+    ) -> Result<(), clickhouse::error::Error> {
+        self.finish_piece(cohort)
+    }
+
+    fn finish_piece<T: Serialize>(&mut self, piece: &T) -> Result<(), clickhouse::error::Error> {
+        if self.budget.is_none() {
+            return Ok(());
+        }
+        if let Some(reserved) = self.open_piece.take() {
+            self.release(reserved);
+        }
+        self.charge(piece)
+    }
+
+    /// Reserves `piece` as it would serialize now. The previous reservation
+    /// is released first, and put back when the new one does not fit.
+    fn hold<T: Serialize>(&mut self, piece: &T) -> Result<(), clickhouse::error::Error> {
+        if self.budget.is_none() {
+            return Ok(());
+        }
+        let len = json_len(piece).map_err(budget_error)?;
+        self.hold_len(len)
+    }
+
+    fn hold_len(&mut self, len: usize) -> Result<(), clickhouse::error::Error> {
+        let previous = self.open_piece.take().unwrap_or(0);
+        self.release(previous);
+        if let Err(error) = self.reserve(len) {
+            if previous > 0 {
+                self.reserve(previous).map_err(|_| result_too_large())?;
+            }
+            self.open_piece = (previous > 0).then_some(previous);
+            return Err(error);
+        }
+        self.open_piece = Some(len);
+        Ok(())
+    }
+
+    /// Adds `bytes` to the open reservation. The result prefix is opened on
+    /// the first reservation, before any series is stored.
+    fn reserve(&mut self, bytes: usize) -> Result<(), clickhouse::error::Error> {
+        let Some(budget) = self.budget.as_mut() else {
+            return Ok(());
+        };
+        if !self.opened {
+            budget
+                .begin(&self.prefix, &self.suffix)
+                .map_err(budget_error)?;
+            self.opened = true;
+        }
+        budget.reserve(bytes).map_err(budget_error)
+    }
+
+    fn release(&mut self, bytes: usize) {
+        if let Some(budget) = self.budget.as_mut() {
+            budget.release(bytes);
+        }
+    }
+}
+
+fn budget_error(error: BudgetError) -> clickhouse::error::Error {
+    match error {
+        BudgetError::ResultTooLarge => result_too_large(),
+    }
+}
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+    use crate::SamplingEstimate;
+    use crate::is_result_too_large;
+    use serde_json::json;
+
+    fn estimate() -> SamplingEstimate {
+        SamplingEstimate::from_request(Some(&crate::Sampling { factor: 0.5 })).unwrap()
+    }
+
+    fn charge(result: &QueryResult, limit: usize) -> Result<usize, BudgetError> {
+        let mut budget = ResultBudget::new(limit);
+        budget.charge_json(result)?;
+        Ok(budget.used())
+    }
+
+    #[test]
+    fn every_kind_charges_its_compact_json_and_refuses_one_byte_over() {
+        let sampling = Some(estimate());
+        let results = vec![
+            QueryResult::Trends(TrendsResult {
+                series: vec![SeriesResult {
+                    index: 0,
+                    label: "viewed \"x\"".into(),
+                    breakdown: Some(BreakdownDimension::Value {
+                        value: json!({"plan": "a\nb"}),
+                    }),
+                    breakdown_label: Some("{\"plan\":\"a\\nb\"}".into()),
+                    buckets: vec![
+                        Bucket {
+                            start_ms: -1,
+                            value: Some(1.into()),
+                        },
+                        Bucket {
+                            start_ms: 1_700_000_000_000,
+                            value: None,
+                        },
+                    ],
+                    previous: Some(vec![Bucket {
+                        start_ms: 0,
+                        value: serde_json::Number::from_f64(0.1),
+                    }]),
+                }],
+                sampling: sampling.clone(),
+            }),
+            QueryResult::Funnels(FunnelsResult {
+                steps: vec![FunnelStepResult {
+                    index: 0,
+                    label: "A\"B".into(),
+                    persons: u64::MAX,
+                    conversion_rate: Some(0.5),
+                    drop_off: 0,
+                    breakdown: Some(BreakdownDimension::Value {
+                        value: json!("x\u{0000}"),
+                    }),
+                    breakdown_label: Some("\"x\\u0000\"".into()),
+                    average_time_seconds: FunnelTiming::Seconds(1.5),
+                    median_time_seconds: FunnelTiming::Missing,
+                }],
+                sampling: sampling.clone(),
+            }),
+            QueryResult::Retention(RetentionResult {
+                cohorts: vec![RetentionCohort {
+                    start_ms: -1,
+                    size: u64::MAX,
+                    values: vec![RetentionValue {
+                        bracket: 0,
+                        persons: 1,
+                    }],
+                }],
+                sampling: sampling.clone(),
+            }),
+            QueryResult::Stickiness(StickinessResult {
+                intervals: 4,
+                buckets: vec![StickinessBucket {
+                    periods: 2,
+                    persons: 10,
+                }],
+                sampling: None,
+            }),
+            QueryResult::Lifecycle(LifecycleResult {
+                intervals: vec![LifecycleInterval {
+                    start_ms: 1,
+                    new: estimate().scale_signed(1),
+                    returning: 0,
+                    resurrecting: -3,
+                    dormant: i64::MIN,
+                }],
+                sampling: sampling.clone(),
+            }),
+        ];
+        for result in results {
+            let len = serde_json::to_vec(&result).unwrap().len();
+            assert_eq!(charge(&result, len).unwrap(), len);
+            assert_eq!(charge(&result, len - 1), Err(BudgetError::ResultTooLarge));
+        }
+    }
+
+    #[test]
+    fn a_scaled_count_crosses_the_unscaled_byte_bound() {
+        // factor 0.1 keeps 100_000 slots, so 1 scales to 10 and gains a digit.
+        // factor 0.5 scales 1 to 2, which is the same number of JSON bytes.
+        let sampling = SamplingEstimate::from_request(Some(&crate::Sampling { factor: 0.1 }));
+        let sampling = sampling.unwrap();
+        let unscaled = QueryResult::Lifecycle(LifecycleResult {
+            intervals: vec![LifecycleInterval {
+                start_ms: 0,
+                new: 1,
+                returning: 0,
+                resurrecting: 0,
+                dormant: 0,
+            }],
+            sampling: Some(sampling.clone()),
+        });
+        let scaled_count = sampling.scale_signed(1);
+        assert!(scaled_count > 9, "the scaled count must gain a digit");
+        let scaled = QueryResult::Lifecycle(LifecycleResult {
+            intervals: vec![LifecycleInterval {
+                start_ms: 0,
+                new: scaled_count,
+                returning: 0,
+                resurrecting: 0,
+                dormant: 0,
+            }],
+            sampling: Some(sampling),
+        });
+        let unscaled_len = serde_json::to_vec(&unscaled).unwrap().len();
+        let scaled_len = serde_json::to_vec(&scaled).unwrap().len();
+        assert!(scaled_len > unscaled_len);
+        assert_eq!(
+            charge(&scaled, unscaled_len),
+            Err(BudgetError::ResultTooLarge)
+        );
+    }
+
+    /// Accounts `pieces` the way execution does and returns the charged length.
+    fn account<T: Serialize>(prefix: &str, suffix: &str, pieces: &[T]) -> usize {
+        let mut charge = Charge::new(Some(ResultBudget::new(usize::MAX)), prefix, suffix);
+        for piece in pieces {
+            charge.charge(piece).unwrap();
+        }
+        charge.budget.unwrap().used()
+    }
+
+    #[test]
+    fn incremental_charge_matches_the_compact_document() {
+        let sampling = Some(estimate());
+        let suffix = sampling_suffix(&sampling);
+        let series = vec![
+            SeriesResult {
+                index: 0,
+                label: "view".into(),
+                breakdown: Some(BreakdownDimension::Value {
+                    value: json!("a\"b"),
+                }),
+                breakdown_label: Some("\"a\\\"b\"".into()),
+                buckets: vec![Bucket {
+                    start_ms: 1,
+                    value: Some(1.into()),
+                }],
+                previous: Some(vec![Bucket {
+                    start_ms: 0,
+                    value: None,
+                }]),
             },
-            read_rows,
-        ))
+            SeriesResult {
+                index: 0,
+                label: "view".into(),
+                breakdown: Some(BreakdownDimension::Other),
+                breakdown_label: Some("other".into()),
+                buckets: vec![Bucket {
+                    start_ms: 1,
+                    value: Some(2.into()),
+                }],
+                previous: None,
+            },
+        ];
+        let trends = TrendsResult {
+            series: series.clone(),
+            sampling: sampling.clone(),
+        };
+        assert_eq!(
+            account("{\"series\":[", &suffix, &series),
+            serde_json::to_vec(&trends).unwrap().len()
+        );
+        let step = FunnelStepResult {
+            index: 1,
+            label: "A".into(),
+            persons: 3,
+            conversion_rate: None,
+            drop_off: 1,
+            breakdown: Some(BreakdownDimension::Missing),
+            breakdown_label: Some("(missing)".into()),
+            average_time_seconds: FunnelTiming::Unspecified,
+            median_time_seconds: FunnelTiming::Unspecified,
+        };
+        let funnels = FunnelsResult {
+            steps: vec![step.clone()],
+            sampling: sampling.clone(),
+        };
+        assert_eq!(
+            account("{\"steps\":[", &suffix, &[step]),
+            serde_json::to_vec(&funnels).unwrap().len()
+        );
+        let cohort = RetentionCohort {
+            start_ms: 5,
+            size: 2,
+            values: vec![RetentionValue {
+                bracket: 0,
+                persons: 2,
+            }],
+        };
+        let retention = RetentionResult {
+            cohorts: vec![cohort.clone()],
+            sampling: sampling.clone(),
+        };
+        assert_eq!(
+            account("{\"cohorts\":[", &suffix, &[cohort]),
+            serde_json::to_vec(&retention).unwrap().len()
+        );
+        let interval = LifecycleInterval {
+            start_ms: 5,
+            new: 1,
+            returning: 0,
+            resurrecting: 0,
+            dormant: 0,
+        };
+        let lifecycle = LifecycleResult {
+            intervals: vec![interval.clone()],
+            sampling: sampling.clone(),
+        };
+        assert_eq!(
+            account("{\"intervals\":[", &suffix, &[interval]),
+            serde_json::to_vec(&lifecycle).unwrap().len()
+        );
+        let bucket = StickinessBucket {
+            periods: 2,
+            persons: 10,
+        };
+        let stickiness = StickinessResult {
+            intervals: 4,
+            buckets: vec![bucket.clone()],
+            sampling: sampling.clone(),
+        };
+        assert_eq!(
+            account("{\"intervals\":4,\"buckets\":[", &suffix, &[bucket]),
+            serde_json::to_vec(&stickiness).unwrap().len()
+        );
+    }
+
+    #[test]
+    fn a_repeated_dimension_is_charged_once_and_fits() {
+        // 600 bucket rows of one 8 KB dimension. Charging the dimension once
+        // per row would pass 1 MiB and refuse a legal series; the series stores
+        // the dimension once.
+        let dimension = "x".repeat(8 * 1024);
+        let series = SeriesResult {
+            index: 0,
+            label: "view".into(),
+            breakdown: Some(BreakdownDimension::Value {
+                value: json!(dimension),
+            }),
+            breakdown_label: Some(format!("\"{dimension}\"")),
+            buckets: (0..600)
+                .map(|start_ms| Bucket {
+                    start_ms,
+                    value: Some(1.into()),
+                })
+                .collect(),
+            previous: None,
+        };
+        let result = TrendsResult {
+            series: vec![series.clone()],
+            sampling: None,
+        };
+        let len = serde_json::to_vec(&result).unwrap().len();
+        assert!(len < ResultBudget::job().limit());
+        assert!(len < dimension.len() * 600);
+        assert_eq!(account("{\"series\":[", "]}", &[series]), len);
+        assert_eq!(
+            charge(&QueryResult::Trends(result), ResultBudget::job().limit()).unwrap(),
+            len
+        );
+    }
+
+    #[test]
+    fn a_series_stops_before_the_bucket_that_crosses_the_cap() {
+        // The dimension is repeated on every input row and stored once. The
+        // series is reserved before each bucket is kept, so the bucket that
+        // crosses the cap is not in the tree and the kept buckets stay under it.
+        let dimension = "q".repeat(4 * 1024);
+        let mut charge = Charge::new(Some(ResultBudget::new(12 * 1024)), "{\"series\":[", "]}");
+        let mut series = Vec::new();
+        let shell = SeriesResult {
+            index: 0,
+            label: "view".into(),
+            breakdown: Some(BreakdownDimension::Value {
+                value: json!(dimension),
+            }),
+            breakdown_label: Some(format!("\"{dimension}\"")),
+            buckets: Vec::new(),
+            previous: None,
+        };
+        charge.open_series(&shell).unwrap();
+        series.push(shell);
+        let mut kept = 0_usize;
+        let error = loop {
+            let bucket = Bucket {
+                start_ms: kept as i64,
+                value: Some(1.into()),
+            };
+            let target = series.last_mut().unwrap();
+            if let Err(error) = charge.bucket(target, 0, &bucket) {
+                break error;
+            }
+            target.buckets.push(bucket);
+            kept += 1;
+            assert!(kept < 1_000, "the series did not stop");
+        };
+        assert!(is_result_too_large(&error), "{error:?}");
+        let stored = series.last().unwrap();
+        assert_eq!(stored.buckets.len(), kept);
+        assert!(kept > 0, "the shell itself fits, so some buckets are kept");
+        let refused = Bucket {
+            start_ms: kept as i64,
+            value: Some(1.into()),
+        };
+        assert!(
+            !stored.buckets.contains(&refused),
+            "the bucket that crossed the cap was stored"
+        );
+        let kept_json = serde_json::to_vec(&TrendsResult {
+            series: series.clone(),
+            sampling: None,
+        })
+        .unwrap()
+        .len();
+        assert!(kept_json <= 12 * 1024);
+        let mut over = stored.clone();
+        over.buckets.push(Bucket {
+            start_ms: kept as i64,
+            value: Some(1.into()),
+        });
+        let over_json = serde_json::to_vec(&TrendsResult {
+            series: vec![over],
+            sampling: None,
+        })
+        .unwrap()
+        .len();
+        assert!(over_json > 12 * 1024);
+    }
+
+    #[test]
+    fn the_funnel_entry_cap_cannot_fit_in_the_job_cap() {
+        let step = FunnelStepResult {
+            index: 0,
+            label: "A".into(),
+            persons: 0,
+            conversion_rate: None,
+            drop_off: 0,
+            breakdown: None,
+            breakdown_label: None,
+            average_time_seconds: FunnelTiming::Unspecified,
+            median_time_seconds: FunnelTiming::Unspecified,
+        };
+        let step_len = serde_json::to_vec(&step).unwrap().len();
+        assert!(step_len * MAX_RESULT_ENTRIES as usize > ResultBudget::job().limit());
     }
 }
 include!("compile_properties.rs");
@@ -573,10 +1169,16 @@ fn compile_trends(
             Math::UniqueSessions => ("uniqExact(session_id)".to_owned(), true),
             Math::UniqueProperty { key } => {
                 let (json, property) = property_ref(FilterSource::Event, key)?;
-                let key = bind(&mut parameters, Parameter::String(property.to_owned()));
+                let bound = bind(&mut parameters, Parameter::String(property.to_owned()));
                 (
                     format!(
-                        "uniqExactIf(JSONExtractRaw({json}, {key}), JSONHas({json}, {key}) AND JSONType({json}, {key}) != 'Null')"
+                        "uniqExactIf({}, JSONHas({json}, {bound}) AND JSONType({json}, {bound}) != 'Null')",
+                        crate::materialized::present_raw_expr(
+                            json,
+                            property,
+                            &bound,
+                            FilterSource::Event
+                        )
                     ),
                     true,
                 )

@@ -24,7 +24,10 @@ use turmeric_chaccess::ReaderFactory;
 use turmeric_control::{
     Control, Error, PgListener, QueryJob, QueryLease, QueryOutcome, QueryProblem,
 };
-use turmeric_query::{CompileContext, Insight, ResolveError, compile_resolved, is_lease_expired};
+use turmeric_query::{
+    CompileContext, Insight, ResolveError, ResultBudget, compile_resolved, is_lease_expired,
+    is_result_too_large,
+};
 use turmeric_telemetry::Metrics;
 use uuid::Uuid;
 
@@ -428,6 +431,7 @@ impl Runner {
             Some(query_id.as_str()),
             None,
             Some(lease.expires_at),
+            Some(ResultBudget::job()),
             cache_tag.as_deref(),
         );
         tokio::pin!(executed);
@@ -495,7 +499,25 @@ impl Runner {
                 if is_lease_expired(&error) {
                     return AttemptEnd::Lost;
                 }
-                self.finish_error(&error.to_string())
+                // Decoding refused the result before it was built. This is not
+                // a ClickHouse error: the code is the local budget refusal.
+                if is_result_too_large(&error) {
+                    return self.fail(problem(
+                        "result_too_large",
+                        "Query result too large",
+                        422,
+                        "the result exceeds 1048576 bytes of JSON",
+                    ));
+                }
+                // An error response carries no summary the client can read,
+                // so a failed or cancelled attempt reports no rows read.
+                let text = error.to_string();
+                let (problem, cancelled) = classify_clickhouse(&text);
+                AttemptEnd::Finished(Finished {
+                    outcome: QueryOutcome::Failed(problem),
+                    rows_read: 0,
+                    cancelled,
+                })
             }
         }
     }

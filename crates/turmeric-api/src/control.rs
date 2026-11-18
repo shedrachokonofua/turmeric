@@ -616,7 +616,12 @@ async fn usage(
         .await?;
     let q = query(search)?;
     let range = usage_range(&q.from, &q.to)?;
-    let days = turmeric_store::usage::read_daily(&s.clickhouse, &project.ch_project_id, range)
+    // The project reader, never the deployment writer: spec §10 requires project
+    // queries to run under the per-project credential and to fail closed when it
+    // is absent. The reader role holds SELECT on the usage table and the session
+    // view, and its row policies bound both to this project.
+    let reader = s.project_reader(&project.ch_project_id)?;
+    let days = turmeric_store::usage::read_daily(&reader, &project.ch_project_id, range)
         .await
         .map_err(|err| {
             tracing::error!(error = %err, "api: usage query failed");

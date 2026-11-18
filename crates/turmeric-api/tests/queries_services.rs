@@ -790,6 +790,77 @@ async fn a_scan_limit_violation_is_a_failed_problem() {
     server.finish().await;
 }
 
+/// An unlimited breakdown whose labels make the compact result cross 1 MiB
+/// fails as `result_too_large`. The same server then stores an ordinary
+/// trends result, so the refusal released the attempt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_oversized_breakdown_fails_and_a_later_query_succeeds() {
+    let Some(world) = world().await else { return };
+    let tenant = tenant(&world, ProjectSettings::default()).await;
+    // Each series is one JSON object around the label. 20k labels of 64
+    // characters are past 1 MiB of compact JSON and far under the funnel
+    // entry cap, so this is the byte bound, not the step-entry bound.
+    let rows: u64 = 20_000;
+    let label = "p".repeat(64);
+    world
+        .admin
+        .query(&format!(
+            "INSERT INTO turmeric.events \
+             (project_id, uuid, event, distinct_id, session_id, ts, properties, person_properties, expire_at) \
+             SELECT '{ch}', generateUUIDv4(), 'view', concat('who', toString(number)), 's', \
+                    toDateTime64('2026-03-29 12:00:00', 3, 'UTC'), \
+                    concat('{{\"plan\":\"{label}', toString(number), '\"}}'), '{{}}', \
+                    toDateTime('2099-01-01 00:00:00') \
+             FROM numbers({rows})",
+            ch = tenant.ch,
+        ))
+        .execute()
+        .await
+        .expect("seed breakdown");
+    let readers = readers(&world, &[&tenant]).await;
+    let server = start(&world, readers).await;
+    let wide = json!({
+        "version": 1,
+        "date_range": {"type": "absolute", "since": "2026-03-28T00:00:00Z", "until": "2026-03-31T00:00:00Z"},
+        "interval": "day",
+        "insight": {
+            "kind": "trends",
+            "series": [{"source": "event", "name": "view", "math": {"type": "total"}}],
+            "display": "line",
+            "breakdown": {"by": "event", "key": "plan"}
+        }
+    });
+    let id = submit(&server, &tenant, &wide).await;
+    let failed = await_job(&server, &job_path(&tenant, &id), &tenant.token, |reply| {
+        reply.status != 200
+    })
+    .await;
+    assert_eq!(failed.status, 422, "{}", failed.text());
+    assert_eq!(
+        failed.header("content-type").as_deref(),
+        Some("application/problem+json")
+    );
+    let problem = failed.json();
+    assert_eq!(problem["type"], "urn:turmeric:query-job:result_too_large");
+    assert_eq!(problem["code"], "result_too_large");
+    assert_eq!(problem["status"], 422);
+    let detail = problem["detail"].as_str().unwrap_or_default();
+    assert!(!detail.contains("plan") && !detail.contains(&label));
+
+    seed_views(&world.admin, &tenant.ch, 3).await;
+    let ordinary = submit(&server, &tenant, &trends("view")).await;
+    let done = await_job(
+        &server,
+        &job_path(&tenant, &ordinary),
+        &tenant.token,
+        |reply| reply.status != 200 || state(reply) == "succeeded",
+    )
+    .await;
+    assert_eq!(done.status, 200, "{}", done.text());
+    assert_eq!(state(&done), "succeeded");
+    server.finish().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn query_scopes_gate_submission_and_cancellation() {
     let Some(world) = world().await else { return };
