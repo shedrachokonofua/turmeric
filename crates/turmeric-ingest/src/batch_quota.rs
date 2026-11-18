@@ -270,10 +270,8 @@ impl Adapter {
             let Ok(client_ts) = DateTime::parse_from_rfc3339(&record.ts) else {
                 continue;
             };
-            let client_ts = client_ts.with_timezone(&Utc);
-            delivery_ts.insert(uuid, client_ts);
             bodies.insert(
-                (uuid, client_ts),
+                (uuid, client_ts.with_timezone(&Utc)),
                 (
                     record.request_body.as_ref().map(redacted_body),
                     record.response_body.as_ref().map(redacted_body),
@@ -305,7 +303,14 @@ impl Adapter {
                         ensure!(known.payload == payload, "record payload conflict");
                         record.ts = known.ts;
                     }
-                    let offered_at = delivery_ts.get(&record.uuid).copied();
+                    // Snapshot this record's own raw timestamp before a
+                    // retained reservation replaces `client_ts`. A later
+                    // duplicate UUID has a different timestamp, so a map keyed
+                    // only by UUID would attach its body instead.
+                    let offered_at = record.client_ts;
+                    if matches!(identity, Contribution::Network(_)) {
+                        delivery_ts.insert(record.uuid, offered_at);
+                    }
                     let reserved = self
                         .evaluator
                         .retained_reservation(project, ch_project, &identity, payload)
@@ -323,7 +328,7 @@ impl Adapter {
                             record.client_ts = client_ts;
                         }
                     }
-                    let amount = ($amount)(&*record, offered_at.unwrap_or(record.client_ts));
+                    let amount = ($amount)(&*record, offered_at);
                     let mut charge = Charge::at(identity.clone(), payload, record.ts, amount);
                     charge.client_ts = Some(record.client_ts);
                     charges.push(charge);

@@ -1053,6 +1053,8 @@ mod tests {
             )
             .await
             .unwrap();
+        assert_eq!(retry.decision(), Decision::Accepted);
+        assert_eq!(retry.chunk().first_ts, retry_ts, "a new admission");
         assert_eq!(
             adapter.evaluator.debug_reservations(project, "p").await,
             1,
