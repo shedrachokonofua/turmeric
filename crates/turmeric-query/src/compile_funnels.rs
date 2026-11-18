@@ -587,7 +587,7 @@ fn hold_columns(
     let key = bind(parameters, Parameter::String(name.to_owned()));
     let kind = format!("JSONType({json}, {key})");
     let number = format!("JSONExtractFloat({json}, {key})");
-    let raw = crate::materialized::present_raw_expr(json, name.as_str(), &key, held.source);
+    let raw = crate::materialized::present_raw_expr(json, name, &key, held.source);
     let columns = [
         format!(
             "if(JSONHas({json}, {key}) AND {kind} != 'Null', if({kind} = 'Double' AND floor({number}) = {number} AND abs({number}) < 18446744073709551616.0, toString(toInt128(greatest(least({number}, 18446744073709551616.0), -18446744073709551616.0))), {raw}), NULL) AS held_text"
@@ -619,7 +619,7 @@ fn json_dimension(
 ) -> Result<String, InsightError> {
     let (json, name) = property_ref(source, key)?;
     let bound = bind(parameters, Parameter::String(name.to_owned()));
-    let raw = crate::materialized::present_raw_expr(json, name.as_str(), &bound, source);
+    let raw = crate::materialized::present_raw_expr(json, name, &bound, source);
     Ok(format!(
         "if(JSONHas({json}, {bound}), concat('v', {raw}), 'm')"
     ))
