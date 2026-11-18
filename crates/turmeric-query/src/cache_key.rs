@@ -62,7 +62,6 @@ pub struct DataMarks {
     pub settings: u64,
 }
 
-
 /// Canonical compact JSON of a validated insight. Object keys are sorted by
 /// `serde_json`, so two documents that differ only in key order hash alike,
 /// and `sampling.factor` is the requested factor, not the rounded slot count.
@@ -331,46 +330,46 @@ mod tests {
         );
     }
 
-#[test]
-fn a_data_mark_change_moves_the_key() {
-    let insight = trends(
-        DateRange::Absolute {
-            since: "2026-03-28T00:00:00Z".into(),
-            until: "2026-03-31T00:00:00Z".into(),
-        },
-        None,
-    );
-    let now = Utc::now();
-    let base = DataMarks::default();
-    let key = |marks: DataMarks| {
-        cache_key(
-            &insight,
-            project(),
-            "UTC",
-            &DefinitionVersions::default(),
-            &test_authority(),
-            marks,
-            now,
-        )
-        .digest
-    };
-    assert_ne!(
-        key(base),
-        key(DataMarks {
-            events: 1,
-            ..base
-        }),
-        "a late event changes the key"
-    );
-    assert_ne!(
-        key(base),
-        key(DataMarks {
-            identity: 1,
-            ..base
-        }),
-        "a mapping write changes the key"
-    );
-}
+    #[test]
+    fn a_data_mark_change_moves_the_key() {
+        let insight = trends(
+            DateRange::Absolute {
+                since: "2026-03-28T00:00:00Z".into(),
+                until: "2026-03-31T00:00:00Z".into(),
+            },
+            None,
+        );
+        let now = Utc::now();
+        let base = DataMarks::default();
+        let key = |marks: DataMarks| {
+            cache_key(
+                &insight,
+                project(),
+                "UTC",
+                &DefinitionVersions::default(),
+                &test_authority(),
+                marks,
+                now,
+            )
+            .digest
+        };
+        assert_ne!(
+            key(base),
+            key(DataMarks {
+                events: 1,
+                ..base
+            }),
+            "a late event changes the key"
+        );
+        assert_ne!(
+            key(base),
+            key(DataMarks {
+                identity: 1,
+                ..base
+            }),
+            "a mapping write changes the key"
+        );
+    }
 
     #[test]
     fn an_unused_definition_version_does_not_change_the_key() {

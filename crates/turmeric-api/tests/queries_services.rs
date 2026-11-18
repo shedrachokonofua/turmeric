@@ -1169,6 +1169,7 @@ async fn the_native_query_cache_is_reused_by_a_second_connection() {
             let row: Count = reader
                 .query("SELECT toUInt64({value:UInt64}) AS n")
                 .with_setting("param_value", value.to_string())
+                .with_setting("query_id", format!("probe-{}", Uuid::new_v4().simple()))
                 .with_setting("use_query_cache", "1")
                 .with_setting("query_cache_tag", tag)
                 .fetch_one()
