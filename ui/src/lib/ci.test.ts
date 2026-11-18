@@ -36,8 +36,13 @@ describe("UI build integration", () => {
     expect(dockerfile).toContain(`FROM ${RUST_IMAGE} AS sdk\nWORKDIR /src`);
     expect(dockerfile).toContain("ARG BUN_VERSION=1.3.14");
     expect(dockerfile).toContain(
-      'RUN curl -fsSL https://bun.sh/install | BUN_INSTALL=/usr/local/bun bash -s -- "bun-v${BUN_VERSION}"',
+      "ARG BUN_SHA256_X64=951ee2aee855f08595aeec6225226a298d3fea83a3dcd6465c09cbccdf7e848f",
     );
+    expect(dockerfile).toContain(
+      "https://github.com/oven-sh/bun/releases/download/bun-v${BUN_VERSION}/bun-linux-${bun_arch}.zip",
+    );
+    expect(dockerfile).toContain('echo "${bun_sha}  /tmp/bun.zip" | sha256sum -c -');
+    expect(dockerfile).not.toContain("bun.sh/install");
     expect(dockerfile).toContain(
       "COPY ui ui\nRUN cd ui && bun install --frozen-lockfile && bun run build",
     );
