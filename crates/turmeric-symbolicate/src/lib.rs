@@ -1432,7 +1432,8 @@ fn fingerprint(exception_type: &str, message: &str, frames: &[Frame]) -> String 
 mod tests {
     use super::{
         DEFAULT_CACHE_BYTES, Frame, IngestedStackFrame, MAX_MAP_BYTES, MAX_MAP_ELEMENTS,
-        MAX_MAP_TOKENS, MAX_OWNED_STRING_BYTES, Reason, check_map_elements, fingerprint, parse,
+        MAX_MAP_TOKENS, MAX_OWNED_STRING_BYTES, Reason, SymbolicationBudget, check_map_elements,
+        fingerprint, parse,
     };
 
     /// A regular v3 map with `count` mappings on generated line 0, one column
