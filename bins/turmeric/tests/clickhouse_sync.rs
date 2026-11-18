@@ -345,8 +345,6 @@ async fn bootstrap_restricted_manifest_lifecycle_and_cutover() {
     };
     cleanup.track(&document_surfaces(&manifest, ch));
 
-    panic!("simulated failure for the cleanup guard");
-
     let document = ReaderManifest::load(&manifest).expect("versioned manifest");
     // The first run creates both the project reader and the restricted surface;
     // the project reader's password must be present.
