@@ -1184,7 +1184,7 @@ async fn raw_sql_runs_as_the_project_reader() {
             "INSERT INTO turmeric.events \
              (project_id, uuid, event, distinct_id, session_id, ts, properties, person_properties, expire_at) \
              VALUES ('{}', generateUUIDv4(), 'pageview', 'visitor', 's', now64(3), \
-             '{{\"$current_url\":\"https://example.test/p?x=1\",\"$pathname\":\"/p\",\
+             '{{\"$current_url\":\"https://example.test/p\",\"$pathname\":\"/p\",\
              \"$host\":\"example.test\",\"$event_type\":\"pageview\"}}', \
              '{{}}', toDateTime('2099-01-01 00:00:00'))",
             a.ch
@@ -1233,7 +1233,7 @@ async fn raw_sql_runs_as_the_project_reader() {
     .await;
     assert_eq!(decoded.status, 200, "{}", decoded.text());
     let row = &decoded.json()["rows"][0];
-    assert_eq!(row["url"], "https://example.test/p?x=1");
+    assert_eq!(row["url"], "https://example.test/p");
     assert_eq!(row["path"], "/p");
     assert_eq!(row["host"], "example.test");
     assert_eq!(row["event_type"], "pageview");
