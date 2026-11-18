@@ -3273,8 +3273,9 @@ async fn real_clickhouse_funnel_breakdown_result_bound() {
 /// events ordered by step index then UUID. A 20,000-event identity converts
 /// from its latest chain and its measured read stays linear in that history:
 /// 28,253 rows and 2.47 s in the debug test build, with one
-/// ReadFromMergeTree, one Window, one Aggregating and one ArrayJoin chain in
-/// EXPLAIN PIPELINE and no join or candidate-history fan-out.
+/// ReadFromMergeTree, one Window for the occurrence ordinal, one Aggregating
+/// for the per-person event array, one ArrayJoin and the result Aggregating
+/// in EXPLAIN PIPELINE, and no join or candidate-history fan-out.
 #[tokio::test]
 async fn real_clickhouse_ordered_repeated_and_overlapping_steps() {
     let Some((url, admin)) = services().await else {
