@@ -54,7 +54,7 @@ This report is the item's central deliverable. Findings are fixed in this MR, sp
 
 ### A-02 — card beside another digit group (medium)
 
-- Evidence: `crates/turmeric-protocol/src/redact.rs:187-259`, `sdk/browser/src/redact.ts:213-286`. The candidate regex spans up to 19 digits, so `4111 1111 1111 1111 12/25` failed whole-candidate Luhn and passed through; `crates/turmeric-ingest/src/normalize.rs:377` stores the result.
+- Evidence: `crates/turmeric-protocol/src/redact.rs:187-260`, `sdk/browser/src/redact.ts:213-301`. The candidate regex spans up to 19 digits, so `4111 1111 1111 1111 12/25` failed whole-candidate Luhn and passed through; `crates/turmeric-ingest/src/normalize.rs:377` stores the result.
 - Preconditions: a captured same-origin form/text body, error message or replay text containing a PAN next to an expiry, CVV, leading group or a second card.
 - Fix: both floors walk runs of digits, treat space/tab/`+`/`-`/`%20` as separators, and redact **every** non-overlapping 13-19 digit window of whole runs that passes Luhn, longest first. `%20` is one alternative, so its `2` and `0` are never digits. The SDK scan is a linear single pass; it no longer runs a counted regex over 150 KB bodies.
 - Regression: `cargo test -p turmeric-protocol --test redaction` 8/8 (`a_card_beside_another_digit_group_is_redacted`, `every_card_in_a_run_is_redacted`, plus the shared vectors); the SDK suite covers both cards and idempotency.
@@ -90,7 +90,7 @@ This report is the item's central deliverable. Findings are fixed in this MR, sp
 
 ### A-07 — replay KEK echo (low)
 
-- Evidence: `bins/turmeric/src/config.rs` KEK parsing and `ReplayConfig::validate`. A `TURMERIC_REPLAY_KEKS` entry without `kid=` stored the raw entry as the map key, and the decode error formatted the key.
+- Evidence: `bins/turmeric/src/config.rs:438-452` (parse) and `:668-675` (validate). A `TURMERIC_REPLAY_KEKS` entry without `kid=` stored the raw entry as the map key, and the decode error formatted the key.
 - Preconditions: an operator sets `TURMERIC_REPLAY_KEKS` to key text without the `kid=` prefix; startup fails and the error reaches container logs.
 - Fix: a separator-less entry keeps neither half; validation reports only the 1-based entry position (`replay kek entry N is not a valid key`), never the kid or value. Any UTF-8 kid, including a 36-character UUID, is accepted again, so existing deployments upgrade.
 - Regression: `cargo test -p turmeric --bin turmeric` 7/7, including the four malformed shapes and `a_uuid_replay_kek_id_still_loads`.
@@ -122,7 +122,7 @@ Each is confirmed on the audited commit and filed as a proposal unless stated; n
 
 ### A-11 — replay asset write fan-out (medium) — proposal 650
 
-- Evidence: `crates/turmeric-ingest/src/replay_quota.rs` `admit_new` issues one serial HEAD per asset and `store_chunk` one conditional PUT per asset, each with only a per-call 60 s timeout; `crates/turmeric-objects/src/lib.rs:48,218`.
+- Evidence: `crates/turmeric-ingest/src/replay_quota.rs:375-386` (admit HEADs) and `:668-690` (store PUTs), each with only a per-call 60 s timeout; `crates/turmeric-objects/src/lib.rs:48,218`.
 - Preconditions: an authenticated ingest token; one accepted chunk with up to `MAX_CHUNK_ASSETS` (1024) assets. The loop holds the per-chunk publication lock and the shared S3 client for its duration.
 - Disposition: split — proposal 650 (bounded concurrency plus one overall deadline).
 
