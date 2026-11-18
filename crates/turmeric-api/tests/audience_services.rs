@@ -611,9 +611,12 @@ async fn bots_and_test_accounts_filter_the_guarded_event_read() {
         "operator": "regex",
         "values": [{"type": "string", "value": "^/qa(/|$)"}]
     }]);
-    let stored = patch_filters(&server, &a, accepted).await;
+    let stored = patch_filters(&server, &a, accepted.clone()).await;
     assert_eq!(stored.status, 204, "{}", stored.text());
-    assert_eq!(settings(&server, &a).await["test_account_filters"], accepted);
+    assert_eq!(
+        settings(&server, &a).await["test_account_filters"],
+        accepted
+    );
     let cleared = patch_filters(&server, &a, json!([])).await;
     assert_eq!(cleared.status, 204, "{}", cleared.text());
 
