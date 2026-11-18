@@ -651,12 +651,13 @@ async fn bootstrap_restricted_manifest_lifecycle_and_cutover() {
     let stale = factory
         .project_capability(&ch_b)
         .expect("old manifest still parses");
+    let stale_read = stale
+        .client()
+        .query("SELECT toUInt64(1) AS n")
+        .fetch_one::<Count>()
+        .await;
     assert!(
-        stale
-            .client()
-            .query("SELECT toUInt64(1) AS n")
-            .fetch_one::<Count>()
-            .is_err(),
+        stale_read.is_err(),
         "the cutover replaced the native project credential"
     );
 
