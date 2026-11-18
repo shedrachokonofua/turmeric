@@ -535,7 +535,6 @@ impl Adapter {
                 prepared.charge.day,
             )
             .await;
-        self.outcome(project, prepared, Outcome::Ambiguous).await?;
         let chunk = &prepared.chunk;
         let SessionKey::Open { dek, key_ref } = replay::open_session(
             objects,
@@ -564,6 +563,10 @@ impl Adapter {
             }
             anyhow::bail!("session shredded")
         };
+        // Mark the attempt only after the shred check and before the chunk
+        // write: a shredded session proved no write was attempted, while a
+        // cancellation after this point must keep the reservation.
+        self.outcome(project, prepared, Outcome::Ambiguous).await?;
         let stored = store_chunk(objects, chunk, &prepared.object_key, &dek).await?;
         self.evaluator
             .settle_replay(
