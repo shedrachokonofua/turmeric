@@ -312,12 +312,17 @@ impl Adapter {
                         record.ts = reserved
                             .retained_ts
                             .unwrap_or_else(|| reserved.day.and_time(NaiveTime::MIN).and_utc());
+                        if let Some(client_ts) = reserved.client_ts {
+                            record.client_ts = client_ts;
+                        }
                         if let Contribution::Network(id) = &identity {
                             reserved_network.insert(*id, reserved);
                         }
                     }
                     let amount = ($amount)(&*record);
-                    charges.push(Charge::at(identity.clone(), payload, record.ts, amount));
+                    let mut charge = Charge::at(identity.clone(), payload, record.ts, amount);
+                    charge.client_ts = Some(record.client_ts);
+                    charges.push(charge);
                     let ts = record.ts;
                     let expires = known
                         .map_or_else(|| identity_expiry(ts.date_naive()), |known| known.expires);
@@ -719,7 +724,11 @@ fn apply_projection(
         |record| record.ts,
     )?;
     for record in &mut channels.events.events {
-        record.ts = retained_ts(&by_identity[&Contribution::Event(record.uuid)]);
+        let charge = &by_identity[&Contribution::Event(record.uuid)];
+        record.ts = retained_ts(charge);
+        if let Some(client_ts) = charge.client_ts {
+            record.client_ts = client_ts;
+        }
     }
     kept += keep_retained(
         &mut channels.network.records,
@@ -735,7 +744,9 @@ fn apply_projection(
         // decision is not re-decided, so a larger body would publish bytes
         // the quota never reserved. The body is the admitted record's own:
         // a duplicate that shares its UUID but not its payload cannot donate
-        // one, and the first attempt's body, or none, stays.
+        // one, and the first attempt's body, or none, stays. The lookup uses
+        // this attempt's client_ts; the retained one is pinned afterwards so
+        // the stored timestamp columns stay unchanged.
         if charge.amount.network_bytes > 0
             && measured
                 .get(&(record.uuid, record.client_ts))
@@ -747,6 +758,9 @@ fn apply_projection(
             record.request_body = request.clone();
             record.response_body = response.clone();
         }
+        if let Some(client_ts) = charge.client_ts {
+            record.client_ts = client_ts;
+        }
     }
     kept += keep_retained(
         &mut channels.errors.records,
@@ -756,7 +770,11 @@ fn apply_projection(
         |record| record.ts,
     )?;
     for record in &mut channels.errors.records {
-        record.ts = retained_ts(&by_identity[&Contribution::Error(record.uuid)]);
+        let charge = &by_identity[&Contribution::Error(record.uuid)];
+        record.ts = retained_ts(charge);
+        if let Some(client_ts) = charge.client_ts {
+            record.client_ts = client_ts;
+        }
     }
     kept += keep_retained(
         &mut channels.vitals.records,
@@ -766,7 +784,11 @@ fn apply_projection(
         |record| record.ts,
     )?;
     for record in &mut channels.vitals.records {
-        record.ts = retained_ts(&by_identity[&Contribution::Vital(record.uuid)]);
+        let charge = &by_identity[&Contribution::Vital(record.uuid)];
+        record.ts = retained_ts(charge);
+        if let Some(client_ts) = charge.client_ts {
+            record.client_ts = client_ts;
+        }
     }
     Ok(kept)
 }

@@ -483,6 +483,53 @@ async fn request_enrichment_is_not_part_of_the_logical_identity() {
     assert_eq!(retry.channels().events.events[0].ts, start);
 }
 
+/// A retry's logical fingerprint ignores record timestamps, so a client can
+/// resend the same record with a different `ts`. The stored timestamp
+/// columns must still be the ones the first attempt admitted; both `ts` and
+/// `client_ts` come from the retained charge.
+#[tokio::test]
+async fn a_retained_retry_keeps_the_first_client_ts() {
+    let start: DateTime<Utc> = "2026-10-27T12:00:00Z".parse().unwrap();
+    let clock = Arc::new(Time(AtomicI64::new(start.timestamp())));
+    let evaluator = Arc::new(Evaluator::new(Arc::new(Unlimited), clock.clone()));
+    let adapter = Arc::new(Adapter::new(
+        evaluator,
+        clock,
+        retention(DEFAULT_RETENTION),
+    ));
+    let project = Uuid::new_v4();
+    let id = Uuid::new_v4();
+    let first_ts = start - Duration::hours(1);
+    let first = adapter
+        .prepare(
+            project,
+            validated_wire("p", "b", id, "a", [first_ts, start, start], 1),
+            RequestFacts::default(),
+            start,
+            65536,
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.decision(), Decision::Accepted);
+    let retry_ts = first_ts - Duration::minutes(5);
+    let received = start + Duration::seconds(60);
+    let retry = adapter
+        .prepare(
+            project,
+            validated_wire("p", "b", id, "a", [retry_ts, start, received], 2),
+            RequestFacts::default(),
+            received,
+            65536,
+        )
+        .await
+        .unwrap();
+    let first = &first.channels().events.events[0];
+    let retry = &retry.channels().events.events[0];
+    assert_eq!(retry.ts, first.ts);
+    assert_eq!(retry.client_ts, first.client_ts);
+    assert_eq!(retry.client_ts, first_ts);
+}
+
 #[tokio::test]
 async fn an_unpublishable_channel_size_refuses_before_reserving() {
     let start: DateTime<Utc> = "2026-10-27T12:00:00Z".parse().unwrap();

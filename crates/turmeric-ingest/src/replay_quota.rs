@@ -450,6 +450,20 @@ impl Adapter {
             .await
     }
 
+    /// A shredded first attempt proved no write was attempted; drop the
+    /// reservation entirely rather than leaving a zero-residual entry.
+    async fn release(&self, project: Uuid, prepared: &Prepared) -> Result<()> {
+        ensure!(prepared.decision == Decision::Accepted, "replay rejected");
+        self.evaluator
+            .release(
+                project,
+                &prepared.chunk.project_id,
+                &prepared.charge.identity,
+                prepared.charge.day,
+            )
+            .await
+    }
+
     #[allow(clippy::too_many_arguments)]
     /// Complete session/storage/index path. Mark uncertainty before the first
     /// write, so cancellation, partial assets and lost responses cannot release.
@@ -545,12 +559,13 @@ impl Adapter {
                 &chunk.session_id,
                 self.clock.now(),
             );
-            if prior.is_none() {
+            if matches!(prior, None | Some(Outcome::DefiniteFailure)) {
                 // The tombstone precedes any object write, so this chunk was
-                // never attempted: release the reservation instead of leaving
-                // an ambiguous residual on the project's replay quota.
-                self.outcome(project, prepared, Outcome::DefiniteFailure)
-                    .await?;
+                // never attempted: drop the reservation instead of leaving a
+                // permanent replay entry after `DefiniteFailure`. A retry
+                // finds no reservation, admits again, sees the tombstone and
+                // releases the new one.
+                self.release(project, prepared).await?;
             }
             anyhow::bail!("session shredded")
         };
@@ -1201,5 +1216,56 @@ mod tests {
         }
         assert_eq!(adapter.debug_inflight(), 0);
         assert_eq!(retention.retained_bytes(), 0);
+    }
+    /// The shred path released the residual with `DefiniteFailure` but kept
+    /// the reservation, and replay reservations are never pruned. Releasing
+    /// the entry itself must leave no trace, whether it was still ambiguous
+    /// or already proven failed.
+    #[tokio::test]
+    async fn releasing_a_shredded_first_attempt_drops_its_reservation() {
+        let (_clock, _retention, adapter) = fixture(1 << 20);
+        let project = Uuid::new_v4();
+        let prepared = adapter
+            .prepare(
+                project,
+                chunk(Uuid::new_v4(), at(1_000), at(1_000), at(1_001), "a"),
+                &Absent,
+            )
+            .await
+            .unwrap();
+        assert_eq!(prepared.decision(), Decision::Accepted);
+        assert_eq!(
+            adapter.evaluator.debug_reservations(project, "p").await,
+            1
+        );
+        adapter.release(project, &prepared).await.unwrap();
+        assert_eq!(
+            adapter.evaluator.debug_reservations(project, "p").await,
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn releasing_a_definite_failure_drops_its_reservation() {
+        let (_clock, _retention, adapter) = fixture(1 << 20);
+        let project = Uuid::new_v4();
+        let prepared = adapter
+            .prepare(
+                project,
+                chunk(Uuid::new_v4(), at(1_000), at(1_000), at(1_001), "a"),
+                &Absent,
+            )
+            .await
+            .unwrap();
+        adapter.cancel(project, &prepared).await.unwrap();
+        assert_eq!(
+            adapter.evaluator.debug_reservations(project, "p").await,
+            1
+        );
+        adapter.release(project, &prepared).await.unwrap();
+        assert_eq!(
+            adapter.evaluator.debug_reservations(project, "p").await,
+            0
+        );
     }
 }

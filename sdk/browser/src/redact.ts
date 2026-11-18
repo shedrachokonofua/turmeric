@@ -206,10 +206,11 @@ function isOAuthParam(rawKey: string): boolean {
 // A card number may sit beside another digit group (an expiry, a CVV, a
 // leading group, a second card) with a space, tab, hyphen, `+` or `%20`
 // between them. Walk the text once, split it where anything else appears,
-// and redact every non-overlapping 13-19 digit window of whole runs that
-// passes Luhn, longest first. `%20` is a separator, so its `2` and `0` are
-// not digits. A group with no valid window is unchanged, and the digit rule
-// still decides a consecutive run over 19 digits.
+// and collect every Luhn-valid 13-19 digit window of whole runs. Adjacent
+// windows that overlap are one number split by an earlier false prefix, so
+// merge them and redact the union. `%20` is a separator, so its `2` and `0`
+// are not digits. A group with no valid window is unchanged, and the digit
+// rule still decides a consecutive run over 19 digits.
 function redactCards(input: string): string {
   let out = "";
   let copied = 0;
@@ -267,8 +268,8 @@ function redactCards(input: string): string {
       runAt.push(digits.length);
       digits += input.slice(start, start + length);
     }
-    let first = 0;
-    while (first < runs.length) {
+    const windows: Array<[number, number]> = [];
+    for (let first = 0; first < runs.length; first++) {
       const base = runAt[first]!;
       const ends: Array<[number, number]> = [];
       for (let offset = first; offset < runs.length; offset++) {
@@ -281,23 +282,24 @@ function redactCards(input: string): string {
           ends.push([start + length, total]);
         }
       }
-      let chosen: [number, number] | null = null;
-      for (let at = ends.length - 1; at >= 0; at--) {
-        const [end, length] = ends[at]!;
+      for (const [end, length] of ends) {
         if (luhnRange(digits, base, length)) {
-          chosen = [runs[first]![0], end];
-          break;
+          windows.push([runs[first]![0], end]);
         }
       }
-      if (chosen) {
-        out += input.slice(copied, chosen[0]) + "[REDACTED:card]";
-        copied = chosen[1];
-        while (first < runs.length && runs[first]![0] < chosen[1]) {
-          first += 1;
-        }
+    }
+    const merged: Array<[number, number]> = [];
+    for (const window of windows) {
+      const last = merged[merged.length - 1];
+      if (last && window[0] < last[1]) {
+        last[1] = Math.max(last[1], window[1]);
       } else {
-        first += 1;
+        merged.push(window);
       }
+    }
+    for (const [begin, end] of merged) {
+      out += input.slice(copied, begin) + "[REDACTED:card]";
+      copied = end;
     }
     index = cursor;
   }

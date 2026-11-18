@@ -180,10 +180,11 @@ fn redact_key_at(input: &str, key_start: usize, text: bool, out: &mut String, co
 /// A card number may sit beside another digit group (an expiry, a CVV, a
 /// leading group, a second card) with a space, tab, hyphen, `+` or `%20`
 /// between them. Walk the text once, split it where anything else appears,
-/// and redact every non-overlapping 13-19 digit window of whole runs that
-/// passes Luhn, longest first. `%20` is a separator, so its `2` and `0` are
-/// not digits. A group with no valid window is unchanged, and the digit rule
-/// still decides a consecutive run over 19 digits.
+/// and collect every Luhn-valid 13-19 digit window of whole runs. Adjacent
+/// windows that overlap are one number split by an earlier false prefix, so
+/// merge them and redact the union. `%20` is a separator, so its `2` and `0`
+/// are not digits. A group with no valid window is unchanged, and the digit
+/// rule still decides a consecutive run over 19 digits.
 fn redact_cards(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
@@ -225,6 +226,7 @@ fn redact_cards(text: &str) -> String {
                 break;
             }
         }
+        let mut windows: Vec<(usize, usize)> = Vec::new();
         let mut first = 0;
         while first < runs.len() {
             let mut value = String::new();
@@ -238,28 +240,37 @@ fn redact_cards(text: &str) -> String {
                     ends.push((run.0 + run.1, value.len()));
                 }
             }
-            let mut chosen = None;
-            for &(end, length) in ends.iter().rev() {
+            for &(end, length) in &ends {
                 if luhn_valid(&value[..length]) {
-                    chosen = Some((runs[first].0, end));
-                    break;
+                    windows.push((runs[first].0, end));
                 }
             }
-            if let Some((begin, end)) = chosen {
-                out.push_str(&text[copied..begin]);
-                out.push_str("[REDACTED:card]");
-                copied = end;
-                while first < runs.len() && runs[first].0 < end {
-                    first += 1;
-                }
-            } else {
-                first += 1;
-            }
+            first += 1;
+        }
+        for (begin, end) in merge_windows(windows) {
+            out.push_str(&text[copied..begin]);
+            out.push_str("[REDACTED:card]");
+            copied = end;
         }
         index = cursor;
     }
     out.push_str(&text[copied..]);
     out
+}
+
+/// Windows arrive sorted by start. A later window that starts before the
+/// previous one ends shares digits with it: one card was found twice, or a
+/// false prefix window overlaps the real number, so the union is the safe
+/// replacement.
+fn merge_windows(windows: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(windows.len());
+    for (begin, end) in windows {
+        match merged.last_mut() {
+            Some(last) if begin < last.1 => last.1 = last.1.max(end),
+            _ => merged.push((begin, end)),
+        }
+    }
+    merged
 }
 
 fn luhn_valid(digits: &str) -> bool {

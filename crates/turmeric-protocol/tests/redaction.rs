@@ -108,6 +108,18 @@ fn every_card_in_a_run_is_redacted() {
     }
 }
 
+/// A leading digit group can itself form a Luhn-valid 16 digit window that
+/// swallows the start of the real PAN. The old walk redacted that window and
+/// left the PAN's remaining 12 digits. Every overlapping window is one
+/// number here, so the union is redacted.
+#[test]
+fn overlapping_card_windows_are_merged() {
+    assert_eq!(
+        redact_text("111111111111+4111 1111 1111 1111"),
+        "[REDACTED:card]"
+    );
+}
+
 /// The text floor matched literal `@` and space-separated digit groups, so a
 /// form-encoded login or checkout body kept its email or card number.
 #[test]
