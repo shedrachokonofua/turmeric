@@ -512,7 +512,13 @@ async fn clickhouse_sync(
     };
     let replace = rotate || cutover;
     let published = manifest.is_some();
-    let before = manifest.and_then(|path| document.to_bytes().ok());
+    // `before` is the loaded document, not the file bytes: a rewrite is
+    // needed when the merged document differs from what was loaded.
+    let before = if published {
+        document.to_bytes().ok()
+    } else {
+        None
+    };
     let mut failures = Vec::new();
     let mut restricted_total = 0usize;
     for project in &selected {
@@ -743,7 +749,13 @@ async fn sync_project(
             keep.insert(descriptor.authority_id.clone());
             restricted.push((descriptor.clone(), password.clone()));
             if let Some(credentials) = &credentials {
-                new_restricted.push((descriptor, credentials.clone()));
+                new_restricted.push((
+                    descriptor,
+                    Credentials {
+                        user: credentials.user.clone(),
+                        password: credentials.password.clone(),
+                    },
+                ));
             }
         }
     }
