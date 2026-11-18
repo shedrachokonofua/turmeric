@@ -257,24 +257,30 @@ function redactCards(input: string): string {
         break;
       }
     }
+    let digits = "";
+    const runAt: number[] = [];
+    for (const [start, length] of runs) {
+      runAt.push(digits.length);
+      digits += input.slice(start, start + length);
+    }
     let first = 0;
     while (first < runs.length) {
-      let value = "";
+      const base = runAt[first]!;
       const ends: Array<[number, number]> = [];
       for (let offset = first; offset < runs.length; offset++) {
         const [start, length] = runs[offset]!;
-        if (value.length + length > 19) {
+        const total = runAt[offset]! + length - base;
+        if (total > 19) {
           break;
         }
-        value += input.slice(start, start + length);
-        if (value.length >= 13) {
-          ends.push([start + length, value.length]);
+        if (total >= 13) {
+          ends.push([start + length, total]);
         }
       }
       let chosen: [number, number] | null = null;
       for (let at = ends.length - 1; at >= 0; at--) {
         const [end, length] = ends[at]!;
-        if (luhnValid(value.slice(0, length))) {
+        if (luhnRange(digits, base, length)) {
           chosen = [runs[first]![0], end];
           break;
         }
@@ -294,15 +300,10 @@ function redactCards(input: string): string {
   return out + input.slice(copied);
 }
 
-
-
-function luhnValid(digits: string): boolean {
-  if (digits.length < 13 || digits.length > 19) {
-    return false;
-  }
+function luhnRange(digits: string, start: number, length: number): boolean {
   let sum = 0;
-  for (let i = 0; i < digits.length; i++) {
-    let digit = digits.charCodeAt(digits.length - 1 - i) - 48;
+  for (let i = 0; i < length; i++) {
+    let digit = digits.charCodeAt(start + length - 1 - i) - 48;
     if (i % 2 === 1) {
       digit *= 2;
       if (digit > 9) {
