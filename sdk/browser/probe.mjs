@@ -1,8 +1,11 @@
+const sample = "4111 1111";
+console.log("codes", [...sample].map(c => c.codePointAt(0)));
+console.log("space", / /.test(sample), "digitspace", /\d \d/.test(sample), "boundary", /\b\d/.test(sample));
 const trials = [
   [/\b\d(?: \d){3}\b/g, "4111 1111"],
-  [/\b\d(?:[ ]\d){3}\b/g, "4111 1111"],
+  [/\d(?: \d){3}/g, "4111 1111"],
+  [/\d(?:[ ]\d){3}/g, "4111 1111"],
   [/\d(?:[ \t+-]\d){3}/g, "4111 1111"],
   [/\d(?:[ +\t-]\d){3}/g, "4111+1111"],
-  [/\b\d(?:[ \t+-]|%20){0,3}\d(?:(?:[ \t+-]|%20){1,3}\d){11,17}(?![ \t+-]|%20|\d)/g, "4111 1111 1111 1111 12/25"],
 ];
-for (const [re, s] of trials) console.log(String(re), JSON.stringify(s), [...s.matchAll(re)].map(m => m[0]));
+for (const [re, s] of trials) console.log(String(re), JSON.stringify([...s.matchAll(re)].map(m => m[0])));
