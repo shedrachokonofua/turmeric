@@ -1119,9 +1119,8 @@ async fn raw_sql_runs_as_the_project_reader() {
         .execute()
         .await
         .expect("seed a pageview");
-    let all_columns =
-        json!({"sql": "SELECT * FROM turmeric.events WHERE event = 'pageview' LIMIT 1"})
-            .to_string();
+    let all_sql = "SELECT * FROM turmeric.events WHERE event = 'pageview' LIMIT 1";
+    let all_columns = json!({"sql": all_sql}).to_string();
     let stored = send(
         server.addr,
         "POST",
@@ -1146,11 +1145,11 @@ async fn raw_sql_runs_as_the_project_reader() {
     ] {
         assert!(names.contains(&name), "{name} missing from {names:?}");
     }
-    let decoded_query = json!({"sql": "SELECT prop_current_url AS url, prop_pathname AS path, \
+    let decoded_sql = "SELECT prop_current_url AS url, prop_pathname AS path, \
         prop_host AS host, prop_event_type AS event_type, \
         JSONExtractString(properties, '$current_url') AS raw FROM turmeric.events \
-        WHERE event = 'pageview' LIMIT 1"})
-    .to_string();
+        WHERE event = 'pageview' LIMIT 1";
+    let decoded_query = json!({"sql": decoded_sql}).to_string();
     let decoded = send(
         server.addr,
         "POST",
