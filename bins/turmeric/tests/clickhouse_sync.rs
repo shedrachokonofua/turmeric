@@ -339,7 +339,7 @@ async fn bootstrap_restricted_manifest_lifecycle_and_cutover() {
     ];
     succeeded(&cli(&config.0, &routine));
     let mut cleanup = LifecycleCleanup {
-        admin: admin.clone(),
+        ch_url: ch_url.clone(),
         project: project_a.clone(),
         surfaces: Vec::new(),
     };
@@ -675,8 +675,13 @@ async fn bootstrap_restricted_manifest_lifecycle_and_cutover() {
 /// Retires every surface this test provisioned and refunds its ledger rows,
 /// including when an assertion panics. Both operations are idempotent, so the
 /// explicit success path and this guard can run in either order.
+///
+/// `Drop` runs inside the test's runtime, which cannot be blocked on, so the
+/// guard owns a dedicated thread and runtime with its own admin client. The
+/// test's client drives its connections on the test runtime and must not be
+/// reused here.
 struct LifecycleCleanup {
-    admin: Client,
+    ch_url: String,
     project: Project,
     surfaces: Vec<RestrictedDescriptor>,
 }
@@ -701,14 +706,25 @@ impl Drop for LifecycleCleanup {
         if surfaces.is_empty() {
             return;
         }
-        let admin = self.admin.clone();
+        let url = self.ch_url.clone();
         let project = self.project.clone();
-        tokio::runtime::Handle::current().block_on(async move {
-            for descriptor in surfaces {
-                let _ = deprovision_restricted_descriptor(&admin, &project, &descriptor).await;
-                let _ = release_test_materializations(&admin, &descriptor.user).await;
-            }
+        let thread = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("cleanup runtime");
+            runtime.block_on(async move {
+                let admin = turmeric_store::client(&url, "default", "");
+                for descriptor in surfaces {
+                    let _ =
+                        deprovision_restricted_descriptor(&admin, &project, &descriptor).await;
+                    let _ = release_test_materializations(&admin, &descriptor.user).await;
+                }
+            });
         });
+        if thread.join().is_err() {
+            eprintln!("restricted lifecycle cleanup panicked");
+        }
     }
 }
 
