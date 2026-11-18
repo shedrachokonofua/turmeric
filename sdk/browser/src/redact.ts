@@ -41,20 +41,18 @@ function redactJsonOAuth(input: string): string {
 const SCHEME_CHAR = /[A-Za-z0-9+.-]/;
 
 export function redactText(input: string): string {
-  return redactOAuthParams(redactJsonOAuth(input), true)
-    .replace(EMAIL, "[REDACTED:email]")
+  return redactEncodedEmails(
+    redactOAuthParams(redactJsonOAuth(input), true).replace(EMAIL, "[REDACTED:email]"),
+  )
     .replace(JWT, "[REDACTED:jwt]")
     .replace(CARD, redactIfCard)
     .replace(DIGITS, "[REDACTED:digits]");
 }
 
-export function redactUrl(input: string): string {
-  return redactText(redactEncodedEmails(redactOAuthParams(stripUserinfo(input), false)));
-}
-
-// `%40` is an encoded `@`, which EMAIL cannot match. The local part takes only
-// escapes that decode to an address character, so an encoded delimiter such as
-// `%2F` stays as written and the URL's structure is unchanged.
+// `%40` is an encoded `@`, which EMAIL cannot match, and urlencoded form
+// bodies are captured as their encoded text. The local part takes only
+// escapes that decode to an address character, so an encoded delimiter such
+// as `%2F` stays as written and the body's structure is unchanged.
 const ENCODED_EMAIL = /(?:[A-Za-z0-9._+-]|%[0-9A-Fa-f]{2})+%40[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
 
 function redactEncodedEmails(input: string): string {
@@ -72,6 +70,10 @@ function redactEncodedEmails(input: string): string {
 function isAddressToken(token: string): boolean {
   const decoded = token.length === 3 ? String.fromCharCode(parseInt(token.slice(1), 16)) : token;
   return /^[A-Za-z0-9._+-]$/.test(decoded);
+}
+
+export function redactUrl(input: string): string {
+  return redactText(redactOAuthParams(stripUserinfo(input), false));
 }
 
 // Works on text rather than a parsed URL: `new URL` refuses to clear userinfo
