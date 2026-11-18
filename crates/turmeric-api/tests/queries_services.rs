@@ -1137,6 +1137,44 @@ async fn raw_sql_runs_as_the_project_reader() {
         Some("application/problem+json")
     );
 
+    // `sql:read` is viewer+: a viewer token with only that scope runs SQL.
+    let viewer = world
+        .control
+        .add_member(
+            a.org,
+            &format!("sql-viewer-{}", Uuid::new_v4().simple()),
+            "sql-viewer@example.test",
+            Role::Viewer,
+            &Actor::Platform,
+        )
+        .await
+        .expect("viewer");
+    let viewer_token = world
+        .control
+        .create_api_token(
+            NewApiToken {
+                org: a.org,
+                actor: Actor::Member(viewer.id),
+                scopes: vec![Scope::SqlRead],
+                project: Some(a.id),
+                min_role: Role::Viewer,
+                expires_at: None,
+            },
+            &Actor::Platform,
+        )
+        .await
+        .expect("viewer token")
+        .plaintext;
+    let viewer_run = send(
+        server.addr,
+        "POST",
+        &sql_path(&a),
+        Some(&viewer_token),
+        r#"{"sql":"SELECT 1 AS n"}"#,
+    )
+    .await;
+    assert_eq!(viewer_run.status, 200, "{}", viewer_run.text());
+
     // The stored §8.1 property columns are part of the raw table surface
     // (185): SELECT * names them, and each is the decoded string of the
     // matching JSON key, not the raw JSON text.
