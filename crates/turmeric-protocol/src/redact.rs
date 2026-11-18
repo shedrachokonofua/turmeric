@@ -36,12 +36,13 @@ static JWT: LazyLock<Regex> = LazyLock::new(|| {
 
 static CARD: LazyLock<Regex> = LazyLock::new(|| {
     // Spaces, tabs, hyphens, `+` and `%20` all encode a separator in a form
-    // body or query string. Each separator run is one alternative, so a long
-    // digit string fails in a single left-to-right pass instead of
-    // re-splitting the run at every digit. A leading `%20` would otherwise
-    // let `\b` start the match inside it, so the `2` is consumed and the PAN
-    // no longer aligns.
-    Regex::new(r"\b\d(?:[ \t+\-]+|%20)+\d(?:(?:[ \t+\-]+|%20)+\d){11,17}\b").expect("card")
+    // body or query string. The match stops at anything else, and it holds
+    // at most the 19 digits a card can have, so a long digit string fails
+    // once per starting digit instead of re-splitting an unbounded run. A
+    // leading `%20` is its own alternative: `\b` would otherwise start the
+    // match inside it, consuming the `2` and shifting the PAN.
+    Regex::new(r"\b\d(?:[ \t+\-]|%20){0,3}\d(?:(?:[ \t+\-]|%20){1,3}\d){11,17}(?![ \t+\-]|%20|\d)")
+        .expect("card")
 });
 
 static DIGITS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\d{9,}").expect("digits"));

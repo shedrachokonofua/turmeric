@@ -26,11 +26,12 @@ const EMAIL = /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2
 const EMAIL_ENCODED = /[A-Za-z0-9._%+-]+%40[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
 const JWT = /eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g;
 // Spaces, tabs, hyphens, `+` and `%20` all encode a separator in a form body
-// or query string. Each separator run is one alternative, so a long digit
-// string fails in a single left-to-right pass instead of re-splitting the
-// run at every digit. A leading `%20` would otherwise let `\b` start the
-// match inside it, so the `2` is consumed and the PAN no longer aligns.
-const CARD = /\b\d(?:[ \t+-]+|%20)+\d(?:(?:[ \t+-]+|%20)+\d){11,17}\b/g;
+// or query string. The match stops at anything else, and it holds at most
+// the 19 digits a card can have, so a long digit string fails once per
+// starting digit instead of re-splitting an unbounded run. A leading `%20`
+// is its own alternative: `\b` would otherwise start the match inside it,
+// consuming the `2` and shifting the PAN.
+const CARD = /\b\d(?:[ \t+-]|%20){0,3}\d(?:(?:[ \t+-]|%20){1,3}\d){11,17}(?![ \t+-]|%20|\d)/g;
 const DIGITS = /\d{9,}/g;
 const JSON_FIELD = /("(?:[^"\\]|\\.)*")(\s*:\s*)"(?:[^"\\]|\\.)*"/g;
 
