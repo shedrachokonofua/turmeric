@@ -5,7 +5,7 @@ pub mod assets;
 pub mod control;
 mod definitions;
 pub mod edge;
-mod erasure;
+pub mod erasure;
 mod erasures_http;
 pub mod events;
 mod queries;

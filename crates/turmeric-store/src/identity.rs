@@ -375,8 +375,8 @@ pub async fn linked_distinct_ids(
 }
 
 /// The cross-process project lock the identity writer takes. Hold it across
-/// the FINAL read and the expiring insert so a concurrent `$identify` cannot
-/// commit a live row erasure has not seen.
+/// the FINAL read and the synchronous delete so a concurrent `$identify`
+/// cannot commit a live row erasure has not seen.
 pub async fn lock_project(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     project: &str,
