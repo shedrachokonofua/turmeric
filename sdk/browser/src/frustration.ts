@@ -4,6 +4,7 @@ import { createDetector, THRESHOLDS, type Fact, type Signal } from "./frustratio
 import { onNavigate } from "./navigation.ts";
 import { onNetwork } from "./network.ts";
 import { redactUrl } from "./redact.ts";
+
 export const STOP_KEY = Symbol.for("turmeric.frustration.stop");
 
 // The detector hardcodes the same regex inside its worker body; this copy only
