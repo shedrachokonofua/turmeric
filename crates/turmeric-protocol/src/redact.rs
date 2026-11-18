@@ -272,9 +272,9 @@ pub fn header_denied(name: &str) -> bool {
     DENIED_HEADERS.contains(&lower.as_str()) || HEADER_PATTERN.is_match(&lower)
 }
 
-/// Replaces the value of every denied header with `[REDACTED:header]` and runs
-/// the text rules over the value of every other header, matching the SDK floor.
-/// The name is kept, so a reader can see that the header was present.
+/// Replaces the value of every denied header with `[REDACTED:header]`. A
+/// header that is not denied is left as sent. The name is kept, so a reader
+/// can see that the header was present.
 pub fn redact_headers(headers: &BTreeMap<String, String>) -> BTreeMap<String, String> {
     headers
         .iter()
@@ -282,7 +282,7 @@ pub fn redact_headers(headers: &BTreeMap<String, String>) -> BTreeMap<String, St
             let value = if header_denied(name) {
                 "[REDACTED:header]".to_owned()
             } else {
-                redact_text(value)
+                value.clone()
             };
             (name.clone(), value)
         })

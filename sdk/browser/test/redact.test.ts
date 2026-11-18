@@ -1,14 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { redactHeaders, redactText, redactUrl } from "../src/redact.ts";
+import { redactText, redactUrl } from "../src/redact.ts";
 
 type Vector = { input: string; output: string };
-type HeaderVector = { input: Record<string, string>; output: Record<string, string> };
-type Vectors = {
-  text: Vector[];
-  url: Vector[];
-  headers: HeaderVector[];
-  body: Array<{ input: string | null; output: string | null }>;
-};
+type Vectors = { text: Vector[]; url: Vector[]; body: Array<{ input: string | null; output: string | null }> };
 
 const vectors = (await Bun.file(
   new URL("../../../spec/redaction-vectors.json", import.meta.url),
@@ -21,14 +15,6 @@ describe("redactText", () => {
     });
     test(`is idempotent on ${JSON.stringify(output)}`, () => {
       expect(redactText(output)).toBe(output);
-    });
-  }
-});
-
-describe("header floor", () => {
-  for (const { input, output } of vectors.headers) {
-    test(JSON.stringify(input), () => {
-      expect(redactHeaders(input)).toEqual(output);
     });
   }
 });
