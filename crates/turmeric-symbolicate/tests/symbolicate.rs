@@ -344,4 +344,36 @@ async fn batch_budget_bounds_resolved_output_for_a_near_cap_source() {
         ("app.js", Some("checkout"), 1, 17)
     );
     assert!(budget.remaining() < MAX_SYMBOLICATED_BYTES_PER_BATCH);
+
+    // A source that fits charges raw plus escaped bytes, then the next frame
+    // spends the rest; retained output is still at most the cap.
+    let fit_source = "a".repeat(MAX_SYMBOLICATED_BYTES_PER_BATCH / 2 - 64);
+    let fit_body = format!(
+        r#"{{"version":3,"sources":["{fit_source}"],"names":[],"mappings":"AAAA"}}"#
+    );
+    let mut fit_store = Store::default();
+    fit_store.maps.insert(
+        "sourcemaps/p/c/assets/app.js.map".into(),
+        fit_body.as_bytes(),
+    );
+    let mut s = Symbolicator::new(8 * 1024 * 1024, Metrics::in_memory());
+    let mut budget = SymbolicationBudget::new(MAX_SYMBOLICATED_BYTES_PER_BATCH);
+    let fitted = run_with_budget(&mut s, &mut fit_store, "c", "", &stack, &mut budget).await;
+    let retained: usize = fitted
+        .frames
+        .iter()
+        .filter_map(|frame| frame.original.as_ref())
+        .map(|original| original.source.len() + original.function.as_ref().map_or(0, String::len))
+        .sum();
+    assert_eq!(retained, fit_source.len());
+    assert!(retained <= MAX_SYMBOLICATED_BYTES_PER_BATCH);
+    assert_eq!(budget.remaining(), 128);
+    assert_eq!(
+        fitted.frames[0].original.as_ref().unwrap().source.len(),
+        fit_source.len()
+    );
+    assert!(fitted.frames[1..].iter().all(|frame| {
+        frame.original.is_none() && frame.reason == Some(Reason::BudgetExhausted)
+    }));
+    assert_eq!(fit_store.reads.get(), 1);
 }
