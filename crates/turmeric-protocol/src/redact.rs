@@ -190,6 +190,10 @@ fn redact_cards(text: &str) -> String {
     let mut copied = 0;
     let mut index = 0;
     while index < bytes.len() {
+        if bytes[index..].starts_with(b"%20") {
+            index += 3;
+            continue;
+        }
         if !bytes[index].is_ascii_digit() {
             index += 1;
             continue;

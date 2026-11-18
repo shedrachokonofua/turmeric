@@ -215,6 +215,10 @@ function redactCards(input: string): string {
   let copied = 0;
   let index = 0;
   while (index < input.length) {
+    if (input.startsWith("%20", index)) {
+      index += 3;
+      continue;
+    }
     if (input.charCodeAt(index) < 48 || input.charCodeAt(index) > 57) {
       index += 1;
       continue;

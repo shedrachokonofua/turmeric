@@ -116,6 +116,7 @@ fn form_encoded_contacts_are_redacted() {
         "email=alice%40example.com",
         "card=4111+1111+1111+1111",
         "card=4111%201111%201111%201111",
+        "pan%204111%201111%201111%201111",
     ] {
         let output = redact_text(input);
         assert!(!output.contains("alice"), "{input:?} -> {output:?}");

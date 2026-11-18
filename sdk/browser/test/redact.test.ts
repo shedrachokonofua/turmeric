@@ -62,6 +62,7 @@ describe("redactText form-encoded contacts", () => {
     ["email=alice%40example.com", "email=[REDACTED:email]"],
     ["card=4111+1111+1111+1111", "card=[REDACTED:card]"],
     ["card=4111%201111%201111%201111", "card=[REDACTED:card]"],
+    ["pan%204111%201111%201111%201111", "pan%20[REDACTED:card]"],
     ["4111 1111 1111 1111 12/25", "[REDACTED:card] 12/25"],
     [
       "4111 1111 1111 1111 5500 0000 0000 0004",
