@@ -1234,15 +1234,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(prepared.decision(), Decision::Accepted);
-        assert_eq!(
-            adapter.evaluator.debug_reservations(project, "p").await,
-            1
-        );
+        assert_eq!(adapter.evaluator.debug_reservations(project, "p").await, 1);
         adapter.release(project, &prepared).await.unwrap();
-        assert_eq!(
-            adapter.evaluator.debug_reservations(project, "p").await,
-            0
-        );
+        assert_eq!(adapter.evaluator.debug_reservations(project, "p").await, 0);
     }
 
     #[tokio::test]
@@ -1258,14 +1252,8 @@ mod tests {
             .await
             .unwrap();
         adapter.cancel(project, &prepared).await.unwrap();
-        assert_eq!(
-            adapter.evaluator.debug_reservations(project, "p").await,
-            1
-        );
+        assert_eq!(adapter.evaluator.debug_reservations(project, "p").await, 1);
         adapter.release(project, &prepared).await.unwrap();
-        assert_eq!(
-            adapter.evaluator.debug_reservations(project, "p").await,
-            0
-        );
+        assert_eq!(adapter.evaluator.debug_reservations(project, "p").await, 0);
     }
 }

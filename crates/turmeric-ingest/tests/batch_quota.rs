@@ -492,11 +492,7 @@ async fn a_retained_retry_keeps_the_first_client_ts() {
     let start: DateTime<Utc> = "2026-10-27T12:00:00Z".parse().unwrap();
     let clock = Arc::new(Time(AtomicI64::new(start.timestamp())));
     let evaluator = Arc::new(Evaluator::new(Arc::new(Unlimited), clock.clone()));
-    let adapter = Arc::new(Adapter::new(
-        evaluator,
-        clock,
-        retention(DEFAULT_RETENTION),
-    ));
+    let adapter = Arc::new(Adapter::new(evaluator, clock, retention(DEFAULT_RETENTION)));
     let project = Uuid::new_v4();
     let id = Uuid::new_v4();
     let first_ts = start - Duration::hours(1);
