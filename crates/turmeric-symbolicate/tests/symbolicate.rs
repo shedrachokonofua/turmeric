@@ -376,3 +376,32 @@ async fn batch_budget_bounds_resolved_output_for_a_near_cap_source() {
     }));
     assert_eq!(fit_store.reads.get(), 1);
 }
+
+/// One errors batch may name a distinct frame URL per frame. A sourcemap miss
+/// used to cost one object-storage read per frame, on the shared worker path;
+/// loads must be charged to the per-batch budget.
+#[tokio::test]
+async fn distinct_missing_maps_are_fetched_within_a_batch_budget() {
+    use turmeric_symbolicate::MAX_MAP_READS_PER_BATCH;
+
+    let mut store = Store::default();
+    let stack: Vec<IngestedStackFrame> = (0..500)
+        .map(|index| IngestedStackFrame {
+            url: format!("https://app.test/assets/missing-{index}.js"),
+            function: "minified".into(),
+            line: Some(1),
+            column: Some(1),
+        })
+        .collect();
+    let mut s = Symbolicator::new(8 * 1024 * 1024, Metrics::in_memory());
+    let mut budget = SymbolicationBudget::new(MAX_SYMBOLICATED_BYTES_PER_BATCH);
+    let error = run_with_budget(&mut s, &mut store, "r", "", &stack, &mut budget).await;
+    assert!(error.frames.iter().all(|frame| frame.original.is_none()));
+    assert!(
+        store.reads.get() <= MAX_MAP_READS_PER_BATCH,
+        "{} storage reads for {} frames",
+        store.reads.get(),
+        stack.len()
+    );
+    assert!(budget.spent(), "spent reads stop the rest of the batch");
+}

@@ -83,6 +83,36 @@ fn the_header_floor_matches_names_not_values() {
     }
 }
 
+/// The CARD rule matches one greedy digit-group candidate, and the Luhn check
+/// used to validate only that whole candidate. A PAN beside another digit
+/// group therefore failed the check and passed through unchanged.
+#[test]
+fn a_card_beside_another_digit_group_is_redacted() {
+    for input in [
+        "4111 1111 1111 1111 12/25",
+        "cvv 123 4111 1111 1111 1111",
+    ] {
+        let output = redact_text(input);
+        assert!(!output.contains("4111"), "{input:?} -> {output:?}");
+        assert!(!output.contains("1111 1111"), "{input:?} -> {output:?}");
+    }
+}
+
+/// The text floor matched literal `@` and space-separated digit groups, so a
+/// form-encoded login or checkout body kept its email or card number.
+#[test]
+fn form_encoded_contacts_are_redacted() {
+    for input in [
+        "email=alice%40example.com",
+        "card=4111+1111+1111+1111",
+        "card=4111%201111%201111%201111",
+    ] {
+        let output = redact_text(input);
+        assert!(!output.contains("alice"), "{input:?} -> {output:?}");
+        assert!(!output.contains("4111"), "{input:?} -> {output:?}");
+    }
+}
+
 fn map_of(value: &Value) -> BTreeMap<String, String> {
     value
         .as_object()

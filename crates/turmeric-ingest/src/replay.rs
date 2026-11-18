@@ -72,6 +72,8 @@ pub enum ChunkRejection {
     Malformed,
     /// The session was shredded. The SDK drops the chunk.
     Shredded,
+    /// The chunk extracted more assets than one chunk may carry.
+    TooManyAssets,
 }
 
 impl ChunkRejection {
@@ -80,6 +82,7 @@ impl ChunkRejection {
             Self::Batch(rejection) => rejection.status(),
             Self::Malformed => 400,
             Self::Shredded => 410,
+            Self::TooManyAssets => 413,
         }
     }
 
@@ -88,6 +91,7 @@ impl ChunkRejection {
             Self::Batch(rejection) => rejection.error_key(),
             Self::Malformed => "malformed_chunk",
             Self::Shredded => "session_shredded",
+            Self::TooManyAssets => "too_many_assets",
         }
     }
 }
@@ -443,6 +447,25 @@ mod tests {
         assert_eq!(
             chunk_name(&accepted),
             format!("00000003-{}", accepted.chunk_id)
+        );
+    }
+
+    /// A chunk's asset table drives one HEAD or PUT per asset. The 8 MiB
+    /// decompressed cap alone allows tens of thousands of minimum-size assets,
+    /// so extraction must refuse a chunk over the asset-count bound.
+    #[test]
+    fn a_chunk_with_too_many_assets_is_refused() {
+        let mut wide = replay_limits();
+        wide.max_raw_bytes = 1 << 20;
+        wide.max_decompressed_bytes = 1 << 20;
+        wide.asset_min_bytes = 1;
+        let events: Vec<Value> = (0..turmeric_protocol::replay_assets::MAX_CHUNK_ASSETS + 1)
+            .map(|index| serde_json::json!({"src": format!("data:text/plain,asset-{index}")}))
+            .collect();
+        let json = body("s1", Value::Array(events));
+        assert_eq!(
+            run(&json, false, &wide).unwrap_err().error_key(),
+            "too_many_assets"
         );
     }
 

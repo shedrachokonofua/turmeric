@@ -118,6 +118,11 @@ pub const DEFAULT_CACHE_BYTES: usize = 8 * 1024 * 1024;
 /// adding a second copy. No other cap depends on this one, and none changes.
 pub const MAX_SYMBOLICATED_BYTES_PER_BATCH: usize = 512 * 1024;
 
+/// Per-batch cap on sourcemap object-storage reads. A frame with no cached
+/// map and a distinct URL used to cost one read each; this bounds the one
+/// process-wide symbolicator's shared read fan-out per errors batch.
+pub const MAX_MAP_READS_PER_BATCH: usize = 128;
+
 /// Shared cap for the owned string bytes one errors batch may retain.
 ///
 /// [`Symbolicator::symbolicate`] takes one per batch and charges each frame

@@ -779,4 +779,19 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("clickhouse.readers"), "{err}");
     }
+
+    #[test]
+    fn a_malformed_replay_kek_entry_does_not_echo_key_material() {
+        let secret = "c2VjcmV0LWtleS1tYXRlcmlhbC10aGF0LW11c3Qtbm90LWxlYWs=";
+        let err = Config::load_with_env(
+            "[control]\ndatabase_url = 'postgres://localhost/db'",
+            &|name| match name {
+                REPLAY_KEKS_ENV => Some(format!("nokid{secret}")),
+                REPLAY_ACTIVE_KID_ENV => Some("active".into()),
+                _ => None,
+            },
+        )
+        .unwrap_err();
+        assert!(!err.to_string().contains(secret), "{err}");
+    }
 }

@@ -42,6 +42,8 @@ pub enum InsightError {
     FormulaWithoutSeries { formula: String },
     #[error("formula {formula:?} is not valid formula syntax")]
     FormulaSyntax { formula: String },
+    #[error("formula expands past the compiler's SQL size bound")]
+    FormulaTooLarge,
     #[error("a funnel needs at least 2 steps, found {found}")]
     FunnelSteps { found: usize },
     #[error("funnel exclusion step {step} is outside the step list (1..={steps})")]
