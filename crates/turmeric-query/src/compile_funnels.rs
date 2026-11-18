@@ -978,11 +978,13 @@ fn ordered_scan(
 
 /// One chain per level. The chain that reaches level `k` is the chain at
 /// `k - 1`, which holds the latest occurrence that reached it, extended by
-/// this occurrence inside that chain's own conversion window. One occurrence
-/// fills the farthest level it can, never two positions, so a repeated or
-/// overlapping predicate needs a later ordinal. The kept chain for a person
-/// is the farthest level and, on a tie, the earliest completion. The fold
-/// keeps one chain per level, not one history per entry candidate.
+/// this occurrence inside that chain's own conversion window. An occurrence
+/// fills every level it can extend, each from the state before the event, so
+/// it also opens its own entry when it matches step 1. It still occupies one
+/// position of each chain: a new chain extends an earlier chain that cannot
+/// already contain it. The kept chain for a person is the farthest level and,
+/// on a tie, the earliest completion. The fold keeps one chain per level, not
+/// one history per entry candidate.
 fn ordered_levels(count: usize, scan: &str) -> String {
     let order = "PARTITION BY person ORDER BY funnel_ts, step_idx, uuid";
     let ordinal = format!("SELECT *, row_number() OVER ({order}) AS ordinal\nFROM (\n{scan}\n)");
@@ -1001,25 +1003,28 @@ fn ordered_levels(count: usize, scan: &str) -> String {
     let levels = count + 1;
     let chains = "tupleElement(state, 1)";
     let entries = "tupleElement(state, 2)";
-    // `kmax` is the farthest level this occurrence can fill: level 1 for a
-    // match on step 1, level `k` only when the `k - 1` chain exists and this
-    // occurrence is inside that chain's window. The clamped index keeps the
-    // level-1 branch valid even if ClickHouse evaluates it.
-    let kmax = format!(
-        "arrayMax(arrayFilter(lvl -> arrayElement(tupleElement(event, 3), lvl) = 1 AND if(lvl = 1, 1, length(arrayElement({chains}, greatest(lvl, 2) - 1)) = lvl - 1 AND tupleElement(event, 2) < arrayElement({entries}, greatest(lvl, 2) - 1) + {{funnel_window:UInt64}}), range(1, {levels})))"
+    // `fills` lists every level this occurrence can extend, read from the
+    // state before the event. Level 1 is a fresh entry; level `k` needs the
+    // `k - 1` chain and a timestamp inside that chain's window. The clamped
+    // index keeps the level-1 branch valid even if ClickHouse evaluates it.
+    let fills = format!(
+        "arrayFilter(lvl -> arrayElement(tupleElement(event, 3), lvl) = 1 AND if(lvl = 1, 1, length(arrayElement({chains}, greatest(lvl, 2) - 1)) = lvl - 1 AND tupleElement(event, 2) < arrayElement({entries}, greatest(lvl, 2) - 1) + {{funnel_window:UInt64}}), range(1, {levels}))"
     );
     let row_chain = format!(
-        "multiIf({kmax} = 0, CAST([] AS Array(UInt64)), {kmax} = 1, [tupleElement(event, 1)], arrayPushBack(arrayElement({chains}, greatest({kmax}, 2) - 1), tupleElement(event, 1)))"
+        "if(lvl = 1, [tupleElement(event, 1)], arrayPushBack(arrayElement({chains}, greatest(lvl, 2) - 1), tupleElement(event, 1)))"
     );
     let row_entry = format!(
-        "multiIf({kmax} = 0, toUInt64(0), {kmax} = 1, tupleElement(event, 2), arrayElement({entries}, greatest({kmax}, 2) - 1))"
+        "if(lvl = 1, tupleElement(event, 2), arrayElement({entries}, greatest(lvl, 2) - 1))"
     );
+    let filled = format!("has({fills}, pos)");
     // Earlier completion wins; the stored level is the length of its chain.
+    let reached = format!("arrayMax(arrayPushBack({fills}, toUInt64(0)))");
     let better = format!(
-        "{kmax} > 0 AND ({kmax} > tupleElement(state, 3) OR ({kmax} = tupleElement(state, 3) AND tupleElement(event, 1) < tupleElement(state, 4)))"
+        "{reached} > tupleElement(state, 3) OR ({reached} = tupleElement(state, 3) AND {reached} > 0 AND tupleElement(event, 1) < tupleElement(state, 4))"
     );
     let transition = format!(
-        "tuple(arrayMap(pos -> if(pos = {kmax}, {row_chain}, arrayElement({chains}, pos)), range(1, {levels})), arrayMap(pos -> if(pos = {kmax}, {row_entry}, arrayElement({entries}, pos)), range(1, {levels})), if({better}, toUInt16({kmax}), tupleElement(state, 3)), if({better}, tupleElement(event, 1), tupleElement(state, 4)), if({better}, arrayElement({row_chain}, 1), tupleElement(state, 5)), if({better}, {row_chain}, tupleElement(state, 6)))"
+        "tuple(arrayMap(pos -> if({filled}, {row_chain}, arrayElement({chains}, pos)), range(1, {levels})), arrayMap(pos -> if({filled}, {row_entry}, arrayElement({entries}, pos)), range(1, {levels})), if({better}, toUInt16({reached}), tupleElement(state, 3)), if({better}, tupleElement(event, 1), tupleElement(state, 4)), if({better}, tupleElement(event, 1), tupleElement(state, 5)), if({better}, {row_chain}, tupleElement(state, 6)))",
+        row_chain = row_chain.replace("lvl", &reached)
     );
     let initial = format!(
         "tuple(arrayMap(x -> CAST([] AS Array(UInt64)), range(1, {levels})), arrayMap(x -> toUInt64(0), range(1, {levels})), toUInt16(0), toUInt64(0), toUInt64(0), CAST([] AS Array(UInt64)))"

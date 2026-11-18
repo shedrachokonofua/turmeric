@@ -18,8 +18,9 @@
 //! window. Funnels group by resolved identity and compare events at whole
 //! seconds, then by step index and UUID. Ordered funnels assign each
 //! sequential position a distinct physical occurrence, so a repeated or
-//! overlapping step needs another event; an occurrence fills the farthest
-//! position it can extend. Strict uses `windowFunnel` with entry partitions and
+//! overlapping step needs another event; an occurrence fills every position
+//! it can extend, including its own entry. Strict uses `windowFunnel` with
+//! entry partitions and
 //! rejects repeated or overlapping steps because one occurrence could fill two
 //! positions. Unordered matches a step prefix inside one half-open conversion
 //! window and may reuse an occurrence. The winning attempt is the earliest

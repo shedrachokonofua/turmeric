@@ -2892,6 +2892,24 @@ async fn real_clickhouse_ordered_repeated_and_overlapping_steps() {
         seeded(&other, "foreign", 100, "A", 0, &none, &none),
         seeded(&other, "foreign", 101, "A", 10, &none, &none),
     ]);
+    // An occurrence that extends an older chain also opens its own entry.
+    // The older window expires before the last step, so only the later entry
+    // converts; counting the occurrence only at its farthest position would
+    // stop one step short.
+    rows.extend([
+        seeded(&edges, "absorbed", 140, "A", 0, &none, &none),
+        seeded(&edges, "absorbed", 141, "A", 50, &none, &none),
+        seeded(&edges, "absorbed", 142, "A", 70, &none, &none),
+        seeded(&edges, "absorbed", 143, "B", 80, &none, &none),
+    ]);
+    rows.extend([
+        seeded(&edges, "nested", 150, "A", 0, &none, &none),
+        seeded(&edges, "nested", 151, "B", 5, &none, &none),
+        seeded(&edges, "nested", 152, "A", 50, &none, &none),
+        seeded(&edges, "nested", 153, "B", 70, &none, &none),
+        seeded(&edges, "nested", 154, "A", 75, &none, &none),
+        seeded(&edges, "nested", 155, "C", 80, &none, &none),
+    ]);
     // Twenty thousand alternating events. The latest A, B, A inside one
     // minute is the only complete chain; earlier candidates are not copied.
     for index in 0..20_000_u128 {
@@ -3100,6 +3118,12 @@ async fn real_clickhouse_ordered_repeated_and_overlapping_steps() {
     assert_eq!(retried.steps[2].drop_off, 1);
     close(retried.steps[2].average_time_seconds, 20.0);
     close(retried.steps[2].median_time_seconds, 20.0);
+
+    // The entry that also filled an older chain converts on its own window.
+    let absorbed = run(&timed(&["A", "A", "B"]), &edges, &edges_reader).await;
+    assert_eq!(persons(&absorbed), [4, 3, 1]);
+    let nested = run(&timed(&["A", "B", "A", "C"]), &edges, &edges_reader).await;
+    assert_eq!(persons(&nested), [4, 4, 1, 1]);
 
     // The dictionary joins the devices into one identity, whose anonymous A
     // and B and identified B form the repeated chain.

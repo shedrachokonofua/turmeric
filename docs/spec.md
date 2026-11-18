@@ -1894,11 +1894,13 @@ no native surface yet; a native descriptor never weakens or widens it.
   option does not change which occurrences match; `hold_constant` and an
   exclusion then cut the winning attempt as described below, and a breakdown
   or conversion timing only attributes or times the same attempt. The
-  assignment is one running chain per person: each step takes the latest
+  assignment is one running chain per level: each step takes the latest
   earlier occurrence that extends the previous step inside that chain's own
   conversion window.
-  An occurrence that could fill several positions fills the farthest one it
-  can extend, so it never opens or advances an earlier position as well.
+  An occurrence fills every position it can extend, each from the chains as
+  they stood before the occurrence, and it also starts its own entry when it
+  matches the first step. One occurrence still occupies one position of each
+  chain, because the chain it extends cannot already contain it.
   Among chains that reach the same level, the earliest completion wins. Work
   is linear in the person's events; candidate histories are not copied per
   entry. A 20,000-event single identity compiled to one ReadFromMergeTree,
