@@ -498,7 +498,7 @@ async fn bootstrap_restricted_manifest_lifecycle_and_cutover() {
 
     // A document still carrying the previous authority is stale for the
     // revised context: the API path answers 503 instead of falling back to the
-    // project reader, and the unrelated project keeps its reader.
+    // project reader, while the explicit no-policy path still works.
     let revised_bytes = std::fs::read(&manifest).expect("revised document bytes");
     std::fs::write(&manifest, &pre_revision).unwrap();
     let stale = state
@@ -510,7 +510,7 @@ async fn bootstrap_restricted_manifest_lifecycle_and_cutover() {
         stale.detail(),
         "the project's restricted read surface is not ready"
     );
-    assert!(state.project_reader(&ch_b).is_ok());
+    assert!(state.project_reader(&ch).is_ok());
     std::fs::write(&manifest, &revised_bytes).unwrap();
 
     // Rotation replaces both the project-reader and restricted passwords and
