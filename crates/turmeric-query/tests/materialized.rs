@@ -364,6 +364,32 @@ async fn insert_writer(client: &clickhouse::Client, row: &Row) {
         .unwrap();
 }
 
+/// A pre-migration row whose stored JSON keeps a non-canonical escape
+/// spelling, which only a direct insert can produce.
+async fn insert_escaped(
+    client: &clickhouse::Client,
+    project: &str,
+    person: &str,
+    properties: &str,
+) {
+    client
+        .query(
+            "INSERT INTO turmeric.events \
+             (project_id, uuid, event, distinct_id, session_id, ts, properties, \
+              person_properties, expire_at) \
+             VALUES (?, generateUUIDv4(), 'escaped', ?, ?, \
+                     toDateTime64('2026-03-29 12:00:00', 3, 'UTC'), ?, '{}', \
+                     toDateTime('2099-01-01 00:00:00'))",
+        )
+        .bind(project)
+        .bind(person)
+        .bind(format!("s-{person}"))
+        .bind(properties)
+        .execute()
+        .await
+        .unwrap();
+}
+
 async fn run(
     reader: &clickhouse::Client,
     project: &str,
@@ -569,12 +595,26 @@ async fn materialized_columns_match_raw_json_across_upgrade() {
         ),
     ];
     insert_rows(&admin, &before).await;
+    insert_escaped(
+        &admin,
+        &a,
+        "esc-z",
+        "{\"$pathname\":\"\\u007a\",\"twin_pathname\":\"\\u007a\"}",
+    )
+    .await;
+    insert_escaped(
+        &admin,
+        &a,
+        "esc-a",
+        "{\"$pathname\":\"a\",\"twin_pathname\":\"a\"}",
+    )
+    .await;
     let before_count: u64 = admin
         .query("SELECT count() FROM turmeric.events")
         .fetch_one()
         .await
         .unwrap();
-    assert_eq!(before_count, 7, "pre-upgrade insert did not land on {url}");
+    assert_eq!(before_count, 9, "pre-upgrade insert did not land on {url}");
 
     // The upgrade fills the columns from properties. The shared database is
     // untouched: this server exists only for the test.
@@ -604,7 +644,11 @@ async fn materialized_columns_match_raw_json_across_upgrade() {
         .fetch_one()
         .await
         .unwrap();
-    assert_eq!((all, seeded), (8, 7), "seed missing on {url}; project {a}");
+    assert_eq!(
+        (all, seeded),
+        (10, 9),
+        "seed missing on {url}; project {a}"
+    );
 
     let project = turmeric_control::Project {
         id: Uuid::new_v4(),
@@ -898,6 +942,43 @@ async fn materialized_columns_match_raw_json_across_upgrade() {
     assert!(
         !tie_json.contains("\"/aA\""),
         "escaped slash won the tie: {tie_json}"
+    );
+
+    // A pre-migration row may spell an escape non-canonically. ClickHouse's
+    // JSONExtractRaw re-serializes it, so the canonical re-encoding of the
+    // stored column keeps the same bytes and the same top-1 winner.
+    let mut escaped = trends(
+        json!({"type": "total"}),
+        json!([]),
+        json!({"by": "event", "key": "$pathname"}),
+        None,
+    );
+    escaped.insight = serde_json::from_value(json!({
+        "kind": "trends",
+        "series": [{"source": "event", "name": "escaped", "math": {"type": "total"}}],
+        "breakdown": {"by": "event", "key": "$pathname"},
+        "display": "line"
+    }))
+    .unwrap();
+    escaped.limit = Some(turmeric_query::TopLimit {
+        n: 1,
+        other: turmeric_query::OtherBucket::Other,
+    });
+    let escaped_raw = swap(&escaped, "$pathname", "twin_pathname");
+    let escaped_result = run(&reader, &a, &escaped, &shared).await;
+    assert_same(
+        "escaped spelling",
+        &escaped_result,
+        &run(&reader, &a, &escaped_raw, &shared).await,
+    );
+    let escaped_json = serde_json::to_string(&escaped_result).unwrap();
+    assert!(
+        escaped_json.contains("\"a\""),
+        "canonical winner: {escaped_json}"
+    );
+    assert!(
+        !escaped_json.contains("\"z\""),
+        "z stayed in the result: {escaped_json}"
     );
 
     let funnel: Insight = serde_json::from_value(json!({
