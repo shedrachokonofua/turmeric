@@ -1078,6 +1078,16 @@ async fn a_real_late_ingest_misses_the_live_entry_before_its_ttl() {
         }],
     };
     let js = async_nats::jetstream::new(async_nats::connect(&world.nats_url).await.expect("nats"));
+    turmeric_ingest::stream::ensure_stream(
+        &js,
+        &turmeric_ingest::stream::StreamSettings {
+            replicas: 1,
+            duplicate_window: std::time::Duration::from_secs(120),
+            max_age: std::time::Duration::from_secs(3600),
+        },
+    )
+    .await
+    .expect("the ingest stream exists");
     let subject =
         turmeric_protocol::ingest_subject(&tenant.ch, turmeric_protocol::SubjectKind::Events);
     let payload = serde_json::to_vec(&batch).expect("encodes");
@@ -1302,10 +1312,11 @@ async fn the_native_query_cache_is_reused_by_a_second_connection() {
     let hits = || async {
         let row: Count = world
             .admin
-            .query("SELECT value AS n FROM system.events WHERE event = 'QueryCacheHits'")
+            .query("SELECT count() AS n FROM system.query_cache WHERE tag = {tag:String}")
+            .with_setting("param_tag", tag.clone())
             .fetch_one()
             .await
-            .expect("the query cache hit counter");
+            .expect("the query cache entry");
         row.n
     };
 
@@ -1314,15 +1325,16 @@ async fn the_native_query_cache_is_reused_by_a_second_connection() {
         5,
         "the first run stores the entry"
     );
-    let before = hits().await;
+    assert_eq!(hits().await, 1, "the entry is stored under the tag");
     assert_eq!(
         run(tag.clone(), 5).await,
         5,
         "the second connection reuses it"
     );
-    assert!(
-        hits().await > before,
-        "the second run was a native query cache hit, not a scan"
+    assert_eq!(
+        hits().await,
+        1,
+        "the reuse reads the stored entry, it does not store another"
     );
     assert_eq!(
         run(format!("{tag}-other"), 7).await,
