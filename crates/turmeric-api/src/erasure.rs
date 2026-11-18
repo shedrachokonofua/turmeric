@@ -236,11 +236,7 @@ impl Runner {
     /// Resolves the closure and lists its sessions, then shreds the next
     /// bounded batch. `false` means more sessions remain and the caller must
     /// release the lease so another request can run.
-    async fn resolve_and_shred(
-        &self,
-        lease: &mut ErasureLease,
-        ch: &str,
-    ) -> anyhow::Result<bool> {
+    async fn resolve_and_shred(&self, lease: &mut ErasureLease, ch: &str) -> anyhow::Result<bool> {
         let seeds = if lease.resolved_ids.is_empty() {
             vec![lease.subject.clone()]
         } else {
@@ -282,7 +278,9 @@ impl Runner {
     async fn locked_pass(&self, lease: &mut ErasureLease, ch: &str) -> anyhow::Result<bool> {
         self.checkpoint(lease).await?;
         let start = (lease.counts.replay_keys as usize).min(lease.session_ids.len());
-        let end = start.saturating_add(SHRED_BATCH).min(lease.session_ids.len());
+        let end = start
+            .saturating_add(SHRED_BATCH)
+            .min(lease.session_ids.len());
         let pending: Vec<String> = lease.session_ids[start..end].to_vec();
         let mut shredded = lease.counts.replay_keys;
         for session in &pending {
