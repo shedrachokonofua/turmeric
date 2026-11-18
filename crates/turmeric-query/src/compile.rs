@@ -138,7 +138,8 @@ impl Compiled {
                 (QueryResult::Funnels(result), read_rows)
             }
             Self::Paths(compiled) => {
-                let (result, read_rows) = compiled.execute(&reader, lease_not_after, budget).await?;
+                let (result, read_rows) =
+                    compiled.execute(&reader, lease_not_after, budget).await?;
                 (QueryResult::Paths(result), read_rows)
             }
             Self::Retention(compiled) => {
