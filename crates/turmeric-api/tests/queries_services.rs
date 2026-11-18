@@ -909,7 +909,7 @@ async fn raw_sql_runs_as_the_project_reader() {
         "POST",
         &sql_path(&a),
         Some(&a.token),
-        r#"{"sql":"SELECT repeat('x', 8388609) AS s"}"#,
+        r#"{"sql":"SELECT repeat('x', 1000000) AS s FROM numbers(9)"}"#,
     )
     .await;
     assert_eq!(wide.status, 422, "{}", wide.text());
