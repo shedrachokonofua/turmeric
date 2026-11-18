@@ -477,26 +477,34 @@ fn compile_paths(
     // steps. The predicate keeps its own unsampled profile leaf; only its
     // placement moves. An exact query has no completeness window, so its
     // filters stay in the scan's WHERE and its statement is unchanged.
-    let (scan_filters, filter_column) = if sampled {
+    let (scan_filters, filter_column, filter_projection) = if sampled {
         let predicate = filters
             .strip_prefix(" AND ")
             .map(str::to_owned)
             .unwrap_or_else(|| "1".to_owned());
-        (String::new(), format!(", ({predicate}) AS filter_match"))
-    } else {
-        (filters, String::new())
-    };
-    let (flagged, complete) = if sampled {
         (
-            format!("(SELECT {counted}session_id, ts, uuid, event, page_path, page_base, filter_match{decision} FROM ("),
-            ") WHERE session_kept = 1 AND filter_match = 1".to_owned(),
+            String::new(),
+            format!(", ({predicate}) AS filter_match"),
+            ", filter_match".to_owned(),
         )
     } else {
-        ("(".to_owned(), String::new())
+        (filters, String::new(), String::new())
     };
-    let pages = format!(
-        "SELECT session_id, ts, uuid, event, page_path, page_base{decision} FROM (SELECT session_id, ts, uuid, event, page_path, page_base{decision}, row_number() OVER (PARTITION BY session_id ORDER BY ts, uuid) AS step_seq FROM {flagged}SELECT session_id, ts, uuid, event, JSONExtractString(properties, '$pathname') AS page_path, {base} AS page_base{decision}{filter_column} FROM {scan} WHERE ts >= {since} AND ts < {until} AND session_id != '' AND (event != '$pageview' OR JSONType(properties, '$pathname') = 'String'){scan_filters}{input_guard}){complete}) WHERE step_seq <= {steps_cap} OR throwIf(step_seq > {steps_cap}, 'a session has more than 1000 steps in the window; narrow the date range or add filters') = 1"
-    );
+    // The scan is ranked and capped before the completeness window. The rank
+    // is a streaming `row_number` over the scan's sort, and the cap fails the
+    // query past 1000 steps, so every window above it holds at most 1000 rows
+    // of a session. The cap also sits below the completeness decision on
+    // purpose: a dropped actor's steps must reach that decision, and a
+    // session longer than the cap fails loudly there instead of being
+    // discarded by it.
+    let extraction = format!("SELECT session_id, ts, uuid, event, JSONExtractString(properties, '$pathname') AS page_path, {base} AS page_base{decision}{filter_column} FROM {scan} WHERE ts >= {since} AND ts < {until} AND session_id != '' AND (event != '$pageview' OR JSONType(properties, '$pathname') = 'String'){scan_filters}{input_guard}");
+    let ranked = format!("SELECT session_id, ts, uuid, event, page_path, page_base{decision}{filter_projection}, row_number() OVER (PARTITION BY session_id ORDER BY ts, uuid) AS step_seq FROM ({extraction})");
+    let cap = format!(" WHERE step_seq <= {steps_cap} OR throwIf(step_seq > {steps_cap}, 'a session has more than 1000 steps in the window; narrow the date range or add filters') = 1");
+    let pages = if sampled {
+        format!("SELECT session_id, ts, uuid, event, page_path, page_base{decision} FROM (SELECT {counted}session_id, ts, uuid, event, page_path, page_base, filter_match{decision} FROM ({ranked}){cap}) WHERE session_kept = 1 AND filter_match = 1")
+    } else {
+        format!("SELECT session_id, ts, uuid, event, page_path, page_base{decision} FROM ({ranked}){cap}")
+    };
     let steps = format!(
         "SELECT session_id, ts, uuid, if(event = '$pageview', {label}, event) AS step_label, if({anchor}, 1, 0) AS anchor_flag, {stop_flag} AS stop_flag FROM (\n{pages}\n)"
     );

@@ -2207,13 +2207,17 @@ no native surface yet; a native descriptor never weakens or widens it.
   match of its RE2 pattern with its alias, on page paths and on endpoint labels
   alike. Patterns and aliases are bound parameters, and `\1`..`\9` name capturing
   groups the pattern defines. A rule's growth factor is what its replacement can
-  multiply a label by: its alias's literal bytes cost one output byte per match,
-  and each reference copies the whole capture, up to the whole match, so it costs
-  a full input length per match. A pattern whose matches need at least m bytes
-  makes at most len/m matches in a label of len bytes, so its factor is the
-  literal bytes divided by m (rounded up), plus the references, plus one; a
-  pattern that can match the empty string instead counts its literal bytes plus
-  its references (at least one). That minimum length is RE2's, not the regex
+  multiply a label by, counted as ClickHouse's replacement emitter writes it:
+  `\\` is an escaped backslash that writes both bytes, while `\1`..`\9` names a
+  capture whose copy costs a full input length per match; the group-validity
+  scan reads `\\1` as group 1 regardless, so validity and output size are
+  counted separately, and `\\0` is three literal bytes with no reference.
+  Literal alias bytes cost one output byte per match. A pattern whose matches
+  need at least m bytes makes at most len/m matches in a label of len bytes, so
+  its factor is the literal bytes divided by m (rounded up), plus the
+  references, plus one; a pattern that can match the empty string instead
+  counts its literal bytes plus its references (at least one).
+  That minimum length is RE2's, not the regex
   crate's: `\d`, `\w` and `\s` are ASCII there, so a class Rust's Unicode `\s`
   would call a four-byte match is one byte, and the factor uses the larger
   number. A zero-width assertion (`^`, `$`, `\b`, `\B`) consumes nothing, so a
@@ -2226,10 +2230,14 @@ no native surface yet; a native descriptor never weakens or widens it.
   match cannot carry a megabyte path through the windows — and so does an event
   whose name is longer than 1024 bytes, since the name is that step's label.
   Nothing is dropped silently. A session with more
-  than 1000 steps in the window fails the query: the window stages hold one
-  session partition in memory at a time, and any event sender can fill a session
-  id of its choosing, so an uncapped session would hold the query's memory. The
-  label budget is a running total over the grouped rows, streamed, so a query
+  than 1000 steps in the window fails the query: the scan feeds a streaming
+  rank and the cap, every window above the cap holds at most 1000 rows of a
+  session, and any event sender can fill a session id of its choosing, so an
+  uncapped session would hold the query's memory. In a sampled path the cap
+  applies before the completeness decision, so a dropped actor's steps still
+  count toward it and a session past the cap fails loudly instead of being
+  discarded by that decision.
+  The label budget is a running total over the grouped rows, streamed, so a query
   fails as soon as the result passes it, before any row is returned.
   Validation (`validate`, before any query) refuses an empty pattern and any pattern
   outside the RE2 subset in `crates/turmeric-query/src/re2.rs`: the `x`, `u` and `R`

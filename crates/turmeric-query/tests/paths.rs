@@ -604,6 +604,20 @@ fn validation_bounds_steps_rules_and_regexes_as_re2() {
         "path-expansion",
         "a zero-width assertion consumes no bytes"
     );
+    // The replacement emitter reads `\\` as an escaped backslash, not a
+    // reference: the alias is three literal bytes per gap even though the
+    // validity scanner still names group 0 after the second backslash.
+    let escaped = json!({"pattern": "x*", "alias": "\\\\0"});
+    assert_eq!(
+        chain(json!([escaped.clone()])),
+        "valid",
+        "one escaped-backslash rule stays inside the bound"
+    );
+    assert_eq!(
+        chain(json!(vec![escaped; 6])),
+        "path-expansion",
+        "six escaped-backslash aliases quadruple the label each"
+    );
     assert_eq!(
         chain(json!([
             {"pattern": "/user/([^/]+)", "alias": "/user/:id"},
@@ -814,6 +828,16 @@ async fn provision(
     prefix: &str,
 ) -> (String, clickhouse::Client) {
     let id = format!("{prefix}-{}", uuid::Uuid::new_v4().simple());
+    provision_salt(admin, url, id).await
+}
+
+/// Provision a project whose `ch_project_id` is exactly `id`, so the sample
+/// hash over that salt is fixed before the project exists.
+async fn provision_salt(
+    admin: &clickhouse::Client,
+    url: &str,
+    id: String,
+) -> (String, clickhouse::Client) {
     let project = turmeric_control::Project {
         id: uuid::Uuid::new_v4(),
         org_id: uuid::Uuid::new_v4(),
@@ -827,6 +851,34 @@ async fn provision(
         .unwrap();
     let reader = turmeric_store::client(url, &credentials.user, &credentials.password);
     (id, reader)
+}
+
+/// A `ch_project_id` whose sample hash keeps `alpha`, drops `beta`, and (when
+/// `want_empty`) keeps the empty identity at `kept_slots`. One query evaluates
+/// the same `cityHash64(project, actor)` decision the compiler binds over 512
+/// candidates, so the choice does not depend on run luck; the caller still
+/// asserts the membership it relies on.
+async fn sampled_salt(admin: &clickhouse::Client, kept_slots: u64, want_empty: bool) -> String {
+    #[derive(clickhouse::Row, serde::Deserialize)]
+    struct Salt {
+        candidate: String,
+    }
+    let empty = if want_empty {
+        " AND cityHash64(candidate, '') % 1000000 < {sample_kept:UInt64}"
+    } else {
+        ""
+    };
+    let query = format!(
+        "SELECT candidate FROM (SELECT concat('paths-sample-', {{run:String}}, '-', toString(number)) AS candidate FROM numbers(512)) WHERE cityHash64(candidate, 'alpha') % 1000000 < {{sample_kept:UInt64}} AND cityHash64(candidate, 'beta') % 1000000 >= {{sample_kept:UInt64}}{empty} LIMIT 1"
+    );
+    admin
+        .query(&query)
+        .with_setting("param_run", uuid::Uuid::new_v4().simple().to_string())
+        .with_setting("param_sample_kept", kept_slots.to_string())
+        .fetch_one::<Salt>()
+        .await
+        .expect("512 salt candidates keep alpha and drop beta")
+        .candidate
 }
 
 async fn run(input: &Insight, project: &str, reader: &clickhouse::Client) -> PathsResult {
@@ -1756,43 +1808,21 @@ async fn sampled_paths_keep_a_mixed_session_whole_and_do_not_scale() {
     };
     turmeric_store::migrate(&admin, &control).await.unwrap();
 
-    // The project id is the sample salt, so it is chosen until the three
-    // actors land where the regression needs them: `alpha` kept, `beta`
-    // dropped, the empty identity kept. A random project can drop `alpha`,
-    // which removes the shared session's anchor even without the
-    // complete-session check, or keep both, which never removes the middle
-    // step. Either way the invented-edge assertion would pass without
-    // testing it.
+    // The project id is the sample salt, so it is chosen in one hash query
+    // until the three actors land where the regression needs them: `alpha`
+    // kept, `beta` dropped, the empty identity kept. A random project can
+    // drop `alpha`, which removes the shared session's anchor even without
+    // the complete-session check, or keep both, which never removes the
+    // middle step. Either way the invented-edge assertion would pass
+    // without testing it.
     let factor = 0.25_f64;
     let kept_slots = (factor * 1_000_000.0).round() as u64;
     #[derive(clickhouse::Row, serde::Deserialize)]
     struct Actor {
         actor: String,
     }
-    let mut found = None;
-    for _ in 0..64 {
-        let (candidate, candidate_reader) =
-            provision(&admin, &clickhouse_url, "paths-sample").await;
-        let kept: std::collections::BTreeSet<String> = admin
-            .query(
-                "SELECT actor FROM (SELECT arrayJoin(['alpha', 'beta', '']) AS actor) \
-                 WHERE cityHash64({project:String}, actor) % 1000000 < {sample_kept:UInt64}",
-            )
-            .with_setting("param_project", &candidate)
-            .with_setting("param_sample_kept", kept_slots.to_string())
-            .fetch_all::<Actor>()
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|row| row.actor)
-            .collect();
-        if kept.contains("alpha") && !kept.contains("beta") && kept.contains("") {
-            found = Some((candidate, candidate_reader));
-            break;
-        }
-    }
-    let (project, reader) =
-        found.expect("no project salt kept alpha and the empty identity while dropping beta");
+    let salt = sampled_salt(&admin, kept_slots, true).await;
+    let (project, reader) = provision_salt(&admin, &clickhouse_url, salt).await;
     let other = format!("paths-sample-b-{}", uuid::Uuid::new_v4().simple());
     {
         let record = turmeric_control::Project {
@@ -1991,38 +2021,13 @@ async fn a_person_filter_cannot_hide_a_dropped_actor_from_the_completeness_windo
     };
     turmeric_store::migrate(&admin, &control).await.unwrap();
 
-    // The project id salts the sample. Choose one that keeps `alpha` and
+    // The project id salts the sample: choose one that keeps `alpha` and
     // drops `beta`, so `shared` is mixed exactly when the completeness
     // check runs.
     let factor = 0.25_f64;
     let kept_slots = (factor * 1_000_000.0).round() as u64;
-    #[derive(clickhouse::Row, serde::Deserialize)]
-    struct Actor {
-        actor: String,
-    }
-    let mut found = None;
-    for _ in 0..64 {
-        let (candidate, candidate_reader) =
-            provision(&admin, &clickhouse_url, "paths-person").await;
-        let kept: std::collections::BTreeSet<String> = admin
-            .query(
-                "SELECT actor FROM (SELECT arrayJoin(['alpha', 'beta']) AS actor) \
-                 WHERE cityHash64({project:String}, actor) % 1000000 < {sample_kept:UInt64}",
-            )
-            .with_setting("param_project", &candidate)
-            .with_setting("param_sample_kept", kept_slots.to_string())
-            .fetch_all::<Actor>()
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|row| row.actor)
-            .collect();
-        if kept.contains("alpha") && !kept.contains("beta") {
-            found = Some((candidate, candidate_reader));
-            break;
-        }
-    }
-    let (project, reader) = found.expect("no project salt kept alpha while dropping beta");
+    let salt = sampled_salt(&admin, kept_slots, false).await;
+    let (project, reader) = provision_salt(&admin, &clickhouse_url, salt).await;
 
     // `one` is alpha alone. `shared` puts beta's `/b` between alpha's `/a`
     // and `/c`. Only alpha carries the person property the filter matches.
@@ -2106,5 +2111,34 @@ async fn a_person_filter_cannot_hide_a_dropped_actor_from_the_completeness_windo
             ],
             sampling: None,
         }
+    );
+
+    // The step cap sits below the completeness decision, so a session past
+    // 1000 steps fails the query even when its actor is dropped and its
+    // steps never enter the result: the window's input stays bounded, and
+    // the cap is not silently bypassed by the discard.
+    let flood: Vec<Seed> = (0..1001_u128)
+        .map(|index| {
+            page_as(
+                &project,
+                "flood",
+                40_000 + index,
+                "beta",
+                false,
+                "/flood",
+                index as i64,
+            )
+        })
+        .collect();
+    seed(&admin, &flood).await;
+    let error = compile_resolved(&reader, &sampled, context(&project))
+        .await
+        .unwrap()
+        .execute(&reader)
+        .await
+        .expect_err("a dropped actor's long session still fails the step cap");
+    assert!(
+        error.to_string().contains("more than 1000 steps"),
+        "{error}"
     );
 }

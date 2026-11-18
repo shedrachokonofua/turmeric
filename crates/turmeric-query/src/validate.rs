@@ -311,12 +311,15 @@ fn check_cleaning(index: usize, rule: &PathCleaning) -> Result<u64, InsightError
             });
         }
     }
-    // A reference copies the whole capture, up to the whole match, so it costs
-    // a full input length per match, while a literal alias byte costs one. A
-    // pattern whose matches need m bytes makes at most len/m matches per label;
-    // one that can match empty puts its output in each of len+1 gaps instead.
-    let references = references.len() as u64;
-    let literals = rule.alias.len() as u64 - 2 * references;
+    // Growth follows the replacement emitter, not the validity scan above:
+    // the emitter reads `\\` as an escaped backslash and emits both bytes,
+    // so `\\0` is three literal bytes with no reference, even though the
+    // scanner still names group 0 after the second backslash. A reference
+    // copies the whole match, so it costs a full input length per match,
+    // while a literal byte costs one per replacement. A pattern whose
+    // matches need m bytes makes at most len/m matches per label; one that
+    // can match empty puts its output in each of len+1 gaps instead.
+    let (literals, references) = alias_output(&rule.alias);
     let (empty, min_match) = pattern_shape(index, &rule.pattern)?;
     let factor = if empty {
         literals + references.max(1)
@@ -324,6 +327,35 @@ fn check_cleaning(index: usize, rule: &PathCleaning) -> Result<u64, InsightError
         literals.div_ceil(min_match) + references + 1
     };
     Ok(factor.max(1))
+}
+
+/// The bytes one replacement emits, as the engine's replacement emitter reads
+/// them: `\\` is an escaped backslash and emits both bytes, while `\d` names a
+/// capture and copies the matched text. [`alias_references`] reads the same
+/// bytes for group validity, where the scanner still names the group after
+/// `\\`; only the emitter decides output size, so the two are counted apart.
+fn alias_output(alias: &str) -> (u64, u64) {
+    let bytes = alias.as_bytes();
+    let (mut literals, mut references): (u64, u64) = (0, 0);
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes.get(index + 1) {
+            Some(b'\\') if bytes[index] == b'\\' => {
+                literals += 2;
+                index += 2;
+                continue;
+            }
+            Some(b'0'..=b'9') if bytes[index] == b'\\' => {
+                references += 1;
+                index += 2;
+                continue;
+            }
+            _ => {}
+        }
+        literals += 1;
+        index += 1;
+    }
+    (literals, references)
 }
 
 /// Checks a cleaning pattern against the RE2 subset (`re2`), then compiles it
@@ -362,12 +394,14 @@ fn pattern_shape(index: usize, pattern: &str) -> Result<(bool, u64), InsightErro
     Ok(re2::match_bound(&tree))
 }
 
-/// The group numbers ClickHouse's replacement names, or `None` when the alias
-/// holds a backslash it refuses. The engine scans every byte: a backslash
-/// before a digit is a substitution wherever it appears, `\\` notwithstanding,
-/// so `\\1` names group 1 and `\0` the whole match. A backslash before
-/// anything but a digit or another backslash, or a trailing one, is refused;
-/// the engine would run those as identity escapes.
+/// The group numbers ClickHouse's replacement validity scanner names, or
+/// `None` when the alias holds a backslash it refuses. The engine scans every
+/// byte: a backslash before a digit is a substitution wherever it appears,
+/// `\\` notwithstanding, so `\\1` names group 1 and `\0` the whole match. A
+/// backslash before anything but a digit or another backslash, or a trailing
+/// one, is refused; the engine would run those as identity escapes. This scan
+/// answers group validity only; [`alias_output`] counts what the emitter
+/// actually writes.
 fn alias_references(alias: &str) -> Option<Vec<u32>> {
     let bytes = alias.as_bytes();
     let mut groups = Vec::new();
