@@ -114,6 +114,12 @@ export function installFrustration(options: FrustrationOptions): () => void {
       totals.counts[type] = (totals.counts[type] ?? 0) + 1;
       totals.score = Math.min(100, totals.score + Number(signal.properties.$frustration_weight ?? 0));
     }
+    // Facts carry the raw pathname for route comparison. The queue's
+    // `$current_url` and page URL are event data, so redact them here or a
+    // tokenized path segment bypasses the capture gate.
+    if (typeof signal.properties.$current_url === "string") {
+      signal.properties.$current_url = redactUrl(signal.properties.$current_url);
+    }
     options.enqueue(signal.name, signal.properties, {
       pageUrl: absoluteUrl(signal.properties.$current_url),
       // Idle, pageleave and score are derived, not new user activity.

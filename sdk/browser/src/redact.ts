@@ -52,24 +52,57 @@ export function redactText(input: string): string {
 // `%40` is an encoded `@`, which EMAIL cannot match, and urlencoded form
 // bodies are captured as their encoded text. The local part takes only
 // escapes that decode to an address character, so an encoded delimiter such
-// as `%2F` stays as written and the body's structure is unchanged.
-const ENCODED_EMAIL = /(?:[A-Za-z0-9._+-]|%[0-9A-Fa-f]{2})+%40[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
+// as `%2F` stays as written and the body's structure is unchanged. A regex
+// for this backtracks over every address character when no valid candidate
+// follows, which stalls the capture path on a large body; each `%40` is
+// instead walked once, so the pass is linear.
+const ADDRESS_CHAR = /[A-Za-z0-9._+-]/;
+const DOMAIN_CHAR = /[A-Za-z0-9.-]/;
+const HEX_PAIR = /^[0-9A-Fa-f]{2}$/;
+const TLD_CHAR = /[A-Za-z]/;
 
 function redactEncodedEmails(input: string): string {
-  return input.replace(ENCODED_EMAIL, (candidate) => {
-    const local = candidate.slice(0, candidate.lastIndexOf("%40"));
-    const tokens = local.match(/%[0-9A-Fa-f]{2}|[\s\S]/g) ?? [];
-    let localStart = tokens.length;
-    while (localStart > 0 && isAddressToken(tokens[localStart - 1]!)) {
-      localStart--;
+  let out = "";
+  let copied = 0;
+  let from = 0;
+  for (let at = input.indexOf("%40", from); at !== -1; at = input.indexOf("%40", from)) {
+    let start = at;
+    while (start > from) {
+      if (start - 3 >= from && input[start - 3] === "%") {
+        const pair = input.slice(start - 2, start);
+        if (!HEX_PAIR.test(pair) || !ADDRESS_CHAR.test(String.fromCharCode(parseInt(pair, 16)))) {
+          break;
+        }
+        start -= 3;
+        continue;
+      }
+      if (!ADDRESS_CHAR.test(input[start - 1]!)) break;
+      start--;
     }
-    return tokens.slice(0, localStart).join("") + "[REDACTED:email]";
-  });
-}
-
-function isAddressToken(token: string): boolean {
-  const decoded = token.length === 3 ? String.fromCharCode(parseInt(token.slice(1), 16)) : token;
-  return /^[A-Za-z0-9._+-]$/.test(decoded);
+    const domainEnd = (() => {
+      let end = at + 3;
+      while (end < input.length && DOMAIN_CHAR.test(input[end]!)) end++;
+      return end;
+    })();
+    // The regex backtracks from the domain run's end to the rightmost dot
+    // with two or more letters after it; the match ends after those letters,
+    // so a later digit or hyphen stays outside the replacement.
+    let matchEnd = -1;
+    for (let k = domainEnd - 1; k > at + 3 && matchEnd === -1; k--) {
+      if (input[k] !== ".") continue;
+      let letters = k + 1;
+      while (letters < domainEnd && TLD_CHAR.test(input[letters]!)) letters++;
+      if (letters - k - 1 >= 2) matchEnd = letters;
+    }
+    if (start === at || matchEnd === -1) {
+      from = at + 3;
+      continue;
+    }
+    out += input.slice(copied, start) + "[REDACTED:email]";
+    copied = matchEnd;
+    from = matchEnd;
+  }
+  return copied === 0 ? input : out + input.slice(copied);
 }
 
 export function redactUrl(input: string): string {
