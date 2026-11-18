@@ -719,7 +719,12 @@ The errors worker symbolicates each record before INSERT. `fingerprint` is
 (raw frame, `in_app`, original location, and `reason` when unresolved). There
 is no later UPDATE. A missing map, invalid map, oversized map or storage
 failure keeps the raw frame with that reason and the fallback fingerprint;
-the batch is still inserted and acked. One bounded symbolicator (8 MiB parsed
+the batch is still inserted and acked. One 512 KiB budget
+(`MAX_SYMBOLICATED_BYTES_PER_BATCH`) bounds the source and function strings a
+whole errors batch retains, counted both as the `Original` strings and as
+their escaped row copies; a frame that does not fit, and every later frame of
+the batch, keeps its raw fields with `budget_exhausted`. §8.2 records the
+cap's RSS arithmetic. One bounded symbolicator (8 MiB parsed
 cache) is shared by the worker and reads `[object_storage]`; with no object
 storage every frame is `missing_map`. `ErrorRecord.count` stays one row.
 The ingest contract carries no error trace ID or vital page URL/release; those
@@ -851,6 +856,19 @@ an unreferenced source or name is never copied. A map's nonempty `sourceRoot`
 is retained once and joined onto those sources when a frame resolves, so
 original paths and their fingerprints keep the root. Oversized entries are used
 once, not cached.
+
+Resolution output is bounded separately from the map body. A resolved frame
+copies its source path and function into an owned `Original`, and the row
+persists them again JSON-escaped. One errors batch shares
+`MAX_SYMBOLICATED_BYTES_PER_BATCH` = 512 KiB across all of its records; each
+frame charges both copies before allocating, and a frame that does not fit,
+plus every later frame of the batch, stays raw with `budget_exhausted`. A
+1 MiB batch of about 16,000 frames whose map source is near
+`MAX_OWNED_STRING_BYTES` would otherwise retain about 64 GiB in the one
+process-wide symbolicator. At the measured map-cap peak of 99.30 MiB, the
+batch adds at most 0.5 MiB, keeping the worst case at 99.80 MiB. No map,
+cache or role RSS cap changes.
+
 A stored build artifact may supply `sourceMappingURL`; only its local
 project/release key is read. Metrics: `turmeric.symbolicate.cache`
 (`result=hit|miss`) and `turmeric.symbolicate.duration` (seconds); no tenant
@@ -2406,6 +2424,13 @@ Contracts shared across languages, each with a CI drift check: the wire schema (
 | SDK | Gzipped core size cap in CI (recorder lazy-loaded) |
 | Storage | Bytes per 1,000 sessions at defaults (events, network, replay, before and after asset dedupe) |
 | Query | p95 per insight type on a reference dataset |
+
+Worker symbolication output is also capped: one errors batch retains at most
+512 KiB of source and function strings (`MAX_SYMBOLICATED_BYTES_PER_BATCH` in
+`turmeric-symbolicate`), counted across the `Original` strings and their
+escaped row copies. A frame that does not fit, and every later frame of the
+batch, stays raw with `budget_exhausted`. This is a fixed cap, not a target;
+it does not raise the ~100 MiB per-role RSS budget or any map cap in §8.2.
 
 Benchmark against PostHog Cloud on the same app with seeded bugs (dead button, slow query, third-party long task, hydration mismatch). Measure setup steps and app code lines, signal coverage per session, time to root cause, funnel/retention/lifecycle agreement (including offline and multi-device sessions), footprint, and query p95.
 
