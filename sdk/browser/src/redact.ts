@@ -214,17 +214,25 @@ function redactIfCard(candidate: string): string {
     return "[REDACTED:card]";
   }
   const digitBefore = (position: number): boolean => {
-    if (position === 0 || candidate.slice(Math.max(0, position - 3), position) === "%20") {
+    let head = position;
+    while (head >= 3 && candidate.slice(head - 3, head) === "%20") {
+      head -= 3;
+    }
+    if (head === 0) {
       return false;
     }
-    const code = candidate.charCodeAt(position - 1);
+    const code = candidate.charCodeAt(head - 1);
     return code >= 48 && code <= 57;
   };
   const digitAfter = (end: number): boolean => {
-    if (end >= candidate.length || candidate.startsWith("%20", end)) {
+    let tail = end;
+    while (candidate.startsWith("%20", tail)) {
+      tail += 3;
+    }
+    if (tail >= candidate.length) {
       return false;
     }
-    const code = candidate.charCodeAt(end);
+    const code = candidate.charCodeAt(tail);
     return code >= 48 && code <= 57;
   };
   for (let length = Math.min(19, positions.length); length >= 13; length--) {

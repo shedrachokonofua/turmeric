@@ -436,10 +436,21 @@ fn apply_env(config: &mut RawConfig, env: &dyn Fn(&str) -> Option<String>) {
             .split(',')
             .enumerate()
             .map(|(index, pair)| match pair.split_once('=') {
-                Some((kid, key)) => (kid.trim().to_owned(), key.trim().to_owned()),
-                // Never format the raw entry: a missing `kid=` can be the key
-                // material itself, and this value reaches config errors.
-                None => (format!("<malformed entry {}>", index + 1), pair.to_owned()),
+                // Standard base64 ends in `=` padding, so an entry with no
+                // kid has exactly one `=` and the key body would become the
+                // kid. A kid is an identifier: it never contains the key
+                // alphabet's `+`, `/` or `=`, and the label below is what a
+                // config error prints.
+                Some((kid, key))
+                    if !kid.trim().is_empty()
+                        && kid
+                            .trim()
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')) =>
+                {
+                    (kid.trim().to_owned(), key.trim().to_owned())
+                }
+                _ => (format!("<malformed entry {}>", index + 1), String::new()),
             })
             .collect();
     }
@@ -785,18 +796,23 @@ mod tests {
 
     #[test]
     fn a_malformed_replay_kek_entry_does_not_echo_key_material() {
-        // No `=` separator and not valid standard base64: the parser keeps the
-        // raw pair as a malformed kid, and the decode error must not format it.
-        let secret = "secret-replay-kek-material-must-not-leak";
-        let err = Config::load_with_env(
-            "[control]\ndatabase_url = 'postgres://localhost/db'",
-            &|name| match name {
-                REPLAY_KEKS_ENV => Some(format!("nokid{secret}")),
-                REPLAY_ACTIVE_KID_ENV => Some("active".into()),
-                _ => None,
-            },
-        )
-        .unwrap_err();
-        assert!(!err.to_string().contains(secret), "{err}");
+        // No `=` separator, and a standard-base64 blob whose only `=` is
+        // padding: both used to make the key body the map key, which the
+        // decode error formats. Neither may appear in the config error, and
+        // a real kid still does.
+        let secret = "c2VjcmV0LXJlcGxheS1rZWstbWF0ZXJpYWw";
+        for entry in [format!("nokid{secret}"), format!("{secret}=")] {
+            let err = Config::load_with_env(
+                "[control]\ndatabase_url = 'postgres://localhost/db'",
+                &|name| match name {
+                    REPLAY_KEKS_ENV => Some(entry.clone()),
+                    REPLAY_ACTIVE_KID_ENV => Some("active".into()),
+                    _ => None,
+                },
+            )
+            .unwrap_err();
+            assert!(!err.to_string().contains(secret), "{entry}: {err}");
+            assert!(err.to_string().contains("<malformed entry 1>"), "{err}");
+        }
     }
 }
