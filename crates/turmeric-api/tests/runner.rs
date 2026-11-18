@@ -641,7 +641,13 @@ async fn a_start_after_the_lease_deadline_is_refused_before_it_registers() {
         .project_capability(&world.ch_project_id)
         .expect("reader");
     let error = compiled
-        .execute_measured(reader.client(), Some(id.as_str()), None, Some(deadline), None)
+        .execute_measured(
+            reader.client(),
+            Some(id.as_str()),
+            None,
+            Some(deadline),
+            None,
+        )
         .await
         .expect_err("a start after the deadline is refused");
     assert!(
