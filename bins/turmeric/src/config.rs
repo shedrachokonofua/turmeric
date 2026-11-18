@@ -451,7 +451,7 @@ fn apply_env(config: &mut RawConfig, env: &dyn Fn(&str) -> Option<String>) {
                 // without padding is a legal identifier, so length is what
                 // separates a pasted key from a kid.
                 if kid.is_empty()
-                    || kid.len() > 64
+                    || kid.len() > 32
                     || !kid.bytes().all(|byte| {
                         byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')
                     })
