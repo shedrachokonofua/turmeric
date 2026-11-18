@@ -176,10 +176,10 @@ mod tests {
         {
             let event = &mut batch.events[0];
             event.event = "$identify".into();
-            event
-                .properties
-                .insert("$anon_distinct_id".into(), json!("anon-0"));
-            event.properties.insert("plan".into(), json!("internal"));
+            event.properties = json!({"plan": "internal", "$anon_distinct_id": "anon-0"})
+                .as_object()
+                .expect("object")
+                .clone();
         }
         let row = event_row(&batch, &batch.events[0], TimeDelta::days(1)).expect("maps");
         let stored: serde_json::Value = serde_json::from_str(&row.person_properties).expect("json");
