@@ -1,6 +1,4 @@
-console.log("bun", Bun.version);
-const sample = "4111 1111";
-console.log("sticky", /\d(?: \d){2}/y.test("1 1 1"));
-const re = new RegExp("\\d(?: \\d){2}", "g");
-console.log("ctor", JSON.stringify([...sample.matchAll(re)].map(m => m[0])));
-console.log("exec", JSON.stringify(re.exec(sample)));
+const re = () => new RegExp("\\d(?: \\d){2}", "g");
+for (const sample of ["1 1 1", "11 1 1", "11 11 1", "111 1 1", "1111 1 1", "1111 1111", "1 1 11", "1 1 111"]) {
+  console.log(JSON.stringify(sample), JSON.stringify([...sample.matchAll(re())].map(m => m[0])));
+}
