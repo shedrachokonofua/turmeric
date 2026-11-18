@@ -568,13 +568,13 @@ async fn clickhouse_sync(
         let kept: BTreeSet<(String, String)> = document
             .retired_descriptors()
             .iter()
-            .filter_map(|descriptor| {
+            .filter(|descriptor| {
                 document
                     .restricted_descriptors(&descriptor.project)
                     .iter()
                     .any(|live| live.user == descriptor.user)
-                    .then(|| (descriptor.project.clone(), descriptor.user.clone()))
             })
+            .map(|descriptor| (descriptor.project.clone(), descriptor.user.clone()))
             .collect();
         let pending = document.retired_descriptors();
         for descriptor in pending {
