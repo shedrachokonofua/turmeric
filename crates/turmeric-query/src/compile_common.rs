@@ -130,30 +130,47 @@ pub fn is_lease_expired(error: &clickhouse::error::Error) -> bool {
     )
 }
 
-/// Runs `query` and returns its rows with ClickHouse's `read_rows` for it.
-/// `wait_end_of_query` makes the server finish the response before it sends
-/// the summary header, so the count is final rather than a partial read. The
-/// count is `None` when the response carried no summary. An error response
-/// never does: the client does not expose its headers. `lease_guarded` removes
-/// the guard's own row from the count; see [`guarded_sql`].
-pub(super) async fn fetch_measured<T>(
+/// Runs `query` and calls `on_row` with each row.
+///
+/// `on_row`'s error stops the read before the next row, including a compact-JSON
+/// budget refusal. One row may still be decoded, because the client yields a
+/// whole row. There is no separate byte cap on the response: a breakdown
+/// dimension is repeated on every bucket row and then stored once, so a wire
+/// cap either rejects a legal result or misses the expanded one. The callback
+/// charges the compact result instead. `lease_guarded` removes the guard's own
+/// row from the count; see [`guarded_sql`].
+pub(super) async fn for_each_row<T, F>(
     query: clickhouse::query::Query,
     lease_guarded: bool,
-) -> Result<(Vec<T>, Option<u64>), clickhouse::error::Error>
+    mut on_row: F,
+) -> Result<Option<u64>, clickhouse::error::Error>
 where
     for<'a> T: clickhouse::Row<Value<'a> = T> + serde::Deserialize<'a>,
+    F: FnMut(T) -> Result<(), clickhouse::error::Error>,
 {
     let mut cursor = query.with_setting("wait_end_of_query", "1").fetch::<T>()?;
-    let mut rows = Vec::new();
     while let Some(row) = cursor.next().await? {
-        rows.push(row);
+        on_row(row)?;
     }
     let read_rows = cursor.summary().and_then(|summary| summary.read_rows());
     let read_rows = match (read_rows, lease_guarded) {
         (Some(count), true) => Some(count.saturating_sub(LEASE_GUARD_ROWS)),
         (count, _) => count,
     };
-    Ok((rows, read_rows))
+    Ok(read_rows)
+}
+
+/// A local refusal: the compact result would exceed the API job cap. The
+/// runner maps this error to `result_too_large` without reading ClickHouse's
+/// text. The message is stable and contains no query or tenant data.
+pub(super) fn result_too_large() -> clickhouse::error::Error {
+    clickhouse::error::Error::Custom("result exceeds the job result cap".to_owned())
+}
+
+/// Whether `error` is [`result_too_large`]. Matched on the custom message this
+/// crate emits, not on a ClickHouse code.
+pub fn is_result_too_large(error: &clickhouse::error::Error) -> bool {
+    matches!(error, clickhouse::error::Error::Custom(message) if message == "result exceeds the job result cap")
 }
 
 /// SQL expressions for adjacent half-open windows in the project timezone.
