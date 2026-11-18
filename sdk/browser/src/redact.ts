@@ -244,12 +244,13 @@ function redactCards(input: string): string {
       if (end <= covered) {
         continue;
       }
-      if (digits.slice(start, start + length).includes(-1)) {
+      const span = digits.slice(start, start + length);
+      if (span.includes(-1) || span.every((at, offset) => offset === 0 || at === span[offset - 1]! + 1)) {
         continue;
       }
       const before = start > 0 ? digits[start - 1]! : -1;
       const after = start + length < digits.length ? digits[start + length]! : -1;
-      if (before !== -1 || after !== -1) {
+      if ((before >= 0 && before + 1 === digits[start]!) || (after >= 0 && digits[start + length - 1]! + 1 === after)) {
         continue;
       }
       let value = "";
