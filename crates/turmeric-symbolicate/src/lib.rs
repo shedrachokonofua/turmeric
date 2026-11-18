@@ -1707,10 +1707,7 @@ mod tests {
         assert_eq!(&*entry.sources[0], "app.js");
         assert!(entry.names.is_empty());
         let original = entry
-            .original(
-                &entry.tokens[0],
-                &mut SymbolicationBudget::new(usize::MAX),
-            )
+            .original(&entry.tokens[0], &mut SymbolicationBudget::new(usize::MAX))
             .expect("mapped");
         assert_eq!(original.source, format!("{}/app.js", "x".repeat(32_768)));
         assert_eq!((original.line, original.column), (1, 1));
@@ -1740,10 +1737,7 @@ mod tests {
             )
             .expect("parses");
             let original = entry
-                .original(
-                    &entry.tokens[0],
-                    &mut SymbolicationBudget::new(usize::MAX),
-                )
+                .original(&entry.tokens[0], &mut SymbolicationBudget::new(usize::MAX))
                 .expect("mapped");
             assert_eq!(original.function.as_deref(), Some("render"));
             originals.push(original);
@@ -1782,10 +1776,7 @@ mod tests {
             .expect("oversized entries still resolve");
         assert!(entry.bytes > DEFAULT_CACHE_BYTES);
         let original = entry
-            .original(
-                &entry.tokens[0],
-                &mut SymbolicationBudget::new(usize::MAX),
-            )
+            .original(&entry.tokens[0], &mut SymbolicationBudget::new(usize::MAX))
             .expect("mapped");
         assert_eq!(original.source, "src/app.js");
     }
