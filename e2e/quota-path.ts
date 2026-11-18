@@ -54,6 +54,13 @@ listen = "127.0.0.1:18083"
 listen = "127.0.0.1:18084"
 `);
 
+// The usage route reads through the project's ClickHouse reader (spec §10), so
+// the API starts on an empty manifest and reloads it after the project's reader
+// is provisioned below.
+const readersPath = resolve(dir, "readers.json");
+writeFileSync(readersPath, '{"projects":{}}\n', { mode: 0o600 });
+process.env.TURMERIC_CLICKHOUSE_READERS = readersPath;
+
 const cli = (...args: string[]) => execFileSync(binary, ["--config", config, ...args], { encoding: "utf8", timeout: 60000 });
 function start(role: string) {
   const fd = openSync(resolve(here, "logs", `quota-path-${role}.log`), "w");
@@ -143,6 +150,16 @@ try {
     },
   });
   const id = made.project.id;
+  const synced = cli("bootstrap", "clickhouse-sync", "--rotate", "--project", ch).split(/^project_id=/m).slice(1);
+  const block = synced[0];
+  assert(block, "project read-only credentials provisioned");
+  const password = block.split("\n").find(line => line.startsWith("clickhouse_password="));
+  assert(password, "missing clickhouse_password");
+  writeFileSync(
+    readersPath,
+    `${JSON.stringify({ projects: { [ch]: { password: password.slice("clickhouse_password=".length) } } })}\n`,
+    { mode: 0o600 },
+  );
   const credential = await http("POST", `/api/v1/projects/${id}/edge-credentials`, platform, 201, { name: "quota" });
   const edgeResponse = await fetch(`${api}/api/v1/edge/config`, {
     headers: { Authorization: `Bearer ${credential.secret}`, "X-Turmeric-Project": id },

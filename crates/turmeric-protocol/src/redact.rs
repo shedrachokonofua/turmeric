@@ -24,6 +24,15 @@ const OAUTH_PARAMS: &[&str] = &[
 static EMAIL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}").expect("email"));
 
+// `%40` is an encoded `@`, which EMAIL cannot match, and urlencoded form
+// bodies reach ingest as their encoded text. The local part takes only escapes
+// that decode to an address character, so an encoded delimiter such as `%2F`
+// stays as written and the body's structure is unchanged.
+static ENCODED_EMAIL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:[A-Za-z0-9._+-]|%[0-9A-Fa-f]{2})+%40[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+        .expect("encoded email")
+});
+
 static JWT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+").expect("jwt")
 });
@@ -59,9 +68,40 @@ pub fn redact_text(input: &str) -> String {
     let json = redact_json_oauth(input);
     let text = redact_oauth_params(&json, true);
     let text = EMAIL.replace_all(&text, "[REDACTED:email]");
+    let text = redact_encoded_emails(&text);
     let text = JWT.replace_all(&text, "[REDACTED:jwt]");
     let text = CARD.replace_all(&text, |caps: &Captures| redact_if_card(&caps[0]));
     DIGITS.replace_all(&text, "[REDACTED:digits]").into_owned()
+}
+
+fn redact_encoded_emails(input: &str) -> std::borrow::Cow<'_, str> {
+    ENCODED_EMAIL.replace_all(input, |caps: &Captures| {
+        let candidate = &caps[0];
+        let at = candidate.rfind("%40").expect("encoded email contains %40");
+        let local = &candidate[..at];
+        let mut start = local.len();
+        while start > 0 {
+            let (token, width) = if start >= 3 && local.as_bytes()[start - 3] == b'%' {
+                (&local[start - 3..start], 3)
+            } else {
+                (&local[start - 1..start], 1)
+            };
+            if !is_address_token(token) {
+                break;
+            }
+            start -= width;
+        }
+        format!("{}[REDACTED:email]", &local[..start])
+    })
+}
+
+fn is_address_token(token: &str) -> bool {
+    let decoded = if token.len() == 3 && token.starts_with('%') {
+        u8::from_str_radix(&token[1..], 16).ok().map(char::from)
+    } else {
+        token.chars().next()
+    };
+    decoded.is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '-'))
 }
 
 /// Strips userinfo, replaces the value of each OAuth parameter in the query and

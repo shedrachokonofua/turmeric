@@ -3,6 +3,7 @@ import { onError } from "./errors.ts";
 import { createDetector, THRESHOLDS, type Fact, type Signal } from "./frustration-logic.ts";
 import { onNavigate } from "./navigation.ts";
 import { onNetwork } from "./network.ts";
+import { redactUrl } from "./redact.ts";
 
 export const STOP_KEY = Symbol.for("turmeric.frustration.stop");
 
@@ -54,7 +55,10 @@ export function installFrustration(options: FrustrationOptions): () => void {
   const pageTotals = new Map<string, { score: number; counts: Record<string, number> }>();
   let pagePath = location.pathname;
   let pageHref = location.href;
-  let pageGroup = pagePath.replace(ID_SEGMENT, "/:id");
+  // The group is a route template, but a path segment can hold an address or a
+  // token the ID template does not collapse; redact after grouping so those
+  // segments become the same stable tokens the events gate writes.
+  let pageGroup = redactUrl(pagePath.replace(ID_SEGMENT, "/:id"));
   let pageClicks = 0;
   let visible = document.visibilityState !== "hidden";
   let visibleStart = now();
@@ -109,6 +113,12 @@ export function installFrustration(options: FrustrationOptions): () => void {
       const totals = totalsFor(key);
       totals.counts[type] = (totals.counts[type] ?? 0) + 1;
       totals.score = Math.min(100, totals.score + Number(signal.properties.$frustration_weight ?? 0));
+    }
+    // Facts carry the raw pathname for route comparison. The queue's
+    // `$current_url` and page URL are event data, so redact them here or a
+    // tokenized path segment bypasses the capture gate.
+    if (typeof signal.properties.$current_url === "string") {
+      signal.properties.$current_url = redactUrl(signal.properties.$current_url);
     }
     options.enqueue(signal.name, signal.properties, {
       pageUrl: absoluteUrl(signal.properties.$current_url),
@@ -249,7 +259,7 @@ export function installFrustration(options: FrustrationOptions): () => void {
     const at = now();
     pagePath = location.pathname;
     pageHref = location.href;
-    pageGroup = pagePath.replace(ID_SEGMENT, "/:id");
+    pageGroup = redactUrl(pagePath.replace(ID_SEGMENT, "/:id"));
     const fact: Fact = { kind: "page", at, path: pagePath, group: pageGroup };
     anchor = fact;
     touch(at);
