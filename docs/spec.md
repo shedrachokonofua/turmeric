@@ -1902,17 +1902,20 @@ no native surface yet; a native descriptor never weakens or widens it.
   keeps the farthest chain and, on a tie, the chain with the earliest entry.
   A repeated label is a step like any other: `[A, B, A, B, A, C]` against
   `[A, B, A, C]` converts on events 3 through 6, and `[A, A, A, B]` against
-  `[A, A, B]` converts on the first three events. The third `A` opens the next
+  `[A, A, B]` converts on the last three events. The third `A` opens the next
   entry; it does not replace the repeated step of the chain that already
   reached it. `[A, B, C, B, D]` against `[A, B, C, D]` stays at `C`, because
   the repeated `B` is not the next event after `C` and `D` does not follow `C`
   either. Virtual-event and action steps use the same predicates, so two
   steps that can match one raw event still take two occurrences.
   A plain ordered funnel and one with exclusions, a held property, a
-  breakdown or conversion timing use the same occurrence assignment, so
-  adding an option never changes which persons converted. The assignment is
-  one running chain per person: each step takes the latest earlier occurrence
-  that extends the previous step inside that chain's own conversion window.
+  breakdown or conversion timing use the same occurrence assignment, so an
+  option does not change which occurrences match; `hold_constant` and an
+  exclusion then cut the winning attempt as described below, and a breakdown
+  or conversion timing only attributes or times the same attempt. The
+  assignment is one running chain per person: each step takes the latest
+  earlier occurrence that extends the previous step inside that chain's own
+  conversion window.
   An occurrence that could fill several positions fills the farthest one it
   can extend, so it never opens or advances an earlier position as well.
   Among chains that reach the same level, the earliest completion wins. Work
@@ -1922,9 +1925,9 @@ no native surface yet; a native descriptor never weakens or widens it.
   event array, one ArrayJoin over the result steps and the result
   Aggregating; it read 28,253 rows in 2.47 s on the debug test build, and
   the square of that history is four hundred million rows. Strict uses the
-  chain walk above for both the plain
-  and the option path. Both modes use one canonical row order, whole second
-  then step index then UUID. Same-second steps convert in step order without
+  chain walk above for both the plain and the option path. Both modes use one
+  canonical row order, whole second then step index then UUID. Same-second
+  steps convert in step order without
   increasing timestamps; an equal-second unrelated event sorts before the
   step matches and so only interrupts a strict chain that was already live.
   Neither mode changes reader settings. `unordered` ignores
