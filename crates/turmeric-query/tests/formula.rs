@@ -386,7 +386,7 @@ fn formula_sql_length_is_bounded() {
             compiled.sql().len()
         ),
         Err(error) => assert!(
-            matches!(error, InsightError::FormulaTooLarge { .. }),
+            matches!(error, InsightError::FormulaTooLarge),
             "unexpected formula error: {error:?}"
         ),
     }
