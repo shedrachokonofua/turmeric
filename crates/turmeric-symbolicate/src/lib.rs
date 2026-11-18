@@ -45,6 +45,13 @@
 //! independently of LRU hits. The next lookup reloads storage; replacement,
 //! deletion and storage failures never reuse an expired map.
 //!
+//! Resolution output is bounded too. A resolved frame retains its source path
+//! and function as owned [`Original`] strings, and the row persists them again
+//! JSON-escaped. The errors worker passes one [`SymbolicationBudget`] shared by
+//! the batch, initialized with [`MAX_SYMBOLICATED_BYTES_PER_BATCH`]; each frame
+//! charges both forms before allocating, and a frame that does not fit, plus
+//! every later frame of the batch, keeps its raw fields with `budget_exhausted`.
+//!
 //! The worker preloads bounded artifact bytes asynchronously through
 //! [`Artifacts::load_map`], implements [`Artifacts::map`] over that snapshot,
 //! and serializes [`SymbolicatedError`] into the error row before INSERT.
@@ -94,6 +101,60 @@ pub const MAX_MAP_TOKENS: usize = 475_000;
 pub const MAX_OWNED_STRING_BYTES: usize = 4 * 1024 * 1024;
 /// Default parsed-cache budget, sized to leave room in the worker's RSS target.
 pub const DEFAULT_CACHE_BYTES: usize = 8 * 1024 * 1024;
+/// Per-batch cap for the owned strings symbolication adds to error rows: each
+/// resolved frame's source path and function name, counted once as the
+/// [`Original`] strings and once as the JSON-escaped text the row persists.
+/// [`Entry::original`] charges both forms before allocating, and
+/// [`Symbolicator::symbolicate`] stops resolving for the rest of the batch
+/// when a frame does not fit. Without it, a 1 MiB errors batch of about 16,000
+/// frames whose map source is near [`MAX_OWNED_STRING_BYTES`] would retain
+/// tens of GiB in the one process-wide symbolicator.
+///
+/// Arithmetic against the worker's ~100 MiB RSS target: spec §8.2's measured
+/// worst case at the map caps is 99.30 MiB, already including the 25.15 MiB
+/// worker baseline, the 8 MiB parsed cache and the 16 MiB body. A batch's
+/// resolved output adds at most this cap, so that worst case stays at
+/// 99.80 MiB; the escaped row copy is charged from the same cap instead of
+/// adding a second copy. No other cap depends on this one, and none changes.
+pub const MAX_SYMBOLICATED_BYTES_PER_BATCH: usize = 512 * 1024;
+
+/// Shared cap for the owned string bytes one errors batch may retain.
+///
+/// [`Symbolicator::symbolicate`] takes one per batch and charges each frame
+/// before it allocates that frame's [`Original`]. A charge that does not fit
+/// spends the rest of the budget: that frame and every later frame of the
+/// batch keep their raw fields with [`Reason::BudgetExhausted`]. The store
+/// creates it with [`MAX_SYMBOLICATED_BYTES_PER_BATCH`].
+#[derive(Debug)]
+pub struct SymbolicationBudget {
+    remaining: usize,
+}
+
+impl SymbolicationBudget {
+    /// Creates a budget of `bytes` owned string bytes.
+    pub const fn new(bytes: usize) -> Self {
+        Self { remaining: bytes }
+    }
+    /// Bytes still available to resolved frames.
+    pub const fn remaining(&self) -> usize {
+        self.remaining
+    }
+    /// Whether a charge has already exhausted the budget.
+    pub const fn spent(&self) -> bool {
+        self.remaining == 0
+    }
+    /// Charges `bytes`; a charge that does not fit spends the rest so the
+    /// batch stops resolving.
+    fn charge(&mut self, bytes: usize) -> bool {
+        if bytes > self.remaining {
+            self.remaining = 0;
+            false
+        } else {
+            self.remaining -= bytes;
+            true
+        }
+    }
+}
 /// Maximum age of parsed maps before reloading shared object storage.
 pub const CACHE_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -146,6 +207,9 @@ pub enum Reason {
     InvalidCoordinates,
     /// The map has no token covering that generated position.
     NoMapping,
+    /// The batch's [`MAX_SYMBOLICATED_BYTES_PER_BATCH`] cannot hold this
+    /// frame's source and function; it and the rest of the batch stay raw.
+    BudgetExhausted,
 }
 
 /// One-based original position and the map's optional symbol name.
@@ -232,19 +296,34 @@ struct Entry {
 }
 
 impl Entry {
-    /// Original position of `token`, resolving the interned tables; `None` when
-    /// the token maps nowhere.
-    fn original(&self, token: &Token) -> Option<Original> {
-        let source = self.sources.get(token.source as usize)?;
-        Some(Original {
+    /// Original position of `token`, charging the owned source and function
+    /// strings, and their escaped row copies, to `budget` before allocating.
+    fn original(
+        &self,
+        token: &Token,
+        budget: &mut SymbolicationBudget,
+    ) -> Result<Original, Reason> {
+        let source = self
+            .sources
+            .get(token.source as usize)
+            .ok_or(Reason::NoMapping)?;
+        let function = self.names.get(token.function as usize);
+        let (source_len, source_json) = match &self.source_root {
+            Some(root) => rooted_storage(root, source),
+            None => (source.len(), json_escaped_len(source)),
+        };
+        let (function_len, function_json) = function
+            .map(|name| (name.len(), json_escaped_len(name)))
+            .unwrap_or((0, 0));
+        if !budget.charge(source_len + source_json + function_len + function_json) {
+            return Err(Reason::BudgetExhausted);
+        }
+        Ok(Original {
             source: match &self.source_root {
                 Some(root) => rooted_source(root, source),
-                None => source.to_string(),
+                None => String::from(&**source),
             },
-            function: self
-                .names
-                .get(token.function as usize)
-                .map(|name| name.to_string()),
+            function: function.map(|name| String::from(&**name)),
             line: token.src_line,
             column: token.src_col,
         })
@@ -257,13 +336,48 @@ impl Entry {
 /// unchanged without copying the root onto every source.
 fn rooted_source(root: &str, source: &str) -> String {
     let root = root.strip_suffix('/').unwrap_or(root);
-    let absolute = !source.is_empty()
-        && (source.starts_with('/') || source.starts_with("http:") || source.starts_with("https:"));
-    if absolute {
-        source.to_owned()
+    if absolute_source(source) {
+        String::from(source)
     } else {
-        format!("{root}/{source}")
+        let mut rooted = String::with_capacity(root.len() + 1 + source.len());
+        rooted.push_str(root);
+        rooted.push('/');
+        rooted.push_str(source);
+        rooted
     }
+}
+
+fn absolute_source(source: &str) -> bool {
+    !source.is_empty()
+        && (source.starts_with('/') || source.starts_with("http:") || source.starts_with("https:"))
+}
+
+/// Raw and JSON-escaped byte lengths of [`rooted_source`]'s output.
+fn rooted_storage(root: &str, source: &str) -> (usize, usize) {
+    let root = root.strip_suffix('/').unwrap_or(root);
+    if absolute_source(source) {
+        (source.len(), json_escaped_len(source))
+    } else {
+        (
+            root.len() + 1 + source.len(),
+            json_escaped_len(root) + 1 + json_escaped_len(source),
+        )
+    }
+}
+
+/// Bytes `serde_json` writes for `value` inside a JSON string: quote and
+/// backslash double, the short control escapes double, other control bytes
+/// become `\u00XX`, and non-ASCII UTF-8 passes through.
+fn json_escaped_len(value: &str) -> usize {
+    value
+        .bytes()
+        .map(|byte| match byte {
+            b'"' | b'\\' => 2,
+            0x08 | 0x09 | 0x0a | 0x0c | 0x0d => 2,
+            0x00..=0x1f => 6,
+            _ => 1,
+        })
+        .sum()
 }
 
 /// Borrowed fields from an error record plus its tenant scope.
@@ -310,10 +424,14 @@ impl Symbolicator {
     /// Symbolicates one error record. Never fails: an unresolved frame keeps
     /// its raw fields plus a `reason`, so the row can always be inserted.
     /// Uncached maps are loaded through [`Artifacts::load_map`] before lookup.
+    /// `budget` is shared by every record of one errors batch; once it is
+    /// spent, the record's frames keep their raw fields with
+    /// [`Reason::BudgetExhausted`].
     pub async fn symbolicate(
         &mut self,
         artifacts: &mut impl Artifacts,
         input: ErrorInput<'_>,
+        budget: &mut SymbolicationBudget,
     ) -> SymbolicatedError {
         let ErrorInput {
             project,
@@ -332,9 +450,12 @@ impl Symbolicator {
                 .as_ref()
                 .zip(page.as_ref())
                 .is_some_and(|(frame, page)| frame.origin() == page.origin());
-            let result = self
-                .resolve(artifacts, project, release, raw, file.as_ref())
-                .await;
+            let result = if budget.spent() {
+                Err(Reason::BudgetExhausted)
+            } else {
+                self.resolve(artifacts, project, release, raw, file.as_ref(), budget)
+                    .await
+            };
             let (original, reason) = match result {
                 Ok(original) => (Some(original), None),
                 Err(reason) => (None, Some(reason)),
@@ -361,6 +482,7 @@ impl Symbolicator {
         release: &str,
         frame: &IngestedStackFrame,
         file: Option<&Url>,
+        budget: &mut SymbolicationBudget,
     ) -> Result<Original, Reason> {
         let (line, column) = frame
             .line
@@ -404,7 +526,7 @@ impl Symbolicator {
             entry.loaded_at = loaded_at;
             entry
         };
-        let original = lookup(&entry, line, column - 1);
+        let original = lookup(&entry, line, column - 1, budget);
         if entry.bytes <= self.budget {
             while entry.bytes > self.budget - self.used {
                 let evicted = self.entries.pop_front().expect("budget holds an entry");
@@ -1224,7 +1346,12 @@ fn interned_bytes(table: &[Arc<str>], capacity: usize) -> usize {
             .sum::<usize>()
 }
 
-fn lookup(entry: &Entry, line: u32, column: u32) -> Result<Original, Reason> {
+fn lookup(
+    entry: &Entry,
+    line: u32,
+    column: u32,
+    budget: &mut SymbolicationBudget,
+) -> Result<Original, Reason> {
     let run = entry.lines.partition_point(|run| run.line <= line);
     let Some(index) = run.checked_sub(1) else {
         return Err(Reason::NoMapping);
@@ -1243,8 +1370,9 @@ fn lookup(entry: &Entry, line: u32, column: u32) -> Result<Original, Reason> {
         .partition_point(|token| token.column <= column)
         .checked_sub(1)
         .and_then(|index| tokens.get(index))
-        .and_then(|token| entry.original(token))
-        .ok_or(Reason::NoMapping)
+        .map_or(Err(Reason::NoMapping), |token| {
+            entry.original(token, budget)
+        })
 }
 
 fn normalize_source(source: &str) -> String {
@@ -1304,7 +1432,8 @@ fn fingerprint(exception_type: &str, message: &str, frames: &[Frame]) -> String 
 mod tests {
     use super::{
         DEFAULT_CACHE_BYTES, Frame, IngestedStackFrame, MAX_MAP_BYTES, MAX_MAP_ELEMENTS,
-        MAX_MAP_TOKENS, MAX_OWNED_STRING_BYTES, Reason, check_map_elements, fingerprint, parse,
+        MAX_MAP_TOKENS, MAX_OWNED_STRING_BYTES, Reason, SymbolicationBudget, check_map_elements,
+        fingerprint, parse,
     };
 
     /// A regular v3 map with `count` mappings on generated line 0, one column
@@ -1578,7 +1707,9 @@ mod tests {
         assert_eq!(entry.sources.len(), 1);
         assert_eq!(&*entry.sources[0], "app.js");
         assert!(entry.names.is_empty());
-        let original = entry.original(&entry.tokens[0]).expect("mapped");
+        let original = entry
+            .original(&entry.tokens[0], &mut SymbolicationBudget::new(usize::MAX))
+            .expect("mapped");
         assert_eq!(original.source, format!("{}/app.js", "x".repeat(32_768)));
         assert_eq!((original.line, original.column), (1, 1));
         assert!(original.function.is_none());
@@ -1606,7 +1737,9 @@ mod tests {
                 &map_with_source_root(root),
             )
             .expect("parses");
-            let original = entry.original(&entry.tokens[0]).expect("mapped");
+            let original = entry
+                .original(&entry.tokens[0], &mut SymbolicationBudget::new(usize::MAX))
+                .expect("mapped");
             assert_eq!(original.function.as_deref(), Some("render"));
             originals.push(original);
         }
@@ -1643,7 +1776,9 @@ mod tests {
         let entry = parse("sourcemaps/p/r/assets/app.js.map".into(), &bytes)
             .expect("oversized entries still resolve");
         assert!(entry.bytes > DEFAULT_CACHE_BYTES);
-        let original = entry.original(&entry.tokens[0]).expect("mapped");
+        let original = entry
+            .original(&entry.tokens[0], &mut SymbolicationBudget::new(usize::MAX))
+            .expect("mapped");
         assert_eq!(original.source, "src/app.js");
     }
 

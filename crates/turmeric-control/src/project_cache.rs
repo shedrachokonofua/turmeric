@@ -15,7 +15,6 @@ pub struct ProjectVerification {
     /// Database project id. Quota admission keys reservations by this id,
     /// never by the token's ClickHouse project string.
     pub id: Uuid,
-    pub timezone: String,
     pub origins: Vec<String>,
     pub keys: BTreeMap<String, Vec<u8>>,
 }
@@ -221,7 +220,6 @@ impl CacheState {
 pub struct ProjectCache {
     control: Control,
     ttl: Duration,
-    permit_timeout: Duration,
     misses: Arc<Semaphore>,
     state: Arc<Mutex<CacheState>>,
 }
@@ -231,7 +229,6 @@ impl Clone for ProjectCache {
         Self {
             control: self.control.clone(),
             ttl: self.ttl,
-            permit_timeout: self.permit_timeout,
             misses: Arc::clone(&self.misses),
             state: Arc::clone(&self.state),
         }
@@ -247,7 +244,6 @@ impl ProjectCache {
         Self {
             control,
             ttl,
-            permit_timeout: PERMIT_TIMEOUT,
             misses: Arc::new(Semaphore::new(MAX_CONCURRENT_MISSES)),
             state: Arc::new(Mutex::new(CacheState::default())),
         }
@@ -297,13 +293,10 @@ impl ProjectCache {
     /// caller that lost the race to another caller's registration joins that
     /// flight instead, so one project never occupies two permits.
     async fn start(&self, project: &str) -> Result<Started> {
-        let permit = tokio::time::timeout(
-            self.permit_timeout,
-            Arc::clone(&self.misses).acquire_owned(),
-        )
-        .await
-        .map_err(|_| Error::Unavailable)?
-        .map_err(|_| Error::Unavailable)?;
+        let permit = tokio::time::timeout(PERMIT_TIMEOUT, Arc::clone(&self.misses).acquire_owned())
+            .await
+            .map_err(|_| Error::Unavailable)?
+            .map_err(|_| Error::Unavailable)?;
         let mut state = self.state();
         // Re-checked under the same lock the insert uses, so two callers that
         // both missed cannot both start a lookup.
@@ -350,7 +343,6 @@ impl ProjectCache {
         };
         let verification = Arc::new(ProjectVerification {
             id,
-            timezone: self.control.settings(id).await?.timezone,
             origins: self.control.origins(id).await?,
             keys: self
                 .control
@@ -392,7 +384,6 @@ mod tests {
     fn verification(id: Uuid) -> Arc<ProjectVerification> {
         Arc::new(ProjectVerification {
             id,
-            timezone: "UTC".into(),
             origins: Vec::new(),
             keys: BTreeMap::new(),
         })
