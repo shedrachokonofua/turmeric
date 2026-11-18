@@ -9,12 +9,13 @@ audit required after the remaining M5 deliverables land.
 - Item: 627 (M4 milestone security audit).
 - Audited commit: `e32d0ec9bd50dae574e413e7232c5a4f0238a243` (`main`, merged
   after the representative ClickHouse project-pruning change).
-- Integrated verification head: `e3032f4c4ee879c3429ad7b603ce61be34b77975`,
-  which merges `origin/main` `61487070` (items 637 and 617) into
-  `cicada/item-627`; this report is a docs-only commit on top. The final
-  merge-request head therefore contains main, and its pipeline is the gate.
-- Fixes on the branch: `528dd06` (F5), `41aaeb9` (F1 text floor), merge
-  `e3032f4`.
+- Integrated head: `cicada/item-627` on top of `origin/main` `61487070`
+  (items 637 and 617). The last code head is `3e0b8b2`; this report is a docs
+  commit on top, so the final merge-request head contains main and its
+  pipeline is the gate.
+- Fixes on the branch: `528dd06` (F5), `59386c2` (F4 and the encoded-email
+  scanner), `41aaeb9` (F1 text floor), `3e0b8b2` (F1 URL scanner regression),
+  merge `e3032f4`.
 - Date: 2026-11-18.
 - Skill: `security-audit` (complete workflow: discovery, hunting, validation
   and reporting, attack classes, coverage ledger), not an abbreviated review.
