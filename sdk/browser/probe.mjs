@@ -1,4 +1,12 @@
-const re = () => new RegExp("\\d(?: \\d){2}", "g");
-for (const sample of ["1 1 1", "11 1 1", "11 11 1", "111 1 1", "1111 1 1", "1111 1111", "1 1 11", "1 1 111"]) {
-  console.log(JSON.stringify(sample), JSON.stringify([...sample.matchAll(re())].map(m => m[0])));
+const samples = ["4111 1111", "11 11 1", "1 1 1 1"];
+const patterns = [
+  "\\d(?: \\d){2}",
+  "\\d(?:[ ]\\d){2}",
+  "(?:\\d ){2}\\d",
+  "\\d(?: [0-9]){2}",
+  "\\d(?: \\d){1,2}",
+];
+for (const source of patterns) {
+  const re = new RegExp(source, "g");
+  console.log(source, samples.map(s => JSON.stringify([...s.matchAll(re)].map(m => m[0]))).join(" | "));
 }
