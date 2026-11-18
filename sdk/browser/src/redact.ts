@@ -25,13 +25,13 @@ const EMAIL = /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2
 // match the Rust floor.
 const EMAIL_ENCODED = /[A-Za-z0-9._%+-]+%40[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
 const JWT = /eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g;
-// Spaces, tabs, hyphens, `+` and `%20` all encode a separator in a form body
-// or query string. Each gap keeps at most three of them, so a long digit
-// string fails after a bounded number of splits instead of re-splitting an
-// open run. `redactCards` then keeps only the 13-19 digit window that passes
-// Luhn. A leading `%20` is its own alternative: `\b` would otherwise start
-// the match inside it, consuming the `2` and shifting the PAN.
-const CARD = /\b\d(?:[ \t+-]|%20){0,3}\d(?:(?:[ \t+-]|%20){0,3}\d){12,}\b/g;
+// A card is a run of digits. The separators a form body puts between groups
+// (space, tab, hyphen, `+`, `%20`) are decided by `redactCards`, not by this
+// pattern: bun's matcher drops a counted repeat of a separator-digit pair
+// once the digits around it grow, which both misses a real PAN and retries a
+// long digit string once per split. The run is at least 13 digits, so a
+// shorter group never reaches the card check.
+const CARD = /\b\d{13,}\b/g;
 const DIGITS = /\d{9,}/g;
 const JSON_FIELD = /("(?:[^"\\]|\\.)*")(\s*:\s*)"(?:[^"\\]|\\.)*"/g;
 
@@ -202,63 +202,78 @@ function isOAuthParam(rawKey: string): boolean {
 // its `2` and `0` are not digits. A run with no valid window is unchanged,
 // and the digit rule still decides a consecutive run.
 function redactCards(input: string): string {
-  return input.replace(CARD, (candidate) => {
-    const positions: number[] = [];
-    for (let index = 0; index < candidate.length; index++) {
-      if (candidate.startsWith("%20", index)) {
-        index += 2;
+  const digits: number[] = [];
+  const separatorBefore: boolean[] = [];
+  let pending = false;
+  let index = 0;
+  while (index < input.length) {
+    if (input.startsWith("%20", index)) {
+      pending = digits.length > 0;
+      index += 3;
+      continue;
+    }
+    const code = input.charCodeAt(index);
+    if (code === 32 || code === 9 || code === 43 || code === 45) {
+      pending = digits.length > 0;
+      index += 1;
+      continue;
+    }
+    if (code >= 48 && code <= 57) {
+      separatorBefore.push(pending);
+      pending = false;
+      digits.push(index);
+    } else {
+      separatorBefore.push(false);
+      pending = false;
+      digits.push(-1);
+    }
+    index += 1;
+  }
+  const windows: Array<[number, number]> = [];
+  let covered = 0;
+  for (let length = Math.min(19, digits.length); length >= 13; length--) {
+    for (let start = 0; start + length <= digits.length; start++) {
+      const begin = digits[start]!;
+      const end = digits[start + length - 1]! + 1;
+      if (end <= covered) {
         continue;
       }
-      const code = candidate.charCodeAt(index);
-      if (code >= 48 && code <= 57) {
-        positions.push(index);
-      }
-    }
-    if (luhnValid(positions.map((index) => candidate[index]).join(""))) {
-      return "[REDACTED:card]";
-    }
-    // `%20` is the separator the pattern matched, so the digit on its other
-    // side belongs to the neighbouring group, not to this window.
-    const digitBefore = (position: number): boolean => {
-      let head = position;
-      while (head >= 3 && candidate.slice(head - 3, head) === "%20") {
-        head -= 3;
-      }
-      if (head === 0) {
-        return false;
-      }
-      const code = candidate.charCodeAt(head - 1);
-      return code >= 48 && code <= 57;
-    };
-    const digitAfter = (end: number): boolean => {
-      let tail = end;
-      while (candidate.startsWith("%20", tail)) {
-        tail += 3;
-      }
-      if (tail >= candidate.length) {
-        return false;
-      }
-      const code = candidate.charCodeAt(tail);
-      return code >= 48 && code <= 57;
-    };
-    for (let length = Math.min(19, positions.length); length >= 13; length--) {
-      for (let start = 0; start + length <= positions.length; start++) {
-        const begin = positions[start]!;
-        const end = positions[start + length - 1]! + 1;
-        if (digitBefore(begin) || digitAfter(end)) {
+      let broken = false;
+      for (let offset = 0; offset < length && !broken; offset++) {
+        const at = digits[start + offset]!;
+        if (at < 0) {
+          broken = true;
           continue;
         }
-        const digits = positions
-          .slice(start, start + length)
-          .map((index) => candidate[index])
-          .join("");
-        if (luhnValid(digits)) {
-          return candidate.slice(0, begin) + "[REDACTED:card]" + candidate.slice(end);
+        if (offset > 0 && !separatorBefore[start + offset]!) {
+          broken = true;
         }
       }
+      if (broken || (start + length < digits.length && !separatorBefore[start + length]!)) {
+        continue;
+      }
+      let value = "";
+      for (let offset = 0; offset < length; offset++) {
+        value += input[digits[start + offset]!]!;
+      }
+      if (luhnValid(value)) {
+        windows.push([begin, end]);
+        covered = end;
+        break;
+      }
     }
-    return candidate;
-  });
+  }
+  if (windows.length === 0) {
+    return input;
+  }
+  let out = "";
+  let cursor = 0;
+  for (const [begin, end] of windows) {
+    out += input.slice(cursor, begin) + "[REDACTED:card]";
+    cursor = end;
+  }
+  return out + input.slice(cursor);
+
 }
 
 function luhnValid(digits: string): boolean {
