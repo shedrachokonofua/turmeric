@@ -510,7 +510,7 @@ async fn bootstrap_restricted_manifest_lifecycle_and_cutover() {
         stale.detail(),
         "the project's restricted read surface is not ready"
     );
-    assert!(state.project_reader(&ch).is_ok());
+    assert!(state.project_reader(ch).is_ok());
     std::fs::write(&manifest, &revised_bytes).unwrap();
 
     // Rotation replaces both the project-reader and restricted passwords and
