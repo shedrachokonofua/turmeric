@@ -703,7 +703,7 @@ impl Drop for LifecycleCleanup {
         }
         let admin = self.admin.clone();
         let project = self.project.clone();
-        let _ = tokio::runtime::Handle::current().block_on(async move {
+        tokio::runtime::Handle::current().block_on(async move {
             for descriptor in surfaces {
                 let _ = deprovision_restricted_descriptor(&admin, &project, &descriptor).await;
                 let _ = release_test_materializations(&admin, &descriptor.user).await;
