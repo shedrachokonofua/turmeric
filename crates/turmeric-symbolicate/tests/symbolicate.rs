@@ -366,7 +366,7 @@ async fn batch_budget_bounds_resolved_output_for_a_near_cap_source() {
         .sum();
     assert_eq!(retained, fit_source.len());
     assert!(retained <= MAX_SYMBOLICATED_BYTES_PER_BATCH);
-    assert_eq!(budget.remaining(), 128);
+    assert_eq!(budget.remaining(), 0, "the second frame spent the rest");
     assert_eq!(
         fitted.frames[0].original.as_ref().unwrap().source.len(),
         fit_source.len()
