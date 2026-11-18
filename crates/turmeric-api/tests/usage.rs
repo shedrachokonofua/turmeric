@@ -269,11 +269,27 @@ async fn usage_is_exact_isolated_and_quota_patch_is_audited() {
     turmeric_store::migrate(&client, &control)
         .await
         .expect("schema");
-    let (state, owner, project_id) = support::project_state(&project, client.clone(), None, None)
-        .await
-        .expect("database");
+    let (mut state, owner, project_id) =
+        support::project_state(&project, client.clone(), None, None)
+            .await
+            .expect("database");
     let control = state.control.clone();
     let details = control.read_project(project_id).await.expect("project");
+    // The usage route reads through the project's ClickHouse reader, so this
+    // test provisions one the way the bootstrap CLI does.
+    let credentials = turmeric_chaccess::ensure_project(&client, &details.project)
+        .await
+        .expect("reader user");
+    let manifest = turmeric_chaccess::ReaderManifest::parse(
+        json!({"projects": {project.clone(): {"password": credentials.password}}})
+            .to_string()
+            .as_bytes(),
+    )
+    .expect("manifest");
+    state.readers = Some(turmeric_chaccess::ReaderFactory::new(
+        clickhouse_url.clone(),
+        manifest,
+    ));
     let foreign = control
         .create_project(
             turmeric_control::NewProject {

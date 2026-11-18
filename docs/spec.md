@@ -264,15 +264,22 @@ per-process cache entry with a 60-second TTL, including negative entries for
 unknown projects. Negative entries live in a separate bounded map, so
 unauthenticated junk lookups cannot evict a cached project; concurrent misses
 for one project share a single-flight lookup that runs to completion even when
-the request that started it disconnects, and concurrent database misses are
-bounded. Each map's expiry index holds one record per live entry, so its
-metadata is at most that map's capacity and does not grow when the same key
-is refreshed or moves between the positive and negative maps. The cache lock
-is taken only for a hit's constant-time read and for an insert or removal's
-logarithmic index update, never
+the request that started it disconnects, and at most eight concurrent database
+misses run at once. Each map's expiry index holds one record per live entry,
+so its metadata is at most that map's capacity and does not grow when the same
+key is refreshed or moves between the positive and negative maps. The cache
+lock is taken only for a hit's constant-time read and for an insert or
+removal's logarithmic index update, never
 across a database round trip, so a stalled lookup cannot delay a cache hit. A
-miss that cannot start within a short timeout returns 503 without delaying
-cache hits. Rotation
+miss that cannot acquire one of those eight permits within 500 ms returns 503
+without delaying cache hits; that timeout bounds permit admission, not the
+database lookup itself, for which no repository-configured deadline exists. A
+successful cold lookup performs three sequential queries — project id, origins
+and signing keys — while an unknown well-formed id performs one, and both
+kinds of miss share the same eight permits. A warm cache entry does not keep
+an entire ingest request off Postgres: quota refresh uses the same control
+pool. These are current boundaries, not a throughput promise and not a fix for
+shared-pool starvation. Rotation
 retains previous keys; explicit revocation deletes an inactive key. New keys,
 revocations, origin edits and newly created projects propagate within 60 seconds
 plus the next lookup's database latency; expired entries are not served on a
@@ -624,6 +631,22 @@ These are local cached accounting guarantees, not distributed strict limits.
 | `virtual_events`, `property_rules`, `lookup_tables`, `endpoint_patterns` | Small ReplacingMergeTree | Retroactive definitions, compiled into queries |
 
 Codecs: ZSTD and `LowCardinality`. Retention: per-row `TTL expire_at`, with an optional cold volume via `TTL … TO VOLUME` if one is available.
+`012_event_properties.sql` adds four stored `DEFAULT` columns on `events`:
+`prop_current_url`, `prop_pathname`, `prop_host` and `prop_event_type`. Each
+is the string value of `$current_url`, `$pathname`, `$host` and `$event_type`,
+or `''` when that JSON value is missing, null or not a string. ClickHouse
+evaluates a `DEFAULT` when an insert omits the column, so the writer keeps
+inserting the JSON object and never names these columns. They are `DEFAULT`
+rather than `MATERIALIZED`: ClickHouse 26.6 moves a predicate on a
+`MATERIALIZED` column into `PREWHERE` and then evaluates the column as its
+default, dropping rows the same predicate matches in `WHERE`, and a
+provisioned reader is `readonly` so it cannot disable that move. `ADD COLUMN`
+gives existing parts the default expression, and the migration's
+`MATERIALIZE COLUMN` (`mutations_sync = 2`) stores those values before the
+version is recorded. The pass adds columns only; it does not drop or rewrite
+destructively, and a fresh table needs no second rewrite. The compiler's
+substitution of these columns is specified in §11.
+
 
 Schema migrations are embedded in `turmeric-store` and applied in version
 order. `turmeric migrate`, the Helm pre-install/pre-upgrade job and
@@ -696,7 +719,12 @@ The errors worker symbolicates each record before INSERT. `fingerprint` is
 (raw frame, `in_app`, original location, and `reason` when unresolved). There
 is no later UPDATE. A missing map, invalid map, oversized map or storage
 failure keeps the raw frame with that reason and the fallback fingerprint;
-the batch is still inserted and acked. One bounded symbolicator (8 MiB parsed
+the batch is still inserted and acked. One 512 KiB budget
+(`MAX_SYMBOLICATED_BYTES_PER_BATCH`) bounds the source and function strings a
+whole errors batch retains, counted both as the `Original` strings and as
+their escaped row copies; a frame that does not fit, and every later frame of
+the batch, keeps its raw fields with `budget_exhausted`. §8.2 records the
+cap's RSS arithmetic. One bounded symbolicator (8 MiB parsed
 cache) is shared by the worker and reads `[object_storage]`; with no object
 storage every frame is `missing_map`. `ErrorRecord.count` stays one row.
 The ingest contract carries no error trace ID or vital page URL/release; those
@@ -828,6 +856,19 @@ an unreferenced source or name is never copied. A map's nonempty `sourceRoot`
 is retained once and joined onto those sources when a frame resolves, so
 original paths and their fingerprints keep the root. Oversized entries are used
 once, not cached.
+
+Resolution output is bounded separately from the map body. A resolved frame
+copies its source path and function into an owned `Original`, and the row
+persists them again JSON-escaped. One errors batch shares
+`MAX_SYMBOLICATED_BYTES_PER_BATCH` = 512 KiB across all of its records; each
+frame charges both copies before allocating, and a frame that does not fit,
+plus every later frame of the batch, stays raw with `budget_exhausted`. A
+1 MiB batch of about 16,000 frames whose map source is near
+`MAX_OWNED_STRING_BYTES` would otherwise retain about 64 GiB in the one
+process-wide symbolicator. At the measured map-cap peak of 99.30 MiB, the
+batch adds at most 0.5 MiB, keeping the worst case at 99.80 MiB. No map,
+cache or role RSS cap changes.
+
 A stored build artifact may supply `sourceMappingURL`; only its local
 project/release key is read. Metrics: `turmeric.symbolicate.cache`
 (`result=hit|miss`) and `turmeric.symbolicate.duration` (seconds); no tenant
@@ -1473,8 +1514,9 @@ Top-level `remote_config` overrides the settings document's remote config.
 `settings.timezone` is an IANA timezone name validated against chrono-tz, default
 `UTC` for new and migrated projects. Creation and audited PATCH accept it in
 the settings document (for example `{"settings":{"timezone":"Europe/Berlin"}}`);
-GET exposes it in `settings`, and the bounded project cache includes it for
-query bucketing. Unknown zones return a 400 RFC 9457 problem response. The
+GET exposes it in `settings`; query submission and the query runner read the
+project's settings row directly when they bucket query time, not the ingest
+project cache. Unknown zones return a 400 RFC 9457 problem response. The
 `project.update` audit details record the supplied timezone. This setting does
 not change quota or usage days, which remain UTC (§7).
 
@@ -1628,6 +1670,25 @@ no native surface yet; a native descriptor never weakens or widens it.
 - **Insight spec** (`spec/insight.schema.json`, versioned): the contract for every chart type. The UI edits specs, OpenTofu stores them, MCP agents fill them in, alerts and scouts evaluate them. v1 lives in `turmeric-query` as a tagged `insight.kind` of `trends`, `funnels`, `retention`, `paths`, `stickiness` or `lifecycle` (the §12 chart kinds; correlation and the other rows are not this document). Common fields are `version` (1), `date_range` (`absolute` or `relative`), `interval`, typed `filters` (operator plus typed values; the values are data and are never SQL), `filter_test_accounts`, `bots` (`include`, `exclude`, `only`), optional `sampling.factor` in `(0, 1]`, and optional top-N `limit` whose remainder bucket is the literal `other`. `validate` rejects a document that cannot mean a query: unknown version, a range that does not move forward or is empty, an interval finer than 1000 buckets, a formula that names a missing series letter or is not arithmetic over the series, a funnel with fewer than two steps or an exclusion outside them, retention brackets that are not strictly ascending, a path with no anchor for its direction, and a path-cleaning alias whose `\1`..`\9` names a group the pattern does not define. Failures are [`InsightError`](../crates/turmeric-query/src/error.rs), mapped to an RFC 9457 problem (`urn:turmeric:insight:<code>`, status 400) whose schema is `$defs/InsightProblem` in the same file. `spec/examples/insight-*.json` is one valid document per kind. The schema is generated from the types and fails CI when stale (`UPDATE_SPEC=1 cargo test -p turmeric-query insight_schema_is_current` rewrites it). This crate does not compile SQL.
   Trend formulas accept series letters (`A` through `Z`), decimal literals (`12`, `1.25`, `.25`), binary `+ - * /`, unary signs and nonempty parenthesized expressions. Whitespace separates tokens; implicit multiplication, exponent notation and trailing decimal points are not accepted. Validation checks complete operand/operator syntax without evaluating the expression.
 - **`turmeric-query`** compiles a spec to ClickHouse SQL. It adds the project guard, resolves identity via `dictGet`, expands virtual events, property rules and lookup tables, applies the bot taxonomy, buckets in the project's timezone, uses `windowFunnel` / `retention` / `sequenceMatch`, applies top-N with "other", substitutes materialized columns, and applies opt-in sampling with extrapolation (labelled in the UI). Compilation is not part of the spec contract above.
+  Materialized substitution is one compiler-owned convention. An exact raw
+  event read of `$current_url`, `$pathname`, `$host` or `$event_type` uses
+  the matching `prop_*` column (§8.1) for the string extraction. Presence,
+  JSON type and every non-string comparison still read `properties`, so a
+  missing key, an explicit null, an empty string and a wrong JSON type stay
+  distinct: the stored `''` is not presence. Arbitrary keys stay
+  `JSONExtract`. Person snapshots and `derived:<name>` read their own JSON
+  even when the key text matches an allowlisted event key, so they never see
+  the physical column. A person filter's snapshot is aliased to `properties`,
+  so the accessor follows the filter source and substitutes only an event read.
+  A request cannot name a column or supply SQL.
+  The guarded events leaf projects the four columns explicitly. A sampled
+  wrapper's `SELECT *` and a derived `base.*` keep only columns the inner
+  select projected. A restricted surface does not contain the columns: its
+  compiler reads the surface view's sanitized `properties` and must not name
+  a physical alias, including one that would bypass a hidden logical key.
+  Row policies on `turmeric.events` may use the stored column, because that
+  table carries it and the policy is evaluated before the surface mask.
+
   Sampling is opt-in and lives on the shared guarded event source, so every
   compiled kind uses it and Paths will when it compiles. Absence and
   `sampling.factor = 1` are exact: no predicate and no sampling metadata.
@@ -2392,6 +2453,13 @@ Contracts shared across languages, each with a CI drift check: the wire schema (
 | SDK | Gzipped core size cap in CI (recorder lazy-loaded) |
 | Storage | Bytes per 1,000 sessions at defaults (events, network, replay, before and after asset dedupe) |
 | Query | p95 per insight type on a reference dataset |
+
+Worker symbolication output is also capped: one errors batch retains at most
+512 KiB of source and function strings (`MAX_SYMBOLICATED_BYTES_PER_BATCH` in
+`turmeric-symbolicate`), counted across the `Original` strings and their
+escaped row copies. A frame that does not fit, and every later frame of the
+batch, stays raw with `budget_exhausted`. This is a fixed cap, not a target;
+it does not raise the ~100 MiB per-role RSS budget or any map cap in §8.2.
 
 Benchmark against PostHog Cloud on the same app with seeded bugs (dead button, slow query, third-party long task, hydration mismatch). Measure setup steps and app code lines, signal coverage per session, time to root cause, funnel/retention/lifecycle agreement (including offline and multi-device sessions), footprint, and query p95.
 

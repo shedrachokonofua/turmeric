@@ -35,5 +35,7 @@ fn property_ref(source: FilterSource, key: &str) -> Result<(&'static str, &str),
 
 fn predicate(filter: &PropertyFilter, parameters: &mut Vec<(String, Parameter)>) -> Result<String, InsightError> {
     let (json, name) = property_ref(filter.source, &filter.key)?;
-    predicate_on(json, name, filter, &mut |value| bind(parameters, value))
+    predicate_on(json, name, filter, filter.source, &mut |value| {
+        bind(parameters, value)
+    })
 }

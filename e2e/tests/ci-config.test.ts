@@ -35,10 +35,10 @@ test("e2e retains benchmark results and diagnostic artifacts on success and fail
 test("CI image and services provide pinned Postgres 17", () => {
   const digest = "sha256:858bb5e98eed02eb8cafbcdc007f9a65d1b613972028944a8ec2133ccaf80d27";
   expect(docker).toContain(`COPY --from=docker.io/library/postgres:17-bookworm@${digest}`);
-  expect(docker).toContain("&& postgres --version");
-  expect(docker).toContain("&& initdb --version");
+  expect(docker).toContain("postgres --version;");
+  expect(docker).toContain("initdb --version;");
   expect(docker).toContain("/usr/share/postgresql /usr/share/postgresql");
-  expect(docker).toContain("&& test -f /usr/share/postgresql/17/postgresql.conf.sample");
+  expect(docker).toContain("test -f /usr/share/postgresql/17/postgresql.conf.sample;");
   expect(docker).toContain("--uid 10001 --user-group --home-dir /workspace/home --no-create-home --shell /bin/sh sandbox");
   expect(docker).toContain("&& getent passwd 10001");
 
@@ -64,9 +64,9 @@ test("CI image installs pinned Go, xcaddy and Helm toolchain", () => {
   expect(docker).toContain("GOBIN=/usr/local/bin");
   expect(docker).toContain("go install github.com/caddyserver/xcaddy/cmd/xcaddy@v0.4.7");
   expect(docker).toMatch(/COPY --from=docker.io\/alpine\/helm:4\.3\.0@sha256:a6cf54599ccb99d90cf0712b30f03fdb3cab062e6b94e0418cc4db7e8a1464b2\s+\/usr\/bin\/helm \/usr\/local\/bin\/helm/);
-  expect(docker).toContain("&& go version");
-  expect(docker).toContain("&& xcaddy version");
-  expect(docker).toContain("&& helm version");
+  expect(docker).toContain("go version;");
+  expect(docker).toContain("xcaddy version;");
+  expect(docker).toContain("helm version");
   expect(docker).toContain("ARG MINIO_VERSION=RELEASE.2025-09-07T16-13-09Z");
   expect(docker).toContain(
     "ARG MINIO_SHA256=7c5bd8512c6e966455b1d198209358b2d191c77a83ab377c4073281065fb855f",
@@ -82,8 +82,17 @@ test("CI image installs pinned Go, xcaddy and Helm toolchain", () => {
     "https://github.com/minio/mc/releases/download/${MC_VERSION}/mc.linux-amd64.${MC_VERSION}",
   );
   expect(docker).toContain("sha256sum -c -");
-  expect(docker).toContain("&& minio --version");
-  expect(docker).toContain("&& mc --version");
+  expect(docker).toContain("minio --version;");
+  expect(docker).toContain("mc --version;");
+  // The Bun toolchain is checksum-pinned and never executed from an unbound URL.
+  expect(docker).toContain("ARG BUN_VERSION=1.3.14");
+  expect(docker).toContain(
+    "ARG BUN_SHA256_X64=951ee2aee855f08595aeec6225226a298d3fea83a3dcd6465c09cbccdf7e848f",
+  );
+  expect(docker).toContain(
+    "https://github.com/oven-sh/bun/releases/download/bun-v${BUN_VERSION}/bun-linux-${bun_arch}.zip",
+  );
+  expect(docker).not.toContain("bun.sh/install");
 });
 
 test("CI image provisions the toolchain rust-toolchain.toml selects, offline", () => {
@@ -141,7 +150,7 @@ test("CI image installs pinned node and matching Chromium after Bun", () => {
   expect(docker).toContain("ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright");
   const install = `bunx playwright@${version} install --with-deps chromium`;
   expect(docker).toContain(install);
-  expect(docker.indexOf(install)).toBeGreaterThan(docker.indexOf("&& bun --version"));
+  expect(docker.indexOf(install)).toBeGreaterThan(docker.indexOf("install -m 755"));
 });
 
 
