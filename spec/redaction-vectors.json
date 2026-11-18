@@ -67,7 +67,8 @@
     {"input": {"Cookie": "sid=abc", "Set-Cookie": "sid=abc", "Proxy-Authorization": "Basic abc", "X-Api-Key": "k"}, "output": {"Cookie": "[REDACTED:header]", "Proxy-Authorization": "[REDACTED:header]", "Set-Cookie": "[REDACTED:header]", "X-Api-Key": "[REDACTED:header]"}},
     {"input": {"X-Access-Token": "t", "X-Client-Secret": "s", "X-Session-Id": "1"}, "output": {"X-Access-Token": "[REDACTED:header]", "X-Client-Secret": "[REDACTED:header]", "X-Session-Id": "[REDACTED:header]"}},
     {"input": {"x-request-id": "abc", "Accept": "text/html"}, "output": {"Accept": "text/html", "x-request-id": "abc"}},
-    {"input": {"X-Token": "[REDACTED:header]"}, "output": {"X-Token": "[REDACTED:header]"}}
+    {"input": {"X-Token": "[REDACTED:header]"}, "output": {"X-Token": "[REDACTED:header]"}},
+    {"input": {"X-User-Email": "ada@example.com", "Accept": "text/html"}, "output": {"Accept": "text/html", "X-User-Email": "[REDACTED:email]"}}
   ],
   "body": [
     {"input": "{\"access_token\":\"opaque-secret\",\"refresh_token\":\"refresh-secret\"}", "output": "{\"access_token\":\"[REDACTED:oauth]\",\"refresh_token\":\"[REDACTED:oauth]\"}"},
