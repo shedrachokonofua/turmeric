@@ -184,11 +184,11 @@ impl Runner {
         project: &turmeric_control::Project,
     ) -> anyhow::Result<()> {
         let ch = project.ch_project_id.as_str();
-        if lease.phase == ErasurePhase::ReplayKeys || lease.resolved_ids.is_empty() {
-            if !self.resolve_and_shred(lease, ch).await? {
-                self.release_lease(lease).await?;
-                return Ok(());
-            }
+        if (lease.phase == ErasurePhase::ReplayKeys || lease.resolved_ids.is_empty())
+            && !self.resolve_and_shred(lease, ch).await?
+        {
+            self.release_lease(lease).await?;
+            return Ok(());
         }
         if Utc::now() < lease.delete_after {
             // Replay keys are already gone. Release the lease but keep phase
