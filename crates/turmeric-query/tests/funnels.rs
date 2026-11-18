@@ -2645,7 +2645,7 @@ async fn real_clickhouse_strict_nested_window_and_history() {
     );
     let compiled = compile(&history, context(&heavy_project)).unwrap();
     let measured = compiled
-        .execute_measured(&heavy_reader, None, None, None)
+        .execute_measured(&heavy_reader, None, None, None, None)
         .await
         .unwrap();
     let QueryResult::Funnels(result) = measured.result else {
@@ -3881,7 +3881,7 @@ async fn real_clickhouse_ordered_repeated_and_overlapping_steps() {
     let heavy = insight(&["A", "B", "A"], "ordered", 1, "minute", SINCE, UNTIL);
     let compiled = compile(&heavy, context(&project)).unwrap();
     let measured = compiled
-        .execute_measured(&reader, None, None, None)
+        .execute_measured(&reader, None, None, None, None)
         .await
         .unwrap();
     let QueryResult::Funnels(heavy_result) = measured.result else {
