@@ -1149,14 +1149,14 @@ async fn a_real_late_ingest_misses_the_live_entry_before_its_ttl() {
         }],
     };
     let js = async_nats::jetstream::new(async_nats::connect(&world.nats_url).await.expect("nats"));
-    turmeric_ingest::stream::ensure_stream(
-        &js,
-        &turmeric_ingest::stream::StreamSettings {
-            replicas: 1,
-            duplicate_window: std::time::Duration::from_secs(120),
-            max_age: std::time::Duration::from_secs(3600),
-        },
-    )
+    // The pipeline's ingest role creates the stream in production; this test
+    // publishes and stores directly, so it creates the same name and subject
+    // space itself.
+    js.get_or_create_stream(async_nats::jetstream::stream::Config {
+        name: turmeric_protocol::STREAM_NAME.to_owned(),
+        subjects: vec!["turmeric.ingest.>".to_owned()],
+        ..Default::default()
+    })
     .await
     .expect("the ingest stream exists");
     let subject =
@@ -1398,7 +1398,11 @@ async fn the_native_query_cache_is_reused_by_a_second_connection() {
         5,
         "the first run stores the entry"
     );
-    assert_eq!(entries(tag.clone()).await, 1, "the entry is stored under the tag");
+    assert_eq!(
+        entries(tag.clone()).await,
+        1,
+        "the entry is stored under the tag"
+    );
     assert_eq!(
         run(tag.clone(), 5).await,
         5,
