@@ -2277,9 +2277,12 @@ no native surface yet; a native descriptor never weakens or widens it.
   sampling marks that source rather than replacing it, so the filter's column
   is still there. A person filter's profile is the unsampled leaf: sampling it
   would drop one actor's events before the completeness check saw them. The
-  page scan itself is read once. It carries each row's sampling decision, a
-  window over that scan flags a session any dropped actor touches, and the
-  filters then run over the flagged rows. A path is one sequence per session,
+  page scan itself is read once. It carries each row's sampling decision and
+  its insight-filter match as data; the completeness window runs over the
+  scan's unfiltered step rows and flags a session any dropped actor touches,
+  and only after that decision are both matches applied, so a person filter
+  cannot remove a dropped actor's rows before the window has seen them. A
+  path is one sequence per session,
   so the sample keeps a session only when every actor in it is kept: dropping
   one actor's events would remove an intermediate step and invent the edge
   across it. Session counts are not additive over actors, so the node, edge

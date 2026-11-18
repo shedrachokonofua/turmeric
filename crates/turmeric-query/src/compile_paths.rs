@@ -17,9 +17,11 @@
 // Sampling, when requested, marks the event source the query already reads,
 // derived properties included, with each row's decision. A window over that one
 // scan flags a session any dropped actor touches, and the steps keep the rest.
-// The flag is computed before the filters: a person or derived filter can drop
-// one actor's events, and the window has to have seen that actor. A person
-// filter's own profile stays the unsampled leaf, for the same reason. Session
+// The flag is computed over the scan's unfiltered step rows: the insight
+// filters ride the same scan as a per-row match column and apply only after
+// the flag, so a person or derived filter cannot drop one actor's events
+// before the window has seen them. A person filter's own profile stays the
+// unsampled leaf, for the same reason. Session
 // counts are not additive over actors (one session can span several), so the
 // counts stay the sample's own counts and are not divided by the factor.
 
@@ -468,21 +470,32 @@ fn compile_paths(
     } else {
         ""
     };
-    // The completeness window runs before the filters. A person filter, or a
-    // filter on a derived property, can drop one actor's events, and the
-    // window has to have seen that actor to keep the session out. The filters
-    // then run over the flagged rows, so the scan is still read once. An exact
-    // query has no flag, and its WHERE stays on the inner scan, as before.
+    // The insight filters are data in a sampled path, not a WHERE clause:
+    // the completeness window has to see every step row of the session —
+    // including rows of an actor a person filter would remove — or a mixed
+    // session looks complete and its path closes across the dropped actor's
+    // steps. The predicate keeps its own unsampled profile leaf; only its
+    // placement moves. An exact query has no completeness window, so its
+    // filters stay in the scan's WHERE and its statement is unchanged.
+    let (scan_filters, filter_column) = if sampled {
+        let predicate = filters
+            .strip_prefix(" AND ")
+            .map(str::to_owned)
+            .unwrap_or_else(|| "1".to_owned());
+        (String::new(), format!(", ({predicate}) AS filter_match"))
+    } else {
+        (filters, String::new())
+    };
     let (flagged, complete) = if sampled {
         (
-            format!("(SELECT {counted}session_id, ts, uuid, event, page_path, page_base{decision} FROM ("),
-            ") WHERE session_kept = 1".to_owned(),
+            format!("(SELECT {counted}session_id, ts, uuid, event, page_path, page_base, filter_match{decision} FROM ("),
+            ") WHERE session_kept = 1 AND filter_match = 1".to_owned(),
         )
     } else {
         ("(".to_owned(), String::new())
     };
     let pages = format!(
-        "SELECT session_id, ts, uuid, event, page_path, page_base{decision} FROM (SELECT session_id, ts, uuid, event, page_path, page_base{decision}, row_number() OVER (PARTITION BY session_id ORDER BY ts, uuid) AS step_seq FROM {flagged}SELECT session_id, ts, uuid, event, JSONExtractString(properties, '$pathname') AS page_path, {base} AS page_base{decision} FROM {scan} WHERE ts >= {since} AND ts < {until} AND session_id != '' AND (event != '$pageview' OR JSONType(properties, '$pathname') = 'String'){filters}{input_guard}){complete}) WHERE step_seq <= {steps_cap} OR throwIf(step_seq > {steps_cap}, 'a session has more than 1000 steps in the window; narrow the date range or add filters') = 1"
+        "SELECT session_id, ts, uuid, event, page_path, page_base{decision} FROM (SELECT session_id, ts, uuid, event, page_path, page_base{decision}, row_number() OVER (PARTITION BY session_id ORDER BY ts, uuid) AS step_seq FROM {flagged}SELECT session_id, ts, uuid, event, JSONExtractString(properties, '$pathname') AS page_path, {base} AS page_base{decision}{filter_column} FROM {scan} WHERE ts >= {since} AND ts < {until} AND session_id != '' AND (event != '$pageview' OR JSONType(properties, '$pathname') = 'String'){scan_filters}{input_guard}){complete}) WHERE step_seq <= {steps_cap} OR throwIf(step_seq > {steps_cap}, 'a session has more than 1000 steps in the window; narrow the date range or add filters') = 1"
     );
     let steps = format!(
         "SELECT session_id, ts, uuid, if(event = '$pageview', {label}, event) AS step_label, if({anchor}, 1, 0) AS anchor_flag, {stop_flag} AS stop_flag FROM (\n{pages}\n)"

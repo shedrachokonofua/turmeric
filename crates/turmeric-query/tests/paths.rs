@@ -639,6 +639,14 @@ fn a_sampled_path_keeps_its_derived_filter_and_reads_the_window_once() {
         sql.contains("derived_properties"),
         "the derived column survives sampling"
     );
+    assert!(
+        sql.contains("AS filter_match"),
+        "a sampled path computes its insight filters as data in the scan"
+    );
+    assert!(
+        sql.contains("WHERE session_kept = 1 AND filter_match = 1"),
+        "the completeness window decides before any filter is applied"
+    );
     assert_eq!(
         sql.matches("FROM turmeric.events").count(),
         1,
@@ -1958,4 +1966,145 @@ async fn sampled_paths_keep_a_mixed_session_whole_and_do_not_scale() {
     // Project B's session never reaches A's reader.
     let leaked = run(&sampled, &other, &reader).await;
     assert!(leaked.nodes.is_empty(), "A's reader saw project B");
+}
+
+/// A person filter matching only the kept actor must not hide the dropped
+/// actor from the completeness window: the filter rides the page scan as a
+/// per-row match and applies only after the window has flagged the session,
+/// so the mixed session stays excluded instead of closing across the gap.
+/// Unsampled, the same filter shapes the steps and the `/a -> /c` edge
+/// exists, proving the exclusion is the completeness rule, not the filter
+/// emptying the window.
+#[tokio::test]
+async fn a_person_filter_cannot_hide_a_dropped_actor_from_the_completeness_window() {
+    let clickhouse_url = match std::env::var("TURMERIC_CLICKHOUSE_URL") {
+        Ok(value) => value,
+        Err(_) if std::env::var("TURMERIC_REQUIRE_SERVICES").as_deref() == Ok("1") => {
+            panic!("ClickHouse required")
+        }
+        Err(_) => return,
+    };
+    let _services = SERVICES.lock().await;
+    let admin = turmeric_store::client(&clickhouse_url, "default", "");
+    let Some(control) = support::migration_control().await else {
+        return;
+    };
+    turmeric_store::migrate(&admin, &control).await.unwrap();
+
+    // The project id salts the sample. Choose one that keeps `alpha` and
+    // drops `beta`, so `shared` is mixed exactly when the completeness
+    // check runs.
+    let factor = 0.25_f64;
+    let kept_slots = (factor * 1_000_000.0).round() as u64;
+    #[derive(clickhouse::Row, serde::Deserialize)]
+    struct Actor {
+        actor: String,
+    }
+    let mut found = None;
+    for _ in 0..64 {
+        let (candidate, candidate_reader) =
+            provision(&admin, &clickhouse_url, "paths-person").await;
+        let kept: std::collections::BTreeSet<String> = admin
+            .query(
+                "SELECT actor FROM (SELECT arrayJoin(['alpha', 'beta']) AS actor) \
+                 WHERE cityHash64({project:String}, actor) % 1000000 < {sample_kept:UInt64}",
+            )
+            .with_setting("param_project", &candidate)
+            .with_setting("param_sample_kept", kept_slots.to_string())
+            .fetch_all::<Actor>()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.actor)
+            .collect();
+        if kept.contains("alpha") && !kept.contains("beta") {
+            found = Some((candidate, candidate_reader));
+            break;
+        }
+    }
+    let (project, reader) = found.expect("no project salt kept alpha while dropping beta");
+
+    // `one` is alpha alone. `shared` puts beta's `/b` between alpha's `/a`
+    // and `/c`. Only alpha carries the person property the filter matches.
+    fn page_as(
+        project: &str,
+        session: &str,
+        uuid: u128,
+        person: &str,
+        plan: bool,
+        path: &str,
+        offset: i64,
+    ) -> Seed {
+        let mut row = page(project, session, uuid, path, offset);
+        row.distinct_id = person.to_owned();
+        if plan {
+            row.person_properties = r#"{"plan":"paid"}"#.to_owned();
+        }
+        row
+    }
+    let rows = vec![
+        page_as(&project, "one", 1, "alpha", true, "/a", 0),
+        page_as(&project, "one", 2, "alpha", true, "/b", 10),
+        page_as(&project, "one", 3, "alpha", true, "/c", 20),
+        page_as(&project, "shared", 4, "alpha", true, "/a", 0),
+        page_as(&project, "shared", 5, "beta", false, "/b", 10),
+        page_as(&project, "shared", 6, "alpha", true, "/c", 20),
+    ];
+    seed(&admin, &rows).await;
+
+    let plan_filter = json!([
+        {"source": "person", "key": "plan", "operator": "is", "values": [{"type": "string", "value": "paid"}]}
+    ]);
+    let mut sampled = insight(forward(url("/a"), 2), plan_filter.clone());
+    sampled.sampling = Some(turmeric_query::Sampling { factor });
+    let result = run(&sampled, &project, &reader).await;
+    let estimate = result
+        .sampling
+        .clone()
+        .expect("a sampled path carries its estimate");
+    assert_eq!(estimate.kept_slots, kept_slots);
+    assert_eq!(
+        result,
+        PathsResult {
+            nodes: vec![
+                node(0, "/a", 1, 0),
+                node(1, "/b", 1, 0),
+                node(2, "/c", 1, 1),
+            ],
+            edges: vec![edge((0, "/a"), (1, "/b"), 1), edge((1, "/b"), (2, "/c"), 1)],
+            sampling: result.sampling.clone(),
+        }
+    );
+    assert!(
+        !result
+            .edges
+            .iter()
+            .any(|edge| edge.source.label == "/a" && edge.target.label == "/c"),
+        "the mixed session must stay excluded under a person filter matching only the kept actor"
+    );
+
+    // The same filter without sampling shapes the steps instead: `shared`
+    // keeps alpha's `/a` and `/c`, loses beta's `/b`, and the `/a -> /c`
+    // edge exists.
+    let mut exact = insight(forward(url("/a"), 2), plan_filter);
+    exact.sampling = Some(turmeric_query::Sampling { factor: 1.0 });
+    let exact_result = run(&exact, &project, &reader).await;
+    assert!(exact_result.sampling.is_none(), "factor 1 is exact");
+    assert_eq!(
+        exact_result,
+        PathsResult {
+            nodes: vec![
+                node(0, "/a", 2, 0),
+                node(1, "/b", 1, 0),
+                node(1, "/c", 1, 1),
+                node(2, "/c", 1, 1),
+            ],
+            edges: vec![
+                edge((0, "/a"), (1, "/b"), 1),
+                edge((0, "/a"), (1, "/c"), 1),
+                edge((1, "/b"), (2, "/c"), 1),
+            ],
+            sampling: None,
+        }
+    );
 }
