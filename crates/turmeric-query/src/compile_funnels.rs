@@ -22,7 +22,6 @@
 // the current event is how many of those latest timestamps still satisfy
 // `t + window > step_ts + 1` (docs/spec.md §11).
 
-
 /// Most step entries one funnel result may hold: dimensions times steps. The
 /// query asks ClickHouse for one row past this, and the executor refuses a
 /// larger breakdown before expanding it. A top-N `limit` folds the remainder.
@@ -606,7 +605,15 @@ fn fast_sql(
             // The same occurrence assignment as the option path, aggregated
             // without locating timestamps. One chain of running positions is
             // linear in the person's events.
-            let input = ScanInput { identity, source, since, until, filters, held: None, event_dimension: None };
+            let input = ScanInput {
+                identity,
+                source,
+                since,
+                until,
+                filters,
+                held: None,
+                event_dimension: None,
+            };
             let rows = ordered_scan(steps, &[], &input);
             let assigned = ordered_levels(steps.len(), &rows);
             format!(
@@ -764,7 +771,11 @@ struct ScanInput<'a> {
 /// Ordered scan of the rows that can change a chain. `step_idx` is the
 /// earliest matching step, the equal-time order shared with strict. An
 /// overlapping row still has one occurrence identity: its UUID.
-fn ordered_scan(steps: &[StepQuery], exclusions: &[ExclusionQuery], input: &ScanInput<'_>) -> String {
+fn ordered_scan(
+    steps: &[StepQuery],
+    exclusions: &[ExclusionQuery],
+    input: &ScanInput<'_>,
+) -> String {
     let ScanInput {
         identity,
         source,
@@ -1157,7 +1168,6 @@ fn exclusion_columns(exclusions: &[ExclusionQuery]) -> String {
 fn exclusion_tail(exclusions: &[ExclusionQuery]) -> String {
     (0..exclusions.len()).map(|_| ", 0").collect()
 }
-
 
 /// Open chains are parallel arrays, at most one per step. A later event
 /// extends the earliest chain it follows immediately, inside that chain's
