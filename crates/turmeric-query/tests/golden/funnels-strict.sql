@@ -11,7 +11,7 @@ FROM (
 SELECT *, row_number() OVER (PARTITION BY person ORDER BY step_ts, step_idx, uuid) AS ordinal
 FROM (
 SELECT dictGetOrDefault('turmeric.person_identity_project-a', 'person_id', tuple(distinct_id), distinct_id) AS person, toUInt64(toUnixTimestamp(toDateTime(ts))) AS step_ts, uuid, (event = {p1:String}) AS m1, (event = {p2:String}) AS m2, (event = {p3:String}) AS m3, if(m1, 1, if(m2, 2, if(m3, 3, 0))) AS step_idx
-FROM (SELECT * FROM turmeric.events WHERE project_id = {project:String})
+FROM (SELECT *, prop_current_url, prop_pathname, prop_host, prop_event_type FROM turmeric.events WHERE project_id = {project:String})
 WHERE ts >= fromUnixTimestamp64Milli({since:Int64}) AND ts < fromUnixTimestamp64Milli({until:Int64})
 ORDER BY person, step_ts, step_idx, uuid
 )

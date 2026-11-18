@@ -1901,7 +1901,7 @@ no native surface yet; a native descriptor never weakens or widens it.
   Among chains that reach the same level, the earliest completion wins. Work
   is linear in the person's events; candidate histories are not copied per
   entry. A 20,000-event single identity compiled to one ReadFromMergeTree,
-  one Window, one Aggregating and one ArrayJoin chain and read 28,249 rows
+  one Window, one Aggregating and one ArrayJoin chain and read 28,253 rows
   in 2.47 s on the debug test build; the square of that history is four
   hundred million rows. Strict uses the chain walk above for both the plain
   and the option path. Both modes use one canonical row order, whole second
