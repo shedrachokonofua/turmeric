@@ -243,6 +243,6 @@ Run on the MR branch head with the CI image; service tests use `TURMERIC_REQUIRE
 | `cargo test -p turmeric --bin turmeric` | 7 passed |
 | `cargo clippy --workspace --all-targets --all-features -- -D warnings` | pass |
 | `cargo fmt --all --check` | pass |
-| `cd sdk/browser && bun test` | pass (CI: 537 tests; the two touched files: 149) |
+| `cd sdk/browser && bun test` | 541 passed (34 files) |
 
 The regression tests were also run on the audited tree before the fixes: the formula, card, encoded-email, sourcemap, replay-asset, shred and KEK tests failed there. The access-policy, usage-span, dashboard and NATS findings are split, not claimed fixed.
