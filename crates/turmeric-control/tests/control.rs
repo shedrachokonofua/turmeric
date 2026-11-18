@@ -6,7 +6,8 @@
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use turmeric_control::{
-    Control, CreatedProject, EdgeCredential, Error, NewProject, ProjectSettings, Result,
+    Control, CreatedProject, EdgeCredential, ErasureSubjectKind, Error, NewErasure, NewProject,
+    ProjectSettings, Result,
 };
 use uuid::Uuid;
 
@@ -449,4 +450,38 @@ async fn endpoint_pattern_history_is_capped_per_project() {
         .put_definition(project, kind, legacy, json!({"kept": true}), rows(), &actor)
         .await
         .expect("an existing name past the cap is updated");
+}
+
+#[tokio::test]
+async fn erasure_accepts_an_incompressible_identifier() {
+    let Some(control) = control().await else {
+        eprintln!("skipping the erasure request against Postgres");
+        return;
+    };
+    let project = seed(&control, ProjectSettings::default()).await;
+    // Random UUIDs do not compress, so the btree entry for the subject exceeds
+    // its 2704-byte limit unless the live index uses a digest.
+    let mut subject = String::new();
+    while subject.len() < 3000 {
+        subject.push_str(&Uuid::new_v4().simple().to_string());
+    }
+    subject.truncate(3000);
+    let request = || NewErasure {
+        project_id: project.project.id,
+        principal: "test".into(),
+        subject_kind: ErasureSubjectKind::DistinctId,
+        subject: subject.clone(),
+        delete_after: chrono::Utc::now(),
+    };
+    let (first, created) = control
+        .create_erasure(request(), &turmeric_control::Actor::Platform)
+        .await
+        .expect("a 3000-byte subject is accepted");
+    assert!(created);
+    let (again, created) = control
+        .create_erasure(request(), &turmeric_control::Actor::Platform)
+        .await
+        .expect("the live request is returned");
+    assert!(!created);
+    assert_eq!(first.id, again.id);
 }
