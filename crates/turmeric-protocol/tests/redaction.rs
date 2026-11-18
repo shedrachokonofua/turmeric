@@ -88,10 +88,7 @@ fn the_header_floor_matches_names_not_values() {
 /// group therefore failed the check and passed through unchanged.
 #[test]
 fn a_card_beside_another_digit_group_is_redacted() {
-    for input in [
-        "4111 1111 1111 1111 12/25",
-        "cvv 123 4111 1111 1111 1111",
-    ] {
+    for input in ["4111 1111 1111 1111 12/25", "cvv 123 4111 1111 1111 1111"] {
         let output = redact_text(input);
         assert!(!output.contains("4111"), "{input:?} -> {output:?}");
         assert!(!output.contains("1111 1111"), "{input:?} -> {output:?}");

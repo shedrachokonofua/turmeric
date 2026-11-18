@@ -811,7 +811,7 @@ mod tests {
         let secret = "c2VjcmV0LXJlcGxheS1rZWstbWF0ZXJpYWw";
         for entry in [
             format!("nokid{secret}"),
-            format!("{secret}"),
+            secret.to_string(),
             format!("{secret}="),
             format!("{secret}=="),
         ] {
@@ -825,10 +825,7 @@ mod tests {
             )
             .unwrap_err();
             let text = format!("{err} {err:?}");
-            assert!(
-                !text.contains(secret),
-                "entry {entry:?} leaked into {text}"
-            );
+            assert!(!text.contains(secret), "entry {entry:?} leaked into {text}");
             assert!(
                 text.contains("<malformed entry 1>"),
                 "label missing in {text}"
