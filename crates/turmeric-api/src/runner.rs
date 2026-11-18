@@ -407,24 +407,27 @@ impl Runner {
         // start after `lease.expires_at`, so a lost lease cannot start a query
         // late. The deadline is copied, so the heartbeat can still renew.
         let marks_before = self.control.data_marks(lease.project_id).await.ok();
-        let cache_key = match self.authority_for(&lease.principal, lease.project_id).await {
-            Some(authority) => {
+        let authority = self.authority_for(&lease.principal, lease.project_id).await;
+        let cache_key = match (authority, marks_before) {
+            (Some(authority), Some(marks)) => {
                 self.cache_key(
                     lease.project_id,
                     &insight,
                     &project.timezone,
                     &authority,
+                    marks,
                     now,
                 )
                 .await
             }
-            None => None,
+            _ => None,
         };
         let executed = compiled.execute_measured(
             &reader,
             Some(query_id.as_str()),
             None,
             Some(lease.expires_at),
+            cache_key.as_ref().map(|key| key.tag.as_str()),
         );
         tokio::pin!(executed);
         let mut renew_at = tokio::time::interval(heartbeat(self.lease_ttl));
@@ -548,6 +551,7 @@ impl Runner {
         insight: &Insight,
         timezone: &str,
         authority: &turmeric_query::Authority,
+        marks: turmeric_control::DataMarks,
         now: DateTime<Utc>,
     ) -> Option<turmeric_query::CacheKey> {
         self.cache.as_ref()?;
@@ -593,6 +597,7 @@ impl Runner {
             timezone,
             &definitions,
             authority,
+            marks,
             now,
         ))
     }

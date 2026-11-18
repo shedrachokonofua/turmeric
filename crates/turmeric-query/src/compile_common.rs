@@ -1,7 +1,4 @@
-use std::borrow::Cow;
-
 use chrono::{DateTime, Utc};
-
 use crate::{DateRange, InsightError, RangeUnit};
 
 /// Trusted request context, never taken from the insight document. `project_id`
@@ -83,41 +80,42 @@ pub(super) fn bind_sampling(
     ));
 }
 
-/// ClickHouse counts as one row of `system.one`. The summary includes it.
-const LEASE_GUARD_ROWS: u64 = 1;
-
-/// Message of the lease guard's ClickHouse error.
+/// Message of the lease probe's ClickHouse error.
 const LEASE_EXPIRED_MESSAGE: &str = "lease expired";
 
-/// Wraps `sql` so that ClickHouse refuses to start it after `not_after`. The
-/// check is a scalar subquery, which ClickHouse evaluates during analysis,
-/// before any scan, so a late start fails without reading. The outer `WHERE`
-/// references it, since an unreferenced `WITH` alias is never evaluated. The
-/// wrapper keeps the inner columns, rows and order. `None` returns `sql` as is.
+/// Refuses the attempt's start after `not_after`, as its own statement.
 ///
-/// The message is a string literal in the wrapper, never a query parameter, so
-/// a value from the insight cannot change it. A refusal begins the body with
-/// [`LEASE_REFUSAL_PREFIX`]; [`is_lease_expired`] matches only that.
-pub(super) fn guarded_sql(sql: &str, not_after: Option<DateTime<Utc>>) -> Cow<'_, str> {
-    let Some(not_after) = not_after else {
-        return Cow::Borrowed(sql);
-    };
-    Cow::Owned(format!(
-        "WITH (SELECT throwIf(toUnixTimestamp64Milli(now64(3)) > {}, '{LEASE_EXPIRED_MESSAGE}')) AS lease_guard \
-         SELECT * FROM ({sql}) WHERE lease_guard = 0",
-        not_after.timestamp_millis()
-    ))
+/// The insight statement stays byte-identical across attempts, so the
+/// ClickHouse query cache can share it between API processes. This probe is
+/// uncached (`use_query_cache = 0`) and is not part of any result: it can
+/// therefore carry the per-attempt deadline without changing a cache key.
+/// The deadline is not enforced by the analysis of the insight statement; a
+/// statement that is queued past it may still scan, and the runner refuses
+/// its result when the lease is gone before publication.
+pub(super) async fn probe_lease(
+    reader: &clickhouse::Client,
+    not_after: DateTime<Utc>,
+) -> Result<(), clickhouse::error::Error> {
+    reader
+        .query(&format!(
+            "SELECT throwIf(toUnixTimestamp64Milli(now64(3)) > {}, '{LEASE_EXPIRED_MESSAGE}')",
+            not_after.timestamp_millis()
+        ))
+        .with_setting("use_query_cache", "0")
+        .execute()
+        .await
 }
 
-/// The first line of a refusal by the lease guard, as ClickHouse 26.6 writes
+/// The first line of a refusal by the lease probe, as ClickHouse 26.6 writes
 /// it: the code, then the exception text, then the function that threw. The
 /// body echoes the statement's values in later text, so only a body that
 /// begins with this line is the guard.
 const LEASE_REFUSAL_PREFIX: &str =
     "Code: 395. DB::Exception: lease expired: while executing 'FUNCTION throwIf(";
 
-/// Whether `error` is the lease guard refusing a start. The runner ends such an
-/// attempt as lost: its lease ended, so the job is recovered rather than failed.
+/// Whether `error` is the lease probe refusing a start. The runner ends such
+/// an attempt as lost: its lease ended, so the job is recovered rather than
+/// failed.
 ///
 /// Matches only a `BadResponse` body that begins with [`LEASE_REFUSAL_PREFIX`].
 /// Substring matching is not enough: a value bound into the statement can be
@@ -134,11 +132,9 @@ pub fn is_lease_expired(error: &clickhouse::error::Error) -> bool {
 /// `wait_end_of_query` makes the server finish the response before it sends
 /// the summary header, so the count is final rather than a partial read. The
 /// count is `None` when the response carried no summary. An error response
-/// never does: the client does not expose its headers. `lease_guarded` removes
-/// the guard's own row from the count; see [`guarded_sql`].
+/// never does: the client does not expose its headers.
 pub(super) async fn fetch_measured<T>(
     query: clickhouse::query::Query,
-    lease_guarded: bool,
 ) -> Result<(Vec<T>, Option<u64>), clickhouse::error::Error>
 where
     for<'a> T: clickhouse::Row<Value<'a> = T> + serde::Deserialize<'a>,
@@ -149,10 +145,6 @@ where
         rows.push(row);
     }
     let read_rows = cursor.summary().and_then(|summary| summary.read_rows());
-    let read_rows = match (read_rows, lease_guarded) {
-        (Some(count), true) => Some(count.saturating_sub(LEASE_GUARD_ROWS)),
-        (count, _) => count,
-    };
     Ok((rows, read_rows))
 }
 

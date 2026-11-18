@@ -5,12 +5,10 @@
 //! when its data mark moves, so a late event, a mapping write, a definition
 //! change or a settings change cannot be served from a stale result. A hit
 //! returns the stored JSON and does not compile or execute. A result larger
-//! than the job cap is not admitted. The key is [`turmeric_query::cache_key`].
-//!
-//! The ClickHouse query cache is not set on the reader statement. The
-//! shipped `turmeric_ro` profile is `readonly = 1`, and the CI ClickHouse
-//! refuses that statement's cache write. Whether a reader-safe setting
-//! exists is still open; this map is the reuse that is proven.
+//! than the job cap is not admitted. The key is [`turmeric_query::cache_key`],
+//! which carries the committed data marks, so a late event or a mapping
+//! write moves it. The same key is the `query_cache_tag` of the ClickHouse
+//! query cache, whose entries another API process with an empty map reuses.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -226,17 +224,25 @@ impl std::io::Write for CountingWriter {
     }
 }
 
-/// The key an attempt uses. `project` is the control-plane id and `authority`
-/// is the one the control plane resolved for the actor who asked.
+/// The key an attempt uses. `project` is the control-plane id, `authority`
+/// is the one the control plane resolved for the actor who asked, and
+/// `marks` are the project's committed data generations.
 pub fn key_for(
     insight: &Insight,
     project: Uuid,
     timezone: &str,
     definitions: &DefinitionVersions,
     authority: &Authority,
+    marks: DataMarks,
     now: DateTime<Utc>,
 ) -> CacheKey {
-    cache_key(insight, project, timezone, definitions, authority, now)
+    let marks = turmeric_query::DataMarks {
+        events: marks.events,
+        identity: marks.identity,
+        definitions: marks.definitions,
+        settings: marks.settings,
+    };
+    cache_key(insight, project, timezone, definitions, authority, marks, now)
 }
 
 #[cfg(test)]
@@ -259,6 +265,7 @@ mod tests {
             "UTC",
             &DefinitionVersions::default(),
             &test_authority(),
+            DataMarks::default(),
             Utc::now(),
         )
     }

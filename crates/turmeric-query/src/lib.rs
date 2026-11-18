@@ -76,7 +76,8 @@ mod source;
 mod validate;
 
 pub use cache_key::{
-    COMPILER_VERSION, CacheKey, DefinitionVersions, cache_key, canonical_insight, test_authority,
+    COMPILER_VERSION, CacheKey, DataMarks, DefinitionVersions, cache_key, canonical_insight,
+    test_authority,
 };
 pub use compile::{
     BreakdownDimension, Bucket, Compiled, CompiledFunnels, CompiledLifecycle, CompiledRetention,

@@ -305,25 +305,7 @@ async fn run_channel(
                 );
                 break;
             }
-            // After the ack, and off the pull loop. Waiting for the mark here
-            // holds the events consumer, and the worker shares one runtime
-            // with the errors consumer the runtime budget polls. The ingest
-            // response that budget measures returns when NATS accepts the
-            // publish, so this round trip is not on it either. A failed
-            // advance is logged; the entry TTL bounds a result no later
-            // batch moves.
-            if message.subject.rsplit('.').next() == Some("events") {
-                let settings = settings.clone();
-                let payload = message.payload.to_vec();
-                tokio::spawn(async move {
-                    if let Err(err) = advance_events_mark(&settings, &payload).await {
-                        tracing::warn!(
-                            error = %format!("{err:#}"),
-                            "ch-writer: the events mark was not advanced"
-                        );
-                    }
-                });
-            }
+
         }
         tokio::select! {
             biased;
@@ -619,11 +601,13 @@ pub async fn store(
                         &settings.metrics,
                     )
                     .await?;
-                    // A mapping write is the change a dictionary reload
-                    // exposes, so the identity mark moves before the ack and
-                    // a redelivery retries it. The events mark moves after
-                    // the ack, for this batch and for one that writes no
-                    // mapping.
+                    // Both marks commit before the ack. The ack is the
+                    // linearization boundary: a crash or failure before the
+                    // commit leaves the message unacked, JetStream redelivers
+                    // it, and the insert is deduped while the mark is
+                    // retried. This is a control-plane write in the writer,
+                    // not on the ingest HTTP response the runtime budget
+                    // measures.
                     if wrote_identity {
                         advance_mark(
                             settings,
@@ -632,6 +616,12 @@ pub async fn store(
                         )
                         .await?;
                     }
+                    advance_mark(
+                        settings,
+                        &batch.project_id,
+                        turmeric_control::DataMark::Events,
+                    )
+                    .await?;
                     Ok(())
                 }
                 Err(err) => Err(err),
@@ -688,40 +678,22 @@ pub async fn store(
     ))
 }
 
-/// Moves `mark` for the project the batch named. An unknown project is not a
-/// failure here: the caller already stored the rows, and a missing control
-/// row cannot be advanced. A database error is a failure, so the message is
-/// redelivered and the mark is retried.
+/// Moves `mark` for the project the batch named, in one transaction keyed by
+/// the ClickHouse project id. The caller stored the rows already; a failure
+/// here keeps the message unacked, so redelivery advances the mark and the
+/// insert is deduped.
 async fn advance_mark(
     settings: &WriterSettings,
     ch_project_id: &str,
     mark: turmeric_control::DataMark,
 ) -> Result<()> {
-    let Some(project) = settings
-        .projects
-        .control()
-        .ingest_project_id(ch_project_id)
-        .await
-        .context("reading the project for its data mark")?
-    else {
-        return Ok(());
-    };
     settings
         .projects
         .control()
-        .advance_data_mark(project, mark)
+        .advance_data_mark_by_ch_project(ch_project_id, mark)
         .await
         .context("advancing the project data mark")?;
     Ok(())
-}
-/// Moves the events mark for the project this acked payload names. Decoding
-/// it again is not a delivery failure: the rows are stored and the message
-/// is already acked, so a failure here only logs.
-async fn advance_events_mark(settings: &WriterSettings, payload: &[u8]) -> Result<()> {
-    let project_id = serde_json::from_slice::<IngestedBatch>(payload)
-        .context("reading the acked events batch")?
-        .project_id;
-    advance_mark(settings, &project_id, turmeric_control::DataMark::Events).await
 }
 
 /// Backoff for the nth delivery: 1 s, then doubling, capped at 60 s.

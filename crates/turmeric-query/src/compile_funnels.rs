@@ -159,19 +159,16 @@ impl CompiledFunnels {
     async fn execute(
         &self,
         reader: &clickhouse::Client,
-        lease_not_after: Option<chrono::DateTime<chrono::Utc>>,
     ) -> Result<(FunnelsResult, Option<u64>), clickhouse::error::Error> {
         // One row past the bound is enough to prove the result too large, so
         // the client never materializes more than that. The query is read-only
         // for the project reader, so the bound is a trailing LIMIT, not a setting.
         let bounded = format!("{} LIMIT {}", self.sql, MAX_RESULT_ENTRIES + 1);
-        let sql = guarded_sql(&bounded, lease_not_after);
-        let lease_guarded = lease_not_after.is_some();
-        let mut query = reader.query(&sql);
+        let mut query = reader.query(&bounded);
         for (name, value) in &self.parameters {
             query = query.with_setting(format!("param_{name}"), value.transport());
         }
-        let (rows, read_rows) = fetch_measured::<FunnelRow>(query, lease_guarded).await?;
+        let (rows, read_rows) = fetch_measured::<FunnelRow>(query).await?;
         if rows.len() as u64 > MAX_RESULT_ENTRIES {
             return Err(too_large());
         }

@@ -49,6 +49,19 @@ pub struct CacheKey {
     /// `digest` with a `t` prefix, safe as a ClickHouse settings string.
     pub tag: String,
 }
+/// The project's durable data generations (`project_data_marks`). A late or
+/// offline event advances `events` even when it is older than every stored
+/// row, and a mapping write advances `identity`, so both caches' keys move
+/// when the write commits. The definitions and settings generations are
+/// carried too: the definition versions above are the compiler's input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DataMarks {
+    pub events: u64,
+    pub identity: u64,
+    pub definitions: u64,
+    pub settings: u64,
+}
+
 
 /// Canonical compact JSON of a validated insight. Object keys are sorted by
 /// `serde_json`, so two documents that differ only in key order hash alike,
@@ -57,21 +70,25 @@ pub fn canonical_insight(insight: &Insight) -> Value {
     serde_json::to_value(insight).expect("an insight serializes")
 }
 
-/// The key for `insight` as `authority` compiled it.
+/// The key for `insight` as `authority` compiled it against `marks`.
 ///
 /// `project` is the control-plane project id, not the ClickHouse id: two
 /// projects never share an entry even when their ClickHouse ids or insights
-/// match. `definitions` are the versions the insight names. `now` is the
-/// instant the attempt captured; a relative range includes that exact instant,
-/// and an absolute range ignores it. `authority` is resolved by the control
-/// plane for the actor who asked. Two actors in one project, and one actor
-/// before and after a binding or policy change, do not share an entry.
+/// match. `definitions` are the versions the insight names. `marks` are the
+/// project's committed data generations, so a write that moves one changes
+/// the key in both the process-local map and the ClickHouse query cache.
+/// `now` is the instant the attempt captured; a relative range includes that
+/// exact instant, and an absolute range ignores it. `authority` is resolved
+/// by the control plane for the actor who asked. Two actors in one project,
+/// and one actor before and after a binding or policy change, do not share
+/// an entry.
 pub fn cache_key(
     insight: &Insight,
     project: Uuid,
     timezone: &str,
     definitions: &DefinitionVersions,
     authority: &crate::Authority,
+    marks: DataMarks,
     now: DateTime<Utc>,
 ) -> CacheKey {
     let references = References::of_insight(insight).unwrap_or_default();
@@ -82,6 +99,12 @@ pub fn cache_key(
         "access": {
             "id": authority.id,
             "revision": authority.revision,
+        },
+        "marks": {
+            "events": marks.events,
+            "identity": marks.identity,
+            "definitions": marks.definitions,
+            "settings": marks.settings,
         },
         "insight": canonical_insight(insight),
         "definitions": referenced(definitions, &references),
@@ -169,6 +192,7 @@ mod tests {
             "UTC",
             &DefinitionVersions::default(),
             &test_authority(),
+            DataMarks::default(),
             now,
         )
         .digest
@@ -254,6 +278,7 @@ mod tests {
             "UTC",
             &DefinitionVersions::default(),
             &test_authority(),
+            DataMarks::default(),
             first,
         );
         assert_ne!(key(&insight, first), other.digest);
@@ -286,6 +311,7 @@ mod tests {
                 "UTC",
                 &DefinitionVersions::default(),
                 &revised,
+                DataMarks::default(),
                 now,
             )
             .digest
@@ -298,11 +324,53 @@ mod tests {
                 "UTC",
                 &DefinitionVersions::default(),
                 &rebound,
+                DataMarks::default(),
                 now,
             )
             .digest
         );
     }
+
+#[test]
+fn a_data_mark_change_moves_the_key() {
+    let insight = trends(
+        DateRange::Absolute {
+            since: "2026-03-28T00:00:00Z".into(),
+            until: "2026-03-31T00:00:00Z".into(),
+        },
+        None,
+    );
+    let now = Utc::now();
+    let base = DataMarks::default();
+    let key = |marks: DataMarks| {
+        cache_key(
+            &insight,
+            project(),
+            "UTC",
+            &DefinitionVersions::default(),
+            &test_authority(),
+            marks,
+            now,
+        )
+        .digest
+    };
+    assert_ne!(
+        key(base),
+        key(DataMarks {
+            events: 1,
+            ..base
+        }),
+        "a late event changes the key"
+    );
+    assert_ne!(
+        key(base),
+        key(DataMarks {
+            identity: 1,
+            ..base
+        }),
+        "a mapping write changes the key"
+    );
+}
 
     #[test]
     fn an_unused_definition_version_does_not_change_the_key() {
@@ -322,6 +390,7 @@ mod tests {
             "UTC",
             &versions,
             &test_authority(),
+            DataMarks::default(),
             now,
         );
         assert_eq!(key(&insight, now), with_unused.digest);
@@ -334,6 +403,7 @@ mod tests {
             "UTC",
             &versions,
             &test_authority(),
+            DataMarks::default(),
             now,
         );
         assert_eq!(key(&insight, now), still.digest);

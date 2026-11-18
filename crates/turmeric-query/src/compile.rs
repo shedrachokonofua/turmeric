@@ -5,7 +5,7 @@
 //! single expansion path every insight kind shares.
 use super::compile_common::{
     CompileContext, DateWindows, Parameter, bind, bind_sampling, bucket_key, date_windows,
-    fetch_measured, guarded_sql,
+    fetch_measured, probe_lease,
 };
 use serde::{Deserialize, Serialize};
 
@@ -41,10 +41,12 @@ pub enum QueryResult {
     Lifecycle(LifecycleResult),
 }
 
-/// How long ClickHouse keeps one tagged query-cache entry. Shorter than a
-/// lease and long enough that two API processes reuse a result the
-/// in-process cache of one of them does not hold. The in-process entry has
-/// no TTL of its own: the data mark drops it.
+/// How long ClickHouse keeps one tagged query-cache entry, pinned in the
+/// `turmeric_ro` profile. Long enough that a second API process reuses a
+/// result the first one's in-process map does not hold; short enough that a
+/// definition mirror poll, a dictionary refresh or an event expiry is not
+/// served past it. A committed data mark changes the tag instead of waiting
+/// for this.
 pub const QUERY_CACHE_TTL_SECS: u64 = 60;
 
 /// A compiled insight's result and the rows ClickHouse read to produce it.
@@ -84,7 +86,7 @@ impl Compiled {
         &self,
         reader: &clickhouse::Client,
     ) -> Result<QueryResult, clickhouse::error::Error> {
-        self.execute_measured(reader, None, None, None)
+        self.execute_measured(reader, None, None, None, None)
             .await
             .map(|measured| measured.result)
     }
@@ -101,22 +103,27 @@ impl Compiled {
     /// settings, so every compiled kind sends them without the caller matching
     /// on the kind.
     ///
-    /// `lease_not_after` is the lease deadline the attempt holds. ClickHouse
-    /// refuses to start the statement after it, before any scan, and the rows
-    /// reported exclude the guard's own read. `None` sends the statement
-    /// unguarded, as [`Compiled::execute`] does.
+    /// `lease_not_after` is the lease deadline the attempt holds. The
+    /// deadline is a separate, uncached probe statement ([`probe_lease`]), so
+    /// the insight statement below stays byte-identical across attempts and
+    /// the ClickHouse query cache can share it between API processes. `None`
+    /// skips the probe.
+    ///
+    /// `cache_tag` enables the ClickHouse query cache for the insight
+    /// statement: the canonical key as a `query_cache_tag`. The profile pins
+    /// the TTL (`QUERY_CACHE_TTL_SECS`) and forbids sharing between users, so
+    /// only the tag and the on/off setting travel with the statement.
     pub async fn execute_measured(
         &self,
         reader: &clickhouse::Client,
         query_id: Option<&str>,
         max_execution_time: Option<u64>,
         lease_not_after: Option<chrono::DateTime<chrono::Utc>>,
+        cache_tag: Option<&str>,
     ) -> Result<Measured, clickhouse::error::Error> {
-        // The ClickHouse query cache is not enabled. The project reader is
-        // `readonly = 1`, and on ClickHouse 26.6 that refuses the cache's own
-        // write (code 164) and fails the statement, so a tagged entry cannot
-        // be stored or reused across processes. The in-process cache is the
-        // one a hit returns without contacting ClickHouse.
+        if let Some(not_after) = lease_not_after {
+            probe_lease(reader, not_after).await?;
+        }
         let mut reader = reader.clone();
         if let Some(query_id) = query_id {
             reader = reader.with_setting("query_id", query_id);
@@ -124,25 +131,30 @@ impl Compiled {
         if let Some(seconds) = max_execution_time {
             reader = reader.with_setting("max_execution_time", seconds.to_string());
         }
+        if let Some(tag) = cache_tag {
+            reader = reader
+                .with_setting("use_query_cache", "1")
+                .with_setting("query_cache_tag", tag);
+        }
         let (result, read_rows) = match self {
             Self::Trends(compiled) => {
-                let (result, read_rows) = compiled.execute(&reader, lease_not_after).await?;
+                let (result, read_rows) = compiled.execute(&reader).await?;
                 (QueryResult::Trends(result), read_rows)
             }
             Self::Funnels(compiled) => {
-                let (result, read_rows) = compiled.execute(&reader, lease_not_after).await?;
+                let (result, read_rows) = compiled.execute(&reader).await?;
                 (QueryResult::Funnels(result), read_rows)
             }
             Self::Retention(compiled) => {
-                let (result, read_rows) = compiled.execute(&reader, lease_not_after).await?;
+                let (result, read_rows) = compiled.execute(&reader).await?;
                 (QueryResult::Retention(result), read_rows)
             }
             Self::Stickiness(compiled) => {
-                let (result, read_rows) = compiled.execute(&reader, lease_not_after).await?;
+                let (result, read_rows) = compiled.execute(&reader).await?;
                 (QueryResult::Stickiness(result), read_rows)
             }
             Self::Lifecycle(compiled) => {
-                let (result, read_rows) = compiled.execute(&reader, lease_not_after).await?;
+                let (result, read_rows) = compiled.execute(&reader).await?;
                 (QueryResult::Lifecycle(result), read_rows)
             }
         };
@@ -260,13 +272,10 @@ impl CompiledTrends {
     async fn execute(
         &self,
         reader: &clickhouse::Client,
-        lease_not_after: Option<chrono::DateTime<chrono::Utc>>,
     ) -> Result<(TrendsResult, Option<u64>), clickhouse::error::Error> {
         // toJSONString must preserve UInt64 aggregates as JSON numbers, not strings.
-        let sql = guarded_sql(&self.sql, lease_not_after);
-        let lease_guarded = lease_not_after.is_some();
         let mut query = reader
-            .query(&sql)
+            .query(&self.sql)
             .with_setting("output_format_json_quote_64bit_integers", "0");
         for (name, value) in &self.parameters {
             query = query.with_setting(format!("param_{name}"), value.transport());
@@ -277,7 +286,7 @@ impl CompiledTrends {
                     .map_err(|e| clickhouse::error::Error::Custom(e.to_string()))
             };
         if self.breakdown {
-            let (rows, read_rows) = fetch_measured::<BreakdownRow>(query, lease_guarded).await?;
+            let (rows, read_rows) = fetch_measured::<BreakdownRow>(query).await?;
             let mut series: Vec<SeriesResult> = Vec::new();
             for row in rows {
                 let value = parse_value(&row.value)?;
@@ -341,7 +350,7 @@ impl CompiledTrends {
                 read_rows,
             ));
         }
-        let (rows, read_rows) = fetch_measured::<Row>(query, lease_guarded).await?;
+        let (rows, read_rows) = fetch_measured::<Row>(query).await?;
         if let Some(formula) = &self.formula {
             let mut result = SeriesResult {
                 index: 0,

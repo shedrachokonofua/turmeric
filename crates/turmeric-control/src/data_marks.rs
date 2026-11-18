@@ -81,6 +81,20 @@ impl Control {
         Ok(marks)
     }
 
+    /// As [`Control::advance_data_mark`], by the ClickHouse project id. The
+    /// writer holds that id and nothing else, so the project resolves inside
+    /// the same transaction and the write costs one round trip.
+    pub async fn advance_data_mark_by_ch_project(
+        &self,
+        ch_project_id: &str,
+        mark: DataMark,
+    ) -> Result<DataMarks> {
+        let mut tx = self.pool.begin().await?;
+        let marks = advance_mark_where(&mut tx, "ch_project_id", ch_project_id, mark).await?;
+        tx.commit().await?;
+        Ok(marks)
+    }
+
     /// A listener for [`DATA_MARK_CHANNEL`]. The payload is the project id
     /// whose mark moved. Notifications are lost while the connection is down;
     /// a cache re-reads generations on the next lookup.
@@ -97,18 +111,30 @@ pub(crate) async fn advance_mark(
     project: Uuid,
     mark: DataMark,
 ) -> Result<DataMarks> {
+    advance_mark_where(tx, "id", &project.to_string(), mark).await
+}
+
+/// `where_column` is `id` or `ch_project_id`, both fixed identifiers chosen
+/// by this module, never input.
+async fn advance_mark_where(
+    tx: &mut Transaction<'_, Postgres>,
+    where_column: &str,
+    key: &str,
+    mark: DataMark,
+) -> Result<DataMarks> {
     let column = mark.column();
     // The column name is one of the four fixed identifiers, never input.
     let row = sqlx::query(&format!(
         "INSERT INTO project_data_marks (project_id, {column})
-         SELECT id, 1 FROM projects WHERE id = $1
+         SELECT id, 1 FROM projects WHERE {where_column} = $1
          ON CONFLICT (project_id) DO UPDATE SET {column} = project_data_marks.{column} + 1
-         RETURNING events, identity, definitions, settings"
+         RETURNING project_id, events, identity, definitions, settings"
     ))
-    .bind(project)
+    .bind(key)
     .fetch_optional(&mut **tx)
     .await?
     .ok_or(Error::NotFound("project"))?;
+    let project: Uuid = sqlx::Row::get(&row, "project_id");
     sqlx::query("SELECT pg_notify($1, $2)")
         .bind(DATA_MARK_CHANNEL)
         .bind(project.to_string())

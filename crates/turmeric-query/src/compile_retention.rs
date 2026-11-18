@@ -141,15 +141,9 @@ impl CompiledRetention {
     async fn execute(
         &self,
         reader: &clickhouse::Client,
-        lease_not_after: Option<chrono::DateTime<chrono::Utc>>,
     ) -> Result<(RetentionResult, Option<u64>), clickhouse::error::Error> {
-        let sql = guarded_sql(&self.sql, lease_not_after);
-        let lease_guarded = lease_not_after.is_some();
-        let (rows, read_rows) = fetch_measured::<RetentionRow>(
-            reader_query(reader, &sql, &self.parameters),
-            lease_guarded,
-        )
-        .await?;
+        let (rows, read_rows) =
+            fetch_measured::<RetentionRow>(reader_query(reader, &self.sql, &self.parameters)).await?;
         let mut cohorts = Vec::with_capacity(rows.len());
         for row in rows {
             // Empty brackets are every unit from the cohort through its horizon.
@@ -208,17 +202,11 @@ impl CompiledStickiness {
     async fn execute(
         &self,
         reader: &clickhouse::Client,
-        lease_not_after: Option<chrono::DateTime<chrono::Utc>>,
     ) -> Result<(StickinessResult, Option<u64>), clickhouse::error::Error> {
         // The window aggregate always yields one row, so an empty window still
         // reports its interval count with no buckets.
-        let sql = guarded_sql(&self.sql, lease_not_after);
-        let lease_guarded = lease_not_after.is_some();
-        let (mut rows, read_rows) = fetch_measured::<StickinessRow>(
-            reader_query(reader, &sql, &self.parameters),
-            lease_guarded,
-        )
-        .await?;
+        let (mut rows, read_rows) =
+            fetch_measured::<StickinessRow>(reader_query(reader, &self.sql, &self.parameters)).await?;
         let Some(row) = rows.pop() else {
             return Err(clickhouse::error::Error::Custom(
                 "stickiness query returned no row".to_owned(),
@@ -260,15 +248,9 @@ impl CompiledLifecycle {
     async fn execute(
         &self,
         reader: &clickhouse::Client,
-        lease_not_after: Option<chrono::DateTime<chrono::Utc>>,
     ) -> Result<(LifecycleResult, Option<u64>), clickhouse::error::Error> {
-        let sql = guarded_sql(&self.sql, lease_not_after);
-        let lease_guarded = lease_not_after.is_some();
-        let (rows, read_rows) = fetch_measured::<LifecycleRow>(
-            reader_query(reader, &sql, &self.parameters),
-            lease_guarded,
-        )
-        .await?;
+        let (rows, read_rows) =
+            fetch_measured::<LifecycleRow>(reader_query(reader, &self.sql, &self.parameters)).await?;
         Ok((
             LifecycleResult {
                 intervals: rows

@@ -212,17 +212,18 @@ async fn cached(
     authority: &turmeric_query::Authority,
     now: chrono::DateTime<Utc>,
 ) -> Result<Option<Value>, Problem> {
-    let key = match cache_key_for(state, project, timezone, insight, authority, now).await {
+    let marks = state.control.data_marks(project).await.map_err(|error| {
+        tracing::error!(error = %error, "query cache: data mark unread");
+        Problem::internal()
+    })?;
+    let key = cache_key_for(state, project, timezone, insight, authority, marks, now).await;
+    let key = match key {
         Ok(key) => key,
         Err(error) => {
             tracing::warn!(error = %error, "query cache: definition versions unread");
             return Ok(None);
         }
     };
-    let marks = state.control.data_marks(project).await.map_err(|error| {
-        tracing::error!(error = %error, "query cache: data mark unread");
-        Problem::internal()
-    })?;
     Ok(match state.query_cache.get(&key, marks) {
         crate::query_cache::Lookup::Hit(result) => Some(result),
         crate::query_cache::Lookup::Miss => None,
@@ -235,6 +236,7 @@ async fn cache_key_for(
     timezone: &str,
     insight: &turmeric_query::Insight,
     authority: &turmeric_query::Authority,
+    marks: turmeric_control::DataMarks,
     now: chrono::DateTime<Utc>,
 ) -> Result<turmeric_query::CacheKey, turmeric_control::Error> {
     let references = turmeric_query::References::of_insight(insight).unwrap_or_default();
@@ -276,6 +278,7 @@ async fn cache_key_for(
         timezone,
         &definitions,
         authority,
+        marks,
         now,
     ))
 }

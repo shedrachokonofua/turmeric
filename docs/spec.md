@@ -1689,20 +1689,21 @@ no native surface yet; a native descriptor never weakens or widens it.
   Date is zoned, not read as UTC midnight.
   `Compiled::execute(reader)` takes the existing authenticated project's
   reader client from `ReaderFactory` and returns the result only. It sends
-  the statement unguarded, with the reader's own settings.
+  the statement with the reader's own settings and no query cache.
   `Compiled::execute_measured(reader, query_id, max_execution_time,
-  lease_not_after)` is the same call and also returns the insight query's
-  `read_rows`. `query_id` is the attempt's stable ClickHouse id, or absent
-  for a direct execution; `max_execution_time` is the server-side cap in
-  seconds, or absent to leave the reader profile's own cap. Both are client
+  lease_not_after, cache_tag)` is the same call and also returns the insight
+  query's `read_rows`. `query_id` is the attempt's stable ClickHouse id, or
+  absent for a direct execution; `max_execution_time` is the server-side cap
+  in seconds, or absent to leave the reader profile's own cap. Both are client
   settings, applied before the kind-specific query, so a caller does not
   match on kind to set them. `lease_not_after` is the attempt's lease
-  deadline: set, it wraps the statement in the start guard (§11, "Query
-  execution") and subtracts the guard's own row from the count; absent, the
-  statement is sent as `execute` sends it. The API runner uses
-  `execute_measured` and passes the deadline. A `readonly = 1` reader refuses
-  a `max_execution_time` that differs from its profile, so the runner passes
-  none.
+  deadline: set, it runs the uncached start probe (§11, "Query execution")
+  before the insight statement; absent, no probe runs. `cache_tag`, set,
+  turns on the ClickHouse query cache for the insight statement with that
+  tag; the profile pins the TTL and forbids cross-user sharing. The API
+  runner passes the deadline and the canonical key's tag. A `readonly = 1`
+  reader refuses a `max_execution_time` that differs from its profile, so the
+  runner passes none.
   Execution does not provision credentials, cache, or create async jobs.
   It returns `QueryResult::Trends(TrendsResult)` for Trends. The result boundary
   serializes without an envelope or kind tag, preserving the Trends wire shape.
@@ -1974,30 +1975,27 @@ no native surface yet; a native descriptor never weakens or widens it.
   does not change the shared profile per job. A scan violation fails the job
   with problem code `scan_limit` (HTTP 422); exceeding the time limit fails
   it with `execution_time`. Neither problem quotes the insight or the SQL.
-  The start guard is the lease deadline the holder holds when it sends the
-  query (`lease.expires_at`). `Compiled::execute_measured` wraps the statement
-  as `WITH (SELECT throwIf(toUnixTimestamp64Milli(now64(3)) > <deadline ms>,
-  'lease expired')) AS lease_guard SELECT * FROM (<sql>) WHERE lease_guard = 0`.
-  The check is a scalar subquery, which ClickHouse evaluates during analysis,
-  before any scan, so a start after the deadline fails in milliseconds with
-  code 395 and never appears in `system.processes`. A bare `WITH throwIf(...)`
-  without the scalar subquery does not: on an aggregated scan it is not
-  evaluated up front (observed to run for more than 90 seconds on 26.6). The
-  outer `WHERE` references the alias, because an unreferenced `WITH` alias is
-  never evaluated. The wrapper keeps the inner columns, rows and order. The
-  scalar subquery has no `FROM`, which ClickHouse counts as one row of
-  `system.one`; the reported `read_rows` subtracts that one row, so a guarded
-  run counts the same rows as the same statement unguarded. A refused start
-  ends the attempt as lost only when the error is a ClickHouse `BadResponse`
-  whose body begins `Code: 395. DB::Exception: lease expired: while executing
-  'FUNCTION throwIf(` (ClickHouse 26.6). The match is anchored to the start of
-  the body because a value is bound into the statement, and an analysis error
-  echoes the substituted statement anywhere in its text. A substring match
-  would let an insight value that carries the guard's words, or that carries
-  the whole refusal line inside a different error, end a live attempt as lost.
-  The real error would then be discarded and the job retried until it failed
-  as `lease_expired`. The lease is gone, so the attempt records nothing
-  further.
+  The start probe is the lease deadline the holder holds when it sends the
+  query (`lease.expires_at`). `Compiled::execute_measured` first runs
+  `SELECT throwIf(toUnixTimestamp64Milli(now64(3)) > <deadline ms>,
+  'lease expired')` with `use_query_cache = 0`. It is a separate statement,
+  so the insight SQL stays byte-identical across attempts and the native
+  query cache can key on it; the probe itself is never cached. A start after
+  the deadline fails in milliseconds with code 395 and never appears in
+  `system.processes`. Unlike the previous in-statement guard, a statement
+  that is queued past the deadline may still scan: the probe only decides
+  whether the attempt starts. Correctness is kept by the lease check before
+  publication, which refuses the result of an attempt whose lease is gone.
+  The probe's own read is not part of the insight query's `read_rows`. A
+  refused start ends the attempt as lost only when the error is a ClickHouse
+  `BadResponse` whose body begins `Code: 395. DB::Exception: lease expired:
+  while executing 'FUNCTION throwIf(` (ClickHouse 26.6). The match is
+  anchored to the start of the body because an analysis error echoes the
+  statement anywhere in its text; a substring match would let an insight
+  value that carries the probe's words inside a different error end a live
+  attempt as lost. The real error would then be discarded and the job retried
+  until it failed as `lease_expired`. The lease is gone, so the attempt
+  records nothing further.
   The deadline is the value copied before the query, so a renewal during the
   query does not move it.
   The lease TTL is 30 seconds (inside the 1 to 3600 second grant range). The
@@ -2053,9 +2051,10 @@ no native surface yet; a native descriptor never weakens or widens it.
   `cancelled` or `lease_lost`), `turmeric.query.job.rows_read` (counter: the
   insight query's `read_rows` from its `X-ClickHouse-Summary`, counted for
   succeeded attempts only, because the client cannot read an error response's
-  headers; resolution's mirror reads are not counted, and a guarded run does
-  not count the guard's own row; `system.query_log` is not read, since it can
-  be disabled and flushes asynchronously) and `turmeric.query.job.cancelled`
+  headers; resolution's mirror reads are not counted, and the start probe is
+  a separate statement whose read is not counted; `system.query_log` is not
+  read, since it can be disabled and flushes asynchronously) and
+  `turmeric.query.job.cancelled`
   (counter). The cancellation counter is incremented once, when an orphan is
   acknowledged, not when the holder observes the lost lease, so two runners
   draining the same orphan count it once. A shutdown that abandons a lease
@@ -2107,22 +2106,29 @@ no native surface yet; a native descriptor never weakens or widens it.
     gating.
 
 - **Query result cache** (M5-14). A repeated insight is answered from the
-  API process's in-process cache when the canonical key and the project's
-  data mark still match, and that answer does not compile and does not
-  contact ClickHouse. A miss still runs through the query job. The
-  ClickHouse query cache is not enabled: the project reader is
-  `readonly = 1`, and on ClickHouse 26.6 that refuses the cache's own write
-  (code 164) and fails the statement, so `use_query_cache` cannot provide
-  cross-process reuse from this reader. A second API process runs the
-  statement itself.
+  API process's in-process cache when the canonical key matches, and that
+  answer does not compile and does not contact ClickHouse. A miss still runs
+  through the query job, and the same key is a `query_cache_tag` on the
+  ClickHouse statement, so a second API process with an empty map reuses
+  that entry for `QUERY_CACHE_TTL_SECS` (60). The reader profile keeps
+  `readonly = 1` and declares only `use_query_cache` and `query_cache_tag`
+  `CHANGEABLE_IN_READONLY`; `query_cache_ttl` is pinned there and
+  `query_cache_share_between_users` is 0 and not changeable, so the reader
+  cannot enable cross-user reuse and no grant is widened. The lease deadline
+  is a separate, uncached `SELECT throwIf(...)` probe, so the insight
+  statement is byte-identical across attempts and its whole text can be a
+  cache entry; a statement that is queued past the deadline may still scan,
+  and the runner refuses its result when the lease is gone. Parameter values
+  are part of the statement ClickHouse caches, which the native-cache
+  service test checks.
   The canonical key is `turmeric_query::cache_key`: SHA-256 of the compact
   JSON of compiler version (`COMPILER_VERSION`, currently 1), the
   control-plane project id, the project timezone, the access context, the
-  validated insight, the versions of the definitions the insight names, and,
-  for a relative date range only, the exact UTC instant the attempt
-  compiled with. The compiled window ends at that instant, so two
-  submissions inside one unit do not share an entry. An absolute range
-  omits it.
+  committed data marks, the validated insight, the versions of the
+  definitions the insight names, and, for a relative date range only, the
+  exact UTC instant the attempt compiled with. The compiled window ends at
+  that instant, so two submissions inside one unit do not share an entry.
+  An absolute range omits it.
   The insight is the validated document, so `sampling.factor` is the
   requested factor: two factors that round to the same `kept_slots` do not
   share an entry, because their `SamplingEstimate.requested_factor` differs.
@@ -2141,25 +2147,25 @@ no native surface yet; a native descriptor never weakens or widens it.
   `virtual-events` version; a derived name carries both its property-rule
   and lookup-table version when both exist.
   The data mark is `project_data_marks`: monotonic generations `events`,
-  `identity` and `settings`, absent meaning zero. `definitions` is reserved
-  and stays zero: a definition's own version is already in the key, so a
-  put or delete of one the insight does not name leaves a hit in place,
-  and one it names changes the key. `identity` advances after a
-  person-mapping row is written and before that ingest message is acked.
-  `events` advances after the events message is acked, for every stored
-  batch, including one older than every event already stored and one that
-  writes no mapping. The advance is after the ack because the runtime
-  budget measures the ingest response, which returns when NATS accepts the
-  publish. A failed advance is logged, and the entry's 60 seconds bound a
-  result no later batch moves.
-  `settings` advances when project
-  settings are replaced, timezone included. Each advance notifies
-  `turmeric_data_marks` with the project
-  id; the process drops that project's entries, and a lookup also misses
-  when the stored generations differ, so a lost notification cannot serve
-  a stale result. Erasure of events or identity (item 132) advances the
-  same mark through `Control::advance_data_mark`; there is no second
-  invalidation path.
+  `identity` and `settings`, absent meaning zero. All four, `definitions`
+  included, are fields of the canonical key, so an advanced generation
+  changes both caches' keys. `definitions` is otherwise reserved and stays
+  zero: a definition's own version is already in the key. `identity`
+  advances after a person-mapping row is written and before that ingest
+  message is acked. `events` advances for every stored events batch,
+  including one older than every event already stored and one that writes
+  no mapping. Both commits happen before the ack: the ack is the
+  linearization boundary. A crash or a failed commit before it leaves the
+  NATS message unacked, redelivery retries the advance, and the ClickHouse
+  insert is deduped. This is a control-plane write in the writer, not on the
+  ingest HTTP response the runtime budget measures.
+  `settings` advances when project settings are replaced, timezone included.
+  Each advance notifies `turmeric_data_marks` with the project id; the
+  process drops that project's entries. A lost notification is still safe:
+  the next lookup builds its key from the generations it reads, so an entry
+  admitted under an older one cannot match. Erasure of events or identity
+  (item 132) advances the same mark through `Control::advance_data_mark`;
+  there is no second invalidation path.
   The in-process map retains at most 1 MiB of compact result JSON, the same
   cap as one stored result (`MAX_RESULT_BYTES`), and evicts the least
   recently used entry, at most eight per admission. An entry is served for

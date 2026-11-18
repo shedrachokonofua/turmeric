@@ -1120,6 +1120,7 @@ fn cache_key(name: &str) -> turmeric_query::CacheKey {
         "UTC",
         &turmeric_query::DefinitionVersions::default(),
         &turmeric_query::test_authority(),
+        turmeric_query::DataMarks::default(),
         Utc::now(),
     )
 }
@@ -1138,4 +1139,74 @@ async fn submit_with(server: &Server, tenant: &Tenant, token: &str, insight: &Va
         .as_str()
         .expect("the 202 names the job")
         .to_owned()
+}
+
+/// The native query cache under the shipped `turmeric_ro` profile, on the CI
+/// ClickHouse. The profile declares `use_query_cache` and `query_cache_tag`
+/// `CHANGEABLE_IN_READONLY` and nothing else, so this proves a `readonly = 1`
+/// reader can store and reuse a tagged entry, that a new connection with an
+/// empty process-local map reuses it, that a different tag is a separate
+/// entry, and that cross-user sharing cannot be switched on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_native_query_cache_is_reused_by_a_second_connection() {
+    let Some(world) = world().await else { return };
+    let tenant = tenant(&world, ProjectSettings::default()).await;
+    let credentials = {
+        let _guard = PROVISION.lock().await;
+        turmeric_chaccess::ensure_project(&world.admin, &tenant.project)
+            .await
+            .expect("reader user")
+    };
+    let user = turmeric_chaccess::user_name(&tenant.ch).expect("reader user");
+    let url = world.ch_url.clone();
+    let password = credentials.password.clone();
+    // A new client is a new HTTP connection, which is the empty-map process.
+    let reader = || turmeric_store::client(&url, &user, &password);
+    let tag = format!("probe-{}", Uuid::new_v4().simple());
+    let run = |tag: String, value: u64| {
+        let reader = reader();
+        async move {
+            let row: Count = reader
+                .query("SELECT toUInt64({value:UInt64}) AS n")
+                .with_setting("param_value", value.to_string())
+                .with_setting("use_query_cache", "1")
+                .with_setting("query_cache_tag", tag)
+                .fetch_one()
+                .await
+                .expect("the readonly reader may use the query cache");
+            row.n
+        }
+    };
+    let hits = || async {
+        let row: Count = world
+            .admin
+            .query("SELECT value AS n FROM system.events WHERE event = 'QueryCacheHits'")
+            .fetch_one()
+            .await
+            .expect("the query cache hit counter");
+        row.n
+    };
+
+    assert_eq!(run(tag.clone(), 5).await, 5, "the first run stores the entry");
+    let before = hits().await;
+    assert_eq!(run(tag.clone(), 5).await, 5, "the second connection reuses it");
+    assert!(
+        hits().await > before,
+        "the second run was a native query cache hit, not a scan"
+    );
+    assert_eq!(
+        run(format!("{tag}-other"), 7).await,
+        7,
+        "a different canonical key is a separate entry"
+    );
+
+    let refused = reader()
+        .query("SELECT 1")
+        .with_setting("query_cache_share_between_users", "1")
+        .execute()
+        .await;
+    assert!(
+        refused.is_err(),
+        "cross-user sharing is not changeable under readonly"
+    );
 }
