@@ -37,11 +37,13 @@ static JWT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+").expect("jwt")
 });
 
+// ASCII digits and an ASCII word boundary, matching the TS reference: a card
+// after a non-ASCII letter still redacts (`é4539 …`). Long digit runs are
+// Unicode decimal digits in both languages (`\d` here, `\p{Nd}` in TS).
 static CARD: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\b\d(?:[ \t-]*\d){12,18}\b").expect("card"));
+    LazyLock::new(|| Regex::new(r"(?-u:\b)[0-9](?:[ \t-]*[0-9]){12,18}(?-u:\b)").expect("card"));
 
 static DIGITS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\d{9,}").expect("digits"));
-
 // Match complete JSON string fields without parsing or reserializing the body.
 // Decoding the key also covers escaped names such as access_\u0074oken.
 static JSON_FIELD: LazyLock<Regex> = LazyLock::new(|| {
@@ -62,14 +64,18 @@ fn redact_json_oauth(input: &str) -> std::borrow::Cow<'_, str> {
 
 /// Replaces emails, JWTs, OAuth parameter values, Luhn-valid card numbers and
 /// digit runs of nine or more in `input`. OAuth runs first so a secret is
-/// replaced before the token rules see its parts. The rules after it run in
-/// that order, so a card number is not partially consumed by the digit rule.
+/// replaced before the token rules see its parts, and the percent-encoded
+/// email pass runs after the plain one, as in the TS reference.
 pub fn redact_text(input: &str) -> String {
-    let json = redact_json_oauth(input);
-    let text = redact_oauth_params(&json, true);
-    let text = EMAIL.replace_all(&text, "[REDACTED:email]");
-    let text = redact_encoded_emails(&text);
-    let text = JWT.replace_all(&text, "[REDACTED:jwt]");
+    let oauth = redact_oauth_params(&redact_json_oauth(input), true, false);
+    let emails = EMAIL.replace_all(&oauth, "[REDACTED:email]");
+    apply_text_rules(&redact_encoded_emails(&emails))
+}
+
+/// JWTs, Luhn-valid card numbers and digit runs, in that order, so a card
+/// number is not partially consumed by the digit rule.
+fn apply_text_rules(input: &str) -> String {
+    let text = JWT.replace_all(input, "[REDACTED:jwt]");
     let text = CARD.replace_all(&text, |caps: &Captures| redact_if_card(&caps[0]));
     DIGITS.replace_all(&text, "[REDACTED:digits]").into_owned()
 }
@@ -109,24 +115,34 @@ fn is_address_token(token: &str) -> bool {
 /// the parsed URL, so it holds for inputs `Url::parse` rejects. It runs before the
 /// text pass, which can rewrite the authority into something unparseable.
 pub fn redact_url(input: &str) -> String {
-    let without_userinfo = strip_userinfo(input);
-    let oauth = redact_oauth_params(&without_userinfo, false);
+    let without_userinfo = strip_userinfo(input, false);
+    let oauth = redact_oauth_params(&without_userinfo, false, false);
     redact_text(&oauth)
 }
 
 /// Removes `user[:password]@` from the authority. This works on the text rather
 /// than the parsed URL: `Url` refuses to clear userinfo from a URL with no host,
 /// such as `foo://u:p@/x`, and that would leave the credential in place.
-///
+fn strip_userinfo(input: &str, header: bool) -> String {
+    apply_edits(input, &userinfo_edits(input, header))
+}
+
 /// A `//` opens an authority at the start of the input, or directly after a
 /// scheme (`scheme:`), so an absolute URL embedded in text is covered. A scheme
 /// that is itself a path segment (`/p://y`) does not count: that `//` is path
-/// data. The authority ends at `/` or whitespace.
-fn strip_userinfo(input: &str) -> String {
-    let limit = input.find(['?', '#']).unwrap_or(input.len());
-    let (prefix, tail) = input.split_at(limit);
-    let mut out = String::with_capacity(input.len());
-    let mut copied = 0;
+/// data. The authority ends at `/` or whitespace. For a header value the whole
+/// value is scanned, so a later URL is covered too, and the authority also ends
+/// at `?`, `#` or a quote, so the scan cannot read past a JSON or form-encoded
+/// field and take its text for userinfo. Each edit removes `user[:password]@`
+/// and keeps the host.
+fn userinfo_edits(input: &str, header: bool) -> Vec<Edit> {
+    let limit = if header {
+        input.len()
+    } else {
+        input.find(['?', '#']).unwrap_or(input.len())
+    };
+    let prefix = &input[..limit];
+    let mut edits = Vec::new();
     let mut from = 0;
     while let Some(found) = prefix[from..].find("//") {
         let slashes = from + found;
@@ -136,21 +152,26 @@ fn strip_userinfo(input: &str) -> String {
             continue;
         }
         let authority_end = prefix[after_slashes..]
-            .find(|c: char| c == '/' || c.is_whitespace())
+            .find(|c: char| {
+                c == '/' || c.is_whitespace() || (header && matches!(c, '?' | '#' | '"'))
+            })
             .map_or(prefix.len(), |n| after_slashes + n);
         let authority = &prefix[after_slashes..authority_end];
         if let Some(at) = authority.rfind('@') {
-            out.push_str(&prefix[copied..after_slashes]);
-            out.push_str(&authority[at + 1..]);
-            copied = authority_end;
+            edits.push(Edit {
+                start: after_slashes,
+                end: after_slashes + at + 1,
+                oauth: false,
+            });
         }
         from = authority_end;
     }
-    out.push_str(&prefix[copied..]);
-    out.push_str(tail);
-    out
+    edits
 }
 
+/// A `//` opens an authority at the start of the input, or directly after a
+/// scheme (`scheme:`), so an absolute URL embedded in text is covered. A
+/// scheme that is itself a path segment (`/p://y`) does not count.
 fn opens_authority(prefix: &str, slashes: usize) -> bool {
     if slashes == 0 {
         return true;
@@ -172,44 +193,122 @@ fn is_scheme_char(c: char) -> bool {
 /// follow whitespace, so a hash route such as `#/cb?code=…`, a parameter
 /// nested inside another value (`next=/cb?code=…`) and a form-encoded body
 /// are all covered. An OAuth value runs to the next `&` or `#`; in `text`
-/// mode it also ends at whitespace, so the rest of a message survives.
-fn redact_oauth_params(input: &str, text: bool) -> String {
-    let mut out = String::with_capacity(input.len());
+/// mode it also ends at whitespace, so the rest of a message survives. In
+/// `quote` mode it ends at an unescaped `"`, so a JSON field's closing quote
+/// bounds it and a later field is not consumed.
+fn redact_oauth_params(input: &str, text: bool, quote: bool) -> String {
+    apply_edits(input, &oauth_value_edits(input, text, quote))
+}
+
+/// The value span of every OAuth parameter, in order. `copied` skips the spans
+/// already found, so a key inside a replaced value is not rescanned.
+fn oauth_value_edits(input: &str, text: bool, quote: bool) -> Vec<Edit> {
+    let mut edits = Vec::new();
     let mut copied = 0;
-    redact_key_at(input, 0, text, &mut out, &mut copied);
+    if let Some((start, end)) = oauth_value_span(input, 0, text, quote) {
+        edits.push(Edit {
+            start,
+            end,
+            oauth: true,
+        });
+        copied = end;
+    }
     for (i, c) in input.char_indices() {
         if i < copied || !(matches!(c, '?' | '&' | '#') || (text && c.is_whitespace())) {
             continue;
         }
-        redact_key_at(input, i + c.len_utf8(), text, &mut out, &mut copied);
+        if let Some((start, end)) = oauth_value_span(input, i + c.len_utf8(), text, quote) {
+            edits.push(Edit {
+                start,
+                end,
+                oauth: true,
+            });
+            copied = end;
+        }
+    }
+    edits
+}
+
+/// True when the byte at `at` is escaped by an odd run of backslashes.
+fn escaped(input: &str, at: usize) -> bool {
+    let bytes = input.as_bytes();
+    let mut slashes = 0;
+    while at > slashes && bytes[at - slashes - 1] == b'\\' {
+        slashes += 1;
+    }
+    slashes % 2 == 1
+}
+
+/// A value whose own delimiters match and whose first element is a JSON value.
+/// Only those end an OAuth value at a quote, so a quote inside a raw URL stays.
+fn is_json(input: &str) -> bool {
+    let value = input.trim();
+    let mut chars = value.chars();
+    let (Some(open), Some(close)) = (chars.next(), value.chars().next_back()) else {
+        return false;
+    };
+    let rest = value[open.len_utf8()..].trim_start();
+    let next = rest.chars().next();
+    match (open, close, next) {
+        ('{', '}', Some('"') | Some('}')) => true,
+        ('[', ']', Some(next)) => "\"{}[]tfn-0123456789".contains(next),
+        _ => false,
+    }
+}
+
+/// One replacement of `input[start..end]`: the span is deleted, or replaced
+/// with `[REDACTED:oauth]` when `oauth` is set.
+struct Edit {
+    start: usize,
+    end: usize,
+    oauth: bool,
+}
+
+/// Applies non-overlapping edits in order. Deletions remove userinfo; OAuth
+/// edits hide the value behind the token.
+fn apply_edits(input: &str, edits: &[Edit]) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut copied = 0;
+    for edit in edits {
+        out.push_str(&input[copied..edit.start]);
+        if edit.oauth {
+            out.push_str("[REDACTED:oauth]");
+        }
+        copied = edit.end;
     }
     out.push_str(&input[copied..]);
     out
 }
 
-/// Replaces one `key=value` starting at `key_start` when the key names an
-/// OAuth parameter. `copied` advances past the replaced value, so the caller's
-/// scan skips it.
-fn redact_key_at(input: &str, key_start: usize, text: bool, out: &mut String, copied: &mut usize) {
-    if key_start < *copied || key_start >= input.len() {
-        return;
+/// The value span of the `key=value` starting at `key_start` when the key
+/// names an OAuth parameter.
+fn oauth_value_span(
+    input: &str,
+    key_start: usize,
+    text: bool,
+    quote: bool,
+) -> Option<(usize, usize)> {
+    if key_start >= input.len() {
+        return None;
     }
     let rest = &input[key_start..];
-    let Some(key_len) =
-        rest.find(|c: char| matches!(c, '=' | '?' | '&' | '#') || c.is_whitespace())
-    else {
-        return;
-    };
+    let key_len = rest.find(|c: char| matches!(c, '=' | '?' | '&' | '#') || c.is_whitespace())?;
     if !rest[key_len..].starts_with('=') || !is_oauth_param(&rest[..key_len]) {
-        return;
+        return None;
     }
     let value_start = key_start + key_len + 1;
-    let value_end = input[value_start..]
-        .find(|c: char| c == '&' || c == '#' || (text && c.is_whitespace()))
-        .map_or(input.len(), |n| value_start + n);
-    out.push_str(&input[*copied..value_start]);
-    out.push_str("[REDACTED:oauth]");
-    *copied = value_end;
+    let mut value_end = input.len();
+    for (off, c) in input[value_start..].char_indices() {
+        if c == '&'
+            || c == '#'
+            || (text && c.is_whitespace())
+            || (quote && c == '"' && !escaped(input, value_start + off))
+        {
+            value_end = value_start + off;
+            break;
+        }
+    }
+    Some((value_start, value_end))
 }
 
 /// A candidate that fails the Luhn check is returned unchanged: only
@@ -272,9 +371,16 @@ pub fn header_denied(name: &str) -> bool {
     DENIED_HEADERS.contains(&lower.as_str()) || HEADER_PATTERN.is_match(&lower)
 }
 
-/// Replaces the value of every denied header with `[REDACTED:header]`. A
-/// header that is not denied is left as sent. The name is kept, so a reader
-/// can see that the header was present.
+/// Replaces the value of every denied header with `[REDACTED:header]`.
+///
+/// Every other value masks its JSON credential fields first, then applies the
+/// userinfo and OAuth scans as one conservative union over that same masked
+/// value, so neither scan can delete the `@` or the `&key=` the other needs.
+/// The value then takes the URL floor's text rules, including the
+/// percent-encoded email pass, so a header is redacted like the same string in
+/// a URL or body. A JSON value skips the text floor's OAuth rescan only: that
+/// scan has no quote bound and would consume the rest of the value. The name is
+/// kept, so a reader can see that the header was present.
 pub fn redact_headers(headers: &BTreeMap<String, String>) -> BTreeMap<String, String> {
     headers
         .iter()
@@ -282,9 +388,44 @@ pub fn redact_headers(headers: &BTreeMap<String, String>) -> BTreeMap<String, St
             let value = if header_denied(name) {
                 "[REDACTED:header]".to_owned()
             } else {
-                value.clone()
+                redact_header_value(value)
             };
             (name.clone(), value)
         })
         .collect()
+}
+
+fn redact_header_value(value: &str) -> String {
+    let masked = redact_json_oauth(value);
+    let unioned = apply_edits(&masked, &header_edits(&masked));
+    if is_json(&unioned) {
+        let encoded = redact_encoded_emails(&unioned);
+        apply_text_rules(&EMAIL.replace_all(&encoded, "[REDACTED:email]"))
+    } else {
+        redact_text(&unioned)
+    }
+}
+
+/// The header floor's edits: the userinfo and OAuth scans both read the same
+/// masked value, and their spans are merged. Where they overlap the whole span
+/// becomes the OAuth token, so an OAuth-looking key inside a URL password
+/// cannot hide the userinfo from the strip (`https://alice:SECRET&code=OTHER@`
+/// `localhost/` keeps no fragment of the password) and a password that itself
+/// contains `&key=` cannot survive as authority text. Ambiguous text is
+/// over-redacted rather than leaked.
+fn header_edits(masked: &str) -> Vec<Edit> {
+    let mut edits = userinfo_edits(masked, true);
+    edits.extend(oauth_value_edits(masked, false, true));
+    edits.sort_by_key(|edit| edit.start);
+    let mut merged: Vec<Edit> = Vec::with_capacity(edits.len());
+    for edit in edits {
+        match merged.last_mut() {
+            Some(last) if edit.start <= last.end => {
+                last.end = last.end.max(edit.end);
+                last.oauth |= edit.oauth;
+            }
+            _ => merged.push(edit),
+        }
+    }
+    merged
 }

@@ -3,8 +3,8 @@ import type { CapturedBody, ErrorRecord, NetworkRecord, VitalRecord } from "./wi
 // Port of crates/turmeric-protocol/src/redact.rs. spec/redaction-vectors.json is
 // the shared corpus. Rules run in the same order as the Rust reference, and
 // every rule emits a `[REDACTED:<kind>]` token that no rule matches, so both
-// functions are idempotent. Character classes are ASCII; the Rust reference's
-// `\d` and `\b` are Unicode-aware, which the shared vectors do not exercise.
+// functions are idempotent. Character classes and boundaries are ASCII, as in
+// the Rust reference.
 
 const OAUTH_PARAMS: Record<string, true> = {
   code: true,
@@ -23,7 +23,7 @@ const OAUTH_PARAMS: Record<string, true> = {
 const EMAIL = /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
 const JWT = /eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g;
 const CARD = /\b\d(?:[ \t-]*\d){12,18}\b/g;
-const DIGITS = /\d{9,}/g;
+const DIGITS = /\p{Nd}{9,}/gu;
 const JSON_FIELD = /("(?:[^"\\]|\\.)*")(\s*:\s*)"(?:[^"\\]|\\.)*"/g;
 
 function redactJsonOAuth(input: string): string {
@@ -41,9 +41,9 @@ function redactJsonOAuth(input: string): string {
 const SCHEME_CHAR = /[A-Za-z0-9+.-]/;
 
 export function redactText(input: string): string {
-  return redactEncodedEmails(
-    redactOAuthParams(redactJsonOAuth(input), true).replace(EMAIL, "[REDACTED:email]"),
-  )
+  const json = redactJsonOAuth(input);
+  const oauth = applyEdits(json, oauthValueEdits(json, true, false));
+  return redactEncodedEmails(oauth.replace(EMAIL, "[REDACTED:email]"))
     .replace(JWT, "[REDACTED:jwt]")
     .replace(CARD, redactIfCard)
     .replace(DIGITS, "[REDACTED:digits]");
@@ -112,19 +112,23 @@ function redactEncodedEmails(input: string): string {
 }
 
 export function redactUrl(input: string): string {
-  return redactText(redactOAuthParams(stripUserinfo(input), false));
+  const withoutUserinfo = applyEdits(input, userinfoEdits(input, false));
+  return redactText(applyEdits(withoutUserinfo, oauthValueEdits(withoutUserinfo, false, false)));
 }
 
-// Works on text rather than a parsed URL: `new URL` refuses to clear userinfo
-// from a URL with no host (`foo://u:p@/x`), and it rejects inputs that the
-// text pass must still cover.
-function stripUserinfo(input: string): string {
+// The userinfo edits work on text rather than a parsed URL: `new URL` refuses
+// to clear userinfo from a URL with no host (`foo://u:p@/x`), and it rejects
+// inputs that the text pass must still cover. For a header value the whole
+// value is scanned, so a later URL is covered too, and the authority also ends
+// at `?`, `#` or a quote, so the scan cannot read past a JSON or form-encoded
+// field and take its text for userinfo. Each edit removes `user[:password]@`
+// and keeps the host.
+function userinfoEdits(input: string, header: boolean): Edit[] {
   const queryOrFragment = input.search(/[?#]/);
-  const limit = queryOrFragment === -1 ? input.length : queryOrFragment;
+  const limit = header || queryOrFragment === -1 ? input.length : queryOrFragment;
   const prefix = input.slice(0, limit);
 
-  let out = "";
-  let copied = 0;
+  const edits: Edit[] = [];
   let from = 0;
   for (let slashes = prefix.indexOf("//"); slashes !== -1; slashes = prefix.indexOf("//", from)) {
     const afterSlashes = slashes + 2;
@@ -132,16 +136,15 @@ function stripUserinfo(input: string): string {
       from = afterSlashes;
       continue;
     }
-    const authorityEnd = findAuthorityEnd(prefix, afterSlashes);
+    const authorityEnd = findAuthorityEnd(prefix, afterSlashes, header);
     const authority = prefix.slice(afterSlashes, authorityEnd);
     const at = authority.lastIndexOf("@");
     if (at !== -1) {
-      out += prefix.slice(copied, afterSlashes) + authority.slice(at + 1);
-      copied = authorityEnd;
+      edits.push({ start: afterSlashes, end: afterSlashes + at + 1, oauth: false });
     }
     from = authorityEnd;
   }
-  return out + prefix.slice(copied) + input.slice(limit);
+  return edits;
 }
 
 // `//` opens an authority at the start of the input or directly after a
@@ -163,55 +166,101 @@ function opensAuthority(prefix: string, slashes: number): boolean {
   return scheme !== "" && !beforeScheme.endsWith("/");
 }
 
-function findAuthorityEnd(prefix: string, start: number): number {
-  const end = prefix.slice(start).search(/[/\s]/);
+// The authority ends at `/` or whitespace. For a header value the whole value
+// is scanned, so a later URL is covered too, and the authority also ends at
+// `?`, `#` or a quote, so the scan cannot read past a JSON or form-encoded
+// field and take its text for userinfo.
+function findAuthorityEnd(prefix: string, start: number, header: boolean): number {
+  const end = prefix.slice(start).search(header ? /[/?#"\s]/ : /[/\s]/);
   return end === -1 ? prefix.length : start + end;
 }
 
-// Replaces the value of each OAuth parameter in the query and fragment. A key
-// may start the input, follow `?`, `&` or `#`, or in text mode follow
-// whitespace, so `#/cb?code=…`, `next=/cb?code=…` and a form-encoded body are
-// all covered. A value runs to the next `&` or `#`; in text mode it also ends
-// at whitespace, so the rest of a message survives.
-function redactOAuthParams(input: string, text: boolean): string {
-  let out = "";
+// The OAuth value spans in the query and fragment. A key may start the input,
+// follow `?`, `&` or `#`, or in text mode follow whitespace, so
+// `#/cb?code=…`, `next=/cb?code=…` and a form-encoded body are all covered. A
+// value runs to the next `&` or `#`; in text mode it also ends at whitespace,
+// so the rest of a message survives. In quote mode it ends at an unescaped
+// `"`, so a JSON field's closing quote bounds it and a later field is not
+// consumed. `copied` skips the spans already found, so a key inside a
+// replaced value is not rescanned.
+function oauthValueEdits(input: string, text: boolean, quote: boolean): Edit[] {
+  const edits: Edit[] = [];
   let copied = 0;
-  const redactAt = (keyStart: number): void => {
-    if (keyStart < copied || keyStart >= input.length) {
-      return;
+  const spanAt = (keyStart: number): Edit | null => {
+    if (keyStart >= input.length) {
+      return null;
     }
     let keyEnd = keyStart;
     while (keyEnd < input.length && !"=?&#".includes(input[keyEnd] ?? "") && !WHITESPACE.test(input[keyEnd] ?? "")) {
       keyEnd++;
     }
     if (input[keyEnd] !== "=" || !isOAuthParam(input.slice(keyStart, keyEnd))) {
-      return;
+      return null;
     }
-    const valueStart = keyEnd + 1;
-    let valueEnd = valueStart;
+    const start = keyEnd + 1;
+    let end = start;
     while (
-      valueEnd < input.length &&
-      input[valueEnd] !== "&" &&
-      input[valueEnd] !== "#" &&
-      !(text && WHITESPACE.test(input[valueEnd] ?? ""))
+      end < input.length &&
+      input[end] !== "&" &&
+      input[end] !== "#" &&
+      !(text && WHITESPACE.test(input[end] ?? "")) &&
+      !(quote && input[end] === '"' && !escaped(input, end))
     ) {
-      valueEnd++;
+      end++;
     }
-    out += input.slice(copied, valueStart) + "[REDACTED:oauth]";
-    copied = valueEnd;
+    return { start, end, oauth: true };
   };
-  redactAt(0);
+  const first = spanAt(0);
+  if (first) {
+    edits.push(first);
+    copied = first.end;
+  }
   for (let i = 0; i < input.length; i++) {
     const c = input[i] ?? "";
     if (i < copied || !(c === "?" || c === "&" || c === "#" || (text && WHITESPACE.test(c)))) {
       continue;
     }
-    redactAt(i + 1);
+    const edit = spanAt(i + 1);
+    if (edit) {
+      edits.push(edit);
+      copied = edit.end;
+    }
   }
-  return out + input.slice(copied);
+  return edits;
 }
 const WHITESPACE = /\s/;
 
+// One replacement of `input.slice(start, end)`: the span is deleted, or
+// replaced with `[REDACTED:oauth]` when `oauth` is set.
+type Edit = { start: number; end: number; oauth: boolean };
+
+// Applies non-overlapping edits in order. Deletions remove userinfo; OAuth
+// edits hide the value behind the token.
+function applyEdits(input: string, edits: Edit[]): string {
+  let out = "";
+  let copied = 0;
+  for (const edit of edits) {
+    out += input.slice(copied, edit.start) + (edit.oauth ? "[REDACTED:oauth]" : "");
+    copied = edit.end;
+  }
+  return out + input.slice(copied);
+}
+
+// True when the character at `at` is escaped by an odd run of backslashes.
+function escaped(input: string, at: number): boolean {
+  let slashes = 0;
+  while (input[--at] === "\\") slashes++;
+  return slashes % 2 === 1;
+}
+
+// A value whose own delimiters match and whose first element is a JSON value.
+// Only those end an OAuth value at a quote, so a quote inside a raw URL stays.
+function isJson(input: string): boolean {
+  const value = input.trim();
+  if (value[0] === "{" && value.endsWith("}")) return /^\{\s*["}]/.test(value);
+  if (value[0] === "[" && value.endsWith("]")) return /^\[\s*["{}[\]tfn\d-]/.test(value);
+  return false;
+}
 // Matches the decoded name, so `co%64e` is redacted as `code` is. A name that
 // is not valid percent-encoding cannot decode to an OAuth name, so it stays as
 // written.
@@ -266,16 +315,61 @@ const DENIED_HEADERS: Record<string, true> = {
 
 // Replaces the value of every denied header with `[REDACTED:header]`, keeping
 // the name so a reader can see the header was present. The denylist is the
-// exact set above plus any name containing token, secret or session.
+// exact set above plus any name containing token, secret or session. Every
+// other value takes redactHeaderValue.
 export function redactHeaders(headers: Record<string, string>): Record<string, string> {
   const out: Record<string, string> = {};
   for (const [name, value] of Object.entries(headers)) {
     const lower = name.toLowerCase();
     out[name] = DENIED_HEADERS[lower] === true || /token|secret|session/.test(lower)
       ? "[REDACTED:header]"
-      : redactText(value);
+      : redactHeaderValue(value);
   }
   return out;
+}
+
+// The value pass for a header that is not denied. JSON credential fields are
+// masked first, then the userinfo and OAuth scans are applied as one
+// conservative union over that same masked value, so neither scan can delete
+// the `@` or the `&key=` the other needs. The value then takes the text rules,
+// including the linear percent-encoded email walk, so a header is redacted
+// like the same string in a URL or body. A JSON value skips the text floor's
+// OAuth rescan only: that scan has no quote bound and would consume the rest
+// of the value.
+function redactHeaderValue(value: string): string {
+  const masked = redactJsonOAuth(value);
+  const unioned = applyEdits(masked, headerEdits(masked));
+  return isJson(unioned)
+    ? redactEncodedEmails(unioned)
+        .replace(EMAIL, "[REDACTED:email]")
+        .replace(JWT, "[REDACTED:jwt]")
+        .replace(CARD, redactIfCard)
+        .replace(DIGITS, "[REDACTED:digits]")
+    : redactText(unioned);
+}
+
+// The header floor's edits: the userinfo and OAuth scans both read the same
+// masked value, and their spans are merged. Where they overlap the whole span
+// becomes the OAuth token, so an OAuth-looking key inside a URL password
+// cannot hide the userinfo from the strip (`https://alice:SECRET&code=OTHER@`
+// `localhost/` keeps no fragment of the password) and a password that itself
+// contains `&key=` cannot survive as authority text. Ambiguous text is
+// over-redacted rather than leaked.
+function headerEdits(masked: string): Edit[] {
+  const edits = [...userinfoEdits(masked, true), ...oauthValueEdits(masked, false, true)].sort(
+    (a, b) => a.start - b.start,
+  );
+  const merged: Edit[] = [];
+  for (const edit of edits) {
+    const last = merged[merged.length - 1];
+    if (last && edit.start <= last.end) {
+      last.end = Math.max(last.end, edit.end);
+      last.oauth ||= edit.oauth;
+    } else {
+      merged.push(edit);
+    }
+  }
+  return merged;
 }
 
 function redactBody(body: CapturedBody | null | undefined): CapturedBody | null | undefined {
