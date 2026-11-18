@@ -211,18 +211,26 @@ fn redact_if_card(candidate: &str) -> String {
     if luhn_valid(&all) {
         return "[REDACTED:card]".to_owned();
     }
+    // `%20` is the separator the pattern matched, so the digit on its other
+    // side belongs to the neighbouring group, not to this window.
     let digit_before = |position: usize| {
-        position > 0
-            && !bytes[..position].ends_with(b"%20")
-            && candidate[..position]
+        let mut head = position;
+        while head >= 3 && bytes[head - 3..head].starts_with(b"%20") {
+            head -= 3;
+        }
+        head > 0
+            && candidate[..head]
                 .chars()
                 .next_back()
                 .is_some_and(|character| character.is_ascii_digit())
     };
     let digit_after = |end: usize| {
-        end < candidate.len()
-            && !bytes[end..].starts_with(b"%20")
-            && candidate[end..]
+        let mut tail = end;
+        while bytes.get(tail..tail + 3).is_some_and(|span| span == b"%20") {
+            tail += 3;
+        }
+        tail < candidate.len()
+            && candidate[tail..]
                 .chars()
                 .next()
                 .is_some_and(|character| character.is_ascii_digit())

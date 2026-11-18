@@ -435,22 +435,24 @@ fn apply_env(config: &mut RawConfig, env: &dyn Fn(&str) -> Option<String>) {
         config.replay.keks = list
             .split(',')
             .enumerate()
-            .map(|(index, pair)| match pair.split_once('=') {
-                // Standard base64 ends in `=` padding, so an entry with no
-                // kid has exactly one `=` and the key body would become the
-                // kid. A kid is an identifier: it never contains the key
-                // alphabet's `+`, `/` or `=`, and the label below is what a
-                // config error prints.
-                Some((kid, key))
-                    if !kid.trim().is_empty()
-                        && kid
-                            .trim()
-                            .bytes()
-                            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')) =>
+            .map(|(index, pair)| {
+                let label = format!("<malformed entry {}>", index + 1);
+                // A kid is an identifier. Standard base64 ends in `=`
+                // padding, so an entry with no kid splits inside the key and
+                // the key body would become the kid the decode error prints.
+                // Anything that is not `identifier=value` keeps neither half.
+                let Some((kid, key)) = pair.split_once('=') else {
+                    return (label, String::new());
+                };
+                let kid = kid.trim();
+                if kid.is_empty()
+                    || !kid.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')
+                    })
                 {
-                    (kid.trim().to_owned(), key.trim().to_owned())
+                    return (label, String::new());
                 }
-                _ => (format!("<malformed entry {}>", index + 1), String::new()),
+                (kid.to_owned(), key.trim().to_owned())
             })
             .collect();
     }
@@ -796,12 +798,15 @@ mod tests {
 
     #[test]
     fn a_malformed_replay_kek_entry_does_not_echo_key_material() {
-        // No `=` separator, and a standard-base64 blob whose only `=` is
-        // padding: both used to make the key body the map key, which the
-        // decode error formats. Neither may appear in the config error, and
-        // a real kid still does.
+        // No `=` separator, one padding `=`, and the two a 32-byte key
+        // carries: every one used to make the key body the map key, which
+        // the decode error formats.
         let secret = "c2VjcmV0LXJlcGxheS1rZWstbWF0ZXJpYWw";
-        for entry in [format!("nokid{secret}"), format!("{secret}=")] {
+        for entry in [
+            format!("nokid{secret}"),
+            format!("{secret}="),
+            format!("{secret}=="),
+        ] {
             let err = Config::load_with_env(
                 "[control]\ndatabase_url = 'postgres://localhost/db'",
                 &|name| match name {
