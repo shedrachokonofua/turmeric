@@ -2224,11 +2224,12 @@ no native surface yet; a native descriptor never weakens or widens it.
   run of them before one byte still matches one byte. The product of the rules'
   factors must be at most 64, or the insight is refused as `path-expansion`
   before any query runs.
-  At query time every Paths statement reads at most 1024 bytes of each pageview
-  label, cleaning or not: a pageview whose path (or matched endpoint pattern) is
-  longer fails the query — its raw path or its substituted label, so an endpoint
-  match cannot carry a megabyte path through the windows — and so does an event
-  whose name is longer than 1024 bytes, since the name is that step's label.
+  At query time every Paths statement reads at most 1024 bytes of each event's
+  `$pathname`, not only a pageview's: the page scan carries that path through
+  the window sort and matches the endpoint patterns against it for every event,
+  so a path longer than the cap fails the query on any event, whether or not an
+  endpoint pattern substitutes for it, and so does an event whose name is longer
+  than 1024 bytes, since the name is that step's label.
   Nothing is dropped silently. A session with more
   than 1000 steps in the window fails the query: the scan feeds a streaming
   rank and the cap, every window above the cap holds at most 1000 rows of a

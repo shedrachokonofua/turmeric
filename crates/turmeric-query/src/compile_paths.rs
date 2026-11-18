@@ -116,6 +116,7 @@ impl CompiledPaths {
         &self,
         reader: &clickhouse::Client,
         lease_not_after: Option<chrono::DateTime<chrono::Utc>>,
+        budget: Option<crate::result_budget::ResultBudget>,
     ) -> Result<(PathsResult, Option<u64>), clickhouse::error::Error> {
         let bounded = format!("{} LIMIT {}", self.sql, MAX_PATH_ROWS + 1);
         let sql = guarded_sql(&bounded, lease_not_after);
@@ -124,26 +125,56 @@ impl CompiledPaths {
         for (name, value) in &self.parameters {
             query = query.with_setting(format!("param_{name}"), value.transport());
         }
-        let (rows, read_rows) = fetch_measured::<PathRow>(query, lease_guarded).await?;
-        if rows.len() as u64 > MAX_PATH_ROWS {
-            return Err(clickhouse::error::Error::Custom(format!(
-                "path result exceeds {MAX_PATH_ROWS} rows; lower max_steps or add filters"
-            )));
-        }
-        // Each row is one (position, label, next label) group. Its count is
-        // sessions at the position, and when there is no next label the
-        // session's path ended there.
-        let mut nodes: BTreeMap<(u32, String), (u64, u64)> = BTreeMap::new();
+        // Nodes and edges are two arrays of one result. A node accumulates
+        // across rows, so it is reserved before its counts are stored and
+        // charged when its next row starts a different node; an edge is one
+        // row and is charged before it is kept. Either refusal stops the read
+        // before the piece is retained.
+        let sampling = self.sampling.clone();
+        let mut charge = crate::compile::Charge::new(
+            budget,
+            "{\"nodes\":[",
+            &crate::result_budget::sampling_suffix(&sampling),
+        );
+        let mut nodes: Vec<PathNode> = Vec::new();
         let mut edges = Vec::new();
-        for row in rows {
-            let node = nodes
-                .entry((row.step_index, row.label.clone()))
-                .or_default();
-            node.0 += row.sessions;
+        let mut open: Option<PathNode> = None;
+        let mut rows: u64 = 0;
+        let max_steps = self.max_steps;
+        let read_rows = for_each_row(query, lease_guarded, |row: PathRow| {
+            rows += 1;
+            if rows > MAX_PATH_ROWS {
+                return Err(clickhouse::error::Error::Custom(format!(
+                    "path result exceeds {MAX_PATH_ROWS} rows; lower max_steps or add filters"
+                )));
+            }
+            let starts = open
+                .as_ref()
+                .is_none_or(|node| node.index != row.step_index || node.label != row.label);
+            if starts {
+                if let Some(done) = open.take() {
+                    charge.charge(&done)?;
+                    nodes.push(done);
+                }
+                // The reserved node is the compact shell with empty counts.
+                // Counts only grow it, and the charge at close covers the
+                // finished element, so the reservation is the lower bound the
+                // result holds while the node is open.
+                let shell = PathNode {
+                    index: row.step_index,
+                    label: row.label.clone(),
+                    sessions: 0,
+                    drop_off: 0,
+                };
+                charge.reserve(crate::result_budget::json_len(&shell)?)?;
+                open = Some(shell);
+            }
+            let node = open.as_mut().unwrap();
+            node.sessions += row.sessions;
             match row.target {
                 Some(target) => {
-                    if row.step_index < self.max_steps {
-                        edges.push(PathEdge {
+                    if row.step_index < max_steps {
+                        let edge = PathEdge {
                             source: PathStep {
                                 index: row.step_index,
                                 label: row.label,
@@ -153,26 +184,35 @@ impl CompiledPaths {
                                 label: target,
                             },
                             sessions: row.sessions,
-                        });
+                        };
+
+                        edges.push(edge);
                     }
                 }
-                None => node.1 += row.sessions,
+                None => node.drop_off += row.sessions,
             }
+            Ok(())
+        })
+        .await?;
+        if let Some(done) = open.take() {
+            charge.charge(&done)?;
+            nodes.push(done);
         }
-        let nodes = nodes
-            .into_iter()
-            .map(|((index, label), (sessions, drop_off))| PathNode {
-                index,
-                label,
-                sessions,
-                drop_off,
-            })
-            .collect();
+        // The edges array is the second list of the same object, so its
+        // separator and brackets replace the sampling suffix from here on.
+        charge.set_suffix(",\"edges\":[")?;
+        for edge in &edges {
+            charge.charge(edge)?;
+        }
+        charge.set_suffix(&format!(
+            "]{}",
+            crate::result_budget::sampling_suffix(&sampling)
+        ))?;
         Ok((
             PathsResult {
                 nodes,
                 edges,
-                sampling: self.sampling.clone(),
+                sampling,
             },
             read_rows,
         ))
@@ -448,7 +488,7 @@ fn compile_paths(
     // WHERE: an unused SELECT column would be eliminated before its throwIf
     // ran. The step number caps what one session contributes, for the same
     // reason: the window stages keep a session partition whole.
-    let input_guard = format!(" AND (event != '$pageview' OR (length(page_path) <= {label_cap} AND length(page_base) <= {label_cap}) OR throwIf(event = '$pageview' AND (length(page_path) > {label_cap} OR length(page_base) > {label_cap}), 'path label exceeds the 1024-byte limit; add filters') = 1) AND (length(event) <= {label_cap} OR throwIf(length(event) > {label_cap}, 'an event name exceeds the 1024-byte step label limit; add filters') = 1)");
+    let input_guard = format!(" AND (length(page_path) <= {label_cap} AND length(page_base) <= {label_cap} OR throwIf(length(page_path) > {label_cap} OR length(page_base) > {label_cap}, 'path label exceeds the 1024-byte limit; add filters') = 1) AND (length(event) <= {label_cap} OR throwIf(length(event) > {label_cap}, 'an event name exceeds the 1024-byte step label limit; add filters') = 1)");
     // A session is one sequence. The sample keeps or drops whole actors, so a
     // session that also holds a dropped actor would lose that actor's steps and
     // the path would close across the gap. The page scan marks the source the
@@ -497,7 +537,7 @@ fn compile_paths(
     // purpose: a dropped actor's steps must reach that decision, and a
     // session longer than the cap fails loudly there instead of being
     // discarded by it.
-    let extraction = format!("SELECT session_id, ts, uuid, event, JSONExtractString(properties, '$pathname') AS page_path, {base} AS page_base{decision}{filter_column} FROM {scan} WHERE ts >= {since} AND ts < {until} AND session_id != '' AND (event != '$pageview' OR JSONType(properties, '$pathname') = 'String'){scan_filters}{input_guard}");
+    let extraction = format!("SELECT session_id, ts, uuid, event, prop_pathname AS page_path, {base} AS page_base{decision}{filter_column} FROM {scan} WHERE ts >= {since} AND ts < {until} AND session_id != '' AND (event != '$pageview' OR JSONType(properties, '$pathname') = 'String'){scan_filters}{input_guard}");
     let ranked = format!("SELECT session_id, ts, uuid, event, page_path, page_base{decision}{filter_projection}, row_number() OVER (PARTITION BY session_id ORDER BY ts, uuid) AS step_seq FROM ({extraction})");
     let cap = format!(" WHERE step_seq <= {steps_cap} OR throwIf(step_seq > {steps_cap}, 'a session has more than 1000 steps in the window; narrow the date range or add filters') = 1");
     let pages = if sampled {

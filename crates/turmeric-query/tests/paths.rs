@@ -1514,12 +1514,11 @@ async fn an_over_long_page_label_fails_before_cleaning() {
     };
     turmeric_store::migrate(&admin, &control).await.unwrap();
     let (a, reader) = provision(&admin, &clickhouse_url, "paths-long").await;
-    // A pageview past the label cap fails the query, with or without cleaning
-    // and whether or not an endpoint pattern substitutes for the raw path; an
-    // event name past the cap fails it too, since the name is that step's
-    // label verbatim and must not be dropped silently. A long `$pathname` on
-    // any other event is fine: the SDK sets it on every event, and such an
-    // event's step is its name.
+    // A `$pathname` past the label cap fails the query on every event, not
+    // only a pageview: the page scan carries the path of every event through
+    // the window sort and runs the endpoint patterns over it, so a long path
+    // on a non-pageview would reach the windows unguarded. An event name past
+    // the cap fails it too, since the name is that step's label verbatim.
     let mut rows = project_a_base(&a);
     rows.push(event(
         &a,
@@ -1537,16 +1536,25 @@ async fn an_over_long_page_label_fails_before_cleaning() {
     let compiled = compile_resolved(&reader, &input, context(&a))
         .await
         .unwrap();
-    compiled
+    let error = compiled
         .execute(&reader)
         .await
-        .expect("a long non-pageview pathname is not a path label");
+        .expect_err("a long pathname on any event fails the query");
+    assert!(
+        error
+            .to_string()
+            .contains("path label exceeds the 1024-byte limit"),
+        "{error}"
+    );
+    admin
+        .query("ALTER TABLE turmeric.events DELETE WHERE project_id = ? AND session_id = 'click-long' SETTINGS mutations_sync = 1")
+        .bind(&a)
+        .execute()
+        .await
+        .unwrap();
     let bare = compile_resolved(&reader, &bare_input, context(&a))
         .await
         .unwrap();
-    bare.execute(&reader)
-        .await
-        .expect("a long non-pageview pathname is not a label, cleaning or not");
     seed(
         &admin,
         &[event(&a, "name-long", 95, &"n".repeat(1025), 3, json!({}))],
@@ -1718,7 +1726,7 @@ async fn paths_read_the_window_once() {
         .await
         .unwrap();
     let read = paths
-        .execute_measured(&reader, None, None, None)
+        .execute_measured(&reader, None, None, None, None)
         .await
         .unwrap()
         .read_rows
@@ -1731,7 +1739,7 @@ async fn paths_read_the_window_once() {
     .await
     .unwrap();
     let scanned = minimal
-        .execute_measured(&reader, None, None, None)
+        .execute_measured(&reader, None, None, None, None)
         .await
         .unwrap()
         .read_rows

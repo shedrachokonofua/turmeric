@@ -138,7 +138,7 @@ impl Compiled {
                 (QueryResult::Funnels(result), read_rows)
             }
             Self::Paths(compiled) => {
-                let (result, read_rows) = compiled.execute(&reader, lease_not_after).await?;
+                let (result, read_rows) = compiled.execute(&reader, lease_not_after, budget).await?;
                 (QueryResult::Paths(result), read_rows)
             }
             Self::Retention(compiled) => {
@@ -623,6 +623,23 @@ impl Charge {
         if let Some(budget) = self.budget.as_mut() {
             budget.release(bytes);
         }
+    }
+
+    /// Replaces the result suffix, for a second array that begins after the
+    /// first one has been charged. The new suffix is the compact text from
+    /// the second array's `[` through the end of the result.
+    fn set_suffix(&mut self, suffix: &str) -> Result<(), clickhouse::error::Error> {
+        self.suffix = suffix.to_owned();
+        let Some(budget) = self.budget.as_mut() else {
+            return Ok(());
+        };
+        if !self.opened {
+            budget
+                .begin(&self.prefix, &self.suffix)
+                .map_err(budget_error)?;
+            self.opened = true;
+        }
+        budget.set_suffix(&self.suffix).map_err(budget_error)
     }
 }
 
