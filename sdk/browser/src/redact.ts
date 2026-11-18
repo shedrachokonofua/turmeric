@@ -193,28 +193,50 @@ function isOAuthParam(rawKey: string): boolean {
 
 // A card candidate may contain a PAN beside another digit group (an expiry,
 // a CVV, a leading group). The whole candidate then fails Luhn even though a
-// 13-19 digit window inside it is a valid card number. Scan the windows
-// longest-first and redact only the matching span.
+// 13-19 digit window inside it is a valid card number. Scan whole digit
+// groups longest-first and redact only the matching span. `%20` is a
+// separator, so its `2` and `0` are not digits.
 function redactIfCard(candidate: string): string {
-  if (luhnValid(candidate.replace(/\D/g, ""))) {
-    return "[REDACTED:card]";
-  }
   const positions: number[] = [];
   for (let index = 0; index < candidate.length; index++) {
+    if (candidate.startsWith("%20", index)) {
+      index += 2;
+      continue;
+    }
     const code = candidate.charCodeAt(index);
     if (code >= 48 && code <= 57) {
       positions.push(index);
     }
   }
+  if (luhnValid(positions.map((index) => candidate[index]).join(""))) {
+    return "[REDACTED:card]";
+  }
+  const digitBefore = (position: number): boolean => {
+    if (position === 0 || candidate.slice(Math.max(0, position - 3), position) === "%20") {
+      return false;
+    }
+    const code = candidate.charCodeAt(position - 1);
+    return code >= 48 && code <= 57;
+  };
+  const digitAfter = (end: number): boolean => {
+    if (end >= candidate.length || candidate.startsWith("%20", end)) {
+      return false;
+    }
+    const code = candidate.charCodeAt(end);
+    return code >= 48 && code <= 57;
+  };
   for (let length = Math.min(19, positions.length); length >= 13; length--) {
     for (let start = 0; start + length <= positions.length; start++) {
+      const begin = positions[start]!;
+      const end = positions[start + length - 1]! + 1;
+      if (digitBefore(begin) || digitAfter(end)) {
+        continue;
+      }
       const digits = positions
         .slice(start, start + length)
         .map((index) => candidate[index])
         .join("");
       if (luhnValid(digits)) {
-        const begin = positions[start]!;
-        const end = positions[start + length - 1]! + 1;
         return candidate.slice(0, begin) + "[REDACTED:card]" + candidate.slice(end);
       }
     }

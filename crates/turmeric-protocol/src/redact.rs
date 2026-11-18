@@ -185,25 +185,56 @@ fn redact_key_at(input: &str, key_start: usize, text: bool, out: &mut String, co
 
 /// A card candidate may contain a PAN beside another digit group (an expiry,
 /// a CVV, a leading group). The whole candidate then fails Luhn even though a
-/// 13-19 digit window inside it is a valid card number. Scan the windows
-/// longest-first and redact only the matching span; a candidate with no valid
-/// window is unchanged, and the digit rule still decides consecutive runs.
+/// 13-19 digit window inside it is a valid card number. Scan whole digit
+/// groups longest-first and redact only the matching span. `%20` is a
+/// separator, so its `2` and `0` are not digits. A candidate with no valid
+/// group-aligned window is unchanged, and the digit rule still decides
+/// consecutive runs.
 fn redact_if_card(candidate: &str) -> String {
-    let all: String = candidate.chars().filter(char::is_ascii_digit).collect();
+    let bytes = candidate.as_bytes();
+    let mut positions: Vec<(usize, char)> = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index..].starts_with(b"%20") {
+            index += 3;
+            continue;
+        }
+        let character = candidate[index..].chars().next().expect("char boundary");
+        if character.is_ascii_digit() {
+            positions.push((index, character));
+        }
+        index += character.len_utf8();
+    }
+    let all: String = positions.iter().map(|(_, digit)| *digit).collect();
     if luhn_valid(&all) {
         return "[REDACTED:card]".to_owned();
     }
-    let positions: Vec<(usize, char)> = candidate
-        .char_indices()
-        .filter(|(_, character)| character.is_ascii_digit())
-        .collect();
+    let digit_before = |position: usize| {
+        position > 0
+            && !bytes[..position].ends_with(b"%20")
+            && candidate[..position]
+                .chars()
+                .next_back()
+                .is_some_and(|character| character.is_ascii_digit())
+    };
+    let digit_after = |end: usize| {
+        end < candidate.len()
+            && !bytes[end..].starts_with(b"%20")
+            && candidate[end..]
+                .chars()
+                .next()
+                .is_some_and(|character| character.is_ascii_digit())
+    };
     for length in (13..=19.min(positions.len())).rev() {
         for start in 0..=positions.len() - length {
             let window = &positions[start..start + length];
+            let begin = window[0].0;
+            let end = window[length - 1].0 + 1;
+            if digit_before(begin) || digit_after(end) {
+                continue;
+            }
             let digits: String = window.iter().map(|(_, digit)| *digit).collect();
             if luhn_valid(&digits) {
-                let begin = window[0].0;
-                let end = window[length - 1].0 + 1;
                 let mut out = String::with_capacity(candidate.len());
                 out.push_str(&candidate[..begin]);
                 out.push_str("[REDACTED:card]");
