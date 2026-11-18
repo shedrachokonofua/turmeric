@@ -21,6 +21,7 @@ tracing.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time"] }
 url.workspace = true
 turmeric-protocol.workspace = true
+turmeric-query.workspace = true
 uuid = { workspace = true, features = ["v4"] }
 
 [dev-dependencies]

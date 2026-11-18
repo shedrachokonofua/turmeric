@@ -1023,5 +1023,69 @@ async fn raw_sql_runs_as_the_project_reader() {
         3,
         "the refused insert wrote nothing"
     );
+
+    // The stored §8.1 property columns are part of the raw table surface
+    // (185): SELECT * names them, and each is the decoded string of the
+    // matching JSON key, not the raw JSON text.
+    world
+        .admin
+        .query(&format!(
+            "INSERT INTO turmeric.events \
+             (project_id, uuid, event, distinct_id, session_id, ts, properties, person_properties, expire_at) \
+             VALUES ('{}', generateUUIDv4(), 'pageview', 'visitor', 's', now64(3), \
+             '{{\"$current_url\":\"https://example.test/p?x=1\",\"$pathname\":\"/p\",\
+             \"$host\":\"example.test\",\"$event_type\":\"pageview\"}}', \
+             '{{}}', toDateTime('2099-01-01 00:00:00'))",
+            a.ch
+        ))
+        .execute()
+        .await
+        .expect("seed a pageview");
+    let all = json!({"sql": "SELECT * FROM turmeric.events WHERE event = 'pageview' LIMIT 1"})
+        .to_string();
+    let stored = send(
+        server.addr,
+        "POST",
+        &sql_path(&a),
+        Some(&a.token),
+        &all,
+    )
+    .await;
+    assert_eq!(stored.status, 200, "{}", stored.text());
+    let stored = stored.json();
+    let names: Vec<&str> = stored["columns"]
+        .as_array()
+        .expect("columns")
+        .iter()
+        .filter_map(|column| column["name"].as_str())
+        .collect();
+    for name in [
+        "prop_current_url",
+        "prop_pathname",
+        "prop_host",
+        "prop_event_type",
+    ] {
+        assert!(names.contains(&name), "{name} missing from {names:?}");
+    }
+    let decoded = json!({"sql": "SELECT prop_current_url AS url, prop_pathname AS path, \
+        prop_host AS host, prop_event_type AS event_type, \
+        JSONExtractString(properties, '$current_url') AS raw FROM turmeric.events \
+        WHERE event = 'pageview' LIMIT 1"})
+    .to_string();
+    let decoded = send(
+        server.addr,
+        "POST",
+        &sql_path(&a),
+        Some(&a.token),
+        &decoded,
+    )
+    .await;
+    assert_eq!(decoded.status, 200, "{}", decoded.text());
+    let row = &decoded.json()["rows"][0];
+    assert_eq!(row["url"], "https://example.test/p?x=1");
+    assert_eq!(row["path"], "/p");
+    assert_eq!(row["host"], "example.test");
+    assert_eq!(row["event_type"], "pageview");
+    assert_eq!(row["url"], row["raw"]);
     server.finish().await;
 }

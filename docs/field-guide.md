@@ -59,6 +59,30 @@ the service URLs in `AGENTS.md`: `TURMERIC_DATABASE_URL`, `TURMERIC_NATS_URL`,
 fail instead of returning. Those guards already enforce strict mode, so a
 blanket skip lint is not warranted.
 
+## ClickHouse `read_rows` is granule resolution
+
+`read_rows` in `X-ClickHouse-Summary` counts every row in each granule the
+primary-key index selects. A CI-size `turmeric.events` (a few thousand rows) is
+one `index_granularity` (8192 rows) granule, so a project equality selects that
+whole granule and reports the table size, including an absent project that
+sorts between two present keys. That is the resolution of the index, not a lost
+`project_id` predicate or a row-policy wrap.
+
+Measure pruning on a private ClickHouse instance, never by dropping or
+optimizing the shared CI database. Seed one part larger than a granule with
+contiguous project ranges in one month, then compare selected parts and
+granules with `EXPLAIN indexes=1`. A present project reads its boundary
+granules, an absent id between keys reads at most one boundary granule, and an
+absent id outside every key reads none. Clear both query caches before every
+measured statement: `use_query_condition_cache` defaults on even though
+`use_query_cache` defaults off, and a warm condition cache can report zero
+reads without the index being involved.
+
+`crates/turmeric-query/tests/project_pruning.rs` is the regression. Do not
+change the table's `ORDER BY`, add a skip index, or weaken the row policy from
+a CI-size measurement; those measurements cannot distinguish granule
+resolution from a real loss of key extraction.
+
 ## TTL and day-boundary tests
 
 Temporal correctness (expiry, UTC day rollover, cache TTL) uses a controlled
@@ -125,3 +149,121 @@ candidate. Keep each failed `report.json` and job log unchanged. Before any
 diagnostic rerun, compare each job's `environment` block, its `runtime.toml`
 and its commit with the last green run. A rerun is evidence about the new run;
 it does not replace the failed one.
+
+### Duplicate MR pipelines on one head
+
+Pipeline 13444 failed at commit `e62ca6ab` with telemetry off 304.28 ms and on
+302.89 ms. The same commit also had pipeline 13443, created 0.5 s earlier and
+successful, whose runtime-budget job reported off 94.08 ms and on 92.49 ms.
+Both jobs ran on runner 108. Their execution overlapped from 02:36:15 to
+02:38:22, and the failed run had the earlier fsync-bound uniform-slowdown
+signature: p50 92.26/83.72 ms against 9.47/8.57 ms in the passing run, not a
+telemetry-only regression. The environment block and `runtime.toml` were
+identical.
+
+`runtime-budget` now sets `resource_group: runtime-budget`, so duplicate
+merge-request pipelines cannot run two three-replica JetStream bursts on the
+shared host at once, and it flushes the e2e dependency install with a second
+`sync`. The 250 ms target, the workload and the artifact evidence are
+unchanged. Keep the failed and passed reports as the comparison; do not turn
+this into a retry or a rebaseline.
+
+### Runtime-budget pod CPU
+
+Pipeline 13447 job 52899 (head `d1b881f`) failed at 277.52 ms off and
+385.83 ms on. Its p50 was 89.20/88.16 ms and ingest CPU was 1.30/1.32 seconds.
+No second runtime-budget job overlapped it. The parent commit's passing job
+52876 measured 94.08/92.49 ms, p50 9.47/8.57 ms and 0.54/0.54 CPU seconds.
+The report sees 16 host logical CPUs with `cgroupCpuMax: null`, but the shared
+k8s runner pod defaults to 2 CPU / 4Gi; the parent cgroup quota is not visible
+inside the container. The three JetStream nodes, three roles, load generator
+and service stack oversubscribe that default.
+
+Main pipeline 13150 job 52225 showed the other shape: off p50 8.41 ms but six
+requests at 281-400 ms, so a transient host stall alone can fail p99 even when
+the median is healthy. The job now requests and limits 3 CPU, the envelope of
+the spec's accepted three-core run, and records the target/workload unchanged.
+Keep the target and artifacts; do not turn either shape into a retry or a
+rebaseline.
+
+Pipeline 13569 job 52958 (head `ea28688`) failed at 196.10 ms off and
+296.81 ms on with p50 10.64/27.63 ms. Main pipeline 13451 job 52925 at the
+same host shape failed at 218.52/290.38 ms with p50 6.51/9.82 ms. Neither run
+was branch-specific and neither was a uniform slowdown: the cgroup quota is
+three cores while the container still reports the host's 16 CPUs, so each Go
+and Rust runtime sizes its worker pool to 16. The accepted sandbox run had
+four visible CPUs under a three-core quota, which is the envelope the target
+was measured in.
+
+`runtime-budget` requests and limits three CPUs. It gives the measured
+request path (load generator, three JetStream nodes, ingest/worker/api and the
+stall probe) CPUs `0-2`, and the `.services` servers (Postgres, shared NATS,
+ClickHouse, MinIO) CPU `2`. The union is still the quota's three CPUs. The
+earlier `taskset -c 0-3` covered only the benchmark tree: those services
+stayed unpinned, sized their pools from the host's CPUs, and four visible CPUs
+under the three-core quota let the cgroup use a fourth core until the kernel
+throttled it. With every process on the same three CPUs, ClickHouse's inserts
+and background work still used ~1.3 CPU-seconds of each measured burst and
+competed with ingest and the R3 nodes; requests tailed at 50-80 ms with zero
+`nr_throttled` and no probe overshoot. Isolating the storage servers on CPU
+`2` cut ClickHouse to 0.67-0.91 CPU-seconds of the burst.
+
+Each mode's `burst` in `report.json` records the attribution instead of
+inferring it:
+
+- `cpuStat`: the job cgroup's v2 `cpu.stat` path, before/after values and
+  `delta` (`usage_usec`, `nr_periods`, `nr_throttled`, `throttled_usec`); when
+  unreadable, the attempted paths and the error.
+- `cpuSeconds`, `natsCpuSeconds`, `servicesCpuSeconds`, `loadCpuSeconds`,
+  `probeCpuSeconds`: `/proc/<pid>/stat` deltas across the burst.
+- `affinity`: `Cpus_allowed_list` for each role, NATS node, the load generator
+  and the probe, proving the job's envelope reached every process.
+- `probe.stalls`: the independent 1 ms sleep loop's wake-ups that overshot by
+  at least 50 ms, with start/end epoch milliseconds.
+- `slowRequests[*].server`: gated `TURMERIC_INGEST_TIMING=1` stage timings for
+  the accepted batch: `validate_us`, `prepare_us` (with `fingerprint_us`,
+  `lock_wait_us`, `locked_us`) and `publish_us`, joined by batch id.
+- `slowRequests` and the counters: every request of at least 50 ms with
+  `attribution` `cpu-throttled`, `scheduler-stall`, `client-event-loop`,
+  `server-prepare`, `server-publish`, `server-validate` or `unexplained`, its
+  overlapping probe/client stalls, `residualMs`, and separate counts for the
+  throttled, client, server and unexplained classes.
+
+At head `f35310b`, the old envelope (services unpinned, benchmark `0-3`)
+measured `nr_throttled` 1/5 and `throttled_usec` 1.9/103.3 ms in the off/on
+bursts, with 42/14 requests of at least 50 ms. Three `ci_exec` runs at head
+`c84f8df` with the split envelope stayed at p90 21.6-34.3 ms and p99
+29.3-49.4 ms, `nr_throttled` 0/0, `throttled_usec` 0/0 and no probe
+overshoot; two requests reached 50.2/56.8 ms and are attributed to
+`server-publish` (35.8 ms publish) and `server-prepare` (44.6 ms prepare,
+40.1 ms of it waiting for the per-project prepare lock), with
+`unexplainedSlowRequests` 0.
+
+MR jobs 53055 (pipeline 13645, head `6c145f7`) and 53086 (pipeline 13648,
+head `478f3cb`) on the 16-logical-CPU i9-13900H runner measured p90
+19.6/15.4 and 17.4/15.7 ms and p99 26.6/21.0 and 22.9/32.1 ms, with zero
+requests of at least 50 ms, zero probe stalls, zero unexplained, zero
+throttling, `cgroupCpuMax: null` and affinity `0-2`; ClickHouse used
+0.63/0.42 and 0.55/0.52 CPU-seconds. Earlier jobs 53040/53027 on the same
+runner with all processes on `0-2` measured p90 21.3/23.9 and 23.1/26.6 ms but
+1/4 requests of at least 50 ms; the split removes that tail.
+The pin is not a retry, an allow-failure, or a rebaseline; the quota, workload,
+250 ms target and failure semantics are unchanged.
+
+### Error-row drain is not the p99 target
+
+Pipeline 13784 job 53651 (head `927c5e5`) failed with `poll timeout: "175\n"`
+after the telemetry-off burst. That is the post-burst
+`SELECT count() FROM turmeric.errors` poll, not `ingestP99MsTarget`. The burst
+itself was 1.66 s, p99 54.0 ms, 200 accepted requests, and JetStream held 408
+messages (200 event batches plus 200 error batches). Warmup had already mapped
+all 4 symbolicated rows. The worker spent 0.06 CPU-seconds of the burst; it
+inserts one channel message at a time and symbolicates errors behind the event
+inserts. ClickHouse used 1.66 CPU-seconds, about three times the 0.52 of the
+passing main job 53156 on the i9-13900H (burst 0.53 s, p99 30.8 ms). Job 53651
+ran on an AMD Ryzen 9 9950X reporting 32 logical CPUs, same three-CPU pin.
+Thirty seconds of the shared `pollTimeoutMs` ended at 175 of 204 rows, still
+rising. `drainTimeoutMs` waits only for those two error-count polls (warmup
+mapping and the post-burst count). It does not retry the job, raise the 250 ms
+target, or change the workload.
+

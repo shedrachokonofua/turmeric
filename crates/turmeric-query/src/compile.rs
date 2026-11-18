@@ -12,9 +12,9 @@ use serde::{Deserialize, Serialize};
 use crate::resolve::{Definitions, References};
 use crate::source::Source;
 use crate::{
-    Aggregation, DateRange, DurationUnit, FilterOperator, FilterSource, FilterValue, FunnelOrder,
-    FunnelStep, Funnels, Insight, InsightError, InsightKind, Math, PropertyFilter, RetentionEvent,
-    Series, Trends,
+    Aggregation, DateRange, DurationUnit, FilterOperator, FilterSource, FunnelOrder, FunnelStep,
+    Funnels, Insight, InsightError, InsightKind, Math, PropertyFilter, RetentionEvent, Series,
+    Trends,
 };
 
 /// Immutable per-kind compiler product. Each variant owns its SQL and decoder.
@@ -553,10 +553,16 @@ fn compile_trends(
             Math::UniqueSessions => ("uniqExact(session_id)".to_owned(), true),
             Math::UniqueProperty { key } => {
                 let (json, property) = property_ref(FilterSource::Event, key)?;
-                let key = bind(&mut parameters, Parameter::String(property.to_owned()));
+                let bound = bind(&mut parameters, Parameter::String(property.to_owned()));
                 (
                     format!(
-                        "uniqExactIf(JSONExtractRaw({json}, {key}), JSONHas({json}, {key}) AND JSONType({json}, {key}) != 'Null')"
+                        "uniqExactIf({}, JSONHas({json}, {bound}) AND JSONType({json}, {bound}) != 'Null')",
+                        crate::materialized::present_raw_expr(
+                            json,
+                            property,
+                            &bound,
+                            FilterSource::Event
+                        )
                     ),
                     true,
                 )

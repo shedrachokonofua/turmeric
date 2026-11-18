@@ -749,6 +749,14 @@ async fn per_project_users_see_only_their_own_rows() {
             && g.is_partial_revoke == 0),
         "role must not SELECT person_distinct_id: {grants:?}"
     );
+    assert!(
+        !grants.iter().any(|g| g.access_type == "SELECT"
+            && ((g.database.as_deref() == Some("turmeric")
+                && g.table.as_deref() == Some("hidden_key_rows"))
+                || g.database.as_deref() == Some("turmeric_internal"))
+            && g.is_partial_revoke == 0),
+        "role must not SELECT the hidden-key registry or private database: {grants:?}"
+    );
     for g in &grants {
         assert_eq!(g.grant_option, 0, "no grant option may be held: {g:?}");
         assert!(

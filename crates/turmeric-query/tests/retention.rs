@@ -94,7 +94,7 @@ fn golden(name: &str, actual: &str) {
 }
 
 fn assert_guarded(sql: &str) {
-    let guarded = "SELECT * FROM turmeric.events WHERE project_id = {project:String}";
+    let guarded = "SELECT *, prop_current_url, prop_pathname, prop_host, prop_event_type FROM turmeric.events WHERE project_id = {project:String}";
     assert!(sql.contains(guarded), "{sql}");
     for (offset, _) in sql.match_indices("FROM ") {
         let rest = &sql[offset + "FROM ".len()..];

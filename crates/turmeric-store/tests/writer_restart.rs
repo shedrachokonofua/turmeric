@@ -267,6 +267,7 @@ async fn the_writer_survives_a_nats_restart_and_drains_the_backlog() {
         client.clone(),
         WriterSettings {
             consumer_name: consumer_name.clone(),
+            project: None,
             projects,
             metrics: turmeric_telemetry::Metrics::in_memory(),
             object_storage: None,
@@ -451,6 +452,7 @@ async fn a_recreated_stream_is_stored_under_its_own_generation() {
         client.clone(),
         WriterSettings {
             consumer_name: format!("ch-writer-regen-{}", Uuid::new_v4().simple()),
+            project: None,
             projects,
             metrics: turmeric_telemetry::Metrics::in_memory(),
             object_storage: None,

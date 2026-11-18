@@ -40,6 +40,9 @@ use uuid::Uuid;
 const ORIGIN: &str = "https://q.test";
 const KEY: &[u8] = &[7u8; 32];
 
+/// The default `[ingest] quota_retention_bytes`.
+const DEFAULT_RETENTION: usize = 64 * 1024 * 1024;
+
 fn required(name: &str) -> Option<String> {
     match std::env::var(name) {
         Ok(value) => Some(value),
@@ -57,14 +60,28 @@ struct World {
     project_id: Uuid,
     ch_project: String,
     clickhouse: clickhouse::Client,
-    // Held so the control connection and JetStream context outlive the test.
+    // Held so the control connection outlives the test.
     _control: Control,
     metrics: turmeric_telemetry::Metrics,
-    _js: async_nats::jetstream::Context,
     evaluator: Arc<Evaluator>,
     quota: Arc<Adapter>,
     retention: Arc<turmeric_ingest::retention::Retention>,
-    _writer: oneshot::Sender<()>,
+    writer: Option<oneshot::Sender<()>>,
+    writer_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl World {
+    /// Stops the writer and waits until it has deleted its project consumers.
+    /// Drop only signals shutdown; joining waits until this world's consumers
+    /// are gone before the next test creates its own.
+    async fn close(mut self) {
+        if let Some(stop) = self.writer.take() {
+            let _ = stop.send(());
+        }
+        if let Some(task) = self.writer_task.take() {
+            let _ = task.await;
+        }
+    }
 }
 
 async fn world(settings: ProjectSettings) -> Option<World> {
@@ -74,14 +91,6 @@ async fn world(settings: ProjectSettings) -> Option<World> {
 async fn world_with(
     settings: ProjectSettings,
     objects: Option<turmeric_objects::Storage>,
-) -> Option<World> {
-    world_with_capacity(settings, objects, 64 * 1024 * 1024).await
-}
-
-async fn world_with_capacity(
-    settings: ProjectSettings,
-    objects: Option<turmeric_objects::Storage>,
-    quota_retention_bytes: usize,
 ) -> Option<World> {
     let (Some(database), Some(nats), Some(clickhouse_url)) = (
         required("TURMERIC_DATABASE_URL"),
@@ -157,6 +166,7 @@ async fn world_with_capacity(
         clickhouse.clone(),
         WriterSettings {
             consumer_name: format!("http-quota-{suffix}"),
+            project: Some(created.project.ch_project_id.clone()),
             projects: Arc::new(RetentionCache::new(control.clone())),
             metrics: metrics.clone(),
             object_storage: None,
@@ -168,7 +178,7 @@ async fn world_with_capacity(
             let _ = shutdown.await;
         },
     );
-    tokio::spawn(async move {
+    let writer_task = tokio::spawn(async move {
         if let Err(error) = writer.await {
             tracing::error!(%error, "http quota writer stopped");
         }
@@ -182,7 +192,7 @@ async fn world_with_capacity(
         clock.clone(),
     ));
     let retention = Arc::new(turmeric_ingest::retention::Retention::new(
-        quota_retention_bytes,
+        DEFAULT_RETENTION,
         metrics.clone(),
     ));
     let quota = Arc::new(Adapter::new(
@@ -220,11 +230,11 @@ async fn world_with_capacity(
         clickhouse,
         _control: control,
         metrics,
-        _js: js,
         evaluator,
         quota,
         retention,
-        _writer: stop,
+        writer: Some(stop),
+        writer_task: Some(writer_task),
     })
 }
 
@@ -400,9 +410,8 @@ async fn count(world: &World, table: &str) -> u64 {
 
 async fn wait_count(world: &World, table: &str, expected: u64) -> u64 {
     let mut seen = 0;
-    // Every test in this binary starts a writer whose consumer sees all
-    // projects, so a late test can have tens of foreign messages ahead of its
-    // own. This bound covers that fan-out; it is not a latency assertion.
+    // The writer filters to this project, so another test's batches are not
+    // in its deliveries. The bound covers insert lag, not a latency assertion.
     for _ in 0..200 {
         seen = count(world, table).await;
         if seen >= expected {
@@ -488,6 +497,7 @@ async fn http_day_cap_rejects_the_eleventh_event_without_publication() {
         1
     );
     assert_eq!(warning_metric(&world, "events_rejected"), 1);
+    world.close().await;
 }
 
 #[tokio::test]
@@ -541,6 +551,7 @@ async fn http_network_cap_keeps_metadata_and_drops_bodies() {
         1
     );
     assert_eq!(warning_metric(&world, "network_bodies_removed"), 1);
+    world.close().await;
 }
 
 #[tokio::test]
@@ -594,6 +605,7 @@ async fn http_console_cap_keeps_non_console_errors() {
         1
     );
     assert_eq!(warning_metric(&world, "console_dropped"), 1);
+    world.close().await;
 }
 
 #[tokio::test]
@@ -634,6 +646,7 @@ async fn http_settings_patch_and_concurrent_requests_share_one_cap() {
     assert_eq!(accepted, 2, "{statuses:?}");
     assert_eq!(rejected, 1, "{statuses:?}");
     assert_eq!(wait_count(&world, "events", 2).await, 2);
+    world.close().await;
 }
 
 #[tokio::test]
@@ -679,6 +692,7 @@ async fn http_rollover_charges_the_record_day_not_receipt_day() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(wait_count(&world, "events", 2).await, 2);
+    world.close().await;
 }
 
 #[tokio::test]
@@ -791,18 +805,15 @@ async fn http_publish_failure_retries_without_double_charge() {
     )
     .await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{response}");
+    world.close().await;
 }
 
 #[tokio::test]
 async fn http_evicted_batch_retry_stores_one_row() {
-    let Some(world) = world_with_capacity(
-        ProjectSettings {
-            max_events_per_day: Some(32),
-            ..ProjectSettings::default()
-        },
-        None,
-        4096,
-    )
+    let Some(world) = world(ProjectSettings {
+        max_events_per_day: Some(32),
+        ..ProjectSettings::default()
+    })
     .await
     else {
         return;
@@ -829,26 +840,14 @@ async fn http_evicted_batch_retry_stores_one_row() {
         &batch_id.to_string(),
     );
     assert!(world.retention.batch(&key, Utc::now()).is_some());
-    // Distinct batches push the first request out of the byte budget.
-    for _ in 0..8 {
-        let (status, response) = post(
-            &world.ingest,
-            &world.ch_project,
-            batch(
-                &Uuid::new_v4().to_string(),
-                at,
-                vec![event(Uuid::new_v4(), at)],
-                vec![],
-                vec![],
-            ),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{response}");
-    }
+    // Drop the adapter's metadata while the evaluator keeps the request
+    // decision and its reservation.
+    world.retention.shrink(0, Utc::now());
     assert!(world.retention.batch(&key, Utc::now()).is_none());
-    // The retry is admitted again with the projection the evaluator still
-    // names; its channel message id is unchanged, so the stream's duplicate
-    // window keeps the original stored row.
+    assert_eq!(world.retention.retained_bytes(), 0);
+    // The retry recovers the evaluator's finished decision instead of
+    // admitting again; its channel message id is unchanged, so the stream's
+    // duplicate window keeps the original stored row.
     let (status, response) = post(&world.ingest, &world.ch_project, body).await;
     assert_eq!(status, StatusCode::OK, "{response}");
     let mut rows: u64 = 0;
@@ -877,6 +876,7 @@ async fn http_evicted_batch_retry_stores_one_row() {
         .await
         .expect("event rows");
     assert_eq!(rows, 1);
+    world.close().await;
 }
 #[tokio::test]
 async fn http_partial_publication_keeps_the_reservation() {
@@ -973,6 +973,7 @@ async fn http_partial_publication_keeps_the_reservation() {
         .evaluator
         .projected(world.project_id, &world.ch_project)
         .await;
+    world.close().await;
 }
 
 #[tokio::test]
@@ -1002,6 +1003,7 @@ async fn http_malformed_batch_is_rejected_before_quota() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    world.close().await;
 }
 
 fn replay_chunk(session: &str, id: Uuid, sent: DateTime<Utc>) -> String {
@@ -1199,6 +1201,7 @@ async fn http_replay_cap_rejects_while_events_still_accept() {
     );
     assert_eq!(count(&world, "replay_index").await, 0);
     assert_eq!(count(&world, "events").await, 1);
+    world.close().await;
 }
 
 /// Two ~800-byte chunks with distinct past `first_ts` values on the receipt
@@ -1265,4 +1268,5 @@ async fn http_replay_cap_rejects_second_chunk_sharing_utc_day() {
     let (status2, res2) = post_replay(&world.ingest, &world.ch_project, body2).await;
     assert_eq!(status2, StatusCode::TOO_MANY_REQUESTS, "{res2}");
     assert_eq!(res2["error"], "quota_exceeded", "{res2}");
+    world.close().await;
 }

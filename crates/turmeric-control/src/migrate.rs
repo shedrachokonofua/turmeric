@@ -55,8 +55,13 @@ const MIGRATIONS: &[Migration] = &[
     },
     Migration {
         version: 8,
-        name: "008_sql_scope.sql",
-        sql: include_str!("../migrations/008_sql_scope.sql"),
+        name: "008_access_policies.sql",
+        sql: include_str!("../migrations/008_access_policies.sql"),
+    },
+    Migration {
+        version: 9,
+        name: "009_sql_scope.sql",
+        sql: include_str!("../migrations/009_sql_scope.sql"),
     },
 ];
 

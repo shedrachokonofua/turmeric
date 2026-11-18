@@ -178,6 +178,7 @@ async fn worker_uses_project_retention_and_dead_letters_unknown_projects() {
                 .expect("creates consumer");
             let settings = WriterSettings {
                 consumer_name: "retention".into(),
+                project: None,
                 projects: cache.clone(),
                 metrics: turmeric_telemetry::Metrics::in_memory(),
                 object_storage: None,
@@ -268,6 +269,7 @@ async fn worker_uses_project_retention_and_dead_letters_unknown_projects() {
     let metrics = turmeric_telemetry::Metrics::in_memory();
     let settings = WriterSettings {
         consumer_name: "retention".into(),
+        project: None,
         projects: cache.clone(),
         metrics: metrics.clone(),
         object_storage: None,
@@ -585,6 +587,7 @@ async fn a_redelivered_stream_message_creates_no_duplicates() {
     let metrics = turmeric_telemetry::Metrics::in_memory();
     let settings = WriterSettings {
         consumer_name: format!("redeliver-{project}"),
+        project: None,
         projects: project_retention(&project).await,
         metrics: metrics.clone(),
         object_storage: None,
@@ -722,6 +725,7 @@ async fn durable_warnings_survive_retries_without_payload_or_duplicate_rows() {
         .expect("creates a consumer");
     let settings = WriterSettings {
         consumer_name: name.clone(),
+        project: None,
         projects,
         metrics,
         object_storage: None,
@@ -826,6 +830,7 @@ async fn an_undecodable_payload_is_terminated_not_redelivered() {
         .unix_timestamp_nanos();
     let settings = WriterSettings {
         consumer_name: format!("garbage-{project}"),
+        project: None,
         projects: project_retention(&project).await,
         metrics: turmeric_telemetry::Metrics::in_memory(),
         object_storage: None,
@@ -866,6 +871,7 @@ async fn starting_the_writer_updates_an_existing_consumer_to_its_settings() {
     migrate(&client).await;
     let settings = WriterSettings {
         consumer_name: consumer_name.clone(),
+        project: None,
         projects: project_retention(&project).await,
         metrics: turmeric_telemetry::Metrics::in_memory(),
         object_storage: None,
@@ -899,6 +905,31 @@ async fn starting_the_writer_updates_an_existing_consumer_to_its_settings() {
         .expect("writer task joins")
         .expect("writer exits cleanly");
     assert_eq!(filter, expected);
+    // The converged filter is the production wildcard. This process is done
+    // with the consumer; leaving it would make the next run's own writer wait
+    // behind every earlier project's events on the shared stream.
+    stream
+        .delete_consumer(&consumer_name)
+        .await
+        .expect("deletes the converged consumer");
+    let mut names = stream.consumer_names();
+    while let Some(found) = names.next().await {
+        let found = found.expect("lists consumers");
+        let Some(suffix) = found.strip_prefix(&format!("{consumer_name}-")) else {
+            continue;
+        };
+        if !suffix.is_empty()
+            && suffix
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || byte == b'-')
+            && suffix.bytes().any(|byte| byte.is_ascii_digit())
+        {
+            stream
+                .delete_consumer(&found)
+                .await
+                .expect("deletes a generation consumer");
+        }
+    }
 }
 
 #[tokio::test]
@@ -912,15 +943,9 @@ async fn the_writer_stores_a_published_batch_end_to_end() {
     let _serial = STREAM.lock().await;
     migrate(&client).await;
     ensure_stream(&js).await;
-    // The production writer consumes every project from the start of the stream.
-    // Earlier service tests leave messages (including large identity batches),
-    // so remove their backlog while holding the shared stream lock.
-    js.get_stream(STREAM_NAME)
-        .await
-        .expect("stream")
-        .purge()
-        .await
-        .expect("purges earlier test messages");
+    // This writer filters to its own project. A wildcard durable would also
+    // deliver every earlier project's events, and purging the stream would
+    // drop messages those tests still read.
     let project = unique_project("e2e");
     let payload = serde_json::to_vec(&batch(&project, "e2e-1", 4)).expect("encodes");
     js.publish(
@@ -936,6 +961,7 @@ async fn the_writer_stores_a_published_batch_end_to_end() {
     let consumer_name = format!("e2e-{project}");
     let settings = WriterSettings {
         consumer_name: consumer_name.clone(),
+        project: Some(project.clone()),
         projects: project_retention(&project).await,
         metrics: metrics.clone(),
         object_storage: None,
@@ -987,6 +1013,7 @@ async fn capture_channels_redeliver_once_and_aggregate_one_session() {
     let created = stream.cached_info().created.unix_timestamp_nanos();
     let settings = WriterSettings {
         consumer_name: format!("capture-{project}"),
+        project: None,
         projects: project_retention(&project).await,
         metrics: turmeric_telemetry::Metrics::in_memory(),
         object_storage: None,
@@ -1274,6 +1301,7 @@ async fn an_unparseable_network_url_does_not_block_or_retry_its_batch() {
     let created = stream.cached_info().created.unix_timestamp_nanos();
     let settings = WriterSettings {
         consumer_name: format!("network-url-{project}"),
+        project: None,
         projects: project_retention(&project).await,
         metrics: turmeric_telemetry::Metrics::in_memory(),
         object_storage: None,
@@ -1545,6 +1573,7 @@ async fn identity_links_are_guarded_and_project_scoped() {
         let metrics = turmeric_telemetry::Metrics::in_memory();
         let settings = WriterSettings {
             consumer_name: project.clone(),
+            project: None,
             projects: project_retention(&project).await,
             metrics: metrics.clone(),
             object_storage: None,
@@ -1681,6 +1710,7 @@ async fn normalized_identified_events_preserve_sdk_aliases_and_person_ids() {
     let metrics = turmeric_telemetry::Metrics::in_memory();
     let settings = WriterSettings {
         consumer_name: project.clone(),
+        project: None,
         projects: project_retention(&project).await,
         metrics: metrics.clone(),
         object_storage: None,
@@ -1879,6 +1909,7 @@ async fn identity_writes_one_part_per_authenticated_batch() {
     let metrics = turmeric_telemetry::Metrics::in_memory();
     let settings = WriterSettings {
         consumer_name: project.clone(),
+        project: None,
         projects: project_retention(&project).await,
         metrics: metrics.clone(),
         object_storage: None,
@@ -2090,6 +2121,7 @@ async fn identity_ignores_expired_mappings_staged_earlier_in_the_batch() {
     let metrics = turmeric_telemetry::Metrics::in_memory();
     let settings = WriterSettings {
         consumer_name: project.clone(),
+        project: None,
         projects: project_retention_days(&project, 1).await,
         metrics: metrics.clone(),
         object_storage: None,
@@ -2230,6 +2262,7 @@ async fn identity_redelivery_of_expired_attempt_writes_no_rows() {
     let metrics = turmeric_telemetry::Metrics::in_memory();
     let settings = WriterSettings {
         consumer_name: project.clone(),
+        project: None,
         projects: project_retention_days(&project, 1).await,
         metrics: metrics.clone(),
         object_storage: None,
@@ -2317,6 +2350,7 @@ async fn identity_reads_long_and_numerous_candidates_by_hash() {
     let metrics = turmeric_telemetry::Metrics::in_memory();
     let settings = WriterSettings {
         consumer_name: project.clone(),
+        project: None,
         projects: project_retention(&project).await,
         metrics: metrics.clone(),
         object_storage: None,

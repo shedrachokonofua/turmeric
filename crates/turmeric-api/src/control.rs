@@ -59,7 +59,7 @@ impl From<Error> for Problem {
                 title: "Conflict",
                 detail,
             },
-            Error::Unavailable => Self::unavailable(),
+            Error::Unavailable | Error::AccessUnavailable(_) => Self::unavailable(),
             Error::LeaseLost => Self {
                 status: StatusCode::CONFLICT,
                 title: "Conflict",

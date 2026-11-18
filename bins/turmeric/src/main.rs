@@ -516,6 +516,7 @@ fn run_worker(config: &Config) -> Result<()> {
                 clickhouse_client(config),
                 turmeric_store::writer::WriterSettings {
                     consumer_name: turmeric_protocol::CONSUMER_CH_WRITER.to_owned(),
+                    project: None,
                     projects,
                     metrics: turmeric_telemetry::metrics(),
                     object_storage: storage,
