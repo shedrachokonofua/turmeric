@@ -573,10 +573,7 @@ async fn identify_events_store_person_properties_for_the_snapshot() {
     let mut pageview = identify.clone();
     pageview.uuid = Uuid::new_v4();
     pageview.event = "$pageview".into();
-    pageview.properties = json!({"page": "home"})
-        .as_object()
-        .expect("object")
-        .clone();
+    pageview.properties = json!({"page": "home"}).as_object().expect("object").clone();
     events.events = vec![identify, pageview];
     turmeric_store::insert_batch(&client, &events, &fresh_token(), RETENTION_DAYS)
         .await
