@@ -873,7 +873,8 @@ async fn materialized_columns_match_raw_json_across_upgrade() {
         "display": "line"
     }))
     .unwrap();
-    let tie_sql = compile_with(&tie, context(&a), &shared).unwrap().sql();
+    let tie_compiled = compile_with(&tie, context(&a), &shared).unwrap();
+    let tie_sql = tie_compiled.sql();
     assert!(
         tie_sql.contains("replaceAll(toJSONString(prop_pathname)"),
         "{tie_sql}"
