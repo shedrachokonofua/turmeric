@@ -70,15 +70,21 @@ export function redactUrl(input: string): string {
 const ENCODED_EMAIL = /%40[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
 
 function redactEncodedEmails(input: string): string {
-  return input.replace(ENCODED_EMAIL, (mark, offset: number) => {
-    const head = input.slice(0, offset);
+  let out = "";
+  let cursor = 0;
+  for (const match of input.matchAll(ENCODED_EMAIL)) {
+    const offset = match.index ?? 0;
+    const head = input.slice(cursor, offset);
     const tokens = head.match(/%[0-9A-Fa-f]{2}|[\s\S]/g) ?? [];
     let localStart = tokens.length;
     while (localStart > 0 && isAddressToken(tokens[localStart - 1]!)) {
       localStart--;
     }
-    return tokens.slice(localStart).join("") + "[REDACTED:email]";
-  });
+    const kept = tokens.slice(0, localStart).join("");
+    out += input.slice(cursor, offset - (head.length - kept.length)) + "[REDACTED:email]";
+    cursor = offset + match[0].length;
+  }
+  return out + input.slice(cursor);
 }
 
 function isAddressToken(token: string): boolean {
@@ -224,9 +230,7 @@ function redactCards(input: string): string {
       separatorBefore.push(pending);
       pending = false;
       digits.push(index);
-    } else {
-      separatorBefore.push(false);
-      pending = false;
+    } else if (digits.length === 0 || digits[digits.length - 1] !== -1) {
       digits.push(-1);
     }
     index += 1;
@@ -240,18 +244,12 @@ function redactCards(input: string): string {
       if (end <= covered) {
         continue;
       }
-      let broken = false;
-      for (let offset = 0; offset < length && !broken; offset++) {
-        const at = digits[start + offset]!;
-        if (at < 0) {
-          broken = true;
-          continue;
-        }
-        if (offset > 0 && !separatorBefore[start + offset]!) {
-          broken = true;
-        }
+      if (digits.slice(start, start + length).includes(-1)) {
+        continue;
       }
-      if (broken || (start + length < digits.length && !separatorBefore[start + length]!)) {
+      const before = start > 0 ? digits[start - 1]! : -1;
+      const after = start + length < digits.length ? digits[start + length]! : -1;
+      if (before !== -1 || after !== -1) {
         continue;
       }
       let value = "";
