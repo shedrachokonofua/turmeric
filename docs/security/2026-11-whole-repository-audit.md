@@ -253,7 +253,7 @@ Each item below is confirmed on the audited commit unless the disposition says o
 
 ## Verification
 
-Run in the pushed-head CI image at `d8ec3464`; service tests use `TURMERIC_REQUIRE_SERVICES=1` and the Postgres, NATS JetStream, ClickHouse and MinIO setup from `.gitlab-ci.yml`.
+The last completed CI-image run was at `d8ec3464`. The body/replay fixes changed code after it; the MR pipeline at `ae15567a` runs the required locked service gate and the SDK job. Rows below marked “pending” are not claimed as passes.
 
 | Command | Result |
 |---|---|
@@ -262,8 +262,10 @@ Run in the pushed-head CI image at `d8ec3464`; service tests use `TURMERIC_REQUI
 | `cargo clippy --workspace --all-targets --locked -- -D warnings` | pass |
 | `cargo test -p turmeric-protocol --test redaction` | 9 passed |
 | `cargo test -p turmeric-ingest --lib releasing_` | 3 passed (both new release tests) |
-| `cargo test -p turmeric-ingest --test batch_quota a_retained_retry_keeps_the_first_client_ts` | 1 passed |
-| `TURMERIC_REQUIRE_SERVICES=1 cargo test --workspace --locked` | started with services; the shared sandbox was killed after 13 test binaries (exit 137), not a source failure. The MR pipeline reruns the full locked service gate on this head. |
+| `cargo test -p turmeric-ingest --test batch_quota a_retained_retry_keeps_the_first_client_ts` | pass at `d8ec3464` |
+| `cargo test -p turmeric-ingest --test batch_quota evicted_record_metadata_keeps_the_reserved_network_charge` | pending at `ae15567a`; the test now changes the retry's raw `ts` |
+| `cargo test -p turmeric-ingest --lib an_evicted_replay_retry_keeps_one_reservation_across_midnight` | pending at `ae15567a` |
+| `TURMERIC_REQUIRE_SERVICES=1 cargo test --workspace --locked` | started at `d8ec3464` with services; the shared sandbox was killed after 13 test binaries (exit 137), not a source failure. The MR pipeline reruns it at `ae15567a`. |
 | `cd sdk/browser && bun test` | not run here: the CI image has no installed `@happy-dom/global-registrator`; the MR `sdk` job runs `bun install --frozen-lockfile && bunx tsc --noEmit && bun test ...`. |
 
 Earlier runs at `15c22e04` recorded formula 3/3, symbolicate 6/6, `bins/turmeric` 7/7, redaction 8/8, ingest lib 83/83 and SDK 543/543. This refresh changed redaction (the overlap union), ingest (retained `client_ts` and replay release) and their tests, so those ingest/redaction counts are superseded by the rows above; the formula, symbolicate and binary sources were not changed by the refresh.
