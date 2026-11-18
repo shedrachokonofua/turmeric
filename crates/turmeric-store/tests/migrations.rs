@@ -229,4 +229,3 @@ async fn an_upgrade_from_recorded_12_applies_13() {
         .expect("reads version 13");
     assert_eq!(applied.len(), 1);
 }
-
