@@ -447,7 +447,11 @@ fn apply_env(config: &mut RawConfig, env: &dyn Fn(&str) -> Option<String>) {
                     return (label, String::new());
                 };
                 let kid = kid.trim();
+                // A KEK's base64 is far longer than a key id, and base64url
+                // without padding is a legal identifier, so length is what
+                // separates a pasted key from a kid.
                 if kid.is_empty()
+                    || kid.len() > 64
                     || !kid.bytes().all(|byte| {
                         byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')
                     })
@@ -800,12 +804,14 @@ mod tests {
 
     #[test]
     fn a_malformed_replay_kek_entry_does_not_echo_key_material() {
-        // No `=` separator, one padding `=`, and the two a 32-byte key
-        // carries: every one used to make the key body the map key, which
-        // the decode error formats.
+        // No `=` separator, the unpadded blob, one padding `=`, and the two
+        // a 32-byte key carries. The unpadded form is a legal identifier, so
+        // length is what rejects it; every one used to make the key body the
+        // map key, which the decode error formats.
         let secret = "c2VjcmV0LXJlcGxheS1rZWstbWF0ZXJpYWw";
         for entry in [
             format!("nokid{secret}"),
+            format!("{secret}"),
             format!("{secret}="),
             format!("{secret}=="),
         ] {
