@@ -1669,7 +1669,7 @@ no native surface yet; a native descriptor never weakens or widens it.
 
 - **Insight spec** (`spec/insight.schema.json`, versioned): the contract for every chart type. The UI edits specs, OpenTofu stores them, MCP agents fill them in, alerts and scouts evaluate them. v1 lives in `turmeric-query` as a tagged `insight.kind` of `trends`, `funnels`, `retention`, `paths`, `stickiness` or `lifecycle` (the §12 chart kinds; correlation and the other rows are not this document). Common fields are `version` (1), `date_range` (`absolute` or `relative`), `interval`, typed `filters` (operator plus typed values; the values are data and are never SQL), `filter_test_accounts`, `bots` (`include`, `exclude`, `only`), optional `sampling.factor` in `(0, 1]`, and optional top-N `limit` whose remainder bucket is the literal `other`. `validate` rejects a document that cannot mean a query: unknown version, a range that does not move forward or is empty, an interval finer than 1000 buckets, a formula that names a missing series letter or is not arithmetic over the series, a funnel with fewer than two steps or an exclusion outside them, retention brackets that are not strictly ascending, a path with no anchor for its direction, and a path-cleaning alias whose `\1`..`\9` names a group the pattern does not define. Failures are [`InsightError`](../crates/turmeric-query/src/error.rs), mapped to an RFC 9457 problem (`urn:turmeric:insight:<code>`, status 400) whose schema is `$defs/InsightProblem` in the same file. `spec/examples/insight-*.json` is one valid document per kind. The schema is generated from the types and fails CI when stale (`UPDATE_SPEC=1 cargo test -p turmeric-query insight_schema_is_current` rewrites it). This crate does not compile SQL.
   Trend formulas accept series letters (`A` through `Z`), decimal literals (`12`, `1.25`, `.25`), binary `+ - * /`, unary signs and nonempty parenthesized expressions. Whitespace separates tokens; implicit multiplication, exponent notation and trailing decimal points are not accepted. Validation checks complete operand/operator syntax without evaluating the expression.
-- **`turmeric-query`** compiles a spec to ClickHouse SQL. It adds the project guard, resolves identity via `dictGet`, expands virtual events, property rules and lookup tables, applies the bot taxonomy, buckets in the project's timezone, compiles ordered and strict funnels from per-person occurrence chains rather than native `windowFunnel`, applies top-N with "other", substitutes materialized columns, and applies opt-in sampling with extrapolation (labelled in the UI). Compilation is not part of the spec contract above.
+- **`turmeric-query`** compiles a spec to ClickHouse SQL. It adds the project guard, resolves identity via `dictGet`, expands virtual events, property rules and lookup tables, applies the bot taxonomy, buckets in the project's timezone, compiles ordered funnels from per-person occurrence chains rather than native `windowFunnel` (strict funnels keep `windowFunnel`), applies top-N with "other", substitutes materialized columns, and applies opt-in sampling with extrapolation (labelled in the UI). Compilation is not part of the spec contract above.
   Materialized substitution is one compiler-owned convention. An exact raw
   event read of `$current_url`, `$pathname`, `$host` or `$event_type` uses
   the matching `prop_*` column (§8.1) for the string extraction. Presence,
@@ -1888,26 +1888,7 @@ no native surface yet; a native descriptor never weakens or widens it.
   definition, or an overlapping virtual event or action could match several
   steps. A repeated step therefore needs a later distinct occurrence. Rows
   are ordered by whole second, then earliest matching step index, then UUID,
-  and that stored identity is the equal-time order. `strict` walks each
-  person's events once in canonical order (whole second, then the lowest
-  matching step index, then UUID) and keeps at most one open chain per level.
-  An entry starts level 1, and an event that matches step 1 also opens a new
-  level-1 chain. A later event extends the earliest open chain it follows
-  immediately, when it matches that chain's next step and its whole second is
-  inside that chain's entry window `[entry, entry + W)`. Extending consumes
-  the event for that chain, so it fills one position even when an earlier
-  step's predicate also matches. Chains that ended on an earlier event close.
-  A chain that started inside the failed attempt stays open while later
-  events extend it, so that contiguous match can still finish. The person
-  keeps the farthest chain and, on a tie, the chain with the earliest entry.
-  A repeated label is a step like any other: `[A, B, A, B, A, C]` against
-  `[A, B, A, C]` converts on events 3 through 6, and `[A, A, A, B]` against
-  `[A, A, B]` converts on the last three events. The third `A` opens the next
-  entry; it does not replace the repeated step of the chain that already
-  reached it. `[A, B, C, B, D]` against `[A, B, C, D]` stays at `C`, because
-  the repeated `B` is not the next event after `C` and `D` does not follow `C`
-  either. Virtual-event and action steps use the same predicates, so two
-  steps that can match one raw event still take two occurrences.
+  and that stored identity is the equal-time order.
   A plain ordered funnel and one with exclusions, a held property, a
   breakdown or conversion timing use the same occurrence assignment, so an
   option does not change which occurrences match; `hold_constant` and an
@@ -1924,19 +1905,33 @@ no native surface yet; a native descriptor never weakens or widens it.
   one Window for the occurrence ordinal, one Aggregating for the per-person
   event array, one ArrayJoin over the result steps and the result
   Aggregating; it read 28,253 rows in 2.47 s on the debug test build, and
-  the square of that history is four hundred million rows. Strict uses the
-  chain walk above for both the plain and the option path. Both modes use one
-  canonical row order, whole second then step index then UUID. Same-second
-  steps convert in step order without
-  increasing timestamps; an equal-second unrelated event sorts before the
-  step matches and so only interrupts a strict chain that was already live.
+  the square of that history is four hundred million rows.
+  `strict` uses `windowFunnel` with `strict_order` and
+  `strict_deduplication`, partitioned at every entry event so a repeated
+  entry cannot bridge an older partial sequence. Repeated non-entry steps
+  interrupt the chain. Strict rejects any two steps whose expanded predicates
+  can match the same raw event name: repeated labels, the same definition
+  behind a virtual event and an action, and a virtual event or action whose
+  matcher covers another step's event are all Unsupported. The overlap test
+  is conservative: two definitions that can match the same event name are
+  rejected even when their filters happen to be disjoint. With options, the
+  compiler evaluates the same `windowFunnel` aggregate as a prefix window and
+  uses one canonical row order, whole second then step index then UUID, both
+  for the level and for locating each matched step, so adding an option never
+  changes which persons converted. Native windowFunnel sorts equal-second
+  conditions by step index, so same-second steps convert in step order
+  without increasing timestamps; an equal-second unrelated event sorts before
+  the step matches and so only interrupts a strict chain that was already
+  live. Unrelated events break a strict chain; repeated entries start new
+  attempts.
   Neither mode changes reader settings. `unordered` ignores
   order: a person reaches the largest prefix whose steps occur within one
   window, and per-person running latest timestamps determine the prefix at
   each event. Repeated unordered step definitions can share an occurrence. All
-  modes truncate fractional seconds. Ordered, strict and unordered compare an
-  exclusive bound, so the bound parameter is the full window. The documented
-  window is half-open:
+  modes truncate fractional seconds. Strict's `windowFunnel` includes its
+  upper bound; the compiler passes one second less. Ordered and unordered
+  compare an exclusive bound and use the full window. The documented window
+  is half-open:
   `[entry, entry + W)` with `W = count × unit`. Units are elapsed seconds
   (minute/hour/day/week); `month` is an explicit Unsupported
   calendar-arithmetic error, as is a zero-length window. Concretely, a 1-minute
@@ -2006,16 +2001,12 @@ no native surface yet; a native descriptor never weakens or widens it.
   values, the breakdown and the exclusion gaps all describe the same events.
   A stale entry that never completes supplies neither a timestamp nor a gap
   boundary.
-  Strict funnels keep at most one open chain per level. An event extends the
-  earliest chain it follows immediately, inside that chain's window, and also
-  opens a new entry when it matches step 1. A chain an event does not extend,
-  and one that ended on an earlier event, stays open until its window passes
-  or a later event steps over it. The kept attempt is the farthest level and,
-  on a tie, the earliest entry second. Its level, step timestamps, held
-  values, dimension and exclusion mask all come from that one chain. A
-  repeated label, including a repeated entry and an overlapping virtual or
-  action predicate, is an ordinary predicate match and still consumes a
-  distinct occurrence.
+  Strict funnels partition attempts at every entry in the same canonical row
+  order (whole second, then step index, then UUID), keep the farthest level
+  and, on a tie, the earliest entry by that order; the winner's level, step
+  timestamps, held values, dimension and exclusion mask all come from one
+  attempt. Inside the attempt each level's first row is the matched step, and
+  every row must continue the expected step sequence.
   Unordered funnels take the earliest event reaching the maximum prefix and,
   inside its half-open window, the earliest occurrence of each step, ordered
   by whole second and then UUID. Ordered and strict funnels measure from
@@ -2041,9 +2032,10 @@ no native surface yet; a native descriptor never weakens or widens it.
   conversion timing stay together and its counts are estimates as described
   above. Bot filtering, test-account filtering, group filters, group/cohort
   breakdowns, person/group hold constants, top-N without a breakdown and
-  repeated steps of either sequential mode are matched rather than rejected.
-  Funnel SQL reuses the Trends filters,
-  person snapshots, guarded sources and typed named parameters; no event name,
+  repeated or overlapping strict steps remain explicit Unsupported errors
+  rather than ignored options; ordered matches repeated and overlapping steps.
+  Funnel SQL reuses the Trends filters, person snapshots, guarded sources and
+  typed named parameters; no event name,
   property key, dimension or filter value enters SQL text. Real-service
   acceptance lives in `crates/turmeric-query/tests/funnels.rs`, covering all
   order modes, the exact window boundary, exclusions at both gap boundaries,

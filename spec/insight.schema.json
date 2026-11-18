@@ -396,7 +396,7 @@
       ]
     },
     "FunnelOrder": {
-      "description": "`Ordered` requires the step sequence and allows other events between steps;\nrepeated and overlapping steps take distinct occurrences. `Unordered`\nignores order and steps may share an occurrence. `Strict` requires the\nsequence with nothing else between steps; repeated and overlapping steps\nalso take distinct occurrences. Ordered and strict order equal whole\nseconds by earliest matching step, then UUID.",
+      "description": "`Ordered` requires the step sequence and allows other events between steps;\nrepeated and overlapping steps take distinct occurrences. `Unordered`\nignores order. `Strict` requires the sequence with nothing else between\nsteps. Ordered rows order equal whole seconds by earliest matching step,\nthen UUID.",
       "type": "string",
       "enum": [
         "ordered",

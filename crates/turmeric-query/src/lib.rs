@@ -19,12 +19,12 @@
 //! seconds, then by step index and UUID. Ordered funnels assign each
 //! sequential position a distinct physical occurrence, so a repeated or
 //! overlapping step needs another event; an occurrence fills the farthest
-//! position it can extend. Strict walks one chain per open level and gives
-//! repeated and overlapping steps the same distinct-occurrence treatment.
-//! Unordered matches a step prefix inside one half-open conversion window and
-//! may reuse an occurrence. The winning attempt is the earliest completion of
-//! the farthest ordered chain, the farthest strict chain (earliest entry on a
-//! tie), or the earliest end of the maximum unordered prefix. A stale earlier
+//! position it can extend. Strict uses `windowFunnel` with entry partitions and
+//! rejects repeated or overlapping steps because one occurrence could fill two
+//! positions. Unordered matches a step prefix inside one half-open conversion
+//! window and may reuse an occurrence. The winning attempt is the earliest
+//! completion of the farthest ordered chain, the farthest strict attempt
+//! partition, or the earliest end of the maximum unordered prefix. A stale
 //! entry supplies no entry time, held value, dimension or gap boundary. An
 //! exclusion drops the conversion across the winning gap it sits in. A held
 //! event property must be one typed value on every matched step. Event and
