@@ -59,8 +59,8 @@ async fn post(
     )
 }
 
-/// A fresh database on the `TURMERIC_DATABASE_URL` server: the exclusive lock
-/// on `projects` in the tests below would stall every other control/ingest
+/// A fresh database on the `TURMERIC_DATABASE_URL` server: the exclusive
+/// table locks in the tests below would stall every other control/ingest
 /// test that shares the CI database.
 ///
 /// The database is owned by this fixture. After `CREATE DATABASE` succeeds,
@@ -539,6 +539,121 @@ async fn cancelling_the_starting_caller_keeps_one_lookup() {
         drop(lock);
         assert!(waiter.await.unwrap().unwrap().is_none());
         assert!(late.await.unwrap().unwrap().is_none());
+    })
+    .await
+    else {
+        return;
+    };
+}
+
+/// A cold resolve reads the project id, origins and key ring only, so it must
+/// not wait on `project_settings`. The timezone snapshot it used to copy made
+/// an unrelated locked settings row block every cold authentication in the
+/// database.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cold_resolution_does_not_wait_for_project_settings() {
+    let Some(()) = with_isolated_database(|c, admin, database| async move {
+        let suffix = Uuid::new_v4().simple().to_string();
+        let actor = Actor::Platform;
+        let org = c
+            .create_org(&format!("org-{suffix}"), "Test", &actor)
+            .await
+            .unwrap();
+        let created = c
+            .create_project(
+                NewProject {
+                    org_id: org.id,
+                    slug: "locked".into(),
+                    name: "Locked".into(),
+                    ch_project_id: format!("locked-{suffix}"),
+                    origins: vec![
+                        "https://zeta.example.test".into(),
+                        "https://alpha.example.test".into(),
+                    ],
+                    settings: ProjectSettings::default(),
+                },
+                &actor,
+            )
+            .await
+            .unwrap();
+        let rotated = c
+            .rotate_signing_key(created.project.id, &actor)
+            .await
+            .unwrap();
+
+        let mut lock = c.pool().acquire().await.unwrap();
+        sqlx::query("BEGIN").execute(&mut *lock).await.unwrap();
+        sqlx::query("LOCK TABLE project_settings IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *lock)
+            .await
+            .unwrap();
+
+        let cache = Arc::new(ProjectCache::new(c.clone()));
+        let ch_project_id = created.project.ch_project_id.clone();
+        // A watchdog for a wedged lookup only. The held lock is the ordering
+        // proof; this is not a latency budget.
+        let resolved = tokio::time::timeout(Duration::from_secs(10), {
+            let cache = cache.clone();
+            let project = ch_project_id.clone();
+            async move { cache.resolve(&project).await }
+        })
+        .await;
+
+        // The lock is still held: a settings read for the same project cannot
+        // proceed until the rollback below.
+        let probe = tokio::spawn({
+            let c = c.clone();
+            let id = created.project.id;
+            async move { c.settings(id).await }
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if blocked_lookups(&admin, &database).await > 0 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the probe never reached the lock"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        sqlx::query("ROLLBACK").execute(&mut *lock).await.unwrap();
+        drop(lock);
+        // The rollback released every blocked statement, including any lookup
+        // the watchdog gave up on; settle it before the fixture cleanup.
+        probe.await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(10), {
+            let cache = cache.clone();
+            let project = ch_project_id.clone();
+            async move { cache.resolve(&project).await }
+        })
+        .await
+        .expect("the lookup settles once the lock is released")
+        .unwrap()
+        .expect("the project exists");
+
+        let verification = resolved
+            .expect("a cold resolve waited for the project_settings lock")
+            .unwrap()
+            .expect("the project exists");
+        assert_eq!(verification.id, created.project.id);
+        assert_eq!(
+            verification.origins,
+            vec![
+                "https://alpha.example.test".to_string(),
+                "https://zeta.example.test".to_string(),
+            ]
+        );
+        assert_eq!(
+            verification.keys.get(&created.signing_key.kid),
+            Some(&created.signing_key.key_bytes)
+        );
+        assert_eq!(
+            verification.keys.get(&rotated.kid),
+            Some(&rotated.key_bytes)
+        );
+        assert_eq!(verification.keys.len(), 2);
     })
     .await
     else {
