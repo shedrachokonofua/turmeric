@@ -1086,7 +1086,10 @@ async fn a_real_late_ingest_misses_the_live_entry_before_its_ttl() {
         .expect("publishes")
         .await
         .expect("the stream stores it");
-    let stream = js.get_stream(turmeric_protocol::STREAM_NAME).await.expect("stream");
+    let stream = js
+        .get_stream(turmeric_protocol::STREAM_NAME)
+        .await
+        .expect("stream");
     let created_nanos = stream.cached_info().created.unix_timestamp_nanos();
     let consumer = stream
         .create_consumer(async_nats::jetstream::consumer::pull::Config {
@@ -1102,9 +1105,7 @@ async fn a_real_late_ingest_misses_the_live_entry_before_its_ttl() {
     let settings = turmeric_store::writer::WriterSettings {
         consumer_name: format!("late-{}", Uuid::new_v4().simple()),
         project: Some(tenant.ch.clone()),
-        projects: std::sync::Arc::new(turmeric_control::RetentionCache::new(
-            world.control.clone(),
-        )),
+        projects: std::sync::Arc::new(turmeric_control::RetentionCache::new(world.control.clone())),
         metrics: turmeric_telemetry::Metrics::in_memory(),
         object_storage: None,
         symbolicator: std::sync::Arc::new(tokio::sync::Mutex::new(
@@ -1119,14 +1120,15 @@ async fn a_real_late_ingest_misses_the_live_entry_before_its_ttl() {
         .expect("the real writer stores and acks the batch");
 
     let late = submit(&server, &tenant, &insight).await;
-    let late = await_job(
-        &server,
-        &job_path(&tenant, &late),
-        &tenant.token,
-        |reply| reply.status != 200 || state(reply) == "succeeded",
-    )
+    let late = await_job(&server, &job_path(&tenant, &late), &tenant.token, |reply| {
+        reply.status != 200 || state(reply) == "succeeded"
+    })
     .await;
-    assert_eq!(late.json()["cache"], "miss", "the writer's mark moved the key");
+    assert_eq!(
+        late.json()["cache"],
+        "miss",
+        "the writer's mark moved the key"
+    );
     assert_ne!(
         late.json()["result"],
         cached,
@@ -1272,7 +1274,9 @@ async fn the_native_query_cache_is_reused_by_a_second_connection() {
     let tenant = tenant(&world, ProjectSettings::default()).await;
     let credentials = {
         let _guard = PROVISION.lock().await;
-        turmeric_chaccess::ensure_project(&world.admin, &tenant.project).await.expect("reader user")
+        turmeric_chaccess::ensure_project(&world.admin, &tenant.project)
+            .await
+            .expect("reader user")
     };
     let user = turmeric_chaccess::user_name(&tenant.ch).expect("reader user");
     let url = world.ch_url.clone();
@@ -1305,7 +1309,11 @@ async fn the_native_query_cache_is_reused_by_a_second_connection() {
         row.n
     };
 
-    assert_eq!(run(tag.clone(), 5).await, 5, "the first run stores the entry");
+    assert_eq!(
+        run(tag.clone(), 5).await,
+        5,
+        "the first run stores the entry"
+    );
     let before = hits().await;
     assert_eq!(
         run(tag.clone(), 5).await,

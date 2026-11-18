@@ -242,7 +242,15 @@ pub fn key_for(
         definitions: marks.definitions,
         settings: marks.settings,
     };
-    cache_key(insight, project, timezone, definitions, authority, marks, now)
+    cache_key(
+        insight,
+        project,
+        timezone,
+        definitions,
+        authority,
+        marks,
+        now,
+    )
 }
 
 #[cfg(test)]
@@ -265,7 +273,7 @@ mod tests {
             "UTC",
             &DefinitionVersions::default(),
             &test_authority(),
-            DataMarks::default(),
+            turmeric_query::DataMarks::default(),
             Utc::now(),
         )
     }
