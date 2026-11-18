@@ -1023,8 +1023,7 @@ fn ordered_levels(count: usize, scan: &str) -> String {
         "{reached} > tupleElement(state, 3) OR ({reached} = tupleElement(state, 3) AND {reached} > 0 AND tupleElement(event, 1) < tupleElement(state, 4))"
     );
     let transition = format!(
-        "tuple(arrayMap(pos -> if({filled}, {row_chain}, arrayElement({chains}, pos)), range(1, {levels})), arrayMap(pos -> if({filled}, {row_entry}, arrayElement({entries}, pos)), range(1, {levels})), if({better}, toUInt16({reached}), tupleElement(state, 3)), if({better}, tupleElement(event, 1), tupleElement(state, 4)), if({better}, tupleElement(event, 1), tupleElement(state, 5)), if({better}, {row_chain}, tupleElement(state, 6)))",
-        row_chain = row_chain.replace("lvl", &reached)
+        "tuple(arrayMap(pos -> if({filled}, {row_chain}, arrayElement({chains}, pos)), range(1, {levels})), arrayMap(pos -> if({filled}, {row_entry}, arrayElement({entries}, pos)), range(1, {levels})), if({better}, toUInt16({reached}), tupleElement(state, 3)), if({better}, tupleElement(event, 1), tupleElement(state, 4)), if({better}, if({reached} = 1, tupleElement(event, 1), arrayElement(tupleElement(state, 2), greatest({reached}, 2) - 1)), tupleElement(state, 5)), if({better}, if({reached} = 1, [tupleElement(event, 1)], arrayPushBack(arrayElement({chains}, greatest({reached}, 2) - 1), tupleElement(event, 1))), tupleElement(state, 6)))"
     );
     let initial = format!(
         "tuple(arrayMap(x -> CAST([] AS Array(UInt64)), range(1, {levels})), arrayMap(x -> toUInt64(0), range(1, {levels})), toUInt16(0), toUInt64(0), toUInt64(0), CAST([] AS Array(UInt64)))"
