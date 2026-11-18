@@ -782,7 +782,9 @@ mod tests {
 
     #[test]
     fn a_malformed_replay_kek_entry_does_not_echo_key_material() {
-        let secret = "c2VjcmV0LWtleS1tYXRlcmlhbC10aGF0LW11c3Qtbm90LWxlYWs=";
+        // No `=` separator and not valid standard base64: the parser keeps the
+        // raw pair as a malformed kid, and the decode error must not format it.
+        let secret = "secret-replay-kek-material-must-not-leak";
         let err = Config::load_with_env(
             "[control]\ndatabase_url = 'postgres://localhost/db'",
             &|name| match name {
