@@ -1077,25 +1077,16 @@ async fn a_real_late_ingest_misses_the_live_entry_before_its_ttl() {
             span_id: String::new(),
         }],
     };
-    let js = async_nats::jetstream::new(
-        async_nats::connect(&world.nats_url)
-            .await
-            .expect("nats"),
-    );
-    let subject = turmeric_protocol::ingest_subject(
-        &tenant.ch,
-        turmeric_protocol::SubjectKind::Events,
-    );
+    let js = async_nats::jetstream::new(async_nats::connect(&world.nats_url).await.expect("nats"));
+    let subject =
+        turmeric_protocol::ingest_subject(&tenant.ch, turmeric_protocol::SubjectKind::Events);
     let payload = serde_json::to_vec(&batch).expect("encodes");
     js.publish(subject.clone(), payload.into())
         .await
         .expect("publishes")
         .await
         .expect("the stream stores it");
-    let stream = js
-        .get_stream(turmeric_protocol::STREAM_NAME)
-        .await
-        .expect("stream");
+    let stream = js.get_stream(turmeric_protocol::STREAM_NAME).await.expect("stream");
     let created_nanos = stream.cached_info().created.unix_timestamp_nanos();
     let consumer = stream
         .create_consumer(async_nats::jetstream::consumer::pull::Config {
@@ -1135,11 +1126,7 @@ async fn a_real_late_ingest_misses_the_live_entry_before_its_ttl() {
         |reply| reply.status != 200 || state(reply) == "succeeded",
     )
     .await;
-    assert_eq!(
-        late.json()["cache"],
-        "miss",
-        "the writer's mark moved the key"
-    );
+    assert_eq!(late.json()["cache"], "miss", "the writer's mark moved the key");
     assert_ne!(
         late.json()["result"],
         cached,
@@ -1285,9 +1272,7 @@ async fn the_native_query_cache_is_reused_by_a_second_connection() {
     let tenant = tenant(&world, ProjectSettings::default()).await;
     let credentials = {
         let _guard = PROVISION.lock().await;
-        turmeric_chaccess::ensure_project(&world.admin, &tenant.project)
-            .await
-            .expect("reader user")
+        turmeric_chaccess::ensure_project(&world.admin, &tenant.project).await.expect("reader user")
     };
     let user = turmeric_chaccess::user_name(&tenant.ch).expect("reader user");
     let url = world.ch_url.clone();
@@ -1323,10 +1308,7 @@ async fn the_native_query_cache_is_reused_by_a_second_connection() {
     assert_eq!(run(tag.clone(), 5).await, 5, "the first run stores the entry");
     let before = hits().await;
     assert_eq!(run(tag.clone(), 5).await, 5, "the second connection reuses it");
-    assert!(
-        hits().await > before,
-        "the second run was a native query cache hit, not a scan"
-    );
+    assert!(hits().await > before, "the second run was a native query cache hit, not a scan");
     assert_eq!(
         run(format!("{tag}-other"), 7).await,
         7,
@@ -1338,8 +1320,5 @@ async fn the_native_query_cache_is_reused_by_a_second_connection() {
         .with_setting("query_cache_share_between_users", "1")
         .execute()
         .await;
-    assert!(
-        refused.is_err(),
-        "cross-user sharing is not changeable under readonly"
-    );
+    assert!(refused.is_err(), "cross-user sharing is not changeable under readonly");
 }
