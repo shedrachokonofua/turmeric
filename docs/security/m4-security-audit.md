@@ -1,0 +1,277 @@
+# M4 milestone security audit
+
+Retrospective whole-repository audit of the integrated turmeric tree after the
+M4 data path, quota and deployment work landed. One audit for the milestone,
+run with the writer's `security-audit` skill in its complete workflow; not a
+per-merge-request review and not a substitute for the separate M5 milestone
+audit required after the remaining M5 deliverables land.
+
+- Item: 627 (M4 milestone security audit).
+- Audited commit: `e32d0ec9bd50dae574e413e7232c5a4f0238a243` (`main`, merged
+  after the representative ClickHouse project-pruning change).
+- Fix head: `41aaeb9` on `cicada/item-627`; this report is a docs-only commit
+  on top of it. The merge-request pipeline on the report head is the gate.
+- Date: 2026-11-18.
+- Skill: `security-audit` (complete workflow: discovery, hunting, validation
+  and reporting, attack classes, coverage ledger), not an abbreviated review.
+
+## Method
+
+The skill's phases were executed in order:
+
+1. **Discovery.** The skill's recon instructions were loaded and applied to the
+   repository map: product and stack report, trust-boundary map, existing
+   security controls, build and test commands. The recon output identified the
+   surfaces below and the existing controls to test rather than re-derive.
+2. **Hunting.** Candidate vulnerabilities were generated per trust boundary
+   against the authoritative documents (`docs/spec.md`, `docs/decisions.md`,
+   `spec/`); `docs/research/` was treated as background only. Candidates were
+   grouped by the skill's attack classes (tenant and identity boundaries,
+   ingress validation and normalization, persistence and read boundaries,
+   secret handling and supply chain, deployment and configuration).
+3. **Validation.** Each candidate was independently validated against the
+  audited tree: source trace, reachable threat path, and either an executed
+  reproduction or a documented boundary fact that made the path unreachable.
+  Rejected candidates and boundary facts were kept in the skill's coverage
+  ledger; the confirmed subset and its disposition are below.
+4. **Fixes.** Every confirmed new finding was fixed here with a
+   consumer-visible regression and a changed-path smoke, or linked to an
+   existing exact owner; no confirmed new finding is silently deferred.
+   Findings owned by another item were not reimplemented.
+5. **Report and cleanup.** This report records the confirmed findings, the
+   linked findings, the examined surfaces with no confirmed issue, the
+   evidence, and the limits. Throwaway probes were not committed.
+
+Environment: the repository's CI image for the audited commit
+(`deploy/ci/Dockerfile`: Rust 1.99.0, Go toolchain, xcaddy 0.4.7, Helm 4.3.0,
+bun 1.3.14, Playwright 1.50.1/Chromium, Postgres 17, NATS 2.11, ClickHouse
+26.6.1.1193, MinIO `RELEASE.2025-09-07T16-13-09Z`, `mc`
+`RELEASE.2025-08-13T08-35-41Z`). Checks ran with `ci_exec` on the pushed head;
+services were launched from the image's own binaries with the `.services`
+environment and `TURMERIC_REQUIRE_SERVICES=1`.
+
+## Scope
+
+Whole repository and cross-component trust boundaries:
+
+- **Go edge** (`edge/caddy`): configuration, project resolution, token
+  minting, client identity, origin enforcement, redaction and replay asset
+  handling.
+- **Browser SDK** (`sdk/browser`): wire encoding, redaction floors, replay
+  capture and keys, asset and build output.
+- **Ingest** (`crates/turmeric-ingest`): edge authentication, origins,
+  normalization, gzip and depth caps, batch/session identity, retry and
+  publication identities, retention.
+- **Control plane** (`crates/turmeric-control`, `crates/turmeric-api`
+  control routes, migrations): organizations, members, service accounts,
+  credentials, token scopes, roles, audit records, tenant mutations.
+- **ClickHouse access** (`crates/turmeric-chaccess`, `turmeric-store`,
+  restricted-reader tests): provisioning, grants, row policies,
+  dictionaries, and the M5 restricted native surfaces already in the tree.
+- **API reads and persisted data** (`crates/turmeric-api`,
+  `turmeric-objects`, `turmeric-symbolicate`): events, replay, sessions,
+  objects and downloads, sourcemaps, usage, query jobs and persisted
+  results.
+- **Worker** (the `worker` role in `bins/turmeric`, `turmeric-control` query
+  jobs): identity, query definitions, retention, fairness.
+- **Build and deployment**: `Dockerfile`, `deploy/ci/Dockerfile`,
+  `.gitlab-ci.yml`, `deploy/helm`, `edge/caddy` build path, secrets in
+  repository artifacts.
+
+## Findings
+
+### F1. Percent-encoded email addresses escape the text floor (confirmed; text-floor part fixed here, URL and header scans owned by 425/174)
+
+At `e32d0ec9`, the browser SDK redacted percent-encoded addresses only inside
+`redactUrl` (`sdk/browser/src/redact.ts:51`); `redactText`
+(`sdk/browser/src/redact.ts:43`) ran `EMAIL`, `JWT`, `CARD` and `DIGITS` but no
+encoded-address pass. The ingest floor had no encoded-address pass at all
+(`crates/turmeric-protocol/src/redact.rs:58`). A urlencoded form body or
+captured text (`email=ada%40example.com`, a console message, a text preview)
+therefore reached ClickHouse with the address intact; only URL-shaped inputs
+were covered, and the Rust and browser floors disagreed.
+
+- Threat path: any application embedding the SDK captures a urlencoded form
+  body or text containing `%40` → the SDK event payload carries the address →
+  ingest normalizes and stores it → API/UI readers expose it. The SDK's own
+  `redactText` is the last gate before capture, so the gate must cover the
+  text floor, not only URLs.
+- Confirmed by source trace plus the shared-vector harness in both ports.
+- Disposition: the **text-floor** part is fixed here (`41aaeb9`): the Rust
+  `redact_text` and the SDK `redactText` run a linear encoded-address scan,
+  with three shared vectors in `spec/redaction-vectors.json` (`text`:
+  `contact ada%40example.com today`, JSON `{"email":"ada%40example.com"}`;
+  `body`: `email=ada%40example.com&password=x`). The URL and header scans and
+  their vectors are owned by item 425 (MR 124, head `18b65f2`), whose tree has
+  the linear scan in `redactUrl`/`redactHeaders` and
+  `redact_header_value`; item 174 (head `172467a`) owns the header-floor
+  authority scan. 425's `redactText`/`redact_text` still lack the text-floor
+  pass and its text/body vectors have no `%40` case, which is the failing
+  vector named for the planner. This audit does not duplicate those scans.
+- Regression: Rust `text_vectors_match_and_are_idempotent` and
+  `body_vectors_use_the_text_floor` (shared vectors), SDK vector suite (535
+  tests). The linear scan keeps the SDK's 1 MiB text-body test fast.
+
+### F2. Frustration signals carried the raw path in `$page_group` and `$current_url` (confirmed; fixed here)
+
+`sdk/browser/src/frustration.ts:57` and `:252` built the page group from
+`location.pathname` with only the ID-segment template applied, and the signal
+queue copied `$current_url` unchanged. A route segment holding an address or
+a token (`/customers/ada@example.com/reset/<jwt>`) bypassed the capture gate:
+the group and URL are event properties, so they left the page without the
+`redactUrl` floor that URL events use.
+
+- Threat path: SDK installed on a page whose route contains a secret or an
+  address → a frustration signal is emitted (idle, page leave, score) → the
+  event properties carry the raw path. This is reachable without any special
+  configuration, and the value is exactly the kind of data the privacy floor
+  must remove.
+- Fix: `frustration.ts` routes both the page group and `$current_url` through
+  `redactUrl` after grouping, so a tokenized or addressed segment becomes the
+  same redaction token as elsewhere. Regression
+  `page group redacts URL-derived addresses and tokens` in
+  `sdk/browser/test/frustration.test.ts` asserts the group and that the
+  serialized captured signals contain neither the address nor the JWT.
+
+### F3. Ingest did not run the text rules over allowed header values (confirmed; owned by 174/425, not duplicated here)
+
+At `e32d0ec9`, `crates/turmeric-protocol/src/redact.rs:238` replaced denied
+header values with `[REDACTED:header]` and returned every other value
+unchanged. The browser SDK did run its text floor over allowed header values,
+so an allowed name such as `X-User-Email` or `Location` carried an address, a
+JWT, a card or a long digit run into ingest while the same value was redacted
+in the browser. That is a parity leak in the ingest floor.
+
+- Severity: medium. Reachable through any captured request/response header
+  whose name is not in the denylist and whose value holds a secret.
+- Disposition: linked, not duplicated. Item 174 owns the header-rule text
+  floor (branch head `172467a`); item 425's `redact_headers` runs the text
+  rules over allowed values and its vectors include `X-User-Email`
+  (`18b65f2`). The earlier header change in this branch was dropped when the
+  ownership conflict was resolved; no second implementation ships here.
+  Until those items land, main remains exposed on this path; the owner links
+  are the disposition, not a claim that main is fixed.
+
+### F4. The usage route read as the deployment writer instead of the project reader (confirmed; fixed here)
+
+`crates/turmeric-api/src/control.rs:619` read daily usage through
+`s.clickhouse`, the deployment writer, instead of the project's restricted
+reader. The query still filtered by `project.ch_project_id`, but the read
+bypassed the per-project credential, its grants and its row policies, and it
+did not fail closed when the reader was absent — contrary to the spec's
+requirement that project queries run under the per-project credential.
+
+- Threat path: a project-scoped read that depends only on the SQL predicate;
+  a predicate or scope bug, or a reader-provisioning failure, is not bounded
+  by the database-side tenant policy. The route also made the per-project
+  reader path untested: the API test provisioned no reader and used the admin
+  client, so a reader regression would not fail the suite.
+- Fix: the route calls `state.project_reader(&project.ch_project_id)` and
+  reads through it; the API test provisions the reader with
+  `turmeric_chaccess::ensure_project` and mounts a real `ReaderFactory`
+  (`usage_is_exact_isolated_and_quota_patch_is_audited`). The quota e2e starts
+  the API on an empty readers manifest, provisions the project's reader with
+  `bootstrap clickhouse-sync --rotate`, writes the manifest and then exercises
+  the usage route against the real ClickHouse reader.
+
+### F5. Bun was installed from an unverified remote script in the shipped and CI images (confirmed; fixed here)
+
+`Dockerfile:22` and `:32` (UI and SDK stages) and the CI image installed Bun
+with `curl -fsSL https://bun.sh/install | bash`, with only a version argument,
+while every other toolchain input is digest- or checksum-pinned. A compromised
+installer, or a changed script at the same version, would run in the build of
+the shipped UI/SDK and in the CI image, which produces the artifacts the
+pipeline trusts.
+
+- Threat path: build-time supply chain, no repository write required. The
+  resulting image would contain whatever the installer chose.
+- Fix (`528dd06`): download the versioned release archive from GitHub, verify
+  the published SHA-256 separately for x64 and arm64 (`TARGETARCH` selects the
+  asset), install the binary, and keep the version at 1.3.14. The CI config
+  contract tests assert the pinned form and reject the unbound installer.
+
+## Examined with no confirmed new finding
+
+- **495's project-pruning report.** The original all-projects-scan hypothesis
+  is not confirmed as a vulnerability at the audited tree: the representative
+  fixture showed primary-key extraction and boundary-granule reads, and the
+  landed change is the regression/docs case rather than a production predicate
+  or index change. No new finding is raised here; the item remains the owner
+  of its evidence.
+- **Edge and token minting.** Project resolution, origin enforcement, token
+  verification and client identity were traced; the existing negative tests
+  (unknown kid, expired token, origin mismatch before token read, project
+  mismatch) pass in the tree. No new confirmed finding.
+- **Ingest caps and identities.** Raw body cap, decompression cap, depth cap,
+  event count, channel payload cap, batch/session identity, retry identity,
+  retention and publication identities were reviewed and their tests pass. No
+  new confirmed finding.
+- **Postgres control plane and migrations.** Organization/member/service
+  account/token/scope/role/audit/tenant mutations and migration checksums were
+  reviewed with their tests (cross-tenant references, last-owner protection,
+  hashed and revocable credentials, atomic audit). No new confirmed finding.
+- **ClickHouse provisioning, grants, row policies and M5 restricted
+  surfaces.** The disposable-service reader tests, quota tests and isolation
+  tests pass. The restricted native surfaces that exist in the tree were
+  reviewed; the unshipped M5 pieces (public restrictions, SQL, cache) were not
+  audited as implemented and are not claimed as fixed here.
+- **API reads and persisted data.** Event, replay, session, object/download,
+  sourcemap, usage and query-job reads, and persisted query results, were
+  reviewed; the replay/sourcemap crypto and path tests pass. No new confirmed
+  finding beyond F4.
+- **Worker and query jobs.** Identity, definitions, retention, fairness and
+  lease fencing were reviewed; their tests pass. No new confirmed finding.
+- **Charts and deployment artifacts.** Helm rendering/lint and the CI config
+  contract were reviewed; the build pin was the only confirmed supply-chain
+  finding (F5).
+
+## Ownership links
+
+| Finding | Owner | Evidence appended |
+| --- | --- | --- |
+| F1 URL/header encoded-address scans | item 425 (MR 124, `18b65f2`) | linear scan in `redactUrl`/`redactHeaders`/`redact_header_value`; vectors at `18b65f2`; text floor still missing |
+| F1/F3 header floor | item 174 (`172467a`) | header authority scan and header-floor vectors on the owner branch |
+| F3 header value text rules | item 425 above (also 174) | `redact_headers` runs the text rules; `X-User-Email` vector |
+| 495 pruning | item 495 | no new finding; representative fixture, no predicate/index change |
+| Privacy/erasure/cache/access | existing privacy, 132, 147, 606–616 | not reopened; no new evidence against them |
+
+## Verification
+
+On `41aaeb9` with the CI image (`ci_exec`, exit 0):
+
+- `cargo fmt --all -- --check`
+- `cargo clippy --workspace --all-targets --locked -- -D warnings`
+- `cargo test -p turmeric-protocol --locked`: the shared-vector suite passes
+  (`text_vectors_match_and_are_idempotent`,
+  `body_vectors_use_the_text_floor`).
+- `cd sdk/browser && bun install --frozen-lockfile && bunx tsc --noEmit &&
+  bun test`: 535 tests pass, including the new frustration regression and the
+  1 MiB text-body floor.
+
+The merge-request pipeline on the report head runs, unchanged:
+`cargo test --workspace --locked` with real Postgres/NATS/ClickHouse/MinIO and
+`TURMERIC_REQUIRE_SERVICES=1`; SDK/UI builds; `cargo build --locked -p
+turmeric`; the local-module Caddy build; `e2e/data-path.ts`,
+`e2e/quota-path.ts` and the strict Playwright suite. The pipeline is the
+final-head gate; no result is claimed here beyond the commands above that were
+actually run.
+
+## Limits and residual risk
+
+- The audited tree contains M4 and the landed part of M5. The unshipped M5
+  work (public restrictions, SQL, cache) and M6–M8 do not exist at
+  `e32d0ec9`; this audit does not judge them, and the separate M5 milestone
+  audit remains required after those deliverables land.
+- F1's URL and header coverage, and F3 entirely, depend on the linked owner
+  items landing. Main is not fixed on those paths by this change; only the
+  text-floor leak is fixed here.
+- No external identity provider or network endpoint was exercised; token and
+  origin behavior was validated against the repository's tests and local
+  launch, not against a live IdP.
+- The ClickHouse restricted-reader scenario was exercised in disposable
+  service state, not against a live persistent bootstrap/access scenario; the
+  rolling materialization ledger was not cleared between runs.
+- aether-owned cluster objects and secrets are out of scope; the repository
+  ships artifacts only.
+- No payload, secret or hidden-sentinel telemetry, no new runtime/SDK cap and
+  no new latency SLO was introduced by the fixes.
