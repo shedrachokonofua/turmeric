@@ -448,17 +448,7 @@ impl Runner {
                 }
             }
         };
-        match executed {
-            Ok(measured) => self.finish_measured(Ok(measured), cache_key, marks_before),
-            Err(error) => {
-                // The guard refused a start after the lease deadline. The lease
-                // is gone, so the attempt ends as lost and records nothing more.
-                if is_lease_expired(&error) {
-                    return AttemptEnd::Lost;
-                }
-                self.finish_error(&error.to_string())
-            }
-        }
+        self.finish_measured(executed, cache_key, marks_before)
     }
     fn finish_measured(
         &self,
@@ -520,16 +510,6 @@ impl Runner {
                 })
             }
         }
-    }
-
-    fn finish_error(&self, text: &str) -> AttemptEnd {
-        let (problem, cancelled) = classify_clickhouse(text);
-        AttemptEnd::Finished(Finished {
-            outcome: QueryOutcome::Failed(problem),
-            rows_read: 0,
-            cancelled,
-            cached: None,
-        })
     }
 
     /// Stores a result the job accepted, and only when the project's data

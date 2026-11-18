@@ -1380,15 +1380,17 @@ async fn the_native_query_cache_is_reused_by_a_second_connection() {
             row.n
         }
     };
-    let hits = || async {
-        let row: Count = world
-            .admin
-            .query("SELECT count() AS n FROM system.query_cache WHERE tag = {tag:String}")
-            .with_setting("param_tag", tag.clone())
-            .fetch_one()
-            .await
-            .expect("the query cache entry");
-        row.n
+    let entries = |tag: String| {
+        let admin = world.admin.clone();
+        async move {
+            let row: Count = admin
+                .query("SELECT count() AS n FROM system.query_cache WHERE tag = {tag:String}")
+                .with_setting("param_tag", tag)
+                .fetch_one()
+                .await
+                .expect("the query cache entry");
+            row.n
+        }
     };
 
     assert_eq!(
@@ -1396,14 +1398,14 @@ async fn the_native_query_cache_is_reused_by_a_second_connection() {
         5,
         "the first run stores the entry"
     );
-    assert_eq!(hits().await, 1, "the entry is stored under the tag");
+    assert_eq!(entries(tag.clone()).await, 1, "the entry is stored under the tag");
     assert_eq!(
         run(tag.clone(), 5).await,
         5,
         "the second connection reuses it"
     );
     assert_eq!(
-        hits().await,
+        entries(tag.clone()).await,
         1,
         "the reuse reads the stored entry, it does not store another"
     );
@@ -1411,6 +1413,37 @@ async fn the_native_query_cache_is_reused_by_a_second_connection() {
         run(format!("{tag}-other"), 7).await,
         7,
         "a different canonical key is a separate entry"
+    );
+
+    // The shipped insight statement is lease-guarded and carries the
+    // attempt's deadline, so two attempts have different text under one tag.
+    // One stored entry means the tag alone keys the native entry, which is
+    // what the start guard and cross-process reuse both need; two means the
+    // text is part of the key and the guard excludes native reuse.
+    let guarded_tag = format!("guard-{}", Uuid::new_v4().simple());
+    let guarded = |deadline_ms: i64, tag: String| {
+        let reader = reader();
+        async move {
+            reader
+                .query(&format!(
+                    "WITH (SELECT throwIf(toUnixTimestamp64Milli(now64(3)) > {deadline_ms}, 'lease expired')) AS lease_guard \
+                     SELECT * FROM (SELECT toUInt64(1) AS n) WHERE lease_guard = 0"
+                ))
+                .with_setting("query_id", format!("probe-{}", Uuid::new_v4().simple()))
+                .with_setting("use_query_cache", "1")
+                .with_setting("query_cache_tag", tag)
+                .execute()
+                .await
+                .expect("the guarded statement runs under the reader");
+        }
+    };
+    let deadline = Utc::now().timestamp_millis() + 600_000;
+    guarded(deadline, guarded_tag.clone()).await;
+    guarded(deadline + 1, guarded_tag.clone()).await;
+    assert_eq!(
+        entries(guarded_tag).await,
+        1,
+        "the tag alone keys the entry for the guarded statement"
     );
 
     let refused = reader()
