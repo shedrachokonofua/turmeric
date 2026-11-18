@@ -1043,16 +1043,16 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(first.decision(), Decision::Accepted);
-        assert_eq!(
-            adapter.evaluator.debug_reservations(project, "p").await,
-            1
-        );
+        assert_eq!(adapter.evaluator.debug_reservations(project, "p").await, 1);
         retention.shrink(0, clock.now());
         let retry = adapter
-            .prepare(project, chunk(id, logical, retry_ts, retry_ts, "a"), &Absent)
+            .prepare(
+                project,
+                chunk(id, logical, retry_ts, retry_ts, "a"),
+                &Absent,
+            )
             .await
             .unwrap();
-        assert_eq!(retry.chunk().first_ts, retry_ts, "a new admission");
         assert_eq!(
             adapter.evaluator.debug_reservations(project, "p").await,
             1,

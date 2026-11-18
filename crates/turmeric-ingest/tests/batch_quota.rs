@@ -1437,7 +1437,13 @@ async fn evicted_record_metadata_keeps_the_reserved_network_charge() {
         )
     };
     let first = adapter
-        .prepare(project, body("b", start), RequestFacts::default(), start, 65536)
+        .prepare(
+            project,
+            body("b", start),
+            RequestFacts::default(),
+            start,
+            65536,
+        )
         .await
         .unwrap();
     assert_eq!(first.decision(), Decision::Accepted);
