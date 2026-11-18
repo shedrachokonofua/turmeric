@@ -1704,6 +1704,8 @@ All paths below are relative to `/api/v1`; identifiers are UUIDs except member
 | `/orgs/{org}/audit` | GET JSON array or `format=ocsf` JSONL |
 | `/projects/{project}/queries` | POST insight (`query:read`): 202 with the job, or the 400 insight problem |
 | `/projects/{project}/queries/{id}` | GET state, result, or the failed job's problem (`query:read`); DELETE cancels (`query:write`) |
+| `/projects/{project}/erasures` | POST erasure request (`erasure:write`, admin): 202 new or 200 the live request |
+| `/projects/{project}/erasures/{id}` | GET request state, phase, counts and timestamps (`erasure:write`, admin) |
 
 Lists are JSON arrays; creates return 201, updates and revocations return 204
 (org PATCH returns the updated org). Project GET/create return `project`,

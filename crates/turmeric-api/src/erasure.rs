@@ -473,17 +473,13 @@ impl Runner {
     }
 }
 
-/// When the next off-peak window opens, in UTC, for an IANA timezone.
+/// When the next off-peak window opens, in UTC.
 ///
-/// `start` and `end` are minutes from local midnight, `end` exclusive. A
-/// window that wraps midnight (`start > end`) is the evening through the next
+/// `start` and `end` are minutes from UTC midnight, `end` exclusive. A window
+/// that wraps midnight (`start > end`) is the evening through the next
 /// morning. `now` already inside the window returns `now`, so event deletes
 /// may start immediately.
-pub fn next_window(now: DateTime<Utc>, timezone: &str, start: u16, end: u16) -> DateTime<Utc> {
-    // Scheduling uses UTC. Project timezones are validated where settings are
-    // stored; this crate does not take a chrono-tz dependency for one window.
-    // Tests pass delete_after and do not call this.
-    let _ = timezone;
+pub fn next_window(now: DateTime<Utc>, start: u16, end: u16) -> DateTime<Utc> {
     let minute = u16::try_from(now.timestamp().rem_euclid(86_400) / 60).unwrap_or(0);
     let inside = if start <= end {
         minute >= start && minute < end
@@ -515,5 +511,29 @@ pub fn subject_of(
         (Some(id), None) if !id.is_empty() => Some((ErasureSubjectKind::DistinctId, id.to_owned())),
         (None, Some(id)) if !id.is_empty() => Some((ErasureSubjectKind::PersonId, id.to_owned())),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::TimeZone as _;
+
+    use super::*;
+
+    #[test]
+    fn the_window_is_the_next_utc_block() {
+        let at = |hour, minute| {
+            Utc.with_ymd_and_hms(2026, 11, 18, hour, minute, 0)
+                .unwrap()
+        };
+        // Inside 02:00-06:00: deletes may start now.
+        assert_eq!(next_window(at(3, 30), 120, 360), at(3, 30));
+        // Before it: today's start.
+        assert_eq!(next_window(at(1, 0), 120, 360), at(2, 0));
+        // After it: tomorrow's start.
+        assert_eq!(
+            next_window(at(6, 0), 120, 360),
+            at(2, 0) + chrono::TimeDelta::days(1)
+        );
     }
 }

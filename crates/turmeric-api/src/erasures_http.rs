@@ -66,14 +66,8 @@ async fn create(
             "body must set exactly one of distinct_id or person_id",
         ));
     };
-    let settings = state.control.read_project(project.id).await?.settings;
     let delete_after = body.delete_after.unwrap_or_else(|| {
-        crate::erasure::next_window(
-            Utc::now(),
-            &settings.timezone,
-            state.erasure_start,
-            state.erasure_end,
-        )
+        crate::erasure::next_window(Utc::now(), state.erasure_start, state.erasure_end)
     });
     let (erasure, created) = state
         .control

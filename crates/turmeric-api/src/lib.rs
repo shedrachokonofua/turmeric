@@ -55,10 +55,10 @@ pub struct AppState {
     /// `None` in tests that do not exercise replay deletion; production always
     /// connects, because the API role and the ingest role do not share a process.
     pub nats: Option<async_nats::Client>,
-    /// Off-peak window for event deletes, minutes from local midnight in the
-    /// project timezone, `erasure_end` exclusive. Replay keys are destroyed as
-    /// soon as the request is leased, before this window. Defaults are 02:00
-    /// and 06:00; tests set a window that is already open.
+    /// Off-peak window for event deletes, minutes from UTC midnight,
+    /// `erasure_end` exclusive. Replay keys are destroyed as soon as the
+    /// request is leased, before this window. Defaults are 02:00 and 06:00;
+    /// tests set a window that is already open.
     pub erasure_start: u16,
     pub erasure_end: u16,
 }
