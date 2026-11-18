@@ -1770,7 +1770,8 @@ async fn real_clickhouse_funnel_filtered_definition_steps() {
 /// An unordered step re-evaluates its matcher after the scan's explicit
 /// column list. An allowlisted `$pathname` predicate therefore needs the
 /// stored column in that projection, and the same stored value attributes
-/// the entrant breakdown.
+/// the entrant breakdown. `/pricing` matches both steps; `/docs` enters and
+/// stops at the priced step.
 #[tokio::test]
 async fn real_clickhouse_funnel_unordered_materialized_matcher() {
     let Some((url, admin)) = services().await else {
