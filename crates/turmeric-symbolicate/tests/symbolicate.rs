@@ -283,6 +283,9 @@ async fn batch_budget_bounds_resolved_output_for_a_near_cap_source() {
     store
         .maps
         .insert("sourcemaps/p/a/assets/app.js.map".into(), body.as_bytes());
+    store
+        .maps
+        .insert("sourcemaps/p/b/assets/app.js.map".into(), B);
     let mut s = Symbolicator::new(8 * 1024 * 1024, Metrics::in_memory());
     let mut budget = SymbolicationBudget::new(MAX_SYMBOLICATED_BYTES_PER_BATCH);
     let raw = IngestedStackFrame {
