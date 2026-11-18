@@ -338,6 +338,19 @@ async fn live_mappings(ch: &clickhouse::Client, project: &str, person: &str) -> 
     .n
 }
 
+async fn session_rows(ch: &clickhouse::Client, project: &str, session: &str) -> u64 {
+    ch.query(
+        "SELECT count() AS n FROM turmeric.sessions \
+         WHERE project_id = ? AND session_id = ?",
+    )
+    .bind(project)
+    .bind(session)
+    .fetch_one::<Live>()
+    .await
+    .unwrap()
+    .n
+}
+
 #[tokio::test]
 async fn erasure_removes_one_project_and_resumes() {
     let (Some(database), Some(clickhouse_url), Some(endpoint)) = (
@@ -449,6 +462,10 @@ async fn erasure_removes_one_project_and_resumes() {
     map_identity(&ch, &a.ch, anon, person).await;
     map_identity(&ch, &a.ch, person, person).await;
     map_identity(&ch, &b.ch, anon, person).await;
+    // The session aggregate carries the distinct id and the entry and exit
+    // URLs. The event inserts above fed it through `sessions_mv`.
+    assert_eq!(session_rows(&ch, &a.ch, &session).await, 1, "fixture session");
+    assert_eq!(session_rows(&ch, &b.ch, &session).await, 1, "project B session");
 
     let active = Kek {
         kid: "rk1".into(),
@@ -633,8 +650,10 @@ async fn erasure_removes_one_project_and_resumes() {
     assert_eq!(count(&ch, "turmeric.errors", &a.ch, person).await, 0);
     assert_eq!(count(&ch, "turmeric.vitals", &a.ch, person).await, 0);
     assert_eq!(live_mappings(&ch, &a.ch, person).await, 0);
-    // Project B keeps the shared distinct id and its mapping.
+    assert_eq!(session_rows(&ch, &a.ch, &session).await, 0);
+    // Project B keeps the shared distinct id, its session and its mapping.
     assert_eq!(count(&ch, "turmeric.events", &b.ch, anon).await, 1);
+    assert_eq!(session_rows(&ch, &b.ch, &session).await, 1);
     assert_eq!(live_mappings(&ch, &b.ch, person).await, 1);
 
     let audits = control

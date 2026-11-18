@@ -451,8 +451,7 @@ impl Runner {
     }
 
     async fn renew(&self, lease: &ErasureLease) -> anyhow::Result<()> {
-        let expires = self.control.renew_erasure(lease, self.lease_ttl).await?;
-        let _ = expires;
+        self.control.renew_erasure(lease, self.lease_ttl).await?;
         Ok(())
     }
 
