@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use sqlx::postgres::{PgListener, PgRow};
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
@@ -249,6 +250,19 @@ fn validate_subject(subject: &str) -> Result<()> {
     Ok(())
 }
 
+/// Lowercase SHA-256 hex of the subject. The live-request unique index uses
+/// this instead of the subject so a btree entry stays inside its 2704-byte
+/// limit for any accepted identifier.
+fn subject_digest(subject: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for byte in Sha256::digest(subject.as_bytes()) {
+        out.push(char::from(HEX[usize::from(byte >> 4)]));
+        out.push(char::from(HEX[usize::from(byte & 15)]));
+    }
+    out
+}
+
 impl Control {
     /// Records a request and its audit row in one transaction. A live request
     /// for the same subject is returned instead of inserting another; `created`
@@ -270,9 +284,10 @@ impl Control {
             let id = Uuid::new_v4();
             let inserted: Option<Uuid> = sqlx::query_scalar(
                 "INSERT INTO erasures
-                     (id, project_id, principal, subject_kind, subject, state, phase, delete_after)
-                 VALUES ($1, $2, $3, $4, $5, 'pending', 'pending', $6)
-                 ON CONFLICT (project_id, subject_kind, subject)
+                     (id, project_id, principal, subject_kind, subject, subject_digest,
+                      state, phase, delete_after)
+                 VALUES ($1, $2, $3, $4, $5, $6, 'pending', 'pending', $7)
+                 ON CONFLICT (project_id, subject_kind, subject_digest)
                      WHERE state IN ('pending', 'running')
                  DO NOTHING
                  RETURNING id",
@@ -282,6 +297,7 @@ impl Control {
             .bind(&new.principal)
             .bind(new.subject_kind.as_str())
             .bind(&new.subject)
+            .bind(subject_digest(&new.subject))
             .bind(new.delete_after)
             .fetch_optional(&mut *tx)
             .await?;
@@ -348,28 +364,43 @@ impl Control {
         Ok(lease)
     }
 
-    /// Extends the lease. Fails with [`Error::LeaseLost`] when the token no
-    /// longer matches or the lease has already expired.
-    pub async fn renew_erasure(
+    /// Records phase and counts and extends the lease, without rewriting the
+    /// discovered id and session arrays. The runner calls this after every
+    /// shred and table delete; rewriting those arrays per step is quadratic
+    /// in the number of sessions a project can create.
+    pub async fn save_erasure_counts(
         &self,
         lease: &ErasureLease,
+        phase: ErasurePhase,
+        counts: &ErasureCounts,
         ttl: Duration,
-    ) -> Result<DateTime<Utc>> {
+    ) -> Result<()> {
+        if !matches!(
+            phase,
+            ErasurePhase::ReplayKeys | ErasurePhase::Events | ErasurePhase::Identity
+        ) {
+            return Err(invalid("erasure progress phase must be a running phase"));
+        }
         let ttl_seconds = lease_ttl_seconds(ttl)?;
-        let expires: Option<DateTime<Utc>> = sqlx::query_scalar(
+        let updated = sqlx::query(
             "UPDATE erasures SET
-                 lease_expires_at = now() + make_interval(secs => $3),
+                 phase = $3, counts = $4,
+                 lease_expires_at = now() + make_interval(secs => $5),
                  updated_at = now()
              WHERE id = $1 AND state = 'running' AND lease_token = $2
-               AND lease_expires_at > now()
-             RETURNING lease_expires_at",
+               AND lease_expires_at > now()",
         )
         .bind(lease.id)
         .bind(lease.token)
+        .bind(phase.as_str())
+        .bind(counts.to_json())
         .bind(ttl_seconds)
-        .fetch_optional(&self.pool)
+        .execute(&self.pool)
         .await?;
-        expires.ok_or(Error::LeaseLost)
+        if updated.rows_affected() == 0 {
+            return Err(Error::LeaseLost);
+        }
+        Ok(())
     }
 
     /// Records discovered ids, sessions and counts and moves `phase`, still

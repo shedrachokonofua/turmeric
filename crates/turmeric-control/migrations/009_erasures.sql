@@ -18,6 +18,10 @@ CREATE TABLE erasures (
     principal text NOT NULL CHECK (length(btrim(principal)) BETWEEN 1 AND 256),
     subject_kind text NOT NULL CHECK (subject_kind IN ('distinct_id', 'person_id')),
     subject text NOT NULL CHECK (length(subject) BETWEEN 1 AND 4096),
+    -- SHA-256 hex of `subject`. The live-request uniqueness index uses this,
+    -- not the subject: a btree entry holds at most 2704 bytes, and a valid
+    -- 4096-byte identifier need not compress.
+    subject_digest text NOT NULL CHECK (subject_digest ~ '^[0-9a-f]{64}$'),
     state text NOT NULL CHECK (state IN ('pending', 'running', 'done', 'failed')),
     phase text NOT NULL CHECK (phase IN ('pending', 'replay_keys', 'events', 'identity', 'done')),
     resolved_ids text[] NOT NULL DEFAULT '{}',
@@ -51,9 +55,10 @@ CREATE TABLE erasures (
     )
 );
 
--- One live request per subject. A repeated POST returns this row.
+-- One live request per subject. A repeated POST returns this row. The digest
+-- is 64 bytes, so an incompressible subject of the full 4096 bytes indexes.
 CREATE UNIQUE INDEX erasures_live_subject
-    ON erasures (project_id, subject_kind, subject)
+    ON erasures (project_id, subject_kind, subject_digest)
     WHERE state IN ('pending', 'running');
 
 -- Claim: the oldest request whose window has opened.

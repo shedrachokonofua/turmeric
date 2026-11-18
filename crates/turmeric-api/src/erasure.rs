@@ -40,6 +40,10 @@ pub const DEFAULT_LEASE_TTL: Duration = Duration::from_secs(30);
 pub const POLL_INTERVAL: Duration = Duration::from_secs(2);
 /// ClickHouse `max_query_size` headroom: one IN list of this many bound ids.
 const IDS_PER_QUERY: usize = 256;
+/// Sessions one lease shreds before releasing to another request. An ingest
+/// key can create unbounded sessions under one id; the batch keeps one
+/// tenant's erase from holding the runner indefinitely.
+const SHRED_BATCH: usize = 1024;
 
 /// Test rendezvous between the row deletes and the identity finalization
 /// recheck. Production never sets it.
@@ -181,7 +185,10 @@ impl Runner {
     ) -> anyhow::Result<()> {
         let ch = project.ch_project_id.as_str();
         if lease.phase == ErasurePhase::ReplayKeys || lease.resolved_ids.is_empty() {
-            self.resolve_and_shred(lease, ch).await?;
+            if !self.resolve_and_shred(lease, ch).await? {
+                self.release_lease(lease).await?;
+                return Ok(());
+            }
         }
         if Utc::now() < lease.delete_after {
             // Replay keys are already gone. Release the lease but keep phase
@@ -197,11 +204,14 @@ impl Runner {
                     &lease.counts,
                 )
                 .await?;
-            self.release_until_window(lease).await?;
+            self.release_lease(lease).await?;
             return Ok(());
         }
         // Resolve again and shred anything added during the wait, then delete.
-        self.resolve_and_shred(lease, ch).await?;
+        if !self.resolve_and_shred(lease, ch).await? {
+            self.release_lease(lease).await?;
+            return Ok(());
+        }
         self.delete_rows(lease, ch).await?;
         if let Some(gate) = &self.finalize_gate {
             gate.reached.wait().await;
@@ -212,7 +222,10 @@ impl Runner {
         // erased before its mapping is removed, and an id linked while that
         // erase runs must be caught by the next pass.
         while self.link_and_erase_identity(lease, ch).await? {
-            self.locked_pass(lease, ch).await?;
+            if !self.locked_pass(lease, ch).await? {
+                self.release_lease(lease).await?;
+                return Ok(());
+            }
             self.delete_rows(lease, ch).await?;
         }
         self.invalidate_results(lease).await?;
@@ -220,7 +233,14 @@ impl Runner {
         Ok(())
     }
 
-    async fn resolve_and_shred(&self, lease: &mut ErasureLease, ch: &str) -> anyhow::Result<()> {
+    /// Resolves the closure and lists its sessions, then shreds the next
+    /// bounded batch. `false` means more sessions remain and the caller must
+    /// release the lease so another request can run.
+    async fn resolve_and_shred(
+        &self,
+        lease: &mut ErasureLease,
+        ch: &str,
+    ) -> anyhow::Result<bool> {
         let seeds = if lease.resolved_ids.is_empty() {
             vec![lease.subject.clone()]
         } else {
@@ -238,18 +258,32 @@ impl Runner {
             }
         }
         lease.counts.sessions = u32::try_from(lease.session_ids.len()).unwrap_or(u32::MAX);
+        // Persist the grown arrays once, not on every shred: a project can
+        // create arbitrarily many sessions under one id.
+        self.control
+            .save_erasure_progress(
+                lease,
+                lease.phase,
+                &lease.resolved_ids,
+                &lease.session_ids,
+                &lease.counts,
+            )
+            .await?;
         // Commit before shredding. A transaction held across object storage
         // loses its connection, and the lock with it.
         tx.commit().await?;
-        self.locked_pass(lease, ch).await?;
-        Ok(())
+        self.locked_pass(lease, ch).await
     }
 
-    /// Shreds the sessions this pass found, renewing the lease per session.
-    async fn locked_pass(&self, lease: &mut ErasureLease, ch: &str) -> anyhow::Result<()> {
+    /// Shreds at most [`SHRED_BATCH`] sessions, renewing the lease per
+    /// session. `false` leaves the phase at `replay_keys` so the next claim
+    /// continues immediately; a project cannot monopolize the runner or
+    /// rewrite the session array per shred.
+    async fn locked_pass(&self, lease: &mut ErasureLease, ch: &str) -> anyhow::Result<bool> {
         self.checkpoint(lease).await?;
-        let already = lease.counts.replay_keys as usize;
-        let pending: Vec<String> = lease.session_ids.iter().skip(already).cloned().collect();
+        let start = (lease.counts.replay_keys as usize).min(lease.session_ids.len());
+        let end = start.saturating_add(SHRED_BATCH).min(lease.session_ids.len());
+        let pending: Vec<String> = lease.session_ids[start..end].to_vec();
         let mut shredded = lease.counts.replay_keys;
         for session in &pending {
             self.shred(ch, session).await?;
@@ -257,9 +291,14 @@ impl Runner {
             lease.counts.replay_keys = shredded;
             self.checkpoint(lease).await?;
         }
-        lease.phase = ErasurePhase::Events;
+        let complete = end == lease.session_ids.len();
+        lease.phase = if complete {
+            ErasurePhase::Events
+        } else {
+            ErasurePhase::ReplayKeys
+        };
         self.checkpoint(lease).await?;
-        Ok(())
+        Ok(complete)
     }
 
     async fn shred(&self, project: &str, session: &str) -> anyhow::Result<()> {
@@ -530,29 +569,19 @@ impl Runner {
         Ok(sessions.into_iter().collect())
     }
 
+    /// Records phase and counts and extends the lease. The id and session
+    /// arrays are written only when discovery grows them, not per shred.
     async fn checkpoint(&self, lease: &mut ErasureLease) -> anyhow::Result<()> {
         self.control
-            .save_erasure_progress(
-                lease,
-                lease.phase,
-                &lease.resolved_ids,
-                &lease.session_ids,
-                &lease.counts,
-            )
+            .save_erasure_counts(lease, lease.phase, &lease.counts, self.lease_ttl)
             .await?;
-        self.renew(lease).await?;
         Ok(())
     }
 
-    async fn renew(&self, lease: &ErasureLease) -> anyhow::Result<()> {
-        self.control.renew_erasure(lease, self.lease_ttl).await?;
-        Ok(())
-    }
-
-    /// Returns the lease without failing the request. Phase stays `events`.
-    /// The row goes back to pending so another claim can take it once the
-    /// window opens; attempts already counted are kept.
-    async fn release_until_window(&self, lease: &ErasureLease) -> anyhow::Result<()> {
+    /// Returns the lease without failing the request. Phase is whatever the
+    /// last checkpoint recorded; attempts already counted are kept. Used both
+    /// before the window and when a shred batch yields to other requests.
+    async fn release_lease(&self, lease: &ErasureLease) -> anyhow::Result<()> {
         self.control.release_erasure(lease).await?;
         Ok(())
     }
