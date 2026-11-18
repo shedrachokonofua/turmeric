@@ -611,7 +611,10 @@ async fn cold_resolution_does_not_wait_for_project_settings() {
             if blocked_lookups(&admin, &database).await > 0 {
                 break;
             }
-            assert!(Instant::now() < deadline, "the probe never reached the lock");
+            assert!(
+                Instant::now() < deadline,
+                "the probe never reached the lock"
+            );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
 

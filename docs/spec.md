@@ -264,15 +264,22 @@ per-process cache entry with a 60-second TTL, including negative entries for
 unknown projects. Negative entries live in a separate bounded map, so
 unauthenticated junk lookups cannot evict a cached project; concurrent misses
 for one project share a single-flight lookup that runs to completion even when
-the request that started it disconnects, and concurrent database misses are
-bounded. Each map's expiry index holds one record per live entry, so its
-metadata is at most that map's capacity and does not grow when the same key
-is refreshed or moves between the positive and negative maps. The cache lock
-is taken only for a hit's constant-time read and for an insert or removal's
-logarithmic index update, never
+the request that started it disconnects, and at most eight concurrent database
+misses run at once. Each map's expiry index holds one record per live entry,
+so its metadata is at most that map's capacity and does not grow when the same
+key is refreshed or moves between the positive and negative maps. The cache
+lock is taken only for a hit's constant-time read and for an insert or
+removal's logarithmic index update, never
 across a database round trip, so a stalled lookup cannot delay a cache hit. A
-miss that cannot start within a short timeout returns 503 without delaying
-cache hits. Rotation
+miss that cannot acquire one of those eight permits within 500 ms returns 503
+without delaying cache hits; that timeout bounds permit admission, not the
+database lookup itself, for which no repository-configured deadline exists. A
+successful cold lookup performs three sequential queries — project id, origins
+and signing keys — while an unknown well-formed id performs one, and both
+kinds of miss share the same eight permits. A warm cache entry does not keep
+an entire ingest request off Postgres: quota refresh uses the same control
+pool. These are current boundaries, not a throughput promise and not a fix for
+shared-pool starvation. Rotation
 retains previous keys; explicit revocation deletes an inactive key. New keys,
 revocations, origin edits and newly created projects propagate within 60 seconds
 plus the next lookup's database latency; expired entries are not served on a
@@ -1487,8 +1494,9 @@ Top-level `remote_config` overrides the settings document's remote config.
 `settings.timezone` is an IANA timezone name validated against chrono-tz, default
 `UTC` for new and migrated projects. Creation and audited PATCH accept it in
 the settings document (for example `{"settings":{"timezone":"Europe/Berlin"}}`);
-GET exposes it in `settings`, and the bounded project cache includes it for
-query bucketing. Unknown zones return a 400 RFC 9457 problem response. The
+GET exposes it in `settings`; query submission and the query runner read the
+project's settings row directly when they bucket query time, not the ingest
+project cache. Unknown zones return a 400 RFC 9457 problem response. The
 `project.update` audit details record the supplied timezone. This setting does
 not change quota or usage days, which remain UTC (§7).
 
