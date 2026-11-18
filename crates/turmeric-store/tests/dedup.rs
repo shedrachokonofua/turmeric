@@ -428,6 +428,35 @@ async fn ensure_stream(js: &jetstream::Context) {
     .expect("ensure_stream");
 }
 
+/// Deletes one of this test's own consumers after its subscription is stopped.
+///
+/// A pull request still in flight when the server removes a consumer's store can
+/// make the store's own state flush land between the file removals and the
+/// directory removal. JetStream answers that race with its general stream error
+/// (10051) carrying the store's `directory not empty` text. Retry only that
+/// class, a bounded number of times. Any other error, and that one once the
+/// attempts are spent, panics with the broker's text, so a real store failure
+/// stays visible instead of being swallowed.
+async fn delete_consumer(stream: &jetstream::stream::Stream, name: &str) {
+    const ATTEMPTS: u32 = 5;
+    for attempt in 0..ATTEMPTS {
+        match stream.delete_consumer(name).await {
+            Ok(_) => return,
+            Err(err) => {
+                let raced = matches!(
+                    err.kind(),
+                    jetstream::stream::ConsumerErrorKind::JetStream(api)
+                        if api.error_code().0 == 10051
+                ) && err.to_string().contains("directory not empty");
+                if !raced || attempt + 1 == ATTEMPTS {
+                    panic!("deletes consumer {name}: {err}");
+                }
+                tokio::time::sleep(Duration::from_millis(25u64 << attempt)).await;
+            }
+        }
+    }
+}
+
 fn batch(project: &str, batch_id: &str, event_count: usize) -> IngestedBatch {
     let ts: DateTime<Utc> = "2026-10-20T12:00:00.000Z".parse().expect("timestamp");
     IngestedBatch {
@@ -785,10 +814,8 @@ async fn durable_warnings_survive_retries_without_payload_or_duplicate_rows() {
             .is_err(),
         "the publish retry must not add another stream message"
     );
-    stream
-        .delete_consumer(&name)
-        .await
-        .expect("deletes consumer");
+    drop(messages);
+    delete_consumer(&stream, &name).await;
 }
 
 #[tokio::test]
@@ -909,10 +936,7 @@ async fn starting_the_writer_updates_an_existing_consumer_to_its_settings() {
     // The converged filter is the production wildcard. This process is done
     // with the consumer; leaving it would make the next run's own writer wait
     // behind every earlier project's events on the shared stream.
-    stream
-        .delete_consumer(&consumer_name)
-        .await
-        .expect("deletes the converged consumer");
+    delete_consumer(&stream, &consumer_name).await;
     let mut names = stream.consumer_names();
     while let Some(found) = names.next().await {
         let found = found.expect("lists consumers");
@@ -925,10 +949,7 @@ async fn starting_the_writer_updates_an_existing_consumer_to_its_settings() {
                 .all(|byte| byte.is_ascii_digit() || byte == b'-')
             && suffix.bytes().any(|byte| byte.is_ascii_digit())
         {
-            stream
-                .delete_consumer(&found)
-                .await
-                .expect("deletes a generation consumer");
+            delete_consumer(&stream, &found).await;
         }
     }
 }
@@ -1275,10 +1296,8 @@ async fn capture_channels_redeliver_once_and_aggregate_one_session() {
         ]
     );
     assert!(quota.over_quota(&today_usage));
-    stream
-        .delete_consumer(&settings.consumer_name)
-        .await
-        .unwrap();
+    drop(messages);
+    delete_consumer(&stream, &settings.consumer_name).await;
 }
 
 /// `redact_url` can leave a relative callback path or a redacted authority,
@@ -1402,10 +1421,8 @@ async fn an_unparseable_network_url_does_not_block_or_retry_its_batch() {
     // Both rows kept the fixture's 503 status.
     assert_eq!((health.network, health.failed), (2, 2));
 
-    stream
-        .delete_consumer(&settings.consumer_name)
-        .await
-        .unwrap();
+    drop(messages);
+    delete_consumer(&stream, &settings.consumer_name).await;
 }
 
 #[tokio::test]
@@ -1695,7 +1712,8 @@ async fn identity_links_are_guarded_and_project_scoped() {
                 1
             );
         }
-        stream.delete_consumer(&project).await.unwrap();
+        drop(messages);
+        delete_consumer(&stream, &project).await;
     }
 }
 
@@ -1844,7 +1862,8 @@ async fn normalized_identified_events_preserve_sdk_aliases_and_person_ids() {
         ),
         2
     );
-    stream.delete_consumer(&project).await.unwrap();
+    drop(messages);
+    delete_consumer(&stream, &project).await;
 }
 
 #[derive(clickhouse::Row, Deserialize)]
@@ -2105,7 +2124,8 @@ async fn identity_writes_one_part_per_authenticated_batch() {
             .counter("turmeric.identity.rejected", &[("reason", "placeholder")]),
         3,
     );
-    stream.delete_consumer(&project).await.unwrap();
+    drop(messages);
+    delete_consumer(&stream, &project).await;
 }
 
 /// Expired mappings accepted earlier in one batch stay invisible to later
@@ -2246,7 +2266,8 @@ async fn identity_ignores_expired_mappings_staged_earlier_in_the_batch() {
         ),
         1
     );
-    stream.delete_consumer(&project).await.unwrap();
+    drop(messages);
+    delete_consumer(&stream, &project).await;
 }
 
 /// An attempt whose own expiry is already past writes no row, so redelivering
@@ -2333,7 +2354,8 @@ async fn identity_redelivery_of_expired_attempt_writes_no_rows() {
         "redelivering an already-expired attempt must add no identity part"
     );
     message.ack().await.unwrap();
-    stream.delete_consumer(&project).await.unwrap();
+    drop(messages);
+    delete_consumer(&stream, &project).await;
 }
 
 /// A valid large batch must not turn into an oversized identity SELECT. Both
@@ -2474,5 +2496,6 @@ async fn identity_reads_long_and_numerous_candidates_by_hash() {
         expected,
         "long and numerous identity mappings"
     );
-    stream.delete_consumer(&project).await.unwrap();
+    drop(messages);
+    delete_consumer(&stream, &project).await;
 }
