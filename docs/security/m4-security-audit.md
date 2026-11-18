@@ -113,8 +113,11 @@ were covered, and the Rust and browser floors disagreed.
   pass and its text/body vectors have no `%40` case, which is the failing
   vector named for the planner. This audit does not duplicate those scans.
 - Regression: Rust `text_vectors_match_and_are_idempotent` and
-  `body_vectors_use_the_text_floor` (shared vectors), SDK vector suite (535
-  tests). The linear scan keeps the SDK's 1 MiB text-body test fast.
+  `body_vectors_use_the_text_floor` (shared vectors), SDK vector suite (540
+  tests). The shared text and URL vectors cover an encoded delimiter before an
+  encoded address (`ada%25%40example.com` -> `ada%25[REDACTED:email]`), and
+  the capture test asserts `$current_url` and `$pathname` carry only that
+  redacted form. The linear scan keeps the SDK's 1 MiB text-body test fast.
 
 ### F2. Frustration signals carried the raw path in `$page_group` and `$current_url` (confirmed; fixed here)
 
@@ -375,24 +378,40 @@ expires them.
 
 ## Verification
 
-On `41aaeb9` with the CI image (`ci_exec`, exit 0):
+The audit examined `e32d0ec9`. The code and report fixes are on
+`cicada/item-627`; the focused runs below are on `3e0b8b2`, which contains
+main `61487070` (617 and 637) and the SDK scanner follow-up.
 
-- `cargo fmt --all -- --check`
-- `cargo clippy --workspace --all-targets --locked -- -D warnings`
-- `cargo test -p turmeric-protocol --locked`: the shared-vector suite passes
-  (`text_vectors_match_and_are_idempotent`,
-  `body_vectors_use_the_text_floor`).
+Full merge-request pipeline 14245 on `eeaaeb9` (the branch before the main
+merge and the scanner follow-up) was green, with jobs: fmt 55021, clippy
+55022, build 55023, go 55024, caddy-build 55025, helm-test 55026, rust-test
+55027, sdk 55028, ui 55029, e2e 55030, runtime-budget 55031. The `rust-test`
+job runs `cargo test --workspace --locked` against the real
+Postgres/NATS/ClickHouse/MinIO service template; `e2e` runs the SDK and UI
+builds, `cargo build --locked -p turmeric`, the local-module xcaddy build,
+`e2e/data-path.ts`, `e2e/quota-path.ts`, the CI-config test and the strict
+Playwright suite. Main's pipeline 14255 on `61487070` is green.
+
+On `3e0b8b2` with the CI image (`ci_exec`, exit 0):
+
+- `cargo test -p turmeric-protocol --locked`: the shared-vector suite passes,
+  including the new text and URL encoded-delimiter vectors.
 - `cd sdk/browser && bun install --frozen-lockfile && bunx tsc --noEmit &&
-  bun test`: 535 tests pass, including the new frustration regression and the
-  1 MiB text-body floor.
+  bun test && bun run build && bun run wire:check && bun run size`: 540 tests
+  pass, including the encoded-delimiter and capture regressions; tsc, build
+  and wire check pass; size reports no violations (injected startup 17,306 B
+  against an 18,357 B cap).
+- A direct probe of
+  `https://example.test/customers/ada%25%40example.com` returns
+  `https://example.test/customers/ada%25[REDACTED:email]`, and the same value
+  is stable under a second pass.
 
-The merge-request pipeline on the report head runs, unchanged:
-`cargo test --workspace --locked` with real Postgres/NATS/ClickHouse/MinIO and
-`TURMERIC_REQUIRE_SERVICES=1`; SDK/UI builds; `cargo build --locked -p
-turmeric`; the local-module Caddy build; `e2e/data-path.ts`,
-`e2e/quota-path.ts` and the strict Playwright suite. The pipeline is the
-final-head gate; no result is claimed here beyond the commands above that were
-actually run.
+The sandbox's earlier full run on `e3032f4` completed the workspace test
+stage, then `e2e/data-path.ts` stopped in `bootstrap clickhouse-sync` because
+the persistent ClickHouse held every project created by the workspace tests
+and the script's CLI timeout is 60 s. That is sandbox state, not the changed
+path; pipeline 14245's e2e job starts empty services and passed. The pipeline
+on the pushed head is the landing gate; no result is claimed here for it.
 
 ## Limits and residual risk
 
