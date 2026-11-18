@@ -87,7 +87,8 @@ async fn create(
     } else {
         StatusCode::OK
     };
-    Ok((status, Json(erasure_json(&erasure))).into_response())
+    let counts = status_counts(&state, &principal, project.id, &erasure.counts).await?;
+    Ok((status, Json(erasure_json(&erasure, counts))).into_response())
 }
 
 async fn read(
@@ -103,21 +104,45 @@ async fn read(
         .resolve_project(project_id, &principal, Role::Admin, Scope::ErasureWrite)
         .await?;
     let erasure = state.control.erasure(project_id, id).await?;
-    Ok(Json(erasure_json(&erasure)).into_response())
+    let counts = status_counts(&state, &principal, project_id, &erasure.counts).await?;
+    Ok(Json(erasure_json(&erasure, counts)).into_response())
 }
 
 fn principal_label(principal: &Principal) -> String {
     format!("{}:{}", principal.actor.kind(), principal.actor.id())
 }
 
-fn erasure_json(erasure: &Erasure) -> Value {
+/// The counts the caller may see. A principal whose effective access is
+/// restricted (an admin included) gets `None`: the counts are analytics over
+/// rows the worker can delete but the caller cannot read, and the operator
+/// decision forbids exposing them. A platform token has no assignable subject
+/// and is not restricted.
+async fn status_counts(
+    state: &crate::AppState,
+    principal: &Principal,
+    project: Uuid,
+    counts: &turmeric_control::ErasureCounts,
+) -> Result<Option<turmeric_control::ErasureCounts>, Problem> {
+    if principal.actor == turmeric_control::Actor::Platform {
+        return Ok(Some(counts.clone()));
+    }
+    let access = state
+        .control
+        .resolve_effective_access(principal, project)
+        .await?;
+    Ok(access.is_unrestricted().then_some(counts.clone()))
+}
+
+fn erasure_json(erasure: &Erasure, counts: Option<turmeric_control::ErasureCounts>) -> Value {
+    let counts = counts.map(|counts| counts.to_json()).unwrap_or(Value::Null);
+
     json!({
         "id": erasure.id,
         "state": erasure.state.as_str(),
         "phase": erasure.phase.as_str(),
         "subject_kind": erasure.subject_kind.as_str(),
         "delete_after": erasure.delete_after,
-        "counts": erasure.counts.to_json(),
+        "counts": counts,
         "created_at": erasure.created_at,
         "started_at": erasure.started_at,
         "finished_at": erasure.finished_at,

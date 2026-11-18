@@ -472,9 +472,14 @@ impl Control {
     /// persisted successful result is `query_jobs.result`. Erasure nulls those
     /// rows and moves the jobs to `failed` with `result_invalidated`, so a
     /// later read cannot return the erased person's rows from a job that
-    /// already succeeded. A running job is left to finish; its result is
-    /// invalidated by the same statement if it has already stored one, which
-    /// a running job has not. Returns how many succeeded results were dropped.
+    /// already succeeded. Returns how many succeeded results were dropped.
+    ///
+    /// The project row is locked first, which is the same lock
+    /// `complete_query_job` takes before it commits a success. A completion
+    /// that has staged `succeeded` but not committed blocks this sweep, and
+    /// then the sweep sees its committed row; a completion that starts after
+    /// the sweep waits on the lock and then sees the erasure's moved
+    /// `updated_at`.
     pub async fn invalidate_project_query_results(&self, project: Uuid) -> Result<u64> {
         let problem = json!({
             "type": "urn:turmeric:query-job:result_invalidated",
@@ -483,6 +488,11 @@ impl Control {
             "code": "result_invalidated",
             "detail": "a person erasure removed data this result was computed from"
         });
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SELECT id FROM projects WHERE id = $1 FOR UPDATE")
+            .bind(project)
+            .fetch_optional(&mut *tx)
+            .await?;
         let updated = sqlx::query(
             "UPDATE query_jobs SET
                  state = 'failed', result = NULL, error = $2,
@@ -491,8 +501,9 @@ impl Control {
         )
         .bind(project)
         .bind(problem)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(updated.rows_affected())
     }
 }

@@ -113,6 +113,9 @@ impl fmt::Debug for ObjectStorageConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApiConfig {
     pub listen: SocketAddr,
+    /// Off-peak window for event deletes, minutes from UTC midnight, the end
+    /// exclusive. `None` uses the API's 02:00–06:00 default.
+    pub erasure_window: Option<(u16, u16)>,
 }
 
 /// The deployment ClickHouse endpoint.
@@ -314,6 +317,8 @@ impl ControlConfig {
 #[derive(Deserialize, Default)]
 struct RawApi {
     listen: Option<SocketAddr>,
+    /// `"HH:MM-HH:MM"` in UTC. Absent uses the default window.
+    erasure_window: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -382,7 +387,7 @@ impl Config {
             retention: raw.retention,
             nats: NatsConfig::validate(raw.nats)?,
             clickhouse: ClickhouseConfig::validate(raw.clickhouse)?,
-            api: ApiConfig::validate(raw.api),
+            api: ApiConfig::validate(raw.api)?,
             control: ControlConfig::validate(raw.control.ok_or_else(|| {
                 invalid(
                     "[control] is required; set control.database_url or TURMERIC_DATABASE_URL"
@@ -643,15 +648,54 @@ fn hex_value(byte: u8) -> Option<u8> {
 }
 
 impl ApiConfig {
-    fn validate(raw: RawApi) -> Self {
-        Self {
+    fn validate(raw: RawApi) -> Result<Self, ConfigError> {
+        Ok(Self {
             listen: raw.listen.unwrap_or_else(|| {
                 DEFAULT_API_LISTEN
                     .parse()
                     .expect("DEFAULT_API_LISTEN is a socket address")
             }),
-        }
+            erasure_window: raw
+                .erasure_window
+                .map(|window| parse_window(&window))
+                .transpose()?,
+        })
     }
+}
+
+/// `"HH:MM-HH:MM"` into minutes from UTC midnight. The two bounds may be
+/// equal only when the window is the whole day written as `00:00-00:00`.
+fn parse_window(text: &str) -> Result<(u16, u16), ConfigError> {
+    let Some((start, end)) = text.split_once('-') else {
+        return Err(invalid(format!(
+            "api.erasure_window {text:?} must be HH:MM-HH:MM"
+        )));
+    };
+    let start = parse_minute(start)?;
+    let end = parse_minute(end)?;
+    if start == end && start != 0 {
+        return Err(invalid(
+            "api.erasure_window must not be empty; use 00:00-00:00 for the whole day".into(),
+        ));
+    }
+    Ok((start, end))
+}
+
+fn parse_minute(text: &str) -> Result<u16, ConfigError> {
+    let Some((hour, minute)) = text.split_once(':') else {
+        return Err(invalid(format!("api.erasure_window time {text:?} must be HH:MM")));
+    };
+    let hour: u16 = hour
+        .parse()
+        .ok()
+        .filter(|hour| *hour < 24)
+        .ok_or_else(|| invalid(format!("api.erasure_window hour {hour:?} is out of range")))?;
+    let minute: u16 = minute
+        .parse()
+        .ok()
+        .filter(|minute| *minute < 60)
+        .ok_or_else(|| invalid(format!("api.erasure_window minute {minute:?} is out of range")))?;
+    Ok(hour * 60 + minute)
 }
 
 impl ClickhouseConfig {
@@ -1145,5 +1189,27 @@ mod tests {
         }
         assert!(rendered.contains("unknown field"), "{rendered}");
         assert!(rendered.contains("<redacted>"), "{rendered}");
+    }
+
+    #[test]
+    fn erasure_window_defaults_and_parses() {
+        let config = Config::load_with_env(
+            "[control]\ndatabase_url = 'postgres://localhost/db'",
+            &|_| None,
+        )
+        .unwrap();
+        assert_eq!(config.api.erasure_window, None);
+        let config = Config::load_with_env(
+            "[control]\ndatabase_url = 'postgres://localhost/db'\n[api]\nerasure_window = '22:30-01:00'",
+            &|_| None,
+        )
+        .unwrap();
+        assert_eq!(config.api.erasure_window, Some((22 * 60 + 30, 60)));
+        for window in ["2am-6am", "24:00-06:00", "02:00-02:00"] {
+            let text = format!(
+                "[control]\ndatabase_url = 'postgres://localhost/db'\n[api]\nerasure_window = '{window}'"
+            );
+            assert!(Config::load_with_env(&text, &|_| None).is_err(), "{window}");
+        }
     }
 }

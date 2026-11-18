@@ -12,7 +12,13 @@ pub struct IngestedReplayIndex {
 pub struct ReplayChunk {
     pub session_id: String,
     /// The token user the chunk was authenticated as. Empty for a chunk with
-    /// no token user, and for an index message queued before this field.
+    /// no token user, for an index message queued before this field, and for
+    /// a chunk consumed by a worker built before the field: that worker
+    /// deserializes the message, drops the unknown value and stores the
+    /// column default. Its insert is acknowledged, so a newer worker never
+    /// reprocesses it. A deployment therefore rolls the worker before ingest,
+    /// or a replay-only session consumed in the overlap stays undiscoverable
+    /// to person erasure.
     #[serde(default)]
     pub distinct_id: String,
     pub seq: u64,

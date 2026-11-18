@@ -196,6 +196,7 @@ async fn start(world: &World, readers: ReaderFactory) -> Server {
         kek_lookup: None,
         nats_url: world.nats_url.clone(),
         nats_options: async_nats::ConnectOptions::new(),
+        erasure_window: None,
     };
     let task = tokio::spawn(turmeric_api::serve(settings, async move {
         let _ = stopped.await;

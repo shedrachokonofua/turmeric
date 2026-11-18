@@ -87,6 +87,12 @@ ALTER TABLE turmeric.<view> MODIFY QUERY <select>;
 That is atomic for writers: rows inserted while it runs still reach the view's
 target table.
 
+`013_replay_distinct.sql` adds `distinct_id` to `turmeric.replay_index`. A
+worker built before that column drops the field when it deserializes the
+index message and stores the column default, and its insert is acknowledged,
+so the value is gone. Roll the worker to the new release before ingest, so
+no new ingest publishes an index a previous-version worker consumes.
+
 ### Upgrading with a non-atomic migration
 
 A migration that cannot be atomic (a destructive table change or an online

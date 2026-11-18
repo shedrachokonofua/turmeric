@@ -267,7 +267,10 @@ impl Runner {
             return Ok(());
         }
         let Some(objects) = &self.objects else {
-            anyhow::bail!("a replay session was found but object storage is not configured");
+            // A deployment without object storage has no replay keys, and an
+            // event-only session is still erased: the row deletes that follow
+            // do not depend on a key.
+            return Ok(());
         };
         turmeric_objects::replay::shred_session(objects, project, session).await?;
         if let Some(nats) = &self.nats
@@ -298,6 +301,10 @@ impl Runner {
         lease.counts.vitals = self
             .delete_counted("turmeric.vitals", ch, &ids, lease.counts.vitals)
             .await?;
+        self.checkpoint(lease).await?;
+        // The index carries the token user in plaintext. Shredding the key
+        // does not remove it, so the index rows go with the rows.
+        self.delete_replay_index(ch, &lease.session_ids).await?;
         self.checkpoint(lease).await?;
         self.delete_sessions(ch, &lease.session_ids).await?;
         self.checkpoint(lease).await?;
@@ -330,6 +337,28 @@ impl Runner {
     /// separate table, so deleting the source rows does not retract it, and
     /// it still holds the distinct id and the entry and exit URLs.
     async fn delete_sessions(&self, project: &str, sessions: &[String]) -> anyhow::Result<()> {
+        self.delete_sessions_from("turmeric.sessions", project, sessions)
+            .await
+    }
+
+    /// Removes the replay index rows for the shredded sessions. The column
+    /// `distinct_id` is the token user in plaintext; leaving the row would
+    /// keep the person-to-session association until the table TTL.
+    async fn delete_replay_index(
+        &self,
+        project: &str,
+        sessions: &[String],
+    ) -> anyhow::Result<()> {
+        self.delete_sessions_from("turmeric.replay_index", project, sessions)
+            .await
+    }
+
+    async fn delete_sessions_from(
+        &self,
+        table: &str,
+        project: &str,
+        sessions: &[String],
+    ) -> anyhow::Result<()> {
         for chunk in sessions.chunks(IDS_PER_QUERY) {
             if chunk.is_empty() {
                 continue;
@@ -338,7 +367,7 @@ impl Runner {
             let mut delete = self
                 .writer
                 .query(&format!(
-                    "DELETE FROM turmeric.sessions WHERE project_id = ? AND session_id IN ({placeholders}) \
+                    "DELETE FROM {table} WHERE project_id = ? AND session_id IN ({placeholders}) \
                      SETTINGS mutations_sync = 2"
                 ))
                 .bind(project);
@@ -389,15 +418,19 @@ impl Runner {
         Ok(removed)
     }
 
+    /// Drops persisted successful query results after every pass, including a
+    /// resumed attempt that already counted a drop. A job that read rows this
+    /// attempt deletes may have succeeded after the earlier drop, and the
+    /// spec's hook runs whenever the events phase changes observable rows.
     async fn invalidate_results(&self, lease: &mut ErasureLease) -> anyhow::Result<()> {
-        if lease.counts.query_results > 0 {
-            return Ok(());
-        }
         let dropped = self
             .control
             .invalidate_project_query_results(lease.project_id)
             .await?;
-        lease.counts.query_results = u32::try_from(dropped).unwrap_or(u32::MAX);
+        lease.counts.query_results = lease
+            .counts
+            .query_results
+            .saturating_add(u32::try_from(dropped).unwrap_or(u32::MAX));
         self.checkpoint(lease).await?;
         Ok(())
     }

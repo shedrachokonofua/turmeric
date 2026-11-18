@@ -422,6 +422,12 @@ impl Control {
             Err(problem) => ("failed", None, Some(problem.to_json())),
         };
         let mut tx = self.pool.begin().await?;
+        // The same project-row lock the erasure result sweep takes, so a
+        // completion and a sweep cannot both miss each other's write.
+        sqlx::query("SELECT id FROM projects WHERE id = $1 FOR UPDATE")
+            .bind(lease.project_id)
+            .fetch_optional(&mut *tx)
+            .await?;
         // A result this attempt computed while an erasure in this project was
         // updating has read rows that erasure then removed. The update refuses
         // that success. `updated_at` moves when the erasure changes phase.

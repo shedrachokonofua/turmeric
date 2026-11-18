@@ -354,6 +354,42 @@ async fn session_rows(ch: &clickhouse::Client, project: &str, session: &str) -> 
     .n
 }
 
+async fn insert_replay_index(ch: &clickhouse::Client, project: &str, session: &str, distinct_id: &str) {
+    let now = Utc::now().format("%Y-%m-%d %H:%M:%S%.3f").to_string();
+    let expire = (Utc::now() + chrono::TimeDelta::days(30))
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string();
+    ch.query(
+        "INSERT INTO turmeric.replay_index \
+         (project_id, session_id, distinct_id, seq, object_key, first_ts, last_ts, bytes, raw_bytes, \
+          asset_refs, key_ref, received_at, expire_at) \
+         VALUES (?, ?, ?, 0, 'replay/object', ?, ?, 1, 1, [], 'replay/key', ?, ?)",
+    )
+    .bind(project)
+    .bind(session)
+    .bind(distinct_id)
+    .bind(&now)
+    .bind(&now)
+    .bind(&now)
+    .bind(&expire)
+    .execute()
+    .await
+    .unwrap();
+}
+
+async fn replay_rows(ch: &clickhouse::Client, project: &str, session: &str) -> u64 {
+    ch.query(
+        "SELECT count() AS n FROM turmeric.replay_index \
+         WHERE project_id = ? AND session_id = ?",
+    )
+    .bind(project)
+    .bind(session)
+    .fetch_one::<Live>()
+    .await
+    .unwrap()
+    .n
+}
+
 #[tokio::test]
 async fn erasure_removes_one_project_and_resumes() {
     let (Some(database), Some(clickhouse_url), Some(endpoint)) = (
@@ -475,6 +511,12 @@ async fn erasure_removes_one_project_and_resumes() {
         1,
         "project B session"
     );
+    // The replay index stores the token user in plaintext. One row per
+    // project, so the deletion must remove A's and leave B's.
+    insert_replay_index(&ch, &a.ch, &session, person).await;
+    insert_replay_index(&ch, &b.ch, &session, anon).await;
+    assert_eq!(replay_rows(&ch, &a.ch, &session).await, 1);
+    assert_eq!(replay_rows(&ch, &b.ch, &session).await, 1);
 
     let active = Kek {
         kid: "rk1".into(),
@@ -721,9 +763,12 @@ async fn erasure_removes_one_project_and_resumes() {
         ),
         "late replay still readable: {late_loaded:?}"
     );
-    // Project B keeps the shared distinct id, its session and its mapping.
+    // Project B keeps the shared distinct id, its session, its replay index
+    // row and its mapping. A's index row, which named the person, is gone.
     assert_eq!(count(&ch, "turmeric.events", &b.ch, anon).await, 1);
     assert_eq!(session_rows(&ch, &b.ch, &session).await, 1);
+    assert_eq!(replay_rows(&ch, &a.ch, &session).await, 0);
+    assert_eq!(replay_rows(&ch, &b.ch, &session).await, 1);
     assert_eq!(live_mappings(&ch, &b.ch, person).await, 1);
 
     let audits = control

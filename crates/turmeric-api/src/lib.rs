@@ -206,6 +206,9 @@ pub struct ServeSettings {
     pub nats_url: String,
     /// Client authentication parsed from the URL userinfo.
     pub nats_options: async_nats::ConnectOptions,
+    /// Off-peak window for event deletes, minutes from UTC midnight,
+    /// `erasure_end` exclusive. `None` uses 02:00–06:00.
+    pub erasure_window: Option<(u16, u16)>,
 }
 
 /// Binds `listen` and serves until `shutdown` resolves. The bind is the first
@@ -230,8 +233,8 @@ pub async fn serve(
         objects: settings.objects.clone(),
         kek_lookup: settings.kek_lookup,
         nats: Some(nats.clone()),
-        erasure_start: 2 * 60,
-        erasure_end: 6 * 60,
+        erasure_start: settings.erasure_window.map(|(start, _)| start).unwrap_or(2 * 60),
+        erasure_end: settings.erasure_window.map(|(_, end)| end).unwrap_or(6 * 60),
     };
     let jobs = settings.readers.clone().map(|readers| {
         let runner = runner::Runner::new(
