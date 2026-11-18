@@ -233,8 +233,14 @@ pub async fn serve(
         objects: settings.objects.clone(),
         kek_lookup: settings.kek_lookup,
         nats: Some(nats.clone()),
-        erasure_start: settings.erasure_window.map(|(start, _)| start).unwrap_or(2 * 60),
-        erasure_end: settings.erasure_window.map(|(_, end)| end).unwrap_or(6 * 60),
+        erasure_start: settings
+            .erasure_window
+            .map(|(start, _)| start)
+            .unwrap_or(2 * 60),
+        erasure_end: settings
+            .erasure_window
+            .map(|(_, end)| end)
+            .unwrap_or(6 * 60),
     };
     let jobs = settings.readers.clone().map(|readers| {
         let runner = runner::Runner::new(

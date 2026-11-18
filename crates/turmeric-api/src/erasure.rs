@@ -344,11 +344,7 @@ impl Runner {
     /// Removes the replay index rows for the shredded sessions. The column
     /// `distinct_id` is the token user in plaintext; leaving the row would
     /// keep the person-to-session association until the table TTL.
-    async fn delete_replay_index(
-        &self,
-        project: &str,
-        sessions: &[String],
-    ) -> anyhow::Result<()> {
+    async fn delete_replay_index(&self, project: &str, sessions: &[String]) -> anyhow::Result<()> {
         self.delete_sessions_from("turmeric.replay_index", project, sessions)
             .await
     }

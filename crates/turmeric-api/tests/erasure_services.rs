@@ -354,7 +354,12 @@ async fn session_rows(ch: &clickhouse::Client, project: &str, session: &str) -> 
     .n
 }
 
-async fn insert_replay_index(ch: &clickhouse::Client, project: &str, session: &str, distinct_id: &str) {
+async fn insert_replay_index(
+    ch: &clickhouse::Client,
+    project: &str,
+    session: &str,
+    distinct_id: &str,
+) {
     let now = Utc::now().format("%Y-%m-%d %H:%M:%S%.3f").to_string();
     let expire = (Utc::now() + chrono::TimeDelta::days(30))
         .format("%Y-%m-%d %H:%M:%S")

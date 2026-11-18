@@ -683,7 +683,9 @@ fn parse_window(text: &str) -> Result<(u16, u16), ConfigError> {
 
 fn parse_minute(text: &str) -> Result<u16, ConfigError> {
     let Some((hour, minute)) = text.split_once(':') else {
-        return Err(invalid(format!("api.erasure_window time {text:?} must be HH:MM")));
+        return Err(invalid(format!(
+            "api.erasure_window time {text:?} must be HH:MM"
+        )));
     };
     let hour: u16 = hour
         .parse()
@@ -694,7 +696,11 @@ fn parse_minute(text: &str) -> Result<u16, ConfigError> {
         .parse()
         .ok()
         .filter(|minute| *minute < 60)
-        .ok_or_else(|| invalid(format!("api.erasure_window minute {minute:?} is out of range")))?;
+        .ok_or_else(|| {
+            invalid(format!(
+                "api.erasure_window minute {minute:?} is out of range"
+            ))
+        })?;
     Ok(hour * 60 + minute)
 }
 
