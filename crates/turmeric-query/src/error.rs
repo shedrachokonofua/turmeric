@@ -110,6 +110,7 @@ impl InsightError {
             Self::UnknownSeries { .. } => "unknown-series",
             Self::FormulaWithoutSeries { .. } => "formula-without-series",
             Self::FormulaSyntax { .. } => "formula-syntax",
+            Self::FormulaTooLarge => "formula-too-large",
             Self::FunnelSteps { .. } => "funnel-steps",
             Self::ExclusionStep { .. } => "exclusion-step",
             Self::RetentionBrackets { .. } => "retention-brackets",
@@ -139,7 +140,8 @@ impl InsightError {
             Self::RetentionWindow { .. } => vec!["/date_range", "/insight/unit"],
             Self::UnknownSeries { .. }
             | Self::FormulaWithoutSeries { .. }
-            | Self::FormulaSyntax { .. } => {
+            | Self::FormulaSyntax { .. }
+            | Self::FormulaTooLarge => {
                 vec!["/insight/formula"]
             }
             Self::FunnelSteps { .. } => vec!["/insight/steps"],
