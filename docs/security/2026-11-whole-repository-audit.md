@@ -1,46 +1,48 @@
 # Whole-repository security audit — 2026-11
 
 - Item: 638 (`cicada/item-638`)
-- Audited commit: `6148707050cb5871118320e9bd7e9e02cadf0539` (merge base of `origin/main` at audit start)
-- Scope: every tracked subsystem at that commit — Rust workspace (`turmeric-{api,control,store,ingest,query,symbolicate,protocol,chaccess,token,telemetry,objects}` and `bins/turmeric`), the browser SDK, the Caddy module, the Svelte UI, Helm/dev deployment and CI/Dockerfiles, protocol/spec/schema/SQL, and the operator docs. Security-relevant specs: `docs/spec.md`, `spec/edge.md`, `spec/replay.md`, `spec/redaction-vectors.json`.
+- Audited commit: `6148707050cb5871118320e9bd7e9e02cadf0539` (merge base of `origin/main` at audit start). The follow-up source review for this report used integrated main `9663b8f3911556282448775fbf04c32faad809e2`, which adds other-goal work (including item 627), and the branch head named in the MR.
+- Scope: every tracked subsystem at the audited commit — Rust workspace (`turmeric-{api,control,store,ingest,query,symbolicate,protocol,chaccess,token,telemetry,objects}` and `bins/turmeric`), the browser SDK, the Caddy module, the Svelte UI, Helm/dev deployment and CI/Dockerfiles, protocol/spec/schema/SQL, and the operator docs. Security-relevant specs: `docs/spec.md`, `spec/edge.md`, `spec/replay.md`, `spec/redaction-vectors.json`.
 - Method: the `security-audit` skill. A coverage ledger enumerated every boundary and attack class; eight first-wave hunters and four second-wave hunters reviewed the uncovered seams. Every candidate was re-read against the source and, where executable, reproduced with a failing test. A separate verifier judged each confirmed finding (severity, confidence, exploitability). Fixes are on this MR with a regression that fails on the audited commit and passes on the MR head.
 - Environment: Linux x64; Rust 1.99.0 and bun 1.3.14 (CI image); Postgres, NATS JetStream, ClickHouse and MinIO for service tests. Commands were run through `ci_exec` on the pushed branch. Service tests use `TURMERIC_REQUIRE_SERVICES=1`.
 
-This report is the item's central deliverable. Findings are fixed in this MR, split to a filed proposal, rejected with evidence, or accepted as a documented risk. The spec sections named under "accepted risk" are the record; Q1 is corrected in `docs/spec.md` because the old wording contradicted the code.
+This report is the item's central deliverable. Findings are fixed in this MR, split to a filed proposal, tracked by another in-flight item, rejected with evidence, or accepted as a documented risk. The spec sections named under "accepted risk" are the record. Q1 is fixed in code and the contract is updated; Q2 is split because the evaluator ledger has no byte bound; Q3 is rejected after tracing the recovery paths; Q4 remains the documented permit trade-off.
 
 ## Summary
 
 | ID | Severity | Finding | Disposition |
 |---|---|---|---|
 | A-01 | high | Formula rendering expands exponentially into unbounded SQL | fixed — `formula_sql_length_is_bounded` |
-| A-02 | medium | Text card redaction misses a PAN beside another digit group | fixed — `a_card_beside_another_digit_group_is_redacted`, `every_card_in_a_run_is_redacted` |
+| A-02 | medium | Text card redaction can leave the tail of a PAN when a false-prefix window overlaps it | fixed — `overlapping_card_windows_are_merged`, `a_card_beside_another_digit_group_is_redacted`, `every_card_in_a_run_is_redacted` |
 | A-03 | low | Encoded email/card delimiters bypass the text floor | fixed — `form_encoded_contacts_are_redacted` |
 | A-04 | medium | Error-frame symbolication reads sourcemaps without charging the budget | fixed — `distinct_missing_maps_are_fetched_within_a_batch_budget` |
 | A-05 | low | A replay chunk can name unbounded distinct assets | fixed — `a_chunk_with_too_many_assets_is_refused` |
-| A-06 | low | A shredded replay chunk keeps its quota reservation | fixed — `shred_evicts_retained_replay_on_every_ingest_replica` |
+| A-06 | low | A shredded replay chunk keeps its quota reservation | fixed — `releasing_a_shredded_first_attempt_drops_its_reservation`, service shred test |
 | A-07 | low | A malformed replay KEK entry echoes key material into the startup error | fixed — `a_malformed_replay_kek_entry_does_not_echo_key_material` |
 | A-08 | high | A sourcemap id sizes an index vector without a table bound | fixed — `parse_rejects_a_source_id_past_the_source_table` |
 | A-09 | medium | A released shredded chunk retried as 503 instead of 410 | fixed — the same shred service test retries |
-| A-10 | high | Data reads never apply an assigned effective-access policy | split — proposal 649 |
-| A-11 | medium | Replay asset HEAD/PUT fan-out stays serial under the count cap | split — proposal 650 |
-| A-12 | medium | Lookup-table rows are unbounded under the project lock | split — proposal 651 |
-| A-13 | medium | Usage and audit exports read unbounded date spans | split — proposal 652 |
-| A-14 | medium | Dashboard origin has no CSP and feeds event names to ECharts HTML | split — proposal 653 |
-| A-15 | medium | Internal NATS has no broker auth and the writer trusts payload tenants | split — proposal 654 |
-| A-16 | medium | The SDK re-signs persisted batches with the next identity | split — proposal 655 |
+| A-10 | high | Data reads never apply an assigned effective-access policy | tracked by item 608 (other goal, in flight) |
+| A-11 | medium | Replay asset HEAD/PUT fan-out stays serial under the count cap | split — proposal 664 |
+| A-12 | medium | Lookup-table retained rows are unbounded under the project lock | split — proposal 651 |
+| A-13 | medium | Org audit export has no cursor page bound | split — proposal 652 |
+| A-14 | medium | Dashboard ECharts tooltip renders stored event names as HTML | rejected — pinned ECharts 6.0.0 encodes names |
+| A-15 | medium | NATS broker trust and producer tenant binding | split — proposals 660, 663 |
+| A-16 | medium | The SDK renews queued batches under the next browser identity | split — proposal 655 |
 | A-17 | medium | CI image promotion retags without binding the digest | split — proposal 656 |
-| A-18 | low | Sourcemap aggregates and pre-admission batch parsing have no bound | split — proposal 657 |
+| A-18 | low | Sourcemap listing and active batch lifecycles have no process bound | split — proposals 661, 662 |
 | A-19 | low | Edge stale cache can mint with a rotated key for up to 600 s | fixed by contract — `spec/edge.md:23` |
 | A-20 | low | Edge identity headers rely on a preceding `forward_auth` | accepted risk — `spec/edge.md:69` |
 | A-21 | low | Insight person/funnel predicates multiply per-row work | accepted risk — `docs/spec.md:1668-1681` |
 | A-22 | low | A token keeps its minted actor role after the issuer is demoted | rejected — bearer-token contract |
 | A-23 | low | An org Admin can revoke the platform-actor token bound to the org | rejected — org administration contract |
 | A-24 | low | Events/counts rely on ClickHouse-client `?` bind escaping | rejected — client serializes bind values |
-| A-25 | low | Quota evidence binds a whole day's identities into one query | rejected — bounded by retained state and the refresh mutex |
+| A-25 | low | Quota evidence binds a whole day's identities into one query | rejected — bounded by retained state and the refresh mutex; cross-ref Q2 |
 | A-26 | low | Dev compose publishes services on all interfaces | rejected — local dev artifact |
-| Q1 | low | A retained retry re-derives `client_ts` from the retry body | fixed by contract — `docs/spec.md:414-421` |
-| Q2 | low | Replay reservations live for the evaluator's lifetime | accepted risk — `docs/spec.md:573-577` |
-| Q3 | low | Retention accounting excludes heap/node overhead | accepted risk — `docs/spec.md:447-449` |
+| A-27 | low | Usage reads accept an arbitrary date span | rejected — one grouped row per day, bound by stored dates |
+| Q1 | low | A retained retry re-derives `client_ts` from the retry body | fixed — `a_retained_retry_keeps_the_first_client_ts`; contract updated |
+| Q2 | medium | Evaluator request decisions and replay reservations are outside the byte budget | split — proposal 669 |
+| Q3 | medium | Cross-tenant retention churn changes a finished decision or retry outcome | rejected — recovery path and eviction tests |
+| Q3b | low | Retention accounting excludes allocator/hash-index overhead | accepted risk — `docs/spec.md:447-449` |
 | Q4 | low | Project-cache misses can starve on eight shared permits | accepted risk — `docs/spec.md:273-282` |
 
 ## Fixed findings
@@ -54,10 +56,10 @@ This report is the item's central deliverable. Findings are fixed in this MR, sp
 
 ### A-02 — card beside another digit group (medium)
 
-- Evidence: `crates/turmeric-protocol/src/redact.rs:187-260`, `sdk/browser/src/redact.ts:213-301`. The candidate regex spans up to 19 digits, so `4111 1111 1111 1111 12/25` failed whole-candidate Luhn and passed through; `crates/turmeric-ingest/src/normalize.rs:377` stores the result.
+- Evidence: `crates/turmeric-protocol/src/redact.rs:180-274`, `sdk/browser/src/redact.ts:206-307`. The candidate spans up to 19 digits, so `4111 1111 1111 1111 12/25` failed whole-candidate Luhn and passed through; `crates/turmeric-ingest/src/normalize.rs:377` stores the result. A leading group can also form a Luhn-valid window that overlaps the real PAN: `111111111111+4111 1111 1111 1111` made the old walk redact the first 16 digits and leave the PAN's last 12.
 - Preconditions: a captured same-origin form/text body, error message or replay text containing a PAN next to an expiry, CVV, leading group or a second card.
-- Fix: both floors walk runs of digits, treat space/tab/`+`/`-`/`%20` as separators, and redact **every** non-overlapping 13-19 digit window of whole runs that passes Luhn, longest first. `%20` is one alternative, so its `2` and `0` are never digits. The SDK scan is a linear single pass; it no longer runs a counted regex over 150 KB bodies.
-- Regression: `cargo test -p turmeric-protocol --test redaction` 8/8 (`a_card_beside_another_digit_group_is_redacted`, `every_card_in_a_run_is_redacted`, plus the shared vectors); the SDK suite covers both cards and idempotency.
+- Fix: both floors walk runs of digits, treat space/tab/`+`/`-`/`%20` as separators, collect every Luhn-valid 13-19 digit window of whole runs, and merge overlapping windows before redacting the union. `%20` is one alternative, so its `2` and `0` are never digits. The SDK scan is a linear single pass; it no longer runs a counted regex over 150 KB bodies.
+- Regression: `cargo test -p turmeric-protocol --test redaction` 9/9 (`a_card_beside_another_digit_group_is_redacted`, `every_card_in_a_run_is_redacted`, `overlapping_card_windows_are_merged`, plus the shared vectors); the SDK suite covers both cards, the overlap case and idempotency.
 - Performance: the SDK scan is one pass and builds one digit string per group, not one substring per window. A 150 KiB body of `a` takes about 37 ms, the adversarial `1 ` body about 176 ms, and the body test that timed out at 139 s completes in under a second.
 
 ### A-03 — encoded delimiters in the text floor (low)
@@ -83,10 +85,10 @@ This report is the item's central deliverable. Findings are fixed in this MR, sp
 
 ### A-06 — shredded replay reservation (low)
 
-- Evidence: `crates/turmeric-ingest/src/replay_quota.rs:513-569`. The store marked the chunk `Ambiguous` before `open_session`; the Shredded arm evicted retention and returned 410 without releasing the day's `replay_bytes` residual.
-- Preconditions: a token holder submits distinct chunk ids for an already-shredded session; with a finite `max_replay_bytes_per_day`, later chunks of that project are refused.
-- Fix: the tombstone is checked first; an unattempted chunk is recorded as `DefiniteFailure` so `finish` zeroes its residual. A prior attempt is left charged. `Ambiguous` is recorded only after the tombstone check and before the chunk write, under the per-chunk operation lock.
-- Regression: `TURMERIC_REQUIRE_SERVICES=1 cargo test -p turmeric-ingest --test replay_services shred_evicts_retained_replay_on_every_ingest_replica` — failed before on the reservation assertion (6860 -> 6860), passes now.
+- Evidence: `crates/turmeric-ingest/src/replay_quota.rs:513-555` and `crates/turmeric-ingest/src/quota.rs:781-805`. The Shredded arm zeroed the residual with `DefiniteFailure` but kept the reservation, and replay reservations are never pruned.
+- Preconditions: a token holder submits distinct chunk ids for an already-shredded session; with a finite `max_replay_bytes_per_day`, later chunks of that project are refused, and each attempt pins a permanent metadata entry.
+- Fix: the tombstone is checked first; when the prior outcome is absent or already `DefiniteFailure`, `Evaluator::release` removes the reservation, updates `reservation_days` and retotals the day. `release` refuses a possibly-published reservation. `Ambiguous` is recorded only after the tombstone check and before the chunk write.
+- Regression: `cargo test -p turmeric-ingest --lib releasing_` (two unit tests) proves the entry is gone for an unattempted and a definite-failed chunk; the live-service shred test still asserts reservation release and the 410 retry.
 
 ### A-07 — replay KEK echo (low)
 
@@ -104,75 +106,113 @@ This report is the item's central deliverable. Findings are fixed in this MR, sp
 
 ### A-09 — shredded retry 503 (medium)
 
-- Evidence: `crates/turmeric-ingest/src/replay_quota.rs:513-525` checked `publishable` before the tombstone. After A-06's release, the retained decision is still Accepted but the outcome is `DefiniteFailure`; `publishable` rejects it, so the handler mapped the retry to 503 and the SDK retried the oldest chunk forever.
+- Evidence: `crates/turmeric-ingest/src/replay_quota.rs:520-571`. The old order checked `publishable` before the tombstone. After A-06's terminal outcome, the retained decision is still Accepted but the outcome is `DefiniteFailure`; `publishable` rejects it, so the handler mapped the retry to 503 and the SDK retried the oldest chunk forever.
 - Preconditions: the first 410 is unobserved (for example a `sendBeacon`), then the same chunk retries on the same replica and day.
-- Fix: `open_session` runs before `publishable`; the tombstone proves the session is shredded, so the store returns 410 and never surfaces the terminal quota outcome as a retryable error. `publishable` still gates a non-shredded store.
-- Regression: the same shred service test retries the released chunk and asserts `"session shredded"` (it failed with `"replay not publishable"` before the reorder).
+- Fix: `open_session` runs before `publishable`; the tombstone proves the session is shredded, so `store_locked` releases the reservation and returns 410. A retry after the release admits a new reservation, sees the tombstone and releases it again. `publishable` still gates a non-shredded store.
+- Regression: the shred service test retries the released chunk and asserts `"session shredded"` (it failed with `"replay not publishable"` before the reorder).
 
 
 ## Other dispositions
 
-Each is confirmed on the audited commit and filed as a proposal unless stated; none is claimed fixed here.
+Each item below is confirmed on the audited commit unless the disposition says otherwise. Split items name their proposal; one item is tracked by another goal; Q1 is fixed in this MR and its contract is updated; Q2 is split; Q3 is rejected after tracing the recovery path.
 
-### A-10 — effective access is never applied (high) — proposal 649
+### A-10 — effective access is never applied (high) — tracked by item 608
 
 - Evidence: `crates/turmeric-control/src/access.rs:483` defines `resolve_effective_access`; the only callers are `crates/turmeric-control/tests/access_policies.rs`. `crates/turmeric-api/src/events.rs` (`list`, `counts`), `crates/turmeric-api/src/queries.rs` (`submit`, `read`) and `crates/turmeric-api/src/runner.rs` authorize role and scope, then read through the unrestricted project reader.
-- Preconditions: an operator binds an access policy to a member/service account. The member's ordinary Viewer token still reads every row; a tombstoned assignment does not fail closed. Assignment has no HTTP route yet, so the gap matters once a policy is bound through the library.
-- Disposition: split — proposal 649, with a service test for row hiding and tombstone failure.
+- Read paths item 608 must cover: `GET /api/v1/events`, `/events/counts`, `POST` and `GET` project queries, the async query runner re-resolving the submitter's current access (persisted jobs carry a principal label string only), replay stream and asset routes.
+- Preconditions: a policy is bound to a member/service account. No HTTP, bootstrap or MCP surface can create or assign a policy on main (`docs/spec.md:1391-1395`), so this is a sequencing gap, not an activated admin fail-open. Once assigned, the ordinary Viewer token still reads every row, and a tombstoned assignment must fail closed.
+- Disposition: tracked by item 608 (other goal, in flight). It already wires `resolve_effective_access`, `ReadCapability`, `restricted_descriptor` and fail-closed `restricted_reader_unavailable` across these paths; its reviewer must check none is missed.
 
-### A-11 — replay asset write fan-out (medium) — proposal 650
+### A-11 — replay asset write fan-out (medium) — proposal 664
 
-- Evidence: `crates/turmeric-ingest/src/replay_quota.rs:375-386` (admit HEADs) and `:668-690` (store PUTs), each with only a per-call 60 s timeout; `crates/turmeric-objects/src/lib.rs:48,218`.
-- Preconditions: an authenticated ingest token; one accepted chunk with up to `MAX_CHUNK_ASSETS` (1024) assets. The loop holds the per-chunk publication lock and the shared S3 client for its duration.
-- Disposition: split — proposal 650 (bounded concurrency plus one overall deadline).
+- Evidence: `crates/turmeric-ingest/src/replay_quota.rs` admits one HEAD per asset and `store_chunk` one conditional PUT per asset, each with only a per-call timeout and no overall deadline. `MAX_CHUNK_ASSETS` (created by this item) bounds the count at 1024.
+- Preconditions: an authenticated ingest token; one accepted chunk with many assets. The loop holds the per-chunk publication lock and the uncapped reqwest client for its duration. It is 2N-3N serial calls, not a cross-tenant lock.
+- Disposition: split — proposal 664, blocked by this item because `MAX_CHUNK_ASSETS` exists only on this branch. Fix is bounded concurrency plus one overall deadline.
 
-### A-12 — unbounded lookup rows (medium) — proposal 651
+### A-12 — retained lookup rows (medium) — proposal 651
 
-- Evidence: `crates/turmeric-control/src/definitions.rs` `DefinitionInput::validate` checks key shape and value type only; `put_definition` takes `FOR UPDATE` on the project row and runs one INSERT per row; `definition_mirror_page` aggregates every retained key under the same lock. No row cap exists in the migration or schema.
-- Preconditions: any member with `definition:write` sends one PUT with a large row map inside the body cap.
-- Disposition: split — proposal 651 (documented row cap, 400 over it).
+- Evidence: `crates/turmeric-control/src/definitions.rs:71` (`put_definition`) takes `FOR UPDATE` on the project row and runs one INSERT per row; `crates/turmeric-control/src/definition_mirror.rs:22` (`definition_mirror_page`) aggregates every retained key under the same lock. `DefinitionInput::validate` checks key shape and value type only. No row cap exists in the migration or schema.
+- Preconditions: any member with `definition:write` sends one PUT with a large row map inside the body cap. Rows are never hard-deleted, so tombstones count against the same definition.
+- Disposition: split — proposal 651. Bound the retained live plus tombstoned union per definition, document the cap, and return 400 over it.
 
-### A-13 — usage and audit read spans (medium) — proposal 652
+### A-13 — org audit export page bound (medium) — proposal 652
 
-- Evidence: `crates/turmeric-api/src/control.rs:618-644` accepts any nonempty date pair; `crates/turmeric-store/src/usage.rs:106` fetches every grouped day with no LIMIT. The audit export has the same shape.
-- Preconditions: a Viewer token with `MeteringRead` (usage) or the audit scope; one request for an arbitrarily wide range. Whether ClickHouse's `max_result_rows`/`max_execution_time` already caps it is not in the repository.
-- Disposition: split — proposal 652 (API-level span/row bound or a paged export).
+- Evidence: the org audit JSON/OCSF export accepts a caller-chosen range with no cursor page cap; the list already orders by `at,id`.
+- Preconditions: an Admin token with the audit scope; one request for a wide range. The usage endpoint is a separate case: its SQL groups one row per day and the stored `Date` bounds the result shape, so it is recorded as A-27, not a span finding here.
+- Disposition: split — proposal 652. Add bounded cursor pages for the org audit JSON/OCSF export; do not add an arbitrary usage date-span cap.
 
-### A-14 — dashboard origin and ECharts sink (medium) — proposal 653
+### A-14 — ECharts tooltip and dashboard headers (medium) — rejected
 
-- Evidence: `crates/turmeric-api/src/assets.rs:84` serves UI files with only `Content-Type`; `ui/src/routes/+page.svelte` stores the bearer in `localStorage`; `ui/src/lib/chart.ts:12` puts the stored event name into the ECharts option with tooltip and scroll legend enabled.
-- Preconditions: a project member opens the dashboard; a stored event name is attacker-controlled. Whether ECharts 6.0.0 renders that name through `innerHTML` is not verifiable in this container (no `node_modules`), which is why the disposition is a split, not a confirmed XSS.
-- Disposition: split — proposal 653 (CSP/nosniff plus `tooltip.renderMode: 'richText'`).
+- Evidence: `ui/bun.lock` pins `echarts@6.0.0` with SHA-512 `Tte/grDQRiETQP4xz3iZWSvoHrkCQtwqd6hs+mifXcjrCuo2iKWbajFObuLJVBlDIJlOzgQPd1hsaKt/3+OMkQ==`. The default axis tooltip flows through `seriesFormatTooltip.js:78-96` into `tooltipMarkup.js:163-234`, whose `wrapInlineNameHTML` encodes the name with `encodeHTML` before insertion. `ui/src/lib/chart.ts:12` has no custom HTML formatter, and the legend is Canvas.
+- Preconditions: a project member opens the dashboard and a stored event name is attacker-controlled. The claimed stored-event XSS is not reachable through the default tooltip sink.
+- Disposition: rejected with the pinned dependency evidence. Missing CSP/nosniff/referrer is defense-in-depth only, not this finding; a blanket CSP must not break SvelteKit bootstrap.
 
-### A-15 — internal NATS trust (medium) — proposal 654
+### A-15 — NATS broker trust and tenant binding (medium) — proposals 660, 663
 
-- Evidence: `deploy/helm/turmeric/templates/configmap.yaml` renders the NATS URL (with userinfo) into a ConfigMap; the chart's NATS subchart has no broker auth; `crates/turmeric-store` derives tenant identity from the payload; `edgeconfig.go` allows an `http` API URL.
-- Preconditions: an attacker with cluster-internal network access or a substituted NATS service; not reachable from the public edge alone.
-- Disposition: split — proposal 654 (Secret-backed URL, broker auth/TLS, producer-bound payload).
+- Evidence: the shipped Helm defaults render a NATS URL with no credential; only a supplied `nats://user:pass@…` override puts userinfo in the rendered ConfigMap. `crates/turmeric-store` derives tenant identity from the payload; `crates/turmeric-ingest` publishes every channel with a project subject but no producer-bound tenant check.
+- Preconditions: an attacker with cluster-internal network access to 4222 or a substituted NATS service. This is not reachable from the public edge alone. The defaults do not prove production is unauthenticated.
+- Required boundary: `docs/spec.md:623` requires one NATS account for Turmeric services only, credentials from OpenBao, and a CiliumNetworkPolicy restricting 4222 to Turmeric pods. `docs/spec.md:2356-2371` and `docs/decisions.md:3-6` assign the namespace, account, Cilium and OpenBao provisioning to aether/tofu; Turmeric ships artifacts and consumes `existingSecret`. That requirement is unwaived, not an accepted bypass.
+- Verification limitation: the actual aether integration revision, redacted Helm/account/Secret references, OpenBao provenance, additive Cilium policies and auth/network denial probes were not available (no cluster context or canonical core-aether remote). Do not claim cluster isolation. Proposals 660 (Secret/log credential cutover and diagnostic URL disclosure) and 663 (all-channel subject/payload tenant equality) are the bounded existing-contract tranche; neither authenticates a compromised broker or adds a signed internal protocol.
+- Disposition: split — proposals 660, 663; production verification remains open and is not satisfied by the two slices.
 
-### A-16 — SDK outbox identity (medium) — proposal 655
+### A-16 — queued batches across an identity change (medium) — proposal 655
 
-- Evidence: `sdk/browser/src/delivery.ts` persists batches; `sdk/browser/src/transport.ts` signs them with the current token. A logout/login on the same browser re-signs queued batches as the next user.
-- Preconditions: two accounts share a browser profile and the first account has queued batches at the switch.
-- Disposition: split — proposal 655 (bind or drop batches on identity change).
+- Evidence: the SDK never signs batches; ingest verifies a short-lived server token. On the same session, a renewal under a different browser authentication supplies a new `claims.user`, and ingest overrides each record's `distinct_id` with it. Persisted event, diagnostic and replay queues therefore have no capture-time principal binding.
+- Preconditions: two accounts share a browser profile and the first account has queued work when the renewal happens; this is not a cross-tenant read escalation.
+- Disposition: split — proposal 655. Persist the capture-time principal and compare all actual send tokens; drop mismatches, including an offline restart without a reset, across every queue and legacy unbound entries.
 
 ### A-17 — CI image promotion (medium) — proposal 656
 
-- Evidence: `.gitlab-ci.yml` promotion retags the mutable inputs-hash image without recording the built digest; `deploy/ci/Dockerfile` is the trusted image base.
+- Evidence: the promotion job retags the mutable inputs-hash image without recording the built digest; `deploy/ci/Dockerfile` is the trusted image base.
 - Preconditions: an actor who can push a substituted image to the registry tag between build and promotion.
-- Disposition: split — proposal 656 (promote by digest and verify it).
+- Disposition: split — proposal 656. Publish the pushed/selected manifest digest artifact, promote by digest source, fail hard on a mismatch, and start downstream jobs from the digest-pinned image. This fixes the promotion TOCTOU/integrity gap, not pre-poisoned cache provenance; registry credentials and policies are outside the repository evidence.
 
-### A-18 — sourcemap aggregate and batch parse bounds (low) — proposal 657
+### A-18 — sourcemap listing and active batch lifecycles (low) — proposals 661, 662
 
-- Evidence: `crates/turmeric-api/src/sourcemaps.rs` has no per-project count/size aggregate; `crates/turmeric-ingest/src/pipeline.rs` expands and parses up to the 4 MiB body before quota admission with no in-process semaphore.
+- Evidence: `crates/turmeric-api/src/sourcemaps.rs` lists a project's maps and builds the full response in memory; `crates/turmeric-ingest/src/pipeline.rs` expands and parses up to the 4 MiB body before quota admission with no in-process semaphore. These are separate: a listing response buffer and an active payload lifecycle.
 - Preconditions: a member with `SourcemapsWrite` uploads many maps, or an authenticated client sends many large batches concurrently.
-- Disposition: split — proposal 657.
+- Disposition: split — proposal 661 bounds active batch lifecycles (permits before body read through payload lifetime, immediate 503 when full) and proposal 662 bounds the sourcemap listing response. The persistent per-project sourcemap inventory budget is a distinct product policy and remains OPEN outside this tranche; neither slice establishes it.
 
-### Q1 — retry `client_ts` (low) — contract corrected
+### A-27 — usage read span (low) — rejected
 
-- Evidence: `crates/turmeric-ingest/src/quota.rs:100-114` carries the first attempt's corrected `ts` as `retained_ts`; `crates/turmeric-ingest/src/batch_quota.rs` overwrites each record's `ts` from it, but `client_ts` is excluded from the fingerprint (`batch_quota.rs:953`) and re-derived from the retry body (`normalize.rs:267-299`).
+- Evidence: `crates/turmeric-api/src/control.rs:618-644` accepts a date pair, but `crates/turmeric-store/src/usage.rs:106` groups by day and reads at most one row per day from stored dates. A query for a wider span changes the row count by one per day, not by raw-event count. Item 627 (other goal) moves usage reads onto the capped per-project reader.
+- Preconditions: a Viewer token with `MeteringRead`; the response is bounded by the number of days the database has, not by an arbitrary event span.
+- Disposition: rejected. The org audit export remains A-13/proposal 652.
+
+### Q1 — retry `client_ts` (low) — fixed
+
+- Evidence: `crates/turmeric-ingest/src/quota.rs:99-120` now carries both the first attempt's corrected `ts` (`retained_ts`) and its raw `client_ts` on `Charge`; `crates/turmeric-ingest/src/batch_quota.rs:309-325` pins both when it finds a retained charge, and `apply_projection` (`batch_quota.rs:713-792`) pins `client_ts` after the network body lookup. The retry body's timestamp is only used to find a body in that attempt.
 - Preconditions: a matching logical retry of a retained batch whose record was already admitted; the retry body carries a different raw timestamp.
-- Disposition: fixed by correcting the contract — `docs/spec.md:414-421` now says the corrected `ts`, charge days and charges are retained, while `client_ts` and enrichment come from the retry. No code change; the stored corrected timestamp is already pinned.
+- Downstream: ClickHouse `MergeTree` deduplication is block-hash based for these inserts, so a changed `client_ts` changed the stored block and defeated dedup. Pinning both columns keeps the stored row identical.
+- Fix and regression: `a_retained_retry_keeps_the_first_client_ts` sends a different wire `ts` on the retry and asserts both `ts` and `client_ts` equal the first attempt. The spec contract at `docs/spec.md:414-421` and `:434-449` now promises both timestamps unchanged.
+
+### Q2 — evaluator ledger memory outside the byte budget (medium) — proposal 669
+
+- Evidence: `[ingest] quota_retention_bytes` (`bins/turmeric/src/config.rs:165`, default 64 MiB) accounts only the adapter's `Retention` entries (`crates/turmeric-ingest/src/retention.rs:431-473`). The evaluator keeps a separate `State` (`crates/turmeric-ingest/src/quota.rs:279-297`): `requests` holds every unique `batch_id` decision for 48 h, including quota-rejected variants (`admit` at `:620-631`), and `reservations` holds accepted batch charges through charge day + 2 plus every accepted replay charge for the process lifetime. `State::prune` (`:981-1010`) is time-based; it has no byte or cardinality cap. There is no request-rate limit in the ingest path.
+- Per-entry cost measured in the CI image by a temporary `size_of` probe: `Charge` 120 B, `Request` 96 B, `RequestId` 24 B, `Reservation` 168 B, plus owned key/charge vectors and HashMap/BTreeMap nodes. A first decision stores the charge vector twice (the request's `charges` and its `decisions` entry), so a 500-record channel costs about 120 KiB in charges per variant before the key and index overhead; the pipeline allows up to 500 records in each of events, network, errors and vitals, so one request can carry up to 2,000 charges. Replay adds a 168 B reservation plus the chunk key and `reservation_days` vector per accepted chunk.
+- Rate controls that exist: raw body 512 KiB, decompressed body 4 MiB, 500 records per channel, JSON depth 32, and body/HTTP timeouts. These bound one request, not cumulative unique ids. A token holder can create unique batch ids (including ones that quota rejects) at request rate for 48 h, and unique accepted replay chunk ids for the process lifetime. This is shared ingest process memory on one replica.
+- Disposition: split — proposal 669. A finite admission quota does not cap rejected-id or replay metadata. The spec no longer claims admission rate bounds growth (`docs/spec.md:576-584`). Severity is medium: availability/memory pressure on the shared replica, no cross-tenant data read.
+
+### Q3 — cross-tenant retention churn (medium) — rejected
+
+- Evidence: the adapter's process-wide LRU (`crates/turmeric-ingest/src/retention.rs`) holds only adapter copies. A retry first checks its own batch entry, then `Evaluator::retained_variant` (`crates/turmeric-ingest/src/quota.rs:889-919`) and `retained_reservation` (`:848-863`). Retention eviction does not touch evaluator state; the only release path is a proven-unattempted shredded replay (`Evaluator::release`, `quota.rs:781-805`), which another project's churn cannot call.
+- Finished decisions: `byte_eviction_recovers_the_evaluators_finished_decision` and `an_evicted_rejected_batch_stays_rejected_after_the_quota_rises` evict the adapter entry with `retention.shrink(0)` and assert the accepted/final-rejected decision is unchanged. `evicted_record_metadata_keeps_the_reserved_network_charge` covers the record entry; `a_changed_network_payload_after_eviction_is_a_conflict` shows the only conflict is a changed logical payload, which is the sender's own change. `an_evicted_degraded_batch_is_accepted_again_with_new_skew` is the body-free retry the lens claimed would 503: it is accepted with the retained decision and charges.
+- Interrupted preparation: an earlier rejection is not a final variant. `retained_variant` returns `None`, the retry resumes the ladder, and rejected variants never inserted a reservation; `an_unfinished_degradation_resumes_on_retry` covers the failed read between variants. A later step repeats its stored evaluator decision; no double charge.
+- Replay: adapter eviction makes the retry a new admission, but `open_session`/HEAD recovers object ownership and the evaluator's reservation still blocks a second charge; a shredded first attempt releases, and the retry admits and releases again (A-06/A-09). A restamped `sent_at` can move the corrected `first_ts` across UTC midnight and reserve on both days; replay reservations are not pruned, so that narrow overcount remains (item 170 lens). It cannot change the victim's finished decision.
+- Boundaries: adapter request/replay entries and evaluator request decisions expire 48 h after first preparation; record identities at charge day + 3; batch reservations at charge day + 2; replay reservations last for the process lifetime except released shreds. Cross-tenant churn can evict the adapter copy earlier, causing re-normalization and CPU work, but not a decision, charge, reservation drop, 503 or conflict for an identical logical retry. The metadata/CPU cost is Q2/Q3b.
+- Disposition: rejected with the source path and the named tests. The earlier lens claim that a victim's degraded retry returns 503 is contradicted by `an_evicted_degraded_batch_is_accepted_again_with_new_skew`.
+
+### Q3b — retention accounting overhead (low) — accepted risk
+
+- Evidence: `crates/turmeric-ingest/src/retention.rs:431-473` charges the slot, three key copies, the charge vectors and each replay charge's `Contribution::Replay` string capacity. It does not include HashMap/BTreeMap node overhead or allocator slack. The `Charge` size is 120 B in the CI image, including the new `client_ts`.
+- Preconditions: a process retains enough charges or map entries that node/allocator overhead matters; the 64 MiB default is a metadata budget.
+- Disposition: accepted risk, documented at `docs/spec.md:450-452`; the gauge is a lower bound on resident memory, not an RSS promise. The earlier report incorrectly said replay identity heap was omitted.
+
+### Q4 — project-cache miss permits (low) — accepted risk
+
+- Evidence: `crates/turmeric-control/src/project_cache.rs:27-31` allows eight concurrent misses and returns 503 after 500 ms; hits never take a permit. The positive/negative maps keep one expiry record per live entry; the database work itself has no query deadline.
+- Preconditions: a cold or unknown-project miss flood consumes the eight permits; legitimate cold lookups can wait 500 ms and then fail. Cache hits are unaffected, and quota refresh shares the same control pool.
+- Disposition: accepted risk, documented at `docs/spec.md:273-282`. The timeout bounds permit admission, not the database lookup; this is a current capacity boundary, not a throughput promise.
 
 ## Accepted risks
 
@@ -194,40 +234,22 @@ Each is confirmed on the audited commit and filed as a proposal unless stated; n
 - Preconditions: a Viewer token submits an insight with many filters over a wide range; the per-project reader runs the query.
 - Disposition: accepted risk, documented at `docs/spec.md:1668-1681` (the insight contract bounds the interval to at least 1000 buckets and the compiler owns every predicate). The request is tenant-scoped; no cross-tenant effect.
 
-### Q2 — replay reservation lifetime (low)
-
-- Evidence: `crates/turmeric-ingest/src/quota.rs:942-952` keeps every `Contribution::Replay` reservation while batch reservations expire at charge day + 2. Each accepted chunk adds one small reservation.
-- Preconditions: a long-lived process accepts many replay chunks; no replay quota cap is configured (the default is unlimited), so growth is process memory only.
-- Disposition: accepted risk, documented at `docs/spec.md:573-577`. The reservation holds a chunk key, fingerprint and counters, never plaintext; admission rate bounds growth. A later item may add a retention window, but none is promised here.
-
-### Q3 — retention accounting (low)
-
-- Evidence: `crates/turmeric-ingest/src/retention.rs:428-473` charges the slot, key copies and `Vec` capacities but not a `Charge`'s `Contribution::Replay` heap string or hash/index node overhead.
-- Preconditions: a process retains enough replay charges or map entries that node overhead matters; the 64 MiB default is a metadata budget.
-- Disposition: accepted risk, documented at `docs/spec.md:447-449`; the gauge is a lower bound on resident memory, and the 64 MiB default is a metadata budget, not an RSS promise.
-
-### Q4 — project-cache miss permits (low)
-
-- Evidence: `crates/turmeric-control/src/project_cache.rs:27-31` allows eight concurrent misses and returns 503 after 500 ms; hits never take a permit. The positive/negative maps keep one expiry record per live entry (`project_cache.rs:49-131`).
-- Preconditions: a cold or unknown-project miss flood consumes the eight permits; cache hits are unaffected, but legitimate cold lookups can wait 500 ms and then fail.
-- Disposition: accepted risk, documented at `docs/spec.md:273-282` (the timeout bounds permit admission, not the database lookup; cache hits are unaffected; quota refresh shares the control pool).
-
 ## Rejected findings
 
 - **A-22 token actor outlives issuer (low).** Evidence: `crates/turmeric-control/src/resources.rs:240-256` caps `min_role` and scopes at issuance; `crates/turmeric-api/src/control.rs:367-479` authorizes the token from its stored actor. Preconditions: an Admin mints a token for another member, then the issuer is demoted or removed; the token keeps its minted role until expiry or explicit revocation. Rejected: this is the bearer-token contract in `docs/spec.md` §10 — a token is a capability until expiry or explicit revocation, and demotion does not retroactively revoke it.
 - **A-23 org Admin revokes the platform-actor token (low).** Evidence: `crates/turmeric-api/src/control.rs:107-110` exposes org token list/create/revoke; `crates/turmeric-control/src/resources.rs:240-256` lets an Admin create an actor token. Preconditions: an org Admin with `TokensWrite` lists and revokes a token bound to that org. Rejected: org Admins administer org tokens (`docs/spec.md` §10); the platform actor is not an operator secret outside that scope.
 - **A-24 positional `?` binds (low).** Evidence: `crates/turmeric-api/src/events.rs:135-160` and `:263-278` build SQL with `?` placeholders and call `.bind(...)`; no value is formatted into the string. Preconditions: a caller controls an event name, session id or timestamp value. Rejected: the ClickHouse client serializes each bind as an escaped literal; the query shape is fixed.
-- **A-25 quota evidence query (low).** Evidence: `crates/turmeric-ingest/src/quota.rs:385-397` freezes one day's reservations and calls `read_evidence` once per day; `crates/turmeric-store/src/usage.rs:159-169` binds them as one `Array(String)` and groups over one project/day. Preconditions: a project has many retained contributions in one day. Rejected: the candidate set is this process's pruned ledger (batch: day + 2; replay: lifetime but one per accepted chunk), and refresh is serialized per project.
+- **A-25 quota evidence query (low).** Evidence: `crates/turmeric-ingest/src/quota.rs:385-397` freezes one day's reservations and calls `read_evidence` once per day; `crates/turmeric-store/src/usage.rs:159-169` binds them as one `Array(String)` and groups over one project/day. Preconditions: a project has many retained contributions in one day. Rejected: the candidate set is this process's pruned ledger (batch: day + 2; replay: lifetime but one per accepted chunk), and refresh is serialized per project. This bounds one query's candidate set; it is not a cardinality bound on the evaluator ledger, which is Q2.
 - **A-26 dev compose (low).** Evidence: `deploy/dev/compose.yaml:16-17,31-32,50-52,77-78` publishes Postgres, NATS, ClickHouse and MinIO on all host interfaces. Preconditions: a developer runs the dev compose on a host reachable by others. Rejected: it is a local development file, not a deployment artifact; production uses the Helm chart and `docs/spec.md` §19.
 
 ## Hardening notes (not findings)
 
-- `Dockerfile`/`deploy/ci/Dockerfile` install bun with a version-pinned `curl | bash` and no checksum. It runs only in builder stages; the runtime copies the binary. Accepted as a builder-only supply-chain risk; proposal 656 covers digest pinning of promoted images.
+- `Dockerfile`/`deploy/ci/Dockerfile` install bun with a version-pinned `curl | bash`; the checksum defect is fixed on integrated main by item 627, not by this MR. It runs only in builder stages; the runtime copies the binary.
 - `turmeric.ingest.warnings` uses `ch_project_id` as a label. It is a bounded public tenant key (`^[a-z0-9_-]{1,64}$`), not payload; the series grows with tenant count. Accepted.
 - Object-storage `Error::Status` logs the S3 XML body; signatures live in the presigned query string, not that body. Accepted.
-- NATS URL Debug output includes userinfo. Accepted until the Secret-backed URL lands with proposal 654.
+- NATS URL Debug output includes userinfo. Accepted until the Secret-backed URL lands with proposal 660.
 - `turmeric_sid`/`turmeric_did` omit `Secure` on HTTP; `spec/edge.md:65` says cookies use `Secure` on HTTPS, so this is documented behavior of an HTTP deployment.
-- Cross-origin iframe replay capture (`sdk/browser/src/recorder.ts:73`) was outside the covered replay boundary; it is filed with proposal 657's follow-up family and has no demonstrated exploit here.
+- The `%40` email-scanner coverage in this MR overlaps the same fix on integrated main from item 627; both use the shared vectors and this branch's regression must not be dropped at merge. Cross-origin iframe replay capture (`sdk/browser/src/recorder.ts:73`) was outside the covered replay boundary; it has no demonstrated exploit or actionable owner here and remains a coverage limitation, not a filed follow-up.
 
 ## Verification
 

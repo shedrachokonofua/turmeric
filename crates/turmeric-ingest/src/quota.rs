@@ -1051,22 +1051,3 @@ fn final_rejection(charges: &[Charge]) -> bool {
         .iter()
         .all(|charge| charge.amount.network_bytes == 0 && charge.amount.console == 0)
 }
-
-#[cfg(test)]
-mod size_probe {
-    use super::*;
-
-    #[test]
-    fn probe() {
-        eprintln!(
-            "charge={} request_id={} request={} reservation={} contribution={} counters={} timestamp={}",
-            std::mem::size_of::<Charge>(),
-            std::mem::size_of::<RequestId>(),
-            std::mem::size_of::<Request>(),
-            std::mem::size_of::<Reservation>(),
-            std::mem::size_of::<Contribution>(),
-            std::mem::size_of::<Counters>(),
-            std::mem::size_of::<Option<DateTime<Utc>>>(),
-        );
-    }
-}
