@@ -29,6 +29,7 @@ struct EventRow {
     #[serde(with = "clickhouse::serde::chrono::datetime64::millis")]
     received_at: DateTime<Utc>,
     properties: String,
+    person_properties: String,
     groups: BTreeMap<String, String>,
     release: String,
     trace_id: String,
@@ -92,6 +93,7 @@ fn event_row(
         sent_at: batch.sent_at,
         received_at: batch.received_at,
         properties: serde_json::to_string(&event.properties)?,
+        person_properties: person_properties(event)?,
         groups: event.groups.clone(),
         release: event.release.clone(),
         trace_id: event.trace_id.clone(),
@@ -99,6 +101,22 @@ fn event_row(
         batch_id: batch.batch_id.clone(),
         expire_at,
     })
+}
+
+/// The person snapshot for one row.
+///
+/// The SDK sends identify traits on the `$identify` event and ingest keeps no
+/// separate profile, so that event's properties are the person's latest
+/// snapshot; reader identity plumbing stays out of it. Every other row keeps
+/// the schema default, which is what person filters read as "no snapshot".
+fn person_properties(event: &IngestedEvent) -> Result<String> {
+    if event.event != "$identify" {
+        return Ok("{}".to_owned());
+    }
+    let mut traits = event.properties.clone();
+    traits.remove("$anon_distinct_id");
+    traits.remove("$edge_anon_distinct_id");
+    Ok(serde_json::to_string(&traits)?)
 }
 
 #[cfg(test)]

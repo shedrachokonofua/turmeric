@@ -57,18 +57,22 @@ fn audience(insight: &Insight, test_accounts: &[PropertyFilter], identity: &str,
 
 /// The bot taxonomy as a ClickHouse predicate over one event row.
 ///
-/// An event is automated when `$device_type` is `bot`. Ingest writes that
-/// from the User-Agent category for every new row and wrote the same value
-/// before `$bot` existed, so both generations classify without a backfill.
-/// `$bot` is not read: ingest now derives it from this same category, and a
-/// row stored earlier could keep a client-supplied `$bot` that no request
-/// fact supports. A headless browser woothee reported as desktop has no
-/// remaining evidence and stays human. A missing property is not a bot.
+/// Ingest writes `$bot` as a boolean for every new row from server-owned
+/// inputs (a woothee crawler or a signature match) and drops the client's
+/// flag, so the stored value is the server's verdict. `$device_type` is `bot`
+/// for a woothee crawler, which also covers rows stored before `$bot` existed.
+/// A pre-change row keeps whatever the client sent: an absent flag is not a
+/// bot, and a client `$bot` cannot be told apart from a server verdict, so it
+/// counts as one. A missing property is not a bot.
 fn bot_predicate(parameters: &mut Vec<(String, Parameter)>) -> String {
-    use turmeric_protocol::bots::{DEVICE_TYPE_BOT, DEVICE_TYPE_PROPERTY};
+    use turmeric_protocol::bots::{BOT_PROPERTY, DEVICE_TYPE_BOT, DEVICE_TYPE_PROPERTY};
+    let bot = bind(parameters, Parameter::String(BOT_PROPERTY.to_owned()));
     let device_key = bind(parameters, Parameter::String(DEVICE_TYPE_PROPERTY.to_owned()));
     let device_bot = bind(parameters, Parameter::String(DEVICE_TYPE_BOT.to_owned()));
-    format!("JSONExtractString(properties, {device_key}) = {device_bot}")
+    let flag =
+        format!("JSONType(properties, {bot}) = 'Bool' AND JSONExtractBool(properties, {bot})");
+    let device = format!("JSONExtractString(properties, {device_key}) = {device_bot}");
+    format!("({flag}) OR ({device})")
 }
 
 /// OR of the project's test-account filters. An empty list matches nothing,
@@ -102,16 +106,29 @@ fn test_account_predicate(filters: &[PropertyFilter], identity: &str, sampling: 
     if !person_in.is_empty() || !person_out.is_empty() {
         let source = Source::sampled_events(sampling, identity).render();
         let snapshot = format!("(SELECT {identity} AS person, argMax(person_properties, tuple(ts, uuid)) AS properties FROM {source} WHERE person_properties != '{{}}' GROUP BY person)");
-        if !person_in.is_empty() {
-            parts.push(format!("{identity} IN (SELECT person FROM {snapshot} WHERE {})", person_in.join(" OR ")));
-        }
-        if !person_out.is_empty() {
-            // `is_not_set` was rewritten to `is_set`, so the people missing the
-            // property are everyone outside that match. Several such rules
-            // combine with OR, which is the complement of ANDing the matches:
-            // a person missing exactly one property must be excluded.
-            parts.push(format!("{identity} NOT IN (SELECT person FROM {snapshot} WHERE {})", person_out.join(" AND ")));
-        }
+        // One scan per branch. `is_not_set` was rewritten to `is_set`, so a
+        // rule matches the people outside its set, and several combine with
+        // OR: a person missing exactly one property is a test account. Mixed
+        // rules use the complement of the people who are provably not test
+        // accounts (`NOT (in...) AND (out...)`), because a person with no
+        // snapshot has no value and therefore matches every `is_not_set`
+        // rule.
+        let (membership, matched) = match (person_in.is_empty(), person_out.is_empty()) {
+            (false, true) => ("IN", person_in.join(" OR ")),
+            (true, false) => ("NOT IN", person_out.join(" AND ")),
+            (false, false) => (
+                "NOT IN",
+                format!(
+                    "NOT ({}) AND ({})",
+                    person_in.join(" OR "),
+                    person_out.join(" AND ")
+                ),
+            ),
+            (true, true) => unreachable!("guarded by the outer condition"),
+        };
+        parts.push(format!(
+            "{identity} {membership} (SELECT person FROM {snapshot} WHERE {matched})"
+        ));
     }
     Ok(parts.join(" OR "))
 }

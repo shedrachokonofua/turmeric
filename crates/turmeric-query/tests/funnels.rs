@@ -278,6 +278,48 @@ fn unsupported_funnel_options_fail_explicitly() {
     }
 }
 
+/// Both arms of a mixed person rule set read the same latest snapshot. Emitting
+/// two subqueries would rescan the project's retained history per branch.
+#[test]
+fn mixed_person_test_account_rules_read_one_snapshot() {
+    let filters: Vec<turmeric_query::PropertyFilter> = serde_json::from_value(json!([
+        {
+            "source": "person",
+            "key": "email",
+            "operator": "is",
+            "values": [{"type": "string", "value": "qa@example.test"}]
+        },
+        {
+            "source": "person",
+            "key": "plan",
+            "operator": "is_not_set",
+            "values": []
+        }
+    ]))
+    .unwrap();
+    let context = CompileContext {
+        project_id: "project-a",
+        timezone: "Europe/Berlin",
+        now: "2026-05-01T12:00:00Z".parse().unwrap(),
+        test_account_filters: &filters,
+    };
+    let mut document = serde_json::to_value(main_funnel("ordered")).unwrap();
+    document["filter_test_accounts"] = json!(true);
+    let insight: Insight = serde_json::from_value(document).unwrap();
+    let compiled = compile(&insight, context).unwrap();
+    assert_eq!(
+        compiled.sql().matches("argMax(person_properties").count(),
+        1,
+        "mixed rules scan the snapshot once: {}",
+        compiled.sql()
+    );
+    assert!(
+        compiled.sql().contains("NOT IN (SELECT person FROM"),
+        "mixed rules exclude the people who are provably not test accounts: {}",
+        compiled.sql()
+    );
+}
+
 #[test]
 fn supported_funnel_options_compile_and_bind_keys() {
     let hostile = "x' OR 1=1 -- ?fields\n\t\\";

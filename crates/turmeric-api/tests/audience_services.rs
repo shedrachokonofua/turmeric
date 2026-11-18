@@ -411,7 +411,7 @@ async fn bots_and_test_accounts_filter_the_guarded_event_read() {
         &world.admin,
         &a.ch,
         "headless",
-        json!({"$bot": true, "$device_type": "bot"}),
+        json!({"$bot": true, "$device_type": "desktop"}),
         json!({}),
     )
     .await;
@@ -435,7 +435,7 @@ async fn bots_and_test_accounts_filter_the_guarded_event_read() {
     )
     .await;
     // Stored before `$bot`, with a client-supplied flag ingest did not
-    // overwrite and no device type. No request fact supports the flag.
+    // overwrite. It cannot be told apart from a server verdict, so it counts.
     insert(
         &world.admin,
         &a.ch,
@@ -470,9 +470,11 @@ async fn bots_and_test_accounts_filter_the_guarded_event_read() {
     let readers = readers(&world, &[&a, &b]).await;
     let server = start(&world, readers).await;
 
-    // Bot modes: include keeps all seven, exclude keeps the four humans, only
-    // keeps the three crawler rows. The pre-`$bot` headless row and the
-    // client-forged `$bot` carry no device type of `bot`, so both stay human.
+    // Bot modes: include keeps all seven; exclude keeps the three humans; only
+    // keeps the four automated rows, including the signature-matched headless
+    // row ingest stores with a desktop device type. The pre-`$bot` headless row
+    // has no remaining evidence and stays human; a pre-change client `$bot`
+    // cannot be told apart from a server verdict, so it counts.
     assert_eq!(count(&server, &a, &trends(None, false)).await, 7.0);
     assert_eq!(
         count(&server, &a, &trends(Some("include"), false)).await,
@@ -480,12 +482,12 @@ async fn bots_and_test_accounts_filter_the_guarded_event_read() {
     );
     assert_eq!(
         count(&server, &a, &trends(Some("exclude"), false)).await,
-        4.0
+        3.0
     );
-    assert_eq!(count(&server, &a, &trends(Some("only"), false)).await, 3.0);
+    assert_eq!(count(&server, &a, &trends(Some("only"), false)).await, 4.0);
     assert_eq!(
         count(&server, &b, &trends(Some("exclude"), false)).await,
-        4.0
+        3.0
     );
 
     // A fresh project's list is empty, so the flag excludes nobody.
@@ -546,6 +548,8 @@ async fn bots_and_test_accounts_filter_the_guarded_event_read() {
 
     // `null` names the key but is not a list, so it is invalid rather than an
     // omission. An uncompilable regex would fail every later opted-in query.
+    // Rust's engine accepts `(?x)` and counts above 1000 but ClickHouse's re2
+    // does not, so a rule only one engine accepts is refused too.
     for filters in [
         json!(null),
         json!([{
@@ -553,6 +557,18 @@ async fn bots_and_test_accounts_filter_the_guarded_event_read() {
             "key": "path",
             "operator": "regex",
             "values": [{"type": "string", "value": "["}]
+        }]),
+        json!([{
+            "source": "event",
+            "key": "path",
+            "operator": "regex",
+            "values": [{"type": "string", "value": "(?x)^qa$"}]
+        }]),
+        json!([{
+            "source": "event",
+            "key": "path",
+            "operator": "regex",
+            "values": [{"type": "string", "value": "a{1001}"}]
         }]),
     ] {
         let rejected = patch_filters(&server, &a, filters).await;

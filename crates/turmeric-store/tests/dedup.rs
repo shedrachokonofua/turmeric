@@ -543,6 +543,65 @@ async fn a_repeated_token_drops_a_batch_whose_contents_differ() {
     assert_eq!(event_rows(&client, &project).await, 2);
 }
 
+/// Person filters read `person_properties`; the SDK sends identify traits on
+/// the `$identify` event, so the writer must keep them there for the snapshot.
+#[tokio::test]
+async fn identify_events_store_person_properties_for_the_snapshot() {
+    let Some(client) = clickhouse_client() else {
+        return;
+    };
+    migrate(&client).await;
+    let project = unique_project("identify");
+    let mut events = batch(&project, "identify-1", 0);
+    let ts = events.sent_at;
+    let identify = IngestedEvent {
+        uuid: Uuid::new_v4(),
+        event: "$identify".into(),
+        distinct_id: "person-1".into(),
+        session_id: "sdk-identify".into(),
+        client_ts: ts,
+        ts,
+        properties: json!({"plan": "internal", "$anon_distinct_id": "anon-1"})
+            .as_object()
+            .expect("object")
+            .clone(),
+        groups: Default::default(),
+        release: String::new(),
+        trace_id: String::new(),
+        span_id: String::new(),
+    };
+    let mut pageview = identify.clone();
+    pageview.uuid = Uuid::new_v4();
+    pageview.event = "$pageview".into();
+    pageview.properties = json!({"page": "home"})
+        .as_object()
+        .expect("object")
+        .clone();
+    events.events = vec![identify, pageview];
+    turmeric_store::insert_batch(&client, &events, &fresh_token(), RETENTION_DAYS)
+        .await
+        .expect("inserts identify");
+    #[derive(clickhouse::Row, Deserialize)]
+    struct PersonRow {
+        event: String,
+        person_properties: String,
+    }
+    let rows: Vec<PersonRow> = client
+        .query(
+            "SELECT event, person_properties FROM turmeric.events WHERE project_id = ? ORDER BY event",
+        )
+        .bind(&project)
+        .fetch_all()
+        .await
+        .expect("reads rows");
+    let stored: BTreeMap<_, _> = rows
+        .into_iter()
+        .map(|row| (row.event, row.person_properties))
+        .collect();
+    assert_eq!(stored["$identify"], json!({"plan": "internal"}).to_string());
+    assert_eq!(stored["$pageview"], "{}");
+}
+
 #[tokio::test]
 async fn a_redelivered_stream_message_creates_no_duplicates() {
     let Some(client) = clickhouse_client() else {

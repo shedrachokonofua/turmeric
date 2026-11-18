@@ -213,15 +213,108 @@ pub fn validate_test_account_filter(filter: &PropertyFilter) -> Result<(), Insig
                 ) =>
             {
                 // ClickHouse `match` uses re2. A pattern it rejects fails
-                // every later opted-in query, so it is refused here.
+                // every later opted-in query, so it is refused here. Rust's
+                // engine accepts a small superset of re2 syntax, so the
+                // constructs it alone accepts are refused too.
                 regex::Regex::new(value).map_err(|_| InsightError::Unsupported {
                     feature: format!("test-account regex `{value}`"),
                 })?;
+                if let Some(construct) = re2_rejects(value) {
+                    return Err(InsightError::Unsupported {
+                        feature: format!("test-account regex `{value}`: {construct} is not re2"),
+                    });
+                }
             }
             _ => {}
         }
     }
     Ok(())
+}
+
+/// The first construct in `pattern` that ClickHouse's re2 engine rejects.
+///
+/// Rust's engine accepts a small superset of re2 syntax. A rule saved with one
+/// of these would fail every later opted-in query, so save-time validation
+/// refuses them too. `None` means both engines agree the pattern is a regex.
+fn re2_rejects(pattern: &str) -> Option<String> {
+    let bytes = pattern.as_bytes();
+    let mut index = 0;
+    let mut class = false;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte == b'\\' {
+            // An escaped byte is never syntax; skip the pair.
+            index += 2;
+            continue;
+        }
+        if class {
+            if byte == b']' {
+                class = false;
+            } else if index + 1 < bytes.len()
+                && ((byte == b'&' && bytes[index + 1] == b'&')
+                    || (byte == b'~' && bytes[index + 1] == b'~')
+                    || (byte == b'-' && bytes[index + 1] == b'-'))
+            {
+                return Some("character-class set operations".to_owned());
+            }
+            index += 1;
+            continue;
+        }
+        if byte == b'[' {
+            class = true;
+            index += 1;
+            continue;
+        }
+        if byte == b'{' {
+            let mut end = index + 1;
+            while end < bytes.len() && (bytes[end].is_ascii_digit() || bytes[end] == b',') {
+                end += 1;
+            }
+            if end < bytes.len()
+                && bytes[end] == b'}'
+                && index + 1 < end
+                && bytes[index + 1].is_ascii_digit()
+            {
+                let counts = &pattern[index + 1..end];
+                if counts
+                    .split(',')
+                    .filter(|part| !part.is_empty())
+                    .any(|part| part.parse::<u32>().map_or(true, |count| count > 1000))
+                {
+                    return Some("repetition count above 1000".to_owned());
+                }
+                index = end + 1;
+                continue;
+            }
+            index += 1;
+            continue;
+        }
+        if byte == b'(' && index + 1 < bytes.len() && bytes[index + 1] == b'?' {
+            let mut end = index + 2;
+            let mut flags = String::new();
+            while end < bytes.len() && (bytes[end].is_ascii_alphabetic() || bytes[end] == b'-') {
+                flags.push(bytes[end] as char);
+                end += 1;
+            }
+            if end < bytes.len() && matches!(bytes[end], b')' | b':') {
+                if flags
+                    .chars()
+                    .any(|flag| !matches!(flag, 'i' | 'm' | 's' | 'U' | '-'))
+                {
+                    return Some(format!("inline flags `{flags}`"));
+                }
+                index = end + 1;
+                continue;
+            }
+            if index + 2 < bytes.len() && bytes[index + 2] == b'<' {
+                return Some("`(?<name>)` capture syntax".to_owned());
+            }
+            index += 2;
+            continue;
+        }
+        index += 1;
+    }
+    None
 }
 
 /// Deserialize and [`validate`].

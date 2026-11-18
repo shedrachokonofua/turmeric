@@ -14,12 +14,13 @@
 //! Query time reads `$bot` and `$device_type`, and nothing else. A row with
 //! neither property is not automated.
 //!
-//! Rows ingested before `$bot` existed have no flag and no stored agent. Their
-//! `$device_type` still marks woothee crawlers, so they classify without a
-//! backfill. A headless browser that woothee reported as desktop has no
-//! remaining evidence, so it stays a human row. A client's pre-change
-//! `$device_type` was not overwritten by ingest, so a pre-change row cannot be
-//! told apart from a client's own mark.
+//! Rows ingested before `$bot` existed have no server flag and no stored
+//! agent. Their `$device_type` still marks woothee crawlers, so they classify
+//! without a backfill. A headless browser that woothee reported as desktop has
+//! no remaining evidence, so it stays a human row. Ingest did not overwrite a
+//! client `$bot` or `$device_type` before this change, so a pre-change row
+//! cannot be told apart from a client's own mark; a client `$bot` counts like
+//! a server verdict.
 //!
 //! The SDK's `$lib` names the capture library, not automation, and is not a
 //! taxonomy input.
