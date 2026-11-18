@@ -58,7 +58,7 @@ listen = "127.0.0.1:18084"
 // the API starts on an empty manifest and reloads it after the project's reader
 // is provisioned below.
 const readersPath = resolve(dir, "readers.json");
-writeFileSync(readersPath, '{"projects":{}}\n', { mode: 0o600 });
+writeFileSync(readersPath, '{"version":2,"projects":{},"restricted":{}}\n', { mode: 0o600 });
 process.env.TURMERIC_CLICKHOUSE_READERS = readersPath;
 
 const cli = (...args: string[]) => execFileSync(binary, ["--config", config, ...args], { encoding: "utf8", timeout: 60000 });
@@ -157,7 +157,11 @@ try {
   assert(password, "missing clickhouse_password");
   writeFileSync(
     readersPath,
-    `${JSON.stringify({ projects: { [ch]: { password: password.slice("clickhouse_password=".length) } } })}\n`,
+    `${JSON.stringify({
+      version: 2,
+      projects: { [ch]: { password: password.slice("clickhouse_password=".length) } },
+      restricted: {},
+    })}\n`,
     { mode: 0o600 },
   );
   const credential = await http("POST", `/api/v1/projects/${id}/edge-credentials`, platform, 201, { name: "quota" });
