@@ -9,8 +9,12 @@ audit required after the remaining M5 deliverables land.
 - Item: 627 (M4 milestone security audit).
 - Audited commit: `e32d0ec9bd50dae574e413e7232c5a4f0238a243` (`main`, merged
   after the representative ClickHouse project-pruning change).
-- Fix head: `41aaeb9` on `cicada/item-627`; this report is a docs-only commit
-  on top of it. The merge-request pipeline on the report head is the gate.
+- Integrated verification head: `e3032f4c4ee879c3429ad7b603ce61be34b77975`,
+  which merges `origin/main` `61487070` (items 637 and 617) into
+  `cicada/item-627`; this report is a docs-only commit on top. The final
+  merge-request head therefore contains main, and its pipeline is the gate.
+- Fixes on the branch: `528dd06` (F5), `41aaeb9` (F1 text floor), merge
+  `e3032f4`.
 - Date: 2026-11-18.
 - Skill: `security-audit` (complete workflow: discovery, hunting, validation
   and reporting, attack classes, coverage ledger), not an abbreviated review.
@@ -190,6 +194,110 @@ pipeline trusts.
   asset), install the binary, and keep the version at 1.3.14. The CI config
   contract tests assert the pinned form and reject the unbound installer.
 
+### F6. The shared worker had no per-batch symbolication memory bound (confirmed; fixed by item 637 on main at `61487070`)
+
+At `e32d0ec9`, `turmeric-symbolicate` bounded one owned map string to
+`MAX_OWNED_STRING_BYTES` = 4 MiB (that tree's
+`crates/turmeric-symbolicate/src/lib.rs:94`; the constant is now `:101`),
+but every resolved frame created a new owned source and function (that tree's
+`:237-251`; `Symbolicator::original` is now `:301-320`), `ErrorInput.stack`
+had no frame-count bound (`crates/turmeric-protocol/src/wire.rs:117`), and one
+`Symbolicator` was shared by every project in the worker
+(`bins/turmeric/src/main.rs:499`). A batch of resolved frames could therefore
+retain hundreds of MiB of source and function strings in the worker that also
+serves every other tenant.
+
+- Severity: high. Threat path: any tenant submits error events whose frames
+  resolve against a large uploaded sourcemap (the map body is allowed up to
+  `MAX_MAP_BYTES` = 16 MiB); each frame copies its source and name, so one
+  1 MiB errors batch (about 16,000 records) multiplies retained strings until
+  the worker's memory is exhausted or its RSS target is broken, degrading or
+  killing symbolication and delivery for all tenants.
+- Disposition: fixed on main by item 637 (merge `61487070`, MR 144). The
+  current tree has `MAX_SYMBOLICATED_BYTES_PER_BATCH` = 512 KiB
+  (`crates/turmeric-symbolicate/src/lib.rs:119`), one `SymbolicationBudget`
+  per errors batch shared by all its records (`symbolicate` at `:430-457`),
+  and a frame that does not fit keeps its raw fields with
+  `Reason::BudgetExhausted` (`:453-467`); spec §8.1/§8.2/§23 record the cap
+  (`docs/spec.md:723`, `:863`, `:2429`).
+- Evidence: `error_batch_budget_is_shared_across_records_and_stops_resolution`
+  in `crates/turmeric-store/src/capture.rs:457` asserts the second record does
+  not load its map after the first spends the budget, every frame of both
+  records is stored, and only frames that fit retain an `original`;
+  `batch_budget_bounds_resolved_output_for_a_near_cap_source` in
+  `crates/turmeric-symbolicate/tests/symbolicate.rs:279` asserts a near-cap
+  source retains 0 bytes against a 512 KiB budget, every frame stays raw with
+  `BudgetExhausted`, and a normal stack still resolves under the same budget.
+
+### F7. Uncached sourcemaps re-load and re-parse on the shared worker (confirmed; tracked by item 643)
+
+The symbolicator caches a parsed map only while its accounted bytes fit the
+8 MiB cache (`DEFAULT_CACHE_BYTES`,
+`crates/turmeric-symbolicate/src/lib.rs:103`); an entry larger than that is
+"used once but never cached" (crate docs, `:28`), and entries expire after
+`CACHE_MAX_AGE` = 30 s (`:159`). Cache misses load the map from object storage
+and parse it synchronously while the worker holds the single
+`Arc<Mutex<Symbolicator>>` (`crates/turmeric-store/src/writer.rs:613-624`)
+shared by every project: the writer consumer has `project: None`
+(`bins/turmeric/src/main.rs:519`), so one project's errors batch takes the
+lock. The single symbolicator is created at `bins/turmeric/src/main.rs:499`.
+The current cache branch is `crates/turmeric-symbolicate/src/lib.rs:507-538`.
+`ErrorInput.stack` still has no frame-count bound
+(`crates/turmeric-protocol/src/wire.rs:117`).
+
+- Severity: medium (cross-tenant availability, not a data exposure). Threat
+  path: a tenant submits error batches whose stack maps are larger than the
+  8 MiB cache or waits out the 30 s lifetime; every batch re-loads and parses
+  up to 16 MiB while holding the shared symbolicator, so other projects'
+  error batches queue behind it on the one worker.
+- Disposition: confirmed at the audited tree and still present after the 637
+  bound; tracked by item 643. The 637 budget bounds retained output, not the
+  repeated load/parse work, so it does not close this finding.
+
+### F8. The per-batch budget makes fingerprints depend on batch position (confirmed; tracked by item 644)
+
+`Symbolicator::symbolicate` takes one `SymbolicationBudget` for all records of
+an errors batch (`crates/turmeric-symbolicate/src/lib.rs:430-457`), and after
+it is spent the remaining frames keep raw fields with
+`Reason::BudgetExhausted` (`:453-467`). The fingerprint hashes up to five
+in-app `original` frames and falls back to the message template when there are
+none (`:1389-1415`). The same error record therefore receives a stack-based
+fingerprint when it appears before the budget is spent and a message-based
+fingerprint when it appears later in the same batch.
+
+- Severity: medium (grouping/analytics correctness). Threat path: one
+  tenant's near-cap map spends the batch budget with early records; identical
+  later errors in that batch are grouped under a different fingerprint than
+  the same errors in another batch, splitting an error group unpredictably.
+- Evidence: the capture test above stores the second record with every
+  `original` null after the first record spends the budget, so a fresh-budget
+  batch would fingerprint the same error by stack while the later record uses
+  the message template. Disposition: confirmed as a regression in the 637 fix
+  (the audited tree had no budget and no position-dependent output); tracked
+  by item 644.
+
+### F9. `query_jobs` submissions have no queue-length or retention bound (confirmed; filed as proposal 646)
+
+`POST /api/v1/projects/{project}/queries` is routed at
+`crates/turmeric-api/src/queries.rs:26-28` and `submit` (`:39-80`) requires only
+`Role::Viewer`/`Scope::QueryRead` (`:48`). `Control::enqueue_query_job`
+(`crates/turmeric-control/src/query_jobs.rs:265-277`) inserts a durable
+`queued` row whose only per-job bound is `MAX_INSIGHT_BYTES` = 64 KiB
+(`:47`, `:273`). The existing bounds are occupancy/concurrency only:
+`DEFAULT_PROJECT_QUERY_CONCURRENCY` = 4, `MAX_PROJECT_QUERY_CONCURRENCY` =
+1000 and `MAX_GLOBAL_QUERY_CONCURRENCY` = 10,000 (`:53-55`), applied when a
+job is claimed (`NEXT_CANDIDATE`, `:72-95`). Nothing caps the queued rows or
+expires them.
+
+- Severity: low (authorized storage exhaustion/queue delay; no payload or
+  cross-tenant exposure). Threat path: a project principal with query read
+  submits valid insights in a loop; each is compiled synchronously, then
+  persisted as `queued`, growing `query_jobs` and the scheduler's scan until a
+  runner drains it.
+- Disposition: confirmed; filed outside this change as proposal 646 with the
+  enqueue site, existing bounds and reachable principals. No code change is
+  made here.
+
 ## Examined with no confirmed new finding
 
 - **495's project-pruning report.** The original all-projects-scan hypothesis
@@ -210,17 +318,43 @@ pipeline trusts.
   account/token/scope/role/audit/tenant mutations and migration checksums were
   reviewed with their tests (cross-tenant references, last-owner protection,
   hashed and revocable credentials, atomic audit). No new confirmed finding.
+- **Main deltas since the audited commit.** 617 (`e0e34ab`) removed an unused
+  timezone read from ingest project verification and added a cold project
+  resolution test against a locked `project_settings` row; 637 (`61487070`) is
+  F6. Neither adds or removes a trust boundary reviewed here.
 - **ClickHouse provisioning, grants, row policies and M5 restricted
   surfaces.** The disposable-service reader tests, quota tests and isolation
   tests pass. The restricted native surfaces that exist in the tree were
   reviewed; the unshipped M5 pieces (public restrictions, SQL, cache) were not
-  audited as implemented and are not claimed as fixed here.
+  audited as implemented and are not claimed as fixed here. Three property
+  column questions were checked and produced negative results: the general
+  project reader's table-level `SELECT` on every non-dictionary `turmeric`
+  table (`crates/turmeric-chaccess/src/lib.rs:370-378`) does expose the four
+  fixed materialized aliases (`prop_current_url`, `prop_pathname`, `prop_host`,
+  `prop_event_type`; `crates/turmeric-query/src/materialized.rs:27-38`) and the
+  raw JSON columns, by design for the trusted project reader. Restricted
+  readers are granted only `granted_event_columns`
+  (`crates/turmeric-chaccess/src/restricted.rs:682-699`), built from
+  `ColumnSelector::ALL` (`crates/turmeric-query/src/policy.rs:54-81`), whose
+  physical names are `properties`/`person_properties` and the canonical
+  columns; no `prop_*` alias is in that list, so a direct `prop_*` read is
+  refused by ClickHouse and the surface view exposes only its projection.
+  Row policies are built on raw `properties` and the person dictionary
+  (`events_policy_using` at `restricted.rs:563`), and sanitizer columns are
+  backfilled with `MATERIALIZE COLUMN ... SETTINGS mutations_sync = 2` before
+  the ready marker (`:1050-1051`, `:1117`); the repository's compiler emits no
+  `PREWHERE` (no match in `crates`), so no restricted predicate is evaluated
+  against an unbackfilled materialized default.
 - **API reads and persisted data.** Event, replay, session, object/download,
   sourcemap, usage and query-job reads, and persisted query results, were
-  reviewed; the replay/sourcemap crypto and path tests pass. No new confirmed
-  finding beyond F4.
+  reviewed; the replay/sourcemap crypto and path tests pass. The sourcemap
+  path feeds the worker finding F6 and the uncached-map work is F7; the usage
+  read was F4, and the query-job enqueue bound is F9. No other confirmed
+  finding here.
 - **Worker and query jobs.** Identity, definitions, retention, fairness and
-  lease fencing were reviewed; their tests pass. No new confirmed finding.
+  lease fencing were reviewed; their tests pass. The three confirmed worker
+  symbolication findings are F6 (fixed by 637), F7 (643) and F8 (644); F9 is
+  the query-job enqueue bound. No other confirmed finding.
 - **Charts and deployment artifacts.** Helm rendering/lint and the CI config
   contract were reviewed; the build pin was the only confirmed supply-chain
   finding (F5).
@@ -234,6 +368,10 @@ pipeline trusts.
 | F3 header value text rules | item 425 above (also 174) | `redact_headers` runs the text rules; `X-User-Email` vector |
 | 495 pruning | item 495 | no new finding; representative fixture, no predicate/index change |
 | Privacy/erasure/cache/access | existing privacy, 132, 147, 606–616 | not reopened; no new evidence against them |
+| F6 per-batch symbolication memory | item 637 (merge `61487070`, MR 144) | `MAX_SYMBOLICATED_BYTES_PER_BATCH` = 512 KiB, budget test, spec §8.1/§8.2/§23 |
+| F7 uncached-map cross-tenant stall | item 643 | shared symbolicator, 8 MiB cache, oversized-entry and 30 s reload path, no frame cap |
+| F8 batch-position fingerprint | item 644 | per-batch budget and `original`-based fingerprint fallback, 637 regression |
+| F9 query_jobs queue bound | proposal 646 | enqueue site, 64 KiB insight bound, running/orphan caps only |
 
 ## Verification
 
@@ -265,6 +403,11 @@ actually run.
 - F1's URL and header coverage, and F3 entirely, depend on the linked owner
   items landing. Main is not fixed on those paths by this change; only the
   text-floor leak is fixed here.
+- F7 and F8 remain open and are tracked by items 643 and 644; F9 is filed as
+  proposal 646. This change does not fix them. F6 is fixed on main by 637.
+- The audit itself examined `e32d0ec9`; the verification head `e3032f4` adds
+  617 and 637 from main. 637 is F6's fix; 617 was reviewed as the main delta
+  above and adds no confirmed finding.
 - No external identity provider or network endpoint was exercised; token and
   origin behavior was validated against the repository's tests and local
   launch, not against a live IdP.
