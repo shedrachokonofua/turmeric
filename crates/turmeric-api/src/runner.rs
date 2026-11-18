@@ -507,6 +507,7 @@ impl Runner {
                     outcome: QueryOutcome::Failed(problem),
                     rows_read: 0,
                     cancelled,
+                    cached: None,
                 })
             }
         }
