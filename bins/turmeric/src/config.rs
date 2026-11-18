@@ -824,8 +824,9 @@ mod tests {
                 },
             )
             .unwrap_err();
-            assert!(!err.to_string().contains(secret), "{entry}: {err}");
-            assert!(err.to_string().contains("<malformed entry 1>"), "{err}");
+            let text = err.to_string();
+            assert!(!text.contains(secret), "leaked in {text}");
+            assert!(text.contains("<malformed entry 1>"), "label missing in {text}");
         }
     }
 }
