@@ -166,7 +166,9 @@ impl CompiledPaths {
                     sessions: 0,
                     drop_off: 0,
                 };
-                charge.reserve(crate::result_budget::json_len(&shell)?)?;
+                let reserved =
+                    crate::result_budget::json_len(&shell).map_err(budget_error)?;
+                charge.reserve(reserved)?;
                 open = Some(shell);
             }
             let node = open.as_mut().unwrap();
