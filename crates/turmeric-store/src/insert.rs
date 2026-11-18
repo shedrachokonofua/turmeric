@@ -29,8 +29,8 @@ struct EventRow {
     #[serde(with = "clickhouse::serde::chrono::datetime64::millis")]
     received_at: DateTime<Utc>,
     properties: String,
-    person_properties: String,
     groups: BTreeMap<String, String>,
+    person_properties: String,
     release: String,
     trace_id: String,
     span_id: String,
@@ -93,8 +93,8 @@ fn event_row(
         sent_at: batch.sent_at,
         received_at: batch.received_at,
         properties: serde_json::to_string(&event.properties)?,
-        person_properties: person_properties(event)?,
         groups: event.groups.clone(),
+        person_properties: person_properties(event)?,
         release: event.release.clone(),
         trace_id: event.trace_id.clone(),
         span_id: event.span_id.clone(),
@@ -168,6 +168,29 @@ mod tests {
         let row = event_row(&batch, &batch.events[0], TimeDelta::days(1)).expect("maps");
         let stored: serde_json::Value = serde_json::from_str(&row.properties).expect("json");
         assert_eq!(stored, json!({"$current_url": "https://app.test/home"}));
+    }
+
+    #[test]
+    fn identify_traits_become_person_properties_without_identity_plumbing() {
+        let mut batch = batch();
+        {
+            let event = &mut batch.events[0];
+            event.event = "$identify".into();
+            event
+                .properties
+                .insert("$anon_distinct_id".into(), json!("anon-0"));
+            event.properties.insert("plan".into(), json!("internal"));
+        }
+        let row = event_row(&batch, &batch.events[0], TimeDelta::days(1)).expect("maps");
+        let stored: serde_json::Value = serde_json::from_str(&row.person_properties).expect("json");
+        assert_eq!(stored, json!({"plan": "internal"}));
+    }
+
+    #[test]
+    fn other_events_keep_the_empty_person_snapshot() {
+        let batch = batch();
+        let row = event_row(&batch, &batch.events[0], TimeDelta::days(1)).expect("maps");
+        assert_eq!(row.person_properties, "{}");
     }
 
     #[test]
