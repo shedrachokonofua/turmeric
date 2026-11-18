@@ -1045,7 +1045,9 @@ lease-grant counter), `query_project_turns` (each project's last grant) and
 - *Bounds.* An insight over 64 KiB of compact JSON is `Invalid`, and so is one
   containing U+0000, which `jsonb` cannot store. A success whose compact JSON
   exceeds 1 MiB (1,048,576 bytes) completes as `failed` with
-  `result_too_large`; one containing U+0000 completes as `failed` with
+  `result_too_large`; the runner also refuses the result during execution when
+  the same compact-JSON account crosses that cap (§11), so the oversized result
+  is not built. One containing U+0000 completes as `failed` with
   `result_not_storable`. Problem details replace U+0000 with U+FFFD. Principal
   and lease-owner strings are 1 to 256 bytes.
 - *Notifications.* Enqueue, completion, cancellation, orphan acknowledgement,
@@ -1752,7 +1754,7 @@ no native surface yet; a native descriptor never weakens or widens it.
   reader client from `ReaderFactory` and returns the result only. It sends
   the statement unguarded, with the reader's own settings.
   `Compiled::execute_measured(reader, query_id, max_execution_time,
-  lease_not_after)` is the same call and also returns the insight query's
+  lease_not_after, budget)` is the same call and also returns the insight query's
   `read_rows`. `query_id` is the attempt's stable ClickHouse id, or absent
   for a direct execution; `max_execution_time` is the server-side cap in
   seconds, or absent to leave the reader profile's own cap. Both are client
@@ -1760,10 +1762,24 @@ no native surface yet; a native descriptor never weakens or widens it.
   match on kind to set them. `lease_not_after` is the attempt's lease
   deadline: set, it wraps the statement in the start guard (§11, "Query
   execution") and subtracts the guard's own row from the count; absent, the
-  statement is sent as `execute` sends it. The API runner uses
-  `execute_measured` and passes the deadline. A `readonly = 1` reader refuses
-  a `max_execution_time` that differs from its profile, so the runner passes
-  none.
+  statement is sent as `execute` sends it. `budget`, when set, is the compact
+  JSON cap of the `QueryResult`. Every kind charges that JSON as it appends a
+  series, step, cohort, bucket or interval, including the sampling object and
+  counts scaled after the read, and drops the piece that does not fit. A trends
+  series and a retention cohort are reserved as their compact JSON before the
+  series, cohort or next bucket or value is stored, and that reservation is
+  replaced by the finished element's charge. The read stops, so the tree never
+  holds the oversized piece. A dimension repeated on every input row is stored
+  once, inside the series or step, and is reserved with that piece.
+  `None` is the direct compiler path and adds no limit. The API runner passes
+  the 1 MiB job cap (`ResultBudget::job`).
+  A local refusal is `is_result_too_large` and the runner records
+  `result_too_large` (HTTP 422). It is not matched from ClickHouse's error
+  text. The completion call still refuses a stored success over 1 MiB or
+  containing U+0000. The runner uses `execute_measured` and passes the
+  deadline. A `readonly = 1` reader refuses a `max_execution_time` that
+  differs from its profile, so the runner passes none. The budget is not a
+  per-query setting.
   Execution does not provision credentials, cache, or create async jobs.
   It returns `QueryResult::Trends(TrendsResult)` for Trends. The result boundary
   serializes without an envelope or kind tag, preserving the Trends wire shape.
@@ -2107,7 +2123,20 @@ no native surface yet; a native descriptor never weakens or widens it.
   `lease_expired`, and the orphan drain kills anything still running once
   the fence has passed.
   A result over 1 MiB or containing U+0000 is stored as the failure
-  `result_too_large` or `result_not_storable`, by the completion call.
+  `result_too_large` or `result_not_storable`, by the completion call. The
+  runner also refuses before that call: `execute_measured` is given the same
+  1 MiB compact-JSON cap. Every kind charges it as the result is assembled,
+  after scaling, and drops the piece that would pass it. A trends series and a
+  retention cohort are reserved before each bucket or value is stored, so the
+  piece that crosses the cap is not kept and the read stops. A dimension
+  repeated on every bucket row is stored once and reserved with its series.
+  That refusal is the same
+  `result_too_large` problem. The completion check remains, so a result that
+  fits the decode account and then fails to store still fails the job. Direct
+  `Compiled::execute` passes no budget. The funnel step-entry cap of 100,000
+  is unchanged for that direct path and is not this byte cap. One funnel step
+  is larger than the job cap divided by 100,000, so a job that would hit the
+  entry cap has already been refused on the byte cap.
   Lifecycle telemetry, through `turmeric-telemetry`, is
   `turmeric.query.job.queued_duration` and `turmeric.query.job.run_duration`
   (histograms, seconds, label `outcome` of `succeeded`, `failed`,
