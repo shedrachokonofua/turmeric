@@ -129,10 +129,7 @@ fn allowlisted_event_keys_substitute_and_other_reads_do_not() {
     );
     assert!(sql.contains("prop_pathname = {"), "{sql}");
     assert!(sql.contains("JSONExtractString(properties, {"), "{sql}");
-    assert!(
-        sql.contains("replaceAll(toJSONString(prop_host)"),
-        "{sql}"
-    );
+    assert!(sql.contains("replaceAll(toJSONString(prop_host)"), "{sql}");
     assert!(
         sql.contains("replaceAll(toJSONString(prop_event_type)"),
         "{sql}"
