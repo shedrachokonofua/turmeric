@@ -9,9 +9,12 @@
 //!
 //! The stored column holds the string value, or `''` when the JSON value is
 //! missing, null or not a string. That empty default is not presence.
-//! Presence, type and raw JSON text therefore still come from `properties`;
-//! the column replaces only the string extraction. `''` then means either an
-//! explicit empty string or a non-string, and the type guard keeps them apart.
+//! Presence and type still come from `properties`. String comparisons read
+//! the column directly. Raw JSON text re-encodes the column with
+//! `toJSONString` and restores forward slashes, so breakdown, top-N and
+//! unique-property bytes equal `JSONExtractRaw` of the writer's JSON. `''`
+//! then means either an explicit empty string or a non-string, and the type
+//! guard keeps them apart.
 //!
 //! A restricted surface grants the canonical event projection and its
 //! sanitized `properties`, never these physical copies. No compiler source
@@ -65,13 +68,25 @@ pub(crate) fn string_expr(
     }
 }
 
-/// Raw JSON of a present property. This stays `JSONExtractRaw` even for an
-/// allowlisted string. `toJSONString` of the stored column escapes forward
-/// slashes under the default format settings, and `JSONExtractRaw` does not;
-/// breakdown and top-N order ties by those raw bytes, so the two encodings
-/// are not equivalent. String comparisons use [`string_expr`].
-pub(crate) fn present_raw_expr(json: &str, bound: &str) -> String {
-    format!("JSONExtractRaw({json}, {bound})")
+/// Raw JSON of a present property. An allowlisted string value is re-encoded
+/// from the stored column, so breakdown, top-N and unique-property reads use
+/// the substitution too. `toJSONString` escapes a forward slash by default
+/// while `JSONExtractRaw` keeps the writer's `serde_json` spelling, and the
+/// raw bytes order ties; restoring `/` makes the two encodings equal for the
+/// canonical JSON the writer stores. A present non-string stays
+/// `JSONExtractRaw`, and so does every other JSON column.
+pub(crate) fn present_raw_expr(
+    json: &str,
+    key: &str,
+    bound: &str,
+    source: crate::insight::FilterSource,
+) -> String {
+    match column(json, key, source) {
+        Some(physical) => format!(
+            "if(JSONType({json}, {bound}) = 'String', replaceAll(toJSONString({physical}), '\\\\/', '/'), JSONExtractRaw({json}, {bound}))"
+        ),
+        None => format!("JSONExtractRaw({json}, {bound})"),
+    }
 }
 
 #[cfg(test)]
@@ -129,11 +144,15 @@ mod tests {
             "JSONExtractString(derived_properties, {p1:String})"
         );
         assert_eq!(
-            present_raw_expr("properties", "{p1:String}"),
+            present_raw_expr("properties", "$pathname", "{p1:String}", EVENT),
+            "if(JSONType(properties, {p1:String}) = 'String', replaceAll(toJSONString(prop_pathname), '\\\\/', '/'), JSONExtractRaw(properties, {p1:String}))"
+        );
+        assert_eq!(
+            present_raw_expr("properties", "n", "{p1:String}", EVENT),
             "JSONExtractRaw(properties, {p1:String})"
         );
         assert_eq!(
-            present_raw_expr("person_properties", "{p1:String}"),
+            present_raw_expr("person_properties", "$pathname", "{p1:String}", EVENT),
             "JSONExtractRaw(person_properties, {p1:String})"
         );
     }

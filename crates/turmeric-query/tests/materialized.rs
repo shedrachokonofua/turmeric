@@ -873,6 +873,11 @@ async fn materialized_columns_match_raw_json_across_upgrade() {
         "display": "line"
     }))
     .unwrap();
+    let tie_sql = compile_with(&tie, context(&a), &shared).unwrap().sql();
+    assert!(
+        tie_sql.contains("replaceAll(toJSONString(prop_pathname)"),
+        "{tie_sql}"
+    );
     tie.limit = Some(turmeric_query::TopLimit {
         n: 1,
         other: turmeric_query::OtherBucket::Other,
