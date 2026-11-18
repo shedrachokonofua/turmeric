@@ -16,7 +16,9 @@ use turmeric_chaccess::{
     MAX_MANIFEST_BYTES, ReaderFactory, ReaderManifest, RestrictedDescriptor,
     deprovision_restricted_descriptor, release_test_materializations, restricted_descriptor,
 };
-use turmeric_control::{Actor, Control, NewProject, Project, ProjectSettings, Role};
+use turmeric_control::{
+    Actor, Control, NewProject, Principal, Project, ProjectSettings, Role, Scope,
+};
 use turmeric_protocol::ingested::{IngestedBatch, IngestedEvent};
 use turmeric_query::AccessSubject;
 use uuid::Uuid;
@@ -384,6 +386,38 @@ async fn bootstrap_restricted_manifest_lifecycle_and_cutover() {
         "the project reader is the deliberate no-policy path for this project"
     );
 
+    // The runtime API path acquires the same capability from the mounted
+    // document alone. Its writer client is deliberately unusable, so any
+    // fallback to the deployment writer, or any live native verification that
+    // only an admin credential could perform, fails instead of passing here.
+    let state = turmeric_api::AppState {
+        control: control.clone(),
+        sdk: None,
+        clickhouse: Client::default().with_url("http://127.0.0.1:1"),
+        readers: Some(ReaderFactory::mounted(&ch_url, &manifest).expect("api readers")),
+        metrics: turmeric_telemetry::metrics(),
+        objects: None,
+        kek_lookup: None,
+        nats: None,
+    };
+    let principal = Principal {
+        org: org.id,
+        actor: Actor::Member(member.id),
+        role: Role::Member,
+        scopes: vec![Scope::EventsRead],
+        project: Some(project_a.id),
+    };
+    let api_capability = state
+        .read_capability(&project_a, &principal)
+        .await
+        .expect("api restricted capability");
+    assert_eq!(
+        api_capability.descriptor().map(|ready| ready.user.as_str()),
+        Some(descriptor.user.as_str())
+    );
+    assert_safe_reads(&api_capability, &descriptor, 1).await;
+    let pre_revision = std::fs::read(&manifest).expect("pre-revision document");
+
     // Routine sync preserves every password and reasserts enforcement.
     let before_project = document.project_password(ch).unwrap().to_owned();
     let before_restricted = document
@@ -461,6 +495,23 @@ async fn bootstrap_restricted_manifest_lifecycle_and_cutover() {
             .iter()
             .all(|entry| entry.authority_id != access.authority.id)
     );
+
+    // A document still carrying the previous authority is stale for the
+    // revised context: the API path answers 503 instead of falling back to the
+    // project reader, and the unrelated project keeps its reader.
+    let revised_bytes = std::fs::read(&manifest).expect("revised document bytes");
+    std::fs::write(&manifest, &pre_revision).unwrap();
+    let stale = state
+        .read_capability(&project_a, &principal)
+        .await
+        .expect_err("a stale restricted document has no ready descriptor");
+    assert_eq!(stale.status_code().as_u16(), 503);
+    assert_eq!(
+        stale.detail(),
+        "the project's restricted read surface is not ready"
+    );
+    assert!(state.project_reader(&ch_b).is_ok());
+    std::fs::write(&manifest, &revised_bytes).unwrap();
 
     // Rotation replaces both the project-reader and restricted passwords and
     // the same mounted factory observes them.
