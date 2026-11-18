@@ -63,6 +63,14 @@ describe("redactText form-encoded contacts", () => {
     ["card=4111+1111+1111+1111", "card=[REDACTED:card]"],
     ["card=4111%201111%201111%201111", "card=[REDACTED:card]"],
     ["4111 1111 1111 1111 12/25", "[REDACTED:card] 12/25"],
+    [
+      "4111 1111 1111 1111 5500 0000 0000 0004",
+      "[REDACTED:card] [REDACTED:card]",
+    ],
+    [
+      "4111 1111 1111 1111, 5500 0000 0000 0004",
+      "[REDACTED:card], [REDACTED:card]",
+    ],
   ];
   for (const [input, output] of cases) {
     test(`${input} -> ${output}`, () => {

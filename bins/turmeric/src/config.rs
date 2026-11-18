@@ -437,26 +437,16 @@ fn apply_env(config: &mut RawConfig, env: &dyn Fn(&str) -> Option<String>) {
             .enumerate()
             .map(|(index, pair)| {
                 let label = format!("<malformed entry {}>", index + 1);
-                // A kid is an identifier. Standard base64 ends in `=`
-                // padding, so an entry with no kid splits inside the key and
-                // the key body would become the kid the decode error prints.
-                // Anything that is not `identifier=value` keeps neither half.
+                // Only a separator-less entry cannot be decoded; its whole
+                // value is the key material, so keep neither half. A kid may
+                // be any UTF-8 identifier, including a UUID, up to the format
+                // limit, and validation reports only its position.
                 let Some((kid, key)) = pair.split_once('=') else {
-                    // No value at all: the whole entry is the key material,
-                    // and decode_key quotes its input.
                     return (label, String::new());
                 };
                 let kid = kid.trim();
-                // A KEK's base64 is far longer than a key id, and base64url
-                // without padding is a legal identifier, so length is what
-                // separates a pasted key from a kid.
-                if kid.is_empty()
-                    || kid.len() > 32
-                    || !kid.bytes().all(|byte| {
-                        byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')
-                    })
-                {
-                    return (label, String::new());
+                if kid.is_empty() {
+                    return (label, key.trim().to_owned());
                 }
                 (kid.to_owned(), key.trim().to_owned())
             })
@@ -675,9 +665,13 @@ impl ReplayConfig {
             return Ok(None);
         }
         let mut keks = BTreeMap::new();
-        for (kid, b64) in &raw.keks {
-            let key = decode_key(b64)
-                .map_err(|e| invalid(format!("replay kek {kid:?} is not a valid key: {e}")))?;
+        for (index, (kid, b64)) in raw.keks.iter().enumerate() {
+            let key = decode_key(b64).map_err(|e| {
+                invalid(format!(
+                    "replay kek entry {} is not a valid key: {e}",
+                    index + 1
+                ))
+            })?;
             keks.insert(kid.clone(), key);
         }
         let Some(active_kid) = raw
@@ -805,9 +799,7 @@ mod tests {
     #[test]
     fn a_malformed_replay_kek_entry_does_not_echo_key_material() {
         // No `=` separator, the unpadded blob, one padding `=`, and the two
-        // a 32-byte key carries. The unpadded form is a legal identifier, so
-        // length is what rejects it; every one used to make the key body the
-        // map key, which the decode error formats.
+        // a 32-byte key carries. Only the position may appear in the error.
         let secret = "c2VjcmV0LXJlcGxheS1rZWstbWF0ZXJpYWw";
         for entry in [
             format!("nokid{secret}"),
@@ -826,10 +818,23 @@ mod tests {
             .unwrap_err();
             let text = format!("{err} {err:?}");
             assert!(!text.contains(secret), "entry {entry:?} leaked into {text}");
-            assert!(
-                text.contains("<malformed entry 1>"),
-                "label missing in {text}"
-            );
+            assert!(text.contains("replay kek entry 1"), "label missing in {text}");
         }
+    }
+
+    #[test]
+    fn a_uuid_replay_kek_id_still_loads() {
+        let kid = "123e4567-e89b-12d3-a456-426614174000";
+        let key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let config = Config::load_with_env(
+            "[control]\ndatabase_url = 'postgres://localhost/db'",
+            &|name| match name {
+                REPLAY_KEKS_ENV => Some(format!("{kid}={key}")),
+                REPLAY_ACTIVE_KID_ENV => Some(kid.into()),
+                _ => None,
+            },
+        )
+        .unwrap();
+        assert_eq!(config.replay.unwrap().active_kid, kid);
     }
 }

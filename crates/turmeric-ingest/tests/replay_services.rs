@@ -1394,6 +1394,23 @@ async fn shred_evicts_retained_replay_on_every_ingest_replica() {
         "a shredded-unattempted chunk kept its replay reservation: {reserved_before} -> {reserved_after}"
     );
     assert!(retention_a.replay(&key(late), clock.now()).is_none());
+    // The release is terminal for the quota, but a retry of the same chunk
+    // must still see the tombstone and answer 410, not a retryable 503.
+    let Err(retry) = adapter_a
+        .store_and_publish(
+            project,
+            &late_prepared,
+            &storage,
+            &active,
+            &lookup(),
+            &js,
+            65536,
+        )
+        .await
+    else {
+        panic!("a shredded retry was stored");
+    };
+    assert_eq!(retry.to_string(), "session shredded");
     assert!(retention_a.replay(&key(chunk_other), clock.now()).is_some());
     assert_eq!(
         metrics_a

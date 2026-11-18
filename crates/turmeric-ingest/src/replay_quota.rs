@@ -510,19 +510,7 @@ impl Adapter {
         active: &Kek,
         lookup: &KekLookup,
     ) -> Result<(Stored, turmeric_protocol::replay_index::IngestedReplayIndex)> {
-        ensure!(
-            prepared.decision == Decision::Accepted
-                && self
-                    .evaluator
-                    .publishable(
-                        project,
-                        &prepared.chunk.project_id,
-                        &prepared.charge.identity,
-                        prepared.charge.day
-                    )
-                    .await,
-            "replay not publishable"
-        );
+        ensure!(prepared.decision == Decision::Accepted, "replay not publishable");
         // A previous attempt may already have published this chunk. The
         // shredded branch may release the reservation only when this store
         // attempt is the first one to reach storage.
@@ -563,6 +551,21 @@ impl Adapter {
             }
             anyhow::bail!("session shredded")
         };
+        // A chunk released as DefiniteFailure after an earlier shred stays
+        // rejected by the evaluator. The tombstone above proves this attempt
+        // is shredded too, so answer 410 instead of surfacing that terminal
+        // outcome as a retryable 503.
+        ensure!(
+            self.evaluator
+                .publishable(
+                    project,
+                    &prepared.chunk.project_id,
+                    &prepared.charge.identity,
+                    prepared.charge.day
+                )
+                .await,
+            "replay not publishable"
+        );
         // Mark the attempt only after the shred check and before the chunk
         // write: a shredded session proved no write was attempted, while a
         // cancellation after this point must keep the reservation.

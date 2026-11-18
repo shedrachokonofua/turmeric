@@ -203,79 +203,97 @@ function isOAuthParam(rawKey: string): boolean {
   return Object.hasOwn(OAUTH_PARAMS, name);
 }
 
-// A card run may contain a PAN beside another digit group (an expiry, a CVV,
-// a leading group). The whole run then fails Luhn even though a 13-19 digit
-// window inside it is a valid card number. Scan whole digit groups
-// longest-first and redact only the matching span. `%20` is a separator, so
-// its `2` and `0` are not digits. A run with no valid window is unchanged,
-// and the digit rule still decides a consecutive run.
+// A card number may sit beside another digit group (an expiry, a CVV, a
+// leading group, a second card) with a space, tab, hyphen, `+` or `%20`
+// between them. Walk the text once, split it where anything else appears,
+// and redact every non-overlapping 13-19 digit window of whole runs that
+// passes Luhn, longest first. `%20` is a separator, so its `2` and `0` are
+// not digits. A group with no valid window is unchanged, and the digit rule
+// still decides a consecutive run over 19 digits.
 function redactCards(input: string): string {
-  const digits: number[] = [];
-  const separatorBefore: boolean[] = [];
-  let pending = false;
+  let out = "";
+  let copied = 0;
   let index = 0;
   while (index < input.length) {
-    if (input.startsWith("%20", index)) {
-      pending = digits.length > 0;
-      index += 3;
-      continue;
-    }
-    const code = input.charCodeAt(index);
-    if (code === 32 || code === 9 || code === 43 || code === 45) {
-      pending = digits.length > 0;
+    if (input.charCodeAt(index) < 48 || input.charCodeAt(index) > 57) {
       index += 1;
       continue;
     }
-    if (code >= 48 && code <= 57) {
-      separatorBefore.push(pending);
-      pending = false;
-      digits.push(index);
-    } else if (digits.length === 0 || digits[digits.length - 1] !== -1) {
-      digits.push(-1);
-    }
-    index += 1;
-  }
-  const windows: Array<[number, number]> = [];
-  let covered = 0;
-  for (let length = Math.min(19, digits.length); length >= 13; length--) {
-    for (let start = 0; start + length <= digits.length; start++) {
-      const begin = digits[start]!;
-      const end = digits[start + length - 1]! + 1;
-      if (end <= covered) {
-        continue;
+    const runs: Array<[number, number]> = [];
+    let cursor = index;
+    for (;;) {
+      if (
+        cursor >= input.length ||
+        input.charCodeAt(cursor) < 48 ||
+        input.charCodeAt(cursor) > 57
+      ) {
+        break;
       }
-      const span = digits.slice(start, start + length);
-      if (span.includes(-1) || span.every((at, offset) => offset === 0 || at === span[offset - 1]! + 1)) {
-        continue;
+      const start = cursor;
+      while (
+        cursor < input.length &&
+        input.charCodeAt(cursor) >= 48 &&
+        input.charCodeAt(cursor) <= 57
+      ) {
+        cursor += 1;
       }
-      const before = start > 0 ? digits[start - 1]! : -1;
-      const after = start + length < digits.length ? digits[start + length]! : -1;
-      if ((before >= 0 && before + 1 === digits[start]!) || (after >= 0 && digits[start + length - 1]! + 1 === after)) {
-        continue;
+      runs.push([start, cursor - start]);
+      let separated = false;
+      while (cursor < input.length) {
+        if (input.startsWith("%20", cursor)) {
+          cursor += 3;
+          separated = true;
+        } else {
+          const code = input.charCodeAt(cursor);
+          if (code === 32 || code === 9 || code === 43 || code === 45) {
+            cursor += 1;
+            separated = true;
+          } else {
+            break;
+          }
+        }
       }
-      let value = "";
-      for (let offset = 0; offset < length; offset++) {
-        value += input[digits[start + offset]!]!;
-      }
-      if (luhnValid(value)) {
-        windows.push([begin, end]);
-        covered = end;
+      if (!separated) {
         break;
       }
     }
+    let first = 0;
+    while (first < runs.length) {
+      let value = "";
+      const ends: Array<[number, number]> = [];
+      for (const [start, length] of runs.slice(first)) {
+        if (value.length + length > 19) {
+          break;
+        }
+        value += input.slice(start, start + length);
+        if (value.length >= 13) {
+          ends.push([start + length, value.length]);
+        }
+      }
+      let chosen: [number, number] | null = null;
+      for (let at = ends.length - 1; at >= 0; at--) {
+        const [end, length] = ends[at]!;
+        if (luhnValid(value.slice(0, length))) {
+          chosen = [runs[first]![0], end];
+          break;
+        }
+      }
+      if (chosen) {
+        out += input.slice(copied, chosen[0]) + "[REDACTED:card]";
+        copied = chosen[1];
+        while (first < runs.length && runs[first]![0] < chosen[1]) {
+          first += 1;
+        }
+      } else {
+        first += 1;
+      }
+    }
+    index = cursor;
   }
-  if (windows.length === 0) {
-    return input;
-  }
-  let out = "";
-  let cursor = 0;
-  for (const [begin, end] of windows) {
-    out += input.slice(cursor, begin) + "[REDACTED:card]";
-    cursor = end;
-  }
-  return out + input.slice(cursor);
-
+  return out + input.slice(copied);
 }
+
+
 
 function luhnValid(digits: string): boolean {
   if (digits.length < 13 || digits.length > 19) {

@@ -95,6 +95,19 @@ fn a_card_beside_another_digit_group_is_redacted() {
     }
 }
 
+/// Every card in one separator-connected run is redacted, not only the first.
+#[test]
+fn every_card_in_a_run_is_redacted() {
+    for input in [
+        "4111 1111 1111 1111 5500 0000 0000 0004",
+        "4111 1111 1111 1111, 5500 0000 0000 0004",
+    ] {
+        let output = redact_text(input);
+        assert!(!output.contains("4111"), "{input:?} -> {output:?}");
+        assert!(!output.contains("5500"), "{input:?} -> {output:?}");
+    }
+}
+
 /// The text floor matched literal `@` and space-separated digit groups, so a
 /// form-encoded login or checkout body kept its email or card number.
 #[test]

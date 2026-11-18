@@ -178,11 +178,12 @@ fn redact_key_at(input: &str, key_start: usize, text: bool, out: &mut String, co
 }
 
 /// A card number may sit beside another digit group (an expiry, a CVV, a
-/// leading group) with a space, tab, hyphen, `+` or `%20` between them. Walk
-/// the text once, split it where anything else appears, and redact the
-/// longest 13-19 digit window of each group that passes Luhn. `%20` is a
-/// separator, so its `2` and `0` are not digits. A window with no separator
-/// is left to the digit rule.
+/// leading group, a second card) with a space, tab, hyphen, `+` or `%20`
+/// between them. Walk the text once, split it where anything else appears,
+/// and redact every non-overlapping 13-19 digit window of whole runs that
+/// passes Luhn, longest first. `%20` is a separator, so its `2` and `0` are
+/// not digits. A group with no valid window is unchanged, and the digit rule
+/// still decides a consecutive run over 19 digits.
 fn redact_cards(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
@@ -193,56 +194,68 @@ fn redact_cards(text: &str) -> String {
             index += 1;
             continue;
         }
-        let mut group_end = index;
-        let mut positions: Vec<(usize, u8)> = Vec::new();
-        while group_end < bytes.len() {
-            if bytes[group_end..].starts_with(b"%20") {
-                group_end += 3;
-                continue;
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        let mut cursor = index;
+        loop {
+            if cursor >= bytes.len() || !bytes[cursor].is_ascii_digit() {
+                break;
             }
-            let byte = bytes[group_end];
-            if byte.is_ascii_digit() {
-                positions.push((group_end, byte));
-                group_end += 1;
-            } else if matches!(byte, b' ' | b'\t' | b'+' | b'-') {
-                group_end += 1;
-            } else {
+            let start = cursor;
+            while cursor < bytes.len() && bytes[cursor].is_ascii_digit() {
+                cursor += 1;
+            }
+            runs.push((start, cursor - start));
+            let mut separated = false;
+            while cursor < bytes.len() {
+                if bytes[cursor..].starts_with(b"%20") {
+                    cursor += 3;
+                    separated = true;
+                } else if matches!(bytes[cursor], b' ' | b'\t' | b'+' | b'-') {
+                    cursor += 1;
+                    separated = true;
+                } else {
+                    break;
+                }
+            }
+            if !separated {
                 break;
             }
         }
-        if let Some((begin, end)) = card_window(&positions) {
-            out.push_str(&text[copied..begin]);
-            out.push_str("[REDACTED:card]");
-            copied = end;
+        let mut first = 0;
+        while first < runs.len() {
+            let mut value = String::new();
+            let mut ends: Vec<(usize, usize)> = Vec::new();
+            for run in &runs[first..] {
+                if value.len() + run.1 > 19 {
+                    break;
+                }
+                value.push_str(&text[run.0..run.0 + run.1]);
+                if value.len() >= 13 {
+                    ends.push((run.0 + run.1, value.len()));
+                }
+            }
+            let mut chosen = None;
+            for &(end, length) in ends.iter().rev() {
+                if luhn_valid(&value[..length]) {
+                    chosen = Some((runs[first].0, end));
+                    break;
+                }
+            }
+            if let Some((begin, end)) = chosen {
+                out.push_str(&text[copied..begin]);
+                out.push_str("[REDACTED:card]");
+                copied = end;
+                while first < runs.len() && runs[first].0 < end {
+                    first += 1;
+                }
+            } else {
+                first += 1;
+            }
         }
-        index = group_end;
+        index = cursor;
     }
     out.push_str(&text[copied..]);
     out
-}
-
-/// The longest separator-containing 13-19 digit window that passes Luhn.
-fn card_window(positions: &[(usize, u8)]) -> Option<(usize, usize)> {
-    for length in (13..=19.min(positions.len())).rev() {
-        for offset in 0..=positions.len() - length {
-            let window = &positions[offset..offset + length];
-            let begin = window[0].0;
-            let end = window[length - 1].0 + 1;
-            if end - begin == length {
-                continue;
-            }
-            if (offset > 0 && begin == positions[offset - 1].0 + 1)
-                || (offset + length < positions.len() && end == positions[offset + length].0)
-            {
-                continue;
-            }
-            let digits: String = window.iter().map(|(_, digit)| char::from(*digit)).collect();
-            if luhn_valid(&digits) {
-                return Some((begin, end));
-            }
-        }
-    }
-    None
 }
 
 fn luhn_valid(digits: &str) -> bool {
