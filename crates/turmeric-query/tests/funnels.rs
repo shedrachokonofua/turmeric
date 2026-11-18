@@ -1767,6 +1767,107 @@ async fn real_clickhouse_funnel_filtered_definition_steps() {
     }
 }
 
+/// An unordered step re-evaluates its matcher after the scan's explicit
+/// column list. An allowlisted `$pathname` predicate therefore needs the
+/// stored column in that projection, and the same stored value attributes
+/// the entrant breakdown.
+#[tokio::test]
+async fn real_clickhouse_funnel_unordered_materialized_matcher() {
+    let Some((url, admin)) = services().await else {
+        return;
+    };
+    let _services = SERVICES.lock().await;
+    let (project, reader) = provision(&admin, &url, "funnel-unordered-prop").await;
+    let none = json!({});
+    let rows = vec![
+        seeded(
+            &project,
+            "priced",
+            1,
+            "visit",
+            0,
+            &json!({"$pathname": "/pricing"}),
+            &none,
+        ),
+        seeded(
+            &project,
+            "priced",
+            2,
+            "buy",
+            10,
+            &json!({"$pathname": "/pricing"}),
+            &none,
+        ),
+        seeded(
+            &project,
+            "other",
+            3,
+            "visit",
+            0,
+            &json!({"$pathname": "/docs"}),
+            &none,
+        ),
+        seeded(
+            &project,
+            "other",
+            4,
+            "buy",
+            10,
+            &json!({"$pathname": "/docs"}),
+            &none,
+        ),
+    ];
+    seed(&admin, &rows).await;
+    let definitions = definitions(&[(
+        "priced",
+        json!({"matchers": [{"event": "buy", "filters": [
+            {"source": "event", "key": "$pathname", "operator": "is",
+             "values": [{"type": "string", "value": "/pricing"}]}
+        ]}]}),
+    )]);
+    let input = funnel_document(
+        json!([
+            {"source": "event", "name": "visit"},
+            {"source": "virtual_event", "name": "priced"}
+        ]),
+        "unordered",
+        1,
+        "minute",
+        SINCE,
+        UNTIL,
+        json!({
+            "time_to_convert": true,
+            "breakdown": {"by": "event", "key": "$pathname"},
+        }),
+    );
+    let result = run_with(&input, &project, &reader, &definitions).await;
+    let groups = grouped(&result);
+    for (pathname, expected) in [("/pricing", [1, 1]), ("/docs", [1, 0])] {
+        assert_eq!(
+            group_for(
+                &groups,
+                &BreakdownDimension::Value {
+                    value: json!(pathname)
+                }
+            ),
+            expected,
+            "{pathname}"
+        );
+    }
+    let converted = result
+        .steps
+        .iter()
+        .find(|step| {
+            step.index == 1
+                && step.breakdown
+                    == Some(BreakdownDimension::Value {
+                        value: json!("/pricing"),
+                    })
+        })
+        .expect("priced step 2");
+    close(converted.average_time_seconds, 10.0);
+}
+
 #[tokio::test]
 async fn real_clickhouse_funnel_disjoint_filtered_exclusion() {
     let Some((url, admin)) = services().await else {
