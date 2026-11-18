@@ -264,13 +264,20 @@ struct Edit {
     oauth: bool,
 }
 
-/// Applies non-overlapping edits in order. Deletions remove userinfo; OAuth
-/// edits hide the value behind the token.
+/// Applies the edits in start order, whatever order the scanners produced.
+/// Deletions remove userinfo; OAuth edits hide the value behind the token. Where
+/// an OAuth edit overlaps a deletion the token covers the surviving part, so the
+/// union hides both secrets.
 fn apply_edits(input: &str, edits: &[Edit]) -> String {
     let mut out = String::with_capacity(input.len());
     let mut copied = 0;
     for edit in edits {
-        out.push_str(&input[copied..edit.start]);
+        if edit.end <= copied {
+            continue;
+        }
+        if edit.start > copied {
+            out.push_str(&input[copied..edit.start]);
+        }
         if edit.oauth {
             out.push_str("[REDACTED:oauth]");
         }
@@ -376,6 +383,11 @@ pub fn header_denied(name: &str) -> bool {
 /// Every other value masks its JSON credential fields first, then applies the
 /// userinfo and OAuth scans as one conservative union over that same masked
 /// value, so neither scan can delete the `@` or the `&key=` the other needs.
+/// Where the spans overlap the whole span becomes the OAuth token, so an
+/// OAuth-looking key inside a URL password cannot hide the userinfo from the
+/// strip (`https://alice:SECRET&code=OTHER@localhost/` keeps no fragment of the
+/// password) and a password that itself contains `&key=` cannot survive as
+/// authority text. Ambiguous text is over-redacted rather than leaked.
 /// The value then takes the URL floor's text rules, including the
 /// percent-encoded email pass, so a header is redacted like the same string in
 /// a URL or body. A JSON value skips the text floor's OAuth rescan only: that
@@ -397,35 +409,14 @@ pub fn redact_headers(headers: &BTreeMap<String, String>) -> BTreeMap<String, St
 
 fn redact_header_value(value: &str) -> String {
     let masked = redact_json_oauth(value);
-    let unioned = apply_edits(&masked, &header_edits(&masked));
+    let mut edits = userinfo_edits(&masked, true);
+    edits.extend(oauth_value_edits(&masked, false, true));
+    edits.sort_by_key(|edit| edit.start);
+    let unioned = apply_edits(&masked, &edits);
     if is_json(&unioned) {
-        let encoded = redact_encoded_emails(&unioned);
-        apply_text_rules(&EMAIL.replace_all(&encoded, "[REDACTED:email]"))
+        let emails = EMAIL.replace_all(&unioned, "[REDACTED:email]");
+        apply_text_rules(&redact_encoded_emails(&emails))
     } else {
         redact_text(&unioned)
     }
-}
-
-/// The header floor's edits: the userinfo and OAuth scans both read the same
-/// masked value, and their spans are merged. Where they overlap the whole span
-/// becomes the OAuth token, so an OAuth-looking key inside a URL password
-/// cannot hide the userinfo from the strip (`https://alice:SECRET&code=OTHER@`
-/// `localhost/` keeps no fragment of the password) and a password that itself
-/// contains `&key=` cannot survive as authority text. Ambiguous text is
-/// over-redacted rather than leaked.
-fn header_edits(masked: &str) -> Vec<Edit> {
-    let mut edits = userinfo_edits(masked, true);
-    edits.extend(oauth_value_edits(masked, false, true));
-    edits.sort_by_key(|edit| edit.start);
-    let mut merged: Vec<Edit> = Vec::with_capacity(edits.len());
-    for edit in edits {
-        match merged.last_mut() {
-            Some(last) if edit.start <= last.end => {
-                last.end = last.end.max(edit.end);
-                last.oauth |= edit.oauth;
-            }
-            _ => merged.push(edit),
-        }
-    }
-    merged
 }

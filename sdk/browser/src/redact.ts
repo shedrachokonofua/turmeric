@@ -44,7 +44,7 @@ const SCHEME_CHAR = /[A-Za-z0-9+.-]/;
 // email walk, JWTs, cards and digit runs. A JSON header value skips the OAuth
 // pass only, because that scan has no quote bound and would consume the rest of
 // the value.
-function textFloor(input: string, oauth: boolean): string {
+function textFloor(input: string, oauth = true): string {
   const json = redactJsonOAuth(input);
   const text = oauth ? applyEdits(json, oauthValueEdits(json, true, false)) : json;
   return redactEncodedEmails(text.replace(EMAIL, "[REDACTED:email]"))
@@ -53,9 +53,7 @@ function textFloor(input: string, oauth: boolean): string {
     .replace(DIGITS, "[REDACTED:digits]");
 }
 
-export function redactText(input: string): string {
-  return textFloor(input, true);
-}
+export { textFloor as redactText };
 
 // `%40` is an encoded `@`, which EMAIL cannot match, and urlencoded form
 // bodies are captured as their encoded text. The local part takes only
@@ -119,9 +117,10 @@ function redactEncodedEmails(input: string): string {
   return copied === 0 ? input : out + input.slice(copied);
 }
 
+// The userinfo edits lie before the query and the OAuth edits inside it, so one
+// sorted pass over the original applies both.
 export function redactUrl(input: string): string {
-  const withoutUserinfo = applyEdits(input, userinfoEdits(input, false));
-  return redactText(applyEdits(withoutUserinfo, oauthValueEdits(withoutUserinfo, false, false)));
+  return textFloor(applyEdits(input, [...userinfoEdits(input, false), ...oauthValueEdits(input, false, false)]));
 }
 
 // The userinfo edits work on text rather than a parsed URL: `new URL` refuses
@@ -133,8 +132,7 @@ export function redactUrl(input: string): string {
 // and keeps the host.
 function userinfoEdits(input: string, header: boolean): Edit[] {
   const queryOrFragment = input.search(/[?#]/);
-  const limit = header || queryOrFragment === -1 ? input.length : queryOrFragment;
-  const prefix = input.slice(0, limit);
+  const prefix = header || queryOrFragment === -1 ? input : input.slice(0, queryOrFragment);
 
   const edits: Edit[] = [];
   let from = 0;
@@ -144,13 +142,13 @@ function userinfoEdits(input: string, header: boolean): Edit[] {
       from = afterSlashes;
       continue;
     }
-    const authorityEnd = findAuthorityEnd(prefix, afterSlashes, header);
-    const authority = prefix.slice(afterSlashes, authorityEnd);
+    const stop = prefix.slice(afterSlashes).search(header ? /[/?#"\s]/ : /[/\s]/);
+    const authority = prefix.slice(afterSlashes, stop === -1 ? prefix.length : afterSlashes + stop);
     const at = authority.lastIndexOf("@");
     if (at !== -1) {
       edits.push([afterSlashes, afterSlashes + at + 1, false]);
     }
-    from = authorityEnd;
+    from = afterSlashes + authority.length;
   }
   return edits;
 }
@@ -174,15 +172,6 @@ function opensAuthority(prefix: string, slashes: number): boolean {
   return scheme !== "" && !beforeScheme.endsWith("/");
 }
 
-// The authority ends at `/` or whitespace. For a header value the whole value
-// is scanned, so a later URL is covered too, and the authority also ends at
-// `?`, `#` or a quote, so the scan cannot read past a JSON or form-encoded
-// field and take its text for userinfo.
-function findAuthorityEnd(prefix: string, start: number, header: boolean): number {
-  const end = prefix.slice(start).search(header ? /[/?#"\s]/ : /[/\s]/);
-  return end === -1 ? prefix.length : start + end;
-}
-
 // The OAuth value spans in the query and fragment. A key may start the input,
 // follow `?`, `&` or `#`, or in text mode follow whitespace, so
 // `#/cb?code=…`, `next=/cb?code=…` and a form-encoded body are all covered. A
@@ -193,13 +182,10 @@ function findAuthorityEnd(prefix: string, start: number, header: boolean): numbe
 // replaced value is not rescanned.
 function oauthValueEdits(input: string, text: boolean, quote: boolean): Edit[] {
   const edits: Edit[] = [];
-  let copied = 0;
+  let copied = -1;
   const spanAt = (keyStart: number): Edit | null => {
-    if (keyStart >= input.length) {
-      return null;
-    }
     let keyEnd = keyStart;
-    while (keyEnd < input.length && !"=?&#".includes(input[keyEnd] ?? "") && !WHITESPACE.test(input[keyEnd] ?? "")) {
+    while (!"=?&#".includes(input[keyEnd] ?? "") && !WHITESPACE.test(input[keyEnd] ?? "")) {
       keyEnd++;
     }
     if (input[keyEnd] !== "=" || !isOAuthParam(input.slice(keyStart, keyEnd))) {
@@ -218,14 +204,9 @@ function oauthValueEdits(input: string, text: boolean, quote: boolean): Edit[] {
     }
     return [start, end, true];
   };
-  const first = spanAt(0);
-  if (first) {
-    edits.push(first);
-    copied = first[1];
-  }
-  for (let i = 0; i < input.length; i++) {
+  for (let i = -1; i < input.length; i++) {
     const c = input[i] ?? "";
-    if (i < copied || !(c === "?" || c === "&" || c === "#" || (text && WHITESPACE.test(c)))) {
+    if (i < copied || !(i < 0 || c === "?" || c === "&" || c === "#" || (text && WHITESPACE.test(c)))) {
       continue;
     }
     const edit = spanAt(i + 1);
@@ -242,15 +223,17 @@ const WHITESPACE = /\s/;
 // replaced with `[REDACTED:oauth]` when `oauth` is set.
 type Edit = [start: number, end: number, oauth: boolean];
 
-// Applies edits sorted by start. Deletions remove userinfo; OAuth edits hide the
-// value behind the token. Where an OAuth edit overlaps a deletion, the token
-// covers the surviving part, so the union hides both secrets.
+// Applies the edits in start order, whatever order the scanners produced.
+// Deletions remove userinfo; OAuth edits hide the value behind the token. Where
+// an OAuth edit overlaps a deletion the token covers the surviving part, so the
+// union hides both secrets.
 function applyEdits(input: string, edits: Edit[]): string {
   let out = "";
   let copied = 0;
-  for (const [start, end, oauth] of edits) {
+  for (const [start, end, oauth] of edits.sort((a, b) => a[0] - b[0])) {
     if (end <= copied) continue;
-    out += input.slice(copied, Math.max(start, copied)) + (oauth ? "[REDACTED:oauth]" : "");
+    if (start > copied) out += input.slice(copied, start);
+    if (oauth) out += "[REDACTED:oauth]";
     copied = end;
   }
   return out + input.slice(copied);
@@ -341,35 +324,29 @@ export function redactHeaders(headers: Record<string, string>): Record<string, s
 // The value pass for a header that is not denied. JSON credential fields are
 // masked first, then the userinfo and OAuth scans are applied as one
 // conservative union over that same masked value, so neither scan can delete
-// the `@` or the `&key=` the other needs. The value then takes the text rules,
-// including the linear percent-encoded email walk, so a header is redacted
-// like the same string in a URL or body. A JSON value skips the text floor's
-// OAuth rescan only: that scan has no quote bound and would consume the rest
-// of the value.
+// the `@` or the `&key=` the other needs. Where the spans overlap the whole span
+// becomes the OAuth token, so an OAuth-looking key inside a URL password cannot
+// hide the userinfo from the strip (`https://alice:SECRET&code=OTHER@localhost/`
+// keeps no fragment of the password) and a password that itself contains
+// `&key=` cannot survive as authority text. Ambiguous text is over-redacted
+// rather than leaked. The value then takes the text rules, including the linear
+// percent-encoded email walk, so a header is redacted like the same string in a
+// URL or body. A JSON value skips the text floor's OAuth rescan only: that scan
+// has no quote bound and would consume the rest of the value.
 function redactHeaderValue(value: string): string {
   const masked = redactJsonOAuth(value);
-  const unioned = applyEdits(masked, headerEdits(masked));
-  return isJson(unioned) ? textFloor(unioned, false) : redactText(unioned);
-}
-
-// The header floor's edits: the userinfo and OAuth scans both read the same
-// masked value, and their sorted spans are applied together. Where they overlap
-// the whole span becomes the OAuth token, so an OAuth-looking key inside a URL
-// password cannot hide the userinfo from the strip (`https://alice:SECRET&code=`
-// `OTHER@localhost/` keeps no fragment of the password) and a password that
-// itself contains `&key=` cannot survive as authority text. Ambiguous text is
-// over-redacted rather than leaked.
-function headerEdits(masked: string): Edit[] {
-  return [...userinfoEdits(masked, true), ...oauthValueEdits(masked, false, true)].sort(
-    (a, b) => a[0] - b[0],
-  );
+  const unioned = applyEdits(masked, [
+    ...userinfoEdits(masked, true),
+    ...oauthValueEdits(masked, false, true),
+  ]);
+  return textFloor(unioned, !isJson(unioned));
 }
 
 function redactBody(body: CapturedBody | null | undefined): CapturedBody | null | undefined {
   if (body === null || body === undefined || body.body === null || body.body === undefined) {
     return body;
   }
-  return { ...body, body: redactText(body.body) };
+  return { ...body, body: textFloor(body.body) };
 }
 
 export function redactNetworkRecord(record: NetworkRecord): NetworkRecord {
@@ -386,8 +363,8 @@ export function redactNetworkRecord(record: NetworkRecord): NetworkRecord {
 export function redactErrorRecord(record: ErrorRecord): ErrorRecord {
   return {
     ...record,
-    message: redactText(record.message),
-    args: record.args.map(redactText),
+    message: textFloor(record.message),
+    args: record.args.map((arg) => textFloor(arg)),
     url: redactUrl(record.url),
     stack: record.stack.map((frame) => ({ ...frame, url: redactUrl(frame.url) })),
   };
@@ -410,5 +387,5 @@ export function redactVitalRecord(record: VitalRecord): VitalRecord {
 }
 
 function redactOptionalText(text: string | null | undefined): string | null | undefined {
-  return text === null || text === undefined ? text : redactText(text);
+  return text === null || text === undefined ? text : textFloor(text);
 }
