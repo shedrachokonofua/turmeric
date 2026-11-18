@@ -42,7 +42,7 @@ This report is the item's central deliverable. Findings are fixed in this MR, sp
 | Q1 | low | A retained retry re-derives `client_ts` from the retry body | fixed — `a_retained_retry_keeps_the_first_client_ts`; contract updated |
 | Q2 | medium | Evaluator request decisions and replay reservations are outside the byte budget | split — proposal 669 |
 | Q3 | medium | Cross-tenant retention churn changes a finished decision or retry outcome | rejected — recovery path and eviction tests |
-| Q3b | low | Retention accounting excludes allocator/hash-index overhead | accepted risk — `docs/spec.md:447-449` |
+| Q3b | low | Retention accounting excludes allocator/hash-index overhead | accepted risk — `docs/spec.md:450-452` |
 | Q4 | low | Project-cache misses can starve on eight shared permits | accepted risk — `docs/spec.md:273-282` |
 
 ## Fixed findings
@@ -197,7 +197,7 @@ Each item below is confirmed on the audited commit unless the disposition says o
 
 - Evidence: the adapter's process-wide LRU (`crates/turmeric-ingest/src/retention.rs`) holds only adapter copies. A retry first checks its own batch entry, then `Evaluator::retained_variant` (`crates/turmeric-ingest/src/quota.rs:889-919`) and `retained_reservation` (`:848-863`). Retention eviction does not touch evaluator state; the only release path is a proven-unattempted shredded replay (`Evaluator::release`, `quota.rs:781-805`), which another project's churn cannot call.
 - Finished decisions: `byte_eviction_recovers_the_evaluators_finished_decision` and `an_evicted_rejected_batch_stays_rejected_after_the_quota_rises` evict the adapter entry with `retention.shrink(0)` and assert the accepted/final-rejected decision is unchanged. `evicted_record_metadata_keeps_the_reserved_network_charge` covers the record entry; `a_changed_network_payload_after_eviction_is_a_conflict` shows the only conflict is a changed logical payload, which is the sender's own change. `an_evicted_degraded_batch_is_accepted_again_with_new_skew` is the body-free retry the lens claimed would 503: it is accepted with the retained decision and charges.
-- Interrupted preparation: an earlier rejection is not a final variant. `retained_variant` returns `None`, the retry resumes the ladder, and rejected variants never inserted a reservation; `an_unfinished_degradation_resumes_on_retry` covers the failed read between variants. A later step repeats its stored evaluator decision; no double charge.
+- Interrupted preparation: an earlier rejection is not a final variant. `retained_variant` returns `None`, the retry resumes the ladder through `admit_new`, and rejected variants never inserted a reservation. `an_unfinished_degradation_resumes_on_retry` covers the failed read between variants. An unfinished step may be re-decided against the current quota, but it is not a finished decision and cannot double-charge; no reservation exists for the rejected variant.
 - Replay: adapter eviction makes the retry a new admission, but `open_session`/HEAD recovers object ownership and the evaluator's reservation still blocks a second charge; a shredded first attempt releases, and the retry admits and releases again (A-06/A-09). A restamped `sent_at` can move the corrected `first_ts` across UTC midnight and reserve on both days; replay reservations are not pruned, so that narrow overcount remains (item 170 lens). It cannot change the victim's finished decision.
 - Boundaries: adapter request/replay entries and evaluator request decisions expire 48 h after first preparation; record identities at charge day + 3; batch reservations at charge day + 2; replay reservations last for the process lifetime except released shreds. Cross-tenant churn can evict the adapter copy earlier, causing re-normalization and CPU work, but not a decision, charge, reservation drop, 503 or conflict for an identical logical retry. The metadata/CPU cost is Q2/Q3b.
 - Disposition: rejected with the source path and the named tests. The earlier lens claim that a victim's degraded retry returns 503 is contradicted by `an_evicted_degraded_batch_is_accepted_again_with_new_skew`.
@@ -253,19 +253,19 @@ Each item below is confirmed on the audited commit unless the disposition says o
 
 ## Verification
 
-Run on the MR branch head with the CI image; service tests use `TURMERIC_REQUIRE_SERVICES=1`.
+Run in the pushed-head CI image at `d8ec3464`; service tests use `TURMERIC_REQUIRE_SERVICES=1` and the Postgres, NATS JetStream, ClickHouse and MinIO setup from `.gitlab-ci.yml`.
 
 | Command | Result |
 |---|---|
-| `cargo test -p turmeric-query --test formula formula_sql_length_is_bounded` | pass (failed on the audited head) |
-| `cargo test -p turmeric-protocol --test redaction` | 8 passed |
-| `cargo test -p turmeric-symbolicate --test symbolicate` | 6 passed |
-| `cargo test -p turmeric-symbolicate --lib parse_rejects_a_source_id_past_the_source_table` | pass |
-| `cargo test -p turmeric-ingest --lib` | 83 passed |
-| `cargo test -p turmeric-ingest --test replay_services shred_evicts_retained_replay_on_every_ingest_replica` | pass, including the 410 retry |
-| `cargo test -p turmeric --bin turmeric` | 7 passed |
-| `cargo clippy --workspace --all-targets --all-features -- -D warnings` | pass |
 | `cargo fmt --all --check` | pass |
-| `cd sdk/browser && bun test` | 543 passed (34 files) |
+| `cargo metadata --locked --no-deps --format-version 1` | pass |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | pass |
+| `cargo test -p turmeric-protocol --test redaction` | 9 passed |
+| `cargo test -p turmeric-ingest --lib releasing_` | 3 passed (both new release tests) |
+| `cargo test -p turmeric-ingest --test batch_quota a_retained_retry_keeps_the_first_client_ts` | 1 passed |
+| `TURMERIC_REQUIRE_SERVICES=1 cargo test --workspace --locked` | started with services; the shared sandbox was killed after 13 test binaries (exit 137), not a source failure. The MR pipeline reruns the full locked service gate on this head. |
+| `cd sdk/browser && bun test` | not run here: the CI image has no installed `@happy-dom/global-registrator`; the MR `sdk` job runs `bun install --frozen-lockfile && bunx tsc --noEmit && bun test ...`. |
 
-The regression tests were also run on the audited tree before the fixes: the formula, card, encoded-email, sourcemap, replay-asset, shred and KEK tests failed there. The access-policy, usage-span, dashboard and NATS findings are split, not claimed fixed.
+Earlier runs at `15c22e04` recorded formula 3/3, symbolicate 6/6, `bins/turmeric` 7/7, redaction 8/8, ingest lib 83/83 and SDK 543/543. This refresh changed redaction (the overlap union), ingest (retained `client_ts` and replay release) and their tests, so those ingest/redaction counts are superseded by the rows above; the formula, symbolicate and binary sources were not changed by the refresh.
+
+The regression tests were also run on the audited tree before the fixes: the formula, card, encoded-email, sourcemap, replay-asset, shred and KEK tests failed there. Access policy is tracked by item 608, the audit export and lookup/sourcemap/NATS findings are split, the ECharts XSS is rejected, and none is claimed fixed here except the named fixed findings and Q1.
