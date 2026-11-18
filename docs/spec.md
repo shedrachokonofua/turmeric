@@ -624,6 +624,22 @@ These are local cached accounting guarantees, not distributed strict limits.
 | `virtual_events`, `property_rules`, `lookup_tables`, `endpoint_patterns` | Small ReplacingMergeTree | Retroactive definitions, compiled into queries |
 
 Codecs: ZSTD and `LowCardinality`. Retention: per-row `TTL expire_at`, with an optional cold volume via `TTL … TO VOLUME` if one is available.
+`012_event_properties.sql` adds four stored `DEFAULT` columns on `events`:
+`prop_current_url`, `prop_pathname`, `prop_host` and `prop_event_type`. Each
+is the string value of `$current_url`, `$pathname`, `$host` and `$event_type`,
+or `''` when that JSON value is missing, null or not a string. ClickHouse
+evaluates a `DEFAULT` when an insert omits the column, so the writer keeps
+inserting the JSON object and never names these columns. They are `DEFAULT`
+rather than `MATERIALIZED`: ClickHouse 26.6 moves a predicate on a
+`MATERIALIZED` column into `PREWHERE` and then evaluates the column as its
+default, dropping rows the same predicate matches in `WHERE`, and a
+provisioned reader is `readonly` so it cannot disable that move. `ADD COLUMN`
+gives existing parts the default expression, and the migration's
+`MATERIALIZE COLUMN` (`mutations_sync = 2`) stores those values before the
+version is recorded. The pass adds columns only; it does not drop or rewrite
+destructively, and a fresh table needs no second rewrite. The compiler's
+substitution of these columns is specified in §11.
+
 
 Schema migrations are embedded in `turmeric-store` and applied in version
 order. `turmeric migrate`, the Helm pre-install/pre-upgrade job and
@@ -1626,6 +1642,25 @@ no native surface yet; a native descriptor never weakens or widens it.
 - **Insight spec** (`spec/insight.schema.json`, versioned): the contract for every chart type. The UI edits specs, OpenTofu stores them, MCP agents fill them in, alerts and scouts evaluate them. v1 lives in `turmeric-query` as a tagged `insight.kind` of `trends`, `funnels`, `retention`, `paths`, `stickiness` or `lifecycle` (the §12 chart kinds; correlation and the other rows are not this document). Common fields are `version` (1), `date_range` (`absolute` or `relative`), `interval`, typed `filters` (operator plus typed values; the values are data and are never SQL), `filter_test_accounts`, `bots` (`include`, `exclude`, `only`), optional `sampling.factor` in `(0, 1]`, and optional top-N `limit` whose remainder bucket is the literal `other`. `validate` rejects a document that cannot mean a query: unknown version, a range that does not move forward or is empty, an interval finer than 1000 buckets, a formula that names a missing series letter or is not arithmetic over the series, a funnel with fewer than two steps or an exclusion outside them, retention brackets that are not strictly ascending, a path with no anchor for its direction, and a path-cleaning alias whose `\1`..`\9` names a group the pattern does not define. Failures are [`InsightError`](../crates/turmeric-query/src/error.rs), mapped to an RFC 9457 problem (`urn:turmeric:insight:<code>`, status 400) whose schema is `$defs/InsightProblem` in the same file. `spec/examples/insight-*.json` is one valid document per kind. The schema is generated from the types and fails CI when stale (`UPDATE_SPEC=1 cargo test -p turmeric-query insight_schema_is_current` rewrites it). This crate does not compile SQL.
   Trend formulas accept series letters (`A` through `Z`), decimal literals (`12`, `1.25`, `.25`), binary `+ - * /`, unary signs and nonempty parenthesized expressions. Whitespace separates tokens; implicit multiplication, exponent notation and trailing decimal points are not accepted. Validation checks complete operand/operator syntax without evaluating the expression.
 - **`turmeric-query`** compiles a spec to ClickHouse SQL. It adds the project guard, resolves identity via `dictGet`, expands virtual events, property rules and lookup tables, applies the bot taxonomy, buckets in the project's timezone, uses `windowFunnel` / `retention` / `sequenceMatch`, applies top-N with "other", substitutes materialized columns, and applies opt-in sampling with extrapolation (labelled in the UI). Compilation is not part of the spec contract above.
+  Materialized substitution is one compiler-owned convention. An exact raw
+  event read of `$current_url`, `$pathname`, `$host` or `$event_type` uses
+  the matching `prop_*` column (§8.1) for the string extraction. Presence,
+  JSON type and every non-string comparison still read `properties`, so a
+  missing key, an explicit null, an empty string and a wrong JSON type stay
+  distinct: the stored `''` is not presence. Arbitrary keys stay
+  `JSONExtract`. Person snapshots and `derived:<name>` read their own JSON
+  even when the key text matches an allowlisted event key, so they never see
+  the physical column. A person filter's snapshot is aliased to `properties`,
+  so the accessor follows the filter source and substitutes only an event read.
+  A request cannot name a column or supply SQL.
+  The guarded events leaf projects the four columns explicitly. A sampled
+  wrapper's `SELECT *` and a derived `base.*` keep only columns the inner
+  select projected. A restricted surface does not contain the columns: its
+  compiler reads the surface view's sanitized `properties` and must not name
+  a physical alias, including one that would bypass a hidden logical key.
+  Row policies on `turmeric.events` may use the stored column, because that
+  table carries it and the policy is evaluated before the surface mask.
+
   Sampling is opt-in and lives on the shared guarded event source, so every
   compiled kind uses it and Paths will when it compiles. Absence and
   `sampling.factor = 1` are exact: no predicate and no sampling metadata.
