@@ -1842,7 +1842,7 @@ async fn real_clickhouse_funnel_unordered_materialized_matcher() {
     );
     let result = run_with(&input, &project, &reader, &definitions).await;
     let groups = grouped(&result);
-    for (pathname, expected) in [("/pricing", [1, 1]), ("/docs", [1, 0])] {
+    for (pathname, expected) in [("/pricing", [1_u64, 1]), ("/docs", [1, 0])] {
         assert_eq!(
             group_for(
                 &groups,
