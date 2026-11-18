@@ -532,6 +532,19 @@ async fn erasure_removes_one_project_and_resumes() {
     .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{created}");
     let id = created["id"].as_str().unwrap().to_owned();
+    let (status, again) = send(
+        &app,
+        &a.token,
+        "POST",
+        &format!("/api/v1/projects/{}/erasures", a.project),
+        Some(json!({
+            "person_id": person,
+            "delete_after": "2099-01-01T00:00:00Z"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert_eq!(again["id"], created["id"]);
 
     // Replay keys die on the first lease, before the window. Stop once the
     // phase has moved to events so the restart below resumes the deletes.

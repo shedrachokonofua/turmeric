@@ -60,10 +60,5 @@ CREATE UNIQUE INDEX erasures_live_subject
 CREATE INDEX erasures_due ON erasures (delete_after, created_at, id)
     WHERE state = 'pending';
 
--- A running request whose replay keys are already gone still waits here
--- until its event-delete window. An expired lease is found by the index below.
-CREATE INDEX erasures_waiting_events ON erasures (delete_after, id)
-    WHERE state = 'running' AND phase = 'events';
-
 CREATE INDEX erasures_lease_expiry ON erasures (lease_expires_at)
     WHERE state = 'running';

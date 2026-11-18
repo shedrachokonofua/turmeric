@@ -135,15 +135,6 @@ pub(crate) fn invalid(message: impl Into<String>) -> Error {
     Error::Invalid(message.into())
 }
 
-pub(crate) fn conflict(error: sqlx::Error) -> Error {
-    if let sqlx::Error::Database(database) = &error
-        && database.code().as_deref() == Some("23505")
-    {
-        return Error::Conflict(database.message().to_owned());
-    }
-    error.into()
-}
-
 /// Slugs and ClickHouse project IDs share one rule: they must be safe as a
 /// NATS subject token, an object-key segment and a SQL identifier suffix.
 pub(crate) fn validate_slug(value: &str, field: &str) -> Result<()> {

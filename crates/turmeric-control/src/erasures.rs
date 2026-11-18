@@ -219,22 +219,13 @@ pub struct Erasure {
 pub struct ErasureLease {
     pub id: Uuid,
     pub project_id: Uuid,
-    pub subject_kind: ErasureSubjectKind,
     pub subject: String,
     pub phase: ErasurePhase,
     pub resolved_ids: Vec<String>,
     pub session_ids: Vec<String>,
     pub counts: ErasureCounts,
     pub delete_after: DateTime<Utc>,
-    pub attempt: u32,
-    pub expires_at: DateTime<Utc>,
     token: Uuid,
-}
-
-impl ErasureLease {
-    pub fn token(&self) -> Uuid {
-        self.token
-    }
 }
 
 /// What `POST` asks to record.
@@ -271,46 +262,57 @@ impl Control {
             tx.commit().await?;
             return Ok((existing, false));
         }
-        let id = Uuid::new_v4();
-        let inserted = sqlx::query(
-            "INSERT INTO erasures
-                 (id, project_id, principal, subject_kind, subject, state, phase, delete_after)
-             VALUES ($1, $2, $3, $4, $5, 'pending', 'pending', $6)",
-        )
-        .bind(id)
-        .bind(new.project_id)
-        .bind(&new.principal)
-        .bind(new.subject_kind.as_str())
-        .bind(&new.subject)
-        .bind(new.delete_after)
-        .execute(&mut *tx)
-        .await;
-        if let Err(error) = inserted {
-            if matches!(&error, sqlx::Error::Database(database) if database.code().as_deref() == Some("23505"))
-                && let Some(existing) = live_erasure(&mut tx, &new).await?
-            {
-                tx.commit().await?;
-                return Ok((existing, false));
+        // A concurrent POST can win the insert. `ON CONFLICT DO NOTHING`
+        // avoids the aborted transaction a caught unique violation leaves, so
+        // the live request can be read and returned. If the conflicting
+        // request finished between the conflict and the read, insert again.
+        for _ in 0..3 {
+            let id = Uuid::new_v4();
+            let inserted: Option<Uuid> = sqlx::query_scalar(
+                "INSERT INTO erasures
+                     (id, project_id, principal, subject_kind, subject, state, phase, delete_after)
+                 VALUES ($1, $2, $3, $4, $5, 'pending', 'pending', $6)
+                 ON CONFLICT (project_id, subject_kind, subject)
+                     WHERE state IN ('pending', 'running')
+                 DO NOTHING
+                 RETURNING id",
+            )
+            .bind(id)
+            .bind(new.project_id)
+            .bind(&new.principal)
+            .bind(new.subject_kind.as_str())
+            .bind(&new.subject)
+            .bind(new.delete_after)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if inserted.is_none() {
+                if let Some(existing) = live_erasure(&mut tx, &new).await? {
+                    tx.commit().await?;
+                    return Ok((existing, false));
+                }
+                continue;
             }
-            return Err(conflict(error));
-        }
-        emit(
-            &mut tx,
-            AuditEvent {
-                org,
-                project: Some(new.project_id),
-                actor: actor.clone(),
-                resource_id: id,
-                details: AuditDetails::ErasureRequested {
-                    subject_kind: new.subject_kind.as_str(),
+            emit(
+                &mut tx,
+                AuditEvent {
+                    org,
+                    project: Some(new.project_id),
+                    actor: actor.clone(),
+                    resource_id: id,
+                    details: AuditDetails::ErasureRequested {
+                        subject_kind: new.subject_kind.as_str(),
+                    },
                 },
-            },
-        )
-        .await?;
-        notify_erasures(&mut tx).await?;
-        let erasure = read_in_tx(&mut tx, new.project_id, id).await?;
-        tx.commit().await?;
-        Ok((erasure, true))
+            )
+            .await?;
+            notify_erasures(&mut tx).await?;
+            let erasure = read_in_tx(&mut tx, new.project_id, id).await?;
+            tx.commit().await?;
+            return Ok((erasure, true));
+        }
+        Err(Error::Conflict(
+            "a live erasure request appeared concurrently".into(),
+        ))
     }
 
     /// One project's request. Cross-project ids are not found.
@@ -454,30 +456,6 @@ impl Control {
         if updated.rows_affected() == 0 {
             return Err(Error::LeaseLost);
         }
-        Ok(())
-    }
-    /// Marks the request failed. `error` is a bounded, secret-free detail.
-    pub async fn fail_erasure(&self, lease: &ErasureLease, error: &str) -> Result<()> {
-        validate_text(error, "erasure error")?;
-        let mut tx = self.pool.begin().await?;
-        let updated = sqlx::query(
-            "UPDATE erasures SET
-                 state = 'failed', error = $3,
-                 lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL,
-                 finished_at = now(), updated_at = now()
-             WHERE id = $1 AND state = 'running' AND lease_token = $2
-               AND lease_expires_at > now()",
-        )
-        .bind(lease.id)
-        .bind(lease.token)
-        .bind(error)
-        .execute(&mut *tx)
-        .await?;
-        if updated.rows_affected() == 0 {
-            return Err(Error::LeaseLost);
-        }
-        notify_erasures(&mut tx).await?;
-        tx.commit().await?;
         Ok(())
     }
 
@@ -640,17 +618,12 @@ async fn grant(
     Ok(Some(ErasureLease {
         id: erasure.id,
         project_id: erasure.project_id,
-        subject_kind: erasure.subject_kind,
         subject: erasure.subject,
         phase: erasure.phase,
         resolved_ids: erasure.resolved_ids,
         session_ids: erasure.session_ids,
         counts: erasure.counts,
         delete_after: erasure.delete_after,
-        attempt: erasure.attempts,
-        expires_at: erasure
-            .lease_expires_at
-            .ok_or_else(|| invalid("a leased erasure has no expiry"))?,
         token,
     }))
 }
