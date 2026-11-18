@@ -900,7 +900,8 @@ fn detailed_sql(
     }
     // Ordered matching ignores rows that match no step and no exclusion, so
     // the scan can drop all others before the window passes. Strict keeps
-    // them: an unrelated event between two steps closes the chain.
+    // them: an unrelated event between two steps occupies its ordinal, so the
+    // later step no longer immediately follows the chain.
     let matching = steps
         .iter()
         .map(|step| step.predicate.clone())
@@ -1115,7 +1116,8 @@ fn ordered_rows(
 }
 
 /// Events in canonical order, with one flag per step predicate. Strict keeps
-/// non-matching rows: an unrelated event between two steps breaks the chain.
+/// non-matching rows: an unrelated event between two steps occupies its
+/// ordinal, so the later step no longer immediately follows the chain.
 fn strict_event_scan(
     steps: &[StepQuery],
     identity: &str,
@@ -1138,11 +1140,14 @@ fn strict_event_scan(
 }
 
 /// The winning strict chain of one person. One forward pass keeps at most one
-/// open chain per level. An entry starts level 1, and an event that matches
-/// step 1 also opens a new entry. A later event extends the earliest chain it
+/// live chain per level: a chain can only advance on the event immediately
+/// after its end. An entry starts level 1, and an event that matches step 1
+/// also opens a new entry. A later event extends the earliest chain it
 /// follows immediately, when it matches that chain's next step and it is
-/// inside that chain's entry window. An event that also matches an earlier
-/// step still fills the position of the chain it extends. The kept chain is
+/// inside that chain's entry window. The extended chain now ends at that
+/// event. A chain an event does not extend keeps its end and can no longer
+/// advance. An event that also matches an earlier step still fills the
+/// position of the chain it extends. The kept chain is
 /// the farthest level and, on a tie, the earliest entry. `step_at[k]` is that
 /// chain's matched second, or zero when it was not reached. `hold_at` and
 /// `entry_dim` are present only when requested.
@@ -1226,13 +1231,16 @@ fn exclusion_tail(exclusions: &[ExclusionQuery]) -> String {
     (0..exclusions.len()).map(|_| ", 0").collect()
 }
 
-/// Open chains are parallel arrays, at most one per step. A later event
-/// extends the earliest chain it follows immediately, inside that chain's
-/// window. The chain it extended stays at its previous end, so the next
-/// event is the first one that can pass it. A finished chain and a chain
-/// whose window this event has already passed leave the open list. A chain
-/// that ended on an earlier event stays open until one of those happens.
-/// An unused entry opens a new level-1 chain. One event fills one position.
+/// Open chains are parallel arrays, at most one live chain per level. A later
+/// event extends the earliest chain it follows immediately, inside that
+/// chain's window, and the extended chain now ends at that event. The next
+/// event is the first one that can extend it again. A finished chain and a
+/// chain whose window this event has already passed leave the open list.
+/// Extending also drops every chain that ended at or after the extended
+/// chain's old end, because this event filled the only position they could
+/// have used. A chain that ended on an earlier event stays open until one of
+/// those happens, though no later event can immediately follow it. An unused
+/// entry opens a new level-1 chain. One event fills one position.
 fn strict_level_transition(steps: usize, held: bool, event_breakdown: bool) -> String {
     let ordinal = "tupleElement(event, 1)";
     let ts = "tupleElement(event, 2)";
@@ -1260,9 +1268,10 @@ fn strict_level_transition(steps: usize, held: bool, event_breakdown: bool) -> S
     let entry_flag = format!("arrayElement({flags}, 1) = 1");
     // A finished chain and a chain whose window this event has already
     // passed cannot extend, so they leave the open list. The best chain was
-    // copied first. The extended chain itself stays at its previous end: the
-    // next event is the first one that can pass it, and a chain that ended
-    // earlier stays open too.
+    // copied first. When this event extends a chain, every chain that ended
+    // at or after the extended chain's old end leaves too: one event fills
+    // one position, so they cannot use this one. Chains that ended earlier
+    // stay open but can no longer advance.
     let keep = format!(
         "arrayFilter(i -> arrayElement(state.1, i) < toUInt16({steps}) AND {ts} < arrayElement(state.3, i) + {{funnel_window:UInt64}} + 1 AND (NOT ({extended}) OR arrayElement(state.2, i) < arrayElement(state.2, {at})), range(1, length(state.1) + 1))"
     );

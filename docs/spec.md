@@ -1992,16 +1992,17 @@ no native surface yet; a native descriptor never weakens or widens it.
   mode, allowing intervening events and repeated occurrences. Each entry can
   start an attempt and the farthest reached level wins per person. `strict`
   walks each person's events once in canonical order (whole second, then the
-  lowest matching step index, then UUID) and keeps at most one open chain per
+  lowest matching step index, then UUID) and keeps at most one live chain per
   level. An entry starts level 1, and an event that matches step 1 also opens
-  a new level-1 chain. A later event extends the earliest open chain it
+  a new level-1 chain. A later event extends the earliest chain it
   follows immediately, when it matches that chain's next step and its whole
   second is inside that chain's entry window `[entry, entry + W)`.
   Extending consumes the event for that chain, so it fills one position even
-  when an earlier step's predicate also matches. The chain it extended stays
-  at its previous end, so the next event is the first one that can pass it.
-  A chain that ended on an earlier event stays open until its window passes
-  or a later event steps over it. A chain that started inside an earlier
+  when an earlier step's predicate also matches. The extended chain now ends
+  at that event, so the next event is the first one that can extend it
+  again. A chain the event does not extend keeps its previous end; no later
+  event can immediately follow it, but it stays open until its window passes
+  or a later extension steps over it. A chain that started inside an earlier
   attempt can therefore still finish.
   The person keeps the
   farthest chain and, on a tie, the chain with the earliest entry. A repeated
@@ -2110,7 +2111,7 @@ no native surface yet; a native descriptor never weakens or widens it.
   the last matching occurrence before the next match, which identifies the
   latest-starting (shortest) attempt that completes there. A stale entry that
   never completes therefore supplies neither a timestamp nor a gap boundary.
-  Strict funnels keep at most one open chain per level. An event extends the
+  Strict funnels keep at most one live chain per level. An event extends the
   earliest chain it follows immediately, inside that chain's window, and also
   opens a new entry when it matches step 1. A chain an event does not extend,
   and one that ended on an earlier event, stays open until its window passes
