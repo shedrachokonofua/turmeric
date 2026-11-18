@@ -585,9 +585,7 @@ impl ReaderManifest {
         let removed: Vec<_> = entries
             .iter()
             .filter(|(authority_id, _)| !keep.contains(*authority_id))
-            .map(|(authority_id, entry)| {
-                ((*authority_id).clone(), RetiredEntry::from_entry(entry))
-            })
+            .map(|(authority_id, entry)| ((*authority_id).clone(), RetiredEntry::from_entry(entry)))
             .collect();
         entries.retain(|authority_id, _| keep.contains(authority_id));
         if entries.is_empty() {
@@ -917,9 +915,7 @@ impl ReaderFactory {
         access: &EffectiveAccess,
     ) -> Option<RestrictedDescriptor> {
         self.store
-            .lookup(|manifest, _| {
-                Ok(manifest.published_descriptor(ch_project_id, access))
-            })
+            .lookup(|manifest, _| Ok(manifest.published_descriptor(ch_project_id, access)))
             .ok()
             .flatten()
     }

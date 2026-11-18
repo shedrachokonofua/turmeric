@@ -1679,7 +1679,6 @@ async fn reserve_materializations(
     Ok(())
 }
 
-
 /// Removes one test surface's ledger rows.
 ///
 /// Production deprovision deliberately does not refund the I/O a project
