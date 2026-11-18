@@ -16,6 +16,7 @@
     {"input": "short 12345678 digits", "output": "short 12345678 digits"},
     {"input": "ada@example.com", "output": "[REDACTED:email]"},
     {"input": "contact ada%40example.com today", "output": "contact [REDACTED:email] today"},
+    {"input": "contact ada%25%40example.com today", "output": "contact ada%25[REDACTED:email] today"},
     {"input": "{\"email\":\"ada%40example.com\"}", "output": "{\"email\":\"[REDACTED:email]\"}"},
     {"input": "no sensitive data here", "output": "no sensitive data here"},
     {"input": "[REDACTED:email]", "output": "[REDACTED:email]"},
@@ -57,6 +58,7 @@
     {"input": "/p:x//y@z?code=abc", "output": "/p:x//y@z?code=[REDACTED:oauth]"},
     {"input": "/p://y@z?code=abc", "output": "/p://y@z?code=[REDACTED:oauth]"},
     {"input": "ht\ttps://u:p@host.test/cb?code=abc", "output": "ht\ttps://host.test/cb?code=[REDACTED:oauth]"},
+    {"input": "https://example.test/customers/ada%25%40example.com", "output": "https://example.test/customers/ada%25[REDACTED:email]"},
     {"input": "https://app.example/#/cb?code=abc&state=xyz", "output": "https://app.example/#/cb?code=[REDACTED:oauth]&state=[REDACTED:oauth]"}
   ],
   "headers": [

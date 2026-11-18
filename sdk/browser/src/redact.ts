@@ -68,11 +68,8 @@ function redactEncodedEmails(input: string): string {
   for (let at = input.indexOf("%40", from); at !== -1; at = input.indexOf("%40", from)) {
     let start = at;
     while (start > from) {
-      if (start - 3 >= from && input[start - 3] === "%") {
-        const pair = input.slice(start - 2, start);
-        if (!HEX_PAIR.test(pair) || !ADDRESS_CHAR.test(String.fromCharCode(parseInt(pair, 16)))) {
-          break;
-        }
+      if (start - 3 >= from && input[start - 3] === "%" && HEX_PAIR.test(input.slice(start - 2, start))) {
+        if (!ADDRESS_CHAR.test(String.fromCharCode(parseInt(input.slice(start - 2, start), 16)))) break;
         start -= 3;
         continue;
       }
@@ -94,7 +91,16 @@ function redactEncodedEmails(input: string): string {
       while (letters < domainEnd && TLD_CHAR.test(input[letters]!)) letters++;
       if (letters - k - 1 >= 2) matchEnd = letters;
     }
-    if (start === at || matchEnd === -1) {
+    // The regex needs at least one local token before `%40`, and a token is
+    // an address character or any `%xx` escape. The backward scan starts the
+    // replacement at the first token that does not decode to an address
+    // character, so a delimiter escape such as `%25` stays in place while the
+    // `%40` and domain are still replaced, as the regex baseline did.
+    const hasLocal =
+      at > from &&
+      ((at - 3 >= from && input[at - 3] === "%" && HEX_PAIR.test(input.slice(at - 2, at))) ||
+        ADDRESS_CHAR.test(input[at - 1]!));
+    if (!hasLocal || matchEnd === -1) {
       from = at + 3;
       continue;
     }
