@@ -421,7 +421,8 @@ impl Runner {
         };
         let mut tx = self.control.pool().begin().await?;
         turmeric_store::identity::lock_project(&mut tx, ch).await?;
-        let linked = turmeric_store::identity::linked_distinct_ids(&self.writer, ch, &seeds).await?;
+        let linked =
+            turmeric_store::identity::linked_distinct_ids(&self.writer, ch, &seeds).await?;
         let new_ids: Vec<String> = linked
             .iter()
             .filter(|id| !lease.resolved_ids.contains(id))
@@ -430,8 +431,7 @@ impl Runner {
         if !new_ids.is_empty() {
             let found = self.sessions(ch, &new_ids).await?;
             lease.resolved_ids.extend(new_ids);
-            lease.counts.distinct_ids =
-                u32::try_from(lease.resolved_ids.len()).unwrap_or(u32::MAX);
+            lease.counts.distinct_ids = u32::try_from(lease.resolved_ids.len()).unwrap_or(u32::MAX);
             for session in found {
                 if !lease.session_ids.contains(&session) {
                     lease.session_ids.push(session);
