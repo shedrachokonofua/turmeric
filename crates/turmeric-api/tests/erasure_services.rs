@@ -338,9 +338,12 @@ async fn live_mappings(ch: &clickhouse::Client, project: &str, person: &str) -> 
     .n
 }
 
+/// One session row exists when any of its states does. `sessions` is an
+/// AggregatingMergeTree fed by five materialized views, so `count()` is the
+/// number of contributing inserts, not sessions.
 async fn session_rows(ch: &clickhouse::Client, project: &str, session: &str) -> u64 {
     ch.query(
-        "SELECT count() AS n FROM turmeric.sessions \
+        "SELECT uniqExact(session_id) AS n FROM turmeric.sessions \
          WHERE project_id = ? AND session_id = ?",
     )
     .bind(project)
