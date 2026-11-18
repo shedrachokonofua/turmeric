@@ -1686,6 +1686,7 @@ no native surface yet; a native descriptor never weakens or widens it.
   a physical alias, including one that would bypass a hidden logical key.
   Row policies on `turmeric.events` may use the stored column, because that
   table carries it and the policy is evaluated before the surface mask.
+
   Sampling is opt-in and lives on the shared guarded event source, so every
   compiled kind uses it and Paths will when it compiles. Absence and
   `sampling.factor = 1` are exact: no predicate and no sampling metadata.
