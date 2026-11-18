@@ -34,16 +34,7 @@ static JWT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+").expect("jwt")
 });
 
-static CARD: LazyLock<Regex> = LazyLock::new(|| {
-    // Spaces, tabs, hyphens, `+` and `%20` all encode a separator in a form
-    // body or query string. The match stops at anything else, and it holds
-    // at most the 19 digits a card can have, so a long digit string fails
-    // once per starting digit instead of re-splitting an unbounded run. A
-    // leading `%20` is its own alternative: `\b` would otherwise start the
-    // match inside it, consuming the `2` and shifting the PAN.
-    Regex::new(r"\b\d(?:[ \t+\-]|%20){0,3}\d(?:(?:[ \t+\-]|%20){1,3}\d){11,17}(?![ \t+\-]|%20|\d)")
-        .expect("card")
-});
+
 
 static DIGITS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\d{9,}").expect("digits"));
 
@@ -76,7 +67,7 @@ pub fn redact_text(input: &str) -> String {
     let text = EMAIL.replace_all(&text, "[REDACTED:email]");
     let text = EMAIL_ENCODED.replace_all(&text, "[REDACTED:email]");
     let text = JWT.replace_all(&text, "[REDACTED:jwt]");
-    let text = CARD.replace_all(&text, |caps: &Captures| redact_if_card(&caps[0]));
+    let text = redact_cards(&text);
     DIGITS.replace_all(&text, "[REDACTED:digits]").into_owned()
 }
 
@@ -188,75 +179,72 @@ fn redact_key_at(input: &str, key_start: usize, text: bool, out: &mut String, co
     *copied = value_end;
 }
 
-/// A card candidate may contain a PAN beside another digit group (an expiry,
-/// a CVV, a leading group). The whole candidate then fails Luhn even though a
-/// 13-19 digit window inside it is a valid card number. Scan whole digit
-/// groups longest-first and redact only the matching span. `%20` is a
-/// separator, so its `2` and `0` are not digits. A candidate with no valid
-/// group-aligned window is unchanged, and the digit rule still decides
-/// consecutive runs.
-fn redact_if_card(candidate: &str) -> String {
-    let bytes = candidate.as_bytes();
-    let mut positions: Vec<(usize, char)> = Vec::new();
+/// A card number may sit beside another digit group (an expiry, a CVV, a
+/// leading group) with a space, tab, hyphen, `+` or `%20` between them. Walk
+/// the text once, split it where anything else appears, and redact the
+/// longest 13-19 digit window of each group that passes Luhn. `%20` is a
+/// separator, so its `2` and `0` are not digits. A window with no separator
+/// is left to the digit rule.
+fn redact_cards(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
     let mut index = 0;
     while index < bytes.len() {
-        if bytes[index..].starts_with(b"%20") {
-            index += 3;
+        if !bytes[index].is_ascii_digit() {
+            index += 1;
             continue;
         }
-        let character = candidate[index..].chars().next().expect("char boundary");
-        if character.is_ascii_digit() {
-            positions.push((index, character));
-        }
-        index += character.len_utf8();
-    }
-    let all: String = positions.iter().map(|(_, digit)| *digit).collect();
-    if luhn_valid(&all) {
-        return "[REDACTED:card]".to_owned();
-    }
-    // `%20` is the separator the pattern matched, so the digit on its other
-    // side belongs to the neighbouring group, not to this window.
-    let digit_before = |position: usize| {
-        let mut head = position;
-        while head >= 3 && bytes[head - 3..head].starts_with(b"%20") {
-            head -= 3;
-        }
-        head > 0
-            && candidate[..head]
-                .chars()
-                .next_back()
-                .is_some_and(|character| character.is_ascii_digit())
-    };
-    let digit_after = |end: usize| {
-        let mut tail = end;
-        while bytes.get(tail..tail + 3).is_some_and(|span| span == b"%20") {
-            tail += 3;
-        }
-        tail < candidate.len()
-            && candidate[tail..]
-                .chars()
-                .next()
-                .is_some_and(|character| character.is_ascii_digit())
-    };
-    for length in (13..=19.min(positions.len())).rev() {
-        for start in 0..=positions.len() - length {
-            let window = &positions[start..start + length];
-            let begin = window[0].0;
-            let end = window[length - 1].0 + 1;
-            if digit_before(begin) || digit_after(end) {
+        let mut group_end = index;
+        let mut positions: Vec<(usize, u8)> = Vec::new();
+        while group_end < bytes.len() {
+            if bytes[group_end..].starts_with(b"%20") {
+                group_end += 3;
                 continue;
             }
-            let digits: String = window.iter().map(|(_, digit)| *digit).collect();
+            let byte = bytes[group_end];
+            if byte.is_ascii_digit() {
+                positions.push((group_end, byte));
+                group_end += 1;
+            } else if matches!(byte, b' ' | b'\t' | b'+' | b'-') {
+                group_end += 1;
+            } else {
+                break;
+            }
+        }
+        if let Some((begin, end)) = card_window(&positions) {
+            out.push_str(&text[copied..begin]);
+            out.push_str("[REDACTED:card]");
+            copied = end;
+        }
+        index = group_end;
+    }
+    out.push_str(&text[copied..]);
+    out
+}
+
+/// The longest separator-containing 13-19 digit window that passes Luhn.
+fn card_window(positions: &[(usize, u8)]) -> Option<(usize, usize)> {
+    for length in (13..=19.min(positions.len())).rev() {
+        for offset in 0..=positions.len() - length {
+            let window = &positions[offset..offset + length];
+            let begin = window[0].0;
+            let end = window[length - 1].0 + 1;
+            if end - begin == length {
+                continue;
+            }
+            if (offset > 0 && begin == positions[offset - 1].0 + 1)
+                || (offset + length < positions.len() && end == positions[offset + length].0)
+            {
+                continue;
+            }
+            let digits: String = window.iter().map(|(_, digit)| char::from(*digit)).collect();
             if luhn_valid(&digits) {
-                let mut out = String::with_capacity(candidate.len());
-                out.push_str(&candidate[..begin]);
-                out.push_str("[REDACTED:card]");
-                out.push_str(&candidate[end..]);
-                return out;
+                return Some((begin, end));
             }
         }
     }
-    candidate.to_owned()
+    None
 }
 
 fn luhn_valid(digits: &str) -> bool {
