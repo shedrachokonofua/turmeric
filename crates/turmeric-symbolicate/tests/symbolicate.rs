@@ -278,13 +278,11 @@ async fn cache_bytes_eviction_and_oversized_bypass() {
 #[tokio::test]
 async fn batch_budget_bounds_resolved_output_for_a_near_cap_source() {
     let source = "a".repeat(MAX_OWNED_STRING_BYTES - 1024);
-    let body =
-        format!(r#"{{"version":3,"sources":["{source}"],"names":[],"mappings":"AAAA"}}"#);
+    let body = format!(r#"{{"version":3,"sources":["{source}"],"names":[],"mappings":"AAAA"}}"#);
     let mut store = Store::default();
-    store.maps.insert(
-        "sourcemaps/p/a/assets/app.js.map".into(),
-        body.as_bytes(),
-    );
+    store
+        .maps
+        .insert("sourcemaps/p/a/assets/app.js.map".into(), body.as_bytes());
     let mut s = Symbolicator::new(8 * 1024 * 1024, Metrics::in_memory());
     let mut budget = SymbolicationBudget::new(MAX_SYMBOLICATED_BYTES_PER_BATCH);
     let raw = IngestedStackFrame {
@@ -299,15 +297,16 @@ async fn batch_budget_bounds_resolved_output_for_a_near_cap_source() {
         .frames
         .iter()
         .filter_map(|frame| frame.original.as_ref())
-        .map(|original| {
-            original.source.len() + original.function.as_ref().map_or(0, String::len)
-        })
+        .map(|original| original.source.len() + original.function.as_ref().map_or(0, String::len))
         .sum();
     assert!(
         retained <= MAX_SYMBOLICATED_BYTES_PER_BATCH,
         "retained {retained} bytes must not exceed the batch budget"
     );
-    assert_eq!(retained, 0, "a near-cap source does not fit the batch budget");
+    assert_eq!(
+        retained, 0,
+        "a near-cap source does not fit the batch budget"
+    );
     assert_eq!(budget.remaining(), 0);
     assert!(result.frames.iter().all(|frame| {
         frame.raw == raw

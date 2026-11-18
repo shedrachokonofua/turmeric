@@ -6,8 +6,7 @@ use serde::Serialize;
 
 use turmeric_protocol::{ingested::*, replay_index::*};
 use turmeric_symbolicate::{
-    Artifacts, ErrorInput, MAX_SYMBOLICATED_BYTES_PER_BATCH, SymbolicatedError,
-    SymbolicationBudget,
+    Artifacts, ErrorInput, MAX_SYMBOLICATED_BYTES_PER_BATCH, SymbolicatedError, SymbolicationBudget,
 };
 use uuid::Uuid;
 
