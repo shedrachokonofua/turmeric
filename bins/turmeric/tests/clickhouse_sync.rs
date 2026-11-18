@@ -767,8 +767,7 @@ impl Drop for LifecycleCleanup {
             runtime.block_on(async move {
                 let admin = turmeric_store::client(&url, "default", "");
                 for descriptor in surfaces {
-                    let _ =
-                        deprovision_restricted_descriptor(&admin, &project, &descriptor).await;
+                    let _ = deprovision_restricted_descriptor(&admin, &project, &descriptor).await;
                     let _ = release_test_materializations(&admin, &descriptor.user).await;
                 }
             });
