@@ -383,7 +383,7 @@ impl Adapter {
                 Err(error) => return Err(error.into()),
             }
         }
-        let charge = Charge::at(
+        let mut charge = Charge::at(
             Contribution::Replay(object_key.clone()),
             payload,
             chunk.first_ts,
@@ -392,6 +392,19 @@ impl Adapter {
                 ..Counters::default()
             },
         );
+        // An evicted retained entry can move `first_ts` to the next UTC day
+        // when `sent_at` is restamped. The chunk already has a reservation;
+        // keeping its day avoids charging the same chunk twice. The new byte
+        // count is kept, and `admit` rejects growth beyond the reservation.
+        if let Some(reserved) = self
+            .evaluator
+            .retained_reservation(project, &chunk.project_id, &charge.identity, payload)
+            .await
+        {
+            charge.day = reserved.day;
+            charge.retained_ts = reserved.retained_ts;
+            charge.client_ts = reserved.client_ts;
+        }
         let decision = self
             .evaluator
             .admit(
@@ -1012,6 +1025,39 @@ mod tests {
             .settle_replay(project, "p", &retained.charges[0], 0)
             .await
             .unwrap();
+    }
+
+    /// An evicted replay entry re-admits with a restamped `sent_at`. If that
+    /// moves `first_ts` across UTC midnight, the chunk must keep its existing
+    /// reservation day instead of reserving the same bytes on both days.
+    #[tokio::test]
+    async fn an_evicted_replay_retry_keeps_one_reservation_across_midnight() {
+        let (clock, retention, adapter) = fixture(1 << 20);
+        let project = Uuid::new_v4();
+        let id = Uuid::new_v4();
+        let logical: DateTime<Utc> = "2026-10-27T23:59:00Z".parse().unwrap();
+        let retry_ts: DateTime<Utc> = "2026-10-28T00:01:00Z".parse().unwrap();
+        clock.0.store(logical.timestamp(), Ordering::SeqCst);
+        let first = adapter
+            .prepare(project, chunk(id, logical, logical, logical, "a"), &Absent)
+            .await
+            .unwrap();
+        assert_eq!(first.decision(), Decision::Accepted);
+        assert_eq!(
+            adapter.evaluator.debug_reservations(project, "p").await,
+            1
+        );
+        retention.shrink(0, clock.now());
+        let retry = adapter
+            .prepare(project, chunk(id, logical, retry_ts, retry_ts, "a"), &Absent)
+            .await
+            .unwrap();
+        assert_eq!(retry.chunk().first_ts, retry_ts, "a new admission");
+        assert_eq!(
+            adapter.evaluator.debug_reservations(project, "p").await,
+            1,
+            "the retry charged the same chunk on a second day"
+        );
     }
 
     #[tokio::test]
