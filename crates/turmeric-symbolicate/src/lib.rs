@@ -1519,8 +1519,7 @@ mod tests {
     }
 
     fn vlq(value: i64) -> String {
-        const DIGITS: &[u8] =
-            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        const DIGITS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
         let mut value = if value < 0 {
             ((value as u64) << 1) | 1
         } else {
@@ -1546,9 +1545,8 @@ mod tests {
     #[test]
     fn parse_rejects_a_source_id_past_the_source_table() {
         let mappings = format!("A{}AA", vlq(1_000_000));
-        let map = format!(
-            r#"{{"version":3,"sources":["a.js"],"names":[],"mappings":"{mappings}"}}"#
-        );
+        let map =
+            format!(r#"{{"version":3,"sources":["a.js"],"names":[],"mappings":"{mappings}"}}"#);
         assert_eq!(
             parse("sourcemaps/p/r/app.js.map".into(), map.as_bytes()).err(),
             Some(Reason::InvalidMap)
