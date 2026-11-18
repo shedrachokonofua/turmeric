@@ -442,6 +442,8 @@ fn apply_env(config: &mut RawConfig, env: &dyn Fn(&str) -> Option<String>) {
                 // the key body would become the kid the decode error prints.
                 // Anything that is not `identifier=value` keeps neither half.
                 let Some((kid, key)) = pair.split_once('=') else {
+                    // No value at all: the whole entry is the key material,
+                    // and decode_key quotes its input.
                     return (label, String::new());
                 };
                 let kid = kid.trim();
