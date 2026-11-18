@@ -1016,6 +1016,138 @@ async fn a_late_event_and_a_definition_change_miss() {
     server.finish().await;
 }
 
+/// The composed path: a live hit, then an ordinary event older than the stored
+/// row is stored by the real writer with no person mapping, and the next
+/// submission misses with the changed result. Nothing calls
+/// `advance_data_mark`, and the wait is the writer's, not the entry TTL.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_real_late_ingest_misses_the_live_entry_before_its_ttl() {
+    use futures_util::StreamExt as _;
+
+    let Some(world) = world().await else { return };
+    let tenant = tenant(&world, ProjectSettings::default()).await;
+    seed_views(&world.admin, &tenant.ch, 1).await;
+    let readers = readers(&world, &[&tenant]).await;
+    let server = start(&world, readers).await;
+    let insight = trends("view");
+
+    let first = submit(&server, &tenant, &insight).await;
+    let done = await_job(
+        &server,
+        &job_path(&tenant, &first),
+        &tenant.token,
+        |reply| reply.status != 200 || state(reply) == "succeeded",
+    )
+    .await;
+    assert_eq!(done.json()["cache"], "miss", "{}", done.text());
+    let cached = done.json()["result"].clone();
+    let again = send(
+        server.addr,
+        "POST",
+        &queries(&tenant),
+        Some(&tenant.token),
+        &insight.to_string(),
+    )
+    .await;
+    assert_eq!(again.json()["cache"], "hit", "the live entry");
+
+    // An ordinary batch: one event at 00:00, earlier than the seeded 12:00,
+    // with an anonymous distinct_id, so no person mapping is written.
+    let ts: chrono::DateTime<Utc> = "2026-03-29T00:00:00Z".parse().expect("timestamp");
+    let batch = turmeric_protocol::ingested::IngestedBatch {
+        batch_id: format!("late-{}", Uuid::new_v4().simple()),
+        project_id: tenant.ch.clone(),
+        received_at: ts,
+        sent_at: ts,
+        skew_ms: 0,
+        attempt: 1,
+        token_session_id: "s".into(),
+        token_user: None,
+        events: vec![turmeric_protocol::ingested::IngestedEvent {
+            uuid: Uuid::new_v4(),
+            event: "view".into(),
+            distinct_id: "late-real".into(),
+            session_id: "s".into(),
+            client_ts: ts,
+            ts,
+            properties: serde_json::Map::new(),
+            groups: Default::default(),
+            release: String::new(),
+            trace_id: String::new(),
+            span_id: String::new(),
+        }],
+    };
+    let js = async_nats::jetstream::new(
+        async_nats::connect(&world.nats_url)
+            .await
+            .expect("nats"),
+    );
+    let subject = turmeric_protocol::ingest_subject(
+        &tenant.ch,
+        turmeric_protocol::SubjectKind::Events,
+    );
+    let payload = serde_json::to_vec(&batch).expect("encodes");
+    js.publish(subject.clone(), payload.into())
+        .await
+        .expect("publishes")
+        .await
+        .expect("the stream stores it");
+    let stream = js
+        .get_stream(turmeric_protocol::STREAM_NAME)
+        .await
+        .expect("stream");
+    let created_nanos = stream.cached_info().created.unix_timestamp_nanos();
+    let consumer = stream
+        .create_consumer(async_nats::jetstream::consumer::pull::Config {
+            durable_name: Some(format!("late-{}", Uuid::new_v4().simple())),
+            filter_subject: subject,
+            ack_policy: async_nats::jetstream::consumer::AckPolicy::Explicit,
+            ..Default::default()
+        })
+        .await
+        .expect("consumer");
+    let mut messages = consumer.messages().await.expect("messages");
+    let message = messages.next().await.expect("a delivery").expect("ok");
+    let settings = turmeric_store::writer::WriterSettings {
+        consumer_name: format!("late-{}", Uuid::new_v4().simple()),
+        project: Some(tenant.ch.clone()),
+        projects: std::sync::Arc::new(turmeric_control::RetentionCache::new(
+            world.control.clone(),
+        )),
+        metrics: turmeric_telemetry::Metrics::in_memory(),
+        object_storage: None,
+        symbolicator: std::sync::Arc::new(tokio::sync::Mutex::new(
+            turmeric_symbolicate::Symbolicator::new(
+                turmeric_symbolicate::DEFAULT_CACHE_BYTES,
+                turmeric_telemetry::Metrics::in_memory(),
+            ),
+        )),
+    };
+    turmeric_store::writer::deliver(&world.admin, &settings, created_nanos, &message)
+        .await
+        .expect("the real writer stores and acks the batch");
+
+    let late = submit(&server, &tenant, &insight).await;
+    let late = await_job(
+        &server,
+        &job_path(&tenant, &late),
+        &tenant.token,
+        |reply| reply.status != 200 || state(reply) == "succeeded",
+    )
+    .await;
+    assert_eq!(
+        late.json()["cache"],
+        "miss",
+        "the writer's mark moved the key"
+    );
+    assert_ne!(
+        late.json()["result"],
+        cached,
+        "the older event changes the total"
+    );
+    server.finish().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_project_never_hits_another_projects_entry() {
     let Some(world) = world().await else { return };
