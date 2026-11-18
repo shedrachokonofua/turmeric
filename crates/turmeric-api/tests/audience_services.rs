@@ -589,6 +589,26 @@ async fn bots_and_test_accounts_filter_the_guarded_event_read() {
             "operator": "regex",
             "values": [{"type": "string", "value": "(a{100}){11}"}]
         }]),
+        // The rule and value caps run before any engine probe, so an oversized
+        // list is refused without a query.
+        json!(
+            (0..9)
+                .map(|index| json!({
+                    "source": "event",
+                    "key": format!("k{index}"),
+                    "operator": "is",
+                    "values": [{"type": "string", "value": "x"}]
+                }))
+                .collect::<Vec<_>>()
+        ),
+        json!([{
+            "source": "event",
+            "key": "path",
+            "operator": "regex",
+            "values": (0..17)
+                .map(|_| json!({"type": "string", "value": "^qa$"}))
+                .collect::<Vec<_>>()
+        }]),
     ] {
         let rejected = patch_filters(&server, &a, filters).await;
         assert_eq!(rejected.status, 400, "{}", rejected.text());

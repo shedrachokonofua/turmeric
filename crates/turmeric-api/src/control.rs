@@ -507,16 +507,21 @@ struct ProjectInput {
     settings: ProjectSettings,
 }
 
-/// Verifies stored test-account regexes with the engine that will run them.
+/// Validates a test-account rule list before it is stored.
 ///
-/// Rust's engine is not ClickHouse's, so only the shipped `match` can say a
-/// pattern compiles. A pattern it rejects is a 400 and is never stored. Any
-/// other engine failure refuses the write too: an unverified pattern must not
-/// become a project-wide rule that fails every later opted-in query.
-async fn verify_test_account_regexes(
+/// Structure and the rule/value caps run first, so a list that is already
+/// refused never reaches the engine. Then each regex is probed with the
+/// engine that will run it: Rust's engine is not ClickHouse's, so only the
+/// shipped `match` can say a pattern compiles. A pattern it rejects is a 400
+/// and is never stored. Any other engine failure refuses the write too: an
+/// unverified pattern must not become a project-wide rule that fails every
+/// later opted-in query.
+async fn validate_test_accounts(
     clickhouse: &clickhouse::Client,
     filters: &[turmeric_query::PropertyFilter],
 ) -> Result<(), Problem> {
+    turmeric_query::validate_test_account_filters(filters)
+        .map_err(|error| Problem::bad_request(format!("test_account_filters {error}")))?;
     for filter in filters {
         if !matches!(
             filter.operator,
@@ -559,7 +564,7 @@ async fn create_project(
         return Err(Problem::forbidden());
     }
     let n = body(input)?;
-    verify_test_account_regexes(&s.clickhouse, &n.settings.test_account_filters).await?;
+    validate_test_accounts(&s.clickhouse, &n.settings.test_account_filters).await?;
     let c = db(&s)
         .create_project(
             NewProject {
@@ -612,7 +617,7 @@ async fn update_project(
         .await?;
     let n = body(input)?;
     if let Some(settings) = &n.settings {
-        verify_test_account_regexes(&s.clickhouse, &settings.test_account_filters).await?;
+        validate_test_accounts(&s.clickhouse, &settings.test_account_filters).await?;
     }
     db(&s)
         .patch_project(

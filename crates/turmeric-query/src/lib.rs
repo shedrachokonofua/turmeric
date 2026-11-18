@@ -213,6 +213,29 @@ pub fn validate_test_account_filter(filter: &PropertyFilter) -> Result<(), Insig
     Ok(())
 }
 
+/// Structure and limits for a whole test-account rule list.
+///
+/// The settings write runs this before it probes any regex, so a list that is
+/// already refused never reaches the query engine. The rule cap bounds the
+/// snapshot predicate; each rule's cap and structure come from
+/// [`validate_test_account_filter`].
+pub fn validate_test_account_filters(filters: &[PropertyFilter]) -> Result<(), InsightError> {
+    if filters.len() > MAX_TEST_ACCOUNT_FILTERS {
+        return Err(InsightError::Unsupported {
+            feature: format!("more than {MAX_TEST_ACCOUNT_FILTERS} test-account rules"),
+        });
+    }
+    for (index, filter) in filters.iter().enumerate() {
+        validate_test_account_filter(filter).map_err(|error| match error {
+            InsightError::Unsupported { feature } => InsightError::Unsupported {
+                feature: format!("rule {index}: {feature}"),
+            },
+            other => other,
+        })?;
+    }
+    Ok(())
+}
+
 /// Deserialize and [`validate`].
 pub fn parse(bytes: &[u8]) -> Result<Insight, InsightError> {
     let insight: Insight = serde_json::from_slice(bytes)?;

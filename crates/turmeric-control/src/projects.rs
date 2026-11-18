@@ -293,19 +293,8 @@ impl ProjectSettings {
             i32::try_from(value)
                 .map_err(|_| invalid(format!("project settings {name} is too large")))?;
         }
-        if self.test_account_filters.len() > turmeric_query::MAX_TEST_ACCOUNT_FILTERS {
-            return Err(invalid(format!(
-                "project settings test_account_filters must hold at most {} rules",
-                turmeric_query::MAX_TEST_ACCOUNT_FILTERS
-            )));
-        }
-        for (index, filter) in self.test_account_filters.iter().enumerate() {
-            if let Err(error) = turmeric_query::validate_test_account_filter(filter) {
-                return Err(invalid(format!(
-                    "project settings test_account_filters[{index}] {error}"
-                )));
-            }
-        }
+        turmeric_query::validate_test_account_filters(&self.test_account_filters)
+            .map_err(|error| invalid(format!("project settings test_account_filters {error}")))?;
         Ok(())
     }
 }
