@@ -462,10 +462,16 @@ async fn erasure_removes_one_project_and_resumes() {
     map_identity(&ch, &a.ch, anon, person).await;
     map_identity(&ch, &a.ch, person, person).await;
     map_identity(&ch, &b.ch, anon, person).await;
-    // The session aggregate carries the distinct id and the entry and exit
-    // URLs. The event inserts above fed it through `sessions_mv`.
-    assert_eq!(session_rows(&ch, &a.ch, &session).await, 1, "fixture session");
-    assert_eq!(session_rows(&ch, &b.ch, &session).await, 1, "project B session");
+    assert_eq!(
+        session_rows(&ch, &a.ch, &session).await,
+        1,
+        "fixture session"
+    );
+    assert_eq!(
+        session_rows(&ch, &b.ch, &session).await,
+        1,
+        "project B session"
+    );
 
     let active = Kek {
         kid: "rk1".into(),

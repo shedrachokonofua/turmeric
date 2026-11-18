@@ -521,10 +521,7 @@ mod tests {
 
     #[test]
     fn the_window_is_the_next_utc_block() {
-        let at = |hour, minute| {
-            Utc.with_ymd_and_hms(2026, 11, 18, hour, minute, 0)
-                .unwrap()
-        };
+        let at = |hour, minute| Utc.with_ymd_and_hms(2026, 11, 18, hour, minute, 0).unwrap();
         // Inside 02:00-06:00: deletes may start now.
         assert_eq!(next_window(at(3, 30), 120, 360), at(3, 30));
         // Before it: today's start.
