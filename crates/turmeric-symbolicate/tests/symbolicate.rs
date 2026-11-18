@@ -348,9 +348,8 @@ async fn batch_budget_bounds_resolved_output_for_a_near_cap_source() {
     // A source that fits charges raw plus escaped bytes, then the next frame
     // spends the rest; retained output is still at most the cap.
     let fit_source = "a".repeat(MAX_SYMBOLICATED_BYTES_PER_BATCH / 2 - 64);
-    let fit_body = format!(
-        r#"{{"version":3,"sources":["{fit_source}"],"names":[],"mappings":"AAAA"}}"#
-    );
+    let fit_body =
+        format!(r#"{{"version":3,"sources":["{fit_source}"],"names":[],"mappings":"AAAA"}}"#);
     let mut fit_store = Store::default();
     fit_store.maps.insert(
         "sourcemaps/p/c/assets/app.js.map".into(),
