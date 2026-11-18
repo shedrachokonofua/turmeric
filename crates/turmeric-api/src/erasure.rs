@@ -6,8 +6,12 @@
 //! `person_distinct_id` FINAL and shreds every session key immediately, before
 //! `delete_after`. It then waits, still recorded at phase `events`, until that
 //! time. The next lease lightweight-deletes event, network, error and vital
-//! rows, drops persisted successful query results for the project, and expires
-//! the identity mappings under the same project lock the identity writer uses.
+//! rows and lists any identity linked since. The identity finalization
+//! rechecks the closure under the writer's project lock, adds every newly
+//! linked id, and only removes the mappings once a pass has shredded and
+//! deleted for that grown set. A link committed between passes is therefore
+//! handled in the same request instead of losing its events and replay with
+//! its mapping.
 //!
 //! A lost lease or a restart resumes from the recorded phase. The lease after
 //! the window resolves again, so a link added while the request waited is
@@ -37,6 +41,13 @@ pub const POLL_INTERVAL: Duration = Duration::from_secs(2);
 /// ClickHouse `max_query_size` headroom: one IN list of this many bound ids.
 const IDS_PER_QUERY: usize = 256;
 
+/// Test rendezvous between the row deletes and the identity finalization
+/// recheck. Production never sets it.
+pub struct FinalizeGate {
+    pub reached: std::sync::Arc<tokio::sync::Barrier>,
+    pub proceed: std::sync::Arc<tokio::sync::Barrier>,
+}
+
 /// What one API process needs to run erasures.
 pub struct Runner {
     control: Control,
@@ -47,6 +58,7 @@ pub struct Runner {
     nats: Option<async_nats::Client>,
     owner: String,
     lease_ttl: Duration,
+    finalize_gate: Option<FinalizeGate>,
 }
 
 #[derive(Row, Deserialize)]
@@ -75,7 +87,16 @@ impl Runner {
             nats,
             owner: owner.into(),
             lease_ttl,
+            finalize_gate: None,
         }
+    }
+
+    /// Pauses after the row deletes, before the identity finalization recheck.
+    /// The service test uses it to link a new distinct id deterministically in
+    /// the gap the recheck must close.
+    pub fn with_finalize_gate(mut self, gate: FinalizeGate) -> Self {
+        self.finalize_gate = Some(gate);
+        self
     }
 
     /// Claim and run until `shutdown` resolves. A lease held at shutdown is
@@ -180,10 +201,20 @@ impl Runner {
             return Ok(());
         }
         // Resolve again and shred anything added during the wait, then delete.
-        // Identity erasure takes the project lock itself.
         self.resolve_and_shred(lease, ch).await?;
         self.delete_rows(lease, ch).await?;
-        self.erase_identity(lease, ch).await?;
+        if let Some(gate) = &self.finalize_gate {
+            gate.reached.wait().await;
+            gate.proceed.wait().await;
+        }
+        // The identity write lock serializes `$identify`. Recheck under it:
+        // an id linked after the deletes above must have its rows and replay
+        // erased before its mapping is removed, and an id linked while that
+        // erase runs must be caught by the next pass.
+        while self.link_and_erase_identity(lease, ch).await? {
+            self.locked_pass(lease, ch).await?;
+            self.delete_rows(lease, ch).await?;
+        }
         self.invalidate_results(lease).await?;
         self.control.complete_erasure(lease, &lease.counts).await?;
         Ok(())
@@ -282,9 +313,9 @@ impl Runner {
         lease.phase = ErasurePhase::Identity;
         Ok(())
     }
-    /// Deletes the table and returns how many rows this request removed. A
-    /// recount of zero keeps `stored`: the previous attempt already deleted
-    /// them and checkpointed that count.
+    /// Adds the rows this pass removed to the stored count. A resumed pass
+    /// over rows already deleted removes zero, so the stored count is kept;
+    /// a pass that grew the linked set adds its rows.
     async fn delete_counted(
         &self,
         table: &str,
@@ -293,7 +324,7 @@ impl Runner {
         stored: u64,
     ) -> anyhow::Result<u64> {
         let removed = self.delete_table(table, project, ids).await?;
-        Ok(removed.max(stored))
+        Ok(stored.saturating_add(removed))
     }
     /// Removes the session aggregate for the shredded sessions. It is a
     /// separate table, so deleting the source rows does not retract it, and
@@ -371,25 +402,59 @@ impl Runner {
         Ok(())
     }
 
-    async fn erase_identity(&self, lease: &mut ErasureLease, ch: &str) -> anyhow::Result<()> {
-        if lease.counts.identity > 0 {
-            return Ok(());
-        }
+    /// One identity pass under the writer's project lock.
+    ///
+    /// A live mapping linked since the last pass is added to `resolved_ids`
+    /// and its sessions are listed; `true` tells the caller to shred and
+    /// delete for the grown set before the next pass. With nothing new, the
+    /// mappings are removed under the same lock, so an `$identify` cannot
+    /// commit between the recheck and the removal.
+    async fn link_and_erase_identity(
+        &self,
+        lease: &mut ErasureLease,
+        ch: &str,
+    ) -> anyhow::Result<bool> {
+        let seeds = if lease.resolved_ids.is_empty() {
+            vec![lease.subject.clone()]
+        } else {
+            lease.resolved_ids.clone()
+        };
         let mut tx = self.control.pool().begin().await?;
         turmeric_store::identity::lock_project(&mut tx, ch).await?;
-        // Re-read under the lock. A mapping committed after the first resolve
-        // is expired here; one committed after this insert waits for the lock
-        // and then sees the expired rows, so the guards refuse to resurrect a
-        // distinct id that is already a person or an alias of one. Expiring
-        // the row is what makes it invisible.
-        let live =
-            turmeric_store::identity::linked_distinct_ids(&self.writer, ch, &lease.resolved_ids)
+        let linked = turmeric_store::identity::linked_distinct_ids(&self.writer, ch, &seeds).await?;
+        let new_ids: Vec<String> = linked
+            .iter()
+            .filter(|id| !lease.resolved_ids.contains(id))
+            .cloned()
+            .collect();
+        if !new_ids.is_empty() {
+            let found = self.sessions(ch, &new_ids).await?;
+            lease.resolved_ids.extend(new_ids);
+            lease.counts.distinct_ids =
+                u32::try_from(lease.resolved_ids.len()).unwrap_or(u32::MAX);
+            for session in found {
+                if !lease.session_ids.contains(&session) {
+                    lease.session_ids.push(session);
+                }
+            }
+            lease.counts.sessions = u32::try_from(lease.session_ids.len()).unwrap_or(u32::MAX);
+            self.control
+                .save_erasure_progress(
+                    lease,
+                    ErasurePhase::Identity,
+                    &lease.resolved_ids,
+                    &lease.session_ids,
+                    &lease.counts,
+                )
                 .await?;
-        let expired = turmeric_store::identity::erase_mappings(&self.writer, ch, &live).await?;
+            tx.commit().await?;
+            return Ok(true);
+        }
+        let removed = turmeric_store::identity::erase_mappings(&self.writer, ch, &linked).await?;
         tx.commit().await?;
-        lease.counts.identity = expired;
+        lease.counts.identity = lease.counts.identity.saturating_add(removed);
         self.checkpoint(lease).await?;
-        Ok(())
+        Ok(false)
     }
 
     async fn sessions(&self, project: &str, ids: &[String]) -> anyhow::Result<Vec<String>> {

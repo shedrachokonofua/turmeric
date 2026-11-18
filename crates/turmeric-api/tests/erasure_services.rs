@@ -617,12 +617,18 @@ async fn erasure_removes_one_project_and_resumes() {
         .execute(control.pool())
         .await
         .unwrap();
+    let reached = Arc::new(tokio::sync::Barrier::new(2));
+    let proceed = Arc::new(tokio::sync::Barrier::new(2));
     let runner = turmeric_api::erasure_runner(
         control.clone(),
         ch.clone(),
         Some(storage.clone()),
         format!("erasure-resume-{id}"),
-    );
+    )
+    .with_finalize_gate(turmeric_api::erasure::FinalizeGate {
+        reached: reached.clone(),
+        proceed: proceed.clone(),
+    });
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let handle = tokio::spawn(async move {
         runner
@@ -631,6 +637,35 @@ async fn erasure_removes_one_project_and_resumes() {
             })
             .await;
     });
+
+    // The blocker: an `$identify` links a new anonymous id with pre-existing
+    // events and a replay after the initial resolution and row deletes. The
+    // finalization recheck must erase that data and the new replay key before
+    // it removes the mapping.
+    reached.wait().await;
+    let late = format!("late-{}", Uuid::new_v4().simple());
+    let late_session = format!("sess-{}", Uuid::new_v4().simple());
+    insert_event(&ch, &a.ch, &late, &late_session).await;
+    map_identity(&ch, &a.ch, &late, person).await;
+    let late_open = replay::open_session(&storage, &a.ch, &late_session, &active, &lookup)
+        .await
+        .unwrap();
+    let SessionKey::Open { dek: late_dek, .. } = late_open else {
+        panic!("late session did not open");
+    };
+    let late_key = chunk_key(&a.ch, &late_session, 0, "chunk").unwrap();
+    let late_sealed = turmeric_protocol::replay::seal_chunk(&late_dek, &late_key, b"late").unwrap();
+    storage
+        .put(&late_key, bytes::Bytes::from(late_sealed), None)
+        .await
+        .unwrap();
+    assert!(
+        replay::load_chunk(&storage, &a.ch, &late_session, "00000000-chunk", &lookup)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    proceed.wait().await;
     let mut done = None;
     for _ in 0..80 {
         let (_, body) = send(
@@ -673,6 +708,19 @@ async fn erasure_removes_one_project_and_resumes() {
     assert_eq!(count(&ch, "turmeric.vitals", &a.ch, person).await, 0);
     assert_eq!(live_mappings(&ch, &a.ch, person).await, 0);
     assert_eq!(session_rows(&ch, &a.ch, &session).await, 0);
+    // The id linked after the first delete lost its events, session and
+    // replay key in the same request, not just its mapping.
+    assert_eq!(count(&ch, "turmeric.events", &a.ch, &late).await, 0);
+    assert_eq!(session_rows(&ch, &a.ch, &late_session).await, 0);
+    let late_loaded =
+        replay::load_chunk(&storage, &a.ch, &late_session, "00000000-chunk", &lookup).await;
+    assert!(
+        matches!(
+            late_loaded,
+            Err(turmeric_objects::replay::ReplayError::Crypto(_))
+        ),
+        "late replay still readable: {late_loaded:?}"
+    );
     // Project B keeps the shared distinct id, its session and its mapping.
     assert_eq!(count(&ch, "turmeric.events", &b.ch, anon).await, 1);
     assert_eq!(session_rows(&ch, &b.ch, &session).await, 1);

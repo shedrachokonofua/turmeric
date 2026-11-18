@@ -1237,10 +1237,18 @@ provisioning after migration, as for every new protected table.
   deleted in the same phase: it keeps the distinct id and the entry and exit
   URLs, and deleting the source rows does not retract it.
   Identity mappings are removed last, still under that project lock, by the
-  same synchronous lightweight `DELETE`. An expiring insert does not work:
-  the table TTL drops a row whose `expire_at` is already past when it is
-  inserted, so the old version would stay. A concurrent `$identify` waits on
-  the lock and then reads the deleted rows.
+  same synchronous lightweight `DELETE`. Before that removal the runner
+  rechecks the closure under the same lock: every id linked since the row
+  deletes is added to the stored set, its sessions are shredded and its rows
+  deleted, and then the recheck repeats. Only a pass that finds nothing new
+  removes the mappings, while still holding the lock, so an `$identify`
+  cannot slip between the recheck and the removal. An expiring insert does
+  not work: the table TTL drops a row whose `expire_at` is already past when
+  it is inserted, so the old version would stay. A concurrent `$identify`
+  waits on the lock and then reads the deleted rows. The service test
+  interleaves an identify with existing events and a replay between the row
+  deletes and the finalization recheck, and asserts that both the data and
+  the mapping are gone.
 
   `delete_after` is the next off-peak window, computed in UTC. The API role
   uses 02:00–06:00, end exclusive (`AppState.erasure_start` / `erasure_end`,
