@@ -2289,9 +2289,11 @@ no native surface yet; a native descriptor never weakens or widens it.
   mandatory row views are not enforced on this route yet: the revision-bound
   mounted restricted-reader capability, which carries a principal's effective
   assignment and its ready native surface, has not landed. This route does not
-  rewrite SQL to imitate it and must not run a subject with an effective
-  assignment through the general project reader; it consumes that capability
-  instead once it exists. Grafana has no Turmeric datasource plugin: add a
+  rewrite SQL to imitate it. A member or service account with any effective
+  assignment gets a 503 problem titled `Restricted SQL unavailable` instead of
+  the general project reader, and the check runs per request so a token issued
+  before the assignment is covered. The route consumes that capability instead
+  once it exists. Grafana has no Turmeric datasource plugin: add a
   datasource whose user is `turmeric_ro_<ch_project_id>`, whose password is the
   value aether mounted for that project, and whose database is `turmeric`. That
   is the same user and the same profile; the HTTP route is not required.

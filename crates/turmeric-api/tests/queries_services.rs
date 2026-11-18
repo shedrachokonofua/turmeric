@@ -22,7 +22,7 @@ use turmeric_chaccess::{ReaderFactory, ReaderManifest};
 use turmeric_control::{
     Actor, Control, NewApiToken, NewProject, NewQueryJob, Project, ProjectSettings, Role, Scope,
 };
-use turmeric_query::{CompileContext, Insight, compile_resolved};
+use turmeric_query::{AccessSubject, CompileContext, Insight, compile_resolved};
 use uuid::Uuid;
 
 /// Provisioning rewrites the shared reader profile, so tests take this lock.
@@ -1022,6 +1022,84 @@ async fn raw_sql_runs_as_the_project_reader() {
         still.json()["rows"][0]["n"],
         3,
         "the refused insert wrote nothing"
+    );
+
+    // Assignment is live: a token issued before it cannot keep the earlier
+    // unrestricted access. Until the restricted capability lands, the route
+    // refuses rather than running the general project reader.
+    let member = world
+        .control
+        .add_member(
+            a.org,
+            &format!("sql-{}", Uuid::new_v4().simple()),
+            "sql@example.test",
+            Role::Owner,
+            &Actor::Platform,
+        )
+        .await
+        .expect("member");
+    let member_token = world
+        .control
+        .create_api_token(
+            NewApiToken {
+                org: a.org,
+                actor: Actor::Member(member.id),
+                scopes: Scope::ALL.to_vec(),
+                project: Some(a.id),
+                min_role: Role::Owner,
+                expires_at: None,
+            },
+            &Actor::Platform,
+        )
+        .await
+        .expect("member token")
+        .plaintext;
+    let before = send(
+        server.addr,
+        "POST",
+        &sql_path(&a),
+        Some(&member_token),
+        r#"{"sql":"SELECT 1 AS n"}"#,
+    )
+    .await;
+    assert_eq!(before.status, 200, "{}", before.text());
+    let policy = world
+        .control
+        .create_access_policy(
+            a.id,
+            json!({
+                "version": 1,
+                "hidden_columns": ["events.release"],
+                "hidden_keys": [],
+                "data_view": []
+            }),
+            &Actor::Platform,
+        )
+        .await
+        .expect("policy");
+    world
+        .control
+        .assign_access_policy(
+            a.id,
+            AccessSubject::Member(member.id),
+            policy.id,
+            &Actor::Platform,
+        )
+        .await
+        .expect("assign");
+    let after = send(
+        server.addr,
+        "POST",
+        &sql_path(&a),
+        Some(&member_token),
+        r#"{"sql":"SELECT 1 AS n"}"#,
+    )
+    .await;
+    assert_eq!(after.status, 503, "{}", after.text());
+    assert_eq!(after.json()["title"], "Restricted SQL unavailable");
+    assert_eq!(
+        after.header("content-type").as_deref(),
+        Some("application/problem+json")
     );
 
     // The stored §8.1 property columns are part of the raw table surface

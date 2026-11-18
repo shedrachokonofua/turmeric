@@ -8,11 +8,12 @@
 //! come back as RFC 9457 problems whose detail quotes neither the statement
 //! nor the ClickHouse exception text.
 //!
-//! Property-level restrictions and mandatory row views are not applied here.
-//! There is no restricted-reader contract to consume yet, and rewriting the
-//! statement to hide columns would not cover raw JSON, derived tables or
-//! materialized views. Until that contract lands, this route keeps the
-//! general project reader and does not pretend the result is column-masked.
+//! A member or service account with any policy assignment is refused until
+//! the revision-bound restricted-reader capability lands. The general project
+//! reader would expose hidden columns, raw JSON and rows outside mandatory
+//! views, and rewriting the statement would not cover derived or materialized
+//! paths. Platform tokens have no assignment subject. Once that capability
+//! exists this route consumes it instead of the general project reader.
 
 use std::sync::LazyLock;
 use std::time::Instant;
@@ -70,6 +71,23 @@ async fn execute(
         .control
         .resolve_project(project_id, &principal, Role::Viewer, Scope::SqlRead)
         .await?;
+    // A member or service account with any policy assignment must never run
+    // the general project reader: it would expose hidden columns, raw JSON and
+    // rows outside the mandatory views. The revision-bound restricted
+    // capability (mounted restricted credentials plus live authority) has not
+    // landed, so refuse instead of widening the principal's access. The check
+    // runs per request, so assigning a policy also closes a token issued
+    // before the assignment. A platform token has no assignment subject
+    // (spec §10), so it cannot be restricted.
+    if principal.actor.access_subject().is_some() {
+        let access = state
+            .control
+            .resolve_effective_access(&principal, project.id)
+            .await?;
+        if !matches!(access.scope, turmeric_query::EffectiveScope::Unrestricted) {
+            return Err(Problem::restricted_unavailable());
+        }
+    }
     let statement = statement(&body)?;
     let reader = state.project_reader(&project.ch_project_id)?;
     let started = Instant::now();

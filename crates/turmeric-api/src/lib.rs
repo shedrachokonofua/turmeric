@@ -297,6 +297,16 @@ impl Problem {
         }
     }
 
+    /// A restricted principal on a route that needs the native restricted
+    /// read surface. Distinct from a control-plane outage.
+    pub fn restricted_unavailable() -> Self {
+        Self {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            title: "Restricted SQL unavailable",
+            detail: "this deployment has no published restricted read surface".into(),
+        }
+    }
+
     pub fn unavailable() -> Self {
         Self {
             status: StatusCode::SERVICE_UNAVAILABLE,
