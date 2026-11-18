@@ -58,6 +58,7 @@ This report is the item's central deliverable. Findings are fixed in this MR, sp
 - Preconditions: a captured same-origin form/text body, error message or replay text containing a PAN next to an expiry, CVV, leading group or a second card.
 - Fix: both floors walk runs of digits, treat space/tab/`+`/`-`/`%20` as separators, and redact **every** non-overlapping 13-19 digit window of whole runs that passes Luhn, longest first. `%20` is one alternative, so its `2` and `0` are never digits. The SDK scan is a linear single pass; it no longer runs a counted regex over 150 KB bodies.
 - Regression: `cargo test -p turmeric-protocol --test redaction` 8/8 (`a_card_beside_another_digit_group_is_redacted`, `every_card_in_a_run_is_redacted`, plus the shared vectors); the SDK suite covers both cards and idempotency.
+- Performance: the SDK scan is one pass and builds one digit string per group, not one substring per window. A 150 KiB body of `a` takes about 37 ms, the adversarial `1 ` body about 176 ms, and the body test that timed out at 139 s completes in under a second.
 
 ### A-03 — encoded delimiters in the text floor (low)
 
