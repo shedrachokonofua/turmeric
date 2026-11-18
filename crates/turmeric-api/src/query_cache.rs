@@ -7,8 +7,9 @@
 //! returns the stored JSON and does not compile or execute. A result larger
 //! than the job cap is not admitted. The key is [`turmeric_query::cache_key`],
 //! which carries the committed data marks, so a late event or a mapping
-//! write moves it. The same key is the `query_cache_tag` of the ClickHouse
-//! query cache, whose entries another API process with an empty map reuses.
+//! write moves it. Cross-process reuse through the ClickHouse query cache is
+//! required by §11 but not available on the shipped reader; docs/spec.md
+//! records the observed failure.
 
 use std::collections::HashMap;
 use std::sync::Mutex;

@@ -40,14 +40,11 @@ pub struct DefinitionVersions {
     pub lookup_tables: BTreeMap<String, u64>,
 }
 
-/// The identity of one cached result. `digest` is what a map stores; `tag` is
-/// the same digest in the form ClickHouse accepts as `query_cache_tag`.
+/// The identity of one cached result. `digest` is what a map stores.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CacheKey {
     /// SHA-256 hex of the canonical document.
     pub digest: String,
-    /// `digest` with a `t` prefix, safe as a ClickHouse settings string.
-    pub tag: String,
 }
 /// The project's durable data generations (`project_data_marks`). A late or
 /// offline event advances `events` even when it is older than every stored
@@ -114,8 +111,7 @@ pub fn cache_key(
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
-    let tag = format!("t{digest}");
-    CacheKey { digest, tag }
+    CacheKey { digest }
 }
 /// An authority with no assignments, for tests that are not about access.
 /// Its id is not a resolved digest: a real admission uses the authority

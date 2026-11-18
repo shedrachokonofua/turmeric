@@ -42,14 +42,6 @@ pub enum QueryResult {
     Lifecycle(LifecycleResult),
 }
 
-/// How long ClickHouse keeps one tagged query-cache entry, pinned in the
-/// `turmeric_ro` profile. Long enough that a second API process reuses a
-/// result the first one's in-process map does not hold; short enough that a
-/// definition mirror poll, a dictionary refresh or an event expiry is not
-/// served past it. A committed data mark changes the tag instead of waiting
-/// for this.
-pub const QUERY_CACHE_TTL_SECS: u64 = 60;
-
 /// A compiled insight's result and the rows ClickHouse read to produce it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Measured {
@@ -87,7 +79,7 @@ impl Compiled {
         &self,
         reader: &clickhouse::Client,
     ) -> Result<QueryResult, clickhouse::error::Error> {
-        self.execute_measured(reader, None, None, None, None, None)
+        self.execute_measured(reader, None, None, None, None)
             .await
             .map(|measured| measured.result)
     }
@@ -115,11 +107,7 @@ impl Compiled {
     /// cohort are reserved before their next bucket or value is stored. The
     /// same charge stops the row read, so the tree never holds the piece that
     /// crossed the cap. `None` is the direct compiler path: no extra limit.
-    ///
-    /// `cache_tag`, when set, enables the ClickHouse query cache for the
-    /// insight statement with the canonical key as `query_cache_tag`. It is a
-    /// separate input from `budget`: the profile pins the TTL, forbids
-    /// cross-user sharing and admits only the on/off setting and the tag.
+
     pub async fn execute_measured(
         &self,
         reader: &clickhouse::Client,
@@ -127,7 +115,6 @@ impl Compiled {
         max_execution_time: Option<u64>,
         lease_not_after: Option<chrono::DateTime<chrono::Utc>>,
         budget: Option<ResultBudget>,
-        cache_tag: Option<&str>,
     ) -> Result<Measured, clickhouse::error::Error> {
         let mut reader = reader.clone();
         if let Some(query_id) = query_id {
@@ -136,11 +123,7 @@ impl Compiled {
         if let Some(seconds) = max_execution_time {
             reader = reader.with_setting("max_execution_time", seconds.to_string());
         }
-        if let Some(tag) = cache_tag {
-            reader = reader
-                .with_setting("use_query_cache", "1")
-                .with_setting("query_cache_tag", tag);
-        }
+
         let (result, read_rows) = match self {
             Self::Trends(compiled) => {
                 let (result, read_rows) =

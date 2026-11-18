@@ -84,7 +84,7 @@ pub use cache_key::{
 pub use compile::{
     BreakdownDimension, Bucket, Compiled, CompiledFunnels, CompiledLifecycle, CompiledRetention,
     CompiledStickiness, CompiledTrends, FunnelStepResult, FunnelTiming, FunnelsResult,
-    LifecycleInterval, LifecycleResult, Measured, QUERY_CACHE_TTL_SECS, QueryResult,
+    LifecycleInterval, LifecycleResult, Measured, QueryResult,
     RetentionCohort, RetentionResult, RetentionValue, SeriesResult, StickinessBucket,
     StickinessResult, TrendsResult, compile, compile_with,
 };

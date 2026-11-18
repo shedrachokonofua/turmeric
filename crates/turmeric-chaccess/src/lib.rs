@@ -107,11 +107,6 @@ pub const MAX_MEMORY_USAGE_BYTES: u64 = 10_000_000_000;
 pub const MAX_ROWS_TO_READ: u64 = 1_000_000_000;
 /// `max_result_rows` in the `turmeric_ro` profile.
 pub const MAX_RESULT_ROWS: u64 = 10_000_000;
-/// `query_cache_ttl` (seconds) in the `turmeric_ro` profile. Matches
-/// `turmeric_query::QUERY_CACHE_TTL_SECS`: long enough that a second API
-/// process reuses an entry the first stored, short enough that a definition
-/// mirror poll, a dictionary refresh or an event expiry is not served past it.
-pub const QUERY_CACHE_TTL_SECS: u64 = 60;
 /// Quota window: one hour, in seconds.
 pub const QUOTA_INTERVAL_SECS: u64 = 3_600;
 /// Maximum `read_rows` per quota interval.
@@ -279,27 +274,14 @@ async fn turmeric_tables(admin: &Client) -> Result<Vec<String>> {
 /// memory and row caps, overflow throws, and the ClickHouse query cache.
 /// Idempotent: `IF NOT EXISTS` creates, then `ALTER` re-applies the exact
 /// definition so drift is corrected.
-///
-/// `readonly = 1` is fixed, and a per-query setting change is refused unless
-/// the profile declares it `CHANGEABLE_IN_READONLY`. The two the query cache
-/// needs are declared that way: `use_query_cache` (on/off) and
-/// `query_cache_tag` (the canonical key). The TTL is pinned here, and
-/// `query_cache_share_between_users` stays 0 and is not changeable, so a
-/// reader cannot enable cross-user reuse. Grants are unchanged: the cache
-/// write is ClickHouse's own, not a table grant.
 pub(crate) async fn ensure_profile(admin: &Client) -> Result<()> {
     let profile_ddl = format!(
         "readonly = 1, \
-         use_query_cache = 0 CHANGEABLE_IN_READONLY, \
-         query_cache_tag = '' CHANGEABLE_IN_READONLY, \
-         query_cache_ttl = {}, \
-         query_cache_share_between_users = 0, \
          max_execution_time = {MAX_EXECUTION_TIME_SECS}, \
          max_memory_usage = {MAX_MEMORY_USAGE_BYTES}, \
          max_rows_to_read = {MAX_ROWS_TO_READ}, \
          max_result_rows = {MAX_RESULT_ROWS}, \
-         result_overflow_mode = 'throw'",
-        QUERY_CACHE_TTL_SECS
+         result_overflow_mode = 'throw'"
     );
     for statement in [
         format!("CREATE SETTINGS PROFILE IF NOT EXISTS {PROFILE} SETTINGS {profile_ddl}"),

@@ -425,14 +425,12 @@ impl Runner {
             }
             _ => None,
         };
-        let cache_tag = cache_key.as_ref().map(|key| key.tag.clone());
         let executed = compiled.execute_measured(
             &reader,
             Some(query_id.as_str()),
             None,
             Some(lease.expires_at),
             Some(ResultBudget::job()),
-            cache_tag.as_deref(),
         );
         tokio::pin!(executed);
         let mut renew_at = tokio::time::interval(heartbeat(self.lease_ttl));

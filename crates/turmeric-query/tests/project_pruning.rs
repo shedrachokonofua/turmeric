@@ -454,7 +454,7 @@ async fn execute_cold(
         .await
         .expect("drops the query-condition cache");
     compiled
-        .execute_measured(reader, None, None, None, None, None)
+        .execute_measured(reader, None, None, None, None)
         .await
         .expect("executes the insight")
 }

@@ -1754,28 +1754,25 @@ no native surface yet; a native descriptor never weakens or widens it.
   reader client from `ReaderFactory` and returns the result only. It sends
   the statement with the reader's own settings and no query cache.
   `Compiled::execute_measured(reader, query_id, max_execution_time,
-  lease_not_after, budget, cache_tag)` is the same call and also returns the
-  insight query's `read_rows`. `query_id` is the attempt's stable ClickHouse
-  id, or absent for a direct execution; `max_execution_time` is the
-  server-side cap in seconds, or absent to leave the reader profile's own
-  cap. Both are client settings, applied before the kind-specific query, so a
-  caller does not match on kind to set them. `lease_not_after` is the
-  attempt's lease deadline: set, it wraps the statement in the start guard
-  (§11, "Query execution") and subtracts the guard's own row from the count;
-  absent, the statement is sent as `execute` sends it. `budget`, when set, is
-  the compact JSON cap of the `QueryResult`. Every kind charges that JSON as
-  it appends a series, step, cohort, bucket or interval, including the
-  sampling object and counts scaled after the read, and drops the piece that
-  does not fit. A trends series and a retention cohort are reserved as their
-  compact JSON before the series, cohort or next bucket or value is stored,
-  and that reservation is replaced by the finished element's charge. The read
-  stops, so the tree never holds the oversized piece. A dimension repeated on
-  every input row is stored once, inside the series or step, and is reserved
-  with that piece. `None` is the direct compiler path and adds no limit. The
-  API runner passes the 1 MiB job cap (`ResultBudget::job`). `cache_tag`, when
-  set, enables the ClickHouse query cache for the insight statement with the
-  canonical key as `query_cache_tag`; the profile pins the TTL and forbids
-  cross-user sharing, and the runner passes the canonical key's tag.
+  lease_not_after, budget)` is the same call and also returns the insight
+  query's `read_rows`. `query_id` is the attempt's stable ClickHouse id, or
+  absent for a direct execution; `max_execution_time` is the server-side cap
+  in seconds, or absent to leave the reader profile's own cap. Both are client
+  settings, applied before the kind-specific query, so a caller does not
+  match on kind to set them. `lease_not_after` is the attempt's lease
+  deadline: set, it wraps the statement in the start guard (§11, "Query
+  execution") and subtracts the guard's own row from the count; absent, the
+  statement is sent as `execute` sends it. `budget`, when set, is the compact
+  JSON cap of the `QueryResult`. Every kind charges that JSON as it appends a
+  series, step, cohort, bucket or interval, including the sampling object and
+  counts scaled after the read, and drops the piece that does not fit. A
+  trends series and a retention cohort are reserved as their compact JSON
+  before the series, cohort or next bucket or value is stored, and that
+  reservation is replaced by the finished element's charge. The read stops,
+  so the tree never holds the oversized piece. A dimension repeated on every
+  input row is stored once, inside the series or step, and is reserved with
+  that piece. `None` is the direct compiler path and adds no limit. The API
+  runner passes the 1 MiB job cap (`ResultBudget::job`).
   A local refusal is `is_result_too_large` and the runner records
   `result_too_large` (HTTP 422). It is not matched from ClickHouse's error
   text. The completion call still refuses a stored success over 1 MiB or
@@ -2203,26 +2200,22 @@ no native surface yet; a native descriptor never weakens or widens it.
 - **Query result cache** (M5-14). A repeated insight is answered from the
   API process's in-process cache when the canonical key matches, and that
   answer does not compile and does not contact ClickHouse. A miss still runs
-  through the query job, and the same key is a `query_cache_tag` on the
-  ClickHouse statement, so a second API process with an empty map reuses
-  that entry for `QUERY_CACHE_TTL_SECS` (60). The reader profile keeps
-  `readonly = 1` and declares only `use_query_cache` and `query_cache_tag`
-  `CHANGEABLE_IN_READONLY`; `query_cache_ttl` is pinned there and
-  `query_cache_share_between_users` is 0 and not changeable, so the reader
-  cannot enable cross-user reuse and no grant is widened. The insight
-  statement is the guarded one: its text carries the attempt's lease
-  deadline, so a native entry is only reused for an attempt with the same
-  statement text. Whether the tag alone can key the entry on the shipped
-  26.6 is what the native-cache service test measures; the tag is the
-  canonical key and never carries client input.
-  The canonical key is `turmeric_query::cache_key`: SHA-256 of the compact
-  JSON of compiler version (`COMPILER_VERSION`, currently 1), the
-  control-plane project id, the project timezone, the access context, the
-  committed data marks, the validated insight, the versions of the
-  definitions the insight names, and, for a relative date range only, the
-  exact UTC instant the attempt compiled with. The compiled window ends at
-  that instant, so two submissions inside one unit do not share an entry.
-  An absolute range omits it.
+  through the query job. The canonical key is `turmeric_query::cache_key`:
+  SHA-256 of the compact JSON of compiler version (`COMPILER_VERSION`,
+  currently 1), the control-plane project id, the project timezone, the
+  access context, the committed data marks, the validated insight, the
+  versions of the definitions the insight names, and, for a relative date
+  range only, the exact UTC instant the attempt compiled with.
+  The ClickHouse query cache is required here for cross-process reuse and is
+  not available on the shipped deployment as it stands. With
+  `turmeric_ro` at `readonly = 1`, declaring only `use_query_cache` and
+  `query_cache_tag` `CHANGEABLE_IN_READONLY` in the profile, every insight
+  statement that carried `use_query_cache = 1` and a tag failed at execution
+  on the CI ClickHouse 26.6, including a plain `SELECT`, so no result was
+  produced; without the settings the same statements succeed. The
+  requirement is not narrowed: the cache stays in-process until the pinned
+  server combination is shown to support the tagged statement, and the
+  finding is filed for that decision.
   The insight is the validated document, so `sampling.factor` is the
   requested factor: two factors that round to the same `kept_slots` do not
   share an entry, because their `SamplingEstimate.requested_factor` differs.
