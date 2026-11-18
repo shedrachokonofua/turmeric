@@ -150,5 +150,5 @@ RUN cd /tmp/toolchain-check \
 
 # daimyo runs this image as uid 10001 with only /workspace writable: tools
 # must be readable/executable by any uid.
-RUN chmod -R a+rX /usr/local/rustup /usr/local/cargo /usr/local/go /usr/local/bun /ms-playwright \
+RUN chmod -R a+rX /usr/local/rustup /usr/local/cargo /usr/local/go /ms-playwright \
     /usr/lib/postgresql /usr/share/postgresql
