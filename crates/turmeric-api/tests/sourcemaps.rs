@@ -264,39 +264,39 @@ async fn minio_listing_pages_the_fixed_release_exactly_once() {
         storage.put(key, "foreign".into(), None).await.unwrap();
     }
 
-    let mut seen = Vec::new();
-    let mut cursor: Option<String> = None;
-    let mut pages = 0;
-    loop {
-        let mut uri = format!("{base}?limit=1000");
-        if let Some(cursor) = &cursor {
-            uri.push_str(&format!("&cursor={cursor}"));
-        }
-        let response = request(&app, "GET", &uri, &token, Body::empty()).await;
-        assert_eq!(response.status(), StatusCode::OK);
-        let body = json_body(response).await;
-        let maps = body["maps"].as_array().unwrap();
-        assert!(maps.len() <= 1000, "page {pages} exceeds the cap");
+    let seen = walk(&app, &base, &token, 1000, &mut |pages, len| {
+        assert!(len <= 1000, "page {pages} exceeds the cap");
         if pages == 0 {
-            assert_eq!(maps.len(), 1000, "the first page must fill the cap");
+            assert_eq!(len, 1000, "the first page must fill the cap");
         }
-        for entry in maps {
-            let path = entry["path"].as_str().unwrap();
-            assert!(!path.contains("foreign") && entry["size"] == 1, "{entry}");
-            seen.push(path.to_owned());
-        }
-        pages += 1;
-        assert!(pages <= 3, "listing did not reach the end of the release");
-        match body["next_cursor"].as_str() {
-            Some(next) => cursor = Some(next.to_owned()),
-            None => break,
-        }
-    }
-    assert_eq!(pages, 2, "1001 maps at the 1000 cap take two pages");
-    seen.sort();
+    })
+    .await;
+    assert_eq!(seen[0].len(), 1000);
+    assert_eq!(seen[1].len(), 1);
+    let mut flat: Vec<String> = seen.into_iter().flatten().collect();
+    flat.sort();
     let mut expected: Vec<String> = (0..1001).map(|index| format!("m/{index:04}.map")).collect();
     expected.sort();
-    assert_eq!(seen, expected, "pages must cover the release exactly once");
+    assert_eq!(flat, expected, "pages must cover the release exactly once");
+
+    let exact = format!("/api/v1/projects/{project}/releases/exact/sourcemaps");
+    let mut exact_keys = Vec::new();
+    for index in 0..200 {
+        let path = format!("m/{index:04}.map");
+        let key = sourcemap_key(&project, "exact", &path).unwrap();
+        storage.put(&key, "x".into(), None).await.unwrap();
+        exact_keys.push(key);
+    }
+    let seen = walk(&app, &exact, &token, 100, &mut |pages, len| {
+        assert_eq!(len, 100, "page {pages} of an exact multiple must be full");
+    })
+    .await;
+    assert_eq!(seen.len(), 2, "200 maps at the default limit take two pages");
+    let mut flat: Vec<String> = seen.into_iter().flatten().collect();
+    flat.sort();
+    let mut expected: Vec<String> = (0..200).map(|index| format!("m/{index:04}.map")).collect();
+    expected.sort();
+    assert_eq!(flat, expected, "an exactly full final page must not repeat");
 
     let first = request(
         &app,
@@ -398,11 +398,47 @@ async fn minio_listing_pages_the_fixed_release_exactly_once() {
         StatusCode::NOT_FOUND
     );
 
-    for key in keys {
+    for key in keys.into_iter().chain(exact_keys) {
         storage.delete(&key).await.unwrap();
     }
     storage.delete(&foreign_release).await.unwrap();
     storage.delete(&foreign_project).await.unwrap();
+}
+
+async fn walk(
+    app: &axum::Router,
+    base: &str,
+    token: &str,
+    limit: usize,
+    check: &mut dyn FnMut(usize, usize),
+) -> Vec<Vec<String>> {
+    let mut pages = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let mut uri = format!("{base}?limit={limit}");
+        if let Some(cursor) = &cursor {
+            uri.push_str(&format!("&cursor={cursor}"));
+        }
+        let response = request(app, "GET", &uri, token, Body::empty()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = json_body(response).await;
+        let maps = body["maps"].as_array().unwrap();
+        check(pages.len(), maps.len());
+        pages.push(
+            maps.iter()
+                .map(|entry| {
+                    let path = entry["path"].as_str().unwrap();
+                    assert!(!path.contains("foreign") && entry["size"] == 1, "{entry}");
+                    path.to_owned()
+                })
+                .collect(),
+        );
+        assert!(pages.len() <= 4, "listing did not reach the end");
+        match body["next_cursor"].as_str() {
+            Some(next) => cursor = Some(next.to_owned()),
+            None => return pages,
+        }
+    }
 }
 
 async fn token(
