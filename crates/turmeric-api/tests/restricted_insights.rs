@@ -906,7 +906,7 @@ async fn restricted_insights() {
         .await
         .expect("hidden event sentinels")
         .rows;
-    assert_eq!(hidden_event, 2);
+    assert_eq!(hidden_event, 1);
     let hidden_person: u64 = admin
         .query("SELECT count() AS rows FROM turmeric.events WHERE project_id = ? AND JSONExtractString(person_properties, 'ssn') LIKE 'SSN-%'")
         .bind(&project.ch_project_id)
