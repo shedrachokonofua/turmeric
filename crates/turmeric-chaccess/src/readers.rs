@@ -1375,7 +1375,10 @@ mod tests {
                 .set_project(&format!("p{index:03}"), &password)
                 .unwrap();
         }
-        assert!(byte_full.to_bytes().is_err(), "the document is over its byte limit");
+        assert!(
+            byte_full.to_bytes().is_err(),
+            "the document is over its byte limit"
+        );
         let error = byte_full
             .ensure_room_for_project("fresh")
             .expect_err("a new project cannot fit")
