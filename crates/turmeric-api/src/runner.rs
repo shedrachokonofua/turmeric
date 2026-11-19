@@ -31,6 +31,13 @@ use turmeric_query::{
 use turmeric_telemetry::Metrics;
 use uuid::Uuid;
 
+/// One attempt's trusted compiler/execution capability plus the restricted
+/// credential and effective access the runner re-checks before delivering.
+type AttemptRead = (
+    Box<dyn turmeric_query::ReadCapability + Send + Sync>,
+    Option<(turmeric_chaccess::ReadCapability, Option<EffectiveAccess>)>,
+);
+
 /// Lease length for an attempt. Renewal happens at half of this, so one
 /// missed heartbeat still leaves the lease valid.
 pub const DEFAULT_LEASE_TTL: Duration = Duration::from_secs(30);
@@ -341,10 +348,7 @@ impl Runner {
             ));
         };
         let project = details.project;
-        let (read, capability): (
-            Box<dyn turmeric_query::ReadCapability + Send + Sync>,
-            Option<(turmeric_chaccess::ReadCapability, Option<EffectiveAccess>)>,
-        ) = match reader_override {
+        let (read, capability): AttemptRead = match reader_override {
             Some(client) => (
                 Box::new(turmeric_query::ProjectReadCapability::new(
                     client,
