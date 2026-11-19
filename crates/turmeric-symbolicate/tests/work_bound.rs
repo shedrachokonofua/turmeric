@@ -267,6 +267,40 @@ async fn spent_batch_keeps_expired_cache_entries() {
     );
 }
 
+/// A successful reload replaces the expired entry; it must not stay in the LRU
+/// beside the new parse. A 2,000-frame batch of one cacheable key after expiry
+/// costs one fetch and one parse, and the cache holds one entry.
+#[tokio::test]
+async fn expired_entry_is_reloaded_once_per_batch() {
+    let body = map_with_tokens(1);
+    let mut store = CountingStore::new([("sourcemaps/p/a/assets/app.js.map", body.as_slice())]);
+    let mut symbolicator = Symbolicator::new(DEFAULT_CACHE_BYTES, Metrics::in_memory());
+    let stack = vec![frame("https://app.test/assets/app.js"); FRAMES];
+    let mut warm = SymbolicationBudget::new(MAX_SYMBOLICATED_BYTES_PER_BATCH);
+    run(&mut symbolicator, &mut store, "a", &stack, &mut warm).await;
+    assert_eq!(warm.fetches(), 1);
+    let one = symbolicator.cache_bytes();
+    assert!(one > 0);
+
+    tokio::time::sleep(turmeric_symbolicate::CACHE_MAX_AGE + Duration::from_millis(50)).await;
+
+    let mut budget = SymbolicationBudget::new(MAX_SYMBOLICATED_BYTES_PER_BATCH);
+    let result = run(&mut symbolicator, &mut store, "a", &stack, &mut budget).await;
+    assert_eq!(budget.fetches(), 1);
+    assert_eq!(budget.parses(), 1);
+    assert!(
+        result
+            .frames
+            .iter()
+            .all(|frame| frame.original.is_some())
+    );
+    assert_eq!(
+        symbolicator.cache_bytes(),
+        one,
+        "the reload replaces the expired entry instead of duplicating it"
+    );
+}
+
 fn repeat_join(item: &str, count: usize, separator: &str) -> String {
     let mut out = String::with_capacity(count * (item.len() + separator.len()));
     for index in 0..count {

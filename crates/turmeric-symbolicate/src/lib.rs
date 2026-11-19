@@ -568,6 +568,7 @@ impl Symbolicator {
             self.used -= entry.bytes;
             entry
         });
+        let mut expired = None;
         if let Some(entry) = cached {
             #[allow(clippy::collapsible_if)]
             if entry.loaded_at.elapsed() < CACHE_MAX_AGE {
@@ -576,10 +577,7 @@ impl Symbolicator {
                 self.insert_cached(entry);
                 return original;
             }
-            // Expired entries fall through to a reload, but the cap may refuse
-            // that reload. Reinsert first: this cache is process-wide, and a
-            // cap-spent frame must not drop another tenant's still-valid map.
-            self.insert_cached(entry);
+            expired = Some(entry);
         }
         if budget
             .uncached
@@ -606,9 +604,16 @@ impl Symbolicator {
         if budget.fetches >= MAX_MAP_FETCHES_PER_BATCH || budget.parses >= MAX_MAP_PARSES_PER_BATCH
         {
             self.metrics.record_symbolication_cache(false);
+            // A cap-spent frame must not drop another tenant's expired map.
+            if let Some(entry) = expired {
+                self.insert_cached(entry);
+            }
             return Err(Reason::WorkExhausted);
         }
         self.metrics.record_symbolication_cache(false);
+        // The reload below replaces the expired entry. Leaving it in the LRU
+        // would add a duplicate key that is found first and reloads again.
+        expired = None;
         let loaded_at = Instant::now();
         budget.fetches += 1;
         if let Err(reason) = artifacts.load_map(&key, MAX_MAP_BYTES).await {
