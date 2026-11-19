@@ -213,6 +213,57 @@ async fn missing_map_is_fetched_once() {
     }
 }
 
+/// A cap-spent frame that names an expired cached map must not remove that
+/// entry from the process-wide cache. The next batch still finds it and
+/// reloads it, so one tenant's capped batch cannot force another tenant's
+/// map to be fetched and parsed again.
+#[tokio::test]
+async fn spent_batch_keeps_expired_cache_entries() {
+    let small = map_with_tokens(1);
+    let large = map_with_tokens(MAX_MAP_TOKENS);
+    let mut store = CountingStore::new([
+        ("sourcemaps/p/a/assets/app.js.map", small.as_slice()),
+        ("sourcemaps/p/a/assets/one.js.map", large.as_slice()),
+        ("sourcemaps/p/a/assets/two.js.map", large.as_slice()),
+    ]);
+    let mut symbolicator = Symbolicator::new(DEFAULT_CACHE_BYTES, Metrics::in_memory());
+    let mut first = SymbolicationBudget::new(MAX_SYMBOLICATED_BYTES_PER_BATCH);
+    let cached = frame("https://app.test/assets/app.js");
+    run(
+        &mut symbolicator,
+        &mut store,
+        "a",
+        std::slice::from_ref(&cached),
+        &mut first,
+    )
+    .await;
+    assert_eq!(store.fetches.get(), 1);
+    let retained = symbolicator.cache_bytes();
+    assert!(retained > 0);
+
+    tokio::time::sleep(turmeric_symbolicate::CACHE_MAX_AGE + Duration::from_millis(50)).await;
+
+    let mut second = SymbolicationBudget::new(MAX_SYMBOLICATED_BYTES_PER_BATCH);
+    let mut stack: Vec<_> = (0..MAX_MAP_FETCHES_PER_BATCH)
+        .map(|index| {
+            frame(&format!(
+                "https://app.test/assets/{}.js",
+                if index % 2 == 0 { "one" } else { "two" }
+            ))
+        })
+        .collect();
+    stack.push(cached);
+    let result = run(&mut symbolicator, &mut store, "a", &stack, &mut second).await;
+
+    assert_eq!(second.fetches(), MAX_MAP_FETCHES_PER_BATCH);
+    assert_eq!(result.frames.last().unwrap().reason, Some(Reason::WorkExhausted));
+    assert_eq!(
+        symbolicator.cache_bytes(),
+        retained,
+        "the expired entry stays cached when the cap refuses its reload"
+    );
+}
+
 fn repeat_join(item: &str, count: usize, separator: &str) -> String {
     let mut out = String::with_capacity(count * (item.len() + separator.len()));
     for index in 0..count {
