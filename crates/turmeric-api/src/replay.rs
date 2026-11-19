@@ -69,23 +69,34 @@ pub async fn stream(
     principal: Option<Extension<Principal>>,
     Path((project, session_id)): Path<(String, String)>,
 ) -> Result<Response, Problem> {
-    crate::access::project(
+    let Some(project) = crate::access::project(
         &state,
         principal.as_ref(),
         &project,
         Role::Viewer,
         Scope::ReplayRead,
     )
-    .await?;
-    let rows = load_index(&state, &project, &session_id, None).await?;
+    .await?
+    else {
+        return Err(Problem::unauthorized());
+    };
+    let principal = principal
+        .as_ref()
+        .ok_or_else(Problem::unauthorized)?
+        .0
+        .clone();
+    let reader = state.read_capability(&project, &principal).await?;
+    let project = project.ch_project_id;
+    let rows = load_index(&reader, &project, &session_id, None).await?;
     let mut rows = rows.into_iter();
     let first_row = rows.next().ok_or_else(missing)?;
-    let gaps = load_gaps(&state, &project, &session_id).await?;
+    let gaps = load_gaps(&reader, &project, &session_id).await?;
     let first = decrypt(&state, &project, &session_id, &chunk_ref(&first_row)?).await?;
     let body = futures_util::stream::unfold(
         StreamCursor {
             state,
             project,
+            reader,
             session_id,
             pending: Some(first),
             after: Some((first_row.seq, first_row.object_key)),
@@ -103,21 +114,31 @@ pub async fn asset(
     principal: Option<Extension<Principal>>,
     Path((project, session_id, hash)): Path<(String, String, String)>,
 ) -> Result<Response, Problem> {
-    crate::access::project(
+    let Some(project) = crate::access::project(
         &state,
         principal.as_ref(),
         &project,
         Role::Viewer,
         Scope::ReplayRead,
     )
-    .await?;
+    .await?
+    else {
+        return Err(Problem::unauthorized());
+    };
+    let principal = principal
+        .as_ref()
+        .ok_or_else(Problem::unauthorized)?
+        .0
+        .clone();
+    let reader = state.read_capability(&project, &principal).await?;
+    let project = project.ch_project_id;
     let key = keys::asset_key(&project, &hash).map_err(|_| Problem::not_found())?;
     #[derive(Deserialize, Row)]
     struct Match {
         found: u8,
     }
-    let matched = state
-        .project_reader(&project)?
+    let matched = reader
+        .client()
         .query(
             "SELECT 1 AS found FROM turmeric.replay_index WHERE project_id = ? \
          AND session_id = ? AND has(asset_refs, ?) LIMIT 1",
@@ -208,6 +229,7 @@ pub async fn shred(
 
 struct StreamCursor {
     state: AppState,
+    reader: turmeric_chaccess::ReadCapability,
     project: String,
     session_id: String,
     pending: Option<Vec<Value>>,
@@ -238,7 +260,7 @@ impl StreamCursor {
         } else {
             if self.rows.len() == 0 {
                 self.rows = load_index(
-                    &self.state,
+                    &self.reader,
                     &self.project,
                     &self.session_id,
                     self.after.as_ref(),
@@ -269,7 +291,7 @@ impl StreamCursor {
 }
 
 async fn load_index(
-    state: &AppState,
+    reader: &turmeric_chaccess::ReadCapability,
     project: &str,
     session_id: &str,
     after: Option<&(u64, String)>,
@@ -282,11 +304,7 @@ async fn load_index(
         sql.push_str(" AND (seq > ? OR (seq = ? AND object_key > ?))");
     }
     sql.push_str(" ORDER BY seq, object_key LIMIT ?");
-    let mut query = state
-        .project_reader(project)?
-        .query(&sql)
-        .bind(project)
-        .bind(session_id);
+    let mut query = reader.client().query(&sql).bind(project).bind(session_id);
     if let Some((seq, key)) = after {
         query = query.bind(seq).bind(seq).bind(key);
     }
@@ -329,9 +347,13 @@ struct Gaps {
 /// adversarial `seq` costs one row, not one iteration per absent number.
 /// At most [`GAP_RUN_LIMIT`] runs are materialised; the query asks for one
 /// extra row to distinguish an exact list from a truncated one.
-async fn load_gaps(state: &AppState, project: &str, session_id: &str) -> Result<Gaps, Problem> {
-    let rows = state
-        .project_reader(project)?
+async fn load_gaps(
+    reader: &turmeric_chaccess::ReadCapability,
+    project: &str,
+    session_id: &str,
+) -> Result<Gaps, Problem> {
+    let rows = reader
+        .client()
         .query(concat!(
             "SELECT toUInt64(if(rn = 1, 0, prev + 1)) AS first, ",
             "toUInt64(seq - 1) AS last FROM (",

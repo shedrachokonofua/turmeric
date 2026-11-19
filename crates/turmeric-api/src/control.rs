@@ -619,9 +619,11 @@ async fn usage(
     // The project reader, never the deployment writer: spec §10 requires project
     // queries to run under the per-project credential and to fail closed when it
     // is absent. The reader role holds SELECT on the usage table and the session
-    // view, and its row policies bound both to this project.
+    // view, and its row policies bound both to this project. Usage tables are
+    // project-scoped, not a restricted surface, so this metering read uses the
+    // no-policy project path even for a restricted subject.
     let reader = s.project_reader(&project.ch_project_id)?;
-    let days = turmeric_store::usage::read_daily(&reader, &project.ch_project_id, range)
+    let days = turmeric_store::usage::read_daily(reader.client(), &project.ch_project_id, range)
         .await
         .map_err(|err| {
             tracing::error!(error = %err, "api: usage query failed");

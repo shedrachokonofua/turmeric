@@ -1,5 +1,5 @@
 import { spawn, execFileSync, type ChildProcess } from "node:child_process";
-import { mkdirSync, openSync, closeSync, existsSync, writeFileSync, renameSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, openSync, closeSync, existsSync, writeFileSync, renameSync, readFileSync, mkdtempSync, rmSync } from "node:fs";
 import { join, resolve, dirname } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
@@ -80,7 +80,7 @@ export default async function globalSetup() {
       writeFileSync(staging, JSON.stringify(body), { mode: 0o600 });
       renameSync(staging, manifest);
     };
-    writeManifest({ projects: {} });
+    writeManifest({ version: 2, projects: {}, restricted: {} });
     process.env.TURMERIC_CLICKHOUSE_READERS = manifest;
     const roles = ["ingest", "worker", "api"] as const;
     const spawnRole = (role: (typeof roles)[number]) => {
@@ -96,20 +96,15 @@ export default async function globalSetup() {
     for (const role of roles) spawnRole(role);
     await waitForHealth(8081, failures);
     await waitForHealth(8082, failures);
-    const edge = await bootstrapApi(config, binary);
+    const edge = await bootstrapApi(config, binary, manifest);
     const passwordA = process.env.TURMERIC_E2E_CH_PASSWORD_A;
     const passwordB = process.env.TURMERIC_E2E_CH_PASSWORD_B;
     const chProjectB = process.env.TURMERIC_E2E_PROJECT_B_CH;
     if (passwordA === undefined || passwordB === undefined || chProjectB === undefined) {
       throw new Error("clickhouse-sync did not provision both projects");
     }
-    // Passwords stay in this temporary file and env; the API reloads it.
-    writeManifest({
-      projects: {
-        [PROJECT.chProjectId]: { password: passwordA },
-        [chProjectB]: { password: passwordB },
-      },
-    });
+    // The CLI wrote the versioned document in this private directory; the API
+    // reloads the same file before its next project read.
     process.env.TURMERIC_E2E_TOKEN = execFileSync(binary, ["--config", config, "token", "mint", "--project", PROJECT.slug, "--origin", PROJECT.origins[0]!, "--session-id", randomUUID()], { encoding: "utf8", timeout: 10000 }).trim();
     for (const mode of ["enabled", "failure", "disabled", "cookieless"]) {
       process.env[`TURMERIC_E2E_TOKEN_${mode}`] = execFileSync(binary, ["--config", config, "token", "mint", "--project", PROJECT.slug, "--origin", PROJECT.origins[0]!, "--session-id", randomUUID()], { encoding: "utf8", timeout: 10000 }).trim();
@@ -195,7 +190,7 @@ function ensureProject(binary: string, config: string) {
 
 // Issues the platform token, applies the edge contract the static config used
 // to carry, and returns Caddy's project UUID and credential for its environment.
-async function bootstrapApi(config: string, binary: string): Promise<{ projectId: string; credential: string; projectBId: string; credentialB: string }> {
+async function bootstrapApi(config: string, binary: string, manifest: string): Promise<{ projectId: string; credential: string; projectBId: string; credentialB: string }> {
   const adminCreated = cli(binary, config, "bootstrap", "api-token", "create", "--org", PROJECT.slug, "--actor", "platform", "--scopes", ALL_SCOPES, "--role", "owner");
   const admin = /^token=(.+)$/m.exec(adminCreated)?.[1];
   if (admin === undefined) throw new Error("bootstrap api-token create printed no token");
@@ -214,7 +209,7 @@ async function bootstrapApi(config: string, binary: string): Promise<{ projectId
   const credential = await api(admin, "POST", `/api/v1/projects/${project.id}/edge-credentials`, 201, { name: "e2e" }) as { secret: string };
   process.env.TURMERIC_E2E_API_TOKEN = token;
   const second = await ensureProjectB(binary, config, admin);
-  syncClickHouseUsers(binary, config);
+  syncClickHouseUsers(binary, config, manifest);
   return { projectId: project.id, credential: credential.secret, projectBId: second.id, credentialB: second.credential };
 }
 
@@ -261,32 +256,28 @@ async function ensureProjectB(binary: string, config: string, admin: string): Pr
   return { id: project.id, credential: credential.secret };
 }
 
-// clickhouse-sync --rotate --project replaces one project's read-only
-// password and prints it once. Rotating A and B separately keeps the cutover
-// bounded; only the latest pair is kept, in the process env the spec reads,
-// never in a checked-in artifact or the retained logs. Routine sync preserves
-// passwords; this harness needs known ones for its own ClickHouse checks.
-function syncClickHouseUsers(binary: string, config: string) {
+// `clickhouse-sync --rotate --project --manifest` replaces one project's
+// read-only password and atomically merges the versioned document. Rotating A
+// and B separately keeps the cutover bounded; the harness reads the known
+// passwords back from the document for its own ClickHouse checks. Passwords
+// stay in this private temporary file, never in a checked-in artifact or the
+// retained logs.
+function syncClickHouseUsers(binary: string, config: string, manifest: string) {
   const chProjectB = process.env.TURMERIC_E2E_PROJECT_B_CH;
   if (chProjectB === undefined) throw new Error("project B is missing its ch_project_id");
-  const printed = [PROJECT.chProjectId, chProjectB]
-    .map(chProjectId => cli(binary, config, "bootstrap", "clickhouse-sync", "--rotate", "--project", chProjectId))
-    .join("");
-  const blocks = printed.split(/(?=^project_id=)/m).filter(block => block.startsWith("project_id="));
-  for (const block of blocks) {
-    const field = (name: string) => {
-      const match = new RegExp(`^${name}=(.*)$`, "m").exec(block);
-      if (match?.[1] === undefined || match[1] === "") throw new Error(`clickhouse-sync printed no ${name}`);
-      return match[1];
-    };
-    const chProjectId = field("ch_project_id");
-    const suffix = chProjectId === PROJECT.chProjectId ? "A"
-      : chProjectId === process.env.TURMERIC_E2E_PROJECT_B_CH ? "B" : undefined;
-    if (suffix === undefined) continue;
-    process.env[`TURMERIC_E2E_CH_USER_${suffix}`] = field("clickhouse_user");
-    process.env[`TURMERIC_E2E_CH_PASSWORD_${suffix}`] = field("clickhouse_password");
+  for (const chProjectId of [PROJECT.chProjectId, chProjectB]) {
+    cli(binary, config, "bootstrap", "clickhouse-sync", "--rotate", "--project", chProjectId, "--manifest", manifest);
   }
-  if (process.env.TURMERIC_E2E_CH_USER_A === undefined || process.env.TURMERIC_E2E_CH_USER_B === undefined) {
-    throw new Error("clickhouse-sync did not provision both projects");
+  const document = JSON.parse(readFileSync(manifest, "utf8")) as {
+    projects?: Record<string, { password?: string }>;
+  };
+  const password = (chProjectId: string) => {
+    const secret = document.projects?.[chProjectId]?.password;
+    if (secret === undefined || secret === "") throw new Error(`reader manifest has no password for ${chProjectId}`);
+    return secret;
+  };
+  for (const [suffix, chProjectId] of [["A", PROJECT.chProjectId], ["B", chProjectB]] as const) {
+    process.env[`TURMERIC_E2E_CH_USER_${suffix}`] = `turmeric_ro_${chProjectId}`;
+    process.env[`TURMERIC_E2E_CH_PASSWORD_${suffix}`] = password(chProjectId);
   }
 }

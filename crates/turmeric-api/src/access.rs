@@ -27,7 +27,7 @@ pub(crate) async fn events_project(
     state: &AppState,
     principal: Option<&Extension<Principal>>,
     requested: Option<&str>,
-) -> Result<String, Problem> {
+) -> Result<Project, Problem> {
     let control = &state.control;
     let principal = &principal.ok_or_else(Problem::unauthorized)?.0;
     let project = match requested {
@@ -45,7 +45,7 @@ pub(crate) async fn events_project(
             None => return Err(Problem::bad_request("project is required")),
         },
     };
-    Ok(project.ch_project_id)
+    Ok(project)
 }
 
 /// Start the audit transaction for an external project mutation.

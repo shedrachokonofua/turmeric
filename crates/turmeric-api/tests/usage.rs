@@ -281,9 +281,13 @@ async fn usage_is_exact_isolated_and_quota_patch_is_audited() {
         .await
         .expect("reader user");
     let manifest = turmeric_chaccess::ReaderManifest::parse(
-        json!({"projects": {project.clone(): {"password": credentials.password}}})
-            .to_string()
-            .as_bytes(),
+        json!({
+            "version": 2,
+            "projects": {project.clone(): {"password": credentials.password}},
+            "restricted": {},
+        })
+        .to_string()
+        .as_bytes(),
     )
     .expect("manifest");
     state.readers = Some(turmeric_chaccess::ReaderFactory::new(

@@ -945,14 +945,15 @@ same way, with its own signing key, edge credential and pinned API token, and
 reaches Caddy only through `TURMERIC_E2E_PROJECT_B_ID` and
 `TURMERIC_E2E_PROJECT_B_EDGE_CREDENTIAL`. The Caddyfile carries no static
 project, token, signing key or credential. `turmeric bootstrap clickhouse-sync
---rotate --project <ch_project_id>` provisions and prints a fresh password for
-each project. The harness starts the API with an empty reader manifest in a
-private temporary directory (directory mode 0700, file mode 0600), points
-`TURMERIC_CLICKHOUSE_READERS` at it, then replaces the file with the latest
-passwords; the running API reloads it before the next project read, so mounted
-credentials reach the event and replay routes (§10). Teardown removes the
-directory after the API stops; no manifest is written under the checkout or the
-Docker build context.
+--rotate --project <ch_project_id> --manifest <file>` provisions each project
+and atomically merges the `version: 2` document. The harness starts the API
+with the empty document in a private temporary directory (directory mode 0700,
+file mode 0600), points `TURMERIC_CLICKHOUSE_READERS` at it, then replaces the
+file with the rotated entries; the running API reloads it before the next read,
+so mounted credentials reach the event and replay routes (§10) while a
+restricted context stays unavailable until its ready descriptor matches.
+Teardown removes the directory after the API stops; no manifest is written
+under the checkout or the Docker build context.
 
 Implemented in M4: orgs, members and the four roles, hashed API tokens,
 signing keys with rotation and explicit revocation, database edge credentials,
@@ -1177,51 +1178,115 @@ projects, leases and caps, is in §8.3; its HTTP API and executor are in §11.
 
 
 `turmeric bootstrap clickhouse-sync` applies the ClickHouse schema and provisions
-every Postgres project through `turmeric-chaccess`. Run after `turmeric migrate`
-with an admin ClickHouse connection and `[control]` configured. Existing reader
+every Postgres project through `turmeric-chaccess`, including every recorded
+restricted access context. Run after `turmeric migrate` with an admin ClickHouse
+connection and `[control]` configured. Existing reader and restricted-surface
 passwords are preserved, so onboarding a project or covering a new table does
-not interrupt running reads; a newly created user's password is printed once.
-Capture it directly into aether's secret store, not application logs or
-Postgres. `--rotate --project <ch_project_id>` replaces exactly one project's
-password; rotation is always per project. ClickHouse retires the old password
-in the same ALTER; publish the new one to the mounted file immediately (the
-API reloads it before the next project read). Queries in the gap between the
-ALTER and publication fail closed.
-`rotate_password` and `deprovision` are also library operations. Provisioning is
+not interrupt running reads; a newly created or explicitly rotated user's
+password is shown once. Capture it directly into aether's secret store, not
+application logs or Postgres. `--rotate --project <ch_project_id>` replaces
+exactly one project's reader and every restricted surface of that project;
+rotation is always per project. The generated password is written into the
+mounted document before ClickHouse retires the old one in the same ALTER; a
+failed write leaves the previous native credential untouched. The API reloads
+the mount before the next read. Reads in the gap fail closed.
+`--manifest PATH` reads, merges and atomically writes the versioned document
+(mode 0600) instead of printing credentials. Without it, only newly created or
+rotated credentials are printed as `key=value` lines. `--cutover` requires
+`--manifest`, processes every project, and replaces an obsolete or unversioned
+document by rotating every selected project's reader and restricted surfaces:
+the old document's passwords cannot be recovered, so this is the explicit
+upgrade. A routine sync that removes an authority records that descriptor,
+without its password, in the document's `retired` map instead of forgetting
+it. `--prune` deprovisions every retired descriptor whose surface no live
+entry still uses, then removes it from `retired`; a failure leaves the entry,
+so the next `--prune` retries it. In aether, publish the document first and
+run `--prune` in a later invocation. Removing an entry stops the API from
+selecting its credential at the next reload immediately; the native user,
+policies and database remain until that prune, and a removed credential is
+never silently reused. A routine sync that changes nothing does not rewrite
+the mounted file. `rotate_password`, `rotate_restricted` and
+`deprovision_restricted_descriptor` are also library operations. Provisioning is
 sequential; concurrent sync processes require external serialization.
 
-Project queries never use that admin connection. Aether stores the printed
-passwords and mounts one JSON file the API validates at start and reloads when
-its metadata changes:
+Project and restricted reads never use that admin connection. Aether stores the
+passwords and mounts one versioned JSON file the API validates at start and
+reloads when its metadata changes:
 
 ```json
-{"projects":{"<ch_project_id>":{"password":"<password printed once>"}}}
+{
+  "version": 2,
+  "projects": {"<ch_project_id>": {"password": "<project reader password>"}},
+  "restricted": {
+    "<ch_project_id>": {
+      "<authority id>": {
+        "project_id": "<control-plane project UUID>",
+        "user": "turmeric_r_<surface>",
+        "authority_revision": 7,
+        "restriction_digest": "<64 lowercase hex>",
+        "schema_revision": 5,
+        "sources": {
+          "events": "turmeric_r_<surface>.events",
+          "identity": "person_identity_<ch_project_id>"
+        },
+        "password": "<restricted reader password>"
+      }
+    }
+  }
+}
 ```
 
-`ch_project_id` is the authenticated project id (`^[a-z0-9_-]{1,64}$`). The
-ClickHouse user is derived as `turmeric_ro_<ch_project_id>` by `user_name`;
-the file cannot name a user, a URL, a path, or which project a request
-selects. A password is a nonempty string of at most 4096 bytes. The file
-holds at most 10,000 projects and 1 MiB, the latter checked before parsing
-(the Kubernetes Secret payload limit; deployments above it must split the
-document outside this contract). `turmeric-chaccess::ReaderManifest` loads it;
-`ReaderFactory::reader` builds that project's client. A missing file, an
-invalid document, an unknown project, or a project removed from the file
-fails closed. A malformed replacement also fails closed until repaired; it
-does not fall back to stale credentials. The error text contains no password.
-There is no fallback to the writer client, and query execution does not call
-`ensure_project` or `rotate_password`. A query already running keeps the client
-it was given until it ends; removing the ClickHouse user is `deprovision`'s job.
+`version` is required and must be exactly 2. The unversioned
+`{"projects":{...}}` document is retired: it is rejected with an actionable
+`--cutover` message, never read as an empty restriction set. `ch_project_id` is
+the authenticated project id (`^[a-z0-9_-]{1,64}$`). The project reader is
+`turmeric_ro_<ch_project_id>`; a restricted surface is the user the
+`RestrictedDescriptor` names. The file cannot name a URL, a filesystem path, a
+request's project, or a source outside the canonical descriptor. A password is
+a nonempty string of at most 4096 bytes. The document holds at most 10,000
+project readers, 10,000 restricted credentials and 1 MiB, the last checked
+before parsing (the Kubernetes Secret payload limit; deployments above it must
+split the document outside this contract). `turmeric-chaccess::ReaderManifest`
+loads and writes it; unknown fields are rejected.
+
+`ReaderFactory::capability(project, effective_access, descriptor)` is the one
+trusted selection path. `project` and `effective_access` are server-derived.
+Bootstrap is the only caller of `restricted_descriptor`: it re-checks every
+enforcement object, policy, dictionary and grant with its admin connection
+before it publishes the nonsecret descriptor. Runtime roles never call it.
+`ReaderFactory::published_descriptor` returns the descriptor the current
+mount carries for that exact access context, and fails closed when it is
+absent or stale. The factory accepts a manifest entry only when
+every descriptor field — project, project UUID, surface/user, authority id and
+revision, restriction digest, schema revision and safe sources — matches. An
+`Unrestricted` context passes no descriptor and deliberately uses the project
+reader; `ReaderFactory::project_capability` is that explicit no-policy entry.
+A restricted context with a missing, stale or unready descriptor fails closed;
+there is no fallback to the project reader or the writer. A missing file, an
+invalid document, or a project removed from the file also fails closed. A
+malformed replacement fails closed until repaired; it does not fall back to
+stale credentials. The error text contains no password or path, and query
+execution does not call provisioning functions.
+
+An issued `ReadCapability` records a one-way fingerprint of the credential it
+was issued with, not the document generation. `check(effective_access)`
+re-reads a changed mount and refuses a client whose own entry was removed, whose
+own password was replaced, or whose authority no longer matches; onboarding or
+rotating another project leaves it usable. `check_current()` is the
+project-reader path. Execution and result-delivery owners call it before
+executing and before delivering a result, so an already-issued client cannot
+bypass a later authority, revocation or replacement. A query that already
+started keeps its client until it ends; removing the ClickHouse user is
+`deprovision`'s job.
 
 The API path comes from `clickhouse.readers` or
 `TURMERIC_CLICKHOUSE_READERS`; requests cannot choose another path. Replacing,
-adding, or removing a password takes effect before that project's next query
+adding, or removing a credential takes effect before that project's next read
 without a process restart. The chart mounts an aether-owned Secret
 (`projectReaders.existingSecret`, key `credentials.json`) at
 `/etc/turmeric/readers/credentials.json` on the API role only. It creates no
-Secret. Ingest, worker, and migrate keep the writer password and do not
-mount the file. `Debug`, logs, API responses, and the ConfigMap omit the
-passwords.
+Secret. Ingest, worker, and migrate keep the writer password and do not mount
+the file. `Debug`, logs, API responses, and the ConfigMap omit the passwords.
 
 The shared `turmeric_ro` profile sets readonly=1, 120-second execution, 10 GB
 memory, one billion scanned rows, ten million result rows and overflow=throw.
@@ -1578,10 +1643,10 @@ parallel quota route.
 bootstrap, org/project/member/edge-credential creation, edge-config and signing
 rotation, the two-org isolation matrix, viewer 403, revoked 401, replay
 `DELETE` 403 versus 204, and audit coverage. Each project it creates gets its
-reader provisioned by `clickhouse-sync`; the password is merged into
-`TURMERIC_READERS`, the mounted manifest the API loads, before the first
-project read. The API must already be running with that file present;
-`{"projects":{}}` is valid.
+reader provisioned by `clickhouse-sync --manifest`; the CLI atomically updates
+`TURMERIC_READERS`, the versioned mounted document the API loads, before the
+first project read. The API must already be running with that file present;
+`{"version":2,"projects":{},"restricted":{}}` is valid.
 
 `TURMERIC_REQUIRE_SERVICES=1 bun run e2e/data-path.ts` composes the M4 data
 path against real Postgres, JetStream and ClickHouse. It launches API, ingest
@@ -1750,9 +1815,9 @@ no native surface yet; a native descriptor never weakens or widens it.
   Buckets use `toStartOfInterval` in the project timezone, preserving DST days.
   Week and month keys are the project-timezone midnight of the bucket start: a
   Date is zoned, not read as UTC midnight.
-  `Compiled::execute(reader)` takes the existing authenticated project's
-  reader client from `ReaderFactory` and returns the result only. It sends
-  the statement unguarded, with the reader's own settings.
+  `Compiled::execute(reader)` takes the authenticated `ReadCapability`'s
+  ClickHouse client and returns the result only. It sends the statement
+  unguarded, with the reader's own settings.
   `Compiled::execute_measured(reader, query_id, max_execution_time,
   lease_not_after, budget)` is the same call and also returns the insight query's
   `read_rows`. `query_id` is the attempt's stable ClickHouse id, or absent
@@ -2026,10 +2091,17 @@ no native surface yet; a native descriptor never weakens or widens it.
   has the writer client only, and project reads must use the mounted
   `ReaderFactory` the API already loads (`[clickhouse] readers`, spec §10,
   §19). With no manifest the API still serves, and it claims no jobs.
-  Credentials are not stored in Postgres and are not rotated per job. The
-  factory derives `turmeric_ro_<ch_project_id>` from the project's id and the
-  mounted password. A missing entry fails that job as `reader_unavailable`
-  and never falls back to the writer.
+  Credentials are not stored in Postgres and are not rotated per job. Each
+  attempt resolves the recorded principal's effective access: an unrestricted
+  context uses the explicit project reader, while a restricted context needs
+  the descriptor bootstrap published for that authority. The runner reads it
+  from the mounted document; it does not re-verify private ClickHouse objects
+  with the writer. A missing, stale or unpublished restricted context fails
+  that job with `reader_unavailable` and never
+  falls back to the project reader or the writer. Before execution and again
+  before delivering a result the runner calls `ReadCapability::check` (or
+  `check_current` for the operator path), so a replaced document, revoked
+  entry or changed authority is observed by an already-issued client.
   Each attempt is `compile_resolved(reader, insight, CompileContext)` then
   `Compiled::execute_measured`. `CompileContext` carries the project's `ch_project_id`,
   its stored IANA timezone and one UTC instant captured for that attempt.
@@ -2285,8 +2357,9 @@ no native surface yet; a native descriptor never weakens or widens it.
 
 - **Execution**: async jobs that can be cancelled (`KILL QUERY`); results cached by spec hash, project and data watermark (ClickHouse query cache plus in-process); per-tenant concurrency and scan limits.
 - **API rules for IaC**: every UI action is an API resource; stable IDs plus slugs; idempotent `PUT`; `If-Match` ETags; import by ID; write-only secrets; `managed_by` (resources owned by IaC are read-only in the UI); OpenAPI generated with `utoipa` into `spec/openapi.json`; RFC 9457 errors.
-- **Raw SQL** (editor, Grafana datasource): runs as the tenant's ClickHouse user
-  from the same mounted `ReaderFactory`, never the writer.
+- **Raw SQL** (editor, Grafana datasource): runs through the `ReadCapability`
+  selected from the same mounted `ReaderFactory` and the server-derived
+  effective access context, never the writer.
 
 ## 12. Exploration UI (v1)
 

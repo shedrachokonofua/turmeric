@@ -56,18 +56,92 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// The ClickHouse client for one authenticated project.
+    /// The trusted reader capability for one authenticated project.
     ///
-    /// `ch_project_id` is the id authorization already resolved. The factory
-    /// derives `turmeric_ro_<ch_project_id>` and uses only the mounted
-    /// password. A missing factory, a missing entry, or an invalid id is an
-    /// internal problem whose body contains no secret and no writer client.
-    pub fn project_reader(&self, ch_project_id: &str) -> Result<clickhouse::Client, Problem> {
+    /// A platform token cannot carry an access-policy binding (decision 22),
+    /// so it uses the explicit no-policy project path. Every other subject
+    /// resolves its server-side effective context. A restricted context needs
+    /// the ready descriptor [`turmeric_chaccess::restricted_descriptor`]
+    /// returns; while unready, missing or stale, this fails closed with 503.
+    /// No path falls back from a restricted context to the project reader or
+    /// [`Self::clickhouse`].
+    pub async fn read_capability(
+        &self,
+        project: &turmeric_control::Project,
+        principal: &turmeric_control::Principal,
+    ) -> Result<turmeric_chaccess::ReadCapability, Problem> {
         let Some(readers) = &self.readers else {
             tracing::error!("api: project-reader credentials are not configured");
             return Err(Problem::internal());
         };
-        readers.reader(ch_project_id).map_err(|error| {
+        if principal.actor.access_subject().is_none() {
+            return readers
+                .project_capability(&project.ch_project_id)
+                .map_err(|error| {
+                    tracing::error!(error = %error, "api: project-reader credential rejected");
+                    Problem::internal()
+                });
+        }
+        let access = match self
+            .control
+            .resolve_effective_access(principal, project.id)
+            .await
+        {
+            Ok(access) => access,
+            Err(turmeric_control::Error::AccessUnavailable(_)) => {
+                tracing::warn!(
+                    project_id = %project.id,
+                    ch_project_id = %project.ch_project_id,
+                    "api: effective access is temporarily unavailable"
+                );
+                return Err(Problem::restricted_reader_unavailable());
+            }
+            Err(error) => {
+                tracing::error!(error = %error, "api: effective access resolution failed");
+                return Err(Problem::internal());
+            }
+        };
+        let descriptor = match &access.scope {
+            turmeric_query::EffectiveScope::Unrestricted => None,
+            turmeric_query::EffectiveScope::Restricted(_) => {
+                match readers.published_descriptor(&project.ch_project_id, &access) {
+                    Some(descriptor) => Some(descriptor),
+                    None => {
+                        tracing::warn!(
+                            project_id = %project.id,
+                            ch_project_id = %project.ch_project_id,
+                            authority = %access.authority.id,
+                            "api: restricted read surface is not published"
+                        );
+                        return Err(Problem::restricted_reader_unavailable());
+                    }
+                }
+            }
+        };
+        let restricted = descriptor.is_some();
+        readers
+            .capability(project, &access, descriptor.as_ref())
+            .map_err(|error| {
+                tracing::error!(error = %error, "api: reader capability rejected");
+                if restricted {
+                    Problem::restricted_reader_unavailable()
+                } else {
+                    Problem::internal()
+                }
+            })
+    }
+
+    /// The explicit no-policy project path for a call site that cannot name a
+    /// principal. A restricted subject must use [`Self::read_capability`].
+    pub fn project_reader(
+        &self,
+        ch_project_id: &str,
+    ) -> Result<turmeric_chaccess::ReadCapability, Problem> {
+        let Some(readers) = &self.readers else {
+            tracing::error!("api: project-reader credentials are not configured");
+            return Err(Problem::internal());
+        };
+        readers.project_capability(ch_project_id).map_err(|error| {
             tracing::error!(error = %error, "api: project-reader credential rejected");
             Problem::internal()
         })
@@ -283,6 +357,14 @@ impl Problem {
             status: StatusCode::SERVICE_UNAVAILABLE,
             title: "Service Unavailable",
             detail: "the control plane is unavailable".into(),
+        }
+    }
+
+    pub fn restricted_reader_unavailable() -> Self {
+        Self {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            title: "Restricted reader unavailable",
+            detail: "the project's restricted read surface is not ready".into(),
         }
     }
 
