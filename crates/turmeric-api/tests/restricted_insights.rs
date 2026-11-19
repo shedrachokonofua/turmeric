@@ -761,7 +761,7 @@ async fn expect_denied(client: &Client, sql: &str, what: &str) {
 
 #[derive(clickhouse::Row, Deserialize)]
 struct Slot {
-    slot: u64,
+    slot: u32,
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1653,7 +1653,7 @@ async fn restricted_insights() {
                 .fetch_one()
                 .await
                 .expect("actor slot");
-            if slot.slot < kept_slots {
+            if u64::from(slot.slot) < kept_slots {
                 kept.push(actor);
             }
         }
