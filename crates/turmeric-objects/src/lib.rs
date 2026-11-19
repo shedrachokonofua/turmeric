@@ -99,6 +99,13 @@ impl fmt::Debug for Storage {
     }
 }
 
+/// One page of a prefix listing. `next_continuation` is `None` on the last page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjectPage {
+    pub entries: Vec<ObjectEntry>,
+    pub next_continuation: Option<String>,
+}
+
 /// A listed object.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObjectEntry {
@@ -156,6 +163,8 @@ pub enum Error {
     Oversized { target: String, limit: usize },
     #[error("presigned URL expiry must be between 1 and {MAX_PRESIGN_SECS} seconds")]
     Expiry,
+    #[error("a list page must request between 1 and 1000 keys")]
+    PageSize,
     #[error("cannot parse the list of {prefix:?}: {message}")]
     List { prefix: String, message: String },
 }
@@ -443,34 +452,67 @@ impl Storage {
         let mut entries = Vec::new();
         let mut continuation = None::<String>;
         loop {
-            let mut action = ListObjectsV2::new(&self.bucket, Some(&self.credentials));
-            action.with_prefix(prefix);
-            if let Some(token) = continuation.as_deref() {
-                action.with_continuation_token(token);
-            }
-            let target = format!("list {prefix:?}");
-            let response = self
-                .send(self.client.get(action.sign(REQUEST_EXPIRY)), &target)
-                .await?;
-            let response = self.check(response, &target).await?;
-            let body = response.text().await.map_err(|source| Error::Transport {
-                target: target.clone(),
-                source,
-            })?;
-            let page = ListObjectsV2::parse_response(&body).map_err(|error| Error::List {
-                prefix: prefix.to_owned(),
-                message: error.to_string(),
-            })?;
-            entries.extend(page.contents.into_iter().map(|object| ObjectEntry {
-                key: object.key,
-                size: object.size,
-            }));
-            match page.next_continuation_token {
+            let page = self.list_page(prefix, 1000, continuation.as_deref()).await?;
+            entries.extend(page.entries);
+            match page.next_continuation {
                 Some(token) => continuation = Some(token),
                 None => break,
             }
         }
         Ok(entries)
+    }
+
+    /// Lists at most `max_keys` objects under `prefix`, starting after
+    /// `continuation` when it is `Some`.
+    ///
+    /// One request, never a second page. S3's page ceiling is 1000 keys, and
+    /// `max_keys` outside `1..=1000` is [`Error::PageSize`]. A continuation
+    /// token is an opaque value returned by an earlier page of the same
+    /// prefix; it does not change the prefix this call sends.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::PageSize`] for an out-of-range page size, plus any transport
+    /// or non-2xx response, or a response that is not a `ListBucketResult`.
+    pub async fn list_page(
+        &self,
+        prefix: &str,
+        max_keys: usize,
+        continuation: Option<&str>,
+    ) -> Result<ObjectPage, Error> {
+        if !(1..=1000).contains(&max_keys) {
+            return Err(Error::PageSize);
+        }
+        let mut action = ListObjectsV2::new(&self.bucket, Some(&self.credentials));
+        action.with_prefix(prefix);
+        action.with_max_keys(max_keys);
+        if let Some(token) = continuation {
+            action.with_continuation_token(token);
+        }
+        let target = format!("list {prefix:?}");
+        let response = self
+            .send(self.client.get(action.sign(REQUEST_EXPIRY)), &target)
+            .await?;
+        let response = self.check(response, &target).await?;
+        let body = response.text().await.map_err(|source| Error::Transport {
+            target: target.clone(),
+            source,
+        })?;
+        let page = ListObjectsV2::parse_response(&body).map_err(|error| Error::List {
+            prefix: prefix.to_owned(),
+            message: error.to_string(),
+        })?;
+        Ok(ObjectPage {
+            entries: page
+                .contents
+                .into_iter()
+                .map(|object| ObjectEntry {
+                    key: object.key,
+                    size: object.size,
+                })
+                .collect(),
+            next_continuation: page.next_continuation_token,
+        })
     }
 
     /// A browser-fetchable `GET` URL for `key` that stops working after

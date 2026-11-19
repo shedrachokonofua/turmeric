@@ -167,7 +167,7 @@ expect "sourcemap upload" 204 \
   "$(http PUT "/api/v1/projects/$ch_a/releases/acceptance/sourcemaps/assets/app.js.map" "$member_token" 'map')"
 expect "sourcemap list" 200 \
   "$(http GET "/api/v1/projects/$ch_a/releases/acceptance/sourcemaps" "$member_token")"
-jget 0 path | grep -qx 'assets/app.js.map' || fail "sourcemap list is missing the upload"
+jget maps 0 path | grep -qx 'assets/app.js.map' || fail "sourcemap list is missing the upload"
 expect "sourcemap delete" 204 \
   "$(http DELETE "/api/v1/projects/$ch_a/releases/acceptance/sourcemaps/assets/app.js.map" "$member_token")"
 

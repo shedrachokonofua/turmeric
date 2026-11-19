@@ -574,7 +574,10 @@ async fn mutations_require_their_scope_and_write_audit_rows() {
     );
     let (status, maps) = call(&app, "GET", &listed, &sourcemaps, Body::empty()).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(maps, json!([{"path": "assets/app.js.map", "size": 3}]));
+    assert_eq!(
+        maps,
+        json!({"maps":[{"path": "assets/app.js.map", "size": 3}], "next_cursor": null})
+    );
     assert_eq!(
         call(&app, "DELETE", &map_path, &sourcemaps, Body::empty())
             .await

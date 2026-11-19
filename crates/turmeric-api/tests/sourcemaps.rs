@@ -9,12 +9,28 @@ use tower::ServiceExt as _;
 use turmeric_api::{router, sourcemaps::MAX_MAP_BYTES};
 use turmeric_objects::{Storage, StorageConfig, sourcemap_key};
 
-async fn app(project: &str, objects: Option<Storage>) -> (axum::Router, String) {
-    let (state, token, _) =
+async fn app(
+    project: &str,
+    objects: Option<Storage>,
+) -> (
+    axum::Router,
+    String,
+    turmeric_control::Control,
+    uuid::Uuid,
+    uuid::Uuid,
+) {
+    let (state, token, project_id) =
         support::project_state(project, clickhouse::Client::default(), objects, None)
             .await
             .expect("database configured");
-    (router(state), token)
+    let control = state.control.clone();
+    let org_id = control
+        .read_project(project_id)
+        .await
+        .unwrap()
+        .project
+        .org_id;
+    (router(state), token, control, project_id, org_id)
 }
 
 async fn request(
@@ -44,7 +60,7 @@ async fn json_body(response: axum::response::Response) -> Value {
 #[tokio::test]
 async fn authorization_and_key_validation_precede_storage_access() {
     let project = format!("dev-{}", uuid::Uuid::new_v4().simple());
-    let (app, token) = app(&project, None).await;
+    let (app, token, _, _, _) = app(&project, None).await;
     let response = app
         .clone()
         .oneshot(
@@ -133,7 +149,7 @@ async fn minio_upload_replace_cap_list_and_delete() {
     })
     .unwrap();
     let project = format!("maps-{}", uuid::Uuid::new_v4().simple());
-    let (app, token) = app(&project, Some(storage.clone())).await;
+    let (app, token, _, _, _) = app(&project, Some(storage.clone())).await;
     let base = format!("/api/v1/projects/{project}/releases/r/sourcemaps");
     let path = format!("{base}/assets/app.js.map");
     let key = sourcemap_key(&project, "r", "assets/app.js.map").unwrap();
@@ -154,7 +170,7 @@ async fn minio_upload_replace_cap_list_and_delete() {
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(
             json_body(response).await,
-            json!([{"path":"assets/app.js.map", "size":body.len()}])
+            json!({"maps":[{"path":"assets/app.js.map", "size":body.len()}], "next_cursor": null})
         );
     }
     let exact = vec![b' '; MAX_MAP_BYTES];
@@ -200,11 +216,168 @@ async fn minio_upload_replace_cap_list_and_delete() {
     assert!(storage.get(&key).await.unwrap_err().is_not_found());
     assert_eq!(
         json_body(request(&app, "GET", &base, &token, Body::empty()).await).await,
-        json!([])
+        json!({"maps":[], "next_cursor": null})
     );
     assert_eq!(
         storage.get(&foreign_key).await.unwrap().as_ref(),
         b"foreign"
     );
     storage.delete(&foreign_key).await.unwrap();
+}
+#[tokio::test]
+async fn minio_listing_pages_the_fixed_release_exactly_once() {
+    let endpoint = match std::env::var("TURMERIC_S3_ENDPOINT") {
+        Ok(value) => value,
+        Err(_) if std::env::var("TURMERIC_REQUIRE_SERVICES").as_deref() == Ok("1") => {
+            panic!("TURMERIC_S3_ENDPOINT required")
+        }
+        Err(_) => {
+            eprintln!("skipping MinIO sourcemap pagination test");
+            return;
+        }
+    };
+    let storage = Storage::new(&StorageConfig {
+        endpoint,
+        bucket: std::env::var("TURMERIC_S3_BUCKET").unwrap_or_else(|_| "turmeric-ci".into()),
+        region: std::env::var("TURMERIC_S3_REGION").unwrap_or_else(|_| "us-east-1".into()),
+        path_style: true,
+        access_key_id: std::env::var("TURMERIC_S3_ACCESS_KEY_ID")
+            .unwrap_or_else(|_| "minio".into()),
+        secret_access_key: std::env::var("TURMERIC_S3_SECRET_ACCESS_KEY")
+            .unwrap_or_else(|_| "minio-secret".into()),
+    })
+    .unwrap();
+    let project = format!("maps-{}", uuid::Uuid::new_v4().simple());
+    let (app, token, control, project_id, org_id) = app(&project, Some(storage.clone())).await;
+    let base = format!("/api/v1/projects/{project}/releases/r/sourcemaps");
+    let foreign = format!("maps-{}", uuid::Uuid::new_v4().simple());
+    let mut keys = Vec::new();
+    for index in 0..1001 {
+        let path = format!("m/{index:04}.map");
+        let key = sourcemap_key(&project, "r", &path).unwrap();
+        storage.put(&key, "x".into(), None).await.unwrap();
+        keys.push(key);
+    }
+    let foreign_release = sourcemap_key(&project, "r-other", "m/0000.map").unwrap();
+    let foreign_project = sourcemap_key(&foreign, "r", "m/0000.map").unwrap();
+    for key in [&foreign_release, &foreign_project] {
+        storage.put(key, "foreign".into(), None).await.unwrap();
+    }
+
+    let mut seen = Vec::new();
+    let mut cursor: Option<String> = None;
+    for page_index in 0..3 {
+        let mut uri = format!("{base}?limit=1000");
+        if let Some(cursor) = &cursor {
+            uri.push_str(&format!("&cursor={cursor}"));
+        }
+        let response = request(&app, "GET", &uri, &token, Body::empty()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = json_body(response).await;
+        let maps = body["maps"].as_array().unwrap();
+        let expected = if page_index == 0 { 1000 } else { 1 };
+        assert_eq!(maps.len(), expected, "page {page_index}");
+        for entry in maps {
+            let path = entry["path"].as_str().unwrap();
+            assert!(
+                !path.contains("foreign") && entry["size"] == 1,
+                "{entry}"
+            );
+            seen.push(path.to_owned());
+        }
+        cursor = body["next_cursor"].as_str().map(str::to_owned);
+        if page_index == 0 {
+            assert!(cursor.is_some(), "first page must continue");
+        }
+    }
+    assert!(cursor.is_none(), "last page continues: {cursor:?}");
+    seen.sort();
+    let mut expected: Vec<String> = (0..1001).map(|index| format!("m/{index:04}.map")).collect();
+    expected.sort();
+    assert_eq!(seen, expected, "pages must cover the release exactly once");
+
+    let first = request(&app, "GET", &format!("{base}?limit=1000"), &token, Body::empty()).await;
+    let first_cursor = json_body(first).await["next_cursor"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let other = format!(
+        "/api/v1/projects/{project}/releases/r-other/sourcemaps?cursor={first_cursor}"
+    );
+    assert_eq!(
+        request(&app, "GET", &other, &token, Body::empty())
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    let other_project =
+        format!("/api/v1/projects/{foreign}/releases/r/sourcemaps?cursor={first_cursor}");
+    assert_eq!(
+        request(&app, "GET", &other_project, &token, Body::empty())
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        request(&app, "GET", &format!("{base}?limit=1001"), &token, Body::empty())
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        request(&app, "GET", &format!("{base}?limit=0"), &token, Body::empty())
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        request(&app, "GET", &format!("{base}?cursor=not-a-cursor"), &token, Body::empty())
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    let viewer = viewer_token(&control, org_id, project_id).await;
+    let later = format!("{base}?limit=1000&cursor={first_cursor}");
+    assert_eq!(
+        request(&app, "GET", &later, &viewer, Body::empty())
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    let (_, stranger, _, _, _) = app(&foreign, None).await;
+    assert_eq!(
+        request(&app, "GET", &later, &stranger, Body::empty())
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+
+    for key in keys {
+        storage.delete(&key).await.unwrap();
+    }
+    storage.delete(&foreign_release).await.unwrap();
+    storage.delete(&foreign_project).await.unwrap();
+}
+
+async fn viewer_token(
+    control: &turmeric_control::Control,
+    org_id: uuid::Uuid,
+    project_id: uuid::Uuid,
+) -> String {
+    control
+        .create_api_token(
+            turmeric_control::NewApiToken {
+                org: org_id,
+                actor: turmeric_control::Actor::Platform,
+                scopes: vec![turmeric_control::Scope::SourcemapsWrite],
+                project: Some(project_id),
+                min_role: turmeric_control::Role::Viewer,
+                expires_at: None,
+            },
+            &turmeric_control::Actor::Platform,
+        )
+        .await
+        .unwrap()
+        .plaintext
 }
