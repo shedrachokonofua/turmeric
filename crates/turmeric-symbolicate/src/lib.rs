@@ -568,13 +568,14 @@ impl Symbolicator {
             self.used -= entry.bytes;
             entry
         });
-        if let Some(entry) = cached.filter(|entry| entry.loaded_at.elapsed() < CACHE_MAX_AGE) {
-            self.metrics.record_symbolication_cache(true);
-            let original = lookup(&entry, line, column - 1, budget);
-            self.insert_cached(entry);
-            return original;
-        }
         if let Some(entry) = cached {
+            #[allow(clippy::collapsible_if)]
+            if entry.loaded_at.elapsed() < CACHE_MAX_AGE {
+                self.metrics.record_symbolication_cache(true);
+                let original = lookup(&entry, line, column - 1, budget);
+                self.insert_cached(entry);
+                return original;
+            }
             // Expired entries fall through to a reload, but the cap may refuse
             // that reload. Reinsert first: this cache is process-wide, and a
             // cap-spent frame must not drop another tenant's still-valid map.
