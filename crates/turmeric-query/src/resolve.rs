@@ -429,7 +429,7 @@ async fn fetch(
 }
 
 async fn resolve_with(
-    capability: &dyn ReadCapability,
+    capability: &(dyn ReadCapability + Send + Sync),
     read: &ReadPlan<'_>,
     context: &CompileContext<'_>,
     insight: &Insight,
@@ -454,7 +454,7 @@ async fn resolve_with(
 /// depth; a restricted capability reads the same mirrors under its project
 /// policy.
 pub async fn resolve(
-    capability: &dyn ReadCapability,
+    capability: &(dyn ReadCapability + Send + Sync),
     context: &CompileContext<'_>,
     insight: &Insight,
 ) -> Result<Definitions, ResolveError> {
@@ -466,7 +466,7 @@ pub async fn resolve(
 /// the entry point for API submission, the runner and every read path that
 /// holds an authenticated project or restricted reader.
 pub async fn compile_resolved(
-    capability: &dyn ReadCapability,
+    capability: &(dyn ReadCapability + Send + Sync),
     insight: &Insight,
     context: CompileContext<'_>,
 ) -> Result<Compiled, ResolveError> {

@@ -90,7 +90,7 @@ impl Compiled {
     /// [`Compiled::execute_measured`].
     pub async fn execute(
         &self,
-        reader: &dyn ReadCapability,
+        reader: &(dyn ReadCapability + Send + Sync),
     ) -> Result<QueryResult, clickhouse::error::Error> {
         self.execute_measured(reader, None, None, None, None)
             .await
@@ -122,7 +122,7 @@ impl Compiled {
     /// crossed the cap. `None` is the direct compiler path: no extra limit.
     pub async fn execute_measured(
         &self,
-        reader: &dyn ReadCapability,
+        reader: &(dyn ReadCapability + Send + Sync),
         query_id: Option<&str>,
         max_execution_time: Option<u64>,
         lease_not_after: Option<chrono::DateTime<chrono::Utc>>,
@@ -1243,7 +1243,7 @@ pub fn compile_with_capability(
     insight: &Insight,
     context: CompileContext<'_>,
     definitions: &Definitions,
-    capability: &dyn ReadCapability,
+    capability: &(dyn ReadCapability + Send + Sync),
 ) -> Result<Compiled, InsightError> {
     let read = ReadPlan::from_capability(capability, context.project_id)?;
     compile_with_read(insight, context, definitions, &read)

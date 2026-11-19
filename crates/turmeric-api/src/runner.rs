@@ -342,7 +342,7 @@ impl Runner {
         };
         let project = details.project;
         let (read, capability): (
-            Box<dyn turmeric_query::ReadCapability>,
+            Box<dyn turmeric_query::ReadCapability + Send + Sync>,
             Option<(turmeric_chaccess::ReadCapability, Option<EffectiveAccess>)>,
         ) = match reader_override {
             Some(client) => (
@@ -354,7 +354,7 @@ impl Runner {
             ),
             None => match self.attempt_reader(lease, &project).await {
                 Ok((capability, access)) => {
-                    let read: Box<dyn turmeric_query::ReadCapability> =
+                    let read: Box<dyn turmeric_query::ReadCapability + Send + Sync> =
                         Box::new(capability.clone());
                     (read, Some((capability, access)))
                 }

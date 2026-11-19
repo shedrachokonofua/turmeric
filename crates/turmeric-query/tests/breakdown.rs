@@ -411,7 +411,7 @@ async fn real_breakdown_reaggregation_and_person_identity() {
     assert_eq!(
         person_top,
         run("person", json!({"type":"total"}), Some(1))
-            .execute(&admin)
+            .execute(&ProjectReadCapability::new(admin.clone(), a.clone()))
             .await
             .map(|r| match r {
                 turmeric_query::QueryResult::Trends(r) => r,
@@ -422,7 +422,7 @@ async fn real_breakdown_reaggregation_and_person_identity() {
     assert_eq!(
         total,
         run("event", json!({"type":"total"}), Some(1))
-            .execute(&admin)
+            .execute(&ProjectReadCapability::new(admin.clone(), a.clone()))
             .await
             .map(|r| match r {
                 turmeric_query::QueryResult::Trends(r) => r,

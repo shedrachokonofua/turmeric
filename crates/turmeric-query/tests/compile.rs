@@ -481,7 +481,7 @@ async fn real_clickhouse_trends_identity_isolation_dst_and_transport() {
         assert_eq!(total, expected, "person {key} {operator}");
         // The nested profile source is guarded even without tenant row policies.
         let result = compiled
-            .execute(&admin)
+            .execute(&ProjectReadCapability::new(admin.clone(), a.clone()))
             .await
             .map(|result| match result {
                 turmeric_query::QueryResult::Trends(result) => result,
@@ -502,7 +502,7 @@ async fn real_clickhouse_trends_identity_isolation_dst_and_transport() {
         let compiled = compile(&input, context(&a)).unwrap();
         assert!(!compiled.sql().contains(hostile));
         let result = compiled
-            .execute(&admin)
+            .execute(&ProjectReadCapability::new(admin.clone(), a.clone()))
             .await
             .map(|result| match result {
                 turmeric_query::QueryResult::Trends(result) => result,
