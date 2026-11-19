@@ -993,9 +993,8 @@ fn ordered_levels(count: usize, scan: &str) -> String {
     // state is one chain per level. No per-entry history is copied.
     let mask = (1..=count)
         .map(|index| format!("bitShiftLeft(toUInt32(m{index}), {})", index - 1))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let mask = format!("bitOr({mask})");
+        .reduce(|left, right| format!("bitOr({left}, {right})"))
+        .expect("a funnel has at least two steps");
     // The row order is the shared occurrence order: whole second, then the
     // earliest matching step, then the stored UUID. The ordinal is the array
     // position, so 32 bits cover any realistic single identity.
