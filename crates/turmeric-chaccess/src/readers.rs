@@ -1148,6 +1148,7 @@ impl ReaderFactory {
                     .with_url(&self.url)
                     .with_user(user.as_str())
                     .with_password(entry.password.as_str()),
+                project: ch_project_id.to_owned(),
                 project_id,
                 descriptor: None,
                 sources: project_sources(ch_project_id),
