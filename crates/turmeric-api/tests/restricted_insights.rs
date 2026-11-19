@@ -724,16 +724,20 @@ async fn failure(
 }
 
 fn restricted_input(error: ResolveError, selector: &str) -> InsightError {
-    match &error {
-        ResolveError::Insight(InsightError::RestrictedInput {
-            selector: found,
-            feature,
-        }) => {
+    match error {
+        ResolveError::Insight(error @ InsightError::RestrictedInput { .. }) => {
+            let InsightError::RestrictedInput {
+                selector: found,
+                feature,
+            } = &error
+            else {
+                unreachable!()
+            };
             assert_eq!(found.as_str(), selector, "{error}");
             assert!(!feature.is_empty(), "{error}");
             error
         }
-        _ => panic!("expected restricted input {selector}, got {error:?}"),
+        other => panic!("expected restricted input {selector}, got {other:?}"),
     }
 }
 
@@ -1642,7 +1646,7 @@ async fn restricted_insights() {
 
     let view_actors = ["alice", "bob", "anon-c1", "anon-d1"];
     let mut sampled = None;
-    for factor in [0.5, 0.6, 0.4, 0.7, 0.3, 0.8, 0.2, 0.9] {
+    for factor in [0.5_f64, 0.6, 0.4, 0.7, 0.3, 0.8, 0.2, 0.9] {
         let kept_slots = ((factor * 1_000_000.0).round() as u64).clamp(1, 999_999);
         let mut kept = Vec::new();
         for actor in view_actors {
