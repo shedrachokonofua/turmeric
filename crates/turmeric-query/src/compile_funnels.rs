@@ -758,7 +758,7 @@ fn fast_sql(
             let rows = ordered_scan(steps, &[], &input);
             let assigned = ordered_person_levels(steps.len(), &rows);
             format!(
-                "SELECT '' AS dimension, toUInt32(step) AS step, count() AS persons, CAST(NULL AS Nullable(Float64)) AS average_time, CAST(NULL AS Nullable(Float64)) AS median_time\nFROM (\n{assigned}\n)\nWHERE level > 0\nARRAY JOIN range(1, level + 1) AS step\nGROUP BY dimension, step\nORDER BY dimension, step"
+                "SELECT '' AS dimension, toUInt32(step) AS step, count() AS persons, CAST(NULL AS Nullable(Float64)) AS average_time, CAST(NULL AS Nullable(Float64)) AS median_time\nFROM (\nSELECT person, level\nFROM (\n{assigned}\n)\nWHERE level > 0\n)\nARRAY JOIN range(1, level + 1) AS step\nGROUP BY dimension, step\nORDER BY dimension, step"
             )
         }
         FunnelOrder::Strict => {
