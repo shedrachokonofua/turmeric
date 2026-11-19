@@ -2827,7 +2827,7 @@ async fn real_clickhouse_strict_nested_window_and_history() {
     );
     let compiled = compile(&history, context(&heavy_project)).unwrap();
     let measured = compiled
-        .execute_measured(&heavy_reader, None, None, None)
+        .execute_measured(&heavy_reader, None, None, None, None)
         .await
         .unwrap();
     let QueryResult::Funnels(result) = measured.result else {
