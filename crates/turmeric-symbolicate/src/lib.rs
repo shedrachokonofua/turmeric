@@ -598,8 +598,7 @@ impl Symbolicator {
             self.metrics.record_symbolication_cache(true);
             return Err(*reason);
         }
-        if budget.fetches >= MAX_MAP_FETCHES_PER_BATCH
-            || budget.parses >= MAX_MAP_PARSES_PER_BATCH
+        if budget.fetches >= MAX_MAP_FETCHES_PER_BATCH || budget.parses >= MAX_MAP_PARSES_PER_BATCH
         {
             self.metrics.record_symbolication_cache(false);
             return Err(Reason::WorkExhausted);

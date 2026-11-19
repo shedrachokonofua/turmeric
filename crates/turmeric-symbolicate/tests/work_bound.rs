@@ -94,10 +94,8 @@ fn map_with_tokens(count: usize) -> Vec<u8> {
         }
         mappings.push_str("CAAAA");
     }
-    format!(
-        r#"{{"version":3,"sources":["src/app.js"],"names":["fn"],"mappings":"{mappings}"}}"#
-    )
-    .into_bytes()
+    format!(r#"{{"version":3,"sources":["src/app.js"],"names":["fn"],"mappings":"{mappings}"}}"#)
+        .into_bytes()
 }
 
 /// One valid map whose flattened entry exceeds the 8 MiB cache: one batch of
@@ -230,10 +228,7 @@ fn repeat_join(item: &str, count: usize, separator: &str) -> String {
 /// with JSON whitespace to exactly 16 MiB.
 fn worst_map() -> Vec<u8> {
     let head = format!("AAAAA;{}", repeat_join("AAAAC", 149_899, ";"));
-    let mappings = format!(
-        "{head};{}",
-        repeat_join("A", MAX_MAP_TOKENS - 149_900, ";")
-    );
+    let mappings = format!("{head};{}", repeat_join("A", MAX_MAP_TOKENS - 149_900, ";"));
     let names = repeat_join(r#""a""#, 149_900, ",");
     let source = "a.js";
     let sources = format!(r#""{source}""#);
@@ -242,7 +237,10 @@ fn worst_map() -> Vec<u8> {
         r#"{{"version":3,"sourceRoot":"{}","sources":[{sources}],"names":[{names}],"mappings":"{mappings}"}}"#,
         "r".repeat(root)
     );
-    assert!(body.len() <= MAX_MAP_BYTES, "the worst body fits the raw cap");
+    assert!(
+        body.len() <= MAX_MAP_BYTES,
+        "the worst body fits the raw cap"
+    );
     let mut body = body.into_bytes();
     body.resize(MAX_MAP_BYTES, b' ');
     body
@@ -262,8 +260,7 @@ async fn worst_case_batch_at_the_caps() {
     let keys: Vec<String> = (0..MAX_MAP_PARSES_PER_BATCH)
         .map(|index| format!("sourcemaps/p/a/assets/k{index}.js.map"))
         .collect();
-    let mut store =
-        CountingStore::new(keys.iter().map(|key| (key.as_str(), body.as_slice())));
+    let mut store = CountingStore::new(keys.iter().map(|key| (key.as_str(), body.as_slice())));
     let mut symbolicator = Symbolicator::new(DEFAULT_CACHE_BYTES, Metrics::in_memory());
     let mut budget = SymbolicationBudget::new(MAX_SYMBOLICATED_BYTES_PER_BATCH);
     let stack: Vec<_> = (0..FRAMES)
