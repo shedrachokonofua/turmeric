@@ -1296,11 +1296,8 @@ fn strict_level_transition(steps: usize, held: bool, event_breakdown: bool) -> S
         "arrayPushBack(arrayMap(i -> arrayElement(state.6, i), moved), if({fresh}, {dimension_expr}, ''))"
     ));
     let best_at = "arrayFirstIndex(i -> arrayElement(levels, i) > state.7 OR (arrayElement(levels, i) = state.7 AND arrayElement(levels, i) > 0 AND arrayElement(entries, i) < state.8), range(1, length(levels) + 1))";
-    let next = format!(
-        "tuple(levels, {ends}, entries, seconds, held, dims, if(best > 0, arrayElement(levels, best), state.7), if(best > 0, arrayElement(entries, best), state.8), if(best > 0, arrayElement(seconds, best), state.9), CAST(if(best > 0, arrayElement(held, best), state.10) AS Array(String)), if(best > 0, arrayElement(dims, best), state.11))",
-    );
     format!(
-        "if(length({flags}) = 0 AND length(state.1) = 0, state, ((moved) -> ((slots) -> ((levels, entries, seconds, held, dims) -> ((best) -> {next})({best_at}))({levels}, {entries}, {seconds}, {held_chains}, {dimensions}))({slots}))({moved}))"
+        "if(length({flags}) = 0 AND length(state.1) = 0, state, ((moved, slots, levels, ends, entries, seconds, held, dims, best) -> tuple(levels, ends, entries, seconds, held, dims, if(best > 0, arrayElement(levels, best), state.7), if(best > 0, arrayElement(entries, best), state.8), if(best > 0, arrayElement(seconds, best), state.9), CAST(if(best > 0, arrayElement(held, best), state.10) AS Array(String)), if(best > 0, arrayElement(dims, best), state.11)))({moved}, {slots}, {levels}, {ends}, {entries}, {seconds}, {held_chains}, {dimensions}, {best_at}))"
     )
 }
 
