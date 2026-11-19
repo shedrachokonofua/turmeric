@@ -1759,7 +1759,10 @@ async fn ensure_restricted_impl(
         ensure_surface_capacity(admin, &project.ch_project_id, &surface).await?;
     }
     let password = (created || rotate).then(generate_password);
-    let plan = sanitizer_plan(admin, &project.ch_project_id, &surface, &normalized).await?;
+    // A created user exists before its policies and grants, so it must not be
+    // reachable in that window. This throwaway password is never returned or
+    // published; the final ALTER installs the credential the caller receives.
+    let bootstrap = created.then(generate_password);
     reserve_materializations(
         admin,
         &project.ch_project_id,
@@ -1782,34 +1785,21 @@ async fn ensure_restricted_impl(
         ensure_view(admin, &project.ch_project_id, &surface, &normalized).await?;
         let person_secret =
             ensure_person_pass(admin, &project.ch_project_id, &surface, &normalized).await?;
-        match (created, password.as_deref()) {
-            (true, Some(password)) => admin
+        match (created, bootstrap.as_deref()) {
+            (true, Some(bootstrap)) => admin
                 .query(&format!(
                     "CREATE USER IF NOT EXISTS {sql_user} IDENTIFIED BY {} SETTINGS PROFILE {PROFILE}",
-                    literal(password)
+                    literal(bootstrap)
                 ))
                 .execute()
                 .await?,
-            (false, Some(password)) => admin
-                .query(&format!(
-                    "ALTER USER {sql_user} IDENTIFIED BY {}",
-                    literal(password)
-                ))
-                .execute()
-                .await?,
-            (_, None) => admin
+            _ => admin
                 .query(&format!(
                     "CREATE USER IF NOT EXISTS {sql_user} SETTINGS PROFILE {PROFILE}"
                 ))
                 .execute()
                 .await?,
         }
-        admin
-            .query(&format!(
-                "ALTER USER {sql_user} SETTINGS PROFILE {PROFILE}"
-            ))
-            .execute()
-            .await?;
         ensure_policies(
             admin,
             &project.ch_project_id,
@@ -1820,6 +1810,23 @@ async fn ensure_restricted_impl(
         .await?;
         apply_grants(admin, &project.ch_project_id, &surface, &normalized).await?;
         assign_project_quota(admin, project, limits).await?;
+        // Credential and profile last: before this statement the user carries
+        // an unpublished password, so no reader can observe a partial surface.
+        match password.as_deref() {
+            Some(password) => admin
+                .query(&format!(
+                    "ALTER USER {sql_user} IDENTIFIED BY {} SETTINGS PROFILE {PROFILE}",
+                    literal(password)
+                ))
+                .execute()
+                .await?,
+            None => admin
+                .query(&format!(
+                    "ALTER USER {sql_user} SETTINGS PROFILE {PROFILE}"
+                ))
+                .execute()
+                .await?,
+        }
         Ok::<(), Error>(())
     }
     .await;

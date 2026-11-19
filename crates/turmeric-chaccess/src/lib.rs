@@ -234,13 +234,18 @@ fn ident(value: &str) -> String {
     format!("`{}`", value.replace('\\', "\\\\").replace('`', "\\`"))
 }
 
+/// The exact length of [`generate_password`]'s base64url encoding.
+pub(crate) const GENERATED_PASSWORD_BYTES: usize = 43;
+
 /// 32 random bytes (two v4 UUIDs, the same construction `turmeric-control`
 /// uses for signing keys), base64url-encoded: 256 bits from a UUID's 122.
 fn generate_password() -> String {
     let mut bytes = [0u8; 32];
     bytes[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
     bytes[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
-    BASE64_URL_SAFE_NO_PAD.encode(bytes)
+    let password = BASE64_URL_SAFE_NO_PAD.encode(bytes);
+    debug_assert_eq!(password.len(), GENERATED_PASSWORD_BYTES);
+    password
 }
 
 #[derive(clickhouse::Row, Deserialize)]

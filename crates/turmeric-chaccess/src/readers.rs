@@ -74,13 +74,17 @@
 //! established that the subject has no assignments. Neither path substitutes
 //! the writer client.
 //!
-//! A [`ReadCapability`] remembers the manifest generation it was issued from.
-//! [`ReadCapability::check`] re-reads a changed mounted document and refuses
-//! the capability when the generation moved or when the effective authority
-//! no longer matches. Execution and result-delivery owners call it before and
-//! after a read, so an already-issued client cannot bypass a later authority,
-//! revocation or replacement. A capability is not a password holder: it wraps
-//! the `clickhouse::Client` the read needs and exposes only nonsecret metadata.
+//! A [`ReadCapability`] remembers a fingerprint of the credential it was
+//! issued with, not the version of the whole document. [`ReadCapability::check`]
+//! re-reads a changed mounted document and refuses the capability when its own
+//! entry was removed or its password was replaced, or when the effective
+//! authority no longer matches. Another project's onboarding, rotation,
+//! restricted publication or prune leaves this capability usable. Execution
+//! and result-delivery owners call it before and after a read, so an
+//! already-issued client cannot bypass a later authority, revocation or
+//! replacement. A capability is not a password holder: it wraps the
+//! `clickhouse::Client` the read needs, keeps only a one-way fingerprint and
+//! exposes only nonsecret metadata.
 //!
 //! # Failure
 //!
@@ -543,6 +547,29 @@ impl ReaderManifest {
         self.check_total_bound()
     }
 
+    /// Checks that rotating `ch_project_id` to a generated password can still
+    /// be published, without mutating this manifest or minting a credential.
+    pub fn ensure_room_for_project(&self, ch_project_id: &str) -> Result<()> {
+        let mut trial = self.duplicate();
+        trial.set_project(
+            ch_project_id,
+            &"x".repeat(crate::GENERATED_PASSWORD_BYTES),
+        )?;
+        trial.to_bytes().map(|_| ())
+    }
+
+    /// Checks that one restricted descriptor with a generated password can
+    /// still be published, without mutating this manifest or minting a
+    /// credential.
+    pub fn ensure_room_for_restricted(&self, descriptor: &RestrictedDescriptor) -> Result<()> {
+        let mut trial = self.duplicate();
+        trial.set_restricted(
+            descriptor,
+            &"x".repeat(crate::GENERATED_PASSWORD_BYTES),
+        )?;
+        trial.to_bytes().map(|_| ())
+    }
+
     /// The password already published for one surface of a project, if any.
     ///
     /// Every authority entry for one surface shares a password; parsing
@@ -644,6 +671,14 @@ impl ReaderManifest {
             .find(|descriptor| descriptor.matches(ch_project_id, access))
     }
 
+    fn duplicate(&self) -> Self {
+        Self {
+            projects: self.projects.clone(),
+            restricted: self.restricted.clone(),
+            retired: self.retired.clone(),
+        }
+    }
+
     fn check_total_bound(&self) -> Result<()> {
         if self.restricted_len() > MAX_RESTRICTED_ENTRIES {
             return Err(Error::Readers(format!(
@@ -719,12 +754,6 @@ fn valid_source(source: &str) -> bool {
 struct ReaderState {
     manifest: ReaderManifest,
     stamp: Option<(SystemTime, u64)>,
-    /// SHA-256 of the bytes last published. A rewrite of identical bytes does
-    /// not move `generation`.
-    digest: Option<[u8; 32]>,
-    /// Incremented when the published bytes change. A capability from an older
-    /// generation must not outlive a credential replacement.
-    generation: u64,
 }
 
 /// Shared manifest state. A capability holds the same store so its lifecycle
@@ -776,8 +805,6 @@ impl ReaderStore {
             state: RwLock::new(ReaderState {
                 manifest,
                 stamp: None,
-                digest: None,
-                generation: 0,
             }),
         }
     }
@@ -794,8 +821,6 @@ impl ReaderStore {
             state: RwLock::new(ReaderState {
                 manifest,
                 stamp: Some(stamp),
-                digest: Some(digest_bytes(&bytes)),
-                generation: 0,
             }),
         })
     }
@@ -806,37 +831,31 @@ impl ReaderStore {
     /// the write lock is held, and `lookup` runs under that same guard. Loads
     /// and publishes are serialized, so a read started before a replacement
     /// cannot publish over a newer document, and no request pairs a stamp check
-    /// from one generation with a lookup in another. Identical bytes, such as a
-    /// routine sync that changes nothing, keep the generation. A failed reload
-    /// leaves the previous document in memory but fails this request closed;
-    /// the next request retries.
-    fn lookup<T>(&self, lookup: impl FnOnce(&ReaderManifest, u64) -> Result<T>) -> Result<T> {
+    /// from one document with a lookup in another. A failed reload leaves the
+    /// previous document in memory but fails this request closed; the next
+    /// request retries.
+    fn lookup<T>(&self, lookup: impl FnOnce(&ReaderManifest) -> Result<T>) -> Result<T> {
         let Some(path) = &self.path else {
             let state = self.state.read().map_err(|_| unavailable())?;
-            return lookup(&state.manifest, state.generation);
+            return lookup(&state.manifest);
         };
         let current = stamp(path)?;
         {
             let state = self.state.read().map_err(|_| unavailable())?;
             if state.stamp == Some(current) {
-                return lookup(&state.manifest, state.generation);
+                return lookup(&state.manifest);
             }
         }
         let mut state = self.state.write().map_err(|_| unavailable())?;
         // Re-stat under the write lock: the stamp must describe the bytes read
-        // below, and another request may already have published this generation.
+        // below, and another request may already have published this document.
         let current = stamp(path)?;
         if state.stamp != Some(current) {
             let bytes = read_bounded(path)?;
-            let digest = digest_bytes(&bytes);
             state.manifest = ReaderManifest::parse(&bytes)?;
-            if state.digest != Some(digest) {
-                state.generation = state.generation.checked_add(1).ok_or_else(unavailable)?;
-                state.digest = Some(digest);
-            }
             state.stamp = Some(current);
         }
-        lookup(&state.manifest, state.generation)
+        lookup(&state.manifest)
     }
 }
 
@@ -915,14 +934,14 @@ impl ReaderFactory {
         access: &EffectiveAccess,
     ) -> Option<RestrictedDescriptor> {
         self.store
-            .lookup(|manifest, _| Ok(manifest.published_descriptor(ch_project_id, access)))
+            .lookup(|manifest| Ok(manifest.published_descriptor(ch_project_id, access)))
             .ok()
             .flatten()
     }
 
     pub fn project_capability(&self, ch_project_id: &str) -> Result<ReadCapability> {
         let user = user_name(ch_project_id)?;
-        self.store.lookup(|manifest, generation| {
+        self.store.lookup(|manifest| {
             let Some(entry) = manifest.projects.get(ch_project_id) else {
                 return Err(Error::Readers(
                     "no project-reader credential for this project".into(),
@@ -937,8 +956,8 @@ impl ReaderFactory {
                 project_id: None,
                 descriptor: None,
                 sources: project_sources(ch_project_id),
+                credential: digest_bytes(entry.password.as_bytes()),
                 store: Arc::clone(&self.store),
-                generation,
             })
         })
     }
@@ -986,7 +1005,7 @@ impl ReaderFactory {
 
     fn project_for(&self, project_id: Option<Uuid>, ch_project_id: &str) -> Result<ReadCapability> {
         let user = user_name(ch_project_id)?;
-        self.store.lookup(|manifest, generation| {
+        self.store.lookup(|manifest| {
             let Some(entry) = manifest.projects.get(ch_project_id) else {
                 return Err(Error::Readers(
                     "no project-reader credential for this project".into(),
@@ -1001,8 +1020,8 @@ impl ReaderFactory {
                 project_id,
                 descriptor: None,
                 sources: project_sources(ch_project_id),
+                credential: digest_bytes(entry.password.as_bytes()),
                 store: Arc::clone(&self.store),
-                generation,
             })
         })
     }
@@ -1017,7 +1036,7 @@ impl ReaderFactory {
                 "restricted descriptor belongs to another project".into(),
             ));
         }
-        self.store.lookup(|manifest, generation| {
+        self.store.lookup(|manifest| {
             let Some(entry) = manifest.restricted_entry(descriptor) else {
                 return Err(Error::Readers(
                     "no restricted-reader credential matches the ready descriptor".into(),
@@ -1032,8 +1051,8 @@ impl ReaderFactory {
                 project_id: Some(descriptor.project_id),
                 descriptor: Some(descriptor.clone()),
                 sources: entry.sources.clone(),
+                credential: digest_bytes(entry.password.as_bytes()),
                 store: Arc::clone(&self.store),
-                generation,
             })
         })
     }
@@ -1062,7 +1081,9 @@ pub struct ReadCapability {
     descriptor: Option<RestrictedDescriptor>,
     sources: RestrictedSources,
     store: Arc<ReaderStore>,
-    generation: u64,
+    /// SHA-256 of the password this capability was issued with. It is not
+    /// printed and is compared only against the capability's own entry.
+    credential: [u8; 32],
 }
 
 impl std::fmt::Debug for ReadCapability {
@@ -1077,7 +1098,6 @@ impl std::fmt::Debug for ReadCapability {
                     .as_ref()
                     .map(|descriptor| descriptor.authority_id.as_str()),
             )
-            .field("generation", &self.generation)
             .finish()
     }
 }
@@ -1125,12 +1145,7 @@ impl ReadCapability {
     /// malforming the mount is observed here even by a client issued before
     /// the change. The error contains no password or path.
     pub fn check(&self, access: &EffectiveAccess) -> Result<()> {
-        self.store.lookup(|manifest, generation| {
-            if generation != self.generation {
-                return Err(Error::Readers(
-                    "reader credential was replaced; the in-flight read must restart".into(),
-                ));
-            }
+        self.store.lookup(|manifest| {
             match (&self.descriptor, &access.scope) {
                 (None, EffectiveScope::Unrestricted) => {
                     if self.project_id.is_some_and(|id| id != access.project_id) {
@@ -1138,9 +1153,14 @@ impl ReadCapability {
                             "read capability belongs to another effective access context".into(),
                         ));
                     }
-                    if !manifest.contains(&self.project) {
+                    let Some(entry) = manifest.projects.get(&self.project) else {
                         return Err(Error::Readers(
                             "project-reader credential was revoked".into(),
+                        ));
+                    };
+                    if digest_bytes(entry.password.as_bytes()) != self.credential {
+                        return Err(Error::Readers(
+                            "reader credential was replaced; the in-flight read must restart".into(),
                         ));
                     }
                     Ok(())
@@ -1151,9 +1171,16 @@ impl ReadCapability {
                             "effective authority changed; the read capability is stale".into(),
                         ));
                     }
-                    if manifest.restricted_entry(descriptor).is_none() {
+                    let Some(entry) = manifest.restricted_entry(descriptor) else {
                         return Err(Error::Readers(
                             "restricted-reader credential was revoked or replaced".into(),
+                        ));
+                    };
+                    if digest_bytes(entry.password.as_bytes()) != self.credential {
+                        return Err(Error::Readers(
+                            "restricted-reader credential was replaced; the in-flight read must \
+                             restart"
+                                .into(),
                         ));
                     }
                     Ok(())
@@ -1170,15 +1197,15 @@ impl ReadCapability {
     /// This is the project-reader lifecycle check for callers that do not have
     /// an [`EffectiveAccess`] to compare (the operator path).
     pub fn check_current(&self) -> Result<()> {
-        self.store.lookup(|manifest, generation| {
-            if generation != self.generation {
-                return Err(Error::Readers(
-                    "reader credential was replaced; the in-flight read must restart".into(),
-                ));
-            }
-            if !manifest.contains(&self.project) {
+        self.store.lookup(|manifest| {
+            let Some(entry) = manifest.projects.get(&self.project) else {
                 return Err(Error::Readers(
                     "project-reader credential was revoked".into(),
+                ));
+            };
+            if digest_bytes(entry.password.as_bytes()) != self.credential {
+                return Err(Error::Readers(
+                    "reader credential was replaced; the in-flight read must restart".into(),
                 ));
             }
             Ok(())
@@ -1386,7 +1413,7 @@ mod tests {
     }
 
     #[test]
-    fn an_issued_capability_observes_replacement_removal_and_malformation() {
+    fn an_issued_capability_observes_its_own_credential_not_unrelated_rewrites() {
         let dir = std::env::temp_dir().join(format!("turmeric-readers-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("credentials.json");
@@ -1404,38 +1431,78 @@ mod tests {
         manifest.write(&path).unwrap();
 
         let factory = ReaderFactory::mounted("http://127.0.0.1:8123", &path).unwrap();
-        let capability = factory
+        let restricted = factory
             .capability(&project, &access, Some(&descriptor))
             .unwrap();
         let other = factory.project_capability("other-web").unwrap();
-        assert!(!format!("{capability:?}").contains("restricted-secret"));
-        let _ = other;
+        assert!(!format!("{restricted:?}").contains("restricted-secret"));
 
-        // Replacing the document with an unrelated valid entry advances the
-        // generation, so the old capability stops. A fresh capability for the
-        // unrelated project still works.
-        let mut replacement = ReaderManifest::empty();
-        replacement
-            .set_project("other-web", "other-secret")
+        // Onboarding another project rewrites the document but keeps this
+        // capability's own entry. An already-issued project or restricted
+        // client must survive it; only its own credential is authoritative.
+        let mut unrelated = ReaderManifest::empty();
+        unrelated.set_project("other-web", "other-secret").unwrap();
+        unrelated.set_project("third-web", "third-secret").unwrap();
+        unrelated
+            .set_restricted(&descriptor, "restricted-secret")
             .unwrap();
-        replacement.write(&path).unwrap();
-        assert!(capability.check(&access).is_err());
+        unrelated.write(&path).unwrap();
+        other.check_current().expect("unrelated project rewrite");
+        restricted
+            .check(&access)
+            .expect("unrelated restricted rewrite");
         assert!(
             factory
                 .capability(&project, &access, Some(&descriptor))
-                .is_err()
+                .is_ok()
         );
-        let other = factory.project_capability("other-web").unwrap();
-        other.check_current().unwrap();
+
+        // Replacing this capability's own password, or removing its entry,
+        // stops the already-issued client.
+        let mut replaced = ReaderManifest::empty();
+        replaced.set_project("other-web", "other-secret").unwrap();
+        replaced
+            .set_restricted(&descriptor, "restricted-secret-2")
+            .unwrap();
+        replaced.write(&path).unwrap();
+        restricted.check(&access).expect_err("restricted replacement");
+        other.check_current().expect("unrelated rewrite again");
+
+        let mut project_rewritten = ReaderManifest::empty();
+        project_rewritten
+            .set_project("other-web", "other-secret")
+            .unwrap();
+        project_rewritten
+            .set_project("acme-web", "project-secret-2")
+            .unwrap();
+        project_rewritten.write(&path).unwrap();
+        assert!(factory.capability(&project, &access, None).is_err());
+        let unrestricted = EffectiveAccess {
+            project_id,
+            subject: AccessSubject::Member(Uuid::new_v4()),
+            authority: Authority {
+                id: "unrestricted".into(),
+                revision: 3,
+            },
+            scope: EffectiveScope::Unrestricted,
+            policies: Vec::new(),
+        };
+        let old_project = factory
+            .capability(&project, &unrestricted, None)
+            .unwrap();
+        let mut changed_again = ReaderManifest::empty();
+        changed_again
+            .set_project("acme-web", "project-secret-3")
+            .unwrap();
+        changed_again.write(&path).unwrap();
+        old_project
+            .check(&unrestricted)
+            .expect_err("project password replacement");
 
         // Malformed and removed documents fail closed; a fresh valid document
         // restores only what it actually carries.
         std::fs::write(&path, b"{not json").unwrap();
-        assert!(
-            factory
-                .capability(&project, &access, Some(&descriptor))
-                .is_err()
-        );
+        other.check_current().expect_err("malformed document");
         std::fs::remove_file(&path).unwrap();
         assert!(factory.project_capability("other-web").is_err());
 
