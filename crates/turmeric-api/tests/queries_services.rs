@@ -1096,9 +1096,18 @@ async fn a_real_late_ingest_misses_the_live_entry_before_its_ttl() {
     use futures_util::StreamExt as _;
 
     let Some(world) = world().await else { return };
-    let tenant = tenant(&world, ProjectSettings::default()).await;
-    seed_views(&world.admin, &tenant.ch, 1).await;
+    // The real writer sets `expire_at` from the project's retention (30 days
+    // by default), and the events table applies its TTL when the part is
+    // written, so an event at 2026-03-29 would be stored already expired. A
+    // long retention keeps this late row readable; the seeded rows carry
+    // their own 2099 `expire_at`.
+    let project_settings = ProjectSettings {
+        retention_days: 10_000,
+        ..ProjectSettings::default()
+    };
+    let tenant = tenant(&world, project_settings).await;
     let readers = readers(&world, &[&tenant]).await;
+    seed_views(&world.admin, &tenant.ch, 1).await;
     let server = start(&world, readers).await;
     let insight = trends("view");
 
@@ -1196,9 +1205,18 @@ async fn a_real_late_ingest_misses_the_live_entry_before_its_ttl() {
             ),
         )),
     };
-    turmeric_store::writer::deliver(&world.admin, &settings, created_nanos, &message)
-        .await
-        .expect("the real writer stores and acks the batch");
+    // `store`, not `deliver`: a failed insert is a Nak, which `deliver`
+    // settles and reports as success. The disposition makes the insert
+    // result the test's assertion.
+    let settled =
+        turmeric_store::writer::store(&world.admin, &settings, created_nanos, &message)
+            .await
+            .expect("the real writer stores the batch");
+    assert_eq!(
+        settled,
+        turmeric_store::writer::Disposition::Ack,
+        "the batch is stored, not queued for redelivery"
+    );
 
     let late = submit(&server, &tenant, &insight).await;
     let late = await_job(&server, &job_path(&tenant, &late), &tenant.token, |reply| {
