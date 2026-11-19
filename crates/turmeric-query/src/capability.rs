@@ -120,8 +120,8 @@ impl ReadCapability for ProjectReadCapability {
 pub(crate) struct ReadPlan<'a> {
     project: &'a str,
     events: String,
-    /// The capability's canonical identity source, before SQL qualification.
-    identity: String,
+    /// The capability's canonical identity source, validated and qualified
+    /// once when the plan is built.
     materialized: bool,
     restrictions: Option<&'a Restrictions>,
 }
@@ -153,10 +153,15 @@ impl<'a> ReadPlan<'a> {
         }
         validate_source(capability.event_source(), "event source")?;
         validate_source(capability.identity_source(), "identity dictionary")?;
+        let identity = qualified_identity_checked(capability.identity_source()).ok_or_else(|| {
+            InsightError::CompileContext {
+                detail: "invalid identity dictionary in the read capability".to_owned(),
+            }
+        })?;
         Ok(Self {
             project,
             events: capability.event_source().to_owned(),
-            identity: capability.identity_source().to_owned(),
+            identity,
             materialized: capability.has_materialized_properties(),
             restrictions: capability.restrictions(),
         })
@@ -181,12 +186,11 @@ impl<'a> ReadPlan<'a> {
     }
 
     /// The identity expression every kind resolves through. The dictionary
-    /// name comes from the capability; an unqualified canonical name is
-    /// qualified with the fixed database.
+    /// name was validated and qualified once when the plan was built.
     pub(crate) fn identity_sql(&self, distinct_id_sql: &str) -> String {
         format!(
             "dictGetOrDefault('{}', 'person_id', tuple({distinct_id_sql}), {distinct_id_sql})",
-            qualified_identity(&self.identity)
+            self.identity
         )
     }
     pub(crate) fn property_access(&self) -> crate::materialized::PropertyAccess {
@@ -228,7 +232,7 @@ impl<'a> ReadPlan<'a> {
         ReadBinding {
             project: self.project.to_owned(),
             events: self.events.clone(),
-            identity: qualified_identity(&self.identity),
+            identity: self.identity.clone(),
             materialized: self.materialized,
         }
     }
@@ -289,9 +293,6 @@ fn validate_source(source: &str, kind: &str) -> Result<(), InsightError> {
     Ok(())
 }
 
-fn qualified_identity(source: &str) -> String {
-    qualified_identity_checked(source).unwrap_or_default()
-}
 
 fn qualified_identity_checked(source: &str) -> Option<String> {
     if source.is_empty()
@@ -316,12 +317,12 @@ mod tests {
     #[test]
     fn canonical_identity_names_are_qualified_once() {
         assert_eq!(
-            qualified_identity("person_identity_dev"),
-            "turmeric.person_identity_dev"
+            qualified_identity_checked("person_identity_dev").as_deref(),
+            Some("turmeric.person_identity_dev")
         );
         assert_eq!(
-            qualified_identity("turmeric.person_identity_dev"),
-            "turmeric.person_identity_dev"
+            qualified_identity_checked("turmeric.person_identity_dev").as_deref(),
+            Some("turmeric.person_identity_dev")
         );
         assert_eq!(qualified_identity_checked("a`b"), None);
     }

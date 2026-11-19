@@ -1103,6 +1103,32 @@ async fn restricted_insights() {
         &[(1, 2.0), (2, 1.0), (4, 1.0), (5, 1.0), (6, 1.0)],
     );
 
+    // The same hidden namespaces are masked through breakdowns.
+    let hidden_event_breakdown = base(json!({
+        "kind": "trends",
+        "series": [event_series("view", total())],
+        "breakdown": {"by": "event", "key": "email"},
+        "display": "line"
+    }));
+    let result = run(&main, &project.ch_project_id, hidden_event_breakdown).await;
+    assert_dimension(
+        &result,
+        &BreakdownDimension::Missing,
+        &[(1, 2.0), (2, 1.0), (4, 1.0), (5, 1.0), (6, 1.0)],
+    );
+    let hidden_person_breakdown = base(json!({
+        "kind": "trends",
+        "series": [event_series("view", total())],
+        "breakdown": {"by": "person", "key": "ssn"},
+        "display": "line"
+    }));
+    let result = run(&main, &project.ch_project_id, hidden_person_breakdown).await;
+    assert_dimension(
+        &result,
+        &BreakdownDimension::Missing,
+        &[(1, 2.0), (2, 1.0), (4, 1.0), (5, 1.0), (6, 1.0)],
+    );
+
     // Hidden physical alias: `$pathname` has a stored prop_pathname column on
     // turmeric.events, but the restricted compiler may not name it.
     let pathname = with_filters(
