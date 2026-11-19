@@ -1307,7 +1307,7 @@ fn strict_level_transition(steps: usize, held: bool, event_breakdown: bool) -> S
         "{fresh} AND (toUInt16(1) > if(state.7 = 0, toUInt16(0), arrayElement(state.1, state.7)) OR (if(state.7 = 0, toUInt16(0), arrayElement(state.1, state.7)) = 1 AND {ts} < if(state.7 = 0, toUInt64(18446744073709551615), arrayElement(state.3, state.7))))"
     );
     format!(
-        "if(length({flags}) = 0 AND length(state.1) = 0, tuple(state.1, state.2, state.3, state.4, CAST(state.5 AS Array(Array(String))), state.6, state.7), tuple({levels}, {ends}, {entries}, {seconds}, {held_chains}, {dimensions}, if({chosen} > 0, {chosen}, if({fresh_wins}, length({levels}), state.7))))"
+        "if(length({flags}) = 0 AND length(state.1) = 0, state, tuple({levels}, {ends}, {entries}, {seconds}, {held_chains}, {dimensions}, if({chosen} > 0, {chosen}, if({fresh_wins}, length({levels}), state.7))))"
     )
 }
 
