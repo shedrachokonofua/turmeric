@@ -82,7 +82,7 @@ pub use compile::{
     CompiledStickiness, CompiledTrends, FunnelStepResult, FunnelTiming, FunnelsResult,
     LifecycleInterval, LifecycleResult, Measured, QueryResult, RetentionCohort, RetentionResult,
     RetentionValue, SeriesResult, StickinessBucket, StickinessResult, TrendsResult, compile,
-    compile_with, compile_with_capability,
+    compile_with, compile_with_capability, compile_with_read,
 };
 pub use capability::{ProjectReadCapability, ReadCapability};
 pub use materialized::PropertyAccess;

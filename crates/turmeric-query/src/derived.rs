@@ -1,4 +1,3 @@
-//! Expansion of resolved definitions into SQL: derived event properties
 //! (property rules and lookup tables) and virtual event predicates.
 //!
 //! Every name, key and value is a bound parameter. Only the closed
@@ -9,8 +8,9 @@
 //! reads as an absent property.
 use chrono::DateTime;
 
-use super::{Parameter, bind, numeric, predicates};
+use super::{Parameter, bind, predicates};
 use crate::capability::ReadPlan;
+use crate::policy_sql::numeric;
 use crate::resolve::{Definitions, References};
 use crate::source::Source;
 use crate::{

@@ -7,6 +7,7 @@ use super::compile_common::{
     CompileContext, DateWindows, Parameter, bind, bind_sampling, bucket_key, date_windows,
     for_each_row, guarded_sql, result_too_large,
 };
+use super::policy_sql::{numeric, predicate_on};
 use super::result_budget::{BudgetError, ResultBudget, json_len, sampling_suffix};
 use serde::{Deserialize, Serialize};
 

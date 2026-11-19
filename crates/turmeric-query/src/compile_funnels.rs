@@ -772,6 +772,7 @@ fn fast_sql(
     since: &str,
     until: &str,
     filters: &str,
+    read: &ReadPlan<'_>,
 ) -> String {
     match funnels.order {
         FunnelOrder::Ordered | FunnelOrder::Strict => {
