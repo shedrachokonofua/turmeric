@@ -861,13 +861,17 @@ async fn real_clickhouse_actor_sampling_extrapolates_every_kind() {
     }
 
     // Project B never reaches A's reader, sampled or not.
-    let leaked = run(&with_factor(trends(), Some(FACTOR)), &other, &reader).await;
-    let QueryResult::Trends(leaked) = leaked else {
-        panic!("trends")
-    };
+    let error = compile(
+        &with_factor(trends(), Some(FACTOR)),
+        context(&other),
+    )
+    .unwrap()
+    .execute(&reader)
+    .await
+    .expect_err("A's reader cannot execute project B's sampled SQL");
     assert!(
-        leaked.series.iter().all(|series| series.buckets.is_empty()),
-        "A's reader saw project B"
+        error.to_string().contains("different read capability"),
+        "{error}"
     );
 
     // B is sampled by its own keys: its one view counts only if B keeps p00.
