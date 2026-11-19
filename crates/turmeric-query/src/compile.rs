@@ -107,7 +107,6 @@ impl Compiled {
     /// cohort are reserved before their next bucket or value is stored. The
     /// same charge stops the row read, so the tree never holds the piece that
     /// crossed the cap. `None` is the direct compiler path: no extra limit.
-
     pub async fn execute_measured(
         &self,
         reader: &clickhouse::Client,
