@@ -1255,12 +1255,10 @@ fn strict_level_transition(steps: usize, held: bool, event_breakdown: bool) -> S
     } else {
         "''".to_owned()
     };
-    // `advance` is the index of the earliest chain this event follows
-    // immediately, inside its window, with the next step's flag set. A
-    // finished chain and one whose window has passed cannot match.
-    let advance = format!(
-        "arrayFirstIndex(i -> arrayElement(state.1, i) < toUInt16({steps}) AND arrayElement({flags}, toUInt32(arrayElement(state.1, i) + 1)) = 1 AND arrayElement(state.2, i) + 1 = {ordinal} AND {ts} < arrayElement(state.3, i) + {{funnel_window:UInt64}} + 1, range(1, length(state.1) + 1))"
-    );
+    // `at` is the index of the earliest chain this event follows immediately,
+    // inside its window, with the next step's flag set. A finished chain and
+    // one whose window has passed cannot match. The predicate is bound once.
+    let advance = "at".to_owned();
     let entry_flag = format!("arrayElement({flags}, 1) = 1");
     // The extended chain stays where it ended. The new chain is one step
     // further and ends on this event. A step-1 match that extended nothing
@@ -1302,8 +1300,14 @@ fn strict_level_transition(steps: usize, held: bool, event_breakdown: bool) -> S
     let replaces = format!(
         "{candidate_level} > state.7 OR ({candidate_level} = state.7 AND {candidate_level} > 0 AND {candidate_entry} < state.8)"
     );
+    let advance = format!(
+        "arrayFirstIndex(i -> arrayElement(state.1, i) < toUInt16({steps}) AND arrayElement({flags}, toUInt32(arrayElement(state.1, i) + 1)) = 1 AND arrayElement(state.2, i) + 1 = {ordinal} AND {ts} < arrayElement(state.3, i) + {{funnel_window:UInt64}} + 1, range(1, length(state.1) + 1))"
+    );
+    // `at` names the advance index once. Repeating the predicate in every
+    // column made the statement tens of kilobytes and past ClickHouse's
+    // analysis limit.
     format!(
-        "if(length({flags}) = 0 AND length(state.1) = 0, state, tuple({levels}, {ends}, {entries}, {seconds}, {held_chains}, {dimensions}, if({replaces}, {candidate_level}, state.7), if({replaces}, {candidate_entry}, state.8), if({replaces}, arrayElement({seconds}, length({seconds})), state.9), CAST(if({replaces}, arrayElement({held_chains}, length({held_chains})), state.10) AS Array(String)), if({replaces}, arrayElement({dimensions}, length({dimensions})), state.11)))"
+        "if(length({flags}) = 0 AND length(state.1) = 0, state, ((at) -> tuple({levels}, {ends}, {entries}, {seconds}, {held_chains}, {dimensions}, if({replaces}, {candidate_level}, state.7), if({replaces}, {candidate_entry}, state.8), if({replaces}, arrayElement({seconds}, length({seconds})), state.9), CAST(if({replaces}, arrayElement({held_chains}, length({held_chains})), state.10) AS Array(String)), if({replaces}, arrayElement({dimensions}, length({dimensions})), state.11)))({advance}))"
     )
 }
 
