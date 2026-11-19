@@ -34,9 +34,8 @@ const COLUMNS: &[(&str, &str)] = &[
 /// Physical columns the guarded events leaf must name. ClickHouse `SELECT *`
 /// includes a `DEFAULT` column, but the sampled wrapper and a derived
 /// `base.*` both drop a column that the inner select did not project, and a
-/// restricted surface view does not contain these columns at all.
-pub(crate) const PROJECTION: &str =
-    "prop_current_url, prop_pathname, prop_host, prop_event_type";
+/// restricted surface view does not contain these columns at all. The leaf
+/// names them through [`PropertyAccess::clause`].
 
 /// The one source convention for stored property columns. The project reader
 /// has them; a restricted surface does not. Every property expression and
@@ -52,14 +51,6 @@ pub enum PropertyAccess {
 }
 
 impl PropertyAccess {
-    /// The explicit leaf projection, without a leading comma.
-    pub(crate) fn list(self) -> &'static str {
-        match self {
-            Self::StoredColumns => PROJECTION,
-            Self::JsonOnly => "",
-        }
-    }
-
     /// The explicit leaf projection for an existing `SELECT` list.
     pub(crate) fn clause(self) -> &'static str {
         match self {
@@ -203,13 +194,7 @@ mod tests {
             "JSONExtractString(properties, {p1:String})"
         );
         assert_eq!(
-            string_expr(
-                "derived_properties",
-                "$host",
-                "{p1:String}",
-                EVENT,
-                STORED
-            ),
+            string_expr("derived_properties", "$host", "{p1:String}", EVENT, STORED),
             "JSONExtractString(derived_properties, {p1:String})"
         );
         assert_eq!(

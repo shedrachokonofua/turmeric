@@ -767,6 +767,7 @@ fn json_dimension(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fast_sql(
     funnels: &Funnels,
     steps: &[StepQuery],

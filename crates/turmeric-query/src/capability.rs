@@ -184,9 +184,6 @@ impl<'a> ReadPlan<'a> {
         )
     }
 
-    pub(crate) fn materialized_properties(&self) -> bool {
-        self.materialized
-    }
 
     pub(crate) fn property_access(&self) -> crate::materialized::PropertyAccess {
         if self.materialized {

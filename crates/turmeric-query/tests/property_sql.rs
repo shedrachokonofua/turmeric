@@ -26,7 +26,7 @@ fn aggregate_sql_goldens() {
             "interval":"day","insight":{"kind":"trends","series":[{"source":"event","name":"visit","math":math}],"display":"line"}
         })).unwrap();
         let compiled = compile(&input, CompileContext { project_id:"a", timezone:"UTC", now:Utc::now() }).unwrap();
-        assert_eq!(compiled.sql(), format!("SELECT series, window, bucket, value FROM (\nSELECT toUInt32(0) AS series, toUInt8(0) AS window, toUnixTimestamp64Milli(toDateTime64(toStartOfInterval(ts, INTERVAL 1 DAY, {{timezone:String}}), 3)) AS bucket, ifNull(toJSONString({expression}), 'null') AS value\nFROM (SELECT * FROM turmeric.events WHERE project_id = {{project:String}})\nWHERE event = {{event_0:String}} AND ts >= fromUnixTimestamp64Milli({{since:Int64}}) AND ts < fromUnixTimestamp64Milli({{until:Int64}})\nGROUP BY bucket\n) ORDER BY series, window, bucket"));
+        assert_eq!(compiled.sql(), format!("SELECT series, window, bucket, value FROM (\nSELECT toUInt32(0) AS series, toUInt8(0) AS window, toUnixTimestamp64Milli(toDateTime64(toStartOfInterval(ts, INTERVAL 1 DAY, {{timezone:String}}), 3)) AS bucket, ifNull(toJSONString({expression}), 'null') AS value\nFROM (SELECT *, prop_current_url, prop_pathname, prop_host, prop_event_type FROM turmeric.events WHERE project_id = {{project:String}})\nWHERE event = {{event_0:String}} AND ts >= fromUnixTimestamp64Milli({{since:Int64}}) AND ts < fromUnixTimestamp64Milli({{until:Int64}})\nGROUP BY bucket\n) ORDER BY series, window, bucket"));
     }
 }
 
@@ -117,7 +117,7 @@ fn allowlisted_event_keys_substitute_and_other_reads_do_not() {
     let sql = compiled.sql();
     assert!(
         sql.contains(
-            "SELECT * FROM turmeric.events WHERE project_id = {project:String}"
+            "SELECT *, prop_current_url, prop_pathname, prop_host, prop_event_type FROM turmeric.events WHERE project_id = {project:String}"
         ),
         "{sql}"
     );

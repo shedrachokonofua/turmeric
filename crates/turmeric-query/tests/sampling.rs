@@ -313,11 +313,7 @@ async fn insert(admin: &clickhouse::Client, rows: &[Seed]) {
     insert.end().await.unwrap();
 }
 
-async fn provision(
-    admin: &clickhouse::Client,
-    url: &str,
-    id: &str,
-) -> ProjectReadCapability {
+async fn provision(admin: &clickhouse::Client, url: &str, id: &str) -> ProjectReadCapability {
     let project = turmeric_control::Project {
         id: uuid::Uuid::new_v4(),
         org_id: uuid::Uuid::new_v4(),

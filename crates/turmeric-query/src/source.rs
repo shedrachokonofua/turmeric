@@ -97,10 +97,7 @@ impl Source {
     /// already uses. The caller must bind `sample_kept` whenever this returns a
     /// sampled leaf; [`crate::compile_common::bind_sampling`] does so for the
     /// same request.
-    pub(crate) fn sampled_events(
-        sampling: Option<&crate::Sampling>,
-        actor: &str,
-    ) -> Self {
+    pub(crate) fn sampled_events(sampling: Option<&crate::Sampling>, actor: &str) -> Self {
         if crate::SamplingEstimate::from_request(sampling).is_none() {
             return Self::events();
         }
