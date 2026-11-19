@@ -2787,7 +2787,6 @@ async fn real_clickhouse_strict_nested_window_and_history() {
     assert_eq!(persons(&overlapping), [3, 1, 1, 1]);
     close(overlapping.steps[3].average_time_seconds, 3.0);
 
-
     let (heavy_project, heavy_reader) = provision(&admin, &url, "funnel-strict-rows").await;
     let events = 2_000_u128;
     let mut heavy = Vec::with_capacity(events as usize + 1);
