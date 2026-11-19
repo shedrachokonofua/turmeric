@@ -1,9 +1,10 @@
 // Event funnel compilation. All modes resolve identity and reuse guarded
 // sources, typed filters and the shared definition expansion. Ordered uses
-// windowFunnel. Strict keeps at most one open chain per level: an entry
-// starts level 1, and a later event extends the earliest chain it follows
-// immediately, inside that chain's window. The event also opens a new entry
-// when it matches step 1. Unordered matches a step prefix inside one
+// windowFunnel. Strict advances every chain an event follows immediately:
+// an entry starts level 1, a later event advances every in-window chain whose
+// next step it matches, and a chain it does not advance is dropped. A chain
+// at level k ending on ordinal t entered at t - k + 1, so at most one chain
+// per level stays live. Unordered matches a step prefix inside one
 // conversion window.
 // Exclusions, a held property, an event breakdown and conversion timing read
 // the same winning attempt.
@@ -1139,15 +1140,15 @@ fn strict_event_scan(
     )
 }
 
-/// The winning strict chain of one person. One forward pass keeps at most one
-/// live chain per level: a chain can only advance on the event immediately
-/// after its end. An entry starts level 1, and an event that matches step 1
-/// also opens a new entry. A later event extends the earliest chain it
-/// follows immediately, when it matches that chain's next step and it is
-/// inside that chain's entry window. The extended chain now ends at that
-/// event. A chain an event does not extend keeps its end and can no longer
-/// advance. An event that also matches an earlier step still fills the
-/// position of the chain it extends. The kept chain is
+/// The winning strict chain of one person. One forward pass advances every
+/// chain the event follows immediately: the next step's flag is set and the
+/// event is inside that chain's window. Each advanced chain ends at this
+/// event and fills one position of its own attempt, so one event can advance
+/// several attempts without filling two positions of one attempt. A chain the
+/// event does not advance is dropped. A step-1 match that advanced no chain
+/// opens a new level-1 chain. A chain at level `k` ending on ordinal `t`
+/// entered at `t - k + 1`, so at most one chain per level stays live. The
+/// kept chain is
 /// the farthest level and, on a tie, the earliest entry. `step_at[k]` is that
 /// chain's matched second, or zero when it was not reached. `hold_at` and
 /// `entry_dim` are present only when requested.
@@ -1231,16 +1232,17 @@ fn exclusion_tail(exclusions: &[ExclusionQuery]) -> String {
     (0..exclusions.len()).map(|_| ", 0").collect()
 }
 
-/// Open chains are parallel arrays, at most one live chain per level. A later
-/// event extends the earliest chain it follows immediately, inside that
-/// chain's window, and the extended chain now ends at that event. The next
-/// event is the first one that can extend it again. A finished chain and a
-/// chain whose window this event has already passed leave the open list.
-/// Extending also drops every chain that ended at or after the extended
-/// chain's old end, because this event filled the only position they could
-/// have used. A chain that ended on an earlier event stays open until one of
-/// those happens, though no later event can immediately follow it. An unused
-/// entry opens a new level-1 chain. One event fills one position.
+/// Open chains are parallel arrays. A chain at level `k` that ends on ordinal
+/// `t` entered at ordinal `t - k + 1`, so two live chains cannot share a
+/// level: the later one would have started inside the earlier one and the
+/// earlier one would already have been dropped. An event advances every chain
+/// it follows immediately, inside that chain's window, whose next step flag
+/// is set. Each advanced chain now ends at this event and fills one position
+/// of its own attempt; the same event can advance several attempts. A chain
+/// this event does not advance is dropped, because exact contiguity means no
+/// later event can follow it. An unused step-1 match also opens a new
+/// level-1 chain. The kept chain is the farthest level and, on a tie, the
+/// earliest entry.
 fn strict_level_transition(steps: usize, held: bool, event_breakdown: bool) -> String {
     let ordinal = "tupleElement(event, 1)";
     let ts = "tupleElement(event, 2)";
@@ -1256,76 +1258,70 @@ fn strict_level_transition(steps: usize, held: bool, event_breakdown: bool) -> S
     } else {
         "''".to_owned()
     };
-    // `if` evaluates both arms, and arrayElement of an empty array at 0
-    // errors. The index is therefore at least 1, and every use is gated by
-    // `extended` so a miss does not read a chain.
-    let extend_at = format!(
-        "arrayFirstIndex(i -> arrayElement({flags}, toUInt32(arrayElement(state.1, i) + 1)) = 1 AND arrayElement(state.2, i) + 1 = {ordinal} AND {ts} < arrayElement(state.3, i) + {{funnel_window:UInt64}} + 1, range(1, length(state.1) + 1))"
+    // Every chain this event follows immediately, inside its window, with
+    // the next step's flag set. A finished chain and one whose window has
+    // already passed cannot match, so they leave with every chain this event
+    // does not advance.
+    let advance = format!(
+        "arrayFilter(i -> arrayElement(state.1, i) < toUInt16({steps}) AND arrayElement({flags}, toUInt32(arrayElement(state.1, i) + 1)) = 1 AND arrayElement(state.2, i) + 1 = {ordinal} AND {ts} < arrayElement(state.3, i) + {{funnel_window:UInt64}} + 1, range(1, length(state.1) + 1))"
     );
-    let at = format!("toUInt64(greatest({extend_at}, 1))");
-    let extended = format!("{extend_at} > 0");
-    let new_level = format!("toUInt16(arrayElement(state.1, {at}) + 1)");
+    let advanced = |source: &str| format!("arrayMap(i -> arrayElement({source}, i), {advance})");
     let entry_flag = format!("arrayElement({flags}, 1) = 1");
-    // A finished chain and a chain whose window this event has already
-    // passed cannot extend, so they leave the open list. The best chain was
-    // copied first. When this event extends a chain, every chain that ended
-    // at or after the extended chain's old end leaves too: one event fills
-    // one position, so they cannot use this one. Chains that ended earlier
-    // stay open but can no longer advance.
-    let keep = format!(
-        "arrayFilter(i -> arrayElement(state.1, i) < toUInt16({steps}) AND {ts} < arrayElement(state.3, i) + {{funnel_window:UInt64}} + 1 AND (NOT ({extended}) OR arrayElement(state.2, i) < arrayElement(state.2, {at})), range(1, length(state.1) + 1))"
-    );
-    let pick = |source: &str| format!("arrayMap(i -> arrayElement({source}, i), {keep})");
-    // The extension comes first and the new entry second, in every array.
-    // The unused action pushes a zero level so every array drops the same
-    // slot. One event can do both.
+    // Advanced chains come first, each one step further and now ending here.
+    // A step-1 match that did not itself advance a chain opens a new entry.
+    // A zero level marks an unused slot so every array drops the same one.
     let level_slots = format!(
-        "arrayPushBack(if({extended}, arrayPushBack({kept}, {new_level}), {kept}), if({entry_flag}, toUInt16(1), toUInt16(0)))",
-        kept = pick("state.1"),
+        "arrayPushBack(arrayMap(level -> level + 1, {advanced}), if({entry_flag} AND NOT arrayExists(level -> level = 1, {advanced}), toUInt16(1), toUInt16(0)))",
+        advanced = advanced("state.1"),
     );
     let aligned = |slots: String| {
         format!("arrayFilter((value, level) -> level > 0, {slots}, {level_slots})")
     };
     let levels = format!("arrayFilter(level -> level > 0, {level_slots})");
     let ends = aligned(format!(
-        "arrayPushBack(if({extended}, arrayPushBack({kept}, {ordinal}), {kept}), if({entry_flag}, {ordinal}, toUInt64(0)))",
-        kept = pick("state.2"),
+        "arrayPushBack(arrayMap(_ -> {ordinal}, {advanced}), if({entry_flag} AND NOT arrayExists(level -> level = 1, {advanced}), {ordinal}, toUInt64(0)))",
+        advanced = advanced("state.2"),
     ));
     let entries = aligned(format!(
-        "arrayPushBack(if({extended}, arrayPushBack({kept}, arrayElement(state.3, {at})), {kept}), if({entry_flag}, {ts}, toUInt64(0)))",
-        kept = pick("state.3"),
+        "arrayPushBack({advanced}, if({entry_flag} AND NOT arrayExists(level -> level = 1, {advanced}), {ts}, toUInt64(0)))",
+        advanced = advanced("state.3"),
     ));
     let seconds = aligned(format!(
-        "arrayPushBack(if({extended}, arrayPushBack({kept}, arrayPushBack(arrayElement(state.4, {at}), {ts})), {kept}), if({entry_flag}, [{ts}], CAST([] AS Array(UInt64))))",
-        kept = pick("state.4"),
+        "arrayPushBack(arrayMap(seconds -> arrayPushBack(seconds, {ts}), {advanced}), if({entry_flag} AND NOT arrayExists(level -> level = 1, {advanced}), [{ts}], CAST([] AS Array(UInt64))))",
+        advanced = advanced("state.4"),
     ));
     let held_chains = format!(
         "CAST({slots} AS Array(Array(String)))",
         slots = aligned(format!(
-            "arrayPushBack(if({extended}, arrayPushBack({kept}, arrayPushBack(arrayElement(state.5, {at}), {held_expr})), {kept}), if({entry_flag}, [{held_expr}], CAST([] AS Array(String))))",
-            kept = pick("state.5"),
+            "arrayPushBack(arrayMap(values -> arrayPushBack(values, {held_expr}), {advanced}), if({entry_flag} AND NOT arrayExists(level -> level = 1, {advanced}), [{held_expr}], CAST([] AS Array(String))))",
+            advanced = advanced("state.5"),
         )),
     );
     let dimensions = aligned(format!(
-        "arrayPushBack(if({extended}, arrayPushBack({kept}, arrayElement(state.6, {at})), {kept}), if({entry_flag}, {dimension_expr}, ''))",
-        kept = pick("state.6"),
+        "arrayPushBack({advanced}, if({entry_flag} AND NOT arrayExists(level -> level = 1, {advanced}), {dimension_expr}, ''))",
+        advanced = advanced("state.6"),
     ));
-    let grown = format!("{new_level} > state.7 OR ({new_level} = state.7 AND {new_level} > 0 AND arrayElement(state.3, {at}) < state.8)");
-    let started = format!("{entry_flag} AND (toUInt16(1) > state.7 OR (state.7 = 1 AND {ts} < state.8))");
+    // Among the chains this event produced, the farthest level wins and the
+    // earliest entry breaks a tie. `arrayFirstIndex` reads nothing when the
+    // filter matches no element, so an event that advances nothing keeps the
+    // previous winner.
+    let best_at = format!(
+        "arrayFirstIndex(i -> arrayElement({levels}, i) > state.7 OR (arrayElement({levels}, i) = state.7 AND arrayElement({levels}, i) > 0 AND arrayElement({entries}, i) < state.8), range(1, length({levels}) + 1))"
+    );
     let best_level = format!(
-        "if({extended} AND ({grown}), {new_level}, if({started}, toUInt16(1), state.7))"
+        "if({best_at} > 0, arrayElement({levels}, {best_at}), state.7)"
     );
     let best_entry = format!(
-        "if({extended} AND ({grown}), arrayElement(state.3, {at}), if({started}, {ts}, state.8))"
+        "if({best_at} > 0, arrayElement({entries}, {best_at}), state.8)"
     );
     let best_seconds = format!(
-        "if({extended} AND ({grown}), arrayPushBack(arrayElement(state.4, {at}), {ts}), if({started}, [{ts}], state.9))"
+        "if({best_at} > 0, arrayElement({seconds}, {best_at}), state.9)"
     );
     let best_held = format!(
-        "CAST(if({extended} AND ({grown}), arrayPushBack(arrayElement(state.5, {at}), {held_expr}), if({started}, [{held_expr}], state.10)) AS Array(String))"
+        "CAST(if({best_at} > 0, arrayElement({held_chains}, {best_at}), state.10) AS Array(String))"
     );
     let best_dimension = format!(
-        "if({extended} AND ({grown}), arrayElement(state.6, {at}), if({started}, {dimension_expr}, state.11))"
+        "if({best_at} > 0, arrayElement({dimensions}, {best_at}), state.11)"
     );
     format!(
         "if(length({flags}) = 0 AND length(state.1) = 0, state, tuple({levels}, {ends}, {entries}, {seconds}, {held_chains}, {dimensions}, {best_level}, {best_entry}, {best_seconds}, {best_held}, {best_dimension}))"

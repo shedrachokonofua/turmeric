@@ -1992,29 +1992,33 @@ no native surface yet; a native descriptor never weakens or widens it.
   mode, allowing intervening events and repeated occurrences. Each entry can
   start an attempt and the farthest reached level wins per person. `strict`
   walks each person's events once in canonical order (whole second, then the
-  lowest matching step index, then UUID) and keeps at most one live chain per
-  level. An entry starts level 1, and an event that matches step 1 also opens
-  a new level-1 chain. A later event extends the earliest chain it
-  follows immediately, when it matches that chain's next step and its whole
-  second is inside that chain's entry window `[entry, entry + W)`.
-  Extending consumes the event for that chain, so it fills one position even
-  when an earlier step's predicate also matches. The extended chain now ends
-  at that event, so the next event is the first one that can extend it
-  again. A chain the event does not extend keeps its previous end; no later
-  event can immediately follow it, but it stays open until its window passes
-  or a later extension steps over it. A chain that started inside an earlier
-  attempt can therefore still finish.
-  The person keeps the
-  farthest chain and, on a tie, the chain with the earliest entry. A repeated
-  label is a step like any other: `[A, B, A, B, A, C]` against `[A, B, A, C]`
-  converts on events 3 through 6, and `[A, A, A, B]` against `[A, A, B]`
-  converts because the third `A` extends the level-1 chain the second `A`
-  opened and `B` follows that extension. The chain that already held the
-  repeated step stays at its previous end.
-  `[A, B, C, B, D]` against `[A, B, C, D]` stays at `C`, because the repeated
-  `B` is not the next event after `C` and `D` does not follow `C` either.
+  lowest matching step index, then UUID) and advances every chain an event
+  follows immediately. A chain follows the event when the event matches that
+  chain's next step and its whole second is inside that chain's entry window
+  `[entry, entry + W)`. Each advanced chain ends at the event and fills one
+  position of its own attempt, so one event can advance several attempts
+  without filling two positions of one attempt. A chain the event does not
+  advance is dropped: exact contiguity means no later event can follow it. A
+  step-1 match that advanced no chain opens a new level-1 chain. A chain at
+  level `k` that ends on ordinal `t` entered at ordinal `t - k + 1`, so at
+  most one chain per level stays live: a second chain at that level would
+  have started inside the first, and the first would already have been
+  dropped.
+  The person keeps the farthest chain and, on a tie, the chain with the
+  earliest entry. A repeated label is a step like any other. `[A, A, A, A, B]`
+  against `[A, A, A, B]` converts on events 2 through 5: the second, third
+  and fourth `A` each advance the chain the previous `A` opened and also
+  leave the chain before it one step further, and `B` advances the chain that
+  reached the third `A`. `[A, A, A, B]` against `[A, A, B]` converts on the
+  first three events the same way. `[A, B, A, B, A, B, C]` against
+  `[A, B, A, B, C]` converts on events 3 through 7, because each later pair
+  advances the chain the previous entry opened instead of replacing it.
+  `[A, B, C, B, D]` against `[A, B, C, D]` stays at `C`: the repeated `B`
+  matches no chain's next step, so every chain that did not end on the `C`
+  is dropped and `D` does not follow `C`.
   Virtual-event and action steps use the same predicates, so two steps that
-  can match one raw event still take two occurrences. Ordered funnels reject
+  can match one raw event still take two occurrences, and one event can
+  advance every attempt whose next step it matches. Ordered funnels reject
   any two steps whose expanded predicates can match the same raw event name:
   repeated labels, the same definition behind a virtual event and an action,
   and a virtual event or action whose matcher covers another step's event are
@@ -2022,10 +2026,8 @@ no native surface yet; a native descriptor never weakens or widens it.
   occurrence to multiple ordered steps (and the detailed path would locate
   only the first). The overlap test is conservative: two ordered definitions
   that can match the same event name are rejected even when their filters
-  happen to be disjoint. An event that is not the next strict step does not
-  extend that chain. The chain stays open until its window passes or a later
-  event steps over it, and an entry that is not consumed starts another
-  attempt.
+  happen to be disjoint. An event that is not the next strict step drops that
+  chain, and a step-1 match that advanced no chain starts another attempt.
   With options, ordered mode evaluates the same `windowFunnel` aggregate as a
   prefix window. Strict mode uses the chain walk above for both the plain and
   the option path, so adding an option never changes which persons converted.
@@ -2111,12 +2113,11 @@ no native surface yet; a native descriptor never weakens or widens it.
   the last matching occurrence before the next match, which identifies the
   latest-starting (shortest) attempt that completes there. A stale entry that
   never completes therefore supplies neither a timestamp nor a gap boundary.
-  Strict funnels keep at most one live chain per level. An event extends the
-  earliest chain it follows immediately, inside that chain's window, and also
-  opens a new entry when it matches step 1. A chain an event does not extend,
-  and one that ended on an earlier event, stays open until its window passes
-  or a later event steps over it. The kept attempt is the farthest level and,
-  on a tie, the earliest entry second. Its level, step timestamps, held
+  Strict funnels advance every chain an event follows immediately and drop
+  every chain it does not. A chain at level `k` ending on ordinal `t` entered
+  at `t - k + 1`, so at most one chain per level stays live. The kept attempt
+  is the farthest level and, on a tie, the earliest entry second. Its level,
+  step timestamps, held
   values, dimension and exclusion mask all come from that one chain. A
   repeated label, including a repeated entry and an overlapping virtual or
   action predicate, is an ordinary predicate match and still consumes a

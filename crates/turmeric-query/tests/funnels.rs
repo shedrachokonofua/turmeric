@@ -2596,14 +2596,13 @@ async fn real_clickhouse_strict_nested_window_and_history() {
         json!({"time_to_convert": true}),
     );
     let nested = run(&nested, &project, &reader).await;
-    // Five entrants. `inner` converts on events 3 through 6: the chain that
-    // opened on the second A stays open after the first chain closed, and C
-    // follows it. `triple` reaches B from the entry its third A opened and
-    // stops there: the first chain closed on the second A, and the third A
-    // extended the level-1 chain the second A opened, so no chain is sitting
-    // at the repeated A when B arrives. `at59` reaches B. `at60` and `at61`
-    // stay at the entry. `inner` finishes three seconds after that second A.
-    assert_eq!(persons(&nested), [5, 3, 1, 1]);
+    // Five entrants. `inner` converts on events 3 through 6: the second A
+    // advances the chain the first A opened and also opens its own, and C
+    // follows that second chain. `triple` converts on its first three events:
+    // the third A advances the repeated step and B follows it. `at59` reaches
+    // B. `at60` and `at61` stay at the entry. `inner` finishes three seconds
+    // after its second A.
+    assert_eq!(persons(&nested), [5, 3, 2, 1]);
     close(nested.steps[3].average_time_seconds, 3.0);
 
     let repeated = funnel_document(
@@ -2615,12 +2614,10 @@ async fn real_clickhouse_strict_nested_window_and_history() {
         UNTIL,
         json!({}),
     );
-    // `triple`'s first two events are one chain. The third A follows the
-    // repeated step of that chain, so it extends the level-1 chain the
-    // second A opened and the first chain stays at its second step. B
-    // follows the third A and completes that extension. Every other person
-    // stops at the entry.
-    assert_eq!(persons(&run(&repeated, &project, &reader).await), [5, 1, 1]);
+    // `triple` converts on its first three events. `inner` reaches the
+    // repeated A on events 3 and 4 and stops: B is not the expected third
+    // step. Every other person stops at the entry.
+    assert_eq!(persons(&run(&repeated, &project, &reader).await), [5, 2, 1]);
 
     let window = funnel_document(
         event_steps(&["A", "B"]),
@@ -2637,10 +2634,9 @@ async fn real_clickhouse_strict_nested_window_and_history() {
 
     let (fork_project, fork_reader) = provision(&admin, &url, "funnel-strict-fork").await;
     let mut fork = Vec::new();
-    // A A A A B against [A, A, A, B]. The first three A's are one chain.
-    // The fourth A follows the second step, so it extends the level-1 chain
-    // the second A opened and the longer chain stays where it ended. B
-    // follows that extension and stops at the second step.
+    // A A A A B against [A, A, A, B]. Each A advances every chain it follows
+    // and opens the next entry, so events 2 through 5 are one contiguous
+    // conversion. The entry is the second A.
     for (offset, name) in [0, 1, 2, 3, 4].into_iter().zip(["A", "A", "A", "A", "B"]) {
         fork.push(seeded(
             &fork_project,
@@ -2648,14 +2644,12 @@ async fn real_clickhouse_strict_nested_window_and_history() {
             offset,
             name,
             offset as i64,
-            &none,
+            &json!({"plan": "quad", "acct": "one"}),
             &none,
         ));
     }
-    // A B A B A B C against [A, B, A, B, C]. The first chain reaches the
-    // fourth step and stays there: the later A follows an earlier step of
-    // that chain, so it extends the level-1 chain instead of replacing the
-    // longer one. The final C does not follow the fourth step.
+    // A B A B A B C against [A, B, A, B, C]. Each later pair advances the
+    // chain the previous entry opened, so events 3 through 7 convert.
     for (offset, name) in [0, 1, 2, 3, 4, 5, 6]
         .into_iter()
         .zip(["A", "B", "A", "B", "A", "B", "C"])
@@ -2670,9 +2664,8 @@ async fn real_clickhouse_strict_nested_window_and_history() {
             &none,
         ));
     }
-    // A B X B C against [A, B, C]. The first B follows A. X does not extend
-    // that chain, and the later B does not follow it either, so the chain
-    // stays at B. The later B,C is not a chain that started at A.
+    // A B X B C against [A, B, C]. X matches no next step, so the chain that
+    // reached B is dropped and the later B, C never started at A.
     for (offset, name) in [0, 1, 2, 3, 4].into_iter().zip(["A", "B", "X", "B", "C"]) {
         fork.push(seeded(
             &fork_project,
@@ -2695,12 +2688,11 @@ async fn real_clickhouse_strict_nested_window_and_history() {
         json!({"time_to_convert": true}),
     );
     let quad = run(&quad, &fork_project, &fork_reader).await;
-    // `quad` reaches the third A: the fourth A extends the chain the second
-    // A opened, and B follows that extension only as far as the second step.
-    // `shared` and `closed` enter and stop at the first step. Timing is the
-    // two seconds from the first A to the third A.
-    assert_eq!(persons(&quad), [3, 1, 1, 0]);
-    close(quad.steps[2].average_time_seconds, 2.0);
+    // `quad` converts. The entry is its second A, three seconds before B.
+    // `shared` and `closed` enter and stop: neither is four contiguous A's.
+    assert_eq!(persons(&quad), [3, 1, 1, 1]);
+    close(quad.steps[3].average_time_seconds, 3.0);
+    close(quad.steps[1].average_time_seconds, 1.0);
     let shared = funnel_document(
         event_steps(&["A", "B", "A", "B", "C"]),
         "strict",
@@ -2711,11 +2703,10 @@ async fn real_clickhouse_strict_nested_window_and_history() {
         json!({"time_to_convert": true}),
     );
     let shared = run(&shared, &fork_project, &fork_reader).await;
-    // `shared` reaches the fourth step from its first A and stops: the later
-    // A follows an earlier step of that chain, so the chain that already
-    // reached the fourth step stays there and C does not follow it. `quad`
-    // and `closed` reach B.
-    assert_eq!(persons(&shared), [3, 3, 1, 1, 0]);
+    // `shared` converts on events 3 through 7. `quad` and `closed` reach B
+    // and stop.
+    assert_eq!(persons(&shared), [3, 3, 1, 1, 1]);
+    close(shared.steps[4].average_time_seconds, 4.0);
     let interrupted = funnel_document(
         event_steps(&["A", "B", "C"]),
         "strict",
@@ -2726,30 +2717,107 @@ async fn real_clickhouse_strict_nested_window_and_history() {
         json!({}),
     );
     // `shared` converts: its last B follows the A at event 5, and C follows
-    // that B. `quad` reaches B on its second A. `closed` stops at its first
-    // B because X sits between that B and C.
+    // that B. `quad` reaches B on its second A and stops: the following A is
+    // not C. `closed` stops at its first B because X sits between that B and C.
     assert_eq!(
         persons(&run(&interrupted, &fork_project, &fork_reader).await),
         [3, 3, 1]
     );
+    // The same conversion through the option path: timing, a held value, the
+    // entry breakdown and an exclusion that never fires all read events 2-5.
+    let options = funnel_document(
+        event_steps(&["A", "A", "A", "B"]),
+        "strict",
+        1,
+        "minute",
+        SINCE,
+        UNTIL,
+        json!({
+            "time_to_convert": true,
+            "hold_constant": {"source": "event", "key": "acct"},
+            "breakdown": {"by": "event", "key": "plan"},
+            "exclusions": [
+                {"step": {"source": "event", "name": "X"}, "after_step": 3}
+            ]
+        }),
+    );
+    let optioned = run(&options, &fork_project, &fork_reader).await;
+    assert_eq!(
+        group_for(
+            &grouped(&optioned),
+            &BreakdownDimension::Value {
+                value: json!("quad")
+            }
+        ),
+        [1, 1, 1, 1]
+    );
+    let converted = optioned
+        .steps
+        .iter()
+        .find(|step| {
+            step.index == 3
+                && step.breakdown
+                    == Some(BreakdownDimension::Value {
+                        value: json!("quad"),
+                    })
+        })
+        .expect("optioned quad");
+    close(converted.average_time_seconds, 3.0);
+    close(converted.median_time_seconds, 3.0);
+    assert_eq!(converted.drop_off, 0);
+
+    // V covers A, so [A, V, V, B] over A A A A B is the same contiguous
+    // conversion: the virtual steps take the third and fourth A, and B follows.
+    let definitions = definitions(&[("visit", json!({"matchers": [{"event": "A"}]}))]);
+    let overlapping = funnel_document(
+        json!([
+            {"source": "event", "name": "A"},
+            {"source": "virtual_event", "name": "visit"},
+            {"source": "action", "name": "visit"},
+            {"source": "event", "name": "B"}
+        ]),
+        "strict",
+        1,
+        "minute",
+        SINCE,
+        UNTIL,
+        json!({"time_to_convert": true}),
+    );
+    let overlapping = run_with(&overlapping, &fork_project, &fork_reader, &definitions).await;
+    assert_eq!(persons(&overlapping), [3, 1, 1, 1]);
+    close(overlapping.steps[3].average_time_seconds, 3.0);
+
 
     let (heavy_project, heavy_reader) = provision(&admin, &url, "funnel-strict-rows").await;
     let events = 2_000_u128;
-    let mut heavy = Vec::with_capacity(events as usize);
+    let mut heavy = Vec::with_capacity(events as usize + 1);
     for index in 0..events {
         heavy.push(seeded(
             &heavy_project,
             "many",
             100 + index,
             "A",
-            index as i64,
+            (index % 60) as i64,
             &none,
             &none,
         ));
     }
+    // The completing B follows the last A inside the same minute. The walk
+    // still folds one array: a chain at level k ends on ordinal t and entered
+    // at t - k + 1, so the open set stays one chain per level instead of one
+    // history per entry.
+    heavy.push(seeded(
+        &heavy_project,
+        "many",
+        100 + events,
+        "B",
+        59,
+        &none,
+        &none,
+    ));
     seed(&admin, &heavy).await;
     let history = funnel_document(
-        event_steps(&["A", "A"]),
+        event_steps(&["A", "A", "A", "B"]),
         "strict",
         1,
         "minute",
@@ -2765,7 +2833,9 @@ async fn real_clickhouse_strict_nested_window_and_history() {
     let QueryResult::Funnels(result) = measured.result else {
         panic!("expected funnels");
     };
-    assert_eq!(persons(&result), [1, 1]);
+    // The last four events convert. One minute holds 60 of the A's, so the
+    // person also reaches the repeated steps from earlier entries.
+    assert_eq!(persons(&result), [1, 1, 1, 1]);
     let read = measured.read_rows.expect("read_rows summary");
     // One pass over the events, not one candidate history per entry. The
     // square of this history is four million rows.
