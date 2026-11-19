@@ -291,7 +291,11 @@ async fn minio_listing_pages_the_fixed_release_exactly_once() {
         assert_eq!(len, 100, "page {pages} of an exact multiple must be full");
     })
     .await;
-    assert_eq!(seen.len(), 2, "200 maps at the default limit take two pages");
+    assert_eq!(
+        seen.len(),
+        2,
+        "200 maps at the default limit take two pages"
+    );
     let mut flat: Vec<String> = seen.into_iter().flatten().collect();
     flat.sort();
     let mut expected: Vec<String> = (0..200).map(|index| format!("m/{index:04}.map")).collect();

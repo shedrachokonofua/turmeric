@@ -507,24 +507,24 @@ impl Storage {
         Ok(page_from_list(parsed))
     }
 
-/// Keeps the continuation token exactly when the response carries one.
-///
-/// Page length does not decide this. Ceph RGW returns a truncated page with
-/// fewer keys than requested, and a final page can be exactly `max-keys` long
-/// with no token.
-fn page_from_list(page: rusty_s3::actions::ListObjectsV2Response) -> ObjectPage {
-    ObjectPage {
-        entries: page
-            .contents
-            .into_iter()
-            .map(|object| ObjectEntry {
-                key: object.key,
-                size: object.size,
-            })
-            .collect(),
-        next_continuation: page.next_continuation_token,
+    /// Keeps the continuation token exactly when the response carries one.
+    ///
+    /// Page length does not decide this. Ceph RGW returns a truncated page with
+    /// fewer keys than requested, and a final page can be exactly `max-keys` long
+    /// with no token.
+    fn page_from_list(page: rusty_s3::actions::ListObjectsV2Response) -> ObjectPage {
+        ObjectPage {
+            entries: page
+                .contents
+                .into_iter()
+                .map(|object| ObjectEntry {
+                    key: object.key,
+                    size: object.size,
+                })
+                .collect(),
+            next_continuation: page.next_continuation_token,
+        }
     }
-}
 
     /// A browser-fetchable `GET` URL for `key` that stops working after
     /// `expiry`. The maximum is seven days, S3's presigned-URL limit.
