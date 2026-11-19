@@ -522,6 +522,18 @@ fn fixture() -> Vec<Event<'static>> {
             }),
             json!({"plan": "free"}),
         ),
+        // Frank: an excluded dev row whose only profile is `pro`. A surface
+        // whose mandatory data view is `person:plan is pro` keeps him and
+        // nobody else, because every permitted identity's latest raw profile
+        // is `free`.
+        Event::new(
+            "view",
+            "anon-f1",
+            "s8",
+            instant("2026-04-03T08:00:00Z"),
+            json!({"env": "dev", "country": "US", "amount": 60, "tier": 2}),
+            json!({"plan": "pro"}),
+        ),
     ]
 }
 
@@ -643,6 +655,26 @@ async fn seed_definitions(admin: &Client, project: &str) {
         )
         .await;
     }
+    // A derived property whose source is the resolved person profile: the
+    // restricted compile must read the surface's sanitized person snapshot,
+    // not a privileged one.
+    mirror(
+        admin,
+        project,
+        "property_rules",
+        "person_plan",
+        &json!({"expression": {
+            "op": "lower",
+            "value": {
+                "op": "property",
+                "property": {"source": "person", "key": "plan"},
+                "value_type": "string"
+            }
+        }}),
+        1,
+        0,
+    )
+    .await;
     for (name, source, value_type) in [
         ("tier_name", "tier_name", "string"),
         ("tier_score", "tier_name", "number"),
@@ -712,6 +744,21 @@ async fn run(
         .execute(capability)
         .await
         .expect("restricted execute")
+}
+
+/// Compile without executing, so a test can inspect the SQL the restricted
+/// capability produces (for example, that it names no stored `prop_*` column).
+async fn compiled_sql(
+    capability: &turmeric_chaccess::ReadCapability,
+    project: &str,
+    insight: Value,
+) -> String {
+    let insight: Insight = serde_json::from_value(insight).expect("insight");
+    compile_resolved(capability, &insight, context(project))
+        .await
+        .expect("restricted compile")
+        .sql()
+        .to_owned()
 }
 
 async fn failure(
@@ -900,7 +947,7 @@ async fn restricted_insights() {
         .await
         .expect("stored rows")
         .rows;
-    assert_eq!(stored, 18, "all fixture rows exist before restriction");
+    assert_eq!(stored, 19, "all fixture rows exist before restriction");
     let hidden_event: u64 = admin
         .query("SELECT count() AS rows FROM turmeric.events WHERE project_id = ? AND JSONExtractString(properties, 'email') LIKE 'EV-SENTRY%'")
         .bind(&project.ch_project_id)
@@ -976,6 +1023,26 @@ async fn restricted_insights() {
         structural_surfaces.push((authority, access, credentials, descriptor));
     }
 
+    // A data-view predicate over the person profile. The surface's membership
+    // dictionary must keep alice's rows and exclude the free-plan identities,
+    // including alice's latest out-of-view snapshot, which is excluded by the
+    // same data view and so cannot demote her.
+    let people = Restrictions {
+        predicates: vec![
+            serde_json::from_value(person_is("plan", "pro")).expect("person data-view predicate"),
+        ],
+        ..Restrictions::default()
+    };
+    let people_access = manual_access(&project, people, "sha256:people-view");
+    let people_credentials = ensure_restricted(&admin, &project, &people_access)
+        .await
+        .expect("provision person surface")
+        .expect("person credentials");
+    let people_descriptor = restricted_descriptor(&admin, &project, &people_access)
+        .await
+        .expect("person readiness")
+        .expect("person descriptor");
+
     let mut manifest = ReaderManifest::empty();
     manifest
         .set_project(&project.ch_project_id, &project_credentials.password)
@@ -983,6 +1050,9 @@ async fn restricted_insights() {
     manifest
         .set_restricted(&main_descriptor, &main_credentials.password)
         .expect("main restricted entry");
+    manifest
+        .set_restricted(&people_descriptor, &people_credentials.password)
+        .expect("person restricted entry");
     for (authority, _, credentials, descriptor) in &structural_surfaces {
         manifest
             .set_restricted(descriptor, &credentials.password)
@@ -1017,6 +1087,9 @@ async fn restricted_insights() {
             .expect("structural capability")
             .1
     };
+    let people_capability = readers
+        .capability(&project, &people_access, Some(&people_descriptor))
+        .expect("person capability");
 
     // ------------------------------------------------------------------
     // Compiled read paths. Every expectation is exact and changes if the
@@ -1362,6 +1435,20 @@ async fn restricted_insights() {
         .await,
         &[(1, 30.0), (2, 10.0), (4, 10.0), (5, 20.0), (6, 20.0)],
     );
+    // A person-sourced rule reads the surface's sanitized person snapshot: the
+    // excluded latest `free` snapshot must not turn alice non-`pro`.
+    assert_trends(
+        &run(
+            &main,
+            &project.ch_project_id,
+            with_filters(
+                view_total.clone(),
+                json!([event_is("derived:person_plan", "pro")]),
+            ),
+        )
+        .await,
+        &[(1, 2.0), (4, 1.0)],
+    );
     // A derived alias reads the same sanitized document: it cannot recover
     // the hidden `$pathname` raw input.
     let leak_breakdown = base(json!({
@@ -1417,6 +1504,45 @@ async fn restricted_insights() {
     assert_trends(
         &run(&main, &project.ch_project_id, cumulative).await,
         &[(1, 2.0), (2, 3.0), (4, 4.0), (5, 5.0), (6, 6.0)],
+    );
+    // Comparison compiles the same masked series over the previous window. The
+    // hidden `$pathname` breakdown is the missing dimension in both windows.
+    let mut compared = base(json!({
+        "kind": "trends",
+        "series": [event_series("buy", total())],
+        "breakdown": {"by": "event", "key": "$pathname"},
+        "display": "line"
+    }));
+    compared["insight"]["compare_previous"] = json!(true);
+    let result = run(&main, &project.ch_project_id, compared).await;
+    let series = one_series(&result);
+    assert_eq!(
+        series.breakdown,
+        Some(BreakdownDimension::Missing),
+        "{result:?}"
+    );
+    assert_eq!(
+        series_values(series),
+        expected(&[(2, 2.0), (3, 2.0), (5, 1.0)]),
+        "{}",
+        serde_json::to_string(&result).expect("result json")
+    );
+    let previous = series.previous.as_ref().expect("comparison window");
+    assert_eq!(
+        previous
+            .iter()
+            .map(|bucket| (
+                bucket.start_ms,
+                bucket
+                    .value
+                    .as_ref()
+                    .and_then(serde_json::Number::as_f64)
+                    .expect("numeric previous bucket"),
+            ))
+            .collect::<Vec<_>>(),
+        expected(&[(6, 1.0)]),
+        "{}",
+        serde_json::to_string(&result).expect("result json")
     );
 
     // Buy paths and typed math on the same population.
@@ -1548,6 +1674,127 @@ async fn restricted_insights() {
     };
     assert_eq!(steps, vec![(3, 0), (3, 0)]);
 
+    // Hold and dimension read the same surface JSON. `$host` and `$pathname`
+    // have stored physical columns on `turmeric.events`; the restricted grant
+    // does not include them, so neither the held value nor the dimension may
+    // name `prop_*`.
+    let holding = base(json!({
+        "kind": "funnels",
+        "steps": [
+            {"source": "event", "name": "view"},
+            {"source": "event", "name": "buy"}
+        ],
+        "order": "ordered",
+        "conversion_window": {"count": 2, "unit": "day"},
+        "hold_constant": {"source": "event", "key": "$host"},
+        "breakdown": {"by": "person", "key": "plan"}
+    }));
+    let holding_sql = compiled_sql(&main, &project.ch_project_id, holding.clone()).await;
+    assert!(
+        !holding_sql.contains("prop_"),
+        "a restricted held value must not name a stored column: {holding_sql}"
+    );
+    assert!(
+        holding_sql.contains("JSONExtractRaw(properties, {p"),
+        "the held value reads sanitized properties: {holding_sql}"
+    );
+    let steps = match run(&main, &project.ch_project_id, holding).await {
+        QueryResult::Funnels(result) => result.steps,
+        other => panic!("expected funnels, got {other:?}"),
+    };
+    let persons = |dimension: &BreakdownDimension, index: usize| -> u64 {
+        steps
+            .iter()
+            .find(|step| step.index == index && step.breakdown.as_ref() == Some(dimension))
+            .unwrap_or_else(|| panic!("no step {index} for {dimension:?}: {steps:?}"))
+            .persons
+    };
+    let pro = BreakdownDimension::Value { value: json!("pro") };
+    let free = BreakdownDimension::Value { value: json!("free") };
+    assert_eq!(
+        (persons(&pro, 0), persons(&pro, 1)),
+        (1, 1),
+        "{steps:?}"
+    );
+    assert_eq!(
+        (persons(&free, 0), persons(&free, 1)),
+        (3, 2),
+        "{steps:?}"
+    );
+
+    // A held hidden materialized key is NULL on every step, so the masked
+    // funnels convert; the stored value would have made alice's steps
+    // disagree. The project reader sees that stored value, so the difference
+    // is not vacuous.
+    let hidden_hold = base(json!({
+        "kind": "funnels",
+        "steps": [
+            {"source": "event", "name": "view"},
+            {"source": "event", "name": "buy"}
+        ],
+        "order": "ordered",
+        "conversion_window": {"count": 2, "unit": "day"},
+        "hold_constant": {"source": "event", "key": "$pathname"}
+    }));
+    let hidden_hold_sql = compiled_sql(&main, &project.ch_project_id, hidden_hold.clone()).await;
+    assert!(
+        !hidden_hold_sql.contains("prop_pathname"),
+        "a hidden held key must not read the stored column: {hidden_hold_sql}"
+    );
+    let held_persons = match run(&main, &project.ch_project_id, hidden_hold.clone()).await {
+        QueryResult::Funnels(result) => {
+            result.steps.into_iter().map(|step| step.persons).collect::<Vec<_>>()
+        }
+        other => panic!("expected funnels, got {other:?}"),
+    };
+    assert_eq!(
+        held_persons,
+        vec![4, 3],
+        "the hidden held value is the documented NULL mask"
+    );
+    let held_persons = match run(&project_reader, &project.ch_project_id, hidden_hold).await {
+        QueryResult::Funnels(result) => {
+            result.steps.into_iter().map(|step| step.persons).collect::<Vec<_>>()
+        }
+        other => panic!("expected funnels, got {other:?}"),
+    };
+    assert_eq!(
+        held_persons,
+        vec![4, 2],
+        "the project reader holds the stored value"
+    );
+
+    // An event breakdown on the hidden key is the missing dimension, never the
+    // stored value.
+    let hidden_dimension = base(json!({
+        "kind": "funnels",
+        "steps": [
+            {"source": "event", "name": "view"},
+            {"source": "event", "name": "buy"}
+        ],
+        "order": "ordered",
+        "conversion_window": {"count": 2, "unit": "day"},
+        "breakdown": {"by": "event", "key": "$pathname"}
+    }));
+    let steps = match run(&main, &project.ch_project_id, hidden_dimension).await {
+        QueryResult::Funnels(result) => result.steps,
+        other => panic!("expected funnels, got {other:?}"),
+    };
+    assert!(
+        steps
+            .iter()
+            .all(|step| step.breakdown == Some(BreakdownDimension::Missing)),
+        "{steps:?}"
+    );
+    assert_eq!(
+        steps
+            .iter()
+            .map(|step| (step.index, step.persons))
+            .collect::<Vec<_>>(),
+        vec![(0, 4), (1, 3)],
+        "{steps:?}"
+    );
+
     let retention = base(json!({
         "kind": "retention",
         "start": {"source": "event", "name": "view"},
@@ -1654,6 +1901,51 @@ async fn restricted_insights() {
                 if feature == "paths insights"
         ),
         "{error:?}"
+    );
+
+    // ------------------------------------------------------------------
+    // A person data-view predicate restricts the underlying population before
+    // any insight filter. Membership is the latest nonempty profile per
+    // resolved identity (the documented 60-120 s dictionary semantics), so the
+    // only identity whose latest profile is `pro` is frank, whose single row
+    // is excluded by every other surface's event data view. Alice's later
+    // out-of-view `free` snapshot is a different assertion, on the main
+    // surface.
+    // ------------------------------------------------------------------
+    assert_trends(
+        &run(&people_capability, &project.ch_project_id, view_total.clone()).await,
+        &[(3, 1.0)],
+    );
+    assert_trends(
+        &run(
+            &people_capability,
+            &project.ch_project_id,
+            base(json!({
+                "kind": "trends",
+                "series": [event_series("buy", total())],
+                "display": "line"
+            })),
+        )
+        .await,
+        &[],
+    );
+    assert_trends(
+        &run(
+            &people_capability,
+            &project.ch_project_id,
+            with_filters(view_total.clone(), json!([event_is("country", "US")])),
+        )
+        .await,
+        &[(3, 1.0)],
+    );
+    assert_trends(
+        &run(
+            &people_capability,
+            &project.ch_project_id,
+            with_filters(view_total.clone(), json!([event_is("country", "DE")])),
+        )
+        .await,
+        &[],
     );
 
     // ------------------------------------------------------------------
@@ -1825,6 +2117,47 @@ async fn restricted_insights() {
         .await,
         "events.uuid",
     );
+    restricted_input(
+        failure(
+            structural("no_uuid"),
+            &project.ch_project_id,
+            base(json!({
+                "kind": "trends",
+                "series": [event_series("view", unique_persons())],
+                "breakdown": {"by": "person", "key": "plan"},
+                "display": "line"
+            })),
+        )
+        .await,
+        "events.uuid",
+    );
+    // Every identity-bearing kind is refused on the surface that hides the
+    // distinct id, and each still runs as a plain count on its own surface.
+    for document in [
+        base(json!({
+            "kind": "retention",
+            "start": {"source": "event", "name": "view"},
+            "returning": {"source": "event", "name": "buy"},
+            "unit": "day",
+            "brackets": [1],
+            "aggregation": {"by": "person"}
+        })),
+        base(json!({
+            "kind": "stickiness",
+            "event": {"source": "event", "name": "view"},
+            "aggregation": {"by": "person"}
+        })),
+        base(json!({
+            "kind": "lifecycle",
+            "event": {"source": "event", "name": "buy"},
+            "aggregation": {"by": "person"}
+        })),
+    ] {
+        restricted_input(
+            failure(structural("no_identity"), &project.ch_project_id, document).await,
+            "events.distinct_id",
+        );
+    }
     assert_trends(
         &run(
             structural("no_uuid"),
@@ -1964,6 +2297,38 @@ async fn restricted_insights() {
             b_project.ch_project_id
         ),
         "another project's identity dictionary",
+    )
+    .await;
+    // The private key registry, the stored physical copies, and the person
+    // membership objects stay outside both restricted surfaces' grants.
+    expect_denied(
+        main.client(),
+        "SELECT dictGet('turmeric.hidden_keys', 'hidden', ('x', 'event', 'email'))",
+        "hidden key registry",
+    )
+    .await;
+    expect_denied(
+        main.client(),
+        "SELECT prop_host FROM turmeric.events",
+        "stored property column",
+    )
+    .await;
+    expect_denied(
+        people_capability.client(),
+        &format!(
+            "SELECT * FROM {}.person_pass",
+            people_descriptor.user
+        ),
+        "person membership enumeration",
+    )
+    .await;
+    expect_denied(
+        people_capability.client(),
+        &format!(
+            "SELECT * FROM {}.person_pass_secret",
+            people_descriptor.user
+        ),
+        "person membership secret",
     )
     .await;
 

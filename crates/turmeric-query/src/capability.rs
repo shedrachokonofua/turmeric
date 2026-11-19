@@ -160,6 +160,13 @@ impl<'a> ReadPlan<'a> {
                     detail: "invalid identity dictionary in the read capability".to_owned(),
                 }
             })?;
+        if identity != format!("{DATABASE}.person_identity_{project}") {
+            return Err(InsightError::CompileContext {
+                detail: "the read capability's identity dictionary is not this project's \
+                         canonical dictionary"
+                    .to_owned(),
+            });
+        }
         Ok(Self {
             project,
             events: capability.event_source().to_owned(),
@@ -326,5 +333,67 @@ mod tests {
             Some("turmeric.person_identity_dev")
         );
         assert_eq!(qualified_identity_checked("a`b"), None);
+    }
+
+    /// A capability is server-owned, but the compiler still refuses one whose
+    /// dictionary is not the project's canonical `person_identity_<project>`:
+    /// a stale or hand-edited manifest entry must not make it emit another
+    /// project's dictionary (or the project-wide one) into `dictGet`.
+    #[test]
+    fn a_capability_must_name_the_projects_own_identity_dictionary() {
+        struct Fake {
+            client: clickhouse::Client,
+            project: String,
+            identity: String,
+        }
+        impl ReadCapability for Fake {
+            fn client(&self) -> &clickhouse::Client {
+                &self.client
+            }
+            fn ch_project_id(&self) -> &str {
+                &self.project
+            }
+            fn event_source(&self) -> &str {
+                "surface.events"
+            }
+            fn identity_source(&self) -> &str {
+                &self.identity
+            }
+            fn has_materialized_properties(&self) -> bool {
+                false
+            }
+            fn restrictions(&self) -> Option<&Restrictions> {
+                None
+            }
+        }
+        let capability = |identity: &str| Fake {
+            client: clickhouse::Client::default(),
+            project: "project-a".to_owned(),
+            identity: identity.to_owned(),
+        };
+        for canonical in [
+            "person_identity_project-a",
+            "turmeric.person_identity_project-a",
+        ] {
+            let plan = ReadPlan::from_capability(&capability(canonical), "project-a")
+                .expect("the project's canonical dictionary");
+            assert_eq!(plan.identity_sql("distinct_id"), {
+                "dictGetOrDefault('turmeric.person_identity_project-a', 'person_id', \
+                 tuple(distinct_id), distinct_id)"
+            });
+        }
+        for foreign in [
+            "person_identity_project-b",
+            "turmeric.person_identity_project-b",
+            "person_identity",
+        ] {
+            let error = ReadPlan::from_capability(&capability(foreign), "project-a")
+                .err()
+                .unwrap_or_else(|| panic!("{foreign} must be refused"));
+            assert!(
+                matches!(error, InsightError::CompileContext { .. }),
+                "{foreign}: {error:?}"
+            );
+        }
     }
 }
