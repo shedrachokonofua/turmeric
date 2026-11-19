@@ -2114,15 +2114,12 @@ no native surface yet; a native descriptor never weakens or widens it.
   the last matching occurrence before the next match, which identifies the
   latest-starting (shortest) attempt that completes there. A stale entry that
   never completes therefore supplies neither a timestamp nor a gap boundary.
-  Strict funnels advance every chain an event follows immediately and drop
-  every chain it does not. A chain at level `k` ending on ordinal `t` entered
-  at `t - k + 1`, so at most one chain per level stays live. The kept attempt
-  is the farthest level and, on a tie, the earliest entry second. Its level,
-  step timestamps, held
-  values, dimension and exclusion mask all come from that one chain. A
-  repeated label, including a repeated entry and an overlapping virtual or
-  action predicate, is an ordinary predicate match and still consumes a
-  distinct occurrence.
+  Strict funnels time the chain the slot walk keeps: the farthest level and,
+  on a tie, the earliest entry second. That chain's level, step timestamps,
+  held values, dimension and exclusion mask all come from the one slot that
+  produced it. A repeated label, including a repeated entry and an
+  overlapping virtual or action predicate, is an ordinary predicate match and
+  still consumes a distinct occurrence.
   Unordered funnels take the earliest event reaching the maximum prefix and,
   inside its half-open window, the earliest occurrence of each step, ordered
   by whole second and then UUID. Ordered and strict funnels measure from
