@@ -1257,16 +1257,30 @@ fn strict_level_transition(steps: usize, held: bool, event_breakdown: bool) -> S
     };
     // `at` is the index of the earliest chain this event follows immediately,
     // inside its window, with the next step's flag set. A finished chain and
-    // one whose window has passed cannot match. The new chain is built once
-    // and read by index: repeating it in every column pushed a four-step
-    // statement past ClickHouse's parser width.
+    // one whose window has passed cannot match. The predicate is bound once:
+    // repeating it in every column made a four-step statement exceed
+    // ClickHouse's parser width.
     let advance = format!(
         "arrayFirstIndex(i -> arrayElement(state.1, i) < toUInt16({steps}) AND arrayElement({flags}, toUInt32(arrayElement(state.1, i) + 1)) = 1 AND arrayElement(state.2, i) + 1 = {ordinal} AND {ts} < arrayElement(state.3, i) + {{funnel_window:UInt64}} + 1, range(1, length(state.1) + 1))"
     );
     let entry_flag = format!("arrayElement({flags}, 1) = 1");
-    format!(
-        "if(length({flags}) = 0 AND length(state.1) = 0, state, ((at) -> if(at = 0 AND NOT ({entry_flag}), state, ((grown) -> ((keep) -> tuple(tupleElement(grown, 1), tupleElement(grown, 2), tupleElement(grown, 3), tupleElement(grown, 4), tupleElement(grown, 5), tupleElement(grown, 6), if(arrayElement(keep, 1), tupleElement(grown, 7), state.7), if(arrayElement(keep, 1), tupleElement(grown, 8), state.8), if(arrayElement(keep, 1), tupleElement(grown, 9), state.9), CAST(if(arrayElement(keep, 1), tupleElement(grown, 10), state.10) AS Array(String)), if(arrayElement(keep, 1), tupleElement(grown, 11), state.11)))([tupleElement(grown, 7) > state.7 OR (tupleElement(grown, 7) = state.7 AND tupleElement(grown, 8) < state.8)]))(tuple(arrayPushBack(state.1, if(at > 0, toUInt16(arrayElement(state.1, at) + 1), toUInt16(1))), arrayPushBack(state.2, {ordinal}), arrayPushBack(state.3, if(at > 0, arrayElement(state.3, at), {ts})), arrayPushBack(state.4, if(at > 0, arrayPushBack(arrayElement(state.4, at), {ts}), [{ts}])), arrayPushBack(state.5, if(at > 0, arrayPushBack(arrayElement(state.5, at), {held_expr}), [{held_expr}])), arrayPushBack(state.6, if(at > 0, arrayElement(state.6, at), {dimension_expr})), if(at > 0, toUInt16(arrayElement(state.1, at) + 1), toUInt16(1)), if(at > 0, arrayElement(state.3, at), {ts}), if(at > 0, arrayPushBack(arrayElement(state.4, at), {ts}), [{ts}]), if(at > 0, arrayPushBack(arrayElement(state.5, at), {held_expr}), [{held_expr}]), if(at > 0, arrayElement(state.6, at), {dimension_expr}))))({advance}))"
-    )
+    // The level the new chain reaches, and the entry second it starts from.
+    // A step-1 match that extended nothing opens a new entry.
+    let step = "if(at > 0, toUInt16(arrayElement(state.1, at) + 1), toUInt16(1))";
+    let start = format!("if(at > 0, arrayElement(state.3, at), {ts})");
+    // The new chain, built once: it extends the chain it follows immediately
+    // or opens an entry. One event fills one position.
+    let grown = format!(
+        "tuple(arrayPushBack(state.1, {step}), arrayPushBack(state.2, {ordinal}), arrayPushBack(state.3, {start}), arrayPushBack(state.4, if(at > 0, arrayPushBack(arrayElement(state.4, at), {ts}), [{ts}])), arrayPushBack(state.5, if(at > 0, arrayPushBack(arrayElement(state.5, at), {held_expr}), [{held_expr}])), arrayPushBack(state.6, if(at > 0, arrayElement(state.6, at), {dimension_expr})), {step}, {start}, if(at > 0, arrayPushBack(arrayElement(state.4, at), {ts}), [{ts}]), if(at > 0, arrayPushBack(arrayElement(state.5, at), {held_expr}), [{held_expr}]), if(at > 0, arrayElement(state.6, at), {dimension_expr}))"
+    );
+    // The stored winner is replaced when the new chain reaches farther, or
+    // reaches the same level from an earlier entry. An event that advances
+    // nothing keeps the previous winner.
+    let wins = "tupleElement(grown, 7) > state.7 OR (tupleElement(grown, 7) = state.7 AND tupleElement(grown, 8) < state.8)";
+    let merged = format!(
+        "((grown) -> tuple(tupleElement(grown, 1), tupleElement(grown, 2), tupleElement(grown, 3), tupleElement(grown, 4), tupleElement(grown, 5), tupleElement(grown, 6), if({wins}, tupleElement(grown, 7), state.7), if({wins}, tupleElement(grown, 8), state.8), if({wins}, tupleElement(grown, 9), state.9), CAST(if({wins}, tupleElement(grown, 10), state.10) AS Array(String)), if({wins}, tupleElement(grown, 11), state.11)))({grown})"
+    );
+    format!("if(length({flags}) = 0 AND length(state.1) = 0, state, ((at) -> if(at = 0 AND NOT ({entry_flag}), state, {merged}))({advance}))")
 }
 
 /// Exclusion bits of the winning chain. Bit `after` is set when an exclusion
