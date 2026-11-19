@@ -124,9 +124,9 @@ use turmeric_query::{
 use uuid::Uuid;
 
 use crate::{
-    Credentials, DATABASE, Error, Limits, PROFILE, QUOTA_INTERVAL_SECS, Result, assign_quota,
-    generate_password, ident, identity_dictionary_ddl, identity_dictionary_name, literal,
-    user_name, validate_ch_project_id,
+    Credentials, DATABASE, Error, Limits, MAX_PASSWORD_BYTES, PROFILE, QUOTA_INTERVAL_SECS, Result,
+    assign_quota, generate_password, ident, identity_dictionary_ddl, identity_dictionary_name,
+    literal, user_name, validate_ch_project_id,
 };
 
 /// The surface object layout this module provisions. Bump it whenever a view,
