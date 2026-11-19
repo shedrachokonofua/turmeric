@@ -16,8 +16,8 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use turmeric_chaccess::{
     Credentials, ReaderManifest, RestrictedDescriptor, deprovision_restricted_descriptor,
-    ensure_project, ensure_project_once, ensure_restricted, restricted_descriptor,
-    restricted_surface_name, rotate_restricted, user_name,
+    ensure_project_once, ensure_restricted, restricted_descriptor, restricted_surface_name,
+    user_name,
 };
 use turmeric_control::{Actor, Control, NewProject, Project, ProjectSettings};
 use turmeric_query::EffectiveScope;
