@@ -28,7 +28,7 @@ pub struct MapEntry {
 }
 
 #[derive(Debug, Deserialize)]
-struct ListParams {
+pub struct ListParams {
     limit: Option<u32>,
     cursor: Option<String>,
 }
