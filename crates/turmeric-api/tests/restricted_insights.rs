@@ -691,7 +691,9 @@ fn manual_access(
 
 fn hidden_columns(columns: &[ColumnSelector]) -> Restrictions {
     Restrictions {
-        predicates: Vec::new(),
+        predicates: vec![
+            serde_json::from_value(event_is("env", "prod")).expect("data-view predicate"),
+        ],
         hidden_columns: columns.to_vec(),
         hidden_keys: Vec::new(),
     }
