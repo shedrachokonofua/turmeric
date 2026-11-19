@@ -1011,10 +1011,10 @@ fn ordered_levels(count: usize, scan: &str) -> String {
         "arrayFilter(lvl -> arrayElement(tupleElement(event, 3), lvl) = 1 AND if(lvl = 1, 1, length(arrayElement({chains}, greatest(lvl, 2) - 1)) = lvl - 1 AND tupleElement(event, 2) < arrayElement({entries}, greatest(lvl, 2) - 1) + {{funnel_window:UInt64}}), range(1, {levels}))"
     );
     let row_chain = format!(
-        "if(lvl = 1, [tupleElement(event, 1)], arrayPushBack(arrayElement({chains}, greatest(lvl, 2) - 1), tupleElement(event, 1)))"
+        "if(pos = 1, [tupleElement(event, 1)], arrayPushBack(arrayElement({chains}, greatest(pos, 2) - 1), tupleElement(event, 1)))"
     );
     let row_entry = format!(
-        "if(lvl = 1, tupleElement(event, 2), arrayElement({entries}, greatest(lvl, 2) - 1))"
+        "if(pos = 1, tupleElement(event, 2), arrayElement({entries}, greatest(pos, 2) - 1))"
     );
     let filled = format!("has({fills}, pos)");
     // Earlier completion wins; the stored level is the length of its chain.
