@@ -1529,7 +1529,11 @@ async fn restricted_insights() {
     compared["insight"]["compare_previous"] = json!(true);
     let result = run(&main, &project.ch_project_id, compared).await;
     let series = one_series(&result);
-    assert_eq!(series.breakdown, Some(BreakdownDimension::Missing), "{result:?}");
+    assert_eq!(
+        series.breakdown,
+        Some(BreakdownDimension::Missing),
+        "{result:?}"
+    );
     assert_eq!(
         series_values(series),
         expected(&[(1, 2.0), (2, 1.0), (4, 1.0), (5, 1.0), (6, 1.0)]),
