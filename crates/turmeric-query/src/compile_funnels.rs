@@ -1258,73 +1258,49 @@ fn strict_level_transition(steps: usize, held: bool, event_breakdown: bool) -> S
     } else {
         "''".to_owned()
     };
-    // Every chain this event follows immediately, inside its window, with
-    // the next step's flag set. A finished chain and one whose window has
-    // already passed cannot match, so they leave with every chain this event
-    // does not advance.
-    let advance = format!(
+    // `moved` is every chain this event follows immediately, inside its
+    // window, with the next step's flag set. Naming it once keeps the fold
+    // linear: the same list feeds every column and the winner. A finished
+    // chain and one whose window has passed cannot match, and a chain this
+    // event does not advance is absent, so it is dropped.
+    let moved = format!(
         "arrayFilter(i -> arrayElement(state.1, i) < toUInt16({steps}) AND arrayElement({flags}, toUInt32(arrayElement(state.1, i) + 1)) = 1 AND arrayElement(state.2, i) + 1 = {ordinal} AND {ts} < arrayElement(state.3, i) + {{funnel_window:UInt64}} + 1, range(1, length(state.1) + 1))"
     );
-    let advanced = |source: &str| format!("arrayMap(i -> arrayElement({source}, i), {advance})");
     let entry_flag = format!("arrayElement({flags}, 1) = 1");
-    // Advanced chains come first, each one step further and now ending here.
-    // A step-1 match that did not itself advance a chain opens a new entry.
-    // A zero level marks an unused slot so every array drops the same one.
-    let level_slots = format!(
-        "arrayPushBack(arrayMap(level -> level + 1, {advanced}), if({entry_flag} AND NOT arrayExists(level -> level = 1, {advanced}), toUInt16(1), toUInt16(0)))",
-        advanced = advanced("state.1"),
+    // Advanced chains come first. A step-1 match that advanced no chain
+    // opens a new entry; a zero level marks that unused slot so every column
+    // drops the same one. The columns are built inside the lambda, so `moved`
+    // is named once and every later reference reads that name.
+    let fresh = format!("{entry_flag} AND NOT arrayExists(i -> arrayElement(state.1, i) = 1, moved)");
+    let slots = format!(
+        "arrayPushBack(arrayMap(i -> arrayElement(state.1, i) + 1, moved), if({fresh}, toUInt16(1), toUInt16(0)))"
     );
-    let aligned = |slots: String| {
-        format!("arrayFilter((value, level) -> level > 0, {slots}, {level_slots})")
-    };
-    let levels = format!("arrayFilter(level -> level > 0, {level_slots})");
-    let ends = aligned(format!(
-        "arrayPushBack(arrayMap(_ -> {ordinal}, {advanced}), if({entry_flag} AND NOT arrayExists(level -> level = 1, {advanced}), {ordinal}, toUInt64(0)))",
-        advanced = advanced("state.2"),
+    let levels = format!("arrayFilter(level -> level > 0, {slots})");
+    let column = |body: String| format!("arrayFilter((value, level) -> level > 0, {body}, {slots})");
+    let ends = column(format!(
+        "arrayPushBack(arrayMap(_ -> {ordinal}, moved), if({fresh}, {ordinal}, toUInt64(0)))"
     ));
-    let entries = aligned(format!(
-        "arrayPushBack({advanced}, if({entry_flag} AND NOT arrayExists(level -> level = 1, {advanced}), {ts}, toUInt64(0)))",
-        advanced = advanced("state.3"),
+    let entries = column(format!(
+        "arrayPushBack(arrayMap(i -> arrayElement(state.3, i), moved), if({fresh}, {ts}, toUInt64(0)))"
     ));
-    let seconds = aligned(format!(
-        "arrayPushBack(arrayMap(seconds -> arrayPushBack(seconds, {ts}), {advanced}), if({entry_flag} AND NOT arrayExists(level -> level = 1, {advanced}), [{ts}], CAST([] AS Array(UInt64))))",
-        advanced = advanced("state.4"),
+    let seconds = column(format!(
+        "arrayPushBack(arrayMap(i -> arrayPushBack(arrayElement(state.4, i), {ts}), moved), if({fresh}, [{ts}], CAST([] AS Array(UInt64))))"
     ));
     let held_chains = format!(
         "CAST({slots} AS Array(Array(String)))",
-        slots = aligned(format!(
-            "arrayPushBack(arrayMap(values -> arrayPushBack(values, {held_expr}), {advanced}), if({entry_flag} AND NOT arrayExists(level -> level = 1, {advanced}), [{held_expr}], CAST([] AS Array(String))))",
-            advanced = advanced("state.5"),
+        slots = column(format!(
+            "arrayPushBack(arrayMap(i -> arrayPushBack(arrayElement(state.5, i), {held_expr}), moved), if({fresh}, [{held_expr}], CAST([] AS Array(String))))"
         )),
     );
-    let dimensions = aligned(format!(
-        "arrayPushBack({advanced}, if({entry_flag} AND NOT arrayExists(level -> level = 1, {advanced}), {dimension_expr}, ''))",
-        advanced = advanced("state.6"),
+    let dimensions = column(format!(
+        "arrayPushBack(arrayMap(i -> arrayElement(state.6, i), moved), if({fresh}, {dimension_expr}, ''))"
     ));
-    // Among the chains this event produced, the farthest level wins and the
-    // earliest entry breaks a tie. `arrayFirstIndex` reads nothing when the
-    // filter matches no element, so an event that advances nothing keeps the
-    // previous winner.
-    let best_at = format!(
-        "arrayFirstIndex(i -> arrayElement({levels}, i) > state.7 OR (arrayElement({levels}, i) = state.7 AND arrayElement({levels}, i) > 0 AND arrayElement({entries}, i) < state.8), range(1, length({levels}) + 1))"
-    );
-    let best_level = format!(
-        "if({best_at} > 0, arrayElement({levels}, {best_at}), state.7)"
-    );
-    let best_entry = format!(
-        "if({best_at} > 0, arrayElement({entries}, {best_at}), state.8)"
-    );
-    let best_seconds = format!(
-        "if({best_at} > 0, arrayElement({seconds}, {best_at}), state.9)"
-    );
-    let best_held = format!(
-        "CAST(if({best_at} > 0, arrayElement({held_chains}, {best_at}), state.10) AS Array(String))"
-    );
-    let best_dimension = format!(
-        "if({best_at} > 0, arrayElement({dimensions}, {best_at}), state.11)"
+    let best_at = "arrayFirstIndex(i -> arrayElement(levels, i) > state.7 OR (arrayElement(levels, i) = state.7 AND arrayElement(levels, i) > 0 AND arrayElement(entries, i) < state.8), range(1, length(levels) + 1))";
+    let next = format!(
+        "tuple(levels, {ends}, entries, seconds, held, dims, if(best > 0, arrayElement(levels, best), state.7), if(best > 0, arrayElement(entries, best), state.8), if(best > 0, arrayElement(seconds, best), state.9), CAST(if(best > 0, arrayElement(held, best), state.10) AS Array(String)), if(best > 0, arrayElement(dims, best), state.11))",
     );
     format!(
-        "if(length({flags}) = 0 AND length(state.1) = 0, state, tuple({levels}, {ends}, {entries}, {seconds}, {held_chains}, {dimensions}, {best_level}, {best_entry}, {best_seconds}, {best_held}, {best_dimension}))"
+        "if(length({flags}) = 0 AND length(state.1) = 0, state, ((moved) -> ((slots) -> ((levels, entries, seconds, held, dims) -> ((best) -> {next})({best_at}))({levels}, {entries}, {seconds}, {held_chains}, {dimensions}))({slots}))({moved}))"
     )
 }
 
