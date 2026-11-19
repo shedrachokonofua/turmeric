@@ -568,13 +568,13 @@ impl Symbolicator {
             self.used -= entry.bytes;
             entry
         });
-        if let Some(entry) = cached {
-            if entry.loaded_at.elapsed() < CACHE_MAX_AGE {
-                self.metrics.record_symbolication_cache(true);
-                let original = lookup(&entry, line, column - 1, budget);
-                self.insert_cached(entry);
-                return original;
-            }
+        if let Some(entry) = cached
+            && entry.loaded_at.elapsed() < CACHE_MAX_AGE
+        {
+            self.metrics.record_symbolication_cache(true);
+            let original = lookup(&entry, line, column - 1, budget);
+            self.insert_cached(entry);
+            return original;
         }
         if budget
             .uncached
