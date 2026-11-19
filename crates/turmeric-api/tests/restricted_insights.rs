@@ -1303,11 +1303,7 @@ async fn restricted_insights() {
         &[(1, 1.0), (2, 1.0), (4, 1.0), (5, 1.0)],
     );
     assert_dimension(&result, &dimension_is("de"), &[(1, 1.0)]);
-    assert_dimension(
-        &result,
-        &BreakdownDimension::Value { value: json!(null) },
-        &[(6, 1.0)],
-    );
+    assert_dimension(&result, &BreakdownDimension::Missing, &[(6, 1.0)]);
     let lookup_breakdown = base(json!({
         "kind": "trends",
         "series": [event_series("view", total())],
