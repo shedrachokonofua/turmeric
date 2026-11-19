@@ -613,7 +613,7 @@ impl Symbolicator {
         self.metrics.record_symbolication_cache(false);
         // The reload below replaces the expired entry. Leaving it in the LRU
         // would add a duplicate key that is found first and reloads again.
-        expired = None;
+        let _ = expired.take();
         let loaded_at = Instant::now();
         budget.fetches += 1;
         if let Err(reason) = artifacts.load_map(&key, MAX_MAP_BYTES).await {
