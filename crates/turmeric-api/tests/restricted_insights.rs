@@ -534,6 +534,18 @@ fn fixture() -> Vec<Event<'static>> {
             json!({"env": "dev", "country": "US", "amount": 60, "tier": 2}),
             json!({"plan": "pro"}),
         ),
+        // Gina: a permitted pre-window view. Comparison shifts it by the range
+        // span onto the current day-4 bucket; it is outside every
+        // current-window assertion, and her profile is `free`, so the person
+        // data-view surface still keeps only frank.
+        Event::new(
+            "view",
+            "anon-g1",
+            "s9",
+            instant("2026-03-28T00:00:00Z"),
+            json!({"env": "prod", "country": "US", "amount": 9, "tier": 1}),
+            json!({"plan": "free"}),
+        ),
     ]
 }
 
@@ -947,7 +959,7 @@ async fn restricted_insights() {
         .await
         .expect("stored rows")
         .rows;
-    assert_eq!(stored, 19, "all fixture rows exist before restriction");
+    assert_eq!(stored, 20, "all fixture rows exist before restriction");
     let hidden_event: u64 = admin
         .query("SELECT count() AS rows FROM turmeric.events WHERE project_id = ? AND JSONExtractString(properties, 'email') LIKE 'EV-SENTRY%'")
         .bind(&project.ch_project_id)
@@ -1506,24 +1518,21 @@ async fn restricted_insights() {
         &[(1, 2.0), (2, 3.0), (4, 4.0), (5, 5.0), (6, 6.0)],
     );
     // Comparison compiles the same masked series over the previous window. The
-    // hidden `$pathname` breakdown is the missing dimension in both windows.
+    // hidden `$pathname` breakdown is the missing dimension in both windows,
+    // and gina's pre-window view aligns onto the current day-4 bucket.
     let mut compared = base(json!({
         "kind": "trends",
-        "series": [event_series("buy", total())],
+        "series": [event_series("view", total())],
         "breakdown": {"by": "event", "key": "$pathname"},
         "display": "line"
     }));
     compared["insight"]["compare_previous"] = json!(true);
     let result = run(&main, &project.ch_project_id, compared).await;
     let series = one_series(&result);
-    assert_eq!(
-        series.breakdown,
-        Some(BreakdownDimension::Missing),
-        "{result:?}"
-    );
+    assert_eq!(series.breakdown, Some(BreakdownDimension::Missing), "{result:?}");
     assert_eq!(
         series_values(series),
-        expected(&[(2, 2.0), (3, 2.0), (5, 1.0)]),
+        expected(&[(1, 2.0), (2, 1.0), (4, 1.0), (5, 1.0), (6, 1.0)]),
         "{}",
         serde_json::to_string(&result).expect("result json")
     );
@@ -1540,7 +1549,7 @@ async fn restricted_insights() {
                     .expect("numeric previous bucket"),
             ))
             .collect::<Vec<_>>(),
-        expected(&[(6, 1.0)]),
+        expected(&[(4, 1.0)]),
         "{}",
         serde_json::to_string(&result).expect("result json")
     );
