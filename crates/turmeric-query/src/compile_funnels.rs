@@ -1161,7 +1161,7 @@ fn strict_chain_sql(
 ) -> String {
     let count = steps.len();
     let transition = strict_level_transition(count, held, event_breakdown);
-    let initial = "tuple(CAST([] AS Array(UInt16)), CAST([] AS Array(UInt64)), CAST([] AS Array(UInt64)), CAST([] AS Array(Array(UInt64))), CAST([] AS Array(Array(String))), CAST([] AS Array(String)), toUInt16(0), toUInt64(0), CAST([] AS Array(UInt64)), CAST([] AS Array(String)), '')".to_owned();
+    let initial = "tuple(CAST([] AS Array(UInt16)), CAST([] AS Array(UInt64)), CAST([] AS Array(UInt64)), CAST([] AS Array(Array(UInt64))), CAST([] AS Array(Array(String))), CAST([] AS Array(String)), toUInt64(0))".to_owned();
     // One sentinel after the history closes the last open level. Its flags
     // are empty, so it extends nothing.
     let extra = usize::from(held) + usize::from(event_breakdown) + exclusions.len();
@@ -1197,17 +1197,21 @@ fn strict_chain_sql(
     );
     let mut outputs = vec![
         "person".to_owned(),
-        "tupleElement(chain, 7) AS level".to_owned(),
-        format!("arrayResize(tupleElement(chain, 9), {count}, toUInt64(0)) AS step_at"),
-        "tupleElement(chain, 8) AS entry_ts".to_owned(),
+        "arrayElement(tupleElement(chain, 1), tupleElement(chain, 7)) AS level".to_owned(),
+        format!(
+            "arrayResize(arrayElement(tupleElement(chain, 4), tupleElement(chain, 7)), {count}, toUInt64(0)) AS step_at"
+        ),
+        "arrayElement(tupleElement(chain, 3), tupleElement(chain, 7)) AS entry_ts".to_owned(),
     ];
     if held {
         outputs.push(format!(
-            "arrayResize(arrayMap(value -> if(value = '', CAST(NULL AS Nullable(String)), value), tupleElement(chain, 10)), {count}, CAST(NULL AS Nullable(String))) AS hold_at"
+            "arrayResize(arrayMap(value -> if(value = '', CAST(NULL AS Nullable(String)), value), arrayElement(tupleElement(chain, 5), tupleElement(chain, 7))), {count}, CAST(NULL AS Nullable(String))) AS hold_at"
         ));
     }
     if event_breakdown {
-        outputs.push("tupleElement(chain, 11) AS entry_dim".to_owned());
+        outputs.push(
+            "arrayElement(tupleElement(chain, 6), tupleElement(chain, 7)) AS entry_dim".to_owned(),
+        );
     }
     if !exclusions.is_empty() {
         outputs.push(format!(
@@ -1292,13 +1296,13 @@ fn strict_level_transition(steps: usize, held: bool, event_breakdown: bool) -> S
     let dimensions = column(format!(
         "arrayPushBack(arrayMap(i -> arrayElement(state.6, i), {moved}), if({fresh}, {dimension_expr}, ''))"
     ));
-    // The first produced chain that beats the stored winner wins: farthest
-    // level, then earliest entry. No match keeps the previous winner.
+    // `best` is the index of the farthest chain, earliest entry on a tie.
+    // Storing the index, not a copy of the chain, keeps the fold one tuple.
     let best = format!(
-        "arrayFirstIndex(i -> arrayElement({levels}, i) > state.7 OR (arrayElement({levels}, i) = state.7 AND arrayElement({levels}, i) > 0 AND arrayElement({entries}, i) < state.8), range(1, length({levels}) + 1))"
+        "arrayFirstIndex(i -> arrayElement({levels}, i) > if(state.7 = 0, toUInt16(0), arrayElement(state.1, state.7)) OR (arrayElement({levels}, i) = if(state.7 = 0, toUInt16(0), arrayElement(state.1, state.7)) AND arrayElement({levels}, i) > 0 AND arrayElement({entries}, i) < if(state.7 = 0, toUInt64(18446744073709551615), arrayElement(state.3, state.7))), range(1, length({levels}) + 1))"
     );
     format!(
-        "if(length({flags}) = 0 AND length(state.1) = 0, tuple(state.1, state.2, state.3, state.4, CAST(state.5 AS Array(Array(String))), state.6, state.7, state.8, state.9, CAST(state.10 AS Array(String)), state.11), tuple({levels}, {ends}, {entries}, {seconds}, {held_chains}, {dimensions}, if({best} > 0, arrayElement({levels}, {best}), state.7), if({best} > 0, arrayElement({entries}, {best}), state.8), if({best} > 0, arrayElement({seconds}, {best}), state.9), CAST(if({best} > 0, arrayElement({held_chains}, {best}), state.10) AS Array(String)), if({best} > 0, arrayElement({dimensions}, {best}), state.11)))"
+        "if(length({flags}) = 0 AND length(state.1) = 0, tuple(state.1, state.2, state.3, state.4, CAST(state.5 AS Array(Array(String))), state.6, state.7), tuple({levels}, {ends}, {entries}, {seconds}, {held_chains}, {dimensions}, if({best} > 0, {best}, state.7)))"
     )
 }
 
@@ -1320,7 +1324,7 @@ fn strict_exclusion_mask(
             let next = after + 1;
             let field = base + index + 1;
             format!(
-                "bitOr({mask}, if(tupleElement(chain, 7) > {reached} AND arrayExists(event -> tupleElement(event, {field}) != 0 AND tupleElement(event, 2) > arrayElement(tupleElement(chain, 9), {left}) AND tupleElement(event, 2) < arrayElement(tupleElement(chain, 9), {right}), events), toUInt64({bit}), toUInt64(0)))",
+                "bitOr({mask}, if(arrayElement(tupleElement(chain, 1), tupleElement(chain, 7)) > {reached} AND arrayExists(event -> tupleElement(event, {field}) != 0 AND tupleElement(event, 2) > arrayElement(arrayElement(tupleElement(chain, 4), tupleElement(chain, 7)), {left}) AND tupleElement(event, 2) < arrayElement(arrayElement(tupleElement(chain, 4), tupleElement(chain, 7)), {right}), events), toUInt64({bit}), toUInt64(0)))",
                 reached = after + 1,
                 left = after + 1,
                 right = next + 1,
