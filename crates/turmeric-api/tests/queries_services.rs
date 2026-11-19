@@ -1208,10 +1208,9 @@ async fn a_real_late_ingest_misses_the_live_entry_before_its_ttl() {
     // `store`, not `deliver`: a failed insert is a Nak, which `deliver`
     // settles and reports as success. The disposition makes the insert
     // result the test's assertion.
-    let settled =
-        turmeric_store::writer::store(&world.admin, &settings, created_nanos, &message)
-            .await
-            .expect("the real writer stores the batch");
+    let settled = turmeric_store::writer::store(&world.admin, &settings, created_nanos, &message)
+        .await
+        .expect("the real writer stores the batch");
     assert_eq!(
         settled,
         turmeric_store::writer::Disposition::Ack,
