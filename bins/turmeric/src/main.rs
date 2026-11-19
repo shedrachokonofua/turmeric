@@ -763,62 +763,30 @@ async fn sync_project(
     let project_password = document
         .project_password(&project.ch_project_id)
         .map(str::to_owned);
-    let project_credentials =
-        if replace {
-            document.ensure_room_for_project(&project.ch_project_id)?;
-            let password = turmeric_chaccess::generate_password();
-            if let Some(path) = manifest {
-                *before = Some(document.stage_project_rotation(
-                    path,
-                    &project.ch_project_id,
-                    &password,
-                )?);
-            }
-            Some(
-                turmeric_chaccess::ensure_project_password(admin, project, &password)
-                    .await
-                    .with_context(|| format!("rotating project {}", project.ch_project_id))?,
-            )
-        } else if let Some(password) = project_password {
-            match ensure_project_once(admin, project)
+    let project_credentials = if replace {
+        document.ensure_room_for_project(&project.ch_project_id)?;
+        let password = turmeric_chaccess::generate_password();
+        if let Some(path) = manifest {
+            *before =
+                Some(document.stage_project_rotation(path, &project.ch_project_id, &password)?);
+        }
+        Some(
+            turmeric_chaccess::ensure_project_password(admin, project, &password)
                 .await
-                .with_context(|| format!("provisioning project {}", project.ch_project_id))?
-            {
-                Some(credentials) => Some(credentials),
-                None => {
-                    let credentials = Credentials {
-                        user: user_name(&project.ch_project_id)?,
-                        password,
-                    };
-                    if published && credential_rejected(ch_url, &credentials).await? {
-                        let password = turmeric_chaccess::generate_password();
-                        document.ensure_room_for_project(&project.ch_project_id)?;
-                        if let Some(path) = manifest {
-                            *before = Some(document.stage_project_rotation(
-                                path,
-                                &project.ch_project_id,
-                                &password,
-                            )?);
-                        }
-                        Some(
-                            turmeric_chaccess::ensure_project_password(admin, project, &password)
-                                .await
-                                .with_context(|| {
-                                    format!("rotating project {}", project.ch_project_id)
-                                })?,
-                        )
-                    } else {
-                        None
-                    }
-                }
-            }
-        } else {
-            match ensure_project_once(admin, project)
-                .await
-                .with_context(|| format!("provisioning project {}", project.ch_project_id))?
-            {
-                Some(credentials) => Some(credentials),
-                None if published => {
+                .with_context(|| format!("rotating project {}", project.ch_project_id))?,
+        )
+    } else if let Some(password) = project_password {
+        match ensure_project_once(admin, project)
+            .await
+            .with_context(|| format!("provisioning project {}", project.ch_project_id))?
+        {
+            Some(credentials) => Some(credentials),
+            None => {
+                let credentials = Credentials {
+                    user: user_name(&project.ch_project_id)?,
+                    password,
+                };
+                if published && credential_rejected(ch_url, &credentials).await? {
                     let password = turmeric_chaccess::generate_password();
                     document.ensure_room_for_project(&project.ch_project_id)?;
                     if let Some(path) = manifest {
@@ -835,10 +803,36 @@ async fn sync_project(
                                 format!("rotating project {}", project.ch_project_id)
                             })?,
                     )
+                } else {
+                    None
                 }
-                None => None,
             }
-        };
+        }
+    } else {
+        match ensure_project_once(admin, project)
+            .await
+            .with_context(|| format!("provisioning project {}", project.ch_project_id))?
+        {
+            Some(credentials) => Some(credentials),
+            None if published => {
+                let password = turmeric_chaccess::generate_password();
+                document.ensure_room_for_project(&project.ch_project_id)?;
+                if let Some(path) = manifest {
+                    *before = Some(document.stage_project_rotation(
+                        path,
+                        &project.ch_project_id,
+                        &password,
+                    )?);
+                }
+                Some(
+                    turmeric_chaccess::ensure_project_password(admin, project, &password)
+                        .await
+                        .with_context(|| format!("rotating project {}", project.ch_project_id))?,
+                )
+            }
+            None => None,
+        }
+    };
     if let Some(credentials) = &project_credentials {
         document.set_project(&project.ch_project_id, &credentials.password)?;
         if manifest.is_none() {

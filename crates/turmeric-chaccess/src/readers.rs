@@ -841,7 +841,11 @@ fn valid_digest(digest: &str) -> bool {
             .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
 }
 
-fn validate_descriptor_fields(authority_revision: i64, schema_revision: u64, digest: &str) -> Result<()> {
+fn validate_descriptor_fields(
+    authority_revision: i64,
+    schema_revision: u64,
+    digest: &str,
+) -> Result<()> {
     if authority_revision < 0 || schema_revision == 0 || !valid_digest(digest) {
         return Err(Error::Readers(
             "reader manifest restricted entry has an invalid revision or digest".into(),
@@ -859,10 +863,12 @@ fn validate_sources(user: &str, sources: &RestrictedSources) -> Result<()> {
     Ok(())
 }
 
-fn validate_project_authorities<T>(ch_project_id: &str, entries: &BTreeMap<String, T>) -> Result<()> {
-    user_name(ch_project_id).map_err(|_| {
-        Error::Readers("reader manifest project key is not a ch_project_id".into())
-    })?;
+fn validate_project_authorities<T>(
+    ch_project_id: &str,
+    entries: &BTreeMap<String, T>,
+) -> Result<()> {
+    user_name(ch_project_id)
+        .map_err(|_| Error::Readers("reader manifest project key is not a ch_project_id".into()))?;
     for authority_id in entries.keys() {
         validate_authority_id(authority_id)?;
     }
