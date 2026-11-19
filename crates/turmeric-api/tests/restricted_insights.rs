@@ -1687,10 +1687,10 @@ async fn restricted_insights() {
     };
     assert_eq!(steps, vec![(3, 0), (3, 0)]);
 
-    // Hold and dimension read the same surface JSON. `$host` and `$pathname`
-    // have stored physical columns on `turmeric.events`; the restricted grant
-    // does not include them, so neither the held value nor the dimension may
-    // name `prop_*`.
+    // Hold and dimension read the same surface JSON. `tier` is a visible
+    // numeric key every matched step agrees on; `$pathname` below is a hidden
+    // materialized key. Neither may name a stored `prop_*` column, and the
+    // person breakdown reads the sanitized snapshot.
     let holding = base(json!({
         "kind": "funnels",
         "steps": [
@@ -1699,7 +1699,7 @@ async fn restricted_insights() {
         ],
         "order": "ordered",
         "conversion_window": {"count": 2, "unit": "day"},
-        "hold_constant": {"source": "event", "key": "$host"},
+        "hold_constant": {"source": "event", "key": "tier"},
         "breakdown": {"by": "person", "key": "plan"}
     }));
     let holding_sql = compiled_sql(&main, &project.ch_project_id, holding.clone()).await;
