@@ -1709,18 +1709,14 @@ async fn restricted_insights() {
             .unwrap_or_else(|| panic!("no step {index} for {dimension:?}: {steps:?}"))
             .persons
     };
-    let pro = BreakdownDimension::Value { value: json!("pro") };
-    let free = BreakdownDimension::Value { value: json!("free") };
-    assert_eq!(
-        (persons(&pro, 0), persons(&pro, 1)),
-        (1, 1),
-        "{steps:?}"
-    );
-    assert_eq!(
-        (persons(&free, 0), persons(&free, 1)),
-        (3, 2),
-        "{steps:?}"
-    );
+    let pro = BreakdownDimension::Value {
+        value: json!("pro"),
+    };
+    let free = BreakdownDimension::Value {
+        value: json!("free"),
+    };
+    assert_eq!((persons(&pro, 0), persons(&pro, 1)), (1, 1), "{steps:?}");
+    assert_eq!((persons(&free, 0), persons(&free, 1)), (3, 2), "{steps:?}");
 
     // A held hidden materialized key is NULL on every step, so the masked
     // funnels convert; the stored value would have made alice's steps
@@ -1742,9 +1738,11 @@ async fn restricted_insights() {
         "a hidden held key must not read the stored column: {hidden_hold_sql}"
     );
     let held_persons = match run(&main, &project.ch_project_id, hidden_hold.clone()).await {
-        QueryResult::Funnels(result) => {
-            result.steps.into_iter().map(|step| step.persons).collect::<Vec<_>>()
-        }
+        QueryResult::Funnels(result) => result
+            .steps
+            .into_iter()
+            .map(|step| step.persons)
+            .collect::<Vec<_>>(),
         other => panic!("expected funnels, got {other:?}"),
     };
     assert_eq!(
@@ -1753,9 +1751,11 @@ async fn restricted_insights() {
         "the hidden held value is the documented NULL mask"
     );
     let held_persons = match run(&project_reader, &project.ch_project_id, hidden_hold).await {
-        QueryResult::Funnels(result) => {
-            result.steps.into_iter().map(|step| step.persons).collect::<Vec<_>>()
-        }
+        QueryResult::Funnels(result) => result
+            .steps
+            .into_iter()
+            .map(|step| step.persons)
+            .collect::<Vec<_>>(),
         other => panic!("expected funnels, got {other:?}"),
     };
     assert_eq!(
@@ -1913,7 +1913,12 @@ async fn restricted_insights() {
     // surface.
     // ------------------------------------------------------------------
     assert_trends(
-        &run(&people_capability, &project.ch_project_id, view_total.clone()).await,
+        &run(
+            &people_capability,
+            &project.ch_project_id,
+            view_total.clone(),
+        )
+        .await,
         &[(3, 1.0)],
     );
     assert_trends(
@@ -2315,10 +2320,7 @@ async fn restricted_insights() {
     .await;
     expect_denied(
         people_capability.client(),
-        &format!(
-            "SELECT * FROM {}.person_pass",
-            people_descriptor.user
-        ),
+        &format!("SELECT * FROM {}.person_pass", people_descriptor.user),
         "person membership enumeration",
     )
     .await;
