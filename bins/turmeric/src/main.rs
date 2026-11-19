@@ -854,15 +854,15 @@ async fn sync_project(
             let staged = if let Some(descriptors) = prechecked.remove(&surface) {
                 document.ensure_room_for_restricted(&descriptors)?;
                 let password = turmeric_chaccess::generate_password();
-                if let Some(path) = manifest {
-                    if let Some(bytes) = document.stage_restricted_rotation(
+                if let Some(path) = manifest
+                    && let Some(bytes) = document.stage_restricted_rotation(
                         path,
                         &project.ch_project_id,
                         &surface,
                         &password,
-                    )? {
-                        *before = Some(bytes);
-                    }
+                    )?
+                {
+                    *before = Some(bytes);
                 }
                 Some(password)
             } else {
@@ -912,15 +912,15 @@ async fn sync_project(
                                 .await?;
                         document.ensure_room_for_restricted(&descriptors)?;
                         let password = turmeric_chaccess::generate_password();
-                        if let Some(path) = manifest {
-                            if let Some(bytes) = document.stage_restricted_rotation(
+                        if let Some(path) = manifest
+                            && let Some(bytes) = document.stage_restricted_rotation(
                                 path,
                                 &project.ch_project_id,
                                 &surface,
                                 &password,
-                            )? {
-                                *before = Some(bytes);
-                            }
+                            )?
+                        {
+                            *before = Some(bytes);
                         }
                         let credentials = turmeric_chaccess::rotate_restricted_password(
                             admin,
