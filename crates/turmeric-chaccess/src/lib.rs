@@ -239,7 +239,10 @@ pub(crate) const GENERATED_PASSWORD_BYTES: usize = 43;
 
 /// 32 random bytes (two v4 UUIDs, the same construction `turmeric-control`
 /// uses for signing keys), base64url-encoded: 256 bits from a UUID's 122.
-fn generate_password() -> String {
+///
+/// Bootstrap publishes this password before it installs it, so a failed
+/// document write never retires a credential the mount still names.
+pub fn generate_password() -> String {
     let mut bytes = [0u8; 32];
     bytes[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
     bytes[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
@@ -524,7 +527,7 @@ pub(crate) fn identity_dictionary_ddl(ch_project_id: &str) -> String {
 /// the user was created now; `None` means the caller must keep the password it
 /// already holds. Use [`ensure_project`] for an explicit rotation.
 pub async fn ensure_project_once(admin: &Client, project: &Project) -> Result<Option<Credentials>> {
-    ensure_project_impl(admin, project, Limits::default(), false).await
+    ensure_project_impl(admin, project, Limits::default(), false, None).await
 }
 
 /// Creates (or re-applies) the per-project user and its row policies, with a
@@ -536,6 +539,31 @@ pub async fn ensure_project(admin: &Client, project: &Project) -> Result<Credent
     ensure_project_with_limits(admin, project, Limits::default()).await
 }
 
+/// [`ensure_project`] installing `password` instead of generating one.
+///
+/// `clickhouse-sync --manifest` publishes the password first and calls this
+/// only after that write succeeds. The password is not printed again.
+pub async fn ensure_project_password(
+    admin: &Client,
+    project: &Project,
+    password: &str,
+) -> Result<Credentials> {
+    if password.is_empty() || password.len() > MAX_PASSWORD_BYTES {
+        return Err(Error::Readers(
+            "reader password is empty or longer than the limit".into(),
+        ));
+    }
+    ensure_project_impl(
+        admin,
+        project,
+        Limits::default(),
+        true,
+        Some(password.to_owned()),
+    )
+    .await?
+    .ok_or_else(|| Error::Readers("project rotation produced no credential".into()))
+}
+
 /// [`ensure_project`] with explicit quota limits. Test-only in practice: the
 /// isolation suite provisions a tiny quota and asserts ClickHouse trips it,
 /// then re-provisions with the production limits.
@@ -544,18 +572,20 @@ pub async fn ensure_project_with_limits(
     project: &Project,
     limits: Limits,
 ) -> Result<Credentials> {
-    ensure_project_impl(admin, project, limits, true)
+    ensure_project_impl(admin, project, limits, true, None)
         .await
         .map(|credentials| credentials.expect("rotation always returns credentials"))
 }
 
 /// `rotate` unconditionally replaces the password; otherwise an existing user
-/// keeps it and no credentials are returned.
+/// keeps it and no credentials are returned. `password` overrides generation
+/// when the caller already published one.
 async fn ensure_project_impl(
     admin: &Client,
     project: &Project,
     limits: Limits,
     rotate: bool,
+    password: Option<String>,
 ) -> Result<Option<Credentials>> {
     let user = user_name(&project.ch_project_id)?;
     let sql_user = ident(&user);
@@ -565,7 +595,11 @@ async fn ensure_project_impl(
         .fetch_one()
         .await?;
     let created = existing == 0;
-    let password = (rotate || created).then(generate_password);
+    let password = if rotate || created {
+        Some(password.unwrap_or_else(generate_password))
+    } else {
+        None
+    };
     ensure_shared(admin, limits).await?;
     // A failure after CREATE USER would leave a user whose generated password
     // was never returned. Roll that user back so a routine retry provisions it

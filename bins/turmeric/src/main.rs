@@ -643,10 +643,10 @@ fn publish_document(
 ) -> Result<()> {
     let next = document.to_bytes()?;
     if before.as_deref() != Some(next.as_slice()) {
-        document
+        let written = document
             .write(path)
             .with_context(|| format!("writing {}", path.display()))?;
-        *before = Some(next);
+        *before = Some(written);
         *wrote = true;
     }
     Ok(())
@@ -766,8 +766,16 @@ async fn sync_project(
     let project_credentials =
         if replace {
             document.ensure_room_for_project(&project.ch_project_id)?;
+            let password = turmeric_chaccess::generate_password();
+            if let Some(path) = manifest {
+                *before = Some(document.stage_project_rotation(
+                    path,
+                    &project.ch_project_id,
+                    &password,
+                )?);
+            }
             Some(
-                ensure_project(admin, project)
+                turmeric_chaccess::ensure_project_password(admin, project, &password)
                     .await
                     .with_context(|| format!("rotating project {}", project.ch_project_id))?,
             )
@@ -776,7 +784,6 @@ async fn sync_project(
                 .await
                 .with_context(|| format!("provisioning project {}", project.ch_project_id))?
             {
-                // The document carried an entry whose native user was missing.
                 Some(credentials) => Some(credentials),
                 None => {
                     let credentials = Credentials {
@@ -784,29 +791,51 @@ async fn sync_project(
                         password,
                     };
                     if published && credential_rejected(ch_url, &credentials).await? {
+                        let password = turmeric_chaccess::generate_password();
                         document.ensure_room_for_project(&project.ch_project_id)?;
-                        Some(ensure_project(admin, project).await.with_context(|| {
-                            format!("rotating project {}", project.ch_project_id)
-                        })?)
+                        if let Some(path) = manifest {
+                            *before = Some(document.stage_project_rotation(
+                                path,
+                                &project.ch_project_id,
+                                &password,
+                            )?);
+                        }
+                        Some(
+                            turmeric_chaccess::ensure_project_password(admin, project, &password)
+                                .await
+                                .with_context(|| {
+                                    format!("rotating project {}", project.ch_project_id)
+                                })?,
+                        )
                     } else {
                         None
                     }
                 }
             }
         } else {
-            if published {
-                document.ensure_room_for_project(&project.ch_project_id)?;
-            }
             match ensure_project_once(admin, project)
                 .await
                 .with_context(|| format!("provisioning project {}", project.ch_project_id))?
             {
                 Some(credentials) => Some(credentials),
-                None if published => Some(
-                    ensure_project(admin, project)
-                        .await
-                        .with_context(|| format!("rotating project {}", project.ch_project_id))?,
-                ),
+                None if published => {
+                    let password = turmeric_chaccess::generate_password();
+                    document.ensure_room_for_project(&project.ch_project_id)?;
+                    if let Some(path) = manifest {
+                        *before = Some(document.stage_project_rotation(
+                            path,
+                            &project.ch_project_id,
+                            &password,
+                        )?);
+                    }
+                    Some(
+                        turmeric_chaccess::ensure_project_password(admin, project, &password)
+                            .await
+                            .with_context(|| {
+                                format!("rotating project {}", project.ch_project_id)
+                            })?,
+                    )
+                }
                 None => None,
             }
         };
@@ -828,17 +857,34 @@ async fn sync_project(
     for (surface, accesses) in groups {
         let representative = accesses[0];
         let (descriptors, password, new_credentials) = if replace {
-            if let Some(descriptors) = prechecked.remove(&surface) {
+            let staged = if let Some(descriptors) = prechecked.remove(&surface) {
                 document.ensure_room_for_restricted(&descriptors)?;
-            }
-            let credentials = rotate_restricted(admin, project, representative)
-                .await
-                .with_context(|| format!("rotating restricted surface {surface}"))?;
-            // Re-check readiness after the DDL rotate_restricted applied;
-            // prechecked only proved readiness before the password changed.
+                let password = turmeric_chaccess::generate_password();
+                if let Some(path) = manifest {
+                    if let Some(bytes) = document.stage_restricted_rotation(
+                        path,
+                        &project.ch_project_id,
+                        &surface,
+                        &password,
+                    )? {
+                        *before = Some(bytes);
+                    }
+                }
+                Some(password)
+            } else {
+                None
+            };
+            let credentials = turmeric_chaccess::rotate_restricted_password(
+                admin,
+                project,
+                representative,
+                staged,
+            )
+            .await
+            .with_context(|| format!("rotating restricted surface {surface}"))?;
             let descriptors =
                 ready_restricted_descriptors(admin, project, &surface, &accesses).await?;
-            (descriptors, credentials.password.clone(), Some(credentials))
+            (descriptors, credentials.password, Some(credentials))
         } else {
             let existing = document
                 .restricted_password_for_surface(&project.ch_project_id, &surface)
@@ -871,11 +917,25 @@ async fn sync_project(
                             ready_restricted_descriptors(admin, project, &surface, &accesses)
                                 .await?;
                         document.ensure_room_for_restricted(&descriptors)?;
-                        let credentials = rotate_restricted(admin, project, representative)
-                            .await
-                            .with_context(|| {
-                            format!("rotating restricted surface {surface}")
-                        })?;
+                        let password = turmeric_chaccess::generate_password();
+                        if let Some(path) = manifest {
+                            if let Some(bytes) = document.stage_restricted_rotation(
+                                path,
+                                &project.ch_project_id,
+                                &surface,
+                                &password,
+                            )? {
+                                *before = Some(bytes);
+                            }
+                        }
+                        let credentials = turmeric_chaccess::rotate_restricted_password(
+                            admin,
+                            project,
+                            representative,
+                            Some(password),
+                        )
+                        .await
+                        .with_context(|| format!("rotating restricted surface {surface}"))?;
                         (descriptors, credentials.password.clone(), Some(credentials))
                     } else if let Some(password) = existing {
                         let descriptors =
@@ -918,8 +978,21 @@ async fn sync_project(
         restricted_count += descriptors.len();
     }
     // Removed descriptors stay in the document's retired queue, so a later
-    // invocation with `--prune` still knows what to drop.
-    document.retain_restricted(&project.ch_project_id, &keep);
+    // invocation with `--prune` still knows what to drop. A document already
+    // at the bound refuses the move and the live entry stays selectable.
+    let retired = document.retain_restricted(&project.ch_project_id, &keep);
+    let removed = document
+        .restricted_descriptors(&project.ch_project_id)
+        .into_iter()
+        .filter(|descriptor| !keep.contains(&descriptor.authority_id))
+        .count();
+    if removed > 0 && retired.is_empty() {
+        bail!(
+            "reader manifest cannot record the retired descriptors for project {}; \
+             prune published retirements before removing more authorities",
+            project.ch_project_id
+        );
+    }
     if let Some(path) = manifest {
         publish_document(path, document, before, wrote)?;
     }

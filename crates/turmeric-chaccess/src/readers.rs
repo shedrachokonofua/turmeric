@@ -313,10 +313,12 @@ impl ReaderManifest {
             )));
         }
         let restricted_len: usize = raw.restricted.values().map(BTreeMap::len).sum();
-        if restricted_len > MAX_RESTRICTED_ENTRIES {
+        let retired_len: usize = raw.retired.values().map(BTreeMap::len).sum();
+        if restricted_len + retired_len > MAX_RESTRICTED_ENTRIES {
             return Err(Error::Readers(format!(
-                "reader manifest has {restricted_len} restricted credentials; the limit is \
-                 {MAX_RESTRICTED_ENTRIES}"
+                "reader manifest has {} restricted and retired descriptors; the limit is \
+                 {MAX_RESTRICTED_ENTRIES}",
+                restricted_len + retired_len
             )));
         }
         for (ch_project_id, entry) in &raw.projects {
@@ -326,32 +328,16 @@ impl ReaderManifest {
         }
         let mut credentials_by_surface: BTreeMap<(String, String), String> = BTreeMap::new();
         for (ch_project_id, entries) in &raw.restricted {
-            user_name(ch_project_id).map_err(|_| {
-                Error::Readers("reader manifest project key is not a ch_project_id".into())
-            })?;
-            for (authority_id, entry) in entries {
-                validate_authority_id(authority_id)?;
+            validate_project_authorities(ch_project_id, entries)?;
+            for entry in entries.values() {
                 validate_surface(&entry.user)?;
                 validate_password(&entry.password)?;
-                if entry.authority_revision < 0
-                    || entry.schema_revision == 0
-                    || entry.restriction_digest.len() > MAX_AUTHORITY_BYTES
-                    || entry.restriction_digest.is_empty()
-                {
-                    return Err(Error::Readers(
-                        "reader manifest restricted entry has an invalid revision or digest".into(),
-                    ));
-                }
-                let expected_events = format!("{}.events", entry.user);
-                if entry.sources.events != expected_events || !valid_source(&entry.sources.identity)
-                {
-                    return Err(Error::Readers(
-                        "reader manifest restricted entry names non-canonical sources".into(),
-                    ));
-                }
-                // Two authorities may share one surface, so they must also
-                // share one password. Ambiguous artifacts are rejected rather
-                // than resolved by order.
+                validate_descriptor_fields(
+                    entry.authority_revision,
+                    entry.schema_revision,
+                    &entry.restriction_digest,
+                )?;
+                validate_sources(&entry.user, &entry.sources)?;
                 let key = (ch_project_id.clone(), entry.user.clone());
                 match credentials_by_surface.get(&key) {
                     Some(password) if password != &entry.password => {
@@ -364,6 +350,18 @@ impl ReaderManifest {
                         credentials_by_surface.insert(key, entry.password.clone());
                     }
                 }
+            }
+        }
+        for (ch_project_id, entries) in &raw.retired {
+            validate_project_authorities(ch_project_id, entries)?;
+            for entry in entries.values() {
+                validate_surface(&entry.user)?;
+                validate_descriptor_fields(
+                    entry.authority_revision,
+                    entry.schema_revision,
+                    &entry.restriction_digest,
+                )?;
+                validate_sources(&entry.user, &entry.sources)?;
             }
         }
         Ok(Self {
@@ -396,7 +394,7 @@ impl ReaderManifest {
     /// A failed write removes its staging file and leaves the old document in
     /// place. This is the operational producer used by `clickhouse-sync`; the
     /// API only reads the document.
-    pub fn write(&self, path: &Path) -> Result<()> {
+    pub fn write(&self, path: &Path) -> Result<Vec<u8>> {
         let bytes = self.to_bytes()?;
         let file_name = path
             .file_name()
@@ -426,7 +424,7 @@ impl ReaderManifest {
                 "reader manifest could not be written atomically: {error}"
             )));
         }
-        Ok(())
+        Ok(bytes)
     }
 
     /// The canonical versioned bytes, bounded like [`Self::parse`].
@@ -463,6 +461,12 @@ impl ReaderManifest {
     /// The number of project readers in the manifest.
     pub fn len(&self) -> usize {
         self.projects.len()
+    }
+
+    /// Descriptors waiting for `--prune`, counted with live credentials
+    /// against [`MAX_RESTRICTED_ENTRIES`].
+    pub fn retired_len(&self) -> usize {
+        self.retired.values().map(BTreeMap::len).sum()
     }
 
     /// The number of restricted credential entries in the manifest.
@@ -522,14 +526,15 @@ impl ReaderManifest {
                 "restricted descriptor names non-canonical sources".into(),
             ));
         }
-        let existing = self.restricted_len();
+        let existing = self.restricted_len() + self.retired_len();
         let entries = self
             .restricted
             .entry(descriptor.project.clone())
             .or_default();
         if !entries.contains_key(&descriptor.authority_id) && existing >= MAX_RESTRICTED_ENTRIES {
             return Err(Error::Readers(format!(
-                "reader manifest already has {MAX_RESTRICTED_ENTRIES} restricted credentials"
+                "reader manifest already has {MAX_RESTRICTED_ENTRIES} restricted and retired \
+                 descriptors"
             )));
         }
         entries.insert(
@@ -568,6 +573,67 @@ impl ReaderManifest {
         trial.to_bytes().map(|_| ())
     }
 
+    /// Publishes `password` for `ch_project_id` before a native rotation.
+    ///
+    /// The caller rotates only after this returns. A document that cannot
+    /// carry the new password is left unchanged, so the still-valid native
+    /// credential stays the one the mount names.
+    pub fn stage_project_rotation(
+        &mut self,
+        path: &Path,
+        ch_project_id: &str,
+        password: &str,
+    ) -> Result<Vec<u8>> {
+        let mut staged = self.duplicate();
+        staged.set_project(ch_project_id, password)?;
+        let bytes = staged.write(path)?;
+        *self = staged;
+        Ok(bytes)
+    }
+
+    /// Publishes one restricted surface's new password for every authority
+    /// already naming it, before the native rotation.
+    ///
+    /// Returns whether any entry was staged. Authorities not yet in the
+    /// document are published after readiness. A failed write never retires a
+    /// password the mount still carries.
+    pub fn stage_restricted_rotation(
+        &mut self,
+        path: &Path,
+        ch_project_id: &str,
+        surface: &str,
+        password: &str,
+    ) -> Result<Option<Vec<u8>>> {
+        let Some(entries) = self.restricted.get(ch_project_id) else {
+            return Ok(None);
+        };
+        let authorities: Vec<String> = entries
+            .iter()
+            .filter(|(_, entry)| entry.user == surface)
+            .map(|(authority_id, _)| authority_id.clone())
+            .collect();
+        if authorities.is_empty() {
+            return Ok(None);
+        }
+        let mut staged = self.duplicate();
+        {
+            let entries = staged
+                .restricted
+                .get_mut(ch_project_id)
+                .expect("the project map was copied");
+            for authority_id in &authorities {
+                let entry = entries
+                    .get_mut(authority_id)
+                    .expect("the authority entry was copied");
+                validate_password(password)?;
+                entry.password = password.to_owned();
+            }
+        }
+        let bytes = staged.write(path)?;
+        *self = staged;
+        Ok(Some(bytes))
+    }
+
     /// The password already published for one surface of a project, if any.
     ///
     /// Every authority entry for one surface shares a password; parsing
@@ -599,12 +665,16 @@ impl ReaderManifest {
 
     /// Retains only the listed authority ids for one project and returns the
     /// descriptors that were removed.
+    ///
+    /// A removal that would push live plus retired descriptors past
+    /// [`MAX_RESTRICTED_ENTRIES`] changes nothing and returns no descriptors,
+    /// so the caller does not deprovision a surface the document still names.
     pub fn retain_restricted(
         &mut self,
         ch_project_id: &str,
         keep: &BTreeSet<String>,
     ) -> Vec<RestrictedDescriptor> {
-        let Some(entries) = self.restricted.get_mut(ch_project_id) else {
+        let Some(entries) = self.restricted.get(ch_project_id) else {
             return Vec::new();
         };
         let removed: Vec<_> = entries
@@ -612,6 +682,28 @@ impl ReaderManifest {
             .filter(|(authority_id, _)| !keep.contains(*authority_id))
             .map(|(authority_id, entry)| ((*authority_id).clone(), RetiredEntry::from_entry(entry)))
             .collect();
+        if removed.is_empty() {
+            return Vec::new();
+        }
+        let already_retired = self
+            .retired
+            .get(ch_project_id)
+            .map(|entries| {
+                removed
+                    .iter()
+                    .filter(|(authority_id, _)| entries.contains_key(authority_id))
+                    .count()
+            })
+            .unwrap_or(0);
+        if self.restricted_len() + self.retired_len() + removed.len() - already_retired
+            > MAX_RESTRICTED_ENTRIES
+        {
+            return Vec::new();
+        }
+        let entries = self
+            .restricted
+            .get_mut(ch_project_id)
+            .expect("the project map was present");
         entries.retain(|authority_id, _| keep.contains(authority_id));
         if entries.is_empty() {
             self.restricted.remove(ch_project_id);
@@ -678,9 +770,10 @@ impl ReaderManifest {
     }
 
     fn check_total_bound(&self) -> Result<()> {
-        if self.restricted_len() > MAX_RESTRICTED_ENTRIES {
+        if self.restricted_len() + self.retired_len() > MAX_RESTRICTED_ENTRIES {
             return Err(Error::Readers(format!(
-                "reader manifest has more than {MAX_RESTRICTED_ENTRIES} restricted credentials"
+                "reader manifest has more than {MAX_RESTRICTED_ENTRIES} restricted and retired \
+                 descriptors"
             )));
         }
         Ok(())
@@ -741,6 +834,40 @@ fn validate_surface(surface: &str) -> Result<()> {
     Ok(())
 }
 
+fn valid_digest(digest: &str) -> bool {
+    digest.len() == 64
+        && digest
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+}
+
+fn validate_descriptor_fields(authority_revision: i64, schema_revision: u64, digest: &str) -> Result<()> {
+    if authority_revision < 0 || schema_revision == 0 || !valid_digest(digest) {
+        return Err(Error::Readers(
+            "reader manifest restricted entry has an invalid revision or digest".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_sources(user: &str, sources: &RestrictedSources) -> Result<()> {
+    if sources.events != format!("{user}.events") || !valid_source(&sources.identity) {
+        return Err(Error::Readers(
+            "reader manifest restricted entry names non-canonical sources".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_project_authorities<T>(ch_project_id: &str, entries: &BTreeMap<String, T>) -> Result<()> {
+    user_name(ch_project_id).map_err(|_| {
+        Error::Readers("reader manifest project key is not a ch_project_id".into())
+    })?;
+    for authority_id in entries.keys() {
+        validate_authority_id(authority_id)?;
+    }
+    Ok(())
+}
 fn valid_source(source: &str) -> bool {
     !source.is_empty()
         && source.len() <= MAX_SOURCE_BYTES

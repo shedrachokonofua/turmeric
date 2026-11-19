@@ -1715,7 +1715,7 @@ pub async fn ensure_restricted_with_limits(
     access: &EffectiveAccess,
     limits: Limits,
 ) -> Result<Option<Credentials>> {
-    ensure_restricted_impl(admin, project, access, limits, false).await
+    ensure_restricted_impl(admin, project, access, limits, false, None).await
 }
 
 /// Replaces one restricted surface's password after re-asserting every
@@ -1727,7 +1727,27 @@ pub async fn rotate_restricted(
     project: &Project,
     access: &EffectiveAccess,
 ) -> Result<Credentials> {
-    ensure_restricted_impl(admin, project, access, Limits::default(), true)
+    rotate_restricted_password(admin, project, access, None).await
+}
+
+/// [`rotate_restricted`] installing `password` when it is `Some`.
+///
+/// A published manifest supplies the password it already wrote. `None`
+/// generates one, for callers that print the credential instead of mounting it.
+pub async fn rotate_restricted_password(
+    admin: &Client,
+    project: &Project,
+    access: &EffectiveAccess,
+    password: Option<String>,
+) -> Result<Credentials> {
+    if let Some(password) = &password
+        && (password.is_empty() || password.len() > MAX_PASSWORD_BYTES)
+    {
+        return Err(Error::Readers(
+            "reader password is empty or longer than the limit".into(),
+        ));
+    }
+    ensure_restricted_impl(admin, project, access, Limits::default(), true, password)
         .await?
         .ok_or_else(|| Error::Readers("restricted surface rotation produced no credential".into()))
 }
@@ -1738,6 +1758,7 @@ async fn ensure_restricted_impl(
     access: &EffectiveAccess,
     limits: Limits,
     rotate: bool,
+    password: Option<String>,
 ) -> Result<Option<Credentials>> {
     if access.project_id != project.id {
         return Err(Error::UnsupportedRestriction(
@@ -1758,7 +1779,11 @@ async fn ensure_restricted_impl(
     if created {
         ensure_surface_capacity(admin, &project.ch_project_id, &surface).await?;
     }
-    let password = (created || rotate).then(generate_password);
+    let password = if created || rotate {
+        Some(password.unwrap_or_else(generate_password))
+    } else {
+        None
+    };
     // A created user exists before its policies and grants, so it must not be
     // reachable in that window. This throwaway password is never returned or
     // published; the final ALTER installs the credential the caller receives.
