@@ -1901,16 +1901,20 @@ no native surface yet; a native descriptor never weakens or widens it.
   they stood before the occurrence, and it also starts its own entry when it
   matches the first step. One occurrence still occupies one position of each
   chain, because the chain it extends cannot already contain it.
-  Among chains that reach the same level, the earliest completion wins. Work
-  is linear in the person's events; candidate histories are not copied per
-  entry. One identity keeps one 16-byte event tuple per matching occurrence
-  (32-bit ordinal, whole second, 26-bit match mask) and one chain per level,
-  so the retained state is the event array plus `O(steps^2)` ordinals, not a
-  history per entry. A 20,000-event single identity compiled to one
-  ReadFromMergeTree, one Window for the occurrence ordinal, one Aggregating
-  for the per-person event array, one ArrayJoin over the result steps and the
-  result Aggregating; it read 28,253 rows in 2.47 s on the debug test build,
-  and the square of that history is four hundred million rows.
+  Among chains that reach the same level, the earliest completion wins. Both
+  the plain and the optioned ordered funnel compute one window per step over
+  the person's canonical occurrence order: each level takes the latest prior
+  completion of the previous level and applies that chain's own conversion
+  window. A plain funnel keeps only the current entry, match flag and
+  farthest level, so its retained state is linear in the history and the
+  step count. An optioned funnel also retains, for each occurrence and level
+  it completed, the ordinal of the previous level's completion; a bounded
+  recursive walk of at most `steps` pointer rows per person reconstructs the
+  winning chain. Work is linear in the person's events times the number of
+  steps (at most 26), and candidate histories are never copied per entry. A
+  20,000-event identity and a 26-step identity execute this shared
+  assignment; the plan has no per-event fold and no cross-history join or
+  candidate-history fan-out.
   `strict` uses `windowFunnel` with `strict_order` and
   `strict_deduplication`, partitioned at every entry event so a repeated
   entry cannot bridge an older partial sequence. Repeated non-entry steps

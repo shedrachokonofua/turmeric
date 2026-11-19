@@ -756,9 +756,9 @@ fn fast_sql(
                 event_dimension: None,
             };
             let rows = ordered_scan(steps, &[], &input);
-            let assigned = ordered_levels(steps.len(), &rows);
+            let assigned = ordered_person_levels(steps.len(), &rows);
             format!(
-                "SELECT '' AS dimension, toUInt32(step) AS step, count() AS persons, CAST(NULL AS Nullable(Float64)) AS average_time, CAST(NULL AS Nullable(Float64)) AS median_time\nFROM (\nSELECT person, tupleElement(winner, 2) AS level\nFROM (\n{assigned}\n)\nWHERE tupleElement(winner, 2) > 0\n)\nARRAY JOIN range(1, level + 1) AS step\nGROUP BY dimension, step\nORDER BY dimension, step"
+                "SELECT '' AS dimension, toUInt32(step) AS step, count() AS persons, CAST(NULL AS Nullable(Float64)) AS average_time, CAST(NULL AS Nullable(Float64)) AS median_time\nFROM (\n{assigned}\n)\nWHERE level > 0\nARRAY JOIN range(1, level + 1) AS step\nGROUP BY dimension, step\nORDER BY dimension, step"
             )
         }
         FunnelOrder::Strict => {
@@ -976,79 +976,98 @@ fn ordered_scan(
     )
 }
 
-/// One chain per level. The chain that reaches level `k` is the chain at
-/// `k - 1`, which holds the latest occurrence that reached it, extended by
-/// this occurrence inside that chain's own conversion window. An occurrence
-/// fills every level it can extend, each from the state before the event, so
-/// it also opens its own entry when it matches step 1. It still occupies one
-/// position of each chain: a new chain extends an earlier chain that cannot
-/// already contain it. The kept chain for a person is the farthest level and,
-/// on a tie, the earliest completion. The fold keeps one chain per level, not
-/// one history per entry candidate.
-fn ordered_levels(count: usize, scan: &str) -> String {
+/// Ordered assignment shared by the plain and option paths. Each level reads
+/// the latest prior occurrence that completed the previous level, so one
+/// occurrence fills each level from the state before it and also opens its
+/// own entry. `lvl` is the farthest level completed at this occurrence; the
+/// person's level is its maximum. An optioned funnel additionally records,
+/// for every level completion, the ordinal of the previous level's latest
+/// completion, so it can walk the winning chain without a per-event fold.
+fn ordered_stages(count: usize, scan: &str, detailed: bool) -> String {
     let order = "PARTITION BY person ORDER BY funnel_ts, step_idx, uuid";
     let ordinal = format!("SELECT *, row_number() OVER ({order}) AS ordinal\nFROM (\n{scan}\n)");
-    // One UInt32 mask instead of an Array(UInt8) per event: at most 26 steps,
-    // so the per-person event array stays 16 bytes per event and the fold's
-    // state is one chain per level. No per-entry history is copied.
-    let mask = (1..=count)
-        .map(|index| format!("bitShiftLeft(toUInt32(m{index}), {})", index - 1))
-        .reduce(|left, right| format!("bitOr({left}, {right})"))
-        .expect("a funnel has at least two steps");
-    // The row order is the shared occurrence order: whole second, then the
-    // earliest matching step, then the stored UUID. The ordinal is the array
-    // position, so 32 bits cover any realistic single identity.
-    let events = format!(
-        "arraySort(row -> tupleElement(row, 1), groupArray(tuple(toUInt32(ordinal), step_ts, {mask})))"
+    let matches = (1..=count)
+        .map(|index| format!("m{index}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let base = format!("person, ordinal, step_ts, {matches}");
+    let mut definitions = vec![format!("e AS (SELECT {base}\nFROM (\n{ordinal}\n))")];
+    definitions.push(format!(
+        "l1 AS (SELECT {base}, if(m1, step_ts, toUInt64(0)) AS e1, toUInt8(m1) AS x1, toUInt16(if(m1, 1, 0)) AS lvl FROM e)"
+    ));
+    let window = "PARTITION BY person ORDER BY ordinal ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING";
+    let mut pointers: Vec<String> = Vec::new();
+    let mut previous = 1;
+    for level in 2..=count {
+        let carried = pointers.join(", ");
+        let carried = if carried.is_empty() {
+            String::new()
+        } else {
+            format!("{carried}, ")
+        };
+        definitions.push(format!(
+            "l{level}a AS (SELECT {base}, e{previous}, x{previous}, lvl, {carried}maxIf(ordinal, x{previous} = 1) OVER ({window}) AS lp{level}, maxIf(e{previous}, x{previous} = 1) OVER ({window}) AS le{level} FROM l{previous})"
+        ));
+        let extends =
+            format!("m{level} AND lp{level} > 0 AND le{level} + {{funnel_window:UInt64}} > step_ts");
+        let pointer = if detailed {
+            format!(", if({extends}, toUInt32(lp{level}), toUInt32(0)) AS p{level}")
+        } else {
+            String::new()
+        };
+        let retained = if detailed && !pointers.is_empty() {
+            format!(", {}", pointers.join(", "))
+        } else {
+            String::new()
+        };
+        definitions.push(format!(
+            "l{level} AS (SELECT {base}, if({extends}, le{level}, toUInt64(0)) AS e{level}, toUInt8({extends}) AS x{level}, toUInt16(if({extends}, {level}, lvl)) AS lvl{pointer}{retained} FROM l{level}a)"
+        ));
+        if detailed {
+            pointers.push(format!("p{level}"));
+        }
+        previous = level;
+    }
+    definitions.join(",\n")
+}
+
+/// Plain ordered aggregation needs only each person's farthest level.
+fn ordered_person_levels(count: usize, scan: &str) -> String {
+    let stages = ordered_stages(count, scan, false);
+    format!("WITH {stages}\nSELECT person, max(lvl) AS level\nFROM l{count}\nGROUP BY person")
+}
+
+/// Optioned ordered aggregation. The farthest level is the maximum `lvl` and
+/// its earliest completion ordinal wins. `ps` maps an occurrence ordinal to
+/// that occurrence's per-level previous pointers; walking those pointers
+/// reconstructs the winning chain in at most `steps` recursive rows per
+/// person, never per event.
+fn ordered_levels(count: usize, scan: &str) -> String {
+    let stages = ordered_stages(count, scan, true);
+    let pointers = (2..=count)
+        .map(|level| format!("p{level}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let ptrs = format!("[toUInt32(0), {pointers}]");
+    let winners = format!(
+        "w AS (SELECT person, argMin(tuple(lvl, ordinal), tuple(-toInt64(lvl), ordinal)) AS best, arraySort(row -> tupleElement(row, 1), groupArray(tuple(toUInt32(ordinal), {ptrs}))) AS ps\nFROM l{count}\nGROUP BY person)"
     );
-    let grouped = format!(
-        "SELECT person, {events} AS events\nFROM (\n{ordinal}\n)\nGROUP BY person"
+    let winners2 = "w2 AS (SELECT person, toUInt16(tupleElement(best, 1)) AS level, toUInt32(tupleElement(best, 2)) AS completion, arrayMap(row -> tupleElement(row, 2), ps) AS ptrs\nFROM w)".to_owned();
+    let chain = format!(
+        "chain AS (\nSELECT person, level, completion AS cur, toUInt32(1) AS depth, arrayMap(x -> toUInt32(0), range(1, {})) AS positions\nFROM w2\nUNION ALL\nSELECT c.person, c.level, arrayElement(arrayElement(w.ptrs, c.cur), c.level - c.depth + 1) AS cur, c.depth + 1 AS depth, arrayMap((pos, i) -> if(i = c.level - c.depth + 1, c.cur, pos), c.positions, arrayEnumerate(c.positions)) AS positions\nFROM chain c INNER JOIN w2 w ON w.person = c.person\nWHERE c.depth < c.level\n)",
+        count + 1
     );
-    let levels = count + 1;
-    let chains = "tupleElement(state, 1)";
-    let entries = "tupleElement(state, 2)";
-    // `fills` lists every level this occurrence can extend, read from the
-    // state before the event. Level 1 is a fresh entry; level `k` needs the
-    // `k - 1` chain and a timestamp inside that chain's window. The clamped
-    // index keeps the level-1 branch valid even if ClickHouse evaluates it.
-    let fills = format!(
-        "arrayFilter(lvl -> bitTest(tupleElement(event, 3), toUInt32(lvl - 1)) AND if(lvl = 1, 1, length(arrayElement({chains}, greatest(lvl, 2) - 1)) = lvl - 1 AND tupleElement(event, 2) < arrayElement({entries}, greatest(lvl, 2) - 1) + {{funnel_window:UInt64}}), range(1, {levels}))"
-    );
-    let row_chain = format!(
-        "if(pos = 1, [tupleElement(event, 1)], arrayPushBack(arrayElement({chains}, greatest(pos, 2) - 1), tupleElement(event, 1)))"
-    );
-    let row_entry = format!(
-        "if(pos = 1, tupleElement(event, 2), arrayElement({entries}, greatest(pos, 2) - 1))"
-    );
-    let filled = format!("has({fills}, pos)");
-    // Earlier completion wins; the stored level is the length of its chain.
-    let reached = format!("arrayMax(arrayPushBack({fills}, toUInt64(0)))");
-    let better = format!(
-        "{reached} > tupleElement(state, 3) OR ({reached} = tupleElement(state, 3) AND {reached} > 0 AND tupleElement(event, 1) < tupleElement(state, 4))"
-    );
-    let transition = format!(
-        "tuple(arrayMap(pos -> if({filled}, {row_chain}, arrayElement({chains}, pos)), range(1, {levels})), arrayMap(pos -> if({filled}, {row_entry}, arrayElement({entries}, pos)), range(1, {levels})), if({better}, toUInt16({reached}), tupleElement(state, 3)), if({better}, tupleElement(event, 1), tupleElement(state, 4)), if({better}, if({reached} = 1, tupleElement(event, 1), arrayElement(arrayElement({chains}, greatest({reached}, 2) - 1), 1)), tupleElement(state, 5)), if({better}, if({reached} = 1, [tupleElement(event, 1)], arrayPushBack(arrayElement({chains}, greatest({reached}, 2) - 1), tupleElement(event, 1))), tupleElement(state, 6)))"
-    );
-    let initial = format!(
-        "tuple(arrayMap(x -> CAST([] AS Array(UInt32)), range(1, {levels})), arrayMap(x -> toUInt64(0), range(1, {levels})), toUInt16(0), toUInt32(0), toUInt32(0), CAST([] AS Array(UInt32)))"
-    );
-    let folded = format!(
-        "SELECT person, arrayFold((state, event) -> {transition}, events, {initial}) AS state\nFROM (\n{grouped}\n)"
-    );
-    let positions = (1..=count)
-        .map(|index| {
-            format!(
-                "if(tupleElement(state, 3) >= {index}, arrayElement(tupleElement(state, 6), {index}), toUInt64(0))"
-            )
-        })
+    let final_positions = "SELECT person, level, if(level = 0, positions, arrayMap((pos, i) -> if(i = level - depth + 1, cur, pos), positions, arrayEnumerate(positions))) AS positions\nFROM chain\nWHERE depth = greatest(level, toUInt16(1))";
+    let selected = (1..=count)
+        .map(|index| format!("arrayElement(positions, {index})"))
         .collect::<Vec<_>>()
         .join(", ");
     format!(
-        "SELECT person, tuple(tuple({positions}), tupleElement(state, 3)) AS winner\nFROM (\n{folded}\n)"
+        "WITH RECURSIVE {stages},\n{winners},\n{winners2},\n{chain}\nSELECT person, tuple(tuple({selected}), level) AS winner\nFROM (\n{final_positions}\n)"
     )
 }
 
-/// Ordered detail. The plain and option paths share `ordered_levels`, so a
+/// Ordered detail. The plain and option paths share `ordered_stages`, so a
 /// held value, exclusion, breakdown or timing request locates the same chain
 /// the count used. Each position is a distinct ordinal.
 fn ordered_rows(

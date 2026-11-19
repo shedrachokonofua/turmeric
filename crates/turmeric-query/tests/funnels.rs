@@ -2270,11 +2270,11 @@ fn overlapping_ordered_definitions_compile() {
     ));
 }
 
-/// A 26-step ordered funnel must keep one 32-bit match mask per occurrence,
-/// not a per-event array of step flags: the event array is the query's
-/// retained per-person state and its size is bounded by the history.
+/// A 26-step plain ordered funnel computes each level with a window over the
+/// prior occurrences. It must not regroup a person's history or run a fold
+/// per event; the real-service ordered test executes a 26-step identity.
 #[test]
-fn ordered_events_use_one_match_mask() {
+fn ordered_plain_uses_per_level_windows() {
     let names: Vec<String> = (0..26).map(|index| format!("E{index}")).collect();
     let steps: Vec<&str> = names.iter().map(String::as_str).collect();
     let compiled = compile(
@@ -2283,9 +2283,14 @@ fn ordered_events_use_one_match_mask() {
     )
     .unwrap();
     let sql = compiled.sql();
-    assert!(sql.contains("bitOr(bitShiftLeft(toUInt32(m1), 0)"), "{sql}");
-    assert!(sql.contains("toUInt32(ordinal), step_ts"), "{sql}");
-    assert!(!sql.contains("[toUInt8(m1)"), "{sql}");
+    assert!(!sql.contains("arrayFold"), "{sql}");
+    assert!(!sql.contains("groupArray("), "{sql}");
+    assert_eq!(
+        sql.matches("ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING")
+            .count(),
+        50,
+        "{sql}"
+    );
 }
 
 #[test]
@@ -2696,15 +2701,11 @@ async fn real_clickhouse_funnel_breakdown_result_bound() {
 /// occurrence per position. One event cannot advance two positions; enough
 /// distinct occurrences can, including a virtual event that matches the same
 /// raw event, a failed attempt followed by a successful one, and equal-time
-/// events ordered by step index then UUID. A 20,000-event identity converts
-/// from its latest chain and its measured read stays linear in that history:
-/// 28,253 rows and 2.47 s in the debug test build, with one
-/// ReadFromMergeTree, one Window for the occurrence ordinal, one Aggregating
-/// for the per-person event array, one ArrayJoin and the result Aggregating
-/// in EXPLAIN PIPELINE, and no join or candidate-history fan-out. The event
-/// array holds 16-byte tuples (32-bit ordinal, whole second, 26-bit mask) and
-/// the fold keeps one chain per level, so retained state is the history plus
-/// `O(steps^2)` ordinals.
+/// events ordered by step index then UUID. A 20,000-event identity and a
+/// 26-step identity execute the same per-level assignment: each step reads
+/// the latest prior completion with a window, and an optioned funnel walks at
+/// most one pointer per step for the winning person. No per-event fold or
+/// candidate-history fan-out is used.
 #[tokio::test]
 async fn real_clickhouse_ordered_repeated_and_overlapping_steps() {
     let Some((url, admin)) = services().await else {
@@ -2715,6 +2716,7 @@ async fn real_clickhouse_ordered_repeated_and_overlapping_steps() {
     let (other, other_reader) = provision(&admin, &url, "funnel-ordered-other").await;
     let (edges, edges_reader) = provision(&admin, &url, "funnel-ordered-edges").await;
     let (merged, merged_reader) = provision(&admin, &url, "funnel-ordered-merge").await;
+    let (many, many_reader) = provision(&admin, &url, "funnel-ordered-many").await;
     let none = json!({});
     let mut rows = Vec::new();
     // [A, A]: one occurrence reaches only the entry. Two distinct occurrences
@@ -2940,6 +2942,19 @@ async fn real_clickhouse_ordered_repeated_and_overlapping_steps() {
             10_000 + index,
             if index % 2 == 0 { "A" } else { "B" },
             2_000 + (index % 50) as i64,
+            &none,
+            &none,
+        ));
+    }
+    // One identity executes all 26 steps in order across 25 seconds.
+    for index in 0..26_u128 {
+        let event = format!("E{index}");
+        rows.push(seeded(
+            &many,
+            "many",
+            30_000 + index,
+            &event,
+            index as i64,
             &none,
             &none,
         ));
@@ -3192,6 +3207,25 @@ async fn real_clickhouse_ordered_repeated_and_overlapping_steps() {
         "read_rows {read} copied the 20000-event history per candidate"
     );
 
+
+    // A 26-step optioned funnel executes the same per-level assignment:
+    // every step is one distinct occurrence and timing walks the winning
+    // chain across the whole sequence.
+    let many_steps: Vec<String> = (0..26).map(|index| format!("E{index}")).collect();
+    let many_refs: Vec<&str> = many_steps.iter().map(String::as_str).collect();
+    let many_input = funnel_document(
+        event_steps(&many_refs),
+        "ordered",
+        1,
+        "minute",
+        SINCE,
+        UNTIL,
+        json!({"time_to_convert": true}),
+    );
+    let many_result = run(&many_input, &many, &many_reader).await;
+    assert_eq!(persons(&many_result), vec![1_u64; 26]);
+    assert_eq!(many_result.steps[25].conversion_rate, Some(1.0));
+    close(many_result.steps[25].average_time_seconds, 25.0);
     // Factor 1 is exact: the same counts, no sampling metadata, and timing
     // is not scaled.
     let mut exact = serde_json::to_value(insight(
