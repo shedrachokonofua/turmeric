@@ -266,7 +266,8 @@ async fn minio_listing_pages_the_fixed_release_exactly_once() {
 
     let mut seen = Vec::new();
     let mut cursor: Option<String> = None;
-    for page_index in 0..3 {
+    let mut pages = 0;
+    loop {
         let mut uri = format!("{base}?limit=1000");
         if let Some(cursor) = &cursor {
             uri.push_str(&format!("&cursor={cursor}"));
@@ -275,19 +276,23 @@ async fn minio_listing_pages_the_fixed_release_exactly_once() {
         assert_eq!(response.status(), StatusCode::OK);
         let body = json_body(response).await;
         let maps = body["maps"].as_array().unwrap();
-        let expected = if page_index == 0 { 1000 } else { 1 };
-        assert_eq!(maps.len(), expected, "page {page_index}");
+        assert!(maps.len() <= 1000, "page {pages} exceeds the cap");
+        if pages == 0 {
+            assert_eq!(maps.len(), 1000, "the first page must fill the cap");
+        }
         for entry in maps {
             let path = entry["path"].as_str().unwrap();
             assert!(!path.contains("foreign") && entry["size"] == 1, "{entry}");
             seen.push(path.to_owned());
         }
-        cursor = body["next_cursor"].as_str().map(str::to_owned);
-        if page_index == 0 {
-            assert!(cursor.is_some(), "first page must continue");
+        pages += 1;
+        assert!(pages <= 3, "listing did not reach the end of the release");
+        match body["next_cursor"].as_str() {
+            Some(next) => cursor = Some(next.to_owned()),
+            None => break,
         }
     }
-    assert!(cursor.is_none(), "last page continues: {cursor:?}");
+    assert_eq!(pages, 2, "1001 maps at the 1000 cap take two pages");
     seen.sort();
     let mut expected: Vec<String> = (0..1001).map(|index| format!("m/{index:04}.map")).collect();
     expected.sort();

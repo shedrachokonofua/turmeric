@@ -504,16 +504,25 @@ impl Storage {
             prefix: prefix.to_owned(),
             message: error.to_string(),
         })?;
+        let entries: Vec<ObjectEntry> = page
+            .contents
+            .into_iter()
+            .map(|object| ObjectEntry {
+                key: object.key,
+                size: object.size,
+            })
+            .collect();
+        // A page shorter than requested is the end of the prefix. MinIO still
+        // emits NextContinuationToken on that page, and reusing it restarts
+        // the listing, so the token only continues a full page.
+        let next_continuation = if entries.len() < max_keys {
+            None
+        } else {
+            page.next_continuation_token
+        };
         Ok(ObjectPage {
-            entries: page
-                .contents
-                .into_iter()
-                .map(|object| ObjectEntry {
-                    key: object.key,
-                    size: object.size,
-                })
-                .collect(),
-            next_continuation: page.next_continuation_token,
+            entries,
+            next_continuation,
         })
     }
 
