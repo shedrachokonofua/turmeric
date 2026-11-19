@@ -248,9 +248,11 @@ fn worst_map() -> Vec<u8> {
 }
 
 /// Release-mode worst-case batch at both caps: eight distinct keys, each the
-/// 16 MiB worst body, then 2,000 frames. This measures the symbolicator's
-/// parse work and frame handling; object-storage transfer is bounded by the
-/// same eight fetches of at most 16 MiB each.
+/// 16 MiB worst body, then 2,000 frames. Frames name a generated line the map
+/// does not cover, so this times the capped fetch/parse work and frame loop
+/// without the separate 512 KiB output budget stopping it after one frame.
+/// Object-storage transfer is bounded by the same eight fetches of at most
+/// 16 MiB each.
 ///
 /// Reproduction: `cargo test --release -p turmeric-symbolicate --test
 /// work_bound -- --ignored --nocapture`.
@@ -265,11 +267,14 @@ async fn worst_case_batch_at_the_caps() {
     let mut symbolicator = Symbolicator::new(DEFAULT_CACHE_BYTES, Metrics::in_memory());
     let mut budget = SymbolicationBudget::new(MAX_SYMBOLICATED_BYTES_PER_BATCH);
     let stack: Vec<_> = (0..FRAMES)
-        .map(|index| {
-            frame(&format!(
+        .map(|index| IngestedStackFrame {
+            url: format!(
                 "https://app.test/assets/k{}.js",
                 index % MAX_MAP_PARSES_PER_BATCH
-            ))
+            ),
+            function: "minified".into(),
+            line: Some(2),
+            column: Some(1),
         })
         .collect();
 
