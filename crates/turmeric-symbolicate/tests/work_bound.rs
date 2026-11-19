@@ -285,6 +285,7 @@ async fn worst_case_batch_at_the_caps() {
 
     assert_eq!(budget.fetches(), MAX_MAP_FETCHES_PER_BATCH);
     assert_eq!(budget.parses(), MAX_MAP_PARSES_PER_BATCH);
+    assert_eq!(result.frames.len(), FRAMES);
 
     println!(
         "worst-case batch at the caps: {elapsed:?}; fetches {}, parses {}",
