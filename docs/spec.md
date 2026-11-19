@@ -1787,10 +1787,12 @@ and run on the same capability.
   math, derived rule and lookup inputs, virtual-event matchers, held values
   and formulas. Row policies on `turmeric.events` may use the stored column,
   because that table carries it and the policy is evaluated before the surface
-  mask. `ReadPlan` validates the capability's event and identity sources, and
-  `Compiled` stores the resulting binding; execution refuses a capability
-  whose project, event source, identity dictionary or property projection
-  differs.
+  mask. `ReadPlan` validates the capability's event and identity sources and
+  requires the identity dictionary to be the project's canonical
+  `person_identity_<project>` (a foreign, stale or project-wide name is a
+  compile-context refusal), and `Compiled` stores the resulting binding;
+  execution refuses a capability whose project, event source, identity
+  dictionary or property projection differs.
 
   Sampling is opt-in and lives on the shared guarded event source, so every
   compiled kind uses it and Paths will when it compiles. Absence and
