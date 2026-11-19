@@ -427,4 +427,3 @@ async fn token(
         .unwrap();
     (created.id, created.plaintext)
 }
-
