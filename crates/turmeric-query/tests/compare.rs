@@ -625,24 +625,17 @@ async fn real_previous_and_cumulative_alignment() {
         Some(vec![bucket("2026-04-02T06:00:00Z", 1.0)])
     );
 
-    let isolated = compile(
+    let error = compile(
         &document(json!({"compare_previous": true, "cumulative": true})),
         context(&b, "Europe/Berlin"),
     )
     .unwrap()
     .execute(&reader)
     .await
-    .map(|r| match r {
-        turmeric_query::QueryResult::Trends(r) => r,
-        _ => panic!("expected Trends"),
-    })
-    .unwrap();
+    .expect_err("a project-A reader cannot execute project-B SQL");
     assert!(
-        isolated
-            .series
-            .iter()
-            .all(|series| series.buckets.is_empty()
-                && series.previous.as_ref().is_some_and(Vec::is_empty))
+        error.to_string().contains("different read capability"),
+        "{error}"
     );
     turmeric_chaccess::deprovision(&admin, &project)
         .await

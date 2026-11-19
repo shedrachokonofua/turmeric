@@ -2,7 +2,7 @@ use chrono::Utc;
 use serde_json::{Number, json};
 use turmeric_query::{
     BreakdownDimension, Bucket, CompileContext, Insight, InsightError, Parameter,
-    ProjectReadCapability, SeriesResult, compile,
+    ProjectReadCapability, compile,
 };
 
 #[path = "support.rs"]
@@ -336,23 +336,17 @@ async fn real_formula_precedence_sparse_series_and_breakdown_alignment() {
         broken.series[1].buckets,
         vec![at("2026-03-28", number(0.0))]
     );
-    let isolated = compile(
+    let error = compile(
         &document("(A + B) / 2", totals(&["visit", "signup"]), None),
         context(&b),
     )
     .unwrap()
     .execute(&reader)
     .await
-    .map(|r| match r {
-        turmeric_query::QueryResult::Trends(r) => r,
-        _ => panic!("expected Trends"),
-    })
-    .unwrap();
+    .expect_err("a project-A reader cannot execute project-B SQL");
     assert!(
-        isolated
-            .series
-            .iter()
-            .all(|series: &SeriesResult| series.buckets.is_empty())
+        error.to_string().contains("different read capability"),
+        "{error}"
     );
     let zero = run("A / 0", totals(&["visit"]), None)
         .unwrap()

@@ -274,16 +274,15 @@ async fn real_clickhouse_trends_identity_isolation_dst_and_transport() {
         name: event.into(),
         math: turmeric_query::Math::Total,
     }];
-    let isolated = compile(&input, context(&b))
+    let error = compile(&input, context(&b))
         .unwrap()
         .execute(&reader)
         .await
-        .map(|result| match result {
-            turmeric_query::QueryResult::Trends(result) => result,
-            _ => panic!("expected Trends"),
-        })
-        .unwrap();
-    assert!(isolated.series.iter().all(|s| s.buckets.is_empty()));
+        .expect_err("a project-A reader cannot execute project-B SQL");
+    assert!(
+        error.to_string().contains("different read capability"),
+        "{error}"
+    );
     for (kind, expected) in [
         ("sum", 10.0),
         ("avg", 5.0),
