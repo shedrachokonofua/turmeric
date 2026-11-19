@@ -645,7 +645,7 @@ async fn seed_definitions(admin: &Client, project: &str) {
     }
     for (name, source, value_type) in [
         ("tier_name", "tier_name", "string"),
-        ("tier_score", "tier", "number"),
+        ("tier_score", "tier_name", "number"),
     ] {
         mirror(
             admin,
@@ -665,8 +665,8 @@ async fn seed_definitions(admin: &Client, project: &str) {
         lookup_row(admin, project, "tier_name", key, &value, 1).await;
     }
     for (key, value) in [
-        ("1", json!({"type": "number", "value": 10})),
-        ("2", json!({"type": "number", "value": 20})),
+        ("gold", json!({"type": "number", "value": 10})),
+        ("silver", json!({"type": "number", "value": 20})),
     ] {
         lookup_row(admin, project, "tier_score", key, &value, 1).await;
     }
