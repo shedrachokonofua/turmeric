@@ -282,6 +282,13 @@ async fn worst_case_batch_at_the_caps() {
     let result = run(&mut symbolicator, &mut store, "a", &stack, &mut budget).await;
     let elapsed = started.elapsed();
 
+    println!(
+        "first frame {:?}; output remaining {}; fetches {}; parses {}",
+        result.frames[0].reason,
+        budget.remaining(),
+        budget.fetches(),
+        budget.parses()
+    );
     assert_eq!(budget.fetches(), MAX_MAP_FETCHES_PER_BATCH);
     assert_eq!(budget.parses(), MAX_MAP_PARSES_PER_BATCH);
     println!(
