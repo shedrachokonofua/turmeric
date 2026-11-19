@@ -1296,13 +1296,18 @@ fn strict_level_transition(steps: usize, held: bool, event_breakdown: bool) -> S
     let dimensions = column(format!(
         "arrayPushBack(arrayMap(i -> arrayElement(state.6, i), {moved}), if({fresh}, {dimension_expr}, ''))"
     ));
-    // `best` is the index of the farthest chain, earliest entry on a tie.
-    // Storing the index, not a copy of the chain, keeps the fold one tuple.
-    let best = format!(
-        "arrayFirstIndex(i -> arrayElement({levels}, i) > if(state.7 = 0, toUInt16(0), arrayElement(state.1, state.7)) OR (arrayElement({levels}, i) = if(state.7 = 0, toUInt16(0), arrayElement(state.1, state.7)) AND arrayElement({levels}, i) > 0 AND arrayElement({entries}, i) < if(state.7 = 0, toUInt64(18446744073709551615), arrayElement(state.3, state.7))), range(1, length({levels}) + 1))"
+    // Among the chains this event advanced, the farthest new level wins and
+    // the earliest entry breaks a tie. The scan reads the old chain, which is
+    // already in the state, so it does not repeat the rebuilt columns. A
+    // fresh entry is level 1 and wins only when nothing farther is stored.
+    let chosen = format!(
+        "arrayFirstIndex(i -> (arrayElement(state.1, arrayElement({moved}, i)) + 1) > if(state.7 = 0, toUInt16(0), arrayElement(state.1, state.7)) OR ((arrayElement(state.1, arrayElement({moved}, i)) + 1) = if(state.7 = 0, toUInt16(0), arrayElement(state.1, state.7)) AND arrayElement(state.3, arrayElement({moved}, i)) < if(state.7 = 0, toUInt64(18446744073709551615), arrayElement(state.3, state.7))), range(1, length({moved}) + 1))"
+    );
+    let fresh_wins = format!(
+        "{fresh} AND (toUInt16(1) > if(state.7 = 0, toUInt16(0), arrayElement(state.1, state.7)) OR (if(state.7 = 0, toUInt16(0), arrayElement(state.1, state.7)) = 1 AND {ts} < if(state.7 = 0, toUInt64(18446744073709551615), arrayElement(state.3, state.7))))"
     );
     format!(
-        "if(length({flags}) = 0 AND length(state.1) = 0, tuple(state.1, state.2, state.3, state.4, CAST(state.5 AS Array(Array(String))), state.6, state.7), tuple({levels}, {ends}, {entries}, {seconds}, {held_chains}, {dimensions}, if({best} > 0, {best}, state.7)))"
+        "if(length({flags}) = 0 AND length(state.1) = 0, tuple(state.1, state.2, state.3, state.4, CAST(state.5 AS Array(Array(String))), state.6, state.7), tuple({levels}, {ends}, {entries}, {seconds}, {held_chains}, {dimensions}, if({chosen} > 0, {chosen}, if({fresh_wins}, length({levels}), state.7))))"
     )
 }
 
