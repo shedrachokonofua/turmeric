@@ -856,8 +856,8 @@ async fn sync_project(
                         let credentials = rotate_restricted(admin, project, representative)
                             .await
                             .with_context(|| {
-                                format!("rotating restricted surface {surface}")
-                            })?;
+                            format!("rotating restricted surface {surface}")
+                        })?;
                         (descriptors, credentials.password.clone(), Some(credentials))
                     } else if let Some(password) = existing {
                         let descriptors =
