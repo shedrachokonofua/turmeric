@@ -15,9 +15,9 @@ use crate::capability::{ReadBinding, ReadPlan, capability_mismatch};
 use crate::resolve::{Definitions, References};
 use crate::source::Source;
 use crate::{
-    Aggregation, ColumnSelector, DateRange, DurationUnit, FilterOperator, FilterSource, FunnelOrder,
-    FunnelStep, Funnels, Insight, InsightError, InsightKind, Math, PropertyFilter, ReadCapability,
-    RetentionEvent, Series, Trends,
+    Aggregation, ColumnSelector, DateRange, DurationUnit, FilterOperator, FilterSource,
+    FunnelOrder, FunnelStep, Funnels, Insight, InsightError, InsightKind, Math, PropertyFilter,
+    ReadCapability, RetentionEvent, Series, Trends,
 };
 
 /// Immutable per-kind compiler product. Each variant owns its SQL and decoder.
@@ -1056,7 +1056,11 @@ fn require_visible_inputs(
     ) {
         for filter in filters {
             match filter.source {
-                FilterSource::Event => *event_properties = true,
+                FilterSource::Event => {
+                    if !filter.key.starts_with(crate::resolve::DERIVED_PREFIX) {
+                        *event_properties = true;
+                    }
+                }
                 FilterSource::Person => {
                     *person_properties = true;
                     *identity = true;
@@ -1073,7 +1077,7 @@ fn require_visible_inputs(
         &mut identity,
         &mut uuid,
     );
-    if insight.sampling.is_some() {
+    if crate::SamplingEstimate::from_request(insight.sampling.as_ref()).is_some() {
         identity = true;
     }
 
@@ -1121,7 +1125,9 @@ fn require_visible_inputs(
         InsightKind::Funnels(funnels) => {
             identity = true;
             uuid = true;
-            if funnels.hold_constant.is_some() {
+            if let Some(held) = &funnels.hold_constant
+                && !held.key.starts_with(crate::resolve::DERIVED_PREFIX)
+            {
                 event_properties = true;
             }
             if let Some(breakdown) = &funnels.breakdown {
@@ -1174,16 +1180,10 @@ fn require_visible_inputs(
         "this insight's time and event grouping",
     )?;
     if session {
-        read.require_visible(
-            &[ColumnSelector::EventsSessionId],
-            "distinct-session math",
-        )?;
+        read.require_visible(&[ColumnSelector::EventsSessionId], "distinct-session math")?;
     }
     if identity {
-        read.require_visible(
-            &[ColumnSelector::EventsDistinctId],
-            "identity resolution",
-        )?;
+        read.require_visible(&[ColumnSelector::EventsDistinctId], "identity resolution")?;
     }
     if uuid {
         read.require_visible(
@@ -1192,10 +1192,7 @@ fn require_visible_inputs(
         )?;
     }
     if event_properties {
-        read.require_visible(
-            &[ColumnSelector::EventsProperties],
-            "event property reads",
-        )?;
+        read.require_visible(&[ColumnSelector::EventsProperties], "event property reads")?;
     }
     if person_properties {
         read.require_visible(
@@ -1265,16 +1262,26 @@ pub(crate) fn compile_with_read(
             compile_trends(insight, trends, context, identity, definitions, &plan, read)
                 .map(Compiled::Trends)
         }
-        InsightKind::Funnels(funnels) => {
-            compile_funnels(insight, funnels, context, identity, definitions, &plan, read)
-                .map(Compiled::Funnels)
-        }
-        InsightKind::Retention(retention) => {
-            compile_retention(
-                insight, retention, context, identity, definitions, &plan, read,
-            )
-            .map(Compiled::Retention)
-        }
+        InsightKind::Funnels(funnels) => compile_funnels(
+            insight,
+            funnels,
+            context,
+            identity,
+            definitions,
+            &plan,
+            read,
+        )
+        .map(Compiled::Funnels),
+        InsightKind::Retention(retention) => compile_retention(
+            insight,
+            retention,
+            context,
+            identity,
+            definitions,
+            &plan,
+            read,
+        )
+        .map(Compiled::Retention),
         InsightKind::Stickiness(stickiness) => compile_stickiness(
             insight,
             stickiness,

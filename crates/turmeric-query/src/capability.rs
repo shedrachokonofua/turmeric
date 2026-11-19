@@ -183,8 +183,6 @@ impl<'a> ReadPlan<'a> {
             qualified_identity(&self.identity)
         )
     }
-
-
     pub(crate) fn property_access(&self) -> crate::materialized::PropertyAccess {
         if self.materialized {
             crate::materialized::PropertyAccess::StoredColumns

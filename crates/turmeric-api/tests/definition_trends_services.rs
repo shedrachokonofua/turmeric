@@ -699,7 +699,13 @@ async fn retroactive_definitions_through_api_mirror_and_reader() {
     seed(&h.admin, &b.ch, &project_b_events()).await;
     assert_eq!(stored_events(&h.admin, &a.ch).await, 8);
     assert_eq!(stored_events(&h.admin, &b.ch).await, 4);
-    check(&capability_a, &a.ch, count_of("event", "click"), &[("-", 3.0)]).await;
+    check(
+        &capability_a,
+        &a.ch,
+        count_of("event", "click"),
+        &[("-", 3.0)],
+    )
+    .await;
     let error = failure(&capability_a, &a.ch, count_of("action", "buy_click")).await;
     assert!(
         matches!(error, InsightError::UnknownDefinition { .. }),
