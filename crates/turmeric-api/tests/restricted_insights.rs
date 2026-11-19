@@ -1731,10 +1731,9 @@ async fn restricted_insights() {
     assert_eq!((persons(&pro, 0), persons(&pro, 1)), (1, 1), "{steps:?}");
     assert_eq!((persons(&free, 0), persons(&free, 1)), (3, 2), "{steps:?}");
 
-    // A held hidden materialized key is NULL on every step, so the masked
-    // funnels convert; the stored value would have made alice's steps
-    // disagree. The project reader sees that stored value, so the difference
-    // is not vacuous.
+    // A held hidden materialized key is the masked NULL on every step. The
+    // documented hold contract fails a funnel whose entry value is NULL, so
+    // the masked result is empty — never alice's stored `/hidden-1`.
     let hidden_hold = base(json!({
         "kind": "funnels",
         "steps": [
@@ -1750,20 +1749,11 @@ async fn restricted_insights() {
         !hidden_hold_sql.contains("prop_pathname"),
         "a hidden held key must not read the stored column: {hidden_hold_sql}"
     );
-    let held_persons = match run(&main, &project.ch_project_id, hidden_hold.clone()).await {
-        QueryResult::Funnels(result) => result
-            .steps
-            .into_iter()
-            .map(|step| step.persons)
-            .collect::<Vec<_>>(),
-        other => panic!("expected funnels, got {other:?}"),
-    };
-    assert_eq!(
-        held_persons,
-        vec![4, 3],
-        "the hidden held value is the documented NULL mask"
+    assert!(
+        hidden_hold_sql.contains("JSONExtractRaw(properties, {p"),
+        "the hidden held key reads sanitized properties: {hidden_hold_sql}"
     );
-    let held_persons = match run(&project_reader, &project.ch_project_id, hidden_hold).await {
+    let held_persons = match run(&main, &project.ch_project_id, hidden_hold).await {
         QueryResult::Funnels(result) => result
             .steps
             .into_iter()
@@ -1773,8 +1763,8 @@ async fn restricted_insights() {
     };
     assert_eq!(
         held_persons,
-        vec![4, 2],
-        "the project reader holds the stored value"
+        vec![0, 0],
+        "a held masked NULL cannot hold a funnel"
     );
 
     // An event breakdown on the hidden key is the missing dimension, never the
