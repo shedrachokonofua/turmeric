@@ -1298,7 +1298,7 @@ fn strict_level_transition(steps: usize, held: bool, event_breakdown: bool) -> S
         "arrayFirstIndex(i -> arrayElement({levels}, i) > state.7 OR (arrayElement({levels}, i) = state.7 AND arrayElement({levels}, i) > 0 AND arrayElement({entries}, i) < state.8), range(1, length({levels}) + 1))"
     );
     format!(
-        "if(length({flags}) = 0 AND length(state.1) = 0, state, tuple({levels}, {ends}, {entries}, {seconds}, {held_chains}, {dimensions}, if({best} > 0, arrayElement({levels}, {best}), state.7), if({best} > 0, arrayElement({entries}, {best}), state.8), if({best} > 0, arrayElement({seconds}, {best}), state.9), CAST(if({best} > 0, arrayElement({held_chains}, {best}), state.10) AS Array(String)), if({best} > 0, arrayElement({dimensions}, {best}), state.11)))"
+        "if(length({flags}) = 0 AND length(state.1) = 0, tuple(state.1, state.2, state.3, state.4, CAST(state.5 AS Array(Array(String))), state.6, state.7, state.8, state.9, CAST(state.10 AS Array(String)), state.11), tuple({levels}, {ends}, {entries}, {seconds}, {held_chains}, {dimensions}, if({best} > 0, arrayElement({levels}, {best}), state.7), if({best} > 0, arrayElement({entries}, {best}), state.8), if({best} > 0, arrayElement({seconds}, {best}), state.9), CAST(if({best} > 0, arrayElement({held_chains}, {best}), state.10) AS Array(String)), if({best} > 0, arrayElement({dimensions}, {best}), state.11)))"
     )
 }
 
