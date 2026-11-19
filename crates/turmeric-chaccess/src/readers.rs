@@ -1410,7 +1410,7 @@ mod tests {
         let manifest = ReaderManifest::parse(
             document(
                 r#""acme-web":{"password":"project-secret"}"#,
-                r#""acme-web":{"authority-1":{"project_id":"00000000-0000-0000-0000-000000000001","user":"turmeric_r_abc123","authority_revision":7,"restriction_digest":"digest","schema_revision":5,"sources":{"events":"turmeric_r_abc123.events","identity":"person_identity_acme-web"},"password":"restricted-secret"}}"#,
+                r#""acme-web":{"authority-1":{"project_id":"00000000-0000-0000-0000-000000000001","user":"turmeric_r_abc123","authority_revision":7,"restriction_digest":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","schema_revision":5,"sources":{"events":"turmeric_r_abc123.events","identity":"person_identity_acme-web"},"password":"restricted-secret"}}"#,
             )
             .as_bytes(),
         )
@@ -1476,9 +1476,53 @@ mod tests {
 
         let non_canonical = document(
             "",
-            r#""acme-web":{"authority-1":{"project_id":"00000000-0000-0000-0000-000000000001","user":"turmeric_r_abc123","authority_revision":7,"restriction_digest":"digest","schema_revision":5,"sources":{"events":"other.events","identity":"person_identity_acme-web"},"password":"secret"}}"#,
+            r#""acme-web":{"authority-1":{"project_id":"00000000-0000-0000-0000-000000000001","user":"turmeric_r_abc123","authority_revision":7,"restriction_digest":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","schema_revision":5,"sources":{"events":"other.events","identity":"person_identity_acme-web"},"password":"secret"}}"#,
         );
         assert!(ReaderManifest::parse(non_canonical.as_bytes()).is_err());
+
+        let bad_digest = document(
+            "",
+            r#""acme-web":{"authority-1":{"project_id":"00000000-0000-0000-0000-000000000001","user":"turmeric_r_abc123","authority_revision":7,"restriction_digest":"digest","schema_revision":5,"sources":{"events":"turmeric_r_abc123.events","identity":"person_identity_acme-web"},"password":"secret"}}"#,
+        );
+        let error = ReaderManifest::parse(bad_digest.as_bytes())
+            .expect_err("a non-hex digest is rejected")
+            .to_string();
+        assert!(error.contains("digest"), "{error}");
+        assert!(!error.contains("secret"), "{error}");
+    }
+
+    #[test]
+    fn retired_entries_share_the_live_bound_and_the_descriptor_shape() {
+        let digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let retired = format!(
+            r#"{{"version":2,"projects":{{}},"restricted":{{}},"retired":{{"acme-web":{{"authority-1":{{"project_id":"00000000-0000-0000-0000-000000000001","user":"turmeric_r_abc123","authority_revision":7,"restriction_digest":"{digest}","schema_revision":5,"sources":{{"events":"turmeric_r_abc123.events","identity":"person_identity_acme-web"}}}}}}}}}}"#
+        );
+        let manifest = ReaderManifest::parse(retired.as_bytes()).expect("retired entry");
+        assert_eq!(manifest.retired_len(), 1);
+        assert_eq!(manifest.restricted_len(), 0);
+
+        let malformed = retired.replace(digest, "digest");
+        let error = ReaderManifest::parse(malformed.as_bytes())
+            .expect_err("a retired entry uses the same digest shape")
+            .to_string();
+        assert!(error.contains("digest"), "{error}");
+
+        // A retired descriptor counts even though it carries no password.
+        let mut manifest = ReaderManifest::parse(retired.as_bytes()).expect("retired entry");
+        let project_id = Uuid::new_v4();
+        let effective = access(project_id, 1);
+        let entry = descriptor(project_id, &effective);
+        manifest
+            .set_restricted(&entry, "secret")
+            .expect("one retired entry leaves room");
+        assert_eq!(
+            manifest.restricted_len() + manifest.retired_len(),
+            2,
+            "a retired descriptor counts toward the same ceiling as a live one"
+        );
+        let keep = BTreeSet::from([entry.authority_id.clone()]);
+        assert!(manifest.retain_restricted("acme-web", &keep).is_empty());
+        assert_eq!(manifest.retired_len(), 1);
     }
 
     #[test]
