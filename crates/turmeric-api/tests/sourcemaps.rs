@@ -279,10 +279,7 @@ async fn minio_listing_pages_the_fixed_release_exactly_once() {
         assert_eq!(maps.len(), expected, "page {page_index}");
         for entry in maps {
             let path = entry["path"].as_str().unwrap();
-            assert!(
-                !path.contains("foreign") && entry["size"] == 1,
-                "{entry}"
-            );
+            assert!(!path.contains("foreign") && entry["size"] == 1, "{entry}");
             seen.push(path.to_owned());
         }
         cursor = body["next_cursor"].as_str().map(str::to_owned);
@@ -296,14 +293,20 @@ async fn minio_listing_pages_the_fixed_release_exactly_once() {
     expected.sort();
     assert_eq!(seen, expected, "pages must cover the release exactly once");
 
-    let first = request(&app, "GET", &format!("{base}?limit=1000"), &token, Body::empty()).await;
+    let first = request(
+        &app,
+        "GET",
+        &format!("{base}?limit=1000"),
+        &token,
+        Body::empty(),
+    )
+    .await;
     let first_cursor = json_body(first).await["next_cursor"]
         .as_str()
         .unwrap()
         .to_owned();
-    let other = format!(
-        "/api/v1/projects/{project}/releases/r-other/sourcemaps?cursor={first_cursor}"
-    );
+    let other =
+        format!("/api/v1/projects/{project}/releases/r-other/sourcemaps?cursor={first_cursor}");
     assert_eq!(
         request(&app, "GET", &other, &token, Body::empty())
             .await
@@ -319,21 +322,39 @@ async fn minio_listing_pages_the_fixed_release_exactly_once() {
         StatusCode::NOT_FOUND
     );
     assert_eq!(
-        request(&app, "GET", &format!("{base}?limit=1001"), &token, Body::empty())
-            .await
-            .status(),
+        request(
+            &app,
+            "GET",
+            &format!("{base}?limit=1001"),
+            &token,
+            Body::empty()
+        )
+        .await
+        .status(),
         StatusCode::BAD_REQUEST
     );
     assert_eq!(
-        request(&app, "GET", &format!("{base}?limit=0"), &token, Body::empty())
-            .await
-            .status(),
+        request(
+            &app,
+            "GET",
+            &format!("{base}?limit=0"),
+            &token,
+            Body::empty()
+        )
+        .await
+        .status(),
         StatusCode::BAD_REQUEST
     );
     assert_eq!(
-        request(&app, "GET", &format!("{base}?cursor=not-a-cursor"), &token, Body::empty())
-            .await
-            .status(),
+        request(
+            &app,
+            "GET",
+            &format!("{base}?cursor=not-a-cursor"),
+            &token,
+            Body::empty()
+        )
+        .await
+        .status(),
         StatusCode::BAD_REQUEST
     );
 

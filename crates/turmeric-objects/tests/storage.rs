@@ -127,10 +127,7 @@ async fn list_page_stops_at_the_requested_size_and_continues_once() {
     let first = storage.list_page(&prefix, 2, None).await.unwrap();
     assert_eq!(first.entries.len(), 2);
     let token = first.next_continuation.clone().expect("page continues");
-    let second = storage
-        .list_page(&prefix, 2, Some(&token))
-        .await
-        .unwrap();
+    let second = storage.list_page(&prefix, 2, Some(&token)).await.unwrap();
     assert_eq!(second.entries.len(), 2);
     let third = storage
         .list_page(&prefix, 2, second.next_continuation.as_deref())

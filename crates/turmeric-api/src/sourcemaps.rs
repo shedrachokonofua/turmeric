@@ -171,7 +171,11 @@ pub async fn list(
         ));
     }
     let page = storage(&state)?
-        .list_page(prefix, limit, cursor.as_ref().map(|cursor| cursor.token.as_str()))
+        .list_page(
+            prefix,
+            limit,
+            cursor.as_ref().map(|cursor| cursor.token.as_str()),
+        )
         .await
         .map_err(storage_error)?;
     let maps = page

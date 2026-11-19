@@ -452,7 +452,9 @@ impl Storage {
         let mut entries = Vec::new();
         let mut continuation = None::<String>;
         loop {
-            let page = self.list_page(prefix, 1000, continuation.as_deref()).await?;
+            let page = self
+                .list_page(prefix, 1000, continuation.as_deref())
+                .await?;
             entries.extend(page.entries);
             match page.next_continuation {
                 Some(token) => continuation = Some(token),
