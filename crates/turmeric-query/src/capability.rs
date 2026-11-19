@@ -153,11 +153,12 @@ impl<'a> ReadPlan<'a> {
         }
         validate_source(capability.event_source(), "event source")?;
         validate_source(capability.identity_source(), "identity dictionary")?;
-        let identity = qualified_identity_checked(capability.identity_source()).ok_or_else(|| {
-            InsightError::CompileContext {
-                detail: "invalid identity dictionary in the read capability".to_owned(),
-            }
-        })?;
+        let identity =
+            qualified_identity_checked(capability.identity_source()).ok_or_else(|| {
+                InsightError::CompileContext {
+                    detail: "invalid identity dictionary in the read capability".to_owned(),
+                }
+            })?;
         Ok(Self {
             project,
             events: capability.event_source().to_owned(),
@@ -292,7 +293,6 @@ fn validate_source(source: &str, kind: &str) -> Result<(), InsightError> {
     }
     Ok(())
 }
-
 
 fn qualified_identity_checked(source: &str) -> Option<String> {
     if source.is_empty()

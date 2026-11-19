@@ -861,14 +861,11 @@ async fn real_clickhouse_actor_sampling_extrapolates_every_kind() {
     }
 
     // Project B never reaches A's reader, sampled or not.
-    let error = compile(
-        &with_factor(trends(), Some(FACTOR)),
-        context(&other),
-    )
-    .unwrap()
-    .execute(&reader)
-    .await
-    .expect_err("A's reader cannot execute project B's sampled SQL");
+    let error = compile(&with_factor(trends(), Some(FACTOR)), context(&other))
+        .unwrap()
+        .execute(&reader)
+        .await
+        .expect_err("A's reader cannot execute project B's sampled SQL");
     assert!(
         error.to_string().contains("different read capability"),
         "{error}"
