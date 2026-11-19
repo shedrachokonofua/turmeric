@@ -884,7 +884,7 @@ async fn sync_project(
             .with_context(|| format!("rotating restricted surface {surface}"))?;
             let descriptors =
                 ready_restricted_descriptors(admin, project, &surface, &accesses).await?;
-            (descriptors, credentials.password, Some(credentials))
+            (descriptors, credentials.password.clone(), Some(credentials))
         } else {
             let existing = document
                 .restricted_password_for_surface(&project.ch_project_id, &surface)
