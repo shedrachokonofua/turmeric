@@ -1277,10 +1277,15 @@ fn strict_level_transition(steps: usize, held: bool, event_breakdown: bool) -> S
     // reaches the same level from an earlier entry. An event that advances
     // nothing keeps the previous winner.
     let wins = "tupleElement(grown, 7) > state.7 OR (tupleElement(grown, 7) = state.7 AND tupleElement(grown, 8) < state.8)";
-    let merged = format!(
-        "((grown) -> tuple(tupleElement(grown, 1), tupleElement(grown, 2), tupleElement(grown, 3), tupleElement(grown, 4), tupleElement(grown, 5), tupleElement(grown, 6), if({wins}, tupleElement(grown, 7), state.7), if({wins}, tupleElement(grown, 8), state.8), if({wins}, tupleElement(grown, 9), state.9), CAST(if({wins}, tupleElement(grown, 10), state.10) AS Array(String)), if({wins}, tupleElement(grown, 11), state.11)))({grown})"
+    let kept = format!(
+        "tuple(tupleElement(grown, 1), tupleElement(grown, 2), tupleElement(grown, 3), tupleElement(grown, 4), tupleElement(grown, 5), tupleElement(grown, 6), if({wins}, tupleElement(grown, 7), state.7), if({wins}, tupleElement(grown, 8), state.8), if({wins}, tupleElement(grown, 9), state.9), CAST(if({wins}, tupleElement(grown, 10), state.10) AS Array(String)), if({wins}, tupleElement(grown, 11), state.11))"
     );
-    format!("if(length({flags}) = 0 AND length(state.1) = 0, state, ((at) -> if(at = 0 AND NOT ({entry_flag}), state, {merged}))({advance}))")
+    // ClickHouse has no immediately-invoked lambda: `at` and `grown` are each
+    // bound by mapping a one-element array, which evaluates the expression
+    // once and keeps it out of every column that reads it.
+    let merged = format!("arrayElement(arrayMap(grown -> {kept}, [{grown}]), 1)");
+    let body = format!("if(at = 0 AND NOT ({entry_flag}), state, {merged})");
+    format!("if(length({flags}) = 0 AND length(state.1) = 0, state, arrayElement(arrayMap(at -> {body}, [{advance}]), 1))")
 }
 
 /// Exclusion bits of the winning chain. Bit `after` is set when an exclusion
