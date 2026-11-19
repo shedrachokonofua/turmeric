@@ -97,7 +97,7 @@ fn golden(name: &str, actual: &str) {
 
 
 /// A FROM operand is safe when it is a subquery, the single guarded project
-/// leaf, or one of the compiler's internal CTE names (`e`, `lN`, `lNa`).
+/// leaf, or an internal CTE (`e`, `lN`, `lNa`, `w`, `w2`, `chain`).
 fn from_is_guarded(rest: &str) -> bool {
     if rest.starts_with('(') || rest.starts_with("turmeric.events WHERE project_id") {
         return true;

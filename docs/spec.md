@@ -1915,6 +1915,13 @@ no native surface yet; a native descriptor never weakens or widens it.
   20,000-event identity and a 26-step identity execute this shared
   assignment; the plan has no per-event fold and no cross-history join or
   candidate-history fan-out.
+  On the CI ClickHouse build a one-million-event, three-step plain funnel
+  ran in 1.4 s under a 512 MiB per-query limit; the 26-step plain form ran
+  in 6.8 s under 2 GiB. EXPLAIN PIPELINE shows one scan, then a sort and
+  window per step and one aggregation, with no join, array fold or
+  per-entry history. The 20,000-event real-service test bounds `read_rows`
+  below 800,000; a 200,000-event 26-step optioned funnel ran in 23.8 s
+  under 2 GiB.
   `strict` uses `windowFunnel` with `strict_order` and
   `strict_deduplication`, partitioned at every entry event so a repeated
   entry cannot bridge an older partial sequence. Repeated non-entry steps

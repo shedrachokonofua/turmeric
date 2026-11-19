@@ -1,5 +1,7 @@
 SELECT '' AS dimension, toUInt32(step) AS step, count() AS persons, CAST(NULL AS Nullable(Float64)) AS average_time, CAST(NULL AS Nullable(Float64)) AS median_time
 FROM (
+SELECT person, level
+FROM (
 WITH e AS (SELECT person, ordinal, step_ts, m1, m2, m3
 FROM (
 SELECT *, row_number() OVER (PARTITION BY person ORDER BY funnel_ts, step_idx, uuid) AS ordinal
@@ -21,6 +23,7 @@ FROM l3
 GROUP BY person
 )
 WHERE level > 0
+)
 ARRAY JOIN range(1, level + 1) AS step
 GROUP BY dimension, step
 ORDER BY dimension, step
