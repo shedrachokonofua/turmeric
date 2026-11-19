@@ -1990,34 +1990,6 @@ no native surface yet; a native descriptor never weakens or widens it.
   work in filters, `hold_constant` and event breakdowns. Steps group by the
   identity dictionary's resolved person. `ordered` uses default `windowFunnel`
   mode, allowing intervening events and repeated occurrences. Each entry can
-  start an attempt and the farthest reached level wins per person. `strict`
-  walks each person's events once in canonical order (whole second, then the
-  lowest matching step index, then UUID) and advances every chain an event
-  follows immediately. A chain follows the event when the event matches that
-  chain's next step and its whole second is inside that chain's entry window
-  `[entry, entry + W)`. Each advanced chain ends at the event and fills one
-  position of its own attempt, so one event can advance several attempts
-  without filling two positions of one attempt. A chain the event does not
-  advance is dropped: exact contiguity means no later event can follow it. A
-  step-1 match that advanced no chain opens a new level-1 chain. A chain at
-  level `k` that ends on ordinal `t` entered at ordinal `t - k + 1`, so at
-  most one chain per level stays live: a second chain at that level would
-  have started inside the first, and the first would already have been
-  dropped.
-  The person keeps the farthest chain and, on a tie, the chain with the
-  earliest entry. A repeated label is a step like any other. `[A, A, A, A, B]`
-  against `[A, A, A, B]` converts on events 2 through 5: the second, third
-  and fourth `A` each advance the chain the previous `A` opened and also
-  leave the chain before it one step further, and `B` advances the chain that
-  reached the third `A`. `[A, A, A, B]` against `[A, A, B]` converts on the
-  first three events the same way. `[A, B, A, B, A, B, C]` against
-  `[A, B, A, B, C]` converts on events 3 through 7, because each later pair
-  advances the chain the previous entry opened instead of replacing it.
-  `[A, B, C, B, D]` against `[A, B, C, D]` stays at `C`: the repeated `B`
-  matches no chain's next step, so every chain that did not end on the `C`
-  is dropped and `D` does not follow `C`.
-  Virtual-event and action steps use the same predicates, so two steps that
-  can match one raw event still take two occurrences, and one event can
   advance every attempt whose next step it matches. Ordered funnels reject
   any two steps whose expanded predicates can match the same raw event name:
   repeated labels, the same definition behind a virtual event and an action,
@@ -2026,8 +1998,35 @@ no native surface yet; a native descriptor never weakens or widens it.
   occurrence to multiple ordered steps (and the detailed path would locate
   only the first). The overlap test is conservative: two ordered definitions
   that can match the same event name are rejected even when their filters
-  happen to be disjoint. An event that is not the next strict step drops that
-  chain, and a step-1 match that advanced no chain starts another attempt.
+  cannot overlap.
+  `strict` walks each person's events once in canonical order (whole second,
+  then the lowest matching step index, then UUID) and matches a contiguous run
+  of that history. It keeps one slot per step level `k` holding the attempt
+  whose last `k` events are steps `1..=k`; the slot is live only for the event
+  immediately after that run. An event advances every live slot whose next
+  step it matches and whose whole second is inside that attempt's entry
+  window `[entry, entry + W)`, filling one position of each such attempt. A
+  step-1 match also opens a new level-1 attempt, even when the same event
+  advanced another attempt. A slot the event does not advance is dropped,
+  because exact contiguity means no later event can follow it through an
+  intervening event. One event cannot fill two positions of the same attempt:
+  each position comes from the slot one level below on the same event.
+  The person keeps the farthest attempt and, on a tie, the attempt with the
+  earliest entry in canonical order. A repeated label is a step like any
+  other. `[A, A, B]` against `[A, A, B]` converts on the first three events:
+  the second A continues the first attempt to step 2 and opens a second
+  attempt, and B continues the first attempt to step 3 while the second
+  attempt, whose next step is A, is dropped. `[A, A, A, A, B]` against
+  `[A, A, A, B]` converts on events 2 through 5: the second A opens the
+  attempt the third and fourth A advance. `[A, B, A, B, A, B, C]` against
+  `[A, B, A, B, C]` converts on events 3 through 7: each later entry starts
+  the attempt that the following pair continues. `[A, B, C, B, D]` against
+  `[A, B, C, D]` stays at `C`: the repeated B is not the next step, so the
+  attempt that ended on C is dropped and D does not follow.
+  Virtual-event and action steps use the same predicates, so two steps that
+  can match one raw event still take two occurrences; the same event can
+  advance several attempts, and no event fills two positions of one attempt.
+
   With options, ordered mode evaluates the same `windowFunnel` aggregate as a
   prefix window. Strict mode uses the chain walk above for both the plain and
   the option path, so adding an option never changes which persons converted.

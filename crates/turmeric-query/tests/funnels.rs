@@ -2597,12 +2597,12 @@ async fn real_clickhouse_strict_nested_window_and_history() {
     );
     let nested = run(&nested, &project, &reader).await;
     // Five entrants. `inner` converts on events 3 through 6: the second A
-    // advances the chain the first A opened and also opens its own, and C
-    // follows that second chain. `triple` converts on its first three events:
-    // the third A advances the repeated step and B follows it. `at59` reaches
-    // B. `at60` and `at61` stay at the entry. `inner` finishes three seconds
-    // after its second A.
-    assert_eq!(persons(&nested), [5, 3, 2, 1]);
+    // advances the attempt the first A opened to step 3 and opens its own,
+    // and C follows the attempt the second A opened. `triple` reaches B (step
+    // 2) on its fourth event and stops; its third A is not the expected step.
+    // `at59` reaches B. `at60` and `at61` stay at the entry. `inner` finishes
+    // three seconds after its second A.
+    assert_eq!(persons(&nested), [5, 3, 1, 1]);
     close(nested.steps[3].average_time_seconds, 3.0);
 
     let repeated = funnel_document(
@@ -2614,10 +2614,10 @@ async fn real_clickhouse_strict_nested_window_and_history() {
         UNTIL,
         json!({}),
     );
-    // `triple` converts on its first three events. `inner` reaches the
-    // repeated A on events 3 and 4 and stops: B is not the expected third
-    // step. Every other person stops at the entry.
-    assert_eq!(persons(&run(&repeated, &project, &reader).await), [5, 2, 1]);
+    // `triple` converts on its last three events: the second and third A
+    // advance the repeated step and B follows. `inner` and every other person
+    // stop at the entry.
+    assert_eq!(persons(&run(&repeated, &project, &reader).await), [5, 1, 1]);
 
     let window = funnel_document(
         event_steps(&["A", "B"]),

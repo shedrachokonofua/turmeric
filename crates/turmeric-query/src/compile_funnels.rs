@@ -1,11 +1,11 @@
 // Event funnel compilation. All modes resolve identity and reuse guarded
 // sources, typed filters and the shared definition expansion. Ordered uses
-// windowFunnel. Strict advances every chain an event follows immediately:
-// an entry starts level 1, a later event advances every in-window chain whose
-// next step it matches, and a chain it does not advance is dropped. A chain
-// at level k ending on ordinal t entered at t - k + 1, so at most one chain
-// per level stays live. Unordered matches a step prefix inside one
-// conversion window.
+// windowFunnel. Strict matches a contiguous run of each person's canonical
+// history: a fixed slot per step level holds the attempt whose last k events
+// match steps 1..=k, each event advances every live slot whose next step and
+// window it satisfies, and a step-1 match also opens a new attempt, so
+// repeated and overlapping steps work and one event fills one position.
+// Unordered matches a step prefix inside one conversion window.
 // Exclusions, a held property, an event breakdown and conversion timing read
 // the same winning attempt.
 //
@@ -1140,15 +1140,17 @@ fn strict_event_scan(
     )
 }
 
-/// The winning strict chain of one person. One forward pass keeps every open
-/// chain and advances the one the event follows immediately: the next step's
-/// flag is set, the event is the next ordinal, and it is inside that chain's
-/// window. The chain it extended stays at its previous end, so the next event
-/// can pass it, and one event fills one position. A step-1 match that advanced
-/// no chain opens a new level-1 chain. At most one chain per level stays live.
-/// The kept attempt is the farthest level and, on a tie, the earliest entry.
-/// `step_at[k]` is that chain's matched second, or zero when it was not
-/// reached. `hold_at` and `entry_dim` are present only when requested.
+/// The winning strict chain of one person. A fixed slot per step level holds
+/// the attempt whose last `k` canonical events match steps `1..=k`, so slot
+/// `k` is live exactly while the event just seen continues a contiguous
+/// match. Each event advances every live slot whose next step it matches and
+/// whose entry window contains it, and a step-1 match opens a level-1 slot
+/// even when it also advanced another attempt; a slot the event does not
+/// advance is dropped, because exact contiguity means no later event can
+/// follow it. The kept attempt is the farthest level and, on a tie, the
+/// earliest entry by canonical order. `step_at[k]` is that chain's matched
+/// second, or zero when it was not reached. `hold_at` and `entry_dim` are
+/// present only when requested.
 fn strict_chain_sql(
     steps: &[StepQuery],
     held: bool,
@@ -1157,15 +1159,12 @@ fn strict_chain_sql(
     scan: &str,
 ) -> String {
     let count = steps.len();
-    let transition = strict_level_transition(count, held, event_breakdown);
-    let initial = "tuple(CAST([] AS Array(UInt16)), CAST([] AS Array(UInt64)), CAST([] AS Array(UInt64)), CAST([] AS Array(Array(UInt64))), CAST([] AS Array(Array(String))), CAST([] AS Array(String)), toUInt16(0), toUInt64(0), CAST([] AS Array(UInt64)), CAST([] AS Array(String)), '')".to_owned();
-    // One sentinel after the history closes the last open level. Its flags
-    // are empty, so it extends nothing.
+    let transition = strict_chain_transition(count, held, event_breakdown);
+    let initial = "tuple(CAST([] AS Array(UInt16)), CAST([] AS Array(UInt64)), CAST([] AS Array(Array(UInt64))), CAST([] AS Array(Array(String))), CAST([] AS Array(String)), toUInt16(0), toUInt64(0), CAST([] AS Array(UInt64)), CAST([] AS Array(String)), '')".to_owned();
+    // The mapped event drops the sort ordinal: it carries the whole second,
+    // the step flags and the payload the winner fields and exclusions read.
     let extra = usize::from(held) + usize::from(event_breakdown) + exclusions.len();
-    // The mapped event keeps its ordinal so the next event can require
-    // exact contiguity. The sentinel is appended after the sort.
-    let tail = std::iter::once("tupleElement(event, 1)".to_owned())
-        .chain(std::iter::once("tupleElement(event, 2)".to_owned()))
+    let tail = std::iter::once("tupleElement(event, 2)".to_owned())
         .chain(std::iter::once("tupleElement(event, 3)".to_owned()))
         .chain((4..=3 + extra).map(|field| format!("tupleElement(event, {field})")))
         .collect::<Vec<_>>()
@@ -1178,13 +1177,10 @@ fn strict_chain_sql(
             .join(", ")
     );
     let events = format!(
-        "arrayPushBack(arrayMap(event -> tuple({tail}), arraySort(row -> tupleElement(row, 1), groupArray(tuple(ordinal, step_ts, {flags}{held}{dimension}{exclusions})))), tuple(toUInt64(0), toUInt64(0), CAST([] AS Array(UInt8)){held_tail}{dimension_tail}{exclusion_tail}))",
+        "arrayMap(event -> tuple({tail}), arraySort(row -> tupleElement(row, 1), groupArray(tuple(ordinal, step_ts, {flags}{held}{dimension}{exclusions}))))",
         held = if held { ", if(held IS NULL, '', held)" } else { "" },
         dimension = if event_breakdown { ", raw_dim" } else { "" },
         exclusions = exclusion_columns(exclusions),
-        held_tail = if held { ", ''" } else { "" },
-        dimension_tail = if event_breakdown { ", ''" } else { "" },
-        exclusion_tail = exclusion_tail(exclusions),
     );
     let grouped = format!(
         "SELECT person, {events} AS events\nFROM (\nSELECT *, row_number() OVER (PARTITION BY person ORDER BY step_ts, step_idx, uuid) AS ordinal\nFROM (\n{scan}\n)\n)\nGROUP BY person"
@@ -1194,20 +1190,20 @@ fn strict_chain_sql(
     );
     let mut outputs = vec![
         "person".to_owned(),
-        "tupleElement(chain, 7) AS level".to_owned(),
+        "tupleElement(chain, 6) AS level".to_owned(),
         format!(
-            "arrayResize(tupleElement(chain, 9), {count}, toUInt64(0)) AS step_at"
+            "arrayResize(tupleElement(chain, 8), {count}, toUInt64(0)) AS step_at"
         ),
-        "tupleElement(chain, 8) AS entry_ts".to_owned(),
+        "tupleElement(chain, 7) AS entry_ts".to_owned(),
     ];
     if held {
         outputs.push(format!(
-            "arrayResize(arrayMap(value -> if(value = '', CAST(NULL AS Nullable(String)), value), tupleElement(chain, 10)), {count}, CAST(NULL AS Nullable(String))) AS hold_at"
+            "arrayResize(arrayMap(value -> if(value = '', CAST(NULL AS Nullable(String)), value), tupleElement(chain, 9)), {count}, CAST(NULL AS Nullable(String))) AS hold_at"
         ));
     }
     if event_breakdown {
         outputs.push(
-            "tupleElement(chain, 11) AS entry_dim".to_owned(),
+            "tupleElement(chain, 10) AS entry_dim".to_owned(),
         );
     }
     if !exclusions.is_empty() {
@@ -1225,79 +1221,82 @@ fn exclusion_columns(exclusions: &[ExclusionQuery]) -> String {
         .collect()
 }
 
-fn exclusion_tail(exclusions: &[ExclusionQuery]) -> String {
-    (0..exclusions.len()).map(|_| ", 0").collect()
-}
-
-/// Open chains are parallel arrays. A chain at level `k` that ends on ordinal
-/// `t` entered at ordinal `t - k + 1`, so two live chains cannot share a
-/// level: the later one would have started inside the earlier one and the
-/// earlier one would already have been dropped. An event advances every chain
-/// it follows immediately, inside that chain's window, whose next step flag
-/// is set. Each advanced chain now ends at this event and fills one position
-/// of its own attempt; the same event can advance several attempts. A chain
-/// this event does not advance is dropped, because exact contiguity means no
-/// later event can follow it. An unused step-1 match also opens a new
-/// level-1 chain. The kept chain is the farthest level and, on a tie, the
-/// earliest entry.
-fn strict_level_transition(steps: usize, held: bool, event_breakdown: bool) -> String {
-    let ordinal = "tupleElement(event, 1)";
-    let ts = "tupleElement(event, 2)";
-    let flags = "tupleElement(event, 3)";
+/// Slot `k` of the fold holds the attempt whose last `k` canonical events
+/// match steps `1..=k`; it is live exactly when its `levels` entry is `k`.
+/// The slot's entry second, matched seconds, held values and entry dimension
+/// are carried so a completed attempt can become the winner without
+/// reconstructing it. All live slots end on the event just seen, so the next
+/// event continues a slot with no ordinal comparison: exact contiguity is
+/// the slot construction itself. One event fills one position of each
+/// attempt; it can advance several attempts and also open a new entry.
+fn strict_chain_transition(steps: usize, held: bool, event_breakdown: bool) -> String {
+    let ts = "tupleElement(event, 1)";
+    let flags = "tupleElement(event, 2)";
     let held_expr = if held {
-        "CAST(tupleElement(event, 4) AS String)".to_owned()
+        "CAST(tupleElement(event, 3) AS String)".to_owned()
     } else {
         "''".to_owned()
     };
     let dimension_expr = if event_breakdown {
-        let field = 4 + usize::from(held);
-        format!("tupleElement(event, {field})")
+        let field = 3 + usize::from(held);
+        format!("CAST(tupleElement(event, {field}) AS String)")
     } else {
         "''".to_owned()
     };
-    // `at` is the index of the earliest chain this event follows immediately,
-    // inside its window, with the next step's flag set. A finished chain and
-    // one whose window has passed cannot match. The predicate is bound once:
-    // repeating it in every column made a four-step statement exceed
-    // ClickHouse's parser width.
+    let next = steps + 1;
+    // A live slot at level `k - 1` has `k - 1` matched seconds and an entry
+    // window anchored at its first one. The event advances it when it matches
+    // step `k` and its whole second is inside that window.
     let advance = format!(
-        "arrayFirstIndex(i -> arrayElement(state.1, i) < toUInt16({steps}) AND arrayElement({flags}, toUInt32(arrayElement(state.1, i) + 1)) = 1 AND arrayElement(state.2, i) + 1 = {ordinal} AND {ts} < arrayElement(state.3, i) + {{funnel_window:UInt64}} + 1, range(1, length(state.1) + 1))"
+        "arrayMap(k -> if(k > 1 AND arrayElement(state.1, k - 1) = k - 1 AND arrayElement({flags}, k) = 1 AND {ts} < arrayElement(state.2, k - 1) + {{funnel_window:UInt64}} + 1, toUInt8(1), toUInt8(0)), range(1, {next}))"
     );
-    let entry_flag = format!("arrayElement({flags}, 1) = 1");
-    // The level the new chain reaches, and the entry second it starts from.
-    // A step-1 match that extended nothing opens a new entry.
-    let step = "if(at > 0, toUInt16(arrayElement(state.1, at) + 1), toUInt16(1))";
-    let start = format!("if(at > 0, arrayElement(state.3, at), {ts})");
-    // The new chain, built once: it extends the chain it follows immediately
-    // or opens an entry. One event fills one position.
-    let grown = format!(
-        "tuple(arrayPushBack(state.1, {step}), arrayPushBack(state.2, {ordinal}), arrayPushBack(state.3, {start}), arrayPushBack(state.4, if(at > 0, arrayPushBack(arrayElement(state.4, at), {ts}), [{ts}])), arrayPushBack(state.5, if(at > 0, arrayPushBack(arrayElement(state.5, at), {held_expr}), [{held_expr}])), arrayPushBack(state.6, if(at > 0, arrayElement(state.6, at), {dimension_expr})), {step}, {start}, if(at > 0, arrayPushBack(arrayElement(state.4, at), {ts}), [{ts}]), if(at > 0, arrayPushBack(arrayElement(state.5, at), {held_expr}), [{held_expr}]), if(at > 0, arrayElement(state.6, at), {dimension_expr}))"
+    // The new slots in one pass: the entry slot from a step-1 match, every
+    // other slot from the slot one level below. `[ts]` is the entry's first
+    // matched second; the appended values continue the attempt.
+    let levels = format!(
+        "arrayMap(k -> if(k = 1, toUInt16(arrayElement({flags}, 1)), if(arrayElement(adv, k) = 1, toUInt16(k), toUInt16(0))), range(1, {next}))"
     );
-    // The stored winner is replaced when the new chain reaches farther, or
-    // reaches the same level from an earlier entry. An event that advances
-    // nothing keeps the previous winner.
-    let wins = "tupleElement(grown, 7) > state.7 OR (tupleElement(grown, 7) = state.7 AND tupleElement(grown, 8) < state.8)";
+    let entries = format!(
+        "arrayMap(k -> if(k = 1, {ts}, if(arrayElement(adv, k) = 1, arrayElement(state.2, k - 1), toUInt64(0))), range(1, {next}))"
+    );
+    let seconds = format!(
+        "arrayMap(k -> if(k = 1, [{ts}], if(arrayElement(adv, k) = 1, arrayPushBack(arrayElement(state.3, k - 1), {ts}), CAST([] AS Array(UInt64)))), range(1, {next}))"
+    );
+    let helds = format!(
+        "arrayMap(k -> if(k = 1, [{held_expr}], if(arrayElement(adv, k) = 1, arrayPushBack(arrayElement(state.4, k - 1), {held_expr}), CAST([] AS Array(String)))), range(1, {next}))"
+    );
+    let dims = format!(
+        "arrayMap(k -> if(k = 1, {dimension_expr}, if(arrayElement(adv, k) = 1, arrayElement(state.5, k - 1), '')), range(1, {next}))"
+    );
+    let live = format!("tuple({levels}, {entries}, {seconds}, {helds}, {dims})");
+    // The event's best new attempt is its farthest live slot. It replaces the
+    // stored winner when it reaches farther, or the same level from an
+    // earlier entry (canonical order breaks an equal-second tie).
+    let level = "arrayMax(live.1)";
+    let entry = format!("arrayElement(live.2, {level})");
+    let wins = format!(
+        "{level} > state.6 OR ({level} = state.6 AND {level} > 0 AND {entry} < state.7)"
+    );
     let kept = format!(
-        "tuple(tupleElement(grown, 1), tupleElement(grown, 2), tupleElement(grown, 3), tupleElement(grown, 4), tupleElement(grown, 5), tupleElement(grown, 6), if({wins}, tupleElement(grown, 7), state.7), if({wins}, tupleElement(grown, 8), state.8), if({wins}, tupleElement(grown, 9), state.9), CAST(if({wins}, tupleElement(grown, 10), state.10) AS Array(String)), if({wins}, tupleElement(grown, 11), state.11))"
+        "tuple(live.1, live.2, live.3, live.4, live.5, if({wins}, {level}, state.6), if({wins}, {entry}, state.7), if({wins}, arrayElement(live.3, {level}), state.8), if({wins}, arrayElement(live.4, {level}), state.9), if({wins}, arrayElement(live.5, {level}), state.10))"
     );
-    // ClickHouse has no immediately-invoked lambda: `at` and `grown` are each
+    // ClickHouse has no immediately-invoked lambda: `adv` and `live` are each
     // bound by mapping a one-element array, which evaluates the expression
     // once and keeps it out of every column that reads it.
-    let merged = format!("arrayElement(arrayMap(grown -> {kept}, [{grown}]), 1)");
-    let body = format!("if(at = 0 AND NOT ({entry_flag}), state, {merged})");
-    format!("if(length({flags}) = 0 AND length(state.1) = 0, state, arrayElement(arrayMap(at -> {body}, [{advance}]), 1))")
+    format!("arrayElement(arrayMap(adv -> arrayElement(arrayMap(live -> {kept}, [{live}]), 1), [{advance}]), 1)")
 }
 
 /// Exclusion bits of the winning chain. Bit `after` is set when an exclusion
 /// event of that gap is strictly between the chain's matched seconds. The
-/// event tuple's exclusion flags begin after the optional held value and
-/// dimension, and the sentinel row carries zeros, so it never sets a bit.
+/// event tuple's exclusion flags begin after the whole second, the step
+/// flags and the optional held value and dimension; a gap whose steps share
+/// a second is empty.
 fn strict_exclusion_mask(
     exclusions: &[ExclusionQuery],
     held: bool,
     event_breakdown: bool,
 ) -> String {
-    let base = 3 + usize::from(held) + usize::from(event_breakdown);
+    let base = 2 + usize::from(held) + usize::from(event_breakdown);
     exclusions
         .iter()
         .enumerate()
@@ -1306,7 +1305,7 @@ fn strict_exclusion_mask(
             let next = after + 1;
             let field = base + index + 1;
             format!(
-                "bitOr({mask}, if(tupleElement(chain, 7) > {reached} AND arrayExists(event -> tupleElement(event, {field}) != 0 AND tupleElement(event, 2) > arrayElement(tupleElement(chain, 9), {left}) AND tupleElement(event, 2) < arrayElement(tupleElement(chain, 9), {right}), events), toUInt64({bit}), toUInt64(0)))",
+                "bitOr({mask}, if(tupleElement(chain, 6) > {reached} AND arrayExists(event -> tupleElement(event, {field}) != 0 AND tupleElement(event, 1) > arrayElement(tupleElement(chain, 8), {left}) AND tupleElement(event, 1) < arrayElement(tupleElement(chain, 8), {right}), events), toUInt64({bit}), toUInt64(0)))",
                 reached = after + 1,
                 left = after + 1,
                 right = next + 1,
