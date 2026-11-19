@@ -88,7 +88,11 @@ fn golden(name: &str, actual: &str) {
         .join("tests/golden")
         .join(name);
     if std::env::var_os("UPDATE_GOLDEN").is_some() {
-        std::fs::write(&path, format!("{actual}\n")).unwrap();
+        let out = std::env::var("GOLDEN_OUT")
+            .ok()
+            .filter(|_| name == "funnels-strict.sql")
+            .unwrap_or_else(|| path.display().to_string());
+        std::fs::write(&out, format!("{actual}\n")).unwrap();
         return;
     }
     let expected = std::fs::read_to_string(&path).unwrap_or_default();
