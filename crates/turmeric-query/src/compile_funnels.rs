@@ -1254,39 +1254,43 @@ fn strict_level_transition(steps: usize, held: bool, event_breakdown: bool) -> S
     } else {
         "''".to_owned()
     };
-    // One predicate decides every column. It is true for a chain this event
-    // follows immediately, inside its window, when the next step's flag is
-    // set and the chain is not finished. `arrayFilter` then drops every other
-    // chain: exact contiguity means it can never advance again. The same
-    // predicate also finds the winner, so the statement stays one expression.
-    let follows = format!(
-        "arrayElement(state.1, i) < toUInt16({steps}) AND arrayElement({flags}, toUInt32(arrayElement(state.1, i) + 1)) = 1 AND arrayElement(state.2, i) + 1 = {ordinal} AND {ts} < arrayElement(state.3, i) + {{funnel_window:UInt64}} + 1"
+    // `moved` is every chain index this event follows immediately, inside its
+    // window, with the next step's flag set. Filtering indexes, not values,
+    // keeps the predicate's `i` a scalar. A finished chain and one whose
+    // window has passed cannot match, and a chain this event does not advance
+    // is absent, so it is dropped.
+    let moved = format!(
+        "arrayFilter(i -> arrayElement(state.1, i) < toUInt16({steps}) AND arrayElement({flags}, toUInt32(arrayElement(state.1, i) + 1)) = 1 AND arrayElement(state.2, i) + 1 = {ordinal} AND {ts} < arrayElement(state.3, i) + {{funnel_window:UInt64}} + 1, range(1, length(state.1) + 1))"
     );
     let entry_flag = format!("arrayElement({flags}, 1) = 1");
+    // Advanced chains come first. A step-1 match that advanced no chain opens
+    // a new entry; a zero level marks that unused slot so every column drops
+    // the same one.
     let fresh = format!(
-        "{entry_flag} AND NOT arrayExists(i -> arrayElement(state.1, i) = 1 AND {follows}, range(1, length(state.1) + 1))"
+        "{entry_flag} AND NOT arrayExists(i -> arrayElement(state.1, i) = 1, {moved})"
     );
-    let keep = |body: String| format!("arrayFilter(i -> {follows}, {body})");
-    let levels = keep(format!(
-        "arrayPushBack(arrayMap(i -> arrayElement(state.1, i) + 1, range(1, length(state.1) + 1)), if({fresh}, toUInt16(1), toUInt16(0)))"
+    let slots = format!(
+        "arrayPushBack(arrayMap(i -> arrayElement(state.1, i) + 1, {moved}), if({fresh}, toUInt16(1), toUInt16(0)))"
+    );
+    let column = |body: String| format!("arrayFilter((value, level) -> level > 0, {body}, {slots})");
+    let levels = format!("arrayFilter(level -> level > 0, {slots})");
+    let ends = column(format!(
+        "arrayPushBack(arrayMap(_ -> {ordinal}, {moved}), if({fresh}, {ordinal}, toUInt64(0)))"
     ));
-    let ends = keep(format!(
-        "arrayPushBack(arrayResize(CAST([] AS Array(UInt64)), length(state.1), {ordinal}), if({fresh}, {ordinal}, toUInt64(0)))"
+    let entries = column(format!(
+        "arrayPushBack(arrayMap(i -> arrayElement(state.3, i), {moved}), if({fresh}, {ts}, toUInt64(0)))"
     ));
-    let entries = keep(format!(
-        "arrayPushBack(state.3, if({fresh}, {ts}, toUInt64(0)))"
-    ));
-    let seconds = keep(format!(
-        "arrayPushBack(arrayMap(i -> arrayPushBack(arrayElement(state.4, i), {ts}), range(1, length(state.1) + 1)), if({fresh}, [{ts}], CAST([] AS Array(UInt64))))"
+    let seconds = column(format!(
+        "arrayPushBack(arrayMap(i -> arrayPushBack(arrayElement(state.4, i), {ts}), {moved}), if({fresh}, [{ts}], CAST([] AS Array(UInt64))))"
     ));
     let held_chains = format!(
         "CAST({kept} AS Array(Array(String)))",
-        kept = keep(format!(
-            "arrayPushBack(arrayMap(i -> arrayPushBack(arrayElement(state.5, i), {held_expr}), range(1, length(state.1) + 1)), if({fresh}, [{held_expr}], CAST([] AS Array(String))))"
+        kept = column(format!(
+            "arrayPushBack(arrayMap(i -> arrayPushBack(arrayElement(state.5, i), {held_expr}), {moved}), if({fresh}, [{held_expr}], CAST([] AS Array(String))))"
         )),
     );
-    let dimensions = keep(format!(
-        "arrayPushBack(state.6, if({fresh}, {dimension_expr}, ''))"
+    let dimensions = column(format!(
+        "arrayPushBack(arrayMap(i -> arrayElement(state.6, i), {moved}), if({fresh}, {dimension_expr}, ''))"
     ));
     // The first produced chain that beats the stored winner wins: farthest
     // level, then earliest entry. No match keeps the previous winner.
