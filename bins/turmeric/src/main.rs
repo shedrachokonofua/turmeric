@@ -524,16 +524,19 @@ async fn clickhouse_sync(
     let mut failures = Vec::new();
     let mut restricted_total = 0usize;
     for project in &selected {
+        let mut state = DocumentState {
+            manifest,
+            document: &mut document,
+            before: &mut before,
+            wrote: &mut wrote,
+        };
         match sync_project(
             &client,
             &config.clickhouse.url,
             control,
             project,
             replace,
-            manifest,
-            &mut document,
-            &mut before,
-            &mut wrote,
+            &mut state,
         )
         .await
         {
@@ -622,6 +625,14 @@ async fn clickhouse_sync(
     Ok(())
 }
 
+/// The mounted document and the bytes last written to it.
+struct DocumentState<'a> {
+    manifest: Option<&'a Path>,
+    document: &'a mut ReaderManifest,
+    before: &'a mut Option<Vec<u8>>,
+    wrote: &'a mut bool,
+}
+
 /// Writes the merged document when it changed, remembering the bytes so the
 /// next project does not rewrite an identical mount.
 fn publish_document(
@@ -701,11 +712,18 @@ async fn sync_project(
     control: &Control,
     project: &Project,
     replace: bool,
-    manifest: Option<&Path>,
-    document: &mut ReaderManifest,
-    before: &mut Option<Vec<u8>>,
-    wrote: &mut bool,
+    state: &mut DocumentState<'_>,
 ) -> Result<usize> {
+    let DocumentState {
+        manifest,
+        document,
+        before,
+        wrote,
+    } = state;
+    let manifest = *manifest;
+    let document = &mut **document;
+    let before = &mut **before;
+    let wrote = &mut **wrote;
     let published = manifest.is_some();
     let contexts = control
         .project_access_contexts(project.id)
@@ -876,22 +894,22 @@ async fn sync_project(
         for descriptor in &descriptors {
             document.set_restricted(descriptor, &password)?;
             keep.insert(descriptor.authority_id.clone());
-            if manifest.is_none() {
-                if let Some(credentials) = &new_credentials {
-                    println!("restricted_ch_project_id={}", project.ch_project_id);
-                    println!("restricted_authority_id={}", descriptor.authority_id);
-                    println!(
-                        "restricted_authority_revision={}",
-                        descriptor.authority_revision
-                    );
-                    println!(
-                        "restricted_restriction_digest={}",
-                        descriptor.restriction_digest
-                    );
-                    println!("restricted_schema_revision={}", descriptor.schema_revision);
-                    println!("restricted_user={}", credentials.user);
-                    println!("restricted_password={}", credentials.password);
-                }
+            if manifest.is_none()
+                && let Some(credentials) = &new_credentials
+            {
+                println!("restricted_ch_project_id={}", project.ch_project_id);
+                println!("restricted_authority_id={}", descriptor.authority_id);
+                println!(
+                    "restricted_authority_revision={}",
+                    descriptor.authority_revision
+                );
+                println!(
+                    "restricted_restriction_digest={}",
+                    descriptor.restriction_digest
+                );
+                println!("restricted_schema_revision={}", descriptor.schema_revision);
+                println!("restricted_user={}", credentials.user);
+                println!("restricted_password={}", credentials.password);
             }
         }
         if let Some(path) = manifest {
