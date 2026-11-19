@@ -745,54 +745,53 @@ async fn sync_project(
     let project_password = document
         .project_password(&project.ch_project_id)
         .map(str::to_owned);
-    let project_credentials = if replace {
-        document.ensure_room_for_project(&project.ch_project_id)?;
-        Some(
-            ensure_project(admin, project)
-                .await
-                .with_context(|| format!("rotating project {}", project.ch_project_id))?,
-        )
-    } else if let Some(password) = project_password {
-        match ensure_project_once(admin, project)
-            .await
-            .with_context(|| format!("provisioning project {}", project.ch_project_id))?
-        {
-            // The document carried an entry whose native user was missing.
-            Some(credentials) => Some(credentials),
-            None => {
-                let credentials = Credentials {
-                    user: user_name(&project.ch_project_id)?,
-                    password,
-                };
-                if published && credential_rejected(ch_url, &credentials).await? {
-                    document.ensure_room_for_project(&project.ch_project_id)?;
-                    Some(
-                        ensure_project(admin, project).await.with_context(|| {
-                            format!("rotating project {}", project.ch_project_id)
-                        })?,
-                    )
-                } else {
-                    None
-                }
-            }
-        }
-    } else {
-        if published {
+    let project_credentials =
+        if replace {
             document.ensure_room_for_project(&project.ch_project_id)?;
-        }
-        match ensure_project_once(admin, project)
-            .await
-            .with_context(|| format!("provisioning project {}", project.ch_project_id))?
-        {
-            Some(credentials) => Some(credentials),
-            None if published => Some(
+            Some(
                 ensure_project(admin, project)
                     .await
                     .with_context(|| format!("rotating project {}", project.ch_project_id))?,
-            ),
-            None => None,
-        }
-    };
+            )
+        } else if let Some(password) = project_password {
+            match ensure_project_once(admin, project)
+                .await
+                .with_context(|| format!("provisioning project {}", project.ch_project_id))?
+            {
+                // The document carried an entry whose native user was missing.
+                Some(credentials) => Some(credentials),
+                None => {
+                    let credentials = Credentials {
+                        user: user_name(&project.ch_project_id)?,
+                        password,
+                    };
+                    if published && credential_rejected(ch_url, &credentials).await? {
+                        document.ensure_room_for_project(&project.ch_project_id)?;
+                        Some(ensure_project(admin, project).await.with_context(|| {
+                            format!("rotating project {}", project.ch_project_id)
+                        })?)
+                    } else {
+                        None
+                    }
+                }
+            }
+        } else {
+            if published {
+                document.ensure_room_for_project(&project.ch_project_id)?;
+            }
+            match ensure_project_once(admin, project)
+                .await
+                .with_context(|| format!("provisioning project {}", project.ch_project_id))?
+            {
+                Some(credentials) => Some(credentials),
+                None if published => Some(
+                    ensure_project(admin, project)
+                        .await
+                        .with_context(|| format!("rotating project {}", project.ch_project_id))?,
+                ),
+                None => None,
+            }
+        };
     if let Some(credentials) = &project_credentials {
         document.set_project(&project.ch_project_id, &credentials.password)?;
         if manifest.is_none() {
@@ -821,11 +820,7 @@ async fn sync_project(
             // prechecked only proved readiness before the password changed.
             let descriptors =
                 ready_restricted_descriptors(admin, project, &surface, &accesses).await?;
-            (
-                descriptors,
-                credentials.password.clone(),
-                Some(credentials),
-            )
+            (descriptors, credentials.password.clone(), Some(credentials))
         } else {
             let existing = document
                 .restricted_password_for_surface(&project.ch_project_id, &surface)
@@ -837,11 +832,7 @@ async fn sync_project(
                 Some(credentials) => {
                     let descriptors =
                         ready_restricted_descriptors(admin, project, &surface, &accesses).await?;
-                    (
-                        descriptors,
-                        credentials.password.clone(),
-                        Some(credentials),
-                    )
+                    (descriptors, credentials.password.clone(), Some(credentials))
                 }
                 None => {
                     let rejected = match existing.as_deref() {
@@ -867,11 +858,7 @@ async fn sync_project(
                             .with_context(|| {
                                 format!("rotating restricted surface {surface}")
                             })?;
-                        (
-                            descriptors,
-                            credentials.password.clone(),
-                            Some(credentials),
-                        )
+                        (descriptors, credentials.password.clone(), Some(credentials))
                     } else if let Some(password) = existing {
                         let descriptors =
                             ready_restricted_descriptors(admin, project, &surface, &accesses)

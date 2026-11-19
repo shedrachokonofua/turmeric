@@ -551,10 +551,7 @@ impl ReaderManifest {
     /// be published, without mutating this manifest or minting a credential.
     pub fn ensure_room_for_project(&self, ch_project_id: &str) -> Result<()> {
         let mut trial = self.duplicate();
-        trial.set_project(
-            ch_project_id,
-            &"x".repeat(crate::GENERATED_PASSWORD_BYTES),
-        )?;
+        trial.set_project(ch_project_id, &"x".repeat(crate::GENERATED_PASSWORD_BYTES))?;
         trial.to_bytes().map(|_| ())
     }
 
@@ -562,10 +559,7 @@ impl ReaderManifest {
     /// password can still fit the document, without mutating this manifest or
     /// minting a credential. The check is cumulative: several authorities of
     /// one surface must fit together, not one at a time.
-    pub fn ensure_room_for_restricted(
-        &self,
-        descriptors: &[RestrictedDescriptor],
-    ) -> Result<()> {
+    pub fn ensure_room_for_restricted(&self, descriptors: &[RestrictedDescriptor]) -> Result<()> {
         let mut trial = self.duplicate();
         let password = "x".repeat(crate::GENERATED_PASSWORD_BYTES);
         for descriptor in descriptors {
@@ -1149,8 +1143,8 @@ impl ReadCapability {
     /// malforming the mount is observed here even by a client issued before
     /// the change. The error contains no password or path.
     pub fn check(&self, access: &EffectiveAccess) -> Result<()> {
-        self.store.lookup(|manifest| {
-            match (&self.descriptor, &access.scope) {
+        self.store
+            .lookup(|manifest| match (&self.descriptor, &access.scope) {
                 (None, EffectiveScope::Unrestricted) => {
                     if self.project_id.is_some_and(|id| id != access.project_id) {
                         return Err(Error::Readers(
@@ -1164,7 +1158,8 @@ impl ReadCapability {
                     };
                     if digest_bytes(entry.password.as_bytes()) != self.credential {
                         return Err(Error::Readers(
-                            "reader credential was replaced; the in-flight read must restart".into(),
+                            "reader credential was replaced; the in-flight read must restart"
+                                .into(),
                         ));
                     }
                     Ok(())
@@ -1192,8 +1187,7 @@ impl ReadCapability {
                 _ => Err(Error::Readers(
                     "read capability does not match the effective access context".into(),
                 )),
-            }
-        })
+            })
     }
 
     /// Refuses this capability when the mounted document no longer carries it.
@@ -1499,7 +1493,9 @@ mod tests {
             .set_restricted(&descriptor, "restricted-secret-2")
             .unwrap();
         replaced.write(&path).unwrap();
-        restricted.check(&access).expect_err("restricted replacement");
+        restricted
+            .check(&access)
+            .expect_err("restricted replacement");
         other.check_current().expect("unrelated rewrite again");
 
         let mut project_rewritten = ReaderManifest::empty();
@@ -1521,9 +1517,7 @@ mod tests {
             scope: EffectiveScope::Unrestricted,
             policies: Vec::new(),
         };
-        let old_project = factory
-            .capability(&project, &unrestricted, None)
-            .unwrap();
+        let old_project = factory.capability(&project, &unrestricted, None).unwrap();
         let mut changed_again = ReaderManifest::empty();
         changed_again
             .set_project("acme-web", "project-secret-3")
