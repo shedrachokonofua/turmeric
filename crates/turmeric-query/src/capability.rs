@@ -122,6 +122,7 @@ pub(crate) struct ReadPlan<'a> {
     events: String,
     /// The capability's canonical identity source, validated and qualified
     /// once when the plan is built.
+    identity: String,
     materialized: bool,
     restrictions: Option<&'a Restrictions>,
 }
