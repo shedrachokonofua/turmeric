@@ -106,7 +106,7 @@ fn from_is_guarded(rest: &str) -> bool {
         .chars()
         .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
         .collect();
-    if name == "e" {
+    if matches!(name.as_str(), "e" | "w" | "w2" | "chain") {
         return true;
     }
     let Some(digits) = name.strip_prefix('l') else {
