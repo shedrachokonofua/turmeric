@@ -21,7 +21,7 @@ const DEFAULT_LIMIT: usize = 100;
 /// S3's `max-keys` ceiling; a request never asks for more than one page.
 const MAX_LIMIT: usize = 1000;
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 pub struct MapEntry {
     path: String,
     size: u64,
@@ -42,6 +42,7 @@ struct MapsPage {
 /// A continuation for one authenticated release prefix. The prefix digest is
 /// checked on every page, so a cursor minted for another project or release
 /// cannot be replayed against this one.
+#[derive(Debug)]
 struct Cursor {
     prefix_digest: [u8; 32],
     token: String,
@@ -196,7 +197,7 @@ pub async fn list(
 }
 
 fn parse_limit(raw: Option<u32>) -> Result<usize, Problem> {
-    let limit = raw.map(usize::from).unwrap_or(DEFAULT_LIMIT);
+    let limit = raw.map(|limit| limit as usize).unwrap_or(DEFAULT_LIMIT);
     if (1..=MAX_LIMIT).contains(&limit) {
         Ok(limit)
     } else {
