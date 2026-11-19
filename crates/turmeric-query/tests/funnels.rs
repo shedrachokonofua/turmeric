@@ -95,6 +95,23 @@ fn golden(name: &str, actual: &str) {
     assert_eq!(actual, expected.trim_end(), "{name}");
 }
 
+
+/// A FROM operand is safe when it is a subquery, the single guarded project
+/// leaf, or one of the compiler's internal CTE names (`e`, `lN`, `lNa`).
+fn from_is_guarded(rest: &str) -> bool {
+    if rest.starts_with('(') || rest.starts_with("turmeric.events WHERE project_id") {
+        return true;
+    }
+    let name = rest.split_whitespace().next().unwrap_or_default();
+    if name == "e" {
+        return true;
+    }
+    let Some(digits) = name.strip_prefix('l') else {
+        return false;
+    };
+    let digits = digits.strip_suffix('a').unwrap_or(digits);
+    !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit())
+}
 #[test]
 fn golden_order_modes() {
     let ordered = compile(&main_funnel("ordered"), context("project-a")).unwrap();
@@ -129,10 +146,7 @@ fn structural_project_guards() {
         // subquery; no raw table source can appear.
         for (offset, _) in sql.match_indices("FROM ") {
             let rest = &sql[offset + "FROM ".len()..];
-            assert!(
-                rest.starts_with('(') || rest.starts_with("turmeric.events WHERE project_id"),
-                "{sql}"
-            );
+            assert!(from_is_guarded(rest), "{sql}");
         }
     }
 }
@@ -1199,10 +1213,7 @@ async fn real_clickhouse_funnel_exclusions_all_modes() {
         );
         for (offset, _) in sql.match_indices("FROM ") {
             let rest = &sql[offset + "FROM ".len()..];
-            assert!(
-                rest.starts_with('(') || rest.starts_with("turmeric.events WHERE project_id"),
-                "{order}: {sql}"
-            );
+            assert!(from_is_guarded(rest), "{order}: {sql}");
         }
     }
 }
