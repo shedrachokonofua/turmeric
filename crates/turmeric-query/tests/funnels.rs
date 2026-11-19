@@ -3102,20 +3102,21 @@ async fn real_clickhouse_ordered_repeated_and_overlapping_steps() {
             json!({"time_to_convert": true}),
         )
     };
-    // A later entry converts from its own window after the first expires.
+    // Every edges person converts: later entries open their own window after
+    // the first expires, including the ones that also filled an older chain.
     let boundary = run(&timed(&["A", "B"]), &edges, &edges_reader).await;
-    assert_eq!(persons(&boundary), [2, 2]);
+    assert_eq!(persons(&boundary), [4, 4]);
     assert_eq!(boundary.steps[1].conversion_rate, Some(1.0));
     assert_eq!(boundary.steps[1].drop_off, 0);
-    // late_entry takes 35 seconds from its second A; retry takes 10.
-    close(boundary.steps[1].average_time_seconds, 22.5);
-    close(boundary.steps[1].median_time_seconds, 22.5);
+    // Conversions take 35, 30, 10 and 5 seconds from their entries.
+    close(boundary.steps[1].average_time_seconds, 20.0);
+    close(boundary.steps[1].median_time_seconds, 20.0);
 
     // The failed first attempt at a repeated B does not consume the retry.
     let retried = run(&timed(&["A", "B", "B"]), &edges, &edges_reader).await;
-    assert_eq!(persons(&retried), [2, 2, 1]);
-    assert_eq!(retried.steps[2].conversion_rate, Some(0.5));
-    assert_eq!(retried.steps[2].drop_off, 1);
+    assert_eq!(persons(&retried), [4, 4, 1]);
+    assert_eq!(retried.steps[2].conversion_rate, Some(0.25));
+    assert_eq!(retried.steps[2].drop_off, 3);
     close(retried.steps[2].average_time_seconds, 20.0);
     close(retried.steps[2].median_time_seconds, 20.0);
 
