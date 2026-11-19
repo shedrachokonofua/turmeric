@@ -1274,7 +1274,7 @@ fn strict_level_transition(steps: usize, held: bool, event_breakdown: bool) -> S
         "{entry_flag} AND NOT arrayExists(i -> arrayElement(state.1, i) = 1, {moved})"
     );
     let slots = format!(
-        "arrayPushBack(arrayMap(i -> arrayElement(state.1, i) + 1, {moved}), if({fresh}, toUInt16(1), toUInt16(0)))"
+        "arrayPushBack(arrayMap(i -> toUInt16(arrayElement(state.1, i) + 1), {moved}), if({fresh}, toUInt16(1), toUInt16(0)))"
     );
     let column = |body: String| format!("arrayFilter((value, level) -> level > 0, {body}, {slots})");
     let levels = format!("arrayFilter(level -> level > 0, {slots})");
@@ -1301,7 +1301,7 @@ fn strict_level_transition(steps: usize, held: bool, event_breakdown: bool) -> S
     // already in the state, so it does not repeat the rebuilt columns. A
     // fresh entry is level 1 and wins only when nothing farther is stored.
     let chosen = format!(
-        "arrayFirstIndex(i -> (arrayElement(state.1, arrayElement({moved}, i)) + 1) > if(state.7 = 0, toUInt16(0), arrayElement(state.1, state.7)) OR ((arrayElement(state.1, arrayElement({moved}, i)) + 1) = if(state.7 = 0, toUInt16(0), arrayElement(state.1, state.7)) AND arrayElement(state.3, arrayElement({moved}, i)) < if(state.7 = 0, toUInt64(18446744073709551615), arrayElement(state.3, state.7))), range(1, length({moved}) + 1))"
+        "arrayFirstIndex(i -> toUInt16(arrayElement(state.1, arrayElement({moved}, i)) + 1) > if(state.7 = 0, toUInt16(0), arrayElement(state.1, state.7)) OR (toUInt16(arrayElement(state.1, arrayElement({moved}, i)) + 1) = if(state.7 = 0, toUInt16(0), arrayElement(state.1, state.7)) AND arrayElement(state.3, arrayElement({moved}, i)) < if(state.7 = 0, toUInt64(18446744073709551615), arrayElement(state.3, state.7))), range(1, length({moved}) + 1))"
     );
     let fresh_wins = format!(
         "{fresh} AND (toUInt16(1) > if(state.7 = 0, toUInt16(0), arrayElement(state.1, state.7)) OR (if(state.7 = 0, toUInt16(0), arrayElement(state.1, state.7)) = 1 AND {ts} < if(state.7 = 0, toUInt64(18446744073709551615), arrayElement(state.3, state.7))))"
