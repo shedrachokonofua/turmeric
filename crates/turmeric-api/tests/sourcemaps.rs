@@ -363,13 +363,31 @@ async fn minio_listing_pages_the_fixed_release_exactly_once() {
         StatusCode::BAD_REQUEST
     );
 
-    let viewer = viewer_token(&control, org_id, project_id).await;
+    let (member_id, member) =
+        token(&control, org_id, project_id, turmeric_control::Role::Member).await;
+    let (_, viewer) = token(&control, org_id, project_id, turmeric_control::Role::Viewer).await;
     let later = format!("{base}?limit=1000&cursor={first_cursor}");
+    assert_eq!(
+        request(&app, "GET", &later, &member, Body::empty())
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    control
+        .revoke_api_token(org_id, member_id, &turmeric_control::Actor::Platform)
+        .await
+        .unwrap();
+    assert_eq!(
+        request(&app, "GET", &later, &member, Body::empty())
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
     assert_eq!(
         request(&app, "GET", &later, &viewer, Body::empty())
             .await
             .status(),
-        StatusCode::OK
+        StatusCode::FORBIDDEN
     );
     let (_, stranger, _, _, _) = self::app(&foreign, None).await;
     assert_eq!(
@@ -386,24 +404,26 @@ async fn minio_listing_pages_the_fixed_release_exactly_once() {
     storage.delete(&foreign_project).await.unwrap();
 }
 
-async fn viewer_token(
+async fn token(
     control: &turmeric_control::Control,
     org_id: uuid::Uuid,
     project_id: uuid::Uuid,
-) -> String {
-    control
+    role: turmeric_control::Role,
+) -> (uuid::Uuid, String) {
+    let created = control
         .create_api_token(
             turmeric_control::NewApiToken {
                 org: org_id,
                 actor: turmeric_control::Actor::Platform,
                 scopes: vec![turmeric_control::Scope::SourcemapsWrite],
                 project: Some(project_id),
-                min_role: turmeric_control::Role::Viewer,
+                min_role: role,
                 expires_at: None,
             },
             &turmeric_control::Actor::Platform,
         )
         .await
-        .unwrap()
-        .plaintext
+        .unwrap();
+    (created.id, created.plaintext)
 }
+
