@@ -288,12 +288,7 @@ async fn expired_entry_is_reloaded_once_per_batch() {
     let result = run(&mut symbolicator, &mut store, "a", &stack, &mut budget).await;
     assert_eq!(budget.fetches(), 1);
     assert_eq!(budget.parses(), 1);
-    assert!(
-        result
-            .frames
-            .iter()
-            .all(|frame| frame.original.is_some())
-    );
+    assert!(result.frames.iter().all(|frame| frame.original.is_some()));
     assert_eq!(
         symbolicator.cache_bytes(),
         one,
