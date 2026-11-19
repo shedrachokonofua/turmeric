@@ -366,7 +366,7 @@ async fn minio_listing_pages_the_fixed_release_exactly_once() {
             .status(),
         StatusCode::OK
     );
-    let (_, stranger, _, _, _) = app(&foreign, None).await;
+    let (_, stranger, _, _, _) = self::app(&foreign, None).await;
     assert_eq!(
         request(&app, "GET", &later, &stranger, Body::empty())
             .await
