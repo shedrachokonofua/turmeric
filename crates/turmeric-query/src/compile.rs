@@ -1087,23 +1087,21 @@ fn require_visible_inputs(
                 let (Series::Event { math, .. }
                 | Series::VirtualEvent { math, .. }
                 | Series::Action { math, .. }) = series;
-                {
-                    match math {
-                        Math::UniquePersons => identity = true,
-                        Math::UniqueSessions => session = true,
-                        Math::Sum { key }
-                        | Math::Avg { key }
-                        | Math::Min { key }
-                        | Math::Max { key }
-                        | Math::Median { key }
-                        | Math::Percentile { key, .. }
-                        | Math::UniqueProperty { key } => {
-                            if !key.starts_with(crate::resolve::DERIVED_PREFIX) {
-                                event_properties = true;
-                            }
+                match math {
+                    Math::UniquePersons => identity = true,
+                    Math::UniqueSessions => session = true,
+                    Math::Sum { key }
+                    | Math::Avg { key }
+                    | Math::Min { key }
+                    | Math::Max { key }
+                    | Math::Median { key }
+                    | Math::Percentile { key, .. }
+                    | Math::UniqueProperty { key } => {
+                        if !key.starts_with(crate::resolve::DERIVED_PREFIX) {
+                            event_properties = true;
                         }
-                        Math::Total => {}
                     }
+                    Math::Total => {}
                 }
             }
             if let Some(breakdown) = &trends.breakdown {
