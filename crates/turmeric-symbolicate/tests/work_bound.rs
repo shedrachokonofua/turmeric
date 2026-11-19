@@ -256,7 +256,10 @@ async fn spent_batch_keeps_expired_cache_entries() {
     let result = run(&mut symbolicator, &mut store, "a", &stack, &mut second).await;
 
     assert_eq!(second.fetches(), MAX_MAP_FETCHES_PER_BATCH);
-    assert_eq!(result.frames.last().unwrap().reason, Some(Reason::WorkExhausted));
+    assert_eq!(
+        result.frames.last().unwrap().reason,
+        Some(Reason::WorkExhausted)
+    );
     assert_eq!(
         symbolicator.cache_bytes(),
         retained,
