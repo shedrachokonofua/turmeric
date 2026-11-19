@@ -160,7 +160,7 @@ fn structural_project_guards_and_no_raw_values() {
     );
     let compiled = compile_with(&input, context("project-a"), &landing_definitions()).unwrap();
     let sql = compiled.sql();
-    let guarded = "SELECT * FROM turmeric.events WHERE project_id = {project:String}";
+    let guarded = "SELECT *, prop_current_url, prop_pathname, prop_host, prop_event_type FROM turmeric.events WHERE project_id = {project:String}";
     // The page stage reads events once; the person filter reads them again.
     assert_eq!(sql.matches(guarded).count(), 2, "{sql}");
     for (offset, _) in sql.match_indices("FROM ") {
