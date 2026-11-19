@@ -275,6 +275,7 @@ async fn worst_case_batch_at_the_caps() {
             function: "minified".into(),
             // `worst_map` covers generated lines 0..MAX_MAP_TOKENS only.
             line: Some(MAX_MAP_TOKENS as u32 + 1),
+            column: Some(1),
         })
         .collect();
 
