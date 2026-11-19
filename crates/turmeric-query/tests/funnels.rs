@@ -102,7 +102,10 @@ fn from_is_guarded(rest: &str) -> bool {
     if rest.starts_with('(') || rest.starts_with("turmeric.events WHERE project_id") {
         return true;
     }
-    let name = rest.split_whitespace().next().unwrap_or_default();
+    let name: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
     if name == "e" {
         return true;
     }
