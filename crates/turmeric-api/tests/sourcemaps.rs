@@ -364,8 +364,9 @@ async fn minio_listing_pages_the_fixed_release_exactly_once() {
     );
 
     let (member_id, member) =
-        token(&control, org_id, project_id, turmeric_control::Role::Member).await;
-    let (_, viewer) = token(&control, org_id, project_id, turmeric_control::Role::Viewer).await;
+        self::token(&control, org_id, project_id, turmeric_control::Role::Member).await;
+    let (_, viewer) =
+        self::token(&control, org_id, project_id, turmeric_control::Role::Viewer).await;
     let later = format!("{base}?limit=1000&cursor={first_cursor}");
     assert_eq!(
         request(&app, "GET", &later, &member, Body::empty())
