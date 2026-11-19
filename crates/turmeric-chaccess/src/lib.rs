@@ -83,7 +83,7 @@ pub use restricted::{
     SURFACE_PREFIX, deprovision_restricted, deprovision_restricted_descriptor, ensure_restricted,
     ensure_restricted_with_limits, project_quota_name, release_test_materializations,
     restricted_descriptor, restricted_restriction_digest, restricted_surface_name,
-    rotate_restricted,
+    rotate_restricted, rotate_restricted_password,
 };
 
 use base64::Engine as _;
