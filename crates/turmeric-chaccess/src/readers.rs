@@ -1356,32 +1356,37 @@ mod tests {
 
     #[test]
     fn rotation_preflight_refuses_a_full_document_before_a_password_is_lost() {
-        let mut manifest = ReaderManifest::empty();
-        let password = "x".repeat(MAX_PASSWORD_BYTES);
-        let mut index = 0;
-        while manifest
-            .set_project(&format!("p{index}"), &password)
-            .is_ok()
-        {
-            index += 1;
+        let mut count_full = ReaderManifest::empty();
+        for index in 0..MAX_PROJECTS {
+            count_full
+                .set_project(&format!("p{index}"), "secret")
+                .unwrap();
         }
-        assert!(index > 0, "the byte bound must stop a full document");
-        let error = manifest
+        assert!(count_full.ensure_room_for_project("fresh").is_err());
+        // Replacing an existing entry does not grow the project map.
+        count_full
+            .ensure_room_for_project("p0")
+            .expect("replacing an existing entry fits");
+
+        let mut byte_full = ReaderManifest::empty();
+        let password = "x".repeat(MAX_PASSWORD_BYTES);
+        for index in 0..256 {
+            byte_full
+                .set_project(&format!("p{index:03}"), &password)
+                .unwrap();
+        }
+        assert!(byte_full.to_bytes().is_err(), "the document is over its byte limit");
+        let error = byte_full
             .ensure_room_for_project("fresh")
             .expect_err("a new project cannot fit")
             .to_string();
         assert!(error.contains("limit"), "{error}");
         assert!(!error.contains(&password), "{error}");
-        // Replacing an existing entry with a generated password shrinks the
-        // document, so a legitimate rotation is not refused at the byte bound.
-        manifest
-            .ensure_room_for_project("p0")
-            .expect("replacing an existing entry fits");
 
         let project_id = Uuid::new_v4();
         let effective = access(project_id, 3);
         let descriptor = descriptor(project_id, &effective);
-        assert!(manifest.ensure_room_for_restricted(&[descriptor]).is_err());
+        assert!(byte_full.ensure_room_for_restricted(&[descriptor]).is_err());
     }
 
     #[test]
