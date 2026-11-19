@@ -3108,9 +3108,10 @@ async fn real_clickhouse_ordered_repeated_and_overlapping_steps() {
     assert_eq!(persons(&boundary), [4, 4]);
     assert_eq!(boundary.steps[1].conversion_rate, Some(1.0));
     assert_eq!(boundary.steps[1].drop_off, 0);
-    // Conversions take 35, 30, 10 and 5 seconds from their entries.
-    close(boundary.steps[1].average_time_seconds, 20.0);
-    close(boundary.steps[1].median_time_seconds, 20.0);
+    // late_entry takes 35 seconds from its second A, retry and absorbed take
+    // 10 from their latest entries and nested takes 5.
+    close(boundary.steps[1].average_time_seconds, 15.0);
+    close(boundary.steps[1].median_time_seconds, 10.0);
 
     // The failed first attempt at a repeated B does not consume the retry.
     let retried = run(&timed(&["A", "B", "B"]), &edges, &edges_reader).await;
