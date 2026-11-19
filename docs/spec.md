@@ -2013,7 +2013,9 @@ no native surface yet; a native descriptor never weakens or widens it.
   each position comes from the slot one level below on the same event.
   The person keeps the farthest attempt and, on a tie, the attempt with the
   earliest entry in canonical order. A repeated label is a step like any
-  other. `[A, A, B]` against `[A, A, B]` converts on the first three events:
+  other. `[A, B, A, C]` against `[A, B, A, C]` converts on its four events:
+  the second A fills step 3 and also opens a new entry that C does not
+  continue. `[A, A, B]` against `[A, A, B]` converts on the first three events:
   the second A continues the first attempt to step 2 and opens a second
   attempt, and B continues the first attempt to step 3 while the second
   attempt, whose next step is A, is dropped. `[A, A, A, A, B]` against
