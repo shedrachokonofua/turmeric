@@ -1161,11 +1161,7 @@ fn strict_chain_sql(
 ) -> String {
     let count = steps.len();
     let transition = strict_level_transition(count, held, event_breakdown);
-    let empty_seconds = "CAST([] AS Array(Array(UInt64)))";
-    let empty_held = "CAST([] AS Array(Array(String)))";
-    let initial = format!(
-        "tuple(CAST([] AS Array(UInt16)), tuple(toUInt16(0), toUInt64(0), CAST([] AS Array(UInt64)), CAST([] AS Array(String)), ''))"
-    );
+    let initial = "tuple(CAST([] AS Array(UInt16)), tuple(toUInt16(0), toUInt64(0), CAST([] AS Array(UInt64)), CAST([] AS Array(String)), ''))".to_owned();
     // One sentinel after the history closes the last open level. Its flags
     // are empty, so it extends nothing.
     let extra = usize::from(held) + usize::from(event_breakdown) + exclusions.len();
@@ -1277,7 +1273,6 @@ fn strict_level_transition(steps: usize, held: bool, event_breakdown: bool) -> S
     let slots = format!(
         "arrayPushBack(arrayMap(i -> arrayElement(state.1, i) + 1, moved), if({fresh}, toUInt16(1), toUInt16(0)))"
     );
-    let levels = format!("arrayFilter(level -> level > 0, {slots})");
     let column = |body: String| format!("arrayFilter((value, level) -> level > 0, {body}, {slots})");
     let ends = column(format!(
         "arrayPushBack(arrayMap(_ -> {ordinal}, moved), if({fresh}, {ordinal}, toUInt64(0)))"
@@ -1300,9 +1295,7 @@ fn strict_level_transition(steps: usize, held: bool, event_breakdown: bool) -> S
     // The fold returns the open chains and the winner as one tuple. A second
     // statement names that tuple, because a lambda cannot name an argument it
     // has already read. `chain.1` is the open levels and `chain.2` the winner.
-    let step = format!(
-        "tuple(arrayFilter(level -> level > 0, slots), ends, entries, seconds, CAST(held AS Array(Array(String))), dims, if(best > 0, arrayElement(arrayFilter(level -> level > 0, slots), best), state.7), if(best > 0, arrayElement(entries, best), state.8), if(best > 0, arrayElement(seconds, best), state.9), CAST(if(best > 0, arrayElement(held, best), state.10) AS Array(String)), if(best > 0, arrayElement(dims, best), state.11))"
-    );
+    let step = "tuple(arrayFilter(level -> level > 0, slots), ends, entries, seconds, CAST(held AS Array(Array(String))), dims, if(best > 0, arrayElement(arrayFilter(level -> level > 0, slots), best), state.7), if(best > 0, arrayElement(entries, best), state.8), if(best > 0, arrayElement(seconds, best), state.9), CAST(if(best > 0, arrayElement(held, best), state.10) AS Array(String)), if(best > 0, arrayElement(dims, best), state.11))".to_owned();
     format!(
         "if(length({flags}) = 0 AND length(state.1) = 0, tuple(state.1, tuple(state.7, state.8, state.9, state.10, state.11)), ((moved, slots, ends, entries, seconds, held, dims, best) -> {step})({moved}, {slots}, {ends}, {entries}, {seconds}, {held_chains}, {dimensions}, arrayFirstIndex(i -> arrayElement(arrayFilter(level -> level > 0, slots), i) > state.7 OR (arrayElement(arrayFilter(level -> level > 0, slots), i) = state.7 AND arrayElement(arrayFilter(level -> level > 0, slots), i) > 0 AND arrayElement(entries, i) < state.8), range(1, length(arrayFilter(level -> level > 0, slots)) + 1))))"
     )
