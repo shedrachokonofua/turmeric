@@ -642,6 +642,7 @@ async fn a_start_after_the_lease_deadline_is_refused_before_it_registers() {
         .expect("reader");
     let error = compiled
         .execute_measured(&reader, Some(id.as_str()), None, Some(deadline), None)
+        .await
         .expect_err("a start after the deadline is refused");
     assert!(
         turmeric_query::is_lease_expired(&error),
