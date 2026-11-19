@@ -118,7 +118,7 @@ fn structural_project_guards() {
     ] {
         let compiled = compile(&input, context("project-a")).unwrap();
         let sql = compiled.sql();
-        let guarded = "SELECT *, prop_current_url, prop_pathname, prop_host, prop_event_type FROM turmeric.events WHERE project_id = {project:String}";
+        let guarded = "SELECT * FROM turmeric.events WHERE project_id = {project:String}";
         let people_filters = input
             .filters
             .iter()
