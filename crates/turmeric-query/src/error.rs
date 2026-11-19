@@ -131,7 +131,9 @@ impl InsightError {
     fn pointers(&self) -> Vec<&str> {
         match self {
             Self::Json(_) => vec!["/"],
-            Self::Unsupported { .. } | Self::CompileContext { .. } | Self::RestrictedInput { .. } => {
+            Self::Unsupported { .. }
+            | Self::CompileContext { .. }
+            | Self::RestrictedInput { .. } => {
                 vec!["/"]
             }
             Self::Version { .. } => vec!["/version"],

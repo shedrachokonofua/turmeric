@@ -1275,18 +1275,26 @@ pub(crate) fn compile_with_read(
             )
             .map(Compiled::Retention)
         }
-        InsightKind::Stickiness(stickiness) => {
-            compile_stickiness(
-                insight, stickiness, context, identity, definitions, &plan, read,
-            )
-            .map(Compiled::Stickiness)
-        }
-        InsightKind::Lifecycle(lifecycle) => {
-            compile_lifecycle(
-                insight, lifecycle, context, identity, definitions, &plan, read,
-            )
-            .map(Compiled::Lifecycle)
-        }
+        InsightKind::Stickiness(stickiness) => compile_stickiness(
+            insight,
+            stickiness,
+            context,
+            identity,
+            definitions,
+            &plan,
+            read,
+        )
+        .map(Compiled::Stickiness),
+        InsightKind::Lifecycle(lifecycle) => compile_lifecycle(
+            insight,
+            lifecycle,
+            context,
+            identity,
+            definitions,
+            &plan,
+            read,
+        )
+        .map(Compiled::Lifecycle),
         InsightKind::Paths(_) => Err(unsupported("paths insights")),
     }
 }
@@ -1360,12 +1368,7 @@ fn compile_trends(
     let estimate = crate::SamplingEstimate::from_request(insight.sampling.as_ref());
     bind_sampling(&mut parameters, insight.sampling.as_ref());
     let sampled = estimate.is_some();
-    let source = plan.source(
-        &identity,
-        &mut parameters,
-        insight.sampling.as_ref(),
-        read,
-    )?;
+    let source = plan.source(&identity, &mut parameters, insight.sampling.as_ref(), read)?;
     let filters = predicates(
         &insight.filters,
         &identity,

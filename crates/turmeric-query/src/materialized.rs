@@ -36,7 +36,6 @@ const COLUMNS: &[(&str, &str)] = &[
 /// `base.*` both drop a column that the inner select did not project, and a
 /// restricted surface view does not contain these columns at all. The leaf
 /// names them through [`PropertyAccess::clause`].
-
 /// The one source convention for stored property columns. The project reader
 /// has them; a restricted surface does not. Every property expression and
 /// every explicit scan passes its access, so a restricted compilation never
@@ -74,7 +73,10 @@ pub(crate) fn column(
     source: crate::insight::FilterSource,
     access: PropertyAccess,
 ) -> Option<&'static str> {
-    if !access.allows_columns() || json != "properties" || source != crate::insight::FilterSource::Event {
+    if !access.allows_columns()
+        || json != "properties"
+        || source != crate::insight::FilterSource::Event
+    {
         return None;
     }
     COLUMNS
