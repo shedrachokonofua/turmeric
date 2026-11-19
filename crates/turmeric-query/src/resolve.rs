@@ -23,6 +23,7 @@ use serde::Deserialize;
 use crate::capability::{ReadCapability, ReadPlan};
 use crate::compile_common::{CompileContext, Parameter};
 use crate::source::{MirrorTable, Source};
+use crate::compile::compile_with_read;
 use crate::{
     Breakdown, Compiled, DefinitionDocument, FilterSource, Insight, InsightError, InsightKind,
     LookupTable, Math, PropertyFilter, PropertyRule, Series, VirtualEvent,
@@ -471,7 +472,7 @@ pub async fn compile_resolved(
 ) -> Result<Compiled, ResolveError> {
     let read = ReadPlan::from_capability(capability, context.project_id)?;
     let definitions = resolve_with(capability, &read, &context, insight).await?;
-    Ok(crate::compile_with_read(
+    Ok(compile_with_read(
         insight,
         context,
         &definitions,

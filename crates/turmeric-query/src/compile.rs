@@ -1080,9 +1080,9 @@ fn require_visible_inputs(
     match &insight.insight {
         InsightKind::Trends(trends) => {
             for series in &trends.series {
-                if let Series::Event { math, .. }
+                let (Series::Event { math, .. }
                 | Series::VirtualEvent { math, .. }
-                | Series::Action { math, .. } = series
+                | Series::Action { math, .. }) = series;
                 {
                     match math {
                         Math::UniquePersons => identity = true,
