@@ -1186,9 +1186,10 @@ not interrupt running reads; a newly created or explicitly rotated user's
 password is shown once. Capture it directly into aether's secret store, not
 application logs or Postgres. `--rotate --project <ch_project_id>` replaces
 exactly one project's reader and every restricted surface of that project;
-rotation is always per project. ClickHouse retires the old password in the same
-ALTER; publish the new document to the mount immediately (the API reloads it
-before the next read). Reads in the gap fail closed.
+rotation is always per project. The generated password is written into the
+mounted document before ClickHouse retires the old one in the same ALTER; a
+failed write leaves the previous native credential untouched. The API reloads
+the mount before the next read. Reads in the gap fail closed.
 `--manifest PATH` reads, merges and atomically writes the versioned document
 (mode 0600) instead of printing credentials. Without it, only newly created or
 rotated credentials are printed as `key=value` lines. `--cutover` requires
