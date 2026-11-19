@@ -1161,7 +1161,7 @@ fn strict_chain_sql(
 ) -> String {
     let count = steps.len();
     let transition = strict_level_transition(count, held, event_breakdown);
-    let initial = "tuple(CAST([] AS Array(UInt16)), tuple(toUInt16(0), toUInt64(0), CAST([] AS Array(UInt64)), CAST([] AS Array(String)), ''))".to_owned();
+    let initial = "tuple(CAST([] AS Array(UInt16)), CAST([] AS Array(UInt64)), CAST([] AS Array(UInt64)), CAST([] AS Array(Array(UInt64))), CAST([] AS Array(Array(String))), CAST([] AS Array(String)), toUInt16(0), toUInt64(0), CAST([] AS Array(UInt64)), CAST([] AS Array(String)), '')".to_owned();
     // One sentinel after the history closes the last open level. Its flags
     // are empty, so it extends nothing.
     let extra = usize::from(held) + usize::from(event_breakdown) + exclusions.len();
@@ -1197,19 +1197,17 @@ fn strict_chain_sql(
     );
     let mut outputs = vec![
         "person".to_owned(),
-        "tupleElement(tupleElement(chain, 2), 1) AS level".to_owned(),
-        format!(
-            "arrayResize(tupleElement(tupleElement(chain, 2), 3), {count}, toUInt64(0)) AS step_at"
-        ),
-        "tupleElement(tupleElement(chain, 2), 2) AS entry_ts".to_owned(),
+        "tupleElement(chain, 7) AS level".to_owned(),
+        format!("arrayResize(tupleElement(chain, 9), {count}, toUInt64(0)) AS step_at"),
+        "tupleElement(chain, 8) AS entry_ts".to_owned(),
     ];
     if held {
         outputs.push(format!(
-            "arrayResize(arrayMap(value -> if(value = '', CAST(NULL AS Nullable(String)), value), tupleElement(tupleElement(chain, 2), 4)), {count}, CAST(NULL AS Nullable(String))) AS hold_at"
+            "arrayResize(arrayMap(value -> if(value = '', CAST(NULL AS Nullable(String)), value), tupleElement(chain, 10)), {count}, CAST(NULL AS Nullable(String))) AS hold_at"
         ));
     }
     if event_breakdown {
-        outputs.push("tupleElement(tupleElement(chain, 2), 5) AS entry_dim".to_owned());
+        outputs.push("tupleElement(chain, 11) AS entry_dim".to_owned());
     }
     if !exclusions.is_empty() {
         outputs.push(format!(
@@ -1256,48 +1254,47 @@ fn strict_level_transition(steps: usize, held: bool, event_breakdown: bool) -> S
     } else {
         "''".to_owned()
     };
-    // `moved` is every chain this event follows immediately, inside its
-    // window, with the next step's flag set. Naming it once keeps the fold
-    // linear: the same list feeds every column and the winner. A finished
-    // chain and one whose window has passed cannot match, and a chain this
-    // event does not advance is absent, so it is dropped.
-    let moved = format!(
-        "arrayFilter(i -> arrayElement(state.1, i) < toUInt16({steps}) AND arrayElement({flags}, toUInt32(arrayElement(state.1, i) + 1)) = 1 AND arrayElement(state.2, i) + 1 = {ordinal} AND {ts} < arrayElement(state.3, i) + {{funnel_window:UInt64}} + 1, range(1, length(state.1) + 1))"
+    // One predicate decides every column. It is true for a chain this event
+    // follows immediately, inside its window, when the next step's flag is
+    // set and the chain is not finished. `arrayFilter` then drops every other
+    // chain: exact contiguity means it can never advance again. The same
+    // predicate also finds the winner, so the statement stays one expression.
+    let follows = format!(
+        "arrayElement(state.1, i) < toUInt16({steps}) AND arrayElement({flags}, toUInt32(arrayElement(state.1, i) + 1)) = 1 AND arrayElement(state.2, i) + 1 = {ordinal} AND {ts} < arrayElement(state.3, i) + {{funnel_window:UInt64}} + 1"
     );
     let entry_flag = format!("arrayElement({flags}, 1) = 1");
-    // Advanced chains come first. A step-1 match that advanced no chain
-    // opens a new entry; a zero level marks that unused slot so every column
-    // drops the same one. The columns are built inside the lambda, so `moved`
-    // is named once and every later reference reads that name.
-    let fresh = format!("{entry_flag} AND NOT arrayExists(i -> arrayElement(state.1, i) = 1, moved)");
-    let slots = format!(
-        "arrayPushBack(arrayMap(i -> arrayElement(state.1, i) + 1, moved), if({fresh}, toUInt16(1), toUInt16(0)))"
+    let fresh = format!(
+        "{entry_flag} AND NOT arrayExists(i -> arrayElement(state.1, i) = 1 AND {follows}, range(1, length(state.1) + 1))"
     );
-    let column = |body: String| format!("arrayFilter((value, level) -> level > 0, {body}, {slots})");
-    let ends = column(format!(
-        "arrayPushBack(arrayMap(_ -> {ordinal}, moved), if({fresh}, {ordinal}, toUInt64(0)))"
+    let keep = |body: String| format!("arrayFilter(i -> {follows}, {body})");
+    let levels = keep(format!(
+        "arrayPushBack(arrayMap(i -> arrayElement(state.1, i) + 1, range(1, length(state.1) + 1)), if({fresh}, toUInt16(1), toUInt16(0)))"
     ));
-    let entries = column(format!(
-        "arrayPushBack(arrayMap(i -> arrayElement(state.3, i), moved), if({fresh}, {ts}, toUInt64(0)))"
+    let ends = keep(format!(
+        "arrayPushBack(arrayResize(CAST([] AS Array(UInt64)), length(state.1), {ordinal}), if({fresh}, {ordinal}, toUInt64(0)))"
     ));
-    let seconds = column(format!(
-        "arrayPushBack(arrayMap(i -> arrayPushBack(arrayElement(state.4, i), {ts}), moved), if({fresh}, [{ts}], CAST([] AS Array(UInt64))))"
+    let entries = keep(format!(
+        "arrayPushBack(state.3, if({fresh}, {ts}, toUInt64(0)))"
+    ));
+    let seconds = keep(format!(
+        "arrayPushBack(arrayMap(i -> arrayPushBack(arrayElement(state.4, i), {ts}), range(1, length(state.1) + 1)), if({fresh}, [{ts}], CAST([] AS Array(UInt64))))"
     ));
     let held_chains = format!(
-        "CAST({slots} AS Array(Array(String)))",
-        slots = column(format!(
-            "arrayPushBack(arrayMap(i -> arrayPushBack(arrayElement(state.5, i), {held_expr}), moved), if({fresh}, [{held_expr}], CAST([] AS Array(String))))"
+        "CAST({kept} AS Array(Array(String)))",
+        kept = keep(format!(
+            "arrayPushBack(arrayMap(i -> arrayPushBack(arrayElement(state.5, i), {held_expr}), range(1, length(state.1) + 1)), if({fresh}, [{held_expr}], CAST([] AS Array(String))))"
         )),
     );
-    let dimensions = column(format!(
-        "arrayPushBack(arrayMap(i -> arrayElement(state.6, i), moved), if({fresh}, {dimension_expr}, ''))"
+    let dimensions = keep(format!(
+        "arrayPushBack(state.6, if({fresh}, {dimension_expr}, ''))"
     ));
-    // The fold returns the open chains and the winner as one tuple. A second
-    // statement names that tuple, because a lambda cannot name an argument it
-    // has already read. `chain.1` is the open levels and `chain.2` the winner.
-    let step = "tuple(arrayFilter(level -> level > 0, slots), ends, entries, seconds, CAST(held AS Array(Array(String))), dims, if(best > 0, arrayElement(arrayFilter(level -> level > 0, slots), best), state.7), if(best > 0, arrayElement(entries, best), state.8), if(best > 0, arrayElement(seconds, best), state.9), CAST(if(best > 0, arrayElement(held, best), state.10) AS Array(String)), if(best > 0, arrayElement(dims, best), state.11))".to_owned();
+    // The first produced chain that beats the stored winner wins: farthest
+    // level, then earliest entry. No match keeps the previous winner.
+    let best = format!(
+        "arrayFirstIndex(i -> arrayElement({levels}, i) > state.7 OR (arrayElement({levels}, i) = state.7 AND arrayElement({levels}, i) > 0 AND arrayElement({entries}, i) < state.8), range(1, length({levels}) + 1))"
+    );
     format!(
-        "if(length({flags}) = 0 AND length(state.1) = 0, tuple(state.1, tuple(state.7, state.8, state.9, state.10, state.11)), ((moved, slots, ends, entries, seconds, held, dims, best) -> {step})({moved}, {slots}, {ends}, {entries}, {seconds}, {held_chains}, {dimensions}, arrayFirstIndex(i -> arrayElement(arrayFilter(level -> level > 0, slots), i) > state.7 OR (arrayElement(arrayFilter(level -> level > 0, slots), i) = state.7 AND arrayElement(arrayFilter(level -> level > 0, slots), i) > 0 AND arrayElement(entries, i) < state.8), range(1, length(arrayFilter(level -> level > 0, slots)) + 1))))"
+        "if(length({flags}) = 0 AND length(state.1) = 0, state, tuple({levels}, {ends}, {entries}, {seconds}, {held_chains}, {dimensions}, if({best} > 0, arrayElement({levels}, {best}), state.7), if({best} > 0, arrayElement({entries}, {best}), state.8), if({best} > 0, arrayElement({seconds}, {best}), state.9), CAST(if({best} > 0, arrayElement({held_chains}, {best}), state.10) AS Array(String)), if({best} > 0, arrayElement({dimensions}, {best}), state.11)))"
     )
 }
 
@@ -1319,7 +1316,7 @@ fn strict_exclusion_mask(
             let next = after + 1;
             let field = base + index + 1;
             format!(
-                "bitOr({mask}, if(tupleElement(tupleElement(chain, 2), 1) > {reached} AND arrayExists(event -> tupleElement(event, {field}) != 0 AND tupleElement(event, 2) > arrayElement(tupleElement(tupleElement(chain, 2), 3), {left}) AND tupleElement(event, 2) < arrayElement(tupleElement(tupleElement(chain, 2), 3), {right}), events), toUInt64({bit}), toUInt64(0)))",
+                "bitOr({mask}, if(tupleElement(chain, 7) > {reached} AND arrayExists(event -> tupleElement(event, {field}) != 0 AND tupleElement(event, 2) > arrayElement(tupleElement(chain, 9), {left}) AND tupleElement(event, 2) < arrayElement(tupleElement(chain, 9), {right}), events), toUInt64({bit}), toUInt64(0)))",
                 reached = after + 1,
                 left = after + 1,
                 right = next + 1,
