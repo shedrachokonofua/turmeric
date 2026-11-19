@@ -1267,10 +1267,12 @@ malformed replacement fails closed until repaired; it does not fall back to
 stale credentials. The error text contains no password or path, and query
 execution does not call provisioning functions.
 
-An issued `ReadCapability` records the document generation it came from.
-`check(effective_access)` re-reads a changed mount and refuses a client whose
-generation moved or whose authority no longer matches; `check_current()` is
-the project-reader path. Execution and result-delivery owners call it before
+An issued `ReadCapability` records a one-way fingerprint of the credential it
+was issued with, not the document generation. `check(effective_access)`
+re-reads a changed mount and refuses a client whose own entry was removed, whose
+own password was replaced, or whose authority no longer matches; onboarding or
+rotating another project leaves it usable. `check_current()` is the
+project-reader path. Execution and result-delivery owners call it before
 executing and before delivering a result, so an already-issued client cannot
 bypass a later authority, revocation or replacement. A query that already
 started keeps its client until it ends; removing the ClickHouse user is

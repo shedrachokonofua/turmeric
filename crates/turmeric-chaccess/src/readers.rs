@@ -558,15 +558,19 @@ impl ReaderManifest {
         trial.to_bytes().map(|_| ())
     }
 
-    /// Checks that one restricted descriptor with a generated password can
-    /// still be published, without mutating this manifest or minting a
-    /// credential.
-    pub fn ensure_room_for_restricted(&self, descriptor: &RestrictedDescriptor) -> Result<()> {
+    /// Checks that publishing all of `descriptors` with one generated
+    /// password can still fit the document, without mutating this manifest or
+    /// minting a credential. The check is cumulative: several authorities of
+    /// one surface must fit together, not one at a time.
+    pub fn ensure_room_for_restricted(
+        &self,
+        descriptors: &[RestrictedDescriptor],
+    ) -> Result<()> {
         let mut trial = self.duplicate();
-        trial.set_restricted(
-            descriptor,
-            &"x".repeat(crate::GENERATED_PASSWORD_BYTES),
-        )?;
+        let password = "x".repeat(crate::GENERATED_PASSWORD_BYTES);
+        for descriptor in descriptors {
+            trial.set_restricted(descriptor, &password)?;
+        }
         trial.to_bytes().map(|_| ())
     }
 
@@ -1354,6 +1358,36 @@ mod tests {
             r#""acme-web":{"authority-1":{"project_id":"00000000-0000-0000-0000-000000000001","user":"turmeric_r_abc123","authority_revision":7,"restriction_digest":"digest","schema_revision":5,"sources":{"events":"other.events","identity":"person_identity_acme-web"},"password":"secret"}}"#,
         );
         assert!(ReaderManifest::parse(non_canonical.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn rotation_preflight_refuses_a_full_document_before_a_password_is_lost() {
+        let mut manifest = ReaderManifest::empty();
+        let password = "x".repeat(MAX_PASSWORD_BYTES);
+        let mut index = 0;
+        while manifest
+            .set_project(&format!("p{index}"), &password)
+            .is_ok()
+        {
+            index += 1;
+        }
+        assert!(index > 0, "the byte bound must stop a full document");
+        let error = manifest
+            .ensure_room_for_project("fresh")
+            .expect_err("a new project cannot fit")
+            .to_string();
+        assert!(error.contains("limit"), "{error}");
+        assert!(!error.contains(&password), "{error}");
+        // Replacing an existing entry with a generated password shrinks the
+        // document, so a legitimate rotation is not refused at the byte bound.
+        manifest
+            .ensure_room_for_project("p0")
+            .expect("replacing an existing entry fits");
+
+        let project_id = Uuid::new_v4();
+        let effective = access(project_id, 3);
+        let descriptor = descriptor(project_id, &effective);
+        assert!(manifest.ensure_room_for_restricted(&[descriptor]).is_err());
     }
 
     #[test]

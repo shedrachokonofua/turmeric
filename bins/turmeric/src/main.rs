@@ -811,23 +811,16 @@ async fn sync_project(
     for (surface, accesses) in groups {
         let representative = accesses[0];
         let (descriptors, password, new_credentials) = if replace {
-            let descriptors = match prechecked.remove(&surface) {
-                Some(descriptors) => {
-                    for descriptor in &descriptors {
-                        document.ensure_room_for_restricted(descriptor)?;
-                    }
-                    descriptors
-                }
-                None => Vec::new(),
-            };
+            if let Some(descriptors) = prechecked.remove(&surface) {
+                document.ensure_room_for_restricted(&descriptors)?;
+            }
             let credentials = rotate_restricted(admin, project, representative)
                 .await
                 .with_context(|| format!("rotating restricted surface {surface}"))?;
-            let descriptors = if descriptors.is_empty() {
-                ready_restricted_descriptors(admin, project, &surface, &accesses).await?
-            } else {
-                descriptors
-            };
+            // Re-check readiness after the DDL rotate_restricted applied;
+            // prechecked only proved readiness before the password changed.
+            let descriptors =
+                ready_restricted_descriptors(admin, project, &surface, &accesses).await?;
             (
                 descriptors,
                 credentials.password.clone(),
@@ -868,9 +861,7 @@ async fn sync_project(
                         let descriptors =
                             ready_restricted_descriptors(admin, project, &surface, &accesses)
                                 .await?;
-                        for descriptor in &descriptors {
-                            document.ensure_room_for_restricted(descriptor)?;
-                        }
+                        document.ensure_room_for_restricted(&descriptors)?;
                         let credentials = rotate_restricted(admin, project, representative)
                             .await
                             .with_context(|| {
