@@ -57,7 +57,8 @@ fn frame(url: &str) -> IngestedStackFrame {
         url: url.into(),
         function: "minified".into(),
         line: Some(1),
-        column: Some(1),
+        // `map_with_tokens` starts at zero-based column 1 ("CAAAA").
+        column: Some(2),
     }
 }
 
