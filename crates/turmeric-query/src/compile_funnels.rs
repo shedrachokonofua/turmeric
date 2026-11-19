@@ -339,6 +339,9 @@ mod expansion_tests {
             breakdown: true,
             time_to_convert: false,
             sampling: None,
+            binding: crate::capability::ReadPlan::project("project-a")
+                .expect("project plan")
+                .binding(),
         };
         let counts = vec![
             StepAggregate {
