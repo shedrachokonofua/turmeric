@@ -95,7 +95,6 @@ fn golden(name: &str, actual: &str) {
     assert_eq!(actual, expected.trim_end(), "{name}");
 }
 
-
 /// A FROM operand is safe when it is a subquery, the single guarded project
 /// leaf, or an internal CTE (`e`, `lN`, `lNa`, `w`, `w2`, `chain`).
 fn from_is_guarded(rest: &str) -> bool {
@@ -3220,7 +3219,6 @@ async fn real_clickhouse_ordered_repeated_and_overlapping_steps() {
         read < 20_000 * 40,
         "read_rows {read} copied the 20000-event history per candidate"
     );
-
 
     // A 26-step optioned funnel executes the same per-level assignment:
     // every step is one distinct occurrence and timing walks the winning
