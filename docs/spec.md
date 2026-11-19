@@ -750,9 +750,17 @@ The project bearer token authenticates all three operations (RFC 9457 errors):
 - `PUT /api/v1/projects/{project}/releases/{release}/sourcemaps/{path}` stores
   raw map bytes, replacing that name atomically; repeated PUTs are idempotent
   and return `204`. No multipart, compression, remote URL fetch or JSON parsing.
-- `GET /api/v1/projects/{project}/releases/{release}/sourcemaps` returns a
-  path-sorted JSON array of `{ "path": "assets/app.js.map", "size": 123 }`.
-- `DELETE` on the individual map returns `204`, including when already absent.
+- `GET /api/v1/projects/{project}/releases/{release}/sourcemaps` returns one
+  page of that release: `{ "maps": [ { "path": "assets/app.js.map", "size": 123 } ], "next_cursor": null }`.
+  `limit` defaults to 100 and must be between 1 and 1000 (S3's page ceiling);
+  a larger or non-numeric limit is `400`. `next_cursor` is absent or `null`
+  on the last page and an opaque cursor otherwise. The next request repeats
+  the same path with `?cursor=` and is authorized again, so a revoked token
+  cannot continue. A cursor is bound to the authenticated project and the
+  validated release prefix: a malformed cursor is `400`, and a cursor minted
+  for another project or release is `404`. One request lists and serializes
+  only that page; it does not follow the prefix or sort the release. This
+  bounds the response, not stored bytes or upload volume.
 
 The path project must resolve inside the token's org and equal a pinned token's
 project; a missing role or scope is `403` and a tenant or pin mismatch is `404`.
