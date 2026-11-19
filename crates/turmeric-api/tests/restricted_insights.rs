@@ -1085,7 +1085,7 @@ async fn restricted_insights() {
         "breakdown": {"by": "person", "key": "plan"},
         "display": "line"
     }));
-    let result = run(&main, &project.ch_project_id, person_plan).await;
+    let result = run(&main, &project.ch_project_id, person_plan.clone()).await;
     assert_dimension(&result, &dimension_is("pro"), &[(1, 2.0), (4, 1.0)]);
     assert_dimension(
         &result,
