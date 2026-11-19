@@ -988,14 +988,19 @@ fn ordered_scan(
 fn ordered_levels(count: usize, scan: &str) -> String {
     let order = "PARTITION BY person ORDER BY funnel_ts, step_idx, uuid";
     let ordinal = format!("SELECT *, row_number() OVER ({order}) AS ordinal\nFROM (\n{scan}\n)");
-    let flags = (1..=count)
-        .map(|index| format!("toUInt8(m{index})"))
+    // One UInt32 mask instead of an Array(UInt8) per event: at most 26 steps,
+    // so the per-person event array stays 16 bytes per event and the fold's
+    // state is one chain per level. No per-entry history is copied.
+    let mask = (1..=count)
+        .map(|index| format!("bitShiftLeft(toUInt32(m{index}), {})", index - 1))
         .collect::<Vec<_>>()
         .join(", ");
+    let mask = format!("bitOr({mask})");
     // The row order is the shared occurrence order: whole second, then the
-    // earliest matching step, then the stored UUID.
+    // earliest matching step, then the stored UUID. The ordinal is the array
+    // position, so 32 bits cover any realistic single identity.
     let events = format!(
-        "arraySort(row -> tupleElement(row, 1), groupArray(tuple(ordinal, step_ts, [{flags}])))"
+        "arraySort(row -> tupleElement(row, 1), groupArray(tuple(toUInt32(ordinal), step_ts, {mask})))"
     );
     let grouped = format!(
         "SELECT person, {events} AS events\nFROM (\n{ordinal}\n)\nGROUP BY person"
@@ -1008,7 +1013,7 @@ fn ordered_levels(count: usize, scan: &str) -> String {
     // `k - 1` chain and a timestamp inside that chain's window. The clamped
     // index keeps the level-1 branch valid even if ClickHouse evaluates it.
     let fills = format!(
-        "arrayFilter(lvl -> arrayElement(tupleElement(event, 3), lvl) = 1 AND if(lvl = 1, 1, length(arrayElement({chains}, greatest(lvl, 2) - 1)) = lvl - 1 AND tupleElement(event, 2) < arrayElement({entries}, greatest(lvl, 2) - 1) + {{funnel_window:UInt64}}), range(1, {levels}))"
+        "arrayFilter(lvl -> bitTest(tupleElement(event, 3), toUInt32(lvl - 1)) AND if(lvl = 1, 1, length(arrayElement({chains}, greatest(lvl, 2) - 1)) = lvl - 1 AND tupleElement(event, 2) < arrayElement({entries}, greatest(lvl, 2) - 1) + {{funnel_window:UInt64}}), range(1, {levels}))"
     );
     let row_chain = format!(
         "if(pos = 1, [tupleElement(event, 1)], arrayPushBack(arrayElement({chains}, greatest(pos, 2) - 1), tupleElement(event, 1)))"
@@ -1023,10 +1028,10 @@ fn ordered_levels(count: usize, scan: &str) -> String {
         "{reached} > tupleElement(state, 3) OR ({reached} = tupleElement(state, 3) AND {reached} > 0 AND tupleElement(event, 1) < tupleElement(state, 4))"
     );
     let transition = format!(
-        "tuple(arrayMap(pos -> if({filled}, {row_chain}, arrayElement({chains}, pos)), range(1, {levels})), arrayMap(pos -> if({filled}, {row_entry}, arrayElement({entries}, pos)), range(1, {levels})), if({better}, toUInt16({reached}), tupleElement(state, 3)), if({better}, tupleElement(event, 1), tupleElement(state, 4)), if({better}, if({reached} = 1, tupleElement(event, 1), arrayElement(tupleElement(state, 2), greatest({reached}, 2) - 1)), tupleElement(state, 5)), if({better}, if({reached} = 1, [tupleElement(event, 1)], arrayPushBack(arrayElement({chains}, greatest({reached}, 2) - 1), tupleElement(event, 1))), tupleElement(state, 6)))"
+        "tuple(arrayMap(pos -> if({filled}, {row_chain}, arrayElement({chains}, pos)), range(1, {levels})), arrayMap(pos -> if({filled}, {row_entry}, arrayElement({entries}, pos)), range(1, {levels})), if({better}, toUInt16({reached}), tupleElement(state, 3)), if({better}, tupleElement(event, 1), tupleElement(state, 4)), if({better}, if({reached} = 1, tupleElement(event, 1), arrayElement(arrayElement({chains}, greatest({reached}, 2) - 1), 1)), tupleElement(state, 5)), if({better}, if({reached} = 1, [tupleElement(event, 1)], arrayPushBack(arrayElement({chains}, greatest({reached}, 2) - 1), tupleElement(event, 1))), tupleElement(state, 6)))"
     );
     let initial = format!(
-        "tuple(arrayMap(x -> CAST([] AS Array(UInt64)), range(1, {levels})), arrayMap(x -> toUInt64(0), range(1, {levels})), toUInt16(0), toUInt64(0), toUInt64(0), CAST([] AS Array(UInt64)))"
+        "tuple(arrayMap(x -> CAST([] AS Array(UInt32)), range(1, {levels})), arrayMap(x -> toUInt64(0), range(1, {levels})), toUInt16(0), toUInt32(0), toUInt32(0), CAST([] AS Array(UInt32)))"
     );
     let folded = format!(
         "SELECT person, arrayFold((state, event) -> {transition}, events, {initial}) AS state\nFROM (\n{grouped}\n)"

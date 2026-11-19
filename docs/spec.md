@@ -1903,11 +1903,14 @@ no native surface yet; a native descriptor never weakens or widens it.
   chain, because the chain it extends cannot already contain it.
   Among chains that reach the same level, the earliest completion wins. Work
   is linear in the person's events; candidate histories are not copied per
-  entry. A 20,000-event single identity compiled to one ReadFromMergeTree,
-  one Window for the occurrence ordinal, one Aggregating for the per-person
-  event array, one ArrayJoin over the result steps and the result
-  Aggregating; it read 28,253 rows in 2.47 s on the debug test build, and
-  the square of that history is four hundred million rows.
+  entry. One identity keeps one 16-byte event tuple per matching occurrence
+  (32-bit ordinal, whole second, 26-bit match mask) and one chain per level,
+  so the retained state is the event array plus `O(steps^2)` ordinals, not a
+  history per entry. A 20,000-event single identity compiled to one
+  ReadFromMergeTree, one Window for the occurrence ordinal, one Aggregating
+  for the per-person event array, one ArrayJoin over the result steps and the
+  result Aggregating; it read 28,253 rows in 2.47 s on the debug test build,
+  and the square of that history is four hundred million rows.
   `strict` uses `windowFunnel` with `strict_order` and
   `strict_deduplication`, partitioned at every entry event so a repeated
   entry cannot bridge an older partial sequence. Repeated non-entry steps

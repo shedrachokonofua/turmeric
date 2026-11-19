@@ -2270,6 +2270,24 @@ fn overlapping_ordered_definitions_compile() {
     ));
 }
 
+/// A 26-step ordered funnel must keep one 32-bit match mask per occurrence,
+/// not a per-event array of step flags: the event array is the query's
+/// retained per-person state and its size is bounded by the history.
+#[test]
+fn ordered_events_use_one_match_mask() {
+    let names: Vec<String> = (0..26).map(|index| format!("E{index}")).collect();
+    let steps: Vec<&str> = names.iter().map(String::as_str).collect();
+    let compiled = compile(
+        &insight(&steps, "ordered", 1, "minute", SINCE, UNTIL),
+        context("project-a"),
+    )
+    .unwrap();
+    let sql = compiled.sql();
+    assert!(sql.contains("bitOr(bitShiftLeft(toUInt32(m1), 0)"), "{sql}");
+    assert!(sql.contains("toUInt32(ordinal), step_ts"), "{sql}");
+    assert!(!sql.contains("[toUInt8(m1)"), "{sql}");
+}
+
 #[test]
 fn long_funnels_stay_linear_with_exclusions() {
     let names: Vec<String> = (0..26).map(|index| format!("E{index}")).collect();
@@ -2683,7 +2701,10 @@ async fn real_clickhouse_funnel_breakdown_result_bound() {
 /// 28,253 rows and 2.47 s in the debug test build, with one
 /// ReadFromMergeTree, one Window for the occurrence ordinal, one Aggregating
 /// for the per-person event array, one ArrayJoin and the result Aggregating
-/// in EXPLAIN PIPELINE, and no join or candidate-history fan-out.
+/// in EXPLAIN PIPELINE, and no join or candidate-history fan-out. The event
+/// array holds 16-byte tuples (32-bit ordinal, whole second, 26-bit mask) and
+/// the fold keeps one chain per level, so retained state is the history plus
+/// `O(steps^2)` ordinals.
 #[tokio::test]
 async fn real_clickhouse_ordered_repeated_and_overlapping_steps() {
     let Some((url, admin)) = services().await else {
