@@ -11,8 +11,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use turmeric_query::{
-    FunnelStepResult, Insight, LifecycleInterval, QueryResult, RetentionCohort, SamplingEstimate,
-    SeriesResult, StickinessBucket, compile,
+    FunnelStepResult, Insight, LifecycleInterval, ProjectReadCapability, QueryResult,
+    RetentionCohort, SamplingEstimate, SeriesResult, StickinessBucket, compile,
 };
 
 #[path = "support.rs"]
@@ -313,7 +313,11 @@ async fn insert(admin: &clickhouse::Client, rows: &[Seed]) {
     insert.end().await.unwrap();
 }
 
-async fn provision(admin: &clickhouse::Client, url: &str, id: &str) -> clickhouse::Client {
+async fn provision(
+    admin: &clickhouse::Client,
+    url: &str,
+    id: &str,
+) -> ProjectReadCapability {
     let project = turmeric_control::Project {
         id: uuid::Uuid::new_v4(),
         org_id: uuid::Uuid::new_v4(),
@@ -325,7 +329,10 @@ async fn provision(admin: &clickhouse::Client, url: &str, id: &str) -> clickhous
     let credentials = turmeric_chaccess::ensure_project(admin, &project)
         .await
         .unwrap();
-    turmeric_store::client(url, &credentials.user, &credentials.password)
+    ProjectReadCapability::new(
+        turmeric_store::client(url, &credentials.user, &credentials.password),
+        id.to_owned(),
+    )
 }
 
 #[derive(clickhouse::Row, serde::Deserialize)]
@@ -443,7 +450,7 @@ fn estimate_of(result: &QueryResult) -> Option<&SamplingEstimate> {
     }
 }
 
-async fn run(insight: &Insight, project: &str, reader: &clickhouse::Client) -> QueryResult {
+async fn run(insight: &Insight, project: &str, reader: &ProjectReadCapability) -> QueryResult {
     compile(insight, context(project))
         .unwrap()
         .execute(reader)

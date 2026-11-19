@@ -1,8 +1,8 @@
 use chrono::Utc;
 use serde_json::{Number, json};
 use turmeric_query::{
-    BreakdownDimension, Bucket, CompileContext, Insight, InsightError, Parameter, SeriesResult,
-    compile,
+    BreakdownDimension, Bucket, CompileContext, Insight, InsightError, Parameter,
+    ProjectReadCapability, SeriesResult, compile,
 };
 
 #[path = "support.rs"]
@@ -148,7 +148,10 @@ async fn real_formula_precedence_sparse_series_and_breakdown_alignment() {
     let credentials = turmeric_chaccess::ensure_project(&admin, &project)
         .await
         .unwrap();
-    let reader = turmeric_store::client(&url, &credentials.user, &credentials.password);
+    let reader = ProjectReadCapability::new(
+        turmeric_store::client(&url, &credentials.user, &credentials.password),
+        a.clone(),
+    );
     assert!(matches!(
         compile(
             &document("1 OR 1; SELECT {p0:String} --", totals(&["visit"]), None),

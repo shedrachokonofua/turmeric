@@ -1,7 +1,8 @@
 use chrono::{DateTime, Utc};
 use serde_json::{Number, json};
 use turmeric_query::{
-    BreakdownDimension, Bucket, CompileContext, DateRange, Insight, Parameter, RangeUnit, compile,
+    BreakdownDimension, Bucket, CompileContext, DateRange, Insight, Parameter,
+    ProjectReadCapability, RangeUnit, compile,
 };
 
 #[path = "support.rs"]
@@ -164,7 +165,10 @@ async fn real_previous_and_cumulative_alignment() {
     let credentials = turmeric_chaccess::ensure_project(&admin, &project)
         .await
         .unwrap();
-    let reader = turmeric_store::client(&url, &credentials.user, &credentials.password);
+    let reader = ProjectReadCapability::new(
+        turmeric_store::client(&url, &credentials.user, &credentials.password),
+        a.clone(),
+    );
     // Absolute window is [Mar 29, Mar 31). Previous is therefore [Mar 27, Mar 29).
     // Berlin spring-forward is Mar 29 and fall-back is Oct 25. Counts below are
     // chosen so sparse buckets, breakdowns and both DST transitions disagree

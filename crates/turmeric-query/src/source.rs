@@ -97,7 +97,10 @@ impl Source {
     /// already uses. The caller must bind `sample_kept` whenever this returns a
     /// sampled leaf; [`crate::compile_common::bind_sampling`] does so for the
     /// same request.
-    pub(crate) fn sampled_events(sampling: Option<&crate::Sampling>, actor: &str) -> Self {
+    pub(crate) fn sampled_events(
+        sampling: Option<&crate::Sampling>,
+        actor: &str,
+    ) -> Self {
         if crate::SamplingEstimate::from_request(sampling).is_none() {
             return Self::events();
         }
@@ -128,37 +131,39 @@ impl Source {
         }
     }
 
-    pub(crate) fn render(&self) -> String {
+    pub(crate) fn render(&self, read: &crate::capability::ReadPlan<'_>) -> String {
         assert!(self.guarded(), "unguarded table source");
         match self {
             Self::Table {
                 table: Table::Events,
                 ..
             } => format!(
-                "SELECT *, {columns} FROM turmeric.events WHERE project_id = {{project:String}}",
-                columns = crate::materialized::PROJECTION
+                "SELECT *{columns} FROM {events} WHERE project_id = {{project:String}}",
+                columns = read.property_access().clause(),
+                events = read.events()
             ),
             Self::Table {
                 table: Table::Mirror { table, names },
                 ..
             } => format!(
-                "SELECT name, definition, deleted FROM turmeric.{} FINAL WHERE project_id = {{project:String}} AND name IN ({})",
-                table.table(),
+                "SELECT name, definition, deleted FROM {} FINAL WHERE project_id = {{project:String}} AND name IN ({})",
+                read.mirror(table.table()),
                 names.join(", ")
             ),
             Self::Table {
                 table: Table::LookupRows { name },
                 ..
             } => format!(
-                "SELECT key, value FROM turmeric.lookup_rows FINAL WHERE project_id = {{project:String}} AND name = {name} AND deleted = 0"
+                "SELECT key, value FROM {} FINAL WHERE project_id = {{project:String}} AND name = {name} AND deleted = 0",
+                read.lookup_rows()
             ),
             Self::SampledEvents { inner, actor } => format!(
                 "(SELECT * FROM {inner} WHERE cityHash64(project_id, {actor}) % {slots} < {kept})",
-                inner = inner.render(),
+                inner = inner.render(read),
                 slots = crate::sampling::SAMPLE_SLOTS,
                 kept = crate::sampling::kept_placeholder(),
             ),
-            Self::Subquery(source) => format!("({})", source.render()),
+            Self::Subquery(source) => format!("({})", source.render(read)),
         }
     }
 }
@@ -166,6 +171,11 @@ impl Source {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn plan() -> crate::capability::ReadPlan<'static> {
+        crate::capability::ReadPlan::project("project-a").expect("project plan")
+    }
+
     #[test]
     #[should_panic(expected = "unguarded table source")]
     fn rejects_nested_unguarded_source() {
@@ -173,7 +183,7 @@ mod tests {
             table: Table::Events,
             project_guard: false,
         }))
-        .render();
+        .render(&plan());
     }
 
     #[test]
@@ -185,6 +195,6 @@ mod tests {
             },
             project_guard: false,
         }))
-        .render();
+        .render(&plan());
     }
 }

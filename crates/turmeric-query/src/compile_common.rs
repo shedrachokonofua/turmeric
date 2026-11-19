@@ -279,12 +279,18 @@ pub(super) fn bucket_key(instant: &str, unit: &str) -> String {
 }
 
 impl CompileContext<'_> {
-    pub(super) fn validate(&self) -> Result<String, InsightError> {
-        let identity = turmeric_protocol::identity::resolution_sql(self.project_id, "distinct_id")
-            .map_err(|_| context_error("invalid project identifier"))?;
+    pub(super) fn validate(
+        &self,
+        read: &crate::capability::ReadPlan<'_>,
+    ) -> Result<String, InsightError> {
+        if self.project_id != read.project_id() {
+            return Err(context_error(
+                "the compile context and read capability name different projects",
+            ));
+        }
         self.timezone
             .parse::<chrono_tz::Tz>()
             .map_err(|_| context_error("unknown project timezone"))?;
-        Ok(identity)
+        Ok(read.identity_sql("distinct_id"))
     }
 }

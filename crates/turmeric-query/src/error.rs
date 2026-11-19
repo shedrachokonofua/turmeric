@@ -12,6 +12,8 @@ pub enum InsightError {
     Unsupported { feature: String },
     #[error("invalid compiler context: {detail}")]
     CompileContext { detail: String },
+    #[error("{selector} is hidden by the project's access policy and is required for {feature}")]
+    RestrictedInput { selector: String, feature: String },
     #[error("insight JSON is not the spec: {0}")]
     Json(String),
     #[error("unsupported insight version {found}; this contract is version {expected}")]
@@ -99,6 +101,7 @@ impl InsightError {
             Self::Json(_) => "invalid-json",
             Self::Unsupported { .. } => "unsupported-feature",
             Self::CompileContext { .. } => "invalid-compile-context",
+            Self::RestrictedInput { .. } => "restricted-input",
             Self::Version { .. } => "unsupported-version",
             Self::DateOrder { .. } => "date-order",
             Self::InvalidInstant { .. } => "invalid-instant",
@@ -128,7 +131,9 @@ impl InsightError {
     fn pointers(&self) -> Vec<&str> {
         match self {
             Self::Json(_) => vec!["/"],
-            Self::Unsupported { .. } | Self::CompileContext { .. } => vec!["/"],
+            Self::Unsupported { .. } | Self::CompileContext { .. } | Self::RestrictedInput { .. } => {
+                vec!["/"]
+            }
             Self::Version { .. } => vec!["/version"],
             Self::DateOrder { .. } | Self::EmptyRange { .. } | Self::InvalidInstant { .. } => {
                 vec!["/date_range"]

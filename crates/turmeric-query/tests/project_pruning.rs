@@ -49,7 +49,8 @@ use serde::Deserialize;
 use serde_json::json;
 use turmeric_control::Project;
 use turmeric_query::{
-    CompileContext, Compiled, Insight, Measured, Parameter, QueryResult, compile,
+    CompileContext, Compiled, Insight, Measured, Parameter, ProjectReadCapability, QueryResult,
+    compile,
 };
 
 #[path = "support.rs"]
@@ -440,6 +441,7 @@ fn direct_parameters(project: &str) -> Vec<(String, Parameter)> {
 
 async fn execute_cold(
     admin: &clickhouse::Client,
+    project: &str,
     reader: &clickhouse::Client,
     compiled: &Compiled,
 ) -> Measured {
@@ -454,7 +456,13 @@ async fn execute_cold(
         .await
         .expect("drops the query-condition cache");
     compiled
-        .execute_measured(reader, None, None, None, None)
+        .execute_measured(
+            &ProjectReadCapability::new(reader.clone(), project),
+            None,
+            None,
+            None,
+            None,
+        )
         .await
         .expect("executes the insight")
 }
@@ -541,10 +549,10 @@ async fn project_equality_prunes_events_at_granule_scale() {
     // caches. Both read the project's granules, not the table.
     let present_trends = compile(&trends(), context(present)).expect("compiles present trends");
     let reader = readers.get(present).expect("present reader");
-    let first = execute_cold(&admin, reader, &present_trends).await;
+    let first = execute_cold(&admin, present, reader, &present_trends).await;
     assert_trends_value(&first, Some(ROWS_PER_PROJECT));
     assert_present_read(read_rows(&first));
-    let second = execute_cold(&admin, reader, &present_trends).await;
+    let second = execute_cold(&admin, present, reader, &present_trends).await;
     assert_trends_value(&second, Some(ROWS_PER_PROJECT));
     assert_present_read(read_rows(&second));
     assert_eq!(
@@ -552,7 +560,7 @@ async fn project_equality_prunes_events_at_granule_scale() {
         read_rows(&second),
         "the same project reads the same rows on the next cold query"
     );
-    let as_admin = execute_cold(&admin, &admin, &present_trends).await;
+    let as_admin = execute_cold(&admin, present, &admin, &present_trends).await;
     assert_trends_value(&as_admin, Some(ROWS_PER_PROJECT));
     assert_present_read(read_rows(&as_admin));
 
@@ -561,7 +569,7 @@ async fn project_equality_prunes_events_at_granule_scale() {
     for (project, expected) in [(between, None), (outside, None)] {
         let compiled = compile(&trends(), context(project)).expect("compiles ghost trends");
         for client in [&admin, readers.get(project).expect("ghost reader")] {
-            let measured = execute_cold(&admin, client, &compiled).await;
+            let measured = execute_cold(&admin, project, client, &compiled).await;
             assert_trends_value(&measured, expected);
             assert_absent_read(read_rows(&measured));
         }

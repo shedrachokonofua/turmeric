@@ -7,8 +7,8 @@ use chrono::Utc;
 use clickhouse::Client;
 use serde_json::{Value, json};
 use turmeric_query::{
-    BreakdownDimension, CompileContext, Definitions, Insight, InsightError, QueryResult,
-    References, ResolveError, TrendsResult, compile, compile_resolved, mirror_reads,
+    BreakdownDimension, CompileContext, Definitions, Insight, InsightError, ProjectReadCapability,
+    QueryResult, References, ResolveError, TrendsResult, compile, compile_resolved, mirror_reads,
 };
 
 #[path = "support.rs"]
@@ -50,7 +50,7 @@ fn context(project: &str) -> CompileContext<'_> {
 
 struct Project {
     id: String,
-    reader: Client,
+    reader: ProjectReadCapability,
 }
 
 async fn project(admin: &Client, url: &str) -> Project {
@@ -69,7 +69,10 @@ async fn project(admin: &Client, url: &str) -> Project {
     .await
     .unwrap();
     Project {
-        reader: turmeric_store::client(url, &credentials.user, &credentials.password),
+        reader: ProjectReadCapability::new(
+            turmeric_store::client(url, &credentials.user, &credentials.password),
+            id.clone(),
+        ),
         id,
     }
 }

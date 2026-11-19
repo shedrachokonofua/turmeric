@@ -119,7 +119,7 @@ use sha2::{Digest, Sha256};
 use turmeric_control::Project;
 use turmeric_query::{
     ColumnSelector, EffectiveAccess, EffectiveScope, FilterOperator, FilterSource, FilterValue,
-    KeySelector, Parameter, PropertyFilter, Restrictions, predicate_on,
+    KeySelector, Parameter, PropertyAccess, PropertyFilter, Restrictions, predicate_on,
 };
 use uuid::Uuid;
 
@@ -546,6 +546,7 @@ fn person_terms(predicates: &[&PropertyFilter], json: &str) -> Result<Vec<String
             &effective.key,
             &effective,
             FilterSource::Person,
+            PropertyAccess::StoredColumns,
             &mut literal_parameter,
         )?;
         terms.push(if negated {
@@ -577,6 +578,7 @@ fn events_policy_using(
             &filter.key,
             filter,
             FilterSource::Event,
+            PropertyAccess::StoredColumns,
             &mut literal_parameter,
         )?;
         parts.push(format!("({predicate})"));

@@ -60,6 +60,7 @@
 //! (`kept_slots / 1_000_000`), `kept_slots` and method `actor`; an exact result
 //! omits it.
 
+mod capability;
 mod compile;
 mod compile_common;
 mod definition;
@@ -81,8 +82,10 @@ pub use compile::{
     CompiledStickiness, CompiledTrends, FunnelStepResult, FunnelTiming, FunnelsResult,
     LifecycleInterval, LifecycleResult, Measured, QueryResult, RetentionCohort, RetentionResult,
     RetentionValue, SeriesResult, StickinessBucket, StickinessResult, TrendsResult, compile,
-    compile_with,
+    compile_with, compile_with_capability,
 };
+pub use capability::{ProjectReadCapability, ReadCapability};
+pub use materialized::PropertyAccess;
 pub use compile_common::{CompileContext, Parameter, is_lease_expired, is_result_too_large};
 pub use definition::*;
 pub use error::{InsightError, InsightProblem};

@@ -58,7 +58,7 @@ async fn submit(
         timezone: &details.settings.timezone,
         now: Utc::now(),
     };
-    if let Err(error) = compile_resolved(reader.client(), &insight, context).await {
+    if let Err(error) = compile_resolved(&reader, &insight, context).await {
         return match error {
             ResolveError::Insight(error) => Ok(insight_problem(&error)),
             ResolveError::ClickHouse(_) => Err(Problem::internal()),

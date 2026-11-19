@@ -13,7 +13,8 @@ use chrono::{DateTime, Utc};
 use serde_json::json;
 use turmeric_query::{
     CompileContext, DefinitionDocument, Definitions, Insight, InsightError, LifecycleResult,
-    Parameter, QueryResult, RetentionResult, StickinessResult, compile, compile_with,
+    Parameter, ProjectReadCapability, QueryResult, RetentionResult, StickinessResult, compile,
+    compile_with,
 };
 
 #[path = "support.rs"]
@@ -430,7 +431,7 @@ async fn provision(
     admin: &clickhouse::Client,
     url: &str,
     prefix: &str,
-) -> (String, clickhouse::Client) {
+) -> (String, ProjectReadCapability) {
     let id = format!("{prefix}-{}", uuid::Uuid::new_v4().simple());
     let project = turmeric_control::Project {
         id: uuid::Uuid::new_v4(),
@@ -443,14 +444,17 @@ async fn provision(
     let credentials = turmeric_chaccess::ensure_project(admin, &project)
         .await
         .unwrap();
-    let reader = turmeric_store::client(url, &credentials.user, &credentials.password);
+    let reader = ProjectReadCapability::new(
+        turmeric_store::client(url, &credentials.user, &credentials.password),
+        id.clone(),
+    );
     (id, reader)
 }
 
 fn execute<'a>(
     input: &'a Insight,
     project: &'a str,
-    reader: &'a clickhouse::Client,
+    reader: &'a ProjectReadCapability,
     timezone: &'a str,
 ) -> impl Future<Output = QueryResult> + 'a {
     let compiled = compile(input, context(project, timezone, "2026-04-06T10:00:00Z")).unwrap();
@@ -1177,7 +1181,7 @@ fn stickiness_buckets(result: &StickinessResult) -> Vec<(u32, u64)> {
 async fn retention_result(
     input: &Insight,
     project: &str,
-    reader: &clickhouse::Client,
+    reader: &ProjectReadCapability,
     timezone: &str,
 ) -> RetentionResult {
     let QueryResult::Retention(result) = execute(input, project, reader, timezone).await else {
@@ -1189,7 +1193,7 @@ async fn retention_result(
 async fn lifecycle_result(
     input: &Insight,
     project: &str,
-    reader: &clickhouse::Client,
+    reader: &ProjectReadCapability,
     timezone: &str,
 ) -> LifecycleResult {
     let QueryResult::Lifecycle(result) = execute(input, project, reader, timezone).await else {
@@ -1201,7 +1205,7 @@ async fn lifecycle_result(
 async fn stickiness_result(
     input: &Insight,
     project: &str,
-    reader: &clickhouse::Client,
+    reader: &ProjectReadCapability,
     timezone: &str,
 ) -> StickinessResult {
     let QueryResult::Stickiness(result) = execute(input, project, reader, timezone).await else {

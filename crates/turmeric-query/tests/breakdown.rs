@@ -3,7 +3,9 @@ mod support;
 
 use chrono::Utc;
 use serde_json::json;
-use turmeric_query::{BreakdownDimension, CompileContext, Insight, Parameter, compile};
+use turmeric_query::{
+    BreakdownDimension, CompileContext, Insight, Parameter, ProjectReadCapability, compile,
+};
 
 fn input(by: &str, math: serde_json::Value, limit: Option<u32>, key: &str) -> Insight {
     serde_json::from_value(json!({
@@ -159,7 +161,10 @@ async fn real_breakdown_reaggregation_and_person_identity() {
     let credentials = turmeric_chaccess::ensure_project(&admin, &project)
         .await
         .unwrap();
-    let reader = turmeric_store::client(&url, &credentials.user, &credentials.password);
+    let reader = ProjectReadCapability::new(
+        turmeric_store::client(&url, &credentials.user, &credentials.password),
+        a.clone(),
+    );
     // Head has three rows; the remainder has overlapping session/person IDs,
     // unequal group sizes and numeric values that expose preaggregate folding.
     let hostile = "key'\\{p0:String} OR 1=1 --";

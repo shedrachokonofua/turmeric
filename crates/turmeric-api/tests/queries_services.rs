@@ -433,10 +433,10 @@ async fn a_submitted_trends_job_succeeds_with_the_library_result() {
         timezone: "UTC",
         now: Utc::now(),
     };
-    let expected = compile_resolved(reader.client(), &insight, context)
+    let expected = compile_resolved(&reader, &insight, context)
         .await
         .expect("compile")
-        .execute(reader.client())
+        .execute(&reader)
         .await
         .expect("execute");
     assert_eq!(

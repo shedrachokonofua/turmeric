@@ -3,7 +3,9 @@ mod support;
 
 use chrono::Utc;
 use serde_json::json;
-use turmeric_query::{CompileContext, DateRange, Insight, InsightError, Parameter, compile};
+use turmeric_query::{
+    CompileContext, DateRange, Insight, InsightError, Parameter, ProjectReadCapability, compile,
+};
 
 fn insight(event: &str) -> Insight {
     serde_json::from_value(json!({
@@ -100,7 +102,10 @@ async fn real_clickhouse_trends_identity_isolation_dst_and_transport() {
     let credentials = turmeric_chaccess::ensure_project(&admin, &project)
         .await
         .unwrap();
-    let reader = turmeric_store::client(&url, &credentials.user, &credentials.password);
+    let reader = ProjectReadCapability::new(
+        turmeric_store::client(&url, &credentials.user, &credentials.password),
+        a.clone(),
+    );
     // Event text must survive HTTP named-parameter transport unchanged.
     let event = "visit' ? ?? ?fields\n\t\\";
     let hostile = "key'\\{p0:String} OR 1=1 --";

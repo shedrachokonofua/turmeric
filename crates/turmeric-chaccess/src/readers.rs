@@ -102,7 +102,7 @@ use std::time::SystemTime;
 use clickhouse::Client;
 use serde::{Deserialize, Serialize};
 use turmeric_control::Project;
-use turmeric_query::{EffectiveAccess, EffectiveScope};
+use turmeric_query::{EffectiveAccess, EffectiveScope, Restrictions};
 use uuid::Uuid;
 
 use crate::restricted::{RestrictedDescriptor, RestrictedSources};
@@ -1088,6 +1088,7 @@ impl ReaderFactory {
                 descriptor: None,
                 sources: project_sources(ch_project_id),
                 credential: digest_bytes(entry.password.as_bytes()),
+                restrictions: None,
                 store: Arc::clone(&self.store),
             })
         })
@@ -1129,7 +1130,7 @@ impl ReaderFactory {
                         "restricted descriptor is stale for the effective access context".into(),
                     ));
                 }
-                self.restricted_for(project, descriptor)
+                self.restricted_for(project, access, descriptor)
             }
         }
     }
@@ -1147,11 +1148,11 @@ impl ReaderFactory {
                     .with_url(&self.url)
                     .with_user(user.as_str())
                     .with_password(entry.password.as_str()),
-                project: ch_project_id.to_owned(),
                 project_id,
                 descriptor: None,
                 sources: project_sources(ch_project_id),
                 credential: digest_bytes(entry.password.as_bytes()),
+                restrictions: None,
                 store: Arc::clone(&self.store),
             })
         })
@@ -1160,6 +1161,7 @@ impl ReaderFactory {
     fn restricted_for(
         &self,
         project: &Project,
+        access: &EffectiveAccess,
         descriptor: &RestrictedDescriptor,
     ) -> Result<ReadCapability> {
         if descriptor.project != project.ch_project_id || descriptor.project_id != project.id {
@@ -1183,6 +1185,10 @@ impl ReaderFactory {
                 descriptor: Some(descriptor.clone()),
                 sources: entry.sources.clone(),
                 credential: digest_bytes(entry.password.as_bytes()),
+                restrictions: match &access.scope {
+                    EffectiveScope::Restricted(restrictions) => Some(restrictions.clone()),
+                    EffectiveScope::Unrestricted => None,
+                },
                 store: Arc::clone(&self.store),
             })
         })
@@ -1211,6 +1217,11 @@ pub struct ReadCapability {
     project_id: Option<Uuid>,
     descriptor: Option<RestrictedDescriptor>,
     sources: RestrictedSources,
+    /// The effective restriction this capability enforces, or `None` for the
+    /// deliberate no-policy project reader. The compiler uses it only to
+    /// refuse analyses that require a hidden structural column; native
+    /// enforcement remains the surface's.
+    restrictions: Option<Restrictions>,
     store: Arc<ReaderStore>,
     /// SHA-256 of the password this capability was issued with. It is not
     /// printed and is compared only against the capability's own entry.
@@ -1341,6 +1352,36 @@ impl ReadCapability {
             }
             Ok(())
         })
+    }
+}
+
+/// The query compiler's trusted capability seam. The project reader uses the
+/// canonical project mapping and stored property columns; a restricted reader
+/// uses its surface view, has no stored columns, and carries the normalized
+/// restriction so compilation can refuse a hidden structural input.
+impl turmeric_query::ReadCapability for ReadCapability {
+    fn client(&self) -> &Client {
+        &self.client
+    }
+
+    fn ch_project_id(&self) -> &str {
+        &self.project
+    }
+
+    fn event_source(&self) -> &str {
+        &self.sources.events
+    }
+
+    fn identity_source(&self) -> &str {
+        &self.sources.identity
+    }
+
+    fn has_materialized_properties(&self) -> bool {
+        self.descriptor.is_none()
+    }
+
+    fn restrictions(&self) -> Option<&Restrictions> {
+        self.restrictions.as_ref()
     }
 }
 
