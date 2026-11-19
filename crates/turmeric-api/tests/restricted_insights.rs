@@ -163,7 +163,10 @@ fn series_values(series: &SeriesResult) -> Vec<(i64, f64)> {
 }
 
 fn expected(pairs: &[(u32, f64)]) -> Vec<(i64, f64)> {
-    pairs.iter().map(|(day, value)| (self::day(*day), *value)).collect()
+    pairs
+        .iter()
+        .map(|(day, value)| (self::day(*day), *value))
+        .collect()
 }
 
 fn trends(result: &QueryResult) -> &TrendsResult {
@@ -629,7 +632,16 @@ async fn seed_definitions(admin: &Client, project: &str) {
         mirror(admin, project, "virtual_events", name, &document, 1, 0).await;
     }
     for (name, key) in [("country_name", "country"), ("path_leak", "$pathname")] {
-        mirror(admin, project, "property_rules", name, &lower_property(key), 1, 0).await;
+        mirror(
+            admin,
+            project,
+            "property_rules",
+            name,
+            &lower_property(key),
+            1,
+            0,
+        )
+        .await;
     }
     for (name, source, value_type) in [
         ("tier_name", "tier_name", "string"),
@@ -660,7 +672,11 @@ async fn seed_definitions(admin: &Client, project: &str) {
     }
 }
 
-fn manual_access(project: &Project, restrictions: Restrictions, authority: &str) -> EffectiveAccess {
+fn manual_access(
+    project: &Project,
+    restrictions: Restrictions,
+    authority: &str,
+) -> EffectiveAccess {
     EffectiveAccess {
         project_id: project.id,
         subject: AccessSubject::Member(Uuid::new_v4()),
@@ -690,7 +706,10 @@ async fn run(
     let compiled = compile_resolved(capability, &insight, context(project))
         .await
         .expect("restricted compile");
-    compiled.execute(capability).await.expect("restricted execute")
+    compiled
+        .execute(capability)
+        .await
+        .expect("restricted execute")
 }
 
 async fn failure(
@@ -770,7 +789,11 @@ async fn restricted_insights() {
 
     let suffix = Uuid::new_v4().simple().to_string();
     let org = control
-        .create_org(&format!("restricted-{suffix}"), "Restricted", &Actor::Platform)
+        .create_org(
+            &format!("restricted-{suffix}"),
+            "Restricted",
+            &Actor::Platform,
+        )
         .await
         .expect("org");
     let project = control
@@ -819,7 +842,10 @@ async fn restricted_insights() {
         panic!("the assigned member is restricted");
     };
     assert_eq!(restrictions.predicates.len(), 1);
-    assert_eq!(restrictions.hidden_columns, vec![ColumnSelector::EventsRelease]);
+    assert_eq!(
+        restrictions.hidden_columns,
+        vec![ColumnSelector::EventsRelease]
+    );
     assert_eq!(
         restrictions.hidden_keys,
         vec![
@@ -961,7 +987,10 @@ async fn restricted_insights() {
         .capability(&project, &access, Some(&main_descriptor))
         .expect("main capability");
     assert!(main.is_restricted());
-    assert_eq!(main.sources().events, format!("{}.events", main_descriptor.user));
+    assert_eq!(
+        main.sources().events,
+        format!("{}.events", main_descriptor.user)
+    );
     assert!(
         !<turmeric_chaccess::ReadCapability as turmeric_query::ReadCapability>::has_materialized_properties(&main)
     );
@@ -1011,12 +1040,7 @@ async fn restricted_insights() {
         "display": "line"
     }));
     assert_trends(
-        &run(
-            &main,
-            &project.ch_project_id,
-            view_unique_sessions.clone(),
-        )
-        .await,
+        &run(&main, &project.ch_project_id, view_unique_sessions.clone()).await,
         &[(1, 2.0), (2, 1.0), (4, 1.0), (5, 1.0), (6, 1.0)],
     );
 
@@ -1035,10 +1059,7 @@ async fn restricted_insights() {
         view_total.clone(),
         json!([event_is("email", "EV-SENTRY-1")]),
     );
-    assert_trends(
-        &run(&main, &project.ch_project_id, event_email).await,
-        &[],
-    );
+    assert_trends(&run(&main, &project.ch_project_id, event_email).await, &[]);
     let event_email_missing = with_filters(view_total.clone(), json!([event_is_not_set("email")]));
     assert_trends(
         &run(&main, &project.ch_project_id, event_email_missing).await,
@@ -1070,8 +1091,7 @@ async fn restricted_insights() {
 
     let person_ssn = with_filters(view_total.clone(), json!([person_is("ssn", "SSN-A1")]));
     assert_trends(&run(&main, &project.ch_project_id, person_ssn).await, &[]);
-    let person_ssn_missing =
-        with_filters(view_total.clone(), json!([person_is_not_set("ssn")]));
+    let person_ssn_missing = with_filters(view_total.clone(), json!([person_is_not_set("ssn")]));
     assert_trends(
         &run(&main, &project.ch_project_id, person_ssn_missing).await,
         &[(1, 2.0), (2, 1.0), (4, 1.0), (5, 1.0), (6, 1.0)],
@@ -1079,7 +1099,10 @@ async fn restricted_insights() {
 
     // Hidden physical alias: `$pathname` has a stored prop_pathname column on
     // turmeric.events, but the restricted compiler may not name it.
-    let pathname = with_filters(view_total.clone(), json!([event_is("$pathname", "/hidden-1")]));
+    let pathname = with_filters(
+        view_total.clone(),
+        json!([event_is("$pathname", "/hidden-1")]),
+    );
     let pathname_compiled = {
         let insight: Insight = serde_json::from_value(pathname.clone()).expect("insight");
         compile_resolved(&main, &insight, context(&project.ch_project_id))
@@ -1099,8 +1122,7 @@ async fn restricted_insights() {
         pathname_compiled.sql()
     );
     assert_trends(&run(&main, &project.ch_project_id, pathname).await, &[]);
-    let pathname_missing =
-        with_filters(view_total.clone(), json!([event_is_not_set("$pathname")]));
+    let pathname_missing = with_filters(view_total.clone(), json!([event_is_not_set("$pathname")]));
     assert_trends(
         &run(&main, &project.ch_project_id, pathname_missing).await,
         &[(1, 2.0), (2, 1.0), (4, 1.0), (5, 1.0), (6, 1.0)],
@@ -1110,7 +1132,10 @@ async fn restricted_insights() {
         &run(
             &project_reader,
             &project.ch_project_id,
-            with_filters(view_total.clone(), json!([event_is("$pathname", "/hidden-1")])),
+            with_filters(
+                view_total.clone(),
+                json!([event_is("$pathname", "/hidden-1")]),
+            ),
         )
         .await,
         &[(1, 1.0)],
@@ -1268,7 +1293,11 @@ async fn restricted_insights() {
         "display": "line"
     }));
     let result = run(&main, &project.ch_project_id, rule_breakdown).await;
-    assert_dimension(&result, &dimension_is("us"), &[(1, 1.0), (2, 1.0), (4, 1.0), (5, 1.0)]);
+    assert_dimension(
+        &result,
+        &dimension_is("us"),
+        &[(1, 1.0), (2, 1.0), (4, 1.0), (5, 1.0)],
+    );
     assert_dimension(&result, &dimension_is("de"), &[(1, 1.0)]);
     assert_dimension(
         &result,
@@ -1333,12 +1362,12 @@ async fn restricted_insights() {
     }));
     top["limit"] = json!({"n": 1, "other": "other"});
     let result = run(&main, &project.ch_project_id, top).await;
-    assert_dimension(&result, &dimension_is("US"), &[(1, 1.0), (2, 1.0), (4, 1.0), (5, 1.0)]);
     assert_dimension(
         &result,
-        &BreakdownDimension::Other,
-        &[(1, 1.0), (6, 1.0)],
+        &dimension_is("US"),
+        &[(1, 1.0), (2, 1.0), (4, 1.0), (5, 1.0)],
     );
+    assert_dimension(&result, &BreakdownDimension::Other, &[(1, 1.0), (6, 1.0)]);
 
     // Formula and cumulative read the same guarded series.
     let mut formula = base(json!({
@@ -1470,10 +1499,7 @@ async fn restricted_insights() {
     };
     assert_eq!(
         steps,
-        vec![
-            (0, "view".to_owned(), 4, 0),
-            (1, "buy".to_owned(), 3, 1)
-        ]
+        vec![(0, "view".to_owned(), 4, 0), (1, "buy".to_owned(), 3, 1)]
     );
     let virtual_funnel = base(json!({
         "kind": "funnels",
@@ -1684,24 +1710,30 @@ async fn restricted_insights() {
         .execute(&project_reader)
         .await
         .expect_err("a project reader cannot execute restricted SQL");
-    assert!(error.to_string().contains("different read capability"), "{error}");
+    assert!(
+        error.to_string().contains("different read capability"),
+        "{error}"
+    );
     let error = restricted_compiled
         .execute(structural("no_identity"))
         .await
         .expect_err("another surface cannot execute restricted SQL");
-    assert!(error.to_string().contains("different read capability"), "{error}");
-    let project_compiled = compile_resolved(
-        &project_reader,
-        &insight,
-        context(&project.ch_project_id),
-    )
-    .await
-    .expect("project compile");
+    assert!(
+        error.to_string().contains("different read capability"),
+        "{error}"
+    );
+    let project_compiled =
+        compile_resolved(&project_reader, &insight, context(&project.ch_project_id))
+            .await
+            .expect("project compile");
     let error = project_compiled
         .execute(&main)
         .await
         .expect_err("a restricted reader cannot execute project SQL");
-    assert!(error.to_string().contains("different read capability"), "{error}");
+    assert!(
+        error.to_string().contains("different read capability"),
+        "{error}"
+    );
 
     // ------------------------------------------------------------------
     // Hidden structural inputs: a typed refusal for the denied analysis and a
@@ -1709,7 +1741,12 @@ async fn restricted_insights() {
     // ------------------------------------------------------------------
     let total_insight = view_total.clone();
     assert_trends(
-        &run(structural("no_identity"), &project.ch_project_id, total_insight.clone()).await,
+        &run(
+            structural("no_identity"),
+            &project.ch_project_id,
+            total_insight.clone(),
+        )
+        .await,
         &[(1, 2.0), (2, 1.0), (4, 1.0), (5, 1.0), (6, 1.0)],
     );
     restricted_input(
@@ -1761,7 +1798,12 @@ async fn restricted_insights() {
         "events.uuid",
     );
     assert_trends(
-        &run(structural("no_uuid"), &project.ch_project_id, total_insight.clone()).await,
+        &run(
+            structural("no_uuid"),
+            &project.ch_project_id,
+            total_insight.clone(),
+        )
+        .await,
         &[(1, 2.0), (2, 1.0), (4, 1.0), (5, 1.0), (6, 1.0)],
     );
     restricted_input(
@@ -1774,7 +1816,12 @@ async fn restricted_insights() {
         "events.session_id",
     );
     assert_trends(
-        &run(structural("no_session"), &project.ch_project_id, total_insight.clone()).await,
+        &run(
+            structural("no_session"),
+            &project.ch_project_id,
+            total_insight.clone(),
+        )
+        .await,
         &[(1, 2.0), (2, 1.0), (4, 1.0), (5, 1.0), (6, 1.0)],
     );
     restricted_input(
@@ -1787,13 +1834,23 @@ async fn restricted_insights() {
         "events.event",
     );
     restricted_input(
-        failure(structural("no_ts"), &project.ch_project_id, total_insight.clone()).await,
+        failure(
+            structural("no_ts"),
+            &project.ch_project_id,
+            total_insight.clone(),
+        )
+        .await,
         "events.ts",
     );
     // A hidden JSON column is a required input for a property analysis but not
     // for a plain count on the same surface.
     assert_trends(
-        &run(structural("no_properties"), &project.ch_project_id, total_insight.clone()).await,
+        &run(
+            structural("no_properties"),
+            &project.ch_project_id,
+            total_insight.clone(),
+        )
+        .await,
         &[(1, 2.0), (2, 1.0), (4, 1.0), (5, 1.0), (6, 1.0)],
     );
     restricted_input(
@@ -1835,12 +1892,7 @@ async fn restricted_insights() {
     // ------------------------------------------------------------------
     // Project B and unsafe raw sources stay inaccessible.
     // ------------------------------------------------------------------
-    let error = failure(
-        &main,
-        &b_project.ch_project_id,
-        view_total.clone(),
-    )
-    .await;
+    let error = failure(&main, &b_project.ch_project_id, view_total.clone()).await;
     assert!(
         matches!(
             error,
@@ -1871,7 +1923,12 @@ async fn restricted_insights() {
         "raw event JSON",
     )
     .await;
-    expect_denied(main.client(), "SELECT count() FROM turmeric.sessions", "sessions").await;
+    expect_denied(
+        main.client(),
+        "SELECT count() FROM turmeric.sessions",
+        "sessions",
+    )
+    .await;
     expect_denied(
         main.client(),
         &format!(
@@ -1927,7 +1984,11 @@ async fn restricted_insights() {
         .await
         .expect("body");
     let body: Value = serde_json::from_slice(&body).expect("job json");
-    let job_id = body["id"].as_str().expect("job id").parse::<Uuid>().expect("uuid");
+    let job_id = body["id"]
+        .as_str()
+        .expect("job id")
+        .parse::<Uuid>()
+        .expect("uuid");
     assert_eq!(body["state"], "queued");
 
     let lease = control
@@ -1970,10 +2031,7 @@ async fn restricted_insights() {
     // result.
     let request = Request::builder()
         .method("GET")
-        .uri(format!(
-            "/api/v1/projects/{}/queries/{job_id}",
-            project.id
-        ))
+        .uri(format!("/api/v1/projects/{}/queries/{job_id}", project.id))
         .header(header::AUTHORIZATION, format!("Bearer {member_token}"))
         .body(Body::empty())
         .expect("request");
@@ -1991,4 +2049,3 @@ async fn restricted_insights() {
 struct Count {
     rows: u64,
 }
-
