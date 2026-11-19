@@ -504,7 +504,7 @@ impl Storage {
             prefix: prefix.to_owned(),
             message: error.to_string(),
         })?;
-        Ok(page_from_list(parsed))
+        Ok(Self::page_from_list(parsed))
     }
 
     /// Keeps the continuation token exactly when the response carries one.
@@ -686,7 +686,7 @@ mod tests {
             </ListBucketResult>"#,
         )
         .expect("parses");
-        let page = page_from_list(page);
+        let page = Storage::page_from_list(page);
         assert_eq!(page.entries.len(), 1);
         assert_eq!(page.entries[0].key, "sourcemaps/p/r/a.js.map");
         assert_eq!(page.next_continuation.as_deref(), Some("opaque-more"));
@@ -711,7 +711,7 @@ mod tests {
             </ListBucketResult>"#,
         )
         .expect("parses");
-        let page = page_from_list(page);
+        let page = Storage::page_from_list(page);
         assert_eq!(page.entries.len(), 1);
         assert!(page.next_continuation.is_none());
     }
