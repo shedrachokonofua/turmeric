@@ -1763,6 +1763,7 @@ async fn ensure_restricted_impl(
     // reachable in that window. This throwaway password is never returned or
     // published; the final ALTER installs the credential the caller receives.
     let bootstrap = created.then(generate_password);
+    let plan = sanitizer_plan(admin, &project.ch_project_id, &surface, &normalized).await?;
     reserve_materializations(
         admin,
         &project.ch_project_id,
