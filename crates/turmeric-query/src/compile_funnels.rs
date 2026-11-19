@@ -1257,57 +1257,15 @@ fn strict_level_transition(steps: usize, held: bool, event_breakdown: bool) -> S
     };
     // `at` is the index of the earliest chain this event follows immediately,
     // inside its window, with the next step's flag set. A finished chain and
-    // one whose window has passed cannot match. The predicate is bound once.
-    let advance = "at".to_owned();
-    let entry_flag = format!("arrayElement({flags}, 1) = 1");
-    // The extended chain stays where it ended. The new chain is one step
-    // further and ends on this event. A step-1 match that extended nothing
-    // opens a new entry; a zero level marks that unused slot so every column
-    // drops the same one.
-    let fresh = format!("{entry_flag} AND {advance} = 0");
-    let slots = format!(
-        "arrayPushBack(state.1, if({advance} > 0, toUInt16(arrayElement(state.1, {advance}) + 1), if({fresh}, toUInt16(1), toUInt16(0))))"
-    );
-    let drop_zero = |body: String| format!("arrayFilter((value, level) -> level > 0, {body}, {slots})");
-    let levels = format!("arrayFilter(level -> level > 0, {slots})");
-    let ends = drop_zero(format!(
-        "arrayPushBack(state.2, if({advance} > 0 OR {fresh}, {ordinal}, toUInt64(0)))"
-    ));
-    let entries = drop_zero(format!(
-        "arrayPushBack(state.3, if({advance} > 0, arrayElement(state.3, {advance}), if({fresh}, {ts}, toUInt64(0))))"
-    ));
-    let seconds = drop_zero(format!(
-        "arrayPushBack(state.4, if({advance} > 0, arrayPushBack(arrayElement(state.4, {advance}), {ts}), if({fresh}, [{ts}], CAST([] AS Array(UInt64)))))"
-    ));
-    let held_chains = format!(
-        "CAST({kept} AS Array(Array(String)))",
-        kept = drop_zero(format!(
-            "arrayPushBack(state.5, if({advance} > 0, arrayPushBack(arrayElement(state.5, {advance}), {held_expr}), if({fresh}, [{held_expr}], CAST([] AS Array(String)))))"
-        )),
-    );
-    let dimensions = drop_zero(format!(
-        "arrayPushBack(state.6, if({advance} > 0, arrayElement(state.6, {advance}), if({fresh}, {dimension_expr}, '')))"
-    ));
-    // The new chain replaces the stored winner when it reaches farther, or
-    // reaches the same level from an earlier entry. An event that advances
-    // nothing keeps the previous winner.
-    let candidate_level = format!(
-        "if({advance} > 0, toUInt16(arrayElement(state.1, {advance}) + 1), if({fresh}, toUInt16(1), toUInt16(0)))"
-    );
-    let candidate_entry = format!(
-        "if({advance} > 0, arrayElement(state.3, {advance}), if({fresh}, {ts}, toUInt64(0)))"
-    );
-    let replaces = format!(
-        "{candidate_level} > state.7 OR ({candidate_level} = state.7 AND {candidate_level} > 0 AND {candidate_entry} < state.8)"
-    );
+    // one whose window has passed cannot match. The new chain is built once
+    // and read by index: repeating it in every column pushed a four-step
+    // statement past ClickHouse's parser width.
     let advance = format!(
         "arrayFirstIndex(i -> arrayElement(state.1, i) < toUInt16({steps}) AND arrayElement({flags}, toUInt32(arrayElement(state.1, i) + 1)) = 1 AND arrayElement(state.2, i) + 1 = {ordinal} AND {ts} < arrayElement(state.3, i) + {{funnel_window:UInt64}} + 1, range(1, length(state.1) + 1))"
     );
-    // `at` names the advance index once. Repeating the predicate in every
-    // column made the statement tens of kilobytes and past ClickHouse's
-    // analysis limit.
+    let entry_flag = format!("arrayElement({flags}, 1) = 1");
     format!(
-        "if(length({flags}) = 0 AND length(state.1) = 0, state, ((at) -> tuple({levels}, {ends}, {entries}, {seconds}, {held_chains}, {dimensions}, if({replaces}, {candidate_level}, state.7), if({replaces}, {candidate_entry}, state.8), if({replaces}, arrayElement({seconds}, length({seconds})), state.9), CAST(if({replaces}, arrayElement({held_chains}, length({held_chains})), state.10) AS Array(String)), if({replaces}, arrayElement({dimensions}, length({dimensions})), state.11)))({advance}))"
+        "if(length({flags}) = 0 AND length(state.1) = 0, state, ((at) -> if(at = 0 AND NOT ({entry_flag}), state, ((grown) -> ((keep) -> tuple(tupleElement(grown, 1), tupleElement(grown, 2), tupleElement(grown, 3), tupleElement(grown, 4), tupleElement(grown, 5), tupleElement(grown, 6), if(keep, tupleElement(grown, 7), state.7), if(keep, tupleElement(grown, 8), state.8), if(keep, tupleElement(grown, 9), state.9), CAST(if(keep, tupleElement(grown, 10), state.10) AS Array(String)), if(keep, tupleElement(grown, 11), state.11)))(tupleElement(grown, 7) > state.7 OR (tupleElement(grown, 7) = state.7 AND tupleElement(grown, 8) < state.8))))(tuple(arrayPushBack(state.1, if(at > 0, toUInt16(arrayElement(state.1, at) + 1), toUInt16(1))), arrayPushBack(state.2, {ordinal}), arrayPushBack(state.3, if(at > 0, arrayElement(state.3, at), {ts})), arrayPushBack(state.4, if(at > 0, arrayPushBack(arrayElement(state.4, at), {ts}), [{ts}])), arrayPushBack(state.5, if(at > 0, arrayPushBack(arrayElement(state.5, at), {held_expr}), [{held_expr}])), arrayPushBack(state.6, if(at > 0, arrayElement(state.6, at), {dimension_expr})), if(at > 0, toUInt16(arrayElement(state.1, at) + 1), toUInt16(1)), if(at > 0, arrayElement(state.3, at), {ts}), if(at > 0, arrayPushBack(arrayElement(state.4, at), {ts}), [{ts}]), if(at > 0, arrayPushBack(arrayElement(state.5, at), {held_expr}), [{held_expr}]), if(at > 0, arrayElement(state.6, at), {dimension_expr}))))({advance}))"
     )
 }
 
