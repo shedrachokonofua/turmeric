@@ -25,12 +25,14 @@
 //! `sourceRoot` is retained once and joined onto referenced sources at lookup,
 //! so original paths and fingerprints keep it. Accounted bytes include entry/key
 //! storage, all vector capacities, the root and those interned tables.
-//! Oversized entries are used once but never cached; zero disables caching. Raw
-//! input is capped at 16 MiB before parsing. Three budgets bound one body before
-//! sourcemap decodes it: [`MAX_MAP_ELEMENTS`] for JSON elements outside
-//! `mappings`, [`MAX_MAP_TOKENS`] for the `,` and `;` separators of `mappings`,
-//! and [`MAX_OWNED_STRING_BYTES`] for the strings sourcemap copies (`sourceRoot`,
-//! `sources`, `names`, `sourcesContent`, `mappings`, `file`, `rangeMappings` and
+//! Oversized entries are used once and never cached; the batch retains the most
+//! recent one, so repeated frames of that map reuse one parse. Zero disables
+//! caching. Raw input is capped at 16 MiB before parsing. Three budgets bound
+//! one body before sourcemap decodes it: [`MAX_MAP_ELEMENTS`] for JSON elements
+//! outside `mappings`, [`MAX_MAP_TOKENS`] for the `,` and `;` separators of
+//! `mappings`, and [`MAX_OWNED_STRING_BYTES`] for the strings sourcemap copies
+//! (`sourceRoot`, `sources`, `names`, `sourcesContent`, `mappings`, `file`,
+//! `rangeMappings` and
 //! `x_metro_module_paths`) and for the `sourceRoot`
 //! length times the `sources` count, its per-source prefix copies. The keys
 //! sourcemap types (`version`, `ignoreList`, `x_facebook_offsets`, `debugId` and
@@ -52,6 +54,15 @@
 //! charges both forms before allocating, and a frame that does not fit, plus
 //! every later frame of the batch, keeps its raw fields with `budget_exhausted`.
 //!
+//! Map work is bounded per batch as well. [`SymbolicationBudget`] starts with
+//! [`MAX_MAP_FETCHES_PER_BATCH`] and [`MAX_MAP_PARSES_PER_BATCH`], so one batch
+//! fetches and parses at most eight 16 MiB map bodies however many frames or
+//! records it carries. Failed fetch or parse outcomes are remembered for the
+//! batch, so repeated frames of a missing, invalid or oversized map cost no
+//! further work. A frame that would need a fetch or parse after either cap is
+//! spent keeps its raw fields with [`Reason::WorkExhausted`]; parsed-cache and
+//! retained-entry hits still resolve because they add no map work.
+//!
 //! The worker preloads bounded artifact bytes asynchronously through
 //! [`Artifacts::load_map`], implements [`Artifacts::map`] over that snapshot,
 //! and serializes [`SymbolicatedError`] into the error row before INSERT.
@@ -66,7 +77,7 @@ use serde::{
 use sha2::{Digest, Sha256};
 use std::{
     borrow::Cow,
-    collections::LinkedList,
+    collections::{HashMap, LinkedList},
     fmt,
     future::Future,
     mem::size_of,
@@ -118,30 +129,70 @@ pub const DEFAULT_CACHE_BYTES: usize = 8 * 1024 * 1024;
 /// adding a second copy. No other cap depends on this one, and none changes.
 pub const MAX_SYMBOLICATED_BYTES_PER_BATCH: usize = 512 * 1024;
 
-/// Shared cap for the owned string bytes one errors batch may retain.
+/// Per-batch cap on object-storage map fetches. Each fetch reads at most
+/// [`MAX_MAP_BYTES`], so one errors batch reads at most
+/// `MAX_MAP_FETCHES_PER_BATCH * MAX_MAP_BYTES` = 128 MiB of map bodies.
+/// Failures are remembered for the batch, so a repeated key costs no fetch.
+pub const MAX_MAP_FETCHES_PER_BATCH: usize = 8;
+/// Per-batch cap on map parses. Each parse reads at most [`MAX_MAP_BYTES`], so
+/// one errors batch parses at most `MAX_MAP_PARSES_PER_BATCH * MAX_MAP_BYTES`
+/// = 128 MiB of map bodies. A parsed entry too large for the default cache is
+/// retained for the batch in one slot, so its repeated frames reuse one parse;
+/// a different key replaces that slot. The slot is dropped before any other
+/// parse, so the measured §8.2 parse peak does not gain another entry.
+pub const MAX_MAP_PARSES_PER_BATCH: usize = 8;
+
+/// Shared caps for one errors batch: resolved output bytes and map work.
 ///
 /// [`Symbolicator::symbolicate`] takes one per batch and charges each frame
 /// before it allocates that frame's [`Original`]. A charge that does not fit
-/// spends the rest of the budget: that frame and every later frame of the
-/// batch keep their raw fields with [`Reason::BudgetExhausted`]. The store
-/// creates it with [`MAX_SYMBOLICATED_BYTES_PER_BATCH`].
-#[derive(Debug)]
+/// spends the rest of the output budget: that frame and every later frame of
+/// the batch keep their raw fields with [`Reason::BudgetExhausted`].
+///
+/// The budget also counts cache-miss fetches and parses, remembers failed map
+/// keys, and keeps the most recent parsed entry too large for the symbolicator
+/// cache. A frame that would need a fetch or parse after either
+/// [`MAX_MAP_FETCHES_PER_BATCH`] or [`MAX_MAP_PARSES_PER_BATCH`] is spent keeps
+/// its raw fields with [`Reason::WorkExhausted`]; parsed-cache and retained
+/// entry hits still resolve. The store creates it with
+/// [`MAX_SYMBOLICATED_BYTES_PER_BATCH`].
 pub struct SymbolicationBudget {
     remaining: usize,
+    fetches: usize,
+    parses: usize,
+    failures: HashMap<String, Reason>,
+    uncached: Option<Entry>,
 }
 
 impl SymbolicationBudget {
-    /// Creates a budget of `bytes` owned string bytes.
-    pub const fn new(bytes: usize) -> Self {
-        Self { remaining: bytes }
+    /// Creates a budget of `bytes` owned string bytes and the fixed per-batch
+    /// map work caps.
+    pub fn new(bytes: usize) -> Self {
+        Self {
+            remaining: bytes,
+            fetches: 0,
+            parses: 0,
+            failures: HashMap::new(),
+            uncached: None,
+        }
     }
     /// Bytes still available to resolved frames.
     pub const fn remaining(&self) -> usize {
         self.remaining
     }
-    /// Whether a charge has already exhausted the budget.
+    /// Whether a charge has already exhausted the output budget.
     pub const fn spent(&self) -> bool {
         self.remaining == 0
+    }
+    /// Object-storage map fetches this batch has attempted, at most
+    /// [`MAX_MAP_FETCHES_PER_BATCH`].
+    pub const fn fetches(&self) -> usize {
+        self.fetches
+    }
+    /// Map parses this batch has attempted, at most
+    /// [`MAX_MAP_PARSES_PER_BATCH`].
+    pub const fn parses(&self) -> usize {
+        self.parses
     }
     /// Charges `bytes`; a charge that does not fit spends the rest so the
     /// batch stops resolving.
@@ -210,6 +261,10 @@ pub enum Reason {
     /// The batch's [`MAX_SYMBOLICATED_BYTES_PER_BATCH`] cannot hold this
     /// frame's source and function; it and the rest of the batch stay raw.
     BudgetExhausted,
+    /// The batch's [`MAX_MAP_FETCHES_PER_BATCH`] or
+    /// [`MAX_MAP_PARSES_PER_BATCH`] is spent; this frame needs map work the
+    /// batch will not do. Parsed-cache and retained-entry hits still resolve.
+    WorkExhausted,
 }
 
 /// One-based original position and the map's optional symbol name.
@@ -424,9 +479,11 @@ impl Symbolicator {
     /// Symbolicates one error record. Never fails: an unresolved frame keeps
     /// its raw fields plus a `reason`, so the row can always be inserted.
     /// Uncached maps are loaded through [`Artifacts::load_map`] before lookup.
-    /// `budget` is shared by every record of one errors batch; once it is
-    /// spent, the record's frames keep their raw fields with
-    /// [`Reason::BudgetExhausted`].
+    /// `budget` is shared by every record of one errors batch; once its output
+    /// budget is spent, the record's frames keep their raw fields with
+    /// [`Reason::BudgetExhausted`]. Its fetch and parse caps bound the map work
+    /// the whole batch may cause; a frame needing work past either cap keeps
+    /// its raw fields with [`Reason::WorkExhausted`].
     pub async fn symbolicate(
         &mut self,
         artifacts: &mut impl Artifacts,
@@ -511,31 +568,90 @@ impl Symbolicator {
             self.used -= entry.bytes;
             entry
         });
-        let entry = if let Some(entry) = cached.filter(|e| e.loaded_at.elapsed() < CACHE_MAX_AGE) {
-            self.metrics.record_symbolication_cache(true);
-            entry
-        } else {
-            self.metrics.record_symbolication_cache(false);
-            let loaded_at = Instant::now();
-            artifacts.load_map(&key, MAX_MAP_BYTES).await?;
-            let bytes = artifacts.map(&key, MAX_MAP_BYTES)?;
-            if bytes.len() > MAX_MAP_BYTES {
-                return Err(Reason::OversizedMap);
+        if let Some(entry) = cached {
+            if entry.loaded_at.elapsed() < CACHE_MAX_AGE {
+                self.metrics.record_symbolication_cache(true);
+                let original = lookup(&entry, line, column - 1, budget);
+                self.insert_cached(entry);
+                return original;
             }
-            let mut entry = parse(key, bytes)?;
-            entry.loaded_at = loaded_at;
-            entry
+        }
+        if budget
+            .uncached
+            .as_ref()
+            .is_some_and(|entry| entry.key == key && entry.loaded_at.elapsed() < CACHE_MAX_AGE)
+        {
+            self.metrics.record_symbolication_cache(true);
+            let entry = budget.uncached.take().expect("matching uncached entry");
+            let original = lookup(&entry, line, column - 1, budget);
+            budget.uncached = Some(entry);
+            return original;
+        }
+        if budget
+            .uncached
+            .as_ref()
+            .is_some_and(|entry| entry.loaded_at.elapsed() >= CACHE_MAX_AGE)
+        {
+            budget.uncached = None;
+        }
+        if let Some(reason) = budget.failures.get(&key) {
+            self.metrics.record_symbolication_cache(true);
+            return Err(*reason);
+        }
+        if budget.fetches >= MAX_MAP_FETCHES_PER_BATCH
+            || budget.parses >= MAX_MAP_PARSES_PER_BATCH
+        {
+            self.metrics.record_symbolication_cache(false);
+            return Err(Reason::WorkExhausted);
+        }
+        self.metrics.record_symbolication_cache(false);
+        let loaded_at = Instant::now();
+        budget.fetches += 1;
+        if let Err(reason) = artifacts.load_map(&key, MAX_MAP_BYTES).await {
+            budget.failures.insert(key, reason);
+            return Err(reason);
+        }
+        let bytes = match artifacts.map(&key, MAX_MAP_BYTES) {
+            Ok(bytes) => bytes,
+            Err(reason) => {
+                budget.failures.insert(key, reason);
+                return Err(reason);
+            }
         };
+        if bytes.len() > MAX_MAP_BYTES {
+            budget.failures.insert(key, Reason::OversizedMap);
+            return Err(Reason::OversizedMap);
+        }
+        // A previous uncached entry would sit beside this parse's measured peak;
+        // drop it first. The slot is refilled below if this entry is oversized.
+        budget.uncached = None;
+        budget.parses += 1;
+        let mut entry = match parse(key.clone(), bytes) {
+            Ok(entry) => entry,
+            Err(reason) => {
+                budget.failures.insert(key, reason);
+                return Err(reason);
+            }
+        };
+        entry.loaded_at = loaded_at;
         let original = lookup(&entry, line, column - 1, budget);
         if entry.bytes <= self.budget {
-            while entry.bytes > self.budget - self.used {
-                let evicted = self.entries.pop_front().expect("budget holds an entry");
-                self.used -= evicted.bytes;
-            }
-            self.used += entry.bytes;
-            self.entries.push_back(entry);
+            self.insert_cached(entry);
+        } else {
+            budget.uncached = Some(entry);
         }
         original
+    }
+
+    /// Puts a parsed entry in the LRU, evicting older entries until it fits.
+    fn insert_cached(&mut self, entry: Entry) {
+        debug_assert!(entry.bytes <= self.budget);
+        while entry.bytes > self.budget - self.used {
+            let evicted = self.entries.pop_front().expect("budget holds an entry");
+            self.used -= evicted.bytes;
+        }
+        self.used += entry.bytes;
+        self.entries.push_back(entry);
     }
 }
 
