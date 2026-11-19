@@ -375,7 +375,8 @@ mod tests {
             "person_identity_project-a",
             "turmeric.person_identity_project-a",
         ] {
-            let plan = ReadPlan::from_capability(&capability(canonical), "project-a")
+            let fake = capability(canonical);
+            let plan = ReadPlan::from_capability(&fake, "project-a")
                 .expect("the project's canonical dictionary");
             assert_eq!(plan.identity_sql("distinct_id"), {
                 "dictGetOrDefault('turmeric.person_identity_project-a', 'person_id', \
