@@ -1714,9 +1714,9 @@ All document objects reject unknown fields, including raw SQL fields. Action is 
 
 Property-rule and lookup-table names are derived event-property names, referenced by `derived:<name>` in event-source insight filters, breakdowns and numeric/unique math keys. Raw keys remain unprefixed, including `$` reserved properties. Names are exact, case-sensitive, nonempty strings; the prefix is stripped exactly once. A name shared by a rule and lookup is ambiguous and must be rejected by compilation, not resolved by precedence. Derived references in person/group positions are invalid. Definition expression sources and virtual-event filters accept only raw properties, so derived dependencies and cycles are not permitted. Virtual events and actions are referenced by `virtual_event` and `action` series sources naming the definition; matcher event names remain raw, and a raw `event` series whose name starts with the reserved `virtual:` prefix is rejected with a typed error rather than counted as a raw event. Unknown, deleted, or ambiguous references are compiler errors, never silently treated as raw events/properties or null; deleting a definition does not rewrite saved insights. PUT permits forward/unknown consumers because it validates documents, not saved queries.
 
-**Query-time definition resolution.** `turmeric-query` collects every definition an insight names in one place (`References::of_insight`, covering filters, series, breakdowns and math keys), reads them from the ClickHouse mirrors with `resolve`, and compiles with `compile_with`; `compile_resolved` composes both for callers holding the project's reader client. Every insight kind compiled later MUST add its walkers to `References` and call this path rather than resolving definitions on its own. Each mirror read (`virtual_events`, `property_rules`, `lookup_tables`, and `lookup_rows` inside derived-property expansion) selects the latest version per key with `FINAL`, excludes tombstones (`deleted = 0`) only after that selection, and carries the authenticated project's `project_id = {project:String}` guard on its own leaf; the compiler refuses unguarded mirror sources. Definition names, keys and values are bound parameters; only the closed expression grammar is expanded into compiler-owned SQL text. Resolution is retroactive: a definition version applies to all stored events in the queried range, and mirror reads are eventually consistent (§8.3), not read-your-writes. Failures are typed: `unknown-definition` (no mirror row), `deleted-definition` (latest version is a tombstone), `ambiguous-definition` (a derived name live as both rule and lookup), `invalid-definition` (a mirrored document that fails its kind's validation), `invalid-derived-reference` (person/group position or empty name) and `reserved-event-name`. Derived properties are materialized per event as a `derived_properties` JSON object and read exactly as `properties` is, so they work in filters, breakdowns and math; a null derived value is absent. Number values, including fractional ones, are read as numbers whether ClickHouse types the stored JSON number as `Int64`, `UInt64` or `Double`.
+**Query-time definition resolution.** `turmeric-query` collects every definition an insight names in one place (`References::of_insight`, covering filters, series, breakdowns and math keys), reads them from the ClickHouse mirrors with `resolve`, and compiles with `compile_with_capability`; `compile_resolved` composes both against one trusted `ReadCapability`. The explicit project-reader entry points (`compile`, `compile_with`, `mirror_reads`) use the no-policy mapping; every request path selects the capability from the effective access context and keeps it for resolution, compilation and execution. Every insight kind compiled later MUST add its walkers to `References` and call this path rather than resolving definitions on its own. Each mirror read (`virtual_events`, `property_rules`, `lookup_tables`, and `lookup_rows` inside derived-property expansion) selects the latest version per key with `FINAL`, excludes tombstones (`deleted = 0`) only after that selection, and carries the authenticated project's `project_id = {project:String}` guard on its own leaf; the compiler refuses unguarded mirror sources. Definition names, keys and values are bound parameters; only the closed expression grammar is expanded into compiler-owned SQL text. Resolution is retroactive: a definition version applies to all stored events in the queried range, and mirror reads are eventually consistent (§8.3), not read-your-writes. Failures are typed: `unknown-definition` (no mirror row), `deleted-definition` (latest version is a tombstone), `ambiguous-definition` (a derived name live as both rule and lookup), `invalid-definition` (a mirrored document that fails its kind's validation), `invalid-derived-reference` (person/group position or empty name) and `reserved-event-name`. Derived properties are materialized per event as a `derived_properties` JSON object and read exactly as `properties` is, so they work in filters, breakdowns and math; a null derived value is absent. Number values, including fractional ones, are read as numbers whether ClickHouse types the stored JSON number as `Int64`, `UInt64` or `Double`.
 
-Real-service acceptance for this path lives in `crates/turmeric-api/tests/definition_trends_services.rs`. Definitions are PUT through the authenticated API, the mirror worker's poll reconciles them, and the project's provisioned reader compiles and executes Trends. It asserts exact results over events stored before the definitions, for virtual, action, rule and lookup filters and breakdowns, derived math, typed numeric lookups, the `unknown-definition`, `deleted-definition` and `ambiguous-definition` errors, hostile names and values, invalid documents as problem+json, a cross-project token's 404, and project B's same-named definitions never applying to A.
+Real-service acceptance for this path lives in `crates/turmeric-api/tests/definition_trends_services.rs`. Definitions are PUT through the authenticated API, the mirror worker's poll reconciles them, and the capability selected for that project compiles and executes Trends. It asserts exact results over events stored before the definitions, for virtual, action, rule and lookup filters and breakdowns, derived math, typed numeric lookups, the `unknown-definition`, `deleted-definition` and `ambiguous-definition` errors, hostile names and values, invalid documents as problem+json, a cross-project token's 404, and project B's same-named definitions never applying to A. `crates/turmeric-api/tests/restricted_insights.rs` is the focused secured-insight target: it provisions real restricted surfaces and runs resolution, compilation and execution of every landed kind through the same capability, including the API submit and runner path.
 
 **Effective access context.** A data-read route applies the §10 access context
 before it compiles or executes anything. After its existing scope/role check
@@ -1736,9 +1736,30 @@ its own policy lookup or an unassigned fallback.
 `turmeric-chaccess` implements the same context natively as the restricted
 ClickHouse credential of §10 ("Restricted native read surfaces"): its
 `RestrictedDescriptor` carries the canonical event source and identity
-dictionary names, and the enforcement there is authoritative. The
-result-level hiding described here remains the contract for a caller that has
-no native surface yet; a native descriptor never weakens or widens it.
+dictionary names, and the enforcement there is authoritative. A native
+descriptor never weakens or widens the result-level contract.
+The trusted capability is the same object for resolution, compilation and
+execution. `resolve`, `compile_with_capability` and `compile_resolved` consume
+one `turmeric_query::ReadCapability`; its event source is `turmeric.events`
+for the project reader and `<surface>.events` for a restricted credential, and
+its identity dictionary is the canonical project dictionary. Every compiled
+kind stores that binding. `Compiled::execute` and `execute_measured` refuse a
+capability whose project, event source, identity dictionary or stored-column
+projection differs, before sending SQL: a restricted compilation cannot be
+paired with the project reader (which would bypass the mandatory population),
+and a project compilation cannot be paired with a surface whose columns it
+does not name. Hidden JSON keys are removed by the surface sanitizer, so
+property reads keep the documented missing/null/type semantics through
+filters, presence and negative comparisons, breakdown/top-N, formulas,
+derived rules and lookup inputs, virtual-event and action matchers, held
+values and sampling. A hidden physical column is absent from the surface
+projection; when the requested analysis needs one (including
+`events.properties`, `events.person_properties` or a structural column such as
+`events.ts`, `events.event`, `events.uuid`, `events.distinct_id` or
+`events.session_id`), compilation returns a typed `restricted-input` error
+naming the selector and feature instead of coercing the mask to an empty value
+or reading raw storage. Analyses that do not need that column still compile
+and run on the same capability.
 
 - **Insight spec** (`spec/insight.schema.json`, versioned): the contract for every chart type. The UI edits specs, OpenTofu stores them, MCP agents fill them in, alerts and scouts evaluate them. v1 lives in `turmeric-query` as a tagged `insight.kind` of `trends`, `funnels`, `retention`, `paths`, `stickiness` or `lifecycle` (the §12 chart kinds; correlation and the other rows are not this document). Common fields are `version` (1), `date_range` (`absolute` or `relative`), `interval`, typed `filters` (operator plus typed values; the values are data and are never SQL), `filter_test_accounts`, `bots` (`include`, `exclude`, `only`), optional `sampling.factor` in `(0, 1]`, and optional top-N `limit` whose remainder bucket is the literal `other`. `validate` rejects a document that cannot mean a query: unknown version, a range that does not move forward or is empty, an interval finer than 1000 buckets, a formula that names a missing series letter or is not arithmetic over the series, a funnel with fewer than two steps or an exclusion outside them, retention brackets that are not strictly ascending, a path with no anchor for its direction, and a path-cleaning alias whose `\1`..`\9` names a group the pattern does not define. Failures are [`InsightError`](../crates/turmeric-query/src/error.rs), mapped to an RFC 9457 problem (`urn:turmeric:insight:<code>`, status 400) whose schema is `$defs/InsightProblem` in the same file. `spec/examples/insight-*.json` is one valid document per kind. The schema is generated from the types and fails CI when stale (`UPDATE_SPEC=1 cargo test -p turmeric-query insight_schema_is_current` rewrites it). This crate does not compile SQL.
   Trend formulas accept series letters (`A` through `Z`), decimal literals (`12`, `1.25`, `.25`), binary `+ - * /`, unary signs and nonempty parenthesized expressions. Whitespace separates tokens; implicit multiplication, exponent notation and trailing decimal points are not accepted. Validation checks complete operand/operator syntax without evaluating the expression.
@@ -1756,11 +1777,20 @@ no native surface yet; a native descriptor never weakens or widens it.
   A request cannot name a column or supply SQL.
   The guarded events leaf projects the four columns explicitly. A sampled
   wrapper's `SELECT *` and a derived `base.*` keep only columns the inner
-  select projected. A restricted surface does not contain the columns: its
-  compiler reads the surface view's sanitized `properties` and must not name
-  a physical alias, including one that would bypass a hidden logical key.
-  Row policies on `turmeric.events` may use the stored column, because that
-  table carries it and the policy is evaluated before the surface mask.
+  select projected. The accessor is capability-owned: `PropertyAccess::
+  StoredColumns` for the project reader and `JsonOnly` for a restricted
+  surface. A restricted surface does not contain the columns, so its compiled
+  SQL reads the surface view's sanitized `properties` and `person_properties`
+  and never names a physical alias, including one that would bypass a hidden
+  logical key. The same choice reaches every property expression: filters and
+  presence/negative comparisons, breakdown/top-N, unique-property and numeric
+  math, derived rule and lookup inputs, virtual-event matchers, held values
+  and formulas. Row policies on `turmeric.events` may use the stored column,
+  because that table carries it and the policy is evaluated before the surface
+  mask. `ReadPlan` validates the capability's event and identity sources, and
+  `Compiled` stores the resulting binding; execution refuses a capability
+  whose project, event source, identity dictionary or property projection
+  differs.
 
   Sampling is opt-in and lives on the shared guarded event source, so every
   compiled kind uses it and Paths will when it compiles. Absence and
@@ -2110,8 +2140,10 @@ no native surface yet; a native descriptor never weakens or widens it.
   before delivering a result the runner calls `ReadCapability::check` (or
   `check_current` for the operator path), so a replaced document, revoked
   entry or changed authority is observed by an already-issued client.
-  Each attempt is `compile_resolved(reader, insight, CompileContext)` then
-  `Compiled::execute_measured`. `CompileContext` carries the project's `ch_project_id`,
+  Each attempt is `compile_resolved(capability, insight, CompileContext)` then
+  `Compiled::execute_measured(capability, ...)`, both with the capability the
+  mounted descriptor selected; the compiled binding refuses any other.
+  `CompileContext` carries the project's `ch_project_id`,
   its stored IANA timezone and one UTC instant captured for that attempt.
   The runner does not match on insight kind, so a kind compiled later is
   executed by this same path. Kinds that are still `Unsupported` fail the job
@@ -2245,12 +2277,16 @@ no native surface yet; a native descriptor never weakens or widens it.
   cross-tenant or pin mismatch is 404, and so is a job of another project, as for
   definitions.
   - Submit takes the body as an insight, parses it with `turmeric_query::parse` and
-    compiles it with `compile_resolved` against the project's reader, stored
+    compiles it with `compile_resolved` against the read capability selected from
+    the principal's effective access context (the project reader for an
+    `Unrestricted` context, the provisioned restricted surface otherwise), stored
     timezone and one UTC instant. A malformed document, a version or validation
-    failure, an unsupported kind or an unknown definition is 400 with the insight
-    problem (`type` `urn:turmeric:insight:<code>`), and nothing is queued. A
-    project with no mounted reader, or a definition mirror that cannot be read, is
-    500 with the generic query failure. Otherwise the job is queued and the 202
+    failure, an unsupported kind, an unknown definition or a typed
+    `restricted-input` refusal is 400 with the insight problem
+    (`type` `urn:turmeric:insight:<code>`), and nothing is queued. A project with
+    no mounted reader, or a definition mirror that cannot be read, is 500; a
+    restricted context without a ready published descriptor is 503
+    `reader_unavailable`. Otherwise the job is queued and the 202
     carries its `Location` and the envelope `{id, state, created_at, started_at,
     finished_at}`, where `state` is `queued`.
   - GET answers 200 with that envelope while the job is queued or running. A

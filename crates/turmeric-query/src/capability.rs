@@ -22,7 +22,11 @@
 //! dictionary or property projection differs, so a restricted compilation can
 //! never be paired with the project reader (which would bypass the mandatory
 //! row population) and a project compilation can never be paired with a
-//! restricted surface (whose columns it does not name).
+//! restricted surface (whose columns it does not name). The restriction list
+//! is not request data either: the compiler uses it only to refuse an analysis
+//! that genuinely needs a hidden structural column, with a typed
+//! `restricted-input` error. Hidden JSON keys are masked by the surface
+//! sanitizer and keep the ordinary missing/null/type semantics.
 
 use crate::{ColumnSelector, InsightError, Restrictions};
 
@@ -57,7 +61,9 @@ pub trait ReadCapability {
 
     /// The effective restriction in force, or `None` for the deliberate
     /// no-policy project reader. A restricted context always returns `Some`,
-    /// including an empty restriction set.
+    /// including an empty restriction set. The compiler uses hidden columns
+    /// only to refuse a required structural input with a typed error; native
+    /// enforcement remains the surface's.
     fn restrictions(&self) -> Option<&Restrictions>;
 }
 

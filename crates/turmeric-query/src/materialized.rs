@@ -17,11 +17,12 @@
 //! guard keeps them apart.
 //!
 //! A restricted surface grants the canonical event projection and its
-//! sanitized `properties`, never these physical copies. No compiler source
-//! reads that view yet. When one lands it must keep these helpers on the JSON
-//! column the view exposes and must not name `prop_*`: a hidden logical key
-//! would otherwise be readable through its physical alias. `column` already
-//! refuses every JSON column other than the raw event `properties` column.
+//! sanitized `properties`, never these physical copies. Its capability selects
+//! [`PropertyAccess::JsonOnly`], so every helper stays on the JSON column the
+//! view exposes and never names `prop_*`: a hidden logical key would otherwise
+//! be readable through its physical alias. `column` refuses every JSON column
+//! other than the raw event `properties` column, and `JsonOnly` refuses every
+//! stored column even for that one.
 
 /// Logical captured key and its physical column, in projection order.
 const COLUMNS: &[(&str, &str)] = &[
