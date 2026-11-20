@@ -1,44 +1,77 @@
 CREATE TABLE events (person String, step_ts UInt64, uuid String, event String) ENGINE=Memory;
-INSERT INTO events VALUES
-  ('p1', 0, 'u0', 'A'),
-  ('p1', 6, 'u1', 'B'),
-  ('p1', 12, 'u2', 'A'),
-  ('p1', 18, 'u3', 'C'),
-  ('p2', 0, 'u4', 'A'),
-  ('p2', 1, 'u5', 'A'),
-  ('p2', 2, 'u6', 'A'),
-  ('p2', 3, 'u7', 'C'),
-  ('p3', 0, 'u8', 'A'),
-  ('p3', 1, 'u9', 'B'),
-  ('p3', 2, 'u10', 'X'),
-  ('p3', 3, 'u11', 'A'),
-  ('p3', 4, 'u12', 'C'),
-  ('p4', 0, 'u13', 'A'),
-  ('p4', 60, 'u14', 'B'),
-  ('p4', 61, 'u15', 'A'),
-  ('p4', 62, 'u16', 'C'),
-  ('p5', 0, 'u17', 'A'),
-  ('p5', 50, 'u18', 'A'),
-  ('p5', 100, 'u19', 'A'),
-  ('p5', 150, 'u20', 'A'),
-  ('p5', 200, 'u21', 'B'),
-  ('p6', 0, 'u22', 'A'),
-  ('p6', 1, 'u23', 'B'),
-  ('p6', 2, 'u24', 'A'),
-  ('p6', 3, 'u25', 'B'),
-  ('p6', 4, 'u26', 'A'),
-  ('p6', 5, 'u27', 'C'),
-  ('p7', 0, 'u28', 'X'),
-  ('p7', 1, 'u29', 'Y');
+INSERT INTO events SELECT 'p1' AS person, toUInt64(0) AS step_ts, 'u0' AS uuid, 'A' AS event
+UNION ALL
+SELECT 'p1' AS person, toUInt64(6) AS step_ts, 'u1' AS uuid, 'B' AS event
+UNION ALL
+SELECT 'p1' AS person, toUInt64(12) AS step_ts, 'u2' AS uuid, 'A' AS event
+UNION ALL
+SELECT 'p1' AS person, toUInt64(18) AS step_ts, 'u3' AS uuid, 'C' AS event
+UNION ALL
+SELECT 'p2' AS person, toUInt64(0) AS step_ts, 'u4' AS uuid, 'A' AS event
+UNION ALL
+SELECT 'p2' AS person, toUInt64(1) AS step_ts, 'u5' AS uuid, 'A' AS event
+UNION ALL
+SELECT 'p2' AS person, toUInt64(2) AS step_ts, 'u6' AS uuid, 'A' AS event
+UNION ALL
+SELECT 'p2' AS person, toUInt64(3) AS step_ts, 'u7' AS uuid, 'C' AS event
+UNION ALL
+SELECT 'p3' AS person, toUInt64(0) AS step_ts, 'u8' AS uuid, 'A' AS event
+UNION ALL
+SELECT 'p3' AS person, toUInt64(1) AS step_ts, 'u9' AS uuid, 'B' AS event
+UNION ALL
+SELECT 'p3' AS person, toUInt64(2) AS step_ts, 'u10' AS uuid, 'X' AS event
+UNION ALL
+SELECT 'p3' AS person, toUInt64(3) AS step_ts, 'u11' AS uuid, 'A' AS event
+UNION ALL
+SELECT 'p3' AS person, toUInt64(4) AS step_ts, 'u12' AS uuid, 'C' AS event
+UNION ALL
+SELECT 'p4' AS person, toUInt64(0) AS step_ts, 'u13' AS uuid, 'A' AS event
+UNION ALL
+SELECT 'p4' AS person, toUInt64(60) AS step_ts, 'u14' AS uuid, 'B' AS event
+UNION ALL
+SELECT 'p4' AS person, toUInt64(61) AS step_ts, 'u15' AS uuid, 'A' AS event
+UNION ALL
+SELECT 'p4' AS person, toUInt64(62) AS step_ts, 'u16' AS uuid, 'C' AS event
+UNION ALL
+SELECT 'p5' AS person, toUInt64(0) AS step_ts, 'u17' AS uuid, 'A' AS event
+UNION ALL
+SELECT 'p5' AS person, toUInt64(50) AS step_ts, 'u18' AS uuid, 'A' AS event
+UNION ALL
+SELECT 'p5' AS person, toUInt64(100) AS step_ts, 'u19' AS uuid, 'A' AS event
+UNION ALL
+SELECT 'p5' AS person, toUInt64(150) AS step_ts, 'u20' AS uuid, 'A' AS event
+UNION ALL
+SELECT 'p5' AS person, toUInt64(200) AS step_ts, 'u21' AS uuid, 'B' AS event
+UNION ALL
+SELECT 'p6' AS person, toUInt64(0) AS step_ts, 'u22' AS uuid, 'A' AS event
+UNION ALL
+SELECT 'p6' AS person, toUInt64(1) AS step_ts, 'u23' AS uuid, 'B' AS event
+UNION ALL
+SELECT 'p6' AS person, toUInt64(2) AS step_ts, 'u24' AS uuid, 'A' AS event
+UNION ALL
+SELECT 'p6' AS person, toUInt64(3) AS step_ts, 'u25' AS uuid, 'B' AS event
+UNION ALL
+SELECT 'p6' AS person, toUInt64(4) AS step_ts, 'u26' AS uuid, 'A' AS event
+UNION ALL
+SELECT 'p6' AS person, toUInt64(5) AS step_ts, 'u27' AS uuid, 'C' AS event
+UNION ALL
+SELECT 'p7' AS person, toUInt64(0) AS step_ts, 'u28' AS uuid, 'X' AS event
+UNION ALL
+SELECT 'p7' AS person, toUInt64(1) AS step_ts, 'u29' AS uuid, 'Y' AS event;
 CREATE TABLE expected (person String, level UInt8, entry UInt64, seconds String) ENGINE=Memory;
-INSERT INTO expected VALUES
-  ('p1', 4, 0, '0,6,12,18'),
-  ('p2', 1, 0, '0'),
-  ('p3', 2, 0, '0,1'),
-  ('p4', 1, 0, '0'),
-  ('p5', 2, 150, '150,200'),
-  ('p6', 4, 2, '2,3,4,5'),
-  ('p7', 0, 0, '');
+INSERT INTO expected SELECT 'p1' AS person, toUInt8(4) AS level, toUInt64(0) AS entry, '0,6,12,18' AS seconds
+UNION ALL
+SELECT 'p2' AS person, toUInt8(1) AS level, toUInt64(0) AS entry, '0' AS seconds
+UNION ALL
+SELECT 'p3' AS person, toUInt8(2) AS level, toUInt64(0) AS entry, '0,1' AS seconds
+UNION ALL
+SELECT 'p4' AS person, toUInt8(1) AS level, toUInt64(0) AS entry, '0' AS seconds
+UNION ALL
+SELECT 'p5' AS person, toUInt8(2) AS level, toUInt64(150) AS entry, '150,200' AS seconds
+UNION ALL
+SELECT 'p6' AS person, toUInt8(4) AS level, toUInt64(2) AS entry, '2,3,4,5' AS seconds
+UNION ALL
+SELECT 'p7' AS person, toUInt8(0) AS level, toUInt64(0) AS entry, '' AS seconds;
 CREATE TABLE actual ENGINE=Memory AS
 SELECT person, level, arrayResize(arrayMap(row -> tupleElement(row, 2), chain), 4, toUInt64(0)) AS step_at,
 entry_ts, arrayStringConcat(arrayMap(x -> toString(x), arraySlice(arrayMap(row -> tupleElement(row, 2), chain), 1, level)), ',') AS seconds
@@ -108,4 +141,3 @@ SELECT 'MISMATCH' AS kind, coalesce(a.person, e.person) AS person, a.level AS go
 FROM actual AS a FULL OUTER JOIN expected AS e USING person
 WHERE a.person IS NULL OR e.person IS NULL OR a.level != e.level OR a.entry_ts != e.entry OR a.seconds != e.seconds;
 SELECT count() AS mismatches FROM (SELECT coalesce(a.person, e.person) AS person FROM actual AS a FULL OUTER JOIN expected AS e USING person WHERE a.person IS NULL OR e.person IS NULL OR a.level != e.level OR a.entry_ts != e.entry OR a.seconds != e.seconds);
-
