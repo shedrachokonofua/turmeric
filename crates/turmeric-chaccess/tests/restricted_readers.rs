@@ -1527,7 +1527,7 @@ async fn restricted_readers() {
             && grant.column.is_none())),
         "a table-wide events grant would bypass the column projection"
     );
-    assert_eq!(grants.len(), 18, "the exact closed grant set");
+    assert_eq!(grants.len(), 19, "the exact closed grant set");
     #[derive(Debug, clickhouse::Row, Deserialize)]
     struct RoleRow {
         granted_role_name: String,
@@ -1662,6 +1662,16 @@ async fn restricted_readers() {
         )
         .await,
         1
+    );
+    // Paths resolves the project's endpoint patterns through the same mirror,
+    // so a restricted reader must be able to read it under the project policy.
+    assert_eq!(
+        count(
+            &main_client,
+            "SELECT count() AS rows FROM turmeric.endpoint_patterns",
+        )
+        .await,
+        0
     );
     // The surface view exposes exactly the canonical projection; the alias is
     // not part of it.
