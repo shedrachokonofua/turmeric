@@ -558,9 +558,7 @@ impl NatsConfig {
         })
     }
 
-    fn validate_url(
-        url: String,
-    ) -> Result<(String, async_nats::ConnectOptions), ConfigError> {
+    fn validate_url(url: String) -> Result<(String, async_nats::ConnectOptions), ConfigError> {
         let mut parsed = Url::parse(&url).map_err(|error| {
             invalid(format!(
                 "nats.url must be a valid nats:// or tls:// URL with a host: {error}"
