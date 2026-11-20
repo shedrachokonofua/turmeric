@@ -215,12 +215,8 @@ pub enum ConfigError {
         #[source]
         source: std::io::Error,
     },
-    #[error("cannot parse {path}: {source}")]
-    Parse {
-        path: String,
-        #[source]
-        source: toml::de::Error,
-    },
+    #[error("cannot parse {path}: {message}")]
+    Parse { path: String, message: String },
     #[error("invalid config: {0}")]
     Invalid(String),
 }
@@ -368,7 +364,7 @@ impl Config {
     ) -> Result<Self, ConfigError> {
         let mut raw: RawConfig = toml::from_str(text).map_err(|source| ConfigError::Parse {
             path: "config".to_owned(),
-            source,
+            message: parse_error_message(text, &source),
         })?;
         apply_env(&mut raw, env);
         Self::from_raw(raw)
@@ -745,6 +741,18 @@ impl ReplayConfig {
     }
 }
 
+/// A TOML error's location and cause without the source line, which can hold a
+/// credential-bearing value.
+fn parse_error_message(text: &str, source: &toml::de::Error) -> String {
+    let Some(span) = source.span() else {
+        return source.message().to_owned();
+    };
+    let before = text.get(..span.start).unwrap_or(text);
+    let line = before.matches('\n').count() + 1;
+    let column = before.rsplit('\n').next().map_or(0, |line| line.chars().count()) + 1;
+    format!("line {line}, column {column}: {}", source.message())
+}
+
 fn invalid(message: String) -> ConfigError {
     ConfigError::Invalid(message)
 }
@@ -900,5 +908,15 @@ mod tests {
             assert!(!rendered.contains("sentinel"), "{rendered}");
             assert!(rendered.contains(expected), "{rendered}");
         }
+    }
+
+    #[test]
+    fn toml_parse_errors_omit_the_credential_line() {
+        let text = "[control]\ndatabase_url = 'postgres://localhost/db'\n[nats]\nurl = 'nats://sentinel-user:sentinel-password@nats.example.test:4222\n";
+        let err = Config::load_with_env(text, &|_| None).unwrap_err();
+        let rendered = err.to_string();
+        assert!(!rendered.contains("sentinel"), "{rendered}");
+        assert!(rendered.contains("line 4"), "{rendered}");
+        assert!(rendered.contains("invalid literal string"), "{rendered}");
     }
 }
