@@ -1181,7 +1181,8 @@ async fn ensure_hidden_key_dictionary(admin: &Client) -> Result<()> {
             literal(&source)
         ))
         .execute()
-        .await
+        .await?;
+    Ok(())
 }
 
 /// Reloads the shared dictionary once the registry rows it must observe are
@@ -1202,7 +1203,8 @@ async fn reload_hidden_key_dictionary(admin: &Client) -> Result<()> {
             "SYSTEM RELOAD DICTIONARY {DATABASE}.{HIDDEN_KEY_DICTIONARY}"
         ))
         .execute()
-        .await
+        .await?;
+    Ok(())
 }
 
 /// Tombstones one surface's key rows when the private registry exists, then
