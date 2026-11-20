@@ -1244,17 +1244,10 @@ async fn restricted_insights() {
     }));
     let result = run(&main, &project.ch_project_id, profile_plan).await;
     assert_dimension(&result, &dimension_is("free"), &[(2, 1.0), (4, 1.0)]);
-    assert_dimension(
-        &result,
-        &BreakdownDimension::Missing,
-        &[(2, 1.0), (4, 1.0)],
-    );
+    assert_dimension(&result, &BreakdownDimension::Missing, &[(2, 1.0), (4, 1.0)]);
     for (filter, expected_pairs) in [
         (person_is("plan", "pro"), Vec::<(u32, f64)>::new()),
-        (
-            person_is_not_set("plan"),
-            vec![(2u32, 1.0), (4, 1.0)],
-        ),
+        (person_is_not_set("plan"), vec![(2u32, 1.0), (4, 1.0)]),
         (person_is("plan", "free"), vec![(2u32, 1.0), (4, 1.0)]),
     ] {
         assert_trends(
