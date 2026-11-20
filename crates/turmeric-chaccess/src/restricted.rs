@@ -1008,9 +1008,7 @@ async fn ensure_internal_registry(admin: &Client) -> Result<()> {
             .execute()
             .await?;
         admin
-            .query(&format!(
-                "DROP TABLE {INTERNAL_DATABASE}.{backup}"
-            ))
+            .query(&format!("DROP TABLE {INTERNAL_DATABASE}.{backup}"))
             .execute()
             .await?;
     }

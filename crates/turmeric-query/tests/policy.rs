@@ -117,7 +117,13 @@ fn unknown_key_namespaces_and_empty_keys_are_rejected() {
             "{selector:?} must be rejected as an unknown namespace"
         );
     }
-    for selector in ["event.", "event.a\0b", "event.a\nb", "event.a\tb", "event.a\u{0007}b"] {
+    for selector in [
+        "event.",
+        "event.a\0b",
+        "event.a\nb",
+        "event.a\tb",
+        "event.a\u{0007}b",
+    ] {
         let mut document = valid();
         document["hidden_keys"] = json!([selector]);
         assert!(
