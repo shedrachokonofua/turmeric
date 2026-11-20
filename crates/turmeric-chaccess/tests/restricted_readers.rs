@@ -868,6 +868,34 @@ async fn restricted_readers() {
         4,
         "P AND Q population is nonempty and exact"
     );
+
+    // A Paths statement executes as a restricted reader. Its page path is the
+    // JSON extraction of the bound `$pathname` key, never the stored
+    // `prop_pathname` column, which no surface is granted.
+    let paths_insight: turmeric_query::Insight = serde_json::from_value(serde_json::json!({
+        "version": 1,
+        "date_range": {"type": "absolute", "since": "2026-10-20T00:00:00Z", "until": "2026-10-21T00:00:00Z"},
+        "interval": "day",
+        "insight": {"kind": "paths", "direction": "forward", "start": {"source": "url", "path": "/"}, "max_steps": 2}
+    }))
+    .expect("paths insight");
+    let paths = turmeric_query::compile(
+        &paths_insight,
+        turmeric_query::CompileContext {
+            project_id: &a.ch_project_id,
+            timezone: "UTC",
+            now: Utc::now(),
+        },
+    )
+    .expect("compile paths");
+    paths
+        .execute(&rows_client)
+        .await
+        .expect("a surface without hidden keys runs a paths statement");
+    paths
+        .execute(&main_client)
+        .await
+        .expect("a surface with hidden keys runs a paths statement");
     let expected = format!(
         "SELECT count() AS rows FROM turmeric.events WHERE project_id = '{}' \
          AND JSONHas(properties, 'env') AND JSONType(properties, 'env') = 'String' \
