@@ -93,10 +93,7 @@ impl NatsServer {
     }
 
     fn url_with_password(&self, password: &str) -> String {
-        format!(
-            "nats://{}:{}@127.0.0.1:{}",
-            self.user, password, self.port
-        )
+        format!("nats://{}:{}@127.0.0.1:{}", self.user, password, self.port)
     }
 }
 
