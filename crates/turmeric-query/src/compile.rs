@@ -630,12 +630,7 @@ impl Charge {
     /// from the first list's `]` through the second list's `[`; it is counted
     /// in the suffix until [`Charge::second_list`] moves it into the fixed
     /// structure, so the running total never changes at the switch.
-    fn two_lists(
-        budget: Option<ResultBudget>,
-        prefix: &str,
-        boundary: &str,
-        suffix: &str,
-    ) -> Self {
+    fn two_lists(budget: Option<ResultBudget>, prefix: &str, boundary: &str, suffix: &str) -> Self {
         Self::new(budget, prefix, &format!("{boundary}{suffix}"))
     }
 
@@ -648,15 +643,19 @@ impl Charge {
         element: &T,
         first: bool,
     ) -> Result<(), clickhouse::error::Error> {
-        let bytes = crate::result_budget::json_len(element).map_err(budget_error)?
-            + usize::from(!first);
+        let bytes =
+            crate::result_budget::json_len(element).map_err(budget_error)? + usize::from(!first);
         self.reserve(bytes)
     }
 
     /// Closes the first list and starts the second, after the last first-list
     /// element is charged. The boundary moves from the suffix into the open
     /// structure and the second list's element separators start over.
-    fn second_list(&mut self, boundary: &str, suffix: &str) -> Result<(), clickhouse::error::Error> {
+    fn second_list(
+        &mut self,
+        boundary: &str,
+        suffix: &str,
+    ) -> Result<(), clickhouse::error::Error> {
         self.suffix = suffix.to_owned();
         let Some(budget) = self.budget.as_mut() else {
             return Ok(());
