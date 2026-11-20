@@ -1183,6 +1183,7 @@ fn strict_levels(steps: &[StepQuery], scan: &str) -> String {
             conditions.join(" AND ")
         ));
     }
+    let chains = chains.join(",\n");
     // Test the farthest chain first; a step-1 match must not shadow it.
     let mut level = "toUInt8(0)".to_owned();
     for index in 1..=count {
