@@ -240,7 +240,15 @@ pub fn init(config: &Config) -> Guard {
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(metrics_handle.clone());
 
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    // async-nats 0.50 traces the CONNECT frame, including user, password and
+    // token, at this target. Cap it even when RUST_LOG asks for trace.
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new("info"))
+        .add_directive(
+            "async_nats::connection=info"
+                .parse()
+                .expect("static EnvFilter directive"),
+        );
     let fmt_layer = tracing_subscriber::fmt::layer()
         .json()
         .with_writer(std::io::stderr);

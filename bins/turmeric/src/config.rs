@@ -794,7 +794,35 @@ fn parse_error_message(text: &str, source: &toml::de::Error) -> String {
         .next()
         .map_or(0, |line| line.chars().count())
         + 1;
-    format!("line {line}, column {column}: {}", source.message())
+    format!(
+        "line {line}, column {column}: {}",
+        sanitize_toml_message(source.message())
+    )
+}
+
+/// Replace quoted values in a TOML/serde message. Type errors include the
+/// unexpected value, which can be a credential-bearing NATS URL.
+fn sanitize_toml_message(message: &str) -> String {
+    let mut sanitized = String::with_capacity(message.len());
+    let mut chars = message.chars();
+    while let Some(c) = chars.next() {
+        if c != '"' && c != '\'' {
+            sanitized.push(c);
+            continue;
+        }
+        let quote = c;
+        sanitized.push(quote);
+        sanitized.push_str("<redacted>");
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                chars.next();
+            } else if c == quote {
+                sanitized.push(quote);
+                break;
+            }
+        }
+    }
+    sanitized
 }
 
 fn invalid(message: String) -> ConfigError {
@@ -968,5 +996,15 @@ mod tests {
         assert!(!rendered.contains("sentinel"), "{rendered}");
         assert!(rendered.contains("line 4"), "{rendered}");
         assert!(rendered.contains("invalid literal string"), "{rendered}");
+    }
+
+    #[test]
+    fn toml_type_errors_do_not_echo_credential_values() {
+        let text = "[control]\ndatabase_url = 'postgres://localhost/db'\nnats = 'nats://sentinel-user:sentinel-password@nats.example.test:4222'";
+        let err = Config::load_with_env(text, &|_| None).unwrap_err();
+        let rendered = err.to_string();
+        assert!(!rendered.contains("sentinel"), "{rendered}");
+        assert!(rendered.contains("invalid type"), "{rendered}");
+        assert!(rendered.contains("<redacted>"), "{rendered}");
     }
 }

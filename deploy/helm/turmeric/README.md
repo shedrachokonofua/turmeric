@@ -27,10 +27,11 @@ Each runtime role receives its own `TURMERIC_NATS_URL` from the
 aether-owned Secret named by `turmeric.nats.existingSecret`. The URL may carry
 that role's credentials: the role parses the userinfo into NATS client
 authentication (`user:password`, or a lone token) and logs only the
-credential-free endpoint. The chart creates no
-credential Secret and has no password default, and never renders a NATS URL or
-Secret reference into the application or migration ConfigMap. The migration
-Job does not connect to NATS and receives no `TURMERIC_NATS_URL`.
+credential-free endpoint. The chart creates no credential Secret and has no
+password default. It never renders the Secret URL or reference into either
+ConfigMap; both keep only the nonsecret in-chart service URL as a
+rolling-upgrade fallback. The migration Job does not connect to NATS and
+receives no `TURMERIC_NATS_URL`.
 
 `turmeric.nats.url` is no longer accepted. A values file that still sets it
 fails with a message naming the Secret cutover. To upgrade, move the
@@ -47,6 +48,12 @@ kubectl create secret generic turmeric-nats \
 Set `turmeric.nats.existingSecret` and, when the keys differ,
 `turmeric.nats.keys.ingest`, `.worker` and `.api`. Missing references fail
 rendering with the value name.
+
+A pre-upgrade pod that restarts before its replacement re-reads the shared
+ConfigMap and uses the nonsecret in-chart fallback, so the default deployment
+keeps serving. An upgrade from an external NATS endpoint cannot authenticate
+old pods from the new Secret: stop the old replicas before applying the change
+and let the new revision start them.
 
 This wiring only transports connection credentials. It does not enable broker
 authentication, authorization or TLS; the production deployment still owns the

@@ -14,6 +14,9 @@
 [control]
 
 [nats]
+# Nonsecret in-chart fallback for old pods during a rolling upgrade. Runtime
+# pods override it with TURMERIC_NATS_URL from the aether-owned Secret.
+url = {{ printf "nats://%s-nats:4222" .Release.Name | toJson }}
 stream_replicas = {{ .Values.turmeric.nats.streamReplicas }}
 
 [clickhouse]

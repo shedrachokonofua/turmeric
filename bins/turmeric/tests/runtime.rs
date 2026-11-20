@@ -152,6 +152,20 @@ fn runtime_roles_reject_malformed_nats_url_without_exposing_it() {
 }
 
 #[test]
+fn runtime_roles_reject_toml_type_errors_without_exposing_credentials() {
+    let config = Config::new(
+        "[control]\ndatabase_url = 'postgres://turmeric@127.0.0.1:1/turmeric?connect_timeout=1'\nnats = 'nats://sentinel-user:sentinel-password@nats.example.test:4222'",
+    );
+    for role in ["api", "ingest", "worker", "migrate"] {
+        let output = config.run(&[role]);
+        assert!(!output.status.success(), "{role}");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(!error.contains("sentinel"), "{role}: {error}");
+        assert!(error.contains("invalid type"), "{role}: {error}");
+    }
+}
+
+#[test]
 fn runtime_roles_redact_nats_credentials_when_the_endpoint_is_unreachable() {
     let database_url = match std::env::var("TURMERIC_DATABASE_URL") {
         Ok(url) => url,
@@ -196,7 +210,7 @@ fn nats_url_userinfo_authenticates_the_worker() {
             return;
         }
     };
-    let Some(server) = NatsServer::start("ingest", "secret") else {
+    let Some(server) = NatsServer::start("ingest", "sentinel-password") else {
         assert_ne!(
             std::env::var("TURMERIC_REQUIRE_SERVICES").as_deref(),
             Ok("1")
@@ -209,6 +223,7 @@ fn nats_url_userinfo_authenticates_the_worker() {
         .arg("--config")
         .arg(&config.0)
         .arg("worker")
+        .env("RUST_LOG", "info,async_nats::connection=trace")
         .env("TURMERIC_NATS_URL", server.url())
         .env_remove("TURMERIC_DATABASE_URL")
         .stdout(Stdio::null())
@@ -251,6 +266,7 @@ fn nats_url_userinfo_authenticates_the_worker() {
     let _ = reader.join();
     assert!(connected, "worker did not authenticate: {output}");
     assert!(!output.contains("authorization violation"), "{output}");
+    assert!(!output.contains("sentinel"), "{output}");
 }
 
 #[tokio::test]

@@ -152,8 +152,9 @@ function document(doc,    kind,name,role,config,spec,security) {
         check(config ~ /\n    asset_min_bytes = 256\n/, "replay asset threshold")
         check(config !~ /(replay_keks|active_kid|TURMERIC_REPLAY)/, "replay KEKs omitted from TOML")
         check(config ~ /stream_replicas[ ]*=[ ]*3/, "stream_replicas is 3")
-        check(config !~ /nats:\/\//, "NATS URL omitted from TOML")
-        check(config !~ /tls:\/\//, "TLS NATS URL omitted from TOML")
+        check(config ~ /\n    url = "nats:\/\/test-nats:4222"\n/, "nonsecret in-chart NATS fallback")
+        check(config !~ /@/, "no NATS userinfo in TOML")
+        check(config !~ /tls:\/\//, "no TLS NATS URL in TOML")
         check(config !~ /(turmeric-nats|ingest-url|worker-url|api-url)/, "NATS Secret reference omitted from TOML")
         configs[name] = config
         if (name == "test-turmeric-migrate-config") {

@@ -49,8 +49,10 @@ config:
 turmeric:
   nats:
     # Aether-owned Secret with one NATS connection URL per role. A URL may
-    # carry that role's credentials, so the chart only references the Secret:
-    # it never renders the URL into a ConfigMap and never creates the Secret.
+    # carry that role's credentials, so only the Secret reference reaches the
+    # workloads; the chart never renders the Secret URL into a ConfigMap and
+    # never creates the Secret. Both ConfigMaps keep only the nonsecret
+    # in-chart service URL as a rolling-upgrade fallback.
     existingSecret: ""
     keys:
       ingest: ingest-url
