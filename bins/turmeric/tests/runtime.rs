@@ -238,7 +238,10 @@ fn nats_url_userinfo_authenticates_the_worker() {
         .arg("--config")
         .arg(&config.0)
         .arg("worker")
-        .env("RUST_LOG", "info,async_nats::connection[{connect_info}]=trace")
+        .env(
+            "RUST_LOG",
+            "info,async_nats::connection[{connect_info}]=trace",
+        )
         .env("TURMERIC_NATS_URL", server.url())
         .env_remove("TURMERIC_DATABASE_URL")
         .stdout(Stdio::null())
@@ -310,7 +313,10 @@ fn nats_auth_rejection_does_not_trace_credentials() {
         .arg("--config")
         .arg(&config.0)
         .arg("worker")
-        .env("RUST_LOG", "info,async_nats::connection[{connect_info}]=trace")
+        .env(
+            "RUST_LOG",
+            "info,async_nats::connection[{connect_info}]=trace",
+        )
         .env(
             "TURMERIC_NATS_URL",
             server.url_with_password("sentinel-wrong-password"),
