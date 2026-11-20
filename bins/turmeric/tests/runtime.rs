@@ -154,7 +154,7 @@ fn runtime_roles_reject_malformed_nats_url_without_exposing_it() {
 #[test]
 fn runtime_roles_reject_toml_type_errors_without_exposing_credentials() {
     let config = Config::new(
-        "[control]\ndatabase_url = 'postgres://turmeric@127.0.0.1:1/turmeric?connect_timeout=1'\nnats = 'nats://sentinel-user:sentinel-password@nats.example.test:4222'",
+        "nats = 'nats://sentinel-user:sentinel-password@nats.example.test:4222'\n[control]\ndatabase_url = 'postgres://turmeric@127.0.0.1:1/turmeric?connect_timeout=1'",
     );
     for role in ["api", "ingest", "worker", "migrate"] {
         let output = config.run(&[role]);

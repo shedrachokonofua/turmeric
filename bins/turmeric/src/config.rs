@@ -1000,7 +1000,7 @@ mod tests {
 
     #[test]
     fn toml_type_errors_do_not_echo_credential_values() {
-        let text = "[control]\ndatabase_url = 'postgres://localhost/db'\nnats = 'nats://sentinel-user:sentinel-password@nats.example.test:4222'";
+        let text = "nats = 'nats://sentinel-user:sentinel-password@nats.example.test:4222'\n[control]\ndatabase_url = 'postgres://localhost/db'";
         let err = Config::load_with_env(text, &|_| None).unwrap_err();
         let rendered = err.to_string();
         assert!(!rendered.contains("sentinel"), "{rendered}");
