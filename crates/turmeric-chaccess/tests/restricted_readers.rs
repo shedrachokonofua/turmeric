@@ -2615,7 +2615,7 @@ async fn a_project_at_the_surface_ceiling_can_replace_one() {
         &project,
         &replaced,
         Limits::default(),
-        &[retiring.clone()],
+        std::slice::from_ref(&retiring),
     )
     .await
     .expect("replacing a retiring surface fits at the ceiling")
