@@ -806,18 +806,17 @@ fn sanitize_toml_message(message: &str) -> String {
     let mut sanitized = String::with_capacity(message.len());
     let mut chars = message.chars();
     while let Some(c) = chars.next() {
-        if c != '"' && c != '\'' {
+        if c != '"' {
             sanitized.push(c);
             continue;
         }
-        let quote = c;
-        sanitized.push(quote);
+        sanitized.push('"');
         sanitized.push_str("<redacted>");
         while let Some(c) = chars.next() {
             if c == '\\' {
                 chars.next();
-            } else if c == quote {
-                sanitized.push(quote);
+            } else if c == '"' {
+                sanitized.push('"');
                 break;
             }
         }

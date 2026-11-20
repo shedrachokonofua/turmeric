@@ -89,9 +89,13 @@ impl NatsServer {
     }
 
     fn url(&self) -> String {
+        self.url_with_password(&self.password)
+    }
+
+    fn url_with_password(&self, password: &str) -> String {
         format!(
             "nats://{}:{}@127.0.0.1:{}",
-            self.user, self.password, self.port
+            self.user, password, self.port
         )
     }
 }
@@ -267,6 +271,46 @@ fn nats_url_userinfo_authenticates_the_worker() {
     assert!(connected, "worker did not authenticate: {output}");
     assert!(!output.contains("authorization violation"), "{output}");
     assert!(!output.contains("sentinel"), "{output}");
+}
+
+#[test]
+fn nats_auth_rejection_does_not_trace_credentials() {
+    let database_url = match std::env::var("TURMERIC_DATABASE_URL") {
+        Ok(url) => url,
+        Err(_) => {
+            assert_ne!(
+                std::env::var("TURMERIC_REQUIRE_SERVICES").as_deref(),
+                Ok("1")
+            );
+            eprintln!("skipping: TURMERIC_DATABASE_URL not set");
+            return;
+        }
+    };
+    let Some(server) = NatsServer::start("ingest", "sentinel-password") else {
+        assert_ne!(
+            std::env::var("TURMERIC_REQUIRE_SERVICES").as_deref(),
+            Ok("1")
+        );
+        eprintln!("skipping: nats-server is not available");
+        return;
+    };
+    let config = Config::new(&format!("[control]\ndatabase_url = {database_url:?}"));
+    let output = Command::new(env!("CARGO_BIN_EXE_turmeric"))
+        .arg("--config")
+        .arg(&config.0)
+        .arg("worker")
+        .env("RUST_LOG", "info,async_nats::connection=trace")
+        .env(
+            "TURMERIC_NATS_URL",
+            server.url_with_password("sentinel-wrong-password"),
+        )
+        .env_remove("TURMERIC_DATABASE_URL")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(!error.contains("sentinel"), "{error}");
+    assert!(error.contains("authorization violation"), "{error}");
 }
 
 #[tokio::test]

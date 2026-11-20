@@ -2526,7 +2526,9 @@ keep only the nonsecret in-chart service URL as a rolling-upgrade fallback.
 loading, and an unreachable endpoint fails the role's startup. The client
 parses URL userinfo into NATS authentication and retains only the
 credential-free endpoint, so diagnostics name the host and nonsecret failure
-cause without a password or token. This chart wiring only supplies connection
+cause without a password or token. The telemetry filter pins the NATS client's
+CONNECT trace below trace, so `RUST_LOG` cannot print the frame. This chart
+wiring only supplies connection
 credentials: it does not enable broker authentication, authorization or
 TLS, and the production trust boundary remains the Turmeric-only NATS account
 with OpenBao-provisioned credentials and the Cilium TCP 4222 restriction
