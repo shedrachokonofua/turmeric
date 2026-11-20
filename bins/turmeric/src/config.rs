@@ -801,12 +801,29 @@ fn parse_error_message(text: &str, source: &toml::de::Error) -> String {
 }
 
 /// Replace values in a TOML/serde message that can carry credentials. Serde
-/// quotes unexpected values and backticks unknown field names; a field name
-/// can itself be a credential-bearing URL.
+/// quotes unexpected values in double quotes and wraps an unknown field name
+/// in one pair of backticks. That name can itself be a credential-bearing URL,
+/// and a backtick inside the name is not escaped, so the field name is
+/// everything from the opening backtick to the end of the message.
 fn sanitize_toml_message(message: &str) -> String {
+    let trimmed = message.trim_start();
+    let message = if let Some(rest) = trimmed.strip_prefix("unknown field `") {
+        let (_, tail) = rest.rsplit_once('`').unwrap_or((rest, ""));
+        let mut redacted = trimmed[.."unknown field ".len()].to_owned();
+        redacted.push_str("`<redacted>`");
+        redacted.push_str(&sanitize_quoted(tail));
+        redacted
+    } else {
+        sanitize_quoted(message)
+    };
+    redact_url_userinfo(&message)
+}
+
+/// Replace every double-quoted value, and every backtick-quoted value that
+/// looks like a URL or userinfo, with `<redacted>`.
+fn sanitize_quoted(message: &str) -> String {
     let mut sanitized = String::with_capacity(message.len());
     let mut chars = message.chars();
-    let mut redact_next_backtick = message.trim_start().starts_with("unknown field ");
     while let Some(c) = chars.next() {
         match c {
             '"' => {
@@ -830,18 +847,57 @@ fn sanitize_toml_message(message: &str) -> String {
                     value.push(c);
                 }
                 sanitized.push('`');
-                if redact_next_backtick || value.contains("://") || value.contains('@') {
+                if value.contains("://") || value.contains('@') {
                     sanitized.push_str("<redacted>");
                 } else {
                     sanitized.push_str(&value);
                 }
                 sanitized.push('`');
-                redact_next_backtick = false;
             }
             _ => sanitized.push(c),
         }
     }
     sanitized
+}
+
+/// A credential can survive a scanner that closed a quote early. Drop any
+/// remaining userinfo and any leftover URL-shaped text.
+fn redact_url_userinfo(message: &str) -> String {
+    let mut sanitized = String::new();
+    let mut rest = message;
+    while let Some(at) = rest.find('@') {
+        let start = rest[..at].rfind(|c: char| c.is_whitespace()).map_or(0, |i| {
+            rest[..at]
+                .char_indices()
+                .find(|(index, _)| *index > i)
+                .map_or(at, |(index, _)| index)
+        });
+        sanitized.push_str(&rest[..start]);
+        sanitized.push_str("<redacted>");
+        rest = &rest[at + 1..];
+    }
+    sanitized.push_str(rest);
+    let mut without_urls = String::with_capacity(sanitized.len());
+    let mut rest = sanitized.as_str();
+    while let Some(scheme) = rest.find("://") {
+        let start = rest[..scheme]
+            .rfind(|c: char| !c.is_ascii_alphanumeric() && c != '+' && c != '-' && c != '.')
+            .map_or(0, |i| {
+                rest[..scheme]
+                    .char_indices()
+                    .find(|(index, _)| *index > i)
+                    .map_or(scheme, |(index, _)| index)
+            });
+        without_urls.push_str(&rest[..start]);
+        without_urls.push_str("<redacted>");
+        let after = scheme + 3;
+        let end = rest[after..]
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '`' | '\'' | ',' | ';' | ')'))
+            .map_or(rest.len(), |i| after + i);
+        rest = &rest[end..];
+    }
+    without_urls.push_str(rest);
+    without_urls
 }
 
 fn invalid(message: String) -> ConfigError {
@@ -1033,6 +1089,23 @@ mod tests {
         let err = Config::load_with_env(text, &|_| None).unwrap_err();
         let rendered = err.to_string();
         assert!(!rendered.contains("sentinel"), "{rendered}");
+        assert!(rendered.contains("unknown field"), "{rendered}");
+        assert!(rendered.contains("<redacted>"), "{rendered}");
+    }
+
+    #[test]
+    fn toml_unknown_field_keys_with_an_embedded_backtick_do_not_echo_credentials() {
+        let text = "\"nats://sentinel-user:before`sentinel-password@nats.example.test:4222\" = 1\n[control]\ndatabase_url = 'postgres://localhost/db'";
+        let err = Config::load_with_env(text, &|_| None).unwrap_err();
+        let rendered = err.to_string();
+        for secret in [
+            "sentinel",
+            "before",
+            "nats.example.test",
+            "4222",
+        ] {
+            assert!(!rendered.contains(secret), "{rendered}");
+        }
         assert!(rendered.contains("unknown field"), "{rendered}");
         assert!(rendered.contains("<redacted>"), "{rendered}");
     }

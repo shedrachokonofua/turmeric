@@ -181,6 +181,22 @@ fn runtime_roles_reject_toml_unknown_fields_without_exposing_credentials() {
 }
 
 #[test]
+fn runtime_roles_reject_embedded_backtick_fields_without_exposing_credentials() {
+    let config = Config::new(
+        "\"nats://sentinel-user:before`sentinel-password@nats.example.test:4222\" = 1\n[control]\ndatabase_url = 'postgres://turmeric@127.0.0.1:1/turmeric?connect_timeout=1'",
+    );
+    for role in ["api", "ingest", "worker", "migrate"] {
+        let output = config.run(&[role]);
+        assert!(!output.status.success(), "{role}");
+        let error = String::from_utf8_lossy(&output.stderr);
+        for secret in ["sentinel", "before", "nats.example.test", "4222"] {
+            assert!(!error.contains(secret), "{role}: {error}");
+        }
+        assert!(error.contains("unknown field"), "{role}: {error}");
+    }
+}
+
+#[test]
 fn runtime_roles_redact_nats_credentials_when_the_endpoint_is_unreachable() {
     let database_url = match std::env::var("TURMERIC_DATABASE_URL") {
         Ok(url) => url,

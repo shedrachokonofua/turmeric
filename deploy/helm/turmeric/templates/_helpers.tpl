@@ -9,7 +9,7 @@
 
 {{- define "turmeric.config" -}}
 {{- if hasKey .Values.turmeric.nats "url" }}
-{{- fail "turmeric.nats.url is no longer accepted: store each role's NATS connection URL in the aether-owned Secret named by turmeric.nats.existingSecret (keys turmeric.nats.keys.ingest, .worker and .api)" }}
+{{- fail "turmeric.nats.url is no longer accepted: store each role's NATS connection URL in the aether-owned Secret named by turmeric.nats.existingSecret (keys turmeric.nats.keys.ingest, .worker and .api). When the previous release used an external broker, also set turmeric.nats.cutoverUrl to that broker's credential-free URL so a restarted pre-upgrade pod keeps publishing there" }}
 {{- end }}
 {{- $fallback := printf "nats://%s-nats:4222" .Release.Name }}
 {{- with .Values.turmeric.nats.cutoverUrl }}
@@ -17,6 +17,9 @@
 {{- fail "turmeric.nats.cutoverUrl must be a credential-free nats:// or tls:// URL with no path, query or fragment" }}
 {{- end }}
 {{- $fallback = . }}
+{{- end }}
+{{- if and (not .Values.nats.enabled) (not .Values.turmeric.nats.cutoverUrl) }}
+{{- fail "turmeric.nats.cutoverUrl is required when nats.enabled is false: a restarted pre-upgrade pod re-reads this ConfigMap and would otherwise publish to the in-chart broker while workers still consume the external one. Set cutoverUrl to that broker's credential-free URL. If the old broker requires credentials, the nonsecret fallback cannot carry them; stop the old replicas before the upgrade instead" }}
 {{- end }}
 [control]
 

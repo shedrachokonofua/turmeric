@@ -52,8 +52,13 @@ turmeric:
     # carry that role's credentials, so only the Secret reference reaches the
     # workloads; the chart never renders the Secret URL into a ConfigMap and
     # never creates the Secret. Both ConfigMaps keep a nonsecret fallback for
-    # pre-upgrade pods; cutoverUrl overrides it for an upgrade from an external
-    # broker and must be credential-free.
+    # pre-upgrade pods. The default is the in-chart service, which is also
+    # what an unset turmeric.nats.url resolved to. An upgrade from an external
+    # broker (nats.enabled false, or a previous non-empty turmeric.nats.url)
+    # must set cutoverUrl to that broker's credential-free URL: a restarted
+    # old pod re-reads this ConfigMap, and publishing to the in-chart broker
+    # while workers still consume the external one would strand accepted
+    # batches. cutoverUrl rejects userinfo, path, query and fragment.
     existingSecret: ""
     keys:
       ingest: ingest-url

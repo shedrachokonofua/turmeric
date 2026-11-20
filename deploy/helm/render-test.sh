@@ -262,6 +262,23 @@ elif printf '%s\n' "$cutover_error" | grep -q 'sentinel'; then
     printf '%s\n' 'FAIL: a credential-bearing cutover URL leaked into the error' >&2
     failures=$((failures + 1))
 fi
+if disabled=$(helm template test deploy/helm/turmeric -f deploy/helm/turmeric/values-example.yaml --set nats.enabled=false 2>&1); then
+    printf '%s\n' 'FAIL: disabling the in-chart broker without cutoverUrl must fail' >&2
+    failures=$((failures + 1))
+elif ! printf '%s\n' "$disabled" | grep -q 'cutoverUrl is required when nats.enabled is false'; then
+    printf '%s\n' 'FAIL: a disabled in-chart broker must name the cutoverUrl requirement' >&2
+    failures=$((failures + 1))
+fi
+if ! disabled_cutover=$(helm template test deploy/helm/turmeric -f deploy/helm/turmeric/values-example.yaml \
+    --set nats.enabled=false \
+    --set-string "turmeric.nats.cutoverUrl=$cutover_nats" \
+    --show-only templates/configmap.yaml); then
+    printf '%s\n' 'FAIL: a disabled in-chart broker with cutoverUrl must render' >&2
+    failures=$((failures + 1))
+elif [ "$(printf '%s\n' "$disabled_cutover" | grep -F -c "url = \"$cutover_nats\"")" -ne 2 ]; then
+    printf '%s\n' 'FAIL: a disabled in-chart broker must keep the external fallback' >&2
+    failures=$((failures + 1))
+fi
 # The chart has no value that carries a NATS URL: the supported path is an
 # external Secret. Render a sentinel Secret plus the chart's Secret references,
 # then prove the credential values reach only the Secret and never either
