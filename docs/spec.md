@@ -2031,9 +2031,10 @@ no native surface yet; a native descriptor never weakens or widens it.
   positions of one attempt.
 
   The walk keeps one chain flag and entry second per level on each canonical
-  row, so its matching state is bounded by the step count. The only
-  per-person events retained are the winning chain's, at most one per reached
-  step; no per-person event history is collected.
+  row, read from the rows immediately before it, so its matching state is
+  bounded by the step count. The only per-person events retained are the
+  winning chain's, at most one per reached step; no per-person event history
+  is collected.
 
   With options, ordered mode evaluates the same `windowFunnel` aggregate as a
   prefix window. Strict mode uses the chain walk above for both the plain and
