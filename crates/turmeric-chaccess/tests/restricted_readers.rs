@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use turmeric_chaccess::{
     Credentials, Limits, RestrictedDescriptor, deprovision_restricted, ensure_project,
     ensure_restricted, ensure_restricted_replacing, ensure_restricted_with_limits,
-    release_test_materializations, restricted_descriptor, restricted_surface_name,
+    restricted_descriptor, restricted_surface_name,
 };
 use turmeric_control::Project;
 use turmeric_query::{
@@ -2544,6 +2544,10 @@ async fn expect_denied(client: &Client, sql: &str, what: &str) {
 /// surface. A schema-revision change gives the same restriction a new
 /// username, and the sync retires the old one in the same run, so the capacity
 /// check must not count it. A ninth distinct surface is still refused.
+///
+/// Every set here hides a different column, so no sanitizer column is needed:
+/// the shared materialization budget (four per project, sixteen globally) is
+/// not what this test is about.
 #[tokio::test]
 async fn a_project_at_the_surface_ceiling_can_replace_one() {
     let Some(url) = clickhouse_url() else {
@@ -2558,24 +2562,26 @@ async fn a_project_at_the_surface_ceiling_can_replace_one() {
         .expect("migrate schema");
     let suffix = Uuid::new_v4().simple().to_string();
     let project = project(&format!("rsc-{suffix}"));
+    let hides = [
+        ColumnSelector::EventsUuid,
+        ColumnSelector::EventsEvent,
+        ColumnSelector::EventsDistinctId,
+        ColumnSelector::EventsSessionId,
+        ColumnSelector::EventsTs,
+        ColumnSelector::EventsClientTs,
+        ColumnSelector::EventsReceivedAt,
+        ColumnSelector::EventsRelease,
+        ColumnSelector::EventsTraceId,
+        ColumnSelector::EventsSpanId,
+    ];
     let mut surfaces = Vec::new();
-    for index in 0..8 {
-        let restrictions = Restrictions {
-            hidden_keys: vec![KeySelector::Event(format!("ceiling-{index}"))],
-            ..Restrictions::default()
-        };
-        // The suite's other test spends the shared materialization budget, and
-        // deprovisioning does not refund it. This test only needs the surface
-        // ceiling, so it releases its own rows before provisioning.
-        let surface = restricted_surface_name(&project.ch_project_id, &restrictions)
-            .expect("surface name")
-            .0;
-        release_test_materializations(&admin, &surface)
-            .await
-            .expect("release the materialization ledger");
+    for (index, hidden) in hides[..8].iter().enumerate() {
         let current = access(
             &project,
-            restrictions,
+            Restrictions {
+                hidden_columns: vec![*hidden],
+                ..Restrictions::default()
+            },
             &format!("sha256:ceiling-{index}"),
             1,
         );
@@ -2588,7 +2594,7 @@ async fn a_project_at_the_surface_ceiling_can_replace_one() {
     let ninth = access(
         &project,
         Restrictions {
-            hidden_keys: vec![KeySelector::Event("ceiling-ninth".to_owned())],
+            hidden_columns: vec![hides[8]],
             ..Restrictions::default()
         },
         "sha256:ceiling-ninth",
@@ -2605,34 +2611,24 @@ async fn a_project_at_the_surface_ceiling_can_replace_one() {
     // exactly as a schema-revision bump makes the same set a new username. One
     // of the eight is named as retiring, which is what the sync passes for the
     // surfaces it drops at the end of the run.
-    let replaced_restrictions = Restrictions {
-        hidden_keys: vec![KeySelector::Event("ceiling-replaced".to_owned())],
-        ..Restrictions::default()
-    };
     let replaced = access(
         &project,
-        replaced_restrictions.clone(),
+        Restrictions {
+            hidden_columns: vec![hides[9]],
+            ..Restrictions::default()
+        },
         "sha256:ceiling-replaced",
         2,
     );
     let retiring = restricted_surface_name(
         &project.ch_project_id,
         &Restrictions {
-            hidden_keys: vec![KeySelector::Event("ceiling-0".to_owned())],
+            hidden_columns: vec![hides[0]],
             ..Restrictions::default()
         },
     )
     .expect("retiring surface")
     .0;
-    let replacement = restricted_surface_name(&project.ch_project_id, &replaced_restrictions)
-        .expect("replacement surface")
-        .0;
-    // The replacement needs its own sanitizer column. The ledger row is this
-    // test's, released so the assertion is the surface ceiling and not the
-    // materialization budget.
-    release_test_materializations(&admin, &replacement)
-        .await
-        .expect("release the replacement's materialization");
     ensure_restricted_replacing(
         &admin,
         &project,
