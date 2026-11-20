@@ -76,7 +76,7 @@ SELECT person, step_ts, uuid, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12,
 FROM (
 SELECT person, step_ts, uuid, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15, m16, m17, m18, m19, m20, m21, m22, m23, m24, m25, m26, if(m1, 1, toUInt8(0)) AS step_idx
 FROM (
-SELECT person, step_ts, uuid, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15, m16, m17, m18, m19, m20, m21, m22, m23, m24, m25, m26
+SELECT person, step_ts, uuid, (event='A') AS m1, (event='A') AS m2, (event='A') AS m3, (event='A') AS m4, (event='A') AS m5, (event='A') AS m6, (event='A') AS m7, (event='A') AS m8, (event='A') AS m9, (event='A') AS m10, (event='A') AS m11, (event='A') AS m12, (event='A') AS m13, (event='A') AS m14, (event='A') AS m15, (event='A') AS m16, (event='A') AS m17, (event='A') AS m18, (event='A') AS m19, (event='A') AS m20, (event='A') AS m21, (event='A') AS m22, (event='A') AS m23, (event='A') AS m24, (event='A') AS m25, (event='A') AS m26
 FROM e15k
 )
 )
@@ -161,7 +161,7 @@ SELECT person, step_ts, uuid, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12,
 FROM (
 SELECT person, step_ts, uuid, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15, m16, m17, m18, m19, m20, m21, m22, m23, m24, m25, m26, if(m1, 1, toUInt8(0)) AS step_idx
 FROM (
-SELECT person, step_ts, uuid, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15, m16, m17, m18, m19, m20, m21, m22, m23, m24, m25, m26
+SELECT person, step_ts, uuid, (event='A') AS m1, (event='A') AS m2, (event='A') AS m3, (event='A') AS m4, (event='A') AS m5, (event='A') AS m6, (event='A') AS m7, (event='A') AS m8, (event='A') AS m9, (event='A') AS m10, (event='A') AS m11, (event='A') AS m12, (event='A') AS m13, (event='A') AS m14, (event='A') AS m15, (event='A') AS m16, (event='A') AS m17, (event='A') AS m18, (event='A') AS m19, (event='A') AS m20, (event='A') AS m21, (event='A') AS m22, (event='A') AS m23, (event='A') AS m24, (event='A') AS m25, (event='A') AS m26
 FROM e150k
 )
 )
@@ -246,7 +246,7 @@ SELECT person, step_ts, uuid, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12,
 FROM (
 SELECT person, step_ts, uuid, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15, m16, m17, m18, m19, m20, m21, m22, m23, m24, m25, m26, if(m1, 1, toUInt8(0)) AS step_idx
 FROM (
-SELECT person, step_ts, uuid, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15, m16, m17, m18, m19, m20, m21, m22, m23, m24, m25, m26
+SELECT person, step_ts, uuid, (event='A') AS m1, (event='A') AS m2, (event='A') AS m3, (event='A') AS m4, (event='A') AS m5, (event='A') AS m6, (event='A') AS m7, (event='A') AS m8, (event='A') AS m9, (event='A') AS m10, (event='A') AS m11, (event='A') AS m12, (event='A') AS m13, (event='A') AS m14, (event='A') AS m15, (event='A') AS m16, (event='A') AS m17, (event='A') AS m18, (event='A') AS m19, (event='A') AS m20, (event='A') AS m21, (event='A') AS m22, (event='A') AS m23, (event='A') AS m24, (event='A') AS m25, (event='A') AS m26
 FROM e250k
 )
 )
