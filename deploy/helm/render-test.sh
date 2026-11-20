@@ -240,9 +240,42 @@ elif ! printf '%s\n' "$legacy" | grep -q 'turmeric.nats.url is no longer accepte
     printf '%s\n' 'FAIL: a legacy NATS URL must fail with the Secret cutover message' >&2
     failures=$((failures + 1))
 fi
-# The chart has no value that carries a NATS URL: the supported path is a
-# Secret reference. Render sentinel Secret/key names and prove that the only
-# occurrences are workload secretKeyRefs, never either ConfigMap.
+# The chart has no value that carries a NATS URL: the supported path is an
+# external Secret. Render a sentinel Secret plus the chart's Secret references,
+# then prove the credential values reach only the Secret and never either
+# ConfigMap.
+sentinel_chart=$(mktemp -d)
+trap 'rm -rf "$sentinel_chart"' EXIT
+mkdir -p "$sentinel_chart/templates"
+cat >"$sentinel_chart/Chart.yaml" <<'EOF'
+apiVersion: v2
+name: sentinel-secret
+version: 0.0.0
+EOF
+cat >"$sentinel_chart/templates/secret.yaml" <<'EOF'
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ required "name is required" .Values.name }}
+stringData:
+  sentinel-ingest-credential: {{ required "ingest is required" .Values.ingest | quote }}
+  sentinel-worker-credential: {{ required "worker is required" .Values.worker | quote }}
+  sentinel-api-credential: {{ required "api is required" .Values.api | quote }}
+EOF
+sentinel_ingest='nats://sentinel-ingest-user:sentinel-ingest-password@nats.example.test:4222'
+sentinel_worker='nats://sentinel-worker-user:sentinel-worker-password@nats.example.test:4222'
+sentinel_api='nats://sentinel-api-user:sentinel-api-password@nats.example.test:4222'
+if ! sentinel_secret=$(helm template sentinel "$sentinel_chart" \
+    --set-string name=sentinel-nats-credentials \
+    --set-string "ingest=$sentinel_ingest" \
+    --set-string "worker=$sentinel_worker" \
+    --set-string "api=$sentinel_api"); then
+    printf '%s\n' 'FAIL: rendering the sentinel NATS Secret' >&2
+    failures=$((failures + 1))
+elif ! printf '%s\n' "$sentinel_secret" | grep -q 'sentinel-ingest-password'; then
+    printf '%s\n' 'FAIL: the sentinel Secret must contain the credential values' >&2
+    failures=$((failures + 1))
+fi
 if ! sentinel_config=$(helm template test deploy/helm/turmeric -f deploy/helm/turmeric/values-example.yaml \
     --set-string turmeric.nats.existingSecret=sentinel-nats-credentials \
     --set-string turmeric.nats.keys.ingest=sentinel-ingest-credential \
@@ -252,7 +285,7 @@ if ! sentinel_config=$(helm template test deploy/helm/turmeric -f deploy/helm/tu
     printf '%s\n' 'FAIL: rendering sentinel NATS Secret references' >&2
     failures=$((failures + 1))
 elif printf '%s\n' "$sentinel_config" | grep -q 'sentinel-'; then
-    printf '%s\n' 'FAIL: a ConfigMap contains a NATS Secret reference' >&2
+    printf '%s\n' 'FAIL: a ConfigMap contains sentinel NATS credentials or references' >&2
     failures=$((failures + 1))
 fi
 if ! sentinel_deploy=$(helm template test deploy/helm/turmeric -f deploy/helm/turmeric/values-example.yaml \
