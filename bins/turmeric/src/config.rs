@@ -143,12 +143,27 @@ impl fmt::Debug for ClickhouseConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// `[nats]`: the broker every production role connects to.
+///
+/// The URL may carry role credentials, so [`NatsConfig::redacted_url`] is the
+/// only form logs and errors may show.
+#[derive(Clone, PartialEq, Eq)]
 pub struct NatsConfig {
     pub url: String,
     pub stream_replicas: usize,
     pub duplicate_window_secs: u64,
     pub max_age_secs: u64,
+}
+
+impl fmt::Debug for NatsConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NatsConfig")
+            .field("url", &self.redacted_url())
+            .field("stream_replicas", &self.stream_replicas)
+            .field("duplicate_window_secs", &self.duplicate_window_secs)
+            .field("max_age_secs", &self.max_age_secs)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -542,14 +557,44 @@ impl NatsConfig {
         })
     }
 
+    /// The URL without credentials or request data, for logs and startup
+    /// errors. An unparseable value is not echoed at all.
+    pub fn redacted_url(&self) -> String {
+        redact_nats_url(&self.url)
+    }
+
     fn validate_url(url: String) -> Result<String, ConfigError> {
-        if !Url::parse(&url).is_ok_and(|u| matches!(u.scheme(), "nats" | "tls")) {
-            return Err(invalid(format!(
-                "nats.url {url:?} must be a nats:// or tls:// URL"
-            )));
+        let parsed = Url::parse(&url).map_err(|error| {
+            invalid(format!(
+                "nats.url must be a valid nats:// or tls:// URL with a host: {error}"
+            ))
+        })?;
+        if !matches!(parsed.scheme(), "nats" | "tls") {
+            return Err(invalid(
+                "nats.url must use the nats:// or tls:// scheme".into(),
+            ));
+        }
+        if parsed.host_str().is_none() {
+            return Err(invalid(
+                "nats.url must name a host, optionally with a port".into(),
+            ));
         }
         Ok(url)
     }
+}
+
+/// A NATS URL with userinfo, path, query and fragment removed. The scheme and
+/// host stay visible so a startup failure still names the endpoint.
+fn redact_nats_url(url: &str) -> String {
+    let Ok(mut parsed) = Url::parse(url) else {
+        return "<unparseable NATS URL>".to_owned();
+    };
+    let _ = parsed.set_username("");
+    let _ = parsed.set_password(None);
+    parsed.set_path("");
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+    parsed.to_string()
 }
 
 impl ApiConfig {
@@ -778,5 +823,71 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("clickhouse.readers"), "{err}");
+    }
+
+    #[test]
+    fn nats_url_is_kept_for_connecting_and_redacted_in_debug() {
+        let credential_url = "nats://sentinel-user:sentinel-password@nats.example.test:4222/tenant?token=sentinel-token#sentinel-fragment";
+        let text = format!(
+            "[control]\ndatabase_url = 'postgres://localhost/db'\n[nats]\nurl = {credential_url:?}"
+        );
+        let config = Config::load_with_env(&text, &|_| None).unwrap();
+        assert_eq!(config.nats.url, credential_url);
+
+        let redacted = config.nats.redacted_url();
+        assert!(
+            redacted.contains("nats://nats.example.test:4222"),
+            "{redacted}"
+        );
+        for rendered in [redacted, format!("{:?}", config.nats), format!("{config:?}")] {
+            for secret in [
+                "sentinel-user",
+                "sentinel-password",
+                "tenant",
+                "sentinel-token",
+                "sentinel-fragment",
+            ] {
+                assert!(!rendered.contains(secret), "{rendered}");
+            }
+        }
+    }
+
+    #[test]
+    fn nats_url_environment_override_is_redacted() {
+        let config = Config::load_with_env(
+            "[control]\ndatabase_url = 'postgres://localhost/db'",
+            &|name| {
+                (name == NATS_URL_ENV).then(|| {
+                    "nats://sentinel-user:sentinel-password@nats.example.test:4222".into()
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(config.nats.url, "nats://sentinel-user:sentinel-password@nats.example.test:4222");
+        assert!(config.nats.redacted_url().contains("nats.example.test:4222"));
+        assert!(!format!("{config:?}").contains("sentinel"));
+    }
+
+    #[test]
+    fn nats_url_errors_name_the_requirement_without_echoing_the_value() {
+        for (url, expected) in [
+            (
+                "nats://sentinel-user:sentinel-password@",
+                "valid nats:// or tls:// URL",
+            ),
+            (
+                "http://sentinel-user:sentinel-password@nats.example.test:4222",
+                "scheme",
+            ),
+            ("nats:path-sentinel-password", "host"),
+        ] {
+            let text = format!(
+                "[control]\ndatabase_url = 'postgres://localhost/db'\n[nats]\nurl = {url:?}"
+            );
+            let err = Config::load_with_env(&text, &|_| None).unwrap_err();
+            let rendered = err.to_string();
+            assert!(!rendered.contains("sentinel"), "{rendered}");
+            assert!(rendered.contains(expected), "{rendered}");
+        }
     }
 }

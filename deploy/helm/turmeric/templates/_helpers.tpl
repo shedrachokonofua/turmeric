@@ -8,10 +8,12 @@
 {{- end -}}
 
 {{- define "turmeric.config" -}}
+{{- if hasKey .Values.turmeric.nats "url" }}
+{{- fail "turmeric.nats.url is no longer accepted: store each role's NATS connection URL in the aether-owned Secret named by turmeric.nats.existingSecret (keys turmeric.nats.keys.ingest, .worker and .api)" }}
+{{- end }}
 [control]
 
 [nats]
-url = {{ default (printf "nats://%s-nats:4222" .Release.Name) .Values.turmeric.nats.url | toJson }}
 stream_replicas = {{ .Values.turmeric.nats.streamReplicas }}
 
 [clickhouse]
@@ -67,6 +69,15 @@ listen = "0.0.0.0:8082"
         secretKeyRef:
           name: {{ . | quote }}
           key: "secret-access-key"
+  {{- end }}
+  {{- if ne .role "migrate" }}
+  {{- $natsSecret := required (printf "turmeric.nats.existingSecret is required for the %s role: create the aether-owned Secret holding one NATS connection URL per role" .role) .root.Values.turmeric.nats.existingSecret }}
+  {{- $natsKey := required (printf "turmeric.nats.keys.%s is required: name the Secret key holding the %s NATS connection URL" .role .role) (index .root.Values.turmeric.nats.keys .role) }}
+    - name: TURMERIC_NATS_URL
+      valueFrom:
+        secretKeyRef:
+          name: {{ $natsSecret | quote }}
+          key: {{ $natsKey | quote }}
   {{- end }}
   {{- if eq .role "api" }}
   {{- $readers := required "projectReaders.existingSecret is required" .root.Values.projectReaders.existingSecret }}

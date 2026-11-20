@@ -2514,6 +2514,22 @@ the same rule for RGW credentials. Project identity, signing keys and edge
 credentials come from Postgres, never from the chart's ConfigMap. The API
 role requires `projectReaders.existingSecret` (key `credentials.json`) and
 mounts it; the chart does not render that Secret.
+`turmeric.nats.existingSecret` follows the same convention for NATS: one
+aether-owned Secret holds a connection URL per role under
+`turmeric.nats.keys.ingest`, `.worker` and `.api`, and each runtime role
+receives its own URL as `TURMERIC_NATS_URL`. The chart creates no credential
+Secret and has no password default. Neither the application nor the migration
+ConfigMap renders a NATS URL or that Secret reference, so an
+operator-supplied credential-bearing URL never reaches a ConfigMap.
+`turmeric.nats.url` is rejected at render time. A malformed URL fails config
+loading, and an unreachable endpoint fails the role's startup, with an error
+that names the setting and redacts URL userinfo, path, query and fragment
+while retaining the host and nonsecret failure cause. This wiring transports
+credentials only: it does not enable broker authentication, authorization or
+TLS, and the production trust boundary remains the Turmeric-only NATS account
+with OpenBao-provisioned credentials and the Cilium TCP 4222 restriction
+(§8.2).
+
 `deploy/dev/seed.sh` (also `task dev:seed`) applies migrations, seeds the dev
 org, project, credentials and ClickHouse reader, and merges the dev project's
 entry into the gitignored `deploy/dev/readers.json` manifest the dev API loads,

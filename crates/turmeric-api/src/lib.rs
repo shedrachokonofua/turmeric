@@ -159,6 +159,8 @@ pub struct ServeSettings {
     pub kek_lookup: Option<turmeric_protocol::replay::KekLookup>,
     /// NATS url from `[nats]`. Shred notices go here; ingest subscribes.
     pub nats_url: String,
+    /// `nats_url` with credentials and request data removed, for errors.
+    pub nats_endpoint: String,
 }
 
 /// Binds `listen` and serves until `shutdown` resolves. The bind is the first
@@ -171,7 +173,7 @@ pub async fn serve(
     let listen = settings.listen;
     let nats = async_nats::connect(&settings.nats_url)
         .await
-        .with_context(|| format!("connecting to NATS at {}", settings.nats_url))?;
+        .with_context(|| format!("connecting to NATS at {}", settings.nats_endpoint))?;
     let state = AppState {
         control: settings.control.clone(),
         sdk: settings.sdk,

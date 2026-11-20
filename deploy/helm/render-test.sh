@@ -75,6 +75,11 @@ function workload(doc, role,    pod,container,resources,security,volumes,mounts)
     secret_env(container, "TURMERIC_S3_SECRET_ACCESS_KEY", "secret-access-key", "turmeric-object-storage")
     secret_env(container, "TURMERIC_REPLAY_KEKS", "replay-keks", "turmeric-secrets")
     secret_env(container, "TURMERIC_REPLAY_ACTIVE_KID", "replay-active-kid", "turmeric-secrets")
+    if (role == "migrate") {
+        check(container !~ /TURMERIC_NATS_URL/, "migration receives no NATS URL")
+    } else {
+        secret_env(container, "TURMERIC_NATS_URL", role "-url", "turmeric-nats")
+    }
     plain_env(container, "OTEL_EXPORTER_OTLP_ENDPOINT", "http://collector.example.test:4318")
     resources = block(container, "resources")
     expect(block(resources, "requests"), "cpu", "100m")
@@ -147,6 +152,9 @@ function document(doc,    kind,name,role,config,spec,security) {
         check(config ~ /\n    asset_min_bytes = 256\n/, "replay asset threshold")
         check(config !~ /(replay_keks|active_kid|TURMERIC_REPLAY)/, "replay KEKs omitted from TOML")
         check(config ~ /stream_replicas[ ]*=[ ]*3/, "stream_replicas is 3")
+        check(config !~ /nats:\/\//, "NATS URL omitted from TOML")
+        check(config !~ /tls:\/\//, "TLS NATS URL omitted from TOML")
+        check(config !~ /(turmeric-nats|ingest-url|worker-url|api-url)/, "NATS Secret reference omitted from TOML")
         configs[name] = config
         if (name == "test-turmeric-migrate-config") {
             expect(block(doc, "metadata"), "\"?helm.sh/hook\"?", "pre-install,pre-upgrade")
@@ -218,6 +226,55 @@ for override in control.existingSecret= objectStorage.endpoint= objectStorage.bu
         failures=$((failures + 1))
     fi
 done
+for override in turmeric.nats.existingSecret= turmeric.nats.keys.ingest= turmeric.nats.keys.worker= turmeric.nats.keys.api=; do
+    if helm template test deploy/helm/turmeric -f deploy/helm/turmeric/values-example.yaml --set "$override" >/dev/null 2>&1; then
+        printf '%s\n' "FAIL: rendering with $override must fail" >&2
+        failures=$((failures + 1))
+    fi
+done
+legacy_nats_url='nats://sentinel-user:sentinel-password@nats.example.test:4222'
+if legacy=$(helm template test deploy/helm/turmeric -f deploy/helm/turmeric/values-example.yaml --set-string "turmeric.nats.url=$legacy_nats_url" 2>&1); then
+    printf '%s\n' 'FAIL: rendering a legacy turmeric.nats.url must fail' >&2
+    failures=$((failures + 1))
+elif ! printf '%s\n' "$legacy" | grep -q 'turmeric.nats.url is no longer accepted'; then
+    printf '%s\n' 'FAIL: a legacy NATS URL must fail with the Secret cutover message' >&2
+    failures=$((failures + 1))
+fi
+# The chart has no value that carries a NATS URL: the supported path is a
+# Secret reference. Render sentinel Secret/key names and prove that the only
+# occurrences are workload secretKeyRefs, never either ConfigMap.
+if ! sentinel_config=$(helm template test deploy/helm/turmeric -f deploy/helm/turmeric/values-example.yaml \
+    --set-string turmeric.nats.existingSecret=sentinel-nats-credentials \
+    --set-string turmeric.nats.keys.ingest=sentinel-ingest-credential \
+    --set-string turmeric.nats.keys.worker=sentinel-worker-credential \
+    --set-string turmeric.nats.keys.api=sentinel-api-credential \
+    --show-only templates/configmap.yaml); then
+    printf '%s\n' 'FAIL: rendering sentinel NATS Secret references' >&2
+    failures=$((failures + 1))
+elif printf '%s\n' "$sentinel_config" | grep -q 'sentinel-'; then
+    printf '%s\n' 'FAIL: a ConfigMap contains a NATS Secret reference' >&2
+    failures=$((failures + 1))
+fi
+if ! sentinel_deploy=$(helm template test deploy/helm/turmeric -f deploy/helm/turmeric/values-example.yaml \
+    --set-string turmeric.nats.existingSecret=sentinel-nats-credentials \
+    --set-string turmeric.nats.keys.ingest=sentinel-ingest-credential \
+    --set-string turmeric.nats.keys.worker=sentinel-worker-credential \
+    --set-string turmeric.nats.keys.api=sentinel-api-credential \
+    --show-only templates/deployments.yaml); then
+    printf '%s\n' 'FAIL: rendering sentinel NATS Secret references' >&2
+    failures=$((failures + 1))
+else
+    if [ "$(printf '%s\n' "$sentinel_deploy" | grep -c 'name: "sentinel-nats-credentials"')" -ne 3 ]; then
+        printf '%s\n' 'FAIL: ingest, worker and api must reference the sentinel NATS Secret' >&2
+        failures=$((failures + 1))
+    fi
+    for key in sentinel-ingest-credential sentinel-worker-credential sentinel-api-credential; do
+        if ! printf '%s\n' "$sentinel_deploy" | grep -q "key: \"$key\""; then
+            printf '%s\n' "FAIL: missing sentinel NATS key $key" >&2
+            failures=$((failures + 1))
+        fi
+    done
+fi
 if [ "$failures" -ne 0 ]; then
     exit 1
 fi

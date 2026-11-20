@@ -12,11 +12,44 @@ subchart. The image must be a digest; the chart renders no `Secret`, CNPG
 - `objectStorage.existingSecret`: a Secret with `access-key-id` and
   `secret-access-key`.
 - `secrets.name`: a Secret with the ClickHouse writer password and replay KEKs.
+- `turmeric.nats.existingSecret`: a Secret with one NATS connection URL per
+  role. The keys default to `ingest-url`, `worker-url` and `api-url` under
+  `turmeric.nats.keys`.
 - `config.clickhouse.url`, `objectStorage.endpoint` and
   `objectStorage.bucket`.
 
 See `values.yaml` for the complete list and `values-example.yaml` for a
 renderable example.
+
+## NATS connection URLs
+
+Each runtime role receives its own `TURMERIC_NATS_URL` from the
+aether-owned Secret named by `turmeric.nats.existingSecret`. The URL may carry
+that role's credentials. The chart creates no credential Secret, has no
+password default, and never renders a NATS URL or Secret reference into either
+the application or migration ConfigMap. The migration Job does not connect to
+NATS and receives no `TURMERIC_NATS_URL`.
+
+`turmeric.nats.url` is no longer accepted. A values file that still sets it
+fails with a message naming the Secret cutover. To upgrade, move the
+credential-bearing URL out of values and create the Secret the chart
+references:
+
+```sh
+kubectl create secret generic turmeric-nats \
+  --from-literal=ingest-url='nats://ingest:<password>@<nats-host>:4222' \
+  --from-literal=worker-url='nats://worker:<password>@<nats-host>:4222' \
+  --from-literal=api-url='nats://api:<password>@<nats-host>:4222'
+```
+
+Set `turmeric.nats.existingSecret` and, when the keys differ,
+`turmeric.nats.keys.ingest`, `.worker` and `.api`. Missing references fail
+rendering with the value name.
+
+This wiring only transports connection credentials. It does not enable broker
+authentication, authorization or TLS; the production deployment still owns the
+Turmeric-only NATS account, OpenBao credential provisioning and the Cilium
+network boundary (spec §8.2 and §19).
 
 ## Migrations
 

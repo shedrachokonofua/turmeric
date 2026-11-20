@@ -17,6 +17,8 @@ use crate::stream::{self, StreamSettings};
 /// Everything the ingest role needs to start.
 pub struct ServeSettings {
     pub nats_url: String,
+    /// `nats_url` with credentials and request data removed, for errors.
+    pub nats_endpoint: String,
     pub listen: SocketAddr,
     pub stream: StreamSettings,
     pub limits: Limits,
@@ -44,7 +46,7 @@ pub async fn serve(
 ) -> Result<()> {
     let client = async_nats::connect(&settings.nats_url)
         .await
-        .with_context(|| format!("connecting to NATS at {}", settings.nats_url))?;
+        .with_context(|| format!("connecting to NATS at {}", settings.nats_endpoint))?;
     let max_payload = client.server_info().max_payload;
     let js = jetstream::new(client.clone());
     stream::ensure_stream(&js, &settings.stream)
