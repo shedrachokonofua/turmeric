@@ -806,7 +806,6 @@ async fn count_names(admin: &Client, table: &str, prefix: &str, names: &[String]
     Ok(total)
 }
 
-
 /// Name of the ungranted view that holds a surface's person-predicate source
 /// query. The reader has no privilege on it; only the dictionary's own
 /// (privileged) source connection reads it, so `SHOW CREATE DICTIONARY` cannot
@@ -1557,24 +1556,13 @@ async fn ensure_surface_capacity(
     )
     .await?;
     let prefix = format!("{SURFACE_PREFIX}{}", project_prefix(ch_project_id));
-    let retiring_users = count_names(
-        admin,
-        "system.users",
-        &prefix,
-        retiring,
-    )
-    .await?;
-    let retiring_databases = count_names(
-        admin,
-        "system.databases",
-        &prefix,
-        retiring,
-    )
-    .await?;
-    if total
-        .saturating_sub(retiring_users)
-        .max(total_databases.saturating_sub(own_databases).saturating_sub(retiring_databases))
-        >= MAX_RESTRICTED_SURFACES
+    let retiring_users = count_names(admin, "system.users", &prefix, retiring).await?;
+    let retiring_databases = count_names(admin, "system.databases", &prefix, retiring).await?;
+    if total.saturating_sub(retiring_users).max(
+        total_databases
+            .saturating_sub(own_databases)
+            .saturating_sub(retiring_databases),
+    ) >= MAX_RESTRICTED_SURFACES
     {
         return Err(Error::Capacity(
             "global restricted-surface ceiling reached".to_owned(),
@@ -1592,10 +1580,11 @@ async fn ensure_surface_capacity(
         &[&prefix],
     )
     .await?;
-    if project
-        .saturating_sub(retiring_users)
-        .max(project_databases.saturating_sub(own_databases).saturating_sub(retiring_databases))
-        >= MAX_RESTRICTED_SURFACES_PER_PROJECT
+    if project.saturating_sub(retiring_users).max(
+        project_databases
+            .saturating_sub(own_databases)
+            .saturating_sub(retiring_databases),
+    ) >= MAX_RESTRICTED_SURFACES_PER_PROJECT
     {
         return Err(Error::Capacity(
             "project restricted-surface ceiling reached".to_owned(),
@@ -1822,7 +1811,7 @@ pub async fn rotate_restricted_password(
         &[],
     )
     .await?
-        .ok_or_else(|| Error::Readers("restricted surface rotation produced no credential".into()))
+    .ok_or_else(|| Error::Readers("restricted surface rotation produced no credential".into()))
 }
 
 async fn ensure_restricted_impl(

@@ -900,9 +900,15 @@ async fn sync_project(
             let existing = document
                 .restricted_password_for_surface(&project.ch_project_id, &surface)
                 .map(str::to_owned);
-            match turmeric_chaccess::ensure_restricted_replacing(admin, project, representative, turmeric_chaccess::Limits::default(), &retiring)
-                .await
-                .with_context(|| format!("provisioning restricted surface {surface}"))?
+            match turmeric_chaccess::ensure_restricted_replacing(
+                admin,
+                project,
+                representative,
+                turmeric_chaccess::Limits::default(),
+                &retiring,
+            )
+            .await
+            .with_context(|| format!("provisioning restricted surface {surface}"))?
             {
                 Some(credentials) => {
                     let descriptors =

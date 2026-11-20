@@ -979,7 +979,6 @@ async fn an_oversized_path_fails_and_a_later_query_succeeds() {
     server.finish().await;
 }
 
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn query_scopes_gate_submission_and_cancellation() {
     let Some(world) = world().await else { return };

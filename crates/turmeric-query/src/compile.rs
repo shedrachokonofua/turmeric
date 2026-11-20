@@ -987,7 +987,6 @@ mod budget_tests {
         assert_eq!(fold.edges.len(), 0);
     }
 
-
     #[test]
     fn a_scaled_count_crosses_the_unscaled_byte_bound() {
         // factor 0.1 keeps 100_000 slots, so 1 scales to 10 and gains a digit.

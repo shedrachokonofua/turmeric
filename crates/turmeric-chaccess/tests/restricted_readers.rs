@@ -19,8 +19,8 @@ use clickhouse::Client;
 use serde::{Deserialize, Serialize};
 use turmeric_chaccess::{
     Credentials, Limits, RestrictedDescriptor, deprovision_restricted, ensure_project,
-    ensure_restricted, ensure_restricted_replacing, ensure_restricted_with_limits, restricted_descriptor,
-    restricted_surface_name,
+    ensure_restricted, ensure_restricted_replacing, ensure_restricted_with_limits,
+    restricted_descriptor, restricted_surface_name,
 };
 use turmeric_control::Project;
 use turmeric_query::{
@@ -2635,4 +2635,3 @@ async fn a_project_at_the_surface_ceiling_can_replace_one() {
         .await
         .expect("deprovision the replacement");
 }
-
