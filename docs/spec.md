@@ -2029,6 +2029,11 @@ no native surface yet; a native descriptor never weakens or widens it.
   can match one raw event still take two occurrences; the same event can
   advance several attempts, and no event fills two positions of one attempt.
 
+  The walk reads the canonical rows with one chain flag and entry second per
+  level, so its matching state is bounded by the step count. The only
+  per-person events retained are the winning chain's, at most one per reached
+  step; no per-person event history is collected.
+
   With options, ordered mode evaluates the same `windowFunnel` aggregate as a
   prefix window. Strict mode uses the chain walk above for both the plain and
   the option path, so adding an option never changes which persons converted.

@@ -2802,9 +2802,8 @@ async fn real_clickhouse_strict_nested_window_and_history() {
         ));
     }
     // The completing B follows the last A inside the same minute. The walk
-    // still folds one array: a chain at level k ends on ordinal t and entered
-    // at t - k + 1, so the open set stays one chain per level instead of one
-    // history per entry.
+    // keeps one flag and entry second per level on each row; it never folds
+    // a per-entry candidate history.
     heavy.push(seeded(
         &heavy_project,
         "many",
@@ -2841,6 +2840,83 @@ async fn real_clickhouse_strict_nested_window_and_history() {
     assert!(
         read < events as u64 * 100,
         "read_rows {read} expanded with the entry count"
+    );
+}
+
+/// A supported 26-step repeated Strict funnel over a long single-identity
+/// history: the first 26 contiguous events complete it. The matcher folds
+/// per-row state, so the rest of the history cannot change the result and no
+/// per-person event array is materialized.
+#[tokio::test]
+async fn real_clickhouse_strict_long_history_completes_26_steps() {
+    let Some((url, admin)) = services().await else {
+        return;
+    };
+    let _services = SERVICES.lock().await;
+    let (project, reader) = provision(&admin, &url, "funnel-strict-long").await;
+    let none = json!({});
+    let events = 150_000_i64;
+    let mut rows = Vec::with_capacity(events as usize);
+    for index in 0..events {
+        rows.push(seeded(
+            &project,
+            "many",
+            1_000_000 + index as u128,
+            "A",
+            index,
+            &none,
+            &none,
+        ));
+    }
+    seed(&admin, &rows).await;
+    let names = ["A"; 26];
+    // The history spans nearly two days. One-minute windows keep only the
+    // first 26 one-second events contiguous inside a single attempt.
+    let since = "2026-05-01T00:00:00Z";
+    let until = "2026-05-03T00:00:00Z";
+    let plain = funnel_document(
+        event_steps(&names),
+        "strict",
+        1,
+        "minute",
+        since,
+        until,
+        json!({}),
+    );
+    assert_eq!(
+        persons(&run(&plain, &project, &reader).await),
+        vec![1_u64; 26]
+    );
+    let timed = funnel_document(
+        event_steps(&names),
+        "strict",
+        1,
+        "minute",
+        since,
+        until,
+        json!({"time_to_convert": true}),
+    );
+    let compiled = compile(&timed, context(&project)).unwrap();
+    // The removed matcher folded a per-person array of every scanned event.
+    assert!(
+        !compiled.sql().contains("arrayFold("),
+        "strict must not fold a per-person event array"
+    );
+    let measured = compiled
+        .execute_measured(&reader, None, None, None, None)
+        .await
+        .unwrap();
+    let QueryResult::Funnels(result) = measured.result else {
+        panic!("expected funnels");
+    };
+    assert_eq!(persons(&result), vec![1_u64; 26]);
+    // Entry at second 0 and step 26 at second 25; the rest of the history is
+    // not folded into the attempt.
+    close(result.steps[25].average_time_seconds, 25.0);
+    let read = measured.read_rows.expect("read_rows summary");
+    assert!(
+        read < events as u64 * 100,
+        "read_rows {read} expanded with the history"
     );
 }
 

@@ -2,13 +2,19 @@ SELECT '' AS dimension, toUInt32(step) AS step, count() AS persons, CAST(NULL AS
 FROM (
 SELECT person, level
 FROM (
-SELECT person, tupleElement(chain, 6) AS level, arrayResize(tupleElement(chain, 8), 3, toUInt64(0)) AS step_at, tupleElement(chain, 7) AS entry_ts
+SELECT person, max(level_row) AS level
 FROM (
-SELECT person, arrayFold((state, event) -> arrayElement(arrayMap(adv -> arrayElement(arrayMap(live -> tuple(live.1, live.2, live.3, live.4, live.5, if(arrayMax(live.1) > state.6 OR (arrayMax(live.1) = state.6 AND arrayMax(live.1) > 0 AND arrayElement(live.2, arrayMax(live.1)) < state.7), arrayMax(live.1), state.6), if(arrayMax(live.1) > state.6 OR (arrayMax(live.1) = state.6 AND arrayMax(live.1) > 0 AND arrayElement(live.2, arrayMax(live.1)) < state.7), arrayElement(live.2, arrayMax(live.1)), state.7), if(arrayMax(live.1) > state.6 OR (arrayMax(live.1) = state.6 AND arrayMax(live.1) > 0 AND arrayElement(live.2, arrayMax(live.1)) < state.7), arrayElement(live.3, arrayMax(live.1)), state.8), if(arrayMax(live.1) > state.6 OR (arrayMax(live.1) = state.6 AND arrayMax(live.1) > 0 AND arrayElement(live.2, arrayMax(live.1)) < state.7), arrayElement(live.4, arrayMax(live.1)), state.9), if(arrayMax(live.1) > state.6 OR (arrayMax(live.1) = state.6 AND arrayMax(live.1) > 0 AND arrayElement(live.2, arrayMax(live.1)) < state.7), arrayElement(live.5, arrayMax(live.1)), state.10)), [tuple(arrayMap(k -> if(k = 1, toUInt16(arrayElement(tupleElement(event, 2), 1)), if(arrayElement(adv, k) = 1, toUInt16(k), toUInt16(0))), range(1, 4)), arrayMap(k -> if(k = 1, tupleElement(event, 1), if(arrayElement(adv, k) = 1, arrayElement(state.2, k - 1), toUInt64(0))), range(1, 4)), arrayMap(k -> if(k = 1, [tupleElement(event, 1)], if(arrayElement(adv, k) = 1, arrayPushBack(arrayElement(state.3, k - 1), tupleElement(event, 1)), CAST([] AS Array(UInt64)))), range(1, 4)), arrayMap(k -> if(k = 1, [''], if(arrayElement(adv, k) = 1, arrayPushBack(arrayElement(state.4, k - 1), ''), CAST([] AS Array(String)))), range(1, 4)), arrayMap(k -> if(k = 1, '', if(arrayElement(adv, k) = 1, arrayElement(state.5, k - 1), '')), range(1, 4)))]), 1), [arrayMap(k -> if(k > 1 AND arrayElement(state.1, k - 1) = k - 1 AND arrayElement(tupleElement(event, 2), k) = 1 AND tupleElement(event, 1) < arrayElement(state.2, k - 1) + {funnel_window:UInt64} + 1, toUInt8(1), toUInt8(0)), range(1, 4))]), 1), events, tuple(CAST([] AS Array(UInt16)), CAST([] AS Array(UInt64)), CAST([] AS Array(Array(UInt64))), CAST([] AS Array(Array(String))), CAST([] AS Array(String)), toUInt16(0), toUInt64(0), CAST([] AS Array(UInt64)), CAST([] AS Array(String)), '')) AS chain, events
+SELECT *, if(c3 = 1, toUInt8(3), if(c2 = 1, toUInt8(2), if(c1 = 1, toUInt8(1), toUInt8(0)))) AS level_row, if(level_row = 0, toUInt64(0), arrayElement([t0, t1, t2], level_row)) AS entry_row
 FROM (
-SELECT person, arrayMap(event -> tuple(tupleElement(event, 2), tupleElement(event, 3)), arraySort(row -> tupleElement(row, 1), groupArray(tuple(ordinal, step_ts, [toUInt8(m1), toUInt8(m2), toUInt8(m3)])))) AS events
+SELECT *,
+lagInFrame(step_ts, 0) OVER (PARTITION BY person ORDER BY step_ts, step_idx, uuid) AS t0,
+lagInFrame(step_ts, 1) OVER (PARTITION BY person ORDER BY step_ts, step_idx, uuid) AS t1,
+lagInFrame(step_ts, 2) OVER (PARTITION BY person ORDER BY step_ts, step_idx, uuid) AS t2,
+if(m1, toUInt8(1), toUInt8(0)) AS c1,
+if(lagInFrame(m1, 1) OVER (PARTITION BY person ORDER BY step_ts, step_idx, uuid) = 1 AND m2 = 1 AND step_ts < lagInFrame(step_ts, 1) OVER (PARTITION BY person ORDER BY step_ts, step_idx, uuid) + {funnel_window:UInt64} + 1, toUInt8(1), toUInt8(0)) AS c2,
+if(lagInFrame(m1, 2) OVER (PARTITION BY person ORDER BY step_ts, step_idx, uuid) = 1 AND lagInFrame(m2, 1) OVER (PARTITION BY person ORDER BY step_ts, step_idx, uuid) = 1 AND m3 = 1 AND step_ts < lagInFrame(step_ts, 2) OVER (PARTITION BY person ORDER BY step_ts, step_idx, uuid) + {funnel_window:UInt64} + 1, toUInt8(1), toUInt8(0)) AS c3
 FROM (
-SELECT *, row_number() OVER (PARTITION BY person ORDER BY step_ts, step_idx, uuid) AS ordinal
+SELECT person, step_ts, uuid, m1, m2, m3, step_idx, row_number() OVER (PARTITION BY person ORDER BY step_ts, step_idx, uuid) AS pos
 FROM (
 SELECT dictGetOrDefault('turmeric.person_identity_project-a', 'person_id', tuple(distinct_id), distinct_id) AS person, toUInt64(toUnixTimestamp(toDateTime(ts))) AS step_ts, uuid, (event = {p1:String}) AS m1, (event = {p2:String}) AS m2, (event = {p3:String}) AS m3, if(m1, 1, if(m2, 2, if(m3, 3, 0))) AS step_idx
 FROM (SELECT *, prop_current_url, prop_pathname, prop_host, prop_event_type FROM turmeric.events WHERE project_id = {project:String})
@@ -16,9 +22,9 @@ WHERE ts >= fromUnixTimestamp64Milli({since:Int64}) AND ts < fromUnixTimestamp64
 ORDER BY person, step_ts, step_idx, uuid
 )
 )
+)
+)
 GROUP BY person
-)
-)
 )
 WHERE level > 0
 )
