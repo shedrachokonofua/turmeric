@@ -1530,7 +1530,10 @@ pub async fn ensure_restricted(
 /// `retiring` names surfaces this provision replaces: a schema-revision change
 /// gives the same restriction set a new username, and the old one is dropped
 /// in the same sync, so counting it would refuse a project already at the
-/// ceiling. A name that is not a surface of this project is ignored.
+/// per-project ceiling. The global ceiling stays strict: its count is a hard
+/// bound on provisioned surfaces, and a replacement that would cross it waits
+/// for the retired surfaces to be pruned. A name outside this project's
+/// surface prefix is ignored.
 async fn ensure_surface_capacity(
     admin: &Client,
     ch_project_id: &str,
@@ -1555,19 +1558,14 @@ async fn ensure_surface_capacity(
         &[SURFACE_PREFIX],
     )
     .await?;
-    let prefix = format!("{SURFACE_PREFIX}{}", project_prefix(ch_project_id));
-    let retiring_users = count_names(admin, "system.users", &prefix, retiring).await?;
-    let retiring_databases = count_names(admin, "system.databases", &prefix, retiring).await?;
-    if total.saturating_sub(retiring_users).max(
-        total_databases
-            .saturating_sub(own_databases)
-            .saturating_sub(retiring_databases),
-    ) >= MAX_RESTRICTED_SURFACES
-    {
+    if total.max(total_databases.saturating_sub(own_databases)) >= MAX_RESTRICTED_SURFACES {
         return Err(Error::Capacity(
             "global restricted-surface ceiling reached".to_owned(),
         ));
     }
+    let prefix = format!("{SURFACE_PREFIX}{}", project_prefix(ch_project_id));
+    let retiring_users = count_names(admin, "system.users", &prefix, retiring).await?;
+    let retiring_databases = count_names(admin, "system.databases", &prefix, retiring).await?;
     let project = count(
         admin,
         "SELECT count() AS rows FROM system.users WHERE startsWith(name, ?)",
