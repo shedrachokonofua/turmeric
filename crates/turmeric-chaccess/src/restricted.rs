@@ -522,6 +522,7 @@ fn sanitized_json(
     snapshot_presence: bool,
 ) -> String {
     let dictionary = literal(&format!("{DATABASE}.{HIDDEN_KEY_DICTIONARY}"));
+    let project = literal(project);
     let prefix = if snapshot_presence {
         format!("if(project_id = {project}, if({column} != '{{}}', '{{ ', '{{'), '{{')")
     } else {
@@ -532,8 +533,7 @@ fn sanitized_json(
         prefix = prefix,
         dictionary = dictionary,
         surface = literal(surface),
-        namespace = literal(namespace),
-        project = literal(project)
+        namespace = literal(namespace)
     )
 }
 
