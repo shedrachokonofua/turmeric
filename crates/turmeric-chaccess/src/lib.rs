@@ -81,7 +81,7 @@ pub use readers::{
 pub use restricted::{
     PROJECT_QUOTA_PREFIX, RESTRICTED_SCHEMA_REVISION, RestrictedDescriptor, RestrictedSources,
     SURFACE_PREFIX, deprovision_restricted, deprovision_restricted_descriptor, ensure_restricted,
-    ensure_restricted_with_limits, project_quota_name, release_test_materializations,
+    ensure_restricted_replacing, ensure_restricted_with_limits, project_quota_name, release_test_materializations,
     restricted_descriptor, restricted_restriction_digest, restricted_surface_name,
     rotate_restricted, rotate_restricted_password,
 };

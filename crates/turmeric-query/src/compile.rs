@@ -915,6 +915,78 @@ mod budget_tests {
             );
         }
     }
+    /// A node reserved with zero counts still has to cover the digits its
+    /// counters grow. Ten sessions make `sessions` and `drop_off` two digits,
+    /// two bytes past the shell, and the row that crosses that bound is
+    /// refused before the node keeps it and before the next row is read.
+    #[test]
+    fn a_node_counter_gaining_a_digit_is_refused_before_it_is_retained() {
+        let shell = PathNode {
+            index: 0,
+            label: "/".into(),
+            sessions: 0,
+            drop_off: 0,
+        };
+        let grown = PathNode {
+            sessions: 10,
+            drop_off: 10,
+            ..shell.clone()
+        };
+        let shell_result = PathsResult {
+            nodes: vec![shell],
+            edges: Vec::new(),
+            sampling: None,
+        };
+        let grown_result = PathsResult {
+            nodes: vec![grown.clone()],
+            edges: Vec::new(),
+            sampling: None,
+        };
+        let shell_len = serde_json::to_vec(&shell_result).unwrap().len();
+        let grown_len = serde_json::to_vec(&grown_result).unwrap().len();
+        assert_eq!(shell_len, 72, "the empty-count reservation fits 72 bytes");
+        assert_eq!(grown_len, 74, "ten sessions add two counter digits");
+        let rows = [
+            PathRow {
+                step_index: 0,
+                label: "/".into(),
+                target: None,
+                sessions: 9,
+            },
+            PathRow {
+                step_index: 0,
+                label: "/".into(),
+                target: None,
+                sessions: 1,
+            },
+            PathRow {
+                step_index: 1,
+                label: "/later".into(),
+                target: None,
+                sessions: 1,
+            },
+        ];
+        let mut fold = PathFold::new(Some(ResultBudget::new(shell_len)), &None, 3);
+        fold.push(rows[0].clone()).unwrap();
+        let refused = fold.push(rows[1].clone()).unwrap_err();
+        assert!(is_result_too_large(&refused));
+        assert_eq!(
+            fold.open.as_ref(),
+            Some(&PathNode {
+                sessions: 9,
+                drop_off: 9,
+                ..grown
+            })
+        );
+        assert!(
+            fold.nodes.is_empty(),
+            "the open node was not closed into the result"
+        );
+        // The crossing row stopped the read: the later node is never consumed.
+        assert!(fold.nodes.iter().all(|node| node.label != "/later"));
+        assert_eq!(fold.edges.len(), 0);
+    }
+
 
     #[test]
     fn a_scaled_count_crosses_the_unscaled_byte_bound() {

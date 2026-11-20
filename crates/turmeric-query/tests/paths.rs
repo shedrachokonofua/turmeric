@@ -173,7 +173,21 @@ fn structural_project_guards_and_no_raw_values() {
             "{sql}"
         );
     }
+    // The page path is the JSON extraction of the bound key. The stored
+    // column is granted to no restricted reader, so the statement never names
+    // it; the leaf still projects it for the other kinds.
     // Definitions are read by resolution, never inside the statement.
+    assert!(
+        sql.contains("JSONExtractString(properties, {p"),
+        "{sql}"
+    );
+    assert!(!sql.contains("prop_pathname AS page_path"), "{sql}");
+    assert!(
+        compiled.parameters().iter().any(|(_, parameter)| {
+            parameter == &Parameter::String("$pathname".to_owned())
+        }),
+        "the pathname key is bound"
+    );
     assert!(!sql.contains("endpoint_patterns"), "{sql}");
     for value in [
         "/o'brien",

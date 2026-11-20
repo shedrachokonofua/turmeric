@@ -880,6 +880,106 @@ async fn an_oversized_breakdown_fails_and_a_later_query_succeeds() {
     server.finish().await;
 }
 
+/// A path whose short labels make the compact result cross the 1 MiB job cap.
+/// The labels stay far under the 1024-byte label guard and the session count
+/// under the 1000-step and 100k-row guards, so the refusal is the result
+/// budget. The problem carries no node, edge or label, and the same server
+/// then stores an ordinary path, so the refusal released the attempt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_oversized_path_fails_and_a_later_query_succeeds() {
+    let Some(world) = world().await else { return };
+    let tenant = tenant(&world, ProjectSettings::default()).await;
+    // One session per distinct second step. A 24-byte label makes a node and
+    // its edge about 150 compact bytes, so 9_000 of them pass 1 MiB while the
+    // grouped rows stay under the 100k-row and 256 KiB label guards.
+    let sessions: u64 = 9_000;
+    let label = "p".repeat(24);
+    world
+        .admin
+        .query(&format!(
+            "INSERT INTO turmeric.events \
+             (project_id, uuid, event, distinct_id, session_id, ts, properties, person_properties, expire_at) \
+             SELECT '{ch}', generateUUIDv4(), '$pageview', concat('who', toString(number)), \
+                    concat('s', toString(number)), \
+                    toDateTime64('2026-03-29 12:00:00', 3, 'UTC'), \
+                    '{{\"$pathname\":\"/start\"}}', '{{}}', \
+                    toDateTime('2099-01-01 00:00:00') \
+             FROM numbers({sessions})",
+            ch = tenant.ch,
+        ))
+        .execute()
+        .await
+        .expect("seed path starts");
+    world
+        .admin
+        .query(&format!(
+            "INSERT INTO turmeric.events \
+             (project_id, uuid, event, distinct_id, session_id, ts, properties, person_properties, expire_at) \
+             SELECT '{ch}', generateUUIDv4(), '$pageview', concat('who', toString(number)), \
+                    concat('s', toString(number)), \
+                    toDateTime64('2026-03-29 12:00:01', 3, 'UTC'), \
+                    concat('{{\"$pathname\":\"/{label}', toString(number), '\"}}'), '{{}}', \
+                    toDateTime('2099-01-01 00:00:00') \
+             FROM numbers({sessions})",
+            ch = tenant.ch,
+        ))
+        .execute()
+        .await
+        .expect("seed path steps");
+    let readers = readers(&world, &[&tenant]).await;
+    let server = start(&world, readers).await;
+    let wide = json!({
+        "version": 1,
+        "date_range": {"type": "absolute", "since": "2026-03-28T00:00:00Z", "until": "2026-03-31T00:00:00Z"},
+        "interval": "day",
+        "insight": {"kind": "paths", "direction": "forward", "start": {"source": "url", "path": "/start"}, "max_steps": 2}
+    });
+    let id = submit(&server, &tenant, &wide).await;
+    let failed = await_job(&server, &job_path(&tenant, &id), &tenant.token, |reply| {
+        reply.status != 200
+    })
+    .await;
+    assert_eq!(failed.status, 422, "{}", failed.text());
+    assert_eq!(
+        failed.header("content-type").as_deref(),
+        Some("application/problem+json")
+    );
+    let problem = failed.json();
+    assert_eq!(problem["type"], "urn:turmeric:query-job:result_too_large");
+    assert_eq!(problem["code"], "result_too_large");
+    assert_eq!(problem["status"], 422);
+    let detail = problem["detail"].as_str().unwrap_or_default();
+    assert!(
+        !detail.contains("nodes") && !detail.contains("edges") && !detail.contains(&label),
+        "the problem carries no partial graph: {detail}"
+    );
+
+    // The wide graph is still stored, so the recovery job anchors on a label
+    // no session has. It compiles and executes through the same runner and
+    // returns the empty path, which is under the cap.
+    let ordinary = json!({
+        "version": 1,
+        "date_range": {"type": "absolute", "since": "2026-03-28T00:00:00Z", "until": "2026-03-31T00:00:00Z"},
+        "interval": "day",
+        "insight": {"kind": "paths", "direction": "forward", "start": {"source": "url", "path": "/absent"}, "max_steps": 1}
+    });
+    let later = submit(&server, &tenant, &ordinary).await;
+    let done = await_job(
+        &server,
+        &job_path(&tenant, &later),
+        &tenant.token,
+        |reply| reply.status != 200 || state(reply) == "succeeded",
+    )
+    .await;
+    assert_eq!(done.status, 200, "{}", done.text());
+    assert_eq!(state(&done), "succeeded");
+    let result = &done.json()["result"];
+    assert!(result["nodes"].is_array(), "the later job stores its path");
+    assert!(result["edges"].is_array());
+    server.finish().await;
+}
+
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn query_scopes_gate_submission_and_cancellation() {
     let Some(world) = world().await else { return };

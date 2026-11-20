@@ -787,6 +787,26 @@ async fn count(admin: &Client, sql: &str, bind: &[&str]) -> Result<u64> {
     Ok(query.fetch_one::<Count>().await?.rows)
 }
 
+/// How many of `names` exist in `table` (`system.users` or `system.databases`)
+/// under `prefix`. A name outside the prefix belongs to another project and is
+/// not counted, so a caller cannot shrink the ceiling with an arbitrary list.
+async fn count_names(admin: &Client, table: &str, prefix: &str, names: &[String]) -> Result<u64> {
+    let mut total = 0;
+    for name in names {
+        if !name.starts_with(prefix) {
+            continue;
+        }
+        total += count(
+            admin,
+            &format!("SELECT count() AS rows FROM {table} WHERE name = ?"),
+            &[name],
+        )
+        .await?;
+    }
+    Ok(total)
+}
+
+
 /// Name of the ungranted view that holds a surface's person-predicate source
 /// query. The reader has no privilege on it; only the dictionary's own
 /// (privileged) source connection reads it, so `SHOW CREATE DICTIONARY` cannot
@@ -1507,7 +1527,17 @@ pub async fn ensure_restricted(
 
 /// Refuses a new surface before any shared-table DDL when the hard global or
 /// per-project ceiling is reached. Existing surfaces may always be re-asserted.
-async fn ensure_surface_capacity(admin: &Client, ch_project_id: &str, surface: &str) -> Result<()> {
+///
+/// `retiring` names surfaces this provision replaces: a schema-revision change
+/// gives the same restriction set a new username, and the old one is dropped
+/// in the same sync, so counting it would refuse a project already at the
+/// ceiling. A name that is not a surface of this project is ignored.
+async fn ensure_surface_capacity(
+    admin: &Client,
+    ch_project_id: &str,
+    surface: &str,
+    retiring: &[String],
+) -> Result<()> {
     let total = count(
         admin,
         "SELECT count() AS rows FROM system.users WHERE startsWith(name, ?)",
@@ -1526,12 +1556,30 @@ async fn ensure_surface_capacity(admin: &Client, ch_project_id: &str, surface: &
         &[SURFACE_PREFIX],
     )
     .await?;
-    if total.max(total_databases.saturating_sub(own_databases)) >= MAX_RESTRICTED_SURFACES {
+    let prefix = format!("{SURFACE_PREFIX}{}", project_prefix(ch_project_id));
+    let retiring_users = count_names(
+        admin,
+        "system.users",
+        &prefix,
+        retiring,
+    )
+    .await?;
+    let retiring_databases = count_names(
+        admin,
+        "system.databases",
+        &prefix,
+        retiring,
+    )
+    .await?;
+    if total
+        .saturating_sub(retiring_users)
+        .max(total_databases.saturating_sub(own_databases).saturating_sub(retiring_databases))
+        >= MAX_RESTRICTED_SURFACES
+    {
         return Err(Error::Capacity(
             "global restricted-surface ceiling reached".to_owned(),
         ));
     }
-    let prefix = format!("{SURFACE_PREFIX}{}", project_prefix(ch_project_id));
     let project = count(
         admin,
         "SELECT count() AS rows FROM system.users WHERE startsWith(name, ?)",
@@ -1544,7 +1592,9 @@ async fn ensure_surface_capacity(admin: &Client, ch_project_id: &str, surface: &
         &[&prefix],
     )
     .await?;
-    if project.max(project_databases.saturating_sub(own_databases))
+    if project
+        .saturating_sub(retiring_users)
+        .max(project_databases.saturating_sub(own_databases).saturating_sub(retiring_databases))
         >= MAX_RESTRICTED_SURFACES_PER_PROJECT
     {
         return Err(Error::Capacity(
@@ -1716,7 +1766,21 @@ pub async fn ensure_restricted_with_limits(
     access: &EffectiveAccess,
     limits: Limits,
 ) -> Result<Option<Credentials>> {
-    ensure_restricted_impl(admin, project, access, limits, false, None).await
+    ensure_restricted_replacing(admin, project, access, limits, &[]).await
+}
+
+/// [`ensure_restricted_with_limits`] that does not count `retiring` against the
+/// surface ceiling. The sync passes the surfaces the same run drops, so a
+/// schema-revision change can replace a surface of a project already at the
+/// per-project ceiling. A name outside the project's surface prefix is ignored.
+pub async fn ensure_restricted_replacing(
+    admin: &Client,
+    project: &Project,
+    access: &EffectiveAccess,
+    limits: Limits,
+    retiring: &[String],
+) -> Result<Option<Credentials>> {
+    ensure_restricted_impl(admin, project, access, limits, false, None, retiring).await
 }
 
 /// Replaces one restricted surface's password after re-asserting every
@@ -1748,8 +1812,16 @@ pub async fn rotate_restricted_password(
             "reader password is empty or longer than the limit".into(),
         ));
     }
-    ensure_restricted_impl(admin, project, access, Limits::default(), true, password)
-        .await?
+    ensure_restricted_impl(
+        admin,
+        project,
+        access,
+        Limits::default(),
+        true,
+        password,
+        &[],
+    )
+    .await?
         .ok_or_else(|| Error::Readers("restricted surface rotation produced no credential".into()))
 }
 
@@ -1760,6 +1832,7 @@ async fn ensure_restricted_impl(
     limits: Limits,
     rotate: bool,
     password: Option<String>,
+    retiring: &[String],
 ) -> Result<Option<Credentials>> {
     if access.project_id != project.id {
         return Err(Error::UnsupportedRestriction(
@@ -1778,7 +1851,7 @@ async fn ensure_restricted_impl(
     .await?;
     let created = existing == 0;
     if created {
-        ensure_surface_capacity(admin, &project.ch_project_id, &surface).await?;
+        ensure_surface_capacity(admin, &project.ch_project_id, &surface, retiring).await?;
     }
     let password = if created || rotate {
         Some(password.unwrap_or_else(generate_password))

@@ -143,10 +143,11 @@ impl CompiledPaths {
 
 /// Folds path rows into the result while charging its compact JSON against
 /// the job budget. Nodes and edges are two lists of one object and share one
-/// account. A node is reserved as its compact shell before its counts are
-/// stored and replaced by the finished node when it closes; an edge is
-/// reserved before it is kept. A refusal stops the read before the piece that
-/// crossed the cap is retained.
+/// account. A node is reserved as its compact shell before it is stored, and
+/// every count change re-reserves the node before the stored counts move, so
+/// a counter gaining a digit is refused before it is retained and before the
+/// next row is read. Closing replaces the reservation with the finished node;
+/// an edge is reserved before it is kept.
 struct PathFold {
     nodes: Vec<PathNode>,
     edges: Vec<PathEdge>,
@@ -186,10 +187,8 @@ impl PathFold {
             .is_none_or(|node| node.index != row.step_index || node.label != row.label);
         if starts {
             self.close_node()?;
-            // The reserved node is the compact shell with empty counts. Counts
-            // only grow it, and closing replaces the reservation with the
-            // finished element, so the shell is the lower bound the result
-            // holds while the node is open.
+            // The reserved node is the compact shell with empty counts. The
+            // caller stores it only after the reservation fits.
             let shell = PathNode {
                 index: row.step_index,
                 label: row.label.clone(),
@@ -200,27 +199,34 @@ impl PathFold {
             self.open = Some(shell);
         }
         let node = self.open.as_mut().expect("a path row opens a node");
-        node.sessions += row.sessions;
-        match row.target {
-            Some(target) => {
-                if row.step_index < self.max_steps {
-                    let edge = PathEdge {
-                        source: PathStep {
-                            index: row.step_index,
-                            label: row.label,
-                        },
-                        target: PathStep {
-                            index: row.step_index + 1,
-                            label: target,
-                        },
-                        sessions: row.sessions,
-                    };
-                    self.charge.reserve_second(&edge, self.edges_seen == 0)?;
-                    self.edges_seen += 1;
-                    self.edges.push(edge);
-                }
-            }
-            None => node.drop_off += row.sessions,
+        // A count grows in decimal, so 9 to 10 adds a byte the shell
+        // reservation did not cover. Reserve the node with the new counts
+        // before storing them: a refusal leaves the stored node and the
+        // reservation where the previous row left them, and the read stops.
+        let mut grown = node.clone();
+        grown.sessions += row.sessions;
+        if row.target.is_none() {
+            grown.drop_off += row.sessions;
+        }
+        self.charge.hold(&grown)?;
+        *node = grown;
+        if let Some(target) = row.target
+            && row.step_index < self.max_steps
+        {
+            let edge = PathEdge {
+                source: PathStep {
+                    index: row.step_index,
+                    label: row.label,
+                },
+                target: PathStep {
+                    index: row.step_index + 1,
+                    label: target,
+                },
+                sessions: row.sessions,
+            };
+            self.charge.reserve_second(&edge, self.edges_seen == 0)?;
+            self.edges_seen += 1;
+            self.edges.push(edge);
         }
         Ok(())
     }
@@ -405,6 +411,11 @@ fn point_predicate(
 
 /// The label of a `$pageview` step. The first endpoint pattern that matches the
 /// raw path names it.
+///
+/// `page_path` is the stored string of `$pathname`, through the shared
+/// accessor so a restricted surface, which grants no `prop_*` column, reads
+/// the JSON instead. The stored `''` is not presence, so the page scan still
+/// admits a pageview only when the JSON value is a string.
 fn page_base(endpoints: &[Endpoint], parameters: &mut Vec<(String, Parameter)>) -> String {
     if endpoints.is_empty() {
         "page_path".to_owned()
@@ -563,7 +574,16 @@ fn compile_paths(
     // purpose: a dropped actor's steps must reach that decision, and a
     // session longer than the cap fails loudly there instead of being
     // discarded by it.
-    let extraction = format!("SELECT session_id, ts, uuid, event, prop_pathname AS page_path, {base} AS page_base{decision}{filter_column} FROM {scan} WHERE ts >= {since} AND ts < {until} AND session_id != '' AND (event != '$pageview' OR JSONType(properties, '$pathname') = 'String'){scan_filters}{input_guard}");
+    // The page path is the JSON extraction, not the stored `prop_pathname`
+    // column. A restricted reader is granted the canonical projection and its
+    // sanitizer columns, never a `prop_*` alias, and the same compiled
+    // statement runs as that reader, so naming the column fails every Paths
+    // job for one. The stored `''` is not presence either, and the admission
+    // below already requires the JSON value to be a string; admitted rows
+    // read the same text from either place.
+    let pathname_key = bind(&mut parameters, Parameter::String("$pathname".to_owned()));
+    let page_path = format!("JSONExtractString(properties, {pathname_key})");
+    let extraction = format!("SELECT session_id, ts, uuid, event, {page_path} AS page_path, {base} AS page_base{decision}{filter_column} FROM {scan} WHERE ts >= {since} AND ts < {until} AND session_id != '' AND (event != '$pageview' OR JSONType(properties, '$pathname') = 'String'){scan_filters}{input_guard}");
     let ranked = format!("SELECT session_id, ts, uuid, event, page_path, page_base{decision}{filter_projection}, row_number() OVER (PARTITION BY session_id ORDER BY ts, uuid) AS step_seq FROM ({extraction})");
     let cap = format!(" WHERE step_seq <= {steps_cap} OR throwIf(step_seq > {steps_cap}, 'a session has more than 1000 steps in the window; narrow the date range or add filters') = 1");
     let pages = if sampled {

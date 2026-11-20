@@ -849,6 +849,22 @@ async fn sync_project(
 
     let mut keep = BTreeSet::new();
     let mut restricted_count = 0usize;
+    // Surfaces the published document holds for an authority this sync no
+    // longer keeps. A schema-revision change gives that restriction a new
+    // username, and the old one is retired at the end of this run, so the
+    // capacity check must not count it or a project at the ceiling cannot
+    // move.
+    let retiring = document
+        .restricted_descriptors(&project.ch_project_id)
+        .into_iter()
+        .filter(|descriptor| {
+            !groups
+                .values()
+                .flatten()
+                .any(|access| access.authority.id == descriptor.authority_id)
+        })
+        .map(|descriptor| descriptor.user)
+        .collect::<Vec<_>>();
     for (surface, accesses) in groups {
         let representative = accesses[0];
         let (descriptors, password, new_credentials) = if replace {
@@ -884,7 +900,7 @@ async fn sync_project(
             let existing = document
                 .restricted_password_for_surface(&project.ch_project_id, &surface)
                 .map(str::to_owned);
-            match ensure_restricted(admin, project, representative)
+            match turmeric_chaccess::ensure_restricted_replacing(admin, project, representative, turmeric_chaccess::Limits::default(), &retiring)
                 .await
                 .with_context(|| format!("provisioning restricted surface {surface}"))?
             {

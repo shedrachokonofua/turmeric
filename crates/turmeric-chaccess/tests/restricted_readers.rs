@@ -19,7 +19,7 @@ use clickhouse::Client;
 use serde::{Deserialize, Serialize};
 use turmeric_chaccess::{
     Credentials, Limits, RestrictedDescriptor, deprovision_restricted, ensure_project,
-    ensure_restricted, ensure_restricted_with_limits, restricted_descriptor,
+    ensure_restricted, ensure_restricted_replacing, ensure_restricted_with_limits, restricted_descriptor,
     restricted_surface_name,
 };
 use turmeric_control::Project;
@@ -2539,3 +2539,100 @@ async fn expect_denied(client: &Client, sql: &str, what: &str) {
         "{what} must be refused by authorization, got {error}: {sql}"
     );
 }
+
+/// A project already at the eight-surface ceiling can still replace one
+/// surface. A schema-revision change gives the same restriction a new
+/// username, and the sync retires the old one in the same run, so the capacity
+/// check must not count it. A ninth distinct surface is still refused.
+#[tokio::test]
+async fn a_project_at_the_surface_ceiling_can_replace_one() {
+    let Some(url) = clickhouse_url() else {
+        return;
+    };
+    let admin = turmeric_store::client(&url, "default", "");
+    let Some(control) = support::migration_control().await else {
+        return;
+    };
+    turmeric_store::migrate(&admin, &control)
+        .await
+        .expect("migrate schema");
+    let suffix = Uuid::new_v4().simple().to_string();
+    let project = project(&format!("rsc-{suffix}"));
+    let mut surfaces = Vec::new();
+    for index in 0..8 {
+        let restrictions = Restrictions {
+            hidden_keys: vec![KeySelector::Event(format!("ceiling-{index}"))],
+            ..Restrictions::default()
+        };
+        let current = access(
+            &project,
+            restrictions,
+            &format!("sha256:ceiling-{index}"),
+            1,
+        );
+        ensure_restricted(&admin, &project, &current)
+            .await
+            .expect("provision a ceiling surface")
+            .expect("credentials");
+        surfaces.push(current);
+    }
+    let ninth = access(
+        &project,
+        Restrictions {
+            hidden_keys: vec![KeySelector::Event("ceiling-ninth".to_owned())],
+            ..Restrictions::default()
+        },
+        "sha256:ceiling-ninth",
+        1,
+    );
+    let error = ensure_restricted(&admin, &project, &ninth)
+        .await
+        .expect_err("a ninth surface is over the ceiling");
+    assert!(
+        matches!(error, turmeric_chaccess::Error::Capacity(_)),
+        "expected a capacity refusal, got {error}"
+    );
+    let replaced = access(
+        &project,
+        Restrictions {
+            hidden_keys: vec![KeySelector::Event("ceiling-0".to_owned())],
+            ..Restrictions::default()
+        },
+        "sha256:ceiling-replaced",
+        2,
+    );
+    let retiring = restricted_surface_name(
+        &project.ch_project_id,
+        &Restrictions {
+            hidden_keys: vec![KeySelector::Event("ceiling-0".to_owned())],
+            ..Restrictions::default()
+        },
+    )
+    .expect("retiring surface")
+    .0;
+    ensure_restricted_replacing(
+        &admin,
+        &project,
+        &replaced,
+        Limits::default(),
+        &[retiring.clone()],
+    )
+    .await
+    .expect("replacing a retiring surface fits at the ceiling")
+    .expect("the replacement is a new user");
+    for current in &surfaces {
+        let EffectiveScope::Restricted(restrictions) = &current.scope else {
+            unreachable!("every ceiling surface is restricted");
+        };
+        deprovision_restricted(&admin, &project, restrictions)
+            .await
+            .expect("deprovision a ceiling surface");
+    }
+    let EffectiveScope::Restricted(restrictions) = &replaced.scope else {
+        unreachable!("the replacement is restricted");
+    };
+    deprovision_restricted(&admin, &project, restrictions)
+        .await
+        .expect("deprovision the replacement");
+}
+
