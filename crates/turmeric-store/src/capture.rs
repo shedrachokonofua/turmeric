@@ -249,10 +249,11 @@ channel_insert!(
     "turmeric.network"
 );
 /// Symbolicates every record of one errors batch under one shared
-/// [`MAX_SYMBOLICATED_BYTES_PER_BATCH`] budget, then maps each row. The budget
-/// outlives the records, so a later record cannot resolve after an earlier one
-/// spent it. `insert_errors` is the only production caller; the split keeps the
-/// budget testable without ClickHouse.
+/// [`MAX_SYMBOLICATED_BYTES_PER_BATCH`] budget and one map work cap, then maps
+/// each row. The budget outlives the records, so a later record cannot resolve
+/// after an earlier one spent its output bytes or its map fetches/parses.
+/// `insert_errors` is the only production caller; the split keeps the budget
+/// testable without ClickHouse.
 async fn error_rows<'a>(
     batch: &'a IngestedErrors,
     days: u32,

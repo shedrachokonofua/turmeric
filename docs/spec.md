@@ -723,8 +723,19 @@ the batch is still inserted and acked. One 512 KiB budget
 (`MAX_SYMBOLICATED_BYTES_PER_BATCH`) bounds the source and function strings a
 whole errors batch retains, counted both as the `Original` strings and as
 their escaped row copies; a frame that does not fit, and every later frame of
-the batch, keeps its raw fields with `budget_exhausted`. §8.2 records the
-cap's RSS arithmetic. One bounded symbolicator (8 MiB parsed
+the batch, keeps its raw fields with `budget_exhausted`. §8.2 records the cap's
+RSS arithmetic.
+
+Map work is capped per batch too: `MAX_MAP_FETCHES_PER_BATCH` and
+`MAX_MAP_PARSES_PER_BATCH` are 8 each, so one errors batch fetches and parses
+at most 8 x 16 MiB of map bodies however many frames or records it carries.
+Failed fetch and parse outcomes are remembered for the batch, and the most
+recent parsed entry too large for the 8 MiB cache is retained so its repeated
+frames reuse one parse. A frame that would need a fetch or parse after either
+cap is spent keeps its raw fields with `work_exhausted`; parsed-cache and
+retained-entry hits still resolve because they add no map work.
+
+One bounded symbolicator (8 MiB parsed
 cache) is shared by the worker and reads `[object_storage]`; with no object
 storage every frame is `missing_map`. `ErrorRecord.count` stays one row.
 The ingest contract carries no error trace ID or vital page URL/release; those
@@ -876,6 +887,30 @@ plus every later frame of the batch, stays raw with `budget_exhausted`. A
 process-wide symbolicator. At the measured map-cap peak of 99.30 MiB, the
 batch adds at most 0.5 MiB, keeping the worst case at 99.80 MiB. No map,
 cache or role RSS cap changes.
+
+Map work is bounded per batch as well, independently of frame and record
+count. One errors batch fetches at most `MAX_MAP_FETCHES_PER_BATCH` = 8 map
+bodies and parses at most `MAX_MAP_PARSES_PER_BATCH` = 8, each body at most
+16 MiB, so the batch reads and parses at most 128 MiB of map bytes. A failed
+fetch or parse is remembered by key for the batch, so repeated frames of a
+missing, invalid or oversized map cost no further work. The most recent parsed
+entry that does not fit the 8 MiB cache is retained for the batch in one slot
+and dropped before the next parse, so it never sits beside the measured parse
+peak and the 99.80 MiB worst case does not move. A frame that would need a
+fetch or parse after either cap is spent stays raw with `work_exhausted`;
+parsed-cache and retained-entry hits still resolve.
+
+The worst-case batch at both caps was measured in release mode on the CI
+image: eight distinct keys, each the measured worst body (475,000 separators,
+149,900 referenced names, one source and a `sourceRoot` filling the owned
+budget, padded to 16 MiB), then 2,000 frames that name a generated line the
+map does not cover, so the separate 512 KiB output budget does not stop the
+loop. `cargo test --release -p turmeric-symbolicate --test work_bound --
+--ignored --nocapture` (`worst_case_batch_at_the_caps`) measured 1.34 s for
+the eight parses and the frame loop, against the errors lane's `ACK_WAIT` of
+30 s. The measurement uses in-memory map bytes, so it excludes object-storage
+transfer; the transfer is bounded by the same eight fetches of at most 16 MiB
+each.
 
 A stored build artifact may supply `sourceMappingURL`; only its local
 project/release key is read. Metrics: `turmeric.symbolicate.cache`
@@ -2600,6 +2635,14 @@ Worker symbolication output is also capped: one errors batch retains at most
 escaped row copies. A frame that does not fit, and every later frame of the
 batch, stays raw with `budget_exhausted`. This is a fixed cap, not a target;
 it does not raise the ~100 MiB per-role RSS budget or any map cap in §8.2.
+
+Worker symbolication work is capped the same way: one errors batch fetches at
+most 8 map bodies and parses at most 8 (`MAX_MAP_FETCHES_PER_BATCH` and
+`MAX_MAP_PARSES_PER_BATCH`), each body at most 16 MiB. A frame that would need
+more work stays raw with `work_exhausted`. §8.2 records the caps and the
+measured worst-case batch time of 1.34 s against the errors lane's 30 s
+`ACK_WAIT`. These are fixed caps, not targets, and they do not raise the RSS
+budget or any map cap.
 
 Benchmark against PostHog Cloud on the same app with seeded bugs (dead button, slow query, third-party long task, hydration mismatch). Measure setup steps and app code lines, signal coverage per session, time to root cause, funnel/retention/lifecycle agreement (including offline and multi-device sessions), footprint, and query p95.
 
