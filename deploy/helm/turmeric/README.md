@@ -50,10 +50,13 @@ Set `turmeric.nats.existingSecret` and, when the keys differ,
 rendering with the value name.
 
 A pre-upgrade pod that restarts before its replacement re-reads the shared
-ConfigMap and uses the nonsecret in-chart fallback, so the default deployment
-keeps serving. An upgrade from an external NATS endpoint cannot authenticate
-old pods from the new Secret: stop the old replicas before applying the change
-and let the new revision start them.
+ConfigMap. The default fallback is the in-chart service. When upgrading from an
+external broker, set `turmeric.nats.cutoverUrl` to that broker's credential-free
+URL for the upgrade, so old pods keep publishing there while new pods use the
+Secret. `cutoverUrl` rejects userinfo, paths, queries and fragments. Remove it
+in a later upgrade once no old pods remain, or leave it when the external URL
+stays the same. If the old broker requires credentials, the old client cannot
+use the nonsecret fallback; stop those old replicas before the cutover.
 
 This wiring only transports connection credentials. It does not enable broker
 authentication, authorization or TLS; the production deployment still owns the

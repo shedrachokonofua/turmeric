@@ -241,6 +241,27 @@ elif ! printf '%s\n' "$legacy" | grep -q 'turmeric.nats.url is no longer accepte
     printf '%s\n' 'FAIL: a legacy NATS URL must fail with the Secret cutover message' >&2
     failures=$((failures + 1))
 fi
+cutover_nats='nats://external.example.test:4222'
+if ! cutover_config=$(helm template test deploy/helm/turmeric -f deploy/helm/turmeric/values-example.yaml \
+    --set-string "turmeric.nats.cutoverUrl=$cutover_nats" \
+    --show-only templates/configmap.yaml); then
+    printf '%s\n' 'FAIL: rendering a nonsecret cutover URL' >&2
+    failures=$((failures + 1))
+elif [ "$(printf '%s\n' "$cutover_config" | grep -F -c "url = \"$cutover_nats\"")" -ne 2 ]; then
+    printf '%s\n' 'FAIL: both ConfigMaps must carry the nonsecret cutover URL' >&2
+    failures=$((failures + 1))
+fi
+if cutover_error=$(helm template test deploy/helm/turmeric -f deploy/helm/turmeric/values-example.yaml \
+    --set-string 'turmeric.nats.cutoverUrl=nats://sentinel-user:sentinel-password@external.example.test:4222' 2>&1); then
+    printf '%s\n' 'FAIL: a credential-bearing cutover URL must fail' >&2
+    failures=$((failures + 1))
+elif ! printf '%s\n' "$cutover_error" | grep -q 'cutoverUrl must be a credential-free'; then
+    printf '%s\n' 'FAIL: a credential-bearing cutover URL must fail clearly' >&2
+    failures=$((failures + 1))
+elif printf '%s\n' "$cutover_error" | grep -q 'sentinel'; then
+    printf '%s\n' 'FAIL: a credential-bearing cutover URL leaked into the error' >&2
+    failures=$((failures + 1))
+fi
 # The chart has no value that carries a NATS URL: the supported path is an
 # external Secret. Render a sentinel Secret plus the chart's Secret references,
 # then prove the credential values reach only the Secret and never either

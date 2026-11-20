@@ -800,25 +800,45 @@ fn parse_error_message(text: &str, source: &toml::de::Error) -> String {
     )
 }
 
-/// Replace quoted values in a TOML/serde message. Type errors include the
-/// unexpected value, which can be a credential-bearing NATS URL.
+/// Replace values in a TOML/serde message that can carry credentials. Serde
+/// quotes unexpected values and backticks unknown field names; a field name
+/// can itself be a credential-bearing URL.
 fn sanitize_toml_message(message: &str) -> String {
     let mut sanitized = String::with_capacity(message.len());
     let mut chars = message.chars();
+    let mut redact_next_backtick = message.trim_start().starts_with("unknown field ");
     while let Some(c) = chars.next() {
-        if c != '"' {
-            sanitized.push(c);
-            continue;
-        }
-        sanitized.push('"');
-        sanitized.push_str("<redacted>");
-        while let Some(c) = chars.next() {
-            if c == '\\' {
-                chars.next();
-            } else if c == '"' {
+        match c {
+            '"' => {
                 sanitized.push('"');
-                break;
+                sanitized.push_str("<redacted>");
+                while let Some(c) = chars.next() {
+                    if c == '\\' {
+                        chars.next();
+                    } else if c == '"' {
+                        sanitized.push('"');
+                        break;
+                    }
+                }
             }
+            '`' => {
+                let mut value = String::new();
+                for c in chars.by_ref() {
+                    if c == '`' {
+                        break;
+                    }
+                    value.push(c);
+                }
+                sanitized.push('`');
+                if redact_next_backtick || value.contains("://") || value.contains('@') {
+                    sanitized.push_str("<redacted>");
+                } else {
+                    sanitized.push_str(&value);
+                }
+                sanitized.push('`');
+                redact_next_backtick = false;
+            }
+            _ => sanitized.push(c),
         }
     }
     sanitized
@@ -1004,6 +1024,16 @@ mod tests {
         let rendered = err.to_string();
         assert!(!rendered.contains("sentinel"), "{rendered}");
         assert!(rendered.contains("invalid type"), "{rendered}");
+        assert!(rendered.contains("<redacted>"), "{rendered}");
+    }
+
+    #[test]
+    fn toml_unknown_field_keys_do_not_echo_credentials() {
+        let text = "\"nats://sentinel-user:sentinel-password@nats.example.test:4222\" = 1\n[control]\ndatabase_url = 'postgres://localhost/db'";
+        let err = Config::load_with_env(text, &|_| None).unwrap_err();
+        let rendered = err.to_string();
+        assert!(!rendered.contains("sentinel"), "{rendered}");
+        assert!(rendered.contains("unknown field"), "{rendered}");
         assert!(rendered.contains("<redacted>"), "{rendered}");
     }
 }

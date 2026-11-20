@@ -11,12 +11,19 @@
 {{- if hasKey .Values.turmeric.nats "url" }}
 {{- fail "turmeric.nats.url is no longer accepted: store each role's NATS connection URL in the aether-owned Secret named by turmeric.nats.existingSecret (keys turmeric.nats.keys.ingest, .worker and .api)" }}
 {{- end }}
+{{- $fallback := printf "nats://%s-nats:4222" .Release.Name }}
+{{- with .Values.turmeric.nats.cutoverUrl }}
+{{- if not (regexMatch "^(nats|tls)://[^@/?#[:space:]]+$" .) }}
+{{- fail "turmeric.nats.cutoverUrl must be a credential-free nats:// or tls:// URL with no path, query or fragment" }}
+{{- end }}
+{{- $fallback = . }}
+{{- end }}
 [control]
 
 [nats]
-# Nonsecret in-chart fallback for old pods during a rolling upgrade. Runtime
-# pods override it with TURMERIC_NATS_URL from the aether-owned Secret.
-url = {{ printf "nats://%s-nats:4222" .Release.Name | toJson }}
+# Nonsecret fallback for pre-upgrade pods. New pods override it with
+# TURMERIC_NATS_URL from the aether-owned Secret.
+url = {{ $fallback | toJson }}
 stream_replicas = {{ .Values.turmeric.nats.streamReplicas }}
 
 [clickhouse]

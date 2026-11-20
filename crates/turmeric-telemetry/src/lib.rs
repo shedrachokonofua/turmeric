@@ -75,6 +75,7 @@ use opentelemetry_sdk::metrics::{PeriodicReader, SdkMeterProvider};
 use opentelemetry_sdk::trace::{BatchConfigBuilder, BatchSpanProcessor, SdkTracerProvider};
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::layer::SubscriberExt as _;
+use tracing_subscriber::filter::FilterFn;
 use tracing_subscriber::util::SubscriberInitExt as _;
 
 /// Standard endpoint env var; per-signal `OTEL_EXPORTER_OTLP_*_ENDPOINT`
@@ -241,7 +242,9 @@ pub fn init(config: &Config) -> Guard {
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(metrics_handle.clone());
 
     // async-nats 0.50 traces the CONNECT frame, including user, password and
-    // token, at this target. Cap it even when RUST_LOG asks for trace.
+    // token, at this target. The directive reduces its callsite interest;
+    // allow_async_nats_event is the hard cap because RUST_LOG field filters
+    // can otherwise re-enable the event.
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new("info"))
         .add_directive(
@@ -258,6 +261,7 @@ pub fn init(config: &Config) -> Guard {
         Some(provider) => {
             let tracer = provider.tracer(config.service_name.clone());
             let _ = tracing_subscriber::registry()
+                .with(FilterFn::new(allow_async_nats_event))
                 .with(filter)
                 .with(fmt_layer)
                 .with(tracing_opentelemetry::layer().with_tracer(tracer))
@@ -266,6 +270,7 @@ pub fn init(config: &Config) -> Guard {
         }
         None => {
             let _ = tracing_subscriber::registry()
+                .with(FilterFn::new(allow_async_nats_event))
                 .with(filter)
                 .with(fmt_layer)
                 .try_init();
@@ -279,6 +284,14 @@ pub fn init(config: &Config) -> Guard {
         meter_provider,
         metrics: metrics_handle,
     }
+}
+
+/// Drop the pinned NATS client's protocol traces, which include the CONNECT
+/// frame with the user, password or token. EnvFilter field directives can
+/// re-enable the target, so this layer is the hard cap.
+fn allow_async_nats_event(metadata: &tracing::Metadata<'_>) -> bool {
+    !(metadata.target().starts_with("async_nats::connection")
+        && *metadata.level() > tracing::Level::INFO)
 }
 
 fn build_tracer_provider(resource: &Resource) -> SdkTracerProvider {
