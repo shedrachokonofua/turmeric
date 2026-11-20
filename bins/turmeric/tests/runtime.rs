@@ -1,5 +1,9 @@
 //! Exercise the shipped CLI against required control settings and real Postgres.
-use std::process::{Command, Output};
+use std::io::{BufRead, BufReader};
+use std::net::{TcpListener, TcpStream};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use turmeric_control::{Actor, Control, NewProject, ProjectSettings};
 use uuid::Uuid;
@@ -35,6 +39,68 @@ impl Config {
 impl Drop for Config {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// A private NATS server with one user, so URL credential handling is tested
+/// against a server that actually rejects anonymous clients.
+struct NatsServer {
+    child: Child,
+    dir: std::path::PathBuf,
+    port: u16,
+    user: String,
+    password: String,
+}
+
+impl NatsServer {
+    fn start(user: &str, password: &str) -> Option<Self> {
+        let port = TcpListener::bind("127.0.0.1:0")
+            .ok()?
+            .local_addr()
+            .ok()?
+            .port();
+        let dir = std::env::temp_dir().join(format!("turmeric-nats-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).ok()?;
+        let port_arg = port.to_string();
+        let child = Command::new("nats-server")
+            .args(["-js", "-sd"])
+            .arg(&dir)
+            .args(["-a", "127.0.0.1", "-p", port_arg.as_str()])
+            .args(["--user", user, "--pass", password])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let server = Self {
+            child,
+            dir,
+            port,
+            user: user.to_owned(),
+            password: password.to_owned(),
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                return Some(server);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        None
+    }
+
+    fn url(&self) -> String {
+        format!(
+            "nats://{}:{}@127.0.0.1:{}",
+            self.user, self.password, self.port
+        )
+    }
+}
+
+impl Drop for NatsServer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 
@@ -115,6 +181,76 @@ fn runtime_roles_redact_nats_credentials_when_the_endpoint_is_unreachable() {
             "{role}: {error}"
         );
     }
+}
+
+#[test]
+fn nats_url_userinfo_authenticates_the_worker() {
+    let database_url = match std::env::var("TURMERIC_DATABASE_URL") {
+        Ok(url) => url,
+        Err(_) => {
+            assert_ne!(
+                std::env::var("TURMERIC_REQUIRE_SERVICES").as_deref(),
+                Ok("1")
+            );
+            eprintln!("skipping: TURMERIC_DATABASE_URL not set");
+            return;
+        }
+    };
+    let Some(server) = NatsServer::start("ingest", "secret") else {
+        assert_ne!(
+            std::env::var("TURMERIC_REQUIRE_SERVICES").as_deref(),
+            Ok("1")
+        );
+        eprintln!("skipping: nats-server is not available");
+        return;
+    };
+    let config = Config::new(&format!("[control]\ndatabase_url = {database_url:?}"));
+    let mut child = Command::new(env!("CARGO_BIN_EXE_turmeric"))
+        .arg("--config")
+        .arg(&config.0)
+        .arg("worker")
+        .env("TURMERIC_NATS_URL", server.url())
+        .env_remove("TURMERIC_DATABASE_URL")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut output = String::new();
+    let mut connected = false;
+    while Instant::now() < deadline {
+        match rx.recv_timeout(Duration::from_millis(250)) {
+            Ok(line) => {
+                connected |= line.contains("connected successfully");
+                output.push_str(&line);
+                output.push('\n');
+                if connected {
+                    break;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if let Ok(Some(status)) = child.try_wait() {
+                    output.push_str(&format!("worker exited with {status}\n"));
+                    break;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = reader.join();
+    assert!(connected, "worker did not authenticate: {output}");
+    assert!(!output.contains("authorization violation"), "{output}");
 }
 
 #[tokio::test]
