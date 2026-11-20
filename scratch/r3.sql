@@ -1,1 +1,0 @@
-CREATE TABLE t (n UInt64) ENGINE=Memory;
