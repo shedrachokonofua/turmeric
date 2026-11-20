@@ -1999,38 +1999,39 @@ no native surface yet; a native descriptor never weakens or widens it.
   only the first). The overlap test is conservative: two ordered definitions
   that can match the same event name are rejected even when their filters
   cannot overlap.
-  `strict` walks each person's events once in canonical order (whole second,
-  then the lowest matching step index, then UUID) and matches a contiguous run
-  of that history. It keeps one slot per step level `k` holding the attempt
-  whose last `k` events are steps `1..=k`; the slot is live only for the event
-  immediately after that run. An event advances every live slot whose next
-  step it matches and whose whole second is inside that attempt's entry
-  window `[entry, entry + W)`, filling one position of each such attempt. A
-  step-1 match also opens a new level-1 attempt, even when the same event
-  advanced another attempt. A slot the event does not advance is dropped,
-  because exact contiguity means no later event can follow it through an
-  intervening event. One event cannot fill two positions of the same attempt:
-  each position comes from the slot one level below on the same event.
+  `strict` matches a contiguous run of each person's canonical history
+  (whole second, then the lowest matching step index, then UUID). Level `k`
+  is reached at a row when that row matches step `k`, each of the `k - 1`
+  rows immediately before it matches steps `1..=k-1` in order, and the row's
+  whole second is inside the first of those rows' entry window
+  `[entry, entry + W)`. An event fills one position of an attempt: the next
+  step of the same attempt is the following row, never the same one, so a
+  repeated label or an overlapping virtual or action predicate still consumes
+  a distinct occurrence. A row that matches step 1 is also a new level-1
+  entry, including when it continues an attempt opened earlier. A row that
+  matches no continuation ends every attempt that reached the row before it;
+  exact contiguity means a later event cannot follow that attempt through
+  the gap.
   The person keeps the farthest attempt and, on a tie, the attempt with the
   earliest entry in canonical order. A repeated label is a step like any
   other. `[A, B, A, C]` against `[A, B, A, C]` converts on its four events:
-  the second A fills step 3 and also opens a new entry that C does not
-  continue. `[A, A, B]` against `[A, A, B]` converts on the first three events:
-  the second A continues the first attempt to step 2 and opens a second
-  attempt, and B continues the first attempt to step 3 while the second
-  attempt, whose next step is A, is dropped. `[A, A, A, A, B]` against
-  `[A, A, A, B]` converts on events 2 through 5: the second A opens the
-  attempt the third and fourth A advance. `[A, B, A, B, A, B, C]` against
-  `[A, B, A, B, C]` converts on events 3 through 7: each later entry starts
-  the attempt that the following pair continues. `[A, B, C, B, D]` against
-  `[A, B, C, D]` stays at `C`: the repeated B is not the next step, so the
-  attempt that ended on C is dropped and D does not follow.
+  the second A fills step 3 and is also a new entry that C does not
+  continue. `[A, A, B]` against `[A, A, B]` converts on the first three
+  events: the second A continues the first attempt to step 2 and is a second
+  entry, and B continues the first attempt to step 3 while the second entry,
+  whose next step is A, ends. `[A, A, A, A, B]` against `[A, A, A, B]`
+  converts on events 2 through 5: the second A opens the attempt the third
+  and fourth A continue. `[A, B, A, B, A, B, C]` against `[A, B, A, B, C]`
+  converts on events 3 through 7: each later entry starts the attempt that
+  the following pair continues. `[A, B, C, B, D]` against `[A, B, C, D]`
+  stays at `C`: the repeated B is not the next step, so the attempt that
+  ended on C stops and D does not follow.
   Virtual-event and action steps use the same predicates, so two steps that
-  can match one raw event still take two occurrences; the same event can
-  advance several attempts, and no event fills two positions of one attempt.
+  can match one raw event still take two occurrences; no event fills two
+  positions of one attempt.
 
-  The walk reads the canonical rows with one chain flag and entry second per
-  level, so its matching state is bounded by the step count. The only
+  The walk keeps one chain flag and entry second per level on each canonical
+  row, so its matching state is bounded by the step count. The only
   per-person events retained are the winning chain's, at most one per reached
   step; no per-person event history is collected.
 
@@ -2119,10 +2120,10 @@ no native surface yet; a native descriptor never weakens or widens it.
   the last matching occurrence before the next match, which identifies the
   latest-starting (shortest) attempt that completes there. A stale entry that
   never completes therefore supplies neither a timestamp nor a gap boundary.
-  Strict funnels time the chain the slot walk keeps: the farthest level and,
-  on a tie, the earliest entry second. That chain's level, step timestamps,
-  held values, dimension and exclusion mask all come from the one slot that
-  produced it. A repeated label, including a repeated entry and an
+  Strict funnels time the chain the contiguous walk keeps: the farthest level
+  and, on a tie, the earliest entry second. That chain's level, step
+  timestamps, held values, dimension and exclusion mask all come from the
+  consecutive rows that produced it. A repeated label, including a repeated entry and an
   overlapping virtual or action predicate, is an ordinary predicate match and
   still consumes a distinct occurrence.
   Unordered funnels take the earliest event reaching the maximum prefix and,
