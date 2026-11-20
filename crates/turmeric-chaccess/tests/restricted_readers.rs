@@ -31,6 +31,10 @@ use uuid::Uuid;
 
 mod support;
 
+/// The tests in this binary provision users, policies and grants on the shared
+/// ClickHouse instance, so they run one at a time.
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 const DAYS: u32 = 365;
 
 fn clickhouse_url() -> Option<String> {
@@ -409,6 +413,7 @@ fn main_restrictions() -> Restrictions {
 
 #[tokio::test]
 async fn restricted_readers() {
+    let _serial = SERIAL.lock().await;
     let Some(url) = clickhouse_url() else {
         return;
     };
@@ -2577,6 +2582,7 @@ async fn expect_denied(client: &Client, sql: &str, what: &str) {
 /// not what this test is about.
 #[tokio::test]
 async fn a_project_at_the_surface_ceiling_can_replace_one() {
+    let _serial = SERIAL.lock().await;
     let Some(url) = clickhouse_url() else {
         return;
     };
