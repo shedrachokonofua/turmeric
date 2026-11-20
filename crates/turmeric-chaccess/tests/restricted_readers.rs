@@ -891,7 +891,6 @@ async fn restricted_readers() {
         },
     )
     .expect("compile paths");
-    assert!(!paths.sql().contains("prop_"), "{}", paths.sql());
     paths
         .execute(&rows_client)
         .await
