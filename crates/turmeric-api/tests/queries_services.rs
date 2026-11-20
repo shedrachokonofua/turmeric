@@ -889,11 +889,13 @@ async fn an_oversized_breakdown_fails_and_a_later_query_succeeds() {
 async fn an_oversized_path_fails_and_a_later_query_succeeds() {
     let Some(world) = world().await else { return };
     let tenant = tenant(&world, ProjectSettings::default()).await;
-    // One session per distinct second step. A 24-byte label makes a node and
-    // its edge about 150 compact bytes, so 9_000 of them pass 1 MiB while the
-    // grouped rows stay under the 100k-row and 256 KiB label guards.
-    let sessions: u64 = 9_000;
-    let label = "p".repeat(24);
+    // One session per distinct second step. A 17-byte label puts the label
+    // bytes at 6 + 2*17 per session (the first target and the second label),
+    // under the 256 KiB label budget, while the node and its edge for each
+    // distinct step put the compact result over 1 MiB. 6_300 sessions are
+    // under the 1000-step and 100k-row guards.
+    let sessions: u64 = 6_300;
+    let label = "p".repeat(12);
     world
         .admin
         .query(&format!(
@@ -918,7 +920,7 @@ async fn an_oversized_path_fails_and_a_later_query_succeeds() {
              SELECT '{ch}', generateUUIDv4(), '$pageview', concat('who', toString(number)), \
                     concat('s', toString(number)), \
                     toDateTime64('2026-03-29 12:00:01', 3, 'UTC'), \
-                    concat('{{\"$pathname\":\"/{label}', toString(number), '\"}}'), '{{}}', \
+                    concat('{{\"$pathname\":\"/{label}', leftPad(toString(number), 4, '0'), '\"}}'), '{{}}', \
                     toDateTime('2099-01-01 00:00:00') \
              FROM numbers({sessions})",
             ch = tenant.ch,
