@@ -866,12 +866,14 @@ fn redact_url_userinfo(message: &str) -> String {
     let mut sanitized = String::new();
     let mut rest = message;
     while let Some(at) = rest.find('@') {
-        let start = rest[..at].rfind(|c: char| c.is_whitespace()).map_or(0, |i| {
-            rest[..at]
-                .char_indices()
-                .find(|(index, _)| *index > i)
-                .map_or(at, |(index, _)| index)
-        });
+        let start = rest[..at]
+            .rfind(|c: char| c.is_whitespace())
+            .map_or(0, |i| {
+                rest[..at]
+                    .char_indices()
+                    .find(|(index, _)| *index > i)
+                    .map_or(at, |(index, _)| index)
+            });
         sanitized.push_str(&rest[..start]);
         sanitized.push_str("<redacted>");
         rest = &rest[at + 1..];
@@ -1098,12 +1100,7 @@ mod tests {
         let text = "\"nats://sentinel-user:before`sentinel-password@nats.example.test:4222\" = 1\n[control]\ndatabase_url = 'postgres://localhost/db'";
         let err = Config::load_with_env(text, &|_| None).unwrap_err();
         let rendered = err.to_string();
-        for secret in [
-            "sentinel",
-            "before",
-            "nats.example.test",
-            "4222",
-        ] {
+        for secret in ["sentinel", "before", "nats.example.test", "4222"] {
             assert!(!rendered.contains(secret), "{rendered}");
         }
         assert!(rendered.contains("unknown field"), "{rendered}");
