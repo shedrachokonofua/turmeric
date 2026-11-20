@@ -18,8 +18,8 @@ use chrono::{DateTime, TimeDelta, Utc};
 use clickhouse::Client;
 use serde::{Deserialize, Serialize};
 use turmeric_chaccess::{
-    Credentials, Limits, RESTRICTED_SCHEMA_REVISION, RestrictedDescriptor,
-    deprovision_restricted, ensure_project, ensure_restricted, ensure_restricted_with_limits,
+    Credentials, Limits, RESTRICTED_SCHEMA_REVISION, RestrictedDescriptor, deprovision_restricted,
+    ensure_project, ensure_restricted, ensure_restricted_with_limits,
     release_test_materializations, restricted_descriptor, restricted_surface_name,
 };
 use turmeric_control::Project;
@@ -2440,12 +2440,11 @@ async fn restricted_readers() {
         .expect("verify the upgrade surface")
         .expect("the upgrade surface is ready");
     assert_eq!(published.schema_revision, RESTRICTED_SCHEMA_REVISION);
-    let surface_users =
-        count(
-            &admin,
-            "SELECT count() AS rows FROM system.users WHERE startsWith(name, 'turmeric_r_')",
-        )
-        .await;
+    let surface_users = count(
+        &admin,
+        "SELECT count() AS rows FROM system.users WHERE startsWith(name, 'turmeric_r_')",
+    )
+    .await;
     let surface_databases = count(
         &admin,
         "SELECT count() AS rows FROM system.databases WHERE startsWith(name, 'turmeric_r_')",
