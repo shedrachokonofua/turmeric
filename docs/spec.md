@@ -1257,18 +1257,27 @@ restricted descriptor. A change to the surface's view, policy, dictionary,
 grant or column shape must also move the surface layout revision, which is
 part of the derived surface name: that change is a new surface, and the old
 one is retired and pruned through the path above. A provisioner change that
-only strengthens a sanitizer expression keeps the same surface name, view,
-grants, column name and credential, and only advances `schema_revision`: sync
-re-asserts the expression on the existing materialized column, backfills every
-part and writes the ready marker before it republishes the descriptor. A
+only tightens a sanitizer expression keeps the same surface name, view,
+grants, column name, credential and `schema_revision`: sync re-asserts the
+expression on the existing materialized column, backfills every part and
+writes the ready marker, and the already published descriptor stays valid on
+both sides of a rolling deployment. An interrupted rewrite also stays safe:
+ClickHouse evaluates the expression on old parts with the restricted reader's
+privileges, which lack the raw JSON grant and therefore yield an empty
+document, and a monotone expression never restores a value the previous one
+hid. `schema_revision` advances only for a non-monotone expression change or
+another change one published entry cannot serve to both binaries at once. A
 descriptor from another enforcement revision never matches, so an API binary
-that carries the new expression fails closed (no restricted read is selected)
-from startup until that backfill and republication have completed. A sync
-that fails or is refused before readiness leaves the old descriptor
-published, which the new binary already refuses; it never serves unbackfilled
-stored values under the new expression, and the old binary continues to see
-only its own revision. Both routine sync and `--rotate`/`--cutover` apply the
-in-place upgrade before they touch a credential.
+that carries such a change fails closed (no restricted read is selected)
+from startup until the backfill and republication have completed. A sync that
+fails or is refused before readiness leaves the old descriptor published; it
+never serves unbackfilled stored values under a non-monotone expression, and
+the old binary continues to see only its own revision. Both routine sync and
+`--rotate`/`--cutover` apply the in-place upgrade before they touch a
+credential. Rewriting the expression of a column the surface already
+materialized does not consume the rolling materialization budget: that spend
+was recorded when the column was first provisioned, and charging it again
+would refuse the upgrade for every project already at the cap.
 
 Project and restricted reads never use that admin connection. Aether stores the
 passwords and mounts one versioned JSON file the API validates at start and
@@ -1285,7 +1294,7 @@ reloads when its metadata changes:
         "user": "turmeric_r_<surface>",
         "authority_revision": 7,
         "restriction_digest": "<64 lowercase hex>",
-        "schema_revision": 6,
+        "schema_revision": 5,
         "sources": {
           "events": "turmeric_r_<surface>.events",
           "identity": "person_identity_<ch_project_id>"
@@ -1408,7 +1417,13 @@ Enforcement is native, split by what ClickHouse enforces:
   never in the shared column definition: the internal database is outside the
   shared role's enumeration and the project-policy targets, the reader cannot
   read it, and `system.tables.create_table_query` names only the dictionary.
-  The writer needs `dictGet ON turmeric.hidden_keys` for new inserts; it needs
+  Each row is keyed by surface, namespace and key and versioned by a
+  generation; re-asserting a surface writes the new keys and tombstones the
+  keys it no longer hides at a higher generation before the dictionary
+  reloads, and a tombstone is a higher-generation row with no hidden bit.
+  Readiness compares the
+  registered `(namespace, key)` set, not only a row count. The writer needs
+  `dictGet ON turmeric.hidden_keys` for new inserts; it needs
   no surface `dictGet`. The expression gates the JSON input with
   `if(project_id = '<project>', <column>, '')`, so other tenants parse only the
   empty string and store `{}` for this surface; the table-wide backfill also

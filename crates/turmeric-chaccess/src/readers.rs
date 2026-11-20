@@ -23,7 +23,7 @@
 //!         "user": "turmeric_r_<surface>",
 //!         "authority_revision": 7,
 //!         "restriction_digest": "<64 lowercase hex>",
-//!         "schema_revision": 6,
+//!         "schema_revision": 5,
 //!         "sources": {
 //!           "events": "turmeric_r_<surface>.events",
 //!           "identity": "person_identity_acme-web"

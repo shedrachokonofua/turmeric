@@ -76,8 +76,11 @@
 //!   A full-table sanitizer materialization is further limited to 4 per project
 //!   and 16 cluster-wide in a rolling hour; the preflight checks both budgets
 //!   and the live-column ceiling before hidden-key rows or sanitizer DDL, and
-//!   the ledger survives deprovisioning. A surface beyond a cap fails closed
-//!   rather than growing shared-table state or I/O without bound.
+//!   the ledger survives deprovisioning. Rewriting the expression of a column
+//!   the surface already owns is not charged again: its original provision
+//!   recorded that spend, and charging it again would stall an in-place
+//!   expression upgrade for every project at the cap. A surface beyond a cap
+//!   fails closed rather than growing shared-table state or I/O without bound.
 //!
 //! # Descriptor and readiness
 //!
@@ -102,9 +105,10 @@
 //!   `turmeric.events`, and inserts compute them. A full-table
 //!   `MATERIALIZE COLUMN` is limited by the private rolling-hour ledger (four
 //!   per project, sixteen cluster-wide) and the live-column ceiling, checked
-//!   before surface DDL; the ledger survives deprovisioning. Surfaces are per
-//!   normalized restriction set, not per subject, so subjects with identical
-//!   restrictions share one credential.
+//!   before surface DDL; the ledger survives deprovisioning, and an
+//!   expression-only rewrite of the surface's own column is free. Surfaces are
+//!   per normalized restriction set, not per subject, so subjects with
+//!   identical restrictions share one credential.
 //! - Person predicates are served by a dictionary with `LIFETIME(MIN 60 MAX 120)`
 //!   whose source aggregates the latest nonempty profile per resolved identity.
 //!   Its reload scans the project's events once per 60–120 s lifetime; a
@@ -136,16 +140,19 @@ use crate::{
 /// The enforcement contract revision recorded in every restricted descriptor.
 ///
 /// Bump it whenever an already published surface would enforce or sanitize
-/// stored values differently, so a credential built for the old enforcement
-/// is never reused. A change to the surface's view, policy, dictionary or
-/// grant *shape* must also bump `SURFACE_LAYOUT_REVISION`, which is part of
-/// the derived surface name: that creates a new surface and retires the old
-/// one. A change that only strengthens a sanitizer expression must not move
-/// the layout revision: sync rewrites the existing column and parts, then
-/// republishes the descriptor with this revision. Until it does, the previous
-/// descriptor no longer matches and restricted reads fail closed instead of
-/// reading unbackfilled stored values under the new expression.
-pub const RESTRICTED_SCHEMA_REVISION: u64 = 6;
+/// stored values differently in a way the previous binary cannot serve, so a
+/// credential built for the old enforcement is never reused. A change to the
+/// surface's view, policy, dictionary or grant *shape* must also bump
+/// `SURFACE_LAYOUT_REVISION`, which is part of the derived surface name: that
+/// creates a new surface and retires the old one. A change that only tightens
+/// a sanitizer expression keeps both revisions: the same surface, credential
+/// and published descriptor stay valid during a rolling deployment, and sync
+/// rewrites the existing column and parts in place. An interrupted rewrite
+/// still leaves the surface safe, because on-read evaluation under the
+/// restricted grant yields an empty document and the new expression never
+/// restores a value the previous one hid. A non-monotone expression change
+/// must advance this revision.
+pub const RESTRICTED_SCHEMA_REVISION: u64 = 5;
 
 /// Revision of the surface object layout (view, policy, dictionary, grants and
 /// column names). It is part of the derived surface name, so moving it creates
@@ -409,9 +416,21 @@ impl Normalized {
             hasher.update(b"\n");
         }
         for key in &self.hidden_keys {
-            hasher.update(b"key\t");
-            hasher.update(key.to_string().as_bytes());
-            hasher.update(b"\n");
+            let text = key.to_string();
+            // A tab or newline in the selector would let two different key
+            // sets produce the same digest stream. Such a key cannot come
+            // from a validated policy, but the library type is public, so
+            // only that key takes the length-prefixed form; every ordinary
+            // selector keeps the original encoding and therefore its surface
+            // name across this change.
+            if text.bytes().any(|byte| byte == b'\t' || byte == b'\n') {
+                hasher.update(b"key-escaped\t");
+                digest_field(&mut hasher, text.as_bytes());
+            } else {
+                hasher.update(b"key\t");
+                hasher.update(text.as_bytes());
+                hasher.update(b"\n");
+            }
         }
         for filter in &self.predicates {
             hasher.update(b"predicate\t");
@@ -445,6 +464,15 @@ impl Normalized {
             identity: identity_dictionary_name(ch_project_id),
         }
     }
+}
+
+/// Writes one field as its byte length followed by its bytes, so a value that
+/// contains the field separator of another encoding cannot change the field
+/// boundaries. Two restriction sets hash equal only when their fields are
+/// identical in canonical order.
+fn digest_field(hasher: &mut Sha256, bytes: &[u8]) {
+    hasher.update((bytes.len() as u64).to_be_bytes());
+    hasher.update(bytes);
 }
 
 /// Canonical serialization of one predicate: values are order-insensitive
@@ -934,14 +962,18 @@ async fn quota_apply_to(admin: &Client, name: &str) -> Result<Option<Vec<String>
 
 /// Creates the internal, non-tenant registry and materialization ledger. Both
 /// objects live outside `turmeric`, so neither the shared role nor a project
-/// row policy can reach them.
+/// row policy can reach them. A registry created before rows carried a
+/// generation is rebuilt once, with every existing row preserved at
+/// generation zero: the version only orders replacement, so a live row stays
+/// live until a tombstone replaces it.
 async fn ensure_internal_registry(admin: &Client) -> Result<()> {
     for statement in [
         format!("CREATE DATABASE IF NOT EXISTS {INTERNAL_DATABASE}"),
         format!(
             "CREATE TABLE IF NOT EXISTS {INTERNAL_DATABASE}.{HIDDEN_KEY_ROWS} \
-             (surface String, namespace String, key String, hidden UInt8) \
-             ENGINE = ReplacingMergeTree ORDER BY (surface, namespace, key)"
+             (surface String, namespace String, key String, hidden UInt8, \
+             generation UInt64) \
+             ENGINE = ReplacingMergeTree(generation) ORDER BY (surface, namespace, key)"
         ),
         format!(
             "CREATE TABLE IF NOT EXISTS {INTERNAL_DATABASE}.{MATERIALIZATION_BUDGET} \
@@ -952,12 +984,88 @@ async fn ensure_internal_registry(admin: &Client) -> Result<()> {
     ] {
         admin.query(&statement).execute().await?;
     }
+    // A table created before rows carried a generation has no version column,
+    // so `ReplacingMergeTree` keeps an arbitrary duplicate and a tombstone
+    // cannot win. Rebuild it once; its rows come back at generation zero,
+    // where the version only orders replacement, so a live row stays live.
+    // A process that died between the rename and the drop leaves `_v0`; copy
+    // it again (same-generation rows deduplicate on read) and finish.
+    let backup = format!("{HIDDEN_KEY_ROWS}_v0");
+    let interrupted = count(
+        admin,
+        "SELECT count() AS rows FROM system.tables WHERE database = ? AND name = ?",
+        &[INTERNAL_DATABASE, &backup],
+    )
+    .await?;
+    if interrupted > 0 {
+        admin
+            .query(&format!(
+                "INSERT INTO {INTERNAL_DATABASE}.{HIDDEN_KEY_ROWS} \
+                 (surface, namespace, key, hidden, generation) \
+                 SELECT surface, namespace, key, hidden, toUInt64(0) \
+                 FROM {INTERNAL_DATABASE}.{backup}"
+            ))
+            .execute()
+            .await?;
+        admin
+            .query(&format!(
+                "DROP TABLE {INTERNAL_DATABASE}.{backup}"
+            ))
+            .execute()
+            .await?;
+    }
+    let versioned = count(
+        admin,
+        "SELECT count() AS rows FROM system.tables \
+         WHERE database = ? AND name = ? AND engine_full LIKE '%generation%'",
+        &[INTERNAL_DATABASE, HIDDEN_KEY_ROWS],
+    )
+    .await?;
+    if versioned == 0 {
+        admin
+            .query(&format!(
+                "RENAME TABLE {INTERNAL_DATABASE}.{HIDDEN_KEY_ROWS} \
+                 TO {INTERNAL_DATABASE}.{backup}"
+            ))
+            .execute()
+            .await?;
+        admin
+            .query(&format!(
+                "CREATE TABLE {INTERNAL_DATABASE}.{HIDDEN_KEY_ROWS} \
+                 (surface String, namespace String, key String, hidden UInt8, \
+                 generation UInt64) \
+                 ENGINE = ReplacingMergeTree(generation) \
+                 ORDER BY (surface, namespace, key)"
+            ))
+            .execute()
+            .await?;
+        admin
+            .query(&format!(
+                "INSERT INTO {INTERNAL_DATABASE}.{HIDDEN_KEY_ROWS} \
+                 (surface, namespace, key, hidden, generation) \
+                 SELECT surface, namespace, key, hidden, toUInt64(0) \
+                 FROM {INTERNAL_DATABASE}.{backup}"
+            ))
+            .execute()
+            .await?;
+        admin
+            .query(&format!("DROP TABLE {INTERNAL_DATABASE}.{backup}"))
+            .execute()
+            .await?;
+    }
     Ok(())
 }
 
 /// Registers the surface's hidden key names in the shared ungranted registry.
+///
 /// The sanitizer expressions call `dictGet`; the key names are rows, never part
-/// of the shared table definition.
+/// of the shared table definition. The registry is a `ReplacingMergeTree` keyed
+/// by generation, so a re-assertion writes the replacement rows and the
+/// tombstones for the keys this surface no longer hides *before* the shared
+/// dictionary reloads. An `ALTER DELETE` that landed first would leave every
+/// other surface's reload reading this surface's keys as visible until the
+/// replacement insert committed, and a failed insert would leave that window
+/// open permanently. A tombstone is a higher-generation row with `hidden = 0`.
 async fn ensure_hidden_keys(admin: &Client, surface: &str, normalized: &Normalized) -> Result<()> {
     let mut rows: Vec<(&str, &str)> = Vec::new();
     rows.extend(
@@ -976,18 +1084,12 @@ async fn ensure_hidden_keys(admin: &Client, surface: &str, normalized: &Normaliz
         return Ok(());
     }
     ensure_internal_registry(admin).await?;
-    admin
-        .query(&format!(
-            "ALTER TABLE {INTERNAL_DATABASE}.{HIDDEN_KEY_ROWS} DELETE WHERE surface = {}",
-            literal(surface)
-        ))
-        .execute()
-        .await?;
-    let values = rows
+    let generation = registry_generation(admin).await?;
+    let live = rows
         .iter()
         .map(|(namespace, key)| {
             format!(
-                "({}, {}, {}, toUInt8(1))",
+                "({}, {}, {}, toUInt8(1), toUInt64({generation}))",
                 literal(surface),
                 literal(namespace),
                 literal(key)
@@ -998,35 +1100,81 @@ async fn ensure_hidden_keys(admin: &Client, surface: &str, normalized: &Normaliz
     admin
         .query(&format!(
             "INSERT INTO {INTERNAL_DATABASE}.{HIDDEN_KEY_ROWS} \
-             (surface, namespace, key, hidden) VALUES {values}"
+             (surface, namespace, key, hidden, generation) VALUES {live}"
         ))
         .execute()
         .await?;
+    admin
+        .query(&format!(
+            "INSERT INTO {INTERNAL_DATABASE}.{HIDDEN_KEY_ROWS} \
+             (surface, namespace, key, hidden, generation) \
+             SELECT surface, namespace, key, toUInt8(0), toUInt64({generation}) \
+             FROM {INTERNAL_DATABASE}.{HIDDEN_KEY_ROWS} FINAL \
+             WHERE surface = {} AND NOT ((namespace, key) IN ({}))",
+            literal(surface),
+            rows.iter()
+                .map(|(namespace, key)| format!("({}, {})", literal(namespace), literal(key)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))
+        .execute()
+        .await?;
+    ensure_hidden_key_dictionary(admin).await?;
+    reload_hidden_key_dictionary(admin).await
+}
+
+/// The next registry generation: strictly above every generation already
+/// stored, so a replacement always wins the `ReplacingMergeTree` and a reload
+/// during the write still sees the previous generation's rows.
+async fn registry_generation(admin: &Client) -> Result<u64> {
+    #[derive(clickhouse::Row, serde::Deserialize)]
+    struct Generation {
+        generation: u64,
+    }
+    let current: Generation = admin
+        .query(&format!(
+            "SELECT ifNull(max(generation), 0) AS generation \
+             FROM {INTERNAL_DATABASE}.{HIDDEN_KEY_ROWS}"
+        ))
+        .fetch_one()
+        .await?;
+    Ok(current.generation.saturating_add(1))
+}
+
+/// Creates the shared hidden-key dictionary when it is absent or is still the
+/// legacy table. Replacing an existing dictionary reloads it immediately, so a
+/// re-assertion never does that before its rows are written.
+async fn ensure_hidden_key_dictionary(admin: &Client) -> Result<()> {
     #[derive(clickhouse::Row, serde::Deserialize)]
     struct EngineState {
         engine: String,
     }
-    let legacy: Option<EngineState> = admin
+    let existing: Option<EngineState> = admin
         .query("SELECT engine FROM system.tables WHERE database = ? AND name = ?")
         .bind(DATABASE)
         .bind(HIDDEN_KEY_DICTIONARY)
         .fetch_optional()
         .await?;
-    if legacy.is_some_and(|state| state.engine != "Dictionary") {
-        admin
-            .query(&format!(
-                "DROP TABLE IF EXISTS {DATABASE}.{HIDDEN_KEY_DICTIONARY}"
-            ))
-            .execute()
-            .await?;
+    match existing {
+        Some(state) if state.engine == "Dictionary" => return Ok(()),
+        Some(_) => {
+            admin
+                .query(&format!(
+                    "DROP TABLE IF EXISTS {DATABASE}.{HIDDEN_KEY_DICTIONARY}"
+                ))
+                .execute()
+                .await?;
+        }
+        None => {}
     }
     let source = format!(
         "SELECT surface, namespace, key, hidden \
-         FROM {INTERNAL_DATABASE}.{HIDDEN_KEY_ROWS} FINAL"
+         FROM {INTERNAL_DATABASE}.{HIDDEN_KEY_ROWS} FINAL \
+         WHERE hidden = 1"
     );
     admin
         .query(&format!(
-            "CREATE OR REPLACE DICTIONARY {DATABASE}.{HIDDEN_KEY_DICTIONARY} \
+            "CREATE DICTIONARY IF NOT EXISTS {DATABASE}.{HIDDEN_KEY_DICTIONARY} \
              (surface String, namespace String, key String, hidden UInt8) \
              PRIMARY KEY surface, namespace, key \
              SOURCE(CLICKHOUSE(QUERY {})) \
@@ -1035,35 +1183,13 @@ async fn ensure_hidden_keys(admin: &Client, surface: &str, normalized: &Normaliz
             literal(&source)
         ))
         .execute()
-        .await?;
-    admin
-        .query(&format!(
-            "SYSTEM RELOAD DICTIONARY {DATABASE}.{HIDDEN_KEY_DICTIONARY}"
-        ))
-        .execute()
-        .await?;
-    Ok(())
+        .await
 }
 
-/// Removes one surface's key rows when the private registry exists. Idempotent
-/// for a surface that failed before registering keys.
-async fn clear_hidden_keys(admin: &Client, surface: &str) -> Result<()> {
-    let exists = count(
-        admin,
-        "SELECT count() AS rows FROM system.tables WHERE database = ? AND name = ?",
-        &[INTERNAL_DATABASE, HIDDEN_KEY_ROWS],
-    )
-    .await?;
-    if exists == 0 {
-        return Ok(());
-    }
-    admin
-        .query(&format!(
-            "ALTER TABLE {INTERNAL_DATABASE}.{HIDDEN_KEY_ROWS} DELETE WHERE surface = {}",
-            literal(surface)
-        ))
-        .execute()
-        .await?;
+/// Reloads the shared dictionary once the registry rows it must observe are
+/// committed. `LIFETIME(0)` never reloads on its own, so this is the only
+/// point at which a surface's keys become visible or disappear.
+async fn reload_hidden_key_dictionary(admin: &Client) -> Result<()> {
     let dictionary = count(
         admin,
         "SELECT count() AS rows FROM system.dictionaries WHERE database = ? AND name = ?",
@@ -1078,8 +1204,60 @@ async fn clear_hidden_keys(admin: &Client, surface: &str) -> Result<()> {
             "SYSTEM RELOAD DICTIONARY {DATABASE}.{HIDDEN_KEY_DICTIONARY}"
         ))
         .execute()
+        .await
+}
+
+/// Tombstones one surface's key rows when the private registry exists, then
+/// reloads the shared dictionary so the removal is observed. Idempotent for a
+/// surface that failed before registering keys. The rows stay, at generation
+/// zero: deleting them first would open the same reload window as a
+/// re-assertion.
+async fn clear_hidden_keys(admin: &Client, surface: &str) -> Result<()> {
+    let exists = count(
+        admin,
+        "SELECT count() AS rows FROM system.tables WHERE database = ? AND name = ?",
+        &[INTERNAL_DATABASE, HIDDEN_KEY_ROWS],
+    )
+    .await?;
+    if exists == 0 {
+        return Ok(());
+    }
+    let generation = registry_generation(admin).await?;
+    admin
+        .query(&format!(
+            "INSERT INTO {INTERNAL_DATABASE}.{HIDDEN_KEY_ROWS} \
+             (surface, namespace, key, hidden, generation) \
+             SELECT surface, namespace, key, toUInt8(0), toUInt64({generation}) \
+             FROM {INTERNAL_DATABASE}.{HIDDEN_KEY_ROWS} FINAL \
+             WHERE surface = {} AND hidden = 1",
+            literal(surface)
+        ))
+        .execute()
         .await?;
-    Ok(())
+    reload_hidden_key_dictionary(admin).await
+}
+
+/// The `(namespace, key)` literals of the keys a surface must have registered,
+/// for the readiness comparison. Empty only when the surface hides no key.
+fn registry_key_set(normalized: &Normalized) -> String {
+    normalized
+        .event_keys()
+        .into_iter()
+        .map(|key| ("event", key))
+        .chain(
+            normalized
+                .person_keys()
+                .into_iter()
+                .map(|key| ("person", key)),
+        )
+        .map(|(namespace, key)| format!("({}, {})", literal(namespace), literal(key)))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// How many distinct keys the registry must hold for this surface.
+fn expected_key_count(normalized: &Normalized) -> u64 {
+    (normalized.event_keys().len() + normalized.person_keys().len()) as u64
 }
 
 /// Creates or re-asserts the sanitizer columns the restriction needs. A column
@@ -1618,13 +1796,20 @@ async fn ensure_surface_capacity(admin: &Client, ch_project_id: &str, surface: &
 #[derive(Debug, Default)]
 struct SanitizerPlan {
     new_columns: u64,
+    /// Full rewrites of a column this surface did not already own: a missing
+    /// column, or one whose kind drifted. Rewriting a column this surface
+    /// already materialized, because only its expression changed, is not
+    /// counted: that spend belongs to the surface's original provision, and
+    /// charging it again would refuse an in-place expression upgrade for every
+    /// project past the rolling cap.
     materializations: u64,
 }
 
 /// Preflights the sanitizer columns before any surface-specific DDL. A column
-/// that is missing, drifted, or still pending needs one full-table
-/// materialization; a ready exact column is free. The live-column ceiling and
-/// the persistent materialization budget are checked here, so refusal happens
+/// that is missing or whose kind drifted needs one full-table materialization;
+/// a ready exact column is free, and so is rewriting the expression of a
+/// column this surface already materialized. The live-column ceiling and the
+/// persistent materialization budget are checked here, so refusal happens
 /// before hidden-key rows or sanitizer columns are written.
 async fn sanitizer_plan(
     admin: &Client,
@@ -1668,7 +1853,15 @@ async fn sanitizer_plan(
         if ready_state {
             continue;
         }
-        plan.materializations += 1;
+        let owned = existing.as_ref().is_some_and(|state| {
+            state.default_kind == "MATERIALIZED"
+                && state
+                    .comment
+                    .starts_with(&format!("turmeric-restricted:{surface}:"))
+        });
+        if !owned {
+            plan.materializations += 1;
+        }
         if existing.is_none() {
             plan.new_columns += 1;
         }
@@ -2075,17 +2268,28 @@ pub async fn restricted_descriptor(
             Some(state) if state.status == "LOADED" => {}
             _ => not_ready!("hidden-key dictionary"),
         }
-        let expected_rows = (normalized.event_keys().len() + normalized.person_keys().len()) as u64;
-        let actual_rows = count(
+        let expected = registry_key_set(&normalized);
+        let actual = count(
             admin,
             &format!(
-                "SELECT count() AS rows FROM (SELECT DISTINCT surface, namespace, key \
-                 FROM {INTERNAL_DATABASE}.{HIDDEN_KEY_ROWS} FINAL WHERE surface = ?)"
+                "SELECT count() AS rows FROM (SELECT DISTINCT namespace, key \
+                 FROM {INTERNAL_DATABASE}.{HIDDEN_KEY_ROWS} FINAL \
+                 WHERE surface = ? AND hidden = 1 AND (namespace, key) IN ({expected}))"
             ),
             &[&surface],
         )
         .await?;
-        if actual_rows != expected_rows {
+        let registered = count(
+            admin,
+            &format!(
+                "SELECT count() AS rows FROM (SELECT DISTINCT namespace, key \
+                 FROM {INTERNAL_DATABASE}.{HIDDEN_KEY_ROWS} FINAL \
+                 WHERE surface = ? AND hidden = 1)"
+            ),
+            &[&surface],
+        )
+        .await?;
+        if actual != expected_key_count(&normalized) || registered != actual {
             not_ready!("hidden-key rows");
         }
     }
@@ -2425,4 +2629,38 @@ async fn deprovision_surface(admin: &Client, project: &Project, surface: &str) -
         "dropped restricted ClickHouse read surface"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::restricted_restriction_digest;
+    use turmeric_query::{KeySelector, Restrictions};
+
+    /// Both sets carry the same two event keys under the old digest encoding:
+    /// `key\t` + `event.a\nkey\tevent.b` + `\n` + `key\tevent.c\n` is the same
+    /// byte stream as `key\tevent.a\n` + `key\tevent.b\nkey\tevent.c\n`.
+    /// Validation now rejects control characters in a key, but the digest must
+    /// not depend on that: a key carrying a separator takes a length-prefixed
+    /// form, so two different sets never share a surface.
+    #[test]
+    fn restriction_digests_do_not_collide_across_field_boundaries() {
+        let left = Restrictions {
+            hidden_keys: vec![
+                KeySelector::Event("a\nkey\tevent.b".into()),
+                KeySelector::Event("c".into()),
+            ],
+            ..Restrictions::default()
+        };
+        let right = Restrictions {
+            hidden_keys: vec![
+                KeySelector::Event("a".into()),
+                KeySelector::Event("b\nkey\tevent.c".into()),
+            ],
+            ..Restrictions::default()
+        };
+        assert_ne!(
+            restricted_restriction_digest("acme-web", &left),
+            restricted_restriction_digest("acme-web", &right),
+        );
+    }
 }

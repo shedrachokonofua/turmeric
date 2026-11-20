@@ -2461,7 +2461,8 @@ async fn restricted_readers() {
         &admin,
         &format!(
             "ALTER TABLE turmeric.events MODIFY COLUMN {upgrade_column} String \
-             MATERIALIZED '{{}}' COMMENT 'previous-provisioner'"
+             MATERIALIZED '{{}}' COMMENT 'turmeric-restricted:{}:previous'",
+            upgrade_surface
         ),
     )
     .await;
