@@ -526,7 +526,7 @@ fn sanitized_json(
     let prefix = if snapshot_presence {
         format!("if(project_id = {project}, if({column} != '{{}}', '{{ ', '{{'), '{{')")
     } else {
-        "'{{'".to_owned()
+        "'{'".to_owned()
     };
     format!(
         "concat({prefix}, arrayStringConcat(arrayMap(t -> concat(toJSONString(t.1), ':', t.2), arrayFilter(t -> (NOT dictGetOrDefault({dictionary}, 'hidden', tuple({surface}, {namespace}, t.1), toUInt8(0))), JSONExtractKeysAndValuesRaw(if(project_id = {project}, {column}, '')))), ','), '}}')",
