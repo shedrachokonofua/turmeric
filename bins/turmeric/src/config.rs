@@ -145,11 +145,14 @@ impl fmt::Debug for ClickhouseConfig {
 
 /// `[nats]`: the broker every production role connects to.
 ///
-/// The URL may carry role credentials, so [`NatsConfig::redacted_url`] is the
-/// only form logs and errors may show.
-#[derive(Clone, PartialEq, Eq)]
+/// The configured URL may carry role credentials. Validation moves userinfo
+/// into [`NatsConfig::options`] and keeps `url` credential-free, so every log
+/// and error that formats the endpoint is safe.
+#[derive(Clone)]
 pub struct NatsConfig {
     pub url: String,
+    /// Client authentication parsed from the URL userinfo.
+    pub options: async_nats::ConnectOptions,
     pub stream_replicas: usize,
     pub duplicate_window_secs: u64,
     pub max_age_secs: u64,
@@ -158,7 +161,7 @@ pub struct NatsConfig {
 impl fmt::Debug for NatsConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("NatsConfig")
-            .field("url", &self.redacted_url())
+            .field("url", &self.url)
             .field("stream_replicas", &self.stream_replicas)
             .field("duplicate_window_secs", &self.duplicate_window_secs)
             .field("max_age_secs", &self.max_age_secs)
@@ -528,7 +531,8 @@ impl ObjectStorageConfig {
 
 impl NatsConfig {
     fn validate(raw: RawNats) -> Result<Self, ConfigError> {
-        let url = Self::validate_url(raw.url.unwrap_or_else(|| DEFAULT_NATS_URL.to_owned()))?;
+        let (url, options) =
+            Self::validate_url(raw.url.unwrap_or_else(|| DEFAULT_NATS_URL.to_owned()))?;
         let stream_replicas = raw.stream_replicas.unwrap_or(DEFAULT_STREAM_REPLICAS);
         if stream_replicas < 1 {
             return Err(invalid("nats.stream_replicas must be at least 1".into()));
@@ -547,20 +551,17 @@ impl NatsConfig {
         }
         Ok(Self {
             url,
+            options,
             stream_replicas,
             duplicate_window_secs,
             max_age_secs,
         })
     }
 
-    /// The URL without credentials or request data, for logs and startup
-    /// errors. An unparseable value is not echoed at all.
-    pub fn redacted_url(&self) -> String {
-        redact_nats_url(&self.url)
-    }
-
-    fn validate_url(url: String) -> Result<String, ConfigError> {
-        let parsed = Url::parse(&url).map_err(|error| {
+    fn validate_url(
+        url: String,
+    ) -> Result<(String, async_nats::ConnectOptions), ConfigError> {
+        let mut parsed = Url::parse(&url).map_err(|error| {
             invalid(format!(
                 "nats.url must be a valid nats:// or tls:// URL with a host: {error}"
             ))
@@ -575,22 +576,63 @@ impl NatsConfig {
                 "nats.url must name a host, optionally with a port".into(),
             ));
         }
-        Ok(url)
+        let username = percent_decode(parsed.username());
+        let password = parsed.password().map(percent_decode);
+        if username.is_empty() && password.is_some() {
+            return Err(invalid(
+                "nats.url userinfo must name a user before its password".into(),
+            ));
+        }
+        let options = if username.is_empty() {
+            async_nats::ConnectOptions::new()
+        } else if let Some(password) = password {
+            async_nats::ConnectOptions::new().user_and_password(username, password)
+        } else {
+            async_nats::ConnectOptions::new().token(username)
+        };
+        parsed
+            .set_username("")
+            .map_err(|()| invalid("nats.url userinfo could not be removed".into()))?;
+        parsed
+            .set_password(None)
+            .map_err(|()| invalid("nats.url password could not be removed".into()))?;
+        parsed.set_path("");
+        parsed.set_query(None);
+        parsed.set_fragment(None);
+        Ok((parsed.to_string(), options))
     }
 }
 
-/// A NATS URL with userinfo, path, query and fragment removed. The scheme and
-/// host stay visible so a startup failure still names the endpoint.
-fn redact_nats_url(url: &str) -> String {
-    let Ok(mut parsed) = Url::parse(url) else {
-        return "<unparseable NATS URL>".to_owned();
-    };
-    let _ = parsed.set_username("");
-    let _ = parsed.set_password(None);
-    parsed.set_path("");
-    parsed.set_query(None);
-    parsed.set_fragment(None);
-    parsed.to_string()
+/// Decode the percent escapes a URL uses for userinfo. Invalid escapes stay
+/// literal, matching how the URL parser treats them.
+fn percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            if let (Some(high), Some(low)) = (
+                bytes.get(index + 1).and_then(|byte| hex_value(*byte)),
+                bytes.get(index + 2).and_then(|byte| hex_value(*byte)),
+            ) {
+                decoded.push(high << 4 | low);
+                index += 3;
+                continue;
+            }
+        }
+        decoded.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 impl ApiConfig {
@@ -838,21 +880,20 @@ mod tests {
     }
 
     #[test]
-    fn nats_url_is_kept_for_connecting_and_redacted_in_debug() {
+    fn nats_url_credentials_are_split_out_of_the_displayed_url() {
         let credential_url = "nats://sentinel-user:sentinel-password@nats.example.test:4222/tenant?token=sentinel-token#sentinel-fragment";
         let text = format!(
             "[control]\ndatabase_url = 'postgres://localhost/db'\n[nats]\nurl = {credential_url:?}"
         );
         let config = Config::load_with_env(&text, &|_| None).unwrap();
-        assert_eq!(config.nats.url, credential_url);
-
-        let redacted = config.nats.redacted_url();
         assert!(
-            redacted.contains("nats://nats.example.test:4222"),
-            "{redacted}"
+            config.nats.url.starts_with("nats://nats.example.test:4222"),
+            "{}",
+            config.nats.url
         );
+
         for rendered in [
-            redacted,
+            config.nats.url.clone(),
             format!("{:?}", config.nats),
             format!("{config:?}"),
         ] {
@@ -878,16 +919,12 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(
-            config.nats.url,
-            "nats://sentinel-user:sentinel-password@nats.example.test:4222"
-        );
         assert!(
-            config
-                .nats
-                .redacted_url()
-                .contains("nats.example.test:4222")
+            config.nats.url.starts_with("nats://nats.example.test:4222"),
+            "{}",
+            config.nats.url
         );
+        assert!(!config.nats.url.contains("sentinel"));
         assert!(!format!("{config:?}").contains("sentinel"));
     }
 
@@ -903,6 +940,10 @@ mod tests {
                 "scheme",
             ),
             ("nats:path-sentinel-password", "host"),
+            (
+                "nats://:sentinel-password@nats.example.test:4222",
+                "userinfo",
+            ),
         ] {
             let text = format!(
                 "[control]\ndatabase_url = 'postgres://localhost/db'\n[nats]\nurl = {url:?}"
@@ -912,6 +953,13 @@ mod tests {
             assert!(!rendered.contains("sentinel"), "{rendered}");
             assert!(rendered.contains(expected), "{rendered}");
         }
+    }
+
+    #[test]
+    fn nats_userinfo_percent_escapes_are_decoded() {
+        assert_eq!(percent_decode("sentinel%40user"), "sentinel@user");
+        assert_eq!(percent_decode("p%3Ass%2Fword"), "p:ss/word");
+        assert_eq!(percent_decode("100%"), "100%");
     }
 
     #[test]

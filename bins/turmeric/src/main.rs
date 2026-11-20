@@ -301,7 +301,7 @@ fn run_api(config: &Config) -> Result<()> {
                 objects: object_storage(config)?,
                 kek_lookup: keks.map(|keks| keks.lookup()),
                 nats_url: config.nats.url.clone(),
-                nats_endpoint: config.nats.redacted_url(),
+                nats_options: config.nats.options.clone(),
             };
             turmeric_api::serve(settings, shutdown_signal()).await
         })
@@ -1001,9 +1001,13 @@ fn run_worker(config: &Config) -> Result<()> {
         .context("starting the async runtime")?
         .block_on(async {
             let control = connect_control(config).await?;
-            let client = async_nats::connect(&config.nats.url)
+            let client = config
+                .nats
+                .options
+                .clone()
+                .connect(&config.nats.url)
                 .await
-                .with_context(|| format!("connecting to NATS at {}", config.nats.redacted_url()))?;
+                .with_context(|| format!("connecting to NATS at {}", config.nats.url))?;
             let storage = object_storage(config)?;
             if let Some(storage) = &storage {
                 storage
@@ -1177,7 +1181,7 @@ fn ingest_settings(
     };
     Ok(ServeSettings {
         nats_url: config.nats.url.clone(),
-        nats_endpoint: config.nats.redacted_url(),
+        nats_options: config.nats.options.clone(),
         listen: ingest.listen,
         stream: stream_settings(config),
         limits: Limits {
