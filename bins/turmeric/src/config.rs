@@ -749,7 +749,11 @@ fn parse_error_message(text: &str, source: &toml::de::Error) -> String {
     };
     let before = text.get(..span.start).unwrap_or(text);
     let line = before.matches('\n').count() + 1;
-    let column = before.rsplit('\n').next().map_or(0, |line| line.chars().count()) + 1;
+    let column = before
+        .rsplit('\n')
+        .next()
+        .map_or(0, |line| line.chars().count())
+        + 1;
     format!("line {line}, column {column}: {}", source.message())
 }
 
