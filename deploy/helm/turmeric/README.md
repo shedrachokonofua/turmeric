@@ -25,10 +25,12 @@ renderable example.
 
 Each runtime role receives its own `TURMERIC_NATS_URL` from the
 aether-owned Secret named by `turmeric.nats.existingSecret`. The URL may carry
-that role's credentials. The chart creates no credential Secret, has no
-password default, and never renders a NATS URL or Secret reference into either
-the application or migration ConfigMap. The migration Job does not connect to
-NATS and receives no `TURMERIC_NATS_URL`.
+that role's credentials: the role parses the userinfo into NATS client
+authentication (`user:password`, or a lone token) and logs only the
+credential-free endpoint. The chart creates no
+credential Secret and has no password default, and never renders a NATS URL or
+Secret reference into the application or migration ConfigMap. The migration
+Job does not connect to NATS and receives no `TURMERIC_NATS_URL`.
 
 `turmeric.nats.url` is no longer accepted. A values file that still sets it
 fails with a message naming the Secret cutover. To upgrade, move the

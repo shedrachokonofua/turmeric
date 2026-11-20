@@ -2522,10 +2522,11 @@ Secret and has no password default. Neither the application nor the migration
 ConfigMap renders a NATS URL or that Secret reference, so an
 operator-supplied credential-bearing URL never reaches a ConfigMap.
 `turmeric.nats.url` is rejected at render time. A malformed URL fails config
-loading, and an unreachable endpoint fails the role's startup, with an error
-that names the setting and redacts URL userinfo, path, query and fragment
-while retaining the host and nonsecret failure cause. This wiring transports
-credentials only: it does not enable broker authentication, authorization or
+loading, and an unreachable endpoint fails the role's startup. The client
+parses URL userinfo into NATS authentication and retains only the
+credential-free endpoint, so diagnostics name the host and nonsecret failure
+cause without a password or token. This chart wiring only supplies connection
+credentials: it does not enable broker authentication, authorization or
 TLS, and the production trust boundary remains the Turmeric-only NATS account
 with OpenBao-provisioned credentials and the Cilium TCP 4222 restriction
 (§8.2).
