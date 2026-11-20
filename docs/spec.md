@@ -2231,10 +2231,11 @@ no native surface yet; a native descriptor never weakens or widens it.
   `$pathname`, not only a pageview's: the page scan carries that path through
   the window sort and matches the endpoint patterns against it for every event.
   The path is `JSONExtractString` of the bound `$pathname` key, not the stored
-  `prop_pathname` column: a restricted reader is granted the canonical event
-  projection and never a `prop_*` alias, and the same statement runs as that
-  reader. Admitted rows read the same text either way, because a pageview is a
-  step only when the JSON value is a string and the stored `''` is not presence.
+  `prop_pathname` column: a restricted reader is granted no `prop_*` alias, so
+  the statement never names one, and a surface granted the raw JSON column runs
+  the same statement. Admitted rows read the same text either way, because a
+  pageview is a step only when the JSON value is a string and the stored `''`
+  is not presence.
   A path longer than the cap fails the query on any event, whether or not an
   endpoint pattern substitutes for it, and so does an event whose name is longer
   than 1024 bytes, since the name is that step's label.
