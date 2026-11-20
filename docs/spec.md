@@ -1232,7 +1232,7 @@ reloads when its metadata changes:
         "user": "turmeric_r_<surface>",
         "authority_revision": 7,
         "restriction_digest": "<64 lowercase hex>",
-        "schema_revision": 5,
+        "schema_revision": 6,
         "sources": {
           "events": "turmeric_r_<surface>.events",
           "identity": "person_identity_<ch_project_id>"
@@ -1382,7 +1382,12 @@ Enforcement is native, split by what ClickHouse enforces:
   JSON is value-faithful on every visible key; ClickHouse's JSON parser may
   normalize number text exactly as `JSONExtract` does for the project reader.
   Raw JSON, `JSONExtract*` and key enumeration cannot recover a hidden key or
-  its value.
+  its value. A sanitized person profile preserves only whether its raw
+  document was nonempty: a profile whose every key was hidden sanitizes to an
+  empty JSON object that still wins the compiler's latest-nonempty-profile
+  selection, so masking cannot resurrect an older visible profile; a raw `{}`
+  still falls back to the earlier nonempty profile. No hidden key, value or
+  key count is kept.
 - **Everything else is denied by privilege.** The reader holds column-level
   SELECT on the canonical fourteen-column event projection, full SELECT on the
   four definition mirrors under project row policies, SELECT on the surface
@@ -1752,7 +1757,11 @@ does not name. Hidden JSON keys are removed by the surface sanitizer, so
 property reads keep the documented missing/null/type semantics through
 filters, presence and negative comparisons, breakdown/top-N, formulas,
 derived rules and lookup inputs, virtual-event and action matchers, held
-values and sampling. A hidden physical column is absent from the surface
+values and sampling. Person profiles keep the latest-nonempty-profile rule:
+sanitizing preserves only whether the raw document was empty, so a newest
+profile whose keys were all hidden still wins and a raw empty newest profile
+still falls back to the earlier nonempty one. A hidden physical column is
+absent from the surface
 projection; when the requested analysis needs one (including
 `events.properties`, `events.person_properties` or a structural column such as
 `events.ts`, `events.event`, `events.uuid`, `events.distinct_id` or

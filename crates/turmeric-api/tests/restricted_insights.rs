@@ -546,6 +546,43 @@ fn fixture() -> Vec<Event<'static>> {
             json!({"env": "prod", "country": "US", "amount": 9, "tier": 1}),
             json!({"plan": "free"}),
         ),
+        // Helen's newest permitted snapshot has only a hidden key, so its
+        // visible projection is empty. It must still win the latest-nonempty
+        // selection: masking cannot resurrect her older visible `plan`.
+        Event::new(
+            "profile",
+            "anon-h1",
+            "s10",
+            instant("2026-04-02T12:00:00Z"),
+            json!({"env": "prod"}),
+            json!({"plan": "pro"}),
+        ),
+        Event::new(
+            "profile",
+            "anon-h1",
+            "s10",
+            instant("2026-04-04T12:00:00Z"),
+            json!({"env": "prod"}),
+            json!({"ssn": "SSN-H"}),
+        ),
+        // Iris's newest snapshot is raw empty, so the documented nonempty
+        // fallback still selects her older visible `plan`.
+        Event::new(
+            "profile",
+            "anon-i1",
+            "s11",
+            instant("2026-04-02T13:00:00Z"),
+            json!({"env": "prod"}),
+            json!({"plan": "free"}),
+        ),
+        Event::new(
+            "profile",
+            "anon-i1",
+            "s11",
+            instant("2026-04-04T13:00:00Z"),
+            json!({"env": "prod"}),
+            json!({}),
+        ),
     ]
 }
 
@@ -959,7 +996,7 @@ async fn restricted_insights() {
         .await
         .expect("stored rows")
         .rows;
-    assert_eq!(stored, 20, "all fixture rows exist before restriction");
+    assert_eq!(stored, 24, "all fixture rows exist before restriction");
     let hidden_event: u64 = admin
         .query("SELECT count() AS rows FROM turmeric.events WHERE project_id = ? AND JSONExtractString(properties, 'email') LIKE 'EV-SENTRY%'")
         .bind(&project.ch_project_id)
@@ -1186,6 +1223,61 @@ async fn restricted_insights() {
     assert_trends(
         &run(&main, &project.ch_project_id, person_ssn_missing).await,
         &[(1, 2.0), (2, 1.0), (4, 1.0), (5, 1.0), (6, 1.0)],
+    );
+
+    // Masked snapshot selection: the newest raw profile wins even when every
+    // key is hidden, while a raw empty newest profile still falls back.
+    let profile_total = base(json!({
+        "kind": "trends",
+        "series": [event_series("profile", total())],
+        "display": "line"
+    }));
+    assert_trends(
+        &run(&main, &project.ch_project_id, profile_total.clone()).await,
+        &[(2, 2.0), (4, 2.0)],
+    );
+    let profile_plan = base(json!({
+        "kind": "trends",
+        "series": [event_series("profile", total())],
+        "breakdown": {"by": "person", "key": "plan"},
+        "display": "line"
+    }));
+    let result = run(&main, &project.ch_project_id, profile_plan).await;
+    assert_dimension(&result, &dimension_is("free"), &[(2, 1.0), (4, 1.0)]);
+    assert_dimension(
+        &result,
+        &BreakdownDimension::Missing,
+        &[(2, 1.0), (4, 1.0)],
+    );
+    for (filter, expected_pairs) in [
+        (person_is("plan", "pro"), Vec::<(u32, f64)>::new()),
+        (
+            person_is_not_set("plan"),
+            vec![(2u32, 1.0), (4, 1.0)],
+        ),
+        (person_is("plan", "free"), vec![(2u32, 1.0), (4, 1.0)]),
+    ] {
+        assert_trends(
+            &run(
+                &main,
+                &project.ch_project_id,
+                with_filters(profile_total.clone(), json!([filter])),
+            )
+            .await,
+            &expected_pairs,
+        );
+    }
+    assert_trends(
+        &run(
+            &main,
+            &project.ch_project_id,
+            with_filters(
+                profile_total.clone(),
+                json!([event_is("derived:person_plan", "pro")]),
+            ),
+        )
+        .await,
+        &[],
     );
 
     // The same hidden namespaces are masked through breakdowns.
@@ -1937,6 +2029,21 @@ async fn restricted_insights() {
         .await,
         &[],
     );
+    // Neither helen's hidden-only newest profile nor iris's raw empty newest
+    // profile resurrects an older visible `plan` into the mandatory membership.
+    assert_trends(
+        &run(
+            &people_capability,
+            &project.ch_project_id,
+            base(json!({
+                "kind": "trends",
+                "series": [event_series("profile", total())],
+                "display": "line"
+            })),
+        )
+        .await,
+        &[],
+    );
     assert_trends(
         &run(
             &people_capability,
@@ -2108,23 +2215,28 @@ async fn restricted_insights() {
         &[(1, 2.0), (2, 1.0), (4, 1.0), (5, 1.0), (6, 1.0)],
     );
 
-    restricted_input(
-        failure(
-            structural("no_uuid"),
-            &project.ch_project_id,
-            base(json!({
-                "kind": "funnels",
-                "steps": [
-                    {"source": "event", "name": "view"},
-                    {"source": "event", "name": "buy"}
-                ],
-                "order": "ordered",
-                "conversion_window": {"count": 1, "unit": "day"}
-            })),
-        )
-        .await,
-        "events.uuid",
-    );
+    // Ordering, deduplication and earliest-completion selection need the row
+    // id: every funnel order is a typed refusal, never a funnel coerced onto
+    // masked NULLs.
+    for order in ["ordered", "unordered", "strict"] {
+        restricted_input(
+            failure(
+                structural("no_uuid"),
+                &project.ch_project_id,
+                base(json!({
+                    "kind": "funnels",
+                    "steps": [
+                        {"source": "event", "name": "view"},
+                        {"source": "event", "name": "buy"}
+                    ],
+                    "order": order,
+                    "conversion_window": {"count": 1, "unit": "day"}
+                })),
+            )
+            .await,
+            "events.uuid",
+        );
+    }
     restricted_input(
         failure(
             structural("no_uuid"),

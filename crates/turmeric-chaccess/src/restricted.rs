@@ -49,7 +49,10 @@
 //!   document is value-faithful on every visible key (ClickHouse's JSON parser may
 //!   normalize number text, exactly as `JSONExtract` does for the project
 //!   reader) and contains no hidden key at all: raw JSON, `JSONExtract*`, and
-//!   key enumeration cannot recover the value or the key name.
+//!   key enumeration cannot recover the value or the key name. A sanitized
+//!   person profile keeps only whether its raw document was empty, not any
+//!   hidden key or value, so the compiler's latest-nonempty-profile selection
+//!   picks the newest profile even when every one of its keys was hidden.
 //! - **Everything else is denied by privilege.** The surface database contains
 //!   the `events` view plus ungranted support objects (`person_pass_source`,
 //!   `person_pass` and `person_pass_secret` when needed). The reader is
@@ -132,7 +135,7 @@ use crate::{
 /// The surface object layout this module provisions. Bump it whenever a view,
 /// policy, dictionary or grant shape changes so old and new enforcement never
 /// share a credential.
-pub const RESTRICTED_SCHEMA_REVISION: u64 = 5;
+pub const RESTRICTED_SCHEMA_REVISION: u64 = 6;
 /// Prefix of a restricted surface database, user and row policy.
 pub const SURFACE_PREFIX: &str = "turmeric_r_";
 
@@ -498,15 +501,36 @@ fn sanitizer_ready_comment(surface: &str, expression: &str) -> String {
 /// runs before that parse, so other tenants parse only the empty string. Empty
 /// or unparseable input yields `{}` rather than an error.
 ///
+/// With `snapshot_presence`, a raw document other than `{}` keeps a leading
+/// space inside the sanitized object. A person profile whose only keys were
+/// hidden therefore still reads as the latest nonempty profile: the compiler's
+/// `person_properties != '{}'` selection picks it instead of resurrecting an
+/// older visible profile, while every JSON accessor treats the object as empty.
+/// The marker carries no key, value or key count. Raw `{}` keeps exactly `{}`,
+/// so the documented nonempty fallback still applies to an empty newer profile.
+///
 /// The key names are rows in `turmeric_internal.hidden_key_rows`, never part
 /// of this expression: `create_table_query` is readable through
 /// `system.tables`, and shared sanitizer columns would otherwise print every
 /// project's hidden selectors. The dictionary is ungranted to the reader; the
 /// writer needs `dictGet ON turmeric.hidden_keys` for new inserts.
-fn sanitized_json(column: &str, surface: &str, namespace: &str, project: &str) -> String {
+fn sanitized_json(
+    column: &str,
+    surface: &str,
+    namespace: &str,
+    project: &str,
+    snapshot_presence: bool,
+) -> String {
     let dictionary = literal(&format!("{DATABASE}.{HIDDEN_KEY_DICTIONARY}"));
+    let prefix = if snapshot_presence {
+        format!("if(project_id = {project}, if({column} != '{{}}', '{{ ', '{{'), '{{')")
+    } else {
+        "'{{'".to_owned()
+    };
     format!(
-        "concat('{{', arrayStringConcat(arrayMap(t -> concat(toJSONString(t.1), ':', t.2), arrayFilter(t -> (NOT dictGetOrDefault({dictionary}, 'hidden', tuple({surface}, {namespace}, t.1), toUInt8(0))), JSONExtractKeysAndValuesRaw(if(project_id = {project}, {column}, '')))), ','), '}}')",
+        "concat({prefix}, arrayStringConcat(arrayMap(t -> concat(toJSONString(t.1), ':', t.2), arrayFilter(t -> (NOT dictGetOrDefault({dictionary}, 'hidden', tuple({surface}, {namespace}, t.1), toUInt8(0))), JSONExtractKeysAndValuesRaw(if(project_id = {project}, {column}, '')))), ','), '}}')",
+        prefix = prefix,
+        dictionary = dictionary,
         surface = literal(surface),
         namespace = literal(namespace),
         project = literal(project)
@@ -1072,7 +1096,7 @@ async fn ensure_sanitizers(
         };
         let namespace = if person { "person" } else { "event" };
         let column = sanitizer_column(surface, person);
-        let expression = sanitized_json(base, surface, namespace, ch_project_id);
+        let expression = sanitized_json(base, surface, namespace, ch_project_id, person);
         let pending = sanitizer_comment(surface, &expression);
         let ready = sanitizer_ready_comment(surface, &expression);
         let existing: Option<ColumnState> = admin
@@ -1589,7 +1613,7 @@ async fn sanitizer_plan(
         };
         let namespace = if person { "person" } else { "event" };
         let column = sanitizer_column(surface, person);
-        let expression = sanitized_json(base, surface, namespace, ch_project_id);
+        let expression = sanitized_json(base, surface, namespace, ch_project_id, person);
         let ready = sanitizer_ready_comment(surface, &expression);
         let existing: Option<ColumnState> = admin
             .query(
@@ -2046,6 +2070,7 @@ pub async fn restricted_descriptor(
             &surface,
             if person { "person" } else { "event" },
             &project.ch_project_id,
+            person,
         );
         let state: Option<ColumnState> = admin
             .query(
