@@ -1148,15 +1148,20 @@ fn strict_event_scan(
 /// ordered history is folded with fixed per-level state instead of being
 /// collected into an array. `level_row` is the farthest chain ending at the
 /// row (the highest level wins) and `entry_row` is that chain's entry second.
-fn strict_levels(steps: &[StepQuery], scan: &str) -> String {
+fn strict_levels(steps: &[StepQuery], payload: &[&str], scan: &str) -> String {
     let count = steps.len();
     let order = "PARTITION BY person ORDER BY step_ts, step_idx, uuid";
     let flags = (1..=count)
         .map(|index| format!("m{index}"))
         .collect::<Vec<_>>()
         .join(", ");
+    let extra = if payload.is_empty() {
+        String::new()
+    } else {
+        format!(", {}", payload.join(", "))
+    };
     let base = format!(
-        "SELECT person, step_ts, uuid, {flags}, step_idx, row_number() OVER ({order}) AS pos\nFROM (\n{scan}\n)"
+        "SELECT person, step_ts, uuid, {flags}, step_idx{extra}, row_number() OVER ({order}) AS pos\nFROM (\n{scan}\n)"
     );
     let seconds = (0..count)
         .map(|offset| format!("lagInFrame(step_ts, {offset}) OVER ({order}) AS t{offset}"))
@@ -1205,7 +1210,7 @@ fn strict_levels(steps: &[StepQuery], scan: &str) -> String {
 fn strict_chain_sql(steps: &[StepQuery], scan: &str) -> String {
     format!(
         "SELECT person, max(level_row) AS level\nFROM (\n{}\n)\nGROUP BY person",
-        strict_levels(steps, scan)
+        strict_levels(steps, &[], scan)
     )
 }
 
@@ -1221,7 +1226,14 @@ fn strict_rows(
     scan: &str,
 ) -> PersonRows {
     let count = steps.len();
-    let levels = strict_levels(steps, scan);
+    let mut payload = Vec::new();
+    if held {
+        payload.push("held");
+    }
+    if event_breakdown {
+        payload.push("raw_dim");
+    }
+    let levels = strict_levels(steps, &payload, scan);
     let mut fields = vec!["pos".to_owned(), "step_ts".to_owned()];
     if held {
         fields.push("if(held IS NULL, '', held)".to_owned());
