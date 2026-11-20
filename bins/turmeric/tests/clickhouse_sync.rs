@@ -513,6 +513,30 @@ async fn bootstrap_restricted_manifest_lifecycle_and_cutover() {
     assert!(state.project_reader(ch).is_ok());
     std::fs::write(&manifest, &revised_bytes).unwrap();
 
+    // A provisioner sanitizer upgrade is re-asserted in place before the
+    // rotation below: the published surface keeps its name and descriptor,
+    // and `--rotate` must not fail on the older expression or replace it.
+    let surface_suffix = revised_descriptor
+        .user
+        .strip_prefix("turmeric_r_")
+        .expect("surface prefix");
+    let sanitizer = format!("trp_{surface_suffix}_p");
+    admin
+        .query(&format!(
+            "ALTER TABLE turmeric.events MODIFY COLUMN {sanitizer} String \
+             MATERIALIZED '{{}}' COMMENT 'previous-provisioner'"
+        ))
+        .execute()
+        .await
+        .expect("simulate the previous sanitizer expression");
+    assert!(
+        restricted_descriptor(&admin, &project_a, &revised_access)
+            .await
+            .expect("verify the stale surface")
+            .is_none(),
+        "the stale sanitizer expression is not ready"
+    );
+
     // Rotation replaces both the project-reader and restricted passwords and
     // the same mounted factory observes them.
     let before_rotation = ReaderManifest::load(&manifest).expect("pre-rotation manifest");
@@ -546,6 +570,30 @@ async fn bootstrap_restricted_manifest_lifecycle_and_cutover() {
         .capability(&project_a, &revised_access, Some(&rotated_descriptor))
         .expect("rotated capability");
     assert_safe_reads(&rotated_capability, &rotated_descriptor, 1).await;
+    assert_eq!(
+        rotated_descriptor.user, revised_descriptor.user,
+        "the in-place upgrade keeps the surface name"
+    );
+    #[derive(Row, Deserialize)]
+    struct SanitizerState {
+        default_kind: String,
+        comment: String,
+    }
+    let sanitizer_state: SanitizerState = admin
+        .query(
+            "SELECT default_kind, comment FROM system.columns \
+             WHERE database = 'turmeric' AND table = 'events' AND name = ?",
+        )
+        .bind(&sanitizer)
+        .fetch_one()
+        .await
+        .expect("the upgraded sanitizer column");
+    assert_eq!(sanitizer_state.default_kind, "MATERIALIZED");
+    assert!(
+        sanitizer_state.comment.ends_with(":ready"),
+        "the upgraded sanitizer is ready: {}",
+        sanitizer_state.comment
+    );
     assert!(
         revised_capability.check(&revised_access).is_err(),
         "a rotated document invalidates the already-issued client"
