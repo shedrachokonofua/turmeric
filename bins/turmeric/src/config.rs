@@ -608,15 +608,15 @@ fn percent_decode(value: &str) -> String {
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut index = 0;
     while index < bytes.len() {
-        if bytes[index] == b'%' {
-            if let (Some(high), Some(low)) = (
+        if bytes[index] == b'%'
+            && let (Some(high), Some(low)) = (
                 bytes.get(index + 1).and_then(|byte| hex_value(*byte)),
                 bytes.get(index + 2).and_then(|byte| hex_value(*byte)),
-            ) {
-                decoded.push(high << 4 | low);
-                index += 3;
-                continue;
-            }
+            )
+        {
+            decoded.push(high << 4 | low);
+            index += 3;
+            continue;
         }
         decoded.push(bytes[index]);
         index += 1;
