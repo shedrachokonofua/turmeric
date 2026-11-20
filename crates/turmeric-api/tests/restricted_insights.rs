@@ -31,7 +31,9 @@ use tower::ServiceExt as _;
 use turmeric_api::runner::{self, Runner};
 use turmeric_api::{AppState, router};
 use turmeric_chaccess::{
-    ReaderFactory, ReaderManifest, ensure_project, ensure_restricted, restricted_descriptor,
+    ReaderFactory, ReaderManifest, deprovision, deprovision_restricted, ensure_project,
+    ensure_restricted, release_test_materializations, restricted_descriptor,
+    restricted_surface_name,
 };
 use turmeric_control::{
     Actor, Control, NewApiToken, NewProject, Project, ProjectSettings, Role, Scope,
@@ -857,6 +859,72 @@ async fn expect_denied(client: &Client, sql: &str, what: &str) {
     );
 }
 
+/// Removes every native fixture this test provisioned, including when an
+/// assertion panics: each restricted surface (user, database, policies,
+/// dictionary, sanitizer columns and rolling ledger rows) and each project
+/// reader with its identity dictionary. The surface ceiling (64 globally) and
+/// the materialization ledger (16 per rolling hour) are shared with every
+/// service test, so a successful run that left eight surfaces behind would
+/// make the ninth run fail before it reached a single assertion.
+///
+/// `Drop` runs inside the test's runtime, which cannot be blocked on, so the
+/// guard owns a dedicated thread and runtime with its own admin client. The
+/// test's client drives its connections on the test runtime and must not be
+/// reused here.
+struct NativeCleanup {
+    ch_url: String,
+    project: Project,
+    readers: Vec<Project>,
+    restrictions: Vec<Restrictions>,
+}
+
+impl NativeCleanup {
+    fn surface(&mut self, restrictions: &Restrictions) {
+        if !self.restrictions.contains(restrictions) {
+            self.restrictions.push(restrictions.clone());
+        }
+    }
+
+    fn reader(&mut self, project: &Project) {
+        if !self.readers.iter().any(|known| known.id == project.id) {
+            self.readers.push(project.clone());
+        }
+    }
+}
+
+impl Drop for NativeCleanup {
+    fn drop(&mut self) {
+        let restrictions = std::mem::take(&mut self.restrictions);
+        let readers = std::mem::take(&mut self.readers);
+        let url = self.ch_url.clone();
+        let project = self.project.clone();
+        let thread = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("cleanup runtime");
+            runtime.block_on(async move {
+                let admin = turmeric_store::client(&url, "default", "");
+                for restrictions in restrictions {
+                    if let Ok((surface, _)) =
+                        restricted_surface_name(&project.ch_project_id, &restrictions)
+                    {
+                        let _ = deprovision_restricted(&admin, &project, &restrictions).await;
+                        let _ = release_test_materializations(&admin, &surface).await;
+                    }
+                }
+                let _ = deprovision(&admin, &project).await;
+                for reader in readers {
+                    let _ = deprovision(&admin, &reader).await;
+                }
+            });
+        });
+        if thread.join().is_err() {
+            eprintln!("restricted insights cleanup panicked");
+        }
+    }
+}
+
 #[derive(clickhouse::Row, Deserialize)]
 struct Slot {
     slot: u32,
@@ -913,6 +981,12 @@ async fn restricted_insights() {
         .await
         .expect("project")
         .project;
+    let mut cleanup = NativeCleanup {
+        ch_url: ch_url.clone(),
+        project: project.clone(),
+        readers: Vec::new(),
+        restrictions: Vec::new(),
+    };
     let member = control
         .add_member(
             org.id,
@@ -943,6 +1017,7 @@ async fn restricted_insights() {
     let EffectiveScope::Restricted(restrictions) = &access.scope else {
         panic!("the assigned member is restricted");
     };
+    cleanup.surface(restrictions);
     assert_eq!(restrictions.predicates.len(), 1);
     assert_eq!(
         restrictions.hidden_columns,
@@ -1060,6 +1135,7 @@ async fn restricted_insights() {
     ];
     let mut structural_surfaces = Vec::new();
     for (authority, restrictions) in structural {
+        cleanup.surface(&restrictions);
         let access = manual_access(&project, restrictions, &format!("sha256:{authority}"));
         let credentials = ensure_restricted(&admin, &project, &access)
             .await
@@ -1082,6 +1158,7 @@ async fn restricted_insights() {
         ],
         ..Restrictions::default()
     };
+    cleanup.surface(&people);
     let people_access = manual_access(&project, people, "sha256:people-view");
     let people_credentials = ensure_restricted(&admin, &project, &people_access)
         .await
@@ -2377,6 +2454,7 @@ async fn restricted_insights() {
     ensure_project(&admin, &b_project)
         .await
         .expect("project B reader");
+    cleanup.reader(&b_project);
     admin
         .query(&format!(
             "SYSTEM RELOAD DICTIONARY turmeric.`person_identity_{}`",

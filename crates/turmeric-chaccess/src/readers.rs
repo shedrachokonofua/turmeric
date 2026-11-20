@@ -23,7 +23,7 @@
 //!         "user": "turmeric_r_<surface>",
 //!         "authority_revision": 7,
 //!         "restriction_digest": "<64 lowercase hex>",
-//!         "schema_revision": 5,
+//!         "schema_revision": 6,
 //!         "sources": {
 //!           "events": "turmeric_r_<surface>.events",
 //!           "identity": "person_identity_acme-web"
@@ -47,7 +47,9 @@
 //!   that selected the credential plus that credential's password. The
 //!   factory accepts an entry only when every field equals a freshly verified
 //!   [`RestrictedDescriptor`]; the user, sources, project and revisions cannot
-//!   be chosen by request data.
+//!   be chosen by request data. An entry written under an older enforcement
+//!   revision loads and keeps its password, but never matches: the surface is
+//!   unavailable until sync has re-asserted it and republished the descriptor.
 //! - A password is a nonempty string of at most [`MAX_PASSWORD_BYTES`] bytes.
 //!   The document holds at most [`MAX_PROJECTS`] project entries,
 //!   [`MAX_RESTRICTED_ENTRIES`] restricted entries and [`MAX_MANIFEST_BYTES`]
@@ -1665,6 +1667,41 @@ mod tests {
         project_reader
             .check(&unrestricted)
             .expect("current project capability");
+    }
+
+    #[test]
+    fn a_previous_enforcement_revision_is_refused_until_the_document_is_republished() {
+        let project_id = Uuid::new_v4();
+        let project = project(project_id);
+        let access = access(project_id, 3);
+        let descriptor = descriptor(project_id, &access);
+        // A mount written under the previous enforcement revision still loads
+        // and keeps every other credential usable, but publishes no ready
+        // descriptor: the stored values predate the current expression, so the
+        // surface fails closed until sync backfills and republishes it.
+        let legacy = document(
+            r#""acme-web":{"password":"project-secret"}"#,
+            &format!(
+                r#""acme-web":{{"{}":{{"project_id":"{}","user":"{}","authority_revision":{},"restriction_digest":"{}","schema_revision":{},"sources":{{"events":"{}.events","identity":"person_identity_acme-web"}},"password":"restricted-secret"}}}}"#,
+                descriptor.authority_id,
+                project_id,
+                descriptor.user,
+                descriptor.authority_revision,
+                descriptor.restriction_digest,
+                descriptor.schema_revision - 1,
+                descriptor.user
+            ),
+        );
+        let manifest = ReaderManifest::parse(legacy.as_bytes()).expect("legacy document");
+        assert_eq!(manifest.restricted_len(), 1);
+        let factory = ReaderFactory::new("http://127.0.0.1:8123", manifest);
+        assert!(factory.published_descriptor("acme-web", &access).is_none());
+        let error = factory
+            .capability(&project, &access, Some(&descriptor))
+            .expect_err("a previous-revision entry never matches the current contract")
+            .to_string();
+        assert!(!error.contains("restricted-secret"), "{error}");
+        assert!(factory.project_capability("acme-web").is_ok());
     }
 
     #[test]

@@ -13,8 +13,9 @@ use serde::Deserialize;
 use serde_json::json;
 use sqlx::Connection as _;
 use turmeric_chaccess::{
-    MAX_MANIFEST_BYTES, ReaderFactory, ReaderManifest, RestrictedDescriptor,
-    deprovision_restricted_descriptor, release_test_materializations, restricted_descriptor,
+    MAX_MANIFEST_BYTES, RESTRICTED_SCHEMA_REVISION, ReaderFactory, ReaderManifest,
+    RestrictedDescriptor, deprovision_restricted_descriptor, release_test_materializations,
+    restricted_descriptor,
 };
 use turmeric_control::{
     Actor, Control, NewProject, Principal, Project, ProjectSettings, Role, Scope,
@@ -598,6 +599,102 @@ async fn bootstrap_restricted_manifest_lifecycle_and_cutover() {
         revised_capability.check(&revised_access).is_err(),
         "a rotated document invalidates the already-issued client"
     );
+
+    // A document written under the previous enforcement revision still loads
+    // and keeps the surface's password, but publishes no ready descriptor: its
+    // stored values may predate the current expression. The API must fail
+    // closed rather than read them. A failed sync below leaves that refusal in
+    // place; a successful one republishes the descriptor.
+    let ready_text = String::from_utf8(std::fs::read(&manifest).expect("ready document bytes"))
+        .expect("utf8 document");
+    let legacy_text = ready_text.replace("\"schema_revision\":6,", "\"schema_revision\":5,");
+    assert_ne!(legacy_text, ready_text, "the fixture records the revision");
+    std::fs::write(&manifest, &legacy_text).expect("legacy document");
+    let legacy = ReaderManifest::load(&manifest).expect("legacy document loads");
+    assert!(
+        legacy
+            .restricted_password_for_surface(ch, &rotated_descriptor.user)
+            .is_some(),
+        "the legacy entry keeps the surface's password"
+    );
+    assert!(
+        factory.published_descriptor(ch, &revised_access).is_none(),
+        "a legacy entry never publishes a ready descriptor"
+    );
+    let refusal = state
+        .read_capability(&project_a, &principal)
+        .await
+        .expect_err("the API refuses a pre-sanitizer-revision document");
+    assert_eq!(refusal.status_code().as_u16(), 503);
+
+    // The expression the new binary upgrades is still stale, and the
+    // project's materialization budget is exhausted, so the sync stops before
+    // the backfill. It must not publish the new revision or erase the legacy
+    // entry's password, and the API must keep refusing the surface.
+    admin
+        .query(&format!(
+            "ALTER TABLE turmeric.events MODIFY COLUMN {sanitizer} String \
+             MATERIALIZED '{{}}' COMMENT 'previous-provisioner'"
+        ))
+        .execute()
+        .await
+        .expect("simulate the previous sanitizer expression");
+    admin
+        .query(
+            "INSERT INTO turmeric_internal.sanitizer_materializations \
+             (project_id, surface, at) SELECT ?, ?, now() FROM numbers(4)",
+        )
+        .bind(ch)
+        .bind(&rotated_descriptor.user)
+        .execute()
+        .await
+        .expect("exhaust the project's materialization budget");
+    let failed = cli(&config.0, &routine);
+    assert!(
+        !failed.status.success(),
+        "the sync must fail while the budget refuses the backfill"
+    );
+    let after_failure = ReaderManifest::load(&manifest).expect("document after the failed sync");
+    assert!(
+        after_failure
+            .restricted_password_for_surface(ch, &rotated_descriptor.user)
+            .is_some(),
+        "a failed upgrade must not erase the password the mount still carries"
+    );
+    assert!(
+        after_failure
+            .restricted_descriptors(ch)
+            .iter()
+            .all(|descriptor| descriptor.schema_revision != RESTRICTED_SCHEMA_REVISION),
+        "a failed upgrade never publishes the current enforcement revision"
+    );
+    assert!(
+        factory.published_descriptor(ch, &revised_access).is_none(),
+        "the failed upgrade leaves the surface unavailable, not stale-readable"
+    );
+    let refusal = state
+        .read_capability(&project_a, &principal)
+        .await
+        .expect_err("the API still refuses after the failed sync");
+    assert_eq!(refusal.status_code().as_u16(), 503);
+
+    release_test_materializations(&admin, &rotated_descriptor.user)
+        .await
+        .expect("refund the upgrade ledger");
+    succeeded(&cli(&config.0, &routine));
+    let republished = ReaderManifest::load(&manifest).expect("republished manifest");
+    assert!(
+        republished
+            .restricted_descriptors(ch)
+            .iter()
+            .any(|descriptor| descriptor.schema_revision == RESTRICTED_SCHEMA_REVISION),
+        "a completed backfill republishes the current enforcement revision"
+    );
+    let recovered = restricted_descriptor_present(&control, &admin, &project_a, member.id).await;
+    let recovered_capability = factory
+        .capability(&project_a, &revised_access, Some(&recovered))
+        .expect("the republished surface is selectable");
+    assert_safe_reads(&recovered_capability, &recovered, 1).await;
 
     // A missing enforcement object makes the surface unready. The canonical
     // path has no descriptor to hand the factory, so no restricted read is

@@ -1252,17 +1252,23 @@ the mounted file. `rotate_password`, `rotate_restricted` and
 `deprovision_restricted_descriptor` are also library operations. Provisioning is
 sequential; concurrent sync processes require external serialization.
 
-`schema_revision` changes only when the surface's view, policy, dictionary,
-grant or column shape changes; such a change is a new surface, and the old one
-is retired and pruned through the path above. A provisioner change that only
-strengthens a sanitizer expression keeps the same surface, column names,
-grants, descriptor and revision: sync re-asserts the expression on the
-existing materialized column, backfills its parts and publishes the ready
-marker before the document changes. The previous compiler already treats the
-added nonemptiness marker as a nonempty profile, so mixed-version API
-instances keep reading the same surface during the rollout. Both routine sync
-and `--rotate`/`--cutover` apply this in-place upgrade before they touch a
-credential.
+`schema_revision` is the enforcement contract revision recorded in every
+restricted descriptor. A change to the surface's view, policy, dictionary,
+grant or column shape must also move the surface layout revision, which is
+part of the derived surface name: that change is a new surface, and the old
+one is retired and pruned through the path above. A provisioner change that
+only strengthens a sanitizer expression keeps the same surface name, view,
+grants, column name and credential, and only advances `schema_revision`: sync
+re-asserts the expression on the existing materialized column, backfills every
+part and writes the ready marker before it republishes the descriptor. A
+descriptor from another enforcement revision never matches, so an API binary
+that carries the new expression fails closed (no restricted read is selected)
+from startup until that backfill and republication have completed. A sync
+that fails or is refused before readiness leaves the old descriptor
+published, which the new binary already refuses; it never serves unbackfilled
+stored values under the new expression, and the old binary continues to see
+only its own revision. Both routine sync and `--rotate`/`--cutover` apply the
+in-place upgrade before they touch a credential.
 
 Project and restricted reads never use that admin connection. Aether stores the
 passwords and mounts one versioned JSON file the API validates at start and
@@ -1279,7 +1285,7 @@ reloads when its metadata changes:
         "user": "turmeric_r_<surface>",
         "authority_revision": 7,
         "restriction_digest": "<64 lowercase hex>",
-        "schema_revision": 5,
+        "schema_revision": 6,
         "sources": {
           "events": "turmeric_r_<surface>.events",
           "identity": "person_identity_<ch_project_id>"

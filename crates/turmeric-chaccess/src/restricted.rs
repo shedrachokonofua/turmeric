@@ -85,14 +85,15 @@
 //! operational bootstrap and the query compiler: the surface and its
 //! credential selector, the authorized project, the effective authority
 //! id+revision it was provisioned for, the restriction digest, the
-//! provisioner's schema revision, and the canonical safe source/identity
-//! names. No document, token, or password chooses or appears in it. The
-//! surface name is derived here from the project and normalized restrictions;
-//! callers cannot name it. Native DDL is not atomic, so
-//! [`restricted_descriptor`] returns `Some` only after every object, policy,
-//! dictionary and grant re-checks; a failed or partial provision never becomes
-//! ready, and [`RestrictedDescriptor::matches`] refuses a descriptor once the
-//! effective authority changes (stale revision).
+//! provisioner's enforcement contract revision, and the canonical safe
+//! source/identity names. No document, token, or password chooses or appears
+//! in it. The surface name is derived here from the project, normalized
+//! restrictions and surface layout revision; callers cannot name it. Native
+//! DDL is not atomic, so [`restricted_descriptor`] returns `Some` only after
+//! every object, policy, dictionary, sanitizer backfill and grant re-checks; a
+//! failed or partial provision never becomes ready, and
+//! [`RestrictedDescriptor::matches`] refuses a descriptor once the effective
+//! authority or enforcement contract revision changes.
 //!
 //! # Limitations
 //!
@@ -132,13 +133,25 @@ use crate::{
     literal, user_name, validate_ch_project_id,
 };
 
-/// The surface object layout this module provisions. Bump it whenever the
-/// surface's view, policy, dictionary or grant shape changes, so a credential
-/// built for the old enforcement is never reused. A change that only
-/// strengthens an existing sanitizer's expression keeps the same surface,
-/// column name and type, view, policy, dictionary and grants; it is applied in
-/// place by re-assertion and must stay readable by the previous compiler.
-pub const RESTRICTED_SCHEMA_REVISION: u64 = 5;
+/// The enforcement contract revision recorded in every restricted descriptor.
+///
+/// Bump it whenever an already published surface would enforce or sanitize
+/// stored values differently, so a credential built for the old enforcement
+/// is never reused. A change to the surface's view, policy, dictionary or
+/// grant *shape* must also bump `SURFACE_LAYOUT_REVISION`, which is part of
+/// the derived surface name: that creates a new surface and retires the old
+/// one. A change that only strengthens a sanitizer expression must not move
+/// the layout revision: sync rewrites the existing column and parts, then
+/// republishes the descriptor with this revision. Until it does, the previous
+/// descriptor no longer matches and restricted reads fail closed instead of
+/// reading unbackfilled stored values under the new expression.
+pub const RESTRICTED_SCHEMA_REVISION: u64 = 6;
+
+/// Revision of the surface object layout (view, policy, dictionary, grants and
+/// column names). It is part of the derived surface name, so moving it creates
+/// a new surface; a sanitizer-expression change keeps it.
+const SURFACE_LAYOUT_REVISION: u64 = 5;
+
 /// Prefix of a restricted surface database, user and row policy.
 pub const SURFACE_PREFIX: &str = "turmeric_r_";
 
@@ -197,7 +210,7 @@ pub struct RestrictedDescriptor {
     pub authority_revision: i64,
     /// Digest of the normalized restrictions the surface enforces.
     pub restriction_digest: String,
-    /// Provisioner schema revision the surface objects were built with.
+    /// Enforcement contract revision recorded when the descriptor was built.
     pub schema_revision: u64,
     /// Canonical safe source and identity mapping.
     pub sources: RestrictedSources,
@@ -211,8 +224,9 @@ impl RestrictedDescriptor {
 
     /// Whether this descriptor still describes `access` for `ch_project_id`:
     /// the same project, the same normalized restrictions, the current
-    /// authority id and revision, and this provisioner's schema revision. A
-    /// changed binding, policy version or restriction set makes it stale.
+    /// authority id and revision, and this provisioner's enforcement contract
+    /// revision. A changed binding, policy version, restriction set or
+    /// sanitizer expression makes it stale.
     pub fn matches(&self, ch_project_id: &str, access: &EffectiveAccess) -> bool {
         if self.project != ch_project_id
             || self.project_id != access.project_id
@@ -415,7 +429,7 @@ impl Normalized {
         hasher.update(b"turmeric.restricted.surface.v1\n");
         hasher.update(ch_project_id.as_bytes());
         hasher.update(b"\n");
-        hasher.update(RESTRICTED_SCHEMA_REVISION.to_be_bytes());
+        hasher.update(SURFACE_LAYOUT_REVISION.to_be_bytes());
         hasher.update(b"\n");
         hasher.update(digest.as_bytes());
         let suffix = hex(&hasher.finalize())[..12].to_owned();

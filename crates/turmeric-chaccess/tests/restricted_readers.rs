@@ -2489,7 +2489,13 @@ async fn restricted_readers() {
     );
     assert!(
         published.matches(&upgraded.ch_project_id, &upgrade_access),
-        "the previous revision-5 descriptor still matches after the upgrade"
+        "the ready descriptor still matches after the upgrade"
+    );
+    let mut previous = published.clone();
+    previous.schema_revision = RESTRICTED_SCHEMA_REVISION - 1;
+    assert!(
+        !previous.matches(&upgraded.ch_project_id, &upgrade_access),
+        "a descriptor from before the sanitizer backfill is refused, never used"
     );
     assert_eq!(
         count(
