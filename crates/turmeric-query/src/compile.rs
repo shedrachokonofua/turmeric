@@ -626,21 +626,52 @@ impl Charge {
         }
     }
 
-    /// Replaces the result suffix, for a second array that begins after the
-    /// first one has been charged. The new suffix is the compact text from
-    /// the second array's `[` through the end of the result.
-    fn set_suffix(&mut self, suffix: &str) -> Result<(), clickhouse::error::Error> {
+    /// A cursor for a result with two lists. `boundary` is the compact text
+    /// from the first list's `]` through the second list's `[`; it is counted
+    /// in the suffix until [`Charge::second_list`] moves it into the fixed
+    /// structure, so the running total never changes at the switch.
+    fn two_lists(
+        budget: Option<ResultBudget>,
+        prefix: &str,
+        boundary: &str,
+        suffix: &str,
+    ) -> Self {
+        Self::new(budget, prefix, &format!("{boundary}{suffix}"))
+    }
+
+    /// Reserves an element of the result's second list before it is stored.
+    /// Second-list elements can arrive while the first list is still open, so
+    /// their separators are counted here instead of by [`Charge::charge`];
+    /// the same [`ResultBudget`] still holds both lists.
+    fn reserve_second<T: Serialize>(
+        &mut self,
+        element: &T,
+        first: bool,
+    ) -> Result<(), clickhouse::error::Error> {
+        let bytes = crate::result_budget::json_len(element).map_err(budget_error)?
+            + usize::from(!first);
+        self.reserve(bytes)
+    }
+
+    /// Closes the first list and starts the second, after the last first-list
+    /// element is charged. The boundary moves from the suffix into the open
+    /// structure and the second list's element separators start over.
+    fn second_list(&mut self, boundary: &str, suffix: &str) -> Result<(), clickhouse::error::Error> {
         self.suffix = suffix.to_owned();
         let Some(budget) = self.budget.as_mut() else {
             return Ok(());
         };
         if !self.opened {
             budget
-                .begin(&self.prefix, &self.suffix)
+                .begin(&self.prefix, &format!("{boundary}{suffix}"))
                 .map_err(budget_error)?;
             self.opened = true;
         }
-        budget.set_suffix(&self.suffix).map_err(budget_error)
+        // Shrink the suffix before moving the boundary into the open
+        // structure: each step keeps the account exact, and the second step
+        // checks the complete result.
+        budget.set_suffix(suffix).map_err(budget_error)?;
+        budget.next_list(boundary.len()).map_err(budget_error)
     }
 }
 
@@ -730,6 +761,34 @@ mod budget_tests {
                 }],
                 sampling: None,
             }),
+            QueryResult::Paths(PathsResult {
+                nodes: vec![
+                    PathNode {
+                        index: 0,
+                        label: "/".into(),
+                        sessions: 3,
+                        drop_off: 1,
+                    },
+                    PathNode {
+                        index: 1,
+                        label: "/a\"b".into(),
+                        sessions: 2,
+                        drop_off: 2,
+                    },
+                ],
+                edges: vec![PathEdge {
+                    source: PathStep {
+                        index: 0,
+                        label: "/".into(),
+                    },
+                    target: PathStep {
+                        index: 1,
+                        label: "/a\"b".into(),
+                    },
+                    sessions: 2,
+                }],
+                sampling: sampling.clone(),
+            }),
             QueryResult::Lifecycle(LifecycleResult {
                 intervals: vec![LifecycleInterval {
                     start_ms: 1,
@@ -745,6 +804,116 @@ mod budget_tests {
             let len = serde_json::to_vec(&result).unwrap().len();
             assert_eq!(charge(&result, len).unwrap(), len);
             assert_eq!(charge(&result, len - 1), Err(BudgetError::ResultTooLarge));
+        }
+    }
+
+    fn path_rows() -> Vec<PathRow> {
+        vec![
+            PathRow {
+                step_index: 0,
+                label: "/".into(),
+                target: Some("/a".into()),
+                sessions: 2,
+            },
+            PathRow {
+                step_index: 0,
+                label: "/".into(),
+                target: None,
+                sessions: 1,
+            },
+            PathRow {
+                step_index: 1,
+                label: "/a".into(),
+                target: None,
+                sessions: 2,
+            },
+        ]
+    }
+
+    fn fold(rows: &[PathRow], limit: usize) -> Result<PathsResult, clickhouse::error::Error> {
+        let mut fold = PathFold::new(Some(ResultBudget::new(limit)), &None, 3);
+        for row in rows {
+            fold.push(row.clone())?;
+        }
+        fold.finish()
+    }
+
+    #[test]
+    fn paths_fit_the_compact_length_exactly_and_refuse_one_byte_over() {
+        let rows = path_rows();
+        let expected = PathsResult {
+            nodes: vec![
+                PathNode {
+                    index: 0,
+                    label: "/".into(),
+                    sessions: 3,
+                    drop_off: 1,
+                },
+                PathNode {
+                    index: 1,
+                    label: "/a".into(),
+                    sessions: 2,
+                    drop_off: 2,
+                },
+            ],
+            edges: vec![PathEdge {
+                source: PathStep {
+                    index: 0,
+                    label: "/".into(),
+                },
+                target: PathStep {
+                    index: 1,
+                    label: "/a".into(),
+                },
+                sessions: 2,
+            }],
+            sampling: None,
+        };
+        let len = serde_json::to_vec(&expected).unwrap().len();
+        // The exact fit also proves the node shell reservation is released:
+        // the shell alone would put the account past this limit.
+        assert_eq!(fold(&rows, len).unwrap(), expected);
+        assert!(is_result_too_large(&fold(&rows, len - 1).unwrap_err()));
+    }
+
+    #[test]
+    fn paths_reserve_an_edge_before_keeping_it_and_stop_consuming_rows() {
+        let mut rows = vec![PathRow {
+            step_index: 0,
+            label: "/".into(),
+            target: Some("/t0000".into()),
+            sessions: 1,
+        }];
+        for index in 1..64 {
+            rows.push(PathRow {
+                step_index: 0,
+                label: "/".into(),
+                target: Some(format!("/t{index:04}")),
+                sessions: 1,
+            });
+        }
+        for limit in [80, 120, 200, 400] {
+            let mut fold = PathFold::new(Some(ResultBudget::new(limit)), &None, 3);
+            let mut accepted = 0;
+            let refused = rows
+                .iter()
+                .find_map(|row| match fold.push(row.clone()) {
+                    Ok(()) => {
+                        accepted += 1;
+                        None
+                    }
+                    Err(error) => Some(error),
+                })
+                .expect("an edge crosses the limit");
+            assert!(is_result_too_large(&refused));
+            assert_eq!(fold.edges.len(), accepted, "limit {limit}");
+            assert_eq!(
+                fold.edges.last().map(|edge| edge.target.label.as_str()),
+                (accepted > 0)
+                    .then(|| format!("/t{:04}", accepted - 1))
+                    .as_deref(),
+                "the offending edge was not retained at limit {limit}"
+            );
         }
     }
 

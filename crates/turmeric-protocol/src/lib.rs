@@ -28,6 +28,15 @@ pub const STREAM_NAME: &str = "TURMERIC_INGEST";
 /// the write that would exceed it, and the query side refuses a project over it
 /// too, which covers patterns stored before the rule.
 pub const MAX_ENDPOINT_PATTERNS: usize = 32;
+
+/// Most endpoint-pattern names one project may ever store, live plus
+/// tombstones. A deleted name keeps one row in the ClickHouse mirror so it
+/// still resolves as deleted; without a history bound an editor could create
+/// and delete distinct names forever while staying under the live cap and grow
+/// that project's `FINAL` mirror read on every Paths submission. Reusing a
+/// live or deleted name updates its row instead of adding one.
+pub const MAX_ENDPOINT_PATTERN_HISTORY: usize = 4 * MAX_ENDPOINT_PATTERNS;
+
 /// Most bytes one endpoint-pattern name may hold. A saved name is compiled
 /// into a ClickHouse RE2 `match` on every Paths query of its project, so an
 /// uncapped name would stall the shared API compile and the shared ClickHouse

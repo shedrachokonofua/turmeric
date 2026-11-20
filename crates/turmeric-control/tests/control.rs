@@ -387,3 +387,47 @@ async fn endpoint_patterns_are_capped_per_project() {
         "an endpoint name past the byte cap is refused"
     );
 }
+
+/// A deleted name stays as a tombstone in the ClickHouse mirror, so the number
+/// of distinct names a project may ever store is bounded too. Reusing a name
+/// updates its row and stays inside the bound.
+#[tokio::test]
+async fn endpoint_pattern_history_is_capped_per_project() {
+    let Some(control) = control().await else {
+        return;
+    };
+    let project = seed(&control, ProjectSettings::default()).await.project.id;
+    let kind = turmeric_control::DefinitionKind::EndpointPatterns;
+    let actor = turmeric_control::Actor::Platform;
+    let rows = || std::collections::BTreeMap::new();
+    for index in 0..turmeric_protocol::MAX_ENDPOINT_PATTERN_HISTORY {
+        let name = format!("/history/{index}");
+        control
+            .put_definition(project, kind, &name, json!({}), rows(), &actor)
+            .await
+            .unwrap();
+        control
+            .delete_definition(project, kind, &name, &actor)
+            .await
+            .unwrap();
+    }
+    let refused = control
+        .put_definition(
+            project,
+            kind,
+            "/history/one-more",
+            json!({}),
+            rows(),
+            &actor,
+        )
+        .await;
+    assert!(
+        matches!(refused, Err(Error::Invalid(_))),
+        "a new name past the history cap is refused"
+    );
+    // A tombstoned name is reused, not added.
+    control
+        .put_definition(project, kind, "/history/0", json!({}), rows(), &actor)
+        .await
+        .unwrap();
+}

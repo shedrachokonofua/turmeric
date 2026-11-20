@@ -1449,6 +1449,7 @@ async fn restricted_readers() {
     assert_eq!(
         table_selects,
         vec![
+            "endpoint_patterns",
             "events",
             "lookup_rows",
             "lookup_tables",

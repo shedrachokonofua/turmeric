@@ -6,7 +6,9 @@ use serde_json::Value;
 
 use serde::{Deserialize, Serialize};
 
-use turmeric_protocol::{MAX_ENDPOINT_PATTERN_BYTES, MAX_ENDPOINT_PATTERNS};
+use turmeric_protocol::{
+    MAX_ENDPOINT_PATTERN_BYTES, MAX_ENDPOINT_PATTERN_HISTORY, MAX_ENDPOINT_PATTERNS,
+};
 
 use crate::*;
 
@@ -101,6 +103,23 @@ impl Control {
             if others >= MAX_ENDPOINT_PATTERNS as i64 {
                 return Err(invalid(format!(
                     "a project keeps at most {MAX_ENDPOINT_PATTERNS} endpoint patterns"
+                )));
+            }
+            // Tombstones stay in the mirror so a deleted name resolves as
+            // deleted. They are one row per distinct name and every Paths
+            // submission scans the project's FINAL mirror, so the history of
+            // names is capped too; reusing a name updates its row.
+            let history: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM definitions WHERE project_id = $1 AND kind = $2 AND name <> $3",
+            )
+            .bind(project)
+            .bind(kind.as_str())
+            .bind(name)
+            .fetch_one(&mut *tx)
+            .await?;
+            if history >= MAX_ENDPOINT_PATTERN_HISTORY as i64 {
+                return Err(invalid(format!(
+                    "a project keeps at most {MAX_ENDPOINT_PATTERN_HISTORY} endpoint pattern names, live or deleted"
                 )));
             }
             // The name becomes a ClickHouse RE2 `match` in every later Paths

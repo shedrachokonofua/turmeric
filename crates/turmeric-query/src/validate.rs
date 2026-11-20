@@ -318,11 +318,13 @@ fn check_cleaning(index: usize, rule: &PathCleaning) -> Result<u64, InsightError
     // copies the whole match, so it costs a full input length per match,
     // while a literal byte costs one per replacement. A pattern whose
     // matches need m bytes makes at most len/m matches per label; one that
-    // can match empty puts its output in each of len+1 gaps instead.
+    // can match empty emits its literal output in every one of the len+1
+    // gaps, so an n-byte label yields at most (n+1)*literals + n*(references
+    // + 1) bytes. For n >= 1 that is at most n*(2*literals + references + 1).
     let (literals, references) = alias_output(&rule.alias);
     let (empty, min_match) = pattern_shape(index, &rule.pattern)?;
     let factor = if empty {
-        literals + references.max(1)
+        2 * literals + references + 1
     } else {
         literals.div_ceil(min_match) + references + 1
     };

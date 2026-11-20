@@ -95,7 +95,7 @@ pub struct CompiledPaths {
     sampling: Option<crate::SamplingEstimate>,
 }
 
-#[derive(clickhouse::Row, Deserialize)]
+#[derive(Clone, clickhouse::Row, Deserialize)]
 struct PathRow {
     step_index: u32,
     label: String,
@@ -125,22 +125,8 @@ impl CompiledPaths {
         for (name, value) in &self.parameters {
             query = query.with_setting(format!("param_{name}"), value.transport());
         }
-        // Nodes and edges are two arrays of one result. A node accumulates
-        // across rows, so it is reserved before its counts are stored and
-        // charged when its next row starts a different node; an edge is one
-        // row and is charged before it is kept. Either refusal stops the read
-        // before the piece is retained.
-        let sampling = self.sampling.clone();
-        let mut charge = crate::compile::Charge::new(
-            budget,
-            "{\"nodes\":[",
-            &crate::result_budget::sampling_suffix(&sampling),
-        );
-        let mut nodes: Vec<PathNode> = Vec::new();
-        let mut edges = Vec::new();
-        let mut open: Option<PathNode> = None;
+        let mut fold = PathFold::new(budget, &self.sampling, self.max_steps);
         let mut rows: u64 = 0;
-        let max_steps = self.max_steps;
         let read_rows = for_each_row(query, lease_guarded, |row: PathRow| {
             rows += 1;
             if rows > MAX_PATH_ROWS {
@@ -148,76 +134,114 @@ impl CompiledPaths {
                     "path result exceeds {MAX_PATH_ROWS} rows; lower max_steps or add filters"
                 )));
             }
-            let starts = open
-                .as_ref()
-                .is_none_or(|node| node.index != row.step_index || node.label != row.label);
-            if starts {
-                if let Some(done) = open.take() {
-                    charge.charge(&done)?;
-                    nodes.push(done);
-                }
-                // The reserved node is the compact shell with empty counts.
-                // Counts only grow it, and the charge at close covers the
-                // finished element, so the reservation is the lower bound the
-                // result holds while the node is open.
-                let shell = PathNode {
-                    index: row.step_index,
-                    label: row.label.clone(),
-                    sessions: 0,
-                    drop_off: 0,
-                };
-                let reserved =
-                    crate::result_budget::json_len(&shell).map_err(budget_error)?;
-                charge.reserve(reserved)?;
-                open = Some(shell);
-            }
-            let node = open.as_mut().unwrap();
-            node.sessions += row.sessions;
-            match row.target {
-                Some(target) => {
-                    if row.step_index < max_steps {
-                        let edge = PathEdge {
-                            source: PathStep {
-                                index: row.step_index,
-                                label: row.label,
-                            },
-                            target: PathStep {
-                                index: row.step_index + 1,
-                                label: target,
-                            },
-                            sessions: row.sessions,
-                        };
-
-                        edges.push(edge);
-                    }
-                }
-                None => node.drop_off += row.sessions,
-            }
-            Ok(())
+            fold.push(row)
         })
         .await?;
-        if let Some(done) = open.take() {
-            charge.charge(&done)?;
-            nodes.push(done);
+        Ok((fold.finish()?, read_rows))
+    }
+}
+
+/// Folds path rows into the result while charging its compact JSON against
+/// the job budget. Nodes and edges are two lists of one object and share one
+/// account. A node is reserved as its compact shell before its counts are
+/// stored and replaced by the finished node when it closes; an edge is
+/// reserved before it is kept. A refusal stops the read before the piece that
+/// crossed the cap is retained.
+struct PathFold {
+    nodes: Vec<PathNode>,
+    edges: Vec<PathEdge>,
+    open: Option<PathNode>,
+    charge: Charge,
+    max_steps: u32,
+    edges_seen: u64,
+    sampling: Option<crate::SamplingEstimate>,
+}
+
+impl PathFold {
+    fn new(
+        budget: Option<crate::result_budget::ResultBudget>,
+        sampling: &Option<crate::SamplingEstimate>,
+        max_steps: u32,
+    ) -> Self {
+        Self {
+            nodes: Vec::new(),
+            edges: Vec::new(),
+            open: None,
+            charge: Charge::two_lists(
+                budget,
+                "{\"nodes\":[",
+                "],\"edges\":[",
+                &crate::result_budget::sampling_suffix(sampling),
+            ),
+            max_steps,
+            edges_seen: 0,
+            sampling: sampling.clone(),
         }
-        // The edges array is the second list of the same object, so its
-        // separator and brackets replace the sampling suffix from here on.
-        charge.set_suffix(",\"edges\":[")?;
-        for edge in &edges {
-            charge.charge(edge)?;
+    }
+
+    fn push(&mut self, row: PathRow) -> Result<(), clickhouse::error::Error> {
+        let starts = self
+            .open
+            .as_ref()
+            .is_none_or(|node| node.index != row.step_index || node.label != row.label);
+        if starts {
+            self.close_node()?;
+            // The reserved node is the compact shell with empty counts. Counts
+            // only grow it, and closing replaces the reservation with the
+            // finished element, so the shell is the lower bound the result
+            // holds while the node is open.
+            let shell = PathNode {
+                index: row.step_index,
+                label: row.label.clone(),
+                sessions: 0,
+                drop_off: 0,
+            };
+            self.charge.hold(&shell)?;
+            self.open = Some(shell);
         }
-        charge.set_suffix(&format!(
-            "]{}",
-            crate::result_budget::sampling_suffix(&sampling)
-        ))?;
-        Ok((
-            PathsResult {
-                nodes,
-                edges,
-                sampling,
-            },
-            read_rows,
-        ))
+        let node = self.open.as_mut().expect("a path row opens a node");
+        node.sessions += row.sessions;
+        match row.target {
+            Some(target) => {
+                if row.step_index < self.max_steps {
+                    let edge = PathEdge {
+                        source: PathStep {
+                            index: row.step_index,
+                            label: row.label,
+                        },
+                        target: PathStep {
+                            index: row.step_index + 1,
+                            label: target,
+                        },
+                        sessions: row.sessions,
+                    };
+                    self.charge.reserve_second(&edge, self.edges_seen == 0)?;
+                    self.edges_seen += 1;
+                    self.edges.push(edge);
+                }
+            }
+            None => node.drop_off += row.sessions,
+        }
+        Ok(())
+    }
+
+    fn close_node(&mut self) -> Result<(), clickhouse::error::Error> {
+        if let Some(done) = self.open.take() {
+            self.charge.finish_piece(&done)?;
+            self.nodes.push(done);
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<PathsResult, clickhouse::error::Error> {
+        self.close_node()?;
+        let suffix = crate::result_budget::sampling_suffix(&self.sampling);
+        self.charge.second_list("],\"edges\":[", &suffix)?;
+        Ok(PathsResult {
+            nodes: self.nodes,
+            edges: self.edges,
+            sampling: self.sampling,
+        })
     }
 }
 

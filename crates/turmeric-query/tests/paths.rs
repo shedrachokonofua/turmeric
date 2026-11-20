@@ -12,8 +12,8 @@ use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use turmeric_query::{
     CompileContext, Compiled, Definitions, Insight, InsightError, Parameter, PathEdge, PathNode,
-    PathStep, PathsResult, QueryResult, References, compile, compile_resolved, compile_with,
-    mirror_reads, validate,
+    PathStep, PathsResult, QueryResult, References, ResultBudget, compile, compile_resolved,
+    compile_with, is_result_too_large, mirror_reads, validate,
 };
 
 #[path = "support.rs"]
@@ -567,8 +567,10 @@ fn validation_bounds_steps_rules_and_regexes_as_re2() {
     assert_eq!(many("endpoint_patterns"), "path-rules");
 
     // A cleaning chain multiplies a page label by its rules' growth factors: the
-    // alias length (at least one) for a pattern that cannot match empty, and the
-    // alias length plus one for one that can. A product above the limit is refused.
+    // alias length (at least one) for a pattern that cannot match empty, and
+    // twice the alias length plus one for one that can (its literal output is
+    // written at both gaps around a one-byte label). A product above the limit
+    // is refused.
     // The minimum match length is RE2's, so `\s` is the six ASCII whitespace
     // bytes: Rust's Unicode `\s` would call the negated class below a four-byte
     // match and accept six rules whose product RE2 multiplies by 4^6.
@@ -586,8 +588,23 @@ fn validation_bounds_steps_rules_and_regexes_as_re2() {
     assert_eq!(chain(json!([dot(&"A".repeat(63))])), "valid");
     assert_eq!(chain(json!([dot(&"A".repeat(64))])), "path-expansion");
     assert_eq!(chain(json!([dot(&"A".repeat(1024))])), "path-expansion");
-    assert_eq!(chain(json!(vec![empty_match("A"); 6])), "valid");
-    assert_eq!(chain(json!(vec![empty_match("A"); 7])), "path-expansion");
+    assert_eq!(chain(json!(vec![empty_match("A"); 3])), "valid");
+    assert_eq!(chain(json!(vec![empty_match("A"); 4])), "path-expansion");
+    // The reviewer's trigger: the alias is 63 literal bytes and a whole-match
+    // reference, so an empty-capable pattern writes 64 bytes at each of the two
+    // gaps around a one-byte label (127 bytes), not 64 in total.
+    let wide_empty = json!({"pattern": "a*", "alias": format!("{}\\0", "A".repeat(63))});
+    assert_eq!(chain(json!([wide_empty])), "path-expansion");
+    assert_eq!(
+        chain(json!([{"pattern": "a*", "alias": format!("{}\\0", "A".repeat(31))}])),
+        "valid",
+        "two gaps of 31 literal bytes plus the reference is the 64-fold cap"
+    );
+    assert_eq!(
+        chain(json!([{"pattern": "a*", "alias": format!("{}\\0", "A".repeat(32))}])),
+        "path-expansion",
+        "32 literal bytes per gap is 66-fold"
+    );
     assert_eq!(chain(json!([whole(4), whole(4)])), "valid");
     assert_eq!(chain(json!([whole(32), whole(33)])), "path-expansion");
     assert_eq!(
@@ -614,9 +631,14 @@ fn validation_bounds_steps_rules_and_regexes_as_re2() {
         "one escaped-backslash rule stays inside the bound"
     );
     assert_eq!(
-        chain(json!(vec![escaped; 6])),
+        chain(json!([escaped.clone(), escaped.clone()])),
+        "valid",
+        "two escaped-backslash rules multiply to 49"
+    );
+    assert_eq!(
+        chain(json!(vec![escaped; 3])),
         "path-expansion",
-        "six escaped-backslash aliases quadruple the label each"
+        "three escaped-backslash aliases multiply to 343"
     );
     assert_eq!(
         chain(json!([
@@ -1749,6 +1771,68 @@ async fn paths_read_the_window_once() {
         read <= scanned,
         "the fuller path read {read} rows; the minimal single scan reads {scanned}"
     );
+}
+
+/// The whole result is one compact account: the exact JSON length fits, one
+/// byte under refuses, and a budget below the result stops the read. The direct
+/// execution without a budget keeps returning the full result.
+#[tokio::test]
+async fn paths_compact_result_budget_fits_exactly_and_refuses_one_byte_over() {
+    let clickhouse_url = match std::env::var("TURMERIC_CLICKHOUSE_URL") {
+        Ok(value) => value,
+        Err(_) if std::env::var("TURMERIC_REQUIRE_SERVICES").as_deref() == Ok("1") => {
+            panic!("ClickHouse required")
+        }
+        Err(_) => return,
+    };
+    let _services = SERVICES.lock().await;
+    let admin = turmeric_store::client(&clickhouse_url, "default", "");
+    let Some(control) = support::migration_control().await else {
+        return;
+    };
+    turmeric_store::migrate(&admin, &control).await.unwrap();
+    let (a, reader) = provision(&admin, &clickhouse_url, "paths-budget").await;
+    seed(
+        &admin,
+        &[
+            page(&a, "one", 50_001, "/a", 0),
+            page(&a, "one", 50_002, "/b", 1),
+            page(&a, "two", 50_003, "/a", 0),
+            page(&a, "two", 50_004, "/c", 1),
+        ],
+    )
+    .await;
+    let compiled = compile_resolved(
+        &reader,
+        &insight(forward(url("/a"), 2), json!([])),
+        context(&a),
+    )
+    .await
+    .unwrap();
+    let QueryResult::Paths(exact) = compiled.execute(&reader).await.unwrap() else {
+        panic!("expected paths");
+    };
+    assert_eq!(exact.nodes.len(), 3);
+    assert_eq!(exact.edges.len(), 2);
+    let len = serde_json::to_vec(&exact).unwrap().len();
+    let fitted = compiled
+        .execute_measured(&reader, None, None, None, Some(ResultBudget::new(len)))
+        .await
+        .expect("the exact compact length fits");
+    let QueryResult::Paths(fitted) = fitted.result else {
+        panic!("expected paths");
+    };
+    assert_eq!(fitted, exact);
+    let error = compiled
+        .execute_measured(&reader, None, None, None, Some(ResultBudget::new(len - 1)))
+        .await
+        .expect_err("one byte under the compact result is refused");
+    assert!(is_result_too_large(&error), "{error}");
+    let error = compiled
+        .execute_measured(&reader, None, None, None, Some(ResultBudget::new(len / 2)))
+        .await
+        .expect_err("a budget below the result stops the read");
+    assert!(is_result_too_large(&error), "{error}");
 }
 
 #[tokio::test]

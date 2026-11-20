@@ -54,7 +54,7 @@
 //!   the `events` view plus ungranted support objects (`person_pass_source`,
 //!   `person_pass` and `person_pass_secret` when needed). The reader is
 //!   granted column-level `SELECT` on the canonical fourteen-column
-//!   event projection, full `SELECT` on the four definition mirrors it needs to
+//!   event projection, full `SELECT` on the five definition mirrors it needs to
 //!   resolve definitions under the same project policies, `SELECT` on the
 //!   surface view, and `dictGet` on the project identity dictionary plus the
 //!   surface person dictionary. The unrestricted shared role is never granted.
@@ -132,7 +132,7 @@ use crate::{
 /// The surface object layout this module provisions. Bump it whenever a view,
 /// policy, dictionary or grant shape changes so old and new enforcement never
 /// share a credential.
-pub const RESTRICTED_SCHEMA_REVISION: u64 = 5;
+pub const RESTRICTED_SCHEMA_REVISION: u64 = 6;
 /// Prefix of a restricted surface database, user and row policy.
 pub const SURFACE_PREFIX: &str = "turmeric_r_";
 
@@ -148,11 +148,12 @@ pub const PROJECT_QUOTA_PREFIX: &str = "turmeric_rq_";
 
 /// Definition mirrors the compiler reads for definitions; they carry no
 /// restricted values, only the project guard applies.
-const MIRRORS: [&str; 4] = [
+const MIRRORS: [&str; 5] = [
     "virtual_events",
     "property_rules",
     "lookup_tables",
     "lookup_rows",
+    "endpoint_patterns",
 ];
 
 /// How long a `person_pass` dictionary may serve a loaded value, in seconds.
@@ -1893,7 +1894,7 @@ async fn ensure_restricted_impl(
 type GrantKey = (String, Option<String>, Option<String>, Option<String>);
 
 /// The exactly closed explicit-grant set of a surface reader: column-level
-/// event reads, the four definition mirrors, the surface view, and only the
+/// event reads, the five definition mirrors, the surface view, and only the
 /// two dictionary `dictGet` privileges its row policy and surface need.
 fn expected_grants(
     ch_project_id: &str,
