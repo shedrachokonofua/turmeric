@@ -839,7 +839,11 @@ mod tests {
             redacted.contains("nats://nats.example.test:4222"),
             "{redacted}"
         );
-        for rendered in [redacted, format!("{:?}", config.nats), format!("{config:?}")] {
+        for rendered in [
+            redacted,
+            format!("{:?}", config.nats),
+            format!("{config:?}"),
+        ] {
             for secret in [
                 "sentinel-user",
                 "sentinel-password",
@@ -857,14 +861,21 @@ mod tests {
         let config = Config::load_with_env(
             "[control]\ndatabase_url = 'postgres://localhost/db'",
             &|name| {
-                (name == NATS_URL_ENV).then(|| {
-                    "nats://sentinel-user:sentinel-password@nats.example.test:4222".into()
-                })
+                (name == NATS_URL_ENV)
+                    .then(|| "nats://sentinel-user:sentinel-password@nats.example.test:4222".into())
             },
         )
         .unwrap();
-        assert_eq!(config.nats.url, "nats://sentinel-user:sentinel-password@nats.example.test:4222");
-        assert!(config.nats.redacted_url().contains("nats.example.test:4222"));
+        assert_eq!(
+            config.nats.url,
+            "nats://sentinel-user:sentinel-password@nats.example.test:4222"
+        );
+        assert!(
+            config
+                .nats
+                .redacted_url()
+                .contains("nats.example.test:4222")
+        );
         assert!(!format!("{config:?}").contains("sentinel"));
     }
 

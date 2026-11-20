@@ -73,7 +73,10 @@ fn runtime_roles_reject_malformed_nats_url_without_exposing_it() {
     for role in ["api", "ingest", "worker", "migrate"] {
         let output = config.run_with_env(
             &[role],
-            &[("TURMERIC_NATS_URL", "nats://sentinel-user:sentinel-password@")],
+            &[(
+                "TURMERIC_NATS_URL",
+                "nats://sentinel-user:sentinel-password@",
+            )],
         );
         assert!(!output.status.success(), "{role}");
         let error = String::from_utf8_lossy(&output.stderr);
