@@ -18,9 +18,9 @@ use chrono::{DateTime, TimeDelta, Utc};
 use clickhouse::Client;
 use serde::{Deserialize, Serialize};
 use turmeric_chaccess::{
-    Credentials, Limits, RestrictedDescriptor, deprovision_restricted, ensure_project,
-    ensure_restricted, ensure_restricted_with_limits, restricted_descriptor,
-    restricted_surface_name,
+    Credentials, Limits, RESTRICTED_SCHEMA_REVISION, RestrictedDescriptor,
+    deprovision_restricted, ensure_project, ensure_restricted, ensure_restricted_with_limits,
+    release_test_materializations, restricted_descriptor, restricted_surface_name,
 };
 use turmeric_control::Project;
 use turmeric_query::{
@@ -2410,6 +2410,124 @@ async fn restricted_readers() {
     );
     // The remaining surfaces still enforce their own restrictions.
     assert_eq!(count(&main_client, &population).await, 4);
+    // ------------------------------------------------------------------
+    // A provisioner change that only strengthens a sanitizer expression
+    // upgrades the existing surface in place. It keeps the surface name,
+    // grant, credential and schema revision, so an already-published
+    // descriptor stays valid and no surface capacity is consumed.
+    // ------------------------------------------------------------------
+    let upgraded = project(&format!("rsup-{suffix}"));
+    let upgrade_restrictions = Restrictions {
+        hidden_keys: vec![KeySelector::Person("ssn".to_owned())],
+        ..Restrictions::default()
+    };
+    let upgrade_access = access(
+        &upgraded,
+        upgrade_restrictions.clone(),
+        "sha256:restricted-upgrade",
+        1,
+    );
+    let upgrade_credentials = ensure_restricted(&admin, &upgraded, &upgrade_access)
+        .await
+        .expect("provision the upgrade surface")
+        .expect("the first provision returns credentials once");
+    let upgrade_surface = restricted_surface_name(&upgraded.ch_project_id, &upgrade_restrictions)
+        .expect("surface name")
+        .0;
+    assert_eq!(upgrade_credentials.user, upgrade_surface);
+    let published = restricted_descriptor(&admin, &upgraded, &upgrade_access)
+        .await
+        .expect("verify the upgrade surface")
+        .expect("the upgrade surface is ready");
+    assert_eq!(published.schema_revision, RESTRICTED_SCHEMA_REVISION);
+    let surface_users =
+        count(
+            &admin,
+            "SELECT count() AS rows FROM system.users WHERE startsWith(name, 'turmeric_r_')",
+        )
+        .await;
+    let surface_databases = count(
+        &admin,
+        "SELECT count() AS rows FROM system.databases WHERE startsWith(name, 'turmeric_r_')",
+    )
+    .await;
+
+    // Simulate the column the previous provisioner wrote: the same surface,
+    // grant and column name, without the latest-profile nonemptiness marker.
+    let upgrade_suffix = upgrade_surface
+        .strip_prefix("turmeric_r_")
+        .expect("surface prefix");
+    let upgrade_column = format!("trp_{upgrade_suffix}_pp");
+    exec(
+        &admin,
+        &format!(
+            "ALTER TABLE turmeric.events MODIFY COLUMN {upgrade_column} String \
+             MATERIALIZED '{{}}' COMMENT 'previous-provisioner'"
+        ),
+    )
+    .await;
+    assert!(
+        restricted_descriptor(&admin, &upgraded, &upgrade_access)
+            .await
+            .expect("verify the stale surface")
+            .is_none(),
+        "a stale sanitizer expression is not ready"
+    );
+    assert!(
+        ensure_restricted(&admin, &upgraded, &upgrade_access)
+            .await
+            .expect("upgrade the surface in place")
+            .is_none(),
+        "an in-place upgrade keeps the existing password"
+    );
+    let upgraded_descriptor = restricted_descriptor(&admin, &upgraded, &upgrade_access)
+        .await
+        .expect("verify the upgraded surface")
+        .expect("the upgraded surface is ready");
+    assert_eq!(
+        &upgraded_descriptor, &published,
+        "an in-place upgrade leaves every published descriptor field unchanged"
+    );
+    assert!(
+        published.matches(&upgraded.ch_project_id, &upgrade_access),
+        "the previous revision-5 descriptor still matches after the upgrade"
+    );
+    assert_eq!(
+        count(
+            &admin,
+            "SELECT count() AS rows FROM system.users WHERE startsWith(name, 'turmeric_r_')",
+        )
+        .await,
+        surface_users,
+        "an in-place upgrade creates no surface user"
+    );
+    assert_eq!(
+        count(
+            &admin,
+            "SELECT count() AS rows FROM system.databases WHERE startsWith(name, 'turmeric_r_')",
+        )
+        .await,
+        surface_databases,
+        "an in-place upgrade creates no surface database"
+    );
+    let upgrade_state = text(
+        &admin,
+        &format!(
+            "SELECT concat(default_kind, '|', comment) AS value FROM system.columns \
+             WHERE database = 'turmeric' AND table = 'events' AND name = '{upgrade_column}'"
+        ),
+    )
+    .await;
+    assert!(
+        upgrade_state.starts_with("MATERIALIZED|") && upgrade_state.ends_with(":ready"),
+        "the upgraded column keeps its name and is materialized ready: {upgrade_state}"
+    );
+    deprovision_restricted(&admin, &upgraded, &upgrade_restrictions)
+        .await
+        .expect("cleanup the upgrade surface");
+    release_test_materializations(&admin, &upgrade_surface)
+        .await
+        .expect("release the upgrade surface budget");
 
     // Cleanup so a re-run starts from known state.
     for restrictions in [&main, &rows, &persons, &absent, &broken] {

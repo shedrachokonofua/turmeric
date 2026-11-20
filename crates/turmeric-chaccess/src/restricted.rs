@@ -132,10 +132,13 @@ use crate::{
     literal, user_name, validate_ch_project_id,
 };
 
-/// The surface object layout this module provisions. Bump it whenever a view,
-/// policy, dictionary or grant shape changes so old and new enforcement never
-/// share a credential.
-pub const RESTRICTED_SCHEMA_REVISION: u64 = 6;
+/// The surface object layout this module provisions. Bump it whenever the
+/// surface's view, policy, dictionary or grant shape changes, so a credential
+/// built for the old enforcement is never reused. A change that only
+/// strengthens an existing sanitizer's expression keeps the same surface,
+/// column name and type, view, policy, dictionary and grants; it is applied in
+/// place by re-assertion and must stay readable by the previous compiler.
+pub const RESTRICTED_SCHEMA_REVISION: u64 = 5;
 /// Prefix of a restricted surface database, user and row policy.
 pub const SURFACE_PREFIX: &str = "turmeric_r_";
 
@@ -1065,9 +1068,12 @@ async fn clear_hidden_keys(admin: &Client, surface: &str) -> Result<()> {
     Ok(())
 }
 
-/// Creates or re-creates the sanitizer columns the restriction needs. A column
-/// with the exact expected expression and ready marker is kept; anything else
-/// is dropped and re-created deliberately, never kept as `IF NOT EXISTS` drift.
+/// Creates or re-asserts the sanitizer columns the restriction needs. A column
+/// with the exact expected expression and ready marker is kept. A changed
+/// expression on an existing `MATERIALIZED` column is modified in place, so the
+/// surface view and its column grant stay valid while existing parts are
+/// backfilled; any other drift is dropped and re-created deliberately, never
+/// kept as `IF NOT EXISTS` drift.
 ///
 /// ClickHouse evaluates a `MATERIALIZED` expression on read for parts written
 /// before the column existed, using the reader's column grants. The restricted
@@ -1121,13 +1127,29 @@ async fn ensure_sanitizers(
             .as_ref()
             .is_some_and(|state| exact && (state.comment == pending || state.comment == ready));
         if existing.is_some() && !resumable {
-            admin
-                .query(&format!(
-                    "ALTER TABLE {DATABASE}.events DROP COLUMN IF EXISTS {}",
-                    ident(&column)
-                ))
-                .execute()
-                .await?;
+            let materialized = existing
+                .as_ref()
+                .is_some_and(|state| state.default_kind == "MATERIALIZED");
+            if !exact && materialized {
+                admin
+                    .query(&format!(
+                        "ALTER TABLE {DATABASE}.events MODIFY COLUMN {} String MATERIALIZED {} \
+                         COMMENT {}",
+                        ident(&column),
+                        expression,
+                        literal(&pending)
+                    ))
+                    .execute()
+                    .await?;
+            } else {
+                admin
+                    .query(&format!(
+                        "ALTER TABLE {DATABASE}.events DROP COLUMN IF EXISTS {}",
+                        ident(&column)
+                    ))
+                    .execute()
+                    .await?;
+            }
         }
         admin
             .query(&format!(

@@ -745,6 +745,9 @@ async fn sync_project(
 
     // A published surface is rotated only after its native enforcement is
     // complete, so a readiness failure never invalidates a live credential.
+    // Re-assert first: a provisioner change that only tightens a sanitizer
+    // expression upgrades the existing surface in place, keeping its name,
+    // grants and credential, and must finish before the rotation below.
     let mut prechecked = BTreeMap::new();
     if replace {
         for (surface, accesses) in &groups {
@@ -754,6 +757,9 @@ async fn sync_project(
             {
                 continue;
             }
+            ensure_restricted(admin, project, accesses[0])
+                .await
+                .with_context(|| format!("re-asserting restricted surface {surface}"))?;
             let descriptors =
                 ready_restricted_descriptors(admin, project, surface, accesses).await?;
             prechecked.insert(surface.clone(), descriptors);

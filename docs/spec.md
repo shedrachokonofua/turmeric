@@ -1217,6 +1217,18 @@ the mounted file. `rotate_password`, `rotate_restricted` and
 `deprovision_restricted_descriptor` are also library operations. Provisioning is
 sequential; concurrent sync processes require external serialization.
 
+`schema_revision` changes only when the surface's view, policy, dictionary,
+grant or column shape changes; such a change is a new surface, and the old one
+is retired and pruned through the path above. A provisioner change that only
+strengthens a sanitizer expression keeps the same surface, column names,
+grants, descriptor and revision: sync re-asserts the expression on the
+existing materialized column, backfills its parts and publishes the ready
+marker before the document changes. The previous compiler already treats the
+added nonemptiness marker as a nonempty profile, so mixed-version API
+instances keep reading the same surface during the rollout. Both routine sync
+and `--rotate`/`--cutover` apply this in-place upgrade before they touch a
+credential.
+
 Project and restricted reads never use that admin connection. Aether stores the
 passwords and mounts one versioned JSON file the API validates at start and
 reloads when its metadata changes:
@@ -1232,7 +1244,7 @@ reloads when its metadata changes:
         "user": "turmeric_r_<surface>",
         "authority_revision": 7,
         "restriction_digest": "<64 lowercase hex>",
-        "schema_revision": 6,
+        "schema_revision": 5,
         "sources": {
           "events": "turmeric_r_<surface>.events",
           "identity": "person_identity_<ch_project_id>"
