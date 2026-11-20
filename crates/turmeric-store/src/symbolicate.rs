@@ -8,7 +8,9 @@ use turmeric_objects::Storage;
 use turmeric_symbolicate::{Artifacts, MAX_MAP_BYTES, Reason};
 
 /// Holds only the most recently loaded raw map. Parsed maps are retained by
-/// the symbolicator's byte-bounded cache, not duplicated across a batch here.
+/// the symbolicator's byte-bounded cache, and the batch budget remembers
+/// failed keys and the most recent uncached entry, so a repeated key does not
+/// fetch again. One raw body at a time keeps the batch's RSS bounded.
 pub struct StoredMaps {
     storage: Option<Storage>,
     loaded: HashMap<String, Result<Bytes, Reason>>,
