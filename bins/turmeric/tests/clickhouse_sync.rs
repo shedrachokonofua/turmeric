@@ -1468,10 +1468,11 @@ async fn a_surface_the_manifest_cannot_carry_is_dropped() {
     let Some(ch_url) = service("TURMERIC_CLICKHOUSE_URL") else {
         return;
     };
-    let suffix = &Uuid::new_v4().simple().to_string()[..12];
-    let name = format!("turmeric_sync_{suffix}");
-    let mut connector = connect_options_from_url(&db_url).expect("database url");
-    connector.database("postgres");
+    let suffix = Uuid::new_v4().simple().to_string();
+    let name = format!("troo_{}", &suffix[..24]);
+    let mut connector = sqlx::PgConnection::connect(&db_url)
+        .await
+        .expect("postgres");
     sqlx::query(&format!("CREATE DATABASE {name}"))
         .execute(&mut connector)
         .await
@@ -1490,28 +1491,23 @@ async fn a_surface_the_manifest_cannot_carry_is_dropped() {
     std::fs::create_dir_all(&dir.0).unwrap();
     let manifest = dir.0.join("readers.json");
     let org = control
-        .create_org(&format!("Room {suffix}"), &Actor::Platform)
+        .create_org(&format!("room-{suffix}"), "Room", &Actor::Platform)
         .await
         .expect("org");
-    let project = control
-        .create_project(org.id, &format!("room-{suffix}"), &Actor::Platform)
-        .await
-        .expect("project");
-    let ch = project.ch_project_id.clone();
+    let ch = format!("synr{}", &suffix[..16]);
+    let project = project(&control, org.id, "room-a", &ch).await;
     let member = control
-        .add_member(org.id, &format!("room-{suffix}@example.test"), &Actor::Platform)
+        .add_member(
+            org.id,
+            &format!("member-{suffix}"),
+            "m@room.test",
+            Role::Member,
+            &Actor::Platform,
+        )
         .await
         .expect("member");
     let policy = control
-        .create_access_policy(
-            project.id,
-            &format!("room-{suffix}"),
-            &Restrictions {
-                predicates: vec![is_string(FilterSource::Event, "env", "prod")],
-                ..Restrictions::default()
-            },
-            &Actor::Platform,
-        )
+        .create_access_policy(project.id, policy_value("prod", &[], &[]), &Actor::Platform)
         .await
         .expect("policy");
     control
@@ -1553,7 +1549,9 @@ async fn a_surface_the_manifest_cannot_carry_is_dropped() {
     let member_b = control
         .add_member(
             org.id,
-            &format!("room-b-{suffix}@example.test"),
+            &format!("member-b-{suffix}"),
+            "b@room.test",
+            Role::Member,
             &Actor::Platform,
         )
         .await
@@ -1561,11 +1559,7 @@ async fn a_surface_the_manifest_cannot_carry_is_dropped() {
     let policy_b = control
         .create_access_policy(
             project.id,
-            &format!("room-b-{suffix}"),
-            &Restrictions {
-                predicates: vec![is_string(FilterSource::Event, "env", "staging")],
-                ..Restrictions::default()
-            },
+            policy_value("staging", &[], &[]),
             &Actor::Platform,
         )
         .await
