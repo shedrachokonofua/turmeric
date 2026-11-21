@@ -236,9 +236,7 @@ async fn insert_profile(
             trace_id: String::new(),
             span_id: String::new(),
             batch_id: String::new(),
-            expire_at: "2099-01-01T00:00:00Z"
-                .parse()
-                .expect("profile retention"),
+            expire_at: "2099-01-01T00:00:00Z".parse().expect("profile retention"),
         })
         .await
         .expect("profile row");
@@ -804,14 +802,7 @@ async fn bootstrap_restricted_manifest_lifecycle_and_cutover() {
         json!({"plan": "free"}),
     )
     .await;
-    insert_profile(
-        &admin,
-        ch,
-        "sync-iris",
-        "2026-11-01T14:00:00Z",
-        json!({}),
-    )
-    .await;
+    insert_profile(&admin, ch, "sync-iris", "2026-11-01T14:00:00Z", json!({})).await;
     assert_eq!(
         latest_profile(&admin, ch, &person_sanitizer, "sync-helen").await,
         "{}",
@@ -914,7 +905,8 @@ async fn bootstrap_restricted_manifest_lifecycle_and_cutover() {
         restricted_descriptor_present(&control, &admin, &project_a, member.id).await;
     assert_eq!(upgraded_descriptor.user, rotated_descriptor.user);
     assert_eq!(
-        upgraded_descriptor.schema_revision, RESTRICTED_SCHEMA_REVISION
+        upgraded_descriptor.schema_revision,
+        RESTRICTED_SCHEMA_REVISION
     );
     assert!(
         upgraded
