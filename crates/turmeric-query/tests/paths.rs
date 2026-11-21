@@ -1609,7 +1609,7 @@ async fn an_over_long_page_label_fails_before_cleaning() {
     )
     .await;
     let mut wide_paths = forward(url("/"), 6);
-    wide_paths.cleaning = user_cleaning();
+    wide_paths["cleaning"] = user_cleaning();
     let wide = compile_resolved(&reader, &insight(wide_paths, json!([])), context(&a))
         .await
         .unwrap();
