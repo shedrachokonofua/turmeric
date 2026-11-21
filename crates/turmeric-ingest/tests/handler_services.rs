@@ -22,8 +22,8 @@ use turmeric_ingest::pipeline::Limits;
 use turmeric_ingest::quota::{Clock, Evaluator, ReadFuture, Source, Unlimited, UtcClock};
 use turmeric_ingest::replay_quota::Adapter as ReplayAdapter;
 use turmeric_ingest::retention::Retention;
-use turmeric_protocol::usage::{Contribution, DayRange, Evidence, Quota, Usage};
 use turmeric_protocol::SubjectKind;
+use turmeric_protocol::usage::{Contribution, DayRange, Evidence, Quota, Usage};
 use turmeric_telemetry::Metrics;
 use uuid::Uuid;
 
