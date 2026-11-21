@@ -170,6 +170,11 @@ struct Release {
 }
 
 #[derive(Row, Deserialize)]
+struct GrantedRelease {
+    release: String,
+}
+
+#[derive(Row, Deserialize)]
 struct Who {
     user: String,
 }
@@ -1063,6 +1068,32 @@ async fn staged_withdrawal_replaces_a_surface_at_the_ceiling() {
 
     // The withdrawal publishes the removal and retires the surface. It
     // deletes nothing: all eight native objects survive.
+    let refused_withdrawal = cli(
+        &config.0,
+        &[
+            "bootstrap",
+            "clickhouse-sync",
+            "--project",
+            ch,
+            "--manifest",
+            manifest.to_str().unwrap(),
+            "--withdraw-stale",
+        ],
+    );
+    assert!(
+        !refused_withdrawal.status.success(),
+        "a withdrawal without --prune would re-provision what it withdrew"
+    );
+    let refused_text = String::from_utf8_lossy(&refused_withdrawal.stderr);
+    assert!(refused_text.contains("pass --prune"), "{refused_text}");
+    assert!(
+        !ReaderManifest::load(&manifest)
+            .expect("document after the refused withdrawal")
+            .retired_descriptors()
+            .iter()
+            .any(|descriptor| descriptor.user == prior_user),
+        "the refused withdrawal published nothing"
+    );
     succeeded(&cli(
         &config.0,
         &[
@@ -1073,6 +1104,7 @@ async fn staged_withdrawal_replaces_a_surface_at_the_ceiling() {
             "--manifest",
             manifest.to_str().unwrap(),
             "--withdraw-stale",
+            "--prune",
         ],
     ));
     assert!(
@@ -1118,7 +1150,6 @@ async fn staged_withdrawal_replaces_a_surface_at_the_ceiling() {
             ch,
             "--manifest",
             manifest.to_str().unwrap(),
-            "--withdraw-stale",
             "--prune",
         ],
         &[("TURMERIC_TEST_FAIL_DEPROVISION", "1")],
@@ -1153,7 +1184,6 @@ async fn staged_withdrawal_replaces_a_surface_at_the_ceiling() {
             ch,
             "--manifest",
             manifest.to_str().unwrap(),
-            "--withdraw-stale",
             "--prune",
         ],
     ));
@@ -1250,7 +1280,7 @@ async fn staged_withdrawal_replaces_a_surface_at_the_ceiling() {
         .await
         .expect("properties");
     assert_eq!(docs.len(), 3);
-    let releases: Vec<Release> = capability
+    let releases: Vec<GrantedRelease> = capability
         .client()
         .query(&format!(
             "SELECT release FROM {}",
@@ -1260,11 +1290,7 @@ async fn staged_withdrawal_replaces_a_surface_at_the_ceiling() {
         .await
         .expect("release column");
     assert_eq!(releases.len(), 3);
-    assert!(
-        releases
-            .iter()
-            .all(|row| row.release.as_deref() == Some("1.0.0"))
-    );
+    assert!(releases.iter().all(|row| row.release == "1.0.0"));
     let who: Who = capability
         .client()
         .query("SELECT currentUser() AS user")
