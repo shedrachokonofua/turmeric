@@ -835,7 +835,19 @@ async fn staged_withdrawal_replaces_a_surface_at_the_ceiling() {
     let published = document_surfaces(&manifest, ch);
     assert_eq!(published.len(), 8, "every context gets its own surface");
     cleanup.track(&published);
-    let old_name = published[0].user.clone();
+    // Member 0's surface before the revision: the document is keyed by
+    // authority, so its first entry is not necessarily this member's.
+    let pre_access = control
+        .resolve_subject_access(project_a.id, AccessSubject::Member(members[0]))
+        .await
+        .expect("effective access");
+    let EffectiveScope::Restricted(before) = &pre_access.scope else {
+        unreachable!("the context is restricted");
+    };
+    let old_name = restricted_surface_name(&project_a.ch_project_id, before)
+        .expect("original surface")
+        .0;
+    assert!(published.iter().any(|descriptor| descriptor.user == old_name));
 
     // The layout change: member 0's policy now also hides a property key, so
     // its restriction set — and therefore its surface name — changes while its
