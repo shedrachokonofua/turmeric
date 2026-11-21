@@ -469,7 +469,7 @@ fn compile_funnels(
             Parameter::String(context.timezone.to_owned()),
         ));
     }
-    let steps = step_queries(&funnels.steps, definitions, &identity, &mut parameters)?;
+    let steps = step_queries(&funnels.steps, definitions, &identity, &context.leaf, &mut parameters)?;
     // Repeated labels are a temporary Ordered restriction. Strict matches
     // them: one physical event still fills only one sequential position, and
     // a later entry starts the next attempt rather than continuing the one
@@ -502,7 +502,7 @@ fn compile_funnels(
             "funnel steps whose predicates can match one occurrence",
         ));
     }
-    let exclusions = exclusion_queries(funnels, definitions, &identity, &mut parameters)?;
+    let exclusions = exclusion_queries(funnels, definitions, &identity, &context.leaf, &mut parameters)?;
     // An exclusion is accepted only when each of its matchers is provably
     // disjoint from every step matcher on the same raw event (see
     // `filter_overlap`). Any other pair could share one occurrence, so the
@@ -594,11 +594,12 @@ fn step_queries(
     steps: &[FunnelStep],
     definitions: &Definitions,
     identity: &str,
+    leaf: &crate::ReadLeaf,
     parameters: &mut Vec<(String, Parameter)>,
 ) -> Result<Vec<StepQuery>, InsightError> {
     steps
         .iter()
-        .map(|step| named_predicate(step, definitions, identity, parameters))
+        .map(|step| named_predicate(step, definitions, identity, leaf, parameters))
         .collect()
 }
 
@@ -606,6 +607,7 @@ fn exclusion_queries(
     funnels: &Funnels,
     definitions: &Definitions,
     identity: &str,
+    leaf: &crate::ReadLeaf,
     parameters: &mut Vec<(String, Parameter)>,
 ) -> Result<Vec<ExclusionQuery>, InsightError> {
     funnels
@@ -616,7 +618,7 @@ fn exclusion_queries(
                 predicate,
                 matchers,
                 ..
-            } = named_predicate(&exclusion.step, definitions, identity, parameters)?;
+            } = named_predicate(&exclusion.step, definitions, identity, leaf, parameters)?;
             Ok(ExclusionQuery {
                 predicate,
                 matchers,
@@ -630,6 +632,7 @@ fn named_predicate(
     step: &FunnelStep,
     definitions: &Definitions,
     identity: &str,
+    leaf: &crate::ReadLeaf,
     parameters: &mut Vec<(String, Parameter)>,
 ) -> Result<StepQuery, InsightError> {
     Ok(match step {
