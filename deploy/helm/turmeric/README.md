@@ -12,11 +12,61 @@ subchart. The image must be a digest; the chart renders no `Secret`, CNPG
 - `objectStorage.existingSecret`: a Secret with `access-key-id` and
   `secret-access-key`.
 - `secrets.name`: a Secret with the ClickHouse writer password and replay KEKs.
+- `turmeric.nats.existingSecret`: a Secret with one NATS connection URL per
+  role. The keys default to `ingest-url`, `worker-url` and `api-url` under
+  `turmeric.nats.keys`.
 - `config.clickhouse.url`, `objectStorage.endpoint` and
   `objectStorage.bucket`.
 
 See `values.yaml` for the complete list and `values-example.yaml` for a
 renderable example.
+
+## NATS connection URLs
+
+Each runtime role receives its own `TURMERIC_NATS_URL` from the
+aether-owned Secret named by `turmeric.nats.existingSecret`. The URL may carry
+that role's credentials: the role parses the userinfo into NATS client
+authentication (`user:password`, or a lone token) and logs only the
+credential-free endpoint. The chart creates no credential Secret and has no
+password default. It never renders the Secret URL or reference into either
+ConfigMap; both keep only the nonsecret in-chart service URL as a
+rolling-upgrade fallback. The migration Job does not connect to NATS and
+receives no `TURMERIC_NATS_URL`.
+
+`turmeric.nats.url` is no longer accepted. A values file that still sets it
+fails with a message naming the Secret cutover. To upgrade, move the
+credential-bearing URL out of values and create the Secret the chart
+references:
+
+```sh
+kubectl create secret generic turmeric-nats \
+  --from-literal=ingest-url='nats://ingest:<password>@<nats-host>:4222' \
+  --from-literal=worker-url='nats://worker:<password>@<nats-host>:4222' \
+  --from-literal=api-url='nats://api:<password>@<nats-host>:4222'
+```
+
+Set `turmeric.nats.existingSecret` and, when the keys differ,
+`turmeric.nats.keys.ingest`, `.worker` and `.api`. Missing references fail
+rendering with the value name.
+
+A pre-upgrade pod that restarts before its replacement re-reads the shared
+ConfigMap, and the chart cannot see which broker the previous release used.
+Set `turmeric.nats.cutover` to `in-chart` when that release used the in-chart
+service (an unset `turmeric.nats.url`). Set it to `external`, with
+`turmeric.nats.cutoverUrl` naming that broker's credential-free URL, when the
+previous release published elsewhere: rendering fails without the URL, because
+a restarted old ingest pod would otherwise publish to the in-chart cluster
+while old workers still consume the external one, and the accepted batches
+would expire unread. New pods ignore the fallback and use the Secret. Remove
+`cutoverUrl` in a later upgrade once no old pods remain, and set `cutover`
+back to `in-chart` when the in-chart service is the broker again. If the old
+broker requires credentials, the nonsecret fallback cannot carry them; stop
+those old replicas before the cutover.
+
+This wiring only transports connection credentials. It does not enable broker
+authentication, authorization or TLS; the production deployment still owns the
+Turmeric-only NATS account, OpenBao credential provisioning and the Cilium
+network boundary (spec §8.2 and §19).
 
 ## Migrations
 

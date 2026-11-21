@@ -2514,6 +2514,35 @@ the same rule for RGW credentials. Project identity, signing keys and edge
 credentials come from Postgres, never from the chart's ConfigMap. The API
 role requires `projectReaders.existingSecret` (key `credentials.json`) and
 mounts it; the chart does not render that Secret.
+`turmeric.nats.existingSecret` follows the same convention for NATS: one
+aether-owned Secret holds a connection URL per role under
+`turmeric.nats.keys.ingest`, `.worker` and `.api`, and each runtime role
+receives its own URL as `TURMERIC_NATS_URL`. The chart creates no credential
+Secret and has no password default. Neither the application nor the migration
+ConfigMap renders a credential-bearing NATS URL or that Secret reference, so
+an operator-supplied credential-bearing URL never reaches a ConfigMap. Both
+keep a nonsecret fallback for pre-upgrade pods, and `turmeric.nats.cutover`
+must name it: `in-chart` keeps the in-chart service URL, which is where an
+unset `turmeric.nats.url` already pointed, and `external` requires
+`turmeric.nats.cutoverUrl`, that broker's credential-free URL. Rendering fails
+when the choice is missing or an external cutover has no URL, so a restarted
+old pod cannot silently publish to the in-chart cluster while workers still
+consume the external one. `cutoverUrl` rejects userinfo, path, query and
+fragment, and is rejected unless the cutover is external. When the old broker
+requires credentials, the nonsecret fallback cannot carry them, and the old
+replicas are stopped before the cutover.
+`turmeric.nats.url` is rejected at render time. A malformed URL fails config
+loading, and an unreachable endpoint fails the role's startup. The client
+parses URL userinfo into NATS authentication and retains only the
+credential-free endpoint, so diagnostics name the host and nonsecret failure
+cause without a password or token. The telemetry filter pins the NATS client's
+CONNECT trace below trace, so `RUST_LOG` cannot print the frame. This chart
+wiring only supplies connection
+credentials: it does not enable broker authentication, authorization or
+TLS, and the production trust boundary remains the Turmeric-only NATS account
+with OpenBao-provisioned credentials and the Cilium TCP 4222 restriction
+(§8.2).
+
 `deploy/dev/seed.sh` (also `task dev:seed`) applies migrations, seeds the dev
 org, project, credentials and ClickHouse reader, and merges the dev project's
 entry into the gitignored `deploy/dev/readers.json` manifest the dev API loads,

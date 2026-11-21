@@ -34,6 +34,13 @@ nats:
           storageClassName: fast
           size: 20Gi
 turmeric:
+  nats:
+    existingSecret: turmeric-nats
+    keys:
+      ingest: ingest-url
+      worker: worker-url
+      api: api-url
+    cutover: in-chart
   ingest:
     resources: &resources
       requests:

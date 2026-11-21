@@ -75,6 +75,11 @@ function workload(doc, role,    pod,container,resources,security,volumes,mounts)
     secret_env(container, "TURMERIC_S3_SECRET_ACCESS_KEY", "secret-access-key", "turmeric-object-storage")
     secret_env(container, "TURMERIC_REPLAY_KEKS", "replay-keks", "turmeric-secrets")
     secret_env(container, "TURMERIC_REPLAY_ACTIVE_KID", "replay-active-kid", "turmeric-secrets")
+    if (role == "migrate") {
+        check(container !~ /TURMERIC_NATS_URL/, "migration receives no NATS URL")
+    } else {
+        secret_env(container, "TURMERIC_NATS_URL", role "-url", "turmeric-nats")
+    }
     plain_env(container, "OTEL_EXPORTER_OTLP_ENDPOINT", "http://collector.example.test:4318")
     resources = block(container, "resources")
     expect(block(resources, "requests"), "cpu", "100m")
@@ -147,6 +152,10 @@ function document(doc,    kind,name,role,config,spec,security) {
         check(config ~ /\n    asset_min_bytes = 256\n/, "replay asset threshold")
         check(config !~ /(replay_keks|active_kid|TURMERIC_REPLAY)/, "replay KEKs omitted from TOML")
         check(config ~ /stream_replicas[ ]*=[ ]*3/, "stream_replicas is 3")
+        check(config ~ /\n    url = "nats:\/\/test-nats:4222"\n/, "nonsecret in-chart NATS fallback")
+        check(config !~ /@/, "no NATS userinfo in TOML")
+        check(config !~ /tls:\/\//, "no TLS NATS URL in TOML")
+        check(config !~ /(turmeric-nats|ingest-url|worker-url|api-url)/, "NATS Secret reference omitted from TOML")
         configs[name] = config
         if (name == "test-turmeric-migrate-config") {
             expect(block(doc, "metadata"), "\"?helm.sh/hook\"?", "pre-install,pre-upgrade")
@@ -218,6 +227,132 @@ for override in control.existingSecret= objectStorage.endpoint= objectStorage.bu
         failures=$((failures + 1))
     fi
 done
+for override in turmeric.nats.existingSecret= turmeric.nats.keys.ingest= turmeric.nats.keys.worker= turmeric.nats.keys.api=; do
+    if helm template test deploy/helm/turmeric -f deploy/helm/turmeric/values-example.yaml --set "$override" >/dev/null 2>&1; then
+        printf '%s\n' "FAIL: rendering with $override must fail" >&2
+        failures=$((failures + 1))
+    fi
+done
+legacy_nats_url='nats://sentinel-user:sentinel-password@nats.example.test:4222'
+if legacy=$(helm template test deploy/helm/turmeric -f deploy/helm/turmeric/values-example.yaml --set-string "turmeric.nats.url=$legacy_nats_url" 2>&1); then
+    printf '%s\n' 'FAIL: rendering a legacy turmeric.nats.url must fail' >&2
+    failures=$((failures + 1))
+elif ! printf '%s\n' "$legacy" | grep -q 'turmeric.nats.url is no longer accepted'; then
+    printf '%s\n' 'FAIL: a legacy NATS URL must fail with the Secret cutover message' >&2
+    failures=$((failures + 1))
+fi
+cutover_nats='nats://external.example.test:4222'
+if ! cutover_config=$(helm template test deploy/helm/turmeric -f deploy/helm/turmeric/values-example.yaml \
+    --set-string turmeric.nats.cutover=external \
+    --set-string "turmeric.nats.cutoverUrl=$cutover_nats" \
+    --show-only templates/configmap.yaml); then
+    printf '%s\n' 'FAIL: rendering a nonsecret cutover URL' >&2
+    failures=$((failures + 1))
+elif [ "$(printf '%s\n' "$cutover_config" | grep -F -c "url = \"$cutover_nats\"")" -ne 2 ]; then
+    printf '%s\n' 'FAIL: both ConfigMaps must carry the nonsecret cutover URL' >&2
+    failures=$((failures + 1))
+fi
+if cutover_error=$(helm template test deploy/helm/turmeric -f deploy/helm/turmeric/values-example.yaml \
+    --set-string turmeric.nats.cutover=external \
+    --set-string 'turmeric.nats.cutoverUrl=nats://sentinel-user:sentinel-password@external.example.test:4222' 2>&1); then
+    printf '%s\n' 'FAIL: a credential-bearing cutover URL must fail' >&2
+    failures=$((failures + 1))
+elif ! printf '%s\n' "$cutover_error" | grep -q 'cutoverUrl must be a credential-free'; then
+    printf '%s\n' 'FAIL: a credential-bearing cutover URL must fail clearly' >&2
+    failures=$((failures + 1))
+elif printf '%s\n' "$cutover_error" | grep -q 'sentinel'; then
+    printf '%s\n' 'FAIL: a credential-bearing cutover URL leaked into the error' >&2
+    failures=$((failures + 1))
+fi
+if unset_cutover=$(helm template test deploy/helm/turmeric -f deploy/helm/turmeric/values-example.yaml --set turmeric.nats.cutover= 2>&1); then
+    printf '%s\n' 'FAIL: rendering without turmeric.nats.cutover must fail' >&2
+    failures=$((failures + 1))
+elif ! printf '%s\n' "$unset_cutover" | grep -q 'turmeric.nats.cutover must be in-chart or external'; then
+    printf '%s\n' 'FAIL: a missing cutover must name the two choices' >&2
+    failures=$((failures + 1))
+fi
+if external_without_url=$(helm template test deploy/helm/turmeric -f deploy/helm/turmeric/values-example.yaml --set-string turmeric.nats.cutover=external 2>&1); then
+    printf '%s\n' 'FAIL: an external cutover without cutoverUrl must fail' >&2
+    failures=$((failures + 1))
+elif ! printf '%s\n' "$external_without_url" | grep -q 'cutoverUrl is required when turmeric.nats.cutover is external'; then
+    printf '%s\n' 'FAIL: an external cutover must name the missing URL' >&2
+    failures=$((failures + 1))
+fi
+if stray_url=$(helm template test deploy/helm/turmeric -f deploy/helm/turmeric/values-example.yaml --set-string "turmeric.nats.cutoverUrl=$cutover_nats" 2>&1); then
+    printf '%s\n' 'FAIL: cutoverUrl without an external cutover must fail' >&2
+    failures=$((failures + 1))
+elif ! printf '%s\n' "$stray_url" | grep -q 'cutoverUrl is only used when turmeric.nats.cutover is external'; then
+    printf '%s\n' 'FAIL: a stray cutoverUrl must name the external requirement' >&2
+    failures=$((failures + 1))
+fi
+# The chart has no value that carries a NATS URL: the supported path is an
+# external Secret. Render a sentinel Secret plus the chart's Secret references,
+# then prove the credential values reach only the Secret and never either
+# ConfigMap.
+sentinel_chart=$(mktemp -d)
+trap 'rm -rf "$sentinel_chart"' EXIT
+mkdir -p "$sentinel_chart/templates"
+cat >"$sentinel_chart/Chart.yaml" <<'EOF'
+apiVersion: v2
+name: sentinel-secret
+version: 0.0.0
+EOF
+cat >"$sentinel_chart/templates/secret.yaml" <<'EOF'
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ required "name is required" .Values.name }}
+stringData:
+  sentinel-ingest-credential: {{ required "ingest is required" .Values.ingest | quote }}
+  sentinel-worker-credential: {{ required "worker is required" .Values.worker | quote }}
+  sentinel-api-credential: {{ required "api is required" .Values.api | quote }}
+EOF
+sentinel_ingest='nats://sentinel-ingest-user:sentinel-ingest-password@nats.example.test:4222'
+sentinel_worker='nats://sentinel-worker-user:sentinel-worker-password@nats.example.test:4222'
+sentinel_api='nats://sentinel-api-user:sentinel-api-password@nats.example.test:4222'
+if ! sentinel_secret=$(helm template sentinel "$sentinel_chart" \
+    --set-string name=sentinel-nats-credentials \
+    --set-string "ingest=$sentinel_ingest" \
+    --set-string "worker=$sentinel_worker" \
+    --set-string "api=$sentinel_api"); then
+    printf '%s\n' 'FAIL: rendering the sentinel NATS Secret' >&2
+    failures=$((failures + 1))
+elif ! printf '%s\n' "$sentinel_secret" | grep -q 'sentinel-ingest-password'; then
+    printf '%s\n' 'FAIL: the sentinel Secret must contain the credential values' >&2
+    failures=$((failures + 1))
+fi
+if ! sentinel_config=$(helm template test deploy/helm/turmeric -f deploy/helm/turmeric/values-example.yaml \
+    --set-string turmeric.nats.existingSecret=sentinel-nats-credentials \
+    --set-string turmeric.nats.keys.ingest=sentinel-ingest-credential \
+    --set-string turmeric.nats.keys.worker=sentinel-worker-credential \
+    --set-string turmeric.nats.keys.api=sentinel-api-credential \
+    --show-only templates/configmap.yaml); then
+    printf '%s\n' 'FAIL: rendering sentinel NATS Secret references' >&2
+    failures=$((failures + 1))
+elif printf '%s\n' "$sentinel_config" | grep -q 'sentinel-'; then
+    printf '%s\n' 'FAIL: a ConfigMap contains sentinel NATS credentials or references' >&2
+    failures=$((failures + 1))
+fi
+if ! sentinel_deploy=$(helm template test deploy/helm/turmeric -f deploy/helm/turmeric/values-example.yaml \
+    --set-string turmeric.nats.existingSecret=sentinel-nats-credentials \
+    --set-string turmeric.nats.keys.ingest=sentinel-ingest-credential \
+    --set-string turmeric.nats.keys.worker=sentinel-worker-credential \
+    --set-string turmeric.nats.keys.api=sentinel-api-credential \
+    --show-only templates/deployments.yaml); then
+    printf '%s\n' 'FAIL: rendering sentinel NATS Secret references' >&2
+    failures=$((failures + 1))
+else
+    if [ "$(printf '%s\n' "$sentinel_deploy" | grep -c 'name: "sentinel-nats-credentials"')" -ne 3 ]; then
+        printf '%s\n' 'FAIL: ingest, worker and api must reference the sentinel NATS Secret' >&2
+        failures=$((failures + 1))
+    fi
+    for key in sentinel-ingest-credential sentinel-worker-credential sentinel-api-credential; do
+        if ! printf '%s\n' "$sentinel_deploy" | grep -q "key: \"$key\""; then
+            printf '%s\n' "FAIL: missing sentinel NATS key $key" >&2
+            failures=$((failures + 1))
+        fi
+    done
+fi
 if [ "$failures" -ne 0 ]; then
     exit 1
 fi
