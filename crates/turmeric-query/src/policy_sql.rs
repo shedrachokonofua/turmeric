@@ -43,6 +43,7 @@ pub fn predicate_on(
     filter: &PropertyFilter,
     source: crate::insight::FilterSource,
     stored: bool,
+    bind: &mut dyn FnMut(Parameter) -> String,
 ) -> Result<String, InsightError> {
     let logical = key;
     let key = bind(Parameter::String(key.to_owned()));

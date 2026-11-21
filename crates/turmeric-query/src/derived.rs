@@ -251,6 +251,7 @@ pub(super) fn matcher_predicate(
     name: &str,
     definitions: &Definitions,
     identity: &str,
+    leaf: &crate::ReadLeaf,
     parameters: &mut Vec<(String, Parameter)>,
 ) -> Result<String, InsightError> {
     let definition =
@@ -263,7 +264,7 @@ pub(super) fn matcher_predicate(
     let mut matchers = Vec::with_capacity(definition.matchers.len());
     for matcher in &definition.matchers {
         let event = bind(parameters, Parameter::String(matcher.event.clone()));
-        let filters = predicates(&matcher.filters, identity, None, parameters)?;
+        let filters = predicates(&matcher.filters, identity, None, leaf, parameters)?;
         matchers.push(format!("(event = {event}{filters})"));
     }
     Ok(format!("({})", matchers.join(" OR ")))

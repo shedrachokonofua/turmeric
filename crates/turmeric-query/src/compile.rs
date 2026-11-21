@@ -1397,11 +1397,12 @@ fn compile_trends(
     let estimate = crate::SamplingEstimate::from_request(insight.sampling.as_ref());
     bind_sampling(&mut parameters, insight.sampling.as_ref());
     let sampled = estimate.is_some();
-    let source = plan.source(&identity, &mut parameters, insight.sampling.as_ref())?;
+    let source = plan.source(&identity, &mut parameters, insight.sampling.as_ref(), &context.leaf)?;
     let filters = predicates(
         &insight.filters,
         &identity,
         insight.sampling.as_ref(),
+        &context.leaf,
         &mut parameters,
     )?;
     let mut queries = Vec::with_capacity(trends.series.len() * windows.len());
@@ -1473,7 +1474,7 @@ fn compile_trends(
                 aggregation
             };
         let event_predicate = if is_virtual {
-            derived::matcher_predicate(name, definitions, &identity, &mut parameters)?
+            derived::matcher_predicate(name, definitions, &identity, &context.leaf, &mut parameters)?
         } else {
             parameters.push((format!("event_{index}"), Parameter::String(name.clone())));
             format!("event = {{event_{index}:String}}")

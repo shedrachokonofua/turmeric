@@ -348,6 +348,7 @@ fn actor_query(
     event: &RetentionEvent,
     definitions: &Definitions,
     identity: &str,
+    leaf: &crate::ReadLeaf,
     parameters: &mut Vec<(String, Parameter)>,
 ) -> Result<ActorQuery, InsightError> {
     match event {
@@ -359,7 +360,7 @@ fn actor_query(
         }
         RetentionEvent::VirtualEvent { name } | RetentionEvent::Action { name } => {
             Ok(ActorQuery {
-                predicate: derived::matcher_predicate(name, definitions, identity, parameters)?,
+                predicate: derived::matcher_predicate(name, definitions, identity, leaf, parameters)?,
             })
         }
     }
@@ -511,11 +512,12 @@ fn compile_retention(
     bind_sampling(&mut parameters, insight.sampling.as_ref());
     let DateWindows { since, until, .. } =
         date_windows(&insight.date_range, now, false, &mut parameters)?;
-    let start = actor_query(&retention.start, definitions, &identity, &mut parameters)?;
+    let start = actor_query(&retention.start, definitions, &identity, &context.leaf, &mut parameters)?;
     let returning = actor_query(
         &retention.returning,
         definitions,
         &identity,
+        &context.leaf,
         &mut parameters,
     )?;
     let filters = predicates(&insight.filters, &identity, insight.sampling.as_ref(), &context.leaf, &mut parameters)?;
@@ -565,7 +567,7 @@ fn compile_stickiness(
     bind_sampling(&mut parameters, insight.sampling.as_ref());
     let DateWindows { since, until, .. } =
         date_windows(&insight.date_range, now, false, &mut parameters)?;
-    let event = actor_query(&stickiness.event, definitions, &identity, &mut parameters)?;
+    let event = actor_query(&stickiness.event, definitions, &identity, &context.leaf, &mut parameters)?;
     let filters = predicates(&insight.filters, &identity, insight.sampling.as_ref(), &context.leaf, &mut parameters)?;
     let source = plan.source(&identity, &mut parameters, insight.sampling.as_ref(), &context.leaf)?;
     let unit = CalendarUnit::from(insight.interval);
@@ -607,7 +609,7 @@ fn compile_lifecycle(
     bind_sampling(&mut parameters, insight.sampling.as_ref());
     let DateWindows { since, until, .. } =
         date_windows(&insight.date_range, now, false, &mut parameters)?;
-    let event = actor_query(&lifecycle.event, definitions, &identity, &mut parameters)?;
+    let event = actor_query(&lifecycle.event, definitions, &identity, &context.leaf, &mut parameters)?;
     let filters = predicates(&insight.filters, &identity, insight.sampling.as_ref(), &context.leaf, &mut parameters)?;
     let source = plan.source(&identity, &mut parameters, insight.sampling.as_ref(), &context.leaf)?;
     let unit = CalendarUnit::from(insight.interval);
