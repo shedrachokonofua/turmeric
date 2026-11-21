@@ -1537,15 +1537,17 @@ async fn a_surface_the_manifest_cannot_carry_is_dropped() {
         project: project.clone(),
         surfaces: published.clone(),
     };
-    // One byte of headroom: the replacement entry cannot fit, which is the
-    // refusal under test.
+    // One byte of headroom, as trailing whitespace so the document still
+    // parses: the replacement entry cannot fit, which is the refusal under
+    // test.
     let bytes = std::fs::read(&manifest).expect("manifest bytes");
-    std::fs::write(&manifest, {
-        let mut padded = bytes;
-        padded.resize(MAX_MANIFEST_BYTES - 1, b' ');
-        padded
-    })
-    .unwrap();
+    let mut padded = bytes;
+    if padded.last() == Some(&b'\n') {
+        padded.pop();
+    }
+    padded.resize(MAX_MANIFEST_BYTES - 1, b' ');
+    padded.push(b'\n');
+    std::fs::write(&manifest, padded).unwrap();
     let member_b = control
         .add_member(
             org.id,
