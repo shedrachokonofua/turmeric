@@ -306,8 +306,14 @@ even when the gate is full, and never occupies a permit. A ninth otherwise-valid
 batch is answered `503 unavailable` immediately: its body is not read or
 decompressed, no quota settings or evidence read runs, and nothing is published.
 There is no queue of buffered bodies waiting for a permit.
+A permit is released when its request completes, is rejected or is cancelled,
+and a holder that stalls in its body read is released by the existing
+`[ingest] body_timeout_ms` cap (10 s by default, `408 body_timeout`).
 This bounds concurrent batch lifecycles, not
-process RSS, CPU rate or per-tenant fairness. `POST /_turmeric/r` is outside
+process RSS, CPU rate or per-tenant fairness: eight concurrent authenticated
+clients that withhold their bodies occupy every permit on that replica until
+that timeout, and repeating them keeps every other project's batch shed for as
+long as they continue. `POST /_turmeric/r` is outside
 this batch-only gate and is not bounded by it.
 
 Warning infrastructure is independent of quota evaluation. `turmeric-ingest::warnings`
