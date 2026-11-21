@@ -1145,8 +1145,10 @@ async fn staged_withdrawal_replaces_a_surface_at_the_ceiling() {
         "the withdrawal deleted no native database"
     );
 
-    // The retry deletes the withdrawn surface and frees its slot.
-    succeeded(&cli(
+    // The retry still provisions before it prunes, and member 0's
+    // replacement cannot fit until the prune frees the prior slot, so the
+    // run reports that refusal and frees the slot in the same invocation.
+    let freed = cli(
         &config.0,
         &[
             "bootstrap",
@@ -1157,7 +1159,11 @@ async fn staged_withdrawal_replaces_a_surface_at_the_ceiling() {
             manifest.to_str().unwrap(),
             "--prune",
         ],
-    ));
+    );
+    assert!(
+        !freed.status.success(),
+        "the retrying run still cannot provision into the held slot"
+    );
     assert!(
         ReaderManifest::load(&manifest)
             .expect("pruned document")
@@ -1357,6 +1363,18 @@ async fn prune_refuses_a_surface_the_published_document_still_carries() {
     let published = document_surfaces(&manifest, &ch);
     assert_eq!(published.len(), 1);
     let surface = published[0].user.clone();
+
+    // The surface must be one the provisioner no longer builds before the
+    // withdrawal will retire it, so the policy moves to another environment.
+    control
+        .update_access_policy(
+            project.id,
+            policy.id,
+            policy_value("env1", &[], &["events.release"]),
+            &Actor::Platform,
+        )
+        .await
+        .expect("revise the policy");
 
     // Withdraw with an interrupted prune: the surface is retired and
     // unpublished, and its native objects are still there.
