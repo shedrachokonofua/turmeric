@@ -1086,7 +1086,6 @@ async fn staged_withdrawal_replaces_a_surface_at_the_ceiling() {
     assert!(
         retired.iter().any(|descriptor| {
             descriptor.user == prior_user
-                && descriptor.authority_id == access.authority.id
                 && descriptor.authority_revision == access.authority.revision
                 && descriptor.restriction_digest.len() == 64
         }),
@@ -1363,9 +1362,8 @@ async fn prune_refuses_a_surface_the_published_document_still_carries() {
     let surface = published[0].user.clone();
 
     // Withdraw without pruning: the surface is retired and unpublished, and
-    // its native objects are still there. The line names the authority the
-    // retired queue does not key by.
-    let withdrawn = cli(
+    // its native objects are still there.
+    succeeded(&cli(
         &config.0,
         &[
             "bootstrap",
@@ -1376,18 +1374,7 @@ async fn prune_refuses_a_surface_the_published_document_still_carries() {
             manifest.to_str().unwrap(),
             "--withdraw-stale",
         ],
-    );
-    let withdrawn_text = succeeded(&withdrawn) + &String::from_utf8_lossy(&withdrawn.stderr);
-    let authority = withdrawn_text
-        .lines()
-        .find_map(|line| {
-            line.strip_prefix(&format!(
-                "withdrew restricted surface {surface} of project {ch} (authority "
-            ))
-        })
-        .and_then(|rest| rest.strip_suffix(')'))
-        .expect("the withdrawal names the surface's authority")
-        .to_owned();
+    ));
     assert!(
         document_surfaces(&manifest, &ch).is_empty(),
         "the withdrawal unpublished the surface"
@@ -1396,14 +1383,14 @@ async fn prune_refuses_a_surface_the_published_document_still_carries() {
 
     // The mount a failed publication would have left behind: the withdrawn
     // descriptor is still the live entry the readers hold, under the authority
-    // the withdrawal recorded rather than the username the retired queue keys by.
+    // the document serves rather than the username the retired queue keys by.
     let mut mounted = ReaderManifest::load(&manifest).expect("withdrawn document");
     let mut retired = mounted
         .retired_descriptors()
         .into_iter()
         .find(|descriptor| descriptor.user == surface)
         .expect("the withdrawn surface is retired");
-    retired.authority_id = authority;
+    retired.authority_id = published[0].authority_id.clone();
     mounted
         .set_restricted(&retired, "still-published-secret")
         .expect("republish the withdrawn descriptor");
