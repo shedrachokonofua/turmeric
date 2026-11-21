@@ -265,9 +265,26 @@ async fn ingest_inner(
     let country = header_text_named(&request, "cf-ipcountry");
     let received_at = chrono::Utc::now();
     let gzipped = query.c.as_deref() == Some("gzip");
-    // Authentication ran first. This permit covers the body read, the owned
-    // validated payload, admission, publication and warning publication.
-    // Dropping the future on cancellation drops the permit too.
+    let origin_text = origin
+        .as_ref()
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    // The project allowlist is decided before the gate, so an origin the
+    // project no longer serves is 403 even while the gate is full and never
+    // holds a permit through a stalled body. Token and MAC errors already
+    // returned from project_state, ahead of this decision.
+    if let Err(rejection) = pipeline::authenticate(
+        &resolved.project,
+        &*resolved.keys,
+        query.t.as_deref().unwrap_or_default(),
+        origin_text,
+        received_at.timestamp(),
+    ) {
+        return reject(state, origins, origin.as_ref(), rejection);
+    }
+    // This permit covers the body read, the owned validated payload,
+    // admission, publication and warning publication. Dropping the future on
+    // cancellation drops the permit too.
     let Some(_lifecycle) = state.batch_gate.try_acquire() else {
         return finish(
             state,
@@ -281,12 +298,7 @@ async fn ingest_inner(
         Ok(bytes) => bytes,
         Err(status) => return finish(state, origins, origin.as_ref(), status),
     };
-
     let token = query.t.as_deref().unwrap_or_default();
-    let origin_text = origin
-        .as_ref()
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or_default();
     let facts = RequestFacts {
         user_agent: user_agent.as_deref(),
         country: country.as_deref(),

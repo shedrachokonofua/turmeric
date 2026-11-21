@@ -594,17 +594,42 @@ async fn cancelling_a_prepared_batch_releases_its_permit() {
     };
     let token = token();
     let app = router(state.clone());
-    let request = counted_post(
-        &token,
+    let polled = Arc::new(Semaphore::new(0));
+    let mut held = Vec::new();
+    for index in 0..MAX_IN_FLIGHT_BATCHES - 1 {
+        let app = app.clone();
+        let token = token.clone();
+        let request = counted_post(
+            &token,
+            false,
+            empty_batch(&format!("gate-cancel-held-{index}")).into_bytes(),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::clone(&polled),
+        );
+        held.push(tokio::spawn(async move {
+            app.oneshot(request).await.expect("responds").status()
+        }));
+    }
+    let cancelled_app = app.clone();
+    let cancelled_token = token.clone();
+    let cancelled = counted_post(
+        &cancelled_token,
         false,
         empty_batch("gate-cancelled").into_bytes(),
         Arc::new(AtomicUsize::new(0)),
-        Arc::new(Semaphore::new(0)),
+        Arc::clone(&polled),
     );
-    let task = tokio::spawn(async move { app.oneshot(request).await.expect("responds").status() });
+    let task = tokio::spawn(async move {
+        cancelled_app
+            .oneshot(cancelled)
+            .await
+            .expect("responds")
+            .status()
+    });
+    wait_for_polls(&polled, MAX_IN_FLIGHT_BATCHES).await;
     tokio::time::timeout(Duration::from_secs(10), source.entered.notified())
         .await
-        .expect("the request reaches quota preparation");
+        .expect("the cancelled request reaches quota preparation");
     task.abort();
     assert!(
         tokio::time::timeout(Duration::from_secs(10), task)
@@ -614,16 +639,38 @@ async fn cancelling_a_prepared_batch_releases_its_permit() {
             .is_cancelled()
     );
 
-    source.release.add_permits(MAX_IN_FLIGHT_BATCHES * 2);
-    let response = router(state)
-        .oneshot(post_with(
-            Some(ORIGIN),
-            &empty_batch("gate-after-cancel"),
-            &token,
-        ))
+    // One replacement while the other seven are still held. If the cancelled
+    // request kept its permit, this would be shed.
+    let replacement_app = app.clone();
+    let replacement_token = token.clone();
+    let replacement = tokio::spawn(async move {
+        replacement_app
+            .oneshot(post_with(
+                Some(ORIGIN),
+                &empty_batch("gate-after-cancel"),
+                &replacement_token,
+            ))
+            .await
+            .expect("responds")
+            .status()
+    });
+    tokio::time::timeout(Duration::from_secs(10), source.entered.notified())
         .await
-        .expect("responds");
-    assert_eq!(response.status(), StatusCode::OK);
+        .expect("the replacement reaches quota preparation");
+
+    source.release.add_permits(MAX_IN_FLIGHT_BATCHES * 2);
+    let status = tokio::time::timeout(Duration::from_secs(10), replacement)
+        .await
+        .expect("the replacement finishes")
+        .expect("the replacement does not panic");
+    assert_eq!(status, StatusCode::OK);
+    for task in held {
+        let status = tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("a held request finishes")
+            .expect("a held request does not panic");
+        assert_eq!(status, StatusCode::OK);
+    }
 }
 
 async fn eight_failures_then_recover(
@@ -700,4 +747,112 @@ async fn rejection_paths_return_their_permits() {
         &token,
     )
     .await;
+}
+
+/// A valid token for an origin the project no longer allows is 403, even
+/// while every permit is held, and its body is never read.
+#[tokio::test]
+async fn a_removed_origin_is_403_while_the_gate_is_full() {
+    let Some(base) = state().await else {
+        return;
+    };
+    let Some((projects, ch_project)) = test_support::projects(ORIGIN, KEY).await else {
+        return;
+    };
+    let mut state = base;
+    state.projects = Arc::new(turmeric_control::ProjectCache::with_ttl(
+        projects.control(),
+        Duration::from_millis(50),
+    ));
+    let source = BlockingSource::new();
+    let clock: Arc<dyn Clock> = Arc::new(UtcClock);
+    let evaluator = Arc::new(Evaluator::new(Arc::new(source.clone()), clock.clone()));
+    let retention = Arc::new(Retention::new(1 << 20, Metrics::in_memory()));
+    state.quota = Arc::new(Adapter::new(evaluator, clock, retention));
+    let now = chrono::Utc::now().timestamp();
+    let token = turmeric_token::mint(
+        &turmeric_token::Claims {
+            kid: "k1".into(),
+            project: ch_project.clone(),
+            origin: ORIGIN.into(),
+            session_id: "s1".into(),
+            user: None,
+            iat: now,
+            exp: now + 3600,
+        },
+        KEY,
+    );
+    let app = router(state.clone());
+    let warm = app
+        .clone()
+        .oneshot(post_with(Some(ORIGIN), &empty_batch("gate-warm"), &token))
+        .await
+        .expect("responds");
+    assert_eq!(warm.status(), StatusCode::OK);
+    source.release.add_permits(1);
+
+    let control = state.projects.control();
+    let project = control
+        .all_projects()
+        .await
+        .expect("project list")
+        .into_iter()
+        .find(|project| project.ch_project_id == ch_project)
+        .expect("project row");
+    control
+        .patch_project(
+            project.id,
+            turmeric_control::ProjectPatch {
+                origins: Some(vec!["https://moved.test".into()]),
+                ..Default::default()
+            },
+            &turmeric_control::Actor::Platform,
+        )
+        .await
+        .expect("origin replacement");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let polled = Arc::new(Semaphore::new(0));
+    let mut held = Vec::new();
+    for index in 0..MAX_IN_FLIGHT_BATCHES {
+        let app = app.clone();
+        let request = counted_post(
+            &token,
+            false,
+            empty_batch(&format!("gate-origin-held-{index}")).into_bytes(),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::clone(&polled),
+        );
+        held.push(tokio::spawn(async move {
+            app.oneshot(request).await.expect("responds").status()
+        }));
+    }
+    wait_for_polls(&polled, MAX_IN_FLIGHT_BATCHES).await;
+
+    let denied_polls = Arc::new(AtomicUsize::new(0));
+    let denied = counted_post(
+        &token,
+        false,
+        empty_batch("gate-origin-denied").into_bytes(),
+        Arc::clone(&denied_polls),
+        Arc::new(Semaphore::new(0)),
+    );
+    let response = app.clone().oneshot(denied).await.expect("responds");
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(denied_polls.load(Ordering::SeqCst), 0);
+    assert!(
+        response
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .is_none()
+    );
+
+    source.release.add_permits(MAX_IN_FLIGHT_BATCHES * 2);
+    for task in held {
+        let status = tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("a held request finishes")
+            .expect("a held request does not panic");
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
 }

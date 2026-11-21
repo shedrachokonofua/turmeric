@@ -297,7 +297,8 @@ a deployment cannot configure a static project, signing key or origin list.
 The batch route admits at most **eight in-flight request lifecycles** in one
 ingest process, so each replica has its own gate. The gate is process-wide and
 fixed, not a configuration value.
-It is acquired after the token, MAC and origin checks and before the request
+It is acquired after the token, MAC and project origin-allowlist checks and
+before the request
 body is read; its RAII permit is held until the body, validated/prepared owned
 payload, publication and warning processing are complete or the request is
 cancelled. A ninth authenticated batch is answered `503 unavailable`
