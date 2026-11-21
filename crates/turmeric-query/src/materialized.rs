@@ -133,32 +133,44 @@ mod tests {
     #[test]
     fn string_extraction_keeps_json_for_every_other_read() {
         assert_eq!(
-            string_expr("properties", "$host", "{p1:String}", EVENT),
+            string_expr("properties", "$host", "{p1:String}", EVENT, true),
             "prop_host"
         );
         assert_eq!(
-            string_expr("properties", "email", "{p1:String}", EVENT),
+            string_expr("properties", "email", "{p1:String}", EVENT, true),
             "JSONExtractString(properties, {p1:String})"
         );
         assert_eq!(
-            string_expr("properties", "$host", "{p1:String}", FilterSource::Person),
+            string_expr("properties", "$host", "{p1:String}", FilterSource::Person, true),
             "JSONExtractString(properties, {p1:String})"
         );
         assert_eq!(
-            string_expr("derived_properties", "$host", "{p1:String}", EVENT),
+            string_expr("derived_properties", "$host", "{p1:String}", EVENT, true),
             "JSONExtractString(derived_properties, {p1:String})"
         );
         assert_eq!(
-            present_raw_expr("properties", "$pathname", "{p1:String}", EVENT),
+            present_raw_expr("properties", "$pathname", "{p1:String}", EVENT, true),
             "if(JSONType(properties, {p1:String}) = 'String', replaceAll(toJSONString(prop_pathname), '\\\\/', '/'), JSONExtractRaw(properties, {p1:String}))"
         );
         assert_eq!(
-            present_raw_expr("properties", "n", "{p1:String}", EVENT),
+            present_raw_expr("properties", "n", "{p1:String}", EVENT, true),
             "JSONExtractRaw(properties, {p1:String})"
         );
         assert_eq!(
-            present_raw_expr("person_properties", "$pathname", "{p1:String}", EVENT),
+            present_raw_expr("person_properties", "$pathname", "{p1:String}", EVENT, true),
             "JSONExtractRaw(person_properties, {p1:String})"
+        );
+    }
+
+    #[test]
+    fn a_leaf_without_stored_copies_never_names_them() {
+        assert_eq!(
+            string_expr("properties", "$host", "{p1:String}", EVENT, false),
+            "JSONExtractString(properties, {p1:String})"
+        );
+        assert_eq!(
+            present_raw_expr("properties", "$pathname", "{p1:String}", EVENT, false),
+            "JSONExtractRaw(properties, {p1:String})"
         );
     }
 }
