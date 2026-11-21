@@ -47,10 +47,12 @@ pub const MAX_ENDPOINT_PATTERN_HISTORY: usize = 4 * MAX_ENDPOINT_PATTERNS;
 /// regex size cap the cleaning rules use.
 pub const MAX_ENDPOINT_PATTERN_BYTES: usize = 1024;
 
-/// Most bytes a stored `$pathname` may hold. A Paths query fails when any
-/// event in its window carries a longer one, so ingest keeps at most this many
-/// of the redacted pathname and the query guard rejects anything longer that
-/// was stored before the cap. The prefix is what a path matches.
+/// Most bytes a stored `$pathname` or event name may hold. A Paths query fails
+/// when any event in its window carries a longer label, so ingest rejects an
+/// event whose redacted pathname or stored name exceeds this cap instead of
+/// truncating it: a cut label would merge two distinct URLs into one path step
+/// and break exact anchors and equality filters. The query guard rejects
+/// anything longer that was stored before the rule.
 pub const MAX_PATH_LABEL_BYTES: usize = 1024;
 
 /// Durable consumer that writes events into ClickHouse.
