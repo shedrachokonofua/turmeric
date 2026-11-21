@@ -214,6 +214,17 @@ impl RetiredEntry {
         }
     }
 
+    fn from_descriptor(descriptor: &RestrictedDescriptor) -> Self {
+        Self {
+            project_id: descriptor.project_id,
+            user: descriptor.user.clone(),
+            authority_revision: descriptor.authority_revision,
+            restriction_digest: descriptor.restriction_digest.clone(),
+            schema_revision: descriptor.schema_revision,
+            sources: descriptor.sources.clone(),
+        }
+    }
+
     fn descriptor(&self, project: &str, authority_id: &str) -> RestrictedDescriptor {
         RestrictedDescriptor {
             project: project.to_owned(),
@@ -738,10 +749,33 @@ impl ReaderManifest {
         let Some(entries) = self.retired.get_mut(&descriptor.project) else {
             return;
         };
+        // A displaced surface is keyed by its username; one removed with its
+        // authority is keyed by that authority id.
         entries.remove(&descriptor.authority_id);
+        entries.remove(&descriptor.user);
         if entries.is_empty() {
             self.retired.remove(&descriptor.project);
         }
+    }
+
+    /// Records the surface a replacement displaces, so `--prune` can drop it.
+    ///
+    /// A schema-revision change keeps the authority id and gives the
+    /// restriction a new username. The live entry is then overwritten by that
+    /// id, which would lose the old username. The retired queue keeps it under
+    /// the username, the identity prune drops, rather than the authority id it
+    /// shares with the replacement.
+    pub fn retire_displaced(&mut self, descriptor: &RestrictedDescriptor) -> Result<()> {
+        let existing = self.restricted_len() + self.retired_len();
+        let retired = self.retired.entry(descriptor.project.clone()).or_default();
+        if !retired.contains_key(&descriptor.user) && existing >= MAX_RESTRICTED_ENTRIES {
+            return Err(Error::Readers(format!(
+                "reader manifest already has {MAX_RESTRICTED_ENTRIES} restricted and retired \
+                 descriptors"
+            )));
+        }
+        retired.insert(descriptor.user.clone(), RetiredEntry::from_descriptor(descriptor));
+        self.check_total_bound()
     }
 
     /// The nonsecret descriptor bootstrap published for this exact access
@@ -1738,5 +1772,44 @@ mod tests {
         assert_eq!(loaded.project_password("acme-web"), Some("project-secret"));
         assert!(ReaderManifest::load(Path::new("/no/such/readers.json")).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A schema-revision change keeps the authority id and changes the
+    /// username. Publishing the new descriptor must keep the old username in
+    /// the retired queue, keyed so `--prune` can drop that surface.
+    #[test]
+    fn a_revision_bump_retires_the_displaced_surface() {
+        let project_id = Uuid::new_v4();
+        let effective = access(project_id, 3);
+        let mut previous = descriptor(project_id, &effective);
+        previous.schema_revision = crate::RESTRICTED_SCHEMA_REVISION - 1;
+        previous.user = "turmeric_r_previous".into();
+        previous.sources.events = "turmeric_r_previous.events".into();
+        let current = descriptor(project_id, &effective);
+        assert_ne!(previous.user, current.user, "the revision changes the username");
+        assert_eq!(previous.authority_id, current.authority_id);
+
+        let mut manifest = ReaderManifest::empty();
+        manifest
+            .set_restricted(&previous, "old-secret")
+            .unwrap();
+        manifest.retire_displaced(&previous).unwrap();
+        manifest.set_restricted(&current, "new-secret").unwrap();
+
+        let retired = manifest.retired_descriptors();
+        assert!(
+            retired.iter().any(|descriptor| descriptor.user == "turmeric_r_previous"),
+            "the displaced surface stays recorded: {retired:?}"
+        );
+        let live = manifest.restricted_descriptors("acme-web");
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].user, current.user);
+        manifest.forget_retired(&previous);
+        assert!(
+            manifest
+                .retired_descriptors()
+                .iter()
+                .all(|descriptor| descriptor.user != "turmeric_r_previous")
+        );
     }
 }

@@ -39,7 +39,7 @@ const MAX_PATH_LABEL_BYTES: u64 = 256 * 1024;
 /// endpoint pattern) longer than this fails the query, so the chain's work per
 /// row is its expansion bound times this cap, not times an ingested megabyte
 /// string.
-const MAX_CLEANING_INPUT_BYTES: u64 = 1024;
+const MAX_CLEANING_INPUT_BYTES: u64 = turmeric_protocol::MAX_PATH_LABEL_BYTES as u64;
 /// Most steps one session contributes to a path window. The statement's window
 /// stages hold one session partition in memory at a time, and any event sender
 /// can fill a session id of its choosing, so an uncapped session would hold

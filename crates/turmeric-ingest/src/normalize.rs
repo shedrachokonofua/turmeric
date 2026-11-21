@@ -466,9 +466,23 @@ fn script_of(script: LoafScript) -> IngestedLoafScript {
 
 /// Redacts the properties the spec names. Every other property passes through
 /// as sent, so a redaction rule cannot silently drop unrelated data.
+///
+/// `$pathname` is then capped at the path label limit. A Paths query fails
+/// when any event in its window carries a longer one, so an uncapped value
+/// would let one accepted event deny every later Paths result for the project.
+/// The cap is in bytes and keeps the prefix, which is what a path matches.
 fn redact_properties(props: &mut EventProperties) {
     redact_with(&mut props.current_url, redact_url);
     redact_with(&mut props.pathname, redact_url);
+    if let Some(pathname) = props.pathname.as_mut()
+        && pathname.len() > turmeric_protocol::MAX_PATH_LABEL_BYTES
+    {
+        let mut end = turmeric_protocol::MAX_PATH_LABEL_BYTES;
+        while !pathname.is_char_boundary(end) {
+            end -= 1;
+        }
+        pathname.truncate(end);
+    }
     redact_with(&mut props.referrer, redact_url);
     redact_with(&mut props.el_name, redact_text);
     redact_with(&mut props.el_text, redact_text);
@@ -1087,5 +1101,26 @@ mod tests {
         assert!(out.network.records.is_empty());
         assert!(out.errors.records.is_empty());
         assert!(out.vitals.records.is_empty());
+    }
+
+    #[test]
+    fn a_pathname_past_the_label_cap_is_stored_at_the_cap() {
+        let cap = turmeric_protocol::MAX_PATH_LABEL_BYTES;
+        let long = format!("/{}/x", "a".repeat(cap));
+        let event = normalize_one(json!({"$pathname": long}), None, RequestFacts::default());
+        let stored = event.properties["$pathname"].as_str().unwrap();
+        assert_eq!(stored.len(), cap);
+        assert!(stored.starts_with("/aaa"));
+        // A multibyte character straddling the cap is cut on a boundary.
+        let boundary = format!("{}€", "b".repeat(cap - 1));
+        let event = normalize_one(
+            json!({"$pathname": boundary}),
+            None,
+            RequestFacts::default(),
+        );
+        let stored = event.properties["$pathname"].as_str().unwrap();
+        assert!(stored.len() <= cap);
+        assert!(stored.is_char_boundary(stored.len()));
+        assert!(!stored.contains('€'));
     }
 }

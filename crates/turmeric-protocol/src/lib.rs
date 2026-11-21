@@ -33,8 +33,11 @@ pub const MAX_ENDPOINT_PATTERNS: usize = 32;
 /// tombstones. A deleted name keeps one row in the ClickHouse mirror so it
 /// still resolves as deleted; without a history bound an editor could create
 /// and delete distinct names forever while staying under the live cap and grow
-/// that project's `FINAL` mirror read on every Paths submission. Reusing a
-/// live or deleted name updates its row instead of adding one.
+/// that project's `FINAL` mirror read on every Paths submission. The cap
+/// refuses a name the project does not already hold; updating or resurrecting
+/// a stored name stays allowed, which is what an upgrade of a project past the
+/// cap needs. Reusing a live or deleted name updates its row instead of adding
+/// one.
 pub const MAX_ENDPOINT_PATTERN_HISTORY: usize = 4 * MAX_ENDPOINT_PATTERNS;
 
 /// Most bytes one endpoint-pattern name may hold. A saved name is compiled
@@ -43,6 +46,12 @@ pub const MAX_ENDPOINT_PATTERN_HISTORY: usize = 4 * MAX_ENDPOINT_PATTERNS;
 /// process. The escaped form of a name this long stays far under the 1 MiB
 /// regex size cap the cleaning rules use.
 pub const MAX_ENDPOINT_PATTERN_BYTES: usize = 1024;
+
+/// Most bytes a stored `$pathname` may hold. A Paths query fails when any
+/// event in its window carries a longer one, so ingest keeps at most this many
+/// of the redacted pathname and the query guard rejects anything longer that
+/// was stored before the cap. The prefix is what a path matches.
+pub const MAX_PATH_LABEL_BYTES: usize = 1024;
 
 /// Durable consumer that writes events into ClickHouse.
 pub const CONSUMER_CH_WRITER: &str = "ch-writer";

@@ -848,20 +848,16 @@ async fn sync_project(
 
     let mut keep = BTreeSet::new();
     let mut restricted_count = 0usize;
-    // Surfaces the published document holds for an authority this sync no
-    // longer keeps. A schema-revision change gives that restriction a new
-    // username, and the old one is retired at the end of this run, so the
-    // capacity check must not count it or a project at the ceiling cannot
-    // move.
+    // Surfaces the published document holds under a username this sync does
+    // not provision. A schema-revision change keeps the authority id and gives
+    // the restriction a new username, so the selection is by username: the old
+    // surface is retired at the end of this run, and the capacity check must
+    // not count it or a project at the ceiling cannot move. An authority that
+    // is simply gone is retired the same way.
     let retiring = document
         .restricted_descriptors(&project.ch_project_id)
         .into_iter()
-        .filter(|descriptor| {
-            !groups
-                .values()
-                .flatten()
-                .any(|access| access.authority.id == descriptor.authority_id)
-        })
+        .filter(|descriptor| !groups.contains_key(&descriptor.user))
         .map(|descriptor| descriptor.user)
         .collect::<Vec<_>>();
     for (surface, accesses) in groups {
@@ -968,6 +964,19 @@ async fn sync_project(
             }
         };
         for descriptor in &descriptors {
+            // A replacement under the same authority with a different username
+            // displaces the published surface. Record it before the overwrite,
+            // or `--prune` never learns the username it has to drop.
+            if let Some(previous) = document
+                .restricted_descriptors(&project.ch_project_id)
+                .into_iter()
+                .find(|previous| {
+                    previous.authority_id == descriptor.authority_id
+                        && previous.user != descriptor.user
+                })
+            {
+                document.retire_displaced(&previous)?;
+            }
             document.set_restricted(descriptor, &password)?;
             keep.insert(descriptor.authority_id.clone());
             if manifest.is_none()

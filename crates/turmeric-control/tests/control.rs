@@ -430,4 +430,23 @@ async fn endpoint_pattern_history_is_capped_per_project() {
         .put_definition(project, kind, "/history/0", json!({}), rows(), &actor)
         .await
         .unwrap();
+    // A project that stored more names before the cap can still update one.
+    // The row is inserted directly, which is the state an upgrade finds.
+    let legacy = "/history/legacy";
+    sqlx::query(
+        "INSERT INTO definitions (id, project_id, kind, name, definition, version) \
+         VALUES ($1, $2, $3, $4, $5, 1)",
+    )
+    .bind(uuid::Uuid::new_v4())
+    .bind(project)
+    .bind(kind.as_str())
+    .bind(legacy)
+    .bind(json!({}))
+    .execute(control.pool())
+    .await
+    .unwrap();
+    control
+        .put_definition(project, kind, legacy, json!({"kept": true}), rows(), &actor)
+        .await
+        .expect("an existing name past the cap is updated");
 }
