@@ -1399,6 +1399,7 @@ async fn prune_refuses_a_surface_the_published_document_still_carries() {
             "--manifest",
             manifest.to_str().unwrap(),
             "--withdraw-stale",
+            "--prune",
         ],
     ));
     assert!(
