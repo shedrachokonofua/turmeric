@@ -1457,6 +1457,163 @@ async fn prune_refuses_a_surface_the_published_document_still_carries() {
     );
 }
 
+/// A new surface whose publication cannot fit the manifest bound is dropped
+/// again: the run fails naming it, and no native user or database it created
+/// survives outside the document prune reads.
+#[tokio::test]
+async fn a_surface_the_manifest_cannot_carry_is_dropped() {
+    let Some(db_url) = service("TURMERIC_DATABASE_URL") else {
+        return;
+    };
+    let Some(ch_url) = service("TURMERIC_CLICKHOUSE_URL") else {
+        return;
+    };
+    let suffix = &Uuid::new_v4().simple().to_string()[..12];
+    let name = format!("turmeric_sync_{suffix}");
+    let mut connector = connect_options_from_url(&db_url).expect("database url");
+    connector.database("postgres");
+    sqlx::query(&format!("CREATE DATABASE {name}"))
+        .execute(&mut connector)
+        .await
+        .expect("create database");
+    let mut isolated = url::Url::parse(&db_url).expect("database url");
+    isolated.set_path(&name);
+    let db_url = isolated.to_string();
+    let control = Control::connect(&db_url).await.expect("control");
+    control.migrate().await.expect("control migrations");
+    let admin = turmeric_store::client(&ch_url, "default", "");
+    turmeric_store::migrate(&admin, &control)
+        .await
+        .expect("clickhouse schema");
+    let config = config(&db_url, &ch_url);
+    let dir = TempDir(std::env::temp_dir().join(format!("turmeric-room-{suffix}")));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let manifest = dir.0.join("readers.json");
+    let org = control
+        .create_org(&format!("Room {suffix}"), &Actor::Platform)
+        .await
+        .expect("org");
+    let project = control
+        .create_project(org.id, &format!("room-{suffix}"), &Actor::Platform)
+        .await
+        .expect("project");
+    let ch = project.ch_project_id.clone();
+    let member = control
+        .add_member(org.id, &format!("room-{suffix}@example.test"), &Actor::Platform)
+        .await
+        .expect("member");
+    let policy = control
+        .create_access_policy(
+            project.id,
+            &format!("room-{suffix}"),
+            &Restrictions {
+                predicates: vec![is_string(FilterSource::Event, "env", "prod")],
+                ..Restrictions::default()
+            },
+            &Actor::Platform,
+        )
+        .await
+        .expect("policy");
+    control
+        .assign_access_policy(
+            project.id,
+            AccessSubject::Member(member.id),
+            policy.id,
+            &Actor::Platform,
+        )
+        .await
+        .expect("assign");
+    succeeded(&cli(
+        &config.0,
+        &[
+            "bootstrap",
+            "clickhouse-sync",
+            "--project",
+            &ch,
+            "--manifest",
+            manifest.to_str().unwrap(),
+        ],
+    ));
+    let published = document_surfaces(&manifest, &ch);
+    assert_eq!(published.len(), 1);
+    let mut cleanup = LifecycleCleanup {
+        ch_url: ch_url.clone(),
+        project: project.clone(),
+        surfaces: published.clone(),
+    };
+    // One byte of headroom: the replacement entry cannot fit, which is the
+    // refusal under test.
+    let bytes = std::fs::read(&manifest).expect("manifest bytes");
+    std::fs::write(&manifest, {
+        let mut padded = bytes;
+        padded.resize(MAX_MANIFEST_BYTES - 1, b' ');
+        padded
+    })
+    .unwrap();
+    let member_b = control
+        .add_member(
+            org.id,
+            &format!("room-b-{suffix}@example.test"),
+            &Actor::Platform,
+        )
+        .await
+        .expect("second member");
+    let policy_b = control
+        .create_access_policy(
+            project.id,
+            &format!("room-b-{suffix}"),
+            &Restrictions {
+                predicates: vec![is_string(FilterSource::Event, "env", "staging")],
+                ..Restrictions::default()
+            },
+            &Actor::Platform,
+        )
+        .await
+        .expect("second policy");
+    control
+        .assign_access_policy(
+            project.id,
+            AccessSubject::Member(member_b.id),
+            policy_b.id,
+            &Actor::Platform,
+        )
+        .await
+        .expect("assign second");
+    let refused = cli(
+        &config.0,
+        &[
+            "bootstrap",
+            "clickhouse-sync",
+            "--project",
+            &ch,
+            "--manifest",
+            manifest.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        !refused.status.success(),
+        "a surface the manifest cannot carry must fail the run"
+    );
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        stderr.contains("cannot carry surface") && stderr.contains("it was dropped"),
+        "{stderr}"
+    );
+    assert!(
+        user_exists(&admin, &published[0].user).await,
+        "the existing surface was deleted"
+    );
+    let users = admin
+        .query("SELECT count() AS n FROM system.users WHERE startsWith(name, ?)")
+        .bind(format!("turmeric_r_{ch}"))
+        .fetch_one::<Count>()
+        .await
+        .expect("surface users")
+        .n;
+    assert_eq!(users, 1, "the refused surface left a native user behind");
+    cleanup.track(&document_surfaces(&manifest, &ch));
+}
+
 /// `--withdraw-stale` with `--cutover` would publish the empty document a
 /// cutover builds from an unreadable manifest and provision nothing.
 #[test]

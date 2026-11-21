@@ -1022,6 +1022,27 @@ async fn sync_project(
                 Some(credentials) => {
                     let descriptors =
                         ready_restricted_descriptors(admin, project, &surface, &accesses).await?;
+                    // A new surface is native now and only recoverable through
+                    // the document, so the publication must be known to fit
+                    // before anything else depends on it. A refusal here drops
+                    // the surface this run just created; one that cannot be
+                    // dropped fails the run naming it, rather than leaving it
+                    // outside the retirement queue prune reads.
+                    if let Err(error) = document.ensure_room_for_restricted(&descriptors) {
+                        if let Err(dropped) =
+                            turmeric_chaccess::deprovision_restricted(admin, project, &descriptors)
+                                .await
+                        {
+                            return Err(dropped).with_context(|| {
+                                format!(
+                                    "the manifest cannot carry surface {surface}, and dropping it failed: {error}"
+                                )
+                            });
+                        }
+                        return Err(error).with_context(|| {
+                            format!("the manifest cannot carry surface {surface}; it was dropped")
+                        });
+                    }
                     (descriptors, credentials.password.clone(), Some(credentials))
                 }
                 None => {

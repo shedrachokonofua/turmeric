@@ -128,31 +128,35 @@ The mounted document is one Secret and a reader accepts only its own
 revision at the same time. Restricted reads fail closed through the transition
 by design; do not expect a rolling Deployment to keep them available.
 
-1. Drain. Scale every API and runner replica that mounts the Secret to zero
-   and confirm no restricted read is still in flight:
+1. Drain. The runner is embedded in the API Deployment; this chart creates no
+   runner Deployment. Scale every API replica that mounts the Secret to zero
+   and wait until its pods are gone, not merely until the replica counters
+   read zero: a terminating API pod keeps serving the read it already started.
 
    ```sh
    kubectl scale deployment/<release>-turmeric-api --replicas=0
-   kubectl scale deployment/<release>-turmeric-runner --replicas=0
    kubectl rollout status deployment/<release>-turmeric-api
-   kubectl rollout status deployment/<release>-turmeric-runner
+   kubectl wait --for=delete pod \
+     -l app.kubernetes.io/instance=<release>,app.kubernetes.io/component=api
    ```
 
 2. Withdraw. Run
    `turmeric bootstrap clickhouse-sync --withdraw-stale --manifest PATH`.
    It unpublishes the surfaces this provisioner no longer builds and writes
-   that withdrawal; it provisions nothing. Add `--prune` in the same or a
-   later invocation to delete the withdrawn native objects and free their
-   capacity slots.
+   that withdrawal; it provisions nothing and deletes nothing.
 3. Publish the withdrawal. Copy the resulting `PATH` document into the
    aether-owned Secret named by `projectReaders.existingSecret`.
-4. Provision. Run a routine
+4. Prune. Only after the Secret carries the withdrawal, run
+   `turmeric bootstrap clickhouse-sync --prune --manifest PATH`. It deletes
+   the withdrawn native objects and frees their capacity slots. Pruning before
+   the publication would delete a surface the mounted document still serves.
+5. Provision. Run a routine
    `turmeric bootstrap clickhouse-sync --manifest PATH`. It publishes only
    ready descriptors. Confirm the native counts stay within the eight surfaces
    per project and sixty-four overall.
-5. Publish the new document to the same Secret, then resume the replicas.
+6. Publish the new document to the same Secret, then resume the replicas.
    New serving starts only after the native surfaces are ready and the mount
    carries the matching revision.
-6. Verify one restricted read per authority through the mounted credential. A
+7. Verify one restricted read per authority through the mounted credential. A
    failure means the mount and the native revision disagree; do not roll the
    Secret back to a revision whose surfaces were pruned.

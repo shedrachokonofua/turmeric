@@ -1280,10 +1280,13 @@ refusal instead of creating a ninth user. Replacing such a surface is the
 staged cutover: quiesce the readers of the old credential; run
 `clickhouse-sync --withdraw-stale --manifest PATH`, which unpublishes exactly
 the published surfaces this provisioner no longer builds and writes that
-withdrawal, and with `--prune` deletes their native objects in the same
-invocation after publishing, freeing the slots; run a routine sync, which
-provisions the new layout and publishes it; let the API reload, and reads
-resume on the new credential. `--withdraw-stale` provisions nothing and
+withdrawal; publish that document into the aether-owned Secret the readers
+mount, so the withdrawn credential stops being served; then run
+`clickhouse-sync --prune --manifest PATH`, which deletes the withdrawn native
+objects and frees their slots; run a routine sync, which provisions the new
+layout and publishes it; publish that document into the same Secret; let the
+API reload, and reads resume on the new credential. `--prune` never runs
+before the withdrawal is published. `--withdraw-stale` provisions nothing and
 conflicts with `--rotate`; restricted reads of a withdrawn authority fail
 closed between the withdrawal and the replacement run.
 A routine sync that changes nothing does not rewrite
@@ -2243,10 +2246,11 @@ no native surface yet; a native descriptor never weakens or widens it.
   factors must be at most 64, or the insight is refused as `path-expansion`
   before any query runs.
   At query time every Paths statement reads at most 1024 bytes of each event's
-  `$pathname`, not only a pageview's: the page scan reads that path and matches
-  the endpoint patterns against it for every event, then projects the label the
-  window stages keep, so the raw path, the substituted base and the event name
-  never ride a window.
+  `$pathname`, not only a pageview's: the page scan caps the extracted path at
+  that bound and matches the endpoint patterns against the capped prefix for
+  every event, then projects the label the window stages keep, so the raw path,
+  the substituted base and the event name never ride a window and an over-long
+  stored path costs no more matching than a capped one.
   The path is `JSONExtractString` of the bound `$pathname` key, not the stored
   `prop_pathname` column: a restricted reader is granted no `prop_*` alias, so
   the statement never names one, and a surface granted the raw JSON column runs

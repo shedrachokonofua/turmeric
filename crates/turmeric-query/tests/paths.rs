@@ -1739,6 +1739,71 @@ async fn an_over_long_page_label_fails_before_cleaning() {
     );
 }
 
+/// An over-long step beyond the requested window must not fail the query by
+/// collapsing into the carried run before it. The blanked over-long label is
+/// an empty string, the same label a valid empty page path produces and the
+/// same label a cleaning rule can rewrite a carried step into, so the run
+/// boundary is the label's validity flag, not the label text.
+#[tokio::test]
+async fn an_overlong_step_past_the_window_does_not_poison_the_carried_run() {
+    let clickhouse_url = match std::env::var("TURMERIC_CLICKHOUSE_URL") {
+        Ok(value) => value,
+        Err(_) if std::env::var("TURMERIC_REQUIRE_SERVICES").as_deref() == Ok("1") => {
+            panic!("ClickHouse required")
+        }
+        Err(_) => return,
+    };
+    let _services = SERVICES.lock().await;
+    let admin = turmeric_store::client(&clickhouse_url, "default", "");
+    let Some(control) = support::migration_control().await else {
+        return;
+    };
+    turmeric_store::migrate(&admin, &control).await.unwrap();
+    let (a, reader) = provision(&admin, &clickhouse_url, "paths-poison").await;
+    let long = "z".repeat(1025);
+    seed(
+        &admin,
+        &[
+            page(&a, "empty", 1, "/start", 0),
+            page(&a, "empty", 2, "", 10),
+            page(&a, "empty", 3, &long, 20),
+            page(&a, "cleaned", 4, "/start", 0),
+            page(&a, "cleaned", 5, "/x", 10),
+            event(&a, "cleaned", 6, &long, 20, json!({})),
+        ],
+    )
+    .await;
+    let mut empty = forward(url("/start"), 1);
+    let empty_paths = paths_of(
+        &compile_resolved(&reader, &insight(empty.clone(), json!([])), context(&a))
+            .await
+            .unwrap(),
+        &reader,
+    )
+    .await;
+    assert!(
+        empty_paths
+            .nodes
+            .iter()
+            .any(|node| node.label == "/start"),
+        "the empty step past max_steps must not fail the query: {:?}",
+        empty_paths.nodes
+    );
+    empty["cleaning"] = json!([{"pattern": "^/x$", "alias": ""}]);
+    let cleaned = paths_of(
+        &compile_resolved(&reader, &insight(empty, json!([])), context(&a))
+            .await
+            .unwrap(),
+        &reader,
+    )
+    .await;
+    assert!(
+        cleaned.nodes.iter().any(|node| node.label == "/start"),
+        "the cleaned step past max_steps must not fail the query: {:?}",
+        cleaned.nodes
+    );
+}
+
 #[tokio::test]
 async fn a_session_past_the_step_cap_fails_the_query() {
     let clickhouse_url = match std::env::var("TURMERIC_CLICKHOUSE_URL") {
