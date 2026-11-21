@@ -174,6 +174,13 @@ struct Who {
     user: String,
 }
 
+#[derive(Row, Deserialize)]
+struct PolicyDiag {
+    name: String,
+    owners: String,
+    filter: String,
+}
+
 async fn restricted_count(capability: &turmeric_chaccess::ReadCapability, source: &str) -> u64 {
     capability
         .client()
@@ -943,6 +950,33 @@ async fn staged_withdrawal_replaces_a_surface_at_the_ceiling() {
     let capability = factory
         .capability(&project_a, &access, Some(&descriptor))
         .expect("restricted capability");
+    let diag_admin: Count = admin
+        .query("SELECT count() AS n FROM turmeric.events WHERE project_id = ?")
+        .bind(&project_a.ch_project_id)
+        .fetch_one()
+        .await
+        .expect("admin count");
+    eprintln!("DIAG admin rows for project: {}", diag_admin.n);
+    let diag_view: Vec<Doc> = admin
+        .query(&format!("SHOW CREATE VIEW {}", descriptor.sources.events))
+        .fetch_all()
+        .await
+        .expect("view ddl");
+    eprintln!("DIAG view: {}", diag_view[0].properties);
+    let diag_policies: Vec<PolicyDiag> = admin
+        .query(
+            "SELECT name, toString(apply_to_names) AS owners, toString(where_filter) AS filter
+             FROM system.row_policies WHERE database = 'turmeric' AND table = 'events'",
+        )
+        .fetch_all()
+        .await
+        .expect("row policies");
+    for policy in &diag_policies {
+        eprintln!(
+            "DIAG policy {} owners {} filter {}",
+            policy.name, policy.owners, policy.filter
+        );
+    }
     assert_eq!(
         restricted_count(&capability, &descriptor.sources.events).await,
         3
