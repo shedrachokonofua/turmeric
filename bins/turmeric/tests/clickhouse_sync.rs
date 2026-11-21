@@ -1556,7 +1556,9 @@ async fn a_surface_the_manifest_cannot_carry_is_dropped() {
         added += 1;
     }
     assert!(added > 0, "the document accepted no filler");
-    document.write(&manifest).expect("write the filled document");
+    document
+        .write(&manifest)
+        .expect("write the filled document");
     let member_b = control
         .add_member(
             org.id,
