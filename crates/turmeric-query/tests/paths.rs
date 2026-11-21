@@ -453,12 +453,24 @@ fn definition_errors_are_typed() {
         ),
         Err(InsightError::DeletedDefinition { name, .. }) if name == "/old/*"
     ));
-    // A `virtual:` event anchor is reserved, as for series.
+    // `virtual:` is a valid stored event name, so it anchors a path; the
+    // prefix only names a virtual-event definition when the point type says
+    // so, and a path point has no virtual-event variant.
     let reserved = forward(json!({"source": "event", "name": "virtual:saved"}), 2);
-    assert!(matches!(
-        compile(&insight(reserved, json!([])), context("project-a")),
-        Err(InsightError::ReservedEventName { .. })
-    ));
+    assert_eq!(code(reserved), "valid");
+    // A point longer than a stored step label can be matches nothing, so it
+    // is refused rather than compiling an anchor that silently selects no
+    // session.
+    let long = "x".repeat(turmeric_protocol::MAX_PATH_LABEL_BYTES + 1);
+    assert_eq!(
+        code(forward(json!({"source": "event", "name": &long}), 2)),
+        "path-point-label"
+    );
+    assert_eq!(code(forward(url(&long), 2)), "path-point-label");
+    assert_eq!(
+        code(reverse(json!({"source": "event", "name": &long}), 2)),
+        "path-point-label"
+    );
 }
 
 /// Cleaning patterns the validator accepts. Each must compile in ClickHouse's RE2;
@@ -1548,11 +1560,12 @@ async fn an_over_long_page_label_fails_before_cleaning() {
     };
     turmeric_store::migrate(&admin, &control).await.unwrap();
     let (a, reader) = provision(&admin, &clickhouse_url, "paths-long").await;
-    // A `$pathname` past the label cap fails the query on every event, not
-    // only a pageview: the page scan carries the path of every event through
-    // the window sort and runs the endpoint patterns over it, so a long path
-    // on a non-pageview would reach the windows unguarded. An event name past
-    // the cap fails it too, since the name is that step's label verbatim.
+    // A stored label past the cap fails the query only when the requested path
+    // carries that step. Data the path never selects — another session, a step
+    // past `max_steps` — must not make it fail, and the window stages must
+    // never see the raw value: the scan replaces it with an empty label and
+    // keeps the flag, so the failure is the guard's and not a window holding
+    // an unbounded string.
     let mut rows = project_a_base(&a);
     rows.push(event(
         &a,
@@ -1570,55 +1583,95 @@ async fn an_over_long_page_label_fails_before_cleaning() {
     let compiled = compile_resolved(&reader, &input, context(&a))
         .await
         .unwrap();
-    let error = compiled
-        .execute(&reader)
-        .await
-        .expect_err("a long pathname on any event fails the query");
-    assert!(
-        error
-            .to_string()
-            .contains("path label exceeds the 1024-byte limit"),
-        "{error}"
-    );
-    admin
-        .query("ALTER TABLE turmeric.events DELETE WHERE project_id = ? AND session_id = 'click-long' SETTINGS mutations_sync = 1")
-        .bind(&a)
-        .execute()
-        .await
-        .unwrap();
     let bare = compile_resolved(&reader, &bare_input, context(&a))
         .await
         .unwrap();
+    // The long path rides a `$click` in a session the anchor never reaches.
+    assert!(
+        compiled.execute(&reader).await.is_ok(),
+        "a long pathname in a session the path never selects must not fail the query"
+    );
+    // The same path on a step the path does carry fails it, cleaning or not.
     seed(
         &admin,
-        &[event(&a, "name-long", 95, &"n".repeat(1025), 3, json!({}))],
+        &[event(
+            &a,
+            "a1",
+            6,
+            "$click",
+            50,
+            json!({"$pathname": "c".repeat(1025)}),
+        )],
     )
     .await;
     let error = compiled
         .execute(&reader)
         .await
-        .expect_err("an event name past the label limit fails the query");
+        .expect_err("a long pathname on a carried step fails the query");
     assert!(
         error
             .to_string()
-            .contains("an event name exceeds the 1024-byte step label limit"),
+            .contains("a path step label exceeds the 1024-byte limit"),
         "{error}"
     );
     admin
-        .query("ALTER TABLE turmeric.events DELETE WHERE project_id = ? AND session_id = 'name-long' SETTINGS mutations_sync = 1")
+        .query("ALTER TABLE turmeric.events DELETE WHERE project_id = ? AND uuid = '00000000-0000-0000-0000-000000000006' SETTINGS mutations_sync = 1")
         .bind(&a)
         .execute()
         .await
         .unwrap();
-    seed(&admin, &[page(&a, "long", 99, &"a".repeat(1025), 5)]).await;
+    // A long event name in a session the anchor never reaches is ignored.
+    seed(
+        &admin,
+        &[event(&a, "name-long", 95, &"n".repeat(1025), 3, json!({}))],
+    )
+    .await;
+    assert!(
+        bare.execute(&reader).await.is_ok(),
+        "a long event name in a session the path never selects must not fail the query"
+    );
+    // The same name on a step the path carries fails it.
+    seed(
+        &admin,
+        &[event(&a, "a1", 7, &"n".repeat(1025), 60, json!({}))],
+    )
+    .await;
     let error = compiled
         .execute(&reader)
         .await
-        .expect_err("a pageview past the label limit fails the query");
+        .expect_err("an event name past the label limit fails the query when the path carries it");
     assert!(
         error
             .to_string()
-            .contains("path label exceeds the 1024-byte limit"),
+            .contains("a path step label exceeds the 1024-byte limit"),
+        "{error}"
+    );
+    admin
+        .query("ALTER TABLE turmeric.events DELETE WHERE project_id = ? AND uuid = '00000000-0000-0000-0000-000000000007' SETTINGS mutations_sync = 1")
+        .bind(&a)
+        .execute()
+        .await
+        .unwrap();
+    // A step past `max_steps` is never exposed, so its length is irrelevant.
+    seed(&admin, &[page(&a, "a1", 8, &"a".repeat(1025), 70)]).await;
+    let beyond = insight(forward(url("/"), 2), json!([]));
+    assert!(
+        compile_resolved(&reader, &beyond, context(&a))
+            .await
+            .unwrap()
+            .execute(&reader)
+            .await
+            .is_ok(),
+        "a long step past max_steps must not fail the query"
+    );
+    let error = compiled
+        .execute(&reader)
+        .await
+        .expect_err("a pageview past the label limit fails the query when the path carries it");
+    assert!(
+        error
+            .to_string()
+            .contains("a path step label exceeds the 1024-byte limit"),
         "{error}"
     );
     let bare_error = bare
@@ -1628,11 +1681,17 @@ async fn an_over_long_page_label_fails_before_cleaning() {
     assert!(
         bare_error
             .to_string()
-            .contains("path label exceeds the 1024-byte limit"),
+            .contains("a path step label exceeds the 1024-byte limit"),
         "{bare_error}"
     );
+    admin
+        .query("ALTER TABLE turmeric.events DELETE WHERE project_id = ? AND uuid = '00000000-0000-0000-0000-000000000008' SETTINGS mutations_sync = 1")
+        .bind(&a)
+        .execute()
+        .await
+        .unwrap();
     // An endpoint pattern substitutes a short label for a long raw path; the
-    // raw path must still trip the cap.
+    // raw path must still trip the cap when the path carries that step.
     seed_endpoints(
         &admin,
         &[EndpointRow {
@@ -1646,13 +1705,7 @@ async fn an_over_long_page_label_fails_before_cleaning() {
     .await;
     seed(
         &admin,
-        &[page(
-            &a,
-            "bypass",
-            98,
-            &format!("/x/{}", "b".repeat(1022)),
-            6,
-        )],
+        &[page(&a, "a1", 9, &format!("/x/{}", "b".repeat(1022)), 80)],
     )
     .await;
     let error = bare
@@ -1662,7 +1715,7 @@ async fn an_over_long_page_label_fails_before_cleaning() {
     assert!(
         error
             .to_string()
-            .contains("path label exceeds the 1024-byte limit"),
+            .contains("a path step label exceeds the 1024-byte limit"),
         "{error}"
     );
 }

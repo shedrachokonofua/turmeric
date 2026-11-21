@@ -110,6 +110,15 @@ pub enum InsightError {
     /// The cleaning rules together could multiply a page label past the limit.
     #[error("path cleaning rules could expand a label {expansion} times; at most {max} is allowed")]
     PathExpansion { expansion: u64, max: u64 },
+    /// A path point names a value longer than a stored step label can be, so
+    /// no step could ever match it and the anchor would silently select
+    /// nothing.
+    #[error("path {point} value is {found} bytes; a step label is at most {max}")]
+    PathPointLabel {
+        point: &'static str,
+        found: usize,
+        max: usize,
+    },
 }
 
 impl From<serde_json::Error> for InsightError {
@@ -144,6 +153,7 @@ impl InsightError {
             Self::PathRules { .. } => "path-rules",
             Self::SavedPatternLimit { .. } => "saved-pattern-limit",
             Self::PathExpansion { .. } => "path-expansion",
+            Self::PathPointLabel { .. } => "path-point-label",
             Self::PathAliasGroup { .. } => "path-alias-group",
             Self::SamplingFactor { .. } => "sampling-factor",
             Self::TopLimit { .. } => "top-limit",
@@ -185,6 +195,11 @@ impl InsightError {
             }],
             Self::SavedPatternLimit { .. } => vec!["/insight"],
             Self::PathExpansion { .. } => vec!["/insight/cleaning"],
+            Self::PathPointLabel { point, .. } => vec![if *point == "start" {
+                "/insight/start"
+            } else {
+                "/insight/end"
+            }],
             Self::PathAliasGroup { index, .. } => {
                 // The index is carried in the detail; the pointer stays the list.
                 let _ = index;

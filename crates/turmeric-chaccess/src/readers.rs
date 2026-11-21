@@ -574,11 +574,24 @@ impl ReaderManifest {
     /// Checks that publishing all of `descriptors` with one generated
     /// password can still fit the document, without mutating this manifest or
     /// minting a credential. The check is cumulative: several authorities of
-    /// one surface must fit together, not one at a time.
+    /// one surface must fit together, not one at a time. The trial carries
+    /// both sides of a replacement: a live entry for the same project and
+    /// authority whose username differs is retired before the new descriptor
+    /// is set, exactly as `sync_project` publishes it.
     pub fn ensure_room_for_restricted(&self, descriptors: &[RestrictedDescriptor]) -> Result<()> {
         let mut trial = self.duplicate();
         let password = "x".repeat(crate::GENERATED_PASSWORD_BYTES);
         for descriptor in descriptors {
+            if let Some(previous) = trial
+                .restricted_descriptors(&descriptor.project)
+                .into_iter()
+                .find(|previous| {
+                    previous.authority_id == descriptor.authority_id
+                        && previous.user != descriptor.user
+                })
+            {
+                trial.retire_displaced(&previous)?;
+            }
             trial.set_restricted(descriptor, &password)?;
         }
         trial.to_bytes().map(|_| ())
@@ -1656,6 +1669,56 @@ mod tests {
         let effective = access(project_id, 3);
         let descriptor = descriptor(project_id, &effective);
         assert!(byte_full.ensure_room_for_restricted(&[descriptor]).is_err());
+    }
+
+    /// A same-authority replacement publishes the retired entry as well as the
+    /// new one. The preflight must count both: a document where the
+    /// replacement alone still fits, but the replacement plus the retired
+    /// entry does not, has to refuse before any native surface is created.
+    #[test]
+    fn replacement_preflight_counts_the_retired_entry_it_publishes() {
+        let project_id = Uuid::new_v4();
+        let effective = access(project_id, 3);
+        let replacement = descriptor(project_id, &effective);
+        let mut displaced = replacement.clone();
+        displaced.schema_revision = crate::RESTRICTED_SCHEMA_REVISION - 1;
+        displaced.user = "turmeric_r_previous".into();
+        displaced.sources.events = "turmeric_r_previous.events".into();
+        assert_ne!(displaced.user, replacement.user);
+        assert_eq!(displaced.authority_id, replacement.authority_id);
+
+        // The retired entry a replacement adds is small, so project-password
+        // padding (one entry per project) cannot land inside its width. The
+        // digest is serialized verbatim and is not re-checked on the way out,
+        // so lengthening it places the document a few bytes under the limit:
+        // the replacement, which overwrites the displaced entry, still fits,
+        // and the retired copy of that entry pushes it over.
+        let mut manifest = ReaderManifest::empty();
+        manifest
+            .set_restricted(&displaced, "secret")
+            .expect("the displaced entry fits on its own");
+        let room = MAX_MANIFEST_BYTES - manifest.to_bytes().expect("baseline").len();
+        displaced.restriction_digest.push_str(&"ab".repeat(room / 2));
+        let mut manifest = ReaderManifest::empty();
+        manifest
+            .set_restricted(&displaced, "secret")
+            .expect("the padded displaced entry fits");
+        let slack = MAX_MANIFEST_BYTES - manifest.to_bytes().expect("padded").len();
+        assert!(
+            slack < 64,
+            "the padding should leave only a few spare bytes, left {slack}"
+        );
+
+        let mut replacement_only = ReaderManifest::empty();
+        replacement_only
+            .ensure_room_for_restricted(std::slice::from_ref(&replacement))
+            .expect("the replacement alone still fits");
+        let error = manifest
+            .ensure_room_for_restricted(std::slice::from_ref(&replacement))
+            .expect_err("the replacement plus its retired entry does not fit")
+            .to_string();
+        assert!(error.contains("limit"), "{error}");
+        assert!(!error.contains("secret"), "{error}");
     }
 
     #[test]

@@ -116,3 +116,43 @@ kubectl rollout status deployment/<release>-turmeric-worker
 
 Do not scale the worker back up between the commands above: the old revision
 must not write while the hook runs.
+
+### Cutover of an incompatible restricted-reader revision
+
+This chart publishes artifacts only. aether owns the cluster objects and the
+Secret `projectReaders.existingSecret` mounts as the reader document; writing
+the local manifest file does not update that mount.
+
+The mounted document is one Secret and a reader accepts only its own
+`schema_revision`, so old and new API and runner replicas cannot serve one
+revision at the same time. Restricted reads fail closed through the transition
+by design; do not expect a rolling Deployment to keep them available.
+
+1. Drain. Scale every API and runner replica that mounts the Secret to zero
+   and confirm no restricted read is still in flight:
+
+   ```sh
+   kubectl scale deployment/<release>-turmeric-api --replicas=0
+   kubectl scale deployment/<release>-turmeric-runner --replicas=0
+   kubectl rollout status deployment/<release>-turmeric-api
+   kubectl rollout status deployment/<release>-turmeric-runner
+   ```
+
+2. Withdraw. Run
+   `turmeric bootstrap clickhouse-sync --withdraw-stale --manifest PATH`.
+   It unpublishes the surfaces this provisioner no longer builds and writes
+   that withdrawal; it provisions nothing. Add `--prune` in the same or a
+   later invocation to delete the withdrawn native objects and free their
+   capacity slots.
+3. Publish the withdrawal. Copy the resulting `PATH` document into the
+   aether-owned Secret named by `projectReaders.existingSecret`.
+4. Provision. Run a routine
+   `turmeric bootstrap clickhouse-sync --manifest PATH`. It publishes only
+   ready descriptors. Confirm the native counts stay within the eight surfaces
+   per project and sixty-four overall.
+5. Publish the new document to the same Secret, then resume the replicas.
+   New serving starts only after the native surfaces are ready and the mount
+   carries the matching revision.
+6. Verify one restricted read per authority through the mounted credential. A
+   failure means the mount and the native revision disagree; do not roll the
+   Secret back to a revision whose surfaces were pruned.

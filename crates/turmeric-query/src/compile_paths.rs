@@ -516,16 +516,14 @@ fn compile_paths(
     let max = bind(&mut parameters, Parameter::UInt32(paths.max_steps));
     let budget = bind(&mut parameters, Parameter::UInt64(MAX_PATH_LABEL_BYTES));
 
-    // Guarded events of the window, each one a step. A `$pageview` with a
-    // string `$pathname` is that path; every other event, including the SDK's
-    // own `$` events, is its name. A pageview without a path is not a step.
-    // The guard reads the raw base, before any replacement, and fails the
-    // query on a pageview label past the cap, cleaning or not: raw pathnames
-    // reach the window stages as labels too. It lives in the page scan's
-    // WHERE: an unused SELECT column would be eliminated before its throwIf
-    // ran. The step number caps what one session contributes, for the same
-    // reason: the window stages keep a session partition whole.
-    let input_guard = format!(" AND (length(page_path) <= {label_cap} AND length(page_base) <= {label_cap} OR throwIf(length(page_path) > {label_cap} OR length(page_base) > {label_cap}, 'path label exceeds the 1024-byte limit; add filters') = 1) AND (length(event) <= {label_cap} OR throwIf(length(event) > {label_cap}, 'an event name exceeds the 1024-byte step label limit; add filters') = 1)");
+    // A step label is bounded, and the bound is judged per row in the scan, so
+    // no window stage ever holds an unbounded label: an over-long `$pathname`
+    // or event name rides them as an empty label beside its flag. The flag
+    // travels to the row that would expose the label, and only a step the
+    // requested path actually carries fails the query, so stored data an
+    // analysis never selects — another session, a step past `max_steps`, a
+    // session with no anchor — cannot make it fail.
+    let label_ok = format!("if(event = '$pageview', length(page_path) <= {label_cap} AND length(page_base) <= {label_cap}, length(event) <= {label_cap})");
     // A session is one sequence. The sample keeps or drops whole actors, so a
     // session that also holds a dropped actor would lose that actor's steps and
     // the path would close across the gap. The page scan marks the source the
@@ -583,39 +581,43 @@ fn compile_paths(
     // read the same text from either place.
     let pathname_key = bind(&mut parameters, Parameter::String("$pathname".to_owned()));
     let page_path = format!("JSONExtractString(properties, {pathname_key})");
-    let extraction = format!("SELECT session_id, ts, uuid, event, {page_path} AS page_path, {base} AS page_base{decision}{filter_column} FROM {scan} WHERE ts >= {since} AND ts < {until} AND session_id != '' AND (event != '$pageview' OR JSONType(properties, '$pathname') = 'String'){scan_filters}{input_guard}");
-    let ranked = format!("SELECT session_id, ts, uuid, event, page_path, page_base{decision}{filter_projection}, row_number() OVER (PARTITION BY session_id ORDER BY ts, uuid) AS step_seq FROM ({extraction})");
+    // The scan reads the raw values and decides the anchor, the stop and the
+    // label bound there, where the raw text is still present; the projection
+    // above it keeps only what the window stages need, so the raw path, the
+    // substituted base and the event name never ride a window. An over-long
+    // label still decides `anchor_flag` and `stop_flag` from its own value, so
+    // a path that reaches it fails instead of quietly stepping over it.
+    let scanned = format!("SELECT session_id, ts, uuid, event, {page_path} AS page_path, {base} AS page_base, if({anchor}, 1, 0) AS anchor_flag, {stop_flag} AS stop_flag, ({label_ok}) AS label_ok{decision}{filter_column} FROM {scan} WHERE ts >= {since} AND ts < {until} AND session_id != '' AND (event != '$pageview' OR JSONType(properties, '$pathname') = 'String'){scan_filters}");
+    let extraction = format!("SELECT session_id, ts, uuid, anchor_flag, stop_flag, label_ok, if(label_ok, if(event = '$pageview', {label}, event), '') AS step_label{decision}{filter_projection} FROM (\n{scanned}\n)");
+    let ranked = format!("SELECT session_id, ts, uuid, step_label, anchor_flag, stop_flag, label_ok{decision}{filter_projection}, row_number() OVER (PARTITION BY session_id ORDER BY ts, uuid) AS step_seq FROM ({extraction})");
     let cap = format!(" WHERE step_seq <= {steps_cap} OR throwIf(step_seq > {steps_cap}, 'a session has more than 1000 steps in the window; narrow the date range or add filters') = 1");
     let pages = if sampled {
-        format!("SELECT session_id, ts, uuid, event, page_path, page_base{decision} FROM (SELECT {counted}session_id, ts, uuid, event, page_path, page_base, filter_match{decision} FROM ({ranked}){cap}) WHERE session_kept = 1 AND filter_match = 1")
+        format!("SELECT session_id, ts, uuid, step_label, anchor_flag, stop_flag, label_ok{decision} FROM (SELECT {counted}session_id, ts, uuid, step_label, anchor_flag, stop_flag, label_ok, filter_match{decision} FROM ({ranked}){cap}) WHERE session_kept = 1 AND filter_match = 1")
     } else {
-        format!("SELECT session_id, ts, uuid, event, page_path, page_base{decision} FROM ({ranked}){cap}")
+        format!("SELECT session_id, ts, uuid, step_label, anchor_flag, stop_flag, label_ok{decision} FROM ({ranked}){cap}")
     };
-    let steps = format!(
-        "SELECT session_id, ts, uuid, if(event = '$pageview', {label}, event) AS step_label, if({anchor}, 1, 0) AS anchor_flag, {stop_flag} AS stop_flag FROM (\n{pages}\n)"
-    );
     // Consecutive equal labels become one run. `new_run` marks where a run
     // starts, and the running sum numbers the runs from one per session.
     let sequenced = format!(
-        "SELECT session_id, ts, uuid, step_label, anchor_flag, stop_flag, if(seq = 1 OR step_label != previous_label, 1, 0) AS new_run FROM (SELECT session_id, ts, uuid, step_label, anchor_flag, stop_flag, row_number() OVER (PARTITION BY session_id ORDER BY ts, uuid) AS seq, lagInFrame(step_label, 1, '') OVER (PARTITION BY session_id ORDER BY ts, uuid ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS previous_label FROM (\n{steps}\n))"
+        "SELECT session_id, ts, uuid, step_label, anchor_flag, stop_flag, label_ok, if(seq = 1 OR step_label != previous_label, 1, 0) AS new_run FROM (SELECT session_id, ts, uuid, step_label, anchor_flag, stop_flag, label_ok, row_number() OVER (PARTITION BY session_id ORDER BY ts, uuid) AS seq, lagInFrame(step_label, 1, '') OVER (PARTITION BY session_id ORDER BY ts, uuid ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS previous_label FROM (\n{pages}\n))"
     );
     let numbered = format!(
-        "SELECT session_id, step_label, anchor_flag, stop_flag, sum(new_run) OVER (PARTITION BY session_id ORDER BY ts, uuid ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS run FROM (\n{sequenced}\n)"
+        "SELECT session_id, step_label, anchor_flag, stop_flag, label_ok, sum(new_run) OVER (PARTITION BY session_id ORDER BY ts, uuid ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS run FROM (\n{sequenced}\n)"
     );
     let runs = format!(
-        "SELECT session_id, run, any(step_label) AS run_label, max(anchor_flag) AS run_anchor, max(stop_flag) AS run_stop FROM (\n{numbered}\n) GROUP BY session_id, run"
+        "SELECT session_id, run, any(step_label) AS run_label, max(anchor_flag) AS run_anchor, max(stop_flag) AS run_stop, min(label_ok) AS run_label_ok FROM (\n{numbered}\n) GROUP BY session_id, run"
     );
     // The anchor run is the first start match in path direction: the smallest
     // run going forward, the largest going in reverse. Zero means no match.
     let (pick, nearest) = if forward { ("min", ">") } else { ("max", "<") };
     let anchored = format!(
-        "SELECT session_id, run, run_label, run_anchor, run_stop, ifNull({pick}(if(run_anchor = 1, run, NULL)) OVER (PARTITION BY session_id), 0) AS anchor_run FROM (\n{runs}\n)"
+        "SELECT session_id, run, run_label, run_anchor, run_stop, run_label_ok, ifNull({pick}(if(run_anchor = 1, run, NULL)) OVER (PARTITION BY session_id), 0) AS anchor_run FROM (\n{runs}\n)"
     );
     // The stop run is the nearest stop match past the anchor in path direction,
     // or zero when there is none.
     let bounded = if has_stop {
         format!(
-            "SELECT session_id, run, run_label, run_anchor, run_stop, anchor_run, ifNull({pick}(if(run_stop = 1 AND run {nearest} anchor_run, run, NULL)) OVER (PARTITION BY session_id), 0) AS stop_run FROM (\n{anchored}\n)"
+            "SELECT session_id, run, run_label, run_anchor, run_stop, run_label_ok, anchor_run, ifNull({pick}(if(run_stop = 1 AND run {nearest} anchor_run, run, NULL)) OVER (PARTITION BY session_id), 0) AS stop_run FROM (\n{anchored}\n)"
         )
     } else {
         anchored
@@ -635,19 +637,22 @@ fn compile_paths(
         (false, false) => ("toInt64(anchor_run) - toInt64(run)", "run <= anchor_run", ""),
     };
     let path = format!(
-        "SELECT session_id, {position} AS pos, run_label AS label FROM (\n{bounded}\n) WHERE anchor_run > 0 AND {reached}{stop_clause}"
+        "SELECT session_id, {position} AS pos, run_label AS label, run_label_ok AS label_ok FROM (\n{bounded}\n) WHERE anchor_run > 0 AND {reached}{stop_clause}"
     );
     // The next label within the path, null after its last position. The
     // path is contiguous per session, so a null next label is a drop-off.
     // Below `max_steps` each distinct next label is an edge and is counted
     // per label. At `max_steps` the next label only says whether the path
     // continues, so the position reports its drop-offs and its continuations
-    // as two rows, each counted, and never one row per continuation.
+    // as two rows, each counted, and never one row per continuation. The
+    // label guard is its own layer above the `max_steps` filter, so it sees
+    // only the rows the result can expose and never depends on the engine
+    // short-circuiting a conjunct.
     let linked = format!(
-        "SELECT pos, label, leadInFrame(toNullable(label), 1) OVER (PARTITION BY session_id ORDER BY pos ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS next_label FROM (\n{path}\n)"
+        "SELECT pos, label, label_ok, leadInFrame(toNullable(label), 1) OVER (PARTITION BY session_id ORDER BY pos ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS next_label FROM (\n{path}\n)"
     );
     let sql = format!(
-        "WITH linked AS (\n{linked}\n), rows AS (SELECT toUInt32(pos) AS step_index, label, target, count() AS sessions FROM (SELECT pos, label, multiIf(pos < {max}, next_label, next_label IS NULL, NULL, '') AS target FROM linked WHERE pos <= {max}) GROUP BY pos, label, target) SELECT step_index, label, target, sessions FROM (SELECT *, throwIf(sum(length(label) + coalesce(length(target), 0)) OVER (ORDER BY step_index, label, target ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) > {budget}, 'path result exceeds the label byte budget; lower max_steps or add filters') AS over_budget FROM rows) WHERE over_budget = 0 ORDER BY step_index, label, target"
+        "WITH linked AS (\n{linked}\n), rows AS (SELECT toUInt32(pos) AS step_index, label, target, count() AS sessions FROM (SELECT pos, label, multiIf(pos < {max}, next_label, next_label IS NULL, NULL, '') AS target FROM (SELECT pos, label, label_ok, next_label FROM linked WHERE pos <= {max}) WHERE label_ok = 1 OR throwIf(label_ok = 0, 'a path step label exceeds the 1024-byte limit; add filters') = 1) GROUP BY pos, label, target) SELECT step_index, label, target, sessions FROM (SELECT *, throwIf(sum(length(label) + coalesce(length(target), 0)) OVER (ORDER BY step_index, label, target ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) > {budget}, 'path result exceeds the label byte budget; lower max_steps or add filters') AS over_budget FROM rows) WHERE over_budget = 0 ORDER BY step_index, label, target"
     );
     Ok(CompiledPaths {
         sql,

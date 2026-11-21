@@ -167,8 +167,11 @@ enum BootstrapCommand {
         /// later run, after the readers that used the withdrawn credential are
         /// quiesced. Restricted reads of a withdrawn authority fail closed
         /// until then, so this is the explicit incompatible-layout cutover of
-        /// the runbook, not a routine sync.
-        #[arg(long, requires = "manifest", conflicts_with = "rotate")]
+        /// the runbook, not a routine sync. It conflicts with `--cutover`:
+        /// that flag replaces an unreadable or obsolete document with an empty
+        /// one, so the withdrawal would publish nothing and provision nothing,
+        /// dropping every mounted credential.
+        #[arg(long, requires = "manifest", conflicts_with_all = ["rotate", "cutover"])]
         withdraw_stale: bool,
     },
 }
@@ -623,9 +626,44 @@ async fn clickhouse_sync(
             })
             .map(|descriptor| (descriptor.project.clone(), descriptor.user.clone()))
             .collect();
+        // The mounted file, not the in-memory document, decides what a reader
+        // can still use. `ReaderManifest::write` is atomic, so a publication
+        // that failed inside `sync_project` left the previous document in
+        // place, and the in-memory copy may already have unpublished a
+        // credential that file still serves. Prune re-reads it and refuses to
+        // delete a surface whose user that published document still carries.
+        let published = manifest.and_then(|path| path.exists().then(|| ReaderManifest::load(path)));
+        let published = match published {
+            Some(Ok(document)) => Some(document),
+            Some(Err(error)) => {
+                bail!(
+                    "clickhouse-sync --prune refused to deprovision: the published reader \
+                     document could not be read ({error})"
+                );
+            }
+            None => None,
+        };
         let pending = document.retired_descriptors();
         for descriptor in pending {
             if kept.contains(&(descriptor.project.clone(), descriptor.user.clone())) {
+                continue;
+            }
+            if published.as_ref().is_some_and(|published| {
+                published
+                    .restricted_descriptors(&descriptor.project)
+                    .iter()
+                    .any(|live| live.user == descriptor.user)
+            }) {
+                eprintln!(
+                    "retiring restricted surface {}: the published document still carries the \
+                     credential; the replacement must be published first",
+                    descriptor.user
+                );
+                failures.push(format!(
+                    "retiring restricted surface {}: the published document still carries the \
+                     credential; the replacement must be published first",
+                    descriptor.user
+                ));
                 continue;
             }
             let project = selected

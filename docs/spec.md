@@ -2243,18 +2243,24 @@ no native surface yet; a native descriptor never weakens or widens it.
   factors must be at most 64, or the insight is refused as `path-expansion`
   before any query runs.
   At query time every Paths statement reads at most 1024 bytes of each event's
-  `$pathname`, not only a pageview's: the page scan carries that path through
-  the window sort and matches the endpoint patterns against it for every event.
+  `$pathname`, not only a pageview's: the page scan reads that path and matches
+  the endpoint patterns against it for every event, then projects the label the
+  window stages keep, so the raw path, the substituted base and the event name
+  never ride a window.
   The path is `JSONExtractString` of the bound `$pathname` key, not the stored
   `prop_pathname` column: a restricted reader is granted no `prop_*` alias, so
   the statement never names one, and a surface granted the raw JSON column runs
   the same statement. Admitted rows read the same text either way, because a
   pageview is a step only when the JSON value is a string and the stored `''`
   is not presence.
-  A path longer than the cap fails the query on any event, whether or not an
-  endpoint pattern substitutes for it, and so does an event whose name is longer
-  than 1024 bytes, since the name is that step's label.
-  Nothing is dropped silently. A session with more
+  A path or an event name longer than 1024 bytes is not a label: the scan
+  replaces it with an empty one and keeps a flag, so no window stage holds the
+  raw value. The flag travels to the step the label would have been, and the
+  query fails only when the requested path actually carries that step — a step
+  past `max_steps`, a session the anchor never reaches, and every other
+  analysis are unaffected. An endpoint pattern that substitutes a short label
+  for a long raw path does not escape the cap. Nothing is dropped silently.
+  A session with more
   than 1000 steps in the window fails the query: the scan feeds a streaming
   rank and the cap, every window above the cap holds at most 1000 rows of a
   session, and any event sender can fill a session id of its choosing, so an
@@ -2287,7 +2293,12 @@ no native surface yet; a native descriptor never weakens or widens it.
   ClickHouse.
   Anchors: a forward path starts at the first run matching `start`; a reverse path
   starts at the last run matching `end` and reads backwards. The anchor matches the
-  raw path or event name, not the cleaned label. The optional opposite point stops
+  raw path or event name, not the cleaned label. A `PathPoint::Event` names the
+  raw event, so a stored name beginning with `virtual:` anchors a path; the
+  prefix is reserved only where a point type can name a virtual event, and a
+  path point has no such variant. A URL or event point longer than 1024 bytes
+  is `path-point-label`: no step can carry a longer label, so the point would
+  match nothing. The optional opposite point stops
   the path inclusively at its nearest match after the anchor in path direction; a
   session that never reaches it runs to its end. A session with no anchor match
   contributes nothing. Positions are relative to the anchor run, which is position

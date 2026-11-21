@@ -224,10 +224,11 @@ impl References {
         {
             match point {
                 PathPoint::Url { .. } => {}
-                PathPoint::Event { name } => {
-                    if name.starts_with("virtual:") {
-                        return Err(InsightError::ReservedEventName { name: name.clone() });
-                    }
+                PathPoint::Event { .. } => {
+                    // The prefix is reserved only where a point type can name
+                    // a virtual event. A path point names the raw event, and
+                    // ingest stores a name beginning with `virtual:`, so the
+                    // anchor has to be able to match it.
                 }
                 PathPoint::Endpoint { pattern } => {
                     self.endpoint_patterns.insert(pattern.clone());

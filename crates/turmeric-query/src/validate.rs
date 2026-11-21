@@ -8,7 +8,7 @@ use crate::Insight;
 use crate::error::InsightError;
 use crate::insight::{
     DateRange, FilterOperator, FilterValue, InsightKind, Interval, PathCleaning, PathDirection,
-    PropertyFilter, RangeUnit, RetentionUnit,
+    PathPoint, PropertyFilter, RangeUnit, RetentionUnit,
 };
 use crate::re2;
 
@@ -84,6 +84,26 @@ pub(crate) fn validate(insight: &Insight) -> Result<(), InsightError> {
             };
             if !anchored {
                 return Err(InsightError::PathAnchor);
+            }
+            // A point names the raw label a step has to carry. A stored label
+            // past the cap is refused when a path would carry it, so a longer
+            // point could never match a step: refuse it here rather than
+            // compile an anchor that silently selects nothing.
+            for (point, value) in [
+                ("start", paths.start.as_ref()),
+                ("end", paths.end.as_ref()),
+            ] {
+                let found = match value {
+                    Some(PathPoint::Url { path } | PathPoint::Event { name: path }) => path.len(),
+                    _ => 0,
+                };
+                if found > turmeric_protocol::MAX_PATH_LABEL_BYTES {
+                    return Err(InsightError::PathPointLabel {
+                        point,
+                        found,
+                        max: turmeric_protocol::MAX_PATH_LABEL_BYTES,
+                    });
+                }
             }
             if paths.max_steps == 0 || paths.max_steps > MAX_PATH_STEPS {
                 return Err(InsightError::PathSteps {

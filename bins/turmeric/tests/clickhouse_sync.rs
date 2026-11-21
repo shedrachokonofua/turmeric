@@ -13,9 +13,9 @@ use serde::Deserialize;
 use serde_json::json;
 use sqlx::Connection as _;
 use turmeric_chaccess::{
-    MAX_MANIFEST_BYTES, ReaderFactory, ReaderManifest, RestrictedDescriptor,
-    deprovision_restricted_descriptor, release_test_materializations, restricted_descriptor,
-    restricted_surface_name,
+    MAX_MANIFEST_BYTES, RESTRICTED_SCHEMA_REVISION, ReaderFactory, ReaderManifest,
+    RestrictedDescriptor, deprovision_restricted_descriptor, release_test_materializations,
+    restricted_descriptor, restricted_surface_name,
 };
 use turmeric_control::{
     Actor, Control, NewProject, Principal, Project, ProjectSettings, Role, Scope,
@@ -140,10 +140,14 @@ fn batch(project: &str, event: &str, environment: &str, release: &str) -> Ingest
     }
 }
 
-fn policy_value(environment: &str, hidden: &[&str]) -> serde_json::Value {
+fn policy_value(
+    environment: &str,
+    hidden: &[&str],
+    columns: &[&str],
+) -> serde_json::Value {
     json!({
         "version": 1,
-        "hidden_columns": ["events.release"],
+        "hidden_columns": columns,
         "hidden_keys": hidden,
         "data_view": [{
             "source": "event",
@@ -333,7 +337,7 @@ async fn bootstrap_restricted_manifest_lifecycle_and_cutover() {
     let policy = control
         .create_access_policy(
             project_a.id,
-            policy_value("production", &["event.secret-key"]),
+            policy_value("production", &["event.secret-key"], &["events.release"]),
             &Actor::Platform,
         )
         .await
@@ -465,7 +469,7 @@ async fn bootstrap_restricted_manifest_lifecycle_and_cutover() {
         .update_access_policy(
             project_a.id,
             policy.id,
-            policy_value("staging", &["event.secret-key"]),
+            policy_value("staging", &["event.secret-key"], &["events.release"]),
             &Actor::Platform,
         )
         .await
@@ -741,14 +745,16 @@ async fn bootstrap_restricted_manifest_lifecycle_and_cutover() {
         .expect("refund the lifecycle ledger");
 }
 
-/// At the eight-surface ceiling a layout change cannot provision its
-/// replacement: the surface being replaced still holds its native slot, so the
-/// routine sync fails closed with a capacity refusal and creates no ninth
-/// user. `--withdraw-stale --prune` is the staged first half of the cutover —
-/// it unpublishes the surface this provisioner no longer builds, publishes that
-/// withdrawal, then deletes its native objects — after which the next routine
-/// run provisions and publishes the new layout and its credential serves
-/// exactly the permitted rows.
+/// At the eight-surface ceiling a same-authority schema-revision change cannot
+/// provision its replacement: the surface being replaced still holds its
+/// native slot, so the routine sync fails closed with a capacity refusal and
+/// creates no ninth user. The prior-layout surface is staged by the test
+/// because only a previous release's provisioner can build one; its manifest
+/// entry carries the same authority with the previous `schema_revision`.
+/// `--withdraw-stale` unpublishes that surface and records it for pruning;
+/// `--prune` then deletes its native objects, after which the next routine run
+/// provisions and publishes the new layout and its credential serves exactly
+/// the permitted rows.
 #[tokio::test]
 async fn staged_withdrawal_replaces_a_surface_at_the_ceiling() {
     let Some(db_url) = service("TURMERIC_DATABASE_URL") else {
@@ -786,10 +792,40 @@ async fn staged_withdrawal_replaces_a_surface_at_the_ceiling() {
         .expect("org");
     let ch_a = format!("synw{}", &suffix[..16]);
     let project_a = project(&control, org.id, "withdraw-a", &ch_a).await;
-    // Eight restricted contexts fill this project's surface ceiling. Each
-    // hides the same column and filters a distinct environment, so no
-    // sanitizer materialization is involved: what is under test is the count
-    // of native surfaces, not the sanitizer budget.
+    // A second project in the same org, synced on its own, proves the ceiling
+    // refusal and the staged cutover churn nothing outside project A.
+    let ch_b = format!("synx{}", &suffix[..16]);
+    let project_b = project(&control, org.id, "withdraw-b", &ch_b).await;
+    let member_b = control
+        .add_member(
+            org.id,
+            &format!("member-{suffix}-b"),
+            "b@withdraw.test",
+            Role::Member,
+            &Actor::Platform,
+        )
+        .await
+        .expect("member");
+    let policy_b = control
+        .create_access_policy(
+            project_b.id,
+            policy_value("env0", &[], &[]),
+            &Actor::Platform,
+        )
+        .await
+        .expect("policy");
+    control
+        .assign_access_policy(
+            project_b.id,
+            AccessSubject::Member(member_b.id),
+            policy_b.id,
+            &Actor::Platform,
+        )
+        .await
+        .expect("assign");
+    // Eight restricted contexts fill project A's surface ceiling. Each filters
+    // a distinct environment and hides nothing, so no sanitizer materialization
+    // is involved: what is under test is the count of native surfaces.
     let mut members = Vec::new();
     let mut policies = Vec::new();
     for index in 0..8u32 {
@@ -806,7 +842,7 @@ async fn staged_withdrawal_replaces_a_surface_at_the_ceiling() {
         let policy = control
             .create_access_policy(
                 project_a.id,
-                policy_value(&format!("env{index}"), &[]),
+                policy_value(&format!("env{index}"), &[], &[]),
                 &Actor::Platform,
             )
             .await
@@ -846,6 +882,22 @@ async fn staged_withdrawal_replaces_a_surface_at_the_ceiling() {
         "--manifest",
         manifest.to_str().unwrap(),
     ];
+    succeeded(&cli(
+        &config.0,
+        &[
+            "bootstrap",
+            "clickhouse-sync",
+            "--project",
+            &ch_b,
+            "--manifest",
+            manifest.to_str().unwrap(),
+        ],
+    ));
+    let b_password = ReaderManifest::load(&manifest)
+        .expect("project B document")
+        .restricted_password_for_surface(&ch_b, &document_surfaces(&manifest, &ch_b)[0].user)
+        .expect("project B credential")
+        .to_owned();
     succeeded(&cli(&config.0, &routine));
     let mut cleanup = LifecycleCleanup {
         ch_url: ch_url.clone(),
@@ -867,11 +919,7 @@ async fn staged_withdrawal_replaces_a_surface_at_the_ceiling() {
     let old_name = restricted_surface_name(&project_a.ch_project_id, before)
         .expect("original surface")
         .0;
-    assert!(
-        published
-            .iter()
-            .any(|descriptor| descriptor.user == old_name)
-    );
+    assert!(published.iter().any(|descriptor| descriptor.user == old_name));
     let old_password = ReaderManifest::load(&manifest)
         .expect("published document")
         .restricted_password_for_surface(ch, &old_name)
@@ -889,7 +937,7 @@ async fn staged_withdrawal_replaces_a_surface_at_the_ceiling() {
         .update_access_policy(
             project_a.id,
             policies[0],
-            policy_value("env0", &["event.secret-key"]),
+            policy_value("env0", &["event.secret-key"], &["events.release"]),
             &Actor::Platform,
         )
         .await
@@ -938,6 +986,14 @@ async fn staged_withdrawal_replaces_a_surface_at_the_ceiling() {
         .map(|descriptor| descriptor.user.clone())
         .collect();
     assert_eq!(others.len(), 7);
+    assert_eq!(
+        ReaderManifest::load(&manifest)
+            .expect("document after the refusal")
+            .restricted_password_for_surface(&ch_b, &document_surfaces(&manifest, &ch_b)[0].user)
+            .expect("project B still published"),
+        b_password,
+        "the refusal churned project B's credential"
+    );
 
     // The withdrawal publishes before it deletes. A prune that fails leaves
     // the surface in the retired queue with its native objects intact, and the
@@ -1061,6 +1117,13 @@ async fn staged_withdrawal_replaces_a_surface_at_the_ceiling() {
             "{other}'s credential was lost or reused the withdrawn password"
         );
     }
+    assert_eq!(
+        replaced
+            .restricted_password_for_surface(&ch_b, &document_surfaces(&manifest, &ch_b)[0].user)
+            .expect("project B still published"),
+        b_password,
+        "the replacement churned project B's credential"
+    );
 
     // The published credential serves exactly the permitted rows, with the
     // hidden column and key enforced.
@@ -1102,6 +1165,181 @@ async fn staged_withdrawal_replaces_a_surface_at_the_ceiling() {
         .await
         .expect("reader identity");
     assert_eq!(who.user, descriptor.user);
+}
+
+/// A failed publication leaves the previous document mounted. `--prune` must
+/// read that document, not the in-memory one, and refuse to delete a surface
+/// whose credential it still publishes.
+#[tokio::test]
+async fn prune_refuses_a_surface_the_published_document_still_carries() {
+    let Some(db_url) = service("TURMERIC_DATABASE_URL") else {
+        return;
+    };
+    let Some(ch_url) = service("TURMERIC_CLICKHOUSE_URL") else {
+        return;
+    };
+    let suffix = Uuid::new_v4().simple().to_string();
+    let name = format!("tpru_{}", &suffix[..24]);
+    let mut connector = sqlx::PgConnection::connect(&db_url)
+        .await
+        .expect("postgres");
+    sqlx::query(&format!("CREATE DATABASE {name}"))
+        .execute(&mut connector)
+        .await
+        .expect("create database");
+    let mut isolated = url::Url::parse(&db_url).expect("database url");
+    isolated.set_path(&name);
+    let db_url = isolated.to_string();
+    let control = Control::connect(&db_url).await.expect("control");
+    control.migrate().await.expect("control migrations");
+    let admin = turmeric_store::client(&ch_url, "default", "");
+    turmeric_store::migrate(&admin, &control)
+        .await
+        .expect("clickhouse schema");
+    let config = config(&db_url, &ch_url);
+    let dir = TempDir(std::env::temp_dir().join(format!("turmeric-prune-{suffix}")));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let manifest = dir.0.join("readers.json");
+
+    let org = control
+        .create_org(&format!("prune-{suffix}"), "Prune", &Actor::Platform)
+        .await
+        .expect("org");
+    let ch = format!("synp{}", &suffix[..16]);
+    let project = project(&control, org.id, "prune-a", &ch).await;
+    let member = control
+        .add_member(
+            org.id,
+            &format!("member-{suffix}"),
+            "m@prune.test",
+            Role::Member,
+            &Actor::Platform,
+        )
+        .await
+        .expect("member");
+    let policy = control
+        .create_access_policy(
+            project.id,
+            policy_value("env0", &[], &["events.release"]),
+            &Actor::Platform,
+        )
+        .await
+        .expect("policy");
+    control
+        .assign_access_policy(
+            project.id,
+            AccessSubject::Member(member.id),
+            policy.id,
+            &Actor::Platform,
+        )
+        .await
+        .expect("assign");
+
+    let routine = [
+        "bootstrap",
+        "clickhouse-sync",
+        "--project",
+        ch.as_str(),
+        "--manifest",
+        manifest.to_str().unwrap(),
+    ];
+    succeeded(&cli(&config.0, &routine));
+    let mut cleanup = LifecycleCleanup {
+        ch_url: ch_url.clone(),
+        project: project.clone(),
+        surfaces: Vec::new(),
+    };
+    cleanup.track(&document_surfaces(&manifest, &ch));
+    let published = document_surfaces(&manifest, &ch);
+    assert_eq!(published.len(), 1);
+    let surface = published[0].user.clone();
+
+    // Withdraw without pruning: the surface is retired and unpublished, and
+    // its native objects are still there.
+    succeeded(&cli(
+        &config.0,
+        &[
+            "bootstrap",
+            "clickhouse-sync",
+            "--project",
+            &ch,
+            "--manifest",
+            manifest.to_str().unwrap(),
+            "--withdraw-stale",
+        ],
+    ));
+    assert!(
+        document_surfaces(&manifest, &ch).is_empty(),
+        "the withdrawal unpublished the surface"
+    );
+    assert!(user_exists(&admin, &surface).await);
+
+    // The mount a failed publication would have left behind: the withdrawn
+    // descriptor is still the live entry the readers hold.
+    let mut mounted = ReaderManifest::load(&manifest).expect("withdrawn document");
+    let retired = mounted
+        .retired_descriptors()
+        .into_iter()
+        .find(|descriptor| descriptor.user == surface)
+        .expect("the withdrawn surface is retired");
+    mounted
+        .set_restricted(&retired, "still-published-secret")
+        .expect("republish the withdrawn descriptor");
+    mounted.write(&manifest).expect("write the stale mount");
+
+    let refused = cli(
+        &config.0,
+        &[
+            "bootstrap",
+            "clickhouse-sync",
+            "--project",
+            &ch,
+            "--manifest",
+            manifest.to_str().unwrap(),
+            "--prune",
+        ],
+    );
+    assert!(
+        !refused.status.success(),
+        "prune must refuse a surface the published document still carries"
+    );
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        stderr.contains("published document still carries the credential"),
+        "{stderr}"
+    );
+    assert!(
+        user_exists(&admin, &surface).await,
+        "the still-published surface was deleted"
+    );
+}
+
+/// `--withdraw-stale` with `--cutover` would publish the empty document a
+/// cutover builds from an unreadable manifest and provision nothing.
+#[test]
+fn withdraw_stale_conflicts_with_cutover() {
+    let config = config("postgres://unused", "http://unused");
+    let manifest = std::env::temp_dir().join(format!("turmeric-flags-{}.json", Uuid::new_v4()));
+    let output = cli(
+        &config.0,
+        &[
+            "bootstrap",
+            "clickhouse-sync",
+            "--manifest",
+            manifest.to_str().unwrap(),
+            "--cutover",
+            "--withdraw-stale",
+        ],
+    );
+    assert!(
+        !output.status.success(),
+        "the flags must conflict before any connection"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("cannot be used with") || stderr.contains("conflicts with"),
+        "{stderr}"
+    );
 }
 
 async fn user_exists(admin: &Client, user: &str) -> bool {
