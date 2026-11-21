@@ -1587,12 +1587,15 @@ async fn an_over_long_page_label_fails_before_cleaning() {
         .await
         .unwrap();
     // A long `$pathname` rides a `$click` in a session the anchor never
-    // reaches, and one in a session it does: neither fails the query, because
-    // a non-pageview's label is its event name and the path is not that step.
+    // reaches: the query succeeds, because a non-pageview's label is its event
+    // name and the over-long property is data the path never steps on.
     assert!(
         compiled.execute(&reader).await.is_ok(),
         "a long pathname in a session the path never selects must not fail the query"
     );
+    // The same property on a click in a session the path does carry: the
+    // click's label is still its event name, and the cleaning chain reads at
+    // most the capped prefix of the row's base, so the step counts.
     seed(
         &admin,
         &[event(
@@ -1605,7 +1608,12 @@ async fn an_over_long_page_label_fails_before_cleaning() {
         )],
     )
     .await;
-    let clicked = paths_of(&compiled, &reader).await;
+    let mut wide_paths = forward(url("/"), 6);
+    wide_paths.cleaning = user_cleaning();
+    let wide = compile_resolved(&reader, &insight(wide_paths, json!([])), context(&a))
+        .await
+        .unwrap();
+    let clicked = paths_of(&wide, &reader).await;
     assert!(
         clicked
             .nodes
@@ -1630,44 +1638,18 @@ async fn an_over_long_page_label_fails_before_cleaning() {
         bare.execute(&reader).await.is_ok(),
         "a long event name in a session the path never selects must not fail the query"
     );
-    // The same name on a step the path carries fails it.
+    // The same name on a step the path carries fails it, with and without
+    // cleaning: the guard is the row's own flag, judged in the scan, not an
+    // effect of the cleaning chain.
     seed(
         &admin,
-        &[event(&a, "a1", 7, &"n".repeat(1025), 60, json!({}))],
+        &[event(&a, "a1", 7, &"n".repeat(1025), 25, json!({}))],
     )
     .await;
     let error = compiled
         .execute(&reader)
         .await
         .expect_err("an event name past the label limit fails the query when the path carries it");
-    assert!(
-        error
-            .to_string()
-            .contains("a path step label exceeds the 1024-byte limit"),
-        "{error}"
-    );
-    admin
-        .query("ALTER TABLE turmeric.events DELETE WHERE project_id = ? AND uuid = '00000000-0000-0000-0000-000000000007' SETTINGS mutations_sync = 1")
-        .bind(&a)
-        .execute()
-        .await
-        .unwrap();
-    // A step past `max_steps` is never exposed, so its length is irrelevant.
-    seed(&admin, &[page(&a, "a1", 8, &"a".repeat(1025), 70)]).await;
-    let beyond = insight(forward(url("/"), 2), json!([]));
-    assert!(
-        compile_resolved(&reader, &beyond, context(&a))
-            .await
-            .unwrap()
-            .execute(&reader)
-            .await
-            .is_ok(),
-        "a long step past max_steps must not fail the query"
-    );
-    let error = compiled
-        .execute(&reader)
-        .await
-        .expect_err("a pageview past the label limit fails the query when the path carries it");
     assert!(
         error
             .to_string()
@@ -1683,6 +1665,42 @@ async fn an_over_long_page_label_fails_before_cleaning() {
             .to_string()
             .contains("a path step label exceeds the 1024-byte limit"),
         "{bare_error}"
+    );
+    admin
+        .query("ALTER TABLE turmeric.events DELETE WHERE project_id = ? AND uuid = '00000000-0000-0000-0000-000000000007' SETTINGS mutations_sync = 1")
+        .bind(&a)
+        .execute()
+        .await
+        .unwrap();
+    // A step past `max_steps` is never exposed, so its length is irrelevant.
+    seed(&admin, &[page(&a, "a1", 8, &"a".repeat(1025), 70)]).await;
+    let beyond = insight(forward(url("/"), 3), json!([]));
+    assert!(
+        compile_resolved(&reader, &beyond, context(&a))
+            .await
+            .unwrap()
+            .execute(&reader)
+            .await
+            .is_ok(),
+        "a long step past max_steps must not fail the query"
+    );
+    admin
+        .query("ALTER TABLE turmeric.events DELETE WHERE project_id = ? AND uuid = '00000000-0000-0000-0000-000000000008' SETTINGS mutations_sync = 1")
+        .bind(&a)
+        .execute()
+        .await
+        .unwrap();
+    // The same length on a step the path carries fails it.
+    seed(&admin, &[page(&a, "a1", 8, &"a".repeat(1025), 25)]).await;
+    let error = compiled
+        .execute(&reader)
+        .await
+        .expect_err("a pageview past the label limit fails the query when the path carries it");
+    assert!(
+        error
+            .to_string()
+            .contains("a path step label exceeds the 1024-byte limit"),
+        "{error}"
     );
     admin
         .query("ALTER TABLE turmeric.events DELETE WHERE project_id = ? AND uuid = '00000000-0000-0000-0000-000000000008' SETTINGS mutations_sync = 1")
@@ -1705,7 +1723,7 @@ async fn an_over_long_page_label_fails_before_cleaning() {
     .await;
     seed(
         &admin,
-        &[page(&a, "a1", 9, &format!("/x/{}", "b".repeat(1022)), 80)],
+        &[page(&a, "a1", 9, &format!("/x/{}", "b".repeat(1022)), 25)],
     )
     .await;
     let error = bare
