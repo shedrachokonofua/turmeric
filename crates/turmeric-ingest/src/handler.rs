@@ -265,6 +265,7 @@ async fn ingest_inner(
     let country = header_text_named(&request, "cf-ipcountry");
     let received_at = chrono::Utc::now();
     let gzipped = query.c.as_deref() == Some("gzip");
+    let token = query.t.as_deref().unwrap_or_default();
     let origin_text = origin
         .as_ref()
         .and_then(|value| value.to_str().ok())
@@ -276,7 +277,7 @@ async fn ingest_inner(
     if let Err(rejection) = pipeline::authenticate(
         &resolved.project,
         &*resolved.keys,
-        query.t.as_deref().unwrap_or_default(),
+        token,
         origin_text,
         received_at.timestamp(),
     ) {
@@ -298,7 +299,6 @@ async fn ingest_inner(
         Ok(bytes) => bytes,
         Err(status) => return finish(state, origins, origin.as_ref(), status),
     };
-    let token = query.t.as_deref().unwrap_or_default();
     let facts = RequestFacts {
         user_agent: user_agent.as_deref(),
         country: country.as_deref(),
