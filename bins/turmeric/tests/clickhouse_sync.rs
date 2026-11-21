@@ -961,8 +961,12 @@ async fn staged_withdrawal_replaces_a_surface_at_the_ceiling() {
         .expect("published withdrawal")
         .retired_descriptors();
     assert!(
-        retired.iter().any(|descriptor| descriptor.user == old_name
-            && descriptor.authority_id == members[0].to_string()),
+        retired.iter().any(|descriptor| {
+            descriptor.user == old_name
+                && descriptor.authority_id == old_name
+                && descriptor.authority_revision == 1
+                && descriptor.restriction_digest.len() == 64
+        }),
         "the retired queue keeps the old surface's identity: {retired:?}"
     );
     assert!(
