@@ -540,7 +540,12 @@ async fn eight_batch_lifecycles_are_held_and_the_ninth_is_shed_before_its_body()
         Arc::clone(&ninth_polls),
         Arc::new(Semaphore::new(0)),
     );
-    let response = first.clone().oneshot(ninth).await.expect("responds");
+    // Bounded so the shed is proven immediate: a router that queues or waits
+    // for a permit fails here instead of blocking until a holder finishes.
+    let response = tokio::time::timeout(Duration::from_secs(5), first.clone().oneshot(ninth))
+        .await
+        .expect("the ninth request is shed at once, without waiting for a permit")
+        .expect("responds");
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(
         response.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN),
