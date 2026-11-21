@@ -9,7 +9,9 @@ projectReaders:
   existingSecret: turmeric-project-readers
 # The referenced Secret's `credentials.json` is the `version: 2` reader
 # document that `turmeric bootstrap clickhouse-sync --manifest` writes; aether
-# publishes it after a routine sync or the explicit `--cutover` upgrade.
+# publishes it after a routine sync, the explicit `--cutover` upgrade, or the
+# staged `--withdraw-stale` cutover that replaces a restricted surface whose
+# layout revision changed its name (see docs/spec.md section 10).
 # Aether owns the CNPG Cluster and this secret; the chart only consumes it.
 # `TURMERIC_DATABASE_URL` points at the Cluster's read-write service for
 # database `turmeric`, e.g.

@@ -19,7 +19,7 @@ use clickhouse::Client;
 use serde::{Deserialize, Serialize};
 use turmeric_chaccess::{
     Credentials, Limits, RestrictedDescriptor, deprovision_restricted, ensure_project,
-    ensure_restricted, ensure_restricted_replacing, ensure_restricted_with_limits,
+    ensure_restricted, ensure_restricted_with_limits,
     restricted_descriptor, restricted_surface_name,
 };
 use turmeric_control::Project;
@@ -2572,16 +2572,18 @@ async fn expect_denied(client: &Client, sql: &str, what: &str) {
     );
 }
 
-/// A project already at the eight-surface ceiling can still replace one
-/// surface. A schema-revision change gives the same restriction a new
-/// username, and the sync retires the old one in the same run, so the capacity
-/// check must not count it. A ninth distinct surface is still refused.
+/// A project already at the eight-surface ceiling fails closed: a ninth
+/// distinct surface and a same-authority replacement are both refused, because
+/// the ceiling counts the native users and databases that exist now and a
+/// withdrawn surface keeps its slot until it is deleted. Freeing the slot
+/// natively — what the staged `--withdraw-stale --prune` cutover does before
+/// the replacement run — is what lets the project move.
 ///
 /// Every set here hides a different column, so no sanitizer column is needed:
 /// the shared materialization budget (four per project, sixteen globally) is
 /// not what this test is about.
 #[tokio::test]
-async fn a_project_at_the_surface_ceiling_can_replace_one() {
+async fn a_project_at_the_surface_ceiling_fails_closed_until_a_slot_is_freed() {
     let _serial = SERIAL.lock().await;
     let Some(url) = clickhouse_url() else {
         return;
@@ -2640,10 +2642,9 @@ async fn a_project_at_the_surface_ceiling_can_replace_one() {
         matches!(error, turmeric_chaccess::Error::Capacity(_)),
         "expected a capacity refusal, got {error}"
     );
-    // The replacement is a different restriction set, so it is a new username,
-    // exactly as a schema-revision bump makes the same set a new username. One
-    // of the eight is named as retiring, which is what the sync passes for the
-    // surfaces it drops at the end of the run.
+    // A layout or enforcement revision gives the same authority a new
+    // username, but the old surface still holds its native slot, so the
+    // replacement is refused exactly like a ninth surface.
     let replaced = access(
         &project,
         Restrictions {
@@ -2653,26 +2654,26 @@ async fn a_project_at_the_surface_ceiling_can_replace_one() {
         "sha256:ceiling-replaced",
         2,
     );
-    let retiring = restricted_surface_name(
-        &project.ch_project_id,
-        &Restrictions {
-            hidden_columns: vec![hides[0]],
-            ..Restrictions::default()
-        },
-    )
-    .expect("retiring surface")
-    .0;
-    ensure_restricted_replacing(
-        &admin,
-        &project,
-        &replaced,
-        Limits::default(),
-        std::slice::from_ref(&retiring),
-    )
-    .await
-    .expect("replacing a retiring surface fits at the ceiling")
-    .expect("the replacement is a new user");
-    for current in &surfaces {
+    let error = ensure_restricted(&admin, &project, &replaced)
+        .await
+        .expect_err("a replacement also needs a free slot");
+    assert!(
+        matches!(error, turmeric_chaccess::Error::Capacity(_)),
+        "expected a capacity refusal for the replacement, got {error}"
+    );
+    // Deleting the withdrawn surface frees the slot; the replacement then
+    // provisions. This is the native half of the staged cutover.
+    let EffectiveScope::Restricted(withdrawn) = &surfaces[0].scope else {
+        unreachable!("every ceiling surface is restricted");
+    };
+    deprovision_restricted(&admin, &project, withdrawn)
+        .await
+        .expect("free the withdrawn surface's slot");
+    ensure_restricted(&admin, &project, &replaced)
+        .await
+        .expect("the freed slot fits the replacement")
+        .expect("the replacement is a new user");
+    for current in &surfaces[1..] {
         let EffectiveScope::Restricted(restrictions) = &current.scope else {
             unreachable!("every ceiling surface is restricted");
         };

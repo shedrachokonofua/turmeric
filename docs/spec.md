@@ -1271,7 +1271,22 @@ so the next `--prune` retries it. In aether, publish the document first and
 run `--prune` in a later invocation. Removing an entry stops the API from
 selecting its credential at the next reload immediately; the native user,
 policies and database remain until that prune, and a removed credential is
-never silently reused. A routine sync that changes nothing does not rewrite
+never silently reused.
+A restricted layout or enforcement revision changes the surface name of an
+authority that stays assigned, and the surface being replaced keeps its native
+user and database until prune deletes them, so it holds one of the project's
+eight surface slots; the routine sync then fails closed with a capacity
+refusal instead of creating a ninth user. Replacing such a surface is the
+staged cutover: quiesce the readers of the old credential; run
+`clickhouse-sync --withdraw-stale --manifest PATH`, which unpublishes exactly
+the published surfaces this provisioner no longer builds and writes that
+withdrawal, and with `--prune` deletes their native objects in the same
+invocation after publishing, freeing the slots; run a routine sync, which
+provisions the new layout and publishes it; let the API reload, and reads
+resume on the new credential. `--withdraw-stale` provisions nothing and
+conflicts with `--rotate`; restricted reads of a withdrawn authority fail
+closed between the withdrawal and the replacement run.
+A routine sync that changes nothing does not rewrite
 the mounted file. `rotate_password`, `rotate_restricted` and
 `deprovision_restricted_descriptor` are also library operations. Provisioning is
 sequential; concurrent sync processes require external serialization.

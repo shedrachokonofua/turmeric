@@ -15,12 +15,13 @@ use sqlx::Connection as _;
 use turmeric_chaccess::{
     MAX_MANIFEST_BYTES, ReaderFactory, ReaderManifest, RestrictedDescriptor,
     deprovision_restricted_descriptor, release_test_materializations, restricted_descriptor,
+    restricted_surface_name,
 };
 use turmeric_control::{
     Actor, Control, NewProject, Principal, Project, ProjectSettings, Role, Scope,
 };
 use turmeric_protocol::ingested::{IngestedBatch, IngestedEvent};
-use turmeric_query::AccessSubject;
+use turmeric_query::{AccessSubject, EffectiveScope};
 use uuid::Uuid;
 
 struct TempFile(PathBuf);
@@ -721,6 +722,254 @@ async fn bootstrap_restricted_manifest_lifecycle_and_cutover() {
     release_test_materializations(&admin, &cutover_descriptor.user)
         .await
         .expect("refund the lifecycle ledger");
+}
+
+/// At the eight-surface ceiling a layout change cannot provision its
+/// replacement: the surface being replaced still holds its native slot, so the
+/// routine sync fails closed with a capacity refusal and creates no ninth
+/// user. `--withdraw-stale --prune` is the staged first half of the cutover —
+/// it unpublishes the surface this provisioner no longer builds, publishes that
+/// withdrawal, then deletes its native objects — after which the next routine
+/// run provisions and publishes the new layout and its credential serves
+/// exactly the permitted rows.
+#[tokio::test]
+async fn staged_withdrawal_replaces_a_surface_at_the_ceiling() {
+    let Some(db_url) = service("TURMERIC_DATABASE_URL") else {
+        return;
+    };
+    let Some(ch_url) = service("TURMERIC_CLICKHOUSE_URL") else {
+        return;
+    };
+    let suffix = Uuid::new_v4().simple().to_string();
+    let name = format!("twdw_{}", &suffix[..24]);
+    let mut connector = sqlx::PgConnection::connect(&db_url)
+        .await
+        .expect("postgres");
+    sqlx::query(&format!("CREATE DATABASE {name}"))
+        .execute(&mut connector)
+        .await
+        .expect("create database");
+    let mut isolated = url::Url::parse(&db_url).expect("database url");
+    isolated.set_path(&name);
+    let db_url = isolated.to_string();
+    let control = Control::connect(&db_url).await.expect("control");
+    control.migrate().await.expect("control migrations");
+    let admin = turmeric_store::client(&ch_url, "default", "");
+    turmeric_store::migrate(&admin, &control)
+        .await
+        .expect("clickhouse schema");
+    let config = config(&db_url, &ch_url);
+    let dir = TempDir(std::env::temp_dir().join(format!("turmeric-withdraw-{suffix}")));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let manifest = dir.0.join("readers.json");
+
+    let org = control
+        .create_org(&format!("withdraw-{suffix}"), "Withdraw", &Actor::Platform)
+        .await
+        .expect("org");
+    let ch_a = format!("synw{}", &suffix[..16]);
+    let project_a = project(&control, org.id, "withdraw-a", &ch_a).await;
+    // Eight restricted contexts fill this project's surface ceiling. Each
+    // hides the same column and filters a distinct environment, so no
+    // sanitizer materialization is involved: what is under test is the count
+    // of native surfaces, not the sanitizer budget.
+    let mut members = Vec::new();
+    let mut policies = Vec::new();
+    for index in 0..8u32 {
+        let member = control
+            .add_member(
+                org.id,
+                &format!("member-{suffix}-{index}"),
+                &format!("m{index}@withdraw.test"),
+                Role::Member,
+                &Actor::Platform,
+            )
+            .await
+            .expect("member");
+        let policy = control
+            .create_access_policy(
+                project_a.id,
+                policy_value(&format!("env{index}"), &[]),
+                &Actor::Platform,
+            )
+            .await
+            .expect("policy");
+        control
+            .assign_access_policy(
+                project_a.id,
+                AccessSubject::Member(member.id),
+                policy.id,
+                &Actor::Platform,
+            )
+            .await
+            .expect("assign");
+        members.push(member.id);
+        policies.push(policy.id);
+    }
+    turmeric_store::insert_batch(
+        &admin,
+        &batch(&ch_a, "pageview", "env0", "1.0.0"),
+        &format!("w-{suffix}"),
+        3,
+    )
+    .await
+    .expect("env0 events");
+
+    let ch = ch_a.as_str();
+    let routine = [
+        "bootstrap",
+        "clickhouse-sync",
+        "--project",
+        ch,
+        "--manifest",
+        manifest.to_str().unwrap(),
+    ];
+    succeeded(&cli(&config.0, &routine));
+    let mut cleanup = LifecycleCleanup {
+        ch_url: ch_url.clone(),
+        project: project_a.clone(),
+        surfaces: Vec::new(),
+    };
+    let published = document_surfaces(&manifest, ch);
+    assert_eq!(published.len(), 8, "every context gets its own surface");
+    cleanup.track(&published);
+    let old_name = published[0].user.clone();
+
+    // The layout change: member 0's policy now also hides a property key, so
+    // its restriction set — and therefore its surface name — changes while its
+    // authority stays the same.
+    control
+        .update_access_policy(
+            project_a.id,
+            policies[0],
+            policy_value("env0", &["event.secret-key"]),
+            &Actor::Platform,
+        )
+        .await
+        .expect("revise the policy");
+    let access = control
+        .resolve_subject_access(project_a.id, AccessSubject::Member(members[0]))
+        .await
+        .expect("effective access");
+    let EffectiveScope::Restricted(restrictions) = &access.scope else {
+        unreachable!("the revised context is restricted");
+    };
+    let new_name = restricted_surface_name(&project_a.ch_project_id, restrictions)
+        .expect("revised surface")
+        .0;
+    assert_ne!(old_name, new_name);
+
+    // The routine run refuses: the withdrawn surface still holds its slot, and
+    // the ceiling counts native objects, not credentials.
+    let refused = cli(&config.0, &routine);
+    assert!(
+        !refused.status.success(),
+        "a project at the ceiling must refuse the replacement"
+    );
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("ceiling"), "{stderr}");
+    assert!(
+        !user_exists(&admin, &new_name).await,
+        "the refusal created no ninth native user"
+    );
+    assert!(user_exists(&admin, &old_name).await);
+    assert!(
+        document_surfaces(&manifest, ch)
+            .iter()
+            .any(|descriptor| descriptor.user == old_name),
+        "the failed run left the old credential published"
+    );
+
+    // Stage one of the cutover: withdraw the surface this provisioner no longer
+    // builds, publish that withdrawal, and delete its native objects.
+    succeeded(&cli(
+        &config.0,
+        &[
+            "bootstrap",
+            "clickhouse-sync",
+            "--project",
+            ch,
+            "--manifest",
+            manifest.to_str().unwrap(),
+            "--withdraw-stale",
+            "--prune",
+        ],
+    ));
+    assert!(
+        !document_surfaces(&manifest, ch)
+            .iter()
+            .any(|descriptor| descriptor.user == old_name),
+        "the withdrawn surface is unpublished"
+    );
+    assert!(
+        !user_exists(&admin, &old_name).await,
+        "prune deleted the withdrawn native surface and freed its slot"
+    );
+
+    // Stage two: the routine run provisions and publishes the new layout.
+    succeeded(&cli(&config.0, &routine));
+    cleanup.track(&document_surfaces(&manifest, ch));
+    assert!(user_exists(&admin, &new_name).await);
+    let descriptor = restricted_descriptor_present(&control, &admin, &project_a, members[0]).await;
+    assert_eq!(descriptor.user, new_name);
+    assert!(
+        document_surfaces(&manifest, ch)
+            .iter()
+            .any(|published| published == &descriptor),
+        "the published document carries the exact ready descriptor"
+    );
+
+    // The published credential serves exactly the permitted rows, with the
+    // hidden column and key enforced.
+    let factory = ReaderFactory::mounted(&ch_url, &manifest).expect("mounted factory");
+    let capability = factory
+        .capability(&project_a, &access, Some(&descriptor))
+        .expect("restricted capability");
+    assert_eq!(
+        restricted_count(&capability, &descriptor.sources.events).await,
+        3
+    );
+    let docs: Vec<Doc> = capability
+        .client()
+        .query(&format!(
+            "SELECT toString(properties) AS properties FROM {}",
+            descriptor.sources.events
+        ))
+        .fetch_all()
+        .await
+        .expect("sanitized properties");
+    assert_eq!(docs.len(), 3);
+    for doc in &docs {
+        assert!(!doc.properties.contains("secret-key"), "{}", doc.properties);
+    }
+    let releases: Vec<Release> = capability
+        .client()
+        .query(&format!(
+            "SELECT release FROM {}",
+            descriptor.sources.events
+        ))
+        .fetch_all()
+        .await
+        .expect("hidden column projection");
+    assert!(releases.iter().all(|row| row.release.is_none()));
+    let who: Who = capability
+        .client()
+        .query("SELECT currentUser() AS user")
+        .fetch_one()
+        .await
+        .expect("reader identity");
+    assert_eq!(who.user, descriptor.user);
+}
+
+async fn user_exists(admin: &Client, user: &str) -> bool {
+    admin
+        .query("SELECT count() AS n FROM system.users WHERE name = ?")
+        .bind(user)
+        .fetch_one::<Count>()
+        .await
+        .expect("user count")
+        .n
+        == 1
 }
 
 /// Retires every surface this test provisioned and refunds its ledger rows,
