@@ -1031,12 +1031,27 @@ async fn clear_hidden_keys(admin: &Client, surface: &str) -> Result<()> {
     if dictionary == 0 {
         return Ok(());
     }
-    admin
+    // A deprovision running concurrently with another provisioner's
+    // `CREATE OR REPLACE DICTIONARY` can observe the dictionary between the
+    // drop and the recreate. Reloading a dictionary that no longer exists is
+    // not this surface's failure: the next provision recreates it.
+    if let Err(error) = admin
         .query(&format!(
             "SYSTEM RELOAD DICTIONARY {DATABASE}.{HIDDEN_KEY_DICTIONARY}"
         ))
         .execute()
-        .await?;
+        .await
+    {
+        let message = error.to_string();
+        if !message.contains("not found") {
+            return Err(error);
+        }
+        tracing::info!(
+            event = "chaccess.restricted.hidden_keys.reload_skipped",
+            surface = %surface,
+            "hidden-key dictionary disappeared before reload; leaving it for the next provision"
+        );
+    }
     Ok(())
 }
 
