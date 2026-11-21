@@ -874,33 +874,39 @@ async fn restricted_readers() {
         "P AND Q population is nonempty and exact"
     );
 
-    // A Paths statement executes as a restricted reader that is granted the
-    // raw JSON column. Its page path is the JSON extraction of the bound
-    // `$pathname` key, never the stored `prop_pathname` column, which no
-    // surface is granted. A surface that hides a JSON key substitutes its
-    // sanitizer column for `properties` and needs the surface view, which no
-    // insight kind reads yet; that gap is not specific to Paths.
+    // A Paths statement compiles against the surface view: the canonical
+    // projection with the sanitized `properties` and no stored property
+    // column, so the same statement runs on a surface that hides a JSON key
+    // (its sanitizer column substitutes for `properties`) and an event filter
+    // on `$pathname` stays on the JSON the view exposes, never `prop_*`.
     let paths_insight: turmeric_query::Insight = serde_json::from_value(serde_json::json!({
         "version": 1,
         "date_range": {"type": "absolute", "since": "2026-10-20T00:00:00Z", "until": "2026-10-21T00:00:00Z"},
         "interval": "day",
+        "filters": [{"source": "event", "key": "$pathname", "operator": "contains", "values": [{"type": "string", "value": "/"}]}],
         "insight": {"kind": "paths", "direction": "forward", "start": {"source": "url", "path": "/"}, "max_steps": 2}
     }))
     .expect("paths insight");
-    let paths = turmeric_query::compile(
-        &paths_insight,
-        turmeric_query::CompileContext {
-            project_id: &a.ch_project_id,
-            timezone: "UTC",
-            now: Utc::now(),
-            leaf: Default::default(),
-        },
-    )
-    .expect("compile paths");
-    paths
-        .execute(&rows_client)
-        .await
-        .expect("a surface granted the raw JSON column runs a paths statement");
+    for (surface, client) in [
+        (&main_surface, &main_client),
+        (&hiding_surface, &hiding_client),
+        (&rows_surface, &rows_client),
+    ] {
+        let paths = turmeric_query::compile(
+            &paths_insight,
+            turmeric_query::CompileContext {
+                project_id: &a.ch_project_id,
+                timezone: "UTC",
+                now: Utc::now(),
+                leaf: turmeric_query::ReadLeaf::surface(format!("`{surface}`.events")),
+            },
+        )
+        .expect("compile paths over the surface view");
+        paths
+            .execute(client)
+            .await
+            .expect("the surface view runs the paths statement");
+    }
     let expected = format!(
         "SELECT count() AS rows FROM turmeric.events WHERE project_id = '{}' \
          AND JSONHas(properties, 'env') AND JSONType(properties, 'env') = 'String' \
