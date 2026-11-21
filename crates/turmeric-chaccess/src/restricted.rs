@@ -73,14 +73,15 @@
 //!   multiply (one bucket, not one per user) or silently reset the project
 //!   allowance (it moves, documented in spec §10). Provisioning is capped at
 //!   64 surfaces globally, 8 per project and 64 shared sanitizer columns.
-//!   A full-table sanitizer materialization is further limited to 4 per project
-//!   and 16 cluster-wide in a rolling hour; the preflight checks both budgets
-//!   and the live-column ceiling before hidden-key rows or sanitizer DDL, and
-//!   the ledger survives deprovisioning. Rewriting the expression of a column
-//!   the surface already owns is not charged again: its original provision
-//!   recorded that spend, and charging it again would stall an in-place
-//!   expression upgrade for every project at the cap. A surface beyond a cap
-//!   fails closed rather than growing shared-table state or I/O without bound.
+//!   Every required full-table sanitizer backfill — a missing column, a drifted
+//!   kind or a changed expression — is limited to 4 per project and 16
+//!   cluster-wide in a rolling hour. The preflight checks both budgets and the
+//!   live-column ceiling before hidden-key rows or sanitizer DDL, and the
+//!   ledger survives deprovisioning. An exact ready column is free, and an
+//!   interrupted pending rewrite resumes without a second charge because the
+//!   original reservation already paid for that rewrite. A surface beyond a
+//!   cap fails closed rather than growing shared-table state or I/O without
+//!   bound.
 //!
 //! # Descriptor and readiness
 //!
@@ -105,10 +106,12 @@
 //!   `turmeric.events`, and inserts compute them. A full-table
 //!   `MATERIALIZE COLUMN` is limited by the private rolling-hour ledger (four
 //!   per project, sixteen cluster-wide) and the live-column ceiling, checked
-//!   before surface DDL; the ledger survives deprovisioning, and an
-//!   expression-only rewrite of the surface's own column is free. Surfaces are
-//!   per normalized restriction set, not per subject, so subjects with
-//!   identical restrictions share one credential.
+//!   before surface DDL; the ledger survives deprovisioning, and every
+//!   required backfill — including a changed expression — consumes it. An
+//!   exact ready column is free and an interrupted pending rewrite resumes
+//!   from the reservation it already made. Surfaces are per normalized
+//!   restriction set, not per subject, so subjects with identical restrictions
+//!   share one credential.
 //! - Person predicates are served by a dictionary with `LIFETIME(MIN 60 MAX 120)`
 //!   whose source aggregates the latest nonempty profile per resolved identity.
 //!   Its reload scans the project's events once per 60–120 s lifetime; a
@@ -144,15 +147,17 @@ use crate::{
 /// credential built for the old enforcement is never reused. A change to the
 /// surface's view, policy, dictionary or grant *shape* must also bump
 /// `SURFACE_LAYOUT_REVISION`, which is part of the derived surface name: that
-/// creates a new surface and retires the old one. A change that only tightens
-/// a sanitizer expression keeps both revisions: the same surface, credential
-/// and published descriptor stay valid during a rolling deployment, and sync
-/// rewrites the existing column and parts in place. An interrupted rewrite
-/// still leaves the surface safe, because on-read evaluation under the
-/// restricted grant yields an empty document and the new expression never
-/// restores a value the previous one hid. A non-monotone expression change
-/// must advance this revision.
-pub const RESTRICTED_SCHEMA_REVISION: u64 = 5;
+/// creates a new surface and retires the old one.
+///
+/// An expression-only sanitizer change keeps the surface name, view, grants,
+/// column name and credential, but still advances this revision.
+/// `MATERIALIZED` values already stored in existing parts were computed by the
+/// previous expression; `MODIFY COLUMN` does not recompute them. Until sync has
+/// backfilled every part and readiness has re-checked the result, the old
+/// descriptor must not select the surface. An interrupted rewrite is safe to
+/// resume, but not safe to serve: on-read evaluation under the restricted grant
+/// yields an empty document, and readiness refuses the pending marker.
+pub const RESTRICTED_SCHEMA_REVISION: u64 = 6;
 
 /// Revision of the surface object layout (view, policy, dictionary, grants and
 /// column names). It is part of the derived surface name, so moving it creates
@@ -1796,21 +1801,20 @@ async fn ensure_surface_capacity(admin: &Client, ch_project_id: &str, surface: &
 #[derive(Debug, Default)]
 struct SanitizerPlan {
     new_columns: u64,
-    /// Full rewrites of a column this surface did not already own: a missing
-    /// column, or one whose kind drifted. Rewriting a column this surface
-    /// already materialized, because only its expression changed, is not
-    /// counted: that spend belongs to the surface's original provision, and
-    /// charging it again would refuse an in-place expression upgrade for every
-    /// project past the rolling cap.
+    /// Required full-table rewrites: a missing column, a drifted kind, or a
+    /// changed expression whose stored parts still carry the previous result.
+    /// An exact pending column is an interrupted rewrite whose reservation was
+    /// already recorded, so resuming it is free; an exact ready column is
+    /// complete and free.
     materializations: u64,
 }
 
-/// Preflights the sanitizer columns before any surface-specific DDL. A column
-/// that is missing or whose kind drifted needs one full-table materialization;
-/// a ready exact column is free, and so is rewriting the expression of a
-/// column this surface already materialized. The live-column ceiling and the
-/// persistent materialization budget are checked here, so refusal happens
-/// before hidden-key rows or sanitizer columns are written.
+/// Preflights the sanitizer columns before any surface-specific DDL. Every
+/// column that is not exact-and-ready needs a full-table rewrite and is charged
+/// here, except the exact pending marker left by an interrupted run: that
+/// rewrite was already recorded when it started. The live-column ceiling and
+/// the persistent materialization budget are checked here, so capacity refusal
+/// happens before hidden-key rows or sanitizer DDL.
 async fn sanitizer_plan(
     admin: &Client,
     ch_project_id: &str,
@@ -1835,6 +1839,7 @@ async fn sanitizer_plan(
         let namespace = if person { "person" } else { "event" };
         let column = sanitizer_column(surface, person);
         let expression = sanitized_json(base, surface, namespace, ch_project_id, person);
+        let pending = sanitizer_comment(surface, &expression);
         let ready = sanitizer_ready_comment(surface, &expression);
         let existing: Option<ColumnState> = admin
             .query(
@@ -1853,13 +1858,15 @@ async fn sanitizer_plan(
         if ready_state {
             continue;
         }
-        let owned = existing.as_ref().is_some_and(|state| {
+        // The pending marker with the exact expression is an interrupted
+        // rewrite. Its ledger row was written before the rewrite started, so
+        // resuming it must not charge the project twice.
+        let interrupted = existing.as_ref().is_some_and(|state| {
             state.default_kind == "MATERIALIZED"
-                && state
-                    .comment
-                    .starts_with(&format!("turmeric-restricted:{surface}:"))
+                && state.default_expression == expression
+                && state.comment == pending
         });
-        if !owned {
+        if !interrupted {
             plan.materializations += 1;
         }
         if existing.is_none() {
@@ -1954,7 +1961,7 @@ pub async fn release_test_materializations(admin: &Client, surface: &str) -> Res
     admin
         .query(&format!(
             "ALTER TABLE {INTERNAL_DATABASE}.{MATERIALIZATION_BUDGET} \
-             DELETE WHERE surface = {}",
+             DELETE WHERE surface = {} SETTINGS mutations_sync = 2",
             literal(surface)
         ))
         .execute()

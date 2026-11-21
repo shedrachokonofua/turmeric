@@ -1258,26 +1258,26 @@ grant or column shape must also move the surface layout revision, which is
 part of the derived surface name: that change is a new surface, and the old
 one is retired and pruned through the path above. A provisioner change that
 only tightens a sanitizer expression keeps the same surface name, view,
-grants, column name, credential and `schema_revision`: sync re-asserts the
-expression on the existing materialized column, backfills every part and
-writes the ready marker, and the already published descriptor stays valid on
-both sides of a rolling deployment. An interrupted rewrite also stays safe:
-ClickHouse evaluates the expression on old parts with the restricted reader's
-privileges, which lack the raw JSON grant and therefore yield an empty
-document, and a monotone expression never restores a value the previous one
-hid. `schema_revision` advances only for a non-monotone expression change or
-another change one published entry cannot serve to both binaries at once. A
-descriptor from another enforcement revision never matches, so an API binary
-that carries such a change fails closed (no restricted read is selected)
-from startup until the backfill and republication have completed. A sync that
-fails or is refused before readiness leaves the old descriptor published; it
-never serves unbackfilled stored values under a non-monotone expression, and
-the old binary continues to see only its own revision. Both routine sync and
-`--rotate`/`--cutover` apply the in-place upgrade before they touch a
-credential. Rewriting the expression of a column the surface already
-materialized does not consume the rolling materialization budget: that spend
-was recorded when the column was first provisioned, and charging it again
-would refuse the upgrade for every project already at the cap.
+grants, column name and credential, but advances `schema_revision`: stored
+`MATERIALIZED` values in existing parts were computed by the previous
+expression, and `MODIFY COLUMN` does not recompute them. Sync re-asserts the
+expression on the existing column, backfills every part and writes the ready
+marker. A descriptor from any other enforcement revision never matches, so a
+binary that carries such a change selects no restricted read from startup
+until that backfill and republication complete. An interrupted rewrite is not
+served either: ClickHouse evaluates the expression on old parts with the
+restricted reader's privileges, which lack the raw JSON grant and therefore
+yield an empty document, and readiness refuses the pending marker until the
+backfill completes. A sync that fails or is refused before readiness leaves
+the previous document entry in place, but the current binary refuses it; it
+never serves unbackfilled stored values under the changed expression. Both
+routine sync and `--rotate`/`--cutover` apply the in-place upgrade before they
+touch a credential. Every required full-table backfill — a missing column, a
+drifted kind or a changed expression — consumes the rolling materialization
+budget exactly as a first provision does. An exact ready column is free, and
+an interrupted pending rewrite resumes from the reservation it already made.
+A capacity refusal happens before the rewrite and leaves the surface
+unpublished; it never serves the old values.
 
 Project and restricted reads never use that admin connection. Aether stores the
 passwords and mounts one versioned JSON file the API validates at start and
@@ -1294,7 +1294,7 @@ reloads when its metadata changes:
         "user": "turmeric_r_<surface>",
         "authority_revision": 7,
         "restriction_digest": "<64 lowercase hex>",
-        "schema_revision": 5,
+        "schema_revision": 6,
         "sources": {
           "events": "turmeric_r_<surface>.events",
           "identity": "person_identity_<ch_project_id>"
@@ -1435,15 +1435,17 @@ Enforcement is native, split by what ClickHouse enforces:
   can be ready: ClickHouse otherwise evaluates the expression on read with the
   reader's privileges, which lack the raw JSON grant and would yield an empty
   document. New inserts and merges are computed by the writer. A provision
-  therefore rewrites the existing parts once per missing, drifted or pending
-  sanitizer column. Before hidden-key rows or sanitizer DDL, the provisioner
-  checks the 64-column ceiling and a persistent rolling-one-hour ledger in
+  therefore rewrites the existing parts once per missing, drifted or changed
+  sanitizer expression. An interrupted pending rewrite resumes from the
+  reservation it already recorded, and an exact ready column is free. Before
+  hidden-key rows or sanitizer DDL, the provisioner checks the 64-column
+  ceiling and a persistent rolling-one-hour ledger in
   `turmeric_internal.sanitizer_materializations`: at most four
   materializations per project and sixteen cluster-wide. The ledger survives
   deprovisioning, so policy-edit churn cannot repeatedly buy a full rewrite;
   refusal is a `Capacity` error before the surface's hidden-key rows or
-  sanitizer columns are written. A failed provision removes every
-  surface object it created. The
+  sanitizer columns are written. A failed provision removes every surface
+  object it created. The
   surface view projects the sanitized column under the original name,
   preserving the compiler's single property-projection convention and the
   project-pruning invariant (the project guard remains on every leaf). Sanitized

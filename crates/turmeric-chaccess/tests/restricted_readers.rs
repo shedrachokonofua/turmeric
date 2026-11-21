@@ -2413,8 +2413,10 @@ async fn restricted_readers() {
     // ------------------------------------------------------------------
     // A provisioner change that only strengthens a sanitizer expression
     // upgrades the existing surface in place. It keeps the surface name,
-    // grant, credential and schema revision, so an already-published
-    // descriptor stays valid and no surface capacity is consumed.
+    // grant and credential, but advances the enforcement revision: the
+    // descriptor published before the backfill is refused until the new
+    // expression has been materialized into every part. No surface capacity
+    // is consumed.
     // ------------------------------------------------------------------
     let upgraded = project(&format!("rsup-{suffix}"));
     let upgrade_restrictions = Restrictions {
@@ -2451,17 +2453,46 @@ async fn restricted_readers() {
     )
     .await;
 
+    let ledger = format!(
+        "SELECT count() AS rows FROM turmeric_internal.sanitizer_materializations \
+         WHERE project_id = '{}'",
+        upgraded.ch_project_id
+    );
+    assert_eq!(
+        count(&admin, &ledger).await,
+        1,
+        "the first provision records its materialization"
+    );
+
     // Simulate the column the previous provisioner wrote: the same surface,
-    // grant and column name, without the latest-profile nonemptiness marker.
+    // grant and column name, with the real pre-upgrade expression (no
+    // latest-profile nonemptiness marker) and its previous marker.
     let upgrade_suffix = upgrade_surface
         .strip_prefix("turmeric_r_")
         .expect("surface prefix");
     let upgrade_column = format!("trp_{upgrade_suffix}_pp");
+    let current_expression = text(
+        &admin,
+        &format!(
+            "SELECT default_expression AS value FROM system.columns \
+             WHERE database = 'turmeric' AND table = 'events' AND name = '{upgrade_column}'"
+        ),
+    )
+    .await;
+    let prefix_end = current_expression
+        .find(", arrayStringConcat")
+        .expect("person sanitizer expression shape");
+    let previous_expression =
+        current_expression.replacen(&current_expression[..prefix_end], "concat('{'", 1);
+    assert!(
+        !previous_expression.contains("person_properties != '{}'"),
+        "the previous expression has no latest-profile marker: {previous_expression}"
+    );
     exec(
         &admin,
         &format!(
             "ALTER TABLE turmeric.events MODIFY COLUMN {upgrade_column} String \
-             MATERIALIZED '{{}}' COMMENT 'turmeric-restricted:{}:previous'",
+             MATERIALIZED {previous_expression} COMMENT 'turmeric-restricted:{}:previous'",
             upgrade_surface
         ),
     )
@@ -2480,13 +2511,18 @@ async fn restricted_readers() {
             .is_none(),
         "an in-place upgrade keeps the existing password"
     );
+    assert_eq!(
+        count(&admin, &ledger).await,
+        2,
+        "a required expression backfill consumes the rolling ledger once"
+    );
     let upgraded_descriptor = restricted_descriptor(&admin, &upgraded, &upgrade_access)
         .await
         .expect("verify the upgraded surface")
         .expect("the upgraded surface is ready");
     assert_eq!(
         &upgraded_descriptor, &published,
-        "an in-place upgrade leaves every published descriptor field unchanged"
+        "an in-place upgrade leaves every current published descriptor field unchanged"
     );
     assert!(
         published.matches(&upgraded.ch_project_id, &upgrade_access),
@@ -2494,9 +2530,13 @@ async fn restricted_readers() {
     );
     let mut previous = published.clone();
     previous.schema_revision = RESTRICTED_SCHEMA_REVISION - 1;
+    assert_eq!(
+        previous.schema_revision, 5,
+        "the pre-upgrade mount carried the previous enforcement revision"
+    );
     assert!(
         !previous.matches(&upgraded.ch_project_id, &upgrade_access),
-        "a descriptor from before the sanitizer backfill is refused, never used"
+        "a descriptor published before the sanitizer backfill is refused, never used"
     );
     assert_eq!(
         count(
