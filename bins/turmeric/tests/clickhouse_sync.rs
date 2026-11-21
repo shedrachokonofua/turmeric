@@ -1608,9 +1608,10 @@ async fn a_surface_the_manifest_cannot_carry_is_dropped() {
         user_exists(&admin, &published[0].user).await,
         "the existing surface was deleted"
     );
+    let prefix = published[0].user[..published[0].user.len() - 12].to_owned();
     let users = admin
         .query("SELECT count() AS n FROM system.users WHERE startsWith(name, ?)")
-        .bind(format!("turmeric_r_{ch}"))
+        .bind(&prefix)
         .fetch_one::<Count>()
         .await
         .expect("surface users")
