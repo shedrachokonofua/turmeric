@@ -1084,7 +1084,7 @@ mod tests {
                 config.nats.url
             );
             assert!(
-                format!("{:?}", config.nats.options).contains("tls_required: true"),
+                format!("{:?}", config.nats.options).contains("\"tls_required\": true"),
                 "{:?}",
                 config.nats.options
             );
@@ -1095,7 +1095,7 @@ mod tests {
             &|_| None,
         )
         .unwrap();
-        assert!(format!("{:?}", plain.nats.options).contains("tls_required: false"));
+        assert!(format!("{:?}", plain.nats.options).contains("\"tls_required\": false"));
     }
 
     #[test]
