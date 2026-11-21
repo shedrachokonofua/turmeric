@@ -204,6 +204,13 @@ impl RestrictedDescriptor {
         &self.user
     }
 
+    /// The qualified, quoted name of the surface's event view: the canonical
+    /// projection a restricted reader compiles against, with the sanitized
+    /// `properties` and no stored property column.
+    pub fn events_view(&self) -> String {
+        format!("{}.events", ident(self.surface()))
+    }
+
     /// Whether this descriptor still describes `access` for `ch_project_id`:
     /// the same project, the same normalized restrictions, the current
     /// authority id and revision, and this provisioner's schema revision. A
@@ -547,6 +554,7 @@ fn person_terms(predicates: &[&PropertyFilter], json: &str) -> Result<Vec<String
             &effective.key,
             &effective,
             FilterSource::Person,
+            true,
             &mut literal_parameter,
         )?;
         terms.push(if negated {
@@ -578,6 +586,7 @@ fn events_policy_using(
             &filter.key,
             filter,
             FilterSource::Event,
+            true,
             &mut literal_parameter,
         )?;
         parts.push(format!("({predicate})"));

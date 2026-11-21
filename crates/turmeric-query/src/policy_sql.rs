@@ -42,7 +42,7 @@ pub fn predicate_on(
     key: &str,
     filter: &PropertyFilter,
     source: crate::insight::FilterSource,
-    bind: &mut dyn FnMut(Parameter) -> String,
+    stored: bool,
 ) -> Result<String, InsightError> {
     let logical = key;
     let key = bind(Parameter::String(key.to_owned()));
@@ -62,7 +62,7 @@ pub fn predicate_on(
     for value in &filter.values {
         let (expression, datum, guard) = match value {
             FilterValue::String(value) => (
-                crate::materialized::string_expr(json, logical, &key, source),
+                crate::materialized::string_expr(json, logical, &key, source, stored),
                 Parameter::String(value.clone()),
                 format!("JSONType({json}, {key}) = 'String'"),
             ),
@@ -79,7 +79,7 @@ pub fn predicate_on(
             FilterValue::DateTime(value) => (
                 format!(
                     "parseDateTime64BestEffortOrNull({}, 3, 'UTC')",
-                    crate::materialized::string_expr(json, logical, &key, source)
+                    crate::materialized::string_expr(json, logical, &key, source, stored)
                 ),
                 Parameter::Int64(
                     DateTime::parse_from_rfc3339(value)

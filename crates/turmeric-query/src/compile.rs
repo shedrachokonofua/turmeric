@@ -1428,7 +1428,8 @@ fn compile_trends(
                             json,
                             property,
                             &bound,
-                            FilterSource::Event
+                            FilterSource::Event,
+                            context.leaf.stored(),
                         )
                     ),
                     true,
@@ -1496,6 +1497,7 @@ fn compile_trends(
                         until,
                         filters: &filters,
                         bucket: &bucket,
+                        leaf: &context.leaf,
                     }
                     .render(&mut parameters)?,
                 );

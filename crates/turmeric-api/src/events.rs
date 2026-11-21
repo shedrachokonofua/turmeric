@@ -161,6 +161,10 @@ pub async fn list(
     if let Some(cursor) = cursor {
         query = query.bind(cursor.ts_millis).bind(cursor.uuid);
     }
+    // Execution and result delivery re-verify the issued capability (spec
+    // §10): a withdrawal or replacement between the read's start and its
+    // delivery must not deliver rows of the old access boundary.
+    state.revalidate_read(&project, &principal, &reader).await?;
     let mut rows: Vec<EventRow> = query.fetch_all().await.map_err(|err| {
         tracing::error!(error = %err, "api: events query failed");
         Problem::internal()
@@ -182,6 +186,7 @@ pub async fn list(
         .into_iter()
         .map(EventView::from_row)
         .collect::<Result<_, _>>()?;
+    state.revalidate_read(&project, &principal, &reader).await?;
     Ok(Json(EventsPage {
         events,
         next_cursor,
@@ -279,6 +284,7 @@ pub async fn counts(
          GROUP BY event, bucket ORDER BY event, bucket",
         bucket = interval.bucket_sql(),
     );
+    state.revalidate_read(&project, &principal, &reader).await?;
     let rows: Vec<CountRow> = reader
         .client()
         .query(&sql)
@@ -292,6 +298,7 @@ pub async fn counts(
             Problem::internal()
         })?;
 
+    state.revalidate_read(&project, &principal, &reader).await?;
     Ok(Json(CountsResponse {
         interval,
         series: group_series(rows),

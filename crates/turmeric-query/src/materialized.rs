@@ -17,11 +17,12 @@
 //! guard keeps them apart.
 //!
 //! A restricted surface grants the canonical event projection and its
-//! sanitized `properties`, never these physical copies. No compiler source
-//! reads that view yet. When one lands it must keep these helpers on the JSON
-//! column the view exposes and must not name `prop_*`: a hidden logical key
-//! would otherwise be readable through its physical alias. `column` already
-//! refuses every JSON column other than the raw event `properties` column.
+//! sanitized `properties`, never these physical copies. The compiler reads
+//! that view for a restricted reader (`ReadLeaf::surface`), and such a leaf
+//! passes `stored = false`, so these helpers stay on the JSON column the view
+//! exposes and never name `prop_*`: a hidden logical key would otherwise be
+//! readable through its physical alias. `column` already refuses every JSON
+//! column other than the raw event `properties` column.
 
 /// Logical captured key and its physical column, in projection order.
 const COLUMNS: &[(&str, &str)] = &[
@@ -54,15 +55,17 @@ pub(crate) fn column(
         .map(|(_, physical)| *physical)
 }
 
-/// String extraction: the stored column for an allowlisted event key,
-/// otherwise `JSONExtractString` of the bound key.
+/// String extraction: the stored column for an allowlisted event key when the
+/// leaf carries the stored copies, otherwise `JSONExtractString` of the bound
+/// key.
 pub(crate) fn string_expr(
     json: &str,
     key: &str,
     bound: &str,
     source: crate::insight::FilterSource,
+    stored: bool,
 ) -> String {
-    match column(json, key, source) {
+    match stored.then(|| column(json, key, source)).flatten() {
         Some(physical) => physical.to_owned(),
         None => format!("JSONExtractString({json}, {bound})"),
     }
@@ -70,18 +73,20 @@ pub(crate) fn string_expr(
 
 /// Raw JSON of a present property. An allowlisted string value is re-encoded
 /// from the stored column, so breakdown, top-N and unique-property reads use
-/// the substitution too. `toJSONString` escapes a forward slash by default
-/// while `JSONExtractRaw` keeps the writer's `serde_json` spelling, and the
-/// raw bytes order ties; restoring `/` makes the two encodings equal for the
-/// canonical JSON the writer stores. A present non-string stays
-/// `JSONExtractRaw`, and so does every other JSON column.
+/// the substitution too, when the leaf carries the stored copies. `toJSONString`
+/// escapes a forward slash by default while `JSONExtractRaw` keeps the writer's
+/// `serde_json` spelling, and the raw bytes order ties; restoring `/` makes the
+/// two encodings equal for the canonical JSON the writer stores. A present
+/// non-string stays `JSONExtractRaw`, and so does every other JSON column and
+/// every leaf without the stored copies.
 pub(crate) fn present_raw_expr(
     json: &str,
     key: &str,
     bound: &str,
     source: crate::insight::FilterSource,
+    stored: bool,
 ) -> String {
-    match column(json, key, source) {
+    match stored.then(|| column(json, key, source)).flatten() {
         Some(physical) => format!(
             "if(JSONType({json}, {bound}) = 'String', replaceAll(toJSONString({physical}), '\\\\/', '/'), JSONExtractRaw({json}, {bound}))"
         ),

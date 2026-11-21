@@ -1347,6 +1347,12 @@ impl ReadCapability {
         &self.project
     }
 
+    /// The event view a restricted reader compiles against, or `None` for the
+    /// project reader's base-table leaf.
+    pub fn events_view(&self) -> Option<String> {
+        self.descriptor.as_ref().map(|descriptor| descriptor.events_view())
+    }
+
     /// The authorized control-plane project id when the capability was issued
     /// through [`ReaderFactory::capability`].
     pub fn project_id(&self) -> Option<Uuid> {

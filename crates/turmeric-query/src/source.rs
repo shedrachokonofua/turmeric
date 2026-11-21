@@ -57,6 +57,13 @@ impl MirrorTable {
 
 pub(crate) enum Table {
     Events,
+    /// The surface view of a restricted reader: the canonical projection with
+    /// the sanitized `properties`, project-guarded inside the view. It carries
+    /// no stored property column, so a statement over it must not name one.
+    Surface {
+        /// Qualified, quoted view name from [`crate::compile_common::ReadLeaf`].
+        view: String,
+    },
     /// Latest version of each named parent, tombstones included so the caller
     /// can tell a deleted definition from an unknown one. `names` are bound
     /// placeholders, never name text.
@@ -93,19 +100,37 @@ impl Source {
         }))
     }
 
+    fn surface(view: &str) -> Self {
+        Self::Subquery(Box::new(Self::Table {
+            table: Table::Surface {
+                view: view.to_owned(),
+            },
+            project_guard: true,
+        }))
+    }
+
     /// The events leaf every insight reads. `sampling` is the validated
     /// request: an exact request (absent or `1`) renders the unfiltered leaf,
     /// and an explicit `(0, 1)` factor filters actors by the bound
     /// `sample_kept`. `actor` is the resolved-person expression the kind
     /// already uses. The caller must bind `sample_kept` whenever this returns a
     /// sampled leaf; [`crate::compile_common::bind_sampling`] does so for the
-    /// same request.
-    pub(crate) fn sampled_events(sampling: Option<&crate::Sampling>, actor: &str) -> Self {
+    /// same request. A restricted leaf reads the surface view, so the same
+    /// statement runs under the reader's column grants.
+    pub(crate) fn sampled_events(
+        leaf: &crate::ReadLeaf,
+        sampling: Option<&crate::Sampling>,
+        actor: &str,
+    ) -> Self {
+        let base = match &leaf.surface {
+            Some(view) => Self::surface(view),
+            None => Self::events(),
+        };
         if crate::SamplingEstimate::from_request(sampling).is_none() {
-            return Self::events();
+            return base;
         }
         Self::SampledEvents {
-            inner: Box::new(Self::events()),
+            inner: Box::new(base),
             actor: actor.to_owned(),
         }
     }
@@ -153,6 +178,12 @@ impl Source {
                 "SELECT *, {columns} FROM turmeric.events WHERE project_id = {{project:String}}",
                 columns = crate::materialized::PROJECTION
             ),
+            // The view guards itself; the predicate repeats the leaf guard so
+            // every events leaf carries it structurally, not by trust.
+            Self::Table {
+                table: Table::Surface { view },
+                ..
+            } => format!("SELECT * FROM {view} WHERE project_id = {{project:String}}"),
             // An endpoint pattern's name is its `pattern` column and it carries
             // no document: `{}` is the only accepted definition. The latest
             // version of every live saved pattern comes back, and tombstones

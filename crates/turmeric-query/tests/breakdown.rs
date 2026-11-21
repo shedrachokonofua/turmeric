@@ -19,6 +19,7 @@ fn context(project: &str) -> CompileContext<'_> {
         project_id: project,
         timezone: "Europe/Berlin",
         now: Utc::now(),
+        leaf: Default::default(),
     }
 }
 

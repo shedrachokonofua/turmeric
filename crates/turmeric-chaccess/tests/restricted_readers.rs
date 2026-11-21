@@ -893,6 +893,7 @@ async fn restricted_readers() {
             project_id: &a.ch_project_id,
             timezone: "UTC",
             now: Utc::now(),
+            leaf: Default::default(),
         },
     )
     .expect("compile paths");

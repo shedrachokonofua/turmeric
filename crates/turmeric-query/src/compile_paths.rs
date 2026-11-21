@@ -412,26 +412,35 @@ fn point_predicate(
 /// The label of a `$pageview` step. The first endpoint pattern that matches the
 /// raw path names it.
 ///
-/// `page_path` is the stored string of `$pathname`, through the shared
-/// accessor so a restricted surface, which grants no `prop_*` column, reads
-/// the JSON instead. The stored `''` is not presence, so the page scan still
-/// admits a pageview only when the JSON value is a string.
-fn page_base(endpoints: &[Endpoint], parameters: &mut Vec<(String, Parameter)>) -> String {
+/// The label base of a `$pageview`: the first endpoint pattern whose match on
+/// the capped path prefix names it, else that prefix. Endpoint matching reads
+/// at most `MAX_CLEANING_INPUT_BYTES` of the stored `$pathname`, the same bound
+/// the cleaning chain reads, so a stored over-long path costs no more matching
+/// than a capped one. `page_path` is the JSON extraction of the bound
+/// `$pathname` key, through the shared accessor so a restricted surface, which
+/// grants no `prop_*` column, reads the JSON. The stored `''` is not presence,
+/// so the page scan still admits a pageview only when the JSON value is a
+/// string.
+fn page_base(
+    endpoints: &[Endpoint],
+    input_cap: &str,
+    parameters: &mut Vec<(String, Parameter)>,
+) -> String {
+    let capped = format!("substr(page_path, 1, {input_cap})");
     if endpoints.is_empty() {
-        "page_path".to_owned()
-    } else {
-        let branches = endpoints
-            .iter()
-            .map(|endpoint| {
-                format!(
-                    "match(page_path, {}), {}",
-                    bind(parameters, Parameter::String(endpoint.regex.clone())),
-                    bind(parameters, Parameter::String(endpoint.pattern.clone())),
-                )
-            })
-            .collect::<Vec<_>>();
-        format!("ifNull(multiIf({}, NULL), page_path)", branches.join(", "))
+        return capped;
     }
+    let branches = endpoints
+        .iter()
+        .map(|endpoint| {
+            format!(
+                "match({capped}, {}), {}",
+                bind(parameters, Parameter::String(endpoint.regex.clone())),
+                bind(parameters, Parameter::String(endpoint.pattern.clone())),
+            )
+        })
+        .collect::<Vec<_>>();
+    format!("ifNull(multiIf({}, NULL), {capped})", branches.join(", "))
 }
 
 /// The label the cleaning rules run over: the base capped at
@@ -497,11 +506,11 @@ fn compile_paths(
     // the page scan: filtering the profile lookup by actor would drop a
     // session's middle actor before the completeness check saw it, and the
     // path would close across the gap.
-    let filters = predicates(&insight.filters, &identity, None, &mut parameters)?;
-    let source = plan.source(&identity, &mut parameters, None)?;
+    let filters = predicates(&insight.filters, &identity, None, &context.leaf, &mut parameters)?;
+    let source = plan.source(&identity, &mut parameters, None, &context.leaf)?;
     let endpoints = applied_endpoints(paths, definitions)?;
-    let base = page_base(&endpoints, &mut parameters);
     let label_cap = bind(&mut parameters, Parameter::UInt64(MAX_CLEANING_INPUT_BYTES));
+    let base = page_base(&endpoints, &label_cap, &mut parameters);
     let label = page_label("page_base", &paths.cleaning, &label_cap, &mut parameters);
     let steps_cap = bind(&mut parameters, Parameter::UInt64(MAX_PATH_SESSION_STEPS));
     let anchor = point_predicate(anchor_point, definitions, &mut parameters)?;
@@ -596,10 +605,12 @@ fn compile_paths(
     } else {
         format!("SELECT session_id, ts, uuid, step_label, anchor_flag, stop_flag, label_ok{decision} FROM ({ranked}){cap}")
     };
-    // Consecutive equal labels become one run. `new_run` marks where a run
-    // starts, and the running sum numbers the runs from one per session.
+    // Consecutive equal labels become one run, and a run never mixes a valid
+    // label with a blanked over-long one: `new_run` also starts where the flag
+    // changes, so an over-long step past the requested window keeps its own
+    // run and its flag never poisons the carried empty label before it.
     let sequenced = format!(
-        "SELECT session_id, ts, uuid, step_label, anchor_flag, stop_flag, label_ok, if(seq = 1 OR step_label != previous_label, 1, 0) AS new_run FROM (SELECT session_id, ts, uuid, step_label, anchor_flag, stop_flag, label_ok, row_number() OVER (PARTITION BY session_id ORDER BY ts, uuid) AS seq, lagInFrame(step_label, 1, '') OVER (PARTITION BY session_id ORDER BY ts, uuid ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS previous_label FROM (\n{pages}\n))"
+        "SELECT session_id, ts, uuid, step_label, anchor_flag, stop_flag, label_ok, if(seq = 1 OR step_label != previous_label OR label_ok != previous_label_ok, 1, 0) AS new_run FROM (SELECT session_id, ts, uuid, step_label, anchor_flag, stop_flag, label_ok, row_number() OVER (PARTITION BY session_id ORDER BY ts, uuid) AS seq, lagInFrame(step_label, 1, '') OVER (PARTITION BY session_id ORDER BY ts, uuid ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS previous_label, lagInFrame(label_ok, 1, true) OVER (PARTITION BY session_id ORDER BY ts, uuid ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS previous_label_ok FROM (\n{pages}\n))"
     );
     let numbered = format!(
         "SELECT session_id, step_label, anchor_flag, stop_flag, label_ok, sum(new_run) OVER (PARTITION BY session_id ORDER BY ts, uuid ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS run FROM (\n{sequenced}\n)"

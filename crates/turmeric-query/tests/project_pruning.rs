@@ -186,6 +186,7 @@ fn context(project: &str) -> CompileContext<'_> {
         project_id: project,
         timezone: "UTC",
         now: "2026-03-31T00:00:00Z".parse().expect("clock"),
+        leaf: Default::default(),
     }
 }
 

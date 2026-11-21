@@ -89,7 +89,9 @@ pub use compile::{
     PathsResult, QueryResult, RetentionCohort, RetentionResult, RetentionValue, SeriesResult,
     StickinessBucket, StickinessResult, TrendsResult, compile, compile_with,
 };
-pub use compile_common::{CompileContext, Parameter, is_lease_expired, is_result_too_large};
+pub use compile_common::{
+    CompileContext, Parameter, ReadLeaf, is_lease_expired, is_result_too_large,
+};
 pub use definition::*;
 pub use error::{InsightError, InsightProblem};
 pub use insight::*;

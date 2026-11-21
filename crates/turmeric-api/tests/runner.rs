@@ -267,6 +267,7 @@ async fn persisted_result_equals_a_direct_compile() {
             project_id: &world.ch_project_id,
             timezone: "UTC",
             now: chrono::Utc::now(),
+            leaf: Default::default(),
         },
     )
     .await
@@ -615,6 +616,7 @@ async fn compile_world(world: &World, insight: Value) -> turmeric_query::Compile
             project_id: &world.ch_project_id,
             timezone: "UTC",
             now: chrono::Utc::now(),
+            leaf: Default::default(),
         },
     )
     .await

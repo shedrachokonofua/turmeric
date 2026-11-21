@@ -86,14 +86,15 @@ impl DerivedPlan {
         identity: &str,
         parameters: &mut Vec<(String, Parameter)>,
         sampling: Option<&crate::Sampling>,
+        leaf: &crate::ReadLeaf,
     ) -> Result<String, InsightError> {
-        let events = Source::sampled_events(sampling, identity).render();
+        let events = Source::sampled_events(leaf, sampling, identity).render();
         if self.items.is_empty() {
             return Ok(events);
         }
         let mut from = format!("{events} AS base");
         if self.items.iter().any(|(_, derived)| derived.reads_person()) {
-            let snapshots = Source::sampled_events(sampling, identity).render();
+            let snapshots = Source::sampled_events(leaf, sampling, identity).render();
             from.push_str(&format!(" LEFT JOIN (SELECT {identity} AS dp_person, argMax(person_properties, tuple(ts, uuid)) AS dp_props FROM {snapshots} WHERE person_properties != '{{}}' GROUP BY dp_person) AS dp ON {identity} = dp.dp_person"));
         }
         let mut fragments = Vec::with_capacity(self.items.len());
@@ -111,12 +112,12 @@ impl DerivedPlan {
                             detail,
                         }
                     })?;
-                    (expression(&rule.expression, parameters)?, value_type)
+                    (expression(&rule.expression, parameters, leaf.stored())?, value_type)
                 }
                 Derived::Lookup(table) => {
                     let table_name = bind(parameters, Parameter::String(name.clone()));
                     let rows = Source::lookup_rows(table_name).render();
-                    let key = property(&table.source, ValueType::String, parameters)?;
+                    let key = property(&table.source, ValueType::String, parameters, leaf.stored())?;
                     from.push_str(&format!(" LEFT JOIN (SELECT key AS dl{index}_key, value AS dl{index}_value FROM {rows}) AS dl{index} ON ifNull({key}, '') = dl{index}.dl{index}_key"));
                     (
                         lookup_value(&format!("dl{index}_value"), table.value_type),
@@ -152,6 +153,7 @@ fn fragment(name_json: &str, value: &str, value_type: ValueType) -> String {
 fn expression(
     expression_: &Expression,
     parameters: &mut Vec<(String, Parameter)>,
+    stored: bool,
 ) -> Result<String, InsightError> {
     Ok(match expression_ {
         Expression::Literal { value } => match value {
@@ -168,14 +170,14 @@ fn expression(
         Expression::Property {
             property: source,
             value_type,
-        } => property(source, *value_type, parameters)?,
+        } => property(source, *value_type, parameters, stored)?,
         Expression::Lower { value } => {
-            format!("lowerUTF8({})", expression(value, parameters)?)
+            format!("lowerUTF8({})", expression(value, parameters, stored)?)
         }
         Expression::Add { left, right } => format!(
             "({} + {})",
-            expression(left, parameters)?,
-            expression(right, parameters)?
+            expression(left, parameters, stored)?,
+            expression(right, parameters, stored)?
         ),
     })
 }
@@ -185,6 +187,7 @@ fn property(
     source: &SourceProperty,
     value_type: ValueType,
     parameters: &mut Vec<(String, Parameter)>,
+    stored: bool,
 ) -> Result<String, InsightError> {
     let json = match source.source {
         FilterSource::Event => "properties",
@@ -201,7 +204,7 @@ fn property(
     Ok(match value_type {
         ValueType::String => format!(
             "if(JSONType({json}, {key}) = 'String', {}, NULL)",
-            crate::materialized::string_expr(json, logical, &key, source.source)
+            crate::materialized::string_expr(json, logical, &key, source.source, stored)
         ),
         ValueType::Number => numeric(json, &key),
         ValueType::Bool => {
@@ -209,8 +212,8 @@ fn property(
         }
         ValueType::DateTime => format!(
             "if(JSONType({json}, {key}) = 'String' AND parseDateTime64BestEffortOrNull({}, 3, 'UTC') IS NOT NULL, {}, NULL)",
-            crate::materialized::string_expr(json, logical, &key, source.source),
-            crate::materialized::string_expr(json, logical, &key, source.source)
+            crate::materialized::string_expr(json, logical, &key, source.source, stored),
+            crate::materialized::string_expr(json, logical, &key, source.source, stored)
         ),
     })
 }

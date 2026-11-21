@@ -372,6 +372,10 @@ impl Runner {
             project_id: &project.ch_project_id,
             timezone: &details.settings.timezone,
             now,
+            leaf: reader
+                .events_view()
+                .map(turmeric_query::ReadLeaf::surface)
+                .unwrap_or_default(),
         };
         let compiled = match compile_resolved(&reader, &insight, context).await {
             Ok(compiled) => compiled,
