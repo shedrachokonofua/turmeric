@@ -1537,22 +1537,26 @@ async fn a_surface_the_manifest_cannot_carry_is_dropped() {
         project: project.clone(),
         surfaces: published.clone(),
     };
-    // One byte of headroom: the identity source is the one string field that
-    // tolerates a long value, so the replacement entry cannot fit, which is
-    // the refusal under test. The padding lands inside that value.
-    let bytes = std::fs::read(&manifest).expect("manifest bytes");
-    let marker = format!("\"identity\":\"{}\"", published[0].sources.identity);
-    let at = bytes
-        .windows(marker.len())
-        .rposition(|window| window == marker.as_bytes())
-        .expect("the identity value");
-    let insert_at = at + marker.len() - 1;
-    let mut padded = bytes[..insert_at].to_vec();
-    let room = MAX_MANIFEST_BYTES - 1 - bytes.len();
-    padded.extend(std::iter::repeat(b'i').take(room));
-    padded.extend_from_slice(&bytes[insert_at..]);
-    assert_eq!(padded.len(), MAX_MANIFEST_BYTES - 1);
-    std::fs::write(&manifest, &padded).unwrap();
+    // The document is filled with retired entries up to the byte bound, so
+    // the next surface's publication cannot fit: the refusal under test.
+    let mut document = ReaderManifest::load(&manifest).expect("published document");
+    let mut filler = published[0].clone();
+    filler.authority_id = "x".repeat(128);
+    filler.restriction_digest = "d".repeat(64);
+    let mut added = 0usize;
+    for index in 0..10_000 {
+        filler.user = format!("turmeric_r_{ch}f{index:05}");
+        filler.sources.events = format!("{}.events", filler.user);
+        filler.sources.identity = format!("person_identity_{ch}");
+        document.retire_displaced(&filler).expect("retire filler");
+        if document.to_bytes().is_err() {
+            document.forget_retired(&filler);
+            break;
+        }
+        added += 1;
+    }
+    assert!(added > 0, "the document accepted no filler");
+    document.write(&manifest).expect("write the filled document");
     let member_b = control
         .add_member(
             org.id,
