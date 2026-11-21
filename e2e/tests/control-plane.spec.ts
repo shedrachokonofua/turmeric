@@ -69,7 +69,11 @@ async function problem(request: APIRequestContext, token: string, path: string):
 }
 
 test("second project is isolated from browser through Caddy, ingest, worker and API", async ({ browser, request }) => {
-  test.setTimeout(420_000);
+  // Three deliberate 65 s ingest-cache waits plus the bounded polls put this
+  // spec's worst case above the old 420 s cap. On a loaded runner that cap
+  // fired before a poll could report its own failure. This is a correctness
+  // test, not a latency budget; keep the backstop above the bounded waits.
+  test.setTimeout(720_000);
   const beforeA = Number((await clickhouse(`SELECT count() n FROM turmeric.events WHERE project_id='${PROJECT.slug}'`))[0]?.n ?? 0);
   const context = await browser.newContext();
   let session = "";
