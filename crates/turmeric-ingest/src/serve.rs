@@ -82,6 +82,9 @@ pub async fn serve(
         Arc::clone(&replay_quota),
         shutdown_rx,
     ));
+    // One gate per process, shared by every router clone. The capacity is a
+    // fixed ingest contract, not a config value.
+    let batch_gate = handler::BatchGate::new();
     let state = AppState {
         limits: Arc::new(settings.limits),
         projects: settings.projects,
@@ -93,6 +96,7 @@ pub async fn serve(
         objects: settings.objects,
         replay: settings.replay,
         quota,
+        batch_gate,
         replay_quota,
     };
     let listener = tokio::net::TcpListener::bind(settings.listen)
