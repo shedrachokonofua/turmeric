@@ -372,8 +372,9 @@ impl Runner {
             project_id: &project.ch_project_id,
             timezone: &details.settings.timezone,
             now,
-            leaf: reader
-                .events_view()
+            leaf: capability
+                .as_ref()
+                .and_then(|(capability, _)| capability.events_view())
                 .map(turmeric_query::ReadLeaf::surface)
                 .unwrap_or_default(),
         };
