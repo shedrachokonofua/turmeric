@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{HeaderValue, Request as HttpRequest, StatusCode, header};
+use futures_util::StreamExt;
 use tokio::sync::{Notify, Semaphore};
 use tower::ServiceExt;
 use turmeric_ingest::batch_quota::Adapter;
@@ -22,6 +23,7 @@ use turmeric_ingest::quota::{Clock, Evaluator, ReadFuture, Source, Unlimited, Ut
 use turmeric_ingest::replay_quota::Adapter as ReplayAdapter;
 use turmeric_ingest::retention::Retention;
 use turmeric_protocol::usage::{Contribution, DayRange, Evidence, Quota, Usage};
+use turmeric_protocol::SubjectKind;
 use turmeric_telemetry::Metrics;
 use uuid::Uuid;
 
@@ -424,6 +426,24 @@ fn empty_batch(batch_id: &str) -> String {
     .to_string()
 }
 
+fn event_batch(batch_id: &str) -> String {
+    serde_json::json!({
+        "batch_id": batch_id,
+        "sent_at": chrono::Utc::now().to_rfc3339(),
+        "attempt": 1,
+        "sdk": {"name": "turmeric-js", "version": "0.1.0"},
+        "events": [{
+            "uuid": Uuid::new_v4(),
+            "event": "$pageview",
+            "ts": chrono::Utc::now().to_rfc3339(),
+            "distinct_id": "anon-1",
+            "session_id": "s1",
+            "properties": {"$current_url": "https://app.test/home"}
+        }]
+    })
+    .to_string()
+}
+
 /// A body whose first poll is observable. A shed request must never poll it.
 fn counted_post(
     token: &str,
@@ -501,11 +521,22 @@ async fn eight_batch_lifecycles_are_held_and_the_ninth_is_shed_before_its_body()
         .expect("the first request reaches quota preparation");
     wait_for_polls(&polled, MAX_IN_FLIGHT_BATCHES).await;
 
+    let client = async_nats::connect(std::env::var("TURMERIC_NATS_URL").expect("NATS URL"))
+        .await
+        .expect("connects to NATS");
+    let mut events = client
+        .subscribe(turmeric_protocol::ingest_subject(
+            PROJECT.get().expect("project fixture initialized"),
+            SubjectKind::Events,
+        ))
+        .await
+        .expect("subscribes to the event subject");
+
     let ninth_polls = Arc::new(AtomicUsize::new(0));
     let ninth = counted_post(
         &token,
         false,
-        empty_batch("gate-shed").into_bytes(),
+        event_batch("gate-shed").into_bytes(),
         Arc::clone(&ninth_polls),
         Arc::new(Semaphore::new(0)),
     );
@@ -529,6 +560,12 @@ async fn eight_batch_lifecycles_are_held_and_the_ninth_is_shed_before_its_body()
         source.evidence_calls.load(Ordering::SeqCst),
         0,
         "the shed request read quota evidence"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), events.next())
+            .await
+            .is_err(),
+        "the shed request published an event"
     );
 
     source.release.add_permits(MAX_IN_FLIGHT_BATCHES * 2);
