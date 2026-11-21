@@ -1711,7 +1711,7 @@ mod tests {
             "the padding should leave only a few spare bytes, left {slack}"
         );
 
-        let mut replacement_only = ReaderManifest::empty();
+        let replacement_only = ReaderManifest::empty();
         replacement_only
             .ensure_room_for_restricted(std::slice::from_ref(&replacement))
             .expect("the replacement alone still fits");

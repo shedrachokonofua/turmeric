@@ -1564,4 +1564,3 @@ async fn restricted_descriptor_present(
         .expect("readiness")
         .expect("ready descriptor")
 }
-
