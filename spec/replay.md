@@ -74,6 +74,9 @@ stores one object and one index row.
 | JSON depth | `[ingest] max_json_depth` (32) | `413 json_too_deep` |
 | Body read | `[ingest] body_timeout_ms` (10 s) | `408` |
 
+The batch route's process-wide eight-request lifecycle gate does not apply to
+`POST /_turmeric/r`; a replay chunk is bounded by these caps only.
+
 `[replay]` in `turmeric.toml` sets `max_raw_bytes` (default `[ingest]
 max_raw_bytes`, 512 KiB), `max_decompressed_bytes` (default 8 MiB) and
 `asset_min_bytes` (default 256). The Helm values are `config.replay.maxRawBytes`,

@@ -246,6 +246,7 @@ async fn project_keys_origins_and_ttl() {
         replay: None,
         quota,
         replay_quota,
+        batch_gate: Default::default(),
     };
     let app = router(state.clone());
     let expiring_app = router(AppState {

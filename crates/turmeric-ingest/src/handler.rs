@@ -30,6 +30,39 @@ static TIMING_ENABLED: LazyLock<bool> =
 
 pub use crate::sdk_asset::{SdkAsset, asset_response};
 
+/// One ingest process runs at most this many batch request lifecycles at
+/// once. The bound is part of the route's contract, not deployment
+/// configuration; see the spec's ingest section.
+pub const MAX_IN_FLIGHT_BATCHES: usize = 8;
+
+/// The process-shared `POST /_turmeric/e` admission gate. Acquiring is
+/// immediate: a request that finds no permit is shed before its body is
+/// polled, so no body waits in a queue. The owned permit is held until the
+/// request's body, validated payload, publication and warnings are done, or
+/// the request future is dropped.
+#[derive(Clone)]
+pub struct BatchGate {
+    permits: Arc<tokio::sync::Semaphore>,
+}
+
+impl BatchGate {
+    pub fn new() -> Self {
+        Self {
+            permits: Arc::new(tokio::sync::Semaphore::new(MAX_IN_FLIGHT_BATCHES)),
+        }
+    }
+
+    fn try_acquire(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        Arc::clone(&self.permits).try_acquire_owned().ok()
+    }
+}
+
+impl Default for BatchGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Shared by every request: the project cache, the caps, and the connection
 /// that publishes accepted batches.
 #[derive(Clone)]
@@ -59,6 +92,9 @@ pub struct AppState {
     pub quota: Arc<crate::batch_quota::Adapter>,
     /// Replay admission on that same evaluator.
     pub replay_quota: Arc<crate::replay_quota::Adapter>,
+    /// Process-wide lifecycle bound for the batch route. Replay does not
+    /// take this permit.
+    pub batch_gate: BatchGate,
 }
 
 /// What the chunk route needs beyond the batch route: the caps, the active KEK
@@ -229,6 +265,12 @@ async fn ingest_inner(
     let country = header_text_named(&request, "cf-ipcountry");
     let received_at = chrono::Utc::now();
     let gzipped = query.c.as_deref() == Some("gzip");
+    // Authentication ran first. This permit covers the body read, the owned
+    // validated payload, admission, publication and warning publication.
+    // Dropping the future on cancellation drops the permit too.
+    let Some(_lifecycle) = state.batch_gate.try_acquire() else {
+        return finish(state, origins, origin.as_ref(), StatusCode::SERVICE_UNAVAILABLE);
+    };
 
     let body = match read_body(request.into_body(), state).await {
         Ok(bytes) => bytes,

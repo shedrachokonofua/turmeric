@@ -5,19 +5,25 @@
 //! `TURMERIC_REQUIRE_SERVICES=1` they panic instead, so CI cannot pass by
 //! skipping.
 
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{HeaderValue, Request as HttpRequest, StatusCode, header};
 use tower::ServiceExt;
+use tokio::sync::{Notify, Semaphore};
 use turmeric_ingest::batch_quota::Adapter;
-use turmeric_ingest::handler::{AppState, router};
+use turmeric_ingest::handler::{AppState, MAX_IN_FLIGHT_BATCHES, router};
 use turmeric_ingest::pipeline::Limits;
-use turmeric_ingest::quota::{Clock, Evaluator, Unlimited, UtcClock};
+use turmeric_ingest::quota::{Clock, Evaluator, ReadFuture, Source, Unlimited, UtcClock};
 use turmeric_ingest::replay_quota::Adapter as ReplayAdapter;
 use turmeric_ingest::retention::Retention;
+use turmeric_protocol::usage::{Contribution, DayRange, Evidence, Quota, Usage};
 use turmeric_telemetry::Metrics;
+use uuid::Uuid;
 
 #[path = "../src/test_support.rs"]
 mod test_support;
@@ -97,6 +103,7 @@ async fn state() -> Option<AppState> {
         objects: None,
         replay: None,
         quota,
+        batch_gate: Default::default(),
         replay_quota,
     })
 }
@@ -340,4 +347,322 @@ async fn a_403_for_a_disallowed_origin_carries_no_allow_origin() {
             .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
             .is_none()
     );
+}
+
+/// Downstream quota reads held open by the test. A batch that reaches
+/// preparation stays here until the test opens the release semaphore, which
+/// proves the gate is held across parse and preparation rather than only
+/// while the body is read.
+#[derive(Clone)]
+struct BlockingSource {
+    entered: Arc<Notify>,
+    release: Arc<Semaphore>,
+    settings_calls: Arc<AtomicUsize>,
+    evidence_calls: Arc<AtomicUsize>,
+}
+
+impl BlockingSource {
+    fn new() -> Self {
+        Self {
+            entered: Arc::new(Notify::new()),
+            release: Arc::new(Semaphore::new(0)),
+            settings_calls: Arc::new(AtomicUsize::new(0)),
+            evidence_calls: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+}
+
+impl Source for BlockingSource {
+    fn settings(&self, _project: Uuid) -> ReadFuture<'_, Quota> {
+        Box::pin(async move {
+            self.settings_calls.fetch_add(1, Ordering::SeqCst);
+            self.entered.notify_one();
+            self.release
+                .acquire()
+                .await
+                .expect("the test keeps the release semaphore open")
+                .forget();
+            Ok(Quota::default())
+        })
+    }
+
+    fn evidence<'a>(
+        &'a self,
+        _ch_project: &'a str,
+        _range: DayRange,
+        _candidates: &'a [Contribution],
+    ) -> ReadFuture<'a, Evidence> {
+        Box::pin(async move {
+            self.evidence_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Evidence {
+                usage: Usage::default(),
+                visible: vec![],
+            })
+        })
+    }
+}
+
+async fn blocking_state() -> Option<(AppState, BlockingSource)> {
+    let mut state = state().await?;
+    let source = BlockingSource::new();
+    let clock: Arc<dyn Clock> = Arc::new(UtcClock);
+    let evaluator = Arc::new(Evaluator::new(Arc::new(source.clone()), clock.clone()));
+    let retention = Arc::new(Retention::new(1 << 20, Metrics::in_memory()));
+    state.quota = Arc::new(Adapter::new(evaluator, clock, retention));
+    state.batch_gate = Default::default();
+    Some((state, source))
+}
+
+fn empty_batch(batch_id: &str) -> String {
+    serde_json::json!({
+        "batch_id": batch_id,
+        "sent_at": chrono::Utc::now().to_rfc3339(),
+        "attempt": 1,
+        "sdk": {"name": "turmeric-js", "version": "0.1.0"},
+        "events": []
+    })
+    .to_string()
+}
+
+/// A body whose first poll is observable. A shed request must never poll it.
+fn counted_post(
+    token: &str,
+    gzipped: bool,
+    bytes: Vec<u8>,
+    polls: Arc<AtomicUsize>,
+    polled: Arc<Semaphore>,
+) -> HttpRequest<Body> {
+    let stream = futures_util::stream::once(async move {
+        polls.fetch_add(1, Ordering::SeqCst);
+        polled.add_permits(1);
+        Ok::<_, std::io::Error>(bytes)
+    });
+    let suffix = if gzipped { "&c=gzip" } else { "" };
+    HttpRequest::builder()
+        .method("POST")
+        .uri(format!("/_turmeric/e?t={token}{suffix}"))
+        .header("origin", ORIGIN)
+        .header("content-type", "text/plain")
+        .body(Body::from_stream(stream))
+        .expect("request builds")
+}
+
+async fn wait_for_polls(polled: &Semaphore, expected: usize) {
+    for _ in 0..expected {
+        tokio::time::timeout(Duration::from_secs(10), polled.acquire())
+            .await
+            .expect("every held request reaches its body")
+            .expect("the poll semaphore stays open")
+            .forget();
+    }
+}
+
+fn post_gzip(body: &str, token: &str) -> HttpRequest<Body> {
+    HttpRequest::builder()
+        .method("POST")
+        .uri(format!("/_turmeric/e?t={token}&c=gzip"))
+        .header("origin", ORIGIN)
+        .header("content-type", "text/plain")
+        .body(Body::from(body.to_owned()))
+        .expect("request builds")
+}
+
+#[tokio::test]
+async fn eight_batch_lifecycles_are_held_and_the_ninth_is_shed_before_its_body() {
+    let Some((state, source)) = blocking_state().await else {
+        return;
+    };
+    let token = token();
+    // Two router clones prove the gate is shared, not per-router.
+    let first = router(state.clone());
+    let second = router(state);
+    let polled = Arc::new(Semaphore::new(0));
+    let mut held = Vec::new();
+    for index in 0..MAX_IN_FLIGHT_BATCHES {
+        let app = if index % 2 == 0 {
+            first.clone()
+        } else {
+            second.clone()
+        };
+        let token = token.clone();
+        let request = counted_post(
+            &token,
+            false,
+            empty_batch(&format!("gate-held-{index}")).into_bytes(),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::clone(&polled),
+        );
+        held.push(tokio::spawn(async move {
+            app.oneshot(request).await.expect("responds").status()
+        }));
+    }
+    tokio::time::timeout(Duration::from_secs(10), source.entered.notified())
+        .await
+        .expect("the first request reaches quota preparation");
+    wait_for_polls(&polled, MAX_IN_FLIGHT_BATCHES).await;
+
+    let ninth_polls = Arc::new(AtomicUsize::new(0));
+    let ninth = counted_post(
+        &token,
+        false,
+        empty_batch("gate-shed").into_bytes(),
+        Arc::clone(&ninth_polls),
+        Arc::new(Semaphore::new(0)),
+    );
+    let response = first.clone().oneshot(ninth).await.expect("responds");
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        response.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN),
+        Some(&HeaderValue::from_static(ORIGIN)),
+    );
+    assert_eq!(
+        ninth_polls.load(Ordering::SeqCst),
+        0,
+        "the shed request's body was polled"
+    );
+    assert_eq!(
+        source.settings_calls.load(Ordering::SeqCst),
+        1,
+        "the shed request read quota settings"
+    );
+    assert_eq!(
+        source.evidence_calls.load(Ordering::SeqCst),
+        0,
+        "the shed request read quota evidence"
+    );
+
+    source.release.add_permits(MAX_IN_FLIGHT_BATCHES * 2);
+    for task in held {
+        let status = tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("a held request finishes")
+            .expect("a held request does not panic");
+        assert_eq!(status, StatusCode::OK);
+    }
+    let response = first
+        .oneshot(post_with(
+            Some(ORIGIN),
+            &empty_batch("gate-recovered"),
+            &token,
+        ))
+        .await
+        .expect("responds");
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn cancelling_a_prepared_batch_releases_its_permit() {
+    let Some((state, source)) = blocking_state().await else {
+        return;
+    };
+    let token = token();
+    let app = router(state.clone());
+    let request = counted_post(
+        &token,
+        false,
+        empty_batch("gate-cancelled").into_bytes(),
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(Semaphore::new(0)),
+    );
+    let task = tokio::spawn(async move {
+        app.oneshot(request).await.expect("responds").status()
+    });
+    tokio::time::timeout(Duration::from_secs(10), source.entered.notified())
+        .await
+        .expect("the request reaches quota preparation");
+    task.abort();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("the task stops")
+            .expect_err("cancellation is not a successful response")
+            .is_cancelled()
+    );
+
+    source.release.add_permits(MAX_IN_FLIGHT_BATCHES * 2);
+    let response = router(state)
+        .oneshot(post_with(
+            Some(ORIGIN),
+            &empty_batch("gate-after-cancel"),
+            &token,
+        ))
+        .await
+        .expect("responds");
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+async fn eight_failures_then_recover(
+    app: &axum::Router,
+    expected: StatusCode,
+    request: impl Fn() -> HttpRequest<Body>,
+    recovery: &str,
+    token: &str,
+) {
+    let mut tasks = Vec::new();
+    for _ in 0..MAX_IN_FLIGHT_BATCHES {
+        let app = app.clone();
+        let request = request();
+        tasks.push(tokio::spawn(async move {
+            app.oneshot(request).await.expect("responds").status()
+        }));
+    }
+    for task in tasks {
+        assert_eq!(task.await.expect("task joins"), expected);
+    }
+    let response = app
+        .clone()
+        .oneshot(post_with(Some(ORIGIN), &empty_batch(recovery), token))
+        .await
+        .expect("responds");
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn rejection_paths_return_their_permits() {
+    let Some(mut state) = state().await else {
+        return;
+    };
+    state.max_raw_bytes = 4096;
+    state.limits = Arc::new(Limits {
+        max_raw_bytes: 4096,
+        max_decompressed_bytes: 4096,
+        max_events_per_batch: 500,
+        max_json_depth: 32,
+    });
+    let app = router(state);
+    let token = token();
+
+    eight_failures_then_recover(
+        &app,
+        StatusCode::BAD_REQUEST,
+        || post_with(Some(ORIGIN), "{\"broken\":", &token),
+        "gate-after-malformed",
+        &token,
+    )
+    .await;
+    eight_failures_then_recover(
+        &app,
+        StatusCode::BAD_REQUEST,
+        || post_gzip("not gzip", &token),
+        "gate-after-gzip",
+        &token,
+    )
+    .await;
+    let oversize = "x".repeat(4097);
+    eight_failures_then_recover(
+        &app,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        || post_with(Some(ORIGIN), &oversize, &token),
+        "gate-after-oversize",
+        &token,
+    )
+    .await;
+    eight_failures_then_recover(
+        &app,
+        StatusCode::UNAUTHORIZED,
+        || post_with(Some(ORIGIN), "{}", "not-a-token"),
+        "gate-after-auth",
+        &token,
+    )
+    .await;
 }

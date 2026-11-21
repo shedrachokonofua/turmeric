@@ -294,6 +294,18 @@ a deployment cannot configure a static project, signing key or origin list.
 4. Split each accepted batch into non-empty channels and publish to NATS JetStream `TURMERIC_INGEST` with `Nats-Msg-Id` = `<batch_id>:<channel>`. **Acknowledge the browser only after every channel's R3 `PubAck`.** A failed publish returns 503; retries deduplicate channels that already landed. Each serialized channel must fit NATS's message cap or the whole request is refused with 413 before publishing.
 5. Over quota: return 429, and degrade in the order replay → network bodies → console → events, each recorded as an ingestion warning.
 
+The batch route admits at most **eight in-flight request lifecycles** in one
+ingest process. The gate is process-wide and fixed, not a configuration value.
+It is acquired after the token, MAC and origin checks and before the request
+body is read; its RAII permit is held until the body, validated/prepared owned
+payload, publication and warning processing are complete or the request is
+cancelled. A ninth authenticated batch is answered `503 unavailable`
+immediately: its body is not read or decompressed, no quota settings or
+evidence read runs, and nothing is published. There is no queue of buffered
+bodies waiting for a permit. This bounds concurrent batch lifecycles, not
+process RSS, CPU rate or per-tenant fairness. `POST /_turmeric/r` is outside
+this batch-only gate and is not bounded by it.
+
 Warning infrastructure is independent of quota evaluation. `turmeric-ingest::warnings`
 provides typed decisions and a response helper: warnings must receive JetStream
 PubAck before a degraded 200 or quota 429 (`quota_exceeded`) is returned. A

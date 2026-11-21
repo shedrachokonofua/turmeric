@@ -173,6 +173,7 @@ fn state(
         }),
         quota,
         replay_quota: Arc::new(ReplayAdapter::new(evaluator, clock, retention)),
+        batch_gate: Default::default(),
     }
 }
 

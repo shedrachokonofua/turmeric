@@ -283,6 +283,7 @@ fn state(
         replay_quota: Arc::new(turmeric_ingest::replay_quota::Adapter::new(
             evaluator, clock, retention,
         )),
+        batch_gate: Default::default(),
     }
 }
 
