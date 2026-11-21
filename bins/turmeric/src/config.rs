@@ -581,12 +581,21 @@ impl NatsConfig {
                 "nats.url userinfo must name a user before its password".into(),
             ));
         }
+        // A tls:// URL must stay TLS after reconnect. async-nats 0.50 treats a
+        // discovered connect_urls entry with no scheme as nats:// and only
+        // upgrades it when the selected address, the server INFO, or this
+        // global option requires TLS, so credentials would otherwise leave in
+        // a plaintext CONNECT frame.
+        let mut options = async_nats::ConnectOptions::new();
+        if parsed.scheme() == "tls" {
+            options = options.require_tls(true);
+        }
         let options = if username.is_empty() {
-            async_nats::ConnectOptions::new()
+            options
         } else if let Some(password) = password {
-            async_nats::ConnectOptions::new().user_and_password(username, password)
+            options.user_and_password(username, password)
         } else {
-            async_nats::ConnectOptions::new().token(username)
+            options.token(username)
         };
         parsed
             .set_username("")
@@ -1056,6 +1065,37 @@ mod tests {
             assert!(!rendered.contains("sentinel"), "{rendered}");
             assert!(rendered.contains(expected), "{rendered}");
         }
+    }
+
+    #[test]
+    fn tls_url_requires_tls_for_every_connection() {
+        for url in [
+            "tls://nats.example.test:4222",
+            "tls://sentinel-user:sentinel-password@nats.example.test:4222",
+            "tls://sentinel-token@nats.example.test:4222",
+        ] {
+            let text = format!(
+                "[control]\ndatabase_url = 'postgres://localhost/db'\n[nats]\nurl = {url:?}"
+            );
+            let config = Config::load_with_env(&text, &|_| None).unwrap();
+            assert!(
+                config.nats.url.starts_with("tls://nats.example.test:4222"),
+                "{}",
+                config.nats.url
+            );
+            assert!(
+                format!("{:?}", config.nats.options).contains("tls_required: true"),
+                "{:?}",
+                config.nats.options
+            );
+            assert!(!format!("{:?}", config.nats.options).contains("sentinel"));
+        }
+        let plain = Config::load_with_env(
+            "[control]\ndatabase_url = 'postgres://localhost/db'\n[nats]\nurl = 'nats://nats.example.test:4222'",
+            &|_| None,
+        )
+        .unwrap();
+        assert!(format!("{:?}", plain.nats.options).contains("tls_required: false"));
     }
 
     #[test]

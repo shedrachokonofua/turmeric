@@ -40,6 +40,7 @@ turmeric:
       ingest: ingest-url
       worker: worker-url
       api: api-url
+    cutover: in-chart
   ingest:
     resources: &resources
       requests:

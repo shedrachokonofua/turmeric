@@ -243,6 +243,7 @@ elif ! printf '%s\n' "$legacy" | grep -q 'turmeric.nats.url is no longer accepte
 fi
 cutover_nats='nats://external.example.test:4222'
 if ! cutover_config=$(helm template test deploy/helm/turmeric -f deploy/helm/turmeric/values-example.yaml \
+    --set-string turmeric.nats.cutover=external \
     --set-string "turmeric.nats.cutoverUrl=$cutover_nats" \
     --show-only templates/configmap.yaml); then
     printf '%s\n' 'FAIL: rendering a nonsecret cutover URL' >&2
@@ -252,6 +253,7 @@ elif [ "$(printf '%s\n' "$cutover_config" | grep -F -c "url = \"$cutover_nats\""
     failures=$((failures + 1))
 fi
 if cutover_error=$(helm template test deploy/helm/turmeric -f deploy/helm/turmeric/values-example.yaml \
+    --set-string turmeric.nats.cutover=external \
     --set-string 'turmeric.nats.cutoverUrl=nats://sentinel-user:sentinel-password@external.example.test:4222' 2>&1); then
     printf '%s\n' 'FAIL: a credential-bearing cutover URL must fail' >&2
     failures=$((failures + 1))
@@ -262,21 +264,25 @@ elif printf '%s\n' "$cutover_error" | grep -q 'sentinel'; then
     printf '%s\n' 'FAIL: a credential-bearing cutover URL leaked into the error' >&2
     failures=$((failures + 1))
 fi
-if disabled=$(helm template test deploy/helm/turmeric -f deploy/helm/turmeric/values-example.yaml --set nats.enabled=false 2>&1); then
-    printf '%s\n' 'FAIL: disabling the in-chart broker without cutoverUrl must fail' >&2
+if unset_cutover=$(helm template test deploy/helm/turmeric -f deploy/helm/turmeric/values-example.yaml --set turmeric.nats.cutover= 2>&1); then
+    printf '%s\n' 'FAIL: rendering without turmeric.nats.cutover must fail' >&2
     failures=$((failures + 1))
-elif ! printf '%s\n' "$disabled" | grep -q 'cutoverUrl is required when nats.enabled is false'; then
-    printf '%s\n' 'FAIL: a disabled in-chart broker must name the cutoverUrl requirement' >&2
+elif ! printf '%s\n' "$unset_cutover" | grep -q 'turmeric.nats.cutover must be in-chart or external'; then
+    printf '%s\n' 'FAIL: a missing cutover must name the two choices' >&2
     failures=$((failures + 1))
 fi
-if ! disabled_cutover=$(helm template test deploy/helm/turmeric -f deploy/helm/turmeric/values-example.yaml \
-    --set nats.enabled=false \
-    --set-string "turmeric.nats.cutoverUrl=$cutover_nats" \
-    --show-only templates/configmap.yaml); then
-    printf '%s\n' 'FAIL: a disabled in-chart broker with cutoverUrl must render' >&2
+if external_without_url=$(helm template test deploy/helm/turmeric -f deploy/helm/turmeric/values-example.yaml --set-string turmeric.nats.cutover=external 2>&1); then
+    printf '%s\n' 'FAIL: an external cutover without cutoverUrl must fail' >&2
     failures=$((failures + 1))
-elif [ "$(printf '%s\n' "$disabled_cutover" | grep -F -c "url = \"$cutover_nats\"")" -ne 2 ]; then
-    printf '%s\n' 'FAIL: a disabled in-chart broker must keep the external fallback' >&2
+elif ! printf '%s\n' "$external_without_url" | grep -q 'cutoverUrl is required when turmeric.nats.cutover is external'; then
+    printf '%s\n' 'FAIL: an external cutover must name the missing URL' >&2
+    failures=$((failures + 1))
+fi
+if stray_url=$(helm template test deploy/helm/turmeric -f deploy/helm/turmeric/values-example.yaml --set-string "turmeric.nats.cutoverUrl=$cutover_nats" 2>&1); then
+    printf '%s\n' 'FAIL: cutoverUrl without an external cutover must fail' >&2
+    failures=$((failures + 1))
+elif ! printf '%s\n' "$stray_url" | grep -q 'cutoverUrl is only used when turmeric.nats.cutover is external'; then
+    printf '%s\n' 'FAIL: a stray cutoverUrl must name the external requirement' >&2
     failures=$((failures + 1))
 fi
 # The chart has no value that carries a NATS URL: the supported path is an

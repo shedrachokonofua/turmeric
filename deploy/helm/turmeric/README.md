@@ -50,18 +50,18 @@ Set `turmeric.nats.existingSecret` and, when the keys differ,
 rendering with the value name.
 
 A pre-upgrade pod that restarts before its replacement re-reads the shared
-ConfigMap. The default fallback is the in-chart service, which is where an
-unset `turmeric.nats.url` already pointed. An upgrade that previously set
-`turmeric.nats.url`, or that sets `nats.enabled` to false, must set
-`turmeric.nats.cutoverUrl` to that external broker's credential-free URL.
-Rendering fails without it when the in-chart broker is disabled, because a
-restarted old ingest pod would otherwise publish to the in-chart cluster
+ConfigMap, and the chart cannot see which broker the previous release used.
+Set `turmeric.nats.cutover` to `in-chart` when that release used the in-chart
+service (an unset `turmeric.nats.url`). Set it to `external`, with
+`turmeric.nats.cutoverUrl` naming that broker's credential-free URL, when the
+previous release published elsewhere: rendering fails without the URL, because
+a restarted old ingest pod would otherwise publish to the in-chart cluster
 while old workers still consume the external one, and the accepted batches
 would expire unread. New pods ignore the fallback and use the Secret. Remove
-`cutoverUrl` in a later upgrade once no old pods remain, or leave it when the
-external URL stays the same. If the old broker requires credentials, the old
-client cannot use the nonsecret fallback; stop those old replicas before the
-cutover.
+`cutoverUrl` in a later upgrade once no old pods remain, and set `cutover`
+back to `in-chart` when the in-chart service is the broker again. If the old
+broker requires credentials, the nonsecret fallback cannot carry them; stop
+those old replicas before the cutover.
 
 This wiring only transports connection credentials. It does not enable broker
 authentication, authorization or TLS; the production deployment still owns the

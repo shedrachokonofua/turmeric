@@ -2521,15 +2521,16 @@ receives its own URL as `TURMERIC_NATS_URL`. The chart creates no credential
 Secret and has no password default. Neither the application nor the migration
 ConfigMap renders a credential-bearing NATS URL or that Secret reference, so
 an operator-supplied credential-bearing URL never reaches a ConfigMap. Both
-keep a nonsecret fallback for pre-upgrade pods. The default is the in-chart
-service URL, which is where an unset `turmeric.nats.url` already pointed. An
-upgrade from an external broker must set `turmeric.nats.cutoverUrl` to that
-broker's credential-free URL: rendering fails without it when `nats.enabled`
-is false, so a restarted old pod cannot silently publish to the in-chart
-cluster while workers still consume the external one. `cutoverUrl` rejects
-userinfo, path, query and fragment. When the old broker requires credentials,
-the nonsecret fallback cannot carry them, and the old replicas are stopped
-before the cutover.
+keep a nonsecret fallback for pre-upgrade pods, and `turmeric.nats.cutover`
+must name it: `in-chart` keeps the in-chart service URL, which is where an
+unset `turmeric.nats.url` already pointed, and `external` requires
+`turmeric.nats.cutoverUrl`, that broker's credential-free URL. Rendering fails
+when the choice is missing or an external cutover has no URL, so a restarted
+old pod cannot silently publish to the in-chart cluster while workers still
+consume the external one. `cutoverUrl` rejects userinfo, path, query and
+fragment, and is rejected unless the cutover is external. When the old broker
+requires credentials, the nonsecret fallback cannot carry them, and the old
+replicas are stopped before the cutover.
 `turmeric.nats.url` is rejected at render time. A malformed URL fails config
 loading, and an unreachable endpoint fails the role's startup. The client
 parses URL userinfo into NATS authentication and retains only the
