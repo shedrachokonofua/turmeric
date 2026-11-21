@@ -89,10 +89,7 @@ pub(crate) fn validate(insight: &Insight) -> Result<(), InsightError> {
             // past the cap is refused when a path would carry it, so a longer
             // point could never match a step: refuse it here rather than
             // compile an anchor that silently selects nothing.
-            for (point, value) in [
-                ("start", paths.start.as_ref()),
-                ("end", paths.end.as_ref()),
-            ] {
+            for (point, value) in [("start", paths.start.as_ref()), ("end", paths.end.as_ref())] {
                 let found = match value {
                     Some(PathPoint::Url { path } | PathPoint::Event { name: path }) => path.len(),
                     _ => 0,

@@ -1698,7 +1698,9 @@ mod tests {
             .set_restricted(&displaced, "secret")
             .expect("the displaced entry fits on its own");
         let room = MAX_MANIFEST_BYTES - manifest.to_bytes().expect("baseline").len();
-        displaced.restriction_digest.push_str(&"ab".repeat(room / 2));
+        displaced
+            .restriction_digest
+            .push_str(&"ab".repeat(room / 2));
         let mut manifest = ReaderManifest::empty();
         manifest
             .set_restricted(&displaced, "secret")
