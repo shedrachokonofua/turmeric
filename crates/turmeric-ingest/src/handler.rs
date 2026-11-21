@@ -269,7 +269,12 @@ async fn ingest_inner(
     // validated payload, admission, publication and warning publication.
     // Dropping the future on cancellation drops the permit too.
     let Some(_lifecycle) = state.batch_gate.try_acquire() else {
-        return finish(state, origins, origin.as_ref(), StatusCode::SERVICE_UNAVAILABLE);
+        return finish(
+            state,
+            origins,
+            origin.as_ref(),
+            StatusCode::SERVICE_UNAVAILABLE,
+        );
     };
 
     let body = match read_body(request.into_body(), state).await {

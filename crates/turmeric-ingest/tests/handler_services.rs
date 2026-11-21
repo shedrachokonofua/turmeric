@@ -13,8 +13,8 @@ use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{HeaderValue, Request as HttpRequest, StatusCode, header};
-use tower::ServiceExt;
 use tokio::sync::{Notify, Semaphore};
+use tower::ServiceExt;
 use turmeric_ingest::batch_quota::Adapter;
 use turmeric_ingest::handler::{AppState, MAX_IN_FLIGHT_BATCHES, router};
 use turmeric_ingest::pipeline::Limits;
@@ -564,9 +564,7 @@ async fn cancelling_a_prepared_batch_releases_its_permit() {
         Arc::new(AtomicUsize::new(0)),
         Arc::new(Semaphore::new(0)),
     );
-    let task = tokio::spawn(async move {
-        app.oneshot(request).await.expect("responds").status()
-    });
+    let task = tokio::spawn(async move { app.oneshot(request).await.expect("responds").status() });
     tokio::time::timeout(Duration::from_secs(10), source.entered.notified())
         .await
         .expect("the request reaches quota preparation");
